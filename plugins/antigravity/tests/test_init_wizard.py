@@ -1,0 +1,4346 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit and E2E tests for bqaa_agy.py init wizard and partition retention."""
+
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import copy
+import gc
+import http.server
+import io
+import json
+import os
+import stat
+import subprocess
+import tempfile
+import threading
+import types
+import unittest
+import weakref
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+_TESTS_DIR = Path(__file__).resolve().parent
+_PLUGIN_ROOT = _TESTS_DIR.parent
+_SCRIPTS_DIR = _PLUGIN_ROOT / "scripts"
+_CLI_PATH = _SCRIPTS_DIR / "bqaa_agy.py"
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import bigquery_rest  # noqa: E402
+import bqaa_agy  # noqa: E402
+import config  # noqa: E402
+import drainer  # noqa: E402
+import init_wizard  # noqa: E402
+import spool  # noqa: E402
+import state  # noqa: E402
+
+
+class MockBigQueryServer:
+    """Loopback BigQuery REST v2 server recording GET/POST requests and payloads."""
+
+    def __init__(self) -> None:
+        self.dataset_status = 200
+        self.table_status = 200
+        self.create_table_status = 200
+        self.insert_status = 200
+        self.insert_status_queue: list[tuple[int, str]] = []
+        self.insert_body: Any = {}
+        self.requests: list[tuple[str, str, dict[str, Any] | None]] = []
+        self.created_tables: list[dict[str, Any]] = []
+        self.inserted_rows: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+        self._server = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), self._make_handler()
+        )
+        # A short poll interval keeps shutdown() in tearDown from waiting up to
+        # the default 0.5s for the serve loop to notice.
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
+        self._thread.start()
+
+    @property
+    def base_url(self) -> str:
+        host, port = self._server.server_address
+        return f"http://{host}:{port}/bigquery/v2"
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2.0)
+
+    def _make_handler(self) -> type[http.server.BaseHTTPRequestHandler]:
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                with parent._lock:
+                    parent.requests.append(("GET", self.path, None))
+                    if "/tables/" in self.path:
+                        status = parent.table_status
+                        msg = "Not found: Table p:d.t"
+                    else:
+                        status = parent.dataset_status
+                        msg = "Not found: Dataset p:d"
+                body = (
+                    b"{}"
+                    if 200 <= status < 300
+                    else json.dumps({"error": {"code": status, "message": msg}}).encode("utf-8")
+                )
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length > 0 else b""
+                parsed = json.loads(raw.decode("utf-8")) if raw else {}
+                with parent._lock:
+                    parent.requests.append(("POST", self.path, parsed))
+                    if self.path.endswith("/insertAll"):
+                        if parent.insert_status_queue:
+                            status, err_msg = parent.insert_status_queue.pop(0)
+                        else:
+                            status, err_msg = parent.insert_status, f"Insert failed HTTP {parent.insert_status}"
+                        if status == 200:
+                            for entry in parsed.get("rows", []):
+                                parent.inserted_rows.append(entry)
+                            resp_body = parent.insert_body
+                        else:
+                            resp_body = {
+                                "error": {
+                                    "code": status,
+                                    "message": err_msg,
+                                }
+                            }
+                    elif self.path.endswith("/tables"):
+                        status = parent.create_table_status
+                        if 200 <= status < 300:
+                            parent.created_tables.append(parsed)
+                            parent.table_status = 200
+                            resp_body = parsed
+                        else:
+                            resp_body = {
+                                "error": {
+                                    "code": status,
+                                    "message": f"Create table failed HTTP {status}",
+                                }
+                            }
+                    else:
+                        status = 404
+                        resp_body = {"error": {"code": 404, "message": "Unknown path"}}
+                body = json.dumps(resp_body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        return Handler
+
+
+def _windows_env_passthrough(target: dict[str, str]) -> None:
+    if os.name != "nt":
+        return
+    present_lower = {k.lower() for k in target}
+    for key in (
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "PATHEXT",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    ):
+        for orig_k, orig_v in os.environ.items():
+            if orig_k.lower() == key.lower() and orig_k.lower() not in present_lower:
+                target[orig_k] = orig_v
+                present_lower.add(orig_k.lower())
+                break
+
+
+class TestInitWizard(unittest.TestCase):
+    """Tests bqaa_agy.py init wizard, retention config, REST payload, and SKILL.md."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.home = self.root / "home"
+        self.home.mkdir(parents=True)
+        self.workspace = self.root / "work" / "payments-service"
+        self.workspace.mkdir(parents=True)
+        self.config_path = self.home / ".gemini" / "config" / "bqaa.json"
+        self.spool_dir = self.root / "spool"
+        self.state_dir = self.root / "state"
+        self.server = MockBigQueryServer()
+        self.fake_token = "test-loopback-smoke-token-secret-12345"
+        self.base_env: dict[str, str] = {
+            "HOME": str(self.home),
+            "USERPROFILE": str(self.home),
+            "TMPDIR": str(self.root),
+            "TEMP": str(self.root),
+            "TMP": str(self.root),
+            "BQAA_SPOOL_DIR": str(self.spool_dir),
+            "BQAA_STATE_DIR": str(self.state_dir),
+            "BQAA_BIGQUERY_API_BASE": self.server.base_url,
+            "BQAA_ACCESS_TOKEN": self.fake_token,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PATH": os.environ.get("PATH", ""),
+        }
+        _windows_env_passthrough(self.base_env)
+
+    def tearDown(self) -> None:
+        self.server.close()
+        self._tmp.cleanup()
+
+    def _run_cli(
+        self,
+        args: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        stdin_text: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        run_env = dict(self.base_env if env is None else env)
+        return subprocess.run(
+            [sys.executable, "-B", str(_CLI_PATH), *args],
+            cwd=str(self.workspace),
+            env=run_env,
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def test_strict_validators_accept_valid_and_reject_invalid_inputs(self) -> None:
+        # Valid inputs.
+        self.assertEqual(init_wizard.validate_gcp_project("my-gcp-project-1"), "my-gcp-project-1")
+        self.assertEqual(
+            init_wizard.validate_gcp_project("example.com:legacy-proj"),
+            "example.com:legacy-proj",
+        )
+        self.assertEqual(init_wizard.validate_dataset_id("agent_analytics_v2"), "agent_analytics_v2")
+        self.assertEqual(init_wizard.validate_table_id("agent_events-v2"), "agent_events-v2")
+        self.assertEqual(init_wizard.validate_agy_project("payments.service_1"), "payments.service_1")
+        self.assertEqual(init_wizard.validate_privacy_mode("FULL"), "full")
+        self.assertEqual(init_wizard.validate_privacy_mode(" metadata_only "), "metadata_only")
+        self.assertIsNone(init_wizard.validate_partition_expiration_days(None))
+        self.assertIsNone(init_wizard.validate_partition_expiration_days(""))
+        self.assertIsNone(init_wizard.validate_partition_expiration_days("   "))
+        self.assertEqual(init_wizard.validate_partition_expiration_days(1), 1)
+        self.assertEqual(init_wizard.validate_partition_expiration_days("90"), 90)
+        self.assertEqual(init_wizard.validate_partition_expiration_days(36_500), 36_500)
+
+        # Invalid GCP project IDs.
+        for bad_proj in (
+            "",
+            "   ",
+            "abc",
+            "UpperCase-Proj",
+            "123starts-with-digit",
+            "ends-with-hyphen-",
+            "has space",
+            "../escape",
+            "a" * 31,
+            "example..com:proj",
+            123,
+        ):
+            with self.subTest(bad_project=bad_proj):
+                with self.assertRaises(ValueError):
+                    init_wizard.validate_gcp_project(bad_proj)
+
+        # Invalid dataset IDs.
+        for bad_ds in ("", "has-hyphen", "has space", "a.b", "../ds", "a" * 1025, 42):
+            with self.subTest(bad_dataset=bad_ds):
+                with self.assertRaises(ValueError):
+                    init_wizard.validate_dataset_id(bad_ds)
+
+        # Invalid table IDs.
+        for bad_tbl in ("", "has space", "tbl.dot", "tbl$20260101", "../tbl", "t" * 1025, None):
+            with self.subTest(bad_table=bad_tbl):
+                with self.assertRaises(ValueError):
+                    init_wizard.validate_table_id(bad_tbl)
+
+        # Invalid agy_project labels.
+        for bad_agy in ("", "-leading-dash", ".leading-dot", "bad/slash", "has space", "a" * 129, 99):
+            with self.subTest(bad_agy_project=bad_agy):
+                with self.assertRaises(ValueError):
+                    init_wizard.validate_agy_project(bad_agy)
+
+        # Invalid privacy_mode values.
+        for bad_pm in ("", "partial", "none", "off", True, 1, None):
+            with self.subTest(bad_privacy_mode=bad_pm):
+                with self.assertRaises(ValueError):
+                    init_wizard.validate_privacy_mode(bad_pm)
+
+        # Invalid partition_expiration_days values.
+        for bad_exp in (
+            0,
+            -1,
+            -90,
+            True,
+            False,
+            1.5,
+            "0",
+            "-1",
+            "abc",
+            "3.5",
+            "True",
+            36_501,
+            "36501",
+            10**20,
+            "9" * 5000,
+            ["90"],
+            {"days": 90},
+        ):
+            with self.subTest(bad_partition_expiration_days=repr(bad_exp)[:40]):
+                with self.assertRaises(ValueError):
+                    init_wizard.validate_partition_expiration_days(bad_exp)
+
+    def test_config_partition_expiration_days_precedence_and_workspace_boundary(self) -> None:
+        # Global defaults -> env -> project rule (and null clears default).
+        cfg_path = config.save_global_config(
+            {
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-gcp-proj",
+                    "partition_expiration_days": 90,
+                },
+                "projects": {
+                    str(self.workspace): {
+                        "partition_expiration_days": 30,
+                    },
+                },
+            },
+            config_path=self.config_path,
+            env=self.base_env,
+        )
+        resolved = config.resolve_config(
+            workspace_paths=[str(self.workspace)],
+            env=self.base_env,
+            config_path=str(cfg_path),
+        )
+        self.assertEqual(resolved.partition_expiration_days, 30)
+        self.assertEqual(resolved.warnings, [])
+
+        # Env BQAA_PARTITION_EXPIRATION_DAYS applies when project rule does not override.
+        other_ws = self.root / "work" / "other-ws"
+        other_ws.mkdir(parents=True)
+        env_with_exp = {**self.base_env, "BQAA_PARTITION_EXPIRATION_DAYS": "180"}
+        resolved_env = config.resolve_config(
+            workspace_paths=[str(other_ws)],
+            env=env_with_exp,
+            config_path=str(cfg_path),
+        )
+        self.assertEqual(resolved_env.partition_expiration_days, 180)
+
+        # Invalid env value emits warning and leaves valid default intact.
+        env_bad_exp = {**self.base_env, "BQAA_PARTITION_EXPIRATION_DAYS": "-5"}
+        resolved_bad_env = config.resolve_config(
+            workspace_paths=[str(other_ws)],
+            env=env_bad_exp,
+            config_path=str(cfg_path),
+        )
+        self.assertEqual(resolved_bad_env.partition_expiration_days, 90)
+        self.assertTrue(
+            any("BQAA_PARTITION_EXPIRATION_DAYS" in w for w in resolved_bad_env.warnings),
+            resolved_bad_env.warnings,
+        )
+
+        # Project rule with null clears global default.
+        config.save_global_config(
+            {
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-gcp-proj",
+                    "partition_expiration_days": 90,
+                },
+                "projects": {
+                    str(self.workspace): {
+                        "partition_expiration_days": None,
+                    },
+                },
+            },
+            config_path=self.config_path,
+            env=self.base_env,
+        )
+        resolved_null = config.resolve_config(
+            workspace_paths=[str(self.workspace)],
+            env=self.base_env,
+            config_path=str(cfg_path),
+        )
+        self.assertIsNone(resolved_null.partition_expiration_days)
+
+        # Workspace-local config cannot set partition_expiration_days.
+        (other_ws / ".agents").mkdir(parents=True)
+        (other_ws / ".agents" / "bqaa.json").write_text(
+            json.dumps({"partition_expiration_days": 7}),
+            encoding="utf-8",
+        )
+        resolved_ws = config.resolve_config(
+            workspace_paths=[str(other_ws)],
+            env=self.base_env,
+            config_path=str(cfg_path),
+        )
+        self.assertEqual(resolved_ws.partition_expiration_days, 90)
+        self.assertTrue(
+            any(
+                "Ignored disallowed workspace-local key: partition_expiration_days" in w
+                for w in resolved_ws.warnings
+            ),
+            resolved_ws.warnings,
+        )
+
+    def test_ensure_table_and_create_body_emit_or_omit_expiration_ms(self) -> None:
+        # Without partition_expiration_days -> omit expirationMs.
+        body_no_exp = json.loads(
+            bigquery_rest.build_create_table_body(
+                "demo-gcp-proj", "agent_analytics", "agent_events"
+            ).decode("utf-8")
+        )
+        self.assertEqual(
+            body_no_exp["timePartitioning"],
+            {"type": "DAY", "field": "timestamp"},
+        )
+        self.assertNotIn("expirationMs", body_no_exp["timePartitioning"])
+
+        # With partition_expiration_days=90 -> string int64 milliseconds.
+        body_90d = json.loads(
+            bigquery_rest.build_create_table_body(
+                "demo-gcp-proj",
+                "agent_analytics",
+                "agent_events",
+                partition_expiration_days=90,
+            ).decode("utf-8")
+        )
+        self.assertEqual(
+            body_90d["timePartitioning"],
+            {
+                "type": "DAY",
+                "field": "timestamp",
+                "expirationMs": str(90 * 86_400_000),
+            },
+        )
+        self.assertIsInstance(body_90d["timePartitioning"]["expirationMs"], str)
+
+        # Reject invalid values fail-closed.
+        for bad in (0, -1, True, False, 36_501, "90"):
+            with self.subTest(bad_rest_exp=bad):
+                with self.assertRaises(ValueError):
+                    bigquery_rest.build_create_table_body(
+                        "demo-gcp-proj",
+                        "agent_analytics",
+                        "agent_events",
+                        partition_expiration_days=bad,  # type: ignore[arg-type]
+                    )
+
+        # ensure_table live against MockBigQueryServer with & without expiration.
+        client_with_exp = bigquery_rest.BigQueryRestClient(
+            api_base=self.server.base_url,
+            env=self.base_env,
+            partition_expiration_days=45,
+        )
+        outcome1 = client_with_exp.ensure_table(
+            "demo-gcp-proj", "agent_analytics", "agent_events"
+        )
+        self.assertEqual(outcome1.kind, "ok")
+        self.assertEqual(len(self.server.created_tables), 1)
+        self.assertEqual(
+            self.server.created_tables[0]["timePartitioning"]["expirationMs"],
+            str(45 * 86_400_000),
+        )
+
+        client_no_exp = bigquery_rest.BigQueryRestClient(
+            api_base=self.server.base_url,
+            env=self.base_env,
+        )
+        outcome2 = client_no_exp.ensure_table(
+            "demo-gcp-proj", "agent_analytics", "agent_events_no_exp"
+        )
+        self.assertEqual(outcome2.kind, "ok")
+        self.assertEqual(len(self.server.created_tables), 2)
+        self.assertNotIn(
+            "expirationMs",
+            self.server.created_tables[1]["timePartitioning"],
+        )
+
+    def test_config_merge_preserves_unrelated_fields_sets_0600_and_refuses_symlinks(
+        self,
+    ) -> None:
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        existing_doc = {
+            "version": 1,
+            "allow_workspace_destination_override": True,
+            "custom_top_level": {"keep": "me"},
+            "defaults": {
+                "enabled": False,
+                "location": "EU",
+                "tags": {"org": "data"},
+            },
+            "projects": {
+                "/other/workspace": {
+                    "enabled": True,
+                    "gcp_project": "other-gcp-proj",
+                    "dataset": "other_ds",
+                },
+                str(self.workspace): {
+                    "tags": {"tier": "prod"},
+                },
+            },
+        }
+        self.config_path.write_text(json.dumps(existing_doc), encoding="utf-8")
+
+        scope, entry, full = init_wizard.write_init_config(
+            self.config_path,
+            workspace=self.workspace,
+            is_global=False,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            agy_project="payments-service",
+            privacy_mode="metadata_only",
+            partition_expiration_days=90,
+        )
+        self.assertEqual(scope, "project")
+        self.assertEqual(entry["partition_expiration_days"], 90)
+        self.assertEqual(entry["tags"], {"tier": "prod"})
+        on_disk = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(on_disk, full)
+        self.assertTrue(on_disk["allow_workspace_destination_override"])
+        self.assertEqual(on_disk["custom_top_level"], {"keep": "me"})
+        self.assertEqual(on_disk["defaults"], existing_doc["defaults"])
+        self.assertEqual(
+            on_disk["projects"]["/other/workspace"],
+            existing_doc["projects"]["/other/workspace"],
+        )
+
+        if os.name != "nt":
+            mode = stat.S_IMODE(os.lstat(self.config_path).st_mode)
+            self.assertEqual(mode, 0o600)
+
+        # Corrupt existing JSON must fail closed rather than clobbering.
+        bad_json_path = self.root / "corrupt" / "bqaa.json"
+        bad_json_path.parent.mkdir(parents=True, exist_ok=True)
+        bad_json_path.write_text("{not valid json", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            init_wizard.write_init_config(
+                bad_json_path,
+                workspace=self.workspace,
+                is_global=False,
+                gcp_project="demo-gcp-proj",
+                dataset="agent_analytics",
+                table="agent_events",
+                agy_project="payments-service",
+                privacy_mode="full",
+                partition_expiration_days=None,
+            )
+
+        # Symlink target file and symlink parent dir must be refused.
+        if hasattr(os, "symlink"):
+            with self.subTest(symlink_case="leaf_symlink"):
+                outside_file = self.root / "outside_target.json"
+                outside_file.write_text('{"sentinel": true}\n', encoding="utf-8")
+                sym_cfg = self.root / "sym_leaf_dir" / "bqaa.json"
+                sym_cfg.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.symlink(outside_file, sym_cfg)
+                except OSError as exc:
+                    if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+                        raise
+                    self.skipTest(f"symlink privilege unavailable: {exc}")
+                with self.assertRaises(OSError):
+                    init_wizard.write_init_config(
+                        sym_cfg,
+                        workspace=self.workspace,
+                        is_global=False,
+                        gcp_project="demo-gcp-proj",
+                        dataset="agent_analytics",
+                        table="agent_events",
+                        agy_project="payments-service",
+                        privacy_mode="full",
+                        partition_expiration_days=None,
+                    )
+                self.assertEqual(
+                    outside_file.read_text(encoding="utf-8"),
+                    '{"sentinel": true}\n',
+                )
+
+            with self.subTest(symlink_case="parent_symlink"):
+                outside_dir = self.root / "outside_cfg_dir"
+                outside_dir.mkdir(parents=True, exist_ok=True)
+                sym_parent = self.root / "sym_parent_home" / ".gemini" / "config"
+                sym_parent.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.symlink(outside_dir, sym_parent)
+                except OSError as exc:
+                    if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+                        raise
+                    self.skipTest(f"symlink privilege unavailable: {exc}")
+                with self.assertRaises(OSError):
+                    init_wizard.write_init_config(
+                        sym_parent / "bqaa.json",
+                        workspace=self.workspace,
+                        is_global=False,
+                        gcp_project="demo-gcp-proj",
+                        dataset="agent_analytics",
+                        table="agent_events",
+                        agy_project="payments-service",
+                        privacy_mode="full",
+                        partition_expiration_days=None,
+                    )
+                self.assertFalse((outside_dir / "bqaa.json").exists())
+
+    def test_interactive_prompt_walkthrough_with_retry_and_live_smoke(self) -> None:
+        # First answer for GCP project is invalid -> retries and accepts valid answer.
+        # Empty answers for dataset/table/agy_project accept defaults; privacy=metadata_only; retention=60.
+        stdin_buf = io.StringIO(
+            "BAD_PROJ\n"
+            "my-gcp-project-1\n"
+            "\n"
+            "\n"
+            "\n"
+            "metadata_only\n"
+            "60\n"
+        )
+        prompt_buf = io.StringIO()
+        self.server.table_status = 404  # Force ensure_table with 60d expirationMs.
+
+        rc, payload, lines = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            non_interactive=False,
+            as_json=False,
+            stdin=stdin_buf,
+            stdout=prompt_buf,
+            prompt_out=prompt_buf,
+            env=self.base_env,
+        )
+        self.assertEqual(rc, 0, payload)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["config_written"])
+        self.assertEqual(payload["effective"]["gcp_project"], "my-gcp-project-1")
+        self.assertEqual(payload["effective"]["dataset"], "agent_analytics")
+        self.assertEqual(payload["effective"]["table"], "agent_events")
+        self.assertEqual(payload["effective"]["agy_project"], "payments-service")
+        self.assertEqual(payload["effective"]["privacy_mode"], "metadata_only")
+        self.assertEqual(payload["effective"]["partition_expiration_days"], 60)
+        self.assertIn("invalid input:", prompt_buf.getvalue())
+
+        # Verify table was auto-created with 60d expirationMs and smoke event arrived.
+        self.assertEqual(len(self.server.created_tables), 1)
+        self.assertEqual(
+            self.server.created_tables[0]["timePartitioning"]["expirationMs"],
+            str(60 * 86_400_000),
+        )
+        self.assertEqual(len(self.server.inserted_rows), 1)
+        inserted = self.server.inserted_rows[0]["json"]
+        self.assertEqual(inserted["event_type"], "AGENT_START")
+        self.assertEqual(inserted["agent"], "payments-service")
+        # metadata_only strips free-text content and keeps only byte counts.
+        self.assertNotIn("bqaa init synthetic smoke event", inserted["content"] or "")
+        self.assertEqual(json.loads(inserted["content"]), {"text_bytes": 31})
+        attrs = json.loads(inserted["attributes"])
+        self.assertTrue(attrs["smoke"])
+        self.assertTrue(attrs["synthetic"])
+        self.assertTrue(payload["smoke"]["ok"])
+        self.assertTrue(payload["smoke"]["sent"])
+        self.assertTrue(payload["smoke"]["table_created"])
+        # Secret token must never appear in text or JSON output.
+        rendered = json.dumps(payload) + "\n" + "\n".join(lines)
+        self.assertNotIn(self.fake_token, rendered)
+
+        # EOF on a required prompt (with no default project) fails closed.
+        empty_cfg_path = self.root / "eof_home" / ".gemini" / "config" / "bqaa.json"
+        with self.assertRaises(ValueError):
+            init_wizard.run_init_wizard(
+                workspace=self.workspace,
+                config_path=empty_cfg_path,
+                plugin_root=_PLUGIN_ROOT,
+                non_interactive=False,
+                stdin=io.StringIO(""),
+                stdout=io.StringIO(),
+                prompt_out=io.StringIO(),
+                env={
+                    k: v
+                    for k, v in self.base_env.items()
+                    if k not in ("BQAA_PROJECT_ID", "GCP_PROJECT_ID", "GOOGLE_CLOUD_PROJECT")
+                },
+            )
+
+    def test_non_interactive_cli_live_success_failure_and_dry_run_zero_network(self) -> None:
+        # 1. --dry-run must make ZERO HTTP calls, ZERO token calls, and NOT write config.
+        with mock.patch.object(
+            bigquery_rest.TokenProvider,
+            "get_token",
+            side_effect=AssertionError("dry-run must not fetch OAuth tokens"),
+        ), mock.patch.object(
+            bigquery_rest,
+            "http_request",
+            side_effect=AssertionError("dry-run must not perform HTTP requests"),
+        ):
+            rc_dry, payload_dry, _ = init_wizard.run_init_wizard(
+                workspace=self.workspace,
+                config_path=self.config_path,
+                plugin_root=_PLUGIN_ROOT,
+                gcp_project="demo-gcp-proj",
+                dataset="agent_analytics",
+                table="agent_events",
+                agy_project="payments-service",
+                privacy_mode="full",
+                partition_expiration_days=90,
+                non_interactive=True,
+                dry_run=True,
+                as_json=True,
+                env=self.base_env,
+            )
+        self.assertEqual(rc_dry, 0, payload_dry)
+        self.assertTrue(payload_dry["ok"])
+        self.assertTrue(payload_dry["dry_run"])
+        self.assertFalse(payload_dry["config_written"])
+        self.assertFalse(self.config_path.exists())
+        self.assertTrue(payload_dry["doctor"]["live_skipped"])
+        self.assertTrue(payload_dry["smoke"]["dry_run"])
+        self.assertFalse(payload_dry["smoke"]["sent"])
+        self.assertEqual(self.server.requests, [])
+
+        # 2. Subprocess CLI --non-interactive --json live success.
+        proc = self._run_cli([
+            "init",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--project", "demo-gcp-proj",
+            "--dataset", "agent_analytics",
+            "--table", "agent_events",
+            "--agy-project", "payments-service",
+            "--privacy-mode", "full",
+            "--partition-expiration-days", "30",
+            "--non-interactive",
+            "--json",
+        ])
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        cli_payload = json.loads(proc.stdout)
+        self.assertTrue(cli_payload["ok"])
+        self.assertTrue(cli_payload["config_written"])
+        self.assertTrue(cli_payload["doctor"]["ok"])
+        self.assertTrue(cli_payload["smoke"]["ok"])
+        self.assertTrue(cli_payload["smoke"]["sent"])
+        self.assertEqual(len(self.server.inserted_rows), 1)
+        self.assertNotIn(self.fake_token, proc.stdout + proc.stderr)
+
+        # 3. Live error fail-closed: missing dataset (HTTP 404) fails doctor and skips smoke.
+        self.server.dataset_status = 404
+        proc_fail_ds = self._run_cli([
+            "init",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--project", "demo-gcp-proj",
+            "--dataset", "agent_analytics",
+            "--non-interactive",
+            "--json",
+        ])
+        self.assertEqual(proc_fail_ds.returncode, 1)
+        fail_ds_payload = json.loads(proc_fail_ds.stdout)
+        self.assertFalse(fail_ds_payload["ok"])
+        self.assertFalse(fail_ds_payload["doctor"]["ok"])
+        self.assertFalse(fail_ds_payload["smoke"]["ok"])
+        self.assertEqual(fail_ds_payload["smoke"]["reason"], "doctor_failed")
+
+        # 4. Live smoke failure fail-closed: insertAll returns HTTP 403.
+        self.server.dataset_status = 200
+        self.server.table_status = 200
+        self.server.insert_status = 403
+        proc_fail_smoke = self._run_cli([
+            "init",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--project", "demo-gcp-proj",
+            "--dataset", "agent_analytics",
+            "--non-interactive",
+            "--json",
+        ])
+        self.assertEqual(proc_fail_smoke.returncode, 1)
+        fail_smoke_payload = json.loads(proc_fail_smoke.stdout)
+        self.assertFalse(fail_smoke_payload["ok"])
+        self.assertTrue(fail_smoke_payload["doctor"]["ok"])
+        self.assertFalse(fail_smoke_payload["smoke"]["ok"])
+        self.assertEqual(fail_smoke_payload["smoke"]["status_code"], 403)
+
+        # 5. Invalid CLI --partition-expiration-days returns exit 1 and JSON error.
+        proc_bad_exp = self._run_cli([
+            "init",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--project", "demo-gcp-proj",
+            "--partition-expiration-days", "-1",
+            "--non-interactive",
+            "--json",
+        ])
+        self.assertEqual(proc_bad_exp.returncode, 1)
+        bad_exp_payload = json.loads(proc_bad_exp.stdout)
+        self.assertFalse(bad_exp_payload["ok"])
+        self.assertIn("partition_expiration_days", bad_exp_payload["error"])
+
+        # 6. --skip-doctor and --skip-smoke succeed without hitting BigQuery.
+        reqs_before = len(self.server.requests)
+        proc_skip = self._run_cli([
+            "init",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--project", "demo-gcp-proj",
+            "--skip-doctor",
+            "--skip-smoke",
+            "--non-interactive",
+            "--json",
+        ])
+        self.assertEqual(proc_skip.returncode, 0, proc_skip.stderr + proc_skip.stdout)
+        skip_payload = json.loads(proc_skip.stdout)
+        self.assertTrue(skip_payload["ok"])
+        self.assertTrue(skip_payload["doctor"]["skipped"])
+        self.assertTrue(skip_payload["smoke"]["skipped"])
+        self.assertEqual(len(self.server.requests), reqs_before)
+
+    def test_skill_md_documents_init_wizard_flags_and_matches_cli_parser(self) -> None:
+        skill_path = _PLUGIN_ROOT / "skills" / "bqaa-setup" / "SKILL.md"
+        skill_text = skill_path.read_text(encoding="utf-8")
+
+        required_tokens = (
+            "bqaa_agy.py init",
+            "--project",
+            "--dataset",
+            "--table",
+            "--agy-project",
+            "--privacy-mode",
+            "--partition-expiration-days",
+            "--non-interactive",
+            "--dry-run",
+            "--skip-doctor",
+            "--skip-smoke",
+            "--json",
+            "BQAA_PARTITION_EXPIRATION_DAYS",
+        )
+        for token in required_tokens:
+            with self.subTest(skill_token=token):
+                self.assertIn(token, skill_text)
+
+        # Verify parser accepts every documented init flag cleanly.
+        parser = bqaa_agy.build_parser()
+        parsed = parser.parse_args([
+            "init",
+            "--workspace", str(self.workspace),
+            "--project", "demo-gcp-proj",
+            "--dataset", "agent_analytics",
+            "--table", "agent_events",
+            "--agy-project", "payments-service",
+            "--privacy-mode", "metadata_only",
+            "--partition-expiration-days", "90",
+            "--non-interactive",
+            "--skip-doctor",
+            "--skip-smoke",
+            "--dry-run",
+            "--json",
+        ])
+        self.assertEqual(parsed.command, "init")
+        self.assertEqual(parsed.gcp_project, "demo-gcp-proj")
+        self.assertEqual(parsed.partition_expiration_days, "90")
+        self.assertTrue(parsed.non_interactive)
+        self.assertTrue(parsed.skip_doctor)
+        self.assertTrue(parsed.skip_smoke)
+        self.assertTrue(parsed.dry_run)
+        self.assertTrue(parsed.json)
+
+    def test_drainer_preserves_project_scoped_partition_expiration_days_e2e(self) -> None:
+        import drainer  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+
+        # 1. init --non-interactive --partition-expiration-days 30 (project-scoped)
+        proc = self._run_cli([
+            "init",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--project", "demo-gcp-proj",
+            "--dataset", "agent_analytics",
+            "--table", "agent_events",
+            "--agy-project", "payments-service",
+            "--partition-expiration-days", "30",
+            "--non-interactive",
+            "--skip-doctor",
+            "--skip-smoke",
+            "--json",
+        ])
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        ws_cfg = config.resolve_config(
+            workspace_paths=[str(self.workspace)],
+            env=self.base_env,
+            config_path=str(self.config_path),
+        )
+        self.assertEqual(ws_cfg.partition_expiration_days, 30)
+
+        # Hook-style enqueue records resolved retention in envelope destination metadata.
+        row = init_wizard.build_smoke_event_row(
+            ws_cfg, agy_project="payments-service", privacy_mode="full"
+        )
+        enqueued = spool.enqueue_rows(ws_cfg, [row])
+        self.assertEqual(len(enqueued), 1)
+        dest_dir = spool.destination_dir(ws_cfg)
+
+        # Spawn drainer.py --dest-dir ... --config ... WITHOUT --workspace or retention env!
+        self.server.table_status = 404
+        self.server.insert_status_queue = [(404, "Not found: Table demo-gcp-proj:agent_analytics.agent_events")]
+        drainer_env = dict(self.base_env)
+        drainer_env.pop("BQAA_PARTITION_EXPIRATION_DAYS", None)
+        drain_proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(_SCRIPTS_DIR / "drainer.py"),
+                "--dest-dir",
+                str(dest_dir),
+                "--config",
+                str(self.config_path),
+                "--once",
+            ],
+            env=drainer_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(drain_proc.returncode, 0, drain_proc.stderr + drain_proc.stdout)
+        self.assertEqual(len(self.server.created_tables), 1)
+        self.assertEqual(
+            self.server.created_tables[0]["timePartitioning"].get("expirationMs"),
+            str(30 * 86_400_000),
+        )
+        self.assertEqual(len(self.server.inserted_rows), 1)
+
+        # 2. Inverse: defaults=90, project clears to null -> drainer creates table with NO expirationMs.
+        ws2 = self.root / "work" / "no-retention-service"
+        ws2.mkdir(parents=True)
+        cfg2_path = self.root / "cfg2" / "bqaa.json"
+        cfg2_path.parent.mkdir(parents=True)
+        cfg2_path.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events_unbounded",
+                    "partition_expiration_days": 90,
+                },
+                "projects": {
+                    str(ws2): {
+                        "enabled": True,
+                        "gcp_project": "demo-gcp-proj",
+                        "dataset": "agent_analytics",
+                        "table": "agent_events_unbounded",
+                        "partition_expiration_days": None,
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        ws2_cfg = config.resolve_config(
+            workspace_paths=[str(ws2)],
+            env=self.base_env,
+            config_path=str(cfg2_path),
+        )
+        self.assertIsNone(ws2_cfg.partition_expiration_days)
+        row2 = init_wizard.build_smoke_event_row(
+            ws2_cfg, agy_project="no-retention-service", privacy_mode="full"
+        )
+        spool.enqueue_rows(ws2_cfg, [row2])
+        dest_dir2 = spool.destination_dir(ws2_cfg)
+        self.server.created_tables.clear()
+        self.server.insert_status_queue = [(404, "Not found: Table demo-gcp-proj:agent_analytics.agent_events_unbounded")]
+        drain_proc2 = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(_SCRIPTS_DIR / "drainer.py"),
+                "--dest-dir",
+                str(dest_dir2),
+                "--config",
+                str(cfg2_path),
+                "--once",
+            ],
+            env=drainer_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(drain_proc2.returncode, 0, drain_proc2.stderr + drain_proc2.stdout)
+        self.assertEqual(len(self.server.created_tables), 1)
+        self.assertNotIn("expirationMs", self.server.created_tables[0]["timePartitioning"])
+        self.assertTrue(callable(drainer.ensure_drainer))
+
+    def test_clear_partition_expiration_days_cli_interactive_and_defaults_override(self) -> None:
+        # 1. Set project retention to 90, then clear via CLI --partition-expiration-days "".
+        rc1, _, _ = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            agy_project="payments-service",
+            privacy_mode="full",
+            partition_expiration_days="90",
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=self.base_env,
+        )
+        self.assertEqual(rc1, 0)
+        self.server.table_status = 404
+        rc2, payload2, lines2 = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            agy_project="payments-service",
+            privacy_mode="full",
+            partition_expiration_days="",
+            non_interactive=True,
+            env=self.base_env,
+        )
+        self.assertEqual(rc2, 0, lines2)
+        self.assertIn("partition_expiration_days", payload2["entry"])
+        self.assertIsNone(payload2["entry"]["partition_expiration_days"])
+        self.assertIsNone(payload2["effective"]["partition_expiration_days"])
+        self.assertEqual(len(self.server.created_tables), 1)
+        self.assertNotIn("expirationMs", self.server.created_tables[0]["timePartitioning"])
+        on_disk = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertIn("partition_expiration_days", on_disk["projects"][str(self.workspace)])
+        self.assertIsNone(on_disk["projects"][str(self.workspace)]["partition_expiration_days"])
+
+        # 2. Set retention to 45, then clear interactively by typing 'none'.
+        rc3, _, _ = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            partition_expiration_days="45",
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=self.base_env,
+        )
+        self.assertEqual(rc3, 0)
+        prompts = io.StringIO()
+        rc4, payload4, _ = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            non_interactive=False,
+            skip_doctor=True,
+            skip_smoke=True,
+            stdin=io.StringIO("\n\n\n\n\nnone\n"),
+            stdout=io.StringIO(),
+            prompt_out=prompts,
+            env=self.base_env,
+        )
+        self.assertEqual(rc4, 0)
+        self.assertIn("Enter to keep 45, or 'none' to clear", prompts.getvalue())
+        self.assertIn("partition_expiration_days", payload4["entry"])
+        self.assertIsNone(payload4["entry"]["partition_expiration_days"])
+        self.assertIsNone(payload4["effective"]["partition_expiration_days"])
+
+        # 3. defaults sets 90; project-scoped clear writes explicit null so defaults is overridden.
+        rc_g, _, _ = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            partition_expiration_days="90",
+            is_global=True,
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=self.base_env,
+        )
+        self.assertEqual(rc_g, 0)
+        rc_p, payload_p, _ = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            partition_expiration_days="off",
+            is_global=False,
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=self.base_env,
+        )
+        self.assertEqual(rc_p, 0)
+        self.assertIn("partition_expiration_days", payload_p["entry"])
+        self.assertIsNone(payload_p["entry"]["partition_expiration_days"])
+        self.assertIsNone(payload_p["effective"]["partition_expiration_days"])
+
+        # 4. Env BQAA_PARTITION_EXPIRATION_DAYS=14 must NOT bake 14 into file when flag omitted.
+        fresh_cfg = self.root / "env_no_bake" / "bqaa.json"
+        env_with_exp = dict(self.base_env, BQAA_PARTITION_EXPIRATION_DAYS="14")
+        rc_e, payload_e, _ = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=fresh_cfg,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=env_with_exp,
+        )
+        self.assertEqual(rc_e, 0)
+        self.assertNotIn("partition_expiration_days", payload_e["entry"])
+        self.assertEqual(payload_e["effective"]["partition_expiration_days"], 14)
+        self.assertTrue(any("partition_expiration_days" in w for w in payload_e["warnings"]))
+
+    def test_global_mode_override_warnings_tighten_only_workspace_and_dry_run_truthfulness(self) -> None:
+        # 1. --global overridden by env vars reports resolved values and warns clearly.
+        global_cfg_path = self.root / "global_override" / "bqaa.json"
+        env_override = dict(
+            self.base_env,
+            GOOGLE_CLOUD_PROJECT="env-proj-999",
+            BQAA_PARTITION_EXPIRATION_DAYS="7",
+        )
+        self.server.table_status = 404
+        rc_g, payload_g, lines_g = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=global_cfg_path,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="wiz-proj-123",
+            dataset="agent_analytics",
+            table="agent_events",
+            partition_expiration_days="90",
+            is_global=True,
+            non_interactive=True,
+            env=env_override,
+        )
+        self.assertEqual(rc_g, 0, lines_g)
+        self.assertEqual(payload_g["scope"], "global")
+        self.assertEqual(payload_g["entry"]["gcp_project"], "wiz-proj-123")
+        self.assertEqual(payload_g["entry"]["partition_expiration_days"], 90)
+        self.assertEqual(payload_g["effective"]["gcp_project"], "env-proj-999")
+        self.assertEqual(payload_g["effective"]["partition_expiration_days"], 7)
+        self.assertTrue(any("env-proj-999" in w for w in payload_g["warnings"]))
+        self.assertTrue(any("partition_expiration_days" in w for w in payload_g["warnings"]))
+        self.assertEqual(len(self.server.created_tables), 1)
+        self.assertEqual(
+            self.server.created_tables[0]["tableReference"]["projectId"],
+            "env-proj-999",
+        )
+        self.assertEqual(
+            self.server.created_tables[0]["timePartitioning"].get("expirationMs"),
+            str(7 * 86_400_000),
+        )
+
+        # 2. Tighten-only .agents/bqaa.json with enabled=false & metadata_only blocks smoke & reports truthfully.
+        ws_tight = self.root / "work" / "tight-ws"
+        (ws_tight / ".agents").mkdir(parents=True)
+        (ws_tight / ".agents" / "bqaa.json").write_text(
+            json.dumps({"enabled": False, "privacy_mode": "metadata_only"}),
+            encoding="utf-8",
+        )
+        tight_cfg = self.root / "tight_cfg" / "bqaa.json"
+        self.server.requests.clear()
+        self.server.inserted_rows.clear()
+        self.server.created_tables.clear()
+        # Dry-run also honors tighten-only workspace policy.
+        rc_td, payload_td, _ = init_wizard.run_init_wizard(
+            workspace=ws_tight,
+            config_path=tight_cfg,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            privacy_mode="full",
+            non_interactive=True,
+            dry_run=True,
+            env=self.base_env,
+        )
+        self.assertEqual(rc_td, 0)
+        self.assertFalse(payload_td["effective"]["enabled"])
+        self.assertEqual(payload_td["effective"]["privacy_mode"], "metadata_only")
+        self.assertFalse(tight_cfg.exists())
+
+        # Live init with workspace enabled=false skips smoke (0 inserts/creates).
+        rc_tl, payload_tl, _ = init_wizard.run_init_wizard(
+            workspace=ws_tight,
+            config_path=tight_cfg,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            privacy_mode="full",
+            non_interactive=True,
+            env=self.base_env,
+        )
+        self.assertEqual(rc_tl, 0)
+        self.assertFalse(payload_tl["effective"]["enabled"])
+        self.assertEqual(payload_tl["effective"]["privacy_mode"], "metadata_only")
+        self.assertTrue(payload_tl["smoke"]["skipped"])
+        self.assertEqual(payload_tl["smoke"]["reason"], "disabled_by_workspace_policy")
+        self.assertEqual(len(self.server.inserted_rows), 0)
+        self.assertEqual(len(self.server.created_tables), 0)
+
+        # 3. Tighten-only metadata_only (enabled still true) streams metadata_only smoke row.
+        (ws_tight / ".agents" / "bqaa.json").write_text(
+            json.dumps({"privacy_mode": "metadata_only"}),
+            encoding="utf-8",
+        )
+        self.server.table_status = 200
+        rc_tm, payload_tm, _ = init_wizard.run_init_wizard(
+            workspace=ws_tight,
+            config_path=tight_cfg,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            privacy_mode="full",
+            non_interactive=True,
+            env=self.base_env,
+        )
+        self.assertEqual(rc_tm, 0)
+        self.assertEqual(payload_tm["effective"]["privacy_mode"], "metadata_only")
+        self.assertEqual(len(self.server.inserted_rows), 1)
+        row_json = self.server.inserted_rows[0]["json"]
+        self.assertNotIn("bqaa init synthetic smoke event", row_json["content"] or "")
+        self.assertEqual(json.loads(row_json["content"]), {"text_bytes": 31})
+
+        # 4. BQAA_TRACE_ENABLED=false kill switch skips live smoke.
+        self.server.inserted_rows.clear()
+        rc_ks, payload_ks, _ = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            non_interactive=True,
+            env=dict(self.base_env, BQAA_TRACE_ENABLED="false"),
+        )
+        self.assertEqual(rc_ks, 0)
+        self.assertFalse(payload_ks["effective"]["enabled"])
+        self.assertTrue(payload_ks["smoke"]["skipped"])
+        self.assertEqual(payload_ks["smoke"]["reason"], "disabled_by_env_kill_switch")
+        self.assertEqual(len(self.server.inserted_rows), 0)
+
+        # 5. BQAA_DRY_RUN=true without --dry-run writes config and does NOT claim "Init preview (dry-run)".
+        dr_cfg = self.root / "env_dry_run" / "bqaa.json"
+        rc_dr, payload_dr, lines_dr = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=dr_cfg,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            non_interactive=True,
+            dry_run=False,
+            env=dict(self.base_env, BQAA_DRY_RUN="true"),
+        )
+        self.assertEqual(rc_dr, 0)
+        self.assertTrue(payload_dr["config_written"])
+        self.assertTrue(payload_dr["effective"]["dry_run"])
+        self.assertNotIn("Init preview (dry-run)", lines_dr[0])
+        self.assertIn("live delivery suppressed by dry_run", lines_dr[0])
+
+        # 6. Stale dry_run: true in existing entry is cleared by live init.
+        stale_cfg = self.root / "stale_dry_run" / "bqaa.json"
+        stale_cfg.parent.mkdir(parents=True)
+        stale_cfg.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {},
+                "projects": {str(self.workspace): {"enabled": True, "dry_run": True}},
+            }),
+            encoding="utf-8",
+        )
+        rc_st, payload_st, _ = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=stale_cfg,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            non_interactive=True,
+            dry_run=False,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=self.base_env,
+        )
+        self.assertEqual(rc_st, 0)
+        self.assertNotIn("dry_run", payload_st["entry"])
+        self.assertFalse(payload_st["effective"]["dry_run"])
+
+    def test_posix_dir_fd_active_ancestor_symlink_1mib_cap_recursion_error_and_sigint(self) -> None:
+        if os.name != "nt":
+            self.assertTrue(
+                init_wizard._supports_dir_fd_atomic(),
+                "Hardened POSIX dir_fd atomic write path must be active on POSIX",
+            )
+
+        # 1. Existing config > 1 MiB is rejected cleanly without modification.
+        big_cfg = self.root / "oversized" / "bqaa.json"
+        big_cfg.parent.mkdir(parents=True)
+        big_payload = '{"defaults":{"pad":"' + ("x" * (1_048_576 + 100)) + '"}}'
+        big_cfg.write_text(big_payload, encoding="utf-8")
+        with self.assertRaises(ValueError):
+            init_wizard.write_init_config(
+                big_cfg,
+                workspace=self.workspace,
+                is_global=False,
+                gcp_project="demo-gcp-proj",
+                dataset="agent_analytics",
+                table="agent_events",
+                agy_project="payments-service",
+                privacy_mode="full",
+                partition_expiration_days=None,
+                env=self.base_env,
+            )
+        self.assertEqual(big_cfg.stat().st_size, len(big_payload))
+
+        # 2. Symlinked ancestor directory (with existing subdir) refused cleanly.
+        outside = self.root / "outside_ancestor"
+        (outside / "profiles").mkdir(parents=True)
+        sym_gemini = self.root / "sym_home" / ".gemini"
+        sym_gemini.parent.mkdir(parents=True)
+        try:
+            os.symlink(outside, sym_gemini, target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows symlink creation requires Developer Mode / privilege")
+            raise
+        with self.assertRaises(OSError):
+            init_wizard.write_init_config(
+                sym_gemini / "profiles" / "bqaa.json",
+                workspace=self.workspace,
+                is_global=False,
+                gcp_project="demo-gcp-proj",
+                dataset="agent_analytics",
+                table="agent_events",
+                agy_project="payments-service",
+                privacy_mode="full",
+                partition_expiration_days=None,
+                env=dict(self.base_env, HOME=str(sym_gemini.parent)),
+            )
+        self.assertFalse((outside / "profiles" / "bqaa.json").exists())
+
+        # 3. Deeply nested JSON (RecursionError) fails closed with valid --json output.
+        nested_cfg = self.root / "nested" / "bqaa.json"
+        nested_cfg.parent.mkdir(parents=True)
+        nested_cfg.write_text("[" * 20_000 + "]" * 20_000, encoding="utf-8")
+        proc_nested = self._run_cli([
+            "init",
+            "--config", str(nested_cfg),
+            "--workspace", str(self.workspace),
+            "--project", "demo-gcp-proj",
+            "--dataset", "agent_analytics",
+            "--non-interactive",
+            "--json",
+        ])
+        self.assertEqual(proc_nested.returncode, 1)
+        nested_out = json.loads(proc_nested.stdout)
+        self.assertFalse(nested_out["ok"])
+        self.assertIn("invalid JSON", nested_out["error"])
+
+        # 4. KeyboardInterrupt inside bqaa_agy.main returns 130 cleanly (no traceback).
+        buf = io.StringIO()
+        with mock.patch.object(
+            init_wizard, "run_init_wizard", side_effect=KeyboardInterrupt()
+        ), mock.patch.object(sys, "stdout", buf):
+            rc_sig = bqaa_agy.main([
+                "init",
+                "--config", str(self.config_path),
+                "--workspace", str(self.workspace),
+                "--json",
+            ])
+        self.assertEqual(rc_sig, 130)
+        sig_out = json.loads(buf.getvalue())
+        self.assertFalse(sig_out["ok"])
+        self.assertIn("interrupted", sig_out["error"])
+
+    def test_doctor_plugin_manifest_offline_creds_state_perms_and_no_self_redaction(self) -> None:
+        # 1. Broken plugin.json fails init doctor even in --dry-run.
+        bad_plugin = self.root / "bad_plugin"
+        bad_plugin.mkdir(parents=True)
+        (bad_plugin / "plugin.json").write_text("{not valid json", encoding="utf-8")
+        (bad_plugin / "hooks.json").write_text(
+            (_PLUGIN_ROOT / "hooks.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        rc_bad, payload_bad, _ = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=bad_plugin,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            non_interactive=True,
+            dry_run=True,
+            env=self.base_env,
+        )
+        self.assertEqual(rc_bad, 1)
+        by_name = {c["name"]: c for c in payload_bad["doctor"]["checks"]}
+        self.assertIn("plugin_manifest", by_name)
+        self.assertFalse(by_name["plugin_manifest"]["ok"])
+        self.assertIn("python_version", by_name)
+        self.assertIn("hooks_config", by_name)
+        self.assertIn("config_resolution", by_name)
+        self.assertIn("spool_permissions", by_name)
+        self.assertIn("state_permissions", by_name)
+
+        # 2. Offline credentials_detected fails on unresolvable access_token_command
+        #    and does NOT self-redact boolean diagnostic flags.
+        bad_cmd_env = dict(
+            self.base_env,
+            BQAA_ACCESS_TOKEN="",
+            BQAA_ACCESS_TOKEN_COMMAND="nonexistent_bqaa_token_helper_xyz",
+        )
+        rc_cred, payload_cred, _ = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            non_interactive=True,
+            dry_run=True,
+            env=bad_cmd_env,
+        )
+        self.assertEqual(rc_cred, 1)
+        cred_chk = {c["name"]: c for c in payload_cred["doctor"]["checks"]}["credentials_detected"]
+        self.assertFalse(cred_chk["ok"])
+        self.assertIn("bqaa_env_set=False", cred_chk["detail"])
+        self.assertNotIn("[REDACTED]", cred_chk["detail"])
+
+        # 3. Live doctor preserves token_ok=True without self-redaction.
+        self.server.table_status = 200
+        rc_live, payload_live, _ = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            non_interactive=True,
+            skip_smoke=True,
+            env=self.base_env,
+        )
+        self.assertEqual(rc_live, 0)
+        live_chk = {c["name"]: c for c in payload_live["doctor"]["checks"]}["live_bigquery"]
+        self.assertTrue(live_chk["ok"])
+        self.assertIn("token_ok=True", live_chk["detail"])
+        self.assertNotIn("[REDACTED]", live_chk["detail"])
+
+    def test_smoke_post_create_404_streaming_lag_backoff_retries(self) -> None:
+        # 1. Table created (404 on doctor GET), then 3 lagging 404s on insertAll -> succeeds!
+        self.server.table_status = 404
+        self.server.insert_status_queue = [
+            (404, "Not found: Table demo-gcp-proj:agent_analytics.agent_events"),
+            (404, "Not found: Table demo-gcp-proj:agent_analytics.agent_events"),
+            (404, "Not found: Table demo-gcp-proj:agent_analytics.agent_events"),
+        ]
+        sleeps: list[float] = []
+        rc, payload, lines = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            partition_expiration_days="30",
+            non_interactive=True,
+            env=self.base_env,
+            sleep_fn=sleeps.append,
+        )
+        self.assertEqual(rc, 0, lines)
+        self.assertTrue(payload["smoke"]["ok"])
+        self.assertTrue(payload["smoke"]["sent"])
+        self.assertTrue(payload["smoke"]["table_created"])
+        self.assertGreaterEqual(len(sleeps), 1)
+        self.assertEqual(len(self.server.inserted_rows), 1)
+
+        # 2. Persistent 404s beyond retry cap fail cleanly with bounded backoff.
+        self.server.table_status = 404
+        self.server.insert_status = 404
+        self.server.insert_status_queue = []
+        sleeps_fail: list[float] = []
+        rc_fail, payload_fail, _ = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            non_interactive=True,
+            env=self.base_env,
+            sleep_fn=sleeps_fail.append,
+        )
+        self.assertEqual(rc_fail, 1)
+        self.assertFalse(payload_fail["smoke"]["ok"])
+        self.assertEqual(len(sleeps_fail), 4)
+
+    def test_validator_and_cli_error_messages_redact_pasted_secrets(self) -> None:
+        pasted_secret = "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.secretSignature999"
+        with self.assertRaises(ValueError) as ctx:
+            init_wizard.validate_gcp_project(pasted_secret)
+        self.assertNotIn("secretSignature999", str(ctx.exception))
+
+        proc = self._run_cli([
+            "init",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--project", pasted_secret,
+            "--dataset", "agent_analytics",
+            "--non-interactive",
+            "--json",
+        ])
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn("secretSignature999", proc.stdout + proc.stderr)
+        parsed = json.loads(proc.stdout)
+        self.assertFalse(parsed["ok"])
+        self.assertNotIn("secretSignature999", parsed["error"])
+
+    def test_drainer_backward_compatible_with_legacy_insert_rows_fake(self) -> None:
+        spool_root = self.root / "legacy_fake_spool"
+        cfg = config.ResolvedConfig(
+            enabled=True,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            spool_dir=str(spool_root),
+            partition_expiration_days=30,
+        )
+        spool.enqueue_rows(cfg, [{"event_id": "evt-legacy-1", "event_type": "AGENT_START"}])
+        dest_dir = spool.destination_dir(cfg)
+        seen_ids: list[str] = []
+
+        class _LegacyFakeClient:
+            def insert_rows(
+                self,
+                project: str,
+                dataset: str,
+                table: str,
+                rows: list[dict[str, Any]],
+                *,
+                auto_create_table: bool = True,
+            ) -> Any:
+                del project, dataset, table, auto_create_table
+                for row in rows:
+                    seen_ids.append(str(row["event_id"]))
+                return bigquery_rest.InsertOutcome(kind="ok", status_code=200)
+
+        stats = drainer.drain_destination(
+            dest_dir, cfg, client=_LegacyFakeClient(), ignore_backoff=True, idle_exit_s=0.0
+        )
+        self.assertEqual(stats["rows_sent"], 1)
+        self.assertEqual(seen_ids, ["evt-legacy-1"])
+
+    def test_outbox_crash_recovery_preserves_partition_expiration_days(self) -> None:
+        # Case 1: Project-scoped retention (30d) survives outbox recovery even when
+        # the draining cfg has partition_expiration_days=None.
+        state_dir_1 = self.root / "outbox_state_1"
+        spool_dir_1 = self.root / "outbox_spool_1"
+        proj_cfg = config.ResolvedConfig(
+            enabled=True,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            spool_dir=str(spool_dir_1),
+            state_dir=str(state_dir_1),
+            auto_create_table=True,
+            partition_expiration_days=30,
+        )
+        handle1 = state.stage_inflight_outbox(
+            state_dir_1,
+            "conv-outbox-proj",
+            [{"event_id": "evt-outbox-1", "event_type": "AGENT_START"}],
+            cfg=proj_cfg,
+        )
+        state.promote_inflight_outbox_to_pending(handle1)
+
+        # Drain outbox with a recovery cfg that has NO partition_expiration_days set.
+        recovery_cfg_1 = config.ResolvedConfig(
+            enabled=True,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            spool_dir=str(spool_dir_1),
+            state_dir=str(state_dir_1),
+            auto_create_table=True,
+            partition_expiration_days=None,
+        )
+        summary1 = state.drain_pending_outbox(state_dir_1, recovery_cfg_1)
+        self.assertEqual(summary1["recovered_rows"], 1)
+
+        self.server.table_status = 404
+        self.server.insert_status_queue = [
+            (404, "Not found: Table demo-gcp-proj:agent_analytics.agent_events")
+        ]
+        self.server.created_tables.clear()
+        self.server.inserted_rows.clear()
+        client = bigquery_rest.BigQueryRestClient(
+            api_base=self.server.base_url,
+            env=self.base_env,
+        )
+        dest1 = spool.destination_dir(recovery_cfg_1)
+        # idle_exit_s=0.0: return as soon as the queue is empty instead of
+        # idling like the background worker does.
+        drain1 = drainer.drain_destination(
+            dest1, recovery_cfg_1, client=client, ignore_backoff=True, idle_exit_s=0.0
+        )
+        self.assertEqual(drain1["rows_sent"], 1)
+        self.assertEqual(len(self.server.created_tables), 1)
+        self.assertEqual(
+            self.server.created_tables[0]["timePartitioning"]["expirationMs"],
+            str(30 * 86_400_000),
+        )
+
+        # Case 2: Explicit project null override (partition_expiration_days=None)
+        # survives outbox recovery and is NOT overwritten by a defaults-only 90d drainer cfg.
+        state_dir_2 = self.root / "outbox_state_2"
+        spool_dir_2 = self.root / "outbox_spool_2"
+        null_cfg = config.ResolvedConfig(
+            enabled=True,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            spool_dir=str(spool_dir_2),
+            state_dir=str(state_dir_2),
+            auto_create_table=True,
+            partition_expiration_days=None,
+        )
+        handle2 = state.stage_inflight_outbox(
+            state_dir_2,
+            "conv-outbox-null",
+            [{"event_id": "evt-outbox-2", "event_type": "AGENT_START"}],
+            cfg=null_cfg,
+        )
+        state.promote_inflight_outbox_to_pending(handle2)
+        drainer_default_90 = config.ResolvedConfig(
+            enabled=True,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            spool_dir=str(spool_dir_2),
+            state_dir=str(state_dir_2),
+            auto_create_table=True,
+            partition_expiration_days=90,
+        )
+        summary2 = state.drain_pending_outbox(state_dir_2, drainer_default_90)
+        self.assertEqual(summary2["recovered_rows"], 1)
+
+        self.server.table_status = 404
+        self.server.insert_status_queue = [
+            (404, "Not found: Table demo-gcp-proj:agent_analytics.agent_events")
+        ]
+        self.server.created_tables.clear()
+        self.server.inserted_rows.clear()
+        client2 = bigquery_rest.BigQueryRestClient(
+            api_base=self.server.base_url,
+            env=self.base_env,
+        )
+        dest2 = spool.destination_dir(drainer_default_90)
+        drain2 = drainer.drain_destination(
+            dest2, drainer_default_90, client=client2, ignore_backoff=True, idle_exit_s=0.0
+        )
+        self.assertEqual(drain2["rows_sent"], 1)
+        self.assertEqual(len(self.server.created_tables), 1)
+        self.assertNotIn("expirationMs", self.server.created_tables[0]["timePartitioning"])
+
+        # Case 2b: Legacy outbox envelope without partition_expiration_days falls back
+        # to current defaults-only cfg (45d) rather than nulling it out.
+        state_dir_2b = self.root / "outbox_state_2b"
+        spool_dir_2b = self.root / "outbox_spool_2b"
+        legacy_cfg = config.ResolvedConfig(
+            enabled=True,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            spool_dir=str(spool_dir_2b),
+            state_dir=str(state_dir_2b),
+            auto_create_table=True,
+            partition_expiration_days=45,
+        )
+        handle2b = state.stage_inflight_outbox(
+            state_dir_2b,
+            "conv-outbox-legacy",
+            [{"event_id": "evt-outbox-2b", "event_type": "AGENT_START"}],
+            cfg=legacy_cfg,
+        )
+        pending_2b = state.promote_inflight_outbox_to_pending(handle2b)
+        raw_legacy = json.loads(pending_2b.read_text(encoding="utf-8"))
+        raw_legacy["destination"].pop("partition_expiration_days", None)
+        pending_2b.write_text(json.dumps(raw_legacy), encoding="utf-8")
+
+        summary2b = state.drain_pending_outbox(state_dir_2b, legacy_cfg)
+        self.assertEqual(summary2b["recovered_rows"], 1)
+        self.server.table_status = 404
+        self.server.insert_status_queue = [
+            (404, "Not found: Table demo-gcp-proj:agent_analytics.agent_events")
+        ]
+        self.server.created_tables.clear()
+        self.server.inserted_rows.clear()
+        client2b = bigquery_rest.BigQueryRestClient(
+            api_base=self.server.base_url,
+            env=self.base_env,
+        )
+        dest2b = spool.destination_dir(legacy_cfg)
+        drain2b = drainer.drain_destination(
+            dest2b, legacy_cfg, client=client2b, ignore_backoff=True, idle_exit_s=0.0
+        )
+        self.assertEqual(drain2b["rows_sent"], 1)
+        self.assertEqual(len(self.server.created_tables), 1)
+        self.assertEqual(
+            self.server.created_tables[0]["timePartitioning"]["expirationMs"],
+            str(45 * 86_400_000),
+        )
+
+        # Case 3: Minimal SimpleNamespace without partition_expiration_days omits
+        # the key from spool destination metadata so drainer falls back to cfg.
+        import types as _types
+
+        spool_dir_3 = self.root / "outbox_spool_3"
+        minimal_cfg = _types.SimpleNamespace(
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            location="US",
+            auto_create_table=True,
+            dry_run=False,
+            spool_dir=str(spool_dir_3),
+        )
+        paths = spool.enqueue_rows(
+            minimal_cfg, [{"event_id": "evt-minimal-1", "event_type": "AGENT_START"}]
+        )
+        env_data = spool.read_envelope(paths[0])
+        self.assertNotIn("partition_expiration_days", env_data["destination"])
+
+    def test_refuses_parent_traversal_symlink_config_path(self) -> None:
+        outside = self.root / "outside_escape"
+        outside.mkdir()
+        sandbox = self.root / "sandbox_escape"
+        sandbox.mkdir()
+        sym = sandbox / "sym_to_outside"
+        try:
+            os.symlink(str(outside), str(sym))
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows symlink creation requires Developer Mode / privilege")
+            raise
+
+        traversal_path = Path(f"{sym}/../target/bqaa.json")
+        with self.assertRaises(ValueError) as ctx:
+            init_wizard.write_init_config(
+                traversal_path,
+                workspace=self.workspace,
+                is_global=False,
+                gcp_project="demo-gcp-proj",
+                dataset="agent_analytics",
+                table="agent_events",
+                agy_project="demo-ws",
+                privacy_mode="full",
+                partition_expiration_days=None,
+                env=self.base_env,
+            )
+        self.assertIn("..", str(ctx.exception))
+        self.assertFalse((sandbox / "target" / "bqaa.json").exists())
+        self.assertFalse((outside / "target" / "bqaa.json").exists())
+
+        proc = self._run_cli([
+            "init",
+            "--config", str(traversal_path),
+            "--workspace", str(self.workspace),
+            "--project", "demo-gcp-proj",
+            "--dataset", "agent_analytics",
+            "--non-interactive",
+            "--skip-doctor",
+            "--skip-smoke",
+            "--json",
+        ])
+        self.assertEqual(proc.returncode, 1)
+        self.assertFalse((sandbox / "target" / "bqaa.json").exists())
+        self.assertFalse((outside / "target" / "bqaa.json").exists())
+
+        # Symlinked ancestor without '..' also includes actionable --config hint.
+        with self.assertRaises(OSError) as sym_ctx:
+            init_wizard.write_init_config(
+                sym / "sub" / "bqaa.json",
+                workspace=self.workspace,
+                is_global=False,
+                gcp_project="demo-gcp-proj",
+                dataset="agent_analytics",
+                table="agent_events",
+                agy_project="demo-ws",
+                privacy_mode="full",
+                partition_expiration_days=None,
+                env=self.base_env,
+            )
+        self.assertIn("--config", str(sym_ctx.exception))
+
+    def test_read_bounded_fd_closes_once_without_ebadf_on_growth_or_read_error(self) -> None:
+        import errno as _errno
+
+        oversized = self.root / "growing_bqaa.json"
+        oversized.write_bytes(b"{" + (b" " * (init_wizard._MAX_CONFIG_BYTES + 32)) + b"}")
+
+        real_fstat = os.fstat
+
+        def _fake_small_fstat(fd: int) -> os.stat_result:
+            st = real_fstat(fd)
+            fields = list(st)
+            fields[stat.ST_SIZE] = 16
+            return os.stat_result(fields)
+
+        dir_fd_modes = (
+            (True, False) if init_wizard._supports_dir_fd_atomic() else (False,)
+        )
+        for use_dir_fd in dir_fd_modes:
+            with mock.patch.object(
+                init_wizard, "_supports_dir_fd_atomic", return_value=use_dir_fd
+            ):
+                # 1. File grows past 1 MiB after fstat -> clean ValueError, never EBADF.
+                with mock.patch.object(os, "fstat", side_effect=_fake_small_fstat):
+                    with self.assertRaises(ValueError) as ctx:
+                        init_wizard._read_existing_config_safe(oversized, env=self.base_env)
+                    self.assertIn("too large", str(ctx.exception))
+
+                # 2. Read raises EIO -> propagates EIO cleanly, never EBADF double-close.
+                real_fdopen = os.fdopen
+
+                def _failing_fdopen(fd: int, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+                    fh = real_fdopen(fd, mode, *args, **kwargs)
+
+                    class _FailReadWrapper:
+                        def __enter__(self) -> "_FailReadWrapper":
+                            return self
+
+                        def __exit__(self, *exc_info: Any) -> None:
+                            fh.close()
+
+                        def read(self, _n: int = -1) -> bytes:
+                            raise OSError(_errno.EIO, "simulated read I/O failure")
+
+                    return _FailReadWrapper()
+
+                small_cfg = self.root / "eio_bqaa.json"
+                small_cfg.write_text('{"version": 1}\n', encoding="utf-8")
+                with mock.patch.object(os, "fdopen", side_effect=_failing_fdopen):
+                    with self.assertRaises(OSError) as io_ctx:
+                        init_wizard._read_existing_config_safe(small_cfg, env=self.base_env)
+                    self.assertEqual(io_ctx.exception.errno, _errno.EIO)
+
+        # 3. Direct _read_bounded_fd error-path check: FD must be closed on early raise.
+        rfd = os.open(str(oversized), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        with self.assertRaises(ValueError) as direct_ctx:
+            init_wizard._read_bounded_fd(rfd, oversized)
+        self.assertIn("too large", str(direct_ctx.exception))
+        with self.assertRaises(OSError) as closed_ctx:
+            os.fstat(rfd)
+        self.assertEqual(closed_ctx.exception.errno, _errno.EBADF)
+
+    def test_init_global_isolated_from_cwd_workspace_and_skips_agy_prompt(self) -> None:
+        # Workspace has tighten-only opt-out AND a stale project entry in global config.
+        ws_agents = self.workspace / ".agents"
+        ws_agents.mkdir(parents=True, exist_ok=True)
+        (ws_agents / "bqaa.json").write_text(
+            json.dumps({
+                "enabled": False,
+                "privacy_mode": "metadata_only",
+                "agy_project": "local-ws-label",
+            }),
+            encoding="utf-8",
+        )
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "global-default-proj",
+                    "dataset": "global_default_ds",
+                    "table": "agent_events",
+                    "privacy_mode": "full",
+                },
+                "projects": {
+                    str(self.workspace): {
+                        "enabled": True,
+                        "gcp_project": "stale-cwd-proj",
+                        "dataset": "stale_cwd_ds",
+                        "table": "stale_tbl",
+                        "agy_project": "stale-agy",
+                        "privacy_mode": "metadata_only",
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        # 1. Non-interactive `init --global` uses defaults, NOT $PWD project or .agents/bqaa.json.
+        self.server.table_status = 200
+        self.server.requests.clear()
+        self.server.inserted_rows.clear()
+        rc, payload, lines = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            is_global=True,
+            non_interactive=True,
+            env=self.base_env,
+        )
+        self.assertEqual(rc, 0, lines)
+        self.assertEqual(payload["scope"], "global")
+        self.assertTrue(payload["effective"]["enabled"])
+        self.assertEqual(payload["effective"]["gcp_project"], "global-default-proj")
+        self.assertEqual(payload["effective"]["dataset"], "global_default_ds")
+        self.assertEqual(payload["effective"]["privacy_mode"], "full")
+        self.assertTrue(payload["smoke"]["ok"])
+        self.assertTrue(payload["smoke"]["sent"])
+        self.assertEqual(payload["warnings"], [])
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["defaults"]["gcp_project"], "global-default-proj")
+        self.assertEqual(saved["defaults"]["privacy_mode"], "full")
+        self.assertNotIn("agy_project", saved["defaults"])
+
+        # 2. Interactive `init --global` skips agy_project prompt (only 5 prompts).
+        prompt_in = io.StringIO("global-interactive-proj\nmy_global_ds\nagent_events\nfull\n60\n")
+        prompt_out = io.StringIO()
+        rc_i, payload_i, _ = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            is_global=True,
+            non_interactive=False,
+            skip_doctor=True,
+            skip_smoke=True,
+            stdin=prompt_in,
+            prompt_out=prompt_out,
+            env=self.base_env,
+        )
+        self.assertEqual(rc_i, 0)
+        self.assertNotIn("agy_project", prompt_out.getvalue())
+        self.assertEqual(payload_i["effective"]["gcp_project"], "global-interactive-proj")
+        self.assertEqual(payload_i["effective"]["partition_expiration_days"], 60)
+
+        # 3. Environment variable override still warns cleanly on `init --global`.
+        env_override = dict(self.base_env)
+        env_override["BQAA_PROJECT_ID"] = "env-override-proj"
+        rc_e, payload_e, _ = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="global-interactive-proj",
+            dataset="my_global_ds",
+            table="agent_events",
+            is_global=True,
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=env_override,
+        )
+        self.assertEqual(rc_e, 0)
+        self.assertEqual(payload_e["effective"]["gcp_project"], "env-override-proj")
+        self.assertTrue(any("gcp_project" in w for w in payload_e["warnings"]))
+
+    def test_workspace_init_inheriting_defaults_retention_emits_no_spurious_warning(self) -> None:
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {
+                    "gcp_project": "demo-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "partition_expiration_days": "90",
+                },
+                "projects": {},
+            }),
+            encoding="utf-8",
+        )
+        rc, payload, lines = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=self.base_env,
+        )
+        self.assertEqual(rc, 0, lines)
+        self.assertEqual(payload["effective"]["partition_expiration_days"], 90)
+        self.assertEqual(payload["warnings"], [])
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertNotIn("partition_expiration_days", saved["projects"][str(self.workspace)])
+
+    def test_ensure_drainer_env_forwarding_and_global_retention_clear(self) -> None:
+        # 1. ensure_drainer forwards positive retention over stale env AND pops stale env when None.
+        spool_dir = self.root / "drainer_env_spool"
+        cfg_pos = config.ResolvedConfig(
+            enabled=True,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            spool_dir=str(spool_dir),
+            partition_expiration_days=30,
+        )
+        cfg_none = config.ResolvedConfig(
+            enabled=True,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            spool_dir=str(spool_dir),
+            partition_expiration_days=None,
+        )
+        captured_envs: list[dict[str, str]] = []
+
+        def _fake_popen(_cmd: Any, **kwargs: Any) -> Any:
+            captured_envs.append(dict(kwargs.get("env") or {}))
+            return mock.MagicMock()
+
+        with mock.patch.dict(os.environ, {"BQAA_PARTITION_EXPIRATION_DAYS": "7"}, clear=False):
+            with mock.patch.object(drainer.subprocess, "Popen", side_effect=_fake_popen):
+                self.assertTrue(drainer.ensure_drainer(cfg_pos))
+                self.assertTrue(drainer.ensure_drainer(cfg_none))
+
+        self.assertEqual(len(captured_envs), 2)
+        self.assertEqual(captured_envs[0].get("BQAA_PARTITION_EXPIRATION_DAYS"), "30")
+        self.assertNotIn("BQAA_PARTITION_EXPIRATION_DAYS", captured_envs[1])
+
+        # 2. `--global --partition-expiration-days none` and `""` remove the key from `defaults`.
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        for clear_tok in ("none", ""):
+            self.config_path.write_text(
+                json.dumps({
+                    "version": 1,
+                    "defaults": {
+                        "enabled": True,
+                        "gcp_project": "demo-gcp-proj",
+                        "dataset": "agent_analytics",
+                        "table": "agent_events",
+                        "partition_expiration_days": 90,
+                    },
+                    "projects": {},
+                }),
+                encoding="utf-8",
+            )
+            rc, payload, lines = init_wizard.run_init_wizard(
+                workspace=self.workspace,
+                config_path=self.config_path,
+                plugin_root=_PLUGIN_ROOT,
+                is_global=True,
+                partition_expiration_days=clear_tok,
+                non_interactive=True,
+                skip_doctor=True,
+                skip_smoke=True,
+                env=self.base_env,
+            )
+            self.assertEqual(rc, 0, lines)
+            self.assertIsNone(payload["effective"]["partition_expiration_days"])
+            saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+            self.assertNotIn("partition_expiration_days", saved["defaults"])
+
+    def test_cli_multiline_error_preserves_lines_while_redacting_secrets(self) -> None:
+        secret_msg = (
+            "line1: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.secretSigABC\n"
+            "  - /path/one\n"
+            "  - /path/two\n"
+            "line4: remediation hint"
+        )
+        stderr_buf = io.StringIO()
+        with mock.patch.object(bqaa_agy, "_cmd_init", side_effect=ValueError(secret_msg)):
+            with mock.patch.object(sys, "stderr", stderr_buf):
+                rc = bqaa_agy.main([
+                    "init",
+                    "--config", str(self.config_path),
+                    "--workspace", str(self.workspace),
+                    "--non-interactive",
+                ])
+        self.assertEqual(rc, 1)
+        err_text = stderr_buf.getvalue()
+        self.assertNotIn("secretSigABC", err_text)
+        self.assertIn("- /path/one", err_text)
+        self.assertIn("- /path/two", err_text)
+        self.assertIn("line4: remediation hint", err_text)
+        self.assertGreaterEqual(len(err_text.strip().splitlines()), 4)
+
+    def _main_with_init_error(self, exc: Exception, *, as_json: bool) -> tuple[int, str, str]:
+        """Runs ``bqaa_agy.main(["init", ...])`` in-process with ``_cmd_init`` raising ``exc``."""
+        argv = [
+            "init",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--non-interactive",
+        ]
+        if as_json:
+            argv.append("--json")
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with mock.patch.object(bqaa_agy, "_cmd_init", side_effect=exc):
+            with mock.patch.object(sys, "stdout", out_buf):
+                with mock.patch.object(sys, "stderr", err_buf):
+                    rc = bqaa_agy.main(argv)
+        return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_cli_error_redacts_whole_multiline_private_key_blocks(self) -> None:
+        body = (
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7keyBodyCanaryOne",
+            "Zm9vYmFyYmF6cXV4keyBodyCanaryTwoQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+        )
+        blocks = {
+            "pem": (
+                ["-----BEGIN PRIVATE KEY-----", *body],
+                "-----END PRIVATE KEY-----",
+            ),
+            "pgp": (
+                ["-----BEGIN PGP PRIVATE KEY BLOCK-----", "Version: keyArmorCanary", "", *body,
+                 "=keyCrcCanary"],
+                "-----END PGP PRIVATE KEY BLOCK-----",
+            ),
+        }
+        for label, (head, footer) in blocks.items():
+            message = "\n".join(
+                ["could not load key material:", *head, footer, "hint: rotate the key"]
+            )
+            for as_json in (False, True):
+                with self.subTest(block=label, json=as_json):
+                    rc, out, err = self._main_with_init_error(
+                        ValueError(message), as_json=as_json
+                    )
+                    self.assertEqual(rc, 1)
+                    shown = json.loads(out)["error"] if as_json else err
+                    for secret in (*body, "Canary", footer, "-----END"):
+                        self.assertNotIn(secret, out + err)
+                    self.assertIn("[REDACTED:private-key]", shown)
+                    self.assertIn("could not load key material:", shown)
+                    self.assertIn("hint: rotate the key", shown)
+                    self.assertEqual(len(shown.strip().splitlines()), 3, shown)
+
+    def test_cli_error_redacts_credentials_wrapped_onto_the_next_line(self) -> None:
+        token = "Zx9Qw8Er7Ty6Ui5Op4As3Df2Gh1JkLmNbVcXz"
+        messages = {
+            "bearer": f"request failed with Bearer\n{token}\nhint: retry later",
+            "api_key_flag": f"command failed: curl --api-key\n{token}\nhint: retry later",
+            "token_kv": f"invalid setting token=\n{token}\nhint: retry later",
+            "password_kv": f"invalid setting password:\n{token}\nhint: retry later",
+        }
+        for label, message in messages.items():
+            for as_json in (False, True):
+                with self.subTest(case=label, json=as_json):
+                    rc, out, err = self._main_with_init_error(
+                        ValueError(message), as_json=as_json
+                    )
+                    self.assertEqual(rc, 1)
+                    shown = json.loads(out)["error"] if as_json else err
+                    self.assertNotIn(token, out + err)
+                    self.assertIn("hint: retry later", shown)
+                    self.assertEqual(len(shown.strip().splitlines()), 3, shown)
+
+    def test_cli_error_never_prints_raw_message_without_redaction_modules(self) -> None:
+        body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7fallbackCanary"
+        message = "\n".join([
+            "could not load key material:",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            body,
+            "-----END RSA PRIVATE KEY-----",
+            "Authorization: Bearer fallbackHeaderCanary0123456789",
+        ])
+        bq_rest = bqaa_agy._bq_rest
+        real_import_sibling = bq_rest._import_sibling
+
+        def import_without_sanitize(name: str) -> Any:
+            return None if name == "sanitize" else real_import_sibling(name)
+
+        cases = {
+            "no_bigquery_rest": ({"_bq_rest": None}, 3),
+            "no_sanitize": ({"_sanitize": None}, 3),
+            "neither": ({"_bq_rest": None, "_sanitize": None}, 1),
+        }
+        for label, (missing, line_count) in cases.items():
+            # bigquery_rest loads sanitize.py on its own, so hide it there as well.
+            importer = import_without_sanitize if "_sanitize" in missing else real_import_sibling
+            for as_json in (False, True):
+                with self.subTest(case=label, json=as_json):
+                    with mock.patch.multiple(bqaa_agy, **missing), mock.patch.object(
+                        bq_rest, "_import_sibling", importer
+                    ):
+                        rc, out, err = self._main_with_init_error(
+                            ValueError(message), as_json=as_json
+                        )
+                    self.assertEqual(rc, 1)
+                    shown = json.loads(out)["error"] if as_json else err
+                    for secret in (body, "Canary", "-----END"):
+                        self.assertNotIn(secret, out + err)
+                    self.assertEqual(len(shown.strip().splitlines()), line_count, shown)
+                    if label == "neither":
+                        self.assertIn("details withheld", shown)
+                        self.assertIn("ValueError", shown)
+                    else:
+                        self.assertIn("could not load key material:", shown)
+                        self.assertIn("[REDACTED:private-key]", shown)
+
+    def test_deeply_nested_dict_config_dry_run_json_fails_closed(self) -> None:
+        cases = (
+            ("nested_dict", ('{"a":' * 3000) + "{}" + ("}" * 3000)),
+            ("nested_list", ("[" * 2500) + ("]" * 2500)),
+        )
+        for label, body in cases:
+            with self.subTest(label=label):
+                bad_cfg = self.root / f"{label}_bqaa.json"
+                bad_cfg.write_text(body, encoding="utf-8")
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(_CLI_PATH),
+                        "init",
+                        "--config", str(bad_cfg),
+                        "--workspace", str(self.workspace),
+                        "--project", "demo-gcp-proj",
+                        "--dataset", "agent_analytics",
+                        "--non-interactive",
+                        "--dry-run",
+                        "--json",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=self.base_env,
+                    timeout=30,
+                )
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+                parsed = json.loads(proc.stdout)
+                self.assertFalse(parsed["ok"])
+                err_low = parsed["error"].lower()
+                self.assertTrue(
+                    "invalid json" in err_low or "nesting depth" in err_low,
+                    parsed,
+                )
+
+    def test_project_clear_overrides_env_retention_and_preserves_parent_prefix_rule(self) -> None:
+        # 1. Explicit project-scoped clear overrides BQAA_PARTITION_EXPIRATION_DAYS env var.
+        self.server.table_status = 404
+        self.server.created_tables.clear()
+        env_with_ret = dict(self.base_env)
+        env_with_ret["BQAA_PARTITION_EXPIRATION_DAYS"] = "14"
+        rc, payload, lines = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            agy_project="payments-service",
+            privacy_mode="full",
+            partition_expiration_days="none",
+            non_interactive=True,
+            env=env_with_ret,
+        )
+        self.assertEqual(rc, 0, lines)
+        self.assertIn("partition_expiration_days", payload["entry"])
+        self.assertIsNone(payload["entry"]["partition_expiration_days"])
+        self.assertIsNone(payload["effective"]["partition_expiration_days"])
+        self.assertEqual(payload["warnings"], [])
+        self.assertEqual(len(self.server.created_tables), 1)
+        self.assertNotIn("expirationMs", self.server.created_tables[0]["timePartitioning"])
+
+        # 2. Parent prefix rule with positive retention is preserved when initializing child workspace.
+        parent_dir = self.root / "work_parent"
+        child_dir = parent_dir / "sub_repo"
+        child_dir.mkdir(parents=True, exist_ok=True)
+        parent_cfg = self.root / "parent_prefix_bqaa.json"
+        parent_cfg.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "projects": {
+                    str(parent_dir): {
+                        "enabled": True,
+                        "gcp_project": "demo-gcp-proj",
+                        "dataset": "agent_analytics",
+                        "table": "agent_events",
+                        "partition_expiration_days": 60,
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        rc2, payload2, lines2 = init_wizard.run_init_wizard(
+            workspace=child_dir,
+            config_path=parent_cfg,
+            plugin_root=_PLUGIN_ROOT,
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=self.base_env,
+        )
+        self.assertEqual(rc2, 0, lines2)
+        self.assertEqual(payload2["entry"].get("partition_expiration_days"), 60)
+        self.assertEqual(payload2["effective"]["partition_expiration_days"], 60)
+
+        # 3. Parent prefix rule with explicit null (overriding defaults=90) is preserved on child.
+        child_dir_null = parent_dir / "sub_null_repo"
+        child_dir_null.mkdir(parents=True, exist_ok=True)
+        parent_null_cfg = self.root / "parent_null_bqaa.json"
+        parent_null_cfg.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                    "partition_expiration_days": 90,
+                },
+                "projects": {
+                    str(parent_dir): {
+                        "enabled": True,
+                        "gcp_project": "demo-gcp-proj",
+                        "dataset": "agent_analytics",
+                        "table": "agent_events",
+                        "partition_expiration_days": None,
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        rc3, payload3, lines3 = init_wizard.run_init_wizard(
+            workspace=child_dir_null,
+            config_path=parent_null_cfg,
+            plugin_root=_PLUGIN_ROOT,
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=self.base_env,
+        )
+        self.assertEqual(rc3, 0, lines3)
+        self.assertIn("partition_expiration_days", payload3["entry"])
+        self.assertIsNone(payload3["entry"]["partition_expiration_days"])
+        self.assertIsNone(payload3["effective"]["partition_expiration_days"])
+
+    def test_tilde_config_path_honors_explicit_env_home_and_userprofile(self) -> None:
+        host_home = self.root / "sim_host_home"
+        sandbox_home = self.root / "sim_sandbox_home"
+        win_home = self.root / "sim_win_home"
+        host_home.mkdir(parents=True, exist_ok=True)
+        sandbox_home.mkdir(parents=True, exist_ok=True)
+        win_home.mkdir(parents=True, exist_ok=True)
+
+        sandbox_env = dict(self.base_env)
+        sandbox_env["HOME"] = str(sandbox_home)
+        sandbox_env.pop("USERPROFILE", None)
+
+        with mock.patch.dict(os.environ, {"HOME": str(host_home)}, clear=False):
+            rc, payload, lines = init_wizard.run_init_wizard(
+                workspace=self.workspace,
+                config_path=Path("~/.gemini/config/bqaa.json"),
+                plugin_root=_PLUGIN_ROOT,
+                gcp_project="demo-gcp-proj",
+                dataset="agent_analytics",
+                table="agent_events",
+                non_interactive=True,
+                skip_doctor=True,
+                skip_smoke=True,
+                env=sandbox_env,
+            )
+            self.assertEqual(rc, 0, lines)
+            expected_sandbox_cfg = sandbox_home / ".gemini" / "config" / "bqaa.json"
+            self.assertTrue(expected_sandbox_cfg.is_file())
+            self.assertEqual(Path(payload["config_file"]), expected_sandbox_cfg)
+            self.assertFalse((host_home / ".gemini").exists())
+
+            # Verify bqaa_agy._global_config_path honors explicit USERPROFILE env.
+            win_cfg = bqaa_agy._global_config_path(
+                None, env={"USERPROFILE": str(win_home)}
+            )
+            self.assertEqual(win_cfg, win_home / ".gemini" / "config" / "bqaa.json")
+            tilde_cfg = bqaa_agy._global_config_path(
+                "~/custom/bqaa.json", env={"USERPROFILE": str(win_home)}
+            )
+            self.assertEqual(tilde_cfg, win_home / "custom" / "bqaa.json")
+
+    def test_invalid_override_values_fail_closed_with_redacted_sanitized_errors(self) -> None:
+        tok_prefix = "ya" + "29."
+        tok_env = tok_prefix + "a0AfH6SMCsecretTokenValueForTesting999999"
+        tok_ws = tok_prefix + "a0AfH6SMCwsSecretTokenValueForTesting8888"
+        osc52 = "\x1b]52;c;ZXZpbA==\x07"
+        csi_clear = "\x1b[2J"
+
+        # Workspace-local override with allow_workspace_destination_override=true + hostile dataset.
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "allow_workspace_destination_override": True,
+                "defaults": {},
+                "projects": {},
+            }),
+            encoding="utf-8",
+        )
+        original_bytes = self.config_path.read_bytes()
+        ws_agents = self.workspace / ".agents"
+        ws_agents.mkdir(parents=True, exist_ok=True)
+        (ws_agents / "bqaa.json").write_text(
+            json.dumps({
+                "dataset": f"{tok_ws}{osc52}{csi_clear}",
+            }),
+            encoding="utf-8",
+        )
+
+        hostile_env = dict(self.base_env)
+        hostile_env["BQAA_PROJECT_ID"] = f"{tok_env}{osc52}{csi_clear}"
+
+        def _assert_clean(surface_name: str, text: str) -> None:
+            for needle in ("ya29.", "TokenValueForTesting", "\x1b", "\x07", "\\u001b", "\\u0007"):
+                self.assertNotIn(needle, text, surface_name)
+
+        # 1. Global scope: the invalid environment project overrides --project, so the
+        #    effective destination is unusable and init fails before any write or HTTP.
+        # 2. Project scope: the hostile workspace-local dataset overrides the entry.
+        for scope_name, is_global, run_env, field in (
+            ("global", True, hostile_env, "gcp_project"),
+            ("project", False, self.base_env, "dataset"),
+        ):
+            for dry_run in (True, False):
+                with self.subTest(scope=scope_name, dry_run=dry_run):
+                    with self.assertRaises(ValueError) as ctx:
+                        init_wizard.run_init_wizard(
+                            workspace=self.workspace,
+                            config_path=self.config_path,
+                            plugin_root=_PLUGIN_ROOT,
+                            gcp_project="demo-gcp-proj",
+                            dataset="agent_analytics",
+                            table="agent_events",
+                            is_global=is_global,
+                            non_interactive=True,
+                            dry_run=dry_run,
+                            env=run_env,
+                        )
+                    message = str(ctx.exception)
+                    self.assertIn(f"Effective {field}", message)
+                    _assert_clean(f"{scope_name} error", message)
+                    _assert_clean(f"{scope_name} error repr", repr(ctx.exception))
+                    self.assertEqual(self.config_path.read_bytes(), original_bytes)
+                    self.assertEqual(self.server.requests, [])
+
+        # 3. CLI: exit code 1 with a redacted JSON error and nothing written or sent.
+        proc = self._run_cli(
+            [
+                "init",
+                "--global",
+                "--project", "demo-gcp-proj",
+                "--dataset", "agent_analytics",
+                "--table", "agent_events",
+                "--non-interactive",
+                "--workspace", str(self.workspace),
+                "--json",
+            ],
+            env=hostile_env,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        cli_payload = json.loads(proc.stdout)
+        self.assertFalse(cli_payload["ok"])
+        self.assertIn("Effective gcp_project", cli_payload["error"])
+        _assert_clean("cli stdout", proc.stdout)
+        _assert_clean("cli stderr", proc.stderr)
+        self.assertEqual(self.config_path.read_bytes(), original_bytes)
+        self.assertEqual(self.server.requests, [])
+
+    def test_global_agy_project_flag_persists_and_invalid_env_agy_does_not_fail_init(self) -> None:
+        # 1. `init --global --agy-project team-x` persists defaults["agy_project"].
+        rc, payload, lines = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            agy_project="team-x",
+            is_global=True,
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=self.base_env,
+        )
+        self.assertEqual(rc, 0, lines)
+        self.assertEqual(payload["entry"].get("agy_project"), "team-x")
+        self.assertEqual(payload["effective"]["agy_project"], "team-x")
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["defaults"].get("agy_project"), "team-x")
+
+        # 2. `BQAA_AGY_PROJECT=_svc` with `init --global` (no --agy-project) succeeds without writing _svc.
+        env_bad_agy = dict(self.base_env)
+        env_bad_agy["BQAA_AGY_PROJECT"] = "_svc"
+        cfg_g = self.root / "global_bad_env_agy.json"
+        rc2, payload2, lines2 = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=cfg_g,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            is_global=True,
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=env_bad_agy,
+        )
+        self.assertEqual(rc2, 0, lines2)
+        self.assertNotIn("agy_project", payload2["entry"])
+
+        # 3. `BQAA_AGY_PROJECT=_svc` with project-scoped `init` (no --agy-project) falls back cleanly.
+        cfg_p = self.root / "proj_bad_env_agy.json"
+        rc3, payload3, lines3 = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=cfg_p,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            is_global=False,
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=env_bad_agy,
+        )
+        self.assertEqual(rc3, 0, lines3)
+        self.assertEqual(
+            payload3["entry"]["agy_project"],
+            init_wizard._default_agy_project_for_workspace(self.workspace),
+        )
+
+    def test_state_retention_parser_rejects_unicode_digits_and_huge_strings_without_stranding_outbox(self) -> None:
+        self.assertIsNone(state._parse_optional_retention_days("\u00b2"))
+        self.assertIsNone(state._parse_optional_retention_days("\u0666\u0660"))
+        self.assertIsNone(state._parse_optional_retention_days("9" * 5000))
+        self.assertEqual(state._parse_optional_retention_days("90"), 90)
+        self.assertEqual(state._parse_optional_retention_days(30), 30)
+
+        # 1. stage_inflight_outbox with Unicode superscript '\u00b2' must not crash.
+        state_dir = self.root / "outbox_unicode_state"
+        spool_dir = self.root / "outbox_unicode_spool"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        spool_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(state_dir, 0o700)
+        os.chmod(spool_dir, 0o700)
+        bad_cfg = config.ResolvedConfig(
+            enabled=True,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            spool_dir=str(spool_dir),
+            state_dir=str(state_dir),
+            partition_expiration_days="\u00b2",  # type: ignore[arg-type]
+        )
+        row = {
+            "event_id": "evt-unicode-1",
+            "event_type": "AGENT_START",
+            "timestamp": "2026-12-16T00:00:00Z",
+        }
+        handle = state.stage_inflight_outbox(state_dir, "conv-u2", [row], cfg=bad_cfg)
+        pending_path = state.promote_inflight_outbox_to_pending(handle)
+        self.assertIsNotNone(pending_path)
+        assert pending_path is not None
+
+        # 2. Inject raw '\u00b2' into on-disk pending outbox file -> drain recovers row cleanly.
+        env_obj = json.loads(pending_path.read_text(encoding="utf-8"))
+        self.assertIsNone(env_obj["destination"]["partition_expiration_days"])
+        env_obj["destination"]["partition_expiration_days"] = "\u00b2"
+        pending_path.write_text(json.dumps(env_obj) + "\n", encoding="utf-8")
+
+        good_cfg = config.ResolvedConfig(
+            enabled=True,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            spool_dir=str(spool_dir),
+            state_dir=str(state_dir),
+            partition_expiration_days=None,
+        )
+        enqueued: list[tuple[Any, list[dict[str, Any]]]] = []
+        summary = state.drain_pending_outbox(
+            state_dir,
+            good_cfg,
+            enqueue_fn=lambda tcfg, rows: enqueued.append((tcfg, list(rows))),
+        )
+        self.assertEqual(summary["recovered_files"], 1, summary)
+        self.assertEqual(summary["recovered_rows"], 1, summary)
+        self.assertEqual(summary["failed_files"], 0, summary)
+        self.assertEqual(summary["quarantined_files"], 0, summary)
+        self.assertEqual(len(enqueued), 1)
+        self.assertIsNone(enqueued[0][0].partition_expiration_days)
+        self.assertEqual(enqueued[0][1][0]["event_id"], "evt-unicode-1")
+
+    def test_drainer_accepts_partition_expiration_handles_deferred_annotation_nameerror(self) -> None:
+        class _ClientWithDeferredAnnotation:
+            def ensure_table(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            def insert_rows(
+                self,
+                rows: Any,
+                *,
+                partition_expiration_days: Any = None,
+                **kwargs: Any,
+            ) -> None:
+                pass
+
+        class _PassThroughClient:
+            def ensure_table(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            def insert_rows(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+        with mock.patch.object(
+            drainer.inspect, "signature", side_effect=NameError("deferred annotation")
+        ):
+            # The code object still shows the named parameter.
+            self.assertTrue(
+                drainer._client_accepts_partition_expiration(
+                    _ClientWithDeferredAnnotation()
+                )
+            )
+            # A bare **kwargs does not show that the keyword is understood.
+            self.assertFalse(
+                drainer._client_accepts_partition_expiration(_PassThroughClient())
+            )
+        self.assertTrue(
+            drainer._client_accepts_partition_expiration(_ClientWithDeferredAnnotation())
+        )
+        self.assertFalse(drainer._client_accepts_partition_expiration(_PassThroughClient()))
+
+    def test_drainer_caches_retention_support_per_function_without_strong_refs(self) -> None:
+        def make_client_class() -> type:
+            class _Client:
+                def insert_rows(
+                    self,
+                    project: str,
+                    dataset: str,
+                    table: str,
+                    rows: Any,
+                    *,
+                    auto_create_table: bool = True,
+                    partition_expiration_days: int | None = None,
+                ) -> None:
+                    pass
+
+            return _Client
+
+        client_cls = make_client_class()
+        with mock.patch.object(
+            drainer.inspect, "signature", wraps=drainer.inspect.signature
+        ) as signature:
+            for _ in range(3):
+                self.assertTrue(drainer._client_accepts_partition_expiration(client_cls()))
+            self.assertEqual(signature.call_count, 1)
+            signature.reset_mock()
+        func_ref = weakref.ref(vars(client_cls)["insert_rows"])
+        class_ref = weakref.ref(client_cls)
+        del client_cls, signature
+        gc.collect()
+        self.assertIsNone(func_ref(), "the cache must hold insert_rows functions weakly")
+        self.assertIsNone(class_ref(), "the cache must not keep client classes alive")
+
+        class _SlotsCallable:
+            __slots__ = ()
+
+            def __call__(self, project: str, *, partition_expiration_days: Any = None) -> None:
+                pass
+
+        class _UnhashableCallable:
+            __hash__ = None  # type: ignore[assignment]
+
+            def __call__(self, project: str, *, partition_expiration_days: Any = None) -> None:
+                pass
+
+        for insert_rows in (_SlotsCallable(), _UnhashableCallable()):
+            with self.subTest(callable=type(insert_rows).__name__):
+                holder = types.SimpleNamespace(insert_rows=insert_rows)
+                self.assertTrue(drainer._client_accepts_partition_expiration(holder))
+                self.assertTrue(drainer._client_accepts_partition_expiration(holder))
+
+    def test_interactive_eof_fails_closed_even_when_defaults_exist(self) -> None:
+        env_with_proj = dict(self.base_env, GOOGLE_CLOUD_PROJECT="corp-default-proj")
+
+        # 1. Immediate EOF (Ctrl-D / /dev/null) with GOOGLE_CLOUD_PROJECT set must fail closed.
+        eof_cfg_1 = self.root / "eof_immediate" / "bqaa.json"
+        self.server.requests.clear()
+        with self.assertRaises(ValueError) as ctx1:
+            init_wizard.run_init_wizard(
+                workspace=self.workspace,
+                config_path=eof_cfg_1,
+                plugin_root=_PLUGIN_ROOT,
+                non_interactive=False,
+                stdin=io.StringIO(""),
+                stdout=io.StringIO(),
+                prompt_out=io.StringIO(),
+                env=env_with_proj,
+            )
+        self.assertIn("EOF while prompting", str(ctx1.exception))
+        self.assertFalse(eof_cfg_1.exists())
+        self.assertEqual(self.server.requests, [])
+
+        proc_eof1 = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(_CLI_PATH),
+                "init",
+                "--config", str(eof_cfg_1),
+                "--workspace", str(self.workspace),
+                "--json",
+            ],
+            input="",
+            capture_output=True,
+            text=True,
+            env=env_with_proj,
+            timeout=30,
+        )
+        self.assertEqual(proc_eof1.returncode, 1, proc_eof1.stdout + proc_eof1.stderr)
+        parsed1 = json.loads(proc_eof1.stdout)
+        self.assertFalse(parsed1["ok"])
+        self.assertIn("EOF", parsed1["error"])
+        self.assertFalse(eof_cfg_1.exists())
+        self.assertEqual(self.server.requests, [])
+
+        # 2. Mid-wizard EOF (after prompt 1, before privacy_mode) must also fail closed.
+        eof_cfg_2 = self.root / "eof_mid" / "bqaa.json"
+        env_no_proj = {
+            k: v
+            for k, v in self.base_env.items()
+            if k not in ("BQAA_PROJECT_ID", "GCP_PROJECT_ID", "GOOGLE_CLOUD_PROJECT")
+        }
+        self.server.requests.clear()
+        with self.assertRaises(ValueError) as ctx2:
+            init_wizard.run_init_wizard(
+                workspace=self.workspace,
+                config_path=eof_cfg_2,
+                plugin_root=_PLUGIN_ROOT,
+                non_interactive=False,
+                stdin=io.StringIO("my-gcp-project-1\n"),
+                stdout=io.StringIO(),
+                prompt_out=io.StringIO(),
+                env=env_no_proj,
+            )
+        self.assertIn("EOF while prompting", str(ctx2.exception))
+        self.assertFalse(eof_cfg_2.exists())
+        self.assertEqual(self.server.requests, [])
+
+        proc_eof2 = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(_CLI_PATH),
+                "init",
+                "--config", str(eof_cfg_2),
+                "--workspace", str(self.workspace),
+                "--json",
+            ],
+            input="my-gcp-project-1\n",
+            capture_output=True,
+            text=True,
+            env=env_no_proj,
+            timeout=30,
+        )
+        self.assertEqual(proc_eof2.returncode, 1, proc_eof2.stdout + proc_eof2.stderr)
+        parsed2 = json.loads(proc_eof2.stdout)
+        self.assertFalse(parsed2["ok"])
+        self.assertIn("EOF", parsed2["error"])
+        self.assertFalse(eof_cfg_2.exists())
+        self.assertEqual(self.server.requests, [])
+
+        # 3. Blank newline-terminated lines ("\n" / "\r\n") still accept defaults cleanly.
+        enter_cfg = self.root / "enter_defaults" / "bqaa.json"
+        rc_ok, payload_ok, lines_ok = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=enter_cfg,
+            plugin_root=_PLUGIN_ROOT,
+            non_interactive=False,
+            skip_doctor=True,
+            skip_smoke=True,
+            stdin=io.StringIO("\n\r\n\n\n\n\n"),
+            stdout=io.StringIO(),
+            prompt_out=io.StringIO(),
+            env=env_with_proj,
+        )
+        self.assertEqual(rc_ok, 0, lines_ok)
+        self.assertEqual(payload_ok["entry"]["gcp_project"], "corp-default-proj")
+
+    def test_invalid_persisted_retention_never_converted_to_explicit_null(self) -> None:
+        invalid_values: tuple[Any, ...] = (
+            "30d",
+            0,
+            True,
+            1.5,
+            99999,
+            -7,
+            [30],
+            "9" * 5000,
+        )
+        # 1. Exact workspace entry with invalid retention preserves lower defaults=90 and warns.
+        for idx, bad_val in enumerate(invalid_values):
+            with self.subTest(exact_bad_val=repr(bad_val)[:24]):
+                cfg_file = self.root / f"invalid_exact_{idx}" / "bqaa.json"
+                cfg_file.parent.mkdir(parents=True, exist_ok=True)
+                cfg_file.write_text(
+                    json.dumps({
+                        "version": 1,
+                        "defaults": {
+                            "enabled": True,
+                            "gcp_project": "demo-gcp-proj",
+                            "dataset": "agent_analytics",
+                            "table": "agent_events",
+                            "partition_expiration_days": 90,
+                        },
+                        "projects": {
+                            str(self.workspace): {
+                                "enabled": True,
+                                "gcp_project": "demo-gcp-proj",
+                                "dataset": "agent_analytics",
+                                "table": "agent_events",
+                                "partition_expiration_days": bad_val,
+                            }
+                        },
+                    }),
+                    encoding="utf-8",
+                )
+                rc, payload, lines = init_wizard.run_init_wizard(
+                    workspace=self.workspace,
+                    config_path=cfg_file,
+                    plugin_root=_PLUGIN_ROOT,
+                    gcp_project="demo-gcp-proj",
+                    dataset="agent_analytics",
+                    table="agent_events",
+                    non_interactive=True,
+                    skip_doctor=True,
+                    skip_smoke=True,
+                    env=self.base_env,
+                )
+                self.assertEqual(rc, 0, lines)
+                self.assertEqual(payload["effective"]["partition_expiration_days"], 90)
+                self.assertEqual(payload["entry"]["partition_expiration_days"], bad_val)
+                self.assertTrue(
+                    any("partition_expiration_days" in w for w in payload["warnings"]),
+                    payload["warnings"],
+                )
+                saved = json.loads(cfg_file.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    saved["projects"][str(self.workspace)]["partition_expiration_days"],
+                    bad_val,
+                )
+
+        # 2. Exact entry with invalid retention + BQAA_PARTITION_EXPIRATION_DAYS=14 preserves 14.
+        cfg_env = self.root / "invalid_exact_env" / "bqaa.json"
+        cfg_env.parent.mkdir(parents=True, exist_ok=True)
+        cfg_env.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {},
+                "projects": {
+                    str(self.workspace): {
+                        "enabled": True,
+                        "gcp_project": "demo-gcp-proj",
+                        "dataset": "agent_analytics",
+                        "table": "agent_events",
+                        "partition_expiration_days": "30d",
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        rc_e, payload_e, lines_e = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=cfg_env,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=dict(self.base_env, BQAA_PARTITION_EXPIRATION_DAYS="14"),
+        )
+        self.assertEqual(rc_e, 0, lines_e)
+        self.assertEqual(payload_e["effective"]["partition_expiration_days"], 14)
+        self.assertEqual(payload_e["entry"]["partition_expiration_days"], "30d")
+        self.assertTrue(
+            any("partition_expiration_days" in w for w in payload_e["warnings"]),
+            payload_e["warnings"],
+        )
+
+        # 3. Matched parent prefix rule with invalid retention falls through to defaults=90 and warns.
+        parent_ws = self.root / "invalid_parent"
+        child_ws = parent_ws / "child_repo"
+        child_ws.mkdir(parents=True, exist_ok=True)
+        cfg_parent = self.root / "invalid_parent_cfg" / "bqaa.json"
+        cfg_parent.parent.mkdir(parents=True, exist_ok=True)
+        cfg_parent.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                    "partition_expiration_days": 90,
+                },
+                "projects": {
+                    str(parent_ws): {
+                        "enabled": True,
+                        "gcp_project": "demo-gcp-proj",
+                        "dataset": "agent_analytics",
+                        "table": "agent_events",
+                        "partition_expiration_days": "30d",
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        rc_p, payload_p, lines_p = init_wizard.run_init_wizard(
+            workspace=child_ws,
+            config_path=cfg_parent,
+            plugin_root=_PLUGIN_ROOT,
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=self.base_env,
+        )
+        self.assertEqual(rc_p, 0, lines_p)
+        self.assertNotIn("partition_expiration_days", payload_p["entry"])
+        self.assertEqual(payload_p["effective"]["partition_expiration_days"], 90)
+        self.assertTrue(
+            any("partition_expiration_days" in w for w in payload_p["warnings"]),
+            payload_p["warnings"],
+        )
+
+    def test_smoke_post_create_404_backoff_issues_single_table_create(self) -> None:
+        # 1. Doctor reports table missing (404), then 3 lagging insertAll 404s ->
+        #    ONLY 1 POST /tables and exactly 4 POST /insertAll (no double-insert per retry).
+        self.server.table_status = 404
+        self.server.requests.clear()
+        self.server.created_tables.clear()
+        self.server.inserted_rows.clear()
+        self.server.insert_status_queue = [
+            (404, "Not found: Table demo-gcp-proj:agent_analytics.agent_events"),
+            (404, "Not found: Table demo-gcp-proj:agent_analytics.agent_events"),
+            (404, "Not found: Table demo-gcp-proj:agent_analytics.agent_events"),
+        ]
+        sleeps: list[float] = []
+        rc, payload, lines = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            partition_expiration_days="30",
+            non_interactive=True,
+            env=self.base_env,
+            sleep_fn=sleeps.append,
+        )
+        self.assertEqual(rc, 0, lines)
+        self.assertTrue(payload["smoke"]["ok"])
+        self.assertTrue(payload["smoke"]["table_created"])
+        self.assertEqual(len(self.server.created_tables), 1)
+        insert_reqs = [r for r in self.server.requests if r[0] == "POST" and r[1].endswith("/insertAll")]
+        table_reqs = [r for r in self.server.requests if r[0] == "POST" and r[1].endswith("/tables")]
+        self.assertEqual(len(table_reqs), 1)
+        self.assertEqual(len(insert_reqs), 4)
+        self.assertEqual(len(sleeps), 3)
+        self.assertEqual(len(self.server.inserted_rows), 1)
+
+        # 2. --skip-doctor (table_exists=None) + 3 lagging 404s -> insert_rows auto-creates ONCE only.
+        self.server.requests.clear()
+        self.server.created_tables.clear()
+        self.server.inserted_rows.clear()
+        self.server.insert_status_queue = [
+            (404, "Not found: Table demo-gcp-proj:agent_analytics.agent_events"),
+            (404, "Not found: Table demo-gcp-proj:agent_analytics.agent_events"),
+            (404, "Not found: Table demo-gcp-proj:agent_analytics.agent_events"),
+        ]
+        sleeps_sd: list[float] = []
+        rc2, payload2, lines2 = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            partition_expiration_days="30",
+            non_interactive=True,
+            skip_doctor=True,
+            env=self.base_env,
+            sleep_fn=sleeps_sd.append,
+        )
+        self.assertEqual(rc2, 0, lines2)
+        self.assertTrue(payload2["smoke"]["ok"])
+        self.assertTrue(payload2["smoke"]["table_created"])
+        self.assertEqual(len(self.server.created_tables), 1)
+        table_reqs2 = [r for r in self.server.requests if r[0] == "POST" and r[1].endswith("/tables")]
+        insert_reqs2 = [r for r in self.server.requests if r[0] == "POST" and r[1].endswith("/insertAll")]
+        self.assertEqual(len(table_reqs2), 1)
+        self.assertEqual(len(insert_reqs2), 4)
+        self.assertEqual(len(sleeps_sd), 2)
+        self.assertEqual(len(self.server.inserted_rows), 1)
+
+        # 3. --skip-doctor + dataset-missing 404 fails fast with 0 sleeps and 0 POST /tables.
+        self.server.requests.clear()
+        self.server.created_tables.clear()
+        self.server.inserted_rows.clear()
+        self.server.insert_status_queue = [
+            (404, "Not found: Dataset demo-gcp-proj:agent_analytics"),
+        ]
+        sleeps_ds: list[float] = []
+        rc3, payload3, _ = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            partition_expiration_days="30",
+            non_interactive=True,
+            skip_doctor=True,
+            env=self.base_env,
+            sleep_fn=sleeps_ds.append,
+        )
+        self.assertNotEqual(rc3, 0)
+        self.assertFalse(payload3["smoke"]["ok"])
+        self.assertEqual(len(self.server.created_tables), 0)
+        self.assertEqual(sleeps_ds, [])
+
+    def test_json_depth_boundary_drainer_non_ascii_and_post_write_non_regular_refusal(self) -> None:
+        # 1. Exact depth boundary: 64 accepted, 65 rejected (dict and list).
+        def _nested_dict_bytes(depth: int) -> bytes:
+            inner = "{}"
+            for _ in range(depth - 1):
+                inner = '{"a":' + inner + "}"
+            return inner.encode("utf-8")
+
+        def _nested_list_in_dict_bytes(depth: int) -> bytes:
+            # Outer dict is depth 1; list chain adds (depth - 1) container levels.
+            inner = "[" * (depth - 1) + "]" * (depth - 1)
+            return ('{"a":' + inner + "}").encode("utf-8")
+
+        cfg_p = self.root / "depth_boundary.json"
+        self.assertIsInstance(
+            init_wizard._parse_existing_config_bytes(_nested_dict_bytes(64), cfg_p),
+            dict,
+        )
+        self.assertIsInstance(
+            init_wizard._parse_existing_config_bytes(_nested_list_in_dict_bytes(64), cfg_p),
+            dict,
+        )
+        for bad_raw in (_nested_dict_bytes(65), _nested_list_in_dict_bytes(65)):
+            with self.assertRaises(ValueError) as depth_ctx:
+                init_wizard._parse_existing_config_bytes(bad_raw, cfg_p)
+            self.assertIn("maximum nesting depth exceeded", str(depth_ctx.exception))
+
+        # 2. drainer._parse_optional_retention_days rejects non-ASCII digits & huge strings.
+        self.assertIsNone(drainer._parse_optional_retention_days("\u00b2"))
+        self.assertIsNone(drainer._parse_optional_retention_days("\u0666\u0660"))
+        self.assertIsNone(drainer._parse_optional_retention_days("9" * 5000))
+        self.assertEqual(drainer._parse_optional_retention_days("30"), 30)
+
+        # 3. Pre-rename st_post refuses non-regular file (e.g. raced FIFO) on both write paths.
+        fifo_stat = os.stat_result((stat.S_IFIFO | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        dir_fd_modes = (
+            (True, False) if init_wizard._supports_dir_fd_atomic() else (False,)
+        )
+        for use_dir_fd in dir_fd_modes:
+            with self.subTest(use_dir_fd=use_dir_fd):
+                race_cfg = self.root / f"race_fifo_{use_dir_fd}" / "bqaa.json"
+                if use_dir_fd:
+                    real_stat = os.stat
+                    calls = {"leaf": 0}
+
+                    def _raced_dir_fd_stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+                        if path == race_cfg.name and "dir_fd" in kwargs:
+                            calls["leaf"] += 1
+                            if calls["leaf"] == 1:
+                                raise FileNotFoundError(path)
+                            return fifo_stat
+                        return real_stat(path, *args, **kwargs)
+
+                    with mock.patch.object(
+                        init_wizard, "_supports_dir_fd_atomic", return_value=True
+                    ), mock.patch.object(
+                        os, "stat", side_effect=_raced_dir_fd_stat
+                    ), mock.patch.object(
+                        os, "rename", side_effect=AssertionError("must not rename over non-regular file")
+                    ):
+                        with self.assertRaises(OSError) as fifo_ctx:
+                            init_wizard.write_init_config(
+                                race_cfg,
+                                workspace=self.workspace,
+                                is_global=False,
+                                gcp_project="demo-gcp-proj",
+                                dataset="agent_analytics",
+                                table="agent_events",
+                                agy_project="payments-service",
+                                privacy_mode="full",
+                                partition_expiration_days=None,
+                                env=self.base_env,
+                            )
+                        self.assertIn("non-regular", str(fifo_ctx.exception))
+                else:
+                    real_lstat = os.lstat
+                    calls_l = {"leaf": 0}
+
+                    def _raced_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+                        if str(path) == str(race_cfg):
+                            calls_l["leaf"] += 1
+                            if calls_l["leaf"] == 1:
+                                raise FileNotFoundError(path)
+                            return fifo_stat
+                        return real_lstat(path, *args, **kwargs)
+
+                    with mock.patch.object(
+                        init_wizard, "_supports_dir_fd_atomic", return_value=False
+                    ), mock.patch.object(
+                        os, "lstat", side_effect=_raced_lstat
+                    ), mock.patch.object(
+                        os, "replace", side_effect=AssertionError("must not replace non-regular file")
+                    ):
+                        with self.assertRaises(OSError) as fifo_ctx2:
+                            init_wizard.write_init_config(
+                                race_cfg,
+                                workspace=self.workspace,
+                                is_global=False,
+                                gcp_project="demo-gcp-proj",
+                                dataset="agent_analytics",
+                                table="agent_events",
+                                agy_project="payments-service",
+                                privacy_mode="full",
+                                partition_expiration_days=None,
+                                env=self.base_env,
+                            )
+                        self.assertIn("non-regular", str(fifo_ctx2.exception))
+
+    def test_json_entry_never_echoes_credential_commands_or_private_fields(self) -> None:
+        canaries = ("CANARY-TOKEN-CMD-7f3a", "CANARY-TAG-55e2", "CANARY-PROJ-CMD-91bd")
+        stored = {
+            "version": 1,
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "demo-gcp-proj",
+                "dataset": "agent_analytics",
+                "access_token_command": ["printf", canaries[0]],
+                "tags": {"owner": canaries[1]},
+            },
+            "projects": {
+                str(self.workspace): {
+                    "enabled": True,
+                    "gcp_project": "demo-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "access_token_command": ["printf", canaries[2]],
+                    "tags": {"owner": canaries[1]},
+                },
+            },
+        }
+        legs = [
+            (scope, mode, as_json)
+            for scope in (([], "project"), (["--global"], "global"))
+            for mode in (["--dry-run"], ["--skip-doctor", "--skip-smoke"])
+            for as_json in (True, False)
+        ]
+        for (scope_args, scope_name), mode_args, as_json in legs:
+            with self.subTest(scope=scope_name, mode=mode_args[0], as_json=as_json):
+                self.config_path.parent.mkdir(parents=True, exist_ok=True)
+                self.config_path.write_text(json.dumps(stored), encoding="utf-8")
+                proc = self._run_cli([
+                    "init",
+                    *scope_args,
+                    "--config", str(self.config_path),
+                    "--workspace", str(self.workspace),
+                    "--project", "demo-gcp-proj",
+                    "--dataset", "agent_analytics",
+                    "--table", "agent_events",
+                    "--non-interactive",
+                    *mode_args,
+                    *(["--json"] if as_json else []),
+                ])
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                for canary in canaries:
+                    self.assertNotIn(canary, proc.stdout)
+                    self.assertNotIn(canary, proc.stderr)
+                self.assertNotIn("access_token_command", proc.stdout)
+                if as_json:
+                    cli_payload = json.loads(proc.stdout)
+                    public_fields = set(init_wizard._PUBLIC_ENTRY_FIELDS)
+                    self.assertLessEqual(set(cli_payload["entry"]), public_fields, cli_payload["entry"])
+                    self.assertNotIn("tags", cli_payload["entry"])
+                else:
+                    self.assertIn("Destination: demo-gcp-proj.agent_analytics.agent_events", proc.stdout)
+                saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+                if mode_args == ["--dry-run"]:
+                    self.assertEqual(saved, stored)
+                else:
+                    # The private settings are kept in the file, just never echoed.
+                    section = (
+                        saved["defaults"]
+                        if scope_name == "global"
+                        else saved["projects"][str(self.workspace)]
+                    )
+                    self.assertEqual(section["access_token_command"][0], "printf")
+                    self.assertEqual(section["tags"], {"owner": canaries[1]})
+                self.assertEqual(self.server.requests, [])
+
+    def test_legacy_queued_rows_inherit_retention_only_for_their_own_destination(self) -> None:
+        spool_root = self.root / "legacy_route_spool"
+        cfg_a = config.ResolvedConfig(
+            enabled=True,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            spool_dir=str(spool_root),
+            partition_expiration_days=1,
+        )
+
+        def _legacy_cfg(table: str, root: Path) -> Any:
+            # Rows queued before retention was recorded: no partition_expiration_days.
+            return types.SimpleNamespace(
+                gcp_project="demo-gcp-proj",
+                dataset="agent_analytics",
+                table=table,
+                location="US",
+                auto_create_table=True,
+                dry_run=False,
+                spool_dir=str(root),
+                batch_size=200,
+                max_batch_bytes=3 * 1024 * 1024,
+            )
+
+        # 1. The drainer applies its retention to its own table only.
+        for table, expected_ms in (("archive_events", None), ("agent_events", "86400000")):
+            with self.subTest(table=table):
+                legacy = _legacy_cfg(table, spool_root)
+                written = spool.enqueue_rows(
+                    legacy, [{"event_id": f"evt-legacy-{table}", "event_type": "AGENT_START"}]
+                )
+                self.assertEqual(len(written), 1)
+                envelope = json.loads(written[0].read_text(encoding="utf-8"))
+                self.assertNotIn("partition_expiration_days", envelope["destination"])
+                self.server.requests.clear()
+                self.server.created_tables.clear()
+                self.server.table_status = 404
+                self.server.insert_status_queue = [
+                    (404, f"Not found: Table demo-gcp-proj:agent_analytics.{table}")
+                ]
+                stats = drainer.drain_destination(
+                    spool.destination_dir(legacy),
+                    cfg_a,
+                    once=True,
+                    client=bigquery_rest.BigQueryRestClient(
+                        api_base=self.server.base_url, env=self.base_env
+                    ),
+                    ignore_backoff=True,
+                )
+                self.assertEqual(stats["rows_sent"], 1, stats)
+                self.assertEqual(len(self.server.created_tables), 1)
+                created = self.server.created_tables[0]
+                self.assertEqual(created["tableReference"]["tableId"], table)
+                self.assertEqual(created["timePartitioning"].get("expirationMs"), expected_ms)
+
+        # 2. Outbox replay follows the same rule.
+        base_dest = {
+            "project": "demo-gcp-proj",
+            "dataset": "agent_analytics",
+            "location": "US",
+            "auto_create_table": True,
+        }
+        other = state._build_outbox_target_cfg(
+            cfg_a, {"destination": dict(base_dest, table="archive_events")}
+        )
+        self.assertFalse(hasattr(other, "partition_expiration_days"))
+        same = state._build_outbox_target_cfg(
+            cfg_a, {"destination": dict(base_dest, table="agent_events")}
+        )
+        self.assertEqual(same.partition_expiration_days, 1)
+        explicit = state._build_outbox_target_cfg(
+            cfg_a,
+            {"destination": dict(base_dest, table="archive_events", partition_expiration_days=7)},
+        )
+        self.assertEqual(explicit.partition_expiration_days, 7)
+
+        # 3. `flush --all` from a workspace whose project rule sets 1-day retention.
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {},
+                "projects": {
+                    str(self.workspace): {
+                        "enabled": True,
+                        "gcp_project": "demo-gcp-proj",
+                        "dataset": "agent_analytics",
+                        "table": "agent_events",
+                        "partition_expiration_days": 1,
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        for table in ("archive_events", "agent_events"):
+            spool.enqueue_rows(
+                _legacy_cfg(table, self.spool_dir),
+                [{"event_id": f"evt-flush-{table}", "event_type": "AGENT_START"}],
+            )
+        self.server.requests.clear()
+        self.server.created_tables.clear()
+        self.server.table_status = 404
+        # Per destination: insertAll 404, tables.insert, then insertAll 200.
+        self.server.insert_status_queue = [
+            (404, "Not found: Table demo-gcp-proj:agent_analytics.first"),
+            (200, ""),
+            (404, "Not found: Table demo-gcp-proj:agent_analytics.second"),
+        ]
+        proc = self._run_cli([
+            "flush",
+            "--all",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--json",
+        ])
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        created_ms = {
+            t["tableReference"]["tableId"]: t["timePartitioning"].get("expirationMs")
+            for t in self.server.created_tables
+        }
+        self.assertEqual(created_ms, {"archive_events": None, "agent_events": "86400000"})
+
+    def test_workspace_alias_entry_updated_in_place_and_preview_matches_apply(self) -> None:
+        alias_ws = self.home / "work" / "alias-svc"
+        alias_ws.mkdir(parents=True)
+        alias_key = "~/work/alias-svc"
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {},
+                "projects": {
+                    alias_key: {
+                        "enabled": True,
+                        "gcp_project": "alias-proj-1",
+                        "dataset": "alias_ds",
+                        "table": "alias_tbl",
+                        "agy_project": "alias-svc",
+                        "auto_create_table": False,
+                        "partition_expiration_days": 45,
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        def _run(dry_run: bool) -> dict[str, Any]:
+            rc, payload, lines = init_wizard.run_init_wizard(
+                workspace=alias_ws,
+                config_path=self.config_path,
+                plugin_root=_PLUGIN_ROOT,
+                dataset="alias_ds_v2",
+                non_interactive=True,
+                skip_doctor=True,
+                skip_smoke=True,
+                dry_run=dry_run,
+                env=self.base_env,
+            )
+            self.assertEqual(rc, 0, lines)
+            self.assertFalse(
+                any("copies settings" in w for w in payload["warnings"]), payload["warnings"]
+            )
+            return payload
+
+        def _without_dry_run(effective: dict[str, Any]) -> dict[str, Any]:
+            return {k: v for k, v in effective.items() if k != "dry_run"}
+
+        preview = _run(True)
+        self.assertFalse(preview["config_written"])
+        applied = _run(False)
+        self.assertTrue(applied["config_written"])
+        self.assertEqual(_without_dry_run(preview["effective"]), _without_dry_run(applied["effective"]))
+        self.assertEqual(preview["entry"], applied["entry"])
+        self.assertIs(applied["effective"]["auto_create_table"], False)
+        self.assertEqual(applied["effective"]["partition_expiration_days"], 45)
+        self.assertEqual(applied["effective"]["dataset"], "alias_ds_v2")
+        self.assertEqual(applied["effective"]["gcp_project"], "alias-proj-1")
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(set(saved["projects"]), {alias_key})
+        alias_entry = saved["projects"][alias_key]
+        self.assertEqual(alias_entry["dataset"], "alias_ds_v2")
+        self.assertIs(alias_entry["auto_create_table"], False)
+        self.assertEqual(alias_entry["partition_expiration_days"], 45)
+
+        # Re-running is idempotent and still never adds a second key.
+        _run(False)
+        self.assertEqual(json.loads(self.config_path.read_text(encoding="utf-8")), saved)
+
+    def test_new_workspace_entry_under_parent_rule_copies_parent_settings_and_warns(self) -> None:
+        child_ws = self.home / "work" / "child-svc"
+        child_ws.mkdir(parents=True)
+        parent_key = "~/work"
+        canary = "CANARY-PARENT-CMD-3c9d"
+        parent_rule = {
+            "enabled": True,
+            "gcp_project": "parent-proj-1",
+            "dataset": "parent_ds",
+            "auto_create_table": False,
+            "access_token_command": ["printf", canary],
+        }
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({"version": 1, "defaults": {}, "projects": {parent_key: parent_rule}}),
+            encoding="utf-8",
+        )
+
+        def _run(dry_run: bool) -> dict[str, Any]:
+            rc, payload, lines = init_wizard.run_init_wizard(
+                workspace=child_ws,
+                config_path=self.config_path,
+                plugin_root=_PLUGIN_ROOT,
+                dataset="child_ds",
+                non_interactive=True,
+                skip_doctor=True,
+                skip_smoke=True,
+                dry_run=dry_run,
+                env=self.base_env,
+            )
+            self.assertEqual(rc, 0, lines)
+            return payload
+
+        preview = _run(True)
+        applied = _run(False)
+        for payload in (preview, applied):
+            self.assertIs(payload["effective"]["auto_create_table"], False)
+            copy_warnings = [
+                w for w in payload["warnings"] if "copies settings from parent project rule" in w
+            ]
+            self.assertEqual(len(copy_warnings), 1, payload["warnings"])
+            self.assertIn(parent_key, copy_warnings[0])
+            self.assertIn("access_token_command", copy_warnings[0])
+            self.assertIn("auto_create_table", copy_warnings[0])
+            self.assertNotIn(canary, json.dumps(payload))
+            self.assertNotIn("access_token_command", payload["entry"])
+        self.assertEqual(
+            {k: v for k, v in preview["effective"].items() if k != "dry_run"},
+            {k: v for k, v in applied["effective"].items() if k != "dry_run"},
+        )
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["projects"][parent_key], parent_rule)
+        child_entry = saved["projects"][str(child_ws)]
+        self.assertEqual(child_entry["access_token_command"], ["printf", canary])
+        self.assertIs(child_entry["auto_create_table"], False)
+        self.assertEqual(child_entry["gcp_project"], "parent-proj-1")
+        self.assertEqual(child_entry["dataset"], "child_ds")
+
+    def test_new_entry_under_parent_rule_drops_invalid_privacy_mode_and_lists_copied_mode(
+        self,
+    ) -> None:
+        parent_key = "~/work"
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        # (parent privacy_mode, --privacy-mode, saved child value, listed as copied, warned)
+        cases = (
+            ("bogus_mode", None, None, False, True),
+            ("metadata_only", None, "metadata_only", True, False),
+            ("bogus_mode", "full", "full", False, False),
+            ("metadata_only", "full", "full", False, False),
+        )
+        for index, (parent_mode, flag, expected, listed, warned) in enumerate(cases):
+            with self.subTest(parent_mode=parent_mode, flag=flag):
+                child_ws = self.home / "work" / f"privacy-child-{index}"
+                child_ws.mkdir(parents=True)
+                parent_rule = {
+                    "enabled": True,
+                    "gcp_project": "parent-proj-1",
+                    "dataset": "parent_ds",
+                    "privacy_mode": parent_mode,
+                    "tags": {"team": "payments"},
+                }
+                self.config_path.write_text(
+                    json.dumps(
+                        {"version": 1, "defaults": {}, "projects": {parent_key: parent_rule}}
+                    ),
+                    encoding="utf-8",
+                )
+                for dry_run in (True, False):
+                    rc, payload, lines = init_wizard.run_init_wizard(
+                        workspace=child_ws,
+                        config_path=self.config_path,
+                        plugin_root=_PLUGIN_ROOT,
+                        privacy_mode=flag,
+                        non_interactive=True,
+                        skip_doctor=True,
+                        skip_smoke=True,
+                        dry_run=dry_run,
+                        env=self.base_env,
+                    )
+                    self.assertEqual(rc, 0, lines)
+                    copy_warnings = [
+                        w
+                        for w in payload["warnings"]
+                        if "copies settings from parent project rule" in w
+                    ]
+                    self.assertEqual(len(copy_warnings), 1, payload["warnings"])
+                    self.assertIn("tags", copy_warnings[0])
+                    if listed:
+                        self.assertIn("privacy_mode", copy_warnings[0])
+                    else:
+                        self.assertNotIn("privacy_mode", copy_warnings[0])
+                    invalid_warnings = [
+                        w for w in payload["warnings"] if "invalid privacy_mode" in w
+                    ]
+                    self.assertEqual(
+                        len(invalid_warnings), 1 if warned else 0, payload["warnings"]
+                    )
+                    self.assertEqual(payload["entry"].get("privacy_mode"), expected)
+                    self.assertEqual(payload["effective"]["privacy_mode"], expected or "full")
+                saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["projects"][parent_key], parent_rule)
+                child_entry = saved["projects"][str(child_ws)]
+                if expected is None:
+                    self.assertNotIn("privacy_mode", child_entry)
+                else:
+                    self.assertEqual(child_entry["privacy_mode"], expected)
+                self.assertEqual(child_entry["tags"], {"team": "payments"})
+
+    def test_init_refuses_workspace_entry_that_another_rule_would_shadow(self) -> None:
+        if os.name == "nt":
+            self.skipTest("uses a POSIX symlink as a project rule key")
+        link = self.root / "links" / "deep" / "nested" / "work-link"
+        link.parent.mkdir(parents=True)
+        try:
+            os.symlink(str(self.workspace.parent), str(link), target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+        # The deeper key names the workspace's parent, so it outranks a workspace entry.
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {},
+                "projects": {
+                    str(link): {
+                        "enabled": True,
+                        "gcp_project": "link-proj-1",
+                        "dataset": "link_ds",
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        original = self.config_path.read_bytes()
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                with self.assertRaises(ValueError) as ctx:
+                    init_wizard.run_init_wizard(
+                        workspace=self.workspace,
+                        config_path=self.config_path,
+                        plugin_root=_PLUGIN_ROOT,
+                        gcp_project="demo-gcp-proj",
+                        non_interactive=True,
+                        skip_doctor=True,
+                        skip_smoke=True,
+                        dry_run=dry_run,
+                        env=self.base_env,
+                    )
+                self.assertIn("would be shadowed", str(ctx.exception))
+                self.assertEqual(self.config_path.read_bytes(), original)
+                self.assertEqual(self.server.requests, [])
+
+    def test_merge_config_entry_leaves_data_unchanged_when_entry_would_be_shadowed(self) -> None:
+        data: dict[str, Any] = {
+            "version": 1,
+            "defaults": {"enabled": True, "gcp_project": "defaults-proj"},
+            "projects": {
+                str(self.root / "other-service"): {
+                    "enabled": True,
+                    "gcp_project": "other-proj",
+                    "dataset": "other_ds",
+                },
+            },
+        }
+        snapshot = copy.deepcopy(data)
+        projects_before = data["projects"]
+        with mock.patch.object(
+            init_wizard,
+            "_assert_project_entry_effective",
+            side_effect=ValueError("would be shadowed"),
+        ):
+            with self.assertRaises(ValueError):
+                init_wizard._merge_config_entry(
+                    data,
+                    workspace=self.workspace,
+                    is_global=False,
+                    gcp_project="demo-gcp-proj",
+                    dataset="agent_analytics",
+                    table="agent_events",
+                    agy_project="payments-service",
+                    privacy_mode=None,
+                    partition_expiration_days=30,
+                    env=self.base_env,
+                )
+        self.assertEqual(data, snapshot)
+        self.assertIs(data["projects"], projects_before)
+
+    def test_config_reads_do_not_block_on_fifo_swapped_in_after_stat_check(self) -> None:
+        if not hasattr(os, "mkfifo") or not init_wizard._supports_dir_fd_atomic():
+            self.skipTest("needs POSIX FIFOs and dir_fd support")
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        real_open = os.open
+        leaf = self.config_path.name
+
+        def swapping_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            # Swap the regular file for a FIFO between the stat check and open().
+            if path == leaf and kwargs.get("dir_fd") is not None and not (
+                flags & (os.O_WRONLY | os.O_RDWR)
+            ):
+                os.unlink(self.config_path)
+                os.mkfifo(self.config_path, 0o600)
+            return real_open(path, flags, *args, **kwargs)
+
+        calls = {
+            "read": lambda: init_wizard._read_existing_config_safe(
+                self.config_path, env=self.base_env
+            ),
+            "write": lambda: init_wizard.write_init_config(
+                self.config_path,
+                workspace=self.workspace,
+                is_global=False,
+                gcp_project="demo-gcp-proj",
+                dataset="agent_analytics",
+                table="agent_events",
+                agy_project="payments-service",
+                privacy_mode=None,
+                partition_expiration_days=None,
+                env=self.base_env,
+            ),
+        }
+        for label, call in calls.items():
+            with self.subTest(call=label):
+                if os.path.lexists(self.config_path):
+                    os.unlink(self.config_path)
+                self.config_path.write_text(
+                    '{"version": 1, "defaults": {}, "projects": {}}', encoding="utf-8"
+                )
+                outcome: dict[str, BaseException] = {}
+
+                def run(call: Any = call) -> None:
+                    try:
+                        call()
+                    except BaseException as exc:
+                        outcome["exc"] = exc
+
+                with mock.patch.object(init_wizard, "_supports_dir_fd_atomic", return_value=True):
+                    with mock.patch.object(init_wizard.os, "open", swapping_open):
+                        worker = threading.Thread(target=run, daemon=True)
+                        worker.start()
+                        worker.join(10)
+                        blocked = worker.is_alive()
+                        if blocked:
+                            # Give the reader stuck in open() a writer so the thread ends.
+                            os.close(
+                                real_open(str(self.config_path), os.O_WRONLY | os.O_NONBLOCK)
+                            )
+                            worker.join(10)
+                self.assertFalse(blocked, "open() blocked on a FIFO swapped in after stat")
+                self.assertIsInstance(outcome.get("exc"), OSError)
+                self.assertIn("non-regular", str(outcome["exc"]))
+
+    def test_write_init_config_fsyncs_directory_after_rename_best_effort(self) -> None:
+        real_fsync = os.fsync
+        paths = [("fallback", False)]
+        if init_wizard._supports_dir_fd_atomic():
+            paths.insert(0, ("dir_fd", True))
+        for label, use_dir_fd in paths:
+            for dir_fsync_fails in (False, True):
+                with self.subTest(path=label, dir_fsync_fails=dir_fsync_fails):
+                    synced_dirs: list[int] = []
+
+                    def recording_fsync(fd: int, fails: bool = dir_fsync_fails) -> None:
+                        if stat.S_ISDIR(os.fstat(fd).st_mode):
+                            synced_dirs.append(fd)
+                            if fails:
+                                raise OSError("directory fsync is not supported here")
+                        real_fsync(fd)
+
+                    with mock.patch.object(
+                        init_wizard, "_supports_dir_fd_atomic", return_value=use_dir_fd
+                    ):
+                        with mock.patch.object(init_wizard.os, "fsync", recording_fsync):
+                            scope, _entry, _data = init_wizard.write_init_config(
+                                self.config_path,
+                                workspace=self.workspace,
+                                is_global=False,
+                                gcp_project="demo-gcp-proj",
+                                dataset="agent_analytics",
+                                table="agent_events",
+                                agy_project="payments-service",
+                                privacy_mode=None,
+                                partition_expiration_days=None,
+                                env=self.base_env,
+                            )
+                    self.assertEqual(scope, "project")
+                    self.assertIn("demo-gcp-proj", self.config_path.read_text(encoding="utf-8"))
+                    if os.name != "nt":
+                        self.assertEqual(len(synced_dirs), 1, synced_dirs)
+
+    def test_non_interactive_init_never_saves_environment_overrides(self) -> None:
+        stored_defaults = {
+            "enabled": True,
+            "gcp_project": "stored-proj-1",
+            "dataset": "stored_ds",
+            "table": "stored_tbl",
+            "privacy_mode": "metadata_only",
+        }
+        env_over = dict(
+            self.base_env,
+            GOOGLE_CLOUD_PROJECT="dev-only",
+            BQAA_PRIVACY_MODE="full",
+            BQAA_DATASET="env_only_ds",
+        )
+
+        def _write_stored() -> None:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            self.config_path.write_text(
+                json.dumps({"version": 1, "defaults": dict(stored_defaults), "projects": {}}),
+                encoding="utf-8",
+            )
+
+        # 1. --global keeps the saved defaults; the environment is only reported.
+        _write_stored()
+        rc, payload, lines = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            is_global=True,
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=env_over,
+        )
+        self.assertEqual(rc, 0, lines)
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["defaults"], stored_defaults)
+        self.assertEqual(payload["effective"]["gcp_project"], "dev-only")
+        self.assertTrue(
+            any("Effective gcp_project is 'dev-only'" in w for w in payload["warnings"]),
+            payload["warnings"],
+        )
+
+        # 2. A workspace entry takes the saved values and no privacy_mode.
+        _write_stored()
+        rc2, payload2, lines2 = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=env_over,
+        )
+        self.assertEqual(rc2, 0, lines2)
+        entry = json.loads(self.config_path.read_text(encoding="utf-8"))["projects"][
+            str(self.workspace)
+        ]
+        self.assertEqual(
+            (entry["gcp_project"], entry["dataset"], entry["table"]),
+            ("stored-proj-1", "stored_ds", "stored_tbl"),
+        )
+        self.assertNotIn("privacy_mode", entry)
+        self.assertNotIn("privacy_mode", payload2["entry"])
+        self.assertEqual(payload2["effective"]["gcp_project"], "stored-proj-1")
+        self.assertEqual(payload2["effective"]["dataset"], "stored_ds")
+
+        # 3. Nothing saved and only the environment names a project: --project is required.
+        env_only = dict(self.base_env, GOOGLE_CLOUD_PROJECT="dev-only")
+        for is_global in (True, False):
+            with self.subTest(is_global=is_global):
+                fresh = self.root / f"env_only_{int(is_global)}" / "bqaa.json"
+                with self.assertRaises(ValueError) as ctx:
+                    init_wizard.run_init_wizard(
+                        workspace=self.workspace,
+                        config_path=fresh,
+                        plugin_root=_PLUGIN_ROOT,
+                        is_global=is_global,
+                        non_interactive=True,
+                        skip_doctor=True,
+                        skip_smoke=True,
+                        env=env_only,
+                    )
+                self.assertIn("--project", str(ctx.exception))
+                self.assertFalse(fresh.parent.exists())
+        fresh_cli = self.root / "env_only_cli" / "bqaa.json"
+        proc = self._run_cli(
+            [
+                "init",
+                "--config", str(fresh_cli),
+                "--workspace", str(self.workspace),
+                "--non-interactive",
+                "--skip-doctor",
+                "--skip-smoke",
+                "--json",
+            ],
+            env=env_only,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+        self.assertIn("--project", json.loads(proc.stdout)["error"])
+        self.assertFalse(fresh_cli.parent.exists())
+
+        # 4. An environment privacy mode applies but is not saved, in either scope.
+        for is_global in (False, True):
+            with self.subTest(env_privacy_global=is_global):
+                fresh_priv = self.root / f"env_privacy_{int(is_global)}" / "bqaa.json"
+                rc4, payload4, lines4 = init_wizard.run_init_wizard(
+                    workspace=self.workspace,
+                    config_path=fresh_priv,
+                    plugin_root=_PLUGIN_ROOT,
+                    gcp_project="demo-gcp-proj",
+                    is_global=is_global,
+                    non_interactive=True,
+                    skip_doctor=True,
+                    skip_smoke=True,
+                    env=dict(self.base_env, BQAA_PRIVACY_MODE="metadata_only"),
+                )
+                self.assertEqual(rc4, 0, lines4)
+                saved4 = json.loads(fresh_priv.read_text(encoding="utf-8"))
+                entry4 = (
+                    saved4["defaults"] if is_global else saved4["projects"][str(self.workspace)]
+                )
+                self.assertNotIn("privacy_mode", entry4)
+                self.assertNotIn("privacy_mode", payload4["entry"])
+                self.assertEqual(payload4["effective"]["privacy_mode"], "metadata_only")
+        self.assertEqual(self.server.requests, [])
+
+    def test_invalid_effective_environment_fails_closed_before_any_write_or_http(self) -> None:
+        bad_retention_env = dict(self.base_env, BQAA_PARTITION_EXPIRATION_DAYS="30d")
+        bad_dataset_env = dict(self.base_env, BQAA_DATASET="bad name")
+        cases: list[tuple[dict[str, str], bool, str | None, str]] = []
+        for is_global in (True, False):
+            # A valid --partition-expiration-days does not hide the invalid variable.
+            for flag in (None, "30"):
+                cases.append(
+                    (bad_retention_env, is_global, flag, "Ignored BQAA_PARTITION_EXPIRATION_DAYS")
+                )
+        cases.append((bad_dataset_env, True, None, "Effective dataset"))
+        for idx, (run_env, is_global, flag, needle) in enumerate(cases):
+            for dry_run in (True, False):
+                with self.subTest(case=idx, dry_run=dry_run):
+                    cfg_path = self.root / f"bad_env_{idx}_{int(dry_run)}" / "bqaa.json"
+                    with self.assertRaises(ValueError) as ctx:
+                        init_wizard.run_init_wizard(
+                            workspace=self.workspace,
+                            config_path=cfg_path,
+                            plugin_root=_PLUGIN_ROOT,
+                            gcp_project="demo-gcp-proj",
+                            dataset="agent_analytics",
+                            table="agent_events",
+                            partition_expiration_days=flag,
+                            is_global=is_global,
+                            non_interactive=True,
+                            dry_run=dry_run,
+                            env=run_env,
+                        )
+                    self.assertIn(needle, str(ctx.exception))
+                    self.assertFalse(cfg_path.parent.exists())
+                    self.assertEqual(self.server.requests, [])
+
+        # A workspace entry's dataset overrides BQAA_DATASET, so project scope succeeds.
+        ok_path = self.root / "bad_env_project_ok" / "bqaa.json"
+        rc, payload, lines = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=ok_path,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=bad_dataset_env,
+        )
+        self.assertEqual(rc, 0, lines)
+        self.assertEqual(payload["effective"]["dataset"], "agent_analytics")
+
+        for run_env, needle, scope_args in (
+            (bad_retention_env, "Ignored BQAA_PARTITION_EXPIRATION_DAYS", []),
+            (bad_dataset_env, "Effective dataset", ["--global"]),
+        ):
+            with self.subTest(cli=needle):
+                cli_path = self.root / f"bad_env_cli_{len(scope_args)}" / "bqaa.json"
+                proc = self._run_cli(
+                    [
+                        "init",
+                        *scope_args,
+                        "--config", str(cli_path),
+                        "--workspace", str(self.workspace),
+                        "--project", "demo-gcp-proj",
+                        "--non-interactive",
+                        "--json",
+                    ],
+                    env=run_env,
+                )
+                self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+                cli_payload = json.loads(proc.stdout)
+                self.assertFalse(cli_payload["ok"])
+                self.assertIn(needle, cli_payload["error"])
+                self.assertFalse(cli_path.parent.exists())
+        self.assertEqual(self.server.requests, [])
+
+    def test_drainer_does_not_forward_retention_through_kwargs_only_wrapper(self) -> None:
+        class _LegacyClient:
+            def __init__(self) -> None:
+                self.seen: list[str] = []
+
+            def insert_rows(
+                self,
+                project: str,
+                dataset: str,
+                table: str,
+                rows: list[dict[str, Any]],
+                *,
+                auto_create_table: bool = True,
+            ) -> Any:
+                del project, dataset, table, auto_create_table
+                self.seen.extend(str(row["event_id"]) for row in rows)
+                return bigquery_rest.InsertOutcome(kind="ok", status_code=200)
+
+        class _KwargsWrapper:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def insert_rows(self, *args: Any, **kwargs: Any) -> Any:
+                return self._inner.insert_rows(*args, **kwargs)
+
+        self.assertFalse(
+            drainer._client_accepts_partition_expiration(_KwargsWrapper(_LegacyClient()))
+        )
+        self.assertTrue(
+            drainer._client_accepts_partition_expiration(
+                bigquery_rest.BigQueryRestClient(api_base=self.server.base_url, env=self.base_env)
+            )
+        )
+        for retention in (None, 30):
+            with self.subTest(retention=retention):
+                cfg = config.ResolvedConfig(
+                    enabled=True,
+                    gcp_project="demo-gcp-proj",
+                    dataset="agent_analytics",
+                    table="agent_events",
+                    spool_dir=str(self.root / f"kwargs_wrapper_spool_{retention}"),
+                    partition_expiration_days=retention,
+                )
+                spool.enqueue_rows(
+                    cfg, [{"event_id": f"evt-kwargs-{retention}", "event_type": "AGENT_START"}]
+                )
+                legacy = _LegacyClient()
+                stats = drainer.drain_destination(
+                    spool.destination_dir(cfg),
+                    cfg,
+                    once=True,
+                    client=_KwargsWrapper(legacy),
+                    ignore_backoff=True,
+                )
+                self.assertEqual(stats["rows_sent"], 1, stats)
+                self.assertEqual(legacy.seen, [f"evt-kwargs-{retention}"])
+        self.assertEqual(self.server.requests, [])
+
+    def test_temp_directory_env_does_not_trust_user_symlink_in_config_path(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX symlink ownership check")
+        real_config = self.root / "real_config"
+        real_config.mkdir()
+        (self.home / ".gemini").mkdir()
+        link = self.home / ".gemini" / "config"
+        try:
+            os.symlink(str(real_config), str(link), target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+        (link / "tmp").mkdir()
+        env = dict(
+            self.base_env,
+            TMPDIR=str(link / "tmp"),
+            TEMP=str(link / "tmp"),
+            TMP=str(link / "tmp"),
+        )
+        self.assertNotIn(link, init_wizard._trusted_system_ancestors(env))
+        modes = (False, True) if init_wizard._supports_dir_fd_atomic() else (False,)
+        for atomic in modes:
+            with self.subTest(atomic=atomic):
+                with mock.patch.object(
+                    init_wizard, "_supports_dir_fd_atomic", return_value=atomic
+                ):
+                    with self.assertRaises(OSError) as ctx:
+                        init_wizard.write_init_config(
+                            link / "bqaa.json",
+                            workspace=self.workspace,
+                            is_global=True,
+                            gcp_project="demo-gcp-proj",
+                            dataset="agent_analytics",
+                            table="agent_events",
+                            agy_project="antigravity",
+                            privacy_mode=None,
+                            partition_expiration_days=None,
+                            env=env,
+                        )
+                self.assertIn("symlink", str(ctx.exception))
+        with self.assertRaises(OSError):
+            init_wizard.run_init_wizard(
+                workspace=self.workspace,
+                config_path=link / "bqaa.json",
+                plugin_root=_PLUGIN_ROOT,
+                gcp_project="demo-gcp-proj",
+                is_global=True,
+                non_interactive=True,
+                env=env,
+            )
+        self.assertEqual(sorted(p.name for p in real_config.iterdir()), ["tmp"])
+        self.assertEqual(self.server.requests, [])
+
+    def test_drive_relative_parent_segments_are_refused(self) -> None:
+        for raw in (
+            "C:..\\profiles\\conf.json",
+            "C:../x/bqaa.json",
+            "c:..",
+            "profiles\\D:..\\bqaa.json",
+        ):
+            with self.subTest(raw=raw):
+                self.assertTrue(init_wizard._has_parent_traversal_segment(raw))
+                with self.assertRaises(ValueError):
+                    init_wizard._normalize_safe_config_path(Path(raw), env=self.base_env)
+        for raw in (
+            "C:\\Users\\me\\bqaa.json",
+            "C:..x\\bqaa.json",
+            "dir\\a..b\\bqaa.json",
+            "C:bqaa.json",
+        ):
+            with self.subTest(raw=raw):
+                self.assertFalse(init_wizard._has_parent_traversal_segment(raw))
+        with self.assertRaises(ValueError) as ctx:
+            init_wizard.run_init_wizard(
+                workspace=self.workspace,
+                config_path=Path("C:..\\profiles\\conf.json"),
+                plugin_root=_PLUGIN_ROOT,
+                gcp_project="demo-gcp-proj",
+                non_interactive=True,
+                env=self.base_env,
+            )
+        self.assertIn("traversal", str(ctx.exception))
+        self.assertEqual(self.server.requests, [])
+
+    def test_config_writes_refuse_output_above_1_mib_and_leave_file_unchanged(self) -> None:
+        cap = init_wizard._MAX_CONFIG_BYTES
+        # A compact file just under the cap grows past it once re-serialized.
+        cfg_dir = self.root / "near_cap"
+        cfg_dir.mkdir()
+        near_cap = cfg_dir / "bqaa.json"
+        skeleton: dict[str, Any] = {"version": 1, "defaults": {"tags": {"blob": ""}}, "projects": {}}
+        compact_overhead = len(json.dumps(skeleton, separators=(",", ":")).encode("utf-8"))
+        skeleton["defaults"]["tags"]["blob"] = "x" * (cap - 16 - compact_overhead)
+        raw = json.dumps(skeleton, separators=(",", ":")).encode("utf-8")
+        self.assertEqual(len(raw), cap - 16)
+        near_cap.write_bytes(raw)
+        modes = (False, True) if init_wizard._supports_dir_fd_atomic() else (False,)
+        for atomic in modes:
+            for is_global in (True, False):
+                with self.subTest(atomic=atomic, is_global=is_global):
+                    with mock.patch.object(
+                        init_wizard, "_supports_dir_fd_atomic", return_value=atomic
+                    ):
+                        with self.assertRaises(ValueError) as ctx:
+                            init_wizard.write_init_config(
+                                near_cap,
+                                workspace=self.workspace,
+                                is_global=is_global,
+                                gcp_project="demo-gcp-proj",
+                                dataset="agent_analytics",
+                                table="agent_events",
+                                agy_project="payments-service",
+                                privacy_mode=None,
+                                partition_expiration_days=None,
+                                env=self.base_env,
+                            )
+                    self.assertIn("larger than 1 MiB", str(ctx.exception))
+                    self.assertEqual(near_cap.read_bytes(), raw)
+                    self.assertEqual(sorted(p.name for p in cfg_dir.iterdir()), ["bqaa.json"])
+        with self.assertRaises(ValueError) as run_ctx:
+            init_wizard.run_init_wizard(
+                workspace=self.workspace,
+                config_path=near_cap,
+                plugin_root=_PLUGIN_ROOT,
+                gcp_project="demo-gcp-proj",
+                non_interactive=True,
+                env=self.base_env,
+            )
+        self.assertIn("larger than 1 MiB", str(run_ctx.exception))
+        self.assertEqual(near_cap.read_bytes(), raw)
+        self.assertEqual(self.server.requests, [])
+
+        # Exact serializer boundary: cap bytes are accepted, cap + 1 are refused.
+        overhead = len(init_wizard._serialize_config_payload({"blob": ""}, near_cap))
+        self.assertEqual(
+            len(init_wizard._serialize_config_payload({"blob": "x" * (cap - overhead)}, near_cap)),
+            cap,
+        )
+        with self.assertRaises(ValueError):
+            init_wizard._serialize_config_payload({"blob": "x" * (cap - overhead + 1)}, near_cap)
+
+    def test_smoke_table_created_reports_only_a_2xx_table_create(self) -> None:
+        for skip_doctor in (False, True):
+            for create_status, expected in ((200, True), (409, False)):
+                with self.subTest(skip_doctor=skip_doctor, create_status=create_status):
+                    self.server.requests.clear()
+                    self.server.created_tables.clear()
+                    self.server.table_status = 404
+                    self.server.create_table_status = create_status
+                    # Without the doctor, the first insertAll finds no table and auto-creates it.
+                    self.server.insert_status_queue = (
+                        [(404, "Not found: Table demo-gcp-proj:agent_analytics.agent_events")]
+                        if skip_doctor
+                        else []
+                    )
+                    cfg_path = self.root / f"smoke_created_{int(skip_doctor)}_{create_status}" / "bqaa.json"
+                    rc, payload, lines = init_wizard.run_init_wizard(
+                        workspace=self.workspace,
+                        config_path=cfg_path,
+                        plugin_root=_PLUGIN_ROOT,
+                        gcp_project="demo-gcp-proj",
+                        dataset="agent_analytics",
+                        table="agent_events",
+                        non_interactive=True,
+                        skip_doctor=skip_doctor,
+                        env=self.base_env,
+                        sleep_fn=lambda _s: None,
+                    )
+                    self.assertEqual(rc, 0, lines)
+                    self.assertTrue(payload["smoke"]["ok"], payload["smoke"])
+                    self.assertTrue(payload["smoke"]["sent"])
+                    self.assertIs(payload["smoke"]["table_created"], expected)
+                    table_posts = [
+                        r for r in self.server.requests
+                        if r[0] == "POST" and r[1].endswith("/tables")
+                    ]
+                    self.assertEqual(len(table_posts), 1)
+
+    def test_insert_rows_validates_explicit_retention_before_any_request(self) -> None:
+        client = bigquery_rest.BigQueryRestClient(api_base=self.server.base_url, env=self.base_env)
+        row = {"event_id": "evt-eager-1", "event_type": "AGENT_START"}
+        for bad in (0, -1, 36_501, True, "30", 1.5):
+            for rows in ([], [row]):
+                with self.subTest(bad=bad, rows=len(rows)):
+                    with self.assertRaises(ValueError):
+                        client.insert_rows(
+                            "demo-gcp-proj",
+                            "agent_analytics",
+                            "agent_events",
+                            rows,
+                            partition_expiration_days=bad,
+                        )
+        self.assertEqual(self.server.requests, [])
+        for good in (None, 30):
+            outcome = client.insert_rows(
+                "demo-gcp-proj",
+                "agent_analytics",
+                "agent_events",
+                [],
+                partition_expiration_days=good,
+            )
+            self.assertEqual(outcome.kind, "ok")
+        self.assertEqual(self.server.requests, [])
+
+    def test_ensure_drainer_forwards_destination_and_retention_to_detached_drainer(self) -> None:
+        spool_dir = self.root / "forward_spool"
+        cfg_30 = config.ResolvedConfig(
+            enabled=True,
+            gcp_project="ws-proj-1",
+            dataset="ws_ds",
+            table="ws_tbl",
+            spool_dir=str(spool_dir),
+            auto_create_table=False,
+            partition_expiration_days=30,
+        )
+        cfg_none = config.ResolvedConfig(
+            enabled=True,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            spool_dir=str(spool_dir),
+            auto_create_table=True,
+            partition_expiration_days=None,
+        )
+        captured: list[tuple[list[str], dict[str, str]]] = []
+
+        def _fake_popen(cmd: Any, **kwargs: Any) -> Any:
+            captured.append(([str(c) for c in cmd], dict(kwargs.get("env") or {})))
+            return mock.MagicMock()
+
+        stale = {
+            "BQAA_PROJECT_ID": "stale-proj-1",
+            "BQAA_DATASET": "stale_ds",
+            "BQAA_TABLE": "stale_tbl",
+            "BQAA_AUTO_CREATE_TABLE": "true",
+            "BQAA_PARTITION_EXPIRATION_DAYS": "7",
+        }
+        with mock.patch.dict(os.environ, stale, clear=False):
+            with mock.patch.object(drainer.subprocess, "Popen", side_effect=_fake_popen):
+                self.assertTrue(drainer.ensure_drainer(cfg_30))
+                self.assertTrue(drainer.ensure_drainer(cfg_none))
+        self.assertEqual(len(captured), 2)
+        cmd_30, env_30 = captured[0]
+        self.assertEqual(cmd_30[cmd_30.index("--partition-expiration-days") + 1], "30")
+        self.assertEqual(env_30["BQAA_PROJECT_ID"], "ws-proj-1")
+        self.assertEqual(env_30["BQAA_DATASET"], "ws_ds")
+        self.assertEqual(env_30["BQAA_TABLE"], "ws_tbl")
+        self.assertEqual(env_30["BQAA_AUTO_CREATE_TABLE"], "false")
+        self.assertEqual(env_30["BQAA_PARTITION_EXPIRATION_DAYS"], "30")
+        cmd_none, env_none = captured[1]
+        self.assertEqual(cmd_none[cmd_none.index("--partition-expiration-days") + 1], "none")
+        self.assertEqual(env_none["BQAA_PROJECT_ID"], "demo-gcp-proj")
+        self.assertEqual(env_none["BQAA_AUTO_CREATE_TABLE"], "true")
+        self.assertNotIn("BQAA_PARTITION_EXPIRATION_DAYS", env_none)
+
+        # The drainer applies a forwarded value (or a forwarded clear) over the file.
+        cfg_file = self.root / "drainer_forward_cfg" / "bqaa.json"
+        cfg_file.parent.mkdir(parents=True)
+        cfg_file.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "partition_expiration_days": 90,
+                },
+                "projects": {},
+            }),
+            encoding="utf-8",
+        )
+        common: dict[str, Any] = {
+            "config_path": str(cfg_file),
+            "http_timeout": None,
+            "max_retry_age": None,
+            "batch_size": None,
+            "max_batch_bytes": None,
+        }
+        drainer_env = {
+            "BQAA_SPOOL_DIR": str(self.root / "forward_drainer_spool"),
+            "BQAA_STATE_DIR": str(self.root / "forward_drainer_state"),
+        }
+        with mock.patch.dict(os.environ, drainer_env, clear=False):
+            os.environ.pop("BQAA_PARTITION_EXPIRATION_DAYS", None)
+            self.assertEqual(
+                drainer._load_drainer_config(partition_expiration_days=30, **common).partition_expiration_days,
+                30,
+            )
+            self.assertIsNone(
+                drainer._load_drainer_config(partition_expiration_days=None, **common).partition_expiration_days
+            )
+            self.assertEqual(drainer._load_drainer_config(**common).partition_expiration_days, 90)
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as exit_ctx:
+                drainer.main([
+                    "--dest-dir", str(self.root / "unused_dest"),
+                    "--partition-expiration-days", "30d",
+                ])
+        self.assertEqual(exit_ctx.exception.code, 2)
+        for token in ("none", "", "OFF"):
+            self.assertIsNone(drainer._parse_retention_flag(token))
+        self.assertEqual(drainer._parse_retention_flag("45"), 45)
+        with self.assertRaises(drainer.argparse.ArgumentTypeError):
+            drainer._parse_retention_flag("0")
+
+    def test_init_privacy_mode_choices_plugin_data_advisory_and_recovery_docs(self) -> None:
+        parser = bqaa_agy.build_parser()
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as exit_ctx:
+                parser.parse_args(
+                    ["init", "--workspace", str(self.workspace), "--privacy-mode", "bogus"]
+                )
+        self.assertEqual(exit_ctx.exception.code, 2)
+        for mode in ("full", "metadata_only"):
+            parsed = parser.parse_args(
+                ["init", "--workspace", str(self.workspace), "--privacy-mode", mode]
+            )
+            self.assertEqual(parsed.privacy_mode, mode)
+
+        def _run(info: dict[str, Any]) -> tuple[int, dict[str, Any], list[str]]:
+            return init_wizard.run_init_wizard(
+                workspace=self.workspace,
+                config_path=self.config_path,
+                plugin_root=_PLUGIN_ROOT,
+                gcp_project="demo-gcp-proj",
+                non_interactive=True,
+                dry_run=True,
+                skip_smoke=True,
+                env=self.base_env,
+                plugin_data_info=info,
+            )
+
+        rc, payload, lines = _run({
+            "path": "/data/a",
+            "source": "discovered_ambiguous",
+            "candidates": ["/data/a", "/data/b"],
+        })
+        self.assertEqual(rc, 0, lines)
+        self.assertTrue(payload["doctor"]["ok"])
+        advisories = [c for c in payload["doctor"]["checks"] if c["name"] == "plugin_data_discovery"]
+        self.assertEqual(len(advisories), 1)
+        self.assertTrue(advisories[0]["advisory"])
+        self.assertIn("Multiple host plugin data directories found (2)", advisories[0]["detail"])
+        self.assertTrue(any("[WARN] plugin_data_discovery" in line for line in lines), lines)
+
+        rc1, payload1, lines1 = _run({"path": "/data/a", "source": "discovered", "candidates": ["/data/a"]})
+        self.assertEqual(rc1, 0, lines1)
+        self.assertFalse(
+            any(c["name"] == "plugin_data_discovery" for c in payload1["doctor"]["checks"])
+        )
+        self.assertEqual(self.server.requests, [])
+
+        for doc in (_PLUGIN_ROOT / "skills" / "bqaa-setup" / "SKILL.md", _PLUGIN_ROOT / "README.md"):
+            with self.subTest(doc=doc.name):
+                text = doc.read_text(encoding="utf-8")
+                self.assertIn("saves the config before", text)
+                self.assertIn("check again with `doctor --live`", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

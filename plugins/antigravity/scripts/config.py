@@ -35,6 +35,7 @@ DEFAULT_DATASET = "agent_analytics"
 DEFAULT_TABLE = "agent_events"
 DEFAULT_LOCATION = "US"
 DEFAULT_HTTP_ENDPOINT = "https://bigquery.googleapis.com"
+MAX_PARTITION_EXPIRATION_DAYS = 36_500
 # Empty means "no explicit command": bigquery_rest.TokenProvider then uses its
 # built-in chain (BQAA_ACCESS_TOKEN, the ADC file refreshed in-process,
 # `gcloud auth application-default print-access-token`, then
@@ -99,6 +100,7 @@ class ResolvedConfig:
   privacy_mode: Literal["full", "metadata_only"] = "full"
   tags: dict[str, str] = field(default_factory=dict)
   auto_create_table: bool = True
+  partition_expiration_days: int | None = None
   user_id: str = ""
   record_hostname: bool = False
   access_token_command: list[str] = field(
@@ -232,6 +234,38 @@ def _parse_int(value: Any, *, minimum: int, maximum: int) -> int | None:
   except (TypeError, ValueError, OverflowError):
     return None
   return max(minimum, min(maximum, parsed))
+
+
+_UNSIGNED_INT_RE = re.compile(r"^[0-9]+$")
+
+
+def parse_partition_expiration_days(
+    value: Any, *, allow_none: bool = True
+) -> tuple[int | None, bool]:
+  """Strictly validates partition_expiration_days in 1..MAX_PARTITION_EXPIRATION_DAYS.
+
+  Returns ``(days, invalid)``. Booleans, floats, non-positive values, values
+  above ``MAX_PARTITION_EXPIRATION_DAYS``, and malformed strings are rejected.
+  """
+  if value is None:
+    return (None, False) if allow_none else (None, True)
+  if isinstance(value, bool):
+    return None, True
+  if isinstance(value, int):
+    if 1 <= value <= MAX_PARTITION_EXPIRATION_DAYS:
+      return value, False
+    return None, True
+  if isinstance(value, str):
+    stripped = value.strip()
+    if not stripped:
+      return (None, False) if allow_none else (None, True)
+    if len(stripped) > 10 or not _UNSIGNED_INT_RE.match(stripped):
+      return None, True
+    parsed = int(stripped)
+    if 1 <= parsed <= MAX_PARTITION_EXPIRATION_DAYS:
+      return parsed, False
+    return None, True
+  return None, True
 
 
 def _parse_float(value: Any, *, minimum: float, maximum: float) -> float | None:
@@ -957,6 +991,18 @@ def _apply_trusted_layer(
     if b is not None:
       cfg.auto_create_table = b
 
+  if "partition_expiration_days" in layer:
+    exp_days, exp_invalid = parse_partition_expiration_days(
+        layer.get("partition_expiration_days"), allow_none=True
+    )
+    if exp_invalid:
+      cfg.warnings.append(
+          f"Ignored partition_expiration_days in {layer_label}: expected"
+          f" integer in 1..{MAX_PARTITION_EXPIRATION_DAYS} or null"
+      )
+    else:
+      cfg.partition_expiration_days = exp_days
+
   if isinstance(layer.get("user_id"), str) and layer["user_id"].strip():
     cfg.user_id = layer["user_id"].strip()
 
@@ -1287,6 +1333,19 @@ def resolve_config(
     b = _parse_bool(env_map["BQAA_AUTO_CREATE_TABLE"])
     if b is not None:
       cfg.auto_create_table = b
+      env_applied = True
+
+  if "BQAA_PARTITION_EXPIRATION_DAYS" in env_map:
+    exp_days, exp_invalid = parse_partition_expiration_days(
+        env_map["BQAA_PARTITION_EXPIRATION_DAYS"], allow_none=True
+    )
+    if exp_invalid:
+      cfg.warnings.append(
+          "Ignored BQAA_PARTITION_EXPIRATION_DAYS: expected integer in"
+          f" 1..{MAX_PARTITION_EXPIRATION_DAYS}"
+      )
+    elif exp_days is not None:
+      cfg.partition_expiration_days = exp_days
       env_applied = True
 
   if (env_map.get("BQAA_USER_ID") or "").strip():
