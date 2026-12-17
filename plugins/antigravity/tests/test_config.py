@@ -2365,13 +2365,16 @@ class TestConfigResolution(unittest.TestCase):
 
     strict = {"base_dry_run": True, "base_privacy_mode": "metadata_only"}
     trace_on = {"trace_enabled": True}
+    ws_grant = {**trace_on, "base_workspace_override": True, "workspace_gcp_project": "ws-gcp"}
     cases = (
         ({"enabled": True}, {}, (0, 0, 0)),
         ({"enabled": True}, strict, (0, 1, 1)),
         # Explicit values ignore the floor, and a malformed dry_run still fails closed.
         ({"enabled": True, "dry_run": False, "privacy_mode": "full"}, strict, (0, 0, 0)),
-        ({"enabled": False, "dry_run": "sometimes"}, {}, (1, 1, 0)),
-        ({"enabled": False}, {"base_enabled": True}, (1, 0, 0)),
+        # An explicit opt-out outranks every rule that only inherits a disable.
+        ({"enabled": False, "dry_run": "sometimes"}, {}, (2, 1, 0)),
+        ({"enabled": False}, {"base_enabled": True}, (2, 0, 0)),
+        ({"enabled": "off"}, ws_grant, (2, 0, 0)),
         # A null dry_run and an unknown privacy_mode are ignored, so they inherit.
         ({"dry_run": None, "privacy_mode": "bogus"}, strict, (1, 1, 1)),
         ({"dry_run": None, "privacy_mode": "bogus"}, {**strict, "base_enabled": True}, (0, 1, 1)),
@@ -2385,13 +2388,30 @@ class TestConfigResolution(unittest.TestCase):
         ({"gcp_project": "rule-gcp"}, trace_on, (0, 0, 0)),
         ({"gcp_project": " "}, {**trace_on, "base_gcp_project": "demo-gcp"}, (1, 0, 0)),
         ({"gcp_project": 7}, {**trace_on, "base_gcp_project": "demo-gcp"}, (0, 0, 0)),
-        ({"enabled": False, "gcp_project": "rule-gcp"}, trace_on, (1, 0, 0)),
+        ({"enabled": False, "gcp_project": "rule-gcp"}, trace_on, (2, 0, 0)),
+        # ...or once a readable workspace config supplies one under a granted override,
+        # from the rule's own valid allow_workspace_destination_override or else the floor.
+        ({}, ws_grant, (0, 0, 0)),
+        ({"enabled": "sometimes", "gcp_project": " "}, ws_grant, (0, 0, 0)),
+        ({}, {**ws_grant, "trace_enabled": False}, (1, 0, 0)),
+        ({}, {**ws_grant, "base_workspace_override": False}, (1, 0, 0)),
+        ({}, {**ws_grant, "workspace_gcp_project": ""}, (1, 0, 0)),
+        (
+            {"allow_workspace_destination_override": True},
+            {**ws_grant, "base_workspace_override": False},
+            (0, 0, 0),
+        ),
+        ({"allow_workspace_destination_override": "off"}, ws_grant, (1, 0, 0)),
+        ({"allow_workspace_destination_override": "sometimes"}, ws_grant, (0, 0, 0)),
     )
     # Disjoint-space matches: the canonical rule wins a tie...
     real = ("real", "real", {"enabled": True, "dry_run": False}, False, True)
     lex = ("lex", "lex", {"enabled": True}, True, False)
     strict_real = ("real", "real", {"enabled": True, "dry_run": True}, False, True)
     bare_lex = ("lex", "lex", {"gcp_project": "lex-gcp"}, True, False)
+    opt_out_real = ("real", "real", {"enabled": False}, False, True)
+    strict_lex = ("lex", "lex", {"dry_run": True, "privacy_mode": "metadata_only"}, True, False)
+    project_less_lex = ("lex", "lex", {}, True, False)
     for module in (config, bqaa_agy):
       for entry, floor, expected in cases:
         with self.subTest(module=module.__name__, entry=entry, floor=floor):
@@ -2407,6 +2427,12 @@ class TestConfigResolution(unittest.TestCase):
         for floor in ({"base_enabled": True}, trace_on):
           picked = module._select_project_rule(strict_real, bare_lex, **floor)
           self.assertEqual(picked[0], "real", floor)
+        # An explicit opt-out beats a stricter-looking rule that only inherits a disable,
+        # and a rule the workspace config would complete ranks as enabled.
+        self.assertEqual(module._select_project_rule(opt_out_real, strict_lex)[0], "real")
+        self.assertEqual(module._select_project_rule(strict_real, project_less_lex)[0], "lex")
+        picked = module._select_project_rule(strict_real, project_less_lex, **ws_grant)
+        self.assertEqual(picked[0], "real")
 
   def test_disjoint_space_tiebreak_ranks_an_omitted_dry_run_by_the_inherited_value(
       self,
@@ -2477,6 +2503,220 @@ class TestConfigResolution(unittest.TestCase):
         env = {**self.base_env, **extra_env}
         for res in self._resolve_with_both(hop / "w", cfg_path, env=env):
           self.assertEqual((res.enabled, res.dry_run, res.agy_project), expected)
+
+  def test_disjoint_space_tiebreak_ranks_a_rule_the_workspace_would_complete_as_enabled(
+      self,
+  ) -> None:
+    """A lexical-only rule the workspace project would enable loses to a stricter one."""
+    base = self.root / "disjoint-workspace"
+    (base / "elsewhere" / "w").mkdir(parents=True)
+    deep = base / "p" / "l"
+    deep.mkdir(parents=True)
+    hop = deep / "s"
+    self._symlink_dir_or_skip(base / "elsewhere", hop)
+    (base / "elsewhere" / "w" / ".bqaa.json").write_text(
+        json.dumps({"gcp_project": "ws-proj"}), encoding="utf-8"
+    )
+    canonical_rule = {"enabled": True, "dry_run": True, "agy_project": "canonical-rule"}
+    bare = {"agy_project": "lexical-rule"}
+    lexical_wins = (False, False, "", "lexical-rule")
+    # (top-level grant, lexical-only rule, (enabled, dry_run, gcp_project, agy_project))
+    cases = (
+        (True, bare, (True, True, "ws-proj", "canonical-rule")),
+        # The lexical rule's own grant completes it; the canonical rule does not share it.
+        (
+            False,
+            {**bare, "allow_workspace_destination_override": True},
+            (True, True, "", "canonical-rule"),
+        ),
+        (False, bare, lexical_wins),
+        (True, {**bare, "allow_workspace_destination_override": False}, lexical_wins),
+    )
+    env = {**self.base_env, "BQAA_TRACE_ENABLED": "true"}
+    cfg_path = self.root / "disjoint_workspace.json"
+    for grant, lexical_rule, expected in cases:
+      cfg_path.write_text(
+          json.dumps({
+              "allow_workspace_destination_override": grant,
+              "defaults": {"dataset": "ds"},
+              "projects": {str(deep): lexical_rule, str(base / "elsewhere"): canonical_rule},
+          }),
+          encoding="utf-8",
+      )
+      with self.subTest(grant=grant, lexical=lexical_rule):
+        for res in self._resolve_with_both(hop / "w", cfg_path, env=env):
+          got = (res.enabled, res.dry_run, res.gcp_project, res.agy_project)
+          self.assertEqual(got, expected)
+
+  def test_a_rule_the_workspace_destination_enables_never_outranks_a_stricter_one(
+      self,
+  ) -> None:
+    """A rule the workspace project would enable ranks as enabled, never as disabled."""
+    proj = self.home / "proj"
+    proj.mkdir()
+    (proj / ".bqaa.json").write_text(json.dumps({"gcp_project": "ws-proj"}), encoding="utf-8")
+    env = {**self.base_env, "BQAA_TRACE_ENABLED": "true"}
+    allow = {"allow_workspace_destination_override": True}
+    alias_dest = {"gcp_project": "alias-proj", "dataset": "ds"}
+    # (label, guarded rule, rule that leaves enabled out, (enabled, dry_run, privacy_mode))
+    cases = (
+        ("opt_out_vs_bare", {"enabled": False}, {}, (False, False, "full")),
+        (
+            "opt_out_vs_privacy",
+            {"enabled": False},
+            {"privacy_mode": "metadata_only"},
+            (False, False, "full"),
+        ),
+        ("opt_out_vs_dry_run", {"enabled": False}, {"dry_run": True}, (False, False, "full")),
+        (
+            "dry_run_alias",
+            {"enabled": True, "dry_run": True, **alias_dest},
+            {},
+            (True, True, "full"),
+        ),
+        (
+            "privacy_alias",
+            {"enabled": True, "privacy_mode": "metadata_only", **alias_dest},
+            {},
+            (True, False, "metadata_only"),
+        ),
+    )
+    keys = ("~/proj", str(proj))
+    cfg_path = self.root / "workspace_completion.json"
+    # The override is granted at the top level, in defaults, or by the completed rule.
+    for where in ("top", "defaults", "rule"):
+      top = dict(allow) if where == "top" else {}
+      defaults = {"dataset": "ds", **(allow if where == "defaults" else {})}
+      for label, guarded, completed, want in cases:
+        guarded_rule = {**guarded, "agy_project": "guarded-rule"}
+        completed_rule = {**completed, "agy_project": "completed-rule"}
+        if where == "rule":
+          completed_rule.update(allow)
+        # The workspace project replaces the guarded rule's only under a grant it gets.
+        want_project = guarded.get("gcp_project", "") if where == "rule" else "ws-proj"
+        for guarded_key, completed_key in (keys, keys[::-1]):
+          rules = [(guarded_key, guarded_rule), (completed_key, completed_rule)]
+          for order, ordered in (("guarded_first", rules), ("completed_first", rules[::-1])):
+            cfg_path.write_text(
+                json.dumps({**top, "defaults": defaults, "projects": dict(ordered)}),
+                encoding="utf-8",
+            )
+            with self.subTest(allow=where, case=label, guarded=guarded_key, order=order):
+              for res in self._resolve_with_both(proj, cfg_path, env=env):
+                got = (res.enabled, res.dry_run, res.privacy_mode, res.gcp_project)
+                self.assertEqual(got, (*want, want_project))
+                self.assertEqual(res.agy_project, "guarded-rule")
+
+  def test_a_rule_level_workspace_override_decides_whether_the_workspace_completes_it(
+      self,
+  ) -> None:
+    """A rule's valid allow_workspace_destination_override replaces the inherited one."""
+    proj = self.home / "proj"
+    proj.mkdir()
+    (proj / ".bqaa.json").write_text(json.dumps({"gcp_project": "ws-proj"}), encoding="utf-8")
+    env = {**self.base_env, "BQAA_TRACE_ENABLED": "true"}
+    stricter = {
+        "enabled": True,
+        "dry_run": True,
+        "gcp_project": "alias-proj",
+        "dataset": "ds",
+        "agy_project": "stricter-rule",
+    }
+    # (inherited grant, the rule's own value, whether the workspace completes the rule)
+    cases = (
+        (True, False, False),
+        (True, "off", False),
+        (True, "sometimes", True),
+        (True, None, True),
+        (False, "sometimes", False),
+        (False, True, True),
+        (False, "on", True),
+    )
+    keys = ("~/proj", str(proj))
+    cfg_path = self.root / "rule_override.json"
+    for inherited, own, completes in cases:
+      bare = {"agy_project": "bare-rule", "allow_workspace_destination_override": own}
+      for bare_key, stricter_key in (keys, keys[::-1]):
+        cfg_path.write_text(
+            json.dumps({
+                "allow_workspace_destination_override": inherited,
+                "defaults": {"dataset": "ds"},
+                "projects": {bare_key: bare, stricter_key: stricter},
+            }),
+            encoding="utf-8",
+        )
+        # A completed rule is enabled, so the stricter alias outranks it; one the
+        # workspace cannot complete stays disabled and outranks the alias.
+        want = (True, True, "stricter-rule") if completes else (False, False, "bare-rule")
+        with self.subTest(inherited=inherited, own=own, bare_key=bare_key):
+          for res in self._resolve_with_both(proj, cfg_path, env=env):
+            self.assertEqual((res.enabled, res.dry_run, res.agy_project), want)
+
+  def test_an_unusable_workspace_config_never_completes_a_rule(self) -> None:
+    """A refused, unreadable, or project-less workspace file never ranks a rule as enabled."""
+    env = {**self.base_env, "BQAA_TRACE_ENABLED": "true"}
+    stricter = {
+        "enabled": True,
+        "dry_run": True,
+        "gcp_project": "alias-proj",
+        "dataset": "ds",
+        "agy_project": "stricter-rule",
+    }
+    outside = self.root / "outside.json"
+    valid = json.dumps({"gcp_project": "ws-proj"})
+    outside.write_text(valid, encoding="utf-8")
+    # (label, {relative path: text, None for a directory, or a Path to link to}, fails closed)
+    variants: tuple[tuple[str, dict[str, Any], bool], ...] = (
+        ("malformed", {".bqaa.json": '{"gcp_project": "ws-proj"'}, True),
+        ("non_object", {".bqaa.json": '["ws-proj"]'}, True),
+        ("directory", {".bqaa.json": None}, True),
+        ("symlink", {".bqaa.json": outside}, True),
+        ("first_candidate_refused", {".agents/bqaa.json": "{", ".bqaa.json": valid}, True),
+        (
+            "first_candidate_without_project",
+            {".agents/bqaa.json": "{}", ".bqaa.json": valid},
+            False,
+        ),
+        ("blank_project", {".bqaa.json": json.dumps({"gcp_project": " "})}, False),
+        ("non_string_project", {".bqaa.json": json.dumps({"gcp_project": 7})}, False),
+    )
+    for label, files, fails_closed in variants:
+      with self.subTest(variant=label):
+        proj = self.home / f"proj-{label}"
+        proj.mkdir()
+        for rel, content in files.items():
+          path = proj / rel
+          path.parent.mkdir(parents=True, exist_ok=True)
+          if content is None:
+            path.mkdir()
+          elif isinstance(content, Path):
+            try:
+              os.symlink(content, path)
+            except OSError as exc:
+              if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+                raise
+              self.skipTest(f"symlink privilege unavailable: {exc}")
+          else:
+            path.write_text(content, encoding="utf-8")
+        cfg_path = self.root / f"unusable-{label}.json"
+        cfg_path.write_text(
+            json.dumps({
+                "allow_workspace_destination_override": True,
+                "defaults": {"dataset": "ds"},
+                "projects": {
+                    f"~/proj-{label}": stricter,
+                    str(proj): {"agy_project": "bare-rule"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        # Without a usable workspace project the bare rule stays disabled and wins.
+        if fails_closed:
+          want = (False, True, "metadata_only", "bare-rule")
+        else:
+          want = (False, False, "full", "bare-rule")
+        for res in self._resolve_with_both(proj, cfg_path, env=env):
+          self.assertEqual((res.enabled, res.dry_run, res.privacy_mode, res.agy_project), want)
 
   def test_project_key_with_an_unknown_tilde_user_is_skipped(self) -> None:
     """A `~user` key that cannot be expanded names no directory, so it never matches."""

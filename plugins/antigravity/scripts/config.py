@@ -901,29 +901,44 @@ def _rule_restrictiveness(
     base_privacy_mode: str = "full",
     base_gcp_project: str = "",
     trace_enabled: bool = False,
+    base_workspace_override: bool = False,
+    workspace_gcp_project: str = "",
 ) -> tuple[int, int, int]:
   """Returns the fail-closed rank used for tied or disjoint-space rule conflicts.
 
   A rule is ranked by what it resolves to on top of the built-in values, the
-  defaults, and the environment variables (the ``base_*`` arguments). A rule
-  that sets no usable enabled, dry_run, or privacy_mode inherits the base value,
-  and BQAA_TRACE_ENABLED=true (``trace_enabled``) enables a rule that leaves
-  enabled out once the rule or ``base_gcp_project`` names a project (the dataset
-  always has a value). Workspace-local config and the kill switch apply to
-  whichever rule wins, so they do not change the rank.
+  defaults, and the environment variables (the ``base_*`` arguments); a higher
+  rank is more restrictive. An explicit enabled=false ranks above every other
+  rule, since nothing applied after a rule turns that back on. A rule that sets
+  no usable enabled, dry_run, or privacy_mode inherits the base value, and
+  BQAA_TRACE_ENABLED=true (``trace_enabled``) enables a rule that leaves enabled
+  out once it has a project (the dataset always has a value): its own, else
+  ``base_gcp_project``, else ``workspace_gcp_project``, the project of a
+  readable workspace-local config, when the rule's own valid
+  allow_workspace_destination_override, else ``base_workspace_override``, lets
+  the workspace config set it. A workspace config that fails closed supplies no
+  project. The workspace-local opt-out, dry_run, and privacy_mode and the kill
+  switch only tighten whichever rule wins, so they do not change the rank.
   """
   en = _parse_bool(entry.get("enabled"))
   if en is None:
     rule_project = entry.get("gcp_project")
     project = rule_project.strip() if isinstance(rule_project, str) else base_gcp_project
-    en = bool(base_enabled) or (bool(trace_enabled) and bool(project))
+    override = _parse_bool(entry.get("allow_workspace_destination_override"))
+    if override is None:
+      override = bool(base_workspace_override)
+    if not project and override:
+      project = workspace_gcp_project.strip()
+    enabled_rank = 0 if base_enabled or (trace_enabled and project) else 1
+  else:
+    enabled_rank = 0 if en else 2
   dr_val, dr_mal = _parse_dry_run(entry.get("dry_run"))
   dry_run = bool(base_dry_run) if dr_val is None and not dr_mal else dr_val is True
   pm = _parse_privacy_mode(entry.get("privacy_mode"))
   if pm is None:
     pm = base_privacy_mode
   return (
-      0 if en else 1,
+      enabled_rank,
       1 if dry_run else 0,
       1 if pm == "metadata_only" else 0,
   )
@@ -938,6 +953,8 @@ def _select_project_rule(
     base_privacy_mode: str = "full",
     base_gcp_project: str = "",
     trace_enabled: bool = False,
+    base_workspace_override: bool = False,
+    workspace_gcp_project: str = "",
 ) -> tuple[str, str, dict[str, Any]] | None:
   """Selects the winning project rule using same-space comparison + fail-closed disjoint tiebreak."""
   if best_real is None and best_lex is None:
@@ -963,6 +980,8 @@ def _select_project_rule(
         base_privacy_mode=base_privacy_mode,
         base_gcp_project=base_gcp_project,
         trace_enabled=trace_enabled,
+        base_workspace_override=base_workspace_override,
+        workspace_gcp_project=workspace_gcp_project,
     )
 
   if rank(best_lex[2]) > rank(best_real[2]):
@@ -979,6 +998,8 @@ def _match_project_rule(
     base_dry_run: bool = False,
     base_privacy_mode: str = "full",
     base_gcp_project: str = "",
+    base_workspace_override: bool = False,
+    workspace_gcp_project: str = "",
 ) -> tuple[str, dict[str, Any]] | None:
   """Returns the (key, rule) of the most specific matching project rule.
 
@@ -989,9 +1010,12 @@ def _match_project_rule(
   dry_run, or privacy_mode out is ranked by the value it inherits: the
   ``base_*`` arguments are the values resolved from the built-in values,
   defaults, and environment variables before any project rule applies
-  (``base_enabled`` ignores BQAA_TRACE_ENABLED). BQAA_TRACE_ENABLED=true in
-  ``env`` enables a rule that leaves enabled out once the rule or
-  ``base_gcp_project`` names a project.
+  (``base_enabled`` ignores BQAA_TRACE_ENABLED, and ``base_workspace_override``
+  is the resolved allow_workspace_destination_override). BQAA_TRACE_ENABLED=true
+  in ``env`` enables a rule that leaves enabled out once the rule, its base, or
+  the workspace-local config names a project; ``workspace_gcp_project`` is the
+  project a readable workspace-local config would supply (see
+  ``_rule_restrictiveness``).
   Remaining ties prefer a rule that matched in both spaces (then, in canonical
   space, the deeper lexical spelling), then the normalized spelling, then the
   first key in sorted order, so the result never depends on dict insertion order.
@@ -1029,6 +1053,8 @@ def _match_project_rule(
         base_privacy_mode=base_privacy_mode,
         base_gcp_project=base_gcp_project,
         trace_enabled=trace_enabled,
+        base_workspace_override=base_workspace_override,
+        workspace_gcp_project=workspace_gcp_project,
     )
     normalized_spelling = int(raw_prefix == prefix_norm)
     if matched_real:
@@ -1065,6 +1091,8 @@ def _match_project_rule(
       base_privacy_mode=base_privacy_mode,
       base_gcp_project=base_gcp_project,
       trace_enabled=trace_enabled,
+      base_workspace_override=base_workspace_override,
+      workspace_gcp_project=workspace_gcp_project,
   )
   if winner is not None:
     return winner[0], winner[2]
@@ -1315,6 +1343,38 @@ def _workspace_candidate_present(candidate_path: Path, ws_root: Path) -> bool:
     return True
 
 
+def _read_workspace_config(
+    primary_workspace: str, env: Mapping[str, str]
+) -> tuple[str, dict[str, Any] | None, str | None] | None:
+  """Reads the first present workspace-local config file in candidate order.
+
+  Returns None when no candidate is present, else ``(relative candidate, JSON
+  object, warning)``, where the object is None when the file is refused or
+  cannot be read safely as a JSON object (the workspace layer then fails
+  closed).
+  """
+  ws_root = _expand_path(primary_workspace, env)
+  for rel_candidate in WORKSPACE_CONFIG_CANDIDATES:
+    candidate_path = ws_root / rel_candidate
+    if _workspace_candidate_present(candidate_path, ws_root):
+      ws_cfg, ws_warn = _read_json_dict(
+          candidate_path,
+          reject_symlink=True,
+          workspace_root=ws_root,
+          disable_on_error=True,
+      )
+      return rel_candidate, ws_cfg, ws_warn
+  return None
+
+
+def _workspace_gcp_project(ws_cfg: Mapping[str, Any] | None) -> str:
+  """Returns the non-blank gcp_project a workspace-local config sets, else ""."""
+  if not isinstance(ws_cfg, Mapping):
+    return ""
+  value = ws_cfg.get("gcp_project")
+  return value.strip() if isinstance(value, str) else ""
+
+
 def resolve_config(
     workspace_paths: list[str] | None = None,
     cwd: str | None = None,
@@ -1550,6 +1610,13 @@ def resolve_config(
   if env_applied:
     cfg.source_chain.append("env")
 
+  # Layer 2 is read once, here, because the project a readable workspace config
+  # supplies can enable a project rule that leaves enabled out, and so decides how
+  # tied rules rank. It is applied below, after the project rule.
+  workspace_found = (
+      _read_workspace_config(primary_workspace, env_map) if primary_workspace else None
+  )
+
   # Layer 3: Global config "projects" longest matching prefix. Rules that tie are
   # ranked by what they resolve to on top of the layers applied so far.
   projects_section = global_cfg.get("projects")
@@ -1562,6 +1629,10 @@ def resolve_config(
         base_dry_run=cfg.dry_run,
         base_privacy_mode=cfg.privacy_mode,
         base_gcp_project=cfg.gcp_project,
+        base_workspace_override=cfg.allow_workspace_destination_override,
+        workspace_gcp_project=_workspace_gcp_project(
+            workspace_found[1] if workspace_found is not None else None
+        ),
     )
     if matched is not None:
       matched_prefix, proj_cfg = matched
@@ -1577,39 +1648,29 @@ def resolve_config(
       cfg.enabled = True
 
   # Layer 2: Workspace-local config (first existing file in strict order).
-  if primary_workspace:
-    ws_root = _expand_path(primary_workspace, env_map)
-    for rel_candidate in WORKSPACE_CONFIG_CANDIDATES:
-      candidate_path = ws_root / rel_candidate
-      if _workspace_candidate_present(candidate_path, ws_root):
-        ws_cfg, ws_warn = _read_json_dict(
-            candidate_path,
-            reject_symlink=True,
-            workspace_root=ws_root,
-            disable_on_error=True,
-        )
-        if ws_warn:
-          cfg.warnings.append(ws_warn)
-        if ws_cfg is not None:
-          _apply_workspace_layer(
-              cfg,
-              ws_cfg,
-              env_trace_true=env_trace_true,
-              enabled_overridden_by_project=enabled_overridden_by_project,
-          )
-          cfg.source_chain.append(f"workspace:{rel_candidate}")
-        else:
-          # Fail closed when an existing workspace policy cannot be read safely
-          # so an opted-out or restricted workspace never reverts to full capture.
-          cfg.enabled = False
-          cfg.privacy_mode = "metadata_only"
-          cfg.dry_run = True
-          cfg.warnings.append(
-              "Disabled telemetry for workspace: unreadable or refused workspace"
-              f" config {rel_candidate}"
-          )
-          cfg.source_chain.append(f"workspace:{rel_candidate}:disabled")
-        break
+  if workspace_found is not None:
+    rel_candidate, ws_cfg, ws_warn = workspace_found
+    if ws_warn:
+      cfg.warnings.append(ws_warn)
+    if ws_cfg is not None:
+      _apply_workspace_layer(
+          cfg,
+          ws_cfg,
+          env_trace_true=env_trace_true,
+          enabled_overridden_by_project=enabled_overridden_by_project,
+      )
+      cfg.source_chain.append(f"workspace:{rel_candidate}")
+    else:
+      # Fail closed when an existing workspace policy cannot be read safely
+      # so an opted-out or restricted workspace never reverts to full capture.
+      cfg.enabled = False
+      cfg.privacy_mode = "metadata_only"
+      cfg.dry_run = True
+      cfg.warnings.append(
+          "Disabled telemetry for workspace: unreadable or refused workspace"
+          f" config {rel_candidate}"
+      )
+      cfg.source_chain.append(f"workspace:{rel_candidate}:disabled")
 
   # Layer 1: Emergency kill switch unconditionally disables telemetry.
   if env_kill_switch:

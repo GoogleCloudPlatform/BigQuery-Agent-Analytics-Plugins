@@ -3972,38 +3972,215 @@ class TestInitWizard(unittest.TestCase):
         prefix = "global:project:"
         for label, defaults, extra_env in floors:
             env = {**self.base_env, **extra_env}
-            floor = init_wizard._project_rule_floor({"defaults": defaults}, env)
+            floors_by_via = {
+                via: init_wizard._project_rule_floor({"defaults": defaults}, env, workspace=via)
+                for via in (self.workspace, link)
+            }
             for canonical_rule in rules:
                 for link_rule in rules:
                     projects = {str(self.workspace): canonical_rule, str(link): link_rule}
                     data = {"defaults": defaults, "projects": projects}
-                    for via in (self.workspace, link):
-                        resolved = config.resolve_config(
-                            workspace_paths=[str(via)],
-                            env=env,
-                            config_path=os.devnull,
-                            global_config=data,
-                        )
-                        applied = [
-                            step[len(prefix):]
-                            for step in resolved.source_chain
-                            if step.startswith(prefix)
-                        ]
-                        _key, _relation, matched_key, _entry = (
-                            init_wizard._resolve_project_target(
-                                projects,
-                                via,
-                                env,
-                                base_enabled=floor.enabled,
-                                base_dry_run=floor.dry_run,
-                                base_privacy_mode=floor.privacy_mode,
-                                base_gcp_project=floor.gcp_project,
-                            )
-                        )
+                    for via, floor in floors_by_via.items():
                         with self.subTest(
                             floor=label, canonical=canonical_rule, link=link_rule, via=str(via)
                         ):
-                            self.assertEqual([matched_key], applied)
+                            self._assert_target_is_applied_rule(data, via, env, floor)
+
+    def _assert_target_is_applied_rule(
+        self, data: dict[str, Any], via: Path, env: dict[str, str], floor: Any
+    ) -> None:
+        """init's target rule for ``via`` is the rule resolve_config applies to it."""
+        prefix = "global:project:"
+        resolved = config.resolve_config(
+            workspace_paths=[str(via)],
+            env=env,
+            config_path=os.devnull,
+            global_config=data,
+        )
+        applied = [step[len(prefix):] for step in resolved.source_chain if step.startswith(prefix)]
+        _key, _relation, matched_key, _entry = init_wizard._resolve_project_target(
+            data["projects"],
+            via,
+            env,
+            base_enabled=floor.enabled,
+            base_dry_run=floor.dry_run,
+            base_privacy_mode=floor.privacy_mode,
+            base_gcp_project=floor.gcp_project,
+            base_workspace_override=floor.workspace_override,
+            workspace_gcp_project=floor.workspace_gcp_project,
+        )
+        self.assertEqual([matched_key], applied)
+
+    def test_project_rule_target_matches_resolve_config_when_the_workspace_supplies_a_project(
+        self,
+    ) -> None:
+        """init targets the rule the hooks apply when the workspace config can complete one."""
+        ws = self.home / "proj"
+        ws.mkdir()
+        env = {**self.base_env, "BQAA_TRACE_ENABLED": "true"}
+        allow = {"allow_workspace_destination_override": True}
+        # (label, top-level keys, defaults) for each place the override can be granted.
+        grants = (
+            ("none", {}, {"dataset": "defaults_ds"}),
+            ("top", allow, {"dataset": "defaults_ds"}),
+            ("defaults", {}, {**allow, "dataset": "defaults_ds"}),
+        )
+        rules = (
+            {},
+            {"enabled": False},
+            {"enabled": "sometimes"},
+            {"privacy_mode": "metadata_only"},
+            {"enabled": True, "dry_run": True, "gcp_project": "alias-proj-1"},
+            {"allow_workspace_destination_override": True},
+            {"allow_workspace_destination_override": False},
+            {"allow_workspace_destination_override": "sometimes"},
+        )
+        workspace_files = (
+            ("absent", None),
+            ("project", json.dumps({"gcp_project": "ws-proj-1"})),
+            ("blank_project", json.dumps({"gcp_project": " "})),
+            ("malformed", '{"gcp_project": "ws-proj-1"'),
+        )
+        ws_file = ws / ".bqaa.json"
+        for file_label, content in workspace_files:
+            if content is None:
+                if ws_file.exists():
+                    ws_file.unlink()
+            else:
+                ws_file.write_text(content, encoding="utf-8")
+            for grant_label, top, defaults in grants:
+                base = {**top, "defaults": defaults}
+                floor = init_wizard._project_rule_floor(base, env, workspace=ws)
+                for tilde_rule in rules:
+                    for abs_rule in rules:
+                        data = {**base, "projects": {"~/proj": tilde_rule, str(ws): abs_rule}}
+                        with self.subTest(
+                            file=file_label, grant=grant_label, tilde=tilde_rule, abs=abs_rule
+                        ):
+                            self._assert_target_is_applied_rule(data, ws, env, floor)
+
+    def test_project_rule_floor_reads_defaults_and_the_workspace_as_the_hooks_do(self) -> None:
+        """The floor ignores a defaults value that is not a dict, as both resolvers do."""
+        ws = self.home / "proj"
+        ws.mkdir()
+        strict = {"dry_run": True, "privacy_mode": "metadata_only"}
+        projects = {
+            "~/proj": {"enabled": True, "gcp_project": "alias-proj-1", "agy_project": "alias"},
+            str(ws): {"enabled": True, "gcp_project": "abs-proj-1", "dry_run": False},
+        }
+        for defaults, want_key in ((strict, "~/proj"), (types.MappingProxyType(strict), str(ws))):
+            data: dict[str, Any] = {"version": 1, "defaults": defaults, "projects": projects}
+            with self.subTest(defaults=type(defaults).__name__):
+                # init updates the key the hooks apply: the alias inherits dry_run=true
+                # from a dict, but a defaults value of any other type is ignored.
+                resolved = config.resolve_config(
+                    workspace_paths=[str(ws)],
+                    env=self.base_env,
+                    config_path=os.devnull,
+                    global_config=data,
+                )
+                self.assertIn(f"global:project:{want_key}", resolved.source_chain)
+                _scope, write_key, _section = init_wizard._merge_config_entry(
+                    copy.copy(data),
+                    workspace=ws,
+                    is_global=False,
+                    gcp_project="init-proj-1",
+                    dataset="init_ds",
+                    table="agent_events",
+                    agy_project="proj",
+                    privacy_mode=None,
+                    partition_expiration_days=None,
+                    env=self.base_env,
+                )
+                self.assertEqual(write_key, want_key)
+        proxy_floor = init_wizard._project_rule_floor(
+            {"defaults": types.MappingProxyType(strict)}, self.base_env, workspace=ws
+        )
+        self.assertEqual(
+            proxy_floor, init_wizard._project_rule_floor({}, self.base_env, workspace=ws)
+        )
+        dict_floor = init_wizard._project_rule_floor(
+            {"defaults": strict}, self.base_env, workspace=ws
+        )
+        self.assertEqual((dict_floor.dry_run, dict_floor.privacy_mode), (True, "metadata_only"))
+        # The workspace project counts only from a readable workspace config, and the
+        # override from the top level or defaults, as resolve_config grants it.
+        (ws / ".bqaa.json").write_text(json.dumps({"gcp_project": "ws-proj-1"}), encoding="utf-8")
+        for granting in (
+            {"allow_workspace_destination_override": True},
+            {"defaults": {"allow_workspace_destination_override": "on"}},
+        ):
+            floor = init_wizard._project_rule_floor(granting, self.base_env, workspace=ws)
+            got = (floor.workspace_override, floor.workspace_gcp_project)
+            self.assertEqual(got, (True, "ws-proj-1"), granting)
+        (ws / ".bqaa.json").write_text("[]", encoding="utf-8")
+        floor = init_wizard._project_rule_floor({}, self.base_env, workspace=ws)
+        self.assertEqual((floor.workspace_override, floor.workspace_gcp_project), (False, ""))
+
+    def test_init_updates_the_stricter_alias_a_workspace_completed_key_cannot_outrank(
+        self,
+    ) -> None:
+        """init updates the key the hooks apply when the workspace project enables another."""
+        ws = self.home / "proj"
+        ws.mkdir()
+        (ws / ".bqaa.json").write_text(json.dumps({"gcp_project": "ws-proj-1"}), encoding="utf-8")
+        alias_entry = {
+            "enabled": True,
+            "privacy_mode": "metadata_only",
+            "gcp_project": "alias-proj-1",
+            "dataset": "alias_ds",
+            "partition_expiration_days": 30,
+        }
+        # The workspace project enables the key that leaves enabled out under its own
+        # grant, so it ranks as enabled and the metadata_only alias stays applied. Its
+        # own retention must not be carried into the alias init updates.
+        bare_entry = {"allow_workspace_destination_override": True, "partition_expiration_days": 7}
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {"dataset": "defaults_ds"},
+                "projects": {"~/proj": alias_entry, str(ws): bare_entry},
+            }),
+            encoding="utf-8",
+        )
+        env = {**self.base_env, "BQAA_TRACE_ENABLED": "true"}
+        resolved = config.resolve_config(
+            workspace_paths=[str(ws)], env=env, config_path=str(self.config_path)
+        )
+        self.assertEqual(
+            (resolved.enabled, resolved.privacy_mode, resolved.gcp_project),
+            (True, "metadata_only", "alias-proj-1"),
+        )
+        original = self.config_path.read_bytes()
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                rc, payload, lines = init_wizard.run_init_wizard(
+                    workspace=ws,
+                    config_path=self.config_path,
+                    plugin_root=_PLUGIN_ROOT,
+                    dataset="init_ds",
+                    non_interactive=True,
+                    skip_doctor=True,
+                    skip_smoke=True,
+                    dry_run=dry_run,
+                    env=env,
+                )
+                self.assertEqual(rc, 0, lines)
+                effective = payload["effective"]
+                self.assertIs(effective["enabled"], True)
+                self.assertEqual(effective["privacy_mode"], "metadata_only")
+                self.assertEqual(effective["gcp_project"], "alias-proj-1")
+                self.assertEqual(effective["dataset"], "init_ds")
+                self.assertEqual(effective["partition_expiration_days"], 30)
+                if dry_run:
+                    self.assertEqual(self.config_path.read_bytes(), original)
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))["projects"]
+        self.assertEqual(set(saved), {"~/proj", str(ws)})
+        self.assertEqual(saved[str(ws)], bare_entry)
+        self.assertEqual(saved["~/proj"]["dataset"], "init_ds")
+        self.assertEqual(saved["~/proj"]["privacy_mode"], "metadata_only")
+        self.assertEqual(saved["~/proj"]["partition_expiration_days"], 30)
 
     def test_merge_config_entry_leaves_data_unchanged_when_entry_would_be_shadowed(self) -> None:
         data: dict[str, Any] = {

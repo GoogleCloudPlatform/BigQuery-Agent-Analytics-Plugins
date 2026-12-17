@@ -868,29 +868,44 @@ def _rule_restrictiveness(
     base_privacy_mode: str = "full",
     base_gcp_project: str = "",
     trace_enabled: bool = False,
+    base_workspace_override: bool = False,
+    workspace_gcp_project: str = "",
 ) -> tuple[int, int, int]:
     """Returns the fail-closed rank used for tied or disjoint-space rule conflicts.
 
     A rule is ranked by what it resolves to on top of the built-in values, the
-    defaults, and the environment variables (the ``base_*`` arguments). A rule
-    that sets no usable enabled, dry_run, or privacy_mode inherits the base value,
-    and BQAA_TRACE_ENABLED=true (``trace_enabled``) enables a rule that leaves
-    enabled out once the rule or ``base_gcp_project`` names a project (the dataset
-    always has a value). Workspace-local config and the kill switch apply to
-    whichever rule wins, so they do not change the rank.
+    defaults, and the environment variables (the ``base_*`` arguments); a higher
+    rank is more restrictive. An explicit enabled=false ranks above every other
+    rule, since nothing applied after a rule turns that back on. A rule that sets
+    no usable enabled, dry_run, or privacy_mode inherits the base value, and
+    BQAA_TRACE_ENABLED=true (``trace_enabled``) enables a rule that leaves enabled
+    out once it has a project (the dataset always has a value): its own, else
+    ``base_gcp_project``, else ``workspace_gcp_project``, the project of a
+    readable workspace-local config, when the rule's own valid
+    allow_workspace_destination_override, else ``base_workspace_override``, lets
+    the workspace config set it. A workspace config that fails closed supplies no
+    project. The workspace-local opt-out, dry_run, and privacy_mode and the kill
+    switch only tighten whichever rule wins, so they do not change the rank.
     """
     en = _parse_bool(entry.get("enabled"))
     if en is None:
         rule_project = entry.get("gcp_project")
         project = rule_project.strip() if isinstance(rule_project, str) else base_gcp_project
-        en = bool(base_enabled) or (bool(trace_enabled) and bool(project))
+        override = _parse_bool(entry.get("allow_workspace_destination_override"))
+        if override is None:
+            override = bool(base_workspace_override)
+        if not project and override:
+            project = workspace_gcp_project.strip()
+        enabled_rank = 0 if base_enabled or (trace_enabled and project) else 1
+    else:
+        enabled_rank = 0 if en else 2
     dr_val, dr_mal = _parse_dry_run(entry.get("dry_run"))
     dry_run = bool(base_dry_run) if dr_val is None and not dr_mal else dr_val is True
     pm = _parse_privacy_mode(entry.get("privacy_mode"))
     if pm is None:
         pm = base_privacy_mode
     return (
-        0 if en else 1,
+        enabled_rank,
         1 if dry_run else 0,
         1 if pm == "metadata_only" else 0,
     )
@@ -905,6 +920,8 @@ def _select_project_rule(
     base_privacy_mode: str = "full",
     base_gcp_project: str = "",
     trace_enabled: bool = False,
+    base_workspace_override: bool = False,
+    workspace_gcp_project: str = "",
 ) -> tuple[str, str, dict[str, Any]] | None:
     """Selects the winning project rule using same-space comparison + fail-closed disjoint tiebreak."""
     if best_real is None and best_lex is None:
@@ -927,6 +944,8 @@ def _select_project_rule(
             base_privacy_mode=base_privacy_mode,
             base_gcp_project=base_gcp_project,
             trace_enabled=trace_enabled,
+            base_workspace_override=base_workspace_override,
+            workspace_gcp_project=workspace_gcp_project,
         )
 
     if rank(best_lex[2]) > rank(best_real[2]):
@@ -1240,10 +1259,35 @@ def _resolve_config(
     # so a full tie never depends on dict insertion order. Rules that tie are ranked
     # by what they resolve to on top of the defaults and environment applied above,
     # where BQAA_TRACE_ENABLED=true enables a rule that leaves enabled out and names
-    # a project (directly or through what it inherits).
+    # a project (directly, through what it inherits, or through the workspace-local
+    # config when the workspace destination override applies to it).
     trace_env = _truthy(active_env.get("BQAA_TRACE_ENABLED"))
     # Expand `~` in the workspace as config.py does (`projects` passes keys as is).
     ws_path = Path(_expand_user_path(str(workspace), active_env))
+    # Workspace-local config: the first present candidate wins. As in config.py, it
+    # is read once, before the project rules are ranked, and one that cannot be read
+    # safely as a JSON object (reached through a symlink/junction below the
+    # workspace root, non-regular, unreadable, or malformed) is kept as None so it
+    # fails closed below and never supplies a project to the ranking.
+    ws_found: tuple[Path, dict[str, Any] | None] | None = None
+    for rel_cand in _WORKSPACE_LOCAL_CANDIDATES:
+        if not _workspace_candidate_present(ws_path, rel_cand):
+            continue
+        parsed: Any = None
+        try:
+            _refuse_workspace_symlinks(ws_path, rel_cand)
+            raw = _read_workspace_local_bytes(ws_path, rel_cand)
+            if raw is not None:
+                parsed = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError, RecursionError):
+            pass
+        ws_found = (rel_cand, parsed if isinstance(parsed, dict) else None)
+        break
+    ws_project = ""
+    if ws_found is not None and ws_found[1] is not None:
+        ws_project_raw = ws_found[1].get("gcp_project")
+        if isinstance(ws_project_raw, str):
+            ws_project = ws_project_raw.strip()
     ws_norm = os.path.normpath(os.path.abspath(str(ws_path)))
     ws_real = os.path.normpath(os.path.realpath(ws_norm))
     best_real: tuple[str, str, dict[str, Any], bool, bool] | None = None
@@ -1275,6 +1319,8 @@ def _resolve_config(
             base_privacy_mode=cfg.privacy_mode,
             base_gcp_project=cfg.gcp_project,
             trace_enabled=trace_env is True,
+            base_workspace_override=cfg.allow_workspace_destination_override,
+            workspace_gcp_project=ws_project,
         )
         normalized_spelling = int(raw_prefix == prefix_norm)
         if matched_real:
@@ -1311,6 +1357,8 @@ def _resolve_config(
         base_privacy_mode=cfg.privacy_mode,
         base_gcp_project=cfg.gcp_project,
         trace_enabled=trace_env is True,
+        base_workspace_override=cfg.allow_workspace_destination_override,
+        workspace_gcp_project=ws_project,
     )
     best_prefix = winner[1] if winner is not None else ""
     best_rule: Mapping[str, Any] | None = winner[2] if winner is not None else None
@@ -1331,25 +1379,15 @@ def _resolve_config(
         cfg.enabled = True
         cfg.source_chain.append("env:BQAA_TRACE_ENABLED")
 
-    # Workspace-local config: the first present candidate wins. As in
-    # config.py, one that cannot be read safely as a JSON object (reached through
-    # a symlink/junction below the workspace root, non-regular, unreadable, or
-    # malformed) fails closed (disabled, metadata_only, dry_run=True).
-    for rel_cand in _WORKSPACE_LOCAL_CANDIDATES:
-        if not _workspace_candidate_present(ws_path, rel_cand):
-            continue
+    # Workspace-local config read above: a readable one applies under its guards,
+    # and one that cannot be read safely fails closed (disabled, metadata_only,
+    # dry_run=True).
+    if ws_found is not None:
+        rel_cand, ws_layer = ws_found
         cand = ws_path / rel_cand
-        parsed: Any = None
-        try:
-            _refuse_workspace_symlinks(ws_path, rel_cand)
-            raw = _read_workspace_local_bytes(ws_path, rel_cand)
-            if raw is not None:
-                parsed = json.loads(raw.decode("utf-8"))
-        except (OSError, ValueError, RecursionError):
-            pass
-        if isinstance(parsed, dict):
+        if ws_layer is not None:
             _apply_layer(
-                parsed,
+                ws_layer,
                 f"workspace:{cand}",
                 workspace_local=True,
                 env_trace_true=(trace_env is True),
@@ -1364,7 +1402,6 @@ def _resolve_config(
                 f"{rel_cand}"
             )
             cfg.source_chain.append(f"workspace:{cand}:disabled")
-        break
 
     # Trace emergency kill switch
     if trace_env is False:

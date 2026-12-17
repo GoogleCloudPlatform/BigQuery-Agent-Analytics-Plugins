@@ -187,15 +187,20 @@ precedence (highest priority first):
    `/work/app` never matches `/work/app2`. Prefixes match both as written and
    after resolving symlinks. Keys that name the same directory (for example
    `~/proj` and `/home/me/proj`, or a symlink and its target) are equally
-   specific, so the more restrictive rule wins (`enabled: false`, then
-   `dry_run`, then `metadata_only`) and an alias can never override an opt-out.
-   A rule that leaves `enabled`, `dry_run`, or `privacy_mode` out is ranked by
-   the value it inherits from environment variables, `"defaults"`, or the
-   built-in defaults (`enabled: false`), and with `BQAA_TRACE_ENABLED=true` a
-   rule that leaves `enabled` out ranks as enabled once it or what it inherits
-   sets `gcp_project`. A key whose `~user` cannot be expanded (an unknown
-   account, or on Windows any account other than `USERNAME` or `USER`) matches
-   nothing, and `bqaa_agy.py projects` lists it under `warnings`.
+   specific, so the more restrictive rule wins (an explicit `enabled: false`,
+   then a rule that leaves `enabled` out and stays disabled, then `dry_run`,
+   then `metadata_only`) and an alias can never override an opt-out. A rule
+   that leaves `enabled`, `dry_run`, or `privacy_mode` out is ranked by the
+   value it inherits from environment variables, `"defaults"`, or the built-in
+   defaults (`enabled: false`). With `BQAA_TRACE_ENABLED=true`, a rule that
+   leaves `enabled` out ranks as enabled once it has a `gcp_project`: its own,
+   an inherited one, or the one the workspace-local config sets when
+   `allow_workspace_destination_override` (the rule's own valid value, else the
+   top-level or `"defaults"` one) lets it. Only the first workspace-local file
+   present counts, and one that is refused or cannot be read supplies no
+   project. A key whose `~user` cannot be expanded (an unknown account, or on
+   Windows any account other than `USERNAME` or `USER`) matches nothing, and
+   `bqaa_agy.py projects` lists it under `warnings`.
    Project-scope `bqaa_agy.py enable` and `disable` update every key that names
    the workspace in place (`project_key`, then `aliases_updated`) and add the
    workspace path as a new key only when no such key exists. They also copy

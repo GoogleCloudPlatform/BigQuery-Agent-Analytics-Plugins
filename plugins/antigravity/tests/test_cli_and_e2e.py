@@ -830,6 +830,58 @@ class CliAndE2ETests(unittest.TestCase):
                             ):
                                 self.assertEqual(status_of(via, extra_env, fallback), want)
 
+    def test_status_keeps_an_opt_out_or_stricter_alias_the_workspace_project_would_bypass(
+        self,
+    ) -> None:
+        """A key the workspace project would enable never outranks an opt-out or stricter key."""
+        import bqaa_agy  # noqa: PLC0415
+
+        ws = self.home / "proj"
+        ws.mkdir()
+        (ws / ".bqaa.json").write_text(json.dumps({"gcp_project": "ws-proj"}), encoding="utf-8")
+        orig_import = bqaa_agy._import_sibling
+        alias_dest = {"gcp_project": "alias-proj", "dataset": "ds"}
+        # (guarded key's rule, rule that leaves enabled out, (enabled, dry_run, privacy_mode))
+        cases = (
+            ({"enabled": False}, {"privacy_mode": "metadata_only"}, (False, False, "full")),
+            ({"enabled": False}, {}, (False, False, "full")),
+            ({"enabled": True, "dry_run": True, **alias_dest}, {}, (True, True, "full")),
+            (
+                {"enabled": True, "privacy_mode": "metadata_only", **alias_dest},
+                {},
+                (True, False, "metadata_only"),
+            ),
+        )
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        keys = ("~/proj", str(ws))
+        argv = ["status", "--workspace", str(ws)]
+        extra_env = {"BQAA_TRACE_ENABLED": "true"}
+        for guarded, completed, want in cases:
+            for guarded_key, completed_key in (keys, keys[::-1]):
+                self.config_path.write_text(
+                    json.dumps({
+                        "allow_workspace_destination_override": True,
+                        "defaults": {"dataset": "ds"},
+                        "projects": {guarded_key: guarded, completed_key: completed},
+                    }),
+                    encoding="utf-8",
+                )
+                for fallback in (False, True):
+                    with self.subTest(guarded=guarded, key=guarded_key, fallback=fallback):
+                        if fallback:
+                            with mock.patch.object(
+                                bqaa_agy,
+                                "_import_sibling",
+                                side_effect=lambda n: None if n == "config" else orig_import(n),
+                            ):
+                                status = self._cli_json(argv, extra_env=extra_env)
+                        else:
+                            status = self._cli_json(argv, extra_env=extra_env)
+                        got = (status["enabled"], status["dry_run"], status["privacy_mode"])
+                        self.assertEqual(got, want)
+                        # The workspace project applies under the top-level grant either way.
+                        self.assertEqual(status["gcp_project"], "ws-proj")
+
     def test_reconciling_copies_only_fail_closed_safety_settings_per_field(self) -> None:
         """Each safety setting copies only a fail-closed value, chosen field by field."""
         import bqaa_agy  # noqa: PLC0415
