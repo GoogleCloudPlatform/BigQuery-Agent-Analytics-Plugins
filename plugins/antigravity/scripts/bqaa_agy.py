@@ -22,6 +22,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import copy
 import dataclasses
 import errno
 import getpass
@@ -115,16 +116,19 @@ def _sanitize_project_name(name: str) -> str:
 
 def _normalize_workspace(workspace: str | None) -> Path:
     raw = workspace or os.getcwd()
-    return Path(os.path.abspath(os.path.expanduser(raw)))
+    # Expand `~` against HOME, then USERPROFILE, as config.py does for project keys
+    # (os.path.expanduser ignores HOME on Windows); an unknown `~user` is an error.
+    return Path(os.path.abspath(_safe_expanduser(raw, label="--workspace")))
 
 
 def _global_config_path(explicit: str | None = None, env: Mapping[str, str] | None = None) -> Path:
     active_env = env if env is not None else os.environ
+    # An unknown `~user` is reported as ValueError, which main() prints as an error.
     if explicit:
-        return Path(_expand_user_path(explicit, active_env))
+        return _safe_expanduser(explicit, label="--config", env=active_env)
     env_path = active_env.get("BQAA_CONFIG_PATH", "").strip()
     if env_path:
-        return Path(_expand_user_path(env_path, active_env))
+        return _safe_expanduser(env_path, label="BQAA_CONFIG_PATH", env=active_env)
     home = (
         active_env.get("HOME")
         or active_env.get("USERPROFILE")
@@ -150,6 +154,9 @@ _MTIME_SCAN_LIMIT = 512
 # different (temp-dir) spool than the one hooks write to.
 _PLUGIN_DATA_INFO: dict[str, Any] = {"path": None, "source": "unset", "candidates": []}
 
+# Module flag (not os.name directly) so tests can exercise the Windows rules.
+_IS_WINDOWS = os.name == "nt"
+
 
 def _expand_user_path(raw: str, env: Mapping[str, str]) -> str:
     """Expands `~` against env HOME/USERPROFILE (same rules as config.py)."""
@@ -163,7 +170,30 @@ def _expand_user_path(raw: str, env: Mapping[str, str]) -> str:
             return home
         if raw.startswith("~/") or raw.startswith("~\\"):
             return str(Path(home) / raw[2:].lstrip("/\\"))
+    if _IS_WINDOWS and raw.startswith("~") and raw[1:2] not in ("", "/", "\\"):
+        return str(_expand_windows_tilde_user(raw, env))
     return str(Path(raw).expanduser())
+
+
+def _expand_windows_tilde_user(raw: str, env: Mapping[str, str]) -> Path:
+    """Expands `~name` on Windows, where only the current user's home is known.
+
+    Mirrors config.py: any name other than USERNAME or USER, compared
+    case-insensitively, raises ValueError instead of ntpath's sibling guess.
+    """
+    seps = [i for i in (raw.find("/"), raw.find("\\")) if i != -1]
+    end = min(seps) if seps else len(raw)
+    name = raw[1:end].casefold()
+    current = {(env.get(var) or "").strip().casefold() for var in ("USERNAME", "USER")}
+    if not name or name not in current - {""}:
+        raise ValueError(
+            f"cannot expand {raw[:end]!r}: on Windows only the current user's"
+            " home directory is known"
+        )
+    home = (env.get("HOME") or env.get("USERPROFILE") or "").strip()
+    base = Path(home) if home else Path.home()
+    rest = raw[end:].lstrip("/\\")
+    return base / rest if rest else base
 
 
 def _lstat_dir_owned(path: Path, euid: int | None) -> os.stat_result | None:
@@ -829,14 +859,27 @@ def _parse_privacy_mode(val: Any) -> str | None:
     return None
 
 
-def _rule_restrictiveness(entry: Mapping[str, Any]) -> tuple[int, int, int]:
-    """Returns fail-closed restrictiveness rank for disjoint-space rule conflicts."""
+def _rule_restrictiveness(
+    entry: Mapping[str, Any],
+    *,
+    base_dry_run: bool = False,
+    base_privacy_mode: str = "full",
+) -> tuple[int, int, int]:
+    """Returns the fail-closed rank used for tied or disjoint-space rule conflicts.
+
+    A rule that sets no usable dry_run or privacy_mode inherits the value resolved
+    from defaults and environment variables (``base_dry_run`` and
+    ``base_privacy_mode``), so it is ranked by that value.
+    """
     en = _parse_bool(entry.get("enabled"))
     dr_val, dr_mal = _parse_dry_run(entry.get("dry_run"))
+    dry_run = bool(base_dry_run) if dr_val is None and not dr_mal else dr_val is True
     pm = _parse_privacy_mode(entry.get("privacy_mode"))
+    if pm is None:
+        pm = base_privacy_mode
     return (
         1 if en is False else 0,
-        1 if (dr_mal or dr_val is True) else 0,
+        1 if dry_run else 0,
         1 if pm == "metadata_only" else 0,
     )
 
@@ -844,6 +887,9 @@ def _rule_restrictiveness(entry: Mapping[str, Any]) -> tuple[int, int, int]:
 def _select_project_rule(
     best_real: tuple[str, str, dict[str, Any], bool, bool] | None,
     best_lex: tuple[str, str, dict[str, Any], bool, bool] | None,
+    *,
+    base_dry_run: bool = False,
+    base_privacy_mode: str = "full",
 ) -> tuple[str, str, dict[str, Any]] | None:
     """Selects the winning project rule using same-space comparison + fail-closed disjoint tiebreak."""
     if best_real is None and best_lex is None:
@@ -857,7 +903,10 @@ def _select_project_rule(
         return best_real[0], best_real[1], best_real[2]
     if best_real[3]:
         return best_lex[0], best_lex[1], best_lex[2]
-    if _rule_restrictiveness(best_lex[2]) > _rule_restrictiveness(best_real[2]):
+    floor = {"base_dry_run": base_dry_run, "base_privacy_mode": base_privacy_mode}
+    if _rule_restrictiveness(best_lex[2], **floor) > _rule_restrictiveness(
+        best_real[2], **floor
+    ):
         return best_lex[0], best_lex[1], best_lex[2]
     return best_real[0], best_real[1], best_real[2]
 
@@ -1162,37 +1211,50 @@ def _resolve_config(
     if env_layer:
         _apply_layer(env_layer, "env")
 
-    # Longest matching global project prefix (same-space canonical/lexical specificity +
-    # fail-closed disjoint-space tiebreak, matching config.py).
-    ws_norm = os.path.normpath(os.path.abspath(str(workspace)))
+    # Longest matching global project prefix (same-space canonical/lexical specificity,
+    # fail-closed ties between equally specific rules, and the fail-closed
+    # disjoint-space tiebreak, matching config.py). Keys are visited in sorted order
+    # so a full tie never depends on dict insertion order. Rules that tie are ranked
+    # by what they resolve to on top of the defaults and environment applied above.
+    floor = {"base_dry_run": cfg.dry_run, "base_privacy_mode": cfg.privacy_mode}
+    # Expand `~` in the workspace as config.py does (`projects` passes keys as is).
+    ws_path = Path(_expand_user_path(str(workspace), active_env))
+    ws_norm = os.path.normpath(os.path.abspath(str(ws_path)))
     ws_real = os.path.normpath(os.path.realpath(ws_norm))
     best_real: tuple[str, str, dict[str, Any], bool, bool] | None = None
-    best_real_rank: tuple[int, int, int, int, int] = (-1, -1, -1, -1, -1)
+    best_real_rank: tuple[int, ...] = ()
     best_lex: tuple[str, str, dict[str, Any], bool, bool] | None = None
-    best_lex_rank: tuple[int, int, int] = (-1, -1, -1)
+    best_lex_rank: tuple[int, ...] = ()
 
-    for raw_prefix, rule in projects.items():
-        if not isinstance(raw_prefix, str) or not raw_prefix.strip():
+    for raw_prefix in sorted(k for k in projects if isinstance(k, str)):
+        rule = projects[raw_prefix]
+        if not raw_prefix.strip() or not isinstance(rule, dict):
             continue
-        if not isinstance(rule, dict):
+        try:
+            prefix_norm = os.path.normpath(
+                os.path.abspath(_expand_user_path(raw_prefix, active_env))
+            )
+            prefix_real = os.path.normpath(os.path.realpath(prefix_norm))
+        except (OSError, RuntimeError, ValueError):
+            # A `~user` key that cannot be expanded names no directory.
             continue
-        prefix_norm = os.path.normpath(
-            os.path.abspath(_expand_user_path(raw_prefix, active_env))
-        )
-        prefix_real = os.path.normpath(os.path.realpath(prefix_norm))
         matched_direct = _is_path_within(ws_norm, prefix_norm)
         matched_real = _is_path_within(ws_real, prefix_real)
         if not (matched_direct or matched_real):
             continue
         norm_case = os.path.normcase(prefix_norm)
+        restrictiveness = _rule_restrictiveness(rule, **floor)
+        normalized_spelling = int(raw_prefix == prefix_norm)
         if matched_real:
             real_case = os.path.normcase(prefix_real)
             real_rank = (
                 _path_parts_count(real_case),
                 len(real_case),
+                *restrictiveness,
                 int(matched_direct),
                 _path_parts_count(norm_case),
                 len(norm_case),
+                normalized_spelling,
             )
             if real_rank > best_real_rank:
                 best_real_rank = real_rank
@@ -1201,13 +1263,15 @@ def _resolve_config(
             lex_rank = (
                 _path_parts_count(norm_case),
                 len(norm_case),
+                *restrictiveness,
                 int(matched_real),
+                normalized_spelling,
             )
             if lex_rank > best_lex_rank:
                 best_lex_rank = lex_rank
                 best_lex = (raw_prefix, prefix_norm, rule, matched_direct, matched_real)
 
-    winner = _select_project_rule(best_real, best_lex)
+    winner = _select_project_rule(best_real, best_lex, **floor)
     best_prefix = winner[1] if winner is not None else ""
     best_rule: Mapping[str, Any] | None = winner[2] if winner is not None else None
     enabled_overridden_by_project = False
@@ -1233,13 +1297,13 @@ def _resolve_config(
     # a symlink/junction below the workspace root, non-regular, unreadable, or
     # malformed) fails closed (disabled, metadata_only, dry_run=True).
     for rel_cand in _WORKSPACE_LOCAL_CANDIDATES:
-        if not _workspace_candidate_present(workspace, rel_cand):
+        if not _workspace_candidate_present(ws_path, rel_cand):
             continue
-        cand = workspace / rel_cand
+        cand = ws_path / rel_cand
         parsed: Any = None
         try:
-            _refuse_workspace_symlinks(workspace, rel_cand)
-            raw = _read_workspace_local_bytes(workspace, rel_cand)
+            _refuse_workspace_symlinks(ws_path, rel_cand)
+            raw = _read_workspace_local_bytes(ws_path, rel_cand)
             if raw is not None:
                 parsed = json.loads(raw.decode("utf-8"))
         except (OSError, ValueError, RecursionError):
@@ -1324,10 +1388,192 @@ def _emit(payload: Any, *, as_json: bool, text_lines: Sequence[str] | None = Non
             print(line)
 
 
+def _equivalent_project_keys(projects: Mapping[str, Any], workspace: Path) -> list[str]:
+    """Returns the other project keys that name the same directory as ``workspace``.
+
+    A key is equivalent when it normalizes to the same path (``~`` expansion, a
+    trailing separator, case on Windows) or resolves to the same canonical target
+    (a symlink). Such rules tie with ``str(workspace)`` on specificity, so enable
+    and disable update them too instead of leaving a conflicting alias behind.
+    """
+    own_key = str(workspace)
+    ws_norm = os.path.normpath(os.path.abspath(own_key))
+    ws_norm_case = os.path.normcase(ws_norm)
+    try:
+        ws_real = os.path.normcase(os.path.normpath(os.path.realpath(ws_norm)))
+    except (OSError, ValueError):
+        ws_real = ""
+    aliases: list[str] = []
+    for raw_key in sorted(k for k in projects if isinstance(k, str)):
+        if raw_key == own_key or not raw_key.strip():
+            continue
+        if not isinstance(projects[raw_key], dict):
+            continue
+        try:
+            key_norm = os.path.normpath(
+                os.path.abspath(_expand_user_path(raw_key, os.environ))
+            )
+            key_real = os.path.normpath(os.path.realpath(key_norm))
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if os.path.normcase(key_norm) == ws_norm_case or (
+            ws_real and os.path.normcase(key_real) == ws_real
+        ):
+            aliases.append(raw_key)
+    return aliases
+
+
+def _project_keys_for_write(projects: dict[str, Any], workspace: Path) -> tuple[str, list[str]]:
+    """Returns ``(project_key, aliases)``: the project keys enable/disable update.
+
+    Every key that names ``workspace`` is updated in place. ``str(workspace)`` is
+    added only when no key names the workspace yet: a new bare rule would tie with
+    an alias such as ``~/proj`` and could win without that alias's settings.
+    """
+    key = str(workspace)
+    aliases = _equivalent_project_keys(projects, workspace)
+    if isinstance(projects.get(key), dict):
+        return key, aliases
+    if aliases:
+        return aliases[0], aliases[1:]
+    projects[key] = {}
+    return key, []
+
+
+# Rule settings whose omission inherits `defaults` and environment variables, each
+# with its fail-closed value: the only value ever copied between project keys.
+_FAIL_CLOSED_RULE_VALUES: dict[str, Any] = {
+    "allow_workspace_destination_override": False,
+    "dry_run": True,
+    "enabled": False,
+    "privacy_mode": "metadata_only",
+    "record_hostname": False,
+}
+
+
+def _is_fail_closed_value(field: str, value: Any) -> bool | None:
+    """Classifies the value a project rule gives one of those safety settings.
+
+    Returns True when ``value`` fails closed, False when it loosens the setting,
+    and None when the resolver ignores it, so the rule inherits the setting.
+    """
+    if field == "dry_run":
+        parsed, malformed = _parse_dry_run(value)
+        return True if malformed else parsed
+    if field == "privacy_mode":
+        mode = _parse_privacy_mode(value)
+        return None if mode is None else mode == "metadata_only"
+    parsed = _parse_bool(value)
+    return None if parsed is None else not parsed
+
+
+def _reconcile_project_rules(projects: Mapping[str, Any], keys: Sequence[str]) -> list[str]:
+    """Copies settings that only some of ``keys`` carry into the others.
+
+    The keys name one directory and the resolver applies only one of them, so a
+    routing setting missing from that key would silently fall back to
+    ``defaults``. A key that leaves out a safety setting (``enabled``,
+    ``dry_run``, ``privacy_mode``, ``record_hostname``,
+    ``allow_workspace_destination_override``) inherits it from ``defaults`` and
+    environment variables instead, which can be stricter than any key, so only a
+    fail-closed value is copied and the result is never looser than before.
+    Values the keys disagree on stay as written. Returns notices naming every
+    copied setting and every disagreement, including a safety setting that one
+    key loosens and another leaves to be inherited.
+    """
+    if len(keys) < 2:
+        return []
+    # When the keys that carry a routing setting disagree, the most restrictive key
+    # (then the first in sorted order) supplies the value copied into keys that lack it.
+    order = sorted(
+        keys, key=lambda k: (tuple(-rank for rank in _rule_restrictiveness(projects[k])), k)
+    )
+    copied: dict[str, list[str]] = {k: [] for k in keys}
+    disagreements: list[str] = []
+    for field in sorted({name for k in keys for name in projects[k]} - {"tags"}):
+        if field in _FAIL_CLOSED_RULE_VALUES:
+            # None marks a key that inherits the setting (unset or ignored value).
+            states = {
+                k: _is_fail_closed_value(field, projects[k][field])
+                if field in projects[k]
+                else None
+                for k in keys
+            }
+            if True in states.values():
+                for k in order:
+                    if field not in projects[k]:
+                        projects[k][field] = _FAIL_CLOSED_RULE_VALUES[field]
+                        copied[k].append(field)
+                        states[k] = True
+            if len(set(states.values())) > 1:
+                disagreements.append(field)
+            continue
+        values = [projects[k][field] for k in order if field in projects[k]]
+        if any(value != values[0] for value in values[1:]):
+            disagreements.append(field)
+        for k in order:
+            if field not in projects[k]:
+                projects[k][field] = copy.deepcopy(values[0])
+                copied[k].append(field)
+    # Tags merge name by name, as tags from separate config layers do.
+    old_tags = {k: projects[k].get("tags") for k in keys}
+    tag_names = sorted({
+        name for tags in old_tags.values() if isinstance(tags, dict) for name in tags
+    })
+    for name in tag_names:
+        values = [
+            old_tags[k][name]
+            for k in order
+            if isinstance(old_tags[k], dict) and name in old_tags[k]
+        ]
+        if any(value != values[0] for value in values[1:]):
+            disagreements.append(f"tags.{name}")
+        for k in order:
+            tags = projects[k].get("tags")
+            if not isinstance(tags, dict):
+                tags = {}
+                projects[k]["tags"] = tags
+            if name not in tags:
+                tags[name] = copy.deepcopy(values[0])
+                copied[k].append(f"tags.{name}")
+    notices = [
+        "Copied "
+        + ", ".join(_sanitize_terminal_text(name) for name in names)
+        + f" into {_sanitize_terminal_text(k)} from another key naming this workspace"
+        for k, names in copied.items()
+        if names
+    ]
+    if disagreements:
+        notices.append(
+            "Keys naming this workspace ("
+            + ", ".join(_sanitize_terminal_text(k) for k in keys)
+            + ") set different "
+            + ", ".join(_sanitize_terminal_text(name) for name in disagreements)
+            + "; only one of them applies, so edit them to match"
+        )
+    return notices
+
+
+def _project_key_lines(
+    workspace: Path, project_key: str | None, aliases: Sequence[str]
+) -> list[str]:
+    """Text output lines naming the project keys an enable/disable updated."""
+    lines: list[str] = []
+    if project_key is not None and project_key != str(workspace):
+        lines.append(f"  project key : {_sanitize_terminal_text(project_key)}")
+    if aliases:
+        lines.append(
+            "  aliases     : " + ", ".join(_sanitize_terminal_text(k) for k in aliases)
+        )
+    return lines
+
+
 def _cmd_enable(args: argparse.Namespace) -> int:
     workspace = _normalize_workspace(args.workspace)
     cfg_path = _global_config_path(args.config)
     tags = _parse_tags(args.tag)
+    project_key: str | None = None
+    aliases_updated: list[str] = []
 
     updates: dict[str, Any] = {"enabled": True}
     if args.gcp_project:
@@ -1399,19 +1645,27 @@ def _cmd_enable(args: argparse.Namespace) -> int:
             if not isinstance(projects, dict):
                 projects = {}
                 data["projects"] = projects
-            key = str(workspace)
-            section = projects.get(key)
-            if not isinstance(section, dict):
-                section = {}
-            section.update(updates)
-            section.setdefault("agy_project", _sanitize_project_name(workspace.name))
-            if tags:
-                merged_tags = dict(section.get("tags") or {}) if isinstance(section.get("tags"), dict) else {}
-                merged_tags.update(tags)
-                section["tags"] = merged_tags
-            projects[key] = section
+            # Keys naming the same directory under another spelling (`~/proj`, a
+            # trailing separator, a symlink) tie on specificity. Update them all in
+            # place and keep their settings in step, so no spelling can mask the
+            # update or resolve without the routing another one carries.
+            project_key, aliases_updated = _project_keys_for_write(projects, workspace)
+            target_keys = [project_key, *aliases_updated]
+            for target_key in target_keys:
+                target = projects[target_key]
+                target.update(updates)
+                if tags:
+                    old_tags = target.get("tags")
+                    merged_tags = dict(old_tags) if isinstance(old_tags, dict) else {}
+                    merged_tags.update(tags)
+                    target["tags"] = merged_tags
+            notices.extend(_reconcile_project_rules(projects, target_keys))
+            for target_key in target_keys:
+                projects[target_key].setdefault(
+                    "agy_project", _sanitize_project_name(workspace.name)
+                )
             scope = "project"
-            entry = section
+            entry = projects[project_key]
         _save_global_config(cfg_path, data)
         written_path = str(cfg_path)
 
@@ -1421,12 +1675,18 @@ def _cmd_enable(args: argparse.Namespace) -> int:
             "Workspace-local config cannot enable tracing on its own; enable this "
             f"workspace in global config with: bqaa_agy.py enable --workspace {workspace}"
         )
+    # Print the token command the way `status` and `projects` do, with secrets masked.
+    entry_out = dict(entry)
+    if "access_token_command" in entry_out:
+        entry_out["access_token_command"] = _redacted_command(entry_out["access_token_command"])
     out = {
         "action": "enable",
         "scope": scope,
         "config_file": written_path,
         "workspace": str(workspace),
-        "entry": entry,
+        "entry": entry_out,
+        "project_key": project_key,
+        "aliases_updated": aliases_updated,
         "notices": notices,
         "effective": {
             "enabled": bool(getattr(resolved, "enabled", False)),
@@ -1444,6 +1704,7 @@ def _cmd_enable(args: argparse.Namespace) -> int:
         f"  destination : {out['effective']['gcp_project']}.{out['effective']['dataset']}.{out['effective']['table']}",
         f"  privacy_mode: {out['effective']['privacy_mode']}",
     ]
+    text_lines.extend(_project_key_lines(workspace, project_key, aliases_updated))
     for notice in notices:
         text_lines.append(f"  note        : {notice}")
     _emit(
@@ -1457,6 +1718,9 @@ def _cmd_enable(args: argparse.Namespace) -> int:
 def _cmd_disable(args: argparse.Namespace) -> int:
     workspace = _normalize_workspace(args.workspace)
     cfg_path = _global_config_path(args.config)
+    project_key: str | None = None
+    aliases_updated: list[str] = []
+    notices: list[str] = []
 
     if args.local:
         local_rel = _WORKSPACE_LOCAL_CANDIDATES[0]
@@ -1484,12 +1748,14 @@ def _cmd_disable(args: argparse.Namespace) -> int:
             if not isinstance(projects, dict):
                 projects = {}
                 data["projects"] = projects
-            key = str(workspace)
-            section = projects.get(key)
-            if not isinstance(section, dict):
-                section = {}
-            section["enabled"] = False
-            projects[key] = section
+            # Opt out every key naming the same directory, in place, so an enabling
+            # alias such as `~/proj` cannot survive the disable and a later enable
+            # finds the alias's settings where they were.
+            project_key, aliases_updated = _project_keys_for_write(projects, workspace)
+            target_keys = [project_key, *aliases_updated]
+            for target_key in target_keys:
+                projects[target_key]["enabled"] = False
+            notices.extend(_reconcile_project_rules(projects, target_keys))
             scope = "project"
         _save_global_config(cfg_path, data)
         written_path = str(cfg_path)
@@ -1500,12 +1766,15 @@ def _cmd_disable(args: argparse.Namespace) -> int:
         "config_file": written_path,
         "workspace": str(workspace),
         "enabled": False,
+        "project_key": project_key,
+        "aliases_updated": aliases_updated,
+        "notices": notices,
     }
-    _emit(
-        out,
-        as_json=bool(args.json),
-        text_lines=[f"Disabled BigQuery Agent Analytics ({scope}) in {written_path}"],
-    )
+    text_lines = [f"Disabled BigQuery Agent Analytics ({scope}) in {written_path}"]
+    text_lines.extend(_project_key_lines(workspace, project_key, aliases_updated))
+    for notice in notices:
+        text_lines.append(f"  note        : {notice}")
+    _emit(out, as_json=bool(args.json), text_lines=text_lines)
     return 0
 
 
@@ -1517,11 +1786,17 @@ def _cmd_projects(args: argparse.Namespace) -> int:
     projects_map = data.get("projects") if isinstance(data.get("projects"), dict) else {}
 
     rows: list[dict[str, Any]] = []
+    warnings: list[str] = []
     for path_key in sorted(projects_map.keys()):
         rule = projects_map[path_key]
         if not isinstance(rule, dict):
             continue
-        resolved = _resolve_config(Path(path_key), config_path=cfg_path)
+        try:
+            resolved = _resolve_config(Path(path_key), config_path=cfg_path)
+        except (OSError, RuntimeError, ValueError):
+            # For example a `~user` key naming an account that does not exist here.
+            warnings.append(f"Skipped project rule {path_key}: its path cannot be resolved")
+            continue
         rows.append({
             "workspace": path_key,
             "enabled": bool(getattr(resolved, "enabled", False)),
@@ -1534,7 +1809,6 @@ def _cmd_projects(args: argparse.Namespace) -> int:
         })
 
     local_cfg_path = None
-    warnings: list[str] = []
     for rel_cand in _WORKSPACE_LOCAL_CANDIDATES:
         if _workspace_candidate_present(workspace, rel_cand):
             cand = workspace / rel_cand
@@ -3258,11 +3532,13 @@ def _exceeds_json_depth(value: Any, max_depth: int) -> bool:
     return False
 
 
-def _safe_expanduser(raw: str, *, label: str) -> Path:
-    """Expand ``~`` safely, converting unresolvable ``~user`` RuntimeError to ValueError."""
+def _safe_expanduser(
+    raw: str, *, label: str, env: Mapping[str, str] | None = None
+) -> Path:
+    """Expand ``~`` safely, reporting a ``~user`` that cannot be expanded as ValueError."""
     try:
-        return Path(_expand_user_path(raw, os.environ))
-    except (RuntimeError, OSError) as exc:
+        return Path(_expand_user_path(raw, os.environ if env is None else env))
+    except (RuntimeError, OSError, ValueError) as exc:
         raise ValueError(f"Invalid {label} path {raw!r}: {exc}") from exc
 
 

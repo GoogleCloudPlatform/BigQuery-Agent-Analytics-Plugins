@@ -1464,7 +1464,7 @@ class TestConfigResolution(unittest.TestCase):
         self.assertEqual(cfg_t.http_timeout_s, 15.0)
 
   def test_canonical_project_prefix_specificity_and_windows_normcase(self) -> None:
-    """Ranks project rules in canonical realpath space with direct-match tiebreak."""
+    """Ranks project rules in canonical realpath space with fail-closed tiebreaks."""
     import ntpath  # noqa: PLC0415
     import bqaa_agy  # noqa: PLC0415
 
@@ -1539,7 +1539,7 @@ class TestConfigResolution(unittest.TestCase):
           self.assertFalse(res.enabled)
           self.assertEqual(res.agy_project, "deep-canonical")
 
-        # (c) Equal canonical targets tiebreak in favor of direct lexical match.
+        # (c) Equal canonical targets fail closed from either access path.
         cfg_tie = self.root / "tie_rank.json"
         cfg_tie.write_text(
             json.dumps({
@@ -1557,8 +1557,8 @@ class TestConfigResolution(unittest.TestCase):
           self.assertEqual(res.agy_project, "symlink-rule")
         c_d, b_d = _resolve_both(secret_dir, cfg_tie)
         for res in (c_d, b_d):
-          self.assertTrue(res.enabled)
-          self.assertEqual(res.agy_project, "canonical-rule")
+          self.assertFalse(res.enabled)
+          self.assertEqual(res.agy_project, "symlink-rule")
 
     # (d) Windows case-mixed canonical rank parity using ntpath (no symlink privilege needed).
     parent_win = r"C:\Users\Alice\Very_Long_Canonical_Org"
@@ -1822,6 +1822,426 @@ class TestConfigResolution(unittest.TestCase):
         for res in _resolve_both(client_link, cfg_dj3):
           self.assertTrue(res.enabled)
           self.assertEqual(res.agy_project, "real-eq")
+
+  def _resolve_with_both(
+      self, ws: Path, cfg_path: Path, env: dict[str, str] | None = None
+  ) -> tuple[Any, Any]:
+    """Resolves ws with config.py and with the bqaa_agy standalone fallback."""
+    import bqaa_agy  # noqa: PLC0415
+
+    env = self.base_env if env is None else env
+    orig_import = bqaa_agy._import_sibling
+    c_res = config.resolve_config(
+        workspace_paths=[str(ws)],
+        env=env,
+        config_path=str(cfg_path),
+    )
+    with mock.patch.object(
+        bqaa_agy,
+        "_import_sibling",
+        side_effect=lambda n: None if n == "config" else orig_import(n),
+    ):
+      b_res = bqaa_agy._resolve_config(ws, config_path=cfg_path, env=env)
+    return c_res, b_res
+
+  def _write_project_rules(
+      self, name: str, rules: list[tuple[str, dict[str, Any]]]
+  ) -> Path:
+    """Writes a global config whose projects map keeps the given key order."""
+    cfg_path = self.root / name
+    cfg_path.write_text(
+        json.dumps({
+            "defaults": {"gcp_project": "demo-gcp", "dataset": "ds"},
+            "projects": dict(rules),
+        }),
+        encoding="utf-8",
+    )
+    return cfg_path
+
+  def _symlink_dir_or_skip(self, target: Path, link: Path) -> None:
+    try:
+      os.symlink(target, link, target_is_directory=True)
+    except OSError as exc:
+      if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+        raise
+      self.skipTest(f"symlink privilege unavailable: {exc}")
+
+  def test_equivalent_project_keys_fail_closed_in_any_key_order(self) -> None:
+    """Keys naming the same directory tie on specificity, so the stricter rule wins."""
+    proj = self.home / "proj"
+    proj.mkdir()
+    scenarios = (
+        # An enabling alias never overrides an opt-out of the same directory.
+        (
+            "optout",
+            {"enabled": True, "agy_project": "alias-rule"},
+            {"enabled": False, "agy_project": "abs-rule"},
+            {"enabled": False, "dry_run": False, "privacy_mode": "full", "agy_project": "abs-rule"},
+        ),
+        # A dry-run or metadata_only alias beats an equally enabled rule.
+        (
+            "dry_run",
+            {"enabled": True, "dry_run": True, "agy_project": "alias-rule"},
+            {"enabled": True, "agy_project": "abs-rule"},
+            {"enabled": True, "dry_run": True, "privacy_mode": "full", "agy_project": "alias-rule"},
+        ),
+        (
+            "privacy",
+            {"enabled": True, "privacy_mode": "metadata_only", "agy_project": "alias-rule"},
+            {"enabled": True, "agy_project": "abs-rule"},
+            {
+                "enabled": True,
+                "dry_run": False,
+                "privacy_mode": "metadata_only",
+                "agy_project": "alias-rule",
+            },
+        ),
+        # Equally strict rules prefer the normalized spelling, never insertion order.
+        (
+            "tie",
+            {"enabled": True, "agy_project": "alias-rule"},
+            {"enabled": True, "agy_project": "abs-rule"},
+            {"enabled": True, "dry_run": False, "privacy_mode": "full", "agy_project": "abs-rule"},
+        ),
+    )
+    aliases = (
+        "~/proj",
+        "~/proj/",
+        str(proj) + os.sep,
+        os.path.join(str(self.home), ".", "proj"),
+    )
+    for alias in aliases:
+      for label, alias_rule, abs_rule, expected in scenarios:
+        rules = [(alias, alias_rule), (str(proj), abs_rule)]
+        for order, ordered in (("alias_first", rules), ("abs_first", rules[::-1])):
+          with self.subTest(alias=alias, case=label, order=order):
+            cfg_path = self._write_project_rules("equivalent_keys.json", ordered)
+            for res in self._resolve_with_both(proj, cfg_path):
+              got = {key: getattr(res, key) for key in expected}
+              self.assertEqual(got, expected)
+
+    # Two other spellings that tie on everything resolve the same way in either order.
+    spellings = [
+        ("~/proj", {"enabled": True, "agy_project": "tilde-rule"}),
+        (str(proj) + os.sep, {"enabled": True, "agy_project": "slash-rule"}),
+    ]
+    winners = set()
+    for ordered in (spellings, spellings[::-1]):
+      cfg_path = self._write_project_rules("full_tie.json", ordered)
+      for res in self._resolve_with_both(proj, cfg_path):
+        winners.add(res.agy_project)
+    self.assertEqual(len(winners), 1, winners)
+
+  def test_symlink_alias_rules_fail_closed_from_every_access_path(self) -> None:
+    """A symlink alias and its canonical target tie, so an opt-out always wins."""
+    canonical = self.root / "a" / "b"
+    (canonical / "child").mkdir(parents=True)
+    long_link = self.root / "var" / "links" / "longer" / "path" / "s"
+    long_link.parent.mkdir(parents=True)
+    self._symlink_dir_or_skip(canonical, long_link)
+    other_link = self.root / "t"
+    self._symlink_dir_or_skip(canonical, other_link)
+    access_paths = (
+        ("canonical", canonical),
+        ("long_link", long_link),
+        ("other_link", other_link),
+    )
+    for label, canonical_rule, link_rule, expect_agy in (
+        # Canonical opt-out vs a longer, unrelated symlink alias that opts in.
+        (
+            "canonical_optout",
+            {"enabled": False, "agy_project": "canonical-rule"},
+            {"enabled": True, "agy_project": "link-rule"},
+            "canonical-rule",
+        ),
+        # Symlink alias opt-out vs a canonical opt-in.
+        (
+            "link_optout",
+            {"enabled": True, "agy_project": "canonical-rule"},
+            {"enabled": False, "agy_project": "link-rule"},
+            "link-rule",
+        ),
+    ):
+      rules = [(str(canonical), canonical_rule), (str(long_link), link_rule)]
+      for order, ordered in (("canonical_first", rules), ("link_first", rules[::-1])):
+        cfg_path = self._write_project_rules(f"alias_{label}_{order}.json", ordered)
+        for via, open_ws in access_paths:
+          with self.subTest(case=label, order=order, via=via):
+            for res in self._resolve_with_both(open_ws, cfg_path):
+              self.assertFalse(res.enabled)
+              self.assertEqual(res.agy_project, expect_agy)
+
+    # A deeper explicit child rule still overrides the opted-out parent and its alias.
+    cfg_child = self._write_project_rules(
+        "alias_child_optin.json",
+        [
+            (str(canonical), {"enabled": False, "agy_project": "canonical-rule"}),
+            (str(long_link), {"enabled": True, "agy_project": "link-rule"}),
+            (str(canonical / "child"), {"enabled": True, "agy_project": "child-rule"}),
+        ],
+    )
+    for via, open_ws in access_paths:
+      with self.subTest(case="child_optin", via=via):
+        for res in self._resolve_with_both(open_ws / "child", cfg_child):
+          self.assertTrue(res.enabled)
+          self.assertEqual(res.agy_project, "child-rule")
+
+  def test_select_project_rule_branches_in_both_resolvers(self) -> None:
+    """Covers each cross-space branch of the shared project rule selector."""
+    import bqaa_agy  # noqa: PLC0415
+
+    def rule(name: str, *, enabled: bool, direct: bool, real: bool) -> tuple[Any, ...]:
+      return (name, name, {"enabled": enabled}, direct, real)
+
+    cases = (
+        # best_lex also matched canonically: canonical specificity decides.
+        (
+            "canonical_space",
+            rule("real", enabled=False, direct=True, real=True),
+            rule("lex", enabled=True, direct=True, real=True),
+            "real",
+        ),
+        # best_real also matched lexically: lexical specificity decides, even when
+        # the canonical winner is the more restrictive rule.
+        (
+            "lexical_space",
+            rule("real", enabled=False, direct=True, real=True),
+            rule("lex", enabled=True, direct=True, real=False),
+            "lex",
+        ),
+        # Disjoint spaces: the more restrictive rule wins...
+        (
+            "disjoint_strict",
+            rule("real", enabled=True, direct=False, real=True),
+            rule("lex", enabled=False, direct=True, real=False),
+            "lex",
+        ),
+        # ...and equally restrictive rules pick the canonical one.
+        (
+            "disjoint_equal",
+            rule("real", enabled=True, direct=False, real=True),
+            rule("lex", enabled=True, direct=True, real=False),
+            "real",
+        ),
+    )
+    for module in (config, bqaa_agy):
+      for label, best_real, best_lex, expected in cases:
+        with self.subTest(module=module.__name__, case=label):
+          self.assertEqual(module._select_project_rule(best_real, best_lex)[0], expected)
+
+  def test_lexical_only_child_rule_beats_parent_matched_in_both_spaces(self) -> None:
+    """A deeper rule matched only lexically outranks a parent matched in both spaces."""
+    base = self.root / "lexroot"
+    deep = base / "p" / "l"
+    deep.mkdir(parents=True)
+    (base / "elsewhere" / "w").mkdir(parents=True)
+    hop = deep / "s"
+    self._symlink_dir_or_skip(base / "elsewhere", hop)
+    # The workspace is lexically under `deep`, but its realpath is only under `base`.
+    cfg_path = self._write_project_rules(
+        "lexical_branch.json",
+        [
+            (str(base), {"enabled": False, "agy_project": "parent-optout"}),
+            (str(deep), {"enabled": True, "agy_project": "lexical-child"}),
+        ],
+    )
+    for res in self._resolve_with_both(hop / "w", cfg_path):
+      self.assertTrue(res.enabled)
+      self.assertEqual(res.agy_project, "lexical-child")
+
+    # Equivalent spellings of that lexical-only rule still tie and fail closed.
+    rules = [
+        (str(deep), {"enabled": True, "agy_project": "lexical-optin"}),
+        (str(deep) + os.sep, {"enabled": False, "agy_project": "lexical-optout"}),
+    ]
+    for order, ordered in (("optin_first", rules), ("optout_first", rules[::-1])):
+      with self.subTest(order=order):
+        cfg_tie = self._write_project_rules("lexical_tie.json", ordered)
+        for res in self._resolve_with_both(hop / "w", cfg_tie):
+          self.assertFalse(res.enabled)
+          self.assertEqual(res.agy_project, "lexical-optout")
+
+  def test_rules_that_omit_dry_run_or_privacy_mode_rank_by_the_inherited_value(
+      self,
+  ) -> None:
+    """An omitted dry_run or privacy_mode ranks by the defaults or environment value."""
+    proj = self.home / "proj"
+    proj.mkdir()
+    dest = {"gcp_project": "demo-gcp", "dataset": "ds"}
+    strict_defaults = {**dest, "dry_run": True, "privacy_mode": "metadata_only"}
+    strict_env = {"BQAA_DRY_RUN": "true", "BQAA_PRIVACY_MODE": "metadata_only"}
+    floors = (
+        # (label, defaults, extra env, expected dry_run, privacy_mode, agy_project)
+        ("defaults", strict_defaults, {}, (True, "metadata_only", "alias-rule")),
+        ("env", dest, strict_env, (True, "metadata_only", "alias-rule")),
+        ("env_dry_run", dest, {"BQAA_DRY_RUN": "true"}, (True, "full", "alias-rule")),
+        (
+            "defaults_privacy",
+            {**dest, "privacy_mode": "metadata_only"},
+            {},
+            (False, "metadata_only", "alias-rule"),
+        ),
+        # With nothing stricter to inherit the rules tie and the normalized spelling wins.
+        ("none", dest, {}, (False, "full", "abs-rule")),
+    )
+    loose = {"enabled": True, "dry_run": False, "privacy_mode": "full", "agy_project": "abs-rule"}
+    for alias in ("~/proj", str(proj) + os.sep):
+      rules = [(alias, {"enabled": True, "agy_project": "alias-rule"}), (str(proj), loose)]
+      for label, defaults, extra_env, expected in floors:
+        for order, ordered in (("alias_first", rules), ("abs_first", rules[::-1])):
+          with self.subTest(alias=alias, floor=label, order=order):
+            cfg_path = self.root / "inherited_floor.json"
+            cfg_path.write_text(
+                json.dumps({"defaults": defaults, "projects": dict(ordered)}),
+                encoding="utf-8",
+            )
+            env = {**self.base_env, **extra_env}
+            for res in self._resolve_with_both(proj, cfg_path, env=env):
+              self.assertEqual((res.dry_run, res.privacy_mode, res.agy_project), expected)
+
+  def test_rule_restrictiveness_scores_omitted_settings_against_the_floor(self) -> None:
+    """Only an omitted or ignored dry_run or privacy_mode takes the inherited value."""
+    import bqaa_agy  # noqa: PLC0415
+
+    strict = {"base_dry_run": True, "base_privacy_mode": "metadata_only"}
+    cases = (
+        ({"enabled": True}, {}, (0, 0, 0)),
+        ({"enabled": True}, strict, (0, 1, 1)),
+        # Explicit values ignore the floor, and a malformed dry_run still fails closed.
+        ({"enabled": True, "dry_run": False, "privacy_mode": "full"}, strict, (0, 0, 0)),
+        ({"enabled": False, "dry_run": "sometimes"}, {}, (1, 1, 0)),
+        # A null dry_run and an unknown privacy_mode are ignored, so they inherit.
+        ({"dry_run": None, "privacy_mode": "bogus"}, strict, (0, 1, 1)),
+    )
+    # Disjoint-space matches: the canonical rule wins a tie...
+    real = ("real", "real", {"enabled": True, "dry_run": False}, False, True)
+    lex = ("lex", "lex", {"enabled": True}, True, False)
+    for module in (config, bqaa_agy):
+      for entry, floor, expected in cases:
+        with self.subTest(module=module.__name__, entry=entry, floor=floor):
+          self.assertEqual(module._rule_restrictiveness(entry, **floor), expected)
+      with self.subTest(module=module.__name__, case="disjoint"):
+        self.assertEqual(module._select_project_rule(real, lex)[0], "real")
+        # ...but not when the rule that omits dry_run inherits dry_run=True.
+        picked = module._select_project_rule(real, lex, base_dry_run=True)
+        self.assertEqual(picked[0], "lex")
+
+  def test_disjoint_space_tiebreak_ranks_an_omitted_dry_run_by_the_inherited_value(
+      self,
+  ) -> None:
+    """A lexical-only and a canonical-only rule tie unless one inherits dry_run=True."""
+    base = self.root / "disjoint"
+    (base / "elsewhere" / "w").mkdir(parents=True)
+    deep = base / "p" / "l"
+    deep.mkdir(parents=True)
+    hop = deep / "s"
+    self._symlink_dir_or_skip(base / "elsewhere", hop)
+    # `deep` matches the workspace only as written and `elsewhere` only after the
+    # symlink is resolved: the more restrictive rule wins, then the canonical one.
+    cfg_path = self._write_project_rules(
+        "disjoint_floor.json",
+        [
+            (str(deep), {"enabled": True, "agy_project": "lexical-rule"}),
+            (
+                str(base / "elsewhere"),
+                {"enabled": True, "dry_run": False, "agy_project": "canonical-rule"},
+            ),
+        ],
+    )
+    for extra_env, expected in (
+        ({}, (False, "canonical-rule")),
+        ({"BQAA_DRY_RUN": "true"}, (True, "lexical-rule")),
+    ):
+      with self.subTest(env=extra_env):
+        env = {**self.base_env, **extra_env}
+        for res in self._resolve_with_both(hop / "w", cfg_path, env=env):
+          self.assertEqual((res.dry_run, res.agy_project), expected)
+
+  def test_project_key_with_an_unknown_tilde_user_is_skipped(self) -> None:
+    """A `~user` key that cannot be expanded names no directory, so it never matches."""
+    import state  # noqa: PLC0415
+
+    proj = self.home / "proj"
+    proj.mkdir()
+    cfg_path = self._write_project_rules(
+        "unknown_user.json",
+        [
+            ("~bqaa-no-such-user/other", {"enabled": True}),
+            (str(proj), {"enabled": True, "agy_project": "abs-rule"}),
+        ],
+    )
+    for res in self._resolve_with_both(proj, cfg_path):
+      self.assertEqual((res.enabled, res.agy_project), (True, "abs-rule"))
+    # The sweep that re-reads the rules for saved workspace roots skips it too.
+    matched, _ = state._matching_global_project_roots(
+        {state.path_hash(str(proj))},
+        global_cfg=json.loads(cfg_path.read_text(encoding="utf-8")),
+        env=self.base_env,
+        config_mod=config,
+    )
+    self.assertEqual(matched, [os.path.normpath(os.path.realpath(str(proj)))])
+
+  def test_windows_tilde_user_expands_only_for_the_current_user(self) -> None:
+    """On Windows `~name` expands only for USERNAME or USER, compared case-insensitively."""
+    import bqaa_agy  # noqa: PLC0415
+
+    try:
+      import pwd  # noqa: PLC0415
+
+      # An account that exists here, so only the Windows rule can refuse it.
+      other = pwd.getpwuid(0).pw_name
+    except (ImportError, KeyError):
+      other = "otheruser"
+    profile = "C:\\Users\\runneradmin"
+    win_env = {"USERPROFILE": profile, "USERNAME": "runneradmin"}
+    orig_import = bqaa_agy._import_sibling
+
+    def without_config(fn: Any, *args: Any, **kwargs: Any) -> Any:
+      with mock.patch.object(
+          bqaa_agy,
+          "_import_sibling",
+          side_effect=lambda n: None if n == "config" else orig_import(n),
+      ):
+        return fn(*args, **kwargs)
+
+    def with_config(fn: Any, *args: Any, **kwargs: Any) -> Any:
+      return fn(*args, **kwargs)
+
+    expanders = (
+        ("config", config._expand_path),
+        ("bqaa_agy", lambda raw, env: Path(bqaa_agy._expand_user_path(raw, env))),
+        (
+            "fallback",
+            lambda raw, env: Path(without_config(bqaa_agy._expand_user_path, raw, env)),
+        ),
+    )
+    refused = "only the current user's home directory is known"
+    with mock.patch.object(config, "_IS_WINDOWS", True, create=True):
+      with mock.patch.object(bqaa_agy, "_IS_WINDOWS", True, create=True):
+        for label, expand in expanders:
+          with self.subTest(resolver=label):
+            for raw in (f"~{other}", f"~{other}/x", f"~{other}\\x"):
+              with self.assertRaisesRegex(ValueError, refused):
+                expand(raw, win_env)
+            # Without USERNAME or USER no name is known to be the current user.
+            with self.assertRaisesRegex(ValueError, refused):
+              expand("~runneradmin\\x", {"USERPROFILE": profile})
+            self.assertEqual(expand("~RunnerAdmin\\x", win_env), Path(profile) / "x")
+            self.assertEqual(expand("~runneradmin", win_env), Path(profile))
+            dev_home = "C:\\Users\\dev"
+            dev_env = {"USERPROFILE": dev_home, "USER": "Dev"}
+            self.assertEqual(expand("~dev/notes", dev_env), Path(dev_home) / "notes")
+        for label, call in (("bqaa_agy", with_config), ("fallback", without_config)):
+          with self.subTest(resolver=label, surface="config path"):
+            with self.assertRaisesRegex(ValueError, "Invalid --config path"):
+              call(bqaa_agy._global_config_path, f"~{other}/bqaa.json", env=win_env)
+            env_path = {**win_env, "BQAA_CONFIG_PATH": f"~{other}/bqaa.json"}
+            with self.assertRaisesRegex(ValueError, "Invalid BQAA_CONFIG_PATH path"):
+              call(bqaa_agy._global_config_path, env=env_path)
+            self.assertEqual(
+                call(bqaa_agy._global_config_path, "~RunnerAdmin/bqaa.json", env=win_env),
+                Path(profile) / "bqaa.json",
+            )
 
   def test_malformed_dry_run_fails_closed_across_all_layers_and_slash_only_http_endpoint(
       self,

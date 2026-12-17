@@ -81,6 +81,8 @@ WORKSPACE_DESTINATION_KEYS: frozenset[str] = frozenset({
 _TRUTHY = frozenset({"true", "1", "yes", "on"})
 _FALSY = frozenset({"false", "0", "no", "off"})
 _AGY_PROJECT_BAD_RE = re.compile(r"[^A-Za-z0-9._-]+")
+# Module flag (not os.name directly) so tests can exercise the Windows rules.
+_IS_WINDOWS = os.name == "nt"
 
 
 @dataclass
@@ -134,7 +136,29 @@ def _expand_path(raw: str, env: Mapping[str, str]) -> Path:
     return _home_dir(env)
   if raw.startswith("~/") or raw.startswith("~\\"):
     return _home_dir(env) / raw[2:].lstrip("/\\")
+  if _IS_WINDOWS and raw.startswith("~"):
+    return _expand_windows_tilde_user(raw, env)
   return Path(raw).expanduser()
+
+
+def _expand_windows_tilde_user(raw: str, env: Mapping[str, str]) -> Path:
+  """Expands `~name` on Windows, where only the current user's home is known.
+
+  Windows has no lookup for another account's profile directory (ntpath only
+  guesses a sibling of the current one), so any name other than USERNAME or
+  USER, compared case-insensitively, raises ValueError instead.
+  """
+  seps = [i for i in (raw.find("/"), raw.find("\\")) if i != -1]
+  end = min(seps) if seps else len(raw)
+  name = raw[1:end].casefold()
+  current = {(env.get(var) or "").strip().casefold() for var in ("USERNAME", "USER")}
+  if not name or name not in current - {""}:
+    raise ValueError(
+        f"cannot expand {raw[:end]!r}: on Windows only the current user's"
+        " home directory is known"
+    )
+  rest = raw[end:].lstrip("/\\")
+  return _home_dir(env) / rest if rest else _home_dir(env)
 
 
 def _default_uid_suffix(env: Mapping[str, str]) -> str:
@@ -733,14 +757,27 @@ def _path_parts_count(path_str: str) -> int:
   return len(Path(path_str).parts)
 
 
-def _rule_restrictiveness(entry: Mapping[str, Any]) -> tuple[int, int, int]:
-  """Returns fail-closed restrictiveness rank for disjoint-space rule conflicts."""
+def _rule_restrictiveness(
+    entry: Mapping[str, Any],
+    *,
+    base_dry_run: bool = False,
+    base_privacy_mode: str = "full",
+) -> tuple[int, int, int]:
+  """Returns the fail-closed rank used for tied or disjoint-space rule conflicts.
+
+  A rule that sets no usable dry_run or privacy_mode inherits the value resolved
+  from defaults and environment variables (``base_dry_run`` and
+  ``base_privacy_mode``), so it is ranked by that value.
+  """
   en = _parse_bool(entry.get("enabled"))
   dr_val, dr_mal = _parse_dry_run(entry.get("dry_run"))
+  dry_run = bool(base_dry_run) if dr_val is None and not dr_mal else dr_val is True
   pm = _parse_privacy_mode(entry.get("privacy_mode"))
+  if pm is None:
+    pm = base_privacy_mode
   return (
       1 if en is False else 0,
-      1 if (dr_mal or dr_val is True) else 0,
+      1 if dry_run else 0,
       1 if pm == "metadata_only" else 0,
   )
 
@@ -748,6 +785,9 @@ def _rule_restrictiveness(entry: Mapping[str, Any]) -> tuple[int, int, int]:
 def _select_project_rule(
     best_real: tuple[str, str, dict[str, Any], bool, bool] | None,
     best_lex: tuple[str, str, dict[str, Any], bool, bool] | None,
+    *,
+    base_dry_run: bool = False,
+    base_privacy_mode: str = "full",
 ) -> tuple[str, str, dict[str, Any]] | None:
   """Selects the winning project rule using same-space comparison + fail-closed disjoint tiebreak."""
   if best_real is None and best_lex is None:
@@ -765,7 +805,10 @@ def _select_project_rule(
     return best_lex[0], best_lex[1], best_lex[2]
   # Truly disjoint spaces (best_real matched only canonically, best_lex only lexically):
   # prefer the more restrictive / fail-closed policy, breaking equal ties to canonical target.
-  if _rule_restrictiveness(best_lex[2]) > _rule_restrictiveness(best_real[2]):
+  floor = {"base_dry_run": base_dry_run, "base_privacy_mode": base_privacy_mode}
+  if _rule_restrictiveness(best_lex[2], **floor) > _rule_restrictiveness(
+      best_real[2], **floor
+  ):
     return best_lex[0], best_lex[1], best_lex[2]
   return best_real[0], best_real[1], best_real[2]
 
@@ -774,37 +817,61 @@ def _match_project_rule(
     projects: Mapping[str, Any],
     primary_workspace: str,
     env: Mapping[str, str],
+    *,
+    base_dry_run: bool = False,
+    base_privacy_mode: str = "full",
 ) -> tuple[str, dict[str, Any]] | None:
+  """Returns the (key, rule) of the most specific matching project rule.
+
+  Rules are ranked by specificity in canonical (realpath) and lexical space. Rules
+  that are equally specific name the same directory (for example `~/proj` and
+  `/home/me/proj`, or a symlink and its target), so the more restrictive rule
+  wins and an alias can never override an opt-out. A rule that leaves dry_run or
+  privacy_mode out is ranked by the value it inherits (``base_dry_run`` and
+  ``base_privacy_mode``, resolved from defaults and environment variables).
+  Remaining ties prefer a rule that matched in both spaces (then, in canonical
+  space, the deeper lexical spelling), then the normalized spelling, then the
+  first key in sorted order, so the result never depends on dict insertion order.
+  A key whose `~user` cannot be expanded names no directory and is skipped.
+  """
   if not primary_workspace or not isinstance(projects, Mapping):
     return None
   ws_norm = _normalize_path(primary_workspace, env)
   ws_real = os.path.normpath(os.path.realpath(ws_norm))
 
   best_real: tuple[str, str, dict[str, Any], bool, bool] | None = None
-  best_real_rank: tuple[int, int, int, int, int] = (-1, -1, -1, -1, -1)
+  best_real_rank: tuple[int, ...] = ()
   best_lex: tuple[str, str, dict[str, Any], bool, bool] | None = None
-  best_lex_rank: tuple[int, int, int] = (-1, -1, -1)
+  best_lex_rank: tuple[int, ...] = ()
 
-  for raw_prefix, entry in projects.items():
-    if not isinstance(raw_prefix, str) or not raw_prefix.strip():
+  for raw_prefix in sorted(k for k in projects if isinstance(k, str)):
+    entry = projects[raw_prefix]
+    if not raw_prefix.strip() or not isinstance(entry, dict):
       continue
-    if not isinstance(entry, dict):
+    try:
+      prefix_norm = _normalize_path(raw_prefix, env)
+      prefix_real = os.path.normpath(os.path.realpath(prefix_norm))
+    except (OSError, RuntimeError, ValueError):
       continue
-    prefix_norm = _normalize_path(raw_prefix, env)
-    prefix_real = os.path.normpath(os.path.realpath(prefix_norm))
     matched_direct = _is_path_within(ws_norm, prefix_norm)
     matched_real = _is_path_within(ws_real, prefix_real)
     if not (matched_direct or matched_real):
       continue
     norm_case = os.path.normcase(prefix_norm)
+    restrictiveness = _rule_restrictiveness(
+        entry, base_dry_run=base_dry_run, base_privacy_mode=base_privacy_mode
+    )
+    normalized_spelling = int(raw_prefix == prefix_norm)
     if matched_real:
       real_case = os.path.normcase(prefix_real)
       real_rank = (
           _path_parts_count(real_case),
           len(real_case),
+          *restrictiveness,
           int(matched_direct),
           _path_parts_count(norm_case),
           len(norm_case),
+          normalized_spelling,
       )
       if real_rank > best_real_rank:
         best_real_rank = real_rank
@@ -813,13 +880,20 @@ def _match_project_rule(
       lex_rank = (
           _path_parts_count(norm_case),
           len(norm_case),
+          *restrictiveness,
           int(matched_real),
+          normalized_spelling,
       )
       if lex_rank > best_lex_rank:
         best_lex_rank = lex_rank
         best_lex = (raw_prefix, prefix_norm, entry, matched_direct, matched_real)
 
-  winner = _select_project_rule(best_real, best_lex)
+  winner = _select_project_rule(
+      best_real,
+      best_lex,
+      base_dry_run=base_dry_run,
+      base_privacy_mode=base_privacy_mode,
+  )
   if winner is not None:
     return winner[0], winner[2]
   return None
@@ -1279,10 +1353,17 @@ def resolve_config(
   if env_applied:
     cfg.source_chain.append("env")
 
-  # Layer 3: Global config "projects" longest matching prefix.
+  # Layer 3: Global config "projects" longest matching prefix. Rules that tie are
+  # ranked by what they resolve to on top of the layers applied so far.
   projects_section = global_cfg.get("projects")
   if isinstance(projects_section, Mapping) and primary_workspace:
-    matched = _match_project_rule(projects_section, primary_workspace, env_map)
+    matched = _match_project_rule(
+        projects_section,
+        primary_workspace,
+        env_map,
+        base_dry_run=cfg.dry_run,
+        base_privacy_mode=cfg.privacy_mode,
+    )
     if matched is not None:
       matched_prefix, proj_cfg = matched
       if _apply_trusted_layer(

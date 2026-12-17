@@ -400,6 +400,573 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual(r_dis_glob.returncode, 0, r_dis_glob.stderr)
         self.assertFalse(json.loads(self.config_path.read_text(encoding="utf-8"))["defaults"]["enabled"])
 
+    # Per-project settings an alias key carries; none of them may be lost.
+    _ALIAS_RULE: dict[str, Any] = {
+        "gcp_project": "alias-gcp",
+        "dataset": "alias_ds",
+        "table": "alias_table",
+        "access_token_command": ["alias-token", "print"],
+        "agy_project": "alias-agy",
+        "tags": {"team": "alias"},
+    }
+    _ROUTED_FIELDS = (
+        "gcp_project",
+        "dataset",
+        "table",
+        "access_token_command",
+        "agy_project",
+        "tags",
+        "privacy_mode",
+        "dry_run",
+    )
+    # A lost alias setting would fall back to empty or to populated global defaults.
+    _DEFAULTS_VARIANTS: tuple[dict[str, Any], ...] = (
+        {},
+        {"gcp_project": "demo-gcp", "dataset": "ds", "table": "default_table"},
+    )
+
+    def _seed_project_rules(
+        self, projects: dict[str, Any], *, defaults: dict[str, Any] | None = None
+    ) -> None:
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "defaults": (
+                    {"gcp_project": "demo-gcp", "dataset": "ds"} if defaults is None else defaults
+                ),
+                "projects": projects,
+            }),
+            encoding="utf-8",
+        )
+
+    def _saved_project_rules(self) -> dict[str, Any]:
+        return json.loads(self.config_path.read_text(encoding="utf-8"))["projects"]
+
+    def _cli_json(
+        self, argv: list[str], *, extra_env: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        rc, out, err = self._main_in_process(
+            [*argv, "--config", str(self.config_path), "--json"], extra_env=extra_env
+        )
+        self.assertEqual(rc, 0, out + err)
+        return json.loads(out)
+
+    def _routing(self, workspace: Path) -> dict[str, Any]:
+        """The settings `status --json` resolves for `workspace`, other than `enabled`."""
+        status = self._cli_json(["status", "--workspace", str(workspace)])
+        return {field: status[field] for field in self._ROUTED_FIELDS}
+
+    @staticmethod
+    def _as_printed(rule: dict[str, Any], routing: dict[str, Any]) -> dict[str, Any]:
+        """`rule` as `enable --json` prints it: the token command masked as `status` shows it."""
+        return {**rule, "access_token_command": routing["access_token_command"]}
+
+    def test_project_disable_and_enable_update_tilde_and_trailing_separator_aliases(self) -> None:
+        """Project disable/enable update a key that spells the workspace differently in place."""
+        ws = self.home / "proj"
+        ws.mkdir()
+        for alias in ("~/proj", str(ws) + os.sep):
+            for defaults in self._DEFAULTS_VARIANTS:
+                with self.subTest(alias=alias, defaults=defaults):
+                    rule = {**self._ALIAS_RULE, "enabled": True, "privacy_mode": "metadata_only"}
+                    self._seed_project_rules({alias: rule}, defaults=defaults)
+                    before = self._routing(ws)
+                    self.assertEqual(before["gcp_project"], "alias-gcp")
+
+                    out = self._cli_json(["disable", "--workspace", str(ws)])
+                    # No bare str(ws) key is added next to the alias.
+                    self.assertEqual(
+                        self._saved_project_rules(), {alias: {**rule, "enabled": False}}
+                    )
+                    self.assertFalse(self._cli_json(["status", "--workspace", str(ws)])["enabled"])
+                    self.assertEqual((out["project_key"], out["aliases_updated"]), (alias, []))
+
+                    out = self._cli_json(["enable", "--workspace", str(ws), "--dataset", "new_ds"])
+                    self.assertEqual(
+                        self._saved_project_rules(), {alias: {**rule, "dataset": "new_ds"}}
+                    )
+                    self.assertTrue(out["effective"]["enabled"])
+                    # Settings the command did not ask to change (routing, tags, and the
+                    # stricter privacy_mode) resolve exactly as before.
+                    self.assertEqual(self._routing(ws), {**before, "dataset": "new_ds"})
+                    self.assertEqual((out["project_key"], out["aliases_updated"]), (alias, []))
+                    self.assertEqual(
+                        out["entry"], self._as_printed({**rule, "dataset": "new_ds"}, before)
+                    )
+
+        # Text output names the key updated in place of the workspace path.
+        self._seed_project_rules({"~/proj": {"enabled": True}})
+        rc, text, err = self._main_in_process(
+            ["disable", "--workspace", str(ws), "--config", str(self.config_path)]
+        )
+        self.assertEqual(rc, 0, text + err)
+        self.assertIn("  project key : ~/proj", text)
+        self.assertNotIn("  aliases     :", text)
+
+    def test_project_disable_and_enable_update_symlink_alias_keys(self) -> None:
+        """A symlink or target key keeps its settings through disable/enable from either path."""
+        ws = self.root / "work" / "real-proj"
+        ws.mkdir(parents=True)
+        link = self.root / "proj-link"
+        self._symlink_or_skip(ws, link)
+        rule = {**self._ALIAS_RULE, "enabled": True}
+        cases = [
+            (defaults, key, command_ws)
+            for defaults in self._DEFAULTS_VARIANTS
+            for key in (str(link), str(ws))
+            for command_ws in (ws, link)
+        ]
+        for defaults, key, command_ws in cases:
+            with self.subTest(defaults=defaults, key=key, workspace=str(command_ws)):
+                self._seed_project_rules({key: rule}, defaults=defaults)
+                before = self._routing(link)
+                self.assertEqual(before["gcp_project"], "alias-gcp")
+                for command, enabled in (("disable", False), ("enable", True)):
+                    out = self._cli_json([command, "--workspace", str(command_ws)])
+                    self.assertEqual(
+                        self._saved_project_rules(), {key: {**rule, "enabled": enabled}}
+                    )
+                    self.assertEqual((out["project_key"], out["aliases_updated"]), (key, []))
+                    for open_ws in (ws, link):
+                        status = self._cli_json(["status", "--workspace", str(open_ws)])
+                        self.assertEqual(status["enabled"], enabled, str(open_ws))
+                        self.assertEqual(
+                            {field: status[field] for field in self._ROUTED_FIELDS},
+                            before,
+                            str(open_ws),
+                        )
+
+    def test_project_enable_through_tilde_or_home_path_keeps_the_alias_rule(self) -> None:
+        """`enable --workspace ~/proj` or `<HOME>/proj` updates `~/proj` and adds no key."""
+        ws = self.home / "proj"
+        ws.mkdir()
+        enabled_rule = {**self._ALIAS_RULE, "enabled": True}
+        for defaults in self._DEFAULTS_VARIANTS:
+            for spelling in ("~/proj", str(ws)):
+                with self.subTest(defaults=defaults, workspace=spelling):
+                    self._seed_project_rules({"~/proj": dict(self._ALIAS_RULE)}, defaults=defaults)
+                    before = self._routing(ws)
+                    self.assertEqual(before["gcp_project"], "alias-gcp")
+                    out = self._cli_json(["enable", "--workspace", spelling])
+                    self.assertEqual(self._saved_project_rules(), {"~/proj": enabled_rule})
+                    self.assertEqual(self._routing(ws), before)
+                    self.assertTrue(out["effective"]["enabled"])
+                    self.assertEqual(
+                        (out["effective"]["gcp_project"], out["effective"]["table"]),
+                        ("alias-gcp", "alias_table"),
+                    )
+                    self.assertEqual(out["workspace"], str(ws))
+                    self.assertEqual((out["project_key"], out["aliases_updated"]), ("~/proj", []))
+                    self.assertEqual(out["entry"], self._as_printed(enabled_rule, before))
+
+    def test_project_enable_and_disable_fill_a_bare_workspace_key_from_its_alias(self) -> None:
+        """An existing bare `str(ws)` rule takes the settings only its alias carried."""
+        ws = self.home / "proj"
+        ws.mkdir()
+        full = {**self._ALIAS_RULE, "enabled": True}
+        copied = (
+            "Copied access_token_command, agy_project, dataset, gcp_project, table, tags.team into "
+        )
+        for alias in ("~/proj", str(ws) + os.sep):
+            for defaults in self._DEFAULTS_VARIANTS:
+                with self.subTest(alias=alias, defaults=defaults):
+                    self._seed_project_rules({alias: dict(full)}, defaults=defaults)
+                    expected = self._routing(ws)
+                    self._seed_project_rules(
+                        {str(ws): {"enabled": False}, alias: dict(full)}, defaults=defaults
+                    )
+                    out = self._cli_json(["enable", "--workspace", str(ws)])
+                    self.assertEqual(self._saved_project_rules(), {str(ws): full, alias: full})
+                    self.assertEqual(self._routing(ws), expected)
+                    self.assertTrue(out["effective"]["enabled"])
+                    self.assertEqual(
+                        (out["project_key"], out["aliases_updated"]), (str(ws), [alias])
+                    )
+                    self.assertEqual(out["entry"], self._as_printed(full, expected))
+                    self.assertTrue(
+                        any(notice.startswith(copied) for notice in out["notices"]),
+                        out["notices"],
+                    )
+                    # Disabling and enabling again keeps both keys whole, with nothing to copy.
+                    self._cli_json(["disable", "--workspace", str(ws)])
+                    out = self._cli_json(["enable", "--workspace", str(ws)])
+                    self.assertEqual(self._saved_project_rules(), {str(ws): full, alias: full})
+                    self.assertEqual(self._routing(ws), expected)
+                    self.assertEqual(out["notices"], [])
+
+        # A value the keys disagree on stays as written and is reported; the rest is copied.
+        self._seed_project_rules({"~/proj": dict(full)})
+        expected = self._routing(ws)
+        self._seed_project_rules(
+            {str(ws): {"enabled": True, "agy_project": "proj"}, "~/proj": dict(full)}
+        )
+        rc, text, err = self._main_in_process(
+            ["enable", "--workspace", str(ws), "--config", str(self.config_path)]
+        )
+        self.assertEqual(rc, 0, text + err)
+        self.assertEqual(
+            self._saved_project_rules(),
+            {str(ws): {**full, "agy_project": "proj"}, "~/proj": full},
+        )
+        routing = self._routing(ws)
+        routing.pop("agy_project")
+        expected.pop("agy_project")
+        self.assertEqual(routing, expected)
+        self.assertIn("  aliases     : ~/proj", text)
+        self.assertNotIn("  project key :", text)
+        self.assertIn(") set different agy_project; only one of them applies", text)
+
+        # disable fills the bare key the same way, so re-enabling either key keeps the routing.
+        self._seed_project_rules({str(ws): {"enabled": True}, "~/proj": dict(full)})
+        out = self._cli_json(["disable", "--workspace", str(ws)])
+        off = {**full, "enabled": False}
+        self.assertEqual(self._saved_project_rules(), {str(ws): off, "~/proj": off})
+        self.assertEqual((out["project_key"], out["aliases_updated"]), (str(ws), ["~/proj"]))
+        self.assertTrue(any(n.startswith(copied) for n in out["notices"]), out["notices"])
+
+    def test_enable_masks_the_token_command_in_the_entry_it_prints(self) -> None:
+        """`enable --json` masks `access_token_command` in `entry` as `status` does."""
+        ws = self.home / "proj"
+        ws.mkdir()
+        command = ["ALIAS_TOKEN=alias-secret", "alias-token", "--token=alias-secret"]
+        for argv, config in (
+            (
+                ["enable", "--workspace", str(ws)],
+                {"projects": {"~/proj": {"access_token_command": command}}},
+            ),
+            (["enable", "--global"], {"defaults": {"access_token_command": command}}),
+        ):
+            with self.subTest(argv=argv):
+                self.config_path.parent.mkdir(parents=True, exist_ok=True)
+                self.config_path.write_text(json.dumps(config), encoding="utf-8")
+                rc, out, err = self._main_in_process(
+                    [*argv, "--config", str(self.config_path), "--json"]
+                )
+                self.assertEqual(rc, 0, out + err)
+                self.assertNotIn("alias-secret", out)
+                printed = json.loads(out)["entry"]["access_token_command"]
+                self.assertEqual(printed[:2], ["ALIAS_TOKEN=[REDACTED]", "alias-token"])
+                status = self._cli_json(["status", "--workspace", str(ws)])
+                self.assertEqual(printed, status["access_token_command"])
+                # The saved config keeps the command as written.
+                self.assertIn("alias-secret", self.config_path.read_text(encoding="utf-8"))
+
+    def test_reconciling_equivalent_keys_copies_the_strictest_value_and_keeps_conflicts(
+        self,
+    ) -> None:
+        """A key lacking a setting takes the most restrictive key's value; conflicts stay."""
+        import bqaa_agy  # noqa: PLC0415
+
+        projects: dict[str, Any] = {
+            "a": {"enabled": True, "dry_run": False, "tags": {"team": "a"}},
+            "b": {"enabled": True, "dry_run": True, "tags": "not-a-map"},
+            "c": {"enabled": True, "table": "t", "tags": {"team": "c", "env": "dev"}},
+        }
+        notices = bqaa_agy._reconcile_project_rules(projects, ["a", "b", "c"])
+        self.assertEqual(
+            projects,
+            {
+                "a": {
+                    "enabled": True,
+                    "dry_run": False,
+                    "table": "t",
+                    "tags": {"team": "a", "env": "dev"},
+                },
+                "b": {
+                    "enabled": True,
+                    "dry_run": True,
+                    "table": "t",
+                    "tags": {"env": "dev", "team": "a"},
+                },
+                # `b`'s dry_run fails closed, so it is copied into `c`, which left it out.
+                "c": {
+                    "enabled": True,
+                    "table": "t",
+                    "tags": {"team": "c", "env": "dev"},
+                    "dry_run": True,
+                },
+            },
+        )
+        suffix = " from another key naming this workspace"
+        self.assertEqual(
+            notices,
+            [
+                "Copied table, tags.env into a" + suffix,
+                "Copied table, tags.env, tags.team into b" + suffix,
+                "Copied dry_run into c" + suffix,
+                "Keys naming this workspace (a, b, c) set different dry_run, tags.team; "
+                "only one of them applies, so edit them to match",
+            ],
+        )
+        self.assertEqual(bqaa_agy._reconcile_project_rules(projects, ["a"]), [])
+
+    def test_project_enable_and_disable_never_copy_a_looser_safety_setting(self) -> None:
+        """A key that inherits safety settings from defaults or env keeps inheriting them."""
+        ws = self.home / "proj"
+        ws.mkdir()
+        dest = {"gcp_project": "demo-gcp", "dataset": "ds"}
+        loose = {
+            "enabled": True,
+            "dry_run": False,
+            "privacy_mode": "full",
+            "record_hostname": True,
+            "allow_workspace_destination_override": True,
+        }
+        conflict = (
+            ") set different allow_workspace_destination_override, dry_run, privacy_mode, "
+            "record_hostname; only one of them applies"
+        )
+        floors = (
+            ("defaults", {**dest, "dry_run": True, "privacy_mode": "metadata_only"}, None),
+            ("env", dest, {"BQAA_DRY_RUN": "true", "BQAA_PRIVACY_MODE": "metadata_only"}),
+        )
+        for label, defaults, extra_env in floors:
+            for alias in ("~/proj", str(ws) + os.sep):
+                with self.subTest(floor=label, alias=alias):
+                    self._seed_project_rules(
+                        {alias: {"enabled": True}, str(ws): dict(loose)}, defaults=defaults
+                    )
+                    for argv, enabled in (
+                        (["enable", "--tag", "team=x"], True),
+                        (["disable"], False),
+                    ):
+                        out = self._cli_json([*argv, "--workspace", str(ws)], extra_env=extra_env)
+                        saved = self._saved_project_rules()
+                        # The alias still leaves the four settings to defaults and env.
+                        self.assertEqual(
+                            {field: saved[alias].get(field) for field in loose},
+                            {**dict.fromkeys(loose), "enabled": enabled},
+                        )
+                        self.assertEqual(
+                            {field: saved[str(ws)][field] for field in loose},
+                            {**loose, "enabled": enabled},
+                        )
+                        self.assertEqual(len(out["notices"]), 1, out["notices"])
+                        self.assertIn(conflict, out["notices"][0])
+                        status = self._cli_json(
+                            ["status", "--workspace", str(ws)], extra_env=extra_env
+                        )
+                        self.assertEqual(
+                            (status["enabled"], status["dry_run"], status["privacy_mode"]),
+                            (enabled, True, "metadata_only"),
+                        )
+                        if enabled:
+                            effective = out["effective"]
+                            self.assertEqual(
+                                (effective["dry_run"], effective["privacy_mode"]),
+                                (True, "metadata_only"),
+                            )
+
+    def test_reconciling_copies_only_fail_closed_safety_settings_per_field(self) -> None:
+        """Each safety setting copies only a fail-closed value, chosen field by field."""
+        import bqaa_agy  # noqa: PLC0415
+
+        suffix = " from another key naming this workspace"
+        conflict = (
+            "Keys naming this workspace (a, b, c) set different {}; "
+            "only one of them applies, so edit them to match"
+        )
+        projects: dict[str, Any] = {
+            "a": {"enabled": True, "dry_run": True, "privacy_mode": "full"},
+            "b": {"enabled": True, "privacy_mode": "metadata_only"},
+            "c": {"enabled": True},
+        }
+        notices = bqaa_agy._reconcile_project_rules(projects, ["a", "b", "c"])
+        # `c` takes dry_run from `a` and privacy_mode from `b`, never `a`'s "full".
+        self.assertEqual(
+            projects,
+            {
+                "a": {"enabled": True, "dry_run": True, "privacy_mode": "full"},
+                "b": {"enabled": True, "privacy_mode": "metadata_only", "dry_run": True},
+                "c": {"enabled": True, "dry_run": True, "privacy_mode": "metadata_only"},
+            },
+        )
+        self.assertEqual(
+            notices,
+            [
+                "Copied dry_run into b" + suffix,
+                "Copied dry_run, privacy_mode into c" + suffix,
+                conflict.format("privacy_mode"),
+            ],
+        )
+
+        # A fail-closed spelling is copied as its canonical value, a loosening value is
+        # only reported, and a value the resolver ignores is kept and reported.
+        projects = {
+            "a": {
+                "record_hostname": True,
+                "allow_workspace_destination_override": False,
+                "enabled": "off",
+            },
+            "b": {"privacy_mode": "bogus", "dry_run": "yes", "record_hostname": "sometimes"},
+            "c": {"privacy_mode": " Metadata_Only "},
+        }
+        notices = bqaa_agy._reconcile_project_rules(projects, ["a", "b", "c"])
+        self.assertEqual(
+            projects,
+            {
+                "a": {
+                    "record_hostname": True,
+                    "allow_workspace_destination_override": False,
+                    "enabled": "off",
+                    "dry_run": True,
+                    "privacy_mode": "metadata_only",
+                },
+                "b": {
+                    "privacy_mode": "bogus",
+                    "dry_run": "yes",
+                    "record_hostname": "sometimes",
+                    "allow_workspace_destination_override": False,
+                    "enabled": False,
+                },
+                "c": {
+                    "privacy_mode": " Metadata_Only ",
+                    "allow_workspace_destination_override": False,
+                    "dry_run": True,
+                    "enabled": False,
+                },
+            },
+        )
+        self.assertEqual(
+            notices,
+            [
+                "Copied dry_run, privacy_mode into a" + suffix,
+                "Copied allow_workspace_destination_override, enabled into b" + suffix,
+                "Copied allow_workspace_destination_override, dry_run, enabled into c" + suffix,
+                conflict.format("privacy_mode, record_hostname"),
+            ],
+        )
+
+        # Keys that all inherit a safety setting agree, whether they leave it out or
+        # give it a value the resolver ignores.
+        projects = {"a": {"privacy_mode": "bogus", "dry_run": ""}, "b": {"record_hostname": None}}
+        self.assertEqual(bqaa_agy._reconcile_project_rules(projects, ["a", "b"]), [])
+        self.assertEqual(
+            projects,
+            {"a": {"privacy_mode": "bogus", "dry_run": ""}, "b": {"record_hostname": None}},
+        )
+
+    def test_project_key_with_an_unknown_tilde_user_is_skipped_by_every_command(self) -> None:
+        """A `~user` key naming no account here never breaks status, projects or enable."""
+        ws = self.home / "proj"
+        ws.mkdir()
+        unknown = "~bqaa-no-such-user/other"
+        self._seed_project_rules(
+            {unknown: {"enabled": True}, str(ws): {"enabled": True, "agy_project": "abs"}}
+        )
+        status = self._cli_json(["status", "--workspace", str(ws)])
+        self.assertEqual((status["enabled"], status["agy_project"]), (True, "abs"))
+        listing = self._cli_json(["projects", "--workspace", str(ws)])
+        self.assertEqual(
+            [(row["workspace"], row["agy_project"]) for row in listing["projects"]],
+            [(str(ws), "abs")],
+        )
+        self.assertEqual(
+            listing["warnings"],
+            [f"Skipped project rule {unknown}: its path cannot be resolved"],
+        )
+        out = self._cli_json(["enable", "--workspace", str(ws), "--dataset", "new_ds"])
+        self.assertEqual((out["effective"]["dataset"], out["aliases_updated"]), ("new_ds", []))
+        out = self._cli_json(["disable", "--workspace", str(ws)])
+        self.assertEqual((out["project_key"], out["aliases_updated"]), (str(ws), []))
+        self.assertFalse(self._cli_json(["status", "--workspace", str(ws)])["enabled"])
+        self.assertEqual(self._saved_project_rules()[unknown], {"enabled": True})
+
+    def test_config_path_with_an_unknown_tilde_user_exits_cleanly(self) -> None:
+        """`--config` or BQAA_CONFIG_PATH naming an unknown `~user` exits 1 with an error."""
+        import bqaa_agy  # noqa: PLC0415
+        import config  # noqa: PLC0415
+
+        bad = "~bqaa-no-such-user/bqaa.json"
+        ws_args = ["--workspace", str(self.workspace), "--json"]
+        for argv, extra_env, label in (
+            (["status", "--config", bad, *ws_args], None, "--config"),
+            (["enable", "--config", bad, *ws_args], None, "--config"),
+            (["status", *ws_args], {"BQAA_CONFIG_PATH": bad}, "BQAA_CONFIG_PATH"),
+            (["projects", *ws_args], {"BQAA_CONFIG_PATH": bad}, "BQAA_CONFIG_PATH"),
+        ):
+            with self.subTest(command=argv[0], source=label):
+                rc, out, err = self._main_in_process(argv, extra_env=extra_env)
+                self.assertEqual(rc, 1, out + err)
+                self.assertIn(f"Invalid {label} path", json.loads(out)["error"])
+        self.assertFalse(self.config_path.exists())
+        proc = self._run_cli(["status", "--config", bad, "--workspace", str(self.workspace)])
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("Invalid --config path", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+        # On Windows `~name` expands only for the current user (USERNAME or USER).
+        try:
+            import pwd  # noqa: PLC0415
+
+            # An account that exists here, so only the Windows rule can refuse it.
+            other = pwd.getpwuid(0).pw_name
+        except (ImportError, KeyError):
+            other = "otheruser"
+        win_env = {"USERPROFILE": "C:\\Users\\runneradmin", "USERNAME": "runneradmin"}
+        with mock.patch.object(config, "_IS_WINDOWS", True, create=True):
+            with mock.patch.object(bqaa_agy, "_IS_WINDOWS", True, create=True):
+                rc, out, err = self._main_in_process(
+                    ["status", "--config", f"~{other}/bqaa.json", *ws_args], extra_env=win_env
+                )
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("Invalid --config path", json.loads(out)["error"])
+
+    def test_projects_resolves_a_tilde_key_alike_without_the_config_module(self) -> None:
+        """`projects` resolves a `~/proj` key at `<HOME>/proj` in both resolvers."""
+        import bqaa_agy  # noqa: PLC0415
+
+        ws = self.home / "proj"
+        (ws / ".agents").mkdir(parents=True)
+        orig_import = bqaa_agy._import_sibling
+        rule = {**self._ALIAS_RULE, "enabled": True, "privacy_mode": "metadata_only"}
+        self._seed_project_rules({"~/proj": rule})
+        argv = ["projects", "--workspace", str(self.workspace)]
+        # A workspace-local opt-out under `<HOME>/proj` applies in both resolvers too.
+        for local_optout in (False, True):
+            if local_optout:
+                (ws / ".agents" / "bqaa.json").write_text(
+                    json.dumps({"enabled": False}), encoding="utf-8"
+                )
+            with self.subTest(local_optout=local_optout):
+                expected = self._cli_json(argv)["projects"]
+                with mock.patch.object(
+                    bqaa_agy,
+                    "_import_sibling",
+                    side_effect=lambda n: None if n == "config" else orig_import(n),
+                ):
+                    got = self._cli_json(argv)["projects"]
+                self.assertEqual(got, expected)
+                self.assertEqual(
+                    [(row["workspace"], row["enabled"], row["gcp_project"]) for row in got],
+                    [("~/proj", not local_optout, "alias-gcp")],
+                )
+
+    def test_workspace_tilde_expands_against_home_then_userprofile(self) -> None:
+        """`--workspace ~/proj` expands like project keys do: HOME, then USERPROFILE."""
+        import bqaa_agy  # noqa: PLC0415
+
+        profile = self.root / "profile"
+        for env, home in (
+            ({"HOME": str(self.home), "USERPROFILE": str(profile)}, self.home),
+            ({"USERPROFILE": str(profile)}, profile),
+        ):
+            with self.subTest(env=sorted(env)):
+                with mock.patch.dict(os.environ, env):
+                    if "HOME" not in env:
+                        os.environ.pop("HOME", None)
+                    got = bqaa_agy._normalize_workspace("~/proj")
+                    expanded = bqaa_agy._expand_user_path("~/proj", os.environ)
+                self.assertEqual(got, Path(os.path.abspath(os.path.join(str(home), "proj"))))
+                self.assertEqual(got, Path(os.path.abspath(expanded)))
+
+        # A `~user` that cannot be expanded is reported cleanly instead of guessed at.
+        rc, out, err = self._main_in_process(
+            ["status", "--workspace", "~bqaa-no-such-user/proj", "--json"]
+        )
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("Invalid --workspace path", json.loads(out)["error"])
+
     def test_doctor_passes_on_valid_and_fails_on_broken_hooks_or_spool_perms(self) -> None:
         fixture = self._make_valid_plugin_fixture()
         # Enable so live doctor has destination

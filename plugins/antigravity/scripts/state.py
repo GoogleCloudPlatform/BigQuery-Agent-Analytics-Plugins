@@ -3603,9 +3603,14 @@ def _matching_global_project_roots(
     if not isinstance(raw_prefix, str) or not raw_prefix.strip():
       continue
     cleaned_raw = raw_prefix.strip()
-    expanded = str(config_mod._expand_path(cleaned_raw, env))
-    abs_norm = os.path.normpath(os.path.abspath(expanded))
-    real_norm = os.path.normpath(os.path.realpath(abs_norm))
+    try:
+      expanded = str(config_mod._expand_path(cleaned_raw, env))
+      abs_norm = os.path.normpath(os.path.abspath(expanded))
+      real_norm = os.path.normpath(os.path.realpath(abs_norm))
+    except (OSError, RuntimeError, ValueError):
+      # As in config.resolve_config, a `~user` key that cannot be expanded names
+      # no directory, so it cannot match a saved workspace root.
+      continue
     if any(
         path_hash(cand) in target_hashes
         for cand in (real_norm, abs_norm, cleaned_raw)

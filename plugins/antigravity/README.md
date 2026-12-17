@@ -184,7 +184,25 @@ precedence (highest priority first):
 3. **Global `"projects"` map**: in `~/.gemini/config/bqaa.json` (or
    `BQAA_CONFIG_PATH`), matching normalized absolute workspace prefixes. The
    **longest matching prefix wins**, enforced with path-boundary checks so
-   `/work/app` never matches `/work/app2`.
+   `/work/app` never matches `/work/app2`. Prefixes match both as written and
+   after resolving symlinks. Keys that name the same directory (for example
+   `~/proj` and `/home/me/proj`, or a symlink and its target) are equally
+   specific, so the more restrictive rule wins (`enabled: false`, then
+   `dry_run`, then `metadata_only`) and an alias can never override an opt-out.
+   A rule that leaves `dry_run` or `privacy_mode` out is ranked by the value it
+   inherits from environment variables or `"defaults"`. A key whose `~user`
+   cannot be expanded (an unknown account, or on Windows any account other than
+   `USERNAME` or `USER`) matches nothing, and `bqaa_agy.py projects` lists it
+   under `warnings`.
+   Project-scope `bqaa_agy.py enable` and `disable` update every key that names
+   the workspace in place (`project_key`, then `aliases_updated`) and add the
+   workspace path as a new key only when no such key exists. They also copy a
+   setting that only some of those keys carry into the others. A key that
+   leaves out `enabled`, `dry_run`, `privacy_mode`, `record_hostname`, or
+   `allow_workspace_destination_override` inherits it instead, so for those
+   only a fail-closed value (`false`, `true`, `"metadata_only"`, `false`, and
+   `false`) is copied and a copy never loosens a key. `notices` names each
+   copied setting and each setting the keys disagree on.
 4. **Environment variables**: `BQAA_PROJECT_ID` (`GCP_PROJECT_ID`,
    `GOOGLE_CLOUD_PROJECT`), `BQAA_DATASET` (`BQ_DATASET`), `BQAA_TABLE`
    (`BQ_TABLE`), `BQAA_AGY_PROJECT`, `BQAA_PRIVACY_MODE`, `BQAA_DRY_RUN`,
@@ -364,7 +382,11 @@ python3 -B plugins/antigravity/scripts/bqaa_agy.py disable --global
 ```
 
 Shared flags (`--json`, `--config`, `--workspace`) work both before and after
-the subcommand.
+the subcommand. A leading `~/` in `--workspace` expands against `HOME`, then
+`USERPROFILE`, the same way as in project keys. A `~user` in `--workspace`,
+`--config`, or `BQAA_CONFIG_PATH` that cannot be expanded (an unknown account,
+or on Windows any account other than `USERNAME` or `USER`) is an error and the
+command exits `1`.
 
 For `bqaa_agy.py drain`, exit code `0` indicates the drainer completed a pass
 (including `partial`, `retry`, and `rejected` outcomes where retryable batches
