@@ -23,7 +23,7 @@ import hashlib
 import importlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import stat
 import time
@@ -125,6 +125,29 @@ def _has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
   return os.fspath(path).lstrip().startswith("~")
 
 
+def _dot_tilde_path(raw: str | os.PathLike[str]) -> str | None:
+  """``raw`` taken against the current directory if it is ``./~name``, else None.
+
+  pathlib drops a leading ``./`` (``.\\`` on Windows), which would turn
+  ``./~name`` into ``~name``, a path in a home directory. A path that cannot
+  be taken against the current directory (it holds a NUL byte, or the current
+  directory is gone) is returned in its ``~`` form, which callers refuse as a
+  ``~`` that cannot be expanded.
+  """
+  if _has_unexpanded_tilde(raw):
+    return None
+  pure = PureWindowsPath if os.name == "nt" else PurePosixPath
+  shortened = os.fspath(pure(raw))
+  if not _has_unexpanded_tilde(shortened):
+    return None
+  if "\x00" not in os.fspath(raw):
+    try:
+      return os.path.abspath(raw)
+    except (OSError, ValueError):
+      pass
+  return shortened
+
+
 def _expand_tilde_user_fallback(
     cleaned: str, env: Mapping[str, str], home_path: Path | None
 ) -> Path:
@@ -176,7 +199,14 @@ def _expand_tilde_user_fallback(
 def _expand_home_path(
     raw: str, env: Mapping[str, str] | None = None
 ) -> Path:
-  """Expands ``~`` / ``~/`` / ``~\\`` identically to ``config.expand_home_path``."""
+  """Expands ``~`` / ``~/`` / ``~\\`` identically to ``config.expand_home_path``.
+
+  A ``./~name`` path is taken against the current directory (see
+  _dot_tilde_path()), with or without config.py.
+  """
+  anchored = _dot_tilde_path(raw)
+  if anchored is not None:
+    return Path(anchored)
   try:
     config_mod = importlib.import_module(f"{_pkg}.config" if _pkg else "config")
   except Exception:
@@ -1040,6 +1070,10 @@ def _canonical_root_hash(
     return path_hash(_normalize_unexpanded_tilde_literal(cleaned))
   expanded = str(_expand_home_path(cleaned, env=env))
   if _has_unexpanded_tilde(expanded):
+    if not cleaned.startswith("~"):
+      # A ./~ root that cannot be taken against the current directory hashes
+      # as given, as ./sub would, never as the home-relative ~ path.
+      return path_hash(cleaned)
     return path_hash(_normalize_unexpanded_tilde_literal(expanded))
   try:
     abs_p = os.path.normpath(os.path.abspath(expanded))

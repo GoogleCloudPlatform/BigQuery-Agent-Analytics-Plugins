@@ -3227,6 +3227,71 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
+    def test_dot_tilde_spool_drain_and_credential_paths_are_in_the_cwd(self) -> None:
+        """./~ spool, drain, and credential paths name ~ in the current directory.
+
+        pathlib drops a leading ./, which would leave a ~ path: a spool or drain
+        dir in the home directory, or a credentials file that is never found.
+        """
+        import contextlib  # noqa: PLC0415
+
+        root = Path(os.path.realpath(self.tmp.name))
+        home = root / "home"
+        cwd = root / "dot_tilde_cwd"
+        for holder in (home, cwd / "~"):
+            holder.mkdir(parents=True)
+            (holder / "adc.json").write_text("{}", encoding="utf-8")
+        env = {"HOME": str(home), "USERPROFILE": str(home)}
+        real_import = bigquery_rest.importlib.import_module
+        real_sibling = spool._import_sibling
+
+        def _no_config_import(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name == "config" or name.endswith(".config"):
+                raise ImportError("no config")
+            return real_import(name, *args, **kwargs)
+
+        def _no_config_sibling(name: str) -> Any:
+            return None if name == "config" else real_sibling(name)
+
+        old_cwd = os.getcwd()
+        os.chdir(cwd)
+        try:
+            here = os.getcwd()
+            for hide_config in (False, True):
+                with contextlib.ExitStack() as stack:
+                    label = "no config" if hide_config else "config"
+                    stack.enter_context(self.subTest(config=label))
+                    stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
+                    if hide_config:
+                        stack.enter_context(
+                            mock.patch.object(
+                                spool, "_import_sibling", side_effect=_no_config_sibling
+                            )
+                        )
+                        stack.enter_context(
+                            mock.patch.object(
+                                bigquery_rest.importlib,
+                                "import_module",
+                                side_effect=_no_config_import,
+                            )
+                        )
+                    self.assertEqual(
+                        spool._spool_root(FakeConfig(spool_dir="./~/spool")),
+                        Path(here, "~", "spool"),
+                    )
+                    adc_env = {**env, "GOOGLE_APPLICATION_CREDENTIALS": "./~/adc.json"}
+                    self.assertEqual(
+                        bigquery_rest._find_adc_path(adc_env), Path(here, "~", "adc.json")
+                    )
+                    self.assertEqual(
+                        drainer._expand_path_with_env(
+                            "./~/dest", env, config_mod=None if hide_config else config
+                        ),
+                        Path(here, "~", "dest"),
+                    )
+        finally:
+            os.chdir(old_cwd)
+
     def test_0700_permissions_and_symlink_rejection(self) -> None:
         written = spool.enqueue_rows(self.cfg, [make_sample_row("evt-sec-1")])
         self.assertEqual(len(written), 1)

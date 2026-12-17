@@ -408,6 +408,8 @@ the subcommand. A leading `~/` in `--workspace` expands against `HOME`, then
 `--config`, or `BQAA_CONFIG_PATH` that cannot be expanded (an unknown account,
 or on Windows any account other than `USERNAME` or `USER`) is an error and the
 command exits `1`.
+In any path setting, a leading `./~` (`.\~` on Windows), as in `./~build`,
+is never expanded: it names `~build` in the current directory.
 
 Notes on `bqaa_agy.py init`:
 

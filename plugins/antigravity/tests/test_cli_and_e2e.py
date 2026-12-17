@@ -6110,6 +6110,148 @@ class CliAndE2ETests(unittest.TestCase):
         finally:
             os.chdir(orig_cwd)
 
+    def test_dot_tilde_cli_paths_resolve_in_the_cwd_never_the_home_dir(self) -> None:
+        """A ./~ workspace, project key, or config path names ~ in the current dir.
+
+        pathlib drops a leading ./, which would leave ~/sub: the CLI would then
+        refuse a path it can resolve, or read sub in the home directory and
+        miss an opt-out in the current directory.
+        """
+        import contextlib  # noqa: PLC0415
+        import ntpath  # noqa: PLC0415
+
+        import bqaa_agy  # noqa: PLC0415
+        import config  # noqa: PLC0415
+
+        cwd = self.root / "dot_tilde_cli_cwd"
+        opt_out = cwd / "~" / "sub" / ".agents" / "bqaa.json"
+        opt_out.parent.mkdir(parents=True)
+        opt_out.write_text(
+            json.dumps({"enabled": False, "privacy_mode": "metadata_only"}), encoding="utf-8"
+        )
+        (cwd / "~" / "ws").mkdir()
+        (self.home / "sub").mkdir()
+        (self.home / "ws").mkdir()
+        self._seed_project_rules(
+            {"./~/ws": {"enabled": False}},
+            defaults={
+                "enabled": True,
+                "privacy_mode": "full",
+                "gcp_project": "proj-dot",
+                "dataset": "ds_dot",
+            },
+        )
+        (cwd / "~" / "cfg.json").write_text(
+            json.dumps({"defaults": {"dataset": "from_cwd"}}), encoding="utf-8"
+        )
+        (self.home / "cfg.json").write_text(
+            json.dumps({"defaults": {"dataset": "from_home"}}), encoding="utf-8"
+        )
+        orig_import = bqaa_agy._import_sibling
+
+        def _without_config(name: str) -> Any:
+            return None if name == "config" else orig_import(name)
+
+        env = {"HOME": str(self.home), "USERPROFILE": str(self.home)}
+        old_cwd = os.getcwd()
+        os.chdir(cwd)
+        try:
+            here = os.getcwd()
+            status = self._cli_json(["status", "--workspace", "./~/sub"])
+            self.assertEqual(status["workspace"], os.path.join(here, "~", "sub"))
+            self.assertFalse(status["enabled"])
+            self.assertEqual(status["privacy_mode"], "metadata_only")
+            home_status = self._cli_json(["status", "--workspace", str(self.home / "sub")])
+            self.assertTrue(home_status["enabled"])
+            # The ./~/ws project key names ~/ws here, not ws in the home directory.
+            listed = self._cli_json(["projects", "--workspace", str(self.workspace)])
+            self.assertEqual(
+                [(row["workspace"], row["enabled"]) for row in listed["projects"]],
+                [("./~/ws", False)],
+            )
+            self.assertEqual([w for w in listed["warnings"] if "Skipped" in w], [])
+            for hide_config in (False, True):
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(
+                        self.subTest(config="no config" if hide_config else "config")
+                    )
+                    if hide_config:
+                        stack.enter_context(
+                            mock.patch.object(
+                                bqaa_agy, "_import_sibling", side_effect=_without_config
+                            )
+                        )
+                    self.assertEqual(
+                        bqaa_agy._require_resolved_workspace("./~/sub", env),
+                        Path(here, "~", "sub"),
+                    )
+                    self.assertEqual(
+                        bqaa_agy._safe_expanduser("./~name", label="--config", env=env),
+                        Path(here, "~name"),
+                    )
+                    cfg_env = {**env, "BQAA_CONFIG_PATH": "./~/cfg.json"}
+                    cfg_file = bqaa_agy._require_resolved_config_path(None, cfg_env)
+                    self.assertEqual(cfg_file, Path(here, "~", "cfg.json"))
+                    self.assertEqual(
+                        bqaa_agy._load_global_config(cfg_file)["defaults"]["dataset"],
+                        "from_cwd",
+                    )
+                    # The opt-out in ./~/sub applies; sub in the home dir is not read.
+                    resolved = bqaa_agy._resolve_config(
+                        bqaa_agy._normalize_workspace("./~/sub", env),
+                        config_path=self.config_path,
+                        env=env,
+                    )
+                    self.assertFalse(resolved.enabled)
+                    self.assertEqual(resolved.privacy_mode, "metadata_only")
+                    dirs_env = {
+                        **env, "BQAA_SPOOL_DIR": "./~/spool", "BQAA_STATE_DIR": "./~/state"
+                    }
+                    dirs = bqaa_agy._resolve_config(
+                        self.workspace, config_path=self.config_path, env=dirs_env
+                    )
+                    self.assertEqual(
+                        (dirs.spool_dir, dirs.state_dir),
+                        (os.path.join(here, "~", "spool"), os.path.join(here, "~", "state")),
+                    )
+                    # A dir that cannot be taken against the current dir is kept as given.
+                    for nul_env, kept_dirs in (
+                        (
+                            {"BQAA_STATE_DIR": "./~/s\x00tate", "PLUGIN_DATA": "./~/p\x00d"},
+                            (os.path.join("./~/p\x00d", "spool"), "./~/s\x00tate"),
+                        ),
+                        (
+                            {"BQAA_SPOOL_DIR": "./~/s\x00pool", "PLUGIN_DATA": "./~/p\x00d"},
+                            ("./~/s\x00pool", os.path.join("./~/p\x00d", "state")),
+                        ),
+                    ):
+                        kept = bqaa_agy._resolve_config(
+                            self.workspace, config_path=self.config_path, env={**env, **nul_env}
+                        )
+                        self.assertEqual((kept.spool_dir, kept.state_dir), kept_dirs)
+        finally:
+            os.chdir(old_cwd)
+
+        # Windows takes .\~name the same way, and a NUL byte is refused with a
+        # reason about the current directory, not about a home directory.
+        win_env = {"USERPROFILE": r"C:\Users\alice", "USERNAME": "alice"}
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(os, "name", "nt"))
+            stack.enter_context(mock.patch.object(os, "path", ntpath))
+            stack.enter_context(mock.patch.object(os, "getcwd", return_value=r"C:\work"))
+            for mod in (bqaa_agy, config):
+                stack.enter_context(mock.patch.object(mod, "Path", PureWindowsPath))
+            # On Windows itself ntpath.abspath() asks the system for the cwd.
+            win_cwd = ntpath.abspath(".")
+            self.assertEqual(
+                bqaa_agy._safe_expanduser(".\\~name", label="--workspace", env=win_env),
+                PureWindowsPath(ntpath.join(win_cwd, "~name")),
+            )
+            with self.assertRaises(ValueError) as caught:
+                bqaa_agy._safe_expanduser(".\\~na\x00me", label="--workspace", env=win_env)
+        self.assertIn("current directory", str(caught.exception))
+        self.assertNotIn("cannot expand", str(caught.exception))
+
     def test_bqaa_fallback_resolver_unresolved_project_key_and_workspace(self) -> None:
         """Fallback _resolve_config (with config.py blocked) skips unresolvable
         ~user project keys and fails closed on unresolvable workspace paths."""

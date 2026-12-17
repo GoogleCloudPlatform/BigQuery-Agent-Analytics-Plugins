@@ -50,7 +50,7 @@ import stat
 import tempfile
 import time
 from collections.abc import Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 # Looked up at call time so tests can drive `tail` with a fake clock.
@@ -398,9 +398,9 @@ def _anchor_dirs() -> frozenset[str]:
     A leading ~ is expanded by _expand_user(), and a value whose ~ cannot be
     expanded is left out instead of being taken relative to the current
     directory, as is any value that _is_full_path() rejects, such as a
-    relative HOME, TMPDIR, or tempfile.tempdir. On Windows, also the dirs
-    _windows_temp_anchors() names. Never calls tempfile.gettempdir(), whose
-    first call writes a probe file.
+    relative HOME, TMPDIR (./~tmp too), or tempfile.tempdir. On Windows, also
+    the dirs _windows_temp_anchors() names. Never calls tempfile.gettempdir(),
+    whose first call writes a probe file.
     """
     values = [
         (os.environ.get(name) or "").strip()
@@ -411,6 +411,10 @@ def _anchor_dirs() -> frozenset[str]:
     raw: list[str] = []
     for value in values:
         if not value:
+            continue
+        if not _has_unexpanded_tilde(value):
+            # Kept as given, so a relative one, ./~tmp too, stays relative.
+            raw.append(value)
             continue
         try:
             raw.append(os.fspath(_expand_user(value)))
@@ -1193,12 +1197,43 @@ def _has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
     return os.fspath(path).lstrip().startswith("~")
 
 
+def _dot_tilde_path(raw: str | os.PathLike[str]) -> str | None:
+    """`raw` taken against the current directory if it is ./~name, else None.
+
+    pathlib drops a leading ./ (.\\ on Windows), which would turn ./~name
+    into ~name, a path in a home directory. A path that cannot be taken
+    against the current directory (it holds a NUL byte, or the current
+    directory is gone) is returned in its ~ form, so it still reads as a `~`
+    that cannot be expanded.
+    """
+    if _has_unexpanded_tilde(raw):
+        return None
+    pure = PureWindowsPath if os.name == "nt" else PurePosixPath
+    shortened = os.fspath(pure(raw))
+    if not _has_unexpanded_tilde(shortened):
+        return None
+    if "\x00" not in os.fspath(raw):
+        try:
+            return os.path.abspath(raw)
+        except (OSError, ValueError):
+            pass
+    return shortened
+
+
 def _expand_user(raw: str) -> Path:
     """Expands a leading ~ the way the plugin config does (HOME, then USERPROFILE).
 
     Raises ValueError when the ~ cannot be expanded, so that the path is never
-    read relative to the current directory instead.
+    read relative to the current directory instead. A ./~name path names ~name
+    in the current directory, so it is taken against that directory (see
+    _dot_tilde_path()), with or without config.py, and refused when it cannot
+    be.
     """
+    anchored = _dot_tilde_path(raw)
+    if anchored is not None:
+        if _has_unexpanded_tilde(anchored):
+            raise ValueError(f"Cannot resolve {_disp(raw)} against the current directory")
+        return Path(anchored)
     config_mod = _import_sibling("config")
     expand = getattr(config_mod, "expand_home_path", None) or getattr(
         config_mod, "_expand_path", None
@@ -1208,12 +1243,12 @@ def _expand_user(raw: str) -> Path:
             raise ValueError(f"Cannot expand ~ in {_disp(raw)}: config.py is missing")
         return Path(raw)
     try:
-        path = Path(expand(raw, os.environ))
+        expanded = expand(raw, os.environ)
     except (RuntimeError, KeyError, OSError) as exc:
         raise ValueError(f"Cannot expand ~ in {_disp(raw)}: {_disp(exc)}") from exc
-    if _has_unexpanded_tilde(path):
+    if _has_unexpanded_tilde(expanded):
         raise ValueError(f"Cannot expand ~ in {_disp(raw)}: home directory not found")
-    return path
+    return Path(expanded)
 
 
 def _dir_problem(path: Path, *, chain: bool = True) -> str | None:

@@ -1848,14 +1848,17 @@ class InspectAndTailTests(unittest.TestCase):
                 )
 
     def test_expand_user_refuses_a_tilde_it_cannot_expand(self) -> None:
-        # Without a home directory config.py leaves ~ unexpanded, and such a
-        # path must never be read relative to the current directory instead.
+        # Without a home directory, or for an account that does not exist,
+        # config.py leaves ~ unexpanded, and such a path must never be read
+        # relative to the current directory instead.
         ti = _trace_inspector()
-        cases = [("blank HOME", "~/x")]
+        cases = [("blank HOME", "~/x", self._env(unset=("USERPROFILE",), HOME=""))]
         if os.name == "posix":
-            cases.append(("unknown user", "~bqaa_no_such_user_x/x"))
-        env = self._env(unset=("USERPROFILE",), HOME="")
-        for name, raw in cases:
+            # With a valid HOME, so that only the unknown account refuses it.
+            cases.append(("unknown user", "~bqaa_no_such_user_x/x", self._env()))
+            with mock.patch.dict(os.environ, self._env(), clear=True):
+                self.assertEqual(ti._expand_user("~/x"), self.home / "x")
+        for name, raw, env in cases:
             with self.subTest(case=name), mock.patch.dict(os.environ, env, clear=True):
                 with self.assertRaisesRegex(ValueError, "Cannot expand ~"):
                     ti._expand_user(raw)
@@ -1872,6 +1875,64 @@ class InspectAndTailTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "config.py is missing"):
                 ti._expand_user("~/x")
             self.assertEqual(ti._expand_user(plain), Path(plain))
+
+    def test_expand_user_takes_a_dot_slash_tilde_name_in_the_current_dir(self) -> None:
+        # ./~name names ~name in the current directory, not a home directory,
+        # so it is taken against the current directory (pathlib alone would
+        # drop the ./ and leave ~name), with or without config.py or a home.
+        ti = _trace_inspector()
+        real_import = ti._import_sibling
+
+        def without_config(name: str) -> Any:
+            return None if name == "config" else real_import(name)
+
+        homes = (
+            ("valid HOME", self._env()),
+            ("blank HOME", self._env(unset=("USERPROFILE",), HOME="")),
+        )
+        raws = ("./~foo", os.path.join(".", "~foo", "t.jsonl"), "./~", ".//~foo")
+        cwd = self.root / "dot_tilde_cwd"
+        (cwd / "~foo").mkdir(parents=True)
+        lines = [json.dumps(step) for step in _transcript_steps()]
+        (cwd / "~foo" / "t.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        old_cwd = os.getcwd()
+        os.chdir(cwd)
+        try:
+            for label, hide_config in (("config", False), ("no config", True)):
+                for home, env in homes:
+                    with contextlib.ExitStack() as stack:
+                        stack.enter_context(self.subTest(config=label, home=home))
+                        stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
+                        if hide_config:
+                            stack.enter_context(
+                                mock.patch.object(
+                                    ti, "_import_sibling", side_effect=without_config
+                                )
+                            )
+                        for raw in raws:
+                            self.assertEqual(ti._expand_user(raw), Path(os.path.abspath(raw)))
+                        # One that cannot be taken against it is refused.
+                        with self.assertRaisesRegex(ValueError, "current directory"):
+                            ti._expand_user("./~fo\x00o")
+                        if os.name != "posix":
+                            continue
+                        # Only POSIX lets a process remove its current directory.
+                        no_cwd = FileNotFoundError("current directory removed")
+                        with mock.patch.object(os, "getcwd", side_effect=no_cwd):
+                            with self.assertRaisesRegex(ValueError, "current directory"):
+                                ti._expand_user("./~foo")
+            # Whatever config.py gives back, a path that still starts with ~ is
+            # refused, never read from the current directory.
+            tilde_config = types.SimpleNamespace(expand_home_path=lambda raw, env: Path("~foo"))
+            with mock.patch.object(ti, "_import_sibling", return_value=tilde_config):
+                with self.assertRaisesRegex(ValueError, "home directory not found"):
+                    ti._expand_user("foo")
+            # So --transcript reads ./~foo/t.jsonl from the current directory.
+            rc, out, err = self._main(["inspect", "--json", "--transcript", "./~foo/t.jsonl"])
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(rc, 0, err or out)
+        self.assertEqual(len(json.loads(out)["events"]), 3)
 
     def test_transcript_with_a_tilde_that_cannot_be_expanded_is_refused(self) -> None:
         # With HOME set but blank there is no home directory: ~/t.jsonl must
@@ -1896,30 +1957,33 @@ class InspectAndTailTests(unittest.TestCase):
 
     def test_anchor_dirs_leave_out_a_tilde_that_cannot_be_expanded(self) -> None:
         # A home or temp variable whose ~ cannot be expanded must not make the
-        # current directory, or a dir under it, an anchor.
+        # current directory, or a dir under it, an anchor. The dirs such values
+        # name there exist, and each temp variable is set alone, so that
+        # tempfile.gettempdir() would pick it.
         ti = _trace_inspector()
         cwd = self.root / "cwd"
-        cwd.mkdir()
+        values = ("~/temp", "~bqaa_no_such_user_x/tmp")
+        for value in values:
+            (cwd / value).mkdir(parents=True)
         heres = {ti._norm(cwd), os.path.normcase(os.path.realpath(cwd))}
-        bad = self._env(
-            unset=("USERPROFILE", "TMP"),
-            HOME="",
-            TMPDIR="~bqaa_no_such_user_x/tmp",
-            TEMP="~/temp",
-        )
+        temp_vars = ("TMPDIR", "TEMP", "TMP")
         old_cwd = os.getcwd()
         os.chdir(cwd)
         try:
-            with mock.patch.dict(os.environ, bad, clear=True), mock.patch.object(
-                tempfile, "tempdir", None
-            ):
-                anchors = ti._anchor_dirs()
+            for name in temp_vars:
+                others = tuple(v for v in temp_vars if v != name)
+                for value in values:
+                    bad = self._env(unset=("USERPROFILE", *others), HOME="", **{name: value})
+                    with self.subTest(name=name, value=value), mock.patch.dict(
+                        os.environ, bad, clear=True
+                    ), mock.patch.object(tempfile, "tempdir", None):
+                        anchors = ti._anchor_dirs()
+                        under_cwd = sorted(
+                            a for a in anchors for h in heres if a == h or a.startswith(h + os.sep)
+                        )
+                        self.assertEqual(under_cwd, [])
         finally:
             os.chdir(old_cwd)
-        under_cwd = sorted(
-            a for a in anchors for h in heres if a == h or a.startswith(h + os.sep)
-        )
-        self.assertEqual(under_cwd, [])
         # A ~ that can be expanded is anchored where config.py puts it.
         good = self._env(unset=("TEMP", "TMP"), TMPDIR="~/tmp")
         with mock.patch.dict(os.environ, good, clear=True), mock.patch.object(
@@ -1958,13 +2022,26 @@ class InspectAndTailTests(unittest.TestCase):
         # an anchor.
         ti = _trace_inspector()
         cwd = self.root / "rel_cwd"
-        cwd.mkdir()
+        # The dirs the relative values name exist, so that
+        # tempfile.gettempdir() would pick one. ./~ is relative as well.
+        (cwd / "rel_dir" / "sub").mkdir(parents=True)
+        (cwd / "~" / "sub").mkdir(parents=True)
+        rows = [*self._relative_anchor_cases("rel_dir"), *self._relative_anchor_cases("./~")]
         heres = {ti._norm(cwd), os.path.normcase(os.path.realpath(cwd))}
+        temp_vars = ("TMPDIR", "TEMP", "TMP")
         old_cwd = os.getcwd()
         os.chdir(cwd)
         try:
-            for name, value, tempdir in self._relative_anchor_cases("rel_dir"):
-                env = self._env() if tempdir else self._env(**{name: value})
+            for name, value, tempdir in rows:
+                if tempdir:
+                    env = self._env()
+                elif name in temp_vars:
+                    # Each temp variable is set alone, as gettempdir() reads
+                    # the first one set.
+                    others = tuple(v for v in temp_vars if v != name)
+                    env = self._env(unset=others, **{name: value})
+                else:
+                    env = self._env(**{name: value})
                 with self.subTest(name=name, value=value), mock.patch.dict(
                     os.environ, env, clear=True
                 ), mock.patch.object(tempfile, "tempdir", tempdir):
@@ -1974,7 +2051,7 @@ class InspectAndTailTests(unittest.TestCase):
                     )
                     self.assertEqual(under_cwd, [])
                     # The absolute home and temp dirs are still anchors.
-                    kept = self.home if name == "TMPDIR" else self.tmpdir
+                    kept = self.home if name in temp_vars else self.tmpdir
                     self.assertIn(ti._norm(kept), anchors)
         finally:
             os.chdir(old_cwd)

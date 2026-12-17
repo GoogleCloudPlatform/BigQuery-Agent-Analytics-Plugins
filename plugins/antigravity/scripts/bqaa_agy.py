@@ -38,7 +38,7 @@ import shlex
 import shutil
 import stat
 import tempfile
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Mapping, Sequence
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -211,9 +211,15 @@ def _windows_user_names(env: Mapping[str, str]) -> frozenset[str]:
 
 
 def _unexpanded_home_error(label: str, raw: str, env: Mapping[str, str] | None = None) -> str:
-    """The error for a `label` path whose leading `~` could not be expanded."""
+    """The error for a `label` path whose leading `~` could not be expanded.
+
+    A ./~name path (see _dot_tilde_path()) that cannot be taken against the
+    current directory is reported as such: it names no home directory.
+    """
     active_env = env if env is not None else os.environ
     cleaned = raw.strip()
+    if not cleaned.startswith("~"):
+        return f"Invalid {label} path {raw!r}: cannot resolve it against the current directory"
     seps = [i for i in (cleaned.find("/"), cleaned.find("\\")) if i != -1]
     prefix = cleaned[: min(seps)] if seps else cleaned
     if (
@@ -276,12 +282,51 @@ def _expand_tilde_user_fallback(
     return str(user_dir / f"./{suffix}")
 
 
+def _dot_tilde_path(raw: str | os.PathLike[str]) -> str | None:
+    """`raw` taken against the current directory if it is ./~name, else None.
+
+    pathlib drops a leading ./ (.\\ under Windows rules), which would turn
+    ./~name into ~name, a path in a home directory. A path that cannot be
+    taken against the current directory (it holds a NUL byte, or the current
+    directory is gone) is returned in its ~ form, which callers refuse as a
+    `~` that cannot be expanded.
+    """
+    if _has_unexpanded_tilde(raw):
+        return None
+    pure = PureWindowsPath if _windows_rules() else PurePosixPath
+    shortened = os.fspath(pure(raw))
+    if not _has_unexpanded_tilde(shortened):
+        return None
+    if "\x00" not in os.fspath(raw):
+        try:
+            return os.path.abspath(raw)
+        except (OSError, ValueError):
+            pass
+    return shortened
+
+
+def _stored_path_text(raw: str, expanded: str | os.PathLike[str], *tail: str) -> str:
+    """The text kept for configured dir `raw` (plus `tail`) once expanded.
+
+    A ./~ dir that could not be taken against the current directory expands to
+    a ~ path; it is kept as given instead, so that whoever reads it later never
+    expands that `~` into a home directory.
+    """
+    if raw and _has_unexpanded_tilde(expanded) and not _has_unexpanded_tilde(raw):
+        return os.path.join(raw, *tail)
+    return str(Path(expanded).joinpath(*tail))
+
+
 def _expand_user_path(raw: str, env: Mapping[str, str]) -> str:
     """Expands `~` against env HOME/USERPROFILE (same rules as config.py).
 
     Never raises: a `~` that cannot be expanded is returned unexpanded, and
-    callers that need a real path refuse it (see _safe_expanduser()).
+    callers that need a real path refuse it (see _safe_expanduser()). A
+    ./~name path is taken against the current directory (_dot_tilde_path()).
     """
+    anchored = _dot_tilde_path(raw)
+    if anchored is not None:
+        return anchored
     config_mod = _import_sibling("config")
     expand = (
         (
@@ -1376,7 +1421,9 @@ def _resolve_config(
                     applied = True
             elif key == "spool_dir":
                 if isinstance(val, str) and val.strip():
-                    cfg.spool_dir = _expand_user_path(val.strip(), active_env)
+                    cfg.spool_dir = _stored_path_text(
+                        val.strip(), _expand_user_path(val.strip(), active_env)
+                    )
                     if label.startswith("global:defaults:"):
                         cfg.spool_dir_source = "global:defaults"
                     elif label.startswith("global:project:"):
@@ -1388,7 +1435,9 @@ def _resolve_config(
                     applied = True
             elif key == "state_dir":
                 if isinstance(val, str) and val.strip():
-                    cfg.state_dir = _expand_user_path(val.strip(), active_env)
+                    cfg.state_dir = _stored_path_text(
+                        val.strip(), _expand_user_path(val.strip(), active_env)
+                    )
                     applied = True
             elif key == "http_endpoint":
                 if isinstance(val, str):
@@ -1690,10 +1739,10 @@ def _resolve_config(
                 uid_suffix = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_user).strip("-") or "user"
             base_dir = tmp_dir / f"bqaa-antigravity-{uid_suffix}"
         if not cfg.spool_dir:
-            cfg.spool_dir = str(base_dir / "spool")
+            cfg.spool_dir = _stored_path_text(plugin_data_raw, str(base_dir), "spool")
             cfg.spool_dir_source = "plugin_data" if plugin_data_raw else "tmpdir"
         if not cfg.state_dir:
-            cfg.state_dir = str(base_dir / "state")
+            cfg.state_dir = _stored_path_text(plugin_data_raw, str(base_dir), "state")
 
     return cfg
 
@@ -2126,10 +2175,12 @@ def _cmd_projects(args: argparse.Namespace) -> int:
             continue
         resolved: Any = None
         # A key whose `~` cannot be expanded, for example a `~user` key naming an
-        # account that does not exist here, names no directory.
-        if not _has_unexpanded_tilde(_expand_user_path(path_key, os.environ)):
+        # account that does not exist here, names no directory. The expanded key
+        # is resolved, as Path("./~x") would be the home-relative ~x.
+        expanded_key = _expand_user_path(path_key, os.environ)
+        if not _has_unexpanded_tilde(expanded_key):
             try:
-                resolved = _resolve_config(Path(path_key), config_path=cfg_path)
+                resolved = _resolve_config(Path(expanded_key), config_path=cfg_path)
             except (OSError, RuntimeError, ValueError):
                 resolved = None
         if resolved is None:

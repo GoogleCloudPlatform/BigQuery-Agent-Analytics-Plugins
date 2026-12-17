@@ -34,7 +34,7 @@ import subprocess
 import time
 import uuid
 import weakref
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple
 
 try:
@@ -1822,6 +1822,29 @@ def _has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
     return os.fspath(path).lstrip().startswith("~")
 
 
+def _dot_tilde_path(raw: str | os.PathLike[str]) -> str | None:
+    """`raw` taken against the current directory if it is ./~name, else None.
+
+    pathlib drops a leading ./ (.\\ on Windows), which would turn ./~name
+    into ~name, a path in a home directory. A path that cannot be taken
+    against the current directory (it holds a NUL byte, or the current
+    directory is gone) is returned in its ~ form, which callers refuse as a
+    `~` that cannot be expanded.
+    """
+    if _has_unexpanded_tilde(raw):
+        return None
+    pure = PureWindowsPath if os.name == "nt" else PurePosixPath
+    shortened = os.fspath(pure(raw))
+    if not _has_unexpanded_tilde(shortened):
+        return None
+    if "\x00" not in os.fspath(raw):
+        try:
+            return os.path.abspath(raw)
+        except (OSError, ValueError):
+            pass
+    return shortened
+
+
 def _expand_tilde_user_fallback(
     cleaned: str, env: Mapping[str, str], home_dir: Path | None
 ) -> Path:
@@ -1876,6 +1899,13 @@ def _expand_path_with_env(
     *,
     config_mod: Any = None,
 ) -> Path:
+    """Expands `~` as config.expand_home_path() does, with or without config.py.
+
+    A ./~name path is taken against the current directory (_dot_tilde_path()).
+    """
+    anchored = _dot_tilde_path(raw)
+    if anchored is not None:
+        return Path(anchored)
     env_map = os.environ if env is None else env
     expand_fn = (
         (

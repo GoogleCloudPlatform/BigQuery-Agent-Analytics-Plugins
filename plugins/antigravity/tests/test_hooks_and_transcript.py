@@ -44918,6 +44918,75 @@ class TestParityAndTranscript(unittest.TestCase):
         self.assertEqual(after["workspace_root"], "~/ws")
         self.assertEqual(after["workspace_root_hash"], saved_hash)
 
+  def test_sweep_policy_never_takes_unexpanded_owner_root_from_cwd(
+      self,
+  ) -> None:
+    """With an absolute saved config_path the sweep gets past the global
+    config and re-resolves the saved owner root itself. A saved "~/ws" whose
+    ~ cannot be expanded must count as no directory, never as the
+    CWD-relative ./~/ws, which asks for full content."""
+    base = Path(os.path.realpath(self.root))
+    planted_cwd = base / "sweep_owner_cwd"
+    planted_ws = planted_cwd / "~" / "ws"
+    (planted_ws / ".agents").mkdir(parents=True)
+    (planted_ws / ".agents" / "bqaa.json").write_text(
+        json.dumps({"privacy_mode": "full"}), encoding="utf-8"
+    )
+    planted_canon = os.path.normpath(os.path.realpath(str(planted_ws)))
+    gcfg = base / "sweep_owner_gcfg.json"
+    gcfg.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "proj-sweep-owner",
+                "dataset": "ds_sweep_owner",
+                "table": "agent_events",
+                "privacy_mode": "full",
+                "dry_run": False,
+            },
+        }),
+        encoding="utf-8",
+    )
+    saved = {
+        "workspace_root": "~/ws",
+        "config_path": str(gcfg),
+        "privacy_mode": "full",
+        "dry_run": False,
+    }
+    orig_cwd = os.getcwd()
+    try:
+      os.chdir(planted_cwd)
+      with _patch_passwd_home(None):
+        # Control: saved as an absolute root, the planted dir gets full
+        # content.
+        self.assertEqual(
+            state._resolve_state_current_policy(
+                dict(saved, workspace_root=planted_canon), env={"HOME": ""}
+            ),
+            ("full", False),
+        )
+        for label, env in (
+            ("blank", {"HOME": ""}),
+            ("whitespace", {"HOME": "   "}),
+            ("relative", {"HOME": "relative/home"}),
+            ("unset", {}),
+        ):
+          with self.subTest(env_home=label):
+            self.assertEqual(
+                state._resolve_state_current_policy(saved, env=env),
+                ("metadata_only", False),
+            )
+        for label, live in (("blank", {"HOME": ""}), ("unset", {})):
+          with self.subTest(live_home=label), mock.patch.dict(
+              os.environ, live, clear=True
+          ):
+            self.assertEqual(
+                state._resolve_state_current_policy(saved),
+                ("metadata_only", False),
+            )
+    finally:
+      os.chdir(orig_cwd)
+
   def test_intermediate_ancestor_turn_preserves_unresolvable_tilde_effective_root(
       self,
   ) -> None:
@@ -45340,6 +45409,92 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(m3_disk["workspace_root"], "")
     self.assertEqual(m3_disk["workspace_root_hash"], expected_h)
     self.assertNotIn("_unexpanded_tilde_root_scrubbed", m3_disk)
+
+  def test_dot_tilde_roots_and_state_dirs_are_in_the_cwd(self) -> None:
+    """./~ workspace roots, project keys, and state dirs are in the current dir.
+
+    pathlib drops a leading ./, which would leave a ~ path that the hook takes
+    for an unresolvable home path, or that a later reader expands into the
+    home directory.
+    """
+    home = self.root / "home"
+    (home / "sub").mkdir(parents=True)
+    cwd = self.root / "dot_tilde_cwd"
+    (cwd / "~" / "sub").mkdir(parents=True)
+    (cwd / "~name").mkdir()
+    env = {"HOME": str(home), "USERPROFILE": str(home)}
+    real_import = hook_entrypoint.importlib.import_module
+
+    def _no_config_import(name: str, *args: Any, **kwargs: Any) -> Any:
+      if name == "config" or name.endswith(".config"):
+        raise ImportError("no config")
+      return real_import(name, *args, **kwargs)
+
+    old_cwd = os.getcwd()
+    os.chdir(cwd)
+    try:
+      here = os.getcwd()
+      sub_here = os.path.normpath(os.path.realpath(os.path.join(here, "~", "sub")))
+      # The hook's workspace path, with config.py and with its own fallback.
+      self.assertEqual(hook_entrypoint._canonical_workspace_path("./~/sub", env), sub_here)
+      with mock.patch.object(
+          hook_entrypoint.importlib, "import_module", side_effect=_no_config_import
+      ):
+        self.assertEqual(hook_entrypoint._canonical_workspace_path("./~/sub", env), sub_here)
+      # The saved root hash is that of the dir the sweep re-resolves the root
+      # to (_resolve_state_current_policy), never that of an unexpanded ~/sub.
+      root_hash = state._canonical_root_hash("./~/sub", env)
+      self.assertEqual(root_hash, state.path_hash(sub_here))
+      self.assertNotEqual(root_hash, state._canonical_root_hash("~/sub", {"HOME": ""}))
+      if os.name == "posix":
+        # Without a current directory (only POSIX lets a process remove it)
+        # the root hashes as given, as ./sub would.
+        with mock.patch.object(
+            os, "getcwd", side_effect=FileNotFoundError("current directory removed")
+        ):
+          self.assertEqual(
+              state._canonical_root_hash("./~/sub", env), state.path_hash("./~/sub")
+          )
+
+      # State dirs are made, and cleaned up, in the current directory.
+      made = state.ensure_private_dir("./~/state2", env=env)
+      self.assertEqual(os.fspath(made), os.path.join(here, "~", "state2"))
+      self.assertTrue((cwd / "~" / "state2").is_dir())
+      self.assertFalse((home / "state2").exists())
+      with self.assertRaises(PermissionError):
+        state.ensure_private_dir("./~/st\x00ate", env=env)
+      stale_dir = state.ensure_private_dir(cwd / "~" / "state3")
+      old_mtime = time.time() - 30 * 86_400
+      for suffix, text in (("json", "{}"), ("lock", "")):
+        stale = stale_dir / f"conv-{'c' * 24}.{suffix}"
+        stale.write_text(text, encoding="utf-8")
+        os.utime(stale, (old_mtime, old_mtime))
+      self.assertEqual(state.cleanup_stale_states("./~/state3"), 2)
+      self.assertEqual(sorted(os.listdir(stale_dir)), [])
+
+      # A ./~name project key names ~name here and is not an unexpanded ~.
+      name_here = os.path.normpath(os.path.realpath(os.path.join(here, "~name")))
+      self.assertEqual(
+          state._matching_global_project_roots(
+              {state.path_hash(name_here)},
+              global_cfg={"projects": {"./~name": {"enabled": False}}},
+              env=env,
+              config_mod=config,
+          ),
+          ([name_here], False),
+      )
+      self.assertFalse(
+          state._global_projects_has_unexpanded_tilde(
+              {"projects": {"./~name": {}}}, env=env, config_mod=config
+          )
+      )
+      self.assertTrue(
+          state._global_projects_has_unexpanded_tilde(
+              {"projects": {"./~na\x00me": {}}}, env=env, config_mod=config
+          )
+      )
+    finally:
+      os.chdir(old_cwd)
 
 
 if __name__ == "__main__":

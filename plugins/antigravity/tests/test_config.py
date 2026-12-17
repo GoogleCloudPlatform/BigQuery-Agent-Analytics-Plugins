@@ -2214,6 +2214,273 @@ class TestConfigResolution(unittest.TestCase):
                   f"{mod_name}({raw!r})={actual!r}",
               )
 
+  def test_dot_tilde_paths_anchor_to_the_cwd_in_every_expander(self) -> None:
+    """./~name names ~name in the current directory, never a home directory.
+
+    pathlib drops a leading ./ (and .\\ on Windows), which would turn ./~name
+    into ~name, so every expander, with or without config.py, takes such a
+    path against the current directory first. One that cannot be taken
+    against it (a NUL byte, or on POSIX a current directory that no longer
+    exists) stays a ~ path, which callers refuse; inspect raises ValueError.
+    """
+    import bigquery_rest  # noqa: PLC0415
+    import bqaa_agy  # noqa: PLC0415
+    import drainer  # noqa: PLC0415
+    import hook_entrypoint  # noqa: PLC0415
+    import init_wizard  # noqa: PLC0415
+    import spool  # noqa: PLC0415
+    import state  # noqa: PLC0415
+    import trace_inspector  # noqa: PLC0415
+
+    real_import_module = bigquery_rest.importlib.import_module
+
+    def _no_config_import(name: str, *args: Any, **kwargs: Any) -> Any:
+      if name == "config" or name.endswith(".config"):
+        raise ImportError("no config")
+      return real_import_module(name, *args, **kwargs)
+
+    def _no_config_sibling(real: Any) -> Any:
+      return lambda name: None if name == "config" else real(name)
+
+    def _call_all(raw: str, env: dict[str, str], hide_config: bool) -> dict[str, str]:
+      with contextlib.ExitStack() as stack:
+        if hide_config:
+          # bigquery_rest, hook_entrypoint, and state share importlib.
+          stack.enter_context(
+              mock.patch.object(
+                  bigquery_rest.importlib, "import_module", side_effect=_no_config_import
+              )
+          )
+          for mod in (bqaa_agy, init_wizard, spool, trace_inspector):
+            stack.enter_context(
+                mock.patch.object(
+                    mod, "_import_sibling", side_effect=_no_config_sibling(mod._import_sibling)
+                )
+            )
+        results = {
+            "config": str(config.expand_home_path(raw, env)),
+            "bigquery_rest": str(bigquery_rest._expand_path_with_env(raw, env)),
+            "bqaa_agy": str(bqaa_agy._expand_user_path(raw, env)),
+            "drainer": str(
+                drainer._expand_path_with_env(
+                    raw, env, config_mod=None if hide_config else config
+                )
+            ),
+            "hook_entrypoint": str(
+                hook_entrypoint._expand_workspace_home(raw, env=env, config_mod=None)
+            ),
+            "init_wizard": str(init_wizard._expand_user_path(raw, env)),
+            "spool": str(spool._expand_user_path(raw, env=env)),
+            "state": str(state._expand_home_path(raw, env=env)),
+        }
+        stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
+        try:
+          results["trace_inspector"] = str(trace_inspector._expand_user(raw))
+        except ValueError as exc:
+          self.assertIn("current directory", str(exc))
+          results["trace_inspector"] = "ValueError"
+      return results
+
+    unanchored = "ValueError"
+    native_env = {"HOME": str(self.home), "USERPROFILE": str(self.home)}
+    nul_raw = "./~/a\x00b"
+    cwd = self.root / "dot_tilde_cwd"
+    cwd.mkdir()
+    old_cwd = os.getcwd()
+    os.chdir(cwd)
+    try:
+      for hide_config in (False, True):
+        label = "no config" if hide_config else "config"
+        for raw in ("./~/sub", "./~name", "./ ~x", ".//~x", "././~", "./~"):
+          with self.subTest(config=label, raw=raw):
+            for mod_name, actual in _call_all(raw, native_env, hide_config).items():
+              self.assertEqual(actual, os.path.abspath(raw), f"{mod_name}({raw!r})")
+        with self.subTest(config=label, raw="NUL"):
+          for mod_name, actual in _call_all(nul_raw, native_env, hide_config).items():
+            want = unanchored if mod_name == "trace_inspector" else str(Path(nul_raw))
+            self.assertEqual(actual, want, mod_name)
+        if os.name != "posix":
+          continue
+        # On POSIX a backslash is part of the name: .\~x is a relative name.
+        with self.subTest(config=label, raw=".\\~x"):
+          for mod_name, actual in _call_all(".\\~x", native_env, hide_config).items():
+            self.assertEqual(actual, ".\\~x", f"{mod_name}(.\\~x)")
+        # Only POSIX lets a process remove its current directory.
+        with self.subTest(config=label, raw="cwd removed"), mock.patch.object(
+            os, "getcwd", side_effect=FileNotFoundError("current directory removed")
+        ):
+          for mod_name, actual in _call_all("./~/sub", native_env, hide_config).items():
+            want = unanchored if mod_name == "trace_inspector" else "~/sub"
+            self.assertEqual(actual, want, mod_name)
+    finally:
+      os.chdir(old_cwd)
+
+    win_env = {"USERPROFILE": r"C:\Users\alice", "USERNAME": "alice"}
+    with contextlib.ExitStack() as stack:
+      stack.enter_context(mock.patch.object(os, "name", "nt"))
+      stack.enter_context(mock.patch.object(os, "path", ntpath))
+      stack.enter_context(mock.patch.object(os, "getcwd", return_value=r"C:\work"))
+      for mod in (
+          config, bigquery_rest, bqaa_agy, drainer, hook_entrypoint, init_wizard, spool,
+          state, trace_inspector,
+      ):
+        stack.enter_context(mock.patch.object(mod, "Path", PureWindowsPath))
+      # ntpath.abspath() takes C:\work from getcwd(), except on Windows itself,
+      # where it asks the system for the real current directory.
+      win_cwd = ntpath.abspath(".")
+      if sys.platform != "win32":
+        self.assertEqual(win_cwd, r"C:\work")
+      win_rows = [
+          (".\\~name", ntpath.join(win_cwd, "~name")),
+          ("./~/sub", ntpath.join(win_cwd, "~", "sub")),
+          (".\\ ~x", ntpath.join(win_cwd, " ~x")),
+          ("C:./~x", "C:~x"),
+          (".\\~na\x00me", "~na\x00me"),
+      ]
+      for hide_config in (False, True):
+        for raw, expected in win_rows:
+          label = "no config" if hide_config else "config"
+          with self.subTest(platform="win", config=label, raw=raw):
+            for mod_name, actual in _call_all(raw, win_env, hide_config).items():
+              if mod_name == "trace_inspector" and "\x00" in raw:
+                self.assertEqual(actual, unanchored)
+              else:
+                # C:./~x is relative to the current dir of drive C:, as given.
+                self.assertEqual(
+                    PureWindowsPath(actual), PureWindowsPath(expected), f"{mod_name}({raw!r})"
+                )
+                if raw != "C:./~x":
+                  self.assertEqual(actual, expected, f"{mod_name}({raw!r})")
+
+  def test_dot_tilde_workspace_and_paths_resolve_in_the_cwd_never_home(self) -> None:
+    """A ./~ workspace, project key, or configured dir is in the current dir.
+
+    It is never read as ~ in the home directory, so an opt-out in the current
+    directory still applies when the home directory has a dir of the same
+    name, and a configured dir is stored as the path in the current directory,
+    or as given when it cannot be taken against it, never as a ~ path.
+    """
+    cwd = self.root / "dot_tilde_cwd"
+    opt_out = cwd / "~" / "sub" / ".agents" / "bqaa.json"
+    opt_out.parent.mkdir(parents=True)
+    opt_out.write_text(
+        json.dumps({"enabled": False, "privacy_mode": "metadata_only"}),
+        encoding="utf-8",
+    )
+    (cwd / "~" / "ws").mkdir()
+    (self.home / "sub").mkdir()
+    (self.home / "ws").mkdir()
+    cfg_path = self.root / "dot_tilde_global.json"
+    cfg_path.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "privacy_mode": "full",
+                "gcp_project": "demo-gcp",
+                "dataset": "ds",
+            },
+            "projects": {"./~/ws": {"enabled": False}},
+        }),
+        encoding="utf-8",
+    )
+    (cwd / "~" / "cfg.json").write_text(
+        json.dumps({"defaults": {"dataset": "from_cwd", "spool_dir": "./~/jspool"}}),
+        encoding="utf-8",
+    )
+    (self.home / "cfg.json").write_text(
+        json.dumps({"defaults": {"dataset": "from_home", "spool_dir": "~/jspool"}}),
+        encoding="utf-8",
+    )
+    dirs_cfg = self.root / "dot_tilde_dirs.json"
+    dirs_cfg.write_text(
+        json.dumps({"defaults": {"spool_dir": "./~/jspool", "state_dir": "./~/jstate"}}),
+        encoding="utf-8",
+    )
+
+    def _resolve(ws: str) -> Any:
+      return config.resolve_config(
+          workspace_paths=[ws], env=self.base_env, config_path=str(cfg_path)
+      )
+
+    old_cwd = os.getcwd()
+    os.chdir(cwd)
+    try:
+      here = os.getcwd()
+      cfg = _resolve("./~/sub")
+      self.assertFalse(cfg.enabled)
+      self.assertFalse(cfg.dry_run)
+      self.assertEqual(cfg.privacy_mode, "metadata_only")
+      self.assertIn("workspace:.agents/bqaa.json", cfg.source_chain)
+      self.assertEqual([w for w in cfg.warnings if "unresolved" in w], [])
+      self.assertTrue(_resolve(str(self.home / "sub")).enabled)
+      found = config._read_workspace_config("./~/sub", self.base_env)
+      self.assertIsNotNone(found)
+      self.assertEqual(
+          found[:2], (".agents/bqaa.json", {"enabled": False, "privacy_mode": "metadata_only"})
+      )
+      # The ./~/ws project key names ~/ws here, not ws in the home directory.
+      ws_here = os.path.join(here, "~", "ws")
+      cfg_ws = _resolve(ws_here)
+      self.assertFalse(cfg_ws.enabled)
+      self.assertIn("global:project:./~/ws", cfg_ws.source_chain)
+      self.assertTrue(_resolve(str(self.home / "ws")).enabled)
+      self.assertEqual(
+          config._match_project_rule({"./~/ws": {"enabled": False}}, ws_here, self.base_env),
+          ("./~/ws", {"enabled": False}),
+      )
+
+      # Configured dirs and the config path are stored as paths here.
+      env = {**self.base_env, "BQAA_CONFIG_PATH": "./~/cfg.json", "BQAA_STATE_DIR": "./~/state"}
+      cfg_env = config.resolve_config(env=env)
+      self.assertEqual(cfg_env.config_path, os.path.join(here, "~", "cfg.json"))
+      self.assertEqual(cfg_env.dataset, "from_cwd")
+      self.assertEqual(cfg_env.spool_dir, os.path.join(here, "~", "jspool"))
+      self.assertEqual(cfg_env.state_dir, os.path.join(here, "~", "state"))
+      self.assertEqual(
+          config.resolve_config(env={**env, "BQAA_SPOOL_DIR": "./~/spool"}).spool_dir,
+          os.path.join(here, "~", "spool"),
+      )
+      cfg_pd = config.resolve_config(env={**self.base_env, "PLUGIN_DATA": "./~/pd"})
+      self.assertEqual(
+          (cfg_pd.spool_dir, cfg_pd.state_dir),
+          (os.path.join(here, "~", "pd", "spool"), os.path.join(here, "~", "pd", "state")),
+      )
+      # A relative temp dir is taken against the current dir, as ./tmp is.
+      self.assertEqual(
+          config._safe_temp_dir({**self.base_env, "TMPDIR": "./~/tmp"}, probe=False),
+          Path(here, "~", "tmp"),
+      )
+      if os.name != "posix":
+        return
+      # When the current directory is gone (only POSIX lets a process remove
+      # it) a ./~ dir is kept as given, so that whoever reads it later never
+      # expands its ~ into the home directory.
+      with mock.patch.object(
+          os, "getcwd", side_effect=FileNotFoundError("current directory removed")
+      ):
+        cfg_json = config.resolve_config(env=self.base_env, config_path=str(dirs_cfg))
+        cfg_env = config.resolve_config(
+            env={
+                **self.base_env,
+                "BQAA_CONFIG_PATH": "./~/cfg.json",
+                "BQAA_SPOOL_DIR": "./~/spool",
+                "BQAA_STATE_DIR": "./~/state",
+            }
+        )
+        cfg_pd = config.resolve_config(env={**self.base_env, "PLUGIN_DATA": "./~/pd"})
+    finally:
+      os.chdir(old_cwd)
+    self.assertEqual((cfg_json.spool_dir, cfg_json.state_dir), ("./~/jspool", "./~/jstate"))
+    self.assertEqual(
+        (cfg_env.config_path, cfg_env.spool_dir, cfg_env.state_dir),
+        ("./~/cfg.json", "./~/spool", "./~/state"),
+    )
+    self.assertEqual(cfg_env.dataset, config.DEFAULT_DATASET)
+    self.assertEqual(
+        (cfg_pd.spool_dir, cfg_pd.state_dir),
+        (os.path.join("./~/pd", "spool"), os.path.join("./~/pd", "state")),
+    )
+
   def test_safe_temp_dir_windows_fallback_skips_blank_and_relative_system_root(
       self,
   ) -> None:
@@ -2421,6 +2688,40 @@ class TestConfigResolution(unittest.TestCase):
         self.assertNotIn(planted_tmp.resolve(), roots_with_home)
     finally:
       _tempfile.tempdir = orig_tempdir
+      os.chdir(orig_cwd)
+
+  def test_safe_temp_dir_without_probe_ignores_ambient_tilde_temp_vars(self) -> None:
+    """Without a probe the given env alone picks the temp dir: an ambient
+    TMPDIR, TEMP, or TMP whose ~ cannot be expanded no longer forces the
+    fallback dir, but a dir tempfile already took from such a value is still
+    skipped, and with a probe gettempdir() is still never called."""
+    cached = self.root / "cached_tmp"
+    cached.mkdir()
+    planted_cwd = self.root / "ambient_tilde_cwd"
+    (planted_cwd / "~" / "tmp").mkdir(parents=True)
+    fallback = (
+        Path(config._WINDOWS_TEMP_FALLBACK) if os.name == "nt" else Path("/tmp")
+    )
+    orig_cwd = os.getcwd()
+    try:
+      os.chdir(planted_cwd)
+      planted_tmp = os.path.abspath(os.path.join("~", "tmp"))
+      for ambient in ({}, {"TMPDIR": "~/tmp"}, {"TEMP": "~/tmp"}, {"TMP": "~/tmp"}):
+        with self.subTest(ambient=ambient), mock.patch.dict(
+            os.environ, ambient, clear=True
+        ):
+          with mock.patch.object(tempfile, "tempdir", str(cached)):
+            self.assertEqual(config._safe_temp_dir({}, probe=False), cached)
+          if not ambient:
+            continue
+          # tempfile took ./~/tmp from the ambient value.
+          with mock.patch.object(tempfile, "tempdir", planted_tmp):
+            self.assertEqual(config._safe_temp_dir({}, probe=False), fallback)
+          with mock.patch.object(tempfile, "tempdir", None), mock.patch.object(
+              tempfile, "gettempdir", side_effect=AssertionError("probed")
+          ):
+            self.assertEqual(config._safe_temp_dir({}), fallback)
+    finally:
       os.chdir(orig_cwd)
 
   def test_is_path_within_handles_windows_case_mixed_prefix(self) -> None:

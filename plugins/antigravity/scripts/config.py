@@ -23,7 +23,7 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shlex
 import stat
@@ -181,6 +181,43 @@ def has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
   return os.fspath(path).lstrip().startswith("~")
 
 
+def _dot_tilde_path(raw: str | os.PathLike[str]) -> str | None:
+  """``raw`` taken against the current directory if it is ``./~name``, else None.
+
+  pathlib drops a leading ``./`` (``.\\`` under Windows rules), which would
+  turn ``./~name`` into ``~name``, a path in a home directory. A path that
+  cannot be taken against the current directory (it holds a NUL byte, or the
+  current directory is gone) is returned in its ``~`` form, which callers
+  refuse as a ``~`` that cannot be expanded.
+  """
+  if has_unexpanded_tilde(raw):
+    return None
+  pure = PureWindowsPath if _windows_rules() else PurePosixPath
+  shortened = os.fspath(pure(raw))
+  if not has_unexpanded_tilde(shortened):
+    return None
+  if "\x00" not in os.fspath(raw):
+    try:
+      return os.path.abspath(raw)
+    except (OSError, ValueError):
+      pass
+  return shortened
+
+
+def _stored_path_text(
+    raw: str, expanded: str | os.PathLike[str], *tail: str
+) -> str:
+  """The text kept for configured dir ``raw`` (plus ``tail``) once expanded.
+
+  A ``./~`` dir that could not be taken against the current directory expands
+  to a ``~`` path; it is kept as given instead, so that whoever reads it later
+  never expands that ``~`` into a home directory.
+  """
+  if raw and has_unexpanded_tilde(expanded) and not has_unexpanded_tilde(raw):
+    return os.path.join(raw, *tail)
+  return str(Path(expanded).joinpath(*tail))
+
+
 def _expand_tilde_user(cleaned: str, env_map: Mapping[str, str]) -> Path:
   """Expands ``~user``, or returns it unexpanded when it cannot be resolved.
 
@@ -238,9 +275,14 @@ def expand_home_path(
   """Expands ``~`` / ``~/`` / ``~\\`` using ``env``.
 
   Tilde-prefixed inputs are stripped and collapsed so ``~//`` and ``~\\\\``
-  match ``~/``; non-tilde inputs are preserved unstripped. Never raises
-  ``RuntimeError`` for unresolvable ``~user`` prefixes or missing ``HOME``.
+  match ``~/``; non-tilde inputs are preserved unstripped, except that
+  ``./~name`` is taken against the current directory (see _dot_tilde_path()).
+  Never raises ``RuntimeError`` for unresolvable ``~user`` prefixes or missing
+  ``HOME``.
   """
+  anchored = _dot_tilde_path(raw)
+  if anchored is not None:
+    return Path(anchored)
   env_map = _get_env_map(env)
   cleaned = raw.strip()
   if cleaned == "~":
@@ -410,6 +452,10 @@ def _safe_temp_dir(env: Mapping[str, str], *, probe: bool = True) -> Path:
       return expanded
     _record_skipped(os.fspath(expanded))
 
+  # tempfile.gettempdir() reads these from os.environ, whatever env holds, and
+  # takes a value starting with ~ as relative to the current directory, so such
+  # a value rules out the probe. Without a probe, env alone picks the dir, and
+  # a dir tempfile already took from such a value is still skipped.
   ambient_has_tilde = False
   for key in ("TMPDIR", "TEMP", "TMP"):
     amb_raw = os.environ.get(key) or ""
@@ -422,14 +468,13 @@ def _safe_temp_dir(env: Mapping[str, str], *, probe: bool = True) -> Path:
       _record_skipped(amb)
 
   sys_tmp = ""
-  if not ambient_has_tilde:
-    if not probe:
-      sys_tmp = _system_temp_dir(env)
-    else:
-      try:
-        sys_tmp = tempfile.gettempdir()
-      except OSError:
-        sys_tmp = ""
+  if not probe:
+    sys_tmp = _system_temp_dir(env)
+  elif not ambient_has_tilde:
+    try:
+      sys_tmp = tempfile.gettempdir()
+    except OSError:
+      sys_tmp = ""
 
   if sys_tmp and not has_unexpanded_tilde(sys_tmp):
     sys_candidates = {sys_tmp, os.path.normpath(os.path.abspath(sys_tmp))}
@@ -1373,11 +1418,13 @@ def _apply_trusted_layer(
       cfg.access_token_command_malformed = False
 
   if isinstance(layer.get("spool_dir"), str) and layer["spool_dir"].strip():
-    cfg.spool_dir = str(_expand_path(layer["spool_dir"].strip(), env))
+    raw_spool = layer["spool_dir"].strip()
+    cfg.spool_dir = _stored_path_text(raw_spool, _expand_path(raw_spool, env))
     cfg.spool_dir_source = layer_label
 
   if isinstance(layer.get("state_dir"), str) and layer["state_dir"].strip():
-    cfg.state_dir = str(_expand_path(layer["state_dir"].strip(), env))
+    raw_state = layer["state_dir"].strip()
+    cfg.state_dir = _stored_path_text(raw_state, _expand_path(raw_state, env))
 
   if isinstance(layer.get("http_endpoint"), str):
     cleaned_ep = layer["http_endpoint"].strip().rstrip("/")
@@ -1532,8 +1579,9 @@ def _read_workspace_config(
   Returns None when no candidate is present, else ``(relative candidate, JSON
   object, warning)``, where the object is None when the file is refused or
   cannot be read safely as a JSON object (the workspace layer then fails
-  closed). A workspace whose `~` cannot be expanded names no directory, so
-  it has no config file here (and a relative ./~ path is never read).
+  closed). A workspace whose `~` cannot be expanded, or a ./~ workspace that
+  cannot be taken against the current directory, names no directory, so it
+  has no config file here (its `~` is never read as a relative path).
   """
   ws_root = _expand_path(primary_workspace, env)
   if has_unexpanded_tilde(ws_root):
@@ -1634,7 +1682,12 @@ def resolve_config(
       if config_path is not None
       else default_global_config_path(env_map)
   )
-  cfg.config_path = str(gpath)
+  raw_gpath = (
+      config_path
+      if config_path is not None
+      else (env_map.get("BQAA_CONFIG_PATH") or "").strip()
+  )
+  cfg.config_path = _stored_path_text(raw_gpath, gpath)
   if global_config is not None:
     global_cfg = dict(global_config)
   elif has_unexpanded_tilde(gpath):
@@ -1764,13 +1817,15 @@ def resolve_config(
       cfg.access_token_command_malformed = False
       env_applied = True
 
-  if (env_map.get("BQAA_SPOOL_DIR") or "").strip():
-    cfg.spool_dir = str(_expand_path(env_map["BQAA_SPOOL_DIR"].strip(), env_map))
+  env_spool = (env_map.get("BQAA_SPOOL_DIR") or "").strip()
+  if env_spool:
+    cfg.spool_dir = _stored_path_text(env_spool, _expand_path(env_spool, env_map))
     cfg.spool_dir_source = "env"
     env_applied = True
 
-  if (env_map.get("BQAA_STATE_DIR") or "").strip():
-    cfg.state_dir = str(_expand_path(env_map["BQAA_STATE_DIR"].strip(), env_map))
+  env_state = (env_map.get("BQAA_STATE_DIR") or "").strip()
+  if env_state:
+    cfg.state_dir = _stored_path_text(env_state, _expand_path(env_state, env_map))
     env_applied = True
 
   cleaned_ep = (env_map.get("BQAA_HTTP_ENDPOINT") or "").strip().rstrip("/")
@@ -1885,12 +1940,11 @@ def resolve_config(
 
   if not cfg.spool_dir or not cfg.state_dir:
     base_data = _default_base_data_dir(env_map)
+    plugin_data = (env_map.get("PLUGIN_DATA") or "").strip()
     if not cfg.spool_dir:
-      cfg.spool_dir = str(base_data / "spool")
-      cfg.spool_dir_source = (
-          "plugin_data" if (env_map.get("PLUGIN_DATA") or "").strip() else "tmpdir"
-      )
+      cfg.spool_dir = _stored_path_text(plugin_data, base_data, "spool")
+      cfg.spool_dir_source = "plugin_data" if plugin_data else "tmpdir"
     if not cfg.state_dir:
-      cfg.state_dir = str(base_data / "state")
+      cfg.state_dir = _stored_path_text(plugin_data, base_data, "state")
 
   return cfg

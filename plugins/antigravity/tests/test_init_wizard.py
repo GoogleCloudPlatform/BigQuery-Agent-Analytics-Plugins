@@ -5118,6 +5118,55 @@ class TestInitWizard(unittest.TestCase):
         finally:
             os.chdir(orig_cwd)
 
+    def test_dot_tilde_paths_are_taken_in_the_current_directory(self) -> None:
+        """./~name names ~name in the current directory, never a home directory.
+
+        pathlib drops a leading ./, so the wizard takes such a path against the
+        current directory, with or without config.py, and a relative temp dir
+        such as ./~/tmp never makes a link on its way trusted.
+        """
+        base_root = Path(os.path.realpath(self.root))
+        cwd = base_root / "dot_tilde_cwd"
+        (cwd / "~name").mkdir(parents=True)
+        (cwd / "~" / "sub").mkdir(parents=True)
+        (self.home / "name").mkdir()
+        env = {"HOME": str(self.home)}
+        orig_cwd = os.getcwd()
+        os.chdir(cwd)
+        try:
+            here = os.getcwd()
+            for fallback_only in (False, True):
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(self.subTest(fallback_only=fallback_only))
+                    if fallback_only:
+                        stack.enter_context(
+                            mock.patch.object(init_wizard, "_import_sibling", return_value=None)
+                        )
+                    for raw in ("./~name", "./~/sub", ".//~x"):
+                        self.assertEqual(
+                            init_wizard._expand_user_path(raw, env=env), os.path.abspath(raw)
+                        )
+                    self.assertTrue(
+                        init_wizard._same_workspace_path("./~name", Path(here, "~name"), env)
+                    )
+                    self.assertFalse(
+                        init_wizard._same_workspace_path("./~name", self.home / "name", env)
+                    )
+            if os.name != "nt" and os.geteuid() != 0:
+                # Every lstat() reports a root-owned link, so any dir the temp
+                # value were taken to would come back as trusted.
+                root_link = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+                with mock.patch.object(
+                    init_wizard.tempfile, "gettempdir", side_effect=OSError("no temp dir")
+                ), mock.patch.object(
+                    init_wizard.os, "lstat", return_value=root_link
+                ), mock.patch.dict(os.environ, {}, clear=True):
+                    self.assertEqual(
+                        init_wizard._root_owned_temp_symlinks({"TMPDIR": "./~/tmp"}), set()
+                    )
+        finally:
+            os.chdir(orig_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()

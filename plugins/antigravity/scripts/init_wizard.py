@@ -41,7 +41,7 @@ import stat
 import tempfile
 import time
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Mapping, TextIO
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -340,7 +340,9 @@ def _root_owned_temp_symlinks(env: Mapping[str, str]) -> set[Path]:
 
     These are OS-managed links such as a ``/tmp`` mount alias. Nothing is
     returned on Windows, or when running as root, where ownership cannot tell
-    an OS link apart from one the current user created.
+    an OS link apart from one the current user created. A relative TMPDIR,
+    TEMP, or TMP value (``./~tmp`` included) is never taken against the
+    current directory here, so it adds nothing.
     """
     found: set[Path] = set()
     geteuid = getattr(os, "geteuid", None)
@@ -371,7 +373,8 @@ def _root_owned_temp_symlinks(env: Mapping[str, str]) -> set[Path]:
             candidates.append(sys_tmp)
     for raw in candidates:
         try:
-            expanded = _expand_user_path(raw, env)
+            # Only a ~ value is expanded, so a relative one stays relative.
+            expanded = _expand_user_path(raw, env) if _has_unexpanded_tilde(raw) else raw
             if _has_unexpanded_tilde(expanded):
                 continue
             if not Path(expanded).is_absolute():
@@ -405,6 +408,29 @@ def _has_parent_traversal_segment(raw_path: str) -> bool:
 def _has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
     """Return True when ``path`` still begins with an unexpanded ``~`` prefix."""
     return os.fspath(path).lstrip().startswith("~")
+
+
+def _dot_tilde_path(raw: str | os.PathLike[str]) -> str | None:
+    """Return ``raw`` taken against the current directory if it is ``./~name``.
+
+    pathlib drops a leading ``./`` (``.\\`` on Windows), which would turn
+    ``./~name`` into ``~name``, a path in a home directory. A path that cannot
+    be taken against the current directory (it holds a NUL byte, or the current
+    directory is gone) is returned in its ``~`` form, which callers refuse as a
+    ``~`` that cannot be expanded. Any other path gives None.
+    """
+    if _has_unexpanded_tilde(raw):
+        return None
+    pure = PureWindowsPath if os.name == "nt" else PurePosixPath
+    shortened = os.fspath(pure(raw))
+    if not _has_unexpanded_tilde(shortened):
+        return None
+    if "\x00" not in os.fspath(raw):
+        try:
+            return os.path.abspath(raw)
+        except (OSError, ValueError):
+            pass
+    return shortened
 
 
 def _expand_tilde_user_fallback(
@@ -456,7 +482,14 @@ def _expand_tilde_user_fallback(
 
 
 def _expand_user_path(raw: str, env: Mapping[str, str] | None = None) -> str:
-    """Expand leading '~' via config.expand_home_path (with matching fallback)."""
+    """Expand leading '~' via config.expand_home_path (with matching fallback).
+
+    A ``./~name`` path is taken against the current directory (see
+    _dot_tilde_path()), with or without config.py.
+    """
+    anchored = _dot_tilde_path(raw)
+    if anchored is not None:
+        return anchored
     active_env = env if env is not None else os.environ
     config_mod = _import_sibling("config")
     expand_fn = (
