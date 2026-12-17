@@ -22,7 +22,7 @@ import getpass
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shlex
 import stat
@@ -123,20 +123,34 @@ def _get_env_map(env: Mapping[str, str] | None) -> Mapping[str, str]:
   return os.environ if env is None else env
 
 
+def _passwd_home() -> str:
+  """Returns the passwd-database home of the current uid, or "" if unknown."""
+  try:
+    import pwd  # noqa: PLC0415  (POSIX only)
+
+    return pwd.getpwuid(os.getuid()).pw_dir or ""
+  except (ImportError, KeyError, OSError, AttributeError, TypeError):
+    return ""
+
+
 def _home_dir(env: Mapping[str, str]) -> Path | None:
-  home = (env.get("HOME") or env.get("USERPROFILE") or "").strip()
+  # Strip each candidate before coalescing so a blank HOME never shadows a
+  # valid USERPROFILE.
+  home = (env.get("HOME") or "").strip() or (env.get("USERPROFILE") or "").strip()
   if not home and os.name == "nt":
     homedrive = (env.get("HOMEDRIVE") or "").strip()
     homepath = (env.get("HOMEPATH") or "").strip()
     if homedrive and homepath and homepath[:1] in ("/", "\\"):
       home = homedrive + homepath
-  if home:
-    home_path = Path(home)
-    return home_path if home_path.is_absolute() else None
-  try:
-    home_path = Path.home()
-  except (RuntimeError, KeyError, OSError, AttributeError):
+  if not home and os.name != "nt" and env is os.environ and "HOME" not in env:
+    # Only the live process environment with HOME genuinely unset may use the
+    # passwd database. An explicit env mapping, or a HOME that is set but
+    # blank, never borrows a home from elsewhere: Path.home() would read
+    # os.environ instead of `env` and expands an empty HOME to "/".
+    home = _passwd_home()
+  if not home or "\x00" in home:
     return None
+  home_path = Path(home)
   return home_path if home_path.is_absolute() else None
 
 
@@ -307,9 +321,13 @@ def _safe_temp_dir(env: Mapping[str, str]) -> Path:
       return Path(sys_tmp)
 
   if os.name == "nt":
-    windir = (
-        env.get("SYSTEMROOT") or env.get("WINDIR") or r"C:\Windows"
+    # Strip each candidate before coalescing so a blank SYSTEMROOT never
+    # shadows WINDIR, and never return a relative or NUL-bearing temp dir.
+    windir = (env.get("SYSTEMROOT") or "").strip() or (
+        env.get("WINDIR") or ""
     ).strip()
+    if not windir or "\x00" in windir or not PureWindowsPath(windir).is_absolute():
+      windir = r"C:\Windows"
     return Path(windir) / "Temp"
   return Path("/tmp")
 

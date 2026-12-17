@@ -45,6 +45,27 @@ if str(_SCRIPTS_DIR) not in sys.path:
 import spool  # noqa: E402
 
 
+def _patch_passwd_home(pw_dir: Any) -> Any:
+    """Patches the passwd-database home of the current uid (no-op on Windows).
+
+    ``None`` makes the lookup fail, as for a uid without a passwd entry.
+    """
+    import contextlib  # noqa: PLC0415
+
+    if os.name == "nt":
+        return contextlib.nullcontext()
+    import pwd  # noqa: PLC0415
+
+    if pw_dir is None:
+        return mock.patch.object(
+            pwd, "getpwuid", side_effect=KeyError("no passwd entry")
+        )
+    entry = pwd.struct_passwd(
+        ("bqaa-test", "x", os.getuid(), os.getgid(), "", str(pw_dir), "/bin/sh")
+    )
+    return mock.patch.object(pwd, "getpwuid", return_value=entry)
+
+
 class LoopbackBQServer:
     """Minimal loopback BigQuery REST v2 server for CLI E2E tests."""
 
@@ -3853,7 +3874,7 @@ class CliAndE2ETests(unittest.TestCase):
             Path,
             "home",
             side_effect=RuntimeError("Could not determine home directory."),
-        ):
+        ), _patch_passwd_home(None):
             with mock.patch.dict(os.environ, {"TMPDIR": "~/unresolvable_tmp"}, clear=True):
                 roots_unres = spool._temp_roots()
                 self.assertFalse(any(str(r).endswith("unresolvable_tmp") for r in roots_unres))
@@ -4014,7 +4035,7 @@ class CliAndE2ETests(unittest.TestCase):
                 os.environ,
                 {"BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1"},
                 clear=True,
-            ):
+            ), _patch_passwd_home(None):
                 # 1. enable/disable --local refuse unresolved ~/ws without creating ./~
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     rc_en_local = bqaa_agy.main([
@@ -4261,7 +4282,7 @@ class CliAndE2ETests(unittest.TestCase):
                 os.environ,
                 {"BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1"},
                 clear=True,
-            ):
+            ), _patch_passwd_home(None):
                 # 1. enable / disable --json with unresolvable global config emit JSON rc=1 (no RuntimeError crash)
                 for cli_args in (
                     ["enable", "--global", "--config", "~nonexistent_user_xyz_999/bqaa.json", "--json"],
@@ -4466,6 +4487,134 @@ class CliAndE2ETests(unittest.TestCase):
             self.assertIsNone(missing_adc)
         finally:
             os.chdir(orig_cwd)
+
+    def test_cli_blank_or_missing_home_never_targets_filesystem_root(self) -> None:
+        """A blank, whitespace-only, or unresolvable home never makes status,
+        projects, doctor, or enable --global use <root>/.gemini/config/bqaa.json;
+        a blank HOME falls through to a valid USERPROFILE, and an unset HOME
+        uses the passwd-database home on POSIX."""
+        import contextlib  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+
+        root_cfg = os.path.join(
+            os.path.abspath(os.sep), ".gemini", "config", "bqaa.json"
+        )
+        tilde_cfg_prefix = "~" + os.sep + ".gemini"
+
+        def _strings(obj: Any) -> list[str]:
+            if isinstance(obj, str):
+                return [obj]
+            if isinstance(obj, dict):
+                return [s for k, v in obj.items() for s in (*_strings(k), *_strings(v))]
+            if isinstance(obj, list):
+                return [s for v in obj for s in _strings(v)]
+            return []
+
+        def _assert_no_root_target(texts: list[str], label: str) -> None:
+            # The unexpanded default "~/.gemini/config/bqaa.json" is expected in
+            # error text; only an expansion to the filesystem root is a failure.
+            for text in texts:
+                self.assertNotIn(root_cfg, text.replace(tilde_cfg_prefix, "~"), label)
+
+        save_calls: list[Any] = []
+
+        def _blocked_save(path: Any, data: Any) -> None:
+            save_calls.append(path)
+            raise OSError("global config writes are blocked in this test")
+
+        custom_up = self.root / "custom_up"
+        custom_up.mkdir()
+        passwd_home = self.root / "passwd_home"
+        passwd_home.mkdir()
+        passwd_sandbox = self.root / "passwd_sandbox"
+        passwd_sandbox.mkdir()
+        (self.root / "tmp").mkdir(exist_ok=True)
+        base_env = {
+            "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
+            "BQAA_ACCESS_TOKEN": "test-loopback-token",
+            "BQAA_BIGQUERY_API_BASE": self.server.base_url,
+            "BQAA_SPOOL_DIR": str(self.spool_dir),
+            "TMPDIR": str(self.root / "tmp"),
+        }
+        commands = (
+            ["status", "--json"],
+            ["projects", "--json"],
+            ["doctor", "--json"],
+            ["enable", "--global", "--json"],
+        )
+        fail_closed_rows = (
+            ({"HOME": ""}, passwd_sandbox),
+            ({"HOME": "   "}, passwd_sandbox),
+            ({"HOME": "", "USERPROFILE": ""}, passwd_sandbox),
+            ({}, None),
+        )
+        resolved_rows = [
+            ({"HOME": "   ", "USERPROFILE": str(custom_up)}, passwd_sandbox, custom_up),
+            ({"HOME": "", "USERPROFILE": str(custom_up)}, passwd_sandbox, custom_up),
+        ]
+        if os.name != "nt":
+            resolved_rows.append(({}, passwd_home, passwd_home))
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(self.workspace)
+            with mock.patch.object(
+                bqaa_agy, "_save_global_config", side_effect=_blocked_save
+            ):
+                for amb_env, pw_dir in fail_closed_rows:
+                    for cli_args in commands:
+                        with self.subTest(mode="in-process", env=amb_env, cmd=cli_args):
+                            saves_before = len(save_calls)
+                            out_buf = io.StringIO()
+                            err_buf = io.StringIO()
+                            with mock.patch.dict(
+                                os.environ, {**base_env, **amb_env}, clear=True
+                            ), _patch_passwd_home(pw_dir):
+                                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                                    rc = bqaa_agy.main(cli_args)
+                            self.assertEqual(save_calls[saves_before:], [])
+                            self.assertEqual(rc, 1, out_buf.getvalue())
+                            parsed = json.loads(out_buf.getvalue())
+                            self.assertFalse(parsed["ok"])
+                            self.assertIn("default config path", parsed.get("error", ""))
+                            self.assertNotIn("config_path", parsed)
+                            _assert_no_root_target(
+                                [*_strings(parsed), err_buf.getvalue()], str(cli_args)
+                            )
+
+                for amb_env, pw_dir, want_home in resolved_rows:
+                    with self.subTest(mode="in-process-resolved", env=amb_env):
+                        out_buf = io.StringIO()
+                        with mock.patch.dict(
+                            os.environ, {**base_env, **amb_env}, clear=True
+                        ), _patch_passwd_home(pw_dir):
+                            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(io.StringIO()):
+                                rc = bqaa_agy.main(["projects", "--json"])
+                        self.assertEqual(rc, 0, out_buf.getvalue())
+                        parsed = json.loads(out_buf.getvalue())
+                        self.assertEqual(
+                            Path(parsed["config_path"]),
+                            want_home / ".gemini" / "config" / "bqaa.json",
+                        )
+        finally:
+            os.chdir(orig_cwd)
+
+        # A child process started with an empty HOME and USERPROFILE fails closed.
+        for cli_args in commands:
+            with self.subTest(mode="subprocess", cmd=cli_args):
+                proc = self._run_cli(
+                    list(cli_args),
+                    extra_env={
+                        "HOME": "",
+                        "USERPROFILE": "",
+                        "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
+                    },
+                )
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                parsed = json.loads(proc.stdout)
+                self.assertFalse(parsed["ok"])
+                self.assertIn("default config path", parsed.get("error", ""))
+                _assert_no_root_target([*_strings(parsed), proc.stderr], str(cli_args))
 
 
 if __name__ == "__main__":

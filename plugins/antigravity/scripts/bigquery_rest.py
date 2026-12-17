@@ -957,21 +957,25 @@ def _expand_path_with_env(raw: str, env: Mapping[str, str]) -> Path:
     if callable(expand_fn):
         return Path(expand_fn(raw, env))
     cleaned = raw.strip()
-    home = (env.get("HOME") or env.get("USERPROFILE") or "").strip()
+    home = (env.get("HOME") or "").strip() or (env.get("USERPROFILE") or "").strip()
     if not home and os.name == "nt":
         homedrive = (env.get("HOMEDRIVE") or "").strip()
         homepath = (env.get("HOMEPATH") or "").strip()
         if homedrive and homepath and homepath[:1] in ("/", "\\"):
             home = homedrive + homepath
-    if home:
-        cand_home = Path(home)
-        home_path: Path | None = cand_home if cand_home.is_absolute() else None
-    else:
+    if not home and os.name != "nt" and env is os.environ and "HOME" not in env:
+        # Only the live environment with HOME unset may use the passwd home.
         try:
-            cand_home = Path.home()
-            home_path = cand_home if cand_home.is_absolute() else None
-        except (RuntimeError, KeyError, OSError, AttributeError):
-            home_path = None
+            import pwd  # noqa: PLC0415
+
+            home = pwd.getpwuid(os.getuid()).pw_dir or ""
+        except (ImportError, KeyError, OSError, AttributeError, TypeError):
+            home = ""
+    home_path: Path | None = None
+    if home and "\x00" not in home:
+        cand_home = Path(home)
+        if cand_home.is_absolute():
+            home_path = cand_home
     if cleaned == "~":
         return home_path if home_path is not None else Path(cleaned)
     if cleaned.startswith("~/") or cleaned.startswith("~\\"):

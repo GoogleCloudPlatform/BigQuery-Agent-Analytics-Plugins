@@ -48,6 +48,27 @@ import bigquery_rest  # noqa: E402
 import bqaa_agy  # noqa: E402
 
 
+def _patch_passwd_home(pw_dir: Any) -> Any:
+    """Patches the passwd-database home of the current uid (no-op on Windows).
+
+    ``None`` makes the lookup fail, as for a uid without a passwd entry.
+    """
+    import contextlib  # noqa: PLC0415
+
+    if os.name == "nt":
+        return contextlib.nullcontext()
+    import pwd  # noqa: PLC0415
+
+    if pw_dir is None:
+        return mock.patch.object(
+            pwd, "getpwuid", side_effect=KeyError("no passwd entry")
+        )
+    entry = pwd.struct_passwd(
+        ("bqaa-test", "x", os.getuid(), os.getgid(), "", str(pw_dir), "/bin/sh")
+    )
+    return mock.patch.object(pwd, "getpwuid", return_value=entry)
+
+
 def _symlink_or_skip(
     test_case: unittest.TestCase,
     src: Path,
@@ -2222,7 +2243,7 @@ class InitViewsCliAndRestTests(unittest.TestCase):
                 Path,
                 "home",
                 side_effect=RuntimeError("Could not determine home directory."),
-            ):
+            ), _patch_passwd_home(None):
                 for base_args, extra_env in cases:
                     env_row = {
                         "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",

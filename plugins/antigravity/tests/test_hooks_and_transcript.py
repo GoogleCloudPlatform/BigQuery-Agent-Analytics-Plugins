@@ -49,6 +49,25 @@ import state  # noqa: E402
 import transcript  # noqa: E402
 
 
+def _patch_passwd_home(pw_dir):
+  """Patches the passwd-database home of the current uid (no-op on Windows).
+
+  ``None`` makes the lookup fail, as for a uid without a passwd entry.
+  """
+  if os.name == "nt":
+    return contextlib.nullcontext()
+  import pwd  # noqa: PLC0415
+
+  if pw_dir is None:
+    return mock.patch.object(
+        pwd, "getpwuid", side_effect=KeyError("no passwd entry")
+    )
+  entry = pwd.struct_passwd(
+      ("bqaa-test", "x", os.getuid(), os.getgid(), "", str(pw_dir), "/bin/sh")
+  )
+  return mock.patch.object(pwd, "getpwuid", return_value=entry)
+
+
 class TestManifestAndHooksStructure(unittest.TestCase):
   """Validates native plugin.json, root hooks.json, logo, and setup skill."""
 
@@ -43588,7 +43607,7 @@ class TestParityAndTranscript(unittest.TestCase):
           Path,
           "home",
           side_effect=RuntimeError("Could not determine home directory."),
-      ):
+      ), _patch_passwd_home(None):
         with mock.patch.dict(os.environ, {}, clear=True):
           with self.assertRaises(PermissionError):
             state.ensure_private_dir("~/new_st")
@@ -44659,6 +44678,217 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(live_pm_b, "metadata_only")
     self.assertEqual(rows_b, [])
     self.assertEqual(emitted_b, [])
+
+  def test_state_sweep_blank_or_missing_home_fails_closed_without_reading_cwd(
+      self,
+  ) -> None:
+    """The paused-conversation policy re-check never expands ~ against a blank,
+    relative, or missing home: it fails closed to metadata_only before reading a
+    CWD-planted ./~/.gemini/config/bqaa.json, never borrows the ambient home for
+    an explicit env, and resolves ~ like the hook process when HOME is unset."""
+    base = Path(os.path.realpath(self.root))
+    planted_cwd = base / "sweep_planted_cwd"
+    planted_cfg = planted_cwd / "~" / ".gemini" / "config" / "bqaa.json"
+    planted_cfg.parent.mkdir(parents=True)
+    planted_cfg.write_text(
+        json.dumps({"defaults": {"enabled": True, "privacy_mode": "full"}}),
+        encoding="utf-8",
+    )
+    planted_file = os.path.normpath(os.path.abspath(str(planted_cfg)))
+    guard_ws = base / "sweep_guard_ws"
+    guard_ws.mkdir()
+    guard_ws_canon = os.path.normpath(os.path.realpath(str(guard_ws)))
+    ambient_home = base / "sweep_ambient_home"
+    (ambient_home / "ws").mkdir(parents=True)
+    passwd_sandbox = base / "sweep_passwd_sandbox"
+    (passwd_sandbox / "ws").mkdir(parents=True)
+    custom_up = base / "sweep_custom_up"
+    (custom_up / "ws" / ".agents").mkdir(parents=True)
+    (custom_up / "ws" / ".agents" / "bqaa.json").write_text(
+        json.dumps({"dry_run": True}), encoding="utf-8"
+    )
+
+    def _saved_state(root: str, root_hash: str) -> dict[str, object]:
+      st = state._default_state("conv-sweep-home-guard")
+      st.update({
+          "privacy_mode": "full",
+          "dry_run": False,
+          "workspace_root": root,
+          "workspace_root_hash": root_hash,
+      })
+      return st
+
+    def _read_paths(spy: mock.MagicMock) -> list[str]:
+      return [
+          os.path.normpath(os.path.abspath(str(c.args[0])))
+          for c in spy.call_args_list
+          if c.args
+      ]
+
+    guard_state = _saved_state(guard_ws_canon, state.path_hash(guard_ws_canon))
+    orig_cwd = os.getcwd()
+    try:
+      os.chdir(planted_cwd)
+      # 1. Explicit env: a blank, whitespace-only, or relative HOME leaves the
+      #    global config path unexpanded, so the sweep fails closed without
+      #    consulting the ambient home or reading ./~/.gemini/config/bqaa.json.
+      for custom_env in (
+          {"HOME": ""},
+          {"HOME": "   "},
+          {"HOME": "relative/home"},
+          {"HOME": "", "USERPROFILE": ""},
+      ):
+        with self.subTest(case="explicit-env", env=custom_env):
+          with mock.patch.dict(
+              os.environ,
+              {"HOME": str(ambient_home), "USERPROFILE": str(ambient_home)},
+          ), _patch_passwd_home(passwd_sandbox), mock.patch.object(
+              config, "_read_json_dict", wraps=config._read_json_dict
+          ) as read_spy:
+            got = state._resolve_state_current_policy(guard_state, env=custom_env)
+          self.assertEqual(got, ("metadata_only", False))
+          self.assertNotIn(planted_file, _read_paths(read_spy))
+
+      # 2. Live environment with an explicitly empty HOME never resolves ~ to
+      #    the filesystem root or to the passwd home.
+      with self.subTest(case="ambient-empty-home"):
+        with mock.patch.dict(
+            os.environ, {"HOME": ""}, clear=True
+        ), _patch_passwd_home(passwd_sandbox), mock.patch.object(
+            config, "_read_json_dict", wraps=config._read_json_dict
+        ) as read_spy:
+          got = state._resolve_state_current_policy(guard_state)
+        self.assertEqual(got, ("metadata_only", False))
+        self.assertNotIn(planted_file, _read_paths(read_spy))
+    finally:
+      os.chdir(orig_cwd)
+
+    # 3. A blank HOME never shadows a valid USERPROFILE in the sweep either.
+    up_ws_canon = os.path.normpath(os.path.realpath(str(custom_up / "ws")))
+    env_up = {"HOME": "   ", "USERPROFILE": str(custom_up)}
+    with mock.patch.dict(
+        os.environ, {"HOME": str(ambient_home)}
+    ), _patch_passwd_home(passwd_sandbox):
+      with self.subTest(case="blank-home-userprofile-hash"):
+        self.assertEqual(
+            state._canonical_root_hash("~/ws", env=env_up),
+            state.path_hash(up_ws_canon),
+        )
+      with self.subTest(case="blank-home-userprofile-policy"):
+        self.assertEqual(
+            state._resolve_state_current_policy(
+                _saved_state("~/ws", state.path_hash(up_ws_canon)), env=env_up
+            ),
+            ("full", True),
+        )
+
+    # 4. HOME genuinely unset in the live environment (POSIX): the sweep uses
+    #    the passwd-database home exactly like the hook process, while an
+    #    explicit env without HOME and a missing passwd entry fail closed.
+    if os.name != "nt":
+      pw_ws_canon = os.path.normpath(os.path.realpath(str(passwd_sandbox / "ws")))
+      pw_state = _saved_state("~/ws", state.path_hash(pw_ws_canon))
+      with mock.patch.dict(
+          os.environ, {"TMPDIR": str(base)}, clear=True
+      ), _patch_passwd_home(passwd_sandbox):
+        with self.subTest(case="unset-home-passwd"):
+          self.assertEqual(
+              state._resolve_state_current_policy(pw_state), ("full", False)
+          )
+        with self.subTest(case="explicit-env-without-home"):
+          self.assertEqual(
+              state._resolve_state_current_policy(
+                  pw_state, env={"TMPDIR": str(base)}
+              ),
+              ("metadata_only", False),
+          )
+      with mock.patch.dict(
+          os.environ, {"TMPDIR": str(base)}, clear=True
+      ), _patch_passwd_home(None):
+        with self.subTest(case="unset-home-no-passwd-entry"):
+          self.assertEqual(
+              state._resolve_state_current_policy(pw_state),
+              ("metadata_only", False),
+          )
+
+  def test_saved_owner_root_unexpanded_tilde_never_matches_cwd_planted_dir(
+      self,
+  ) -> None:
+    """A saved "~/ws" owner root that cannot be expanded never counts as the
+    CWD-relative ./~/ws directory: the saved owner hash is still re-resolved
+    through global.projects, so the owner's metadata_only policy is kept."""
+    base = Path(os.path.realpath(self.root))
+    planted_cwd = base / "saved_root_cwd"
+    planted_ws = planted_cwd / "~" / "ws"
+    (planted_ws / ".agents").mkdir(parents=True)
+    (planted_ws / ".agents" / "bqaa.json").write_text(
+        json.dumps({"privacy_mode": "metadata_only"}), encoding="utf-8"
+    )
+    ws_canon = os.path.normpath(os.path.realpath(str(planted_ws)))
+    gcfg = base / "saved_root_gcfg.json"
+    gcfg.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "proj-saved-root",
+                "dataset": "ds_saved_root",
+                "table": "agent_events",
+                "privacy_mode": "full",
+                "dry_run": True,
+            },
+            "projects": {ws_canon: {"enabled": True}},
+        }),
+        encoding="utf-8",
+    )
+    st_dir = base / "saved_root_st"
+    sp_dir = base / "saved_root_sp"
+    st_dir.mkdir()
+    sp_dir.mkdir()
+    cid = "conv-saved-root-unexpanded-tilde"
+    sf = st_dir / f"conv-{state._conv_digest(cid)}.json"
+    seeded = state._default_state(cid)
+    seeded.update({
+        "privacy_mode": "full",
+        "workspace_root": "~/ws",
+        "workspace_root_hash": state.path_hash(ws_canon),
+        "config_path": str(gcfg),
+    })
+    sf.write_text(json.dumps(seeded), encoding="utf-8")
+    env_blank_home = {
+        "BQAA_CONFIG_PATH": str(gcfg),
+        "BQAA_STATE_DIR": str(st_dir),
+        "BQAA_SPOOL_DIR": str(sp_dir),
+        "BQAA_DRY_RUN": "true",
+        "TMPDIR": str(base),
+        "HOME": "",
+    }
+    emitted: list[dict[str, object]] = []
+    orig_cwd = os.getcwd()
+    try:
+      os.chdir(planted_cwd)
+      with mock.patch.dict(
+          os.environ, env_blank_home, clear=True
+      ), mock.patch.object(
+          Path,
+          "home",
+          side_effect=RuntimeError("Could not determine home directory."),
+      ), mock.patch.object(
+          os.path, "expanduser", side_effect=lambda p: p
+      ), _patch_passwd_home(None):
+        _, rows = hook_entrypoint.handle_hook(
+            "SessionStart",
+            {"conversationId": cid},
+            config_path=str(gcfg),
+            env=env_blank_home,
+            enqueue_fn=lambda _c, r: emitted.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+    finally:
+      os.chdir(orig_cwd)
+    self.assertEqual(rows, [])
+    self.assertEqual(emitted, [])
+    after = json.loads(sf.read_text(encoding="utf-8"))
+    self.assertEqual(after["privacy_mode"], "metadata_only")
 
   def test_intermediate_ancestor_turn_preserves_unresolvable_tilde_effective_root(
       self,

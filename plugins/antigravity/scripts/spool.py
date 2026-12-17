@@ -26,7 +26,7 @@ import secrets
 import stat
 import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Iterator, Mapping, Protocol, Sequence
 
 
@@ -170,21 +170,32 @@ def _expand_user_path(raw: str, env: Mapping[str, str] | None = None) -> Path:
     if callable(expand_fn):
         return Path(expand_fn(raw, active_env))
     cleaned = raw.strip()
-    home = (active_env.get("HOME") or active_env.get("USERPROFILE") or "").strip()
+    home = (active_env.get("HOME") or "").strip() or (
+        active_env.get("USERPROFILE") or ""
+    ).strip()
     if not home and os.name == "nt":
         homedrive = (active_env.get("HOMEDRIVE") or "").strip()
         homepath = (active_env.get("HOMEPATH") or "").strip()
         if homedrive and homepath and homepath[:1] in ("/", "\\"):
             home = homedrive + homepath
-    if home:
-        cand_home = Path(home)
-        home_path: Path | None = cand_home if cand_home.is_absolute() else None
-    else:
+    if (
+        not home
+        and os.name != "nt"
+        and active_env is os.environ
+        and "HOME" not in active_env
+    ):
+        # Only the live environment with HOME unset may use the passwd home.
         try:
-            cand_home = Path.home()
-            home_path = cand_home if cand_home.is_absolute() else None
-        except (RuntimeError, KeyError, OSError, AttributeError):
-            home_path = None
+            import pwd  # noqa: PLC0415
+
+            home = pwd.getpwuid(os.getuid()).pw_dir or ""
+        except (ImportError, KeyError, OSError, AttributeError, TypeError):
+            home = ""
+    home_path: Path | None = None
+    if home and "\x00" not in home:
+        cand_home = Path(home)
+        if cand_home.is_absolute():
+            home_path = cand_home
     if cleaned == "~":
         return home_path if home_path is not None else Path(cleaned)
     if cleaned.startswith("~/") or cleaned.startswith("~\\"):
@@ -254,9 +265,13 @@ def _safe_temp_dir(env: Mapping[str, str] | None = None) -> Path:
             return Path(sys_tmp)
 
     if os.name == "nt":
-        windir = (
-            active_env.get("SYSTEMROOT") or active_env.get("WINDIR") or r"C:\Windows"
+        # Same rules as config._safe_temp_dir: strip before coalescing and
+        # never return a relative or NUL-bearing temp dir.
+        windir = (active_env.get("SYSTEMROOT") or "").strip() or (
+            active_env.get("WINDIR") or ""
         ).strip()
+        if not windir or "\x00" in windir or not PureWindowsPath(windir).is_absolute():
+            windir = r"C:\Windows"
         return Path(windir) / "Temp"
     return Path("/tmp")
 

@@ -206,22 +206,32 @@ def _expand_home_path(
   active_env = os.environ if env is None else env
   cleaned = raw.strip()
   if cleaned == "~" or cleaned.startswith("~/") or cleaned.startswith("~\\"):
-    home = (active_env.get("HOME") or active_env.get("USERPROFILE") or "").strip()
+    home = (active_env.get("HOME") or "").strip() or (
+        active_env.get("USERPROFILE") or ""
+    ).strip()
     if not home and os.name == "nt":
       homedrive = (active_env.get("HOMEDRIVE") or "").strip()
       homepath = (active_env.get("HOMEPATH") or "").strip()
       if homedrive and homepath and homepath[:1] in ("/", "\\"):
         home = homedrive + homepath
-    if home:
-      candidate_home = Path(home)
-      home_path: Path | None = candidate_home if candidate_home.is_absolute() else None
-    else:
+    if (
+        not home
+        and os.name != "nt"
+        and active_env is os.environ
+        and "HOME" not in active_env
+    ):
+      # Only the live environment with HOME unset may use the passwd home.
       try:
-        candidate_home = Path.home()
-      except (RuntimeError, KeyError, OSError, AttributeError):
-        home_path = None
-      else:
-        home_path = candidate_home if candidate_home.is_absolute() else None
+        import pwd  # noqa: PLC0415
+
+        home = pwd.getpwuid(os.getuid()).pw_dir or ""
+      except (ImportError, KeyError, OSError, AttributeError, TypeError):
+        home = ""
+    home_path: Path | None = None
+    if home and "\x00" not in home:
+      candidate_home = Path(home)
+      if candidate_home.is_absolute():
+        home_path = candidate_home
     if home_path is None:
       return Path(cleaned)
     if cleaned == "~":
@@ -3977,6 +3987,12 @@ def _resolve_state_current_policy(
   # privacy_mode or dry_run against its own disk configs.
   src_env = env if env is not None else os.environ
   clean_env = {k: v for k, v in src_env.items() if k in _SWEEP_PATH_ENV_KEYS}
+  if os.name != "nt" and src_env is os.environ and "HOME" not in src_env:
+    # The filtered copy is no longer the live environment, so carry over the
+    # passwd home the hook itself resolves `~` against when HOME is unset.
+    passwd_home = _expand_home_path("~", env=src_env)
+    if not _has_unexpanded_tilde(passwd_home):
+      clean_env["HOME"] = str(passwd_home)
   roots: list[str] = []
   has_symlink_root = False
   raw_owner_hash = raw_state.get("workspace_root_hash")

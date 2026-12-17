@@ -1920,24 +1920,32 @@ def _expand_workspace_home(
     return str(expand_fn(cleaned, env))
   active_env = os.environ if env is None else env
   if cleaned == "~" or cleaned.startswith("~/") or cleaned.startswith("~\\"):
-    home = (
-        active_env.get("HOME") or active_env.get("USERPROFILE") or ""
+    home = (active_env.get("HOME") or "").strip() or (
+        active_env.get("USERPROFILE") or ""
     ).strip()
     if not home and os.name == "nt":
       homedrive = (active_env.get("HOMEDRIVE") or "").strip()
       homepath = (active_env.get("HOMEPATH") or "").strip()
       if homedrive and homepath and homepath[:1] in ("/", "\\"):
         home = homedrive + homepath
-    if home:
-      candidate_home = Path(home)
-      home_path: Path | None = candidate_home if candidate_home.is_absolute() else None
-    else:
+    if (
+        not home
+        and os.name != "nt"
+        and active_env is os.environ
+        and "HOME" not in active_env
+    ):
+      # Only the live environment with HOME unset may use the passwd home.
       try:
-        candidate_home = Path.home()
-      except (RuntimeError, KeyError, OSError, AttributeError):
-        home_path = None
-      else:
-        home_path = candidate_home if candidate_home.is_absolute() else None
+        import pwd  # noqa: PLC0415
+
+        home = pwd.getpwuid(os.getuid()).pw_dir or ""
+      except (ImportError, KeyError, OSError, AttributeError, TypeError):
+        home = ""
+    home_path: Path | None = None
+    if home and "\x00" not in home:
+      candidate_home = Path(home)
+      if candidate_home.is_absolute():
+        home_path = candidate_home
     if home_path is None:
       return cleaned
     if cleaned == "~":

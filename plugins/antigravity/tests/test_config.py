@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import json
 import os
@@ -35,6 +36,25 @@ if _SCRIPTS_DIR not in sys.path:
   sys.path.insert(0, _SCRIPTS_DIR)
 
 import config  # noqa: E402
+
+
+def _patch_passwd_home(pw_dir):
+  """Patches the passwd-database home of the current uid (no-op on Windows).
+
+  ``None`` makes the lookup fail, as for a uid without a passwd entry.
+  """
+  if os.name == "nt":
+    return contextlib.nullcontext()
+  import pwd  # noqa: PLC0415
+
+  if pw_dir is None:
+    return mock.patch.object(
+        pwd, "getpwuid", side_effect=KeyError("no passwd entry")
+    )
+  entry = pwd.struct_passwd(
+      ("bqaa-test", "x", os.getuid(), os.getgid(), "", str(pw_dir), "/bin/sh")
+  )
+  return mock.patch.object(pwd, "getpwuid", return_value=entry)
 
 
 class TestConfigResolution(unittest.TestCase):
@@ -1410,20 +1430,23 @@ class TestConfigResolution(unittest.TestCase):
         custom_tmp_cfg.spool_dir,
     )
 
-  def test_seven_module_expand_home_parity_posix_and_windows(self) -> None:
-    """Table-driven parity across config.expand_home_path and all 6 standalone
+  def test_eight_module_expand_home_parity_posix_and_windows(self) -> None:
+    """Table-driven parity across config.expand_home_path and all 7 standalone
     fallbacks under both POSIX and simulated Windows (including profile-escape
-    rejection and HOMEDRIVE+HOMEPATH fallback)."""
+    rejection, HOMEDRIVE+HOMEPATH fallback, blank or NUL home variables, and
+    explicit env mappings that must never read the ambient home)."""
     import bigquery_rest  # noqa: PLC0415
     import bqaa_agy  # noqa: PLC0415
     import drainer  # noqa: PLC0415
     import hook_entrypoint  # noqa: PLC0415
+    import init_wizard  # noqa: PLC0415
     import spool  # noqa: PLC0415
     import state  # noqa: PLC0415
 
     orig_bq_import = bigquery_rest.importlib.import_module
     orig_bqaa_import = bqaa_agy._import_sibling
     orig_hook_import = hook_entrypoint.importlib.import_module
+    orig_iw_import = init_wizard._import_sibling
     orig_spool_import = spool._import_sibling
     orig_state_import = state.importlib.import_module
 
@@ -1449,6 +1472,10 @@ class TestConfigResolution(unittest.TestCase):
               else orig_hook_import(name, *a, **kw)
           ),
       ), mock.patch.object(
+          init_wizard,
+          "_import_sibling",
+          side_effect=lambda name: None if name == "config" else orig_iw_import(name),
+      ), mock.patch.object(
           spool,
           "_import_sibling",
           side_effect=lambda name: None if name == "config" else orig_spool_import(name),
@@ -1469,6 +1496,7 @@ class TestConfigResolution(unittest.TestCase):
             "hook_entrypoint": str(
                 hook_entrypoint._expand_workspace_home(raw, env=env, config_mod=None)
             ),
+            "init_wizard": str(init_wizard._expand_user_path(raw, env)),
             "spool": str(spool._expand_user_path(raw, env=env)),
             "state": str(state._expand_home_path(raw, env=env)),
         }
@@ -1525,6 +1553,79 @@ class TestConfigResolution(unittest.TestCase):
                   Path(actual), Path(raw), f"{mod_name}({raw!r})={actual!r}"
               )
 
+    def _expected_home_result(raw: str, want_home: str | None) -> str:
+      if want_home is None:
+        return raw
+      suffix = raw.strip()[2:].lstrip("/\\")
+      return str(Path(want_home) / suffix) if suffix else want_home
+
+    # 1b. An explicit env mapping is authoritative: blank or whitespace-only
+    #     HOME/USERPROFILE never fall back to the ambient environment or the
+    #     passwd database, a blank HOME never shadows a valid USERPROFILE, and a
+    #     NUL byte in the home variable never expands.
+    ambient_home = str(self.root / "ambient_home_sentinel")
+    custom_up = str(self.root / "custom_up")
+    nul_home = str(self.home) + "\x00evil"
+    isolation_cases = [
+        ({}, None),
+        ({"HOME": ""}, None),
+        ({"HOME": "   "}, None),
+        ({"HOME": "", "USERPROFILE": ""}, None),
+        ({"HOME": "\t", "USERPROFILE": " \n "}, None),
+        ({"HOME": nul_home}, None),
+        ({"HOME": "   ", "USERPROFILE": nul_home}, None),
+        ({"HOME": "", "USERPROFILE": custom_up}, custom_up),
+        ({"HOME": "   ", "USERPROFILE": custom_up}, custom_up),
+    ]
+    with mock.patch.dict(
+        os.environ,
+        {"HOME": ambient_home, "USERPROFILE": ambient_home},
+        clear=False,
+    ), _patch_passwd_home(self.root / "passwd_home_sentinel"):
+      for env_case, want_home in isolation_cases:
+        for raw in ("~", "~/", "~//cfg.json"):
+          expected = _expected_home_result(raw, want_home)
+          with self.subTest(platform="mapping-isolation", env=env_case, raw=raw):
+            results = _call_all(raw, env_case)
+            for mod_name, actual in results.items():
+              self.assertNotIn("\x00", actual, f"{mod_name}({raw!r})={actual!r}")
+              self.assertEqual(
+                  Path(actual), Path(expected), f"{mod_name}({raw!r})={actual!r}"
+              )
+
+    # 1c. The live process environment: an explicitly empty or blank HOME never
+    #     resolves to "/" or to the passwd home, while a genuinely unset HOME
+    #     falls back to the passwd database only when its entry is usable.
+    if os.name != "nt":
+      passwd_home = str(self.root / "passwd_home")
+      sandbox_home = str(self.root / "passwd_sandbox")
+      ambient_cases = [
+          ({"HOME": ""}, sandbox_home, None),
+          ({"HOME": "   "}, sandbox_home, None),
+          ({"HOME": "", "USERPROFILE": custom_up}, sandbox_home, custom_up),
+          ({"HOME": "   ", "USERPROFILE": custom_up}, sandbox_home, custom_up),
+          ({}, passwd_home, passwd_home),
+          ({"USERPROFILE": "   "}, passwd_home, passwd_home),
+          ({}, None, None),
+          ({}, "", None),
+          ({}, "rel/home", None),
+          ({}, passwd_home + "\x00evil", None),
+      ]
+      for amb_env, pw_dir, want_home in ambient_cases:
+        for raw in ("~", "~//cfg.json"):
+          expected = _expected_home_result(raw, want_home)
+          with self.subTest(
+              platform="posix-ambient", env=amb_env, pw_dir=pw_dir, raw=raw
+          ):
+            with mock.patch.dict(os.environ, amb_env, clear=True):
+              with _patch_passwd_home(pw_dir):
+                results = _call_all(raw, os.environ)
+            for mod_name, actual in results.items():
+              self.assertNotIn("\x00", actual, f"{mod_name}({raw!r})={actual!r}")
+              self.assertEqual(
+                  Path(actual), Path(expected), f"{mod_name}({raw!r})={actual!r}"
+              )
+
     # 2. Simulated Windows parity table (adversarial isdir=True for escape paths).
     win_env = {"USERPROFILE": r"C:\Users\alice", "USERNAME": "alice"}
     hd_env = {
@@ -1556,6 +1657,8 @@ class TestConfigResolution(unittest.TestCase):
         r"C:\Users\ alice",
         r"C:\Users\alice ",
     }
+    # Built before os.name is simulated so the real passwd module is patched.
+    nt_passwd_patch = _patch_passwd_home(r"C:\passwd\sentinel")
     with mock.patch.object(os, "name", "nt"), mock.patch.object(
         os.path, "isdir", side_effect=lambda p: p in existing_dirs
     ), mock.patch.object(config, "Path", PureWindowsPath), mock.patch.object(
@@ -1564,7 +1667,9 @@ class TestConfigResolution(unittest.TestCase):
         drainer, "Path", PureWindowsPath
     ), mock.patch.object(
         hook_entrypoint, "Path", PureWindowsPath
-    ), mock.patch.object(spool, "Path", PureWindowsPath), mock.patch.object(
+    ), mock.patch.object(init_wizard, "Path", PureWindowsPath), mock.patch.object(
+        spool, "Path", PureWindowsPath
+    ), mock.patch.object(
         state, "Path", PureWindowsPath
     ):
       win_cases = [
@@ -1610,6 +1715,21 @@ class TestConfigResolution(unittest.TestCase):
           ("~", {}, "~"),
           ("~//x", {}, str(PureWindowsPath("~//x"))),
           ("~alice/x", {}, str(PureWindowsPath("~alice/x"))),
+          # Blank HOME/USERPROFILE never shadow the next candidate, and a NUL
+          # byte in the profile path never expands.
+          ("~", {"HOME": "", "USERPROFILE": r"C:\Users\alice", "USERNAME": "alice"}, r"C:\Users\alice"),
+          ("~//cfg.json", {"HOME": "   ", "USERPROFILE": r"C:\custom\up"}, r"C:\custom\up\cfg.json"),
+          (
+              "~//cfg.json",
+              {"USERPROFILE": "   ", "HOMEDRIVE": "C:", "HOMEPATH": r"\Users\hd"},
+              r"C:\Users\hd\cfg.json",
+          ),
+          ("~", {"HOME": ""}, "~"),
+          ("~", {"HOME": "   ", "USERPROFILE": "\t"}, "~"),
+          ("~//cfg.json", {"USERPROFILE": "C:\\Users\\a\x00b"}, str(PureWindowsPath("~//cfg.json"))),
+          # ~user matches the current profile case-insensitively, like Windows.
+          ("~ALICE//cfg.json", win_env, r"C:\Users\alice\cfg.json"),
+          ("~Alice", win_env, r"C:\Users\alice"),
       ]
       for raw, env_case, expected in win_cases:
         with self.subTest(platform="win", raw=raw, has_hd="HOMEDRIVE" in env_case):
@@ -1630,6 +1750,65 @@ class TestConfigResolution(unittest.TestCase):
                   PureWindowsPath(expected),
                   f"{mod_name}({raw!r})={actual!r}",
               )
+      # Windows never consults the passwd database, even for the live
+      # environment with HOME unset.
+      with nt_passwd_patch, mock.patch.dict(os.environ, {}, clear=True):
+        for raw in ("~", "~//cfg.json"):
+          with self.subTest(platform="win-ambient-no-passwd", raw=raw):
+            results = _call_all(raw, os.environ)
+            for mod_name, actual in results.items():
+              self.assertEqual(
+                  PureWindowsPath(actual),
+                  PureWindowsPath(raw),
+                  f"{mod_name}({raw!r})={actual!r}",
+              )
+
+  def test_safe_temp_dir_windows_fallback_skips_blank_and_relative_system_root(
+      self,
+  ) -> None:
+    """The last-resort Windows temp dir strips SYSTEMROOT/WINDIR before
+    coalescing and never returns a relative or NUL-bearing path."""
+    import bqaa_agy  # noqa: PLC0415
+    import spool  # noqa: PLC0415
+
+    orig_spool_import = spool._import_sibling
+    cases = [
+        ({"SYSTEMROOT": "   ", "WINDIR": r"D:\Win"}, r"D:\Win\Temp"),
+        ({"SYSTEMROOT": "", "WINDIR": r"D:\Win"}, r"D:\Win\Temp"),
+        ({"SYSTEMROOT": "   ", "WINDIR": "   "}, r"C:\Windows\Temp"),
+        ({"SYSTEMROOT": "relative"}, r"C:\Windows\Temp"),
+        ({"SYSTEMROOT": "relative", "WINDIR": r"D:\Win"}, r"C:\Windows\Temp"),
+        ({"WINDIR": r"\Windows"}, r"C:\Windows\Temp"),
+        ({"SYSTEMROOT": "C:\\Win\x00dows"}, r"C:\Windows\Temp"),
+        ({"SYSTEMROOT": "  E:\\Sys  "}, r"E:\Sys\Temp"),
+        ({}, r"C:\Windows\Temp"),
+    ]
+    with mock.patch.object(os, "name", "nt"), mock.patch.object(
+        config, "Path", PureWindowsPath
+    ), mock.patch.object(bqaa_agy, "Path", PureWindowsPath), mock.patch.object(
+        spool, "Path", PureWindowsPath
+    ), mock.patch.object(
+        tempfile, "gettempdir", side_effect=OSError("no temp dir")
+    ), mock.patch.dict(
+        os.environ, {"TMPDIR": "", "TEMP": "", "TMP": ""}, clear=True
+    ):
+      for env_case, expected in cases:
+        with self.subTest(env=env_case):
+          results = {
+              "config": config._safe_temp_dir(env_case),
+              "bqaa_agy": bqaa_agy._safe_temp_dir(env_case),
+              "spool": spool._safe_temp_dir(env_case),
+          }
+          with mock.patch.object(
+              spool,
+              "_import_sibling",
+              side_effect=lambda name: None if name == "config" else orig_spool_import(name),
+          ):
+            results["spool_fallback"] = spool._safe_temp_dir(env_case)
+          for label, got in results.items():
+            self.assertNotIn("\x00", str(got), label)
+            self.assertTrue(PureWindowsPath(got).is_absolute(), f"{label}: {got!r}")
+            self.assertEqual(PureWindowsPath(got), PureWindowsPath(expected), label)
 
   def test_tmpdir_unresolved_tilde_never_falls_back_to_cwd(self) -> None:
     """When TMPDIR='~/tmp' is unresolved and <CWD>/~/tmp exists and is writable,
@@ -1655,7 +1834,7 @@ class TestConfigResolution(unittest.TestCase):
           Path,
           "home",
           side_effect=RuntimeError("Could not determine home directory."),
-      ):
+      ), _patch_passwd_home(None):
         # Confirm stdlib tempfile.gettempdir() would pick the planted <CWD>/~/tmp.
         std_tmp = _tempfile.gettempdir()
         self.assertEqual(
@@ -1729,7 +1908,7 @@ class TestConfigResolution(unittest.TestCase):
           Path,
           "home",
           side_effect=RuntimeError("Could not determine home directory."),
-      ), mock.patch.object(
+      ), _patch_passwd_home(None), mock.patch.object(
           _tempfile,
           "gettempdir",
           wraps=_tempfile.gettempdir,
