@@ -3736,18 +3736,169 @@ class TestConfigResolution(unittest.TestCase):
     env = {**self.base_env, "BQAA_TRACE_ENABLED": "true"}
     cfg_path = self.root / "disjoint_workspace.json"
     for grant, lexical_rule, expected in cases:
-      cfg_path.write_text(
-          json.dumps({
-              "allow_workspace_destination_override": grant,
-              "defaults": {"dataset": "ds"},
-              "projects": {str(deep): lexical_rule, str(base / "elsewhere"): canonical_rule},
-          }),
-          encoding="utf-8",
-      )
-      with self.subTest(grant=grant, lexical=lexical_rule):
-        for res in self._resolve_with_both(hop / "w", cfg_path, env=env):
-          got = (res.enabled, res.dry_run, res.gcp_project, res.agy_project)
-          self.assertEqual(got, expected)
+      rules = [(str(deep), lexical_rule), (str(base / "elsewhere"), canonical_rule)]
+      for order, ordered in (("lexical_first", rules), ("canonical_first", rules[::-1])):
+        cfg_path.write_text(
+            json.dumps({
+                "allow_workspace_destination_override": grant,
+                "defaults": {"dataset": "ds"},
+                "projects": dict(ordered),
+            }),
+            encoding="utf-8",
+        )
+        with self.subTest(grant=grant, lexical=lexical_rule, order=order):
+          for res in self._resolve_with_both(hop / "w", cfg_path, env=env):
+            got = (res.enabled, res.dry_run, res.gcp_project, res.agy_project)
+            self.assertEqual(got, expected)
+
+  def test_a_workspace_dry_run_ranks_equally_specific_rules_by_privacy(self) -> None:
+    """A workspace-local dry_run puts every rule in dry-run, so privacy_mode breaks a tie."""
+    proj = self.home / "proj"
+    proj.mkdir()
+    dry_rule = {
+        "enabled": True,
+        "dry_run": True,
+        "privacy_mode": "full",
+        "agy_project": "dry-rule",
+    }
+    private_rule = {
+        "enabled": True,
+        "privacy_mode": "metadata_only",
+        "agy_project": "private-rule",
+    }
+    private_wins = (True, True, "metadata_only", "private-rule")
+    dry_wins = (True, True, "full", "dry-rule")
+    # (workspace .bqaa.json, the rule that leaves dry_run to the base, expected)
+    cases: tuple[tuple[dict[str, Any], dict[str, Any], tuple[Any, ...]], ...] = (
+        ({"dry_run": True}, private_rule, private_wins),
+        ({"dry_run": "yes"}, private_rule, private_wins),
+        # An unrecognized value fails closed with dry_run=true, so it is a floor too.
+        ({"dry_run": "flase"}, private_rule, private_wins),
+        # The workspace keeps a rule's own dry_run=false in dry-run as well.
+        ({"dry_run": True}, {**private_rule, "dry_run": False}, private_wins),
+        ({}, private_rule, dry_wins),
+        ({"dry_run": False}, private_rule, dry_wins),
+        ({"dry_run": " "}, private_rule, dry_wins),
+    )
+    keys = ("~/proj", str(proj))
+    cfg_path = self.root / "workspace_dry_run_floor.json"
+    for ws_cfg, other, want in cases:
+      (proj / ".bqaa.json").write_text(json.dumps(ws_cfg), encoding="utf-8")
+      for dry_key, other_key in (keys, keys[::-1]):
+        rules = [(dry_key, dry_rule), (other_key, other)]
+        for order, ordered in (("dry_first", rules), ("other_first", rules[::-1])):
+          cfg_path.write_text(
+              json.dumps({
+                  "defaults": {"gcp_project": "demo-gcp", "dataset": "ds"},
+                  "projects": dict(ordered),
+              }),
+              encoding="utf-8",
+          )
+          with self.subTest(workspace=ws_cfg, other=other, dry_key=dry_key, order=order):
+            for res in self._resolve_with_both(proj, cfg_path):
+              got = (res.enabled, res.dry_run, res.privacy_mode, res.agy_project)
+              self.assertEqual(got, want)
+
+  def test_a_workspace_dry_run_decides_a_disjoint_space_tiebreak_by_privacy(self) -> None:
+    """A canonical-only dry-run rule loses to a stricter lexical one under a workspace dry_run."""
+    base = self.root / "disjoint-workspace-dry"
+    (base / "elsewhere" / "w").mkdir(parents=True)
+    deep = base / "p" / "l"
+    deep.mkdir(parents=True)
+    hop = deep / "s"
+    self._symlink_dir_or_skip(base / "elsewhere", hop)
+    canonical_rule = {
+        "enabled": True,
+        "dry_run": True,
+        "privacy_mode": "full",
+        "agy_project": "canonical-rule",
+    }
+    lexical_rule = {
+        "enabled": True,
+        "privacy_mode": "metadata_only",
+        "agy_project": "lexical-rule",
+    }
+    ws_file = base / "elsewhere" / "w" / ".bqaa.json"
+    cfg_path = self.root / "disjoint_workspace_dry.json"
+    rules = [(str(deep), lexical_rule), (str(base / "elsewhere"), canonical_rule)]
+    for ws_cfg, want in (
+        ({"dry_run": True}, (True, True, "metadata_only", "lexical-rule")),
+        ({"dry_run": "flase"}, (True, True, "metadata_only", "lexical-rule")),
+        ({}, (True, True, "full", "canonical-rule")),
+    ):
+      ws_file.write_text(json.dumps(ws_cfg), encoding="utf-8")
+      for order, ordered in (("lexical_first", rules), ("canonical_first", rules[::-1])):
+        cfg_path.write_text(
+            json.dumps({
+                "defaults": {"gcp_project": "demo-gcp", "dataset": "ds"},
+                "projects": dict(ordered),
+            }),
+            encoding="utf-8",
+        )
+        with self.subTest(workspace=ws_cfg, order=order):
+          for res in self._resolve_with_both(hop / "w", cfg_path):
+            got = (res.enabled, res.dry_run, res.privacy_mode, res.agy_project)
+            self.assertEqual(got, want)
+
+  def test_refused_marks_only_a_workspace_config_that_fails_closed(self) -> None:
+    """Only a workspace config that cannot be read safely sets refused; opt-outs never do."""
+    cfg_path = self.root / "refused_flag.json"
+    cfg_path.write_text(
+        json.dumps({"defaults": {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"}}),
+        encoding="utf-8",
+    )
+    outside = self.root / "outside-agents"
+    outside.mkdir()
+    (outside / "bqaa.json").write_text("{}", encoding="utf-8")
+    # (label, .agents/bqaa.json bytes, or the directory .agents links to)
+    refused_variants: tuple[tuple[str, Any], ...] = (
+        ("trailing_comma", b'{"dry_run": false,}'),
+        ("bom", b"\xef\xbb\xbf{}"),
+        ("non_object", b"[]"),
+        ("merge_markers", b"<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> other\n"),
+        ("symlinked_directory", outside),
+    )
+    for label, content in refused_variants:
+      with self.subTest(refused=label):
+        ws = self.root / f"refused-{label}"
+        ws.mkdir()
+        if isinstance(content, Path):
+          self._symlink_dir_or_skip(content, ws / ".agents")
+        else:
+          (ws / ".agents").mkdir()
+          (ws / ".agents" / "bqaa.json").write_bytes(content)
+        for res in self._resolve_with_both(ws, cfg_path):
+          self.assertIs(res.refused, True)
+          self.assertEqual(
+              (res.enabled, res.dry_run, res.privacy_mode), (False, True, "metadata_only")
+          )
+    # (label, .agents/bqaa.json text or None, extra env, (enabled, dry_run))
+    readable: tuple[tuple[str, str | None, dict[str, str], tuple[bool, bool]], ...] = (
+        ("malformed_workspace_dry_run", '{"dry_run": "flase"}', {}, (True, True)),
+        ("malformed_env_dry_run", None, {"BQAA_DRY_RUN": "flase"}, (True, True)),
+        ("kill_switch", None, {"BQAA_TRACE_ENABLED": "false"}, (False, False)),
+        ("workspace_opt_out", '{"enabled": false}', {}, (False, False)),
+        ("no_workspace_config", None, {}, (True, False)),
+    )
+    for label, text, extra_env, want in readable:
+      with self.subTest(readable=label):
+        ws = self.root / f"readable-{label}"
+        ws.mkdir()
+        if text is not None:
+          (ws / ".agents").mkdir()
+          (ws / ".agents" / "bqaa.json").write_text(text, encoding="utf-8")
+        env = {**self.base_env, **extra_env}
+        for res in self._resolve_with_both(ws, cfg_path, env=env):
+          self.assertIs(res.refused, False)
+          self.assertEqual((res.enabled, res.dry_run), want)
+    # A global config that cannot be read is ignored, which is not a refusal either.
+    bad_global = self.root / "refused_flag_bad.json"
+    bad_global.write_text('{"defaults": {"enabled": true},}', encoding="utf-8")
+    ws = self.root / "readable-bad-global"
+    ws.mkdir()
+    for res in self._resolve_with_both(ws, bad_global):
+      self.assertIs(res.refused, False)
+      self.assertFalse(res.enabled)
 
   def test_a_rule_the_workspace_destination_enables_never_outranks_a_stricter_one(
       self,

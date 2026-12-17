@@ -3761,6 +3761,170 @@ class TestInitWizard(unittest.TestCase):
             )
             self.assertEqual((resolved.dataset, resolved.dry_run), ("floor_ds", True), str(via))
 
+    def test_init_updates_the_alias_rule_a_workspace_dry_run_selects(self) -> None:
+        alias_ws = self.home / "work" / "dry-floor-svc"
+        alias_ws.mkdir(parents=True)
+        (alias_ws / ".bqaa.json").write_text(json.dumps({"dry_run": True}), encoding="utf-8")
+        alias_key = "~/work/dry-floor-svc"
+        full_key = str(alias_ws)
+        # Both keys name the workspace. On its own the full-path key wins with its
+        # dry_run=true, but the workspace config puts every rule in dry-run, so the
+        # metadata_only alias is the stricter of the pair and the hooks apply it. init
+        # must read and update that rule, not the full-path key or its retention.
+        full_entry = {
+            "enabled": True,
+            "dry_run": True,
+            "privacy_mode": "full",
+            "gcp_project": "full-proj-1",
+            "dataset": "full_ds",
+            "partition_expiration_days": 30,
+        }
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "projects": {
+                    alias_key: {
+                        "enabled": True,
+                        "privacy_mode": "metadata_only",
+                        "gcp_project": "alias-proj-1",
+                        "dataset": "alias_ds",
+                    },
+                    full_key: full_entry,
+                },
+            }),
+            encoding="utf-8",
+        )
+        original = self.config_path.read_bytes()
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                rc, payload, lines = init_wizard.run_init_wizard(
+                    workspace=alias_ws,
+                    config_path=self.config_path,
+                    plugin_root=_PLUGIN_ROOT,
+                    dataset="floor_ds",
+                    non_interactive=True,
+                    skip_doctor=True,
+                    skip_smoke=True,
+                    dry_run=dry_run,
+                    env=self.base_env,
+                )
+                self.assertEqual(rc, 0, lines)
+                self.assertEqual(
+                    [
+                        w
+                        for w in payload["warnings"]
+                        if not w.startswith("Effective dry_run=true")
+                    ],
+                    [],
+                )
+                effective = payload["effective"]
+                self.assertEqual(effective["gcp_project"], "alias-proj-1")
+                self.assertEqual(effective["dataset"], "floor_ds")
+                self.assertEqual(effective["privacy_mode"], "metadata_only")
+                self.assertIs(effective["dry_run"], True)
+                self.assertIsNone(effective["partition_expiration_days"])
+                if dry_run:
+                    self.assertEqual(self.config_path.read_bytes(), original)
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(set(saved["projects"]), {alias_key, full_key})
+        self.assertEqual(saved["projects"][full_key], full_entry)
+        alias_entry = saved["projects"][alias_key]
+        self.assertEqual(alias_entry["gcp_project"], "alias-proj-1")
+        self.assertEqual(alias_entry["dataset"], "floor_ds")
+        self.assertEqual(alias_entry["privacy_mode"], "metadata_only")
+        self.assertNotIn("partition_expiration_days", alias_entry)
+        resolved = config.resolve_config(
+            workspace_paths=[str(alias_ws)],
+            env=self.base_env,
+            config_path=str(self.config_path),
+        )
+        self.assertIn(f"global:project:{alias_key}", resolved.source_chain)
+        self.assertEqual(
+            (resolved.dataset, resolved.privacy_mode, resolved.dry_run),
+            ("floor_ds", "metadata_only", True),
+        )
+
+    def test_init_clears_an_alias_dry_run_that_a_workspace_dry_run_keeps_applying(
+        self,
+    ) -> None:
+        alias_ws = self.home / "work" / "dry-clear-svc"
+        alias_ws.mkdir(parents=True)
+        (alias_ws / ".bqaa.json").write_text(json.dumps({"dry_run": True}), encoding="utf-8")
+        alias_key = "~/work/dry-clear-svc"
+        full_key = str(alias_ws)
+        # Both keys name the workspace and hold dry_run: true, so the metadata_only alias
+        # is the stricter one and the hooks apply it. init clears the alias's own
+        # dry_run: true. On its own that would hand the workspace to the full-path key,
+        # but the workspace config keeps every rule in dry-run, so the alias still
+        # applies: init must not refuse the clear, and it reports that the workspace
+        # config keeps dry_run on.
+        full_entry = {
+            "enabled": True,
+            "dry_run": True,
+            "privacy_mode": "full",
+            "gcp_project": "full-proj-1",
+        }
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "projects": {
+                    alias_key: {
+                        "enabled": True,
+                        "dry_run": True,
+                        "privacy_mode": "metadata_only",
+                        "gcp_project": "alias-proj-1",
+                    },
+                    full_key: full_entry,
+                },
+            }),
+            encoding="utf-8",
+        )
+        original = self.config_path.read_bytes()
+        named = init_wizard._safe_repr(alias_key, 128)
+        expected = {
+            True: [
+                f"Will clear dry_run: true from project entry {named} when saved; dry_run "
+                "stays on through workspace-local config, so no rows are sent to BigQuery.",
+                "Effective dry_run=true from workspace-local config also applies after "
+                "saving; a live init would skip BigQuery verification and smoke delivery.",
+            ],
+            False: [
+                f"Cleared dry_run: true from project entry {named}; dry_run stays on "
+                "through workspace-local config, so no rows are sent to BigQuery.",
+                "Effective dry_run=true from workspace-local config; live BigQuery "
+                "verification and smoke delivery were skipped.",
+            ],
+        }
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                rc, payload, lines = init_wizard.run_init_wizard(
+                    workspace=alias_ws,
+                    config_path=self.config_path,
+                    plugin_root=_PLUGIN_ROOT,
+                    non_interactive=True,
+                    skip_doctor=True,
+                    skip_smoke=True,
+                    dry_run=dry_run,
+                    env=self.base_env,
+                )
+                self.assertEqual(rc, 0, lines)
+                self.assertEqual(payload["warnings"], expected[dry_run])
+                self.assertEqual(payload["effective"]["gcp_project"], "alias-proj-1")
+                self.assertEqual(payload["effective"]["privacy_mode"], "metadata_only")
+                self.assertIs(payload["effective"]["dry_run"], True)
+                if dry_run:
+                    self.assertEqual(self.config_path.read_bytes(), original)
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))["projects"]
+        self.assertNotIn("dry_run", saved[alias_key])
+        self.assertEqual(saved[full_key], full_entry)
+        resolved = config.resolve_config(
+            workspace_paths=[str(alias_ws)], env=self.base_env, config_path=str(self.config_path)
+        )
+        self.assertIn(f"global:project:{alias_key}", resolved.source_chain)
+        self.assertEqual((resolved.privacy_mode, resolved.dry_run), ("metadata_only", True))
+
     def test_init_ranks_a_rule_that_leaves_enabled_out_by_the_inherited_value(self) -> None:
         if os.name == "nt":
             self.skipTest("uses POSIX symlinks as project rule keys")
@@ -4023,6 +4187,7 @@ class TestInitWizard(unittest.TestCase):
             base_gcp_project=floor.gcp_project,
             base_workspace_override=floor.workspace_override,
             workspace_gcp_project=floor.workspace_gcp_project,
+            workspace_dry_run=floor.workspace_dry_run,
         )
         self.assertEqual([matched_key], applied)
 
@@ -4073,6 +4238,102 @@ class TestInitWizard(unittest.TestCase):
                             file=file_label, grant=grant_label, tilde=tilde_rule, abs=abs_rule
                         ):
                             self._assert_target_is_applied_rule(data, ws, env, floor)
+
+    def test_project_rule_target_matches_resolve_config_under_a_workspace_dry_run(self) -> None:
+        """init targets the rule the hooks apply when the workspace config turns on dry_run."""
+        ws = self.home / "proj"
+        ws.mkdir()
+        dest = {"enabled": True, "gcp_project": "defaults-proj-1", "dataset": "defaults_ds"}
+        # (label, defaults, extra env) for the inherited values a tie compares.
+        floors = (
+            ("defaults", dest, {}),
+            ("defaults_metadata_only", {**dest, "privacy_mode": "metadata_only"}, {}),
+            ("env_dry_run", dest, {"BQAA_DRY_RUN": "true"}),
+        )
+        rules = (
+            {},
+            {"enabled": False},
+            {"enabled": True, "dry_run": True, "privacy_mode": "full"},
+            {"enabled": True, "dry_run": False},
+            {"enabled": True, "privacy_mode": "metadata_only"},
+            {"enabled": True, "dry_run": False, "privacy_mode": "metadata_only"},
+        )
+        workspace_files = (
+            ("absent", None),
+            ("dry_run", json.dumps({"dry_run": True})),
+            ("dry_run_yes", json.dumps({"dry_run": "yes"})),
+            ("unrecognized", json.dumps({"dry_run": "flase"})),
+            ("not_dry_run", json.dumps({"dry_run": False})),
+            ("blank", json.dumps({"dry_run": " "})),
+            ("malformed", '{"dry_run": true'),
+        )
+        ws_file = ws / ".bqaa.json"
+        for file_label, content in workspace_files:
+            if content is None:
+                if ws_file.exists():
+                    ws_file.unlink()
+            else:
+                ws_file.write_text(content, encoding="utf-8")
+            for floor_label, defaults, extra_env in floors:
+                env = {**self.base_env, **extra_env}
+                base = {"defaults": defaults}
+                floor = init_wizard._project_rule_floor(base, env, workspace=ws)
+                for tilde_rule in rules:
+                    for abs_rule in rules:
+                        data = {**base, "projects": {"~/proj": tilde_rule, str(ws): abs_rule}}
+                        with self.subTest(
+                            file=file_label, floor=floor_label, tilde=tilde_rule, abs=abs_rule
+                        ):
+                            self._assert_target_is_applied_rule(data, ws, env, floor)
+
+    def test_project_rule_floor_reads_the_workspace_dry_run_as_the_hooks_do(self) -> None:
+        """Every workspace dry_run value the hooks turn into dry_run=true is in the floor."""
+        ws = self.home / "proj"
+        ws.mkdir()
+        ws_file = ws / ".bqaa.json"
+        # (label, .bqaa.json text or None, floor.workspace_dry_run)
+        cases = (
+            ("absent", None, False),
+            ("empty", "{}", False),
+            ("dry_run", json.dumps({"dry_run": True}), True),
+            ("dry_run_yes", json.dumps({"dry_run": "yes"}), True),
+            # Unrecognized values fail closed with dry_run=true in the workspace layer.
+            ("unrecognized", json.dumps({"dry_run": "flase"}), True),
+            ("zero", json.dumps({"dry_run": 0}), True),
+            ("not_dry_run", json.dumps({"dry_run": False}), False),
+            ("blank", json.dumps({"dry_run": " "}), False),
+            ("null", json.dumps({"dry_run": None}), False),
+            # A config that cannot be read fails closed as a whole and sets no floor.
+            ("malformed", '{"dry_run": true', False),
+            ("non_object", "[true]", False),
+        )
+        for label, content, want in cases:
+            if content is None:
+                if ws_file.exists():
+                    ws_file.unlink()
+            else:
+                ws_file.write_text(content, encoding="utf-8")
+            with self.subTest(workspace=label):
+                floor = init_wizard._project_rule_floor({}, self.base_env, workspace=ws)
+                self.assertIs(floor.workspace_dry_run, want)
+
+    def test_project_rule_floor_forwards_every_top_level_key_but_the_project_rules(self) -> None:
+        """The floor resolves the saved config without its project rules, as the hooks read it."""
+        ws = self.home / "proj"
+        ws.mkdir()
+        data: dict[str, Any] = {
+            "version": 1,
+            "allow_workspace_destination_override": True,
+            "defaults": {"dry_run": True},
+            "future_setting": {"nested": [1, 2]},
+            "projects": {str(ws): {"enabled": True}},
+        }
+        with mock.patch.object(config, "resolve_config", wraps=config.resolve_config) as spy:
+            floor = init_wizard._project_rule_floor(data, self.base_env, workspace=ws)
+        self.assertEqual(spy.call_count, 1)
+        forwarded = spy.call_args.kwargs["global_config"]
+        self.assertEqual(forwarded, {k: v for k, v in data.items() if k != "projects"})
+        self.assertEqual((floor.dry_run, floor.workspace_override), (True, True))
 
     def test_project_rule_floor_reads_defaults_and_the_workspace_as_the_hooks_do(self) -> None:
         """The floor ignores a defaults value that is not a dict, as both resolvers do."""
