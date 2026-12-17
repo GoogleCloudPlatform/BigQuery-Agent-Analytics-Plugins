@@ -33208,6 +33208,461 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
                 f"{small}={work[small]}, {large}={work[large]}",
             )
 
+  def test_folded_sensitive_header_under_cookie_header_keeps_cookie_folds(
+      self,
+  ) -> None:
+    """Locks a sensitive header folded under a cookie header (`Cookie:
+    a=1`, then `    X-Api-Key: SECRET`) whose value a line or paragraph
+    separator (U+2028, U+2029) or a line break ends, before folded lines
+    that go on with the cookie list (`    Secure`, then `  session=...` or
+    `  ; session=...`). Those lines fold under the cookie header, not
+    under the folded header, so a line deeper than the cookie header is
+    redacted, a status field (`  status=403`) too, as it is with no folded
+    header between: with the header value raw or masked, `Authorization`
+    or `Proxy-Authorization`, LF or CRLF breaks, tabs, a `Set-Cookie` or
+    an indented cookie header, a cookie header folded under the other
+    kind, an inline header before the fold, a second folded header, or a
+    later cookie header. A line no deeper than the cookie header that goes
+    on with the cookie list (`; session=...`, `; Secure` and then `;
+    session=...`, a `, session=...` entry of a `Set-Cookie` header, also
+    after a second folded header) is redacted as well, after a separator
+    or a line break, as `redact_diagnostic` reads such a separator as a
+    line break, also when the folded header holds only an auth scheme
+    (`Authorization: Bearer`, then `; Secure x` and a folded pair). Each
+    entry point leaks none of it, and a second pass returns the same
+    text. Other lines no deeper than the cookie header (`session=public`,
+    `; status=403`, `; Secure` before a status line or prose, also after
+    an auth scheme alone), a line that starts a header, and the folded
+    lines of a later header that is not a cookie header stay readable in
+    the row text."""
+    u8 = "\u2028"
+    leaked = ("SECRET_KEY", "SECRET_SESS")
+    fold = "Cookie: a=1\n    X-Api-Key: SECRET_KEY"
+    one = "Cookie: a=[REDACTED]\n    X-Api-Key: [REDACTED]"
+    one_rd = "Cookie: a=[REDACTED] X-Api-Key: [REDACTED]"
+    cases = (
+        (
+            "separator_then_flag_then_folded_pair",
+            fold + u8 + "    Secure\n  session=SECRET_SESS",
+            one,
+            one_rd,
+            leaked,
+        ),
+        (
+            "masked_value_separator_then_flag_then_folded_pair",
+            "Cookie: a=1\n    X-Api-Key: [REDACTED]" + u8
+            + "    Secure\n  session=SECRET_SESS",
+            one,
+            one_rd,
+            leaked,
+        ),
+        (
+            "separator_then_flag_then_folded_semi_pair",
+            fold + u8 + "    Secure\n  ; session=SECRET_SESS",
+            one,
+            one_rd,
+            leaked,
+        ),
+        (
+            "line_break_then_flag_then_folded_pair",
+            fold + "\n    Secure\n  session=SECRET_SESS",
+            one,
+            one_rd,
+            leaked,
+        ),
+        (
+            "line_break_then_flag_then_folded_semi_pair",
+            fold + "\n    Secure\n  ; session=SECRET_SESS",
+            one,
+            one_rd,
+            leaked,
+        ),
+        (
+            "separator_then_semi_flag_then_folded_pair",
+            fold + u8 + "    ; HttpOnly\n  session=SECRET_SESS",
+            one,
+            one_rd,
+            leaked,
+        ),
+        (
+            "two_separators_then_semi_pair",
+            fold + u8 + "    Secure" + u8 + "  ; session=SECRET_SESS",
+            one,
+            one_rd,
+            leaked,
+        ),
+        (
+            "paragraph_separator_then_flag_then_folded_pair",
+            fold + "\u2029    Secure\n  session=SECRET_SESS",
+            one,
+            one_rd,
+            leaked,
+        ),
+        (
+            "folded_pair_then_folded_semi_pair",
+            fold + u8 + "    Secure\n  session=SECRET_SESS\n  ; theme=SECRET_T",
+            one,
+            one_rd,
+            leaked + ("SECRET_T",),
+        ),
+        (
+            "folded_status_line_folds_under_cookie_header",
+            fold + u8 + "    Secure\n  status=403",
+            one,
+            one_rd,
+            ("SECRET_KEY",),
+        ),
+        (
+            "same_indent_folds_then_folded_pair",
+            "Cookie: a=1\n  X-Api-Key: SECRET_KEY" + u8
+            + "  Secure\n  session=SECRET_SESS",
+            "Cookie: a=[REDACTED]\n  X-Api-Key: [REDACTED]",
+            one_rd,
+            leaked,
+        ),
+        (
+            "authorization_separator_then_folded_pair",
+            "Cookie: a=1\n    Authorization: Bearer SECRET_KEY" + u8
+            + "    Secure\n  session=SECRET_SESS",
+            "Cookie: a=[REDACTED]\n    Authorization: [REDACTED]",
+            "Cookie: a=[REDACTED] Authorization: [REDACTED]",
+            leaked,
+        ),
+        (
+            "authorization_line_break_then_folded_pair",
+            "Cookie: a=1\n    Authorization: Bearer SECRET_KEY"
+            "\n    Secure\n  session=SECRET_SESS",
+            "Cookie: a=[REDACTED]\n    Authorization: [REDACTED]",
+            "Cookie: a=[REDACTED] Authorization: [REDACTED]",
+            leaked,
+        ),
+        (
+            "proxy_authorization_separator_then_folded_pair",
+            "Cookie: a=1\n    Proxy-Authorization: Basic SECRET_KEY" + u8
+            + "    Secure\n  session=SECRET_SESS",
+            "Cookie: a=[REDACTED]\n    Proxy-Authorization: [REDACTED]",
+            "Cookie: a=[REDACTED] Proxy-Authorization: [REDACTED]",
+            leaked,
+        ),
+        (
+            "crlf_separator_then_folded_pair",
+            "Cookie: a=1\r\n    X-Api-Key: SECRET_KEY" + u8
+            + "    Secure\r\n  session=SECRET_SESS",
+            "Cookie: a=[REDACTED]\r\n    X-Api-Key: [REDACTED]",
+            one_rd,
+            leaked,
+        ),
+        (
+            "tab_folds_then_folded_pair",
+            "Cookie: a=1\n\tX-Api-Key: SECRET_KEY" + u8
+            + "\tSecure\n session=SECRET_SESS",
+            "Cookie: a=[REDACTED]\n\tX-Api-Key: [REDACTED]",
+            one_rd,
+            leaked,
+        ),
+        (
+            "set_cookie_separator_then_folded_pair",
+            "Set-" + fold + u8 + "    Secure\n  session=SECRET_SESS",
+            "Set-" + one,
+            "Set-" + one_rd,
+            leaked,
+        ),
+        (
+            "set_cookie_separator_then_folded_comma_pair",
+            "Set-" + fold + u8 + "    Secure\n  , session=SECRET_SESS",
+            "Set-" + one,
+            "Set-" + one_rd,
+            leaked,
+        ),
+        (
+            "cookie_header_folded_under_set_cookie",
+            "Set-Cookie: a=1\n    Cookie: SECRET_KEY" + u8
+            + "    Secure\n  session=SECRET_SESS",
+            "Set-Cookie: a=[REDACTED]\n    Cookie: [REDACTED]",
+            "Set-Cookie: a=[REDACTED] Cookie: [REDACTED]",
+            leaked,
+        ),
+        (
+            "set_cookie_header_folded_under_cookie",
+            "Cookie: a=1\n    Set-Cookie: b=SECRET_KEY" + u8
+            + "    Secure\n  session=SECRET_SESS",
+            "Cookie: a=[REDACTED]\n    Set-Cookie: b=[REDACTED]",
+            "Cookie: a=[REDACTED] Set-Cookie: b=[REDACTED]",
+            leaked,
+        ),
+        (
+            "indented_cookie_header_then_deeper_folded_pair",
+            "  Cookie: a=1\n      X-Api-Key: SECRET_KEY" + u8
+            + "      Secure\n    session=SECRET_SESS",
+            "  Cookie: a=[REDACTED]\n      X-Api-Key: [REDACTED]",
+            one_rd,
+            leaked,
+        ),
+        (
+            "inline_header_then_folded_header_then_folded_pair",
+            "Cookie: a=1; X-Api-Key: SECRET_K0\n    Authorization: Bearer"
+            " SECRET_KEY" + u8 + "    Secure\n  session=SECRET_SESS",
+            "Cookie: a=[REDACTED]; X-Api-Key: [REDACTED]\n"
+            "    Authorization: [REDACTED]",
+            "Cookie: a=[REDACTED]; X-Api-Key: [REDACTED] Authorization:"
+            " [REDACTED]",
+            leaked + ("SECRET_K0",),
+        ),
+        (
+            "two_folded_headers_each_then_folded_pair",
+            "Cookie: a=1\n    X-Api-Key: SECRET_K1" + u8
+            + "    Secure\n  session=SECRET_S1\n    X-Api-Key: SECRET_K2"
+            + u8 + "    Secure\n  session=SECRET_S2",
+            one + "\n    X-Api-Key: [REDACTED]",
+            one_rd + " X-Api-Key: [REDACTED]",
+            ("SECRET_K1", "SECRET_S1", "SECRET_K2", "SECRET_S2"),
+        ),
+        (
+            "second_cookie_header_folded_header_then_folded_pair",
+            "Cookie: a=1\n    X-Api-Key: SECRET_K1\nCookie: b=2"
+            "\n    X-Api-Key: SECRET_K2" + u8
+            + "    Secure\n  session=SECRET_SESS",
+            one + "\nCookie: b=[REDACTED]\n    X-Api-Key: [REDACTED]",
+            one_rd + " Cookie: b=[REDACTED] X-Api-Key: [REDACTED]",
+            ("SECRET_K1", "SECRET_K2", "SECRET_SESS"),
+        ),
+        (
+            "set_cookie_fold_then_cookie_header_folded_pair",
+            "Set-" + fold + u8 + "    Secure\nCookie: b=SECRET_B" + u8
+            + "    Secure\n  session=SECRET_SESS",
+            "Set-" + one + u8 + "    Secure\nCookie: b=[REDACTED]",
+            "Set-" + one_rd + " Cookie: b=[REDACTED]",
+            leaked + ("SECRET_B",),
+        ),
+        (
+            "separator_then_semi_pair_line",
+            fold + u8 + "; session=SECRET_SESS",
+            one,
+            one_rd,
+            leaked,
+        ),
+        (
+            "line_break_then_semi_pair_line",
+            fold + "\n; session=SECRET_SESS",
+            one,
+            one_rd,
+            leaked,
+        ),
+        (
+            "crlf_line_break_then_semi_pair_line",
+            "Cookie: a=1\r\n    X-Api-Key: SECRET_KEY\r\n; session=SECRET_SESS",
+            "Cookie: a=[REDACTED]\r\n    X-Api-Key: [REDACTED]",
+            one_rd,
+            leaked,
+        ),
+        (
+            "flag_line_then_semi_pair_line",
+            fold + "\n; Secure\n; session=SECRET_SESS",
+            one,
+            one_rd,
+            leaked,
+        ),
+        (
+            "flag_run_separator_then_semi_pair",
+            fold + "\n; Secure" + u8 + "; session=SECRET_SESS",
+            one,
+            one_rd,
+            leaked,
+        ),
+        (
+            "authorization_separator_then_semi_pair_line",
+            "Cookie: a=1\n    Authorization: Bearer SECRET_KEY" + u8
+            + "; session=SECRET_SESS",
+            "Cookie: a=[REDACTED]\n    Authorization: [REDACTED]",
+            "Cookie: a=[REDACTED] Authorization: [REDACTED]",
+            leaked,
+        ),
+        (
+            "masked_value_line_break_then_semi_pair_line",
+            "Cookie: a=1\n    X-Api-Key: [REDACTED]\n; session=SECRET_SESS",
+            one,
+            one_rd,
+            leaked,
+        ),
+        (
+            "set_cookie_line_break_then_comma_pair_line",
+            "Set-" + fold + "\n, session=SECRET_SESS",
+            "Set-" + one,
+            "Set-" + one_rd,
+            leaked,
+        ),
+        (
+            "set_cookie_second_folded_header_separator_then_comma_pair",
+            "Set-" + fold + "\n    Authorization: Bearer SECRET_K2" + u8
+            + ", session=SECRET_SESS",
+            "Set-" + one + "\n    Authorization: [REDACTED]",
+            "Set-" + one_rd + " Authorization: [REDACTED]",
+            leaked + ("SECRET_K2",),
+        ),
+        (
+            "set_cookie_second_folded_header_line_break_then_comma_pair",
+            "Set-" + fold + "\n    Authorization: Bearer SECRET_K2"
+            "\n, session=SECRET_SESS",
+            "Set-" + one + "\n    Authorization: [REDACTED]",
+            "Set-" + one_rd + " Authorization: [REDACTED]",
+            leaked + ("SECRET_K2",),
+        ),
+        (
+            "set_cookie_deeper_folded_header_flag_run_then_comma_pair",
+            "Set-" + fold + "\n      X-Api-Key: SECRET_K2" + u8 + "Secure"
+            + u8 + ", session=SECRET_SESS",
+            "Set-" + one + "\n      X-Api-Key: [REDACTED]",
+            "Set-" + one_rd + " X-Api-Key: [REDACTED]",
+            leaked + ("SECRET_K2",),
+        ),
+        (
+            "bare_auth_scheme_then_flag_text_line_then_folded_pair",
+            "Cookie: a=1\n    Authorization: Bearer\n; Secure x"
+            "\n  session=SECRET_SESS",
+            "Cookie: a=[REDACTED]\n    Authorization: [REDACTED]",
+            "Cookie: a=[REDACTED] Authorization: [REDACTED]",
+            ("SECRET_SESS",),
+        ),
+        (
+            "bare_auth_scheme_separator_then_flag_text_then_folded_pair",
+            "Cookie: a=1\n    Authorization: Bearer" + u8 + "; Secure x"
+            "\n  session=SECRET_SESS",
+            "Cookie: a=[REDACTED]\n    Authorization: [REDACTED]",
+            "Cookie: a=[REDACTED] Authorization: [REDACTED]",
+            ("SECRET_SESS",),
+        ),
+        (
+            "set_cookie_bare_scheme_then_flag_text_line_then_folded_pair",
+            "Set-Cookie: a=1\n    Authorization: Basic\n; Secure x"
+            "\n  session=SECRET_SESS",
+            "Set-Cookie: a=[REDACTED]\n    Authorization: [REDACTED]",
+            "Set-Cookie: a=[REDACTED] Authorization: [REDACTED]",
+            ("SECRET_SESS",),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+    for raw, want in (
+        (
+            fold + u8 + "    Secure\nsession=public",
+            one + u8 + "    Secure\nsession=public",
+        ),
+        (
+            "  Cookie: a=1\n      X-Api-Key: SECRET_KEY" + u8
+            + "      Secure\n  session=public",
+            "  Cookie: a=[REDACTED]\n      X-Api-Key: [REDACTED]" + u8
+            + "      Secure\n  session=public",
+        ),
+        (
+            "Cookie: a=1\nX-Api-Key: SECRET_KEY" + u8
+            + "    Secure\n  session=public",
+            "Cookie: a=[REDACTED]\nX-Api-Key: [REDACTED]" + u8
+            + "    Secure\n  session=public",
+        ),
+        (
+            fold + u8 + "    Secure\nnext line of prose",
+            one + u8 + "    Secure\nnext line of prose",
+        ),
+        (
+            fold + u8 + "    Secure\n  Accept: text/html",
+            one + "\n  Accept: text/html",
+        ),
+        (
+            fold + u8 + "    Secure\nX-Trace: abc" + u8
+            + "    Secure\n  session=public",
+            one + u8 + "    Secure\nX-Trace: abc" + u8
+            + "    Secure\n  session=public",
+        ),
+        (
+            fold + u8 + "    Secure\n  session=SECRET_SESS\nHost: example.com"
+            "\n    X-Trace: abc" + u8 + "    Secure\n  session=public",
+            one + "\nHost: example.com\n    X-Trace: abc" + u8
+            + "    Secure\n  session=public",
+        ),
+        (
+            "X-Api-Key: SECRET_K1\n    X-Api-Key: SECRET_K2" + u8
+            + "    Secure\n  session=public",
+            "X-Api-Key: [REDACTED]\n    X-Api-Key: [REDACTED]" + u8
+            + "    Secure\n  session=public",
+        ),
+        (
+            "Host: example.com\n    X-Trace: abc" + u8
+            + "    Secure\n  session=public",
+            "Host: example.com\n    X-Trace: abc" + u8
+            + "    Secure\n  session=public",
+        ),
+        (fold + "\nsession=public", one + "\nsession=public"),
+        (fold + "\n; status=403", one + "\n; status=403"),
+        (fold + "\n; Secure\nstatus=403", one + "\n; Secure\nstatus=403"),
+        (
+            fold + "\n; Secure" + u8 + "next line",
+            one + "\n; Secure" + u8 + "next line",
+        ),
+        ("Set-" + fold + "\n, status=403", "Set-" + one + "\n, status=403"),
+        (
+            "Cookie: a=1\n    Authorization: Bearer\n; Secure x\nnext line",
+            "Cookie: a=[REDACTED]\n    Authorization: Bearer\n; Secure x"
+            "\nnext line",
+        ),
+    ):
+      with self.subTest(control=raw):
+        rt = sanitize.redact_text(raw)
+        self.assertEqual(rt, want)
+        self.assertEqual(sanitize.redact_text(rt), rt)
+        for out in (rt, sanitize.redact_diagnostic(raw, max_chars=2000)):
+          self.assertNotIn("SECRET_", out)
+
+  def test_inline_cookie_cut_reads_next_line_only_up_to_limit(self) -> None:
+    """Locks `_inline_cookie_cut_can_wait` for an inline header whose value
+    is only a redaction marker (`X-Api-Key: [REDACTED]`): the next line
+    lets the cut wait when it goes on with the cookie list, and it reads
+    that line only up to `limit`, so a limit at or before the `;` or `,`
+    that ends the first segment of that line, at the start of that line,
+    or at the line break before it does not let the cut wait."""
+    can_wait = sanitize._inline_cookie_cut_can_wait
+    for text, set_cookie, delim in (
+        ("Cookie: a=1; X-Api-Key: [REDACTED]\n; session=1", False, ";"),
+        ("Cookie: a=1; X-Api-Key: [REDACTED]\r\n; session=1", False, ";"),
+        ("Set-Cookie: a=1; X-Api-Key: [REDACTED]\n, session=1", True, ","),
+        ("Cookie: a=1; X-Api-Key: [REDACTED]\nSecure; session=1", False, ";"),
+        (
+            "Set-Cookie: a=1; X-Api-Key: [REDACTED]\nSecure; session=1",
+            True,
+            ";",
+        ),
+        ("Cookie: a=1; X-Api-Key: [REDACTED] \n  ; session=1", False, ";"),
+    ):
+      hdr_stop = sanitize._line_stop(text, 0)
+      ln = text.index("\n") + 1
+      at = text.index(delim, ln)
+      for limit, want in (
+          (len(text), True),
+          (at + 1, True),
+          (at, False),
+          (ln, False),
+          (hdr_stop + 1, False),
+          (hdr_stop, False),
+      ):
+        with self.subTest(text=text, limit=limit):
+          self.assertEqual(
+              can_wait(
+                  text,
+                  text.index(":") + 2,
+                  hdr_stop,
+                  text.index("X-Api-Key"),
+                  hdr_stop,
+                  "",
+                  "",
+                  "",
+                  True,
+                  set_cookie=set_cookie,
+                  base_indent=0,
+                  limit=limit,
+                  fold_memo=sanitize._FoldedLineMemo(),
+              ),
+              want,
+          )
+
   def test_cookie_flags_across_line_separators_before_cookie_pair(
       self,
   ) -> None:
@@ -33348,40 +33803,95 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
   def test_cookie_flag_runs_and_line_separator_chain_helpers(self) -> None:
     """Locks `_is_cookie_flag_or_attr_run`, which tells whether a run holds
     only cookie flags, attributes with a one-word value, `;`, `,` and
-    whitespace, and `_uni_sep_then_cookie_pair`, which goes on past such
-    runs from one line or paragraph separator to the next until a run goes
-    on with the cookie list. Its memo holds the answer for each separator
-    it passed, so a later call for any of them gives the same answer."""
+    whitespace, also when only horizontal whitespace parts a flag or
+    attribute from the next one (`Secure SameSite=Lax`), and
+    `_is_cookie_chain_run`, which also passes a run led by flags that only
+    whitespace parts from more text (`; HttpOnly x`, see
+    `_ws_parted_cookie_flags_skip`). `_uni_sep_then_cookie_pair` goes on
+    past such runs from one line or paragraph separator to the next until
+    a run goes on with the cookie list. Its memo holds the answer for each
+    separator it passed, so a later call for any of them gives the same
+    answer."""
     flag_run = sanitize._is_cookie_flag_or_attr_run
-    for text, want in (
-        ("; HttpOnly", True),
-        ("Secure; HttpOnly", True),
-        ("SameSite=Lax", True),
-        ("Path = /billing/1", True),
-        ("Max-Age=10, Secure ;", True),
-        (" \t", True),
-        ("", True),
-        ("; session=1", False),
-        ("Secure x", False),
-        ("SameSite=", False),
-        ("SameSite=Lax x", False),
-        ("Secure=1", False),
-        ("status=403", False),
+    chain_run = sanitize._is_cookie_chain_run
+    for text, want, chain_want in (
+        ("; HttpOnly", True, True),
+        ("Secure; HttpOnly", True, True),
+        ("SameSite=Lax", True, True),
+        ("Path = /billing/1", True, True),
+        ("Max-Age=10, Secure ;", True, True),
+        (" \t", True, True),
+        ("", True, True),
+        ("Secure SameSite=Lax", True, True),
+        ("Secure  \t SameSite=Lax", True, True),
+        ("SameSite=Lax Secure", True, True),
+        ("Secure HttpOnly", True, True),
+        ("Secure Max-Age = 123456", True, True),
+        ("HttpOnly Secure SameSite=Strict", True, True),
+        ("Secure Expires=Wed, 21 Oct 2026 07:28:00 GMT HttpOnly", True, True),
+        ("Path=/ Secure", True, True),
+        ("; session=1", False, False),
+        ("Secure x", False, True),
+        ("; Secure status=403", False, True),
+        ("Secure connection failed", False, True),
+        ("SameSite=", False, False),
+        ("SameSite=Lax x", False, False),
+        ("Max-Age=1 2", False, False),
+        ("Secure=1", False, False),
+        ("status=403", False, False),
+        ("x Secure", False, False),
+        ("Secure; session=1", False, False),
+        ("Secure ,x", False, False),
+        ("Secure\nHttpOnly", False, False),
+        ("Secure\u2028HttpOnly", False, False),
     ):
       with self.subTest(helper="flag_run", text=text):
         self.assertEqual(flag_run(text, 0, len(text)), want)
+        self.assertEqual(chain_run(text, 0, len(text)), chain_want)
     self.assertTrue(flag_run("Secure; session=1", 0, 7))
+    skip = sanitize._ws_parted_cookie_flags_skip
+    lead = sanitize._starts_with_ws_parted_cookie_flags
+    for text, want_skip, want_lead in (
+        ("Secure SameSite=Lax", 7, True),
+        ("secure  HTTPONLY  x", 18, True),
+        ("Partitioned x", 12, True),
+        ("Secure", 0, False),
+        ("Secure ", 0, False),
+        ("Secure ;x", 0, False),
+        ("Secure; x", 0, False),
+        ("Secure=1 x", 0, False),
+        ("Secure\u2028x", 0, False),
+        ("SameSite=Lax x", 0, False),
+    ):
+      with self.subTest(helper="ws_parted_flags", text=text):
+        self.assertEqual(skip(text, 0, len(text)), want_skip)
+        self.assertEqual(lead(text, 0, len(text)), want_lead)
+        self.assertEqual(lead(";, " + text, 0, len(text) + 3), want_lead)
+    self.assertEqual(skip("Secure HttpOnly x", 0, 17), 16)
+    self.assertEqual(skip("Secure HttpOnly x", 0, 15), 7)
     pair = sanitize._uni_sep_then_cookie_pair
     for text, set_cookie, want, keys in (
         ("Secure\u2028; HttpOnly\u2028; session=1", False, True, 2),
         ("Secure\u2028; HttpOnly\u2029, session=1", True, True, 2),
         ("Secure\u2028HttpOnly\u2028; session=1", False, True, 2),
-        ("Secure\u2028\u2028 ; session=1", False, True, 1),
+        ("Secure\u2028\u2028 ; session=1", False, True, 2),
         ("Secure\u2028; SameSite=Lax\u2028; session=1", False, True, 2),
+        ("Secure\u2028; Secure SameSite=Lax\u2028; session=1", False, True, 2),
+        ("Secure\u2028; Secure Max-Age = 60\u2028; session=1", False, True, 2),
+        ("Secure\u2028SameSite=Lax Secure\u2029, session=1", True, True, 2),
+        ("Secure\u2028; HttpOnly x\u2028; session=1", False, True, 2),
+        (
+            "Secure\u2028Secure connection failed\u2028; session=1",
+            False,
+            True,
+            2,
+        ),
         ("Secure\u2028; HttpOnly\u2028status=403", False, False, 2),
+        ("Secure\u2028; HttpOnly x\u2028status=403", False, False, 2),
         ("Secure\u2028; HttpOnly", False, False, 1),
         ("Secure\u2028session=1", False, False, 1),
-        ("Secure\u2028; HttpOnly x\u2028; session=1", False, False, 1),
+        ("Secure\u2028x HttpOnly\u2028; session=1", False, False, 1),
+        ("Secure\u2028SameSite=Lax x\u2028; session=1", True, False, 1),
     ):
       sep = text.index("\u2028")
       with self.subTest(helper="separators", text=text):
@@ -33411,6 +33921,111 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         },
     )
     self.assertFalse(pair(text, first, second, set_cookie=False))
+    # Each separator of a run of separators and whitespace comes before the
+    # same run, so a call for an earlier one takes the answer the memo holds
+    # for a later one, and a call records each separator it passes.
+    text = "a=1\u2028\u2029 \u2028; session=1"
+    seps = [i for i, ch in enumerate(text) if ch in "\u2028\u2029"]
+    memo = {}
+    self.assertTrue(pair(text, seps[1], len(text), set_cookie=False, memo=memo))
+    self.assertEqual(
+        memo, {(s, len(text), False, "", -1, 0): True for s in seps[1:]}
+    )
+    self.assertTrue(pair(text, seps[0], len(text), set_cookie=False, memo=memo))
+    self.assertEqual(
+        memo, {(s, len(text), False, "", -1, 0): True for s in seps}
+    )
+    memo = {(seps[2], len(text), False, "", -1, 0): False}
+    self.assertFalse(
+        pair(text, seps[0], len(text), set_cookie=False, memo=memo)
+    )
+    self.assertEqual(
+        memo, {(s, len(text), False, "", -1, 0): False for s in seps}
+    )
+
+  def test_consecutive_line_separators_scale_by_work_counter(self) -> None:
+    """Locks linear work when a long run of line or paragraph separators
+    (U+2028, U+2029), alone, mixed or with whitespace between them, comes
+    after a cookie value or a masked inline header and before a run that
+    goes on with the cookie list. All separators of such a run come before
+    the same run, so the run is skipped once in all (see
+    `_uni_sep_then_cookie_pair`): the whitespace checks grow with the
+    input, as does the CPU time, and no value leaks. `redact_diagnostic`
+    turns such separators into line breaks first, so it is only checked
+    for leaks."""
+    orig_ws = sanitize._is_horiz_ws
+    calls = [0]
+
+    def counting_ws(ch: str) -> bool:
+      calls[0] += 1
+      return orig_ws(ch)
+
+    payloads = {
+        "cookie_mixed_separators": lambda n: (
+            "Cookie: a=SecA111" + "\u2028\u2029" * (n // 2)
+            + "; session=SecB222"
+        ),
+        "set_cookie_paragraph_separators": lambda n: (
+            "Set-Cookie: a=SecA111" + "\u2029" * n + ", session=SecB222"
+        ),
+        "cookie_spaced_separators": lambda n: (
+            "Cookie: a=SecA111" + "\u2028 " * n + "; session=SecB222"
+        ),
+        "masked_header_separators_then_flags": lambda n: (
+            "Cookie: X-Api-Key: [REDACTED]" + "\u2028" * n + "; "
+            + "HttpOnly; " * 20 + "\u2028; session=SecB222"
+        ),
+    }
+    entries = (
+        ("redact_text", sanitize.redact_text),
+        ("sanitize_string", sanitize.sanitize_string),
+    )
+    for label, make in payloads.items():
+      with self.subTest(scaling=label, entry="redact_diagnostic"):
+        out = sanitize.redact_diagnostic(make(2000), max_chars=0)
+        self.assertNotIn("SecA111", out)
+        self.assertNotIn("SecB222", out)
+      for name, fn in entries:
+        with self.subTest(scaling=label, entry=name):
+          work = {}
+          for n in (500, 1000, 2000):
+            calls[0] = 0
+            with mock.patch.object(sanitize, "_is_horiz_ws", counting_ws):
+              out = fn(make(n))
+            self.assertNotIn("SecA111", out)
+            self.assertNotIn("SecB222", out)
+            work[n] = calls[0]
+          self.assertGreater(work[500], 0)
+          for small, large in ((500, 1000), (1000, 2000)):
+            self.assertLessEqual(
+                work[large] / work[small],
+                2.2,
+                f"{label} {name} skipped separators super-linearly: "
+                f"{small}={work[small]}, {large}={work[large]}",
+            )
+    for label in ("cookie_mixed_separators",
+                  "masked_header_separators_then_flags"):
+      with self.subTest(cpu_scaling=label):
+        small_raw = payloads[label](2000)
+        large_raw = payloads[label](8000)
+        t_s_list = []
+        t_l_list = []
+        for _ in range(3):
+          t0 = time.process_time()
+          sanitize.redact_text(small_raw)
+          t_s_list.append(time.process_time() - t0)
+          t0 = time.process_time()
+          out = sanitize.redact_text(large_raw)
+          t_l_list.append(time.process_time() - t0)
+        self.assertNotIn("SecB222", out)
+        dt_s = min(t_s_list)
+        dt_l = min(t_l_list)
+        self.assertLessEqual(
+            dt_l,
+            _linear_cpu_time_cap(dt_s, 8.5, 0.05),
+            f"{label} scaled super-linearly: "
+            f"2000={dt_s:.4f}s, 8000={dt_l:.4f}s",
+        )
 
   def test_cookie_flag_chains_across_line_separators_scale_by_work_counter(
       self,
@@ -34175,9 +34790,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     value keeps that line, with LF or CRLF breaks, trailing whitespace,
     `Set-Cookie`, an `Expires` date, a flag line or an inline header before
     the separator, an inline header with no value before two separators,
-    or a deeper folded line. A diagnostic line after the run stays
-    readable. `_uni_sep_then_cookie_pair` reads the next line only
-    when it gets `next_line_limit`, and its memo keys hold
+    a deeper folded line, or flags that only whitespace parts from more
+    text (`; HttpOnly x`, `Secure connection failed`). A diagnostic line
+    after the run stays readable. `_uni_sep_then_cookie_pair` reads the
+    next line only when it gets `next_line_limit`, and its memo keys hold
     `next_line_limit` and `base_indent`, under which a line does not
     fold."""
     exp = "Expires=Wed, 21 Oct 2026 07:28:00 GMT"
@@ -34198,7 +34814,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("a=1" + u8 + "; HttpOnly\n\n; s=1", False, 0, False),
         ("a=1" + u8 + "\n; s=1", False, 0, False),
         ("a=1" + u8 + "  \n; s=1", False, 0, False),
-        ("a=1" + u8 + "; HttpOnly x\n; s=1", False, 0, False),
+        ("a=1" + u8 + "; HttpOnly x\n; s=1", False, 0, True),
+        ("a=1" + u8 + "; Secure SameSite=Lax\n; s=1", False, 0, True),
+        ("a=1" + u8 + "Secure connection failed\n, s=1", True, 0, True),
+        ("a=1" + u8 + "; HttpOnly x\nstatus=403", False, 0, False),
     ):
       sep = text.index(u8)
       stop = len(text.split("\n", 1)[0].rstrip("\r").rstrip(" \t"))
@@ -34319,7 +34938,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     request bounds, spaced or not, does not end the value there, so it is
     redacted with the pairs after it, and a second pass returns the same
     text. A `Path` of `/`, a status field, a lowercase `path` key and a
-    `Set-Cookie` path stay readable."""
+    `Set-Cookie` path stay readable, and so does an in-bounds `Domain`
+    after the flag, as it does after `; Secure;`, unless no `;` comes
+    before the flag."""
     spaced = sanitize._is_spaced_diag_stop_key_at
     for text, want in (
         ("path = /x", (False, True)),
@@ -34381,6 +35002,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     path_leaked = ("SecA111", "/v1/x")
     pair_leaked = ("SecA111", "SecB222", "/v1/x")
     domain_leaked = ("SecA111", "SecB222", "example.com")
+    domain_kept = ("SecA111", "SecB222")
+    domain = "Secure Domain = example.com; prefs=[REDACTED]"
+    domain_two = "Cookie: sid=[REDACTED]; " + domain
+    domain_three = f"{one}; {domain}"
     cases = (
         (
             "flag_then_spaced_path_then_pair",
@@ -34399,16 +35024,16 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "masked_header_flag_then_spaced_domain_then_pair",
             hdr + "\n; Secure Domain = example.com; prefs=SecB222",
-            three,
-            three,
-            domain_leaked,
+            domain_three,
+            domain_three,
+            domain_kept,
         ),
         (
             "flag_then_spaced_domain_then_pair",
             sid + "\n; Secure Domain = example.com; prefs=SecB222",
-            two,
-            two,
-            domain_leaked,
+            domain_two,
+            domain_two,
+            domain_kept,
         ),
         (
             "http_only_then_spaced_path_then_pair",
@@ -34448,9 +35073,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "line_separator_flag_then_spaced_domain_then_pair",
             sid + "\u2028; Secure Domain = example.com; prefs=SecB222",
-            two,
-            two,
-            domain_leaked,
+            domain_two,
+            domain_two,
+            domain_kept,
         ),
         (
             "masked_header_line_separator_flag_then_pair_then_pair",
@@ -34462,33 +35087,33 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "masked_header_line_separator_flag_then_spaced_domain_then_pair",
             hdr + "\u2028; Secure Domain = example.com; prefs=SecB222",
-            three,
-            three,
-            domain_leaked,
+            domain_three,
+            domain_three,
+            domain_kept,
         ),
         (
             "masked_header_value_line_flag_then_spaced_domain_then_pair",
             "Cookie: sid=SecA111; X-Api-Key:\n[REDACTED]"
             "\n; Secure Domain = example.com; prefs=SecB222",
-            three,
-            three,
-            domain_leaked,
+            domain_three,
+            domain_three,
+            domain_kept,
         ),
         (
             "set_cookie_masked_header_flag_then_spaced_domain_then_pair",
             "Set-Cookie: sid=SecA111; X-Api-Key: [REDACTED]"
             "\u2028; Secure Domain = example.com; prefs=SecB222",
-            "Set-" + three,
-            "Set-" + three,
-            domain_leaked,
+            "Set-" + domain_three,
+            "Set-" + domain_three,
+            domain_kept,
         ),
         (
             "flag_line_line_separator_flag_then_spaced_domain_then_pair",
             "Cookie:\nSecure\u2028; Secure Domain = example.com;"
             " prefs=SecB222",
-            "Cookie:\n[REDACTED]; [REDACTED]; prefs=[REDACTED]",
-            "Cookie: [REDACTED]; [REDACTED]; prefs=[REDACTED]",
-            ("SecB222", "example.com"),
+            "Cookie:\n[REDACTED]; " + domain,
+            "Cookie: [REDACTED]; " + domain,
+            ("SecB222",),
         ),
         (
             "masked_header_flag_then_path_at_end",
@@ -34570,6 +35195,1140 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     )
     self._assert_wrapped_cookie_error_surface_cases(cases)
     self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_wrapped_whitespace_parted_cookie_flag_line_before_cookie_pair(
+      self,
+  ) -> None:
+    """Locks a wrapped line that starts with cookie flags that whitespace
+    parts from more text (`; Secure Max-Age = 123456`, `; Secure
+    SameSite=Lax`, `; HttpOnly x`) before a line that goes on with the
+    cookie list (`; session=...`), in a `Set-Cookie` or a request `Cookie`
+    header with LF, CRLF or line separator (U+2028) breaks. A line of only
+    cookie flags and in-bounds attributes stays readable with its line
+    break, as it would with a `;` between them. Any other such line is
+    redacted whole, as a single line of the joined text would be, and so
+    is a line of only flags and attributes in the row text when a line
+    separator ends it, as that does not end the segment there. No value of
+    the line or of the pair after it leaks on any entry point, and a second
+    pass returns the same text. The same holds after a `;` that ends the
+    line before, after a flag line, after a line that holds only a
+    sensitive header value or a masked inline header, and for a line that
+    a line separator starts before a line break, while with no `;` before
+    the flags the line is redacted whole. A line led by an attribute or a
+    pair keeps its name. A request `Path` or a `Path` out of bounds after
+    the line is redacted, and so is a bare pair after a line break, while
+    a `Path` of `/`, an in-bounds `Set-Cookie` path and another line of
+    only flags after a line break stay readable. A status field or prose
+    on the next line ends the list and stays readable in the row text."""
+    leaked = ("SecA111", "SecB222", "SecP333", "SecX444", "SECK")
+    cases = []
+
+    def add(label: str, raw: str, want_rt: str, want_rd: str = "") -> None:
+      cases.append((label, raw, want_rt, want_rd or want_rt, leaked))
+
+    flag_segs = (
+        "Secure Max-Age = 123456",
+        "Secure SameSite=Lax",
+        "Secure HttpOnly",
+        "Secure Domain=example.com",
+        "Secure Path=/",
+        "Secure Path=/v1/x",
+        "Secure status=403",
+        "HttpOnly Secure SameSite=Strict",
+        "Secure SameSite=SecX444",
+        "HttpOnly x",
+    )
+    expires = "Secure Expires=Wed, 21 Oct 2026 07:28:00 GMT"
+    lax = "Secure SameSite=Lax"
+    word_segs = (lax, "Secure status=403", "HttpOnly x")
+    # Lines of only flags and in-bounds attributes, per header; a request
+    # `Cookie` holds `Path` to `/` and does not take a long `Max-Age`.
+    safe = {
+        "Cookie": {
+            lax,
+            "Secure HttpOnly",
+            "Secure Domain=example.com",
+            "Secure Path=/",
+            "HttpOnly Secure SameSite=Strict",
+            expires,
+            "SameSite=Lax Secure",
+            "Path=/ Secure",
+            "HttpOnly Secure",
+        },
+    }
+    safe["Set-Cookie"] = safe["Cookie"] | {
+        "Secure Max-Age = 123456",
+        "Secure Path=/v1/x",
+    }
+
+    def kept(
+        hdr: str, e: str, seg: str, masked: str = "[REDACTED]"
+    ) -> tuple[str, str]:
+      """Returns what the row text and the diagnostic keep of `seg` on a
+      line that `e` ends."""
+      if seg not in safe[hdr]:
+        return masked, masked
+      return (masked if e == "\u2028" else seg + e), seg + " "
+
+    controls = [
+        (
+            "Cookie: a=SecA111\u2028; HttpOnly x\nstatus=403",
+            "; HttpOnly x\nstatus=403",
+        ),
+        (
+            "Cookie: a=SecA111; X-Api-Key:\nSECK\n; HttpOnly x\nstatus=403",
+            "; HttpOnly x\nstatus=403",
+        ),
+    ]
+    for en, e in (("lf", "\n"), ("crlf", "\r\n"), ("u2028", "\u2028")):
+      u8 = e == "\u2028"
+      for hdr in ("Set-Cookie", "Cookie"):
+        name = f"{hdr.lower()}_{en}"
+        a = hdr + ": a=SecA111"
+        one = hdr + ": a=[REDACTED]"
+        pair = "; session=SecB222"
+        end = "; session=[REDACTED]"
+        for seg, masked in [(seg, "[REDACTED]") for seg in flag_segs] + [
+            (expires, "[REDACTED]"),
+            ("SameSite=Lax Secure", "SameSite=[REDACTED]"),
+            ("Path=/ Secure", "Path=[REDACTED]"),
+            ("theme=dark x", "theme=[REDACTED]"),
+        ]:
+          rt, rd = kept(hdr, e, seg, masked)
+          add(
+              f"{name}_{seg}",
+              f"{a}{e}; {seg}{e}{pair}",
+              f"{one}; {rt}{end}",
+              f"{one}; {rd}{end}",
+          )
+        for seg in (
+            lax,
+            "Secure HttpOnly",
+            "Secure connection failed",
+        ):
+          add(f"{name}_no_semi_{seg}", f"{a}{e}{seg}{e}{pair}", one + end)
+        lax_rt, lax_rd = kept(hdr, e, lax)
+        semi_eol = "" if u8 else e
+        add(
+            f"{name}_semi_ends_line",
+            f"{a};{e}{lax}{e}{pair}",
+            f"{one};{semi_eol}{lax_rt}{end}",
+            f"{one}; {lax_rd}{end}",
+        )
+        flag_rt = "[REDACTED]" if u8 else "Secure" + e
+        lead_rt, lead_rd = kept(
+            hdr, e, "SameSite=Lax Secure", "SameSite=[REDACTED]"
+        )
+        add(
+            f"{name}_after_flag_line",
+            f"{a}{e}; Secure{e}; SameSite=Lax Secure{e}{pair}",
+            f"{one}; {flag_rt}; {lead_rt}{end}",
+            f"{one}; Secure ; {lead_rd}{end}",
+        )
+        lead = f"{a}{e}; {lax}{e}"
+        add(
+            f"{name}_then_billing_path",
+            f"{lead}; Path=/billing/SecP333{e}{pair}",
+            f"{one}; {lax_rt}; Path=[REDACTED]{end}",
+            f"{one}; {lax_rd}; Path=[REDACTED]{end}",
+        )
+        flags_rt, flags_rd = kept(hdr, e, "HttpOnly Secure")
+        add(
+            f"{name}_then_flags",
+            f"{lead}; HttpOnly Secure{e}{pair}",
+            f"{one}; {lax_rt}; {flags_rt}{end}",
+            f"{one}; {lax_rd}; {flags_rd}{end}",
+        )
+        for path in ("/v1/app", "/"):
+          rt_kept = rd_kept = "Path=[REDACTED]"
+          if hdr == "Set-Cookie" or path == "/":
+            rd_kept = f"Path={path} "
+            if not u8:
+              rt_kept = f"Path={path}{e}"
+          add(
+              f"{name}_then_path_{path}",
+              f"{lead}; Path={path}{e}{pair}",
+              f"{one}; {lax_rt}; {rt_kept}{end}",
+              f"{one}; {lax_rd}; {rd_kept}{end}",
+          )
+        for seg in word_segs + ("Secure connection failed",):
+          rt, rd = kept(hdr, e, seg)
+          add(
+              f"{name}_masked_header_{seg}",
+              f"{a}; X-Api-Key: [REDACTED]{e}; {seg}{e}{pair}",
+              f"{one}; [REDACTED]; {rt}{end}",
+              f"{one}; [REDACTED]; {rd}{end}",
+          )
+        for tail in ("status=403", "next line of prose"):
+          controls.append((lead + tail, f"; {lax}{e}{tail}"))
+        if u8:
+          continue
+        add(
+            f"{name}_then_bare_pair",
+            lead + "session=SecB222",
+            one + "; [REDACTED]",
+        )
+        for value in ("SECK", "[REDACTED]"):
+          for seg in word_segs + ("Secure Max-Age = 123456",):
+            rt, rd = kept(hdr, e, seg)
+            add(
+                f"{name}_value_line_{value}_{seg}",
+                f"{a}; X-Api-Key:{e}{value}{e}; {seg}{e}{pair}",
+                f"{one}; [REDACTED]; {rt}{end}",
+                f"{one}; [REDACTED]; {rd}{end}",
+            )
+        for seg, rt, rd in (
+            ("; HttpOnly x", "; [REDACTED]", "; [REDACTED]"),
+            (f"; {lax}", f"; {lax}{e}", f"; {lax} "),
+            ("Secure connection failed", "", ""),
+        ):
+          add(
+              f"{name}_line_separator_then_{seg}",
+              f"{a}\u2028{seg}{e}{pair}",
+              f"{one}{rt}{end}",
+              f"{one}{rd}{end}",
+          )
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+    for raw, tail in controls:
+      with self.subTest(control=raw):
+        rt = sanitize.redact_text(raw)
+        self.assertTrue(rt.endswith(tail), rt)
+        for out in (
+            rt,
+            sanitize.redact_diagnostic(raw, max_chars=2000),
+            bigquery_rest.format_api_error(401, raw),
+        ):
+          for sec in ("SecA111", "SECK"):
+            self.assertNotIn(sec, out)
+
+  def test_whitespace_parted_cookie_run_semicolon_line_before_status(
+      self,
+  ) -> None:
+    """Locks a wrapped line of cookie flags and attributes that only
+    whitespace parts (`Secure SameSite=Lax`, `SameSite=Lax Secure`, `Secure
+    HttpOnly`, `Secure Max-Age = 123456`, an `Expires` date) with a `;` at
+    its end, before a status field (`status=200`) and a line that goes on
+    with the cookie list (`; session=...`), in a `Set-Cookie` or a request
+    `Cookie` header with LF or CRLF breaks. As after the same flags and
+    attributes with `;` between them (`Secure; SameSite=Lax;`), the cookie
+    list goes on past the `;` that ends the line, so the status field and
+    the pair after it are redacted on each entry point, and a second pass
+    returns the same text. After a `;`, a run that the cookie header keeps
+    readable as segments of their own stays readable, and any other run
+    (`Secure theme=dark`) is redacted whole. With no `;` before it, the run
+    is redacted with the cookie value before it."""
+    exp = "Secure Expires=Wed, 21 Oct 2026 07:28:00 GMT"
+    leaked = ("SecA111", "SecB222", "SecX444")
+    safe = {
+        "Cookie": {
+            "Secure SameSite=Lax",
+            "SameSite=Lax Secure",
+            "Secure HttpOnly",
+            exp,
+            "Secure; SameSite=Lax",
+            "Secure",
+        },
+    }
+    # A request `Cookie` does not take a long `Max-Age`.
+    safe["Set-Cookie"] = safe["Cookie"] | {"Secure Max-Age = 123456"}
+    cases = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n")):
+      for hdr in ("Set-Cookie", "Cookie"):
+        name = f"{hdr.lower()}_{en}"
+        a = hdr + ": a=SecA111"
+        one = hdr + ": a=[REDACTED]"
+        tail = f"{e}status=200{e}; session=SecB222"
+        end = "status=[REDACTED]; session=[REDACTED]"
+        for run in (
+            "Secure SameSite=Lax",
+            "SameSite=Lax Secure",
+            "Secure HttpOnly",
+            "Secure Max-Age = 123456",
+            exp,
+            "Secure theme=dark",
+            "Secure SameSite=SecX444",
+            "Secure; SameSite=Lax",
+            "Secure",
+        ):
+          kept = run if run in safe[hdr] else "[REDACTED]"
+          cases.append((
+              f"{name}_semi_{run}",
+              f"{a}{e}; {run};{tail}",
+              f"{one}; {kept};{e}{end}",
+              f"{one}; {kept}; {end}",
+              leaked,
+          ))
+          bare = ""
+          if run == "Secure; SameSite=Lax":
+            bare = "; SameSite=Lax"
+          elif run == exp and hdr == "Set-Cookie":
+            # With no `;` before it, the comma of the date ends the entry.
+            bare = ", [REDACTED]"
+          cases.append((
+              f"{name}_bare_{run}",
+              f"{a}{e}{run};{tail}",
+              f"{one}{bare};{e}{end}",
+              f"{one}{bare}; {end}",
+              leaked,
+          ))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+
+  def test_bare_whitespace_parted_cookie_run_line_before_cookie_pair(
+      self,
+  ) -> None:
+    """Locks a wrapped line of cookie flags and attributes that only
+    whitespace parts, with no `;` on it (`Secure HttpOnly`, `Secure
+    SameSite=Lax`, `SameSite=Lax Secure`, `Path=/v1/x Secure`, `Secure
+    Max-Age = 123456`, `Secure Domain = example.com`, a run of 33 flags),
+    before a line that goes on with the cookie list (`; session=...`):
+    after flags that a line separator (U+2028) parts from the cookie value,
+    after a masked inline header (`X-Api-Key: [REDACTED]`), or after an
+    empty `Cookie:` or `Set-Cookie:` line, in either header with LF, CRLF
+    or line separator breaks. As a lone flag line (`Secure`) does, the line
+    goes on with the cookie list, so it is redacted whole, as a single line
+    of the joined text would be, and so is the pair after it on each entry
+    point, and a second pass returns the same text. After an empty header
+    line, a line that an attribute leads keeps its name. The same flags
+    with `;` between them (`Secure; HttpOnly`) also keep the pair redacted.
+    After an empty header line, a run with no line after it that goes on
+    with the cookie list (a status field, or the end of the text) stays
+    readable in the row text, and `redact_diagnostic`, which joins the
+    lines, redacts it as the header value."""
+    u8 = "\u2028"
+    leaked = ("SecA111", "SecB222")
+    long_run = " ".join(["Secure"] * 33)
+    cases = []
+    hidden = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n"), ("u2028", u8)):
+      brk = "" if e == u8 else e
+      for hdr in ("Set-Cookie", "Cookie"):
+        one = hdr + ": a=[REDACTED]"
+        leads = (
+            (
+                "after_separator_flags",
+                f"{hdr}: a=SecA111{u8}; Secure SameSite=Lax{e}",
+                one + "; ",
+                one + "; ",
+            ),
+            (
+                "after_masked_header",
+                f"{hdr}: a=[REDACTED]; X-Api-Key: [REDACTED]{e}",
+                one + "; ",
+                one + "; ",
+            ),
+            ("after_empty_header", f"{hdr}:{e}", f"{hdr}:{brk}", f"{hdr}: "),
+        )
+        for where, lead, lead_rt, lead_rd in leads:
+          for run in (
+              "Secure HttpOnly",
+              "Secure SameSite=Lax",
+              "SameSite=Lax Secure",
+              "Path=/v1/x Secure",
+              "Secure Max-Age = 123456",
+              "Secure Domain = example.com",
+              "Secure Path=/",
+              long_run,
+              "Secure",
+              "Secure; HttpOnly",
+          ):
+            rt = rd = "[REDACTED]"
+            if run == "Secure; HttpOnly":
+              second = "[REDACTED]" if e == u8 else "HttpOnly" + e
+              rt = "[REDACTED]; " + second
+              rd = "[REDACTED]; HttpOnly "
+            elif where == "after_empty_header" and run in (
+                "SameSite=Lax Secure",
+                "Path=/v1/x Secure",
+            ):
+              rd = run.split("=")[0] + "=[REDACTED]"
+              if e != u8:
+                rt = rd
+            label = "33_flags" if run == long_run else run
+            case = (
+                f"{hdr.lower()}_{en}_{where}_{label}",
+                f"{lead}{run}{e}; session=SecB222",
+                f"{lead_rt}{rt}; session=[REDACTED]",
+                f"{lead_rd}{rd}; session=[REDACTED]",
+                leaked,
+            )
+            if where == "after_masked_header" and run == "Secure Path=/":
+              # Only checked for leaks: the diagnostic for this line is the
+              # same as for `Secure; Path=/` or `Path=/` there.
+              hidden.append(case)
+            else:
+              cases.append(case)
+    for en, e in (("lf", "\n"), ("crlf", "\r\n")):
+      for hdr in ("Set-Cookie", "Cookie"):
+        for run in ("Secure HttpOnly", "Secure SameSite=Lax"):
+          for where, tail, tail_rd in (
+              ("status", e + "status=200", " status=200"),
+              ("end", "", ""),
+          ):
+            cases.append((
+                f"{hdr.lower()}_{en}_after_empty_header_{run}_{where}",
+                f"{hdr}:{e}{run}{tail}",
+                f"{hdr}:{e}{run}{tail}",
+                f"{hdr}: [REDACTED]{tail_rd}",
+                (),
+            ))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases + hidden))
+
+  def test_whitespace_parted_cookie_run_at_end_of_cookie_list(
+      self,
+  ) -> None:
+    """Locks a wrapped `;` line of cookie flags and attributes that only
+    whitespace parts at the end of the text (`; Secure SameSite=Lax`, `;
+    Secure HttpOnly`, `; Secure Max-Age = 123456`, `; Secure Domain =
+    example.com`, an `Expires` date), in a `Set-Cookie` or a request
+    `Cookie` header with LF, CRLF or line separator (U+2028) breaks. A run
+    that the cookie header keeps readable as segments of their own stays
+    readable with the same line break as the same flags and attributes
+    with `;` between them (`; Secure; SameSite=Lax`), and each entry point
+    returns the same text on a second pass, so `Set-Cookie: a=...` then `;
+    Secure SameSite=Lax` gives `Set-Cookie: a=[REDACTED]; Secure
+    SameSite=Lax` both times. A line that an attribute leads (`;
+    SameSite=Lax Secure`) also reads as that attribute with a value that
+    whitespace parts, so the cookie value takes it in with the break
+    before it, and the run stays readable there. A long request `Max-Age`
+    is redacted."""
+    u8 = "\u2028"
+    exp = "Secure Expires=Wed, 21 Oct 2026 07:28:00 GMT"
+    cases = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n"), ("u2028", u8)):
+      for hdr in ("Set-Cookie", "Cookie"):
+        a = hdr + ": a=SecA111"
+        one = hdr + ": a=[REDACTED]"
+        # The row text keeps the break before a line of only flags and
+        # attributes in a request `Cookie`, and after a line separator.
+        brk = e if hdr == "Cookie" or e == u8 else ""
+        for run in (
+            "Secure SameSite=Lax",
+            "Secure HttpOnly",
+            "Secure Max-Age = 123456",
+            exp,
+            "Secure Domain = example.com",
+            "Secure Path=/",
+            "Secure; SameSite=Lax",
+            "Secure; HttpOnly",
+            "SameSite=Lax Secure",
+            "SameSite=Lax; Secure",
+        ):
+          kept, rt_brk = run, brk
+          if run.startswith("SameSite"):
+            rt_brk = e if ";" in run and e == u8 else ""
+          elif hdr == "Cookie" and run == "Secure Max-Age = 123456":
+            kept, rt_brk = "[REDACTED]", ""
+          cases.append((
+              f"{hdr.lower()}_{en}_{run}",
+              f"{a}{e}; {run}",
+              f"{one}{rt_brk}; {kept}",
+              f"{one}; {kept}",
+              ("SecA111",),
+          ))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+
+  def test_attribute_led_cookie_run_line_before_list_break(self) -> None:
+    """Locks a wrapped line of cookie flags and attributes that only
+    whitespace parts and that an attribute leads (`SameSite=Lax Secure`),
+    before a status field (`status=200`) or a blank line and then a line
+    that goes on with the cookie list (`; session=...`), in a `Set-Cookie`
+    or a request `Cookie` header with LF or CRLF breaks. Such a line also
+    reads as that attribute with a value that whitespace parts, so it is
+    not taken as a line of only flags and attributes: `redact_diagnostic`,
+    which joins the lines, takes the status field or the blank line into
+    the cookie list and redacts the pair after it, and keeps a `;` line of
+    the run readable as the same run in one line. The row text keeps the
+    line after the status field or blank line outside the cookie value,
+    and each output reads the same on a second pass."""
+    u8 = "\u2028"
+    cases = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n")):
+      for hdr in ("Cookie", "Set-Cookie"):
+        a = hdr + ": a=SecA111"
+        one = hdr + ": a=[REDACTED]"
+        pair = "; session=SecB222"
+        end = "; session=[REDACTED]"
+        for where, raw, want_rd in (
+            ("status", f"{a}{e}SameSite=Lax Secure{e}status=200{e}{pair}",
+             one + end),
+            (
+                "separator_status",
+                f"{a}{u8}SameSite=Lax Secure{e}status=200{e}{pair}",
+                one + end,
+            ),
+            (
+                "separator_flag_then_semi_run_blank_line",
+                f"{a}{u8}; Secure{e}; SameSite=Lax Secure{e}{e}{pair}",
+                f"{one}; Secure ; SameSite=Lax Secure {end}",
+            ),
+            (
+                "separator_flag_then_run_blank_line",
+                f"{a}{u8}; Secure{e}SameSite=Lax Secure{e}{e}{pair}",
+                f"{one}; [REDACTED]{end}",
+            ),
+        ):
+          cases.append((
+              f"{hdr.lower()}_{en}_{where}",
+              raw,
+              want_rd,
+              ("SecA111",),
+              "SecB222",
+          ))
+    self._assert_wrapped_cookie_diagnostic_tail_cases(tuple(cases))
+
+  def test_whitespace_parted_cookie_run_ending_list_before_status_field(
+      self,
+  ) -> None:
+    """Locks a cookie list that ends with a run of cookie flags and
+    attributes that only whitespace parts (`Secure HttpOnly`, `Secure
+    SameSite=Lax`, `SameSite=Lax Secure`, `Max-Age=60 Secure`, `Path=/
+    Secure`) after a pair (`b=...`), before a status field on the next
+    line (`status=403`), in a `Cookie` or `Set-Cookie` header with LF or
+    CRLF breaks, with the pair on the header line or on a wrapped `;`
+    line. As the same flags and attributes with `;` between them do
+    (`Secure; HttpOnly`), the run stays readable and the status field
+    stays outside the cookie value, no value leaks on any entry point, and
+    a second pass returns the same text."""
+    cases = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n")):
+      for hdr in ("Cookie", "Set-Cookie"):
+        one = hdr + ": a=[REDACTED]"
+        for run in (
+            "Secure HttpOnly",
+            "Secure SameSite=Lax",
+            "SameSite=Lax Secure",
+            "Max-Age=60 Secure",
+            "Path=/ Secure",
+            "Secure; HttpOnly",
+        ):
+          for where, lead in (
+              ("wrapped", f"{hdr}: a=SecA111{e}; "),
+              ("inline", f"{hdr}: a=SecA111; "),
+          ):
+            cases.append((
+                f"{hdr.lower()}_{en}_{where}_{run}",
+                f"{lead}b=SecB222; {run}{e}status=403",
+                f"{one}; b=[REDACTED]; {run}{e}status=403",
+                f"{one}; b=[REDACTED]; {run} status=403",
+                ("SecA111", "SecB222"),
+            ))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+
+  def test_empty_folded_sensitive_header_under_cookie_header_keeps_list(
+      self,
+  ) -> None:
+    """Locks an empty sensitive header folded under a cookie header
+    (`Cookie: a=...`, then `    X-Api-Key:` or `    Authorization:` with
+    nothing after the colon) before a line no deeper than the cookie header
+    that goes on with the cookie list (`; session=...`, `Secure;
+    session=...`, `; Secure` and then `; session=...`, `Secure
+    session=...`, a `, session=...` entry of a `Set-Cookie` header), or
+    before a sensitive header folded right after it (`    Authorization:
+    Bearer ...`) and then a folded pair, in a `Cookie` or `Set-Cookie`
+    header with LF or CRLF breaks. As after the same header with a value,
+    the cookie list goes on into that line, so it is redacted whole, as are
+    the lines that fold under the cookie header after the second header, no
+    value leaks on any entry point, and a second pass returns the same
+    text. `redact_diagnostic`, which joins the lines, reads a line that goes
+    on with the cookie list as the value of the empty header. A folded pair
+    and a status field (`status=403`) after the empty header are redacted
+    too, and a line of prose stays readable in the row text. Two such empty
+    headers in a row (`    X-Api-Key:`, then `    Authorization:`) before a
+    third folded sensitive header (`    Proxy-Authorization:`) keep the
+    list the same way: a line after the third header that goes on with the
+    cookie list is redacted with that header's value, `redact_diagnostic`
+    takes the two empty header lines into the cookie value, and a status
+    field after the third header stays readable."""
+    cases = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n")):
+      for hdr in ("Cookie", "Set-Cookie"):
+        a = hdr + ": a=SecA111"
+        one = hdr + ": a=[REDACTED]"
+        tails = [
+            ("semi_pair", "; session=SecB222", "[REDACTED]"),
+            ("flag_semi_pair", "Secure; session=SecB222", "[REDACTED]"),
+            (
+                "flag_line_then_semi_pair",
+                f"; Secure{e}; session=SecB222",
+                "[REDACTED]",
+            ),
+            ("flag_ws_pair", "Secure session=SecB222", "[REDACTED]"),
+            ("folded_pair", "  session=SecB222", "  [REDACTED]"),
+            ("status", "status=403", "[REDACTED]"),
+            ("prose", "next line of prose", "next line of prose"),
+        ]
+        if hdr == "Set-Cookie":
+          tails.append(("comma_pair", ", session=SecB222", "[REDACTED]"))
+        for kind, empty in (
+            ("api_key", "X-Api-Key:"),
+            ("api_key_space", "X-Api-Key: "),
+            ("authorization", "Authorization:"),
+        ):
+          name = f"{hdr.lower()}_{en}_{kind}"
+          for where, tail, kept in tails:
+            cases.append((
+                f"{name}_{where}",
+                f"{a}{e}    {empty}{e}{tail}",
+                f"{one}{e}    {empty}{e}{kept}",
+                f"{one} {empty.rstrip()} [REDACTED]",
+                ("SecA111", "SecB222"),
+            ))
+          cases.append((
+              f"{name}_folded_auth_then_folded_pair",
+              f"{a}{e}    {empty}{e}    Authorization: Bearer SECK{e}"
+              "  session=SecB222",
+              f"{one}{e}    {empty}{e}    Authorization: [REDACTED]",
+              f"{one} Authorization: [REDACTED]",
+              ("SecA111", "SecB222", "SECK"),
+          ))
+          third = "Proxy-Authorization:"
+          chain = f"{e}    {empty}{e}    Authorization:{e}    {third}"
+          val = " Bearer SECK"
+          chain_tails = [
+              ("semi_pair", f"{val}{e}; session=SecB222", " [REDACTED]"),
+              (
+                  "empty_then_semi_pair",
+                  f"{e}; session=SecB222",
+                  f"{e}[REDACTED]",
+              ),
+              ("folded_pair", f"{val}{e}  session=SecB222", " [REDACTED]"),
+              ("end", val, " [REDACTED]"),
+              ("status", f"{val}{e}status=403", f" [REDACTED]{e}status=403"),
+          ]
+          if hdr == "Set-Cookie":
+            chain_tails.append(
+                ("comma_pair", f"{val}{e}, session=SecB222", " [REDACTED]")
+            )
+          for where, tail, kept in chain_tails:
+            rd_tail = " status=403" if where == "status" else ""
+            cases.append((
+                f"{name}_chain_{where}",
+                f"{a}{chain}{tail}",
+                f"{one}{chain}{kept}",
+                f"{one} {third} [REDACTED]{rd_tail}",
+                ("SecA111", "SecB222", "SECK"),
+            ))
+        cases.append((
+            f"{hdr.lower()}_{en}_valued_header_then_semi_pair",
+            f"{a}{e}    X-Api-Key: SECK{e}; session=SecB222",
+            f"{one}{e}    X-Api-Key: [REDACTED]",
+            f"{one} X-Api-Key: [REDACTED]",
+            ("SecA111", "SecB222", "SECK"),
+        ))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+
+  def test_lone_cookie_attr_line_reads_next_line_only_up_to_limit(
+      self,
+  ) -> None:
+    """Locks `_lone_cookie_attr_line_may_run_on` for a line of a lone cookie
+    flag or attribute (`Secure`, `SameSite=Lax`) or of a run of them that
+    only whitespace parts (`Secure HttpOnly`, `SameSite=Lax Secure`,
+    `Secure Max-Age = 123456`): it reads the line after it only up to
+    `limit`, so a limit at the first character of that line that is not
+    whitespace, or at or before the line break, does not let the list run
+    on, and a NUL there ends the text. A run with a flag or attribute that
+    the cookie header does not keep readable (`Secure SameSite=SecX444`,
+    `SameSite=SecX444 Secure`, `Secure Path=/v1/x` or `Path=/v1/x Secure`
+    in a request `Cookie`) may run on with no line after it, while a
+    readable run that ends the text, or that a blank line follows, does
+    not, and nor does a run with other words (`Secure theme=dark`,
+    `SameSite=Lax theme=dark`). `_inline_cookie_cut_can_wait`,
+    `_next_line_may_go_on_with_cookie_list` and `_folded_lines_go_on`,
+    which read such a line after a break or after folded lines, then give
+    the same answer for the text cut at `limit` as for the whole text."""
+    run_on = sanitize._lone_cookie_attr_line_may_run_on
+    for text, set_cookie in (
+        ("Secure\n; s=1", False),
+        ("SameSite=Lax\r\n; s=1", True),
+        ("Secure HttpOnly\n  ; s=1", False),
+        ("SameSite=Lax Secure\r\n; s=1", True),
+        ("Secure Max-Age = 123456\n\t; s=1", True),
+    ):
+      end = sanitize._line_stop(text, 0)
+      nx = text.index(";")
+      for limit, want in (
+          (-1, True),
+          (len(text), True),
+          (nx + 1, True),
+          (nx, False),
+          (end + 1, False),
+          (end, False),
+      ):
+        with self.subTest(helper="run_on", text=text, limit=limit):
+          self.assertEqual(
+              run_on(text, 0, end, set_cookie=set_cookie, limit=limit), want
+          )
+      nul = text[:nx] + "\x00" + text[nx:]
+      for limit in (-1, len(nul)):
+        with self.subTest(helper="run_on", text=nul, limit=limit):
+          self.assertFalse(
+              run_on(nul, 0, end, set_cookie=set_cookie, limit=limit)
+          )
+    for text, want in (
+        ("Secure SameSite=SecX444\n", (True, True)),
+        ("Secure SameSite=SecX444", (True, True)),
+        ("SameSite=SecX444 Secure\n", (True, True)),
+        ("Secure Path=/v1/x\n", (True, False)),
+        ("Path=/v1/x Secure\n", (True, False)),
+        ("Secure HttpOnly\n", (False, False)),
+        ("Secure HttpOnly\n\n; s=1", (False, False)),
+        ("Secure theme=dark\n; s=1", (False, False)),
+        ("SameSite=Lax theme=dark\n; s=1", (False, False)),
+    ):
+      end = sanitize._line_stop(text, 0)
+      with self.subTest(helper="run_on_unread", text=text):
+        self.assertEqual(
+            tuple(
+                run_on(text, 0, end, set_cookie=set_cookie, limit=end)
+                for set_cookie in (False, True)
+            ),
+            want,
+        )
+    go_on = sanitize._next_line_may_go_on_with_cookie_list
+    folded = sanitize._folded_lines_go_on
+    for text in (
+        "x\nSecure\n; s=1",
+        "x\nSameSite=Lax Secure\n; s=1",
+        "x\n  y\nSecure\n; s=1",
+        "x\n  y\nSameSite=Lax Secure\n; s=1",
+    ):
+      nx = text.index(";")
+      nul = text[:nx] + "\x00" + text[nx:]
+      for src, limit, want in (
+          (text, nx, False),
+          (text[:nx], nx, False),
+          (text, len(text), True),
+          (nul, len(nul), False),
+      ):
+        for set_cookie in (False, True):
+          with self.subTest(helper="next_line", text=src, limit=limit):
+            if src.startswith("x\n  y"):
+              got = folded(
+                  src,
+                  2,
+                  0,
+                  limit,
+                  sanitize._FoldedLineMemo(),
+                  set_cookie=set_cookie,
+              )
+            else:
+              got = go_on(src, 1, limit, 0, set_cookie=set_cookie)
+            self.assertEqual(got, want)
+    can_wait = sanitize._inline_cookie_cut_can_wait
+    hdr = "Cookie: a=1; X-Api-Key: [REDACTED]\n"
+    set_hdr = "Set-" + hdr
+    for text, at, want_whole in (
+        (hdr + "Secure\n; session=1", ";", True),
+        (hdr + "Secure HttpOnly\n; session=1", ";", True),
+        (hdr + "Secure\n\x00; session=1", "\x00", False),
+        (set_hdr + "Secure\n; session=1", ";", True),
+        (set_hdr + "SameSite=Lax Secure\n; session=1", ";", True),
+    ):
+      hdr_stop = sanitize._line_stop(text, 0)
+      limit = text.rindex(at)
+      for src, lim, want in (
+          (text, limit, False),
+          (text[:limit], limit, False),
+          (text, len(text), want_whole),
+      ):
+        with self.subTest(helper="can_wait", text=src, limit=lim):
+          self.assertEqual(
+              can_wait(
+                  src,
+                  text.index(":") + 2,
+                  hdr_stop,
+                  text.index("X-Api-Key"),
+                  hdr_stop,
+                  "",
+                  "",
+                  "",
+                  True,
+                  set_cookie=text.startswith("Set-"),
+                  base_indent=0,
+                  limit=lim,
+                  fold_memo=sanitize._FoldedLineMemo(),
+              ),
+              want,
+          )
+
+  def test_whitespace_parted_cookie_attr_run_segments(self) -> None:
+    """Locks how a cookie segment that holds two or more cookie flags or
+    attributes that only whitespace parts is read. A run whose flags and
+    attributes each stay readable as a segment of their own in that cookie
+    header (`Secure SameSite=Lax`, `SameSite=Lax Secure`, `Secure
+    HttpOnly`, an `Expires` date, `Secure Max-Age = 123456` in a
+    `Set-Cookie` header) stays readable after a cookie value, as the same
+    flags and attributes with `;` between them do, and the weekday comma of
+    an `Expires` date there does not end the `Set-Cookie` entry, while a
+    comma with no whole date after it does. A run with a flag or attribute
+    that the header does not keep readable (`Secure SameSite=SecX444`, a
+    long request `Max-Age`, or in a request `Cookie` an attribute name in
+    another case, `Secure path=/`, which reads as a cookie pair there), a
+    run with other words (`Secure theme=dark`) or with an attribute that
+    has no `=` (`Secure SameSite Lax`), and a run that a comma ends in a
+    request `Cookie` are redacted. Each entry point returns the same text
+    on a second pass. A line of such a run that an attribute leads
+    (`SameSite=Lax Secure`) also reads as that attribute with a value that
+    whitespace parts, so that line alone is not taken as safe. Where the
+    cookie pair belongs (`Secure HttpOnly; a=[REDACTED]`), a run is not
+    read as flags and attributes, as a lone flag is not, so it is redacted
+    there, and so is a status field after the list."""
+    date = "Wed, 21 Oct 2026 07:28:00 GMT"
+    exp = "Expires=" + date
+    leaked = ("SecA111", "SecB222", "SecX444")
+    # Runs that only a `Set-Cookie` header keeps readable.
+    set_cookie_only = (
+        "Secure Max-Age = 123456",
+        "Secure Path=/v1/x",
+        "Secure path=/",
+        "Secure samesite=Lax",
+    )
+    redacted = (
+        "Secure SameSite=SecX444",
+        "Secure SameSite Lax",
+        "Secure theme=dark",
+    )
+    cases = []
+    for hdr in ("Set-Cookie", "Cookie"):
+      a = hdr + ": a=SecA111"
+      one = hdr + ": a=[REDACTED]"
+      for run in (
+          "Secure SameSite=Lax",
+          "SameSite=Lax Secure",
+          "Secure HttpOnly",
+          "Secure " + exp,
+          exp + " Secure",
+          "Secure Domain = example.com",
+          *set_cookie_only,
+          *redacted,
+      ):
+        kept = run
+        if run in redacted or (hdr == "Cookie" and run in set_cookie_only):
+          kept = "[REDACTED]"
+        cases.append((
+            f"{hdr.lower()}_{run}_then_pair",
+            f"{a}; {run}; b=SecB222",
+            f"{one}; {kept}; b=[REDACTED]",
+            f"{one}; {kept}; b=[REDACTED]",
+            leaked,
+        ))
+        if hdr == "Set-Cookie":
+          cases.append((
+              f"{hdr.lower()}_{run}_then_entry",
+              f"{a}; {run}, b=SecB222",
+              f"{one}; {kept}, b=[REDACTED]",
+              f"{one}; {kept}, b=[REDACTED]",
+              leaked,
+          ))
+      cases.append((
+          f"{hdr.lower()}_run_at_end",
+          f"{a}; Secure SameSite=Lax",
+          f"{one}; Secure SameSite=Lax",
+          f"{one}; Secure SameSite=Lax",
+          leaked,
+      ))
+    cases.append((
+        "cookie_run_then_comma_pair",
+        "Cookie: a=SecA111; Secure HttpOnly, b=SecB222",
+        "Cookie: a=[REDACTED]; [REDACTED]",
+        "Cookie: a=[REDACTED]; [REDACTED]",
+        leaked,
+    ))
+    for hdr in ("Set-Cookie", "Cookie"):
+      for lead in ("Secure", "Secure HttpOnly", "Secure SameSite=Lax"):
+        cases.append((
+            f"{hdr.lower()}_{lead}_where_pair_belongs",
+            f"{hdr}: {lead}; a=[REDACTED] status=401",
+            f"{hdr}: [REDACTED]; a=[REDACTED]",
+            f"{hdr}: [REDACTED]; a=[REDACTED]",
+            leaked,
+        ))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+    split = sanitize._split_set_cookie_ranges
+    for value, want in (
+        ("a=1; Secure " + exp, ["a=1; Secure " + exp]),
+        (
+            "a=1; Secure Expires = " + date,
+            ["a=1; Secure Expires = " + date],
+        ),
+        ("a=1; Secure " + exp + ", b=2", ["a=1; Secure " + exp, " b=2"]),
+        ("a=1; Secure Expires=Wed, b=2", ["a=1; Secure Expires=Wed", " b=2"]),
+        (
+            "a=1; SecureExpires=" + date,
+            ["a=1; SecureExpires=Wed", " 21 Oct 2026 07:28:00 GMT"],
+        ),
+        (
+            "a=1; Secure xexpires=" + date,
+            ["a=1; Secure xexpires=Wed", " 21 Oct 2026 07:28:00 GMT"],
+        ),
+        (
+            "a=1, Secure " + exp,
+            ["a=1", " Secure Expires=Wed", " 21 Oct 2026 07:28:00 GMT"],
+        ),
+    ):
+      with self.subTest(helper="split", value=value):
+        self.assertEqual(
+            [value[s:e] for s, e in split(value, 0, len(value))], want
+        )
+    kind = sanitize._ws_parted_cookie_attr_run_kind
+    safe = sanitize._is_safe_ws_parted_cookie_attr_run
+    for text, want_kind, want_flag_led in (
+        ("Secure SameSite=Lax", (2, 2), (True, True)),
+        ("SameSite=Lax Secure", (2, 2), (False, False)),
+        ("  Secure  HttpOnly  ", (2, 2), (True, True)),
+        ("Secure\tHttpOnly", (2, 2), (True, True)),
+        ("Secure " + exp, (2, 2), (True, True)),
+        (exp + " Secure", (2, 2), (False, False)),
+        ("Secure Domain = example.com", (2, 2), (True, True)),
+        (" ".join(["Secure"] * 32), (2, 2), (True, True)),
+        ("Secure Max-Age = 123456", (1, 2), (False, True)),
+        ("Secure Path=/v1/x", (1, 2), (False, True)),
+        ("Secure path=/", (1, 2), (False, True)),
+        ("Secure samesite=Lax", (1, 2), (False, True)),
+        ("Secure SameSite=SecX444", (1, 1), (False, False)),
+        ("Secure SameSite=Lax=1", (1, 1), (False, False)),
+        (" ".join(["Secure"] * 33), (1, 1), (False, False)),
+        ("Secure", (0, 0), (False, False)),
+        ("SameSite=Lax", (0, 0), (False, False)),
+        ("Secure; SameSite=Lax", (0, 0), (False, False)),
+        ("Secure, HttpOnly", (0, 0), (False, False)),
+        ("Secure theme=dark", (0, 0), (False, False)),
+        ("theme=dark Secure", (0, 0), (False, False)),
+        ("Secure HttpOnly x", (0, 0), (False, False)),
+        ("Secure\u2028HttpOnly", (0, 0), (False, False)),
+        ("Secure SameSite=", (0, 0), (False, False)),
+        ("Secure SameSite Lax", (0, 0), (False, False)),
+        ("Secure Path /", (0, 0), (False, False)),
+        ("Secure Expires=Wed, 21 Oct", (0, 0), (False, False)),
+        ("SecureHttpOnly", (0, 0), (False, False)),
+    ):
+      with self.subTest(helper="run_kind", text=text):
+        self.assertEqual(
+            tuple(
+                kind(text, 0, len(text), set_cookie=set_cookie)
+                for set_cookie in (False, True)
+            ),
+            want_kind,
+        )
+        self.assertEqual(
+            tuple(
+                safe(text, 0, len(text), set_cookie=set_cookie)
+                for set_cookie in (False, True)
+            ),
+            tuple(k == 2 for k in want_kind),
+        )
+        self.assertEqual(
+            tuple(
+                safe(text, 0, len(text), set_cookie=set_cookie, flag_led=True)
+                for set_cookie in (False, True)
+            ),
+            want_flag_led,
+        )
+    seg = sanitize._is_already_redacted_cookie_segment
+    for text in ("Secure", "Secure HttpOnly", "Secure SameSite=Lax"):
+      for set_cookie in (False, True):
+        with self.subTest(helper="segment", text=text, set_cookie=set_cookie):
+          self.assertEqual(
+              [
+                  seg(text, set_cookie=set_cookie, is_attribute=is_attribute)
+                  for is_attribute in (False, True)
+              ],
+              [(False, False), (True, False)],
+          )
+
+  def test_whitespace_parted_cookie_runs_scale_by_work_counter(
+      self,
+  ) -> None:
+    """Locks the work for long runs of wrapped lines of cookie flags and
+    attributes that only whitespace parts (`; Secure SameSite=Lax;` or `;
+    SameSite=Lax Secure;` before a status field, `Secure HttpOnly` after a
+    cookie value, a masked inline header, an empty `Cookie:` line or a line
+    separator (U+2028), or at the end of the text), for `Set-Cookie`
+    entries with `Expires` dates after such flags, and for empty sensitive
+    headers folded under a cookie header before lines that go on with the
+    cookie list. The calls that judge such runs, `Expires` commas and lines
+    grow linearly with the input on the row entry points, and no value
+    leaks on any entry point. `redact_diagnostic` joins the lines first, so
+    it is only checked for leaks."""
+    calls = [0]
+
+    def counting(orig):
+      def wrapper(*args, **kwargs):
+        calls[0] += 1
+        return orig(*args, **kwargs)
+
+      return wrapper
+
+    patches = {
+        name: counting(getattr(sanitize, name))
+        for name in (
+            "_ws_parted_cookie_attr_run_kind",
+            "_is_later_expires_weekday_comma",
+            "_lone_cookie_attr_line_may_run_on",
+            "_line_goes_on_with_cut_cookie_list",
+        )
+    }
+    u8 = "\u2028"
+    exp = "Expires=Wed, 21 Oct 2026 07:28:00 GMT"
+    payloads = {
+        "semi_run_lines_before_status": lambda n: (
+            "Set-Cookie: a=SecA111" + "\n; Secure SameSite=Lax;" * n
+            + "\nstatus=200\n; session=SecB222"
+        ),
+        "crlf_attr_led_semi_run_lines_before_status": lambda n: (
+            "Cookie: a=SecA111" + "\r\n; SameSite=Lax Secure;" * n
+            + "\r\nstatus=200\r\n; session=SecB222"
+        ),
+        "bare_run_lines": lambda n: (
+            "Cookie: a=SecA111" + "\nSecure HttpOnly" * n
+            + "\n; session=SecB222"
+        ),
+        "expires_runs": lambda n: (
+            "Set-Cookie: a=SecA111" + ("; Secure " + exp) * n
+            + ", b=SecB222"
+        ),
+        "masked_header_run_lines": lambda n: (
+            "Cookie: a=[REDACTED]; X-Api-Key: [REDACTED]"
+            + "\nSecure HttpOnly" * n
+            + "\n; session=SecB222"
+        ),
+        "separator_runs_then_run_lines": lambda n: (
+            "Set-Cookie: a=SecA111"
+            + (u8 + "; Secure SameSite=Lax\nSecure HttpOnly") * n
+            + "\n; session=SecB222"
+        ),
+        "run_lines_at_end": lambda n: (
+            "Set-Cookie: a=SecA111" + "\n; Secure SameSite=Lax" * n
+        ),
+        "empty_header_run_lines": lambda n: (
+            "Cookie:" + "\nSecure HttpOnly" * n + "\n; session=SecB222"
+        ),
+        "empty_folded_header_then_pairs": lambda n: (
+            "Cookie: a=SecA111\n    X-Api-Key:" + "\n; s=SecB222" * n
+        ),
+        "empty_folded_headers_and_pairs": lambda n: (
+            "Set-Cookie: a=SecA111"
+            + "\r\n    Authorization:\r\n, s=SecB222" * n
+        ),
+    }
+    entries = (
+        ("redact_text", sanitize.redact_text),
+        ("sanitize_string", sanitize.sanitize_string),
+    )
+    for label, make in payloads.items():
+      for name, fn in entries:
+        with self.subTest(scaling=label, entry=name):
+          work = {}
+          for n in (100, 200, 400):
+            calls[0] = 0
+            with mock.patch.multiple(sanitize, **patches):
+              out = fn(make(n))
+            for sec in ("SecA111", "SecB222"):
+              self.assertNotIn(sec, out)
+            work[n] = calls[0]
+          self.assertGreater(work[100], 0)
+          for small, large in ((100, 200), (200, 400)):
+            self.assertLessEqual(
+                work[large] / work[small],
+                2.2,
+                f"{label} {name} judged runs super-linearly: "
+                f"{small}={work[small]}, {large}={work[large]}",
+            )
+      with self.subTest(scaling=label, entry="redact_diagnostic"):
+        out = sanitize.redact_diagnostic(make(400), max_chars=0)
+        for sec in ("SecA111", "SecB222"):
+          self.assertNotIn(sec, out)
+
+  def test_whitespace_parted_cookie_flag_lines_scale_by_work_counter(
+      self,
+  ) -> None:
+    """Locks the work for long runs of wrapped lines that start with cookie
+    flags that whitespace parts from more text (`; Secure SameSite=Lax`,
+    `; HttpOnly x`, `Secure connection failed`) before a line that goes on
+    with the cookie list, after a cookie value, a line separator (U+2028),
+    a line that holds only a sensitive header value, or a masked inline
+    header. The calls that skip such flags and that judge such runs grow
+    linearly with the input on the row entry points, and no value leaks on
+    any entry point. `redact_diagnostic` joins the lines first, so it is
+    only checked for leaks."""
+    calls = [0]
+
+    def counting(orig):
+      def wrapper(*args, **kwargs):
+        calls[0] += 1
+        return orig(*args, **kwargs)
+
+      return wrapper
+
+    patches = {
+        name: counting(getattr(sanitize, name))
+        for name in ("_ws_parted_cookie_flags_skip", "_is_cookie_chain_run")
+    }
+    payloads = {
+        "cookie_same_site_lines": lambda n: (
+            "Cookie: a=SecA111" + "\n; Secure SameSite=Lax" * n
+            + "\n; session=SecB222"
+        ),
+        "set_cookie_max_age_lines": lambda n: (
+            "Set-Cookie: a=SecA111" + "\n; Secure Max-Age = 60" * n
+            + "\n; session=SecB222"
+        ),
+        "crlf_http_only_word_lines": lambda n: (
+            "Cookie: a=SecA111" + "\r\n; HttpOnly x" * n
+            + "\r\n; session=SecB222"
+        ),
+        "line_separator_http_only_word_runs": lambda n: (
+            "Cookie: a=SecA111" + "\u2028; HttpOnly x" * n
+            + "\u2028; session=SecB222"
+        ),
+        "value_line_then_flag_word_lines": lambda n: (
+            "Cookie: a=SecA111; X-Api-Key:\nSECK" + "\n; HttpOnly x" * n
+            + "\n; session=SecB222"
+        ),
+        "prose_flag_lines": lambda n: (
+            "Cookie: a=SecA111" + "\nSecure connection failed" * n
+            + "\n; session=SecB222"
+        ),
+        "masked_header_same_site_lines": lambda n: (
+            "Cookie: a=SecA111; X-Api-Key: [REDACTED]"
+            + "\n; Secure SameSite=Lax" * n
+            + "\n; session=SecB222"
+        ),
+    }
+    entries = (
+        ("redact_text", sanitize.redact_text),
+        ("sanitize_string", sanitize.sanitize_string),
+    )
+    for label, make in payloads.items():
+      for name, fn in entries:
+        with self.subTest(scaling=label, entry=name):
+          work = {}
+          for n in (100, 200, 400):
+            calls[0] = 0
+            with mock.patch.multiple(sanitize, **patches):
+              out = fn(make(n))
+            for sec in ("SecA111", "SecB222", "SECK"):
+              self.assertNotIn(sec, out)
+            work[n] = calls[0]
+          self.assertGreater(work[100], 0)
+          for small, large in ((100, 200), (200, 400)):
+            self.assertLessEqual(
+                work[large] / work[small],
+                2.2,
+                f"{label} {name} judged lines super-linearly: "
+                f"{small}={work[small]}, {large}={work[large]}",
+            )
+      with self.subTest(scaling=label, entry="redact_diagnostic"):
+        out = sanitize.redact_diagnostic(make(400), max_chars=0)
+        for sec in ("SecA111", "SecB222", "SECK"):
+          self.assertNotIn(sec, out)
 
   def test_cookie_runs_before_line_breaks_scale_by_work_counter(
       self,
@@ -35149,14 +36908,15 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     """Locks the value line of an inline sensitive header that ends a
     cookie line (`; X-Api-Key:` then `SECRET` or `[REDACTED]`), after a
     line break or a line separator (U+2028), when lines of only cookie
-    flags or attributes (`; HttpOnly`, `; Secure`) come before the line
-    that goes on with the cookie list (`; session=...`). The value line and
-    the pair after the flag lines are redacted on each entry point, with LF
-    or CRLF line breaks, and a second pass returns the same text. A status
-    line after the flag lines stays readable. Through its memo,
-    `_header_value_line_then_cookie_pair` reads each line after the value
-    lines once, and its answers still depend on the bounds, the kind of
-    cookie header and the quote that closes the text."""
+    flags or attributes (`; HttpOnly`, `; Secure`), or led by flags that
+    only whitespace parts from more text (`; HttpOnly x`), come before the
+    line that goes on with the cookie list (`; session=...`). The value
+    line and the pair after the flag lines are redacted on each entry
+    point, with LF or CRLF line breaks, and a second pass returns the same
+    text. A status line after the flag lines stays readable. Through its
+    memo, `_header_value_line_then_cookie_pair` reads each line after the
+    value lines once, and its answers still depend on the bounds, the kind
+    of cookie header and the quote that closes the text."""
     val = sanitize._header_value_line_then_cookie_pair
     for text, want in (
         ("SECK\n; HttpOnly\n; session=x", (True, True)),
@@ -35166,7 +36926,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("SECK\n; HttpOnly\n, session=x", (False, True)),
         ("SECK\n; HttpOnly\n\n; session=x", (False, False)),
         ("SECK\n; HttpOnly\n; status=403", (False, False)),
-        ("SECK\n; HttpOnly x\n; session=x", (False, False)),
+        ("SECK\n; HttpOnly x\n; session=x", (True, True)),
+        ("SECK\n; Secure SameSite=Lax\n; session=x", (True, True)),
+        ("SECK\n; Secure Max-Age = 60\n; session=x", (True, True)),
+        ("SECK\nSecure connection failed\n; session=x", (True, True)),
+        ("SECK\n; HttpOnly x\n, session=x", (False, True)),
+        ("SECK\n; HttpOnly x\n; status=403", (False, False)),
         ("SECK\n; HttpOnly", (False, False)),
     ):
       with self.subTest(helper="value_line_chain", text=text):
@@ -35654,6 +37419,1847 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
                 f"{label} {name} read long lines super-linearly: "
                 f"{small}={work[small]}, {large}={work[large]}",
             )
+
+
+  def test_whitespace_parted_cookie_run_semicolon_line_before_last_status(
+      self,
+  ) -> None:
+    """Locks a wrapped `;` line of cookie flags and attributes that only
+    whitespace parts and that holds an attribute a request `Cookie` does
+    not keep readable (`Secure Max-Age=123456`, `Secure Max-Age = 123456`,
+    `Secure samesite=Lax`, `Secure Version=1`, `HttpOnly Secure
+    Max-Age=123456`, `Secure Max-Age=123456 HttpOnly`), with a `;` at its
+    end, before a status field that ends the text (`status=200`), in a
+    `Set-Cookie` or a request `Cookie` header with LF or CRLF breaks. As
+    after the same flags and attributes with `;` between them (`Secure;
+    Max-Age=123456;`), the cookie list goes on past the `;` that ends the
+    line, so the status field is redacted on the first pass of each entry
+    point, and a second pass returns the same text. A `Set-Cookie` header
+    keeps such a run readable, and a request `Cookie` redacts it whole."""
+    cases = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n")):
+      for hdr in ("Set-Cookie", "Cookie"):
+        a = hdr + ": a=SecA111"
+        one = hdr + ": a=[REDACTED]"
+        for run, in_cookie in (
+            ("Secure Max-Age=123456", "[REDACTED]"),
+            ("Secure Max-Age = 123456", "[REDACTED]"),
+            ("Secure samesite=Lax", "[REDACTED]"),
+            ("Secure Version=1", "[REDACTED]"),
+            ("HttpOnly Secure Max-Age=123456", "[REDACTED]"),
+            ("Secure Max-Age=123456 HttpOnly", "[REDACTED]"),
+            ("Secure; Max-Age=123456", "Secure; Max-Age=[REDACTED]"),
+            ("Secure; samesite=Lax", "Secure; samesite=[REDACTED]"),
+            ("Secure; Version=1", "Secure; Version=[REDACTED]"),
+        ):
+          kept = run if hdr == "Set-Cookie" else in_cookie
+          cases.append((
+              f"{hdr.lower()}_{en}_{run}",
+              f"{a}{e}; {run};{e}status=200",
+              f"{one}; {kept};{e}status=[REDACTED]",
+              f"{one}; {kept}; status=[REDACTED]",
+              ("SecA111",),
+          ))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+
+  def test_attribute_led_cookie_run_semicolon_line_before_last_status(
+      self,
+  ) -> None:
+    """Locks a wrapped `;` line of cookie attributes and flags that only
+    whitespace parts and that an attribute leads (`SameSite=Lax Secure`,
+    `Path=/ Secure`, `Max-Age=3600 Secure`, `Domain=example.com Secure`, an
+    `Expires` date and then `Secure`, `SameSite=Lax Path=/`), with a `;` at
+    its end, before a status field that ends the text (`status=200`), in a
+    `Set-Cookie` or a request `Cookie` header with LF or CRLF breaks. As
+    the same attributes and flags with `;` between them (`SameSite=Lax;
+    Secure;`), the line and the status field stay readable on lines of
+    their own in the row text, and `redact_diagnostic`, which joins the
+    lines, keeps the run readable and redacts the status field after it.
+    No value leaks on any entry point, and a second pass returns the same
+    text."""
+    exp = "Expires=Wed, 21 Oct 2026 07:28:00 GMT"
+    cases = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n")):
+      for hdr in ("Set-Cookie", "Cookie"):
+        a = hdr + ": a=SecA111"
+        one = hdr + ": a=[REDACTED]"
+        for run in (
+            "SameSite=Lax Secure",
+            "Path=/ Secure",
+            "Max-Age=3600 Secure",
+            "Domain=example.com Secure",
+            exp + " Secure",
+            "SameSite=Lax Path=/",
+            "SameSite=Lax; Secure",
+            "Path=/; Secure",
+            "Max-Age=3600; Secure",
+            "Domain=example.com; Secure",
+            exp + "; Secure",
+        ):
+          cases.append((
+              f"{hdr.lower()}_{en}_{run}",
+              f"{a}{e}; {run};{e}status=200",
+              f"{one}{e}; {run};{e}status=200",
+              f"{one}; {run}; status=[REDACTED]",
+              ("SecA111",),
+          ))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+
+  def test_whitespace_parted_pair_in_wrapped_cookie_segment(self) -> None:
+    """Locks a wrapped line after a `;`, or a `,` in `Set-Cookie`, whose
+    segment holds a cookie pair (`session=...`, also with whitespace around
+    its `=` or any name: `session = ...`, `a/b=...`, `=...`) that only
+    whitespace parts from the text before it in that segment: an attribute
+    or a pair (`SameSite=Lax session=...`, `Path=/ Secure session=...`,
+    `c=... session=...`), a flag and maybe words (`Secure x session=...`,
+    `HttpOnly while calling session=...`) or words (`while calling
+    session=...`), with a `;` at the end of that segment, or after an
+    attribute or a pair with no delimiter at the end of the line, in a
+    `Set-Cookie` or a request `Cookie` header with LF or CRLF breaks. One
+    line of the same text redacts that segment whole, so the row text takes
+    it in with the value before it, as `redact_diagnostic` does once it
+    joins the lines, and the pair is redacted on the first pass of each
+    entry point. A status field after such a line that ends in `;` is
+    redacted as in a cookie list, and one after a line with no `;` at its
+    end stays readable in the row text. Other text on the next line (`next
+    line of prose`, `[INFO] done`) stays readable in the row text, and
+    `redact_diagnostic`, which joins that line onto the segment, redacts it
+    as it does after the same segments with `;` between their parts. A
+    second pass returns the same text."""
+    leaked = ("SecA111", "SecB222", "SecX444", "SecK333")
+    cases = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n")):
+      for hdr in ("Set-Cookie", "Cookie"):
+        a = hdr + ": a=SecA111"
+        one = hdr + ": a=[REDACTED]"
+        for line, out in (
+            (
+                "; SameSite=Lax Secure session=SecB222;",
+                "; SameSite=[REDACTED];",
+            ),
+            ("; SameSite=Lax session=SecB222;", "; SameSite=[REDACTED];"),
+            ("; Path=/ Secure session=SecB222;", "; Path=[REDACTED];"),
+            ("; Max-Age=3600 session=SecB222;", "; Max-Age=[REDACTED];"),
+            (
+                "; Domain=example.com session=SecB222;",
+                "; Domain=[REDACTED];",
+            ),
+            ("; c=SecX444 session=SecB222;", "; c=[REDACTED];"),
+            ("; SameSite=Lax session=SecB222", "; SameSite=[REDACTED]"),
+            ("; c=SecX444 session=SecB222", "; c=[REDACTED]"),
+            (
+                "; SameSite=Lax session=SecB222; d=SecX444",
+                "; SameSite=[REDACTED]; d=[REDACTED]",
+            ),
+            (
+                "; SameSite=Lax session=SecB222 d=SecX444;",
+                "; SameSite=[REDACTED];",
+            ),
+            ('; SameSite=Lax session="SecB222";', "; SameSite=[REDACTED];"),
+            ("; Secure x session=SecB222;", "; [REDACTED];"),
+            (
+                "; Secure x session=SecB222; d=SecX444",
+                "; [REDACTED]; d=[REDACTED]",
+            ),
+            ("; HttpOnly while calling session=SecB222;", "; [REDACTED];"),
+            ("; while calling session=SecB222;", "; [REDACTED];"),
+            ("; see docs x=SecB222;", "; [REDACTED];"),
+            ('; "while" calling session=SecB222;', "; [REDACTED];"),
+            (
+                "; SameSite=Lax session = SecB222",
+                "; SameSite=[REDACTED]",
+            ),
+            ("; SameSite=Lax =SecB222", "; SameSite=[REDACTED]"),
+            ("; SameSite=Lax a/b=SecB222", "; SameSite=[REDACTED]"),
+            ("; c=SecX444 session= SecB222", "; c=[REDACTED]"),
+            ("; while calling session = SecB222;", "; [REDACTED];"),
+            ("; while calling a/b=SecB222;", "; [REDACTED];"),
+            ("; Secure x =SecB222;", "; [REDACTED];"),
+        ):
+          cases.append((
+              f"{hdr.lower()}_{en}_{line}",
+              a + e + line,
+              one + out,
+              one + out,
+              leaked,
+          ))
+        for where, raw, want_rt, want_rd in (
+            (
+                "semi_line_then_status",
+                f"{a}{e}; SameSite=Lax session=SecB222;{e}status=200",
+                f"{one}; SameSite=[REDACTED];{e}status=[REDACTED]",
+                f"{one}; SameSite=[REDACTED]; status=[REDACTED]",
+            ),
+            (
+                "word_semi_line_then_status",
+                f"{a}{e}; while calling session=SecB222;{e}status=200",
+                f"{one}; [REDACTED];{e}status=[REDACTED]",
+                f"{one}; [REDACTED]; status=[REDACTED]",
+            ),
+            (
+                "open_line_then_status",
+                f"{a}{e}; SameSite=Lax session=SecB222{e}status=200",
+                f"{one}; SameSite=[REDACTED]{e}status=200",
+                f"{one}; SameSite=[REDACTED] status=200",
+            ),
+            (
+                "open_line_then_prose",
+                f"{a}{e}; SameSite=Lax session=SecB222{e}next line of prose",
+                f"{one}; SameSite=[REDACTED]{e}next line of prose",
+                f"{one}; SameSite=[REDACTED]",
+            ),
+            (
+                "open_pair_line_then_log_line",
+                f"{a}{e}; c=SecX444 session=SecB222{e}[INFO] done",
+                f"{one}; c=[REDACTED]{e}[INFO] done",
+                f"{one}; c=[REDACTED]",
+            ),
+            (
+                "open_line_after_cut_then_prose",
+                f"{a}; X-Api-Key: SecK333{e}; SameSite=Lax session=SecB222"
+                f"{e}next line of prose",
+                f"{one}; [REDACTED]; SameSite=[REDACTED]{e}next line of prose",
+                f"{one}; [REDACTED]; SameSite=[REDACTED]",
+            ),
+            (
+                "semi_line_then_prose",
+                f"{a}{e}; Secure x session=SecB222;{e}next line of prose",
+                f"{one}; [REDACTED];{e}next line of prose",
+                f"{one}; [REDACTED]; [REDACTED]",
+            ),
+            (
+                "word_semi_line_then_log_line",
+                f"{a}{e}; while calling session=SecB222;{e}[INFO] done",
+                f"{one}; [REDACTED];{e}[INFO] done",
+                f"{one}; [REDACTED]; [REDACTED]",
+            ),
+            (
+                "open_line_then_list",
+                f"{a}{e}; SameSite=Lax session=SecB222{e}; Path=/",
+                f"{one}; SameSite=[REDACTED]; Path=/",
+                f"{one}; SameSite=[REDACTED]; Path=/",
+            ),
+            (
+                "delimiter_ends_header_line",
+                f"{a};{e} SameSite=Lax Secure session=SecB222;",
+                f"{one};{e} SameSite=[REDACTED];",
+                f"{one}; SameSite=[REDACTED];",
+            ),
+        ):
+          cases.append(
+              (f"{hdr.lower()}_{en}_{where}", raw, want_rt, want_rd, leaked)
+          )
+      sc = "Set-Cookie: a=[REDACTED]"
+      for where, raw, want in (
+          (
+              "set_cookie_comma_attr_pair",
+              f"Set-Cookie: a=SecA111{e}, SameSite=Lax session=SecB222;",
+              f"{sc}, SameSite=[REDACTED];",
+          ),
+          (
+              "set_cookie_comma_pair_pair",
+              f"Set-Cookie: a=SecA111{e}, c=SecX444 session=SecB222;",
+              f"{sc}, c=[REDACTED];",
+          ),
+          (
+              "set_cookie_attr_pair_then_comma_pair",
+              f"Set-Cookie: a=SecA111{e}; SameSite=Lax session=SecB222, "
+              "b=SecX444",
+              f"{sc}; SameSite=[REDACTED], b=[REDACTED]",
+          ),
+          (
+              "set_cookie_words_comma_pair",
+              f"Set-Cookie: a=SecA111{e}; while calling, session=SecB222;",
+              f"{sc}; [REDACTED], session=[REDACTED];",
+          ),
+          (
+              "cookie_words_comma_pair",
+              f"Cookie: a=SecA111{e}; while calling, session=SecB222;",
+              "Cookie: a=[REDACTED]; [REDACTED];",
+          ),
+          (
+              "set_cookie_attr_line_after_cut",
+              f"Set-Cookie: a=SecA111; X-Api-Key: SecK333{e}"
+              "; SameSite=Lax Secure session=SecB222;",
+              f"{sc}; [REDACTED]; SameSite=[REDACTED];",
+          ),
+          (
+              "cookie_attr_line_after_cut",
+              f"Cookie: a=SecA111; X-Api-Key: SecK333{e}"
+              "; SameSite=Lax session=SecB222;",
+              "Cookie: a=[REDACTED]; [REDACTED]; SameSite=[REDACTED];",
+          ),
+      ):
+        cases.append((f"{en}_{where}", raw, want, want, leaked))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+
+  def test_diagnostic_field_in_semicolon_ended_wrapped_cookie_segment(
+      self,
+  ) -> None:
+    """Locks a wrapped line after a `;` whose words, or a flag and a word,
+    only whitespace parts from a diagnostic field before the `;` that ends
+    that line (`; while calling status=200;`, `; x status=200;`, `; Secure
+    x status=200;`), in a `Set-Cookie` or a request `Cookie` header with LF
+    or CRLF breaks, alone or before a status field, a bare word or prose on
+    the next line. One line of the same text redacts that segment whole,
+    the field as well, so each entry point does so on the first pass. The
+    row text then redacts a status field or a bare word on the next line,
+    as in a cookie list, and keeps prose readable, while
+    `redact_diagnostic`, which joins the lines, redacts that line too. A
+    second pass returns the same text."""
+    leaked = ("SecA111",)
+    cases = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n")):
+      for hdr in ("Set-Cookie", "Cookie"):
+        a = hdr + ": a=SecA111"
+        one = hdr + ": a=[REDACTED]; [REDACTED];"
+        for run in (
+            "while calling status=200",
+            "while calling code=404",
+            "x status=200",
+        ):
+          cases.append(
+              (f"{hdr.lower()}_{en}_{run}", f"{a}{e}; {run};", one, one, leaked)
+          )
+          for nxt, want_rt, want_rd in (
+              ("status=404", e + "status=[REDACTED]", " status=[REDACTED]"),
+              ("Benign", e + "[REDACTED]", " [REDACTED]"),
+              ("next line of prose", e + "next line of prose", " [REDACTED]"),
+          ):
+            cases.append((
+                f"{hdr.lower()}_{en}_{run}_then_{nxt}",
+                f"{a}{e}; {run};{e}{nxt}",
+                one + want_rt,
+                one + want_rd,
+                leaked,
+            ))
+        cases.append((
+            f"{hdr.lower()}_{en}_flag_word_status_then_status",
+            f"{a}{e}; Secure x status=200;{e}status=404",
+            f"{one}{e}status=[REDACTED]",
+            f"{one} status=[REDACTED]",
+            leaked,
+        ))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+
+  def test_words_before_pair_in_open_wrapped_cookie_segment(self) -> None:
+    """Locks a wrapped line after a `;`, or a `,` in `Set-Cookie`, where a
+    word, or a flag and words, only whitespace parts from a cookie pair
+    with no delimiter after it on that line (`; Secure x session=...`, `;
+    HttpOnly while calling session=...`, `; while calling session=...`, `;
+    x session = ...`), in a `Set-Cookie` or a request `Cookie` header with
+    LF or CRLF breaks. One line of the same text redacts that segment
+    whole, so the row text takes it in with the value before it, as
+    `redact_diagnostic` does once it joins the lines, and the pair is
+    redacted on the first pass of each entry point. A status field or
+    prose on the next line stays readable in the row text, where
+    `redact_diagnostic` keeps the status field and takes the prose in. A
+    second pass returns the same text."""
+    leaked = ("SecA111", "SecB222")
+    cases = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n")):
+      for hdr in ("Set-Cookie", "Cookie"):
+        a = hdr + ": a=SecA111"
+        one = hdr + ": a=[REDACTED]; [REDACTED]"
+        for line in (
+            "; Secure x session=SecB222",
+            "; HttpOnly while calling session=SecB222",
+            "; while calling session=SecB222",
+            "; x session=SecB222",
+            "; Secure x session = SecB222",
+            "; while calling session = SecB222",
+            "; HttpOnly env=prod x session=SecB222",
+        ):
+          cases.append(
+              (f"{hdr.lower()}_{en}_{line}", a + e + line, one, one, leaked)
+          )
+        for where, nxt, want_rd in (
+            ("prose", "next line of prose", one),
+            ("status", "status=200", one + " status=200"),
+        ):
+          cases.append((
+              f"{hdr.lower()}_{en}_then_{where}",
+              f"{a}{e}; Secure x session=SecB222{e}{nxt}",
+              f"{one}{e}{nxt}",
+              want_rd,
+              leaked,
+          ))
+      want = "Set-Cookie: a=[REDACTED], [REDACTED]"
+      cases.append((
+          f"set_cookie_{en}_comma_flag_word_pair",
+          f"Set-Cookie: a=SecA111{e}, Secure x session=SecB222",
+          want,
+          want,
+          leaked,
+      ))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+
+  def test_words_before_pair_in_comma_led_set_cookie_segment(self) -> None:
+    """Locks a wrapped `Set-Cookie` line after a `,` where a flag and a
+    word, or words, only whitespace part from a cookie pair before the `;`
+    that ends that segment (`, Secure x session=...;`, `, while calling
+    session=...;`, `, x session=...;`), with LF or CRLF breaks. As after a
+    `;`, one line of the same text redacts that segment whole, so the row
+    text takes it in with the value before it, and the pair is redacted on
+    the first pass of each entry point. A `,` line of only a flag or an
+    attribute (`, Secure;`, `, SameSite=Lax;`), of words with no pair before
+    its `;` (`, while calling BigQuery; Path=/`), or of diagnostic fields
+    (`, status=200 status=200;`) still keeps its line break and its text in
+    the row text. A second pass returns the same text."""
+    leaked = ("SecA111", "SecB222")
+    sc = "Set-Cookie: a=[REDACTED]"
+    cases = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n")):
+      a = "Set-Cookie: a=SecA111" + e
+      for line, want_rt, want_rd in (
+          (", Secure x session=SecB222;", sc + ", [REDACTED];", ""),
+          (", while calling session=SecB222;", sc + ", [REDACTED];", ""),
+          (", x session=SecB222;", sc + ", [REDACTED];", ""),
+          (", Secure;", f"{sc}{e}, Secure;", sc + ", [REDACTED];"),
+          (
+              ", SameSite=Lax;",
+              f"{sc}{e}, SameSite=Lax;",
+              sc + ", SameSite=[REDACTED];",
+          ),
+          (
+              ", while calling BigQuery; Path=/",
+              f"{sc}{e}, while calling BigQuery; Path=/",
+              sc + ", [REDACTED]; Path=/",
+          ),
+          (
+              f", status=200 status=200;{e}status=404",
+              f"{sc}{e}, status=200 status=200;{e}status=404",
+              sc + ", status=[REDACTED]; status=[REDACTED]",
+          ),
+      ):
+        cases.append(
+            (f"{en}_{line}", a + line, want_rt, want_rd or want_rt, leaked)
+        )
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+
+  def test_ws_parted_word_then_cookie_pair_helpers(self) -> None:
+    """Locks `_ws_parted_cookie_pair_in`, which tells whether text after
+    other text of a cookie segment holds a pair, also for a run of only
+    whitespace at the start of the string, and
+    `_ws_parted_word_then_cookie_pair_in`, which tells whether a word comes
+    before such a pair there. A name or a value that whitespace parts from
+    its `=` belongs to its field (`status = 403`, `Path = /`, `status=
+    403`), so it does not read as such a word."""
+    pair_in = sanitize._ws_parted_cookie_pair_in
+    for text, end, want in (
+        ("  a=b", 2, False),
+        (" a=b", 4, True),
+        (" a=", 3, False),
+        (" a= ", 4, False),
+    ):
+      with self.subTest(helper="pair_in", text=text, end=end):
+        self.assertEqual(pair_in(text, 0, end), want)
+    word_pair = sanitize._ws_parted_word_then_cookie_pair_in
+    for text, want in (
+        (" x session=1", True),
+        (" while calling session=1", True),
+        (" env=prod x session=1", True),
+        (" x session = 1", True),
+        (" status = 403 x session=1", True),
+        (" session=1", False),
+        (" env=prod session=1", False),
+        ("x =1", False),
+        (" status = 403", False),
+        (" Path = /", False),
+        (" status =403 request_id = req-1", False),
+        (" status= 403 request_id= req-1", False),
+        (" x", False),
+        ("", False),
+    ):
+      with self.subTest(helper="word_pair", text=text):
+        self.assertEqual(word_pair(text, 0, len(text)), want)
+
+  def test_flag_line_after_cookie_run_ending_in_unsafe_attribute(
+      self,
+  ) -> None:
+    """Locks a cookie header line whose last `;` field is a flag and an
+    attribute that only whitespace parts, where the attribute holds a value
+    out of a request cookie's bounds (`; Secure Max-Age=123456`, `; Secure
+    Path=/billing/123456`), before a flag line (`HttpOnly;`), with LF, CRLF
+    or CR breaks. As the same field with `;` between them, the field is
+    judged by its last attribute, so the flag line joins the redacted value
+    on each entry point, and a second pass returns the same text."""
+    cases = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n"), ("cr", "\r")):
+      for hdr, run in (
+          ("Set-Cookie", "Secure Max-Age=123456"),
+          ("Cookie", "Secure Path=/billing/123456"),
+      ):
+        want = hdr + ": a=[REDACTED]; [REDACTED];"
+        cases.append((
+            f"{hdr.lower()}_{en}",
+            f"{hdr}: a=SecA111; {run}{e}HttpOnly;",
+            want,
+            want,
+            ("SecA111", "123456"),
+        ))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+
+  def _assert_row_text_cases(
+      self,
+      cases: tuple[tuple[str, str, str, tuple[str, ...]], ...],
+  ) -> None:
+    """Checks (label, raw, expect_rt, leaked) cases on the row entry points:
+    `redact_text`, its wrappers and `schema.make_row` (content and error
+    message) return expect_rt, and a second `redact_text` pass returns the
+    same text. No leaked value shows on those, nor on `redact_diagnostic`
+    and `bigquery_rest.format_api_error`, which are not checked further."""
+    for label, raw, expect_rt, leaked in cases:
+      with self.subTest(case=label, surface="row"):
+        rt1 = sanitize.redact_text(raw)
+        self.assertEqual(rt1, expect_rt)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(raw), rt1)
+        self.assertEqual(sanitize.sanitize_value({"m": raw})["m"], rt1)
+        row = schema.make_row(
+            event_type="USER_MESSAGE_RECEIVED",
+            agent="demo",
+            content=raw,
+            status="ERROR",
+            error_message=raw,
+        )
+        self.assertEqual(json.loads(row["content"])["text"], rt1)
+        self.assertEqual(row["error_message"], rt1)
+        body = json.dumps({"error": {"code": 403, "message": raw}})
+        for out in (
+            rt1,
+            sanitize.redact_diagnostic(raw, max_chars=2000),
+            bigquery_rest.format_api_error(401, raw),
+            bigquery_rest.format_api_error(403, body),
+        ):
+          for sec in leaked:
+            self.assertNotIn(sec, out)
+
+  def test_cookie_run_line_without_semicolon_before_bare_pair(self) -> None:
+    """Locks a wrapped line of cookie attributes and flags that only
+    whitespace parts (`SameSite=Lax Secure`, `Path=/ Secure`, `Max-Age=3600
+    Secure`, `Domain=example.com Secure`, `SameSite=Lax Path=/`, an
+    `Expires` date and then `Secure`, `Secure HttpOnly`, `Secure
+    Max-Age=123456`), after a `;`, or a `,` in `Set-Cookie`, and maybe
+    after a pair (`; x=1;`), with no delimiter at its end, before a pair
+    with no delimiter before it that ends the text (`session=...`), in a
+    `Set-Cookie` or a request `Cookie` header with LF or CRLF breaks. The
+    row text takes in that pair with the run, as `redact_diagnostic` does
+    once it joins the lines, so both are redacted on the first pass of
+    each entry point, and a second pass returns the same text. The `,` in
+    an `Expires` date parts a `Set-Cookie` list, so the rest of the date is
+    redacted as an entry of its own. A request `Cookie` takes in a `,`-led
+    `Expires` run and the pair after it whole, and a `Set-Cookie` header
+    keeps a status field after such a run readable."""
+    exp = "Expires=Wed, 21 Oct 2026 07:28:00 GMT"
+    leaked = ("SecA111", "SecB222")
+    cases = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n")):
+      for hdr, leads in (("Set-Cookie", ("; ", ", ")), ("Cookie", ("; ",))):
+        for lead in leads:
+          for pair, pair_out in (
+              ("", ""),
+              ("x=1" + lead, "x=[REDACTED]" + lead),
+          ):
+            for run, masked in (
+                ("SameSite=Lax Secure", "SameSite=[REDACTED]"),
+                ("Path=/ Secure", "Path=[REDACTED]"),
+                ("Max-Age=3600 Secure", "Max-Age=[REDACTED]"),
+                ("Domain=example.com Secure", "Domain=[REDACTED]"),
+                ("SameSite=Lax Path=/", "SameSite=[REDACTED]"),
+                (exp + " Secure", "Expires=[REDACTED]"),
+                ("Secure HttpOnly", "[REDACTED]"),
+                ("Secure Max-Age=123456", "[REDACTED]"),
+            ):
+              if lead == ", " and run.startswith("Expires"):
+                masked += ", [REDACTED]"
+              want = f"{hdr}: a=[REDACTED]{lead}{pair_out}{masked}"
+              cases.append((
+                  f"{hdr.lower()}_{en}_{lead.strip()}_{pair}{run}",
+                  f"{hdr}: a=SecA111{e}{lead}{pair}{run}{e}session=SecB222",
+                  want,
+                  want,
+                  leaked,
+              ))
+      cases.append((
+          f"cookie_{en}_comma_expires_run",
+          f"Cookie: a=SecA111{e}, {exp} Secure{e}session=SecB222",
+          "Cookie: a=[REDACTED]",
+          "Cookie: a=[REDACTED]",
+          leaked,
+      ))
+      sc = "Set-Cookie: a=[REDACTED], Expires=[REDACTED], [REDACTED]"
+      cases.append((
+          f"set_cookie_{en}_comma_expires_run_then_status",
+          f"Set-Cookie: a=SecA111{e}, {exp} Secure{e}status=200",
+          f"{sc}{e}status=200",
+          f"{sc} status=200",
+          leaked,
+      ))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+
+  def test_bare_attribute_led_cookie_run_line_with_semicolon_before_pair(
+      self,
+  ) -> None:
+    """Locks a wrapped line with no delimiter before it that holds a run of
+    cookie attributes and flags that only whitespace parts and that an
+    attribute leads (`Domain=example.com Secure`, `Path=/ Secure`,
+    `SameSite=Lax Secure`, `Max-Age=3600 Secure`), with a `;` at its end,
+    before a pair that ends the text (`session=...`, `; session=...`), in a
+    request `Cookie` or a `Set-Cookie` header with LF or CRLF breaks. Such a
+    line on its own also reads as that attribute with a value that
+    whitespace parts, so the row text does not take it as a line of only
+    flags and attributes: the cookie value takes in the run up to its `;`,
+    the pair after it is redacted on the first pass of each entry point,
+    and a second pass returns the same text."""
+    leaked = ("SecA111", "SecB222")
+    cases = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n")):
+      for hdr in ("Cookie", "Set-Cookie"):
+        one = hdr + ": a=[REDACTED]"
+        for run in (
+            "Domain=example.com Secure",
+            "Path=/ Secure",
+            "SameSite=Lax Secure",
+            "Max-Age=3600 Secure",
+        ):
+          for end, end_name in ((";", "semi"), ("; ", "semi_space")):
+            for tail, tail_name, tail_rd in (
+                ("session=", "pair", "; session=[REDACTED]"),
+                ("; session=", "semi_pair", "; ; session=[REDACTED]"),
+            ):
+              cases.append((
+                  f"{hdr.lower()}_{en}_{run}_{end_name}_{tail_name}",
+                  f"{hdr}: a=SecA111{e}{run}{end}{e}{tail}SecB222",
+                  f"{one}{end}{e}{tail}[REDACTED]",
+                  one + tail_rd,
+                  leaked,
+              ))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+
+  def test_cookie_run_line_after_pair_or_comma_before_last_status(
+      self,
+  ) -> None:
+    """Locks a wrapped line that goes on with the cookie list with a pair
+    and then a run of cookie flags and attributes that only whitespace
+    parts (`; x=1; Path=/ Secure;`, `; x=1; Secure HttpOnly;`, `; x=1;
+    SameSite=Lax Secure;`), or in `Set-Cookie` with a `,` and a run that
+    holds an attribute out of a request `Cookie`'s bounds (`,
+    Path=/billing/123456 Secure;`), with a `;` at its end, before a status
+    field that ends the text (`status=200`), with LF or CRLF breaks. As
+    after the same line with `;` between them (`; x=1; Path=/; Secure;`),
+    the cookie list goes on past the `;` that ends the line, so the status
+    field is redacted on the first pass of each entry point, and a second
+    pass returns the same text. A `,`-led run in `Set-Cookie` with no
+    delimiter at its end (`, Path=/ Secure`, `, SameSite=Lax Secure`, `,
+    Max-Age=3600 Secure`, an `Expires` date and then `Secure`), also after
+    a masked header (`; X-Api-Key: [REDACTED]`), is redacted up to the end
+    of its line in the row text, which keeps a status field after it
+    readable, as after `, Path=/; Secure`, and returns the same text on a
+    second pass. `redact_diagnostic` joins the lines, so there such a run is
+    checked for leaks and for the same text on a second pass, as is the
+    formatted API error."""
+    exp = "Expires=Wed, 21 Oct 2026 07:28:00 GMT"
+    leaked = ("SecA111",)
+    billing = leaked + ("/billing/123456",)
+    sc = "Set-Cookie: a=[REDACTED]"
+    cases = []
+    row_cases = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n")):
+      for hdr in ("Set-Cookie", "Cookie"):
+        one = hdr + ": a=[REDACTED]; x=[REDACTED]; "
+        for run in (
+            "Path=/ Secure",
+            "Secure HttpOnly",
+            "SameSite=Lax Secure",
+            "Path=/; Secure",
+            "Secure; HttpOnly",
+            "SameSite=Lax; Secure",
+        ):
+          cases.append((
+              f"{hdr.lower()}_{en}_pair_then_{run}",
+              f"{hdr}: a=SecA111{e}; x=1; {run};{e}status=200",
+              f"{one}{run};{e}status=[REDACTED]",
+              f"{one}{run}; status=[REDACTED]",
+              leaked,
+          ))
+      for where, raw, want_rt, want_rd, secrets in (
+          (
+              "comma_billing_path_run",
+              f"Set-Cookie: a=SecA111{e}, Path=/billing/123456 Secure;{e}"
+              "status=200",
+              f"{sc}, Path=[REDACTED];{e}status=[REDACTED]",
+              f"{sc}, Path=[REDACTED]; status=[REDACTED]",
+              billing,
+          ),
+          (
+              "comma_billing_path_then_flag",
+              f"Set-Cookie: a=SecA111{e}, Path=/billing/123456; Secure;{e}"
+              "status=200",
+              f"{sc}, Path=[REDACTED]; Secure;{e}status=[REDACTED]",
+              f"{sc}, Path=[REDACTED]; Secure; status=[REDACTED]",
+              billing,
+          ),
+          (
+              "root_path_then_comma_billing_path_run",
+              f"Set-Cookie: a=SecA111; Path=/{e}, Path=/billing/123456 "
+              f"Secure;{e}status=200",
+              f"{sc}; Path=/{e}, Path=[REDACTED];{e}status=[REDACTED]",
+              f"{sc}; Path=/ , Path=[REDACTED]; status=[REDACTED]",
+              billing,
+          ),
+          (
+              "comma_root_path_then_flag",
+              f"Set-Cookie: a=SecA111{e}, Path=/; Secure{e}status=200",
+              f"{sc}, Path=[REDACTED]; Secure{e}status=200",
+              f"{sc}, Path=[REDACTED]; Secure status=200",
+              leaked,
+          ),
+      ):
+        cases.append((f"{en}_{where}", raw, want_rt, want_rd, secrets))
+      for run, masked in (
+          ("Path=/ Secure", "Path=[REDACTED]"),
+          ("SameSite=Lax Secure", "SameSite=[REDACTED]"),
+          ("Max-Age=3600 Secure", "Max-Age=[REDACTED]"),
+          (exp + " Secure", "Expires=[REDACTED], [REDACTED]"),
+      ):
+        for where, head, head_out in (
+            ("plain", "Set-Cookie: a=SecA111", sc),
+            (
+                "masked_key",
+                "Set-Cookie: a=SecA111; X-Api-Key: [REDACTED]",
+                sc + "; [REDACTED]",
+            ),
+        ):
+          row_cases.append((
+              f"{en}_{where}_comma_{run}",
+              f"{head}{e}, {run}{e}status=200",
+              f"{head_out}, {masked}{e}status=200",
+              leaked,
+          ))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+    self._assert_row_text_cases(tuple(row_cases))
+    self._assert_hidden_and_stable_on_second_pass(
+        tuple((lb, raw, rt, "", lk) for lb, raw, rt, lk in row_cases)
+    )
+
+  def test_comma_led_cookie_run_line_before_non_status_line(self) -> None:
+    """Locks a wrapped line in `Set-Cookie` that a `,` leads and that holds
+    a run of cookie flags and attributes that only whitespace parts (`,
+    SameSite=Lax Path=/`, `, Path=/ Secure`, `, Max-Age=3600 Secure`, `,
+    Secure HttpOnly`), with no delimiter at its end, after the cookie value,
+    a `; Path=/` or a masked header (`; X-Api-Key: [REDACTED]`), before a
+    line that is not a status field (prose, `X-Request-Id: 12345`, `[INFO]
+    request done`, `SameSite=Lax`), with LF or CRLF breaks. The row text
+    redacts the run up to the end of its line, keeps a line of only flags
+    as it is, and keeps the next line readable. `redact_diagnostic` joins
+    the lines and redacts such a run as one value, which a second pass reads
+    on into the line that the join glues after it, so the first pass takes
+    in that line too, and each entry point returns the same text on a
+    second pass. A status field on the next line stays readable there, and
+    a run that ends the text is redacted the same way."""
+    sc = "Set-Cookie: a=[REDACTED]"
+    cases = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n")):
+      root = f"{sc}; Path=/{e}"
+      for where, head, rt_attr, rt_flag, rd_head in (
+          ("plain", "Set-Cookie: a=SecA111", sc, sc + e, sc),
+          (
+              "root_path",
+              "Set-Cookie: a=SecA111; Path=/",
+              root,
+              root,
+              f"{sc}; Path=/ ",
+          ),
+          (
+              "masked_key",
+              "Set-Cookie: a=SecA111; X-Api-Key: [REDACTED]",
+              f"{sc}; [REDACTED]",
+              None,
+              f"{sc}; [REDACTED]",
+          ),
+      ):
+        lines = [
+            (run, f"{rt_attr}, {masked}", f"{rd_head}, {masked}")
+            for run, masked in (
+                ("SameSite=Lax Path=/", "SameSite=[REDACTED]"),
+                ("Path=/ Secure", "Path=[REDACTED]"),
+                ("Max-Age=3600 Secure", "Max-Age=[REDACTED]"),
+            )
+        ]
+        nexts = [
+            ("next line of prose", ""),
+            ("X-Request-Id: 12345", ""),
+            ("[INFO] request done", ""),
+            ("SameSite=Lax", ""),
+        ]
+        if rt_flag is not None:
+          lines.append((
+              "Secure HttpOnly",
+              f"{rt_flag}, Secure HttpOnly",
+              f"{rd_head}, [REDACTED]",
+          ))
+          nexts += [("status=200", " status=200"), (None, "")]
+        for run, rt_line, rd_line in lines:
+          for nxt, rd_tail in nexts:
+            tail = "" if nxt is None else e + nxt
+            cases.append((
+                f"{en}_{where}_{run}_{nxt}",
+                f"{head}{e}, {run}{tail}",
+                rt_line + tail,
+                rd_line + rd_tail,
+                ("SecA111",),
+            ))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+
+  def test_cookie_list_after_cut_chain_through_both_cookie_headers(
+      self,
+  ) -> None:
+    """Locks a chain of cut headers that passes both kinds of cookie
+    header: a request `Cookie` with an empty `Set-Cookie:` folded under it
+    or after a `;` on its line, a `Set-Cookie` with a request `Cookie` and
+    then a sensitive header (`X-Api-Key:`) folded under it, a request
+    `Cookie` with a `Set-Cookie` and then such a header folded under it, a
+    `Set-Cookie` with a request `Cookie` after a `;` on its line, or such a
+    chain whose middle cookie header is empty (`Cookie:`, `Set-Cookie:`),
+    after a `;` or folded, with LF or CRLF breaks or a line separator
+    (U+2028). The cookie list may go on after such a chain as either kind
+    of cookie header, so a line or a run after the separator that goes on
+    with a `Set-Cookie` list (`, session=...`) or with a request `Cookie`
+    list (`; Path=/billing/1`) is redacted with the value before it on each
+    entry point, and a second pass returns the same text. `redact_diagnostic`
+    joins the lines, so it takes the header line after an empty header that
+    follows a `;` in as that empty header's value on the first pass
+    (`Cookie: X-Api-Key: ...` becomes `Cookie: [REDACTED]`), as a second
+    pass over the joined text does. After a chain of `Set-Cookie` headers
+    only, a `; Path=/billing/1` line stays readable in the row text, and so
+    does a status field after a chain."""
+    u8 = "\u2028"
+    leaked = ("SecA111", "SecB222", "SecX444", "SECK")
+    path = leaked + ("/billing/1",)
+    ck = "Cookie: a=[REDACTED]"
+    sc = "Set-Cookie: a=[REDACTED]"
+    key = "X-Api-Key: [REDACTED]"
+    cases = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n")):
+      pair = e + ", session=SecB222"
+      ck_sc = f"Cookie: a=SecA111{e}    Set-Cookie:"
+      sc_ck = f"Set-Cookie: a=SecA111{e}    Cookie: b=SecX444{e}    X-Api-Key:"
+      ck_sc_key = (
+          f"Cookie: a=SecA111{e}    Set-Cookie: b=SecX444{e}    X-Api-Key:"
+      )
+      sc_ck_out = f"{sc}{e}    Cookie: b=[REDACTED]{e}    X-Api-Key:"
+      ck_sc_out = f"{ck}{e}    Set-Cookie: b=[REDACTED]{e}    X-Api-Key:"
+      sc_empty_ck = f"Set-Cookie: a=SecA111{e}    Cookie:{e}    "
+      for where, raw, want_rt, want_rd, secrets in (
+          (
+              "cookie_then_empty_set_cookie",
+              ck_sc + pair,
+              f"{ck}{e}    Set-Cookie:{e}, session=[REDACTED]",
+              f"{ck} Set-Cookie: , session=[REDACTED]",
+              leaked,
+          ),
+          (
+              "cookie_then_empty_set_cookie_then_api_key",
+              f"{ck_sc}{e}    X-Api-Key: SECK{pair}",
+              f"{ck}{e}    Set-Cookie:{e}    {key}",
+              f"{ck} {key}",
+              leaked,
+          ),
+          (
+              "cookie_then_empty_set_cookie_then_empty_api_key",
+              f"{ck_sc}{e}    X-Api-Key:{pair}",
+              f"{ck}{e}    Set-Cookie:{e}    X-Api-Key:{e}[REDACTED]",
+              f"{ck} {key}",
+              leaked,
+          ),
+          (
+              "set_cookie_then_cookie_then_api_key",
+              f"{sc_ck} SECK{pair}",
+              f"{sc}{e}    Cookie: b=[REDACTED]{e}    {key}",
+              f"{sc} Cookie: b=[REDACTED] {key}",
+              leaked,
+          ),
+          (
+              "set_cookie_then_cookie_then_api_key_then_separator",
+              f"{sc_ck} SECK{u8}, session=SecB222",
+              f"{sc}{e}    Cookie: b=[REDACTED]{e}    {key}",
+              f"{sc} Cookie: b=[REDACTED] {key}",
+              leaked,
+          ),
+          (
+              "set_cookie_then_cookie_then_empty_api_key",
+              sc_ck + pair,
+              f"{sc_ck_out}{e}[REDACTED]",
+              f"{sc} Cookie: b=[REDACTED] {key}",
+              leaked,
+          ),
+          (
+              "set_cookie_then_cookie_then_empty_api_key_then_path",
+              f"{sc_ck}{e}; Path=/billing/1",
+              f"{sc_ck_out}{e}[REDACTED]",
+              f"{sc} Cookie: b=[REDACTED] {key}",
+              path,
+          ),
+          (
+              "cookie_then_set_cookie_then_empty_api_key",
+              ck_sc_key + pair,
+              f"{ck_sc_out}{e}[REDACTED]",
+              f"{ck} Set-Cookie: b=[REDACTED] {key}",
+              leaked,
+          ),
+          (
+              "cookie_then_set_cookie_then_empty_api_key_then_path",
+              f"{ck_sc_key}{e}; Path=/billing/1",
+              f"{ck_sc_out}{e}[REDACTED]",
+              f"{ck} Set-Cookie: b=[REDACTED] {key}",
+              path,
+          ),
+          (
+              "inline_empty_set_cookie_in_cookie",
+              "Cookie: a=SecA111; Set-Cookie:" + pair,
+              f"{ck}; Set-Cookie:{e}, session=[REDACTED]",
+              f"{ck}; Set-Cookie: , session=[REDACTED]",
+              leaked,
+          ),
+          (
+              "inline_empty_cookie_in_set_cookie",
+              "Set-Cookie: a=SecA111; Cookie:" + pair,
+              f"{sc}; Cookie:{e}[REDACTED]",
+              f"{sc}; Cookie: [REDACTED]",
+              leaked,
+          ),
+          (
+              "inline_empty_cookie_in_set_cookie_then_path",
+              f"Set-Cookie: a=SecA111; Cookie:{e}; Path=/billing/1",
+              f"{sc}; Cookie:{e}; Path=[REDACTED]",
+              f"{sc}; Cookie: ; Path=[REDACTED]",
+              path,
+          ),
+          (
+              "set_cookie_chain_then_path",
+              f"Set-Cookie: a=SecA111{e}    Set-Cookie: b=SecX444{e}"
+              f"    X-Api-Key:{e}; Path=/billing/1",
+              f"{sc}{e}    Set-Cookie: b=[REDACTED]{e}    X-Api-Key:{e}"
+              "; Path=/billing/1",
+              f"{sc} Set-Cookie: b=[REDACTED] {key}",
+              leaked,
+          ),
+          (
+              "mixed_chain_then_status",
+              f"{sc_ck} SECK{e}status=200",
+              f"{sc}{e}    Cookie: b=[REDACTED]{e}    {key}{e}status=200",
+              f"{sc} Cookie: b=[REDACTED] {key} status=200",
+              leaked,
+          ),
+          (
+              "set_cookie_then_empty_cookie_then_empty_api_key_then_path",
+              f"{sc_empty_ck}X-Api-Key:{e}; Path=/billing/1",
+              f"{sc}{e}    Cookie:{e}    X-Api-Key:{e}[REDACTED]",
+              f"{sc} {key}",
+              path,
+          ),
+          (
+              "set_cookie_then_empty_cookie_then_empty_api_key_then_entry",
+              f"{sc_empty_ck}X-Api-Key:{e}, Path=/billing/1",
+              f"{sc}{e}    Cookie:{e}    X-Api-Key:{e}[REDACTED]",
+              f"{sc} {key}",
+              path,
+          ),
+          (
+              "set_cookie_then_empty_cookie_then_empty_set_cookie_then_path",
+              f"{sc_empty_ck}Set-Cookie:{e}; Path=/billing/1",
+              f"{sc}{e}    Cookie:{e}    Set-Cookie:{e}; Path=[REDACTED]",
+              f"{sc} Set-Cookie: ; Path=[REDACTED]",
+              path,
+          ),
+          (
+              "cookie_then_empty_set_cookie_then_cookie_then_separator",
+              f"Cookie: a=SecA111{e}    Set-Cookie:{e}    Cookie: b=SecX444"
+              f"{u8}, session=SecB222",
+              f"{ck}{e}    Set-Cookie:{e}    Cookie: b=[REDACTED]",
+              f"{ck} Cookie: b=[REDACTED]",
+              leaked,
+          ),
+          (
+              "inline_empty_cookie_then_empty_api_key_then_entry",
+              f"Set-Cookie: a=SecA111; Cookie:{e}    X-Api-Key:{e}"
+              ", Path=/billing/1",
+              f"{sc}; Cookie:{e}    X-Api-Key:{e}[REDACTED]",
+              f"{sc}; Cookie: [REDACTED]",
+              path,
+          ),
+          (
+              "inline_empty_cookie_then_empty_api_key_then_path",
+              f"Set-Cookie: a=SecA111; Cookie:{e}    X-Api-Key:{e}"
+              "; Path=/billing/1",
+              f"{sc}; Cookie:{e}    X-Api-Key:{e}[REDACTED]",
+              f"{sc}; Cookie: [REDACTED]; Path=[REDACTED]",
+              path,
+          ),
+          (
+              "inline_empty_cookie_then_empty_set_cookie_then_entry",
+              f"Set-Cookie: a=SecA111; Cookie:{e}    Set-Cookie:{e}"
+              ", Path=/billing/1",
+              f"{sc}; Cookie:{e}    Set-Cookie:{e}, Path=[REDACTED]",
+              f"{sc}; Cookie: [REDACTED]",
+              path,
+          ),
+          (
+              "inline_empty_set_cookie_then_cookie_then_separator",
+              f"Cookie: a=SecA111; Set-Cookie:{e}    Cookie: b=SecX444{u8}"
+              ", session=SecB222",
+              f"{ck}; Set-Cookie:{e}    Cookie: b=[REDACTED]",
+              f"{ck}; Set-Cookie: [REDACTED], session=[REDACTED]",
+              leaked,
+          ),
+          (
+              "inline_empty_set_cookie_then_api_key_then_separator",
+              f"Cookie: a=SecA111; Set-Cookie:{e}    X-Api-Key: SECK{u8}"
+              ", session=SecB222",
+              f"{ck}; Set-Cookie:{e}    {key}",
+              f"{ck}; Set-Cookie: [REDACTED], session=[REDACTED]",
+              leaked,
+          ),
+      ):
+        cases.append((f"{en}_{where}", raw, want_rt, want_rd, secrets))
+    for where, raw, want_rt, want_rd in (
+        (
+            "separator_after_inline_cookie",
+            f"Set-Cookie: a=SecA111; Cookie: b=SecX444{u8}, session=SecB222",
+            f"{sc}; Cookie: b=[REDACTED]",
+            f"{sc}; Cookie: b=[REDACTED]",
+        ),
+        (
+            "separator_after_inline_cookie_then_api_key",
+            "Set-Cookie: a=SecA111; Cookie: b=SecX444; X-Api-Key: SECK"
+            f"{u8}, session=SecB222",
+            f"{sc}; Cookie: b=[REDACTED]; {key}",
+            f"{sc}; Cookie: b=[REDACTED]; [REDACTED]",
+        ),
+        (
+            "separator_after_inline_set_cookie",
+            "Set-Cookie: a=SecA111; Set-Cookie: b=SecX444"
+            f"{u8}, session=SecB222",
+            f"{sc}; Set-Cookie: b=[REDACTED], session=[REDACTED]",
+            f"{sc}; Set-Cookie: b=[REDACTED], session=[REDACTED]",
+        ),
+    ):
+      cases.append((where, raw, want_rt, want_rd, leaked))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+
+  def test_empty_cookie_header_after_cut_takes_next_header_line(
+      self,
+  ) -> None:
+    """Locks an empty cookie header after a `;` or a `,` on a cookie header
+    line (`Set-Cookie: a=...; Cookie:`, `Cookie: a=...; Set-Cookie:`) with
+    a header line after it, folded under it or not (`X-Api-Key: ...`,
+    `Accept: text/html`), with LF or CRLF breaks, maybe followed by a `;`
+    line of cookie attributes and a status field, another header, a log
+    line, a paragraph, a status field or a line that goes on with the
+    cookie list. The row text keeps the empty header and redacts the
+    header line after it by its own rules. `redact_diagnostic` joins the
+    lines, so it takes that header line in as the empty header's value on
+    the first pass (`Cookie: [REDACTED]`), as a second pass over the joined
+    text does, and redacts a status field after a `;` line there as part
+    of the cookie list. No value leaks on any entry point, and a second
+    pass returns the same text."""
+    leaked = ("SecA111", "SecB222", "SecX444", "SecK333", "SecC555")
+    sc = "Set-Cookie: a=[REDACTED]"
+    ck = "Cookie: a=[REDACTED]"
+    key = "X-Api-Key: [REDACTED]"
+    sc_rd = sc + "; Cookie: [REDACTED]"
+    ck_rd = ck + "; Set-Cookie: [REDACTED]"
+    cases = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n")):
+      sc_empty = f"Set-Cookie: a=SecA111; Cookie:{e}"
+      sc_ck = f"{sc_empty}    X-Api-Key: SecK333"
+      ck_sc = f"Cookie: a=SecA111; Set-Cookie:{e}    X-Api-Key: SecK333"
+      sc_out = f"{sc}; Cookie:{e}    {key}"
+      ck_out = f"{ck}; Set-Cookie:{e}    {key}"
+      for where, raw, want_rt, want_rd in (
+          ("folded_key", sc_ck, sc_out, sc_rd),
+          ("folded_key_in_cookie", ck_sc, ck_out, ck_rd),
+          (
+              "folded_key_then_attr_line_then_status",
+              f"{sc_ck}{e}; SameSite=Lax Secure;{e}status=200",
+              f"{sc_out}{e}; SameSite=Lax Secure;{e}status=200",
+              f"{sc_rd}; SameSite=Lax Secure; status=[REDACTED]",
+          ),
+          (
+              "folded_key_then_open_attr_line_then_status",
+              f"{sc_ck}{e}; SameSite=Lax Secure{e}status=200",
+              f"{sc_out}{e}; SameSite=Lax Secure{e}status=200",
+              f"{sc_rd}; SameSite=Lax Secure status=200",
+          ),
+          (
+              "folded_key_then_folded_content_type",
+              f"{sc_ck}{e}    Content-Type: text/html",
+              f"{sc_out}{e}    Content-Type: text/html",
+              sc_rd,
+          ),
+          (
+              "folded_key_then_content_type",
+              f"{sc_ck}{e}Content-Type: text/html",
+              f"{sc_out}{e}Content-Type: text/html",
+              sc_rd,
+          ),
+          (
+              "folded_key_then_log_line",
+              f"{sc_ck}{e}[INFO] done",
+              f"{sc_out}{e}[INFO] done",
+              sc_rd,
+          ),
+          (
+              "folded_key_then_paragraph",
+              f"{sc_ck}{e}{e}next para",
+              f"{sc_out}{e}{e}next para",
+              sc_rd,
+          ),
+          (
+              "folded_key_then_folded_authorization",
+              f"{sc_ck}{e}    Authorization: Bearer SecC555",
+              f"{sc_out}{e}    Authorization: Bearer [REDACTED]",
+              f"{sc_rd} Authorization: Bearer [REDACTED]",
+          ),
+          (
+              "folded_key_then_status",
+              f"{sc_ck}{e}status=200",
+              f"{sc_out}{e}status=200",
+              f"{sc_rd} status=200",
+          ),
+          (
+              "folded_key_then_status_and_field",
+              f"{sc_ck}{e}status=200 x=1",
+              sc_out,
+              sc_rd,
+          ),
+          (
+              "folded_key_then_pair_line",
+              f"{sc_ck}{e}; session=SecB222",
+              sc_out,
+              f"{sc_rd}; session=[REDACTED]",
+          ),
+          (
+              "folded_key_then_entry_line",
+              f"{sc_ck}{e}, session=SecB222",
+              sc_out,
+              sc_rd,
+          ),
+          (
+              "folded_key_in_cookie_then_pair_line",
+              f"{ck_sc}{e}; session=SecB222",
+              ck_out,
+              f"{ck_rd}; session=[REDACTED]",
+          ),
+          (
+              "folded_key_in_cookie_then_entry_line",
+              f"{ck_sc}{e}, session=SecB222",
+              ck_out,
+              f"{ck_rd}, session=[REDACTED]",
+          ),
+          (
+              "folded_key_then_folded_cookie",
+              f"{sc_ck}{e}    Cookie: b=SecX444",
+              f"{sc_out}{e}    Cookie: b=[REDACTED]",
+              f"{sc_rd} Cookie: b=[REDACTED]",
+          ),
+          (
+              "folded_empty_authorization_then_key",
+              f"{sc_empty}    Authorization:{e}    X-Api-Key: SecK333",
+              f"{sc}; Cookie:{e}    Authorization:{e}    {key}",
+              f"{sc_rd} {key}",
+          ),
+          (
+              "folded_accept",
+              f"{sc_empty}    Accept: text/html",
+              f"{sc}; Cookie:{e}    Accept: text/html",
+              sc_rd,
+          ),
+          (
+              "folded_accept_in_cookie",
+              f"Cookie: a=SecA111; Set-Cookie:{e}    Accept: text/html",
+              f"{ck}; Set-Cookie:{e}    Accept: text/html",
+              ck_rd,
+          ),
+          (
+              "unfolded_key",
+              f"{sc_empty}X-Api-Key: SecK333",
+              f"{sc}; Cookie:{e}{key}",
+              sc_rd,
+          ),
+          (
+              "tab_folded_key",
+              f"{sc_empty}\tX-Api-Key: SecK333",
+              f"{sc}; Cookie:{e}\t{key}",
+              sc_rd,
+          ),
+          (
+              "spaced_cut_folded_key",
+              f"Set-Cookie: a=SecA111;  Cookie:{e}    X-Api-Key: SecK333",
+              f"{sc};  Cookie:{e}    {key}",
+              sc_rd,
+          ),
+          (
+              "comma_cut_folded_key",
+              f"Set-Cookie: a=SecA111, Cookie:{e}    X-Api-Key: SecK333",
+              f"{sc}, Cookie:{e}    {key}",
+              f"{sc}, Cookie: [REDACTED]",
+          ),
+          ("indented_folded_key", "  " + sc_ck, "  " + sc_out, sc_rd),
+          (
+              "deep_indented_shallow_folded_key",
+              f"    Set-Cookie: a=SecA111; Cookie:{e}  X-Api-Key: SecK333",
+              f"    {sc}; Cookie:{e}  {key}",
+              sc_rd,
+          ),
+      ):
+        cases.append((f"{en}_{where}", raw, want_rt, want_rd, leaked))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+
+  def test_comma_line_after_cut_request_cookie_chain(self) -> None:
+    """Locks a line that starts with `,` after a chain of cut headers under
+    a request `Cookie` header: an empty or valued sensitive header folded
+    under it (`X-Api-Key:`, `X-Api-Key: ...`, `Authorization: Bearer ...`,
+    `Proxy-Authorization: Bearer ...`, or two empty headers in a row), an
+    empty `Set-Cookie:` after a `;` on its line, or a request `Cookie`
+    folded under a `Set-Cookie` header, with LF or CRLF breaks. As a
+    wrapped request `Cookie` value takes in such a line, the cookie list
+    goes on into a line that goes on with a `Set-Cookie` list (`,
+    session=...`, `, Secure; session=...`, `, status=403; session=...`) or
+    that holds an attribute out of a request `Cookie`'s bounds (`,
+    Path=/billing/123456`, `, Max-Age=123456`), so the line is redacted
+    with the value before it on each entry point, and a second pass returns
+    the same text. Cookie flags and attributes within those bounds (`,
+    Secure`, `, Path=/`, `, Max-Age=3600`, `, SameSite=Lax`), a status
+    field (`, status=200`) and prose stay readable in the row text, as does
+    a `, Path=/billing/123456` line after a chain under a `Set-Cookie`
+    header only."""
+    leaked = ("SecA111", "SecB222", "SecX444", "SECK")
+    ck = "Cookie: a=[REDACTED]"
+    sc = "Set-Cookie: a=[REDACTED]"
+    key = "X-Api-Key: [REDACTED]"
+    auth = "Authorization: [REDACTED]"
+    cases = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n")):
+      a = f"Cookie: a=SecA111{e}    "
+      empty = f"{ck}{e}    X-Api-Key:{e}"
+      for where, raw, want_rt, want_rd, more in (
+          (
+              "empty_api_key_then_entry",
+              f"{a}X-Api-Key:{e}, session=SecB222",
+              empty + "[REDACTED]",
+              f"{ck} {key}",
+              (),
+          ),
+          (
+              "api_key_then_entry",
+              f"{a}X-Api-Key: SECK{e}, session=SecB222",
+              f"{ck}{e}    {key}",
+              f"{ck} {key}",
+              (),
+          ),
+          (
+              "authorization_then_entry",
+              f"{a}Authorization: Bearer SECK{e}, session=SecB222",
+              f"{ck}{e}    {auth}",
+              f"{ck} {auth}",
+              (),
+          ),
+          (
+              "proxy_authorization_then_entry",
+              f"{a}Proxy-Authorization: Bearer SECK{e}, session=SecB222",
+              f"{ck}{e}    Proxy-{auth}",
+              f"{ck} Proxy-{auth}",
+              (),
+          ),
+          (
+              "two_empty_headers_then_entry",
+              f"{a}X-Api-Key:{e}    Authorization:{e}, session=SecB222",
+              f"{ck}{e}    X-Api-Key:{e}    Authorization:{e}[REDACTED]",
+              f"{ck} {auth}",
+              (),
+          ),
+          (
+              "empty_api_key_then_flag_then_pair",
+              f"{a}X-Api-Key:{e}, Secure; session=SecB222",
+              empty + "[REDACTED]",
+              f"{ck} {key}",
+              (),
+          ),
+          (
+              "empty_api_key_then_status_then_pair",
+              f"{a}X-Api-Key:{e}, status=403; session=SecB222",
+              empty + "[REDACTED]",
+              f"{ck} {key}",
+              (),
+          ),
+          (
+              "empty_api_key_then_billing_path",
+              f"{a}X-Api-Key:{e}, Path=/billing/123456",
+              empty + "[REDACTED]",
+              f"{ck} {key}",
+              ("/billing/123456",),
+          ),
+          (
+              "empty_api_key_then_long_max_age",
+              f"{a}X-Api-Key:{e}, Max-Age=123456",
+              empty + "[REDACTED]",
+              f"{ck} {key}",
+              ("123456",),
+          ),
+          (
+              "api_key_then_billing_path",
+              f"{a}X-Api-Key: SECK{e}, Path=/billing/123456",
+              f"{ck}{e}    {key}",
+              f"{ck} {key}",
+              ("/billing/123456",),
+          ),
+          (
+              "authorization_then_long_max_age",
+              f"{a}Authorization: Bearer SECK{e}, Max-Age=123456",
+              f"{ck}{e}    {auth}",
+              f"{ck} {auth}",
+              ("123456",),
+          ),
+          (
+              "inline_empty_set_cookie_then_billing_path",
+              f"Cookie: a=SecA111; Set-Cookie:{e}, Path=/billing/123456",
+              f"{ck}; Set-Cookie:{e}, Path=[REDACTED]",
+              f"{ck}; Set-Cookie: , Path=[REDACTED]",
+              ("/billing/123456",),
+          ),
+          (
+              "inline_empty_cookie_then_billing_path",
+              f"Set-Cookie: a=SecA111; Cookie:{e}, Path=/billing/123456",
+              f"{sc}; Cookie:{e}[REDACTED]",
+              f"{sc}; Cookie: [REDACTED]",
+              ("/billing/123456",),
+          ),
+          (
+              "mixed_chain_then_billing_path",
+              f"Set-Cookie: a=SecA111{e}    Cookie: b=SecX444{e}"
+              f"    X-Api-Key:{e}, Path=/billing/123456",
+              f"{sc}{e}    Cookie: b=[REDACTED]{e}    X-Api-Key:{e}"
+              "[REDACTED]",
+              f"{sc} Cookie: b=[REDACTED] {key}",
+              ("/billing/123456",),
+          ),
+          (
+              "empty_api_key_then_flag",
+              f"{a}X-Api-Key:{e}, Secure",
+              empty + ", Secure",
+              f"{ck} {key}",
+              (),
+          ),
+          (
+              "empty_api_key_then_root_path",
+              f"{a}X-Api-Key:{e}, Path=/",
+              empty + ", Path=/",
+              f"{ck} {key}",
+              (),
+          ),
+          (
+              "empty_api_key_then_short_max_age",
+              f"{a}X-Api-Key:{e}, Max-Age=3600",
+              empty + ", Max-Age=3600",
+              f"{ck} {key}",
+              (),
+          ),
+          (
+              "empty_api_key_then_samesite",
+              f"{a}X-Api-Key:{e}, SameSite=Lax",
+              empty + ", SameSite=Lax",
+              f"{ck} {key}",
+              (),
+          ),
+          (
+              "empty_api_key_then_status",
+              f"{a}X-Api-Key:{e}, status=200",
+              empty + ", status=200",
+              f"{ck} {key}",
+              (),
+          ),
+          (
+              "empty_api_key_then_prose",
+              f"{a}X-Api-Key:{e}, and then some prose",
+              empty + ", and then some prose",
+              f"{ck} {key}",
+              (),
+          ),
+          (
+              "api_key_then_status",
+              f"{a}X-Api-Key: SECK{e}status=200",
+              f"{ck}{e}    {key}{e}status=200",
+              f"{ck} {key} status=200",
+              (),
+          ),
+          (
+              "api_key_then_comma_status",
+              f"{a}X-Api-Key: SECK{e}, status=200",
+              f"{ck}{e}    {key}{e}, status=200",
+              f"{ck} {key} , status=200",
+              (),
+          ),
+          (
+              "api_key_then_root_path",
+              f"{a}X-Api-Key: SECK{e}, Path=/",
+              f"{ck}{e}    {key}{e}, Path=/",
+              f"{ck} {key} , Path=/",
+              (),
+          ),
+          (
+              "plain_entry",
+              f"Cookie: a=SecA111{e}, session=SecB222",
+              ck,
+              ck,
+              (),
+          ),
+          (
+              "set_cookie_empty_api_key_then_billing_path",
+              f"Set-Cookie: a=SecA111{e}    X-Api-Key:{e}"
+              ", Path=/billing/123456",
+              f"{sc}{e}    X-Api-Key:{e}, Path=/billing/123456",
+              f"{sc} {key}",
+              (),
+          ),
+      ):
+        cases.append((f"{en}_{where}", raw, want_rt, want_rd, leaked + more))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+
+  def test_cut_cookie_list_kinds_and_whitespace_parted_run_scan(self) -> None:
+    """Locks `_ws_parted_cookie_attr_run_scan`, which returns the kind of a
+    run of cookie flags and attributes that only whitespace parts, as
+    `_ws_parted_cookie_attr_run_kind` does, and where the last flag or
+    attribute of the run starts (-1 when it is not such a run), and
+    `_line_goes_on_with_cut_cookie_lists`, which reads a line after a chain
+    of cuts as a request `Cookie` list, a `Set-Cookie` list or both. A `,
+    session=...` entry goes on with either kind of list; a `;
+    Path=/billing/1` line, and a `,`-led attribute out of a request
+    `Cookie`'s bounds (`, Path=/billing/1`, `, Max-Age=123456`), only with
+    a request `Cookie` list; and cookie flags and attributes within those
+    bounds, status fields, prose and a pair with no delimiter before it
+    with neither."""
+    exp = "Expires=Wed, 21 Oct 2026 07:28:00 GMT"
+    scan = sanitize._ws_parted_cookie_attr_run_scan
+    kind = sanitize._ws_parted_cookie_attr_run_kind
+    for text, want in (
+        ("Secure Max-Age=123456", ((1, 7), (2, 7))),
+        ("Secure Max-Age = 123456", ((1, 7), (2, 7))),
+        ("HttpOnly Secure Max-Age=123456", ((1, 16), (2, 16))),
+        ("Secure Max-Age=123456 HttpOnly", ((1, 22), (2, 22))),
+        ("SameSite=Lax Secure", ((2, 13), (2, 13))),
+        ("  Secure  HttpOnly  ", ((2, 10), (2, 10))),
+        ("Secure " + exp, ((2, 7), (2, 7))),
+        (exp + " Secure", ((2, 38), (2, 38))),
+        (" ".join(["Secure"] * 32), ((2, 217), (2, 217))),
+        ("Secure SameSite=SecX444", ((1, 7), (1, 7))),
+        (" ".join(["Secure"] * 33), ((1, 224), (1, 224))),
+        ("Secure", ((0, -1), (0, -1))),
+        ("SameSite=Lax", ((0, -1), (0, -1))),
+        ("Secure theme=dark", ((0, -1), (0, -1))),
+        ("Secure; SameSite=Lax", ((0, -1), (0, -1))),
+        ("Secure HttpOnly x", ((0, -1), (0, -1))),
+    ):
+      with self.subTest(helper="run_scan", text=text):
+        got = tuple(
+            scan(text, 0, len(text), set_cookie=set_cookie)
+            for set_cookie in (False, True)
+        )
+        self.assertEqual(got, want)
+        self.assertEqual(
+            tuple(k for k, _ in got),
+            tuple(
+                kind(text, 0, len(text), set_cookie=set_cookie)
+                for set_cookie in (False, True)
+            ),
+        )
+    text = "a=1; Secure Max-Age=123456; b=2"
+    with self.subTest(helper="run_scan", text=text):
+      self.assertEqual(
+          tuple(
+              scan(text, 4, 26, set_cookie=set_cookie)
+              for set_cookie in (False, True)
+          ),
+          ((1, 12), (2, 12)),
+      )
+    goes_on = sanitize._line_goes_on_with_cut_cookie_lists
+    both = (False, True, True, True)
+    cookie_only = (False, True, False, True)
+    neither = (False, False, False, False)
+    for line, want in (
+        (", session=x", both),
+        ("; session=x", both),
+        ("Secure; session=x", both),
+        (", Secure; session=x", both),
+        (", status=403; session=x", both),
+        ("; Path=/billing/1", cookie_only),
+        (", Path=/billing/1", cookie_only),
+        (",Path=/billing/1", cookie_only),
+        (", Max-Age=123456", cookie_only),
+        (", Secure", neither),
+        (", Path=/", neither),
+        (", Max-Age=3600", neither),
+        (", SameSite=Lax", neither),
+        (", Domain=example.com", neither),
+        (", status=200", neither),
+        ("status=200", neither),
+        (", and then some prose", neither),
+        ("session=x", neither),
+        ("", neither),
+    ):
+      text = "Cookie: a=1\n" + line + "\nnext"
+      with self.subTest(helper="cut_lists", line=line):
+        self.assertEqual(
+            tuple(
+                goes_on(
+                    text,
+                    12,
+                    12 + len(line),
+                    len(text),
+                    0,
+                    cookie=cookie,
+                    set_cookie=set_cookie,
+                )
+                for cookie, set_cookie in (
+                    (False, False),
+                    (True, False),
+                    (False, True),
+                    (True, True),
+                )
+            ),
+            want,
+        )
+
+  def test_whitespace_parted_cookie_run_line_in_cut_chain_before_list_stop(
+      self,
+  ) -> None:
+    """Locks a wrapped line, led by `;` or `,`, of cookie attributes and
+    flags that only whitespace parts (`SameSite=Lax Secure`, `Max-Age=3600
+    Secure`) right after a cut cookie header with no value of its own
+    (`Cookie: a=...; Set-Cookie:`, `Set-Cookie: a=...; Cookie:`, or a
+    `Set-Cookie:` or `X-Api-Key:` folded under a request `Cookie`), when
+    the cookie list stops for good after that line: only whitespace
+    follows up to the end of the text, or only a status field that ends
+    the text does, with LF or CRLF breaks. The line stays readable, as the
+    same flags and attributes with `;` between them do, on the first pass
+    of each row entry point, and a second pass returns the same text. A
+    pair on that line or after it, or a status field with more text after
+    it, keeps the cookie list going, so no value leaks and each entry
+    point returns the same text on a second pass. Where the list stops is
+    judged from the whitespace after the line and from one status line
+    folded no deeper than the header, and a NUL at the limit does not end
+    the text."""
+    heads = (
+        ("inline_cookie_then_set_cookie", "Cookie: a=SecA111; Set-Cookie:"),
+        ("inline_set_cookie_then_cookie", "Set-Cookie: a=SecA111; Cookie:"),
+        ("folded_set_cookie", "Cookie: a=SecA111{e}    Set-Cookie:"),
+        ("folded_api_key", "Cookie: a=SecA111{e}    X-Api-Key:"),
+        (
+            "folded_set_cookie_then_api_key",
+            "Cookie: a=SecA111{e}    Set-Cookie:{e}    X-Api-Key:",
+        ),
+    )
+    cookie_heads_masked = (
+        "pair_on_line",
+        "pair_next_line",
+        "token_next_line",
+        "pair_after_status",
+        "semi_pair_after_status",
+    )
+    api_key_heads_masked = (
+        "pair_on_line",
+        "pair_after_status",
+        "semi_pair_after_status",
+        "semi_pair_after_two_status",
+        "comma_pair_after_two_status",
+    )
+    run = "SameSite=Lax Secure"
+    masked_lines = {
+        "pair_on_line": f"; {run}; session=SecB222",
+        "pair_next_line": f"; {run};{{e}}session=SecB222",
+        "token_next_line": f"; {run};{{e}}SecB222",
+        "pair_after_status": f"; {run};{{e}}status=200 session=SecB222",
+        "semi_pair_after_status": (
+            f"; {run};{{e}}status=200{{e}}; session=SecB222"
+        ),
+        "semi_pair_after_two_status": (
+            f"; {run};{{e}}status=200{{e}}status=201{{e}}; session=SecB222"
+        ),
+        "comma_pair_after_two_status": (
+            f", {run};{{e}}status=200{{e}}status=201{{e}}, session=SecB222"
+        ),
+    }
+    row_cases = []
+    hidden_cases = []
+    for en, e in (("lf", "\n"), ("crlf", "\r\n")):
+      for head_label, head in heads:
+        h = head.format(e=e)
+        for lead in (";", ","):
+          for attrs in ("SameSite=Lax Secure", "Max-Age=3600 Secure"):
+            for tail_label, tail in (
+                ("end", ""),
+                ("last_status", "{e}status=200"),
+                ("last_status_then_break", "{e}status=200{e}"),
+                ("trailing_break", "{e}"),
+            ):
+              raw = f"{h}{e}{lead} {attrs};{tail.format(e=e)}"
+              row_cases.append((
+                  f"{en}_{head_label}_{lead}_{attrs}_{tail_label}",
+                  raw,
+                  raw.replace("SecA111", "[REDACTED]"),
+                  ("SecA111",),
+              ))
+        masked = (
+            api_key_heads_masked
+            if head_label.endswith("api_key")
+            else cookie_heads_masked
+        )
+        for line_label in masked:
+          hidden_cases.append((
+              f"{en}_{head_label}_{line_label}",
+              f"{h}{e}{masked_lines[line_label].format(e=e)}",
+              "",
+              "",
+              ("SecA111", "SecB222"),
+          ))
+    self._assert_row_text_cases(tuple(row_cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(hidden_cases))
+
+    stops = sanitize._cookie_list_stops_after_line
+    head = "Set-Cookie:\n; SameSite=Lax Secure;"
+    for tail, base_indent, want in (
+        ("", 0, True),
+        ("\n", 0, True),
+        ("\r\n \t\r\n", 0, True),
+        ("\nstatus=200", 0, True),
+        ("\r\nstatus=200\r\n", 0, True),
+        ("\n  status=200", 2, True),
+        ("\n  status=200", 0, False),
+        ("\n\nstatus=200", 0, False),
+        ("\nstatus=200\nnext=1", 0, False),
+        ("\nstatus=200\nstatus=201", 0, False),
+        ("\nstatus=200 session=x", 0, False),
+        ("\nstatus=200\u2028x", 0, False),
+        ("\nnext=1", 0, False),
+        ("\nhello world", 0, False),
+        ("\n\x0c", 0, False),
+        (" x", 0, False),
+    ):
+      text = head + tail
+      for set_cookie in (False, True):
+        with self.subTest(helper="stops", tail=tail, set_cookie=set_cookie):
+          self.assertIs(
+              stops(
+                  text,
+                  len(head),
+                  len(text),
+                  base_indent,
+                  set_cookie=set_cookie,
+              ),
+              want,
+          )
+    for tail in ("\x00", "\nstatus=200\x00"):
+      text = head + tail
+      for set_cookie in (False, True):
+        with self.subTest(helper="stops_nul", tail=tail, set_cookie=set_cookie):
+          self.assertFalse(
+              stops(
+                  text,
+                  len(head),
+                  text.index("\x00"),
+                  0,
+                  set_cookie=set_cookie,
+              )
+          )
+
+    for text, limit, want in (
+        ("ab", 2, True),
+        ("ab \t\r\n", 6, True),
+        ("ab x", 4, False),
+        ("ab \x00", 3, False),
+        ("ab\x0b", 3, False),
+        ("ab\u2028", 3, False),
+        ("ab  ", 3, False),
+    ):
+      with self.subTest(helper="ends_after_ws", text=text, limit=limit):
+        self.assertIs(sanitize._text_ends_after_ws(text, 2, limit), want)
+
+    cont = sanitize._is_cookie_list_cont_line
+    for line, want in (
+        ("; SameSite=Lax Secure;", ((True, False), (True, False))),
+        ("; Max-Age=3600 Secure;", ((True, False), (True, False))),
+        ("; Domain=example.com Secure;", ((True, False), (True, False))),
+        ("; Max-Age=123456 Secure;", ((True, True), (True, False))),
+        ("; SameSite=Lax Secure; session=x", ((True, True), (True, True))),
+        ("; SameSite=Lax Secure session=x;", ((True, True), (True, True))),
+        ("; SameSite=Lax; Secure;", ((False, False), (False, False))),
+    ):
+      text = "Set-Cookie: a=1\n" + line + "\nstatus=200"
+      with self.subTest(helper="cont_ws_runs", line=line):
+        self.assertEqual(
+            tuple(
+                tuple(
+                    cont(
+                        text,
+                        16,
+                        16 + len(line),
+                        len(text),
+                        set_cookie=set_cookie,
+                        ws_runs=ws_runs,
+                    )
+                    for ws_runs in (False, True)
+                )
+                for set_cookie in (False, True)
+            ),
+            want,
+        )
+
+    goes_on = sanitize._line_goes_on_with_cut_cookie_list
+    for line, tail, want in (
+        ("; SameSite=Lax Secure;", "", False),
+        ("; SameSite=Lax Secure;", "\nstatus=200", False),
+        ("; Max-Age=3600 Secure;", "\r\nstatus=200\r\n", False),
+        ("; SameSite=Lax Secure;", "\nstatus=200\nnext=1", True),
+        ("; SameSite=Lax Secure;", "\nsession=x", True),
+        ("; SameSite=Lax Secure; session=x", "", True),
+        ("; SameSite=Lax Secure;\u2028x=1", "", True),
+    ):
+      text = "Cookie: a=1\n" + line + tail
+      for set_cookie in (False, True):
+        with self.subTest(
+            helper="cut_list", line=line, tail=tail, set_cookie=set_cookie
+        ):
+          self.assertIs(
+              goes_on(
+                  text,
+                  12,
+                  12 + len(line),
+                  len(text),
+                  0,
+                  set_cookie=set_cookie,
+              ),
+              want,
+          )
+
+  def test_cookie_runs_and_cut_chains_through_both_headers_scale_linearly(
+      self,
+  ) -> None:
+    """Locks the work for long runs of wrapped `;` lines of cookie flags
+    and attributes that only whitespace parts before a status field that
+    ends the text, for many such runs as segments of one line, and for
+    long chains of cut headers under a request `Cookie` or through both
+    kinds of cookie header before lines or runs after a line separator
+    (U+2028) that go on with a cookie list (`, s=...`, `,
+    Path=/billing/123456`). The calls that judge such runs and lines grow
+    linearly with the input on the row entry points, and no value leaks on
+    any entry point. `redact_diagnostic` joins the lines first, so it is
+    only checked for leaks."""
+    calls = [0]
+
+    def counting(orig):
+      def wrapper(*args, **kwargs):
+        calls[0] += 1
+        return orig(*args, **kwargs)
+
+      return wrapper
+
+    patches = {
+        name: counting(getattr(sanitize, name))
+        for name in (
+            "_ws_parted_cookie_attr_run_scan",
+            "_line_goes_on_with_cut_cookie_lists",
+            "_line_goes_on_with_cut_cookie_list",
+            "_is_cookie_list_cont_line",
+            "_cookie_list_stops_after_line",
+            "_text_ends_after_ws",
+        )
+    }
+    u8 = "\u2028"
+    payloads = {
+        "semi_run_lines_before_last_status": lambda n: (
+            "Set-Cookie: a=SecA111" + "\n; Secure Max-Age=123456;" * n
+            + "\nstatus=200"
+        ),
+        "crlf_attr_led_semi_run_lines_before_last_status": lambda n: (
+            "Cookie: a=SecA111" + "\r\n; SameSite=Lax Secure;" * n
+            + "\r\nstatus=200"
+        ),
+        "run_segments_on_one_line": lambda n: (
+            "Set-Cookie: a=SecA111" + "; Secure Max-Age=123456" * n
+            + ";\nstatus=200"
+        ),
+        "request_cookie_chain_comma_lines": lambda n: (
+            "Cookie: a=SecA111\n    X-Api-Key:" + "\n, s=SecB222" * n
+        ),
+        "request_cookie_chain_comma_paths": lambda n: (
+            "Cookie: a=SecA111\n    X-Api-Key:"
+            + "\n, Path=/billing/123456" * n
+        ),
+        "mixed_cut_chains": lambda n: (
+            "Set-Cookie: a=SecA111"
+            + "\n    Cookie: b=SecX444\n    X-Api-Key:\n, s=SecB222" * n
+        ),
+        "inline_cookie_separator_runs": lambda n: (
+            "Set-Cookie: a=SecA111"
+            + ("; Cookie: b=SecX444" + u8 + ", s=SecB222") * n
+        ),
+        "inline_empty_cookie_lines": lambda n: (
+            "Set-Cookie: a=SecA111" + "; Cookie:\n, s=SecB222" * n
+        ),
+        "cut_chain_run_lines_before_last_status": lambda n: (
+            "Cookie: a=SecA111"
+            + "\n    Set-Cookie:\n; SameSite=Lax Secure;" * n
+            + "\nstatus=200"
+        ),
+        "cut_run_lines_before_blank_tails": lambda n: (
+            "Cookie: a=SecA111; Set-Cookie:"
+            + "\n; SameSite=Lax Secure;\n\n\n" * n
+            + "\nstatus=200"
+        ),
+    }
+    secrets = ("SecA111", "SecB222", "SecX444", "/billing/123456")
+    entries = (
+        ("redact_text", sanitize.redact_text),
+        ("sanitize_string", sanitize.sanitize_string),
+    )
+    for label, make in payloads.items():
+      for name, fn in entries:
+        with self.subTest(scaling=label, entry=name):
+          work = {}
+          for n in (100, 200, 400):
+            calls[0] = 0
+            with mock.patch.multiple(sanitize, **patches):
+              out = fn(make(n))
+            for sec in secrets:
+              self.assertNotIn(sec, out)
+            work[n] = calls[0]
+          self.assertGreater(work[100], 0)
+          for small, large in ((100, 200), (200, 400)):
+            self.assertLessEqual(
+                work[large] / work[small],
+                2.2,
+                f"{label} {name} judged lines super-linearly: "
+                f"{small}={work[small]}, {large}={work[large]}",
+            )
+      with self.subTest(scaling=label, entry="redact_diagnostic"):
+        out = sanitize.redact_diagnostic(make(400), max_chars=0)
+        for sec in secrets:
+          self.assertNotIn(sec, out)
 
 
 if __name__ == "__main__":
