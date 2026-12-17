@@ -67,7 +67,13 @@ class MockBigQueryServer:
         self._server = http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), self._make_handler()
         )
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        # A short poll interval keeps shutdown() in tearDown from waiting up to
+        # the default 0.5s for the serve loop to notice.
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self._thread.start()
 
     @property
@@ -1556,7 +1562,7 @@ class TestInitWizard(unittest.TestCase):
                 return bigquery_rest.InsertOutcome(kind="ok", status_code=200)
 
         stats = drainer.drain_destination(
-            dest_dir, cfg, client=_LegacyFakeClient(), ignore_backoff=True
+            dest_dir, cfg, client=_LegacyFakeClient(), ignore_backoff=True, idle_exit_s=0.0
         )
         self.assertEqual(stats["rows_sent"], 1)
         self.assertEqual(seen_ids, ["evt-legacy-1"])
@@ -1609,8 +1615,10 @@ class TestInitWizard(unittest.TestCase):
             env=self.base_env,
         )
         dest1 = spool.destination_dir(recovery_cfg_1)
+        # idle_exit_s=0.0: return as soon as the queue is empty instead of
+        # idling like the background worker does.
         drain1 = drainer.drain_destination(
-            dest1, recovery_cfg_1, client=client, ignore_backoff=True
+            dest1, recovery_cfg_1, client=client, ignore_backoff=True, idle_exit_s=0.0
         )
         self.assertEqual(drain1["rows_sent"], 1)
         self.assertEqual(len(self.server.created_tables), 1)
@@ -1665,7 +1673,7 @@ class TestInitWizard(unittest.TestCase):
         )
         dest2 = spool.destination_dir(drainer_default_90)
         drain2 = drainer.drain_destination(
-            dest2, drainer_default_90, client=client2, ignore_backoff=True
+            dest2, drainer_default_90, client=client2, ignore_backoff=True, idle_exit_s=0.0
         )
         self.assertEqual(drain2["rows_sent"], 1)
         self.assertEqual(len(self.server.created_tables), 1)
@@ -1710,7 +1718,7 @@ class TestInitWizard(unittest.TestCase):
         )
         dest2b = spool.destination_dir(legacy_cfg)
         drain2b = drainer.drain_destination(
-            dest2b, legacy_cfg, client=client2b, ignore_backoff=True
+            dest2b, legacy_cfg, client=client2b, ignore_backoff=True, idle_exit_s=0.0
         )
         self.assertEqual(drain2b["rows_sent"], 1)
         self.assertEqual(len(self.server.created_tables), 1)
@@ -3297,6 +3305,76 @@ class TestInitWizard(unittest.TestCase):
         self.assertIs(child_entry["auto_create_table"], False)
         self.assertEqual(child_entry["gcp_project"], "parent-proj-1")
         self.assertEqual(child_entry["dataset"], "child_ds")
+
+    def test_new_entry_under_parent_rule_drops_invalid_privacy_mode_and_lists_copied_mode(
+        self,
+    ) -> None:
+        parent_key = "~/work"
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        # (parent privacy_mode, --privacy-mode, saved child value, listed as copied, warned)
+        cases = (
+            ("bogus_mode", None, None, False, True),
+            ("metadata_only", None, "metadata_only", True, False),
+            ("bogus_mode", "full", "full", False, False),
+            ("metadata_only", "full", "full", False, False),
+        )
+        for index, (parent_mode, flag, expected, listed, warned) in enumerate(cases):
+            with self.subTest(parent_mode=parent_mode, flag=flag):
+                child_ws = self.home / "work" / f"privacy-child-{index}"
+                child_ws.mkdir(parents=True)
+                parent_rule = {
+                    "enabled": True,
+                    "gcp_project": "parent-proj-1",
+                    "dataset": "parent_ds",
+                    "privacy_mode": parent_mode,
+                    "tags": {"team": "payments"},
+                }
+                self.config_path.write_text(
+                    json.dumps(
+                        {"version": 1, "defaults": {}, "projects": {parent_key: parent_rule}}
+                    ),
+                    encoding="utf-8",
+                )
+                for dry_run in (True, False):
+                    rc, payload, lines = init_wizard.run_init_wizard(
+                        workspace=child_ws,
+                        config_path=self.config_path,
+                        plugin_root=_PLUGIN_ROOT,
+                        privacy_mode=flag,
+                        non_interactive=True,
+                        skip_doctor=True,
+                        skip_smoke=True,
+                        dry_run=dry_run,
+                        env=self.base_env,
+                    )
+                    self.assertEqual(rc, 0, lines)
+                    copy_warnings = [
+                        w
+                        for w in payload["warnings"]
+                        if "copies settings from parent project rule" in w
+                    ]
+                    self.assertEqual(len(copy_warnings), 1, payload["warnings"])
+                    self.assertIn("tags", copy_warnings[0])
+                    if listed:
+                        self.assertIn("privacy_mode", copy_warnings[0])
+                    else:
+                        self.assertNotIn("privacy_mode", copy_warnings[0])
+                    invalid_warnings = [
+                        w for w in payload["warnings"] if "invalid privacy_mode" in w
+                    ]
+                    self.assertEqual(
+                        len(invalid_warnings), 1 if warned else 0, payload["warnings"]
+                    )
+                    self.assertEqual(payload["entry"].get("privacy_mode"), expected)
+                    self.assertEqual(payload["effective"]["privacy_mode"], expected or "full")
+                saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["projects"][parent_key], parent_rule)
+                child_entry = saved["projects"][str(child_ws)]
+                if expected is None:
+                    self.assertNotIn("privacy_mode", child_entry)
+                else:
+                    self.assertEqual(child_entry["privacy_mode"], expected)
+                self.assertEqual(child_entry["tags"], {"team": "payments"})
 
     def test_init_refuses_workspace_entry_that_another_rule_would_shadow(self) -> None:
         if os.name == "nt":

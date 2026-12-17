@@ -888,9 +888,11 @@ def _merge_config_entry(
             explicit_partition_expiration and partition_expiration_days is None
         ):
             if project_scope:
-                # Always persist explicit null at project scope so a cleared
-                # workspace overrides BQAA_PARTITION_EXPIRATION_DAYS, parent
-                # prefix rules, and current or future global defaults.
+                # Persist an explicit null at project scope. Project rules take
+                # precedence over BQAA_PARTITION_EXPIRATION_DAYS and global
+                # defaults, and the longest matching rule shadows broader parent
+                # rules, so the null keeps all of them from re-enabling
+                # retention for this workspace.
                 section["partition_expiration_days"] = None
             else:
                 section.pop("partition_expiration_days", None)
@@ -910,13 +912,15 @@ def _merge_config_entry(
         section = dict(matched_entry)
     elif relation == "parent" and isinstance(matched_entry, Mapping):
         section = copy.deepcopy(dict(matched_entry))
+        # Never copy an ignored (invalid) parent value into a new entry.
         if "partition_expiration_days" in section:
             _days, invalid = _parse_persisted_retention_value(
                 section["partition_expiration_days"]
             )
             if invalid:
-                # Never copy an ignored (invalid) parent value into a new entry.
                 section.pop("partition_expiration_days", None)
+        if "privacy_mode" in section and _entry_privacy_mode(section) is None:
+            section.pop("privacy_mode", None)
     else:
         existing_entry = projects.get(write_key)
         section = dict(existing_entry) if isinstance(existing_entry, dict) else {}
@@ -2356,9 +2360,19 @@ def run_init_wizard(
                 f"expected integer in 1..{MAX_PARTITION_EXPIRATION_DAYS} or null."
             )
     if scope == "project" and relation == "parent" and isinstance(matched_entry, Mapping):
-        copied = sorted(
+        parent_privacy_valid = _entry_privacy_mode(matched_entry) is not None
+        if not write_privacy and "privacy_mode" in matched_entry and not parent_privacy_valid:
+            warnings.append(
+                "Ignored invalid privacy_mode in matched parent project rule; it was not "
+                "copied to the new entry, so lower-precedence privacy_mode applies."
+            )
+        copied_names = {
             str(name) for name in matched_entry if str(name) not in _INIT_MANAGED_FIELDS
-        )
+        }
+        if not write_privacy and parent_privacy_valid:
+            # The new entry keeps the parent's mode as its own saved value.
+            copied_names.add("privacy_mode")
+        copied = sorted(copied_names)
         if copied:
             warnings.append(
                 "New entry for this workspace copies settings from parent project rule "

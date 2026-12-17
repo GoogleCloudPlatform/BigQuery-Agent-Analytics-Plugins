@@ -394,8 +394,9 @@ Notes on `bqaa_agy.py init`:
   of the same path such as `~/work/my-service`, is updated in place. A new
   entry under a broader parent rule starts as a copy of that rule, so settings
   such as `access_token_command` and `auto_create_table` keep applying; `init`
-  names the copied keys in a warning. An entry that another rule would shadow
-  is refused.
+  names the copied keys in a warning, including `privacy_mode` when none was
+  passed or typed. Invalid `privacy_mode` and `partition_expiration_days`
+  values are not copied. An entry that another rule would shadow is refused.
 - `--json` output reports only the public fields of the saved entry; credential
   commands and other private settings are never echoed.
 
