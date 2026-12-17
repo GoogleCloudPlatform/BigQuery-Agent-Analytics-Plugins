@@ -1993,7 +1993,7 @@ def run_init_wizard(
             cwd=None,
             env=active_env,
             config_path=str(resolved_config_path),
-            _global_cfg_override=existing_global_data,
+            global_config=existing_global_data,
         )
         # Fail before prompting on an environment value the hooks would ignore.
         _validate_effective_config(existing_cfg, destination=False)
@@ -2262,7 +2262,7 @@ def run_init_wizard(
             cwd=None,
             env=active_env,
             config_path=str(resolved_config_path),
-            _global_cfg_override=planned_data,
+            global_config=planned_data,
         )
     else:
         planned_cfg = _build_planned_config(

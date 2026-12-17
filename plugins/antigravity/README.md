@@ -350,6 +350,11 @@ python3 -B plugins/antigravity/scripts/bqaa_agy.py --json status
 # Validate manifest, hooks, directory permissions, config, and credentials
 python3 -B plugins/antigravity/scripts/bqaa_agy.py doctor --json
 
+# Create or refresh the 5 canonical analytics views in BigQuery (dependency order)
+python3 -B plugins/antigravity/scripts/bqaa_agy.py init-views --dry-run
+python3 -B plugins/antigravity/scripts/bqaa_agy.py init-views
+python3 -B plugins/antigravity/scripts/bqaa_agy.py init-views --views-dataset agent_analytics_reporting
+
 # Flush pending spool rows or replay dead-letter rows synchronously
 python3 -B plugins/antigravity/scripts/bqaa_agy.py flush
 python3 -B plugins/antigravity/scripts/bqaa_agy.py backfill
