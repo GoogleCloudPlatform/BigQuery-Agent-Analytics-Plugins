@@ -428,8 +428,15 @@ a warning that their trace, span, and invocation ids can differ from the rows
 the plugin sends to BigQuery. Choose with `--source dry-run|spool|state`,
 `--session <id>`, or `--transcript <file>` (a transcript or one spool envelope
 `.json`). Each event shows its `event_type`, `trace_id`, token and cache counts,
-tool, exit code, latency, and a preview of its payload with secrets in text and
-the values of credential-like keys (such as `password` or `api_key`) redacted.
+tool, exit code, latency, and a preview of its payload. The preview masks the
+values of credential-like keys (such as `password` or `api_key`) in the row's
+JSON `content`; the preview and the error message then get the plugin's
+diagnostic redaction, which covers headers such as `Authorization`, `Cookie`,
+and `X-Api-Key`, bearer tokens, credentials in URLs, assignments and flags such
+as `password=` or `--api-key`, PEM private keys, and well-known token formats.
+Other text is shown as written, such as `password: value`, a JSON object quoted
+inside a string, or an unrecognized `key=` URL parameter, so a preview can still
+contain a secret.
 Pass `--privacy-mode metadata_only` to see what `metadata_only` keeps before you
 enable live inserts; rows already stored as `metadata_only` stay filtered under
 `--privacy-mode full`. Like `status`, both commands also print the warnings
@@ -469,7 +476,9 @@ the spool and state directories, except the home or temp directory, a parent of
 one (such as `/var` on macOS), or, on POSIX when not running as root, a link
 owned by root. The spool and state directories, and every directory between
 them and the home or temp directory that holds them, must be real directories
-owned by you.
+owned by you. On Windows, the local app data folder and each `Temp` folder that
+the default spool and state directories may fall back to also count as temp
+directories.
 
 ## BigQuery Schema and Sample Queries
 

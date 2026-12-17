@@ -22,10 +22,12 @@ sys.dont_write_bytecode = True
 
 import contextlib
 import functools
+import hashlib
 import http.client
 import importlib
 import io
 import json
+import ntpath
 import os
 import random
 import socket
@@ -328,6 +330,107 @@ def _random_steps(rng: random.Random, count: int, *, broken: bool) -> list[dict[
                 step["blob"] = object()  # Cannot be keyed: fails before opening a turn.
         steps.append(step)
     return steps
+
+
+# Runs `bqaa_agy.py` commands in a fresh interpreter, which has not called
+# tempfile.gettempdir() yet. Arguments: the scripts dir, a dir for the control
+# probe, and a dir to use in place of the default data dir, so that no real
+# data is read; stdin: a JSON list of {"argv": [...], "env": {...}}. Every
+# write is refused and recorded. Prints tempfile's temp dir at the start and,
+# per command, its exit code, output, refused writes, the default data dirs it
+# derived, and tempfile's temp dir after it.
+_CLEAN_PROCESS_RUNNER = r"""
+import builtins
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+before = tempfile.tempdir
+scripts, control, elsewhere = sys.argv[1], sys.argv[2], sys.argv[3]
+jobs = json.loads(sys.stdin.read())
+writes = []
+refuse = [True]
+WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+
+
+def watch(name, real, is_write):
+    def wrapper(*args, **kwargs):
+        if is_write(args, kwargs):
+            target = str(args[0] if args else kwargs)
+            writes.append(name + ":" + target)
+            if refuse[0]:
+                raise PermissionError(13, "write refused by the test", target)
+        return real(*args, **kwargs)
+
+    return wrapper
+
+
+def open_flags(args, kwargs):
+    return bool((args[1] if len(args) > 1 else kwargs["flags"]) & WRITE_FLAGS)
+
+
+def open_mode(args, kwargs):
+    mode = args[1] if len(args) > 1 else kwargs.get("mode", "r")
+    return isinstance(mode, str) and any(ch in mode for ch in "wax+")
+
+
+def always(args, kwargs):
+    return True
+
+
+os.open = watch("os.open", os.open, open_flags)
+builtins.open = io.open = watch("open", io.open, open_mode)
+for name in ("mkdir", "makedirs", "rename", "replace", "remove", "unlink",
+             "rmdir", "chmod", "utime", "symlink", "link", "truncate"):
+    if hasattr(os, name):
+        setattr(os, name, watch("os." + name, getattr(os, name), always))
+
+sys.path.insert(0, scripts)
+import bqaa_agy
+import config
+
+derived = []
+real_default = config._default_base_data_dir
+
+
+def counting_default(*args, **kwargs):
+    derived.append(str(real_default(*args, **kwargs)))
+    return Path(elsewhere)
+
+
+config._default_base_data_dir = counting_default
+results = []
+for job in jobs:
+    os.environ.clear()
+    os.environ.update(job["env"])
+    del writes[:], derived[:]
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            rc = bqaa_agy.main(job["argv"])
+        except SystemExit as exc:
+            rc = exc.code if isinstance(exc.code, int) else 2
+        except Exception as exc:
+            rc = repr(exc)
+    results.append({
+        "rc": rc,
+        "out": out.getvalue(),
+        "err": err.getvalue(),
+        "writes": list(writes),
+        "derived": list(derived),
+        "tempdir": tempfile.tempdir,
+    })
+# Control: let a first gettempdir() call write its probe file into `control`.
+os.environ["TMPDIR"] = control
+del writes[:]
+refuse[0] = False
+tempfile.gettempdir()
+print(json.dumps({"before": before, "results": results, "control": writes}))
+"""
 
 
 class InspectAndTailTests(unittest.TestCase):
@@ -2739,6 +2842,267 @@ class InspectAndTailTests(unittest.TestCase):
         self.assertEqual([r["event_id"] for r in again.rows], ["env-1"])
         self.assertTrue(any("Could not check" in w for w in again.warnings), again.warnings)
 
+    def test_reader_keeps_the_last_copy_when_a_reload_fails(self) -> None:
+        # The file turns into a directory for one poll, so it cannot be read,
+        # then comes back with more data.
+        ti = _trace_inspector()
+        cfg = _FixtureCfg(self.spool_dir, dry_run=False)
+        data = _jsonl(_transcript_steps())
+        two_steps = data.index(b"\n", data.index(b"\n") + 1) + 1
+        rows = [_raw_row("env-1", 1), _raw_row("env-2", 2)]
+        one_row = json.dumps({"version": 1, "rows": rows[:1]}).encode()
+        two_rows = json.dumps({"version": 1, "rows": rows}).encode()
+        cases = [
+            ("envelope.json", one_row, two_rows, "wb", (1, 2)),
+            ("cut.jsonl", data[:two_steps], data[two_steps:], "ab", (2, 3)),
+            ("partial.jsonl", data[:20], data[20:], "ab", (0, 3)),
+        ]
+        for index, (name, start, later, mode, counts) in enumerate(cases):
+            folder = self.root / f"reload-{index}"
+            folder.mkdir()
+            path = folder / name
+            path.write_bytes(start)
+            args = types.SimpleNamespace(transcript=str(path))
+            with self.subTest(name=name), mock.patch.dict(
+                os.environ, self._env(), clear=True
+            ):
+                opts = ti._view_options(args, cfg, 10)
+                reader = ti._SourceReader(cfg, opts, track_baseline=True)
+                first = reader.collect()
+                os.replace(path, folder / "aside")
+                path.mkdir()
+                failed = reader.collect(preferred=first.session_id)
+                os.replace(path, folder / "was-a-directory")
+                os.replace(folder / "aside", path)
+                with open(path, mode) as fh:
+                    fh.write(later)
+                back = reader.collect(preferred=first.session_id)
+                self.assertEqual(len(first.rows), counts[0])
+                self.assertEqual(
+                    (failed.session_id, failed.rows),
+                    (first.session_id, first.rows),
+                )
+                self.assertTrue(
+                    any(
+                        w.startswith("Could not read")
+                        and w.endswith("showing what was read before.")
+                        for w in failed.warnings
+                    ),
+                    failed.warnings,
+                )
+                self.assertEqual((len(back.rows), back.epoch), (counts[1], 0))
+                self.assertFalse(
+                    any(w.startswith("Could not") for w in back.warnings),
+                    back.warnings,
+                )
+
+    def test_reader_keeps_the_envelope_when_it_vanishes_before_the_read(
+        self,
+    ) -> None:
+        ti = _trace_inspector()
+        folder = self.root / "vanishing"
+        folder.mkdir()
+        path = folder / "envelope.json"
+        rows = [_raw_row("env-1", 1), _raw_row("env-2", 2)]
+        path.write_text(
+            json.dumps({"version": 1, "rows": rows[:1]}), encoding="utf-8"
+        )
+        cfg = types.SimpleNamespace(privacy_mode="full")
+        args = types.SimpleNamespace(transcript=str(path))
+        gone = FileNotFoundError(2, "No such file or directory", str(path))
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            opts = ti._view_options(args, cfg, 10)
+            reader = ti._SourceReader(cfg, opts, track_baseline=True)
+            first = reader.collect()
+            path.write_text(
+                json.dumps({"version": 1, "rows": rows}), encoding="utf-8"
+            )
+            # Changed, then gone between the check and the read.
+            with mock.patch.object(
+                ti, "_read_whole", side_effect=gone
+            ) as read:
+                failed = reader.collect(preferred=first.session_id)
+            read.assert_called_once()
+            back = reader.collect(preferred=first.session_id)
+        self.assertEqual([r["event_id"] for r in first.rows], ["env-1"])
+        self.assertEqual([r["event_id"] for r in failed.rows], ["env-1"])
+        self.assertTrue(
+            any(w.startswith("Could not read") for w in failed.warnings),
+            failed.warnings,
+        )
+        self.assertEqual(
+            [r["event_id"] for r in back.rows], ["env-1", "env-2"]
+        )
+
+    def test_tail_keeps_following_when_a_reload_fails(self) -> None:
+        folder = self.root / "following"
+        folder.mkdir()
+        path = folder / "envelope.json"
+        rows = [
+            _raw_row("env-1", 1, session_id="sess-env"),
+            _raw_row("env-2", 2, session_id="sess-env"),
+        ]
+
+        def write(count: int) -> None:
+            doc = {"version": 1, "rows": rows[:count]}
+            path.write_text(json.dumps(doc), encoding="utf-8")
+
+        def swap_for_a_directory() -> None:
+            os.replace(path, folder / "aside")
+            path.mkdir()
+
+        def put_back_with_a_new_row() -> None:
+            os.replace(path, folder / "was-a-directory")
+            os.replace(folder / "aside", path)
+            write(2)
+
+        write(1)
+        events, summary = self._follow_all(
+            ["--transcript", str(path), "--count", "1"],
+            [swap_for_a_directory, put_back_with_a_new_row],
+        )
+        self.assertEqual([e["event_id"] for e in events], ["env-1", "env-2"])
+        self.assertEqual(
+            (summary["backlog_events"], summary["new_events"]), (1, 1)
+        )
+        warnings = summary["warnings"]
+        self.assertTrue(
+            any(w.startswith("Could not read") for w in warnings), warnings
+        )
+        self.assertFalse(
+            any(w.startswith("Poll failed") for w in warnings), warnings
+        )
+
+    def test_reader_keeps_the_epoch_when_a_transcript_cannot_be_read(
+        self,
+    ) -> None:
+        ti = _trace_inspector()
+        cfg = _FixtureCfg(self.spool_dir, dry_run=False)
+        cfg.state_dir = str(self.state_dir)
+        args = types.SimpleNamespace(source="state")
+        path = self._write_transcript("conv-blip", _transcript_steps())
+        self._write_state(
+            "sess-blip", str(path), updated_at=_epoch("2026-12-10T10:00:00Z")
+        )
+        staged = path.with_name("rotated.jsonl")
+        aside = path.with_name("aside.jsonl")
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            opts = ti._view_options(args, cfg, 10)
+            reader = ti._SourceReader(cfg, opts, track_baseline=True)
+            self.assertEqual(reader.collect().epoch, 0)
+            staged.write_bytes(_jsonl([_step(0, "USER_INPUT", content="Hi.")]))
+            os.replace(staged, path)
+            rotated = reader.collect(preferred="sess-blip")
+            os.replace(path, aside)
+            path.mkdir()
+            failed = reader.collect(preferred="sess-blip")
+            os.replace(path, path.with_name("was-a-directory"))
+            os.replace(aside, path)
+            back = reader.collect(preferred="sess-blip")
+        self.assertEqual((len(rotated.rows), rotated.epoch), (1, 1))
+        self.assertEqual(
+            (failed.session_id, failed.kind, failed.rows, failed.epoch),
+            ("sess-blip", "state", [], 1),
+        )
+        self.assertTrue(
+            any(
+                w.startswith("Could not read the transcript")
+                for w in failed.warnings
+            ),
+            failed.warnings,
+        )
+        self.assertEqual((len(back.rows), back.epoch), (1, 1))
+
+    def test_reader_releases_the_transcript_when_live_rows_are_shown(
+        self,
+    ) -> None:
+        ti = _trace_inspector()
+        cfg = _FixtureCfg(self.spool_dir, dry_run=False)
+        cfg.state_dir = str(self.state_dir)
+        args = types.SimpleNamespace(source="auto")
+        path = self._write_transcript("conv-mixed", _transcript_steps())
+        self._write_state(
+            "sess-mixed", str(path), updated_at=_epoch("2026-12-01T09:00:00Z")
+        )
+        self._enqueue(_session_rows("sess-mixed"), dry_run=False)
+        aside = path.with_name("aside.jsonl")
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            opts = ti._view_options(args, cfg, 10)
+            reader = ti._SourceReader(cfg, opts, track_baseline=True)
+            first = reader.collect()
+            self.assertEqual(len(reader._cursors), 1)
+            cursor = next(iter(reader._cursors.values()))
+            held = len(cursor.steps)
+            os.replace(path, aside)
+            path.mkdir()
+            live = reader.collect(preferred="sess-mixed")
+            released = (reader._active, len(cursor.steps), cursor._released)
+            os.replace(path, path.with_name("was-a-directory"))
+            os.replace(aside, path)
+            back = reader.collect(preferred="sess-mixed")
+        self.assertEqual((first.kind, len(first.rows), held), ("state", 3, 3))
+        self.assertEqual(
+            (live.session_id, live.kind, len(live.rows)),
+            ("sess-mixed", "spool", 3),
+        )
+        self.assertEqual(released, (None, 0, True))
+        self.assertEqual(
+            (back.kind, len(back.rows), back.epoch), ("state", 3, 0)
+        )
+
+    def test_cursor_rows_built_before_the_first_poll_keep_the_baseline(
+        self,
+    ) -> None:
+        ti = _trace_inspector()
+        cfg = _FixtureCfg(self.spool_dir, dry_run=False)
+        conv = "conv-early-rows"
+        path = self._write_transcript(conv, _transcript_steps())
+        later = _step(3, "PLANNER_RESPONSE", content="Added later.")
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            baseline = ti._baseline_size(path)
+            with open(path, "ab") as fh:
+                fh.write(_jsonl([later]))
+            cursor = ti._TranscriptCursor(path, baseline=baseline)
+            self.assertEqual(cursor.rows_for(conv, cfg), [])
+            self.assertIsNone(cursor.baseline_keys(conv, cfg))
+            cursor.poll()
+            rows = cursor.rows_for(conv, cfg)
+            keys = cursor.baseline_keys(conv, cfg)
+        self.assertEqual((len(rows), cursor.epoch), (4, 0))
+        self.assertEqual(keys, frozenset(ti._row_key(row) for row in rows[:3]))
+
+    def test_cursor_seeded_after_a_release_reads_only_new_bytes(self) -> None:
+        ti = _trace_inspector()
+        path = self._write_transcript("conv-reseed", _transcript_steps())
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            cursor = ti._TranscriptCursor(path)
+            cursor.poll()
+            cursor.release()
+            cursor.seed(path.read_bytes(), os.stat(path))
+            self.assertFalse(cursor._released)
+            with mock.patch.object(
+                cursor, "_restart", wraps=cursor._restart
+            ) as restart:
+                cursor.poll()
+            restart.assert_not_called()
+        self.assertEqual((len(cursor.steps), cursor.epoch), (3, 0))
+
+    def test_prefix_digest_rejects_a_negative_length(self) -> None:
+        ti = _trace_inspector()
+        path = self.root / "digest.bin"
+        path.write_bytes(b"abc")
+        with self.assertRaises(ValueError):
+            ti._prefix_digest(b"abc", -1)
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        try:
+            with self.assertRaises(ValueError):
+                ti._prefix_digest(fd, -1)
+        finally:
+            os.close(fd)
+        self.assertEqual(
+            ti._prefix_digest(b"abc", 0), hashlib.sha256(b"").hexdigest()
+        )
+
     # -- read-only guarantee and CLI wiring ---------------------------------------
 
     def test_inspect_and_tail_never_write_or_touch_network(self) -> None:
@@ -2808,6 +3172,186 @@ class InspectAndTailTests(unittest.TestCase):
             name = os.path.basename(rel)
             self.assertNotIn(name, (".drainer.lock", ".drain_status.json"))
             self.assertFalse(name.startswith("conv-") and name.endswith(".lock"), rel)
+
+    def test_reader_without_spool_dir_never_probes_the_temp_dir(self) -> None:
+        # With no spool dir configured, the reader looks where resolve_config
+        # puts it by default, without calling tempfile.gettempdir().
+        ti = _trace_inspector()
+        plugin_data = self.root / "plugin-data"
+        writer = _FixtureCfg(plugin_data / "spool", dry_run=False)
+        spool.enqueue_rows(writer, _session_rows("sess-default"))
+        cfg = _FixtureCfg(self.spool_dir, dry_run=False)
+        cfg.spool_dir = ""
+        cfg.state_dir = str(self.state_dir)
+        args = types.SimpleNamespace(source="spool")
+        env = self._env(
+            unset=("TMPDIR", "TEMP", "TMP"), PLUGIN_DATA=str(plugin_data)
+        )
+        probe = AssertionError("tempfile.gettempdir() must not be called")
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            tempfile, "tempdir", None
+        ), mock.patch.object(tempfile, "gettempdir", side_effect=probe) as gt:
+            reader = ti._SourceReader(cfg, ti._view_options(args, cfg, 10))
+            selection = reader.collect()
+        gt.assert_not_called()
+        self.assertEqual(
+            (selection.session_id, selection.kind, len(selection.rows)),
+            ("sess-default", "spool", 3),
+        )
+
+    def test_anchor_dirs_hold_the_windows_temp_dirs(self) -> None:
+        # With TMPDIR, TEMP, and TMP unset, the default data dir on Windows
+        # may sit in the local app data dir, outside the profile, or in a
+        # system Temp folder. Each must be an anchor, so _dir_problem() has
+        # a boundary below which every directory is checked.
+        ti = _trace_inspector()
+        config = ti._require("config")
+        user = r"C:\Users\tester"
+        local = [r"D:\Local", r"D:\Local\Temp", r"C:\Windows\Temp"]
+        cases = [
+            (
+                "local app data outside the profile",
+                {"USERPROFILE": user, "LOCALAPPDATA": r"D:\Local"},
+                local,
+            ),
+            ("local app data alone", {"LOCALAPPDATA": r"D:\Local"}, local),
+            (
+                "local app data under ~",
+                {"USERPROFILE": user, "LOCALAPPDATA": r"~\Local"},
+                [r"C:\Users\tester\Local\Temp"],
+            ),
+            (
+                "home drive and path",
+                {"HOMEDRIVE": "D:", "HOMEPATH": r"\Profiles\tester"},
+                [r"D:\Profiles\tester\AppData\Local\Temp"],
+            ),
+            (
+                "system root",
+                {"SystemRoot": r"E:\Win"},
+                [r"E:\Win\Temp", r"C:\Windows\Temp"],
+            ),
+            ("windir", {"WINDIR": r"E:\WinDir"}, [r"E:\WinDir\Temp"]),
+            ("empty env", {}, [r"C:\Windows\Temp"]),
+        ]
+        got = {}
+        # Windows is simulated only while the anchors are collected.
+        for name, env, _ in cases:
+            with mock.patch.dict(
+                os.environ, env, clear=True
+            ), mock.patch.object(ti.os, "name", "nt"), mock.patch.object(
+                ti.os, "path", ntpath
+            ), mock.patch.object(tempfile, "tempdir", None):
+                picked = config._system_temp_dir(os.environ)
+                got[name] = (ti._anchor_dirs(), picked)
+        for name, _, expected in cases:
+            anchors, picked = got[name]
+            with self.subTest(case=name):
+                # Every dir config.py may pick is one of them, too.
+                for path in [*expected, picked]:
+                    self.assertIn(ntpath.normcase(path), anchors)
+
+    def test_inspect_and_tail_never_probe_the_temp_dir_in_a_clean_process(
+        self,
+    ) -> None:
+        # The first tempfile.gettempdir() call in a process creates and deletes
+        # a file. With TMPDIR, TEMP, and TMP unset, the default data dir must
+        # be found without that call: in the platform's usual temp dir.
+        path = self._write_transcript("conv-clean", _transcript_steps())
+        self._write_state(
+            "sess-clean", str(path), updated_at=_epoch("2026-12-02T10:00:00Z")
+        )
+        self._enqueue(_session_rows("sess-live"), dry_run=False)
+        self._enqueue(_session_rows("sess-dry"))
+        control = self.root / "control"
+        control.mkdir()
+        elsewhere = self.root / "default-data"
+        if os.name == "nt":
+            system_temp = self.home / "AppData" / "Local" / "Temp"
+        else:
+            system_temp = Path("/tmp")
+        temp = ("TMPDIR", "TEMP", "TMP")
+        neither = self._env(unset=(*temp, "BQAA_SPOOL_DIR", "BQAA_STATE_DIR"))
+        only_state = self._env(unset=(*temp, "BQAA_SPOOL_DIR"))
+        only_spool = self._env(unset=(*temp, "BQAA_STATE_DIR"))
+        transcript = ["--transcript", str(path)]
+        from_state = ["--source", "state"]
+        from_spool = ["--source", "spool"]
+        from_dry = ["--source", "dry-run"]
+        inspect = ["inspect", "--json"]
+        tail = ["tail", "--once", "--json"]
+        runs = [
+            ([*inspect, *transcript], neither, "conv-clean"),
+            (["inspect", *transcript], neither, "conv-clean"),
+            ([*tail, *transcript], neither, "conv-clean"),
+            ([*inspect, *from_state], only_state, "sess-clean"),
+            ([*tail, *from_state], only_state, "sess-clean"),
+            ([*inspect, *from_spool], only_spool, "sess-live"),
+            ([*inspect, *from_dry], only_spool, "sess-dry"),
+            ([*tail, *from_spool], only_spool, "sess-live"),
+        ]
+        jobs = [
+            {"argv": [*argv, *self._common()], "env": env}
+            for argv, env, _ in runs
+        ]
+        before = self._tree_snapshot()
+        proc = subprocess.run(
+            [
+                sys.executable, "-B", "-E", "-S", "-c", _CLEAN_PROCESS_RUNNER,
+                str(_SCRIPTS_DIR), str(control), str(elsewhere),
+            ],
+            input=json.dumps(jobs),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=neither,
+            cwd=str(self.workspace),
+            timeout=300,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        # A fresh process: tempfile has not picked its temp dir yet.
+        self.assertIsNone(report["before"])
+        self.assertEqual(len(report["results"]), len(runs))
+        for (argv, _, session), got in zip(runs, report["results"]):
+            with self.subTest(argv=argv):
+                self.assertEqual(got["writes"], [])
+                self.assertEqual(got["rc"], 0, got["err"] or got["out"])
+                self.assertIsNone(got["tempdir"])
+                # The default data dir was derived, where the probe used to be.
+                self.assertTrue(got["derived"])
+                for base in got["derived"]:
+                    self.assertEqual(Path(base).parent, system_temp)
+                if "--json" not in argv:
+                    self.assertIn(f"Session: {session}", got["out"])
+                elif argv[0] == "inspect":
+                    payload = json.loads(got["out"])
+                    self.assertEqual(
+                        (payload["session_id"], len(payload["events"])),
+                        (session, 3),
+                    )
+                else:
+                    summary = self._tail_lines(got["out"])[-1]
+                    self.assertEqual(
+                        (summary["session_id"], summary["backlog_events"]),
+                        (session, 3),
+                    )
+        # The same watch sees the probe file of a first gettempdir() call.
+        self.assertTrue(
+            any(entry.startswith("os.open:") for entry in report["control"]),
+            report["control"],
+        )
+
+        def outside_control(snap: dict[str, Any]) -> dict[str, Any]:
+            return {
+                key: value
+                for key, value in snap.items()
+                if key != "control" and not key.startswith("control" + os.sep)
+            }
+
+        self.assertEqual(
+            outside_control(self._tree_snapshot()), outside_control(before)
+        )
 
     def test_subprocess_cli_inspect_tail_and_help(self) -> None:
         self._enqueue(_session_rows("sess-beta"))

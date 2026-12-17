@@ -364,10 +364,28 @@ def _components(path: Any) -> list[str]:
     return found
 
 
+def _windows_temp_anchors() -> list[str]:
+    """The local app data dir and every temp dir config.py may pick on Windows.
+
+    With TMPDIR, TEMP, and TMP unset, the default data dir sits in one of
+    these, maybe outside the profile, and _dir_problem() needs it as a
+    boundary. None are added when config.py cannot be imported, and then the
+    default data dir cannot be found either.
+    """
+    config = _import_sibling("config")
+    local_dir = getattr(config, "_windows_local_app_data", None)
+    temp_dirs = getattr(config, "_windows_temp_dirs", None)
+    if not (callable(local_dir) and callable(temp_dirs)):
+        return []
+    found = [local_dir(os.environ), *temp_dirs(os.environ)]
+    return [path for path in found if path]
+
+
 def _anchor_dirs() -> frozenset[str]:
     """Home and temp directories, as given and resolved, normalized by _norm().
 
-    Never calls tempfile.gettempdir(), whose first call writes a probe file.
+    On Windows, also the dirs _windows_temp_anchors() names. Never calls
+    tempfile.gettempdir(), whose first call writes a probe file.
     """
     raw: list[str] = []
     for name in ("HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP"):
@@ -383,6 +401,8 @@ def _anchor_dirs() -> frozenset[str]:
         raw.append(cached)
     if os.name == "posix":
         raw.extend(_POSIX_TEMP_DIRS)
+    elif os.name == "nt":
+        raw.extend(_windows_temp_anchors())
     anchors: set[str] = set()
     for item in raw:
         for form in (os.path.abspath, os.path.realpath):
@@ -514,8 +534,11 @@ def _prefix_digest(
 
     Every byte is hashed up to `full_limit`; above it, only the length and three
     windows at the start, middle, and end are, so the cost stays bounded. Returns
-    None when `source` is shorter than `length`.
+    None when `source` is shorter than `length`; raises ValueError when `length`
+    is negative.
     """
+    if length < 0:
+        raise ValueError(f"Digest length must not be negative: {length}")
     if isinstance(source, int):
         fd = source
 
@@ -836,6 +859,9 @@ class _TranscriptCursor:
         self._built = None
         self._hash = hashlib.sha256()
         self._sampled = None
+        # Read from the start again, which also brings back what release()
+        # dropped.
+        self._released = False
 
     def release(self) -> None:
         """Drops the steps and rows to save memory; the next poll reads them again."""
@@ -914,6 +940,8 @@ class _TranscriptCursor:
                 # is new, even one numbered like a step that was there then.
                 self.epoch += 1
                 self._baseline_steps = 0
+            # Rows built before this poll did not know where the baseline ends.
+            self._built = None
         if data:
             self._consume(data)
 
@@ -1199,6 +1227,18 @@ def _dir_is_safe(path: Path, label: str, warnings: list[str], *, chain: bool = T
     return True
 
 
+def _default_spool_root() -> Path:
+    """The spool dir resolve_config() picks when none is configured.
+
+    Unlike spool._spool_root(), never calls tempfile.gettempdir(), whose first
+    call in a process creates and deletes a file.
+    """
+    default_dir = getattr(_require("config"), "_default_base_data_dir", None)
+    if not callable(default_dir):
+        raise ValueError("config.py cannot tell the default spool directory")
+    return Path(default_dir(os.environ)) / "spool"
+
+
 def _baseline_size(path: Path) -> tuple[int | None, int, str | None] | None:
     """(inode, size, digest) of a transcript now, (None, 0, None) if missing, None if unknown.
 
@@ -1342,14 +1382,25 @@ class _SourceReader:
         warnings: list[str] = []
         if self._explicit is None:
             self._load_explicit(path, warnings)
-        elif isinstance(self._explicit, _TranscriptCursor) and self._explicit.confirmed:
-            # Also while it is empty, so that a file emptied and written again
-            # keeps its epoch.
-            self._explicit.poll()
-        elif self._explicit_changed(path, warnings):
-            # An envelope, or a file without a complete step yet (maybe an
-            # envelope that was still being written): read it whole again.
-            self._load_explicit(path, warnings)
+        else:
+            current = self._explicit
+            try:
+                if isinstance(current, _TranscriptCursor) and current.confirmed:
+                    # Also while it is empty, so that a file emptied and
+                    # written again keeps its epoch.
+                    current.poll()
+                elif self._explicit_changed(path, warnings):
+                    # An envelope, or a file without a complete step yet
+                    # (maybe an envelope that was still being written): read
+                    # it whole again.
+                    self._load_explicit(path, warnings)
+            except (OSError, ValueError) as exc:
+                # Gone or unreadable for a moment: keep what was read before
+                # and try again at the next poll.
+                warnings.append(
+                    f"Could not read {_disp(path)} again: {_disp(exc)}; "
+                    "showing what was read before."
+                )
         source = self._explicit
         if isinstance(source, _EnvelopeSnapshot):
             groups: dict[str, _Group] = {}
@@ -1391,7 +1442,9 @@ class _SourceReader:
 
     def _spool_root(self, spool_mod: Any, warnings: list[str]) -> Path | None:
         try:
-            return Path(spool_mod._spool_root(self.cfg))
+            if str(getattr(self.cfg, "spool_dir", "") or "").strip():
+                return Path(spool_mod._spool_root(self.cfg))
+            return _default_spool_root()
         except (RuntimeError, KeyError, OSError, ValueError) as exc:
             warnings.append(f"Skipped spool directory: {_disp(exc)}")
             return None
@@ -1464,6 +1517,10 @@ class _SourceReader:
                     f"Could not read the transcript for session {_disp(session)}: {_disp(exc)}"
                 )
                 rows, baseline = [], None
+                # The cursor still counts how often the transcript started
+                # over: report that, not 0.
+                cursor = self._cursors.get(str(info.transcript))
+                epoch = cursor.epoch if cursor is not None else 0
             if rows:
                 if live_group is not None or info.dry_run is False:
                     warnings.append(
@@ -1485,6 +1542,8 @@ class _SourceReader:
         else:
             self._activate(None)
         if live_group is not None and live_newer:
+            # Shown instead of the transcript: drop its steps from memory.
+            self._activate(None)
             return self._spool_selection(session, "spool", live_group, warnings, known)
         if dry_group is not None:
             # These rows are stale (fresh ones were returned above) and no live
