@@ -88,7 +88,7 @@ ORDER BY sum_total_tokens DESC;
 -- (across unindexed calls and invocation boundaries) or by same-invocation
 -- `step_index`/`call_index` for legacy rows without `fallback_event_id` -- so late
 -- flushes and failed calls are not double-weighted. Same-timestamp `event_id`
--- duplicates prefer populated `latency_ms` and `fallback_event_id` (deploy
+-- duplicates prefer a populated `latency_ms.total_ms` and `fallback_event_id` (deploy
 -- `v_antigravity_events_dedup` for full token/model/latency deterministic tie-breaking).
 WITH llm_latency_event_id_deduped_cte AS (
   SELECT
@@ -122,7 +122,7 @@ WITH llm_latency_event_id_deduped_cte AS (
       PARTITION BY event_id
       ORDER BY
         timestamp ASC,
-        CASE WHEN latency_ms IS NOT NULL THEN 0 ELSE 1 END ASC,
+        CASE WHEN SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL THEN 0 ELSE 1 END ASC,
         CASE WHEN NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') IS NOT NULL THEN 0 ELSE 1 END ASC
     ) = 1
 ),

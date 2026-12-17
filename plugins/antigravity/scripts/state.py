@@ -4509,6 +4509,7 @@ def _build_replay_checkpoint(
       and not turn_had_tx_planner
       and turn_emitted_tx_count == 0
       and not turn_transcript_rotated
+      and turn_execution_num is None
       and not last_stopped_turn
       and reply_bytes == 0
       and not replay_reply_text

@@ -43188,7 +43188,7 @@ class TestLlmResponseLatency(unittest.TestCase):
     llm_leg = [r for r in r_leg if r["event_type"] == "LLM_RESPONSE"][0]
     self.assertIsNone(llm_leg["latency_ms"])
 
-  def test_clock_skew_backwards_clock_clamps_to_zero(self) -> None:
+  def test_clock_skew_backwards_clock_records_no_latency(self) -> None:
     tx = self.root / "skew.jsonl"
     cid = "conv-lat-skew"
     self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Skew"})
@@ -43196,7 +43196,220 @@ class TestLlmResponseLatency(unittest.TestCase):
     self._append_step(tx, {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Backwards"})
     rows = self._fire("PostInvocation", cid, tx, now_ms=4_700, invocationNum=0, modelOutput="Backwards")
     llm = [r for r in rows if r["event_type"] == "LLM_RESPONSE"][0]
-    self.assertEqual(json.loads(str(llm["latency_ms"])), {"total_ms": 0})
+    self.assertIsNone(llm["latency_ms"])
+
+  def test_backward_or_stale_call_start_never_fabricates_latency(self) -> None:
+    """A start after the Post or older than the 1h cap leaves the call untimed."""
+    timed_step = {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "duration_ms": 1234, "content": "Timed"}
+
+    def _llm_latencies(rows: list[dict[str, object]]) -> list[object]:
+      return [
+          None if r["latency_ms"] is None else json.loads(str(r["latency_ms"]))
+          for r in rows
+          if r["event_type"] == "LLM_RESPONSE"
+      ]
+
+    def _run(name: str, *, indexed: bool, pre_ms: int, post_ms: int, flush_before_post: bool) -> tuple[list[object], list[object], dict[str, object], dict[str, object]]:
+      tx = self.root / f"{name}.jsonl"
+      cid = f"conv-lat-{name}"
+      kw: dict[str, object] = {"invocationNum": 0} if indexed else {}
+      self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Go"})
+      self._fire("PreInvocation", cid, tx, now_ms=pre_ms, lastUserInput="Go", modelName="gemini-2.5-pro", **kw)
+      if flush_before_post:
+        self._append_step(tx, timed_step)
+      post = self._fire("PostInvocation", cid, tx, now_ms=post_ms, modelName="gemini-2.5-pro", modelOutput="Timed", **kw)
+      st_post = self._state_doc(cid)
+      if not flush_before_post:
+        self._append_step(tx, timed_step)
+      stop = self._fire("Stop", cid, tx, now_ms=post_ms + 100, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+      return _llm_latencies(post), _llm_latencies(stop), st_post, self._state_doc(cid)
+
+    for indexed in (True, False):
+      key = "0" if indexed else "_"
+      for label, pre_ms, post_ms in (
+          ("backward", 10_000, 9_000),
+          ("stale", 1_000, 1_000 + 3_600_001),
+      ):
+        for flush_before_post in (True, False):
+          name = f"{label}-{'idx' if indexed else 'unidx'}-{'flushed' if flush_before_post else 'late'}"
+          with self.subTest(case=name):
+            post, stop, st_post, st_stop = _run(name, indexed=indexed, pre_ms=pre_ms, post_ms=post_ms, flush_before_post=flush_before_post)
+            # Live rows never fall back to transcript duration_ms, so the
+            # call stays untimed rather than reporting 0 or 1234.
+            self.assertEqual(post, [None])
+            self.assertEqual(stop, [] if flush_before_post else [None])
+            self.assertNotIn(key, st_post["llm_call_start_ms"])
+            self.assertNotIn(key, st_post["llm_call_latencies"])
+            self.assertTrue(all(fb.get("lat") is None for fb in st_post["llm_fallback_latencies"]))
+            # It is still a new call: once its step is drained, neither the
+            # Post nor the stopped turn is left marked undrained.
+            if flush_before_post:
+              self.assertIs(st_post["turn_post_undrained"], False)
+            self.assertIsNot(st_stop["last_stopped_turn"].get("up"), True)
+
+    with self.subTest(case="age-cap-is-inclusive"):
+      post, _, _, _ = _run("age-cap-idx", indexed=True, pre_ms=1_000, post_ms=1_000 + 3_600_000, flush_before_post=True)
+      self.assertEqual(post, [{"total_ms": 3_600_000}])
+    with self.subTest(case="same-millisecond"):
+      post, _, _, _ = _run("same-ms-idx", indexed=True, pre_ms=5_000, post_ms=5_000, flush_before_post=True)
+      self.assertEqual(post, [{"total_ms": 0}])
+    with self.subTest(case="static-import-keeps-transcript-duration"):
+      cfg = config.ResolvedConfig(enabled=True, agy_project="lat-import", gcp_project="gcp-lat", dataset="agent_analytics", user_id="devuser")
+      steps = [{"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Go"}, dict(timed_step)]
+      rows = transcript.steps_to_rows(steps, cfg, "conv-lat-import-timed", writer_mode="import")
+      self.assertEqual(_llm_latencies(rows), [{"total_ms": 1234}])
+
+  def test_retried_call_with_backward_clock_never_reuses_earlier_attempt_latency(self) -> None:
+    """A retried call whose start is after its Post must not inherit attempt 1's latency."""
+    for out, flush_retry_before_post in (("", True), ("Same", False)):
+      name = f"c1-retry-{'empty' if not out else 'text'}"
+      with self.subTest(case=name):
+        tx = self.root / f"{name}.jsonl"
+        cid = f"conv-lat-{name}"
+        self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Go"})
+        self._fire("PreInvocation", cid, tx, now_ms=1_000, invocationNum=0, lastUserInput="Go", modelName="gemini-2.5-pro")
+        self._append_step(tx, {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "Plan"})
+        self._fire("PostInvocation", cid, tx, now_ms=1_200, invocationNum=0, modelName="gemini-2.5-pro", modelOutput="Plan")
+        # Attempt 1 of call 1 is measured (300ms) but its step is not flushed yet.
+        self._fire("PreInvocation", cid, tx, now_ms=2_000, invocationNum=1, modelName="gemini-2.5-pro")
+        self._fire("PostInvocation", cid, tx, now_ms=2_300, invocationNum=1, modelName="gemini-2.5-pro", modelOutput=out)
+        self.assertEqual(self._state_doc(cid)["llm_call_latencies"].get("1"), 300)
+        # Attempt 2 starts after its own Post (the clock stepped backward).
+        self._fire("PreInvocation", cid, tx, now_ms=2_500, invocationNum=1, modelName="gemini-2.5-pro")
+        if flush_retry_before_post:
+          self._append_step(tx, {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": out})
+        retry = self._fire("PostInvocation", cid, tx, now_ms=2_400, invocationNum=1, modelName="gemini-2.5-pro", modelOutput=out)
+        llms = [r for r in retry if r["event_type"] == "LLM_RESPONSE"]
+        self.assertEqual(len(llms), 1)
+        self.assertIsNone(llms[0]["latency_ms"])
+        self.assertEqual(json.loads(str(llms[0]["attributes"])).get("source"), "MODEL" if flush_retry_before_post else "hook")
+        self.assertNotIn("1", self._state_doc(cid)["llm_call_latencies"])
+        if not flush_retry_before_post:
+          # One flushed step cannot say which attempt produced it, and the
+          # untimed attempt has no latency, so it never gets attempt 1's 300ms.
+          self._append_step(tx, {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": out})
+          stop = self._fire("Stop", cid, tx, now_ms=2_700, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+          self.assertEqual([r["latency_ms"] for r in stop if r["event_type"] == "LLM_RESPONSE"], [None])
+
+  def test_untimed_new_call_is_accounted_like_a_timed_one(self) -> None:
+    """A call whose start is after its Post is still a new call, just untimed."""
+
+    def _lats(rows: list[dict[str, object]]) -> list[object]:
+      return [None if r["latency_ms"] is None else json.loads(str(r["latency_ms"])) for r in rows if r["event_type"] == "LLM_RESPONSE"]
+
+    def _planner(idx: int, content: str, **extra: object) -> dict[str, object]:
+      return {"step_index": idx, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": content, **extra}
+
+    # The valid twin times call 2 at 100ms; the backward clock leaves it
+    # untimed and must not cost call 1 its 300ms.
+    for clock, post2_ms, second in (("backward", 1_900, None), ("valid", 2_100, {"total_ms": 100})):
+      for shape in ("unidx-both", "unidx-staggered", "idx-both"):
+        with self.subTest(clock=clock, shape=shape):
+          tx = self.root / f"untimed-{shape}-{clock}.jsonl"
+          cid = f"conv-lat-untimed-{shape}-{clock}"
+          kw: dict[str, object] = {"invocationNum": 1} if shape == "idx-both" else {}
+          step_kw: dict[str, object] = {"call_index": 1} if shape == "idx-both" else {}
+          self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Go"})
+          self._fire("PreInvocation", cid, tx, now_ms=1_000, lastUserInput="Go", modelName="gemini-2.5-pro", **kw)
+          first = self._fire("PostInvocation", cid, tx, now_ms=1_300, modelName="gemini-2.5-pro", modelOutput="OK", **kw)
+          self._fire("PreInvocation", cid, tx, now_ms=2_000, modelName="gemini-2.5-pro", **kw)
+          later = self._fire("PostInvocation", cid, tx, now_ms=post2_ms, modelName="gemini-2.5-pro", modelOutput="OK", **kw)
+          self._append_step(tx, _planner(1, "OK", **step_kw))
+          if shape == "unidx-staggered":
+            # One flushed "OK" step cannot say which call it belongs to.
+            self._append_step(tx, {"step_index": 2, "type": "VIEW_FILE", "status": "DONE", "content": "x"})
+            rows = self._fire("PostToolUse", cid, tx, now_ms=2_600, stepIdx=2, toolCall={"name": "read_file", "id": "tc-st", "args": {}})
+            self.assertEqual(_lats(rows), [None])
+          else:
+            self._append_step(tx, _planner(2, "OK", **step_kw))
+            rows = self._fire("Stop", cid, tx, now_ms=2_700, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+            self.assertEqual(_lats(rows), [{"total_ms": 300}, second])
+          if shape.startswith("unidx"):
+            # Unindexed calls are told apart by their own event ids.
+            eids = [r["event_id"] for r in first + later if r["event_type"] == "LLM_RESPONSE"]
+            self.assertEqual(len(set(eids)), 2)
+
+  def test_untimed_retry_after_unflushed_attempt_drains_its_turn(self) -> None:
+    """An untimed retry whose step flushed drains the turn and retires attempt 1."""
+    for name, call in (("same-invocation", 1), ("new-invocation", 0)):
+      with self.subTest(case=name):
+        tx = self.root / f"untimed-retry-{name}.jsonl"
+        cid = f"conv-lat-untimed-retry-{name}"
+        self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Go"})
+        self._fire("PreInvocation", cid, tx, now_ms=1_000 if call else 2_000, invocationNum=0, lastUserInput="Go", modelName="gemini-2.5-pro")
+        if call:
+          self._append_step(tx, {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "Plan"})
+          self._fire("PostInvocation", cid, tx, now_ms=1_200, invocationNum=0, modelName="gemini-2.5-pro", modelOutput="Plan")
+          self._fire("PreInvocation", cid, tx, now_ms=2_000, invocationNum=1, modelName="gemini-2.5-pro")
+        # Attempt 1 is measured (300ms) but its step never flushes.
+        self._fire("PostInvocation", cid, tx, now_ms=2_300, invocationNum=call, modelName="gemini-2.5-pro", modelOutput="Alpha")
+        # Attempt 2 starts after its own Post (the clock stepped backward).
+        self._fire("PreInvocation", cid, tx, now_ms=2_500, invocationNum=call, modelName="gemini-2.5-pro")
+        self._append_step(tx, {"step_index": call + 1, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "BravoZ"})
+        retry = self._fire("PostInvocation", cid, tx, now_ms=2_400, invocationNum=call, modelName="gemini-2.5-pro", modelOutput="BravoZ")
+        self.assertEqual([r["latency_ms"] for r in retry if r["event_type"] == "LLM_RESPONSE"], [None])
+        st_retry = self._state_doc(cid)
+        self.assertIs(st_retry["turn_post_undrained"], False)
+        if call:
+          # The flushed retry supersedes attempt 1 of the same call.
+          self.assertEqual(st_retry["llm_fallback_latencies"], [])
+        self._fire("Stop", cid, tx, now_ms=3_000, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        self.assertIsNot(self._state_doc(cid)["last_stopped_turn"].get("up"), True)
+
+  def test_untimed_retry_on_another_model_keeps_earlier_step_timed(self) -> None:
+    """An untimed retry keeps an earlier attempt's flushed step timed."""
+    for clock, post2_ms, second in (("backward", 2_400, None), ("valid", 2_600, {"total_ms": 100})):
+      with self.subTest(clock=clock):
+        tx = self.root / f"untimed-model-switch-{clock}.jsonl"
+        cid = f"conv-lat-untimed-model-switch-{clock}"
+        self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Go"})
+        self._fire("PreInvocation", cid, tx, now_ms=1_000, invocationNum=0, lastUserInput="Go", modelName="gemini-2.5-pro")
+        self._append_step(tx, {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "Plan"})
+        self._fire("PostInvocation", cid, tx, now_ms=1_200, invocationNum=0, modelName="gemini-2.5-pro", modelOutput="Plan")
+        # Attempt 1 of call 1 runs on another model and is timed (300ms).
+        self._fire("PreInvocation", cid, tx, now_ms=2_000, invocationNum=1, modelName="other-model")
+        self._fire("PostInvocation", cid, tx, now_ms=2_300, invocationNum=1, modelName="other-model", modelOutput="Same")
+        # Attempt 2 returns the same text on the main model. Both steps flush
+        # before its Post, so attempt 1's step contradicts that Post's model.
+        self._fire("PreInvocation", cid, tx, now_ms=2_500, invocationNum=1, modelName="gemini-2.5-pro")
+        for idx, model in ((2, "other-model"), (3, "gemini-2.5-pro")):
+          self._append_step(tx, {"step_index": idx, "type": "PLANNER_RESPONSE", "status": "DONE", "model": model, "content": "Same", "call_index": 1})
+        retry = self._fire("PostInvocation", cid, tx, now_ms=post2_ms, invocationNum=1, modelName="gemini-2.5-pro", modelOutput="Same")
+        lats = [None if r["latency_ms"] is None else json.loads(str(r["latency_ms"])) for r in retry if r["event_type"] == "LLM_RESPONSE"]
+        self.assertEqual(lats, [{"total_ms": 300}, second])
+        st_retry = self._state_doc(cid)
+        self.assertIs(st_retry["turn_post_undrained"], False)
+        self.assertEqual(st_retry["llm_fallback_latencies"], [])
+        self._fire("Stop", cid, tx, now_ms=3_000, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        self.assertIsNot(self._state_doc(cid)["last_stopped_turn"].get("up"), True)
+
+  def test_post_with_undrained_output_marks_stopped_turn_undrained(self) -> None:
+    """A Post whose output has no drained transcript step keeps the stopped turn undrained."""
+    tx = self.root / "undrained.jsonl"
+    cid = "conv-lat-undrained"
+    tool_call = {"name": "read_file", "id": "tc-1", "args": {}}
+    self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Go"})
+    # PreInvocation is lost, and a PostToolUse drains the only planner step
+    # before the call's PostInvocation reports a different output.
+    self._append_step(tx, {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "Reading the file.", "tool_calls": [{"name": "read_file", "args": {"path": "a.py"}}]})
+    self._fire("PreToolUse", cid, tx, now_ms=10_100, stepIdx=2, toolCall=tool_call)
+    self._append_step(tx, {"step_index": 2, "type": "VIEW_FILE", "status": "DONE", "content": "ok"})
+    self._fire("PostToolUse", cid, tx, now_ms=10_200, stepIdx=2, toolCall=tool_call)
+    post = self._fire("PostInvocation", cid, tx, now_ms=10_300, invocationNum=0, modelName="gemini-2.5-pro", modelOutput="Done.")
+    self.assertEqual([r for r in post if r["event_type"] == "LLM_RESPONSE"], [])
+    st = self._state_doc(cid)
+    # No pending call or fallback records the undrained output; only the latch does.
+    self.assertIs(st["turn_post_undrained"], True)
+    self.assertEqual(st["pending_llm_call_indices"], [])
+    self.assertEqual(st["pending_unindexed_empty_calls"], 0)
+    self.assertEqual(st["llm_fallback_latencies"], [])
+
+    self._fire("Stop", cid, tx, now_ms=10_400, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    self.assertIs(self._state_doc(cid)["last_stopped_turn"]["up"], True)
+
+    self._append_step(tx, {"step_index": 3, "type": "USER_INPUT", "status": "DONE", "content": "Next"})
+    self._fire("PreInvocation", cid, tx, now_ms=20_000, invocationNum=0, lastUserInput="Next", modelName="gemini-2.5-pro")
+    self.assertIs(self._state_doc(cid)["prior_turn_clean_drain"], False)
 
   def test_post_invocation_retry_and_delayed_prior_retry_preserve_latency(self) -> None:
     tx = self.root / "retry.jsonl"
@@ -43307,6 +43520,51 @@ class TestLlmResponseLatency(unittest.TestCase):
     restored = state._read_replay_file(ckpt_path, "conv-lat-ckpt")
     self.assertEqual(restored["llm_call_start_ms"]["79"], 1_079)
     self.assertEqual(restored["llm_call_latencies"]["79"], 179)
+
+  def test_replay_checkpoint_keeps_turn_only_execution_num(self) -> None:
+    """A checkpoint whose only turn state is turn_execution_num is still written."""
+    for raw in (None, True, -1):
+      with self.subTest(turn_execution_num=raw):
+        self.assertIsNone(state._build_replay_checkpoint({"turn_execution_num": raw}))
+    self.assertIsNone(state._build_replay_checkpoint({}))
+    self.assertIsNone(state._build_replay_checkpoint(state._default_state("conv-lat-exec-num")))
+    for num in (0, 5):
+      with self.subTest(turn_execution_num=num):
+        ckpt = state._build_replay_checkpoint({"turn_execution_num": num})
+        self.assertIsNotNone(ckpt)
+        assert ckpt is not None
+        self.assertEqual(ckpt["turn_execution_num"], num)
+
+    raw_st = state._default_state("conv-lat-exec-num")
+    raw_st["turn_execution_num"] = 7
+    ckpt = state._build_replay_checkpoint(raw_st)
+    self.assertIsNotNone(ckpt)
+    assert ckpt is not None
+    ckpt_path = self.root / "replay-exec-num.json"
+    ckpt_path.write_text(json.dumps(ckpt) + "\n", encoding="utf-8")
+    restored = state._read_replay_file(ckpt_path, "conv-lat-exec-num")
+    self.assertEqual(restored["turn_execution_num"], 7)
+
+  def test_fallback_inv_filters_normalize_inv_id_before_blank_check(self) -> None:
+    """Blank or padded inv ids are normalized before the fallback filters run."""
+    fallbacks = [{"i": "", "c": 0, "lat": 10}, {"i": "conv-fb:inv-1", "c": 0, "lat": 20}, {"i": "conv-fb:inv-2", "c": 0, "lat": 30}]
+    for blank in ("", "   ", "\t\n"):
+      with self.subTest(op="drop", inv_id=blank):
+        got = [dict(fb) for fb in fallbacks]
+        hook_entrypoint._drop_fallbacks_for_inv(got, blank)
+        self.assertEqual(got, fallbacks)
+      with self.subTest(op="keep", inv_id=blank):
+        got = [dict(fb) for fb in fallbacks]
+        hook_entrypoint._keep_fallbacks_for_inv(got, blank)
+        self.assertEqual(got, [])
+    with self.subTest(op="drop", inv_id=" conv-fb:inv-1 "):
+      got = [dict(fb) for fb in fallbacks]
+      hook_entrypoint._drop_fallbacks_for_inv(got, " conv-fb:inv-1 ")
+      self.assertEqual(got, [fallbacks[0], fallbacks[2]])
+    with self.subTest(op="keep", inv_id=" conv-fb:inv-1 "):
+      got = [dict(fb) for fb in fallbacks]
+      hook_entrypoint._keep_fallbacks_for_inv(got, " conv-fb:inv-1 ")
+      self.assertEqual(got, [fallbacks[1]])
 
   def test_static_import_explicit_timestamps_and_missing_timestamps(self) -> None:
     cfg = config.ResolvedConfig(

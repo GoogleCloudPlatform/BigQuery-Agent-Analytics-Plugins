@@ -10338,6 +10338,50 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     ]
     self.assertEqual(self._eval_verbatim_query3(tb_key2_rows), [777])
 
+  def test_sample_query_3_tiebreak_prefers_populated_total_ms(self) -> None:
+    """Same-timestamp event_id duplicates prefer a latency_ms carrying total_ms."""
+    cfg_tb = config.ResolvedConfig(
+        enabled=True,
+        agy_project="sql-lat-proj",
+        gcp_project="gcp-sql",
+        dataset="agent_analytics",
+        user_id="dev",
+    )
+
+    def _dup_row(
+        latency_ms: dict[str, int] | None, *, with_fallback_event_id: bool
+    ) -> dict[str, object]:
+      attrs: dict[str, object] = {"source": "transcript", "step_type": "PLANNER_RESPONSE", "step_index": 1, "model": "gemini-2.5-pro"}
+      if with_fallback_event_id:
+        attrs["fallback_event_id"] = "22222222222222222222222222222222"
+      return schema.make_row(
+          event_type="LLM_RESPONSE",
+          span_id="0" * 15 + "4",
+          timestamp="2026-12-03T10:20:00Z",
+          content={"content": "Total wins"},
+          attributes=attrs,
+          latency_ms=latency_ms,
+          status="OK",
+          event_id="fedcba9876543210fedcba9876543210",
+          session_id="conv-q3-total",
+          invocation_id="conv-q3-total:inv-1",
+          trace_id="0" * 32,
+          parent_span_id="0" * 16,
+          cfg=cfg_tb,
+      )
+
+    # The untimed twins carry fallback_event_id, so a tie-breaker that only
+    # checks `latency_ms IS NOT NULL` would rank them first on the next key.
+    timed = _dup_row({"total_ms": 250}, with_fallback_event_id=False)
+    ttft_only = _dup_row({"ttft_ms": 10}, with_fallback_event_id=True)
+    empty_object = _dup_row(None, with_fallback_event_id=True)
+    empty_object["latency_ms"] = "{}"
+    for name, untimed in (("ttft_only", ttft_only), ("empty_object", empty_object)):
+      for order, rows in (("untimed_first", [untimed, timed]), ("timed_first", [timed, untimed])):
+        with self.subTest(untimed=name, order=order):
+          self.assertIsNotNone(untimed["latency_ms"])
+          self.assertEqual(self._eval_verbatim_query3(rows), [250])
+
   def _eval_verbatim_query3(self, rows: list[dict[str, object]]) -> list[int | None]:
     sample_sql = (_PLUGIN_ROOT / "sql" / "sample_queries.sql").read_text(
         encoding="utf-8"
@@ -10564,6 +10608,36 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
       fire("Stop", 2_500, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
 
     self.assertEqual(_eval_verbatim_query3(_run_scenario("distinct_ident", _distinct_ident)), [400, 400])
+
+    # 7. A second call whose start is after its Post stays untimed and keeps
+    #    its own event, so call 1 keeps its 300ms -> [None, 300]
+    def _untimed_unidx(append, fire) -> None:
+      append({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q"})
+      fire("PreInvocation", 1_000, lastUserInput="Q", modelName="gemini-2.5-pro")
+      fire("PostInvocation", 1_300, modelName="gemini-2.5-pro", modelOutput="OK")
+      fire("PreInvocation", 2_000, modelName="gemini-2.5-pro")
+      fire("PostInvocation", 1_900, modelName="gemini-2.5-pro", modelOutput="OK")
+      append({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "OK"})
+      append({"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "OK"})
+      fire("Stop", 2_700, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    self.assertEqual(_eval_verbatim_query3(_run_scenario("untimed_unidx", _untimed_unidx)), [None, 300])
+
+    # 8. An untimed retry of call 1 never brings back attempt 1's 300ms once
+    #    its one step flushes -> [None, 200]
+    def _untimed_retry_idx(append, fire) -> None:
+      append({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q"})
+      fire("PreInvocation", 1_000, invocationNum=0, lastUserInput="Q", modelName="gemini-2.5-pro")
+      append({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "Plan"})
+      fire("PostInvocation", 1_200, invocationNum=0, modelName="gemini-2.5-pro", modelOutput="Plan")
+      fire("PreInvocation", 2_000, invocationNum=1, modelName="gemini-2.5-pro")
+      fire("PostInvocation", 2_300, invocationNum=1, modelName="gemini-2.5-pro", modelOutput="Same")
+      fire("PreInvocation", 2_500, invocationNum=1, modelName="gemini-2.5-pro")
+      fire("PostInvocation", 2_400, invocationNum=1, modelName="gemini-2.5-pro", modelOutput="Same")
+      append({"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "Same"})
+      fire("Stop", 2_700, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    self.assertEqual(_eval_verbatim_query3(_run_scenario("untimed_retry_idx", _untimed_retry_idx)), [None, 200])
 
   def test_dedup_view_fallback_event_id_parity_and_legacy_guard(self) -> None:
     """v_antigravity_events_dedup and Sample Query 3 agree across unindexed, cross-invocation, error, ERROR_MESSAGE, explicit-CTE guard, and legacy-guard cases."""

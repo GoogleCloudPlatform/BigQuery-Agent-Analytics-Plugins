@@ -65,6 +65,34 @@ def _normalize_model_tag(value: str) -> str:
   return smod.normalize_model_tag(value)
 
 
+def _drop_fallbacks_for_inv(
+    fallbacks: list[dict[str, Any]], inv_id: str
+) -> None:
+  """Drops, in place, the hook fallback latencies recorded for `inv_id`.
+
+  The id is normalized before the emptiness check, so a blank id is a no-op
+  instead of matching records keyed by the empty string.
+  """
+  norm_id = _normalize_inv_id(inv_id)
+  if norm_id:
+    fallbacks[:] = [fb for fb in fallbacks if fb.get("i") != norm_id]
+
+
+def _keep_fallbacks_for_inv(
+    fallbacks: list[dict[str, Any]], inv_id: str
+) -> None:
+  """Keeps, in place, only the hook fallback latencies recorded for `inv_id`.
+
+  The id is normalized before the emptiness check, so a blank id clears every
+  record instead of keeping the ones keyed by the empty string.
+  """
+  norm_id = _normalize_inv_id(inv_id)
+  if norm_id:
+    fallbacks[:] = [fb for fb in fallbacks if fb.get("i") == norm_id]
+  else:
+    fallbacks.clear()
+
+
 _ERROR_TERMINATION_REASONS = frozenset({
     "ERROR",
     "FAILED",
@@ -4077,11 +4105,7 @@ def handle_hook(
       rows.extend(prior_rows)
       if emitted_meta_out is not None and prior_meta:
         emitted_meta_out.extend(prior_meta)
-      if p_inv:
-        norm_p_inv = _norm_fb_inv(p_inv)
-        llm_fallback_latencies[:] = [
-            fb for fb in llm_fallback_latencies if fb.get("i") != norm_p_inv
-        ]
+      _drop_fallbacks_for_inv(llm_fallback_latencies, p_inv)
       max_step = 0
       for s in prior_steps:
         s_idx = state_mod._sanitize_step_index(s.get("step_index"))
@@ -4157,13 +4181,16 @@ def handle_hook(
       st["prior_turn_clean_drain"] = False
 
     def _prune_fallback_latencies_for_rotation(cur_inv_id: str) -> None:
-      if cur_inv_id:
-        norm_id = _norm_fb_inv(cur_inv_id)
-        llm_fallback_latencies[:] = [
-            fb for fb in llm_fallback_latencies if fb.get("i") == norm_id
-        ]
-      else:
-        llm_fallback_latencies.clear()
+      _keep_fallbacks_for_inv(llm_fallback_latencies, cur_inv_id)
+
+    def _is_valid_call_start(start: Any) -> bool:
+      """True for a call start that is not after now and at most 1h old."""
+      return (
+          isinstance(start, int)
+          and not isinstance(start, bool)
+          and 0 < start <= now_ms
+          and (now_ms - start) <= _MAX_LLM_CALL_START_AGE_MS
+      )
 
     def _record_llm_call_start(call_num: int | None) -> None:
       st["unindexed_post_latched"] = False
@@ -4173,13 +4200,7 @@ def handle_hook(
       key = str(call_num) if call_num is not None else "_"
       if call_num is None:
         llm_call_latencies.pop("_", None)
-      existing = llm_call_start_ms.get(key)
-      if (
-          isinstance(existing, int)
-          and not isinstance(existing, bool)
-          and 0 < existing <= now_ms
-          and (now_ms - existing) <= _MAX_LLM_CALL_START_AGE_MS
-      ):
+      if _is_valid_call_start(llm_call_start_ms.get(key)):
         return
       llm_call_start_ms[key] = now_ms
 
@@ -4497,7 +4518,8 @@ def handle_hook(
         strict_call_assignment: bool = True,
         explicit_call_num: int | None = None,
         is_post_invocation: bool = False,
-        was_new_measurement: bool = False,
+        was_new_call: bool = False,
+        cur_call_untimed: bool = False,
         model_output: str = "",
         model_thinking: str = "",
         model_name: str = "",
@@ -4559,7 +4581,7 @@ def handle_hook(
                 seen_cur_turn_user
                 or (
                     is_post_invocation
-                    and not was_new_measurement
+                    and not was_new_call
                     and bool(turn_uh)
                     and u_hash != turn_uh
                 )
@@ -4854,11 +4876,17 @@ def handle_hook(
           if isinstance(base_latencies, Mapping)
           else None
       )
+      # A new call whose start was unusable still owns the current Post's
+      # latency slot, like a timed call; the slot just resolves to None.
+      untimed_post = bool(
+          is_post_invocation and was_new_call and cur_call_untimed
+      )
+      untimed_call = explicit_call_num if untimed_post else None
       has_valid_unidx = (
           isinstance(base_unidx, int)
           and not isinstance(base_unidx, bool)
           and 0 <= base_unidx <= _MAX_INT64
-      )
+      ) or (untimed_post and explicit_call_num is None)
       rem_unidx_empty = (
           state_mod._sanitize_pending_unindexed_empty_calls(
               st.get("pending_unindexed_empty_calls")
@@ -4887,6 +4915,8 @@ def handle_hook(
               k_int = int(k_raw)
               if k_int not in covered_idx:
                 other_idx.add(k_int)
+        if untimed_call is not None and untimed_call not in covered_idx:
+          other_idx.add(untimed_call)
         if is_cur_turn_inv:
           for p_c in pending_llm_call_indices:
             if p_c not in covered_idx:
@@ -4905,7 +4935,7 @@ def handle_hook(
           claimants += rem_unidx_empty
           if (
               not exclude_current_post
-              and was_new_measurement
+              and was_new_call
               and has_valid_unidx
               and not has_post_text
           ):
@@ -5025,6 +5055,8 @@ def handle_hook(
               effective[pos_key] = None
               if isinstance(base_latencies, dict):
                 base_latencies.pop(str(step_call_idx), None)
+              if step_call_idx == untimed_call:
+                untimed_call = None
               continue
             cs_key = (step_call_idx, sig_key_cur)
             rem_for_sig = remaining_count_for_call_sig.get(cs_key, 1)
@@ -5042,10 +5074,10 @@ def handle_hook(
                 isinstance(c_lat, int)
                 and not isinstance(c_lat, bool)
                 and 0 <= c_lat <= _MAX_INT64
-            )
+            ) or step_call_idx == untimed_call
             last_consumes_fresh_post = bool(
                 is_post_invocation
-                and was_new_measurement
+                and was_new_call
                 and applies_to_cur_post
                 and has_valid_c_lat
             )
@@ -5105,7 +5137,7 @@ def handle_hook(
                   step_pos != last_unemitted_pos
                   and is_post_invocation
                   and (
-                      (was_new_measurement and has_valid_unidx)
+                      (was_new_call and has_valid_unidx)
                       or has_post_text
                   )
                   and sig_key_cur == last_unidx_sig
@@ -5160,6 +5192,8 @@ def handle_hook(
             effective[pos_key] = None
             if isinstance(base_latencies, dict):
               base_latencies.pop(str(step_call_idx), None)
+            if step_call_idx == untimed_call:
+              untimed_call = None
             continue
           cs_key = (step_call_idx, sig_key_cur)
           rem_for_sig = remaining_count_for_call_sig.get(cs_key, 1)
@@ -5177,10 +5211,10 @@ def handle_hook(
               isinstance(c_lat, int)
               and not isinstance(c_lat, bool)
               and 0 <= c_lat <= _MAX_INT64
-          )
+          ) or step_call_idx == untimed_call
           last_consumes_fresh_post = bool(
               is_post_invocation
-              and was_new_measurement
+              and was_new_call
               and applies_to_cur_post
               and has_valid_c_lat
           )
@@ -5236,7 +5270,7 @@ def handle_hook(
             continue
           if (
               is_post_invocation
-              and not was_new_measurement
+              and not was_new_call
               and applies_to_cur_post
           ):
             fb_matched_r, fb_lat_r, fb_eid_r = _pop_matching_fallback_latency(
@@ -5290,6 +5324,8 @@ def handle_hook(
             effective[pos_key] = c_lat
             if isinstance(base_latencies, dict):
               base_latencies.pop(c_key, None)
+            if step_call_idx == untimed_call:
+              untimed_call = None
             if last_consumes_fresh_post:
               llm_fallback_latencies[:] = [
                   fb
@@ -5341,7 +5377,7 @@ def handle_hook(
             if (
                 step_pos != last_unemitted_pos
                 and is_post_invocation
-                and was_new_measurement
+                and was_new_call
                 and has_valid_unidx
                 and sig_key_cur
                 and sig_key_cur == last_unidx_sig
@@ -5372,7 +5408,7 @@ def handle_hook(
             ambiguous_unidx_sigs.add(sig_key_cur)
             for d_idx in sorted(matched_idxs_u, reverse=True):
               llm_fallback_latencies.pop(d_idx)
-            if not (is_post_invocation and was_new_measurement):
+            if not (is_post_invocation and was_new_call):
               if isinstance(base_latencies, dict):
                 base_latencies.pop("_", None)
               has_valid_unidx = False
@@ -5385,7 +5421,7 @@ def handle_hook(
           effective[pos_key] = fb_lat_u
           _set_fb_eid(pos_key, fb_eid_u)
           if is_post_invocation:
-            if not was_new_measurement and fb_lat_u is not None:
+            if not was_new_call and fb_lat_u is not None:
               matched_current_post = True
               if isinstance(base_latencies, dict):
                 base_latencies.pop("_", None)
@@ -5419,7 +5455,7 @@ def handle_hook(
         if step_pos == last_unemitted_pos and has_valid_unidx:
           if is_post_invocation:
             allow_post_unidx = (
-                was_new_measurement
+                was_new_call
                 and has_post_text
                 and (
                     not step_is_empty
@@ -10995,7 +11031,7 @@ def handle_hook(
           prior_emitted_planner_call_indices_post = set()
           st["turn_had_post_inv"] = True
         post_call_latency_ms: int | None = None
-        post_was_new_measurement = False
+        post_was_new_call = False
         was_unidx_post_latched = bool(st.get("unindexed_post_latched", False))
         was_tool_since_last_post = bool(st.get("tool_since_last_post", False))
         st["tool_since_last_post"] = False
@@ -11042,14 +11078,16 @@ def handle_hook(
         if eff_call_idx is not None:
           call_lat_key = str(eff_call_idx)
           call_start_ms = llm_call_start_ms.pop(call_lat_key, None)
-          if (
-              isinstance(call_start_ms, int)
-              and not isinstance(call_start_ms, bool)
-              and call_start_ms > 0
-          ):
-            post_call_latency_ms = min(max(0, now_ms - call_start_ms), _MAX_INT64)
+          # Any recorded start means a PreInvocation began a new call, even
+          # when that start cannot time it.
+          post_was_new_call = call_start_ms is not None
+          if _is_valid_call_start(call_start_ms):
+            post_call_latency_ms = now_ms - call_start_ms
             llm_call_latencies[call_lat_key] = post_call_latency_ms
-            post_was_new_measurement = True
+          elif post_was_new_call:
+            # The clock stepped backward or the start is stale: leave this call
+            # untimed rather than report 0 or an earlier attempt's latency.
+            llm_call_latencies.pop(call_lat_key, None)
           elif was_tool_since_last_post or has_same_turn_other_fb:
             llm_call_latencies.pop(call_lat_key, None)
           elif has_post_txt_p:
@@ -11066,14 +11104,12 @@ def handle_hook(
         else:
           st["unindexed_post_latched"] = True
           call_start_ms = llm_call_start_ms.pop("_", None)
-          if (
-              isinstance(call_start_ms, int)
-              and not isinstance(call_start_ms, bool)
-              and call_start_ms > 0
-          ):
-            post_call_latency_ms = min(max(0, now_ms - call_start_ms), _MAX_INT64)
+          post_was_new_call = call_start_ms is not None
+          if _is_valid_call_start(call_start_ms):
+            post_call_latency_ms = now_ms - call_start_ms
             llm_call_latencies["_"] = post_call_latency_ms
-            post_was_new_measurement = True
+          elif post_was_new_call:
+            llm_call_latencies.pop("_", None)
           elif not was_unidx_post_latched or was_tool_since_last_post:
             llm_call_latencies.pop("_", None)
           elif has_post_txt_p:
@@ -11282,7 +11318,8 @@ def handle_hook(
                   strict_call_assignment=True,
                   explicit_call_num=eff_call_idx,
                   is_post_invocation=True,
-                  was_new_measurement=post_was_new_measurement,
+                  was_new_call=post_was_new_call,
+                  cur_call_untimed=post_call_latency_ms is None,
                   model_output=model_output,
                   model_thinking=model_thinking,
                   model_name=model_name,
@@ -11540,7 +11577,7 @@ def handle_hook(
         unidx_missed_pre_new_text_call = False
         if (
             eff_call_idx is None
-            and not post_was_new_measurement
+            and not post_was_new_call
             and was_unidx_post_latched
             and not saw_current_in_tail
             and prev_emitted_ge_baseline
@@ -11579,7 +11616,7 @@ def handle_hook(
                     k.isdigit() and int(k) >= baseline and v == eff_call_idx
                     for k, v in prev_emitted_planner_step_calls.items()
                 )
-                if post_was_new_measurement
+                if post_was_new_call
                 else eff_call_idx in prev_emitted_planner_call_indices
             )
         )
@@ -11613,7 +11650,7 @@ def handle_hook(
           llm_call_latencies.pop("_", None)
         if (
             eff_call_idx is not None
-            and not post_was_new_measurement
+            and not post_was_new_call
             and saw_current_in_tail
             and has_post_txt_p
         ):
@@ -11650,11 +11687,12 @@ def handle_hook(
         )
         recorded_fb_rec: dict[str, Any] | None = None
         if (
-            post_call_latency_ms is not None
-            and post_was_new_measurement
+            post_was_new_call
             and not already_emitted_for_call
             and has_post_txt_p
         ):
+          # A new call records its own entry even when untimed (None), so it
+          # never adopts an earlier call's latency or event id.
           recorded_fb_rec = _record_fallback_latency(
               inv_id_val=inv_id,
               call_idx=eff_call_idx,
@@ -11691,7 +11729,7 @@ def handle_hook(
             and not prev_completed_exec_had_key
             and not (model_output.strip() or model_thinking.strip())
             and (
-                post_was_new_measurement
+                post_was_new_call
                 or (post_call_latency_ms is None and not was_unidx_post_latched)
             )
         ):
@@ -11706,7 +11744,7 @@ def handle_hook(
         if (
             (
                 not saw_planner
-                or (not already_emitted_for_call and post_was_new_measurement)
+                or (not already_emitted_for_call and post_was_new_call)
             )
             and eff_call_idx is not None
             and (
