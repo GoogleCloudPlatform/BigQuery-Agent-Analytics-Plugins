@@ -29,6 +29,7 @@ from typing import Any, Mapping
 
 _pkg = __package__ or ""
 schema_mod = importlib.import_module(f"{_pkg}.schema" if _pkg else "schema")
+state_mod = importlib.import_module(f"{_pkg}.state" if _pkg else "state")
 
 _MAX_SINGLE_LINE_BYTES = 4 * 1024 * 1024
 _UTF8_BOM = b"\xef\xbb\xbf"
@@ -357,58 +358,65 @@ def _safe_int(value: Any, default: int = 0) -> int:
 
 
 _MAX_INT64 = (1 << 63) - 1
+_ALLOWED_LATENCY_MS_KEYS = frozenset({
+    "total_ms",
+    "time_to_first_token_ms",
+    "first_token_ms",
+    "ttft_ms",
+})
 
 
 def _coerce_latency_int(value: Any) -> int | None:
-  """Coerces a numeric latency value to a bounded INT64 non-negative int."""
+  """Coerces a non-negative numeric latency value to a bounded INT64 int."""
   if isinstance(value, bool):
     return None
   if isinstance(value, int):
-    if value > _MAX_INT64:
+    if value < 0 or value > _MAX_INT64:
       return None
-    return max(0, value)
+    return value
   if isinstance(value, float):
-    if not math.isfinite(value) or value > _MAX_INT64:
+    if not math.isfinite(value) or value < 0 or value > _MAX_INT64:
       return None
     rounded = int(round(value))
-    if rounded > _MAX_INT64:
+    if rounded < 0 or rounded > _MAX_INT64:
       return None
-    return max(0, rounded)
+    return rounded
   return None
 
 
 def _extract_step_latency_ms(step: Mapping[str, Any]) -> dict[str, int] | None:
   """Extracts explicit per-step latency metadata when present on a transcript step."""
+  clean: dict[str, int] = {}
   raw_lat = step.get("latency_ms")
   if isinstance(raw_lat, Mapping):
-    clean: dict[str, int] = {}
     for k, v in raw_lat.items():
+      key_str = str(k)
+      if key_str not in _ALLOWED_LATENCY_MS_KEYS:
+        continue
       coerced = _coerce_latency_int(v)
       if coerced is not None:
-        clean[str(k)] = coerced
-    if clean:
+        clean[key_str] = coerced
+    if "total_ms" in clean:
       return clean
   else:
     coerced_lat = _coerce_latency_int(raw_lat)
     if coerced_lat is not None:
       return {"total_ms": coerced_lat}
 
-  coerced_dur = _coerce_latency_int(step.get("duration_ms"))
-  if coerced_dur is not None:
-    return {"total_ms": coerced_dur}
-
-  completed_raw = step.get("completed_at")
-  start_raw = step.get("started_at") or step.get("created_at")
-  if isinstance(completed_raw, str) and isinstance(start_raw, str):
-    start_dt = schema_mod.parse_iso_timestamp(start_raw)
-    end_dt = schema_mod.parse_iso_timestamp(completed_raw)
-    if start_dt is not None and end_dt is not None:
-      delta_ms = _coerce_latency_int(
-          (end_dt - start_dt).total_seconds() * 1000.0
-      )
-      if delta_ms is not None:
-        return {"total_ms": delta_ms}
-  return None
+  fallback_total = _coerce_latency_int(step.get("duration_ms"))
+  if fallback_total is None:
+    completed_raw = step.get("completed_at")
+    start_raw = step.get("started_at") or step.get("created_at")
+    if isinstance(completed_raw, str) and isinstance(start_raw, str):
+      start_dt = schema_mod.parse_iso_timestamp(start_raw)
+      end_dt = schema_mod.parse_iso_timestamp(completed_raw)
+      if start_dt is not None and end_dt is not None:
+        fallback_total = _coerce_latency_int(
+            (end_dt - start_dt).total_seconds() * 1000.0
+        )
+  if fallback_total is not None:
+    clean["total_ms"] = fallback_total
+  return clean or None
 
 
 def steps_to_rows(
@@ -450,21 +458,28 @@ def steps_to_rows(
   )
 
   # Offline import derives stable per-turn trace/invocation IDs when none supplied.
+  norm_inv_id = (
+      state_mod.normalize_inv_id(invocation_id)
+      if invocation_id is not None
+      else None
+  )
   turn_num = 0
   cur_trace_id = trace_id
-  cur_inv_id = invocation_id
+  cur_inv_id = norm_inv_id
   cur_parent_span = parent_span_id
 
   def _ensure_turn_ids(bump: bool = False) -> tuple[str, str, str | None]:
     nonlocal turn_num, cur_trace_id, cur_inv_id, cur_parent_span
-    if trace_id is not None and invocation_id is not None:
-      return trace_id, invocation_id, parent_span_id
+    if trace_id is not None and norm_inv_id is not None:
+      return trace_id, norm_inv_id, parent_span_id
     if bump or cur_trace_id is None or cur_inv_id is None:
       turn_num += 1
       cur_trace_id = schema_mod.deterministic_span(
           f"agy:trace:{conversation_id}:{turn_num}", chars=32
       )
-      cur_inv_id = f"{conversation_id}:inv-{turn_num}"
+      cur_inv_id = state_mod.normalize_inv_id(
+          f"{conversation_id}:inv-{turn_num}"
+      )
       cur_parent_span = schema_mod.deterministic_span(
           f"agy:invspan:{conversation_id}:{turn_num}", chars=16
       )
@@ -695,26 +710,39 @@ def steps_to_rows(
               and 0 <= raw_step_lat <= _MAX_INT64
           ):
             planner_latency_ms = {"total_ms": raw_step_lat}
-        elif call_index_val is not None and not call_index_inferred:
-          raw_call_lat = planner_call_latencies.get(str(call_index_val))
+        elif (
+            call_index_val is not None
+            and not call_index_inferred
+            and (
+                str(call_index_val) in planner_call_latencies
+                or call_index_val in planner_call_latencies
+            )
+        ):
+          if str(call_index_val) in planner_call_latencies:
+            raw_call_lat = planner_call_latencies[str(call_index_val)]
+          else:
+            raw_call_lat = planner_call_latencies[call_index_val]
           if raw_call_lat is None:
-            raw_call_lat = planner_call_latencies.get(call_index_val)
-          if (
+            explicit_none_tombstone = True
+          elif (
               isinstance(raw_call_lat, int)
               and not isinstance(raw_call_lat, bool)
               and 0 <= raw_call_lat <= _MAX_INT64
           ):
             planner_latency_ms = {"total_ms": raw_call_lat}
-        elif step_pos == last_unemitted_planner_pos:
-          raw_unidx_lat = planner_call_latencies.get("_")
-          if (
+        elif (
+            step_pos == last_unemitted_planner_pos
+            and "_" in planner_call_latencies
+        ):
+          raw_unidx_lat = planner_call_latencies["_"]
+          if raw_unidx_lat is None:
+            explicit_none_tombstone = True
+          elif (
               isinstance(raw_unidx_lat, int)
               and not isinstance(raw_unidx_lat, bool)
               and 0 <= raw_unidx_lat <= _MAX_INT64
           ):
             planner_latency_ms = {"total_ms": raw_unidx_lat}
-            if isinstance(planner_call_latencies, dict):
-              planner_call_latencies.pop("_", None)
       if planner_latency_ms is None and not explicit_none_tombstone:
         planner_latency_ms = _extract_step_latency_ms(step)
       if isinstance(planner_fallback_event_ids, Mapping):

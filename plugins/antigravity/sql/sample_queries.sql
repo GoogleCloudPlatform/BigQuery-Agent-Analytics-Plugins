@@ -80,11 +80,16 @@ GROUP BY agy_project, model
 ORDER BY sum_total_tokens DESC;
 
 -- 3. Model response latency percentiles (p50 / p95) by Antigravity project and model.
--- Suppresses provisional `PostInvocation` hook-fallback rows (`transcript_pending = true`)
--- when a corresponding authoritative transcript row (`LLM_RESPONSE` or `LLM_ERROR`)
--- exists -- matching either by exact `fallback_event_id` (across unindexed calls and
--- invocation boundaries) or by same-invocation `step_index`/`call_index` for legacy
--- rows without `fallback_event_id` -- so late flushes and failed calls are not double-weighted.
+-- `latency_ms.total_ms` on live `LLM_RESPONSE` rows records hook-observed wall time
+-- (`PreInvocation` to `PostInvocation`), falling back to transcript latency/timestamps
+-- on static imports. Suppresses provisional `PostInvocation` hook-fallback rows
+-- (`transcript_pending = true`) when a corresponding authoritative transcript row
+-- (`LLM_RESPONSE` or `LLM_ERROR`) exists -- matching either by exact `fallback_event_id`
+-- (across unindexed calls and invocation boundaries) or by same-invocation
+-- `step_index`/`call_index` for legacy rows without `fallback_event_id` -- so late
+-- flushes and failed calls are not double-weighted. Same-timestamp `event_id`
+-- duplicates prefer populated `latency_ms` and `fallback_event_id` (deploy
+-- `v_antigravity_events_dedup` for full token/model/latency deterministic tie-breaking).
 WITH llm_latency_event_id_deduped_cte AS (
   SELECT
     event_id,
@@ -113,7 +118,13 @@ WITH llm_latency_event_id_deduped_cte AS (
     AND timestamp BETWEEN @start AND @end
     AND JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
   QUALIFY event_id IS NULL
-    OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1
+    OR ROW_NUMBER() OVER (
+      PARTITION BY event_id
+      ORDER BY
+        timestamp ASC,
+        CASE WHEN latency_ms IS NOT NULL THEN 0 ELSE 1 END ASC,
+        CASE WHEN NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') IS NOT NULL THEN 0 ELSE 1 END ASC
+    ) = 1
 ),
 llm_latency_cte AS (
   SELECT

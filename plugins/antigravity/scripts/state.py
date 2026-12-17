@@ -257,6 +257,8 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "turn_active": False,
       "turn_awaiting_user_input": False,
       "turn_seen_user_input": False,
+      "turn_post_undrained": False,
+      "prior_turn_clean_drain": False,
       "turn_preseeded": False,
       "turn_preseed_textless": False,
       "turn_preseed_user_step_index": None,
@@ -267,6 +269,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "turn_transcript_rotated": False,
       "turn_user_hash": "",
       "turn_execution_id": "",
+      "turn_execution_num": None,
       "pre_inv_step_baseline": 0,
       "fallback_seq": 0,
       "current_call_index": None,
@@ -313,18 +316,90 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
   }
 
 
-_EXEC_INV_SEP_RE = re.compile(r":inv-([0-9]+)\|(.*)$")
+_MAX_DECIMAL_DIGITS = 20
+_EXEC_INV_SEP_RE = re.compile(r":inv-([0-9]{1,20})\|(.*)$")
+_MAX_INV_ID_LEN = 512
+_MAX_MODEL_TAG_LEN = 256
+
+
+def _parse_pos_int64_str(token: Any) -> int | None:
+  if (
+      not isinstance(token, str)
+      or not token
+      or len(token) > _MAX_DECIMAL_DIGITS
+      or not (token.isascii() and token.isdigit())
+  ):
+    return None
+  val = int(token)
+  if 0 < val <= _MAX_INT64:
+    return val
+  return None
+
+
+def _parse_nonneg_int64_str(token: Any) -> int | None:
+  if (
+      not isinstance(token, str)
+      or not token
+      or len(token) > _MAX_DECIMAL_DIGITS
+      or not (token.isascii() and token.isdigit())
+  ):
+    return None
+  val = int(token)
+  if 0 <= val <= _MAX_INT64:
+    return val
+  return None
 
 
 def _split_inv_num(inv_id: Any) -> int | None:
   if not isinstance(inv_id, str) or ":inv-" not in inv_id:
     return None
   tail = inv_id.rsplit(":inv-", 1)[1]
-  if tail.isascii() and tail.isdigit():
-    val = int(tail)
-    if val > 0:
-      return val
-  return None
+  return _parse_pos_int64_str(tail)
+
+
+def normalize_inv_id(value: Any, *, max_len: int = _MAX_INV_ID_LEN) -> str:
+  """Returns a bounded invocation_id preserving its `:inv-<N>` suffix."""
+  if not isinstance(value, str):
+    return ""
+  s = value.strip()
+  if not s or len(s) <= max_len:
+    return s
+  inv_n = _split_inv_num(s)
+  if inv_n is not None:
+    suffix = f":inv-{inv_n}"
+    head = s[: -len(suffix)]
+    digest = hashlib.sha256(
+        head.encode("utf-8", errors="replace")
+    ).hexdigest()[:16]
+    budget = max(0, max_len - len(suffix) - 17)
+    if budget > 0:
+      return f"{head[:budget]}~{digest}{suffix}"
+    if len(digest) + len(suffix) <= max_len:
+      return f"{digest}{suffix}"
+    return hashlib.sha256(
+        s.encode("utf-8", errors="replace")
+    ).hexdigest()[:max_len]
+  digest = hashlib.sha256(s.encode("utf-8", errors="replace")).hexdigest()[:16]
+  budget = max(0, max_len - 17)
+  return f"{s[:budget]}~{digest}" if budget > 0 else digest[:max_len]
+
+
+def normalize_model_tag(
+    value: Any, *, max_len: int = _MAX_MODEL_TAG_LEN
+) -> str:
+  """Returns a bounded model identifier preserving both prefix and suffix."""
+  if not isinstance(value, str):
+    return ""
+  s = value.strip()
+  if not s or len(s) <= max_len:
+    return s
+  digest = hashlib.sha256(s.encode("utf-8", errors="replace")).hexdigest()[:16]
+  head_len = min(96, max(0, (max_len - 18) // 2))
+  tail_len = max(0, max_len - head_len - 18)
+  if tail_len > 0:
+    return f"{s[:head_len]}~{digest}~{s[-tail_len:]}"
+  budget = max(0, max_len - 17)
+  return f"{s[:budget]}~{digest}" if budget > 0 else digest[:max_len]
 
 
 def _scrub_stopped_turn_for_checkpoint(lst: dict[str, Any]) -> dict[str, Any]:
@@ -357,16 +432,21 @@ def _scrub_completed_exec_entry(entry: str, conv_id: Any = None) -> str:
     if entry.startswith(prefix):
       tail = entry[len(conv_id) + 1 :]
       inv_part = tail.split("|", 1)[0][4:] if "|" in tail else ""
-      if inv_part.isascii() and inv_part.isdigit() and int(inv_part) > 0:
+      inv_n = _parse_pos_int64_str(inv_part)
+      if inv_n is not None:
         return tail
   if "|" in entry:
     m = _EXEC_INV_SEP_RE.search(entry)
-    if m and int(m.group(1)) > 0:
-      return f"inv-{int(m.group(1))}|{m.group(2)}"
+    if m:
+      inv_n = _parse_pos_int64_str(m.group(1))
+      if inv_n is not None:
+        return f"inv-{inv_n}|{m.group(2)}"
   return entry
 
 
-_STOP_RETRY_KEY_SUFFIX_RE = re.compile(r"inv-([0-9]+):exec-([0-9]+)\Z")
+_STOP_RETRY_KEY_SUFFIX_RE = re.compile(
+    r"inv-([0-9]{1,20}):exec-([0-9]{1,20})\Z"
+)
 
 
 def _scrub_stop_retry_key(key: str, conv_id: Any = None) -> str:
@@ -374,23 +454,32 @@ def _scrub_stop_retry_key(key: str, conv_id: Any = None) -> str:
     prefix = f"{conv_id}:inv-"
     if key.startswith(prefix):
       tail = key[len(conv_id) + 1 :]
-      if _STOP_RETRY_KEY_SUFFIX_RE.fullmatch(tail):
-        return tail
+      m_tail = _STOP_RETRY_KEY_SUFFIX_RE.fullmatch(tail)
+      if m_tail:
+        inv_n = _parse_pos_int64_str(m_tail.group(1))
+        exec_n = _parse_nonneg_int64_str(m_tail.group(2))
+        if inv_n is not None and exec_n is not None:
+          return f"inv-{inv_n}:exec-{exec_n}"
   m = _STOP_RETRY_KEY_SUFFIX_RE.search(key)
   if m:
     prefix_end = m.start()
     if prefix_end == 0 or key[prefix_end - 1] == ":":
-      return f"inv-{int(m.group(1))}:exec-{int(m.group(2))}"
+      inv_n = _parse_pos_int64_str(m.group(1))
+      exec_n = _parse_nonneg_int64_str(m.group(2))
+      if inv_n is not None and exec_n is not None:
+        return f"inv-{inv_n}:exec-{exec_n}"
   return key
 
 
 def _restore_stop_retry_key(key: str, conversation_id: str) -> str:
-  if (
-      conversation_id
-      and key.startswith("inv-")
-      and _STOP_RETRY_KEY_SUFFIX_RE.fullmatch(key)
-  ):
-    return f"{conversation_id}:{key}"
+  if conversation_id and key.startswith("inv-"):
+    m = _STOP_RETRY_KEY_SUFFIX_RE.fullmatch(key)
+    if m:
+      inv_n = _parse_pos_int64_str(m.group(1))
+      exec_n = _parse_nonneg_int64_str(m.group(2))
+      if inv_n is not None and exec_n is not None:
+        norm_inv = normalize_inv_id(f"{conversation_id}:inv-{inv_n}")
+        return f"{norm_inv}:exec-{exec_n}"
   return key
 
 
@@ -457,14 +546,14 @@ def _sanitize_last_stopped_turn(
         clean_unidx_entry["dr"] = True
       u_m = entry.get("m")
       if isinstance(u_m, str) and u_m.strip():
-        clean_unidx_entry["m"] = u_m.strip()[:64]
+        clean_unidx_entry["m"] = normalize_model_tag(u_m)
       for tk in ("in", "out", "th", "ca", "tc"):
         tv = entry.get(tk)
         if isinstance(tv, int) and not isinstance(tv, bool) and tv >= 0:
           clean_unidx_entry[tk] = tv
       clean_unidx.append(clean_unidx_entry)
   clean_lst: dict[str, Any] = {
-      "i": inv_id[:128],
+      "i": normalize_inv_id(inv_id),
       "t": str(trace_id),
       "s": str(span_id),
       "x": str(raw_x) if _is_hex_hash(raw_x) else "",
@@ -479,6 +568,10 @@ def _sanitize_last_stopped_turn(
   }
   if raw.get("dr") is True:
     clean_lst["dr"] = True
+  if raw.get("ca") is True:
+    clean_lst["ca"] = True
+  if "up" in raw and isinstance(raw.get("up"), bool):
+    clean_lst["up"] = bool(raw.get("up"))
   if "du" in raw and isinstance(raw.get("du"), bool):
     clean_lst["du"] = bool(raw.get("du"))
   raw_uh = raw.get("uh")
@@ -568,12 +661,14 @@ def _sanitize_completed_tool_spans(raw: Any) -> dict[str, dict[str, Any]]:
     }
     for id_key, max_len in (
         ("trace_id", 64),
-        ("invocation_id", 128),
+        ("invocation_id", _MAX_INV_ID_LEN),
         ("parent_span_id", 64),
     ):
       val = v.get(id_key)
       if isinstance(val, str) and val:
-        entry[id_key] = val[:max_len]
+        entry[id_key] = (
+            normalize_inv_id(val) if id_key == "invocation_id" else val[:max_len]
+        )
     out[k[:128]] = entry
   return out
 
@@ -656,7 +751,7 @@ def _sanitize_planner_step_records(
         clean["f"] = raw_f
     raw_m = v.get("m")
     if isinstance(raw_m, str) and raw_m.strip():
-      clean["m"] = raw_m.strip()[:64]
+      clean["m"] = normalize_model_tag(raw_m)
     for tk in ("in", "out", "th", "ca", "tc"):
       tv = v.get(tk)
       if isinstance(tv, int) and not isinstance(tv, bool) and tv >= 0:
@@ -766,7 +861,7 @@ def _sanitize_llm_fallback_latencies(
     ):
       continue
     clean: dict[str, Any] = {
-        "i": inv_id[:128],
+        "i": normalize_inv_id(inv_id),
         "c": call_num,
         "f": full_sig,
         "lat": lat,
@@ -780,7 +875,7 @@ def _sanitize_llm_fallback_latencies(
       clean["o"] = raw_o
     raw_m = item.get("m")
     if isinstance(raw_m, str) and raw_m.strip():
-      clean["m"] = raw_m.strip()[:64]
+      clean["m"] = normalize_model_tag(raw_m)
     if item.get("e") is True:
       clean["e"] = True
     raw_eid = item.get("eid")
@@ -884,7 +979,7 @@ def _sanitize_recent_fallbacks(raw: Any) -> list[dict[str, Any]]:
     ):
       clean_fb: dict[str, Any] = {
           "c": call_num,
-          "i": inv_id[:128],
+          "i": normalize_inv_id(inv_id),
           "t": trace_id,
           "s": span_id,
           "f": fp,
@@ -906,7 +1001,7 @@ def _sanitize_recent_fallbacks(raw: Any) -> list[dict[str, Any]]:
         clean_fb["dr"] = True
       raw_m = item.get("m")
       if isinstance(raw_m, str) and raw_m.strip():
-        clean_fb["m"] = raw_m.strip()[:64]
+        clean_fb["m"] = normalize_model_tag(raw_m)
       for tk in ("in", "out", "th", "ca", "tc", "lat"):
         tv = item.get(tk)
         if (
@@ -924,7 +1019,7 @@ def _sanitize_completed_exec_calls(raw: Any) -> list[str]:
     return []
   out: list[str] = []
   for item in raw[-_MAX_COMPLETED_EXEC_CALLS:]:
-    if isinstance(item, str) and 0 < len(item) <= 256 and item not in out:
+    if isinstance(item, str) and 0 < len(item) <= 768 and item not in out:
       out.append(item)
   return out
 
@@ -1057,13 +1152,13 @@ def _sanitize_completed_turn_calls(raw: Any) -> list[dict[str, Any]]:
       clean: dict[str, Any] = {"c": call_num, "f": full_sig, "o": out_sig}
       raw_m = item.get("m")
       if isinstance(raw_m, str) and raw_m.strip():
-        clean["m"] = raw_m.strip()[:64]
+        clean["m"] = normalize_model_tag(raw_m)
       raw_x = item.get("x")
       if _is_hex_hash(raw_x):
         clean["x"] = str(raw_x)
       raw_i = item.get("i")
       if isinstance(raw_i, str) and raw_i.strip():
-        clean["i"] = raw_i.strip()[:128]
+        clean["i"] = normalize_inv_id(raw_i)
       raw_uh = item.get("uh")
       if _is_hex_hash(raw_uh):
         clean["uh"] = str(raw_uh)
@@ -1087,7 +1182,7 @@ def _sanitize_stop_retry_replies(
     return {}
   out: dict[str, dict[str, Any]] = {}
   for key, val in list(raw.items())[-_MAX_STOP_RETRY_REPLIES:]:
-    if not isinstance(key, str) or not (0 < len(key) <= 160):
+    if not isinstance(key, str) or not (0 < len(key) <= 560):
       continue
     if not isinstance(val, dict):
       continue
@@ -1141,7 +1236,7 @@ def _sanitize_stop_retry_destinations(raw: Any) -> dict[str, str]:
     return {}
   out: dict[str, str] = {}
   for key, val in list(raw.items())[-_MAX_STOP_RETRY_REPLIES:]:
-    if not isinstance(key, str) or not (0 < len(key) <= 160):
+    if not isinstance(key, str) or not (0 < len(key) <= 560):
       continue
     if _is_dest_key(val):
       out[key] = str(val)
@@ -1280,7 +1375,9 @@ def _read_replay_file(
   if _is_hex_hash(trace_id) and _is_hex_hash(inv_span) and merged["invocation_num"] > 0:
     merged["trace_id"] = trace_id
     merged["invocation_span_id"] = inv_span
-    merged["invocation_id"] = f"{conversation_id}:inv-{merged['invocation_num']}"
+    merged["invocation_id"] = normalize_inv_id(
+        f"{conversation_id}:inv-{merged['invocation_num']}"
+    )
   turn_active = parsed.get("turn_active")
   if isinstance(turn_active, bool):
     merged["turn_active"] = turn_active
@@ -1321,6 +1418,13 @@ def _read_replay_file(
   raw_turn_exec = parsed.get("turn_execution_id")
   if isinstance(raw_turn_exec, str) and raw_turn_exec:
     merged["turn_execution_id"] = raw_turn_exec[:128]
+  raw_turn_exec_num = parsed.get("turn_execution_num")
+  if (
+      isinstance(raw_turn_exec_num, int)
+      and not isinstance(raw_turn_exec_num, bool)
+      and 0 <= raw_turn_exec_num <= _MAX_INT64
+  ):
+    merged["turn_execution_num"] = raw_turn_exec_num
   reply_bytes = parsed.get("last_assistant_text_bytes")
   if (
       isinstance(reply_bytes, int)
@@ -1343,7 +1447,7 @@ def _read_replay_file(
     _drop_text_for_privacy_mode(merged, privacy_mode)
   last_model = parsed.get("last_model")
   if isinstance(last_model, str) and last_model:
-    merged["last_model"] = last_model[:128]
+    merged["last_model"] = normalize_model_tag(last_model)
   fallback_seq = parsed.get("fallback_seq")
   if (
       isinstance(fallback_seq, int)
@@ -1380,6 +1484,12 @@ def _read_replay_file(
   merged["turn_seen_user_input"] = bool(
       parsed.get("turn_seen_user_input") is True
   )
+  merged["turn_post_undrained"] = bool(
+      parsed.get("turn_post_undrained") is True
+  )
+  merged["prior_turn_clean_drain"] = bool(
+      parsed.get("prior_turn_clean_drain") is True
+  )
   merged["emitted_planner_call_indices"] = _sanitize_call_index_list(
       parsed.get("emitted_planner_call_indices")
   )
@@ -1401,10 +1511,10 @@ def _read_replay_file(
         if (
             isinstance(raw_inv_n, int)
             and not isinstance(raw_inv_n, bool)
-            and raw_inv_n > 0
+            and 0 < raw_inv_n <= _MAX_INT64
         ):
           item_copy = dict(item)
-          item_copy["i"] = f"{conversation_id}:inv-{raw_inv_n}"
+          item_copy["i"] = normalize_inv_id(f"{conversation_id}:inv-{raw_inv_n}")
           expanded_fb_lats.append(item_copy)
           continue
       expanded_fb_lats.append(item)
@@ -1427,10 +1537,10 @@ def _read_replay_file(
         if (
             isinstance(raw_inv_n, int)
             and not isinstance(raw_inv_n, bool)
-            and raw_inv_n > 0
+            and 0 < raw_inv_n <= _MAX_INT64
         ):
           item_copy = dict(item)
-          item_copy["i"] = f"{conversation_id}:inv-{raw_inv_n}"
+          item_copy["i"] = normalize_inv_id(f"{conversation_id}:inv-{raw_inv_n}")
           expanded_fb.append(item_copy)
           continue
       expanded_fb.append(item)
@@ -1442,14 +1552,17 @@ def _read_replay_file(
     expanded_exec: list[Any] = []
     for item in raw_completed_exec:
       inv_part = item.split("|", 1)[0][4:] if isinstance(item, str) and "|" in item else ""
+      inv_n = _parse_pos_int64_str(inv_part)
       if (
           isinstance(item, str)
           and item.startswith("inv-")
           and "|" in item
-          and inv_part.isascii()
-          and inv_part.isdigit()
+          and inv_n is not None
       ):
-        expanded_exec.append(f"{conversation_id}:{item}")
+        _, exec_tail = item[4:].split("|", 1)
+        expanded_exec.append(
+            f"{normalize_inv_id(f'{conversation_id}:inv-{inv_n}')}|{exec_tail}"
+        )
       else:
         expanded_exec.append(item)
     merged["completed_exec_calls"] = _sanitize_completed_exec_calls(
@@ -1466,10 +1579,10 @@ def _read_replay_file(
         if (
             isinstance(raw_inv_n, int)
             and not isinstance(raw_inv_n, bool)
-            and raw_inv_n > 0
+            and 0 < raw_inv_n <= _MAX_INT64
         ):
           item_copy = dict(item)
-          item_copy["i"] = f"{conversation_id}:inv-{raw_inv_n}"
+          item_copy["i"] = normalize_inv_id(f"{conversation_id}:inv-{raw_inv_n}")
           expanded_turn.append(item_copy)
           continue
       expanded_turn.append(item)
@@ -1548,10 +1661,10 @@ def _read_replay_file(
     if (
         isinstance(raw_inv_n, int)
         and not isinstance(raw_inv_n, bool)
-        and raw_inv_n > 0
+        and 0 < raw_inv_n <= _MAX_INT64
     ):
       raw_lst = dict(raw_lst)
-      raw_lst["i"] = f"{conversation_id}:inv-{raw_inv_n}"
+      raw_lst["i"] = normalize_inv_id(f"{conversation_id}:inv-{raw_inv_n}")
   merged["last_stopped_turn"] = _sanitize_last_stopped_turn(
       raw_lst,
       privacy_mode=effective_replay_pm,
@@ -1601,10 +1714,12 @@ def _read_replay_file(
         if (
             isinstance(raw_inv_n, int)
             and not isinstance(raw_inv_n, bool)
-            and raw_inv_n > 0
+            and 0 < raw_inv_n <= _MAX_INT64
         ):
           v_copy = dict(v)
-          v_copy["invocation_id"] = f"{conversation_id}:inv-{raw_inv_n}"
+          v_copy["invocation_id"] = normalize_inv_id(
+              f"{conversation_id}:inv-{raw_inv_n}"
+          )
           expanded_cts[k] = v_copy
           continue
       expanded_cts[k] = v
@@ -1645,6 +1760,12 @@ def _read_state_file(
     return _default_state(conversation_id)
   merged = _default_state(conversation_id)
   merged.update(parsed)
+  raw_inv_loaded = merged.get("invocation_id")
+  if isinstance(raw_inv_loaded, str) and raw_inv_loaded.strip():
+    merged["invocation_id"] = normalize_inv_id(raw_inv_loaded)
+  raw_lm_loaded = merged.get("last_model")
+  if isinstance(raw_lm_loaded, str) and raw_lm_loaded.strip():
+    merged["last_model"] = normalize_model_tag(raw_lm_loaded)
   merged["call_tracking_v2"] = _has_call_tracking_schema(parsed)
   merged["recent_fallbacks"] = _sanitize_recent_fallbacks(
       merged.get("recent_fallbacks")
@@ -1772,6 +1893,12 @@ def _read_state_file(
   merged["turn_seen_user_input"] = bool(
       merged.get("turn_seen_user_input") is True
   )
+  merged["turn_post_undrained"] = bool(
+      merged.get("turn_post_undrained") is True
+  )
+  merged["prior_turn_clean_drain"] = bool(
+      merged.get("prior_turn_clean_drain") is True
+  )
   merged["emitted_planner_call_indices"] = _sanitize_call_index_list(
       merged.get("emitted_planner_call_indices")
   )
@@ -1801,6 +1928,14 @@ def _read_state_file(
       raw_turn_exec[:128]
       if isinstance(raw_turn_exec, str) and raw_turn_exec
       else ""
+  )
+  raw_turn_exec_num = merged.get("turn_execution_num")
+  merged["turn_execution_num"] = (
+      raw_turn_exec_num
+      if isinstance(raw_turn_exec_num, int)
+      and not isinstance(raw_turn_exec_num, bool)
+      and 0 <= raw_turn_exec_num <= _MAX_INT64
+      else None
   )
   merged["turn_awaiting_user_input"] = bool(
       merged.get("turn_awaiting_user_input") is True
@@ -2120,6 +2255,12 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   )
   state["turn_seen_user_input"] = bool(
       state.get("turn_seen_user_input") is True
+  )
+  state["turn_post_undrained"] = bool(
+      state.get("turn_post_undrained") is True
+  )
+  state["prior_turn_clean_drain"] = bool(
+      state.get("prior_turn_clean_drain") is True
   )
 
   emitted_calls = state.get("emitted_planner_call_indices")
@@ -4059,6 +4200,14 @@ def _build_replay_checkpoint(
       if isinstance(raw_turn_exec, str) and raw_turn_exec
       else ""
   )
+  raw_turn_exec_num = raw_state.get("turn_execution_num")
+  turn_execution_num = (
+      raw_turn_exec_num
+      if isinstance(raw_turn_exec_num, int)
+      and not isinstance(raw_turn_exec_num, bool)
+      and 0 <= raw_turn_exec_num <= _MAX_INT64
+      else None
+  )
   reply_bytes_raw = raw_state.get("last_assistant_text_bytes")
   reply_bytes = (
       reply_bytes_raw
@@ -4137,8 +4286,8 @@ def _build_replay_checkpoint(
       reply_bytes = len(raw_reply.encode("utf-8", errors="replace"))
   last_model_raw = raw_state.get("last_model")
   last_model = (
-      last_model_raw[:128]
-      if isinstance(last_model_raw, str) and last_model_raw
+      normalize_model_tag(last_model_raw)
+      if isinstance(last_model_raw, str) and last_model_raw.strip()
       else ""
   )
   fallback_seq_raw = raw_state.get("fallback_seq")
@@ -4175,6 +4324,8 @@ def _build_replay_checkpoint(
   unindexed_post_latched = bool(raw_state.get("unindexed_post_latched") is True)
   tool_since_last_post = bool(raw_state.get("tool_since_last_post") is True)
   turn_seen_user_input = bool(raw_state.get("turn_seen_user_input") is True)
+  turn_post_undrained = bool(raw_state.get("turn_post_undrained") is True)
+  prior_turn_clean_drain = bool(raw_state.get("prior_turn_clean_drain") is True)
   emitted_planner_calls = _sanitize_call_index_list(
       raw_state.get("emitted_planner_call_indices")
   )
@@ -4323,6 +4474,8 @@ def _build_replay_checkpoint(
       and not unindexed_post_latched
       and not tool_since_last_post
       and not turn_seen_user_input
+      and not turn_post_undrained
+      and not prior_turn_clean_drain
       and not emitted_planner_calls
       and not emitted_planner_step_calls
       and not emitted_planner_step_records
@@ -4363,6 +4516,8 @@ def _build_replay_checkpoint(
       "turn_active": turn_active,
       "turn_awaiting_user_input": turn_awaiting_user,
       "turn_seen_user_input": turn_seen_user_input,
+      "turn_post_undrained": turn_post_undrained,
+      "prior_turn_clean_drain": prior_turn_clean_drain,
       "turn_preseeded": turn_preseeded,
       "turn_preseed_textless": turn_preseed_textless,
       "turn_preseed_user_step_index": turn_preseed_user_step_index,
@@ -4373,6 +4528,7 @@ def _build_replay_checkpoint(
       "turn_transcript_rotated": turn_transcript_rotated,
       "turn_user_hash": turn_user_hash,
       "turn_execution_id": turn_execution_id,
+      "turn_execution_num": turn_execution_num,
       "last_assistant_text_bytes": reply_bytes,
       "last_assistant_text_truncated": reply_truncated,
       "last_model": last_model,

@@ -757,6 +757,7 @@ indexed_events_counts_cte AS (
       _is_hook_fallback
       AND NULLIF(session_id, '') IS NOT NULL
       AND NULLIF(invocation_id, '') IS NOT NULL
+      -- Exclude NULL/empty event_id so unlinked transcript rows (_fallback_event_id IS NULL) do not share a NULL partition.
       AND NULLIF(event_id, '') IS NOT NULL,
       SUM(
         CASE

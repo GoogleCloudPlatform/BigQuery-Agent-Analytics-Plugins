@@ -68,7 +68,9 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   `total_token_count = input_tokens + cache_read_tokens + cache_write_tokens + output_tokens`—along
   with `model`, `content`, `thinking`, `tool_calls`, and tool/command
   `exit_code` (including generic tool steps and `"Command exited with code <N>."`
-  diagnostics).
+  diagnostics). Live `LLM_RESPONSE` rows record hook-observed wall time from
+  `PreInvocation` to `PostInvocation` in `latency_ms.total_ms` (falling back to
+  transcript step latency or timestamps during static `import`).
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication

@@ -42,6 +42,8 @@ if _SCRIPTS_DIR not in sys.path:
 import config  # noqa: E402
 import hook_entrypoint  # noqa: E402
 import schema  # noqa: E402
+import state  # noqa: E402
+import transcript  # noqa: E402
 
 _VIEWS_DIR = _PLUGIN_ROOT / "sql" / "views"
 _MODEL_PRICING_SQL = _PLUGIN_ROOT / "sql" / "model_pricing.sql"
@@ -10236,15 +10238,185 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     )
     self.assertEqual(dedup_llms, [(1, 450, 0), (2, 820, 0)])
 
-    # Execute Query 3's exact CTE dedup logic against the raw emitted rows in
-    # SQLite to prove provisional hook-fallback twins are not double-weighted.
-    q3_conn = sqlite3.connect(":memory:")
-    q3_conn.execute(
+    # Execute the shipped Query 3 SQL from sql/sample_queries.sql against the
+    # raw emitted rows to prove provisional hook-fallback twins are not double-weighted.
+    self.assertEqual(self._eval_verbatim_query3(emitted), [450, 820])
+
+    # Same-timestamp duplicate event_id rows must tie-break deterministically so
+    # the richer row carrying latency_ms and fallback_event_id wins.
+    cfg_tb = config.ResolvedConfig(
+        enabled=True,
+        agy_project="sql-lat-proj",
+        gcp_project="gcp-sql",
+        dataset="agent_analytics",
+        user_id="dev",
+    )
+    dup_eid = "abcdef0123456789abcdef0123456789"
+    tb_rows = [
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            span_id="0" * 15 + "1",
+            timestamp="2026-12-03T10:10:00Z",
+            content={"content": "Tie-break"},
+            attributes={"source": "transcript", "step_type": "PLANNER_RESPONSE", "step_index": 1, "model": "gemini-2.5-pro"},
+            latency_ms=None,
+            status="OK",
+            event_id=dup_eid,
+            session_id="conv-q3-tiebreak",
+            invocation_id="conv-q3-tiebreak:inv-1",
+            trace_id="0" * 32,
+            parent_span_id="0" * 16,
+            cfg=cfg_tb,
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            span_id="0" * 15 + "1",
+            timestamp="2026-12-03T10:10:00Z",
+            content={"content": "Tie-break"},
+            attributes={"source": "transcript", "step_type": "PLANNER_RESPONSE", "step_index": 1, "model": "gemini-2.5-pro", "fallback_event_id": "11111111111111111111111111111111"},
+            latency_ms={"total_ms": 777},
+            status="OK",
+            event_id=dup_eid,
+            session_id="conv-q3-tiebreak",
+            invocation_id="conv-q3-tiebreak:inv-1",
+            trace_id="0" * 32,
+            parent_span_id="0" * 16,
+            cfg=cfg_tb,
+        ),
+    ]
+    self.assertEqual(self._eval_verbatim_query3(tb_rows), [777])
+
+    # Tie-break key 2: when duplicate event_id rows share the same timestamp
+    # AND the same non-NULL latency_ms, the row carrying fallback_event_id MUST
+    # win so the provisional hook twin ("1111...") is suppressed.
+    tb_key2_rows = [
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            span_id="0" * 15 + "2",
+            timestamp="2026-12-03T10:10:00Z",
+            content={"content": "Provisional hook twin"},
+            attributes={"source": "hook", "transcript_pending": True, "model": "gemini-2.5-pro", "call_index": 0},
+            latency_ms={"total_ms": 200},
+            status="OK",
+            event_id="11111111111111111111111111111111",
+            session_id="conv-q3-tiebreak2",
+            invocation_id="conv-q3-tiebreak2:inv-1",
+            trace_id="0" * 32,
+            parent_span_id="0" * 16,
+            cfg=cfg_tb,
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            span_id="0" * 15 + "3",
+            timestamp="2026-12-03T10:10:00Z",
+            content={"content": "Tie-break key 2 without fallback_event_id"},
+            attributes={"source": "transcript", "step_type": "PLANNER_RESPONSE", "step_index": 1, "model": "gemini-2.5-pro"},
+            latency_ms={"total_ms": 777},
+            status="OK",
+            event_id=dup_eid,
+            session_id="conv-q3-tiebreak2",
+            invocation_id="conv-q3-tiebreak2:inv-1",
+            trace_id="0" * 32,
+            parent_span_id="0" * 16,
+            cfg=cfg_tb,
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            span_id="0" * 15 + "3",
+            timestamp="2026-12-03T10:10:00Z",
+            content={"content": "Tie-break key 2 with fallback_event_id"},
+            attributes={"source": "transcript", "step_type": "PLANNER_RESPONSE", "step_index": 1, "model": "gemini-2.5-pro", "fallback_event_id": "11111111111111111111111111111111"},
+            latency_ms={"total_ms": 777},
+            status="OK",
+            event_id=dup_eid,
+            session_id="conv-q3-tiebreak2",
+            invocation_id="conv-q3-tiebreak2:inv-1",
+            trace_id="0" * 32,
+            parent_span_id="0" * 16,
+            cfg=cfg_tb,
+        ),
+    ]
+    self.assertEqual(self._eval_verbatim_query3(tb_key2_rows), [777])
+
+  def _eval_verbatim_query3(self, rows: list[dict[str, object]]) -> list[int | None]:
+    sample_sql = (_PLUGIN_ROOT / "sql" / "sample_queries.sql").read_text(
+        encoding="utf-8"
+    )
+    q3_start = sample_sql.index("-- 3. Model response latency percentiles")
+    q4_start = sample_sql.index("-- 4. Tool usage")
+    q3_sql = sample_sql[q3_start:q4_start]
+
+    def _json_value(raw: object, path: object) -> str | None:
+      if raw is None or path is None:
+        return None
+      try:
+        obj = json.loads(str(raw))
+      except Exception:
+        return None
+      p = str(path)
+      if not p.startswith("$."):
+        return None
+      cur = obj
+      for seg in p[2:].split("."):
+        if isinstance(cur, dict) and seg in cur:
+          cur = cur[seg]
+        else:
+          return None
+      if cur is None or isinstance(cur, (dict, list)):
+        return None
+      if isinstance(cur, bool):
+        return "true" if cur else "false"
+      return str(cur)
+
+    def _safe_cast_int64(val: object) -> int | None:
+      if val is None or isinstance(val, bool):
+        return None
+      try:
+        return int(str(val).strip())
+      except Exception:
+        return None
+
+    # Mechanically adapt the verbatim BigQuery Query 3 CTEs to SQLite.
+    sql = q3_sql
+    sql = sql.replace("`{PROJECT}.{DATASET}.{TABLE}`", "events")
+    sql = re.sub(r"AND\s+timestamp\s+BETWEEN\s+@start\s+AND\s+@end", "", sql)
+    sql = re.sub(
+        r"SAFE_CAST\((.+?)\s+AS\s+INT64\)",
+        r"SAFE_CAST_INT64(\1)",
+        sql,
+    )
+    # Rewrite QUALIFY ... in llm_latency_event_id_deduped_cte into a wrapper CTE.
+    qualify_pat = re.compile(
+        r"WITH\s+llm_latency_event_id_deduped_cte\s+AS\s*\(\s*SELECT\s+(.*?)\s+FROM\s+events\s+(WHERE.*?)\s+QUALIFY\s+event_id\s+IS\s+NULL\s+OR\s+ROW_NUMBER\(\)\s+OVER\s*\((.*?)\)\s*=\s*1\s*\),",
+        re.DOTALL,
+    )
+    m_q = qualify_pat.search(sql)
+    self.assertIsNotNone(m_q, "Query 3 QUALIFY clause structure changed unexpectedly")
+    assert m_q is not None
+    sel_body, where_body, win_body = m_q.group(1), m_q.group(2), m_q.group(3)
+    rewritten_head = (
+        "WITH _q3_ranked AS (\n"
+        f"  SELECT event_id AS _q3_eid, ROW_NUMBER() OVER ({win_body}) AS _q3_rn, {sel_body}\n"
+        f"  FROM events\n  {where_body}\n"
+        "),\n"
+        "llm_latency_event_id_deduped_cte AS (\n"
+        "  SELECT * FROM _q3_ranked WHERE _q3_eid IS NULL OR _q3_rn = 1\n"
+        "),"
+    )
+    sql = sql[: m_q.start()] + rewritten_head + sql[m_q.end() :]
+    # Replace final APPROX_QUANTILES projection with raw elapsed_ms list from llm_latency_cte.
+    final_sel_idx = sql.rindex("\nSELECT\n")
+    sql = sql[:final_sel_idx] + "\nSELECT elapsed_ms FROM llm_latency_cte ORDER BY elapsed_ms ASC;\n"
+
+    conn = sqlite3.connect(":memory:")
+    conn.create_function("JSON_VALUE", 2, _json_value)
+    conn.create_function("SAFE_CAST_INT64", 1, _safe_cast_int64)
+    conn.execute(
         "CREATE TABLE events (event_id TEXT, timestamp TEXT, event_type TEXT,"
         " session_id TEXT, invocation_id TEXT, agent TEXT, attributes TEXT,"
         " latency_ms TEXT)"
     )
-    q3_conn.executemany(
+    conn.executemany(
         "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         [
             (
@@ -10257,177 +10429,16 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
                 r.get("attributes"),
                 r.get("latency_ms"),
             )
-            for r in emitted
+            for r in rows
         ],
     )
-    q3_rows = q3_conn.execute(
-        """
-        WITH ranked AS (
-          SELECT
-            session_id,
-            invocation_id,
-            agent AS project_name,
-            json_extract(attributes, '$.model') AS model_name,
-            json_extract(attributes, '$.source') AS event_source,
-            CASE
-              WHEN json_extract(attributes, '$.transcript_pending') = 1 THEN 'true'
-              WHEN lower(CAST(json_extract(attributes, '$.transcript_pending') AS TEXT)) = 'true' THEN 'true'
-              ELSE NULL
-            END AS transcript_pending,
-            json_extract(attributes, '$.step_type') AS step_type,
-            CASE
-              WHEN json_extract(attributes, '$.call_index_inferred') = 1 THEN 'true'
-              ELSE lower(COALESCE(CAST(json_extract(attributes, '$.call_index_inferred') AS TEXT), 'false'))
-            END AS call_index_inferred,
-            COALESCE(
-              NULLIF(CAST(json_extract(attributes, '$.step_index') AS TEXT), ''),
-              NULLIF(CAST(json_extract(attributes, '$._step_index') AS TEXT), '')
-            ) AS step_index_key,
-            COALESCE(
-              NULLIF(CAST(json_extract(attributes, '$.call_index') AS TEXT), ''),
-              NULLIF(CAST(json_extract(attributes, '$._call_index') AS TEXT), '')
-            ) AS call_index_key,
-            CAST(json_extract(latency_ms, '$.total_ms') AS INTEGER) AS elapsed_ms,
-            ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) AS rn,
-            event_id
-          FROM events
-          WHERE event_type = 'LLM_RESPONSE'
-            AND json_extract(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
-        ),
-        llm_latency_event_id_deduped_cte AS (
-          SELECT * FROM ranked WHERE event_id IS NULL OR rn = 1
-        )
-        SELECT e.elapsed_ms
-        FROM llm_latency_event_id_deduped_cte AS e
-        WHERE NOT (
-          (
-            COALESCE(e.transcript_pending, '') = 'true'
-            OR (COALESCE(e.event_source, '') = 'hook' AND e.step_type IS NULL)
-          )
-          AND EXISTS (
-            SELECT 1
-            FROM llm_latency_event_id_deduped_cte AS a
-            WHERE a.session_id = e.session_id
-              AND COALESCE(a.invocation_id, '') = COALESCE(e.invocation_id, '')
-              AND NOT (
-                COALESCE(a.transcript_pending, '') = 'true'
-                OR (COALESCE(a.event_source, '') = 'hook' AND a.step_type IS NULL)
-              )
-              AND (
-                (e.step_index_key IS NOT NULL AND a.step_index_key = e.step_index_key)
-                OR (
-                  e.call_index_key IS NOT NULL
-                  AND a.call_index_key = e.call_index_key
-                  AND LOWER(COALESCE(a.call_index_inferred, 'false')) != 'true'
-                )
-              )
-          )
-        )
-        ORDER BY e.elapsed_ms ASC
-        """
-    ).fetchall()
-    q3_conn.close()
-    self.assertEqual([row[0] for row in q3_rows], [450, 820])
+    out = [row[0] for row in conn.execute(sql).fetchall()]
+    conn.close()
+    return out
 
   def test_sample_query_3_suppresses_unindexed_cross_invocation_and_error_twins(self) -> None:
     """Verbatim Sample Query 3 dedups unindexed, cross-invocation, and LLM_ERROR twins without merging distinct calls."""
-    sample_sql = (_PLUGIN_ROOT / "sql" / "sample_queries.sql").read_text(
-        encoding="utf-8"
-    )
-    q3_start = sample_sql.index("-- 3. Model response latency percentiles")
-    q4_start = sample_sql.index("-- 4. Tool usage")
-    q3_sql = sample_sql[q3_start:q4_start]
-
-    def _eval_verbatim_query3(rows: list[dict[str, object]]) -> list[int | None]:
-      def _json_value(raw: object, path: object) -> str | None:
-        if raw is None or path is None:
-          return None
-        try:
-          obj = json.loads(str(raw))
-        except Exception:
-          return None
-        p = str(path)
-        if not p.startswith("$."):
-          return None
-        cur = obj
-        for seg in p[2:].split("."):
-          if isinstance(cur, dict) and seg in cur:
-            cur = cur[seg]
-          else:
-            return None
-        if cur is None or isinstance(cur, (dict, list)):
-          return None
-        if isinstance(cur, bool):
-          return "true" if cur else "false"
-        return str(cur)
-
-      def _safe_cast_int64(val: object) -> int | None:
-        if val is None or isinstance(val, bool):
-          return None
-        try:
-          return int(str(val).strip())
-        except Exception:
-          return None
-
-      # Mechanically adapt the verbatim BigQuery Query 3 CTEs to SQLite.
-      sql = q3_sql
-      sql = sql.replace("`{PROJECT}.{DATASET}.{TABLE}`", "events")
-      sql = re.sub(r"AND\s+timestamp\s+BETWEEN\s+@start\s+AND\s+@end", "", sql)
-      sql = re.sub(
-          r"SAFE_CAST\((.+?)\s+AS\s+INT64\)",
-          r"SAFE_CAST_INT64(\1)",
-          sql,
-      )
-      # Rewrite QUALIFY ... in llm_latency_event_id_deduped_cte into a wrapper CTE.
-      qualify_pat = re.compile(
-          r"WITH\s+llm_latency_event_id_deduped_cte\s+AS\s*\(\s*SELECT\s+(.*?)\s+FROM\s+events\s+(WHERE.*?)\s+QUALIFY\s+event_id\s+IS\s+NULL\s+OR\s+ROW_NUMBER\(\)\s+OVER\s*\((.*?)\)\s*=\s*1\s*\),",
-          re.DOTALL,
-      )
-      m_q = qualify_pat.search(sql)
-      self.assertIsNotNone(m_q, "Query 3 QUALIFY clause structure changed unexpectedly")
-      assert m_q is not None
-      sel_body, where_body, win_body = m_q.group(1), m_q.group(2), m_q.group(3)
-      rewritten_head = (
-          "WITH _q3_ranked AS (\n"
-          f"  SELECT event_id AS _q3_eid, ROW_NUMBER() OVER ({win_body}) AS _q3_rn, {sel_body}\n"
-          f"  FROM events\n  {where_body}\n"
-          "),\n"
-          "llm_latency_event_id_deduped_cte AS (\n"
-          "  SELECT * FROM _q3_ranked WHERE _q3_eid IS NULL OR _q3_rn = 1\n"
-          "),"
-      )
-      sql = sql[: m_q.start()] + rewritten_head + sql[m_q.end() :]
-      # Replace final APPROX_QUANTILES projection with raw elapsed_ms list from llm_latency_cte.
-      final_sel_idx = sql.rindex("\nSELECT\n")
-      sql = sql[:final_sel_idx] + "\nSELECT elapsed_ms FROM llm_latency_cte ORDER BY elapsed_ms ASC;\n"
-
-      conn = sqlite3.connect(":memory:")
-      conn.create_function("JSON_VALUE", 2, _json_value)
-      conn.create_function("SAFE_CAST_INT64", 1, _safe_cast_int64)
-      conn.execute(
-          "CREATE TABLE events (event_id TEXT, timestamp TEXT, event_type TEXT,"
-          " session_id TEXT, invocation_id TEXT, agent TEXT, attributes TEXT,"
-          " latency_ms TEXT)"
-      )
-      conn.executemany(
-          "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-          [
-              (
-                  r.get("event_id"),
-                  r.get("timestamp"),
-                  r.get("event_type"),
-                  r.get("session_id"),
-                  r.get("invocation_id"),
-                  r.get("agent"),
-                  r.get("attributes"),
-                  r.get("latency_ms"),
-              )
-              for r in rows
-          ],
-      )
-      out = [row[0] for row in conn.execute(sql).fetchall()]
-      conn.close()
-      return out
+    _eval_verbatim_query3 = self._eval_verbatim_query3
 
     def _run_scenario(name: str, steps_fn) -> list[dict[str, object]]:
       with tempfile.TemporaryDirectory() as tmpdir:
@@ -11090,6 +11101,453 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertEqual({r["event_id"] for r in dedup_excl}, {eid_auth, eid_auth_b})
     by_eid_excl = {r["event_id"]: r for r in dedup_excl}
     self.assertEqual(by_eid_excl[eid_auth_b]["model"], "gemini-2.5-pro")
+
+    # 8. Transcript _fallback_event_id IS NULL guard on legacy edges: when
+    #    transcript row eid_auth explicitly links hook eid_a via
+    #    fallback_event_id, it MUST NOT also suppress a distinct legacy hook
+    #    eid_b sharing the same (session_id, invocation_id, call_index=0).
+    legacy_guard_rows = [
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            span_id="0" * 15 + "c",
+            timestamp="2026-12-03T10:04:01Z",
+            content={"content": "Linked hook A"},
+            attributes={
+                "source": "hook",
+                "transcript_pending": True,
+                "model": "gemini-2.5-flash",
+                "call_index": 0,
+            },
+            latency_ms={"total_ms": 150},
+            status="OK",
+            event_id=eid_a,
+            session_id="conv-legacy-guard",
+            invocation_id="conv-legacy-guard:inv-1",
+            trace_id="0" * 32,
+            parent_span_id="0" * 16,
+            cfg=cfg_leg,
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            span_id="0" * 15 + "d",
+            timestamp="2026-12-03T10:04:02Z",
+            content={"content": "Unlinked sibling hook B"},
+            attributes={
+                "source": "hook",
+                "transcript_pending": True,
+                "model": "gemini-2.5-pro",
+                "call_index": 0,
+            },
+            latency_ms={"total_ms": 320},
+            status="OK",
+            event_id=eid_b,
+            session_id="conv-legacy-guard",
+            invocation_id="conv-legacy-guard:inv-1",
+            trace_id="0" * 32,
+            parent_span_id="0" * 16,
+            cfg=cfg_leg,
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            span_id="0" * 15 + "e",
+            timestamp="2026-12-03T10:04:03Z",
+            content={"content": "Transcript A linked only to hook A"},
+            attributes={
+                "source": "transcript",
+                "step_type": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "call_index": 0,
+                "call_index_inferred": False,
+                "model": "gemini-2.5-flash",
+                "fallback_event_id": eid_a,
+            },
+            latency_ms={"total_ms": 150},
+            status="OK",
+            event_id=eid_auth,
+            session_id="conv-legacy-guard",
+            invocation_id="conv-legacy-guard:inv-1",
+            trace_id="0" * 32,
+            parent_span_id="0" * 16,
+            cfg=cfg_leg,
+        ),
+    ]
+    dedup_lg = [
+        r
+        for r in _eval_views_in_sqlite(legacy_guard_rows)["dedup"]
+        if r["event_type"] == "LLM_RESPONSE"
+    ]
+    self.assertEqual({r["event_id"] for r in dedup_lg}, {eid_auth, eid_b})
+    self.assertEqual(_eval_q3(legacy_guard_rows), [150, 320])
+
+    # 8b. Decisive guard for `t._fallback_event_id IS NULL`: same model AND
+    #     unlinked hook eid_b timestamp AFTER eid_auth (t_b > t_auth), so
+    #     without `t._fallback_event_id IS NULL` hook_fallback_edges_cte joins
+    #     (eid_b, eid_auth) and falsely suppresses eid_b.
+    legacy_guard_after_rows = [
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            span_id="0" * 14 + "12",
+            timestamp="2026-12-03T10:04:11Z",
+            content={"content": "Linked hook A"},
+            attributes={
+                "source": "hook",
+                "transcript_pending": True,
+                "model": "gemini-2.5-pro",
+                "call_index": 0,
+            },
+            latency_ms={"total_ms": 150},
+            status="OK",
+            event_id=eid_a,
+            session_id="conv-legacy-guard-after",
+            invocation_id="conv-legacy-guard-after:inv-1",
+            trace_id="0" * 32,
+            parent_span_id="0" * 16,
+            cfg=cfg_leg,
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            span_id="0" * 14 + "13",
+            timestamp="2026-12-03T10:04:12Z",
+            content={"content": "Transcript A linked only to hook A"},
+            attributes={
+                "source": "transcript",
+                "step_type": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "call_index": 0,
+                "call_index_inferred": False,
+                "model": "gemini-2.5-pro",
+                "fallback_event_id": eid_a,
+            },
+            latency_ms={"total_ms": 150},
+            status="OK",
+            event_id=eid_auth,
+            session_id="conv-legacy-guard-after",
+            invocation_id="conv-legacy-guard-after:inv-1",
+            trace_id="0" * 32,
+            parent_span_id="0" * 16,
+            cfg=cfg_leg,
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            span_id="0" * 14 + "14",
+            timestamp="2026-12-03T10:04:15Z",
+            content={"content": "Unlinked sibling hook B after transcript"},
+            attributes={
+                "source": "hook",
+                "transcript_pending": True,
+                "model": "gemini-2.5-pro",
+                "call_index": 0,
+            },
+            latency_ms={"total_ms": 320},
+            status="OK",
+            event_id=eid_b,
+            session_id="conv-legacy-guard-after",
+            invocation_id="conv-legacy-guard-after:inv-1",
+            trace_id="0" * 32,
+            parent_span_id="0" * 16,
+            cfg=cfg_leg,
+        ),
+    ]
+    dedup_lga = [
+        r
+        for r in _eval_views_in_sqlite(legacy_guard_after_rows)["dedup"]
+        if r["event_type"] == "LLM_RESPONSE"
+    ]
+    self.assertEqual({r["event_id"] for r in dedup_lga}, {eid_auth, eid_b})
+    self.assertEqual(_eval_q3(legacy_guard_after_rows), [150, 320])
+
+    # 8c. Cross-invocation explicit link where eid_b is the sole hook call in
+    #     inv-2 (_hook_call_count = 1), eid_auth has model=None, and t_b < t_auth:
+    #     without `t._fallback_event_id IS NULL`, the single-call pending branch
+    #     would falsely suppress eid_b and copy eid_b's model onto eid_auth.
+    legacy_guard_single_rows = [
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            span_id="0" * 14 + "15",
+            timestamp="2026-12-03T10:04:20Z",
+            content={"content": "Inv1 hook A"},
+            attributes={
+                "source": "hook",
+                "transcript_pending": True,
+                "model": "gemini-2.5-flash",
+                "call_index": 0,
+            },
+            latency_ms={"total_ms": 150},
+            status="OK",
+            event_id=eid_a,
+            session_id="conv-legacy-guard-single",
+            invocation_id="conv-legacy-guard-single:inv-1",
+            trace_id="0" * 32,
+            parent_span_id="0" * 16,
+            cfg=cfg_leg,
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            span_id="0" * 14 + "16",
+            timestamp="2026-12-03T10:04:22Z",
+            content={"content": "Inv2 sole hook B"},
+            attributes={
+                "source": "hook",
+                "transcript_pending": True,
+                "model": "gemini-2.5-pro",
+                "call_index": 0,
+            },
+            latency_ms={"total_ms": 320},
+            status="OK",
+            event_id=eid_b,
+            session_id="conv-legacy-guard-single",
+            invocation_id="conv-legacy-guard-single:inv-2",
+            trace_id="0" * 32,
+            parent_span_id="0" * 16,
+            cfg=cfg_leg,
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            span_id="0" * 14 + "17",
+            timestamp="2026-12-03T10:04:25Z",
+            content={"content": "Inv2 transcript linked to inv1 hook A"},
+            attributes={
+                "source": "transcript",
+                "step_type": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "call_index": 0,
+                "call_index_inferred": False,
+                "fallback_event_id": eid_a,
+            },
+            latency_ms={"total_ms": 150},
+            status="OK",
+            event_id=eid_auth,
+            session_id="conv-legacy-guard-single",
+            invocation_id="conv-legacy-guard-single:inv-2",
+            trace_id="0" * 32,
+            parent_span_id="0" * 16,
+            cfg=cfg_leg,
+        ),
+    ]
+    dedup_lgs = [
+        r
+        for r in _eval_views_in_sqlite(legacy_guard_single_rows)["dedup"]
+        if r["event_type"] == "LLM_RESPONSE"
+    ]
+    self.assertEqual({r["event_id"] for r in dedup_lgs}, {eid_auth, eid_b})
+    self.assertEqual(_eval_q3(legacy_guard_single_rows), [150, 320])
+
+    # 9. NULL / empty event_id guard in _has_explicit_fallback_match: hook
+    #    fallback rows with NULL or '' event_id alongside an unlinked
+    #    transcript row (fallback_event_id IS NULL) MUST NOT falsely partition
+    #    together into _has_explicit_fallback_match = 1.
+    null_eid_hook = schema.make_row(
+        event_type="LLM_RESPONSE",
+        span_id="0" * 15 + "f",
+        timestamp="2026-12-03T10:05:01Z",
+        content={"content": "Null eid hook"},
+        attributes={
+            "source": "hook",
+            "transcript_pending": True,
+            "model": "gemini-2.5-pro",
+            "call_index": 0,
+        },
+        latency_ms={"total_ms": 210},
+        status="OK",
+        event_id=eid_a,
+        session_id="conv-null-eid",
+        invocation_id="conv-null-eid:inv-1",
+        trace_id="0" * 32,
+        parent_span_id="0" * 16,
+        cfg=cfg_leg,
+    )
+    null_eid_hook["event_id"] = None
+    empty_eid_hook = schema.make_row(
+        event_type="LLM_RESPONSE",
+        span_id="0" * 14 + "10",
+        timestamp="2026-12-03T10:05:02Z",
+        content={"content": "Empty eid hook"},
+        attributes={
+            "source": "hook",
+            "transcript_pending": True,
+            "model": "gemini-2.5-flash",
+            "call_index": 1,
+        },
+        latency_ms={"total_ms": 290},
+        status="OK",
+        event_id=eid_b,
+        session_id="conv-null-eid",
+        invocation_id="conv-null-eid:inv-1",
+        trace_id="0" * 32,
+        parent_span_id="0" * 16,
+        cfg=cfg_leg,
+    )
+    empty_eid_hook["event_id"] = ""
+    unlinked_tx_null = schema.make_row(
+        event_type="LLM_RESPONSE",
+        span_id="0" * 14 + "11",
+        timestamp="2026-12-03T10:05:03Z",
+        content={"content": "Unlinked transcript call 0"},
+        attributes={
+            "source": "transcript",
+            "step_type": "PLANNER_RESPONSE",
+            "step_index": 1,
+            "call_index": 0,
+            "call_index_inferred": False,
+        },
+        latency_ms={"total_ms": 210},
+        status="OK",
+        event_id=eid_auth_b,
+        session_id="conv-null-eid",
+        invocation_id="conv-null-eid:inv-1",
+        trace_id="0" * 32,
+        parent_span_id="0" * 16,
+        cfg=cfg_leg,
+    )
+    null_eid_rows = [null_eid_hook, empty_eid_hook, unlinked_tx_null]
+    dedup_null_eid = [
+        r
+        for r in _eval_views_in_sqlite(null_eid_rows)["dedup"]
+        if r["event_type"] == "LLM_RESPONSE"
+    ]
+    # null_eid_hook (call 0) still joins via legacy edge and is suppressed while
+    # enriching unlinked_tx_null's model; empty_eid_hook (call 1) has no
+    # transcript match and MUST survive (not falsely dropped by explicit match).
+    self.assertEqual(len(dedup_null_eid), 2)
+    self.assertEqual({r["event_id"] for r in dedup_null_eid}, {eid_auth_b, ""})
+    tx_null_out = next(r for r in dedup_null_eid if r["event_id"] == eid_auth_b)
+    self.assertEqual(tx_null_out["model"], "gemini-2.5-pro")
+    self.assertEqual(_eval_q3(null_eid_rows), [210, 290])
+
+    # 10. Long conversation_id (>128 and >512 chars) multi-turn hook -> SQL
+    #     dedup & Query 3 parity: distinct turns keep distinct invocation_ids
+    #     and NEVER cross-suppress each other's LLM_RESPONSE rows.
+    for cid_len in (135, 600):
+      with self.subTest(long_cid_len=cid_len):
+        with tempfile.TemporaryDirectory() as tmpdir_long:
+          root_l = Path(tmpdir_long)
+          ws_l = root_l / "ws"
+          ws_l.mkdir()
+          tx_l = root_l / "long_cid.jsonl"
+          cid_l = f"conv-{'z' * cid_len}"
+          env_l = {
+              "BQAA_TRACE_ENABLED": "true",
+              "BQAA_PROJECT_ID": "gcp-sql",
+              "BQAA_DATASET": "agent_analytics",
+              "BQAA_AGY_PROJECT": "sql-lat-proj",
+              "BQAA_PRIVACY_MODE": "full",
+              "BQAA_STATE_DIR": str(root_l / "state"),
+              "BQAA_SPOOL_DIR": str(root_l / "spool"),
+          }
+          rows_l: list[dict[str, object]] = []
+
+          def _fire_l(event: str, now_ms: int, **extra: object) -> None:
+            payload = {
+                "conversationId": cid_l,
+                "workspacePaths": [str(ws_l)],
+                "transcriptPath": str(tx_l),
+                **extra,
+            }
+            with mock.patch.object(hook_entrypoint.time, "time", return_value=now_ms / 1000.0):
+              hook_entrypoint.handle_hook(
+                  event,
+                  payload,
+                  env=env_l,
+                  enqueue_fn=lambda _c, batch: rows_l.extend(batch),
+                  drainer_fn=lambda _c: False,
+              )
+
+          def _append_l(step: dict[str, object]) -> None:
+            with tx_l.open("a", encoding="utf-8") as fh:
+              fh.write(json.dumps(step) + "\n")
+
+          _append_l({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "T1"})
+          _fire_l("PreInvocation", 1_000, invocationNum=0, lastUserInput="T1", executionId="exec-lc1")
+          _fire_l("PostInvocation", 1_300, invocationNum=0, executionId="exec-lc1", modelName="gemini-2.5-pro", modelOutput="OK")
+          _fire_l("Stop", 1_400, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+          _append_l({"step_index": 1, "type": "USER_INPUT", "status": "DONE", "content": "T2"})
+          _fire_l("PreInvocation", 5_000, invocationNum=0, lastUserInput="T2", executionId="exec-lc2")
+          _append_l({"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "OK"})
+          _fire_l("PostInvocation", 5_550, invocationNum=0, executionId="exec-lc2", modelName="gemini-2.5-pro", modelOutput="OK")
+          _fire_l("Stop", 5_600, executionNum=2, terminationReason="COMPLETED", fullyIdle=True)
+
+          dedup_l = [
+              r
+              for r in _eval_views_in_sqlite(rows_l)["dedup"]
+              if r["event_type"] == "LLM_RESPONSE"
+          ]
+          self.assertEqual(len(dedup_l), 2)
+          self.assertEqual(sorted(r["total_latency_ms"] for r in dedup_l), [300, 550])
+          self.assertEqual(len({r["invocation_id"] for r in dedup_l}), 2)
+          self.assertEqual(_eval_q3(rows_l), [300, 550])
+
+    # 10b. Hybrid live hook fallback + offline transcript.steps_to_rows (used by
+    #      import and SessionStart has_existing_ids=False) for a 600-char
+    #      conversation_id MUST emit identical normalized invocation_ids so
+    #      v_antigravity_events_dedup and Query 3 deduplicate them to 1 row.
+    with self.subTest(long_cid_hybrid_import=600):
+      cid_hyb = f"conv-{'h' * 600}"
+      expected_hyb_inv = state.normalize_inv_id(f"{cid_hyb}:inv-1")
+      cfg_hyb = config.resolve_config(
+          env={
+              "BQAA_TRACE_ENABLED": "true",
+              "BQAA_PROJECT_ID": "gcp-sql",
+              "BQAA_DATASET": "agent_analytics",
+              "BQAA_AGY_PROJECT": "sql-lat-proj",
+              "BQAA_PRIVACY_MODE": "full",
+          }
+      )
+      live_fb_hyb = schema.make_row(
+          event_type="LLM_RESPONSE",
+          span_id="1" * 16,
+          timestamp="2026-12-03T10:10:00Z",
+          content={"content": "Hybrid reply"},
+          attributes={
+              "source": "hook",
+              "transcript_pending": True,
+              "call_index": 0,
+              "model": "gemini-2.5-pro",
+          },
+          latency_ms={"total_ms": 420},
+          status="OK",
+          event_id="a" * 32,
+          session_id=cid_hyb,
+          invocation_id=expected_hyb_inv,
+          trace_id="0" * 32,
+          parent_span_id="0" * 16,
+          cfg=cfg_hyb,
+      )
+      offline_tx_rows = transcript.steps_to_rows(
+          [
+              {
+                  "step_index": 0,
+                  "type": "USER_INPUT",
+                  "status": "DONE",
+                  "created_at": "2026-12-03T10:09:59Z",
+                  "content": "Hybrid prompt",
+              },
+              {
+                  "step_index": 1,
+                  "type": "PLANNER_RESPONSE",
+                  "status": "DONE",
+                  "created_at": "2026-12-03T10:10:01Z",
+                  "model": "gemini-2.5-pro",
+                  "content": "Hybrid reply",
+                  "latency_ms": {"total_ms": 420},
+              },
+          ],
+          cfg_hyb,
+          cid_hyb,
+          planner_call_indices=[0],
+      )
+      offline_llm_rows = [r for r in offline_tx_rows if r["event_type"] == "LLM_RESPONSE"]
+      self.assertEqual(len(offline_llm_rows), 1)
+      self.assertEqual(offline_llm_rows[0]["invocation_id"], expected_hyb_inv)
+      hyb_rows = [live_fb_hyb, *offline_tx_rows]
+      dedup_hyb = [
+          r
+          for r in _eval_views_in_sqlite(hyb_rows)["dedup"]
+          if r["event_type"] == "LLM_RESPONSE"
+      ]
+      self.assertEqual(len(dedup_hyb), 1)
+      self.assertEqual(dedup_hyb[0]["invocation_id"], expected_hyb_inv)
+      self.assertEqual(dedup_hyb[0]["total_latency_ms"], 420)
+      self.assertEqual(_eval_q3(hyb_rows), [420])
 
 
 if __name__ == "__main__":
