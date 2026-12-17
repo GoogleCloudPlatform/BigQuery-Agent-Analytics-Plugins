@@ -794,23 +794,34 @@ def _path_parts_count(path_str: str) -> int:
 def _rule_restrictiveness(
     entry: Mapping[str, Any],
     *,
+    base_enabled: bool = False,
     base_dry_run: bool = False,
     base_privacy_mode: str = "full",
+    base_gcp_project: str = "",
+    trace_enabled: bool = False,
 ) -> tuple[int, int, int]:
   """Returns the fail-closed rank used for tied or disjoint-space rule conflicts.
 
-  A rule that sets no usable dry_run or privacy_mode inherits the value resolved
-  from defaults and environment variables (``base_dry_run`` and
-  ``base_privacy_mode``), so it is ranked by that value.
+  A rule is ranked by what it resolves to on top of the built-in values, the
+  defaults, and the environment variables (the ``base_*`` arguments). A rule
+  that sets no usable enabled, dry_run, or privacy_mode inherits the base value,
+  and BQAA_TRACE_ENABLED=true (``trace_enabled``) enables a rule that leaves
+  enabled out once the rule or ``base_gcp_project`` names a project (the dataset
+  always has a value). Workspace-local config and the kill switch apply to
+  whichever rule wins, so they do not change the rank.
   """
   en = _parse_bool(entry.get("enabled"))
+  if en is None:
+    rule_project = entry.get("gcp_project")
+    project = rule_project.strip() if isinstance(rule_project, str) else base_gcp_project
+    en = bool(base_enabled) or (bool(trace_enabled) and bool(project))
   dr_val, dr_mal = _parse_dry_run(entry.get("dry_run"))
   dry_run = bool(base_dry_run) if dr_val is None and not dr_mal else dr_val is True
   pm = _parse_privacy_mode(entry.get("privacy_mode"))
   if pm is None:
     pm = base_privacy_mode
   return (
-      1 if en is False else 0,
+      0 if en else 1,
       1 if dry_run else 0,
       1 if pm == "metadata_only" else 0,
   )
@@ -820,8 +831,11 @@ def _select_project_rule(
     best_real: tuple[str, str, dict[str, Any], bool, bool] | None,
     best_lex: tuple[str, str, dict[str, Any], bool, bool] | None,
     *,
+    base_enabled: bool = False,
     base_dry_run: bool = False,
     base_privacy_mode: str = "full",
+    base_gcp_project: str = "",
+    trace_enabled: bool = False,
 ) -> tuple[str, str, dict[str, Any]] | None:
   """Selects the winning project rule using same-space comparison + fail-closed disjoint tiebreak."""
   if best_real is None and best_lex is None:
@@ -839,10 +853,17 @@ def _select_project_rule(
     return best_lex[0], best_lex[1], best_lex[2]
   # Truly disjoint spaces (best_real matched only canonically, best_lex only lexically):
   # prefer the more restrictive / fail-closed policy, breaking equal ties to canonical target.
-  floor = {"base_dry_run": base_dry_run, "base_privacy_mode": base_privacy_mode}
-  if _rule_restrictiveness(best_lex[2], **floor) > _rule_restrictiveness(
-      best_real[2], **floor
-  ):
+  def rank(entry: Mapping[str, Any]) -> tuple[int, int, int]:
+    return _rule_restrictiveness(
+        entry,
+        base_enabled=base_enabled,
+        base_dry_run=base_dry_run,
+        base_privacy_mode=base_privacy_mode,
+        base_gcp_project=base_gcp_project,
+        trace_enabled=trace_enabled,
+    )
+
+  if rank(best_lex[2]) > rank(best_real[2]):
     return best_lex[0], best_lex[1], best_lex[2]
   return best_real[0], best_real[1], best_real[2]
 
@@ -852,17 +873,23 @@ def _match_project_rule(
     primary_workspace: str,
     env: Mapping[str, str],
     *,
+    base_enabled: bool = False,
     base_dry_run: bool = False,
     base_privacy_mode: str = "full",
+    base_gcp_project: str = "",
 ) -> tuple[str, dict[str, Any]] | None:
   """Returns the (key, rule) of the most specific matching project rule.
 
   Rules are ranked by specificity in canonical (realpath) and lexical space. Rules
   that are equally specific name the same directory (for example `~/proj` and
   `/home/me/proj`, or a symlink and its target), so the more restrictive rule
-  wins and an alias can never override an opt-out. A rule that leaves dry_run or
-  privacy_mode out is ranked by the value it inherits (``base_dry_run`` and
-  ``base_privacy_mode``, resolved from defaults and environment variables).
+  wins and an alias can never override an opt-out. A rule that leaves enabled,
+  dry_run, or privacy_mode out is ranked by the value it inherits: the
+  ``base_*`` arguments are the values resolved from the built-in values,
+  defaults, and environment variables before any project rule applies
+  (``base_enabled`` ignores BQAA_TRACE_ENABLED). BQAA_TRACE_ENABLED=true in
+  ``env`` enables a rule that leaves enabled out once the rule or
+  ``base_gcp_project`` names a project.
   Remaining ties prefer a rule that matched in both spaces (then, in canonical
   space, the deeper lexical spelling), then the normalized spelling, then the
   first key in sorted order, so the result never depends on dict insertion order.
@@ -872,6 +899,7 @@ def _match_project_rule(
     return None
   ws_norm = _normalize_path(primary_workspace, env)
   ws_real = os.path.normpath(os.path.realpath(ws_norm))
+  trace_enabled = (env.get("BQAA_TRACE_ENABLED") or "").strip().lower() in _TRUTHY
 
   best_real: tuple[str, str, dict[str, Any], bool, bool] | None = None
   best_real_rank: tuple[int, ...] = ()
@@ -893,7 +921,12 @@ def _match_project_rule(
       continue
     norm_case = os.path.normcase(prefix_norm)
     restrictiveness = _rule_restrictiveness(
-        entry, base_dry_run=base_dry_run, base_privacy_mode=base_privacy_mode
+        entry,
+        base_enabled=base_enabled,
+        base_dry_run=base_dry_run,
+        base_privacy_mode=base_privacy_mode,
+        base_gcp_project=base_gcp_project,
+        trace_enabled=trace_enabled,
     )
     normalized_spelling = int(raw_prefix == prefix_norm)
     if matched_real:
@@ -925,8 +958,11 @@ def _match_project_rule(
   winner = _select_project_rule(
       best_real,
       best_lex,
+      base_enabled=base_enabled,
       base_dry_run=base_dry_run,
       base_privacy_mode=base_privacy_mode,
+      base_gcp_project=base_gcp_project,
+      trace_enabled=trace_enabled,
   )
   if winner is not None:
     return winner[0], winner[2]
@@ -1420,8 +1456,10 @@ def resolve_config(
         projects_section,
         primary_workspace,
         env_map,
+        base_enabled=cfg.enabled,
         base_dry_run=cfg.dry_run,
         base_privacy_mode=cfg.privacy_mode,
+        base_gcp_project=cfg.gcp_project,
     )
     if matched is not None:
       matched_prefix, proj_cfg = matched

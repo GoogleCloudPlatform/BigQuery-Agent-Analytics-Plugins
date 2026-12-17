@@ -738,33 +738,47 @@ def _same_workspace_path(
         return False
 
 
-def _project_rule_floor(data: Mapping[str, Any], env: Mapping[str, str]) -> dict[str, Any]:
-    """Return the ``dry_run`` and ``privacy_mode`` that project rules inherit.
+@dataclasses.dataclass(frozen=True)
+class _ProjectRuleFloor:
+    """The values a project rule inherits when it leaves a setting out."""
+
+    enabled: bool = False
+    dry_run: bool = False
+    privacy_mode: str = "full"
+    gcp_project: str = ""
+
+
+def _project_rule_floor(data: Mapping[str, Any], env: Mapping[str, str]) -> _ProjectRuleFloor:
+    """Return the settings that project rules inherit from defaults and environment.
 
     ``config.resolve_config`` ranks equally specific project rules by what they
     resolve to on top of the built-in values, the saved ``defaults``, and the
-    environment, so a rule that leaves ``dry_run`` or ``privacy_mode`` out is
-    ranked by the inherited value. Matching with the same floor keeps ``init`` on
-    the rule the hooks apply. Returns keyword arguments for ``_match_project_rule``.
+    environment, so a rule that leaves ``enabled``, ``dry_run``, or
+    ``privacy_mode`` out is ranked by the inherited value. Matching with the same
+    floor keeps ``init`` on the rule the hooks apply. ``BQAA_TRACE_ENABLED`` is
+    left out: the resolver applies it only after choosing a rule, and
+    ``_match_project_rule`` reads it from the environment it is given.
     """
-    floor: dict[str, Any] = {"base_dry_run": False, "base_privacy_mode": "full"}
     config_mod = _import_sibling("config")
     resolve = getattr(config_mod, "resolve_config", None) if config_mod is not None else None
     if not callable(resolve):
-        return floor
+        return _ProjectRuleFloor()
     defaults = data.get("defaults")
     # Without a workspace neither project rules nor workspace-local config apply;
     # with global_config given, config_path is only a label and is never read.
     base = resolve(
         workspace_paths=None,
         cwd=None,
-        env=env,
+        env={key: value for key, value in env.items() if key != "BQAA_TRACE_ENABLED"},
         config_path=os.devnull,
-        global_config={"defaults": defaults} if isinstance(defaults, dict) else {},
+        global_config={"defaults": dict(defaults)} if isinstance(defaults, Mapping) else {},
     )
-    floor["base_dry_run"] = bool(getattr(base, "dry_run", False))
-    floor["base_privacy_mode"] = str(getattr(base, "privacy_mode", "full") or "full")
-    return floor
+    return _ProjectRuleFloor(
+        enabled=bool(getattr(base, "enabled", False)),
+        dry_run=bool(getattr(base, "dry_run", False)),
+        privacy_mode=str(getattr(base, "privacy_mode", "full") or "full"),
+        gcp_project=str(getattr(base, "gcp_project", "") or ""),
+    )
 
 
 def _resolve_project_target(
@@ -772,8 +786,10 @@ def _resolve_project_target(
     workspace: Path,
     env: Mapping[str, str],
     *,
+    base_enabled: bool = False,
     base_dry_run: bool = False,
     base_privacy_mode: str = "full",
+    base_gcp_project: str = "",
 ) -> tuple[str, str, str | None, dict[str, Any] | None]:
     """Find the project rule that ``init`` should update for ``workspace``.
 
@@ -781,7 +797,7 @@ def _resolve_project_target(
     is ``"exact"`` (a rule keyed by this path), ``"alias"`` (a rule naming the
     same directory differently, e.g. ``~/work/svc``; it is updated in place),
     ``"parent"`` (a broader prefix rule; a new entry is added), or ``"new"``.
-    ``base_dry_run`` and ``base_privacy_mode`` come from ``_project_rule_floor``.
+    The ``base_*`` values come from ``_project_rule_floor``.
     """
     ws_key = str(workspace)
     config_mod = _import_sibling("config")
@@ -799,8 +815,10 @@ def _resolve_project_target(
         _sorted_project_rules(projects),
         ws_key,
         env,
+        base_enabled=base_enabled,
         base_dry_run=base_dry_run,
         base_privacy_mode=base_privacy_mode,
+        base_gcp_project=base_gcp_project,
     )
     if matched is None:
         return ws_key, "new", None, None
@@ -818,10 +836,15 @@ def _assert_project_entry_effective(
     workspace: Path,
     env: Mapping[str, str],
     *,
+    base_enabled: bool = False,
     base_dry_run: bool = False,
     base_privacy_mode: str = "full",
+    base_gcp_project: str = "",
 ) -> None:
-    """Refuse a project entry that another rule would shadow once saved."""
+    """Refuse a project entry that another rule would shadow once saved.
+
+    The ``base_*`` values come from ``_project_rule_floor``.
+    """
     config_mod = _import_sibling("config")
     matcher = (
         getattr(config_mod, "_match_project_rule", None)
@@ -834,8 +857,10 @@ def _assert_project_entry_effective(
         _sorted_project_rules(projects),
         str(workspace),
         env,
+        base_enabled=base_enabled,
         base_dry_run=base_dry_run,
         base_privacy_mode=base_privacy_mode,
+        base_gcp_project=base_gcp_project,
     )
     if matched is not None and matched[0] == write_key:
         return
@@ -988,7 +1013,13 @@ def _merge_config_entry(
     projects = dict(data.get("projects") or {})
     floor = _project_rule_floor(data, active_env)
     write_key, relation, _matched_key, matched_entry = _resolve_project_target(
-        projects, workspace, active_env, **floor
+        projects,
+        workspace,
+        active_env,
+        base_enabled=floor.enabled,
+        base_dry_run=floor.dry_run,
+        base_privacy_mode=floor.privacy_mode,
+        base_gcp_project=floor.gcp_project,
     )
     if relation in ("exact", "alias") and isinstance(matched_entry, Mapping):
         section = dict(matched_entry)
@@ -1008,7 +1039,16 @@ def _merge_config_entry(
         section = dict(existing_entry) if isinstance(existing_entry, dict) else {}
     _apply_updates(section, project_scope=True)
     projects[write_key] = section
-    _assert_project_entry_effective(projects, write_key, workspace, active_env, **floor)
+    _assert_project_entry_effective(
+        projects,
+        write_key,
+        workspace,
+        active_env,
+        base_enabled=floor.enabled,
+        base_dry_run=floor.dry_run,
+        base_privacy_mode=floor.privacy_mode,
+        base_gcp_project=floor.gcp_project,
+    )
     data["projects"] = projects
     return "project", write_key, section
 
@@ -1871,8 +1911,15 @@ def _extract_persisted_retention(
     # saved: the exact key, an alias of the same directory (both updated in
     # place), or a broader parent rule that a new child entry copies.
     active_env = env if env is not None else os.environ
+    floor = _project_rule_floor(existing_data, active_env)
     _write_key, relation, _matched_key, matched_entry = _resolve_project_target(
-        projects_dict, workspace, active_env, **_project_rule_floor(existing_data, active_env)
+        projects_dict,
+        workspace,
+        active_env,
+        base_enabled=floor.enabled,
+        base_dry_run=floor.dry_run,
+        base_privacy_mode=floor.privacy_mode,
+        base_gcp_project=floor.gcp_project,
     )
     has_value = (
         isinstance(matched_entry, Mapping)
@@ -2095,11 +2142,15 @@ def run_init_wizard(
     matched_entry: dict[str, Any] | None = None
     if not is_global:
         existing_projects = existing_global_data.get("projects")
+        floor = _project_rule_floor(existing_global_data, active_env)
         _target_key, relation, matched_key, matched_entry = _resolve_project_target(
             existing_projects if isinstance(existing_projects, Mapping) else {},
             workspace,
             active_env,
-            **_project_rule_floor(existing_global_data, active_env),
+            base_enabled=floor.enabled,
+            base_dry_run=floor.dry_run,
+            base_privacy_mode=floor.privacy_mode,
+            base_gcp_project=floor.gcp_project,
         )
     stored = _stored_init_defaults(
         existing_global_data, is_global=is_global, matched_entry=matched_entry

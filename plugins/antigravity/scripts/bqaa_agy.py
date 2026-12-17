@@ -863,23 +863,34 @@ def _parse_privacy_mode(val: Any) -> str | None:
 def _rule_restrictiveness(
     entry: Mapping[str, Any],
     *,
+    base_enabled: bool = False,
     base_dry_run: bool = False,
     base_privacy_mode: str = "full",
+    base_gcp_project: str = "",
+    trace_enabled: bool = False,
 ) -> tuple[int, int, int]:
     """Returns the fail-closed rank used for tied or disjoint-space rule conflicts.
 
-    A rule that sets no usable dry_run or privacy_mode inherits the value resolved
-    from defaults and environment variables (``base_dry_run`` and
-    ``base_privacy_mode``), so it is ranked by that value.
+    A rule is ranked by what it resolves to on top of the built-in values, the
+    defaults, and the environment variables (the ``base_*`` arguments). A rule
+    that sets no usable enabled, dry_run, or privacy_mode inherits the base value,
+    and BQAA_TRACE_ENABLED=true (``trace_enabled``) enables a rule that leaves
+    enabled out once the rule or ``base_gcp_project`` names a project (the dataset
+    always has a value). Workspace-local config and the kill switch apply to
+    whichever rule wins, so they do not change the rank.
     """
     en = _parse_bool(entry.get("enabled"))
+    if en is None:
+        rule_project = entry.get("gcp_project")
+        project = rule_project.strip() if isinstance(rule_project, str) else base_gcp_project
+        en = bool(base_enabled) or (bool(trace_enabled) and bool(project))
     dr_val, dr_mal = _parse_dry_run(entry.get("dry_run"))
     dry_run = bool(base_dry_run) if dr_val is None and not dr_mal else dr_val is True
     pm = _parse_privacy_mode(entry.get("privacy_mode"))
     if pm is None:
         pm = base_privacy_mode
     return (
-        1 if en is False else 0,
+        0 if en else 1,
         1 if dry_run else 0,
         1 if pm == "metadata_only" else 0,
     )
@@ -889,8 +900,11 @@ def _select_project_rule(
     best_real: tuple[str, str, dict[str, Any], bool, bool] | None,
     best_lex: tuple[str, str, dict[str, Any], bool, bool] | None,
     *,
+    base_enabled: bool = False,
     base_dry_run: bool = False,
     base_privacy_mode: str = "full",
+    base_gcp_project: str = "",
+    trace_enabled: bool = False,
 ) -> tuple[str, str, dict[str, Any]] | None:
     """Selects the winning project rule using same-space comparison + fail-closed disjoint tiebreak."""
     if best_real is None and best_lex is None:
@@ -904,10 +918,18 @@ def _select_project_rule(
         return best_real[0], best_real[1], best_real[2]
     if best_real[3]:
         return best_lex[0], best_lex[1], best_lex[2]
-    floor = {"base_dry_run": base_dry_run, "base_privacy_mode": base_privacy_mode}
-    if _rule_restrictiveness(best_lex[2], **floor) > _rule_restrictiveness(
-        best_real[2], **floor
-    ):
+
+    def rank(entry: Mapping[str, Any]) -> tuple[int, int, int]:
+        return _rule_restrictiveness(
+            entry,
+            base_enabled=base_enabled,
+            base_dry_run=base_dry_run,
+            base_privacy_mode=base_privacy_mode,
+            base_gcp_project=base_gcp_project,
+            trace_enabled=trace_enabled,
+        )
+
+    if rank(best_lex[2]) > rank(best_real[2]):
         return best_lex[0], best_lex[1], best_lex[2]
     return best_real[0], best_real[1], best_real[2]
 
@@ -1216,8 +1238,10 @@ def _resolve_config(
     # fail-closed ties between equally specific rules, and the fail-closed
     # disjoint-space tiebreak, matching config.py). Keys are visited in sorted order
     # so a full tie never depends on dict insertion order. Rules that tie are ranked
-    # by what they resolve to on top of the defaults and environment applied above.
-    floor = {"base_dry_run": cfg.dry_run, "base_privacy_mode": cfg.privacy_mode}
+    # by what they resolve to on top of the defaults and environment applied above,
+    # where BQAA_TRACE_ENABLED=true enables a rule that leaves enabled out and names
+    # a project (directly or through what it inherits).
+    trace_env = _truthy(active_env.get("BQAA_TRACE_ENABLED"))
     # Expand `~` in the workspace as config.py does (`projects` passes keys as is).
     ws_path = Path(_expand_user_path(str(workspace), active_env))
     ws_norm = os.path.normpath(os.path.abspath(str(ws_path)))
@@ -1244,7 +1268,14 @@ def _resolve_config(
         if not (matched_direct or matched_real):
             continue
         norm_case = os.path.normcase(prefix_norm)
-        restrictiveness = _rule_restrictiveness(rule, **floor)
+        restrictiveness = _rule_restrictiveness(
+            rule,
+            base_enabled=cfg.enabled,
+            base_dry_run=cfg.dry_run,
+            base_privacy_mode=cfg.privacy_mode,
+            base_gcp_project=cfg.gcp_project,
+            trace_enabled=trace_env is True,
+        )
         normalized_spelling = int(raw_prefix == prefix_norm)
         if matched_real:
             real_case = os.path.normcase(prefix_real)
@@ -1272,7 +1303,15 @@ def _resolve_config(
                 best_lex_rank = lex_rank
                 best_lex = (raw_prefix, prefix_norm, rule, matched_direct, matched_real)
 
-    winner = _select_project_rule(best_real, best_lex, **floor)
+    winner = _select_project_rule(
+        best_real,
+        best_lex,
+        base_enabled=cfg.enabled,
+        base_dry_run=cfg.dry_run,
+        base_privacy_mode=cfg.privacy_mode,
+        base_gcp_project=cfg.gcp_project,
+        trace_enabled=trace_env is True,
+    )
     best_prefix = winner[1] if winner is not None else ""
     best_rule: Mapping[str, Any] | None = winner[2] if winner is not None else None
     enabled_overridden_by_project = False
@@ -1283,7 +1322,6 @@ def _resolve_config(
 
     # Apply BQAA_TRACE_ENABLED=true before workspace-local narrowing so a
     # workspace refusal, opt-out, or global project rule cannot be overridden.
-    trace_env = _truthy(active_env.get("BQAA_TRACE_ENABLED"))
     if (
         trace_env is True
         and not enabled_overridden_by_project

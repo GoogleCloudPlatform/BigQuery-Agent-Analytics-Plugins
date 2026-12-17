@@ -3662,6 +3662,349 @@ class TestInitWizard(unittest.TestCase):
         self.assertEqual(resolved.dataset, "floor_ds")
         self.assertEqual(resolved.privacy_mode, "metadata_only")
 
+    def test_init_updates_the_alias_rule_that_inherited_dry_run_selects(self) -> None:
+        if os.name == "nt":
+            self.skipTest("uses a POSIX symlink as a project rule key")
+        link = self.root / "links" / "floor-link"
+        link.parent.mkdir(parents=True)
+        try:
+            os.symlink(str(self.workspace), str(link), target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+        link_key = str(link)
+        canonical_key = str(self.workspace)
+        # Both keys name the workspace. The symlink key leaves dry_run out, so it
+        # inherits dry_run=true from defaults and is the more restrictive of the
+        # equally specific pair: the hooks apply it even from the canonical path.
+        # init must read and update that rule, not the key that sets dry_run=false.
+        canonical_entry = {
+            "enabled": True,
+            "gcp_project": "canonical-proj-1",
+            "dataset": "canonical_ds",
+            "dry_run": False,
+            "partition_expiration_days": 30,
+        }
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {"dry_run": True},
+                "projects": {
+                    link_key: {
+                        "enabled": True,
+                        "gcp_project": "link-proj-1",
+                        "dataset": "link_ds",
+                    },
+                    canonical_key: canonical_entry,
+                },
+            }),
+            encoding="utf-8",
+        )
+        original = self.config_path.read_bytes()
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                rc, payload, lines = init_wizard.run_init_wizard(
+                    workspace=self.workspace,
+                    config_path=self.config_path,
+                    plugin_root=_PLUGIN_ROOT,
+                    dataset="floor_ds",
+                    non_interactive=True,
+                    skip_doctor=True,
+                    skip_smoke=True,
+                    dry_run=dry_run,
+                    env=self.base_env,
+                )
+                self.assertEqual(rc, 0, lines)
+                # Only the inherited dry_run=true itself is reported.
+                self.assertEqual(
+                    [
+                        w
+                        for w in payload["warnings"]
+                        if not w.startswith("Effective dry_run=true")
+                    ],
+                    [],
+                )
+                effective = payload["effective"]
+                self.assertEqual(effective["gcp_project"], "link-proj-1")
+                self.assertEqual(effective["dataset"], "floor_ds")
+                self.assertIs(effective["dry_run"], True)
+                self.assertIsNone(effective["partition_expiration_days"])
+                if dry_run:
+                    self.assertEqual(self.config_path.read_bytes(), original)
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(set(saved["projects"]), {link_key, canonical_key})
+        self.assertEqual(saved["projects"][canonical_key], canonical_entry)
+        link_entry = saved["projects"][link_key]
+        self.assertEqual(link_entry["dataset"], "floor_ds")
+        self.assertNotIn("dry_run", link_entry)
+        self.assertNotIn("partition_expiration_days", link_entry)
+        for via in (self.workspace, link):
+            resolved = config.resolve_config(
+                workspace_paths=[str(via)],
+                env=self.base_env,
+                config_path=str(self.config_path),
+            )
+            self.assertEqual((resolved.dataset, resolved.dry_run), ("floor_ds", True), str(via))
+
+    def test_init_ranks_a_rule_that_leaves_enabled_out_by_the_inherited_value(self) -> None:
+        if os.name == "nt":
+            self.skipTest("uses POSIX symlinks as project rule keys")
+        link = self.root / "links" / "enabled-link"
+        team = self.root / "parents" / "team"
+        (team / "svc").mkdir(parents=True)
+        team_link = self.root / "links" / "team-link"
+        link.parent.mkdir(parents=True)
+        try:
+            os.symlink(str(self.workspace), str(link), target_is_directory=True)
+            os.symlink(str(team), str(team_link), target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        canonical_key = str(self.workspace)
+
+        def _run(workspace: Path, dry_run: bool, env: dict[str, str]) -> dict[str, Any]:
+            rc, payload, lines = init_wizard.run_init_wizard(
+                workspace=workspace,
+                config_path=self.config_path,
+                plugin_root=_PLUGIN_ROOT,
+                dataset="init_ds",
+                non_interactive=True,
+                skip_doctor=True,
+                skip_smoke=True,
+                dry_run=dry_run,
+                env=env,
+            )
+            self.assertEqual(rc, 0, lines)
+            return payload
+
+        def _seed(defaults: dict[str, Any], projects: dict[str, Any]) -> bytes:
+            self.config_path.write_text(
+                json.dumps({"version": 1, "defaults": defaults, "projects": projects}),
+                encoding="utf-8",
+            )
+            return self.config_path.read_bytes()
+
+        def _expect_update_or_refusal(
+            defaults: dict[str, Any],
+            env: dict[str, str],
+            projects: dict[str, Any],
+            workspace: Path,
+            write_key: str,
+            applied_key: str,
+        ) -> None:
+            # init reads and updates write_key, the rule the hooks apply today. If the
+            # hooks would apply applied_key instead once it is saved, init refuses.
+            original = _seed(defaults, projects)
+            entry = projects[write_key]
+            project = entry.get("gcp_project", defaults.get("gcp_project"))
+            # Only the symlink key sets retention, so it is kept only when init updates it.
+            retention = entry.get("partition_expiration_days")
+            for dry_run in (True, False):
+                if applied_key != write_key:
+                    with self.assertRaises(ValueError) as ctx:
+                        _run(workspace, dry_run, env)
+                    written, _, shadowing = str(ctx.exception).partition("would be shadowed")
+                    self.assertIn(repr(write_key), written)
+                    self.assertIn(repr(applied_key), shadowing)
+                    self.assertEqual(self.config_path.read_bytes(), original)
+                    continue
+                effective = _run(workspace, dry_run, env)["effective"]
+                self.assertIs(effective["enabled"], True)
+                self.assertEqual(effective["gcp_project"], project)
+                self.assertEqual(effective["dataset"], "init_ds")
+                self.assertEqual(effective["partition_expiration_days"], retention)
+                if dry_run:
+                    self.assertEqual(self.config_path.read_bytes(), original)
+            if applied_key != write_key:
+                return
+            saved = json.loads(self.config_path.read_text(encoding="utf-8"))["projects"]
+            self.assertEqual(set(saved), set(projects))
+            for key, other in projects.items():
+                if key != write_key:
+                    self.assertEqual(saved[key], other)
+            updated = saved[write_key]
+            self.assertIs(updated["enabled"], True)
+            self.assertEqual(updated["dataset"], "init_ds")
+            self.assertNotIn("dry_run", updated)
+            if retention is None:
+                self.assertNotIn("partition_expiration_days", updated)
+            else:
+                self.assertEqual(updated["partition_expiration_days"], retention)
+
+        def _expect_parent_copy(
+            defaults: dict[str, Any],
+            env: dict[str, str],
+            projects: dict[str, Any],
+            workspace: Path,
+            copied_key: str,
+        ) -> None:
+            # A new entry for workspace copies copied_key, the parent rule the hooks apply.
+            _seed(defaults, projects)
+            copied = projects[copied_key]
+            (other_key,) = set(projects) - {copied_key}
+            project = copied.get("gcp_project", defaults.get("gcp_project"))
+            for dry_run in (True, False):
+                payload = _run(workspace, dry_run, env)
+                self.assertIs(payload["effective"]["enabled"], True)
+                self.assertEqual(payload["effective"]["gcp_project"], project)
+                copy_warnings = [
+                    w
+                    for w in payload["warnings"]
+                    if "copies settings from parent project rule" in w
+                ]
+                self.assertEqual(len(copy_warnings), 1, payload["warnings"])
+                self.assertIn(copied_key, copy_warnings[0])
+                self.assertNotIn(other_key, copy_warnings[0])
+            saved = json.loads(self.config_path.read_text(encoding="utf-8"))["projects"]
+            self.assertEqual(set(saved), {*projects, str(workspace)})
+            for key, entry in projects.items():
+                self.assertEqual(saved[key], entry)
+            self.assertEqual(saved[str(workspace)]["gcp_project"], project)
+            self.assertEqual(saved[str(workspace)]["tags"], copied["tags"])
+
+        # Each canonical key sets enabled=true, alone or with a stricter setting.
+        aliases = (
+            ("enabled", {}),
+            ("dry_run", {"dry_run": True}),
+            ("privacy", {"privacy_mode": "metadata_only"}),
+        )
+        # (defaults, extra env, whether a symlink key that omits enabled inherits a
+        # disable). Built in or saved in defaults, enabled=false leaves that key
+        # disabled, so it outranks every equally specific canonical key. Inheriting
+        # enabled=true, or BQAA_TRACE_ENABLED=true with the project from defaults,
+        # ranks it like a key that sets enabled=true.
+        floors = (
+            ({}, {}, True),
+            ({"enabled": False}, {}, True),
+            ({"enabled": True}, {}, False),
+            ({"gcp_project": "defaults-proj-1"}, {"BQAA_TRACE_ENABLED": "true"}, False),
+        )
+        cases = [
+            (floor, alias, via_link)
+            for floor in floors
+            for alias in aliases
+            for via_link in (False, True)
+        ]
+        for (defaults, extra_env, inherits_disable), (shape, stricter), via_link in cases:
+            env = {**self.base_env, **extra_env}
+            # Under BQAA_TRACE_ENABLED=true the symlink keys leave the project out, so
+            # only the project they inherit enables them.
+            link_project = {} if extra_env else {"gcp_project": "link-proj-1"}
+            link_entry = {**link_project, "dataset": "link_ds", "partition_expiration_days": 30}
+            link_parent = {**link_project, "dataset": "link_ds", "tags": {"team": "link"}}
+            canonical_entry = {
+                "enabled": True,
+                "gcp_project": "canonical-proj-1",
+                "dataset": "canonical_ds",
+                **stricter,
+            }
+            canonical_parent = {**canonical_entry, "tags": {"team": "canonical"}}
+            workspace = link if via_link else self.workspace
+            # Equally strict keys fall to the one spelled like the path init is given.
+            if inherits_disable:
+                # The symlink key applies today. Once init enables it, it ties with the
+                # canonical key or loses to the stricter one, so init refuses unless
+                # the symlink path still picks it.
+                write_key = str(link)
+                applied_key = str(workspace) if shape == "enabled" else canonical_key
+            elif shape == "enabled":
+                write_key = applied_key = str(workspace)
+            else:
+                # The stricter canonical key applies. init clears dry_run, so a canonical
+                # key that set it then ties with the symlink key.
+                write_key = canonical_key
+                applied_key = str(workspace) if shape == "dry_run" else canonical_key
+            copies_link = inherits_disable or (shape == "enabled" and via_link)
+            labels = {"defaults": defaults, "env": extra_env, "alias": shape, "via_link": via_link}
+            with self.subTest(case="same_directory", **labels):
+                _expect_update_or_refusal(
+                    defaults,
+                    env,
+                    {str(link): link_entry, canonical_key: canonical_entry},
+                    workspace,
+                    write_key,
+                    applied_key,
+                )
+            # The child's new entry copies the parent key the hooks apply, ranked alike.
+            with self.subTest(case="parent", **labels):
+                _expect_parent_copy(
+                    defaults,
+                    env,
+                    {str(team_link): link_parent, str(team): canonical_parent},
+                    (team_link if via_link else team) / "svc",
+                    str(team_link) if copies_link else str(team),
+                )
+
+    def test_project_rule_target_matches_the_rule_resolve_config_applies(self) -> None:
+        if os.name == "nt":
+            self.skipTest("uses a POSIX symlink as a project rule key")
+        link = self.root / "links" / "parity-link"
+        link.parent.mkdir(parents=True)
+        try:
+            os.symlink(str(self.workspace), str(link), target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+        dest = {"gcp_project": "defaults-proj-1", "dataset": "defaults_ds"}
+        trace_on = {"BQAA_TRACE_ENABLED": "true"}
+        # (label, defaults, extra env) for every way a rule can inherit a setting.
+        floors = (
+            ("built_in", {}, {}),
+            ("defaults_disabled", {**dest, "enabled": False}, {}),
+            ("defaults_enabled", {**dest, "enabled": True}, {}),
+            ("kill_switch", {**dest, "enabled": True}, {"BQAA_TRACE_ENABLED": "false"}),
+            ("trace_defaults_project", dest, trace_on),
+            ("trace_env_project", {}, {**trace_on, "BQAA_PROJECT_ID": "env-proj-1"}),
+            ("trace_no_project", {}, trace_on),
+            ("env_dry_run", dest, {"BQAA_DRY_RUN": "true"}),
+            ("env_privacy", dest, {"BQAA_PRIVACY_MODE": "metadata_only"}),
+        )
+        rules = (
+            {},
+            {"gcp_project": "rule-proj-1"},
+            {"gcp_project": " "},
+            {"enabled": "sometimes"},
+            {"enabled": False},
+            {"enabled": True},
+            {"enabled": True, "dry_run": False, "privacy_mode": "full"},
+            {"enabled": True, "dry_run": True},
+            {"enabled": True, "privacy_mode": "metadata_only"},
+        )
+        prefix = "global:project:"
+        for label, defaults, extra_env in floors:
+            env = {**self.base_env, **extra_env}
+            floor = init_wizard._project_rule_floor({"defaults": defaults}, env)
+            for canonical_rule in rules:
+                for link_rule in rules:
+                    projects = {str(self.workspace): canonical_rule, str(link): link_rule}
+                    data = {"defaults": defaults, "projects": projects}
+                    for via in (self.workspace, link):
+                        resolved = config.resolve_config(
+                            workspace_paths=[str(via)],
+                            env=env,
+                            config_path=os.devnull,
+                            global_config=data,
+                        )
+                        applied = [
+                            step[len(prefix):]
+                            for step in resolved.source_chain
+                            if step.startswith(prefix)
+                        ]
+                        _key, _relation, matched_key, _entry = (
+                            init_wizard._resolve_project_target(
+                                projects,
+                                via,
+                                env,
+                                base_enabled=floor.enabled,
+                                base_dry_run=floor.dry_run,
+                                base_privacy_mode=floor.privacy_mode,
+                                base_gcp_project=floor.gcp_project,
+                            )
+                        )
+                        with self.subTest(
+                            floor=label, canonical=canonical_rule, link=link_rule, via=str(via)
+                        ):
+                            self.assertEqual([matched_key], applied)
+
     def test_merge_config_entry_leaves_data_unchanged_when_entry_would_be_shadowed(self) -> None:
         data: dict[str, Any] = {
             "version": 1,

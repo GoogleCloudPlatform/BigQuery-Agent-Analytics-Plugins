@@ -189,20 +189,25 @@ precedence (highest priority first):
    `~/proj` and `/home/me/proj`, or a symlink and its target) are equally
    specific, so the more restrictive rule wins (`enabled: false`, then
    `dry_run`, then `metadata_only`) and an alias can never override an opt-out.
-   A rule that leaves `dry_run` or `privacy_mode` out is ranked by the value it
-   inherits from environment variables or `"defaults"`. A key whose `~user`
-   cannot be expanded (an unknown account, or on Windows any account other than
-   `USERNAME` or `USER`) matches nothing, and `bqaa_agy.py projects` lists it
-   under `warnings`.
+   A rule that leaves `enabled`, `dry_run`, or `privacy_mode` out is ranked by
+   the value it inherits from environment variables, `"defaults"`, or the
+   built-in defaults (`enabled: false`), and with `BQAA_TRACE_ENABLED=true` a
+   rule that leaves `enabled` out ranks as enabled once it or what it inherits
+   sets `gcp_project`. A key whose `~user` cannot be expanded (an unknown
+   account, or on Windows any account other than `USERNAME` or `USER`) matches
+   nothing, and `bqaa_agy.py projects` lists it under `warnings`.
    Project-scope `bqaa_agy.py enable` and `disable` update every key that names
    the workspace in place (`project_key`, then `aliases_updated`) and add the
-   workspace path as a new key only when no such key exists. They also copy a
-   setting that only some of those keys carry into the others. A key that
-   leaves out `enabled`, `dry_run`, `privacy_mode`, `record_hostname`, or
-   `allow_workspace_destination_override` inherits it instead, so for those
-   only a fail-closed value (`false`, `true`, `"metadata_only"`, `false`, and
-   `false`) is copied and a copy never loosens a key. `notices` names each
-   copied setting and each setting the keys disagree on.
+   workspace path as a new key only when no such key exists. They also copy
+   settings that only some of those keys carry into the others, so the key that
+   applies never falls back to `"defaults"` for a routing field (`gcp_project`,
+   `dataset`, `table`, `location`), `access_token_command`, or tag that another
+   spelling sets. A key that leaves out `enabled`, `dry_run`, `privacy_mode`,
+   `record_hostname`, or `allow_workspace_destination_override` inherits it
+   instead, so for those only a fail-closed value (`false`, `true`,
+   `"metadata_only"`, `false`, and `false`) is copied and a copy never loosens
+   a key. `notices` names each copied setting and each setting the keys
+   disagree on.
 4. **Environment variables**: `BQAA_PROJECT_ID` (`GCP_PROJECT_ID`,
    `GOOGLE_CLOUD_PROJECT`), `BQAA_DATASET` (`BQ_DATASET`), `BQAA_TABLE`
    (`BQ_TABLE`), `BQAA_AGY_PROJECT`, `BQAA_PRIVACY_MODE`, `BQAA_DRY_RUN`,

@@ -2099,23 +2099,103 @@ class TestConfigResolution(unittest.TestCase):
             for res in self._resolve_with_both(proj, cfg_path, env=env):
               self.assertEqual((res.dry_run, res.privacy_mode, res.agy_project), expected)
 
+  def test_rules_that_omit_enabled_rank_by_the_inherited_value(self) -> None:
+    """A rule without a usable enabled ranks by what it resolves to, from either path."""
+    canonical = self.root / "inherit" / "real-ws"
+    canonical.mkdir(parents=True)
+    link = self.root / "inherit-links" / "ws-link"
+    link.parent.mkdir(parents=True)
+    self._symlink_dir_or_skip(canonical, link)
+    dest = {"gcp_project": "demo-gcp", "dataset": "ds"}
+    bare = {"gcp_project": "bare-gcp", "dataset": "ds", "agy_project": "bare-rule"}
+    no_project = {"dataset": "ds", "agy_project": "bare-rule"}
+    trace_on = {"BQAA_TRACE_ENABLED": "true"}
+    # (label, defaults, extra env, rule without enabled, whether that rule resolves enabled)
+    floors = (
+        ("defaults_disabled", {**dest, "enabled": False}, {}, bare, False),
+        ("built_in", dest, {}, bare, False),
+        ("invalid_default", {**dest, "enabled": "maybe"}, {}, bare, False),
+        ("invalid_rule_value", dest, {}, {**bare, "enabled": "sometimes"}, False),
+        ("defaults_enabled", {**dest, "enabled": True}, {}, bare, True),
+        # BQAA_TRACE_ENABLED=true enables it once it or what it inherits sets a project,
+        # even over defaults.enabled=false...
+        ("trace_rule_project", {"dataset": "ds"}, trace_on, bare, True),
+        ("trace_defaults_project", {**dest, "enabled": False}, trace_on, no_project, True),
+        # ...but not without one.
+        ("trace_no_project", {"dataset": "ds"}, trace_on, no_project, False),
+        # The kill switch applies after a rule is chosen, to whichever rule wins.
+        ("kill_switch", {**dest, "enabled": True}, {"BQAA_TRACE_ENABLED": "false"}, bare, True),
+    )
+    alias_dest = {"gcp_project": "alias-gcp", "dataset": "ds", "agy_project": "alias-rule"}
+    aliases = (
+        ("enabled", {"enabled": True}),
+        ("dry_run", {"enabled": True, "dry_run": True}),
+        ("privacy", {"enabled": True, "privacy_mode": "metadata_only"}),
+    )
+    keys = (str(canonical), str(link))
+    cfg_path = self.root / "inherited_enabled.json"
+    for label, defaults, extra_env, bare_rule, bare_enabled in floors:
+      killed = extra_env.get("BQAA_TRACE_ENABLED") == "false"
+      env = {**self.base_env, **extra_env}
+      for shape, alias in aliases:
+        for bare_key, alias_key in (keys, keys[::-1]):
+          cfg_path.write_text(
+              json.dumps({
+                  "defaults": defaults,
+                  "projects": {bare_key: bare_rule, alias_key: {**alias, **alias_dest}},
+              }),
+              encoding="utf-8",
+          )
+          for via in (canonical, link):
+            # A disabled rule wins; otherwise the stricter alias does, and equally strict
+            # rules fall to the key spelled like the path the workspace is opened by.
+            if not bare_enabled or (shape == "enabled" and bare_key == str(via)):
+              want = (bare_enabled and not killed, False, "full", "bare-rule")
+            else:
+              want = (
+                  not killed,
+                  shape == "dry_run",
+                  "metadata_only" if shape == "privacy" else "full",
+                  "alias-rule",
+              )
+            with self.subTest(floor=label, alias=shape, bare_key=bare_key, via=str(via)):
+              for res in self._resolve_with_both(via, cfg_path, env=env):
+                got = (res.enabled, res.dry_run, res.privacy_mode, res.agy_project)
+                self.assertEqual(got, want)
+
   def test_rule_restrictiveness_scores_omitted_settings_against_the_floor(self) -> None:
-    """Only an omitted or ignored dry_run or privacy_mode takes the inherited value."""
+    """Only an omitted or ignored enabled, dry_run, or privacy_mode is inherited."""
     import bqaa_agy  # noqa: PLC0415
 
     strict = {"base_dry_run": True, "base_privacy_mode": "metadata_only"}
+    trace_on = {"trace_enabled": True}
     cases = (
         ({"enabled": True}, {}, (0, 0, 0)),
         ({"enabled": True}, strict, (0, 1, 1)),
         # Explicit values ignore the floor, and a malformed dry_run still fails closed.
         ({"enabled": True, "dry_run": False, "privacy_mode": "full"}, strict, (0, 0, 0)),
         ({"enabled": False, "dry_run": "sometimes"}, {}, (1, 1, 0)),
+        ({"enabled": False}, {"base_enabled": True}, (1, 0, 0)),
         # A null dry_run and an unknown privacy_mode are ignored, so they inherit.
-        ({"dry_run": None, "privacy_mode": "bogus"}, strict, (0, 1, 1)),
+        ({"dry_run": None, "privacy_mode": "bogus"}, strict, (1, 1, 1)),
+        ({"dry_run": None, "privacy_mode": "bogus"}, {**strict, "base_enabled": True}, (0, 1, 1)),
+        # A missing or ignored enabled inherits base_enabled (built in: false)...
+        ({}, {}, (1, 0, 0)),
+        ({"enabled": "sometimes"}, {}, (1, 0, 0)),
+        ({"enabled": None}, {"base_enabled": True}, (0, 0, 0)),
+        # ...and BQAA_TRACE_ENABLED=true enables it once it or the floor sets a project.
+        ({}, trace_on, (1, 0, 0)),
+        ({}, {**trace_on, "base_gcp_project": "demo-gcp"}, (0, 0, 0)),
+        ({"gcp_project": "rule-gcp"}, trace_on, (0, 0, 0)),
+        ({"gcp_project": " "}, {**trace_on, "base_gcp_project": "demo-gcp"}, (1, 0, 0)),
+        ({"gcp_project": 7}, {**trace_on, "base_gcp_project": "demo-gcp"}, (0, 0, 0)),
+        ({"enabled": False, "gcp_project": "rule-gcp"}, trace_on, (1, 0, 0)),
     )
     # Disjoint-space matches: the canonical rule wins a tie...
     real = ("real", "real", {"enabled": True, "dry_run": False}, False, True)
     lex = ("lex", "lex", {"enabled": True}, True, False)
+    strict_real = ("real", "real", {"enabled": True, "dry_run": True}, False, True)
+    bare_lex = ("lex", "lex", {"gcp_project": "lex-gcp"}, True, False)
     for module in (config, bqaa_agy):
       for entry, floor, expected in cases:
         with self.subTest(module=module.__name__, entry=entry, floor=floor):
@@ -2125,6 +2205,12 @@ class TestConfigResolution(unittest.TestCase):
         # ...but not when the rule that omits dry_run inherits dry_run=True.
         picked = module._select_project_rule(real, lex, base_dry_run=True)
         self.assertEqual(picked[0], "lex")
+        # A rule that omits enabled and inherits enabled=false beats a stricter-looking
+        # enabled rule, unless it inherits enabled=true or the trace setting enables it.
+        self.assertEqual(module._select_project_rule(strict_real, bare_lex)[0], "lex")
+        for floor in ({"base_enabled": True}, trace_on):
+          picked = module._select_project_rule(strict_real, bare_lex, **floor)
+          self.assertEqual(picked[0], "real", floor)
 
   def test_disjoint_space_tiebreak_ranks_an_omitted_dry_run_by_the_inherited_value(
       self,
@@ -2156,6 +2242,45 @@ class TestConfigResolution(unittest.TestCase):
         env = {**self.base_env, **extra_env}
         for res in self._resolve_with_both(hop / "w", cfg_path, env=env):
           self.assertEqual((res.dry_run, res.agy_project), expected)
+
+  def test_disjoint_space_tiebreak_ranks_an_omitted_enabled_by_the_inherited_value(
+      self,
+  ) -> None:
+    """A lexical-only rule that inherits enabled=false beats an enabling canonical-only rule."""
+    base = self.root / "disjoint-enabled"
+    (base / "elsewhere" / "w").mkdir(parents=True)
+    deep = base / "p" / "l"
+    deep.mkdir(parents=True)
+    hop = deep / "s"
+    self._symlink_dir_or_skip(base / "elsewhere", hop)
+    canonical_rule = {"enabled": True, "dry_run": True, "agy_project": "canonical-rule"}
+    bare = {"agy_project": "lexical-rule"}
+    dest = {"gcp_project": "demo-gcp", "dataset": "ds"}
+    trace_on = {"BQAA_TRACE_ENABLED": "true"}
+    lexical_wins = (False, False, "lexical-rule")
+    canonical_wins = (True, True, "canonical-rule")
+    # (defaults, extra env, lexical-only rule, (enabled, dry_run, agy_project))
+    cases = (
+        (dest, {}, bare, lexical_wins),
+        ({**dest, "enabled": False}, {}, bare, lexical_wins),
+        ({**dest, "enabled": True}, {}, bare, canonical_wins),
+        (dest, trace_on, bare, canonical_wins),
+        # BQAA_TRACE_ENABLED=true does not enable a rule that clears the project.
+        (dest, trace_on, {**bare, "gcp_project": " "}, lexical_wins),
+    )
+    cfg_path = self.root / "disjoint_enabled.json"
+    for defaults, extra_env, lexical_rule, expected in cases:
+      cfg_path.write_text(
+          json.dumps({
+              "defaults": defaults,
+              "projects": {str(deep): lexical_rule, str(base / "elsewhere"): canonical_rule},
+          }),
+          encoding="utf-8",
+      )
+      with self.subTest(defaults=defaults, env=extra_env, lexical=lexical_rule):
+        env = {**self.base_env, **extra_env}
+        for res in self._resolve_with_both(hop / "w", cfg_path, env=env):
+          self.assertEqual((res.enabled, res.dry_run, res.agy_project), expected)
 
   def test_project_key_with_an_unknown_tilde_user_is_skipped(self) -> None:
     """A `~user` key that cannot be expanded names no directory, so it never matches."""

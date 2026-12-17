@@ -757,6 +757,79 @@ class CliAndE2ETests(unittest.TestCase):
                                 (True, "metadata_only"),
                             )
 
+    def test_status_ranks_a_rule_that_leaves_enabled_out_by_the_inherited_value(self) -> None:
+        """A key without `enabled` that inherits a disable beats an enabling alias key."""
+        import bqaa_agy  # noqa: PLC0415
+
+        real_ws = self.root / "work" / "real-ws"
+        real_ws.mkdir(parents=True)
+        link = self.root / "ws-link"
+        self._symlink_or_skip(real_ws, link)
+        orig_import = bqaa_agy._import_sibling
+        bare = {"gcp_project": "bare-gcp", "dataset": "ds"}
+        alias_dest = {"gcp_project": "alias-gcp", "dataset": "ds"}
+        aliases = (
+            ("enabled", {"enabled": True}),
+            ("dry_run", {"enabled": True, "dry_run": True}),
+            ("privacy", {"enabled": True, "privacy_mode": "metadata_only"}),
+        )
+        dest = {"gcp_project": "demo-gcp", "dataset": "ds"}
+        # (label, defaults, extra env, whether the key without `enabled` resolves enabled)
+        floors = (
+            ("defaults_disabled", {**dest, "enabled": False}, None, False),
+            ("built_in", dest, None, False),
+            # BQAA_TRACE_ENABLED=true enables a key that names a project.
+            ("trace", {"dataset": "ds"}, {"BQAA_TRACE_ENABLED": "true"}, True),
+        )
+        keys = (str(real_ws), str(link))
+
+        def status_of(via: Path, extra_env: dict[str, str] | None, fallback: bool) -> tuple:
+            argv = ["status", "--workspace", str(via)]
+            if fallback:
+                with mock.patch.object(
+                    bqaa_agy,
+                    "_import_sibling",
+                    side_effect=lambda n: None if n == "config" else orig_import(n),
+                ):
+                    status = self._cli_json(argv, extra_env=extra_env)
+            else:
+                status = self._cli_json(argv, extra_env=extra_env)
+            return (
+                status["enabled"],
+                status["dry_run"],
+                status["privacy_mode"],
+                status["gcp_project"],
+            )
+
+        for label, defaults, extra_env, bare_enabled in floors:
+            for shape, alias in aliases:
+                for bare_key, alias_key in (keys, keys[::-1]):
+                    self._seed_project_rules(
+                        {bare_key: dict(bare), alias_key: {**alias, **alias_dest}},
+                        defaults=defaults,
+                    )
+                    for via in (real_ws, link):
+                        # The disabled key wins; otherwise the stricter alias does, and
+                        # equally strict keys fall to the one spelled like the path used.
+                        if not bare_enabled or (shape == "enabled" and bare_key == str(via)):
+                            want = (bare_enabled, False, "full", "bare-gcp")
+                        else:
+                            want = (
+                                True,
+                                shape == "dry_run",
+                                "metadata_only" if shape == "privacy" else "full",
+                                "alias-gcp",
+                            )
+                        for fallback in (False, True):
+                            with self.subTest(
+                                floor=label,
+                                alias=shape,
+                                bare_key=bare_key,
+                                via=str(via),
+                                fallback=fallback,
+                            ):
+                                self.assertEqual(status_of(via, extra_env, fallback), want)
+
     def test_reconciling_copies_only_fail_closed_safety_settings_per_field(self) -> None:
         """Each safety setting copies only a fail-closed value, chosen field by field."""
         import bqaa_agy  # noqa: PLC0415
