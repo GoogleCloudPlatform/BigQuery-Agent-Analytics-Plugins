@@ -1062,8 +1062,14 @@ def resolve_config(
     cwd: str | None = None,
     env: Mapping[str, str] | None = None,
     config_path: str | None = None,
+    *,
+    global_config: Mapping[str, Any] | None = None,
 ) -> ResolvedConfig:
-  """Resolves effective BQAA configuration using strict layered precedence."""
+  """Resolves effective BQAA configuration using strict layered precedence.
+
+  ``global_config``, when given, is the already-validated content of the
+  user-global config file at ``config_path``; that file is then not read again.
+  """
   env_map = _get_env_map(env)
 
   primary_workspace = ""
@@ -1124,11 +1130,14 @@ def resolve_config(
       else default_global_config_path(env_map)
   )
   cfg.config_path = str(gpath)
-  global_cfg, global_warn = _read_json_dict(gpath, reject_symlink=False)
-  if global_warn:
-    cfg.warnings.append(global_warn)
-  if global_cfg is None:
-    global_cfg = {}
+  if global_config is not None:
+    global_cfg = dict(global_config)
+  else:
+    global_cfg, global_warn = _read_json_dict(gpath, reject_symlink=False)
+    if global_warn:
+      cfg.warnings.append(global_warn)
+    if global_cfg is None:
+      global_cfg = {}
 
   enabled_overridden_by_project = False
 

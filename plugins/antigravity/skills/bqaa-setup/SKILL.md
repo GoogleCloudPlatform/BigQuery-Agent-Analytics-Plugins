@@ -40,21 +40,29 @@ Run commands using the plugin's operator CLI (`scripts/bqaa_agy.py` inside the i
    ```
    Offline, `credentials_detected` passes only for a credential source the drainer will actually use: `BQAA_ACCESS_TOKEN`, an explicit `access_token_command` whose executable resolves, or (with no explicit command, the default) an Application Default Credentials file or `gcloud` on `PATH`. Pass `--live` to fetch a token through that same chain and verify BigQuery dataset/table reachability.
 
-4. **Flush pending spool files or replay dead-letter files**:
+4. **Create or refresh the 5 canonical analytics views in BigQuery**:
+   The raw `agent_events` table must exist before `init-views` runs, because BigQuery rejects a view whose source table is missing. Create it with an initial `flush` (step 5) once at least one event is spooled (with the default `"auto_create_table": true`, the first insert creates the table in an existing dataset), or pre-create it from `sql/agent_events_ddl.sql` in the plugin directory.
+   ```bash
+   python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py init-views --workspace "$PWD" --dry-run --print-sql
+   python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py init-views --workspace "$PWD"
+   ```
+   `--dry-run --print-sql` renders the 5 view queries for review without OAuth or network calls. Deploys `v_antigravity_events_dedup` into the configured raw dataset first, then creates or updates the 4 rollup views in dependency order (pass `--views-dataset <reporting_dataset>` to place the 4 rollup views in a separate Authorized Views reporting dataset). Refuses to overwrite an existing base `TABLE` on name collision.
+
+5. **Flush pending spool files or replay dead-letter files**:
    ```bash
    python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py flush --workspace "$PWD"
    python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py backfill --workspace "$PWD"
    ```
    If a background drainer is already sending rows, `flush` can report that destination as `locked`. Add `--wait --timeout 60` to wait for it (up to 60 seconds in total) and then drain what remains.
 
-5. **Import historical transcripts**:
+6. **Import historical transcripts**:
    ```bash
    python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py import \
      /path/to/transcript_full.jsonl --workspace "$PWD" --dry-run
    ```
    Remove `--dry-run` to enqueue rows into the local spool with deterministic deduplication IDs, and pass `--flush` to send them to BigQuery immediately (otherwise spooled rows wait until the next `flush` or background drain).
 
-6. **Disable or emergency kill switch**:
+7. **Disable or emergency kill switch**:
    - Disable the current workspace: `bqaa_agy.py disable --workspace "$PWD"`
    - Disable globally: `bqaa_agy.py disable --global`
    - Immediate environment kill switch: `export BQAA_TRACE_ENABLED=false`
