@@ -190,8 +190,8 @@ precedence (highest priority first):
 4. **Environment variables**: `BQAA_PROJECT_ID` (`GCP_PROJECT_ID`,
    `GOOGLE_CLOUD_PROJECT`), `BQAA_DATASET` (`BQ_DATASET`), `BQAA_TABLE`
    (`BQ_TABLE`), `BQAA_AGY_PROJECT`, `BQAA_PRIVACY_MODE`, `BQAA_DRY_RUN`,
-   `BQAA_AUTO_CREATE_TABLE`, `BQAA_USER_ID`, `BQAA_ACCESS_TOKEN`,
-   `BQAA_ACCESS_TOKEN_COMMAND`, `BQAA_SPOOL_DIR`.
+   `BQAA_AUTO_CREATE_TABLE`, `BQAA_PARTITION_EXPIRATION_DAYS`, `BQAA_USER_ID`,
+   `BQAA_ACCESS_TOKEN`, `BQAA_ACCESS_TOKEN_COMMAND`, `BQAA_SPOOL_DIR`.
 5. **Global `"defaults"`** in `~/.gemini/config/bqaa.json`.
 6. **Built-in defaults**: `enabled: false`, `dataset: "agent_analytics"`,
    `table: "agent_events"`, `location: "US"`, `privacy_mode: "full"`,
@@ -211,6 +211,7 @@ precedence (highest priority first):
     "location": "US",
     "privacy_mode": "full",
     "auto_create_table": true,
+    "partition_expiration_days": 90,
     "tags": {
       "org": "platform"
     }
@@ -325,6 +326,12 @@ in [`skills/bqaa-setup/SKILL.md`](skills/bqaa-setup/SKILL.md)) to manage
 configuration, inspect spool health, and backfill transcripts:
 
 ```bash
+# Guided onboarding wizard (interactive prompts, or non-interactive with retention + smoke check)
+python3 -B plugins/antigravity/scripts/bqaa_agy.py init --workspace /path/to/workspace
+python3 -B plugins/antigravity/scripts/bqaa_agy.py init \
+  --workspace /path/to/workspace --project my-gcp-project --dataset agent_analytics \
+  --partition-expiration-days 90 --non-interactive --json
+
 # Enable tracing for a workspace or globally in ~/.gemini/config/bqaa.json
 python3 -B plugins/antigravity/scripts/bqaa_agy.py enable \
   --workspace /path/to/workspace --gcp-project my-gcp-project --dataset agent_analytics
@@ -367,6 +374,43 @@ python3 -B plugins/antigravity/scripts/bqaa_agy.py disable --global
 
 Shared flags (`--json`, `--config`, `--workspace`) work both before and after
 the subcommand.
+
+Notes on `bqaa_agy.py init`:
+
+- `init` saves the config before it runs the live doctor and the smoke event,
+  so a failed check leaves the new settings in place. Fix the cause (for
+  example credentials, IAM, or a missing dataset) and re-run the same `init`
+  command, which updates the same entry; check again with `doctor --live`; or
+  turn tracing off with `disable`.
+- Each value comes from its flag, then (interactive runs) the answer to its
+  prompt, then the value already saved for that scope, then a built-in
+  default. Environment overrides such as `GOOGLE_CLOUD_PROJECT` or
+  `BQAA_PRIVACY_MODE` are never saved: a non-interactive run needs `--project`
+  when no project is saved yet, and `privacy_mode` is written only when
+  `--privacy-mode` is passed or a value is typed.
+- Before any write or BigQuery call, `init` resolves the config the hooks will
+  use, environment included, and fails closed if it is invalid: for example
+  `BQAA_PARTITION_EXPIRATION_DAYS=30d`, or (with `--global`) a `BQAA_DATASET`
+  with an invalid name that would override the saved dataset.
+- An existing entry for the workspace, including one keyed by another spelling
+  of the same path such as `~/work/my-service`, is updated in place. A new
+  entry under a broader parent rule starts as a copy of that rule, so settings
+  such as `access_token_command` and `auto_create_table` keep applying; `init`
+  names the copied keys in a warning, including `privacy_mode` when none was
+  passed or typed. Invalid `privacy_mode` and `partition_expiration_days`
+  values are not copied. An entry that another rule would shadow is refused.
+- `--json` output reports only the public fields of the saved entry; credential
+  commands and other private settings are never echoed.
+
+Queued rows keep the retention (`partition_expiration_days`) recorded with
+them. Rows queued before retention was recorded inherit the drainer's
+retention only when they target the drainer's own project, dataset, and table.
+The background drainer resolves config without a workspace, so `projects`
+rules do not apply to it; the hooks therefore start it with the session's
+effective destination, `auto_create_table`, and retention. When you run
+`scripts/drainer.py --config <file>` by hand, pass `--partition-expiration-days`
+(or set `BQAA_PROJECT_ID`, `BQAA_DATASET`, `BQAA_TABLE`, and
+`BQAA_PARTITION_EXPIRATION_DAYS`) to apply a workspace's settings.
 
 For `bqaa_agy.py drain`, exit code `0` indicates the drainer completed a pass
 (including `partial`, `retry`, and `rejected` outcomes where retryable batches

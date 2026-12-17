@@ -992,8 +992,9 @@ class TestDrainerWindowsSpawnAndIdleExitRace(unittest.TestCase):
           rows: list[dict[str, Any]],
           *,
           auto_create_table: bool = True,
+          partition_expiration_days: int | None = None,
       ) -> Any:
-        del project, dataset, table, auto_create_table
+        del project, dataset, table, auto_create_table, partition_expiration_days
         for row in rows:
           sent_ids.append(str(row["event_id"]))
         return bigquery_rest.InsertOutcome(kind="ok", status_code=200)

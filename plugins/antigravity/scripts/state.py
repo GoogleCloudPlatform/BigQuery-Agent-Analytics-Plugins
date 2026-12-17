@@ -2594,6 +2594,20 @@ def _normalized_spool_dir_for_outbox(cfg: Any) -> str:
   return os.path.abspath(os.path.expanduser(raw))
 
 
+def _parse_optional_retention_days(val: Any) -> int | None:
+  if isinstance(val, bool) or val is None:
+    return None
+  if isinstance(val, int) and 1 <= val <= 36_500:
+    return val
+  if isinstance(val, str):
+    cleaned = val.strip()
+    if cleaned and len(cleaned) <= 10 and cleaned.isascii() and cleaned.isdigit():
+      parsed = int(cleaned)
+      if 1 <= parsed <= 36_500:
+        return parsed
+  return None
+
+
 def _serialize_outbox_envelope(
     *,
     batch_id: str,
@@ -2602,6 +2616,17 @@ def _serialize_outbox_envelope(
     cfg: Any,
     rows: Sequence[Mapping[str, Any]],
 ) -> bytes:
+  dest_meta: dict[str, Any] = {
+      "project": str(getattr(cfg, "gcp_project", "") or ""),
+      "dataset": str(getattr(cfg, "dataset", "") or ""),
+      "table": str(getattr(cfg, "table", "") or ""),
+      "location": str(getattr(cfg, "location", "US") or "US"),
+      "auto_create_table": bool(getattr(cfg, "auto_create_table", True)),
+  }
+  if hasattr(cfg, "partition_expiration_days"):
+    dest_meta["partition_expiration_days"] = _parse_optional_retention_days(
+        getattr(cfg, "partition_expiration_days", None)
+    )
   envelope: dict[str, Any] = {
       "version": _OUTBOX_VERSION,
       "batch_id": batch_id,
@@ -2610,13 +2635,7 @@ def _serialize_outbox_envelope(
       "privacy_mode": str(getattr(cfg, "privacy_mode", "full") or "full"),
       "dry_run": bool(getattr(cfg, "dry_run", False)),
       "spool_dir": _normalized_spool_dir_for_outbox(cfg),
-      "destination": {
-          "project": str(getattr(cfg, "gcp_project", "") or ""),
-          "dataset": str(getattr(cfg, "dataset", "") or ""),
-          "table": str(getattr(cfg, "table", "") or ""),
-          "location": str(getattr(cfg, "location", "US") or "US"),
-          "auto_create_table": bool(getattr(cfg, "auto_create_table", True)),
-      },
+      "destination": dest_meta,
       "rows": [dict(r) for r in rows],
   }
   return (
@@ -3082,42 +3101,73 @@ def _build_outbox_target_cfg(
   validated_spool_dir = _resolve_validated_outbox_spool_dir(
       cfg, env, spool_mod=spool_mod
   )
-  return types.SimpleNamespace(
-      gcp_project=str(
+  target_kwargs: dict[str, Any] = {
+      "gcp_project": str(
           dest_map.get("project")
           if dest_map.get("project") is not None
           else getattr(cfg, "gcp_project", "") or ""
       ),
-      dataset=str(
+      "dataset": str(
           dest_map.get("dataset")
           if dest_map.get("dataset") is not None
           else getattr(cfg, "dataset", "") or ""
       ),
-      table=str(
+      "table": str(
           dest_map.get("table")
           if dest_map.get("table") is not None
           else getattr(cfg, "table", "agent_events") or "agent_events"
       ),
-      location=str(
+      "location": str(
           dest_map.get("location")
           if dest_map.get("location") is not None
           else getattr(cfg, "location", "US") or "US"
       ),
-      auto_create_table=bool(
+      "auto_create_table": bool(
           dest_map.get(
               "auto_create_table", getattr(cfg, "auto_create_table", True)
           )
       ),
-      dry_run=bool(env.get("dry_run", getattr(cfg, "dry_run", False))),
-      spool_dir=validated_spool_dir,
-      batch_size=int(getattr(cfg, "batch_size", 200) or 200),
-      max_batch_bytes=int(
+      "dry_run": bool(env.get("dry_run", getattr(cfg, "dry_run", False))),
+      "spool_dir": validated_spool_dir,
+      "batch_size": int(getattr(cfg, "batch_size", 200) or 200),
+      "max_batch_bytes": int(
           getattr(cfg, "max_batch_bytes", 3 * 1024 * 1024) or 3 * 1024 * 1024
       ),
-      max_row_bytes=int(
+      "max_row_bytes": int(
           getattr(cfg, "max_row_bytes", 512 * 1024) or 512 * 1024
       ),
-      privacy_mode=str(getattr(cfg, "privacy_mode", "full") or "full"),
+      "privacy_mode": str(getattr(cfg, "privacy_mode", "full") or "full"),
+  }
+  if "partition_expiration_days" in dest_map:
+    target_kwargs["partition_expiration_days"] = _parse_optional_retention_days(
+        dest_map.get("partition_expiration_days")
+    )
+  elif hasattr(cfg, "partition_expiration_days") and _outbox_target_is_cfg_destination(
+      target_kwargs, cfg
+  ):
+    # A record written before retention was recorded inherits the caller's
+    # retention only for the caller's own destination. For any other table the
+    # attribute stays unset, so the spool envelope carries no retention either.
+    target_kwargs["partition_expiration_days"] = _parse_optional_retention_days(
+        getattr(cfg, "partition_expiration_days", None)
+    )
+  return types.SimpleNamespace(**target_kwargs)
+
+
+def _outbox_target_is_cfg_destination(
+    target_kwargs: Mapping[str, Any], cfg: Any
+) -> bool:
+  """Returns True if the replay target is ``cfg``'s own (project, dataset, table)."""
+
+  def _norm(value: Any, default: str = "") -> str:
+    return str(value or "").strip() or default
+
+  return (
+      _norm(target_kwargs.get("gcp_project"))
+      == _norm(getattr(cfg, "gcp_project", ""))
+      and _norm(target_kwargs.get("dataset")) == _norm(getattr(cfg, "dataset", ""))
+      and _norm(target_kwargs.get("table"), "agent_events")
+      == _norm(getattr(cfg, "table", ""), "agent_events")
   )
 
 
