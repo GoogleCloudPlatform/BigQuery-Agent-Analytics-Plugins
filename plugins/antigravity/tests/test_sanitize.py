@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ast
+import cProfile
 import json
 import math
 import os
@@ -59,6 +60,30 @@ def _linear_cpu_time_cap(
   so a clock that moves in ticks cannot fail a linear run."""
   small += tick
   return max(small * factor, small + slack) + tick
+
+
+def _count_calls(fn: Callable[[str], str], raw: str) -> tuple[str, int]:
+  """Returns `fn(raw)` and the number of calls it made, to Python functions
+  and built-ins alike. Unlike CPU time, the count does not depend on the
+  clock or on the load of the machine. A scan that reads text again makes
+  its calls (helpers, `str` methods) again, so the count grows with the
+  text that the scans read; only a loop that reads characters without any
+  call goes unseen."""
+  prof = cProfile.Profile()
+  prof.enable()
+  try:
+    out = fn(raw)
+  finally:
+    prof.disable()
+  return out, sum(entry.callcount for entry in prof.getstats())
+
+
+def _unit_run(
+    head: str, unit: str, tail: str = "", pad: str = ""
+) -> Callable[[int], str]:
+  """Returns a maker of `head`, then `unit` n times, then `pad` n times,
+  then `tail`."""
+  return lambda n: head + unit * n + pad * n + tail
 
 
 class _WorkStr(str):
@@ -21856,14 +21881,49 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         for sec in forbidden:
           self.assertNotIn(sec, formatted)
 
+  def _assert_calls_scale_linearly(
+      self, label: str, make: Callable[[int], str]
+  ) -> dict[tuple[str, int], str]:
+    """Runs `redact_text` and `redact_diagnostic` on `make(n)` for n of 20,
+    40 and 80 and checks that each makes at most 2.2 times the calls when n
+    doubles (see `_count_calls`): linear work makes about twice the calls,
+    and work that grows with the square of n up to four times. A first run
+    on `make(20)` fills the caches that last from call to call, so they do
+    not add to the first count. Returns each output by entry point name and
+    n."""
+    entries = (
+        ("redact_text", sanitize.redact_text),
+        (
+            "redact_diagnostic",
+            lambda raw: sanitize.redact_diagnostic(raw, max_chars=0),
+        ),
+    )
+    outs = {}
+    for name, fn in entries:
+      with self.subTest(scaling=label, entry=name):
+        fn(make(20))
+        work = {}
+        for n in (20, 40, 80):
+          outs[name, n], work[n] = _count_calls(fn, make(n))
+        self.assertGreater(work[20], 0)
+        for small, large in ((20, 40), (40, 80)):
+          self.assertLessEqual(
+              work[large] / work[small],
+              2.2,
+              f"{label} {name} made calls super-linearly: "
+              f"{small}={work[small]}, {large}={work[large]}",
+          )
+    return outs
+
   def test_wrapped_cookie_alternating_short_long_continuations_scale_linearly(
       self,
   ) -> None:
     """Alternating short flag lines and long wrapped-value lines keep the
     per-line work bounded, so redaction work grows linearly with the number of
     continuation lines: a deterministic count of the characters scanned by
-    `str.count` (rescanning the whole value on every line is quadratic) plus a
-    ratio-based `time.process_time()` check."""
+    `str.count` (rescanning the whole value on every line is quadratic) plus
+    the calls that `redact_text` and `redact_diagnostic` make (see
+    `_assert_calls_scale_linearly`)."""
 
     def _count_scanned_chars(value: str) -> tuple[int, str]:
       scanned = [0]
@@ -21899,28 +21959,13 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f"{label} alternating chain rescanned the value per line: "
             f"100 lines={work_s} chars, 400 lines={work_l} chars",
         )
-        small_chain = header + unit * 200
-        large_chain = header + unit * 800
-        t_s_list = []
-        t_l_list = []
-        for _ in range(3):
-          t0 = time.process_time()
-          out_s = sanitize.redact_text(small_chain)
-          t_s_list.append(time.process_time() - t0)
-          t0 = time.process_time()
-          out_l = sanitize.redact_text(large_chain)
-          t_l_list.append(time.process_time() - t0)
-        for out in (out_s, out_l):
-          self.assertNotIn("demo", out)
-          self.assertNotIn("a" * 85, out)
-        dt_s = min(t_s_list)
-        dt_l = min(t_l_list)
-        self.assertLessEqual(
-            dt_l,
-            _linear_cpu_time_cap(dt_s, 8.5, 0.05),
-            f"{label} alternating chain scaled super-linearly: "
-            f"200={dt_s:.4f}s, 800={dt_l:.4f}s",
+        outs = self._assert_calls_scale_linearly(
+            label, _unit_run(header, unit)
         )
+        for (name, n), out in outs.items():
+          with self.subTest(entry=name, n=n):
+            self.assertNotIn("demo", out)
+            self.assertNotIn("a" * 85, out)
 
   def _assert_wrapped_cookie_redaction_cases(
       self,
@@ -23095,8 +23140,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     """Many inline `Cookie:` or `Set-Cookie:` headers on one line, each with a
     backslash in its value, end every value at the next inline header without
     rescanning the rest of the line, so each header keeps its own redaction
-    and the work grows linearly with the header count (a ratio-based
-    `time.process_time()` check over `redact_text` and `redact_diagnostic`)."""
+    and the work grows linearly with the header count (a count of the calls
+    that `redact_text` and `redact_diagnostic` make)."""
     for label, head, unit, tail, redacted in (
         ("cookie", "", "Cookie: a=b\\x; ", "", "Cookie: a=[REDACTED]; "),
         (
@@ -23114,28 +23159,15 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "Cookie: a=[REDACTED]; ",
         ),
     ):
-      with self.subTest(inline_headers=label):
-        best = {}
-        for n in (800, 3200):
-          raw = head + unit * n + tail
+      outs = self._assert_calls_scale_linearly(
+          label, _unit_run(head, unit, tail)
+      )
+      for (name, n), out in outs.items():
+        with self.subTest(inline_headers=label, entry=name, n=n):
           expect = head + redacted * n + tail
-          times = []
-          for _ in range(3):
-            t0 = time.process_time()
-            rt = sanitize.redact_text(raw)
-            rd = sanitize.redact_diagnostic(raw, max_chars=0)
-            times.append(time.process_time() - t0)
-          self.assertEqual(rt, expect)
-          self.assertEqual(rd, expect.rstrip())
-          best[n] = min(times)
-        dt_s = best[800]
-        dt_l = best[3200]
-        self.assertLessEqual(
-            dt_l,
-            _linear_cpu_time_cap(dt_s, 8.5, 0.05),
-            f"{label} inline headers scaled super-linearly: "
-            f"800={dt_s:.4f}s, 3200={dt_l:.4f}s",
-        )
+          if name == "redact_diagnostic":
+            expect = expect.rstrip()
+          self.assertEqual(out, expect)
 
   def test_cookie_spaced_value_line_end_nbsp_flags_and_request_comma_wraps(
       self,
@@ -25359,7 +25391,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     U+2029 or U+0085 line break end every value at the next inline header
     without rescanning the rest of the line, so each value redacts and the
     work of `redact_text` and of `redact_diagnostic` each grows linearly
-    with the header count (ratio-based `time.process_time()` checks)."""
+    with the header count (counts of the calls that each makes)."""
     unit = "Cookie: a=\\1; "
     redacted = "Cookie: a=[REDACTED]; "
     for label, head, rd_head in (
@@ -25367,31 +25399,13 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("paragraph_separator", '"a\u2029', '"a '),
         ("next_line", '"a\x85', '"a'),
     ):
-      with self.subTest(separator=label):
-        best = {}
-        for n in (400, 3200):
-          raw = head + unit * n
-          rt_times = []
-          rd_times = []
-          for _ in range(3):
-            t0 = time.process_time()
-            rt = sanitize.redact_text(raw)
-            t1 = time.process_time()
-            rd = sanitize.redact_diagnostic(raw, max_chars=0)
-            rd_times.append(time.process_time() - t1)
-            rt_times.append(t1 - t0)
-          self.assertEqual(rt, head + redacted * n)
-          self.assertEqual(rd, rd_head + (redacted * n).rstrip())
-          best[n] = (min(rt_times), min(rd_times))
-        for idx, name in enumerate(("redact_text", "redact_diagnostic")):
-          dt_s = best[400][idx]
-          dt_l = best[3200][idx]
-          self.assertLessEqual(
-              dt_l,
-              _linear_cpu_time_cap(dt_s, 17, 0.1),
-              f"{label} {name} scaled super-linearly: "
-              f"400={dt_s:.4f}s, 3200={dt_l:.4f}s",
-          )
+      outs = self._assert_calls_scale_linearly(label, _unit_run(head, unit))
+      for (name, n), out in outs.items():
+        with self.subTest(separator=label, entry=name, n=n):
+          if name == "redact_text":
+            self.assertEqual(out, head + redacted * n)
+          else:
+            self.assertEqual(out, rd_head + (redacted * n).rstrip())
 
   def test_unclosed_quote_cookie_values_to_one_separator_scale_linearly(
       self,
@@ -25401,8 +25415,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     break for each value without rescanning the values before it (their
     quotes, the last character before the break and the spaces before it),
     so each value redacts and the work of `redact_text` and of
-    `redact_diagnostic` each grows linearly with the header count
-    (ratio-based `time.process_time()` checks). A quoted value that spans
+    `redact_diagnostic` each grows linearly with the header count (counts
+    of the calls that each makes). In one case each value holds an
+    apostrophe, which the quote scan checks with a call, so a scan that
+    starts over for each value makes more calls. A quoted value that spans
     two such breaks keeps one quote state across them (the quotes before
     the first break are not counted again), so it redacts as one value on
     every entry point."""
@@ -25444,34 +25460,25 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "Set-Cookie: a=[REDACTED], ",
             0,
         ),
+        (
+            "line_separator_apostrophes",
+            "\u2028",
+            "Cookie: a=it's; ",
+            "Cookie: a=[REDACTED]; ",
+            0,
+        ),
     ):
-      with self.subTest(case=label):
-        head = '"a' + sep
-        best = {}
-        for n in (400, 3200):
-          tail = " " * (pad * n) + sep + "b"
-          raw = head + unit * n + tail
-          rt_times = []
-          rd_times = []
-          for _ in range(3):
-            t0 = time.process_time()
-            rt = sanitize.redact_text(raw)
-            t1 = time.process_time()
-            rd = sanitize.redact_diagnostic(raw, max_chars=0)
-            rd_times.append(time.process_time() - t1)
-            rt_times.append(t1 - t0)
-          self.assertEqual(rt, head + redacted * n + tail)
-          self.assertEqual(rd, '"a ' + redacted * n + "[REDACTED]")
-          best[n] = (min(rt_times), min(rd_times))
-        for idx, name in enumerate(("redact_text", "redact_diagnostic")):
-          dt_s = best[400][idx]
-          dt_l = best[3200][idx]
-          self.assertLessEqual(
-              dt_l,
-              _linear_cpu_time_cap(dt_s, 17, 0.1),
-              f"{label} {name} scaled super-linearly: "
-              f"400={dt_s:.4f}s, 3200={dt_l:.4f}s",
-          )
+      head = '"a' + sep
+      outs = self._assert_calls_scale_linearly(
+          label, _unit_run(head, unit, sep + "b", " " * pad)
+      )
+      for (name, n), out in outs.items():
+        with self.subTest(case=label, entry=name, n=n):
+          if name == "redact_text":
+            tail = " " * (pad * n) + sep + "b"
+            self.assertEqual(out, head + redacted * n + tail)
+          else:
+            self.assertEqual(out, '"a ' + redacted * n + "[REDACTED]")
 
 
   def test_wrapped_cookie_delimiter_line_ending_in_sensitive_header_name(
@@ -26541,80 +26548,106 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     line redacts as that header's value on the first pass, a `status=200` or
     `user_id=` line stays readable in `redact_diagnostic`, and each entry
     point returns the same text on a second pass, also when that header took
-    two lines (`status=200` twice) before a `;`- or `,`-led line."""
+    two lines (`status=200` twice) before a `;`- or `,`-led line. A name
+    whose next line goes on with the cookie list (`; b=...`) stays in the
+    cookie value on the row path, which redacts it and the pairs on both
+    lines, as it does once a later pass joins the lines, so no value of a
+    pair between two such names is left readable."""
     self._assert_wrapped_cookie_redaction_cases((
         (
             "set_cookie_chained_inline_api_key_names_then_otp",
-            "Set-Cookie: sid=SecA111; Path=/\n; a=1; X-Api-Key:\n"
-            "; theme= light; X-Api-Key:\notp=SecC333",
-            "Set-Cookie: sid=[REDACTED]; Path=/\n; a=[REDACTED]; X-Api-Key:\n"
-            "; theme= light; X-Api-Key:\n[REDACTED]",
+            "Set-Cookie: sid=SecA111; Path=/\n; a=SecB1001xyz; X-Api-Key:\n"
+            "; theme= SecC1001xyz; X-Api-Key:\notp=SecC333",
+            "Set-Cookie: sid=[REDACTED]; Path=/\n; a=[REDACTED]; [REDACTED]"
+            "; theme=[REDACTED]; X-Api-Key:\n[REDACTED]",
             "Set-Cookie: sid=[REDACTED]; Path=/ ; a=[REDACTED]; X-Api-Key: "
             "[REDACTED]",
-            ("SecA111", "SecC333"),
+            ("SecA111", "SecB1001xyz", "SecC1001xyz", "SecC333"),
         ),
         (
             "request_cookie_path_chained_inline_api_key_names_then_otp",
-            "Cookie: sid=SecA111; Path=/\n; a=1; X-Api-Key:\n"
-            "; theme= light; X-Api-Key:\notp=SecC333",
-            "Cookie: sid=[REDACTED]; Path=/\n; a=[REDACTED]; X-Api-Key:\n"
-            "; theme= light; X-Api-Key:\n[REDACTED]",
+            "Cookie: sid=SecA111; Path=/\n; a=SecB1002xyz; X-Api-Key:\n"
+            "; theme= SecC1002xyz; X-Api-Key:\notp=SecC333",
+            "Cookie: sid=[REDACTED]; Path=/\n; a=[REDACTED]; [REDACTED]"
+            "; theme=[REDACTED]; X-Api-Key:\n[REDACTED]",
             "Cookie: sid=[REDACTED]; Path=/ ; a=[REDACTED]; X-Api-Key: "
             "[REDACTED]",
-            ("SecA111", "SecC333"),
+            ("SecA111", "SecB1002xyz", "SecC1002xyz", "SecC333"),
         ),
         (
             "request_cookie_chained_inline_api_key_names_then_otp",
-            "Cookie: sid=SecA111\n; a=1; X-Api-Key:\n"
-            "; theme= light; X-Api-Key:\notp=SecC333",
-            "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key:\n"
-            "; theme= light; X-Api-Key:\n[REDACTED]",
+            "Cookie: sid=SecA111\n; a=SecB1003xyz; X-Api-Key:\n"
+            "; theme= SecC1003xyz; X-Api-Key:\notp=SecC333",
+            "Cookie: sid=[REDACTED]; a=[REDACTED]; [REDACTED]"
+            "; theme=[REDACTED]; X-Api-Key:\n[REDACTED]",
             "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key: [REDACTED]",
-            ("SecA111", "SecC333"),
+            ("SecA111", "SecB1003xyz", "SecC1003xyz", "SecC333"),
         ),
         (
             "request_cookie_three_inline_api_key_names_then_otp",
-            "Cookie: sid=SecA111\n; a=1; X-Api-Key:\n; b=2; X-Api-Key:\n"
-            "; c=3; X-Api-Key:\notp=SecC333",
-            "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key:\n"
-            "; b=2; X-Api-Key:\n; c=3; X-Api-Key:\n[REDACTED]",
+            "Cookie: sid=SecA111\n; a=SecB1004xyz; X-Api-Key:\n"
+            "; b=SecB2004xyz; X-Api-Key:\n; c=SecB3004xyz; X-Api-Key:\n"
+            "otp=SecC333",
+            "Cookie: sid=[REDACTED]; a=[REDACTED]; [REDACTED]; b=[REDACTED]"
+            "; [REDACTED]; c=[REDACTED]; X-Api-Key:\n[REDACTED]",
             "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key: [REDACTED]",
-            ("SecA111", "SecC333"),
+            (
+                "SecA111",
+                "SecB1004xyz",
+                "SecB2004xyz",
+                "SecB3004xyz",
+                "SecC333",
+            ),
         ),
         (
             "request_cookie_four_inline_api_key_names_then_otp",
-            "Cookie: sid=SecA111\n; a=1; X-Api-Key:\n; b=2; X-Api-Key:\n"
-            "; c=3; X-Api-Key:\n; d=4; X-Api-Key:\notp=SecC333",
-            "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key:\n"
-            "; b=2; X-Api-Key:\n; c=3; X-Api-Key:\n; d=4; X-Api-Key:\n"
-            "[REDACTED]",
+            "Cookie: sid=SecA111\n; a=SecB1005xyz; X-Api-Key:\n"
+            "; b=SecB2005xyz; X-Api-Key:\n; c=SecB3005xyz; X-Api-Key:\n"
+            "; d=SecB4005xyz; X-Api-Key:\notp=SecC333",
+            "Cookie: sid=[REDACTED]; a=[REDACTED]; [REDACTED]; b=[REDACTED]"
+            "; [REDACTED]; c=[REDACTED]; [REDACTED]; d=[REDACTED]; "
+            "X-Api-Key:\n[REDACTED]",
             "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key: [REDACTED]",
-            ("SecA111", "SecC333"),
+            (
+                "SecA111",
+                "SecB1005xyz",
+                "SecB2005xyz",
+                "SecB3005xyz",
+                "SecB4005xyz",
+                "SecC333",
+            ),
         ),
         (
             "request_cookie_inline_api_key_then_authorization_name_then_bearer",
-            "Cookie: sid=SecA111\n; a=1; X-Api-Key:\n"
-            "; theme= light, Authorization:\nBearer SecC333",
-            "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key:\n"
-            "; theme= light, Authorization:\nBearer [REDACTED]",
+            "Cookie: sid=SecA111\n; a=SecB1006xyz; X-Api-Key:\n"
+            "; theme= SecC1006xyz, Authorization:\nBearer SecC333",
+            "Cookie: sid=[REDACTED]; a=[REDACTED]; [REDACTED]"
+            "; theme=[REDACTED], Authorization:\nBearer [REDACTED]",
             "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key: [REDACTED]",
-            ("SecA111", "SecC333"),
+            ("SecA111", "SecB1006xyz", "SecC1006xyz", "SecC333"),
         ),
         (
             "request_cookie_inline_api_key_and_authorization_names_then_otp",
-            "Cookie: sid=SecA111\n; a=1; X-Api-Key:\n; b=2, Authorization:\n"
-            "; c=3; X-Api-Key:\notp=SecC333",
-            "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key:\n"
-            "; b=2, Authorization:\n; c=3; X-Api-Key:\n[REDACTED]",
+            "Cookie: sid=SecA111\n; a=SecB1007xyz; X-Api-Key:\n"
+            "; b=SecB2007xyz, Authorization:\n; c=SecB3007xyz; X-Api-Key:\n"
+            "otp=SecC333",
+            "Cookie: sid=[REDACTED]; a=[REDACTED]; [REDACTED]; b=[REDACTED]"
+            "; c=[REDACTED]; X-Api-Key:\n[REDACTED]",
             "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key: [REDACTED]",
-            ("SecA111", "SecC333"),
+            (
+                "SecA111",
+                "SecB1007xyz",
+                "SecB2007xyz",
+                "SecB3007xyz",
+                "SecC333",
+            ),
         ),
         (
             "request_cookie_chained_inline_api_key_names_then_bare_value",
             "Cookie: sid=SecA111\n; a=1; X-Api-Key:\n"
             "; theme= light; X-Api-Key:\nSecC333",
-            "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key:\n"
-            "; theme= light; X-Api-Key:\n[REDACTED]",
+            "Cookie: sid=[REDACTED]; a=[REDACTED]; [REDACTED]"
+            "; theme=[REDACTED]; X-Api-Key:\n[REDACTED]",
             "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key: [REDACTED]",
             ("SecA111", "SecC333"),
         ),
@@ -26623,7 +26656,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "Set-Cookie: sid=SecA111; Path=/\r\n; a=1; X-Api-Key:\r\n"
             "; theme= light; X-Api-Key:\r\notp=SecC333",
             "Set-Cookie: sid=[REDACTED]; Path=/\r\n"
-            "; a=[REDACTED]; X-Api-Key:\r\n; theme= light; X-Api-Key:\r\n"
+            "; a=[REDACTED]; [REDACTED]; theme=[REDACTED]; X-Api-Key:\r\n"
             "[REDACTED]",
             "Set-Cookie: sid=[REDACTED]; Path=/ ; a=[REDACTED]; X-Api-Key: "
             "[REDACTED]",
@@ -26633,8 +26666,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "request_cookie_comma_inline_api_key_names_then_otp",
             "Cookie: sid=SecA111\n; a=1, X-Api-Key:\n"
             "; theme= light, X-Api-Key:\notp=SecC333",
-            "Cookie: sid=[REDACTED]; a=[REDACTED], X-Api-Key:\n"
-            "; theme= light, X-Api-Key:\n[REDACTED]",
+            "Cookie: sid=[REDACTED]; a=[REDACTED]; theme=[REDACTED], "
+            "X-Api-Key:\n[REDACTED]",
             "Cookie: sid=[REDACTED]; a=[REDACTED], X-Api-Key: [REDACTED]",
             ("SecA111", "SecC333"),
         ),
@@ -26642,8 +26675,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "request_cookie_chained_inline_api_key_names_then_foo_pair",
             "Cookie: sid=SecA111\n; a=1; X-Api-Key:\n"
             "; theme= light; X-Api-Key:\nfoo=SecC333",
-            "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key:\n"
-            "; theme= light; X-Api-Key:\n[REDACTED]",
+            "Cookie: sid=[REDACTED]; a=[REDACTED]; [REDACTED]"
+            "; theme=[REDACTED]; X-Api-Key:\n[REDACTED]",
             "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key: [REDACTED]",
             ("SecA111", "SecC333"),
         ),
@@ -26672,8 +26705,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "control_request_cookie_chained_inline_api_key_names_then_status",
             "Cookie: sid=SecA111\n; a=1; X-Api-Key:\n"
             "; theme= light; X-Api-Key:\nstatus=200",
-            "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key:\n"
-            "; theme= light; X-Api-Key:\n[REDACTED]",
+            "Cookie: sid=[REDACTED]; a=[REDACTED]; [REDACTED]"
+            "; theme=[REDACTED]; X-Api-Key:\n[REDACTED]",
             "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key: [REDACTED] "
             "status=200",
             ("SecA111",),
@@ -26682,8 +26715,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "control_request_cookie_chained_inline_api_key_names_then_user_id",
             "Cookie: sid=SecA111\n; a=1; X-Api-Key:\n"
             "; theme= light; X-Api-Key:\nuser_id=987654",
-            "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key:\n"
-            "; theme= light; X-Api-Key:\n[REDACTED]",
+            "Cookie: sid=[REDACTED]; a=[REDACTED]; [REDACTED]"
+            "; theme=[REDACTED]; X-Api-Key:\n[REDACTED]",
             "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key: [REDACTED] "
             "user_id=987654",
             ("SecA111",),
@@ -26692,8 +26725,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "control_request_cookie_chained_inline_api_key_names_then_log",
             "Cookie: sid=SecA111\n; a=1; X-Api-Key:\n"
             "; theme= light; X-Api-Key:\n[INFO] start",
-            "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key:\n"
-            "; theme= light; X-Api-Key:\n[INFO] start",
+            "Cookie: sid=[REDACTED]; a=[REDACTED]; [REDACTED]"
+            "; theme=[REDACTED]; X-Api-Key:\n[INFO] start",
             "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key: [REDACTED]",
             ("SecA111",),
         ),
@@ -26701,8 +26734,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "control_request_cookie_chained_inline_api_key_names_then_header",
             "Cookie: sid=SecA111\n; a=1; X-Api-Key:\n"
             "; theme= light; X-Api-Key:\nAuthorization: Bearer SecC333",
-            "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key:\n"
-            "; theme= light; X-Api-Key:\nAuthorization: Bearer [REDACTED]",
+            "Cookie: sid=[REDACTED]; a=[REDACTED]; [REDACTED]"
+            "; theme=[REDACTED]; [REDACTED]\nAuthorization: Bearer [REDACTED]",
             "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key: [REDACTED] "
             "Authorization: Bearer [REDACTED]",
             ("SecA111", "SecC333"),
@@ -27686,8 +27719,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "request_cookie_inline_api_key_then_semi_glued_cookie_otp",
             "Cookie: sid=SecA111\n; a=1; X-Api-Key:\n; a=1!Cookie:\n"
             "otp=SecC333",
-            "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key:\n; a=1!Cookie:\n"
-            "otp=[REDACTED]",
+            "Cookie: sid=[REDACTED]; a=[REDACTED]; [REDACTED]; a=[REDACTED]",
             "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key: [REDACTED]",
             ("SecA111", "SecC333"),
         ),
@@ -27695,8 +27727,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "set_cookie_inline_api_key_then_semi_glued_cookie_otp",
             "Set-Cookie: sid=SecA111; Path=/\n; a=1; X-Api-Key:\n"
             "; a=1!Cookie:\notp=SecC333",
-            "Set-Cookie: sid=[REDACTED]; Path=/\n; a=[REDACTED]; X-Api-Key:\n"
-            "; a=1!Cookie:\notp=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; Path=/\n; a=[REDACTED]; [REDACTED]"
+            "; a=[REDACTED]",
             "Set-Cookie: sid=[REDACTED]; Path=/ ; a=[REDACTED]; X-Api-Key: "
             "[REDACTED]",
             ("SecA111", "SecC333"),
@@ -27712,8 +27744,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "request_cookie_inline_api_key_two_glued_cookie_status",
             "Cookie: sid=SecA111\n; a=1; X-Api-Key:\n; a=1!Cookie:\n"
             "; a=1!Cookie:\nstatus=200\n; session=SecC333",
-            "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key:\n; a=1!Cookie:\n"
-            "; a=1!Cookie:\nstatus=[REDACTED]; session=[REDACTED]",
+            "Cookie: sid=[REDACTED]; a=[REDACTED]; [REDACTED]; a=[REDACTED]"
+            "; a=[REDACTED]; session=[REDACTED]",
             "Cookie: sid=[REDACTED]; a=[REDACTED]; X-Api-Key: [REDACTED]",
             ("SecA111", "SecC333"),
         ),
@@ -28038,8 +28070,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     """Chained wrapped lines that end in an inline `X-Api-Key:` name (also
     after a spaced value) or a glued `!Cookie:` or `!X-Api-Key:` name, and
     chained delimited `Max-Age=` lines with non-ASCII digits, stay linear in
-    `redact_text` and `redact_diagnostic` and still redact the pair after
-    them."""
+    `redact_text` and `redact_diagnostic` (see
+    `_assert_calls_scale_linearly`) and still redact the pair after them."""
     payloads = (
         (
             "inline_api_key_names",
@@ -28097,32 +28129,13 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ),
     )
     for label, head, unit, tail in payloads:
-      with self.subTest(scaling=label):
-        best = {}
-        for n in (500, 2000):
-          raw = head + unit * n + tail
-          rt_times = []
-          rd_times = []
-          for _ in range(3):
-            t0 = time.process_time()
-            rt = sanitize.redact_text(raw)
-            t1 = time.process_time()
-            rd = sanitize.redact_diagnostic(raw, max_chars=0)
-            rd_times.append(time.process_time() - t1)
-            rt_times.append(t1 - t0)
+      outs = self._assert_calls_scale_linearly(
+          label, _unit_run(head, unit, tail)
+      )
+      for (name, n), out in outs.items():
+        with self.subTest(scaling=label, entry=name, n=n):
           for secret in ("SecA111", "SecC333"):
-            self.assertNotIn(secret, rt)
-            self.assertNotIn(secret, rd)
-          best[n] = (min(rt_times), min(rd_times))
-        for idx, name in enumerate(("redact_text", "redact_diagnostic")):
-          dt_s = best[500][idx]
-          dt_l = best[2000][idx]
-          self.assertLessEqual(
-              dt_l,
-              _linear_cpu_time_cap(dt_s, 8.5, 0.1),
-              f"{label} {name} scaled super-linearly: "
-              f"500={dt_s:.4f}s, 2000={dt_l:.4f}s",
-          )
+            self.assertNotIn(secret, out)
 
   def test_header_scan_context_restore_rewinds_assignment_value_caches(
       self,
@@ -28162,7 +28175,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     """Pending inline headers, bare values after `,`, `Set-Cookie:` flag and
     attribute runs, sensitive header lines after a wrapped cookie value,
     header names at the end of wrapped lines and spaced delimiters stay
-    linear in `redact_text` and `redact_diagnostic`."""
+    linear in `redact_text` and `redact_diagnostic` (see
+    `_assert_calls_scale_linearly`)."""
     payloads = (
         (
             "pending_inline_header_blocks",
@@ -28202,34 +28216,19 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     # rules, as it did before, so only `redact_diagnostic` is checked there.
     rt_unchecked = {"sibling_header_blocks": ("SecOne123",)}
     for label, unit in payloads:
-      with self.subTest(scaling=label):
-        best = {}
-        for n in (500, 2000):
-          raw = heads.get(label, "") + unit * n + tails.get(label, "")
-          rt_times = []
-          rd_times = []
-          for _ in range(3):
-            t0 = time.process_time()
-            rt = sanitize.redact_text(raw)
-            t1 = time.process_time()
-            rd = sanitize.redact_diagnostic(raw, max_chars=0)
-            rd_times.append(time.process_time() - t1)
-            rt_times.append(t1 - t0)
+      outs = self._assert_calls_scale_linearly(
+          label,
+          _unit_run(heads.get(label, ""), unit, tails.get(label, "")),
+      )
+      for (name, n), out in outs.items():
+        with self.subTest(scaling=label, entry=name, n=n):
           for secret in ("SecA111", "SecB222", "SecC333", "TestValE",
                          "KeyOne456", "SecOne123", "SecTwo789"):
-            if secret not in rt_unchecked.get(label, ()):
-              self.assertNotIn(secret, rt)
-            self.assertNotIn(secret, rd)
-          best[n] = (min(rt_times), min(rd_times))
-        for idx, name in enumerate(("redact_text", "redact_diagnostic")):
-          dt_s = best[500][idx]
-          dt_l = best[2000][idx]
-          self.assertLessEqual(
-              dt_l,
-              _linear_cpu_time_cap(dt_s, 8.5, 0.1),
-              f"{label} {name} scaled super-linearly: "
-              f"500={dt_s:.4f}s, 2000={dt_l:.4f}s",
-          )
+            if name == "redact_text" and secret in rt_unchecked.get(
+                label, ()
+            ):
+              continue
+            self.assertNotIn(secret, out)
 
   def _assert_wrapped_cookie_error_surface_cases(
       self,
@@ -30019,6 +30018,260 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self._assert_wrapped_cookie_error_surface_cases(cases)
     self._assert_hidden_and_stable_on_second_pass(cases)
 
+  def test_cookie_pairs_after_header_name_or_flag_line_at_line_cut(
+      self,
+  ) -> None:
+    """Locks cookie pairs, and diagnostic fields that are not a safe stop
+    (`; session_id=...`, `; status=403; session=...`), on a `;`- or `,`-led
+    line after a cookie line that ends in an inline sensitive header name
+    with no value (`X-Api-Key:`, `Authorization:`, `Cookie:` after a masked
+    header), also after a word in the cookie list
+    (`; a=1; b; theme=x; X-Api-Key:`), after a sensitive header folded under
+    the cookie header after a line or paragraph separator (U+2028, U+2029),
+    and after a word and cookie flags (`; Secure x n3=...`) on a line after
+    lines of flags and attributes (`; HttpOnly`), with LF or CRLF line
+    breaks: every entry point redacts them on the first pass and returns the
+    same text on a second pass. A `status=200` line after the folded header,
+    and an attribute or prose after flags on a line after a flag line, stay
+    readable."""
+    u8, u9 = "\u2028", "\u2029"
+    cases = (
+        (
+            "api_key_name_cut_then_semi_pairs",
+            "Cookie: sid=SecA111; X-Api-Key:\n; b=SecB7777xyz; c=SecC7777xyz",
+            "Cookie: sid=[REDACTED]; [REDACTED]; b=[REDACTED]; c=[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("SecA111", "SecB7777xyz", "SecC7777xyz"),
+        ),
+        (
+            "api_key_name_cut_then_session",
+            "Cookie: a=1; X-Api-Key:\n; session=SECg1234567",
+            "Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: a=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("SECg1234567",),
+        ),
+        (
+            "set_cookie_api_key_name_cut_then_comma_pair",
+            "Set-Cookie: sid=SecA111; X-Api-Key:\n, b=SecB8888xyz; Path=/",
+            "Set-Cookie: sid=[REDACTED]; [REDACTED], b=[REDACTED]; Path=/",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("SecA111", "SecB8888xyz"),
+        ),
+        (
+            "authorization_name_cut_then_semi_pair",
+            "Cookie: sid=SecA111; Authorization:\n; b=SecB9999xyz",
+            "Cookie: sid=[REDACTED]; [REDACTED]; b=[REDACTED]",
+            "Cookie: sid=[REDACTED]; Authorization: [REDACTED]",
+            ("SecA111", "SecB9999xyz"),
+        ),
+        (
+            "api_key_name_cut_then_semi_diag_field",
+            "Cookie: sid=SecA111; X-Api-Key:\n; session_id=SecB6666xyz",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session_id=[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("SecA111", "SecB6666xyz"),
+        ),
+        (
+            "api_key_name_cut_then_status_then_session",
+            "Cookie: a=1; X-Api-Key:\n; status=403; session=SECg7654321",
+            "Cookie: a=[REDACTED]; [REDACTED]; status=[REDACTED]; "
+            "session=[REDACTED]",
+            "Cookie: a=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("SECg7654321",),
+        ),
+        (
+            "set_cookie_api_key_name_cut_then_comma_diag_field",
+            "Set-Cookie: sid=SecA111; X-Api-Key:\n"
+            ", session_id=SecB5555xyz; Path=/",
+            "Set-Cookie: sid=[REDACTED]; [REDACTED], session_id=[REDACTED]; "
+            "Path=/",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("SecA111", "SecB5555xyz"),
+        ),
+        (
+            "masked_api_key_then_cookie_name_cut_then_session",
+            "Cookie: a=1; X-Api-Key: Kk12345678; Cookie:\n"
+            "; session=SECe1234567",
+            "Cookie: a=[REDACTED]; [REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: a=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("Kk12345678", "SECe1234567"),
+        ),
+        (
+            "word_then_api_key_name_cut_then_otp",
+            "Cookie: sid=SecA111\n; a=1; b; theme=x; X-Api-Key:\notp=SecC333",
+            "Cookie: sid=[REDACTED]; a=[REDACTED]; [REDACTED]; "
+            "theme=[REDACTED]; X-Api-Key:\n[REDACTED]",
+            "Cookie: sid=[REDACTED]; a=[REDACTED]; [REDACTED]; "
+            "theme=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("SecA111", "SecC333"),
+        ),
+        (
+            "set_cookie_word_then_api_key_name_cut_then_otp",
+            "Set-Cookie: sid=SecA111; Path=/\n; a=1; b; theme=x; X-Api-Key:\n"
+            "otp=SecC333",
+            "Set-Cookie: sid=[REDACTED]; Path=/\n; a=[REDACTED]; [REDACTED]; "
+            "theme=[REDACTED]; X-Api-Key:\n[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; Path=/ ; a=[REDACTED]; [REDACTED]; "
+            "theme=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("SecA111", "SecC333"),
+        ),
+        (
+            "u2028_folded_api_key_header_then_session",
+            "Cookie: a=1" + u8 + "    X-Api-Key: K\n; session=SECu2028999",
+            "Cookie: a=[REDACTED]" + u8 + "    X-Api-Key: [REDACTED]",
+            "Cookie: a=[REDACTED] X-Api-Key: [REDACTED]",
+            ("SECu2028999",),
+        ),
+        (
+            "u2028_folded_api_key_header_u2028_session",
+            "Cookie: a=1" + u8 + "    X-Api-Key: K" + u8 + "; session=SECu28",
+            "Cookie: a=[REDACTED]" + u8 + "    X-Api-Key: [REDACTED]",
+            "Cookie: a=[REDACTED] X-Api-Key: [REDACTED]",
+            ("SECu28",),
+        ),
+        (
+            "u2029_folded_authorization_header_then_session",
+            "Cookie: a=1" + u9 + "    Authorization: Bearer K\n"
+            "; session=SECu2029999",
+            "Cookie: a=[REDACTED]" + u9 + "    Authorization: [REDACTED]",
+            "Cookie: a=[REDACTED] Authorization: [REDACTED]",
+            ("SECu2029999",),
+        ),
+        (
+            "set_cookie_u2028_folded_api_key_header_then_comma_session",
+            "Set-Cookie: a=1" + u8 + "    X-Api-Key: K\n, session=SECu2028998",
+            "Set-Cookie: a=[REDACTED]" + u8 + "    X-Api-Key: [REDACTED]",
+            "Set-Cookie: a=[REDACTED] X-Api-Key: [REDACTED]",
+            ("SECu2028998",),
+        ),
+        (
+            "u2028_folded_empty_api_key_header_then_session",
+            "Cookie: a=1" + u8 + "    X-Api-Key:\n; session=SECu2028997",
+            "Cookie: a=[REDACTED]" + u8 + "    X-Api-Key:\n[REDACTED]",
+            "Cookie: a=[REDACTED] X-Api-Key: [REDACTED]",
+            ("SECu2028997",),
+        ),
+        (
+            "control_u2028_folded_api_key_header_then_status",
+            "Cookie: a=1" + u8 + "    X-Api-Key: K\nstatus=200",
+            "Cookie: a=[REDACTED]" + u8 + "    X-Api-Key: [REDACTED]\n"
+            "status=200",
+            "Cookie: a=[REDACTED] X-Api-Key: [REDACTED] status=200",
+            (),
+        ),
+        (
+            "flag_lines_then_flag_word_pair",
+            "Cookie: n1=ZqA0000014\n; HttpOnly\n; Domain=example.com Secure\n"
+            "; Secure x n3=ZqS0000014;",
+            "Cookie: n1=[REDACTED]; HttpOnly\n; Domain=example.com Secure\n"
+            "; [REDACTED];",
+            "Cookie: n1=[REDACTED]; HttpOnly ; Domain=example.com Secure ; "
+            "[REDACTED];",
+            ("ZqA0000014", "ZqS0000014"),
+        ),
+        (
+            "set_cookie_flag_lines_then_flag_word_pair",
+            "Set-Cookie: n1=ZqA0000009\n, Secure HttpOnly ; Secure "
+            "Expires=Wed, 21 Oct 2026 07:28:00 GMT\r\n"
+            ", Secure x n2=ZqS0000009;",
+            "Set-Cookie: n1=[REDACTED], [REDACTED]; Secure "
+            "Expires=Wed, 21 Oct 2026 07:28:00 GMT\r\n, [REDACTED];",
+            "Set-Cookie: n1=[REDACTED], [REDACTED]; Secure "
+            "Expires=Wed, 21 Oct 2026 07:28:00 GMT , [REDACTED];",
+            ("ZqA0000009", "ZqS0000009"),
+        ),
+        (
+            "flag_line_then_flag_word_pair",
+            "Cookie: n1=ZqA0000015\n; HttpOnly\n; Secure x n3=ZqS0000015;",
+            "Cookie: n1=[REDACTED]; HttpOnly\n; [REDACTED];",
+            "Cookie: n1=[REDACTED]; HttpOnly ; [REDACTED];",
+            ("ZqA0000015", "ZqS0000015"),
+        ),
+        (
+            "flag_line_then_flag_word_pair_no_semi",
+            "Cookie: n1=ZqA0000016\n; HttpOnly\n; Secure x n3=ZqS0000016",
+            "Cookie: n1=[REDACTED]; HttpOnly\n; [REDACTED]",
+            "Cookie: n1=[REDACTED]; HttpOnly ; [REDACTED]",
+            ("ZqA0000016", "ZqS0000016"),
+        ),
+        (
+            "set_cookie_flag_line_then_flag_word_pair",
+            "Set-Cookie: n1=ZqA0000017\n, Secure HttpOnly\n"
+            ", Secure x n2=ZqS0000017;",
+            "Set-Cookie: n1=[REDACTED], [REDACTED], [REDACTED];",
+            "Set-Cookie: n1=[REDACTED], [REDACTED], [REDACTED];",
+            ("ZqA0000017", "ZqS0000017"),
+        ),
+        (
+            "set_cookie_flag_line_then_flag_word_pair_no_semi",
+            "Set-Cookie: n1=ZqA0000018\n, Secure HttpOnly\n"
+            ", Secure x n2=ZqS0000018",
+            "Set-Cookie: n1=[REDACTED], [REDACTED], [REDACTED]",
+            "Set-Cookie: n1=[REDACTED], [REDACTED], [REDACTED]",
+            ("ZqA0000018", "ZqS0000018"),
+        ),
+        (
+            "control_flag_line_then_flag_attr",
+            "Cookie: n1=ZqA0000019\n; HttpOnly\n; Secure SameSite=Lax",
+            "Cookie: n1=[REDACTED]\n; HttpOnly\n; Secure SameSite=Lax",
+            "Cookie: n1=[REDACTED]; HttpOnly ; Secure SameSite=Lax",
+            ("ZqA0000019",),
+        ),
+    )
+
+    def crlf(s: str) -> str:
+      return s.replace("\r\n", "\n").replace("\n", "\r\n")
+
+    cases += tuple(
+        (label + "_crlf", crlf(raw), crlf(rt), rd, leaked)
+        for label, raw, rt, rd, leaked in cases
+        if "\n" in raw
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+    prose = "Cookie: n1=ZqA0000020\n; HttpOnly\n; Secure connection failed"
+    for raw in (prose, crlf(prose)):
+      with self.subTest(case="control_flag_line_then_flag_prose", raw=raw):
+        rt = sanitize.redact_text(raw)
+        self.assertEqual(rt, raw.replace("ZqA0000020", "[REDACTED]"))
+        self.assertEqual(sanitize.redact_text(rt), rt)
+
+  def test_header_after_line_separator_folds_as_after_line_break(
+      self,
+  ) -> None:
+    """Locks that a sensitive header line after a cookie value and a line or
+    paragraph separator (U+2028, U+2029) is read as the same line after a
+    line break is: as folded under the cookie header, so that its value
+    takes in a `;`- or `,`-led line that goes on with the cookie list, only
+    when it is indented deeper than the cookie header. Every entry point
+    returns the same text as for a line break there."""
+    entry_points = (
+        ("redact_text", sanitize.redact_text),
+        ("sanitize_string", sanitize.sanitize_string),
+        ("sanitize_value", lambda s: sanitize.sanitize_value({"m": s})["m"]),
+        (
+            "redact_diagnostic",
+            lambda s: sanitize.redact_diagnostic(s, max_chars=2000),
+        ),
+    )
+    for sep in ("\u2028", "\u2029"):
+      for hdr, cont in (
+          ("Cookie", "; theme=light"),
+          ("Set-Cookie", ", theme=light"),
+      ):
+        for base, fold in (
+            ("", ""),
+            ("", " "),
+            ("", "    "),
+            ("  ", "  "),
+            ("  ", "   "),
+        ):
+          lf = f"{base}{hdr}: a=1\n{fold}X-Api-Key: K\n{cont}"
+          raw = lf.replace("\n", sep, 1)
+          for name, fn in entry_points:
+            with self.subTest(sep=f"U+{ord(sep):04X}", raw=lf, entry=name):
+              self.assertEqual(fn(raw), fn(lf).replace("\n", sep, 1))
+
   def test_folded_cookie_pair_after_masked_inline_header(
       self,
   ) -> None:
@@ -31394,10 +31647,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
   def test_plain_cookie_pair_after_masked_header_scales_linearly(
       self,
   ) -> None:
-    """Locks linear time for plain pair lines after masked inline headers,
-    wrapped header values, and many inline headers before one line
-    separator (each header looks for the separator and the pair after
-    it), with no leaked value."""
+    """Locks linear work (see `_assert_calls_scale_linearly`) for plain pair
+    lines after masked inline headers, wrapped header values, and many
+    inline headers before one line separator (each header looks for the
+    separator and the pair after it), with no leaked value."""
     payloads = {
         "masked_header_pair_units": (
             "Cookie: x=y; X-Api-Key: [REDACTED]\n; session=SecA111\n"
@@ -31414,31 +31667,13 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     }
     tails = {"headers_before_one_separator": "\u2028; s=SecA111"}
     for label, unit in payloads.items():
-      with self.subTest(scaling=label):
-        best = {}
-        for n in (200, 800):
-          raw = heads.get(label, "") + unit * n + tails.get(label, "")
-          rt_times = []
-          rd_times = []
-          for _ in range(3):
-            t0 = time.process_time()
-            rt = sanitize.redact_text(raw)
-            t1 = time.process_time()
-            rd = sanitize.redact_diagnostic(raw, max_chars=0)
-            rd_times.append(time.process_time() - t1)
-            rt_times.append(t1 - t0)
-          self.assertNotIn("SecA111", rt)
-          self.assertNotIn("SecA111", rd)
-          best[n] = (min(rt_times), min(rd_times))
-        for idx, name in enumerate(("redact_text", "redact_diagnostic")):
-          dt_s = best[200][idx]
-          dt_l = best[800][idx]
-          self.assertLessEqual(
-              dt_l,
-              _linear_cpu_time_cap(dt_s, 8.5, 0.1),
-              f"{label} {name} scaled super-linearly: "
-              f"200={dt_s:.4f}s, 800={dt_l:.4f}s",
-          )
+      outs = self._assert_calls_scale_linearly(
+          label,
+          _unit_run(heads.get(label, ""), unit, tails.get(label, "")),
+      )
+      for (name, n), out in outs.items():
+        with self.subTest(scaling=label, entry=name, n=n):
+          self.assertNotIn("SecA111", out)
 
   def test_masked_inline_header_marker_boundary_and_leading_tail_space(
       self,
@@ -32405,10 +32640,11 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
   def test_cookie_list_continuation_after_value_line_scales_linearly(
       self,
   ) -> None:
-    """Locks linear time for value lines of more than one token, diagnostic
-    field lines and flag led lines after masked inline headers, flag and
-    value runs between line separators, and many header names that each
-    end before a separator, with no leaked value."""
+    """Locks linear work (see `_assert_calls_scale_linearly`) for value
+    lines of more than one token, diagnostic field lines and flag led lines
+    after masked inline headers, flag and value runs between line
+    separators, and many header names that each end before a separator,
+    with no leaked value."""
     payloads = {
         "bearer_value_line_units": (
             "Cookie: x=y; Authorization:\nBearer [REDACTED]\n; s=SecA111\n"
@@ -32436,31 +32672,13 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     }
     tails = {"header_names_before_separators": "v"}
     for label, unit in payloads.items():
-      with self.subTest(scaling=label):
-        best = {}
-        for n in (200, 800):
-          raw = heads.get(label, "") + unit * n + tails.get(label, "")
-          rt_times = []
-          rd_times = []
-          for _ in range(3):
-            t0 = time.process_time()
-            rt = sanitize.redact_text(raw)
-            t1 = time.process_time()
-            rd = sanitize.redact_diagnostic(raw, max_chars=0)
-            rd_times.append(time.process_time() - t1)
-            rt_times.append(t1 - t0)
-          self.assertNotIn("SecA111", rt)
-          self.assertNotIn("SecA111", rd)
-          best[n] = (min(rt_times), min(rd_times))
-        for idx, name in enumerate(("redact_text", "redact_diagnostic")):
-          dt_s = best[200][idx]
-          dt_l = best[800][idx]
-          self.assertLessEqual(
-              dt_l,
-              _linear_cpu_time_cap(dt_s, 8.5, 0.1),
-              f"{label} {name} scaled super-linearly: "
-              f"200={dt_s:.4f}s, 800={dt_l:.4f}s",
-          )
+      outs = self._assert_calls_scale_linearly(
+          label,
+          _unit_run(heads.get(label, ""), unit, tails.get(label, "")),
+      )
+      for (name, n), out in outs.items():
+        with self.subTest(scaling=label, entry=name, n=n):
+          self.assertNotIn("SecA111", out)
 
   def test_spaced_diagnostic_field_line_after_masked_inline_header(
       self,
@@ -32876,11 +33094,11 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         )
 
   def test_spaced_fields_and_separator_runs_scale_linearly(self) -> None:
-    """Locks linear time for spaced diagnostic field lines and separator
-    runs after a masked inline header, runs after separators that go on
-    with the cookie list after an inline header cut, with and without a
-    cookie list line after them, and many such cuts on one line, with no
-    leaked value."""
+    """Locks linear work (see `_assert_calls_scale_linearly`) for spaced
+    diagnostic field lines and separator runs after a masked inline header,
+    runs after separators that go on with the cookie list after an inline
+    header cut, with and without a cookie list line after them, and many
+    such cuts on one line, with no leaked value."""
     payloads = {
         "spaced_field_lines": "; session_id = SecA111\n",
         "spaced_field_separator_runs": "\u2028; session_id = SecA111",
@@ -32908,31 +33126,13 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "separator_cuts_one_line": "\n; id=c",
     }
     for label, unit in payloads.items():
-      with self.subTest(scaling=label):
-        best = {}
-        for n in (200, 800):
-          raw = heads.get(label, "") + unit * n + tails.get(label, "")
-          rt_times = []
-          rd_times = []
-          for _ in range(3):
-            t0 = time.process_time()
-            rt = sanitize.redact_text(raw)
-            t1 = time.process_time()
-            rd = sanitize.redact_diagnostic(raw, max_chars=0)
-            rd_times.append(time.process_time() - t1)
-            rt_times.append(t1 - t0)
-          self.assertNotIn("SecA111", rt)
-          self.assertNotIn("SecA111", rd)
-          best[n] = (min(rt_times), min(rd_times))
-        for idx, name in enumerate(("redact_text", "redact_diagnostic")):
-          dt_s = best[200][idx]
-          dt_l = best[800][idx]
-          self.assertLessEqual(
-              dt_l,
-              _linear_cpu_time_cap(dt_s, 8.5, 0.1),
-              f"{label} {name} scaled super-linearly: "
-              f"200={dt_s:.4f}s, 800={dt_l:.4f}s",
-          )
+      outs = self._assert_calls_scale_linearly(
+          label,
+          _unit_run(heads.get(label, ""), unit, tails.get(label, "")),
+      )
+      for (name, n), out in outs.items():
+        with self.subTest(scaling=label, entry=name, n=n):
+          self.assertNotIn("SecA111", out)
 
   def test_linear_cpu_time_cap_allows_coarse_clock_ticks(self) -> None:
     """Locks the cap of the CPU-time scaling checks. With no clock tick it
