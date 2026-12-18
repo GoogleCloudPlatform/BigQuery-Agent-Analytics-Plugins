@@ -184,7 +184,37 @@ precedence (highest priority first):
 3. **Global `"projects"` map**: in `~/.gemini/config/bqaa.json` (or
    `BQAA_CONFIG_PATH`), matching normalized absolute workspace prefixes. The
    **longest matching prefix wins**, enforced with path-boundary checks so
-   `/work/app` never matches `/work/app2`.
+   `/work/app` never matches `/work/app2`. Prefixes match both as written and
+   after resolving symlinks. Keys that name the same directory (for example
+   `~/proj` and `/home/me/proj`, or a symlink and its target) are equally
+   specific, so the more restrictive rule wins (an explicit `enabled: false`,
+   then a rule that leaves `enabled` out and stays disabled, then `dry_run`,
+   then `metadata_only`) and an alias can never override an opt-out. A rule
+   that leaves `enabled`, `dry_run`, or `privacy_mode` out is ranked by the
+   value it inherits from environment variables, `"defaults"`, or the built-in
+   defaults (`enabled: false`). With `BQAA_TRACE_ENABLED=true`, a rule that
+   leaves `enabled` out ranks as enabled once it has a `gcp_project`: its own,
+   an inherited one, or the one the workspace-local config sets when
+   `allow_workspace_destination_override` (the rule's own valid value, else the
+   top-level or `"defaults"` one) lets it. Only the first workspace-local file
+   present counts, and one that is refused or cannot be read supplies no
+   project. A key whose `~user` cannot be expanded (an unknown account, or on
+   Windows any account other than `USERNAME` or `USER`) matches nothing, and
+   `bqaa_agy.py projects` lists it under `warnings`.
+   Which of several keys for the same directory applies never depends on their
+   order in the file, and `init` keeps that order when it saves.
+   Project-scope `bqaa_agy.py enable` and `disable` update every key that names
+   the workspace in place (`project_key`, then `aliases_updated`) and add the
+   workspace path as a new key only when no such key exists. They also copy
+   settings that only some of those keys carry into the others, so the key that
+   applies never falls back to `"defaults"` for a routing field (`gcp_project`,
+   `dataset`, `table`, `location`), `access_token_command`, or tag that another
+   spelling sets. A key that leaves out `enabled`, `dry_run`, `privacy_mode`,
+   `record_hostname`, or `allow_workspace_destination_override` inherits it
+   instead, so for those only a fail-closed value (`false`, `true`,
+   `"metadata_only"`, `false`, and `false`) is copied and a copy never loosens
+   a key. `notices` names each copied setting and each setting the keys
+   disagree on.
 4. **Environment variables**: `BQAA_PROJECT_ID` (`GCP_PROJECT_ID`,
    `GOOGLE_CLOUD_PROJECT`), `BQAA_DATASET` (`BQ_DATASET`), `BQAA_TABLE`
    (`BQ_TABLE`), `BQAA_AGY_PROJECT`, `BQAA_PRIVACY_MODE`, `BQAA_DRY_RUN`,
@@ -232,6 +262,13 @@ precedence (highest priority first):
   }
 }
 ```
+
+With `"partition_expiration_days": 90`, BigQuery automatically deletes each
+daily partition of the events table, and the events in it, once the partition
+is older than 90 days. The setting applies when the plugin creates the table
+(during the `init` smoke check, or on the first upload when
+`auto_create_table` is on); a table that already exists keeps its own
+expiration.
 
 ### Example Workspace-Local Config (`.agents/bqaa.json`)
 
@@ -379,12 +416,22 @@ python3 -B plugins/antigravity/scripts/bqaa_agy.py flush --wait --timeout 60
 python3 -B plugins/antigravity/scripts/bqaa_agy.py import /path/to/transcript_full.jsonl --dry-run
 python3 -B plugins/antigravity/scripts/bqaa_agy.py import ~/.gemini/antigravity/brain --flush
 
+# Preview the latest local session's rows (read-only: no writes, no network)
+python3 -B plugins/antigravity/scripts/bqaa_agy.py inspect --privacy-mode metadata_only
+python3 -B plugins/antigravity/scripts/bqaa_agy.py tail --interval 2
+
 # Disable tracing cleanly
 python3 -B plugins/antigravity/scripts/bqaa_agy.py disable --global
 ```
 
 Shared flags (`--json`, `--config`, `--workspace`) work both before and after
-the subcommand.
+the subcommand. A leading `~/` in `--workspace` expands against `HOME`, then
+`USERPROFILE`, the same way as in project keys. A `~user` in `--workspace`,
+`--config`, or `BQAA_CONFIG_PATH` that cannot be expanded (an unknown account,
+or on Windows any account other than `USERNAME` or `USER`) is an error and the
+command exits `1`.
+In any path setting, a leading `./~` (`.\~` on Windows), as in `./~build`,
+is never expanded: it names `~build` in the current directory.
 
 Notes on `bqaa_agy.py init`:
 
@@ -395,10 +442,29 @@ Notes on `bqaa_agy.py init`:
   turn tracing off with `disable`.
 - Each value comes from its flag, then (interactive runs) the answer to its
   prompt, then the value already saved for that scope, then a built-in
-  default. Environment overrides such as `GOOGLE_CLOUD_PROJECT` or
-  `BQAA_PRIVACY_MODE` are never saved: a non-interactive run needs `--project`
-  when no project is saved yet, and `privacy_mode` is written only when
-  `--privacy-mode` is passed or a value is typed.
+  default. Prompts offer only saved values and built-in defaults: never
+  environment overrides such as `GOOGLE_CLOUD_PROJECT` or `BQAA_PRIVACY_MODE`
+  (an interactive run lists the ones that are set in a note), and never
+  values from a workspace-local config. Environment overrides are never
+  saved, so pass `--project` (or type the project) when none is saved yet.
+  `privacy_mode` is written only when `--privacy-mode` is passed or a value is
+  typed.
+- `init` never drops a saved `dry_run: true` silently. `init --global` keeps
+  it in `defaults`. A workspace `init` clears it from the workspace's own
+  entry so the workspace can send rows, and a new entry does not copy it from
+  a parent rule; an explicit `false` is never removed. A warning names the
+  rule each time `dry_run: true` is kept, cleared, or not copied, when an
+  unrecognized `dry_run` value is kept or copied, and when `dry_run` stays on
+  through `defaults`, `BQAA_DRY_RUN`, or a workspace-local config. Warnings
+  appear in text and `--json` output, including `--dry-run` previews.
+- A saved `agy_project` label is kept as written, even one such as
+  `Payments Service` that a new `--agy-project` value could not use; the
+  hooks record its cleaned form (`Payments-Service`), which `init` reports. A
+  blank label, one with no usable characters, or the generic `antigravity`
+  falls back to the workspace folder name.
+- `HOME` and the directories above it may be symlinks (for example a home
+  directory on another volume), but `init` refuses to write through a
+  symlinked `~/.gemini`, `~/.gemini/config`, or `bqaa.json`.
 - Before any write or BigQuery call, `init` resolves the config the hooks will
   use, environment included, and fails closed if it is invalid: for example
   `BQAA_PARTITION_EXPIRATION_DAYS=30d`, or (with `--global`) a `BQAA_DATASET`
@@ -409,7 +475,9 @@ Notes on `bqaa_agy.py init`:
   such as `access_token_command` and `auto_create_table` keep applying; `init`
   names the copied keys in a warning, including `privacy_mode` when none was
   passed or typed. Invalid `privacy_mode` and `partition_expiration_days`
-  values are not copied. An entry that another rule would shadow is refused.
+  values are not copied. An entry that another rule would shadow is refused;
+  edit or remove that rule in the config file, since global `defaults` cannot
+  override a project rule.
 - `--json` output reports only the public fields of the saved entry; credential
   commands and other private settings are never echoed.
 
@@ -467,6 +535,71 @@ collision `-<hex>` suffix so the restored name matches
 `outbox-<digest>-<batch_id>.json`) and run `bqaa_agy.py flush` (or
 `bqaa_agy.py flush --all` when restoring outboxes whose destination differs
 from the current workspace).
+
+`bqaa_agy.py inspect` and `bqaa_agy.py tail` only read: they write no files,
+state, or locks and make no network calls. They pick the most recently active
+local session across the dry-run spool, the hook state, and pending spool rows,
+then show its dry-run rows (unless the session has gone live since: it has newer
+pending rows, or the hook saved a live turn after the last dry-run row), else
+the rows rebuilt from its `transcript_full.jsonl` (found through the hook
+state), else its pending rows. Once a session has gone live, its older dry-run
+rows stay hidden even when no live rows are left to show; a warning then says so
+(`--source dry-run` still shows them). Rows rebuilt for a live session come with
+a warning that their trace, span, and invocation ids can differ from the rows
+the plugin sends to BigQuery. Choose with `--source dry-run|spool|state`,
+`--session <id>`, or `--transcript <file>` (a transcript or one spool envelope
+`.json`). Each event shows its `event_type`, `trace_id`, token and cache counts,
+tool, exit code, latency, and a preview of its payload. The preview masks the
+values of credential-like keys (such as `password` or `api_key`) in the row's
+JSON `content`; the preview and the error message then get the plugin's
+diagnostic redaction, which covers headers such as `Authorization`, `Cookie`,
+and `X-Api-Key`, bearer tokens, credentials in URLs, assignments and flags such
+as `password=` or `--api-key`, PEM private keys, and well-known token formats.
+Other text is shown as written, such as `password: value`, a JSON object quoted
+inside a string, or an unrecognized `key=` URL parameter, so a preview can still
+contain a secret.
+Pass `--privacy-mode metadata_only` to see what `metadata_only` keeps before you
+enable live inserts; rows already stored as `metadata_only` stay filtered under
+`--privacy-mode full`. Like `status`, both commands also print the warnings
+found while loading the config.
+
+`tail` prints the last `--limit` events (default `10`), then polls every
+`--interval` seconds until Ctrl-C (exit code `130`), `--count` new events, or
+`--max-wait` seconds; `--once` prints them and exits. Rows that existed when
+`tail` started are backlog and are never reported as new events, even if they
+only show up later; rows added later, including those of a session that starts
+or resumes while `tail` runs, are new events. Before reading more of a
+transcript, `tail` checks that the file still starts with the bytes it already
+read (all of them up to 8 MiB, sampled windows beyond that). A transcript that
+was rotated, truncated, or rewritten in place is read again from its start, and
+all its rows are new events, even those whose ids repeat earlier ones; this
+also holds while `tail` follows another session, and for a transcript that
+changed after `tail` started but before `tail` first read it (checked by its
+size and sampled windows). Each step of a growing transcript is converted to
+rows once; after a step fails to convert, every poll converts all the steps
+again. A file passed with `--transcript` that holds no step yet (maybe a spool
+envelope that is still being written) is waited for before its session is
+chosen. When a spool envelope passed with `--transcript` is incomplete because
+it is being rewritten, `tail` keeps showing its last complete copy, with a
+warning, and reads the file again once it changes. With `--json`, `inspect`
+prints one object and `tail` prints one object per line, ending with a `summary`
+line; paths in `source.paths` keep their spacing.
+
+All output, `--json` included, drops escape sequences, DEL, C0 and C1 control
+characters (tabs and line breaks, U+2028 and U+2029 included, become spaces),
+and these format characters: U+00AD, U+061C, U+180E, U+200B to U+200F, U+202A
+to U+202E, U+2060 to U+206F, U+FEFF, U+FFF9 to U+FFFB, U+1D173 to U+1D17A, and
+U+E0000 to U+E007F (zero-width, bidi, and tag characters among them), and
+replaces surrogates with U+FFFD. Other characters, including blank-looking ones
+such as U+3164 or variation selectors, are printed as they are. Both commands
+refuse a symlink or junction among the parent directories of a transcript or of
+the spool and state directories, except the home or temp directory, a parent of
+one (such as `/var` on macOS), or, on POSIX when not running as root, a link
+owned by root. The spool and state directories, and every directory between
+them and the home or temp directory that holds them, must be real directories
+owned by you. On Windows, the local app data folder and each `Temp` folder that
+the default spool and state directories may fall back to also count as temp
+directories.
 
 ## BigQuery Schema and Sample Queries
 

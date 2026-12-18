@@ -805,7 +805,9 @@ class TestSpoolPluginBaseDirHardening(unittest.TestCase):
 
     # Whitespace-only TMPDIR falls back to tempfile.gettempdir(), and ~ expands.
     with (
-        mock.patch.dict(os.environ, {"TMPDIR": "   "}, clear=False),
+        mock.patch.dict(
+            os.environ, {"TMPDIR": "   ", "TEMP": "", "TMP": ""}, clear=False
+        ),
         mock.patch.object(
             spool.tempfile, "gettempdir", return_value=str(self.root)
         ),

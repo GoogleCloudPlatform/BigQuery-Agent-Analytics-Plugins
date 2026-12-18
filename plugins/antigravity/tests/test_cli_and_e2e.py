@@ -31,7 +31,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 from unittest import mock
 
@@ -43,6 +43,27 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 import spool  # noqa: E402
+
+
+def _patch_passwd_home(pw_dir: Any) -> Any:
+    """Patches the passwd-database home of the current uid (no-op on Windows).
+
+    ``None`` makes the lookup fail, as for a uid without a passwd entry.
+    """
+    import contextlib  # noqa: PLC0415
+
+    if os.name == "nt":
+        return contextlib.nullcontext()
+    import pwd  # noqa: PLC0415
+
+    if pw_dir is None:
+        return mock.patch.object(
+            pwd, "getpwuid", side_effect=KeyError("no passwd entry")
+        )
+    entry = pwd.struct_passwd(
+        ("bqaa-test", "x", os.getuid(), os.getgid(), "", str(pw_dir), "/bin/sh")
+    )
+    return mock.patch.object(pwd, "getpwuid", return_value=entry)
 
 
 class LoopbackBQServer:
@@ -400,6 +421,698 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual(r_dis_glob.returncode, 0, r_dis_glob.stderr)
         self.assertFalse(json.loads(self.config_path.read_text(encoding="utf-8"))["defaults"]["enabled"])
 
+    # Per-project settings an alias key carries; none of them may be lost.
+    _ALIAS_RULE: dict[str, Any] = {
+        "gcp_project": "alias-gcp",
+        "dataset": "alias_ds",
+        "table": "alias_table",
+        "access_token_command": ["alias-token", "print"],
+        "agy_project": "alias-agy",
+        "tags": {"team": "alias"},
+    }
+    _ROUTED_FIELDS = (
+        "gcp_project",
+        "dataset",
+        "table",
+        "access_token_command",
+        "agy_project",
+        "tags",
+        "privacy_mode",
+        "dry_run",
+    )
+    # A lost alias setting would fall back to empty or to populated global defaults.
+    _DEFAULTS_VARIANTS: tuple[dict[str, Any], ...] = (
+        {},
+        {"gcp_project": "demo-gcp", "dataset": "ds", "table": "default_table"},
+    )
+
+    def _seed_project_rules(
+        self, projects: dict[str, Any], *, defaults: dict[str, Any] | None = None
+    ) -> None:
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "defaults": (
+                    {"gcp_project": "demo-gcp", "dataset": "ds"} if defaults is None else defaults
+                ),
+                "projects": projects,
+            }),
+            encoding="utf-8",
+        )
+
+    def _saved_project_rules(self) -> dict[str, Any]:
+        return json.loads(self.config_path.read_text(encoding="utf-8"))["projects"]
+
+    def _cli_json(
+        self, argv: list[str], *, extra_env: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        rc, out, err = self._main_in_process(
+            [*argv, "--config", str(self.config_path), "--json"], extra_env=extra_env
+        )
+        self.assertEqual(rc, 0, out + err)
+        return json.loads(out)
+
+    def _routing(self, workspace: Path) -> dict[str, Any]:
+        """The settings `status --json` resolves for `workspace`, other than `enabled`."""
+        status = self._cli_json(["status", "--workspace", str(workspace)])
+        return {field: status[field] for field in self._ROUTED_FIELDS}
+
+    @staticmethod
+    def _as_printed(rule: dict[str, Any], routing: dict[str, Any]) -> dict[str, Any]:
+        """`rule` as `enable --json` prints it: the token command masked as `status` shows it."""
+        return {**rule, "access_token_command": routing["access_token_command"]}
+
+    def test_project_disable_and_enable_update_tilde_and_trailing_separator_aliases(self) -> None:
+        """Project disable/enable update a key that spells the workspace differently in place."""
+        ws = self.home / "proj"
+        ws.mkdir()
+        for alias in ("~/proj", str(ws) + os.sep):
+            for defaults in self._DEFAULTS_VARIANTS:
+                with self.subTest(alias=alias, defaults=defaults):
+                    rule = {**self._ALIAS_RULE, "enabled": True, "privacy_mode": "metadata_only"}
+                    self._seed_project_rules({alias: rule}, defaults=defaults)
+                    before = self._routing(ws)
+                    self.assertEqual(before["gcp_project"], "alias-gcp")
+
+                    out = self._cli_json(["disable", "--workspace", str(ws)])
+                    # No bare str(ws) key is added next to the alias.
+                    self.assertEqual(
+                        self._saved_project_rules(), {alias: {**rule, "enabled": False}}
+                    )
+                    self.assertFalse(self._cli_json(["status", "--workspace", str(ws)])["enabled"])
+                    self.assertEqual((out["project_key"], out["aliases_updated"]), (alias, []))
+
+                    out = self._cli_json(["enable", "--workspace", str(ws), "--dataset", "new_ds"])
+                    self.assertEqual(
+                        self._saved_project_rules(), {alias: {**rule, "dataset": "new_ds"}}
+                    )
+                    self.assertTrue(out["effective"]["enabled"])
+                    # Settings the command did not ask to change (routing, tags, and the
+                    # stricter privacy_mode) resolve exactly as before.
+                    self.assertEqual(self._routing(ws), {**before, "dataset": "new_ds"})
+                    self.assertEqual((out["project_key"], out["aliases_updated"]), (alias, []))
+                    self.assertEqual(
+                        out["entry"], self._as_printed({**rule, "dataset": "new_ds"}, before)
+                    )
+
+        # Text output names the key updated in place of the workspace path.
+        self._seed_project_rules({"~/proj": {"enabled": True}})
+        rc, text, err = self._main_in_process(
+            ["disable", "--workspace", str(ws), "--config", str(self.config_path)]
+        )
+        self.assertEqual(rc, 0, text + err)
+        self.assertIn("  project key : ~/proj", text)
+        self.assertNotIn("  aliases     :", text)
+
+    def test_project_disable_and_enable_update_symlink_alias_keys(self) -> None:
+        """A symlink or target key keeps its settings through disable/enable from either path."""
+        ws = self.root / "work" / "real-proj"
+        ws.mkdir(parents=True)
+        link = self.root / "proj-link"
+        self._symlink_or_skip(ws, link)
+        rule = {**self._ALIAS_RULE, "enabled": True}
+        cases = [
+            (defaults, key, command_ws)
+            for defaults in self._DEFAULTS_VARIANTS
+            for key in (str(link), str(ws))
+            for command_ws in (ws, link)
+        ]
+        for defaults, key, command_ws in cases:
+            with self.subTest(defaults=defaults, key=key, workspace=str(command_ws)):
+                self._seed_project_rules({key: rule}, defaults=defaults)
+                before = self._routing(link)
+                self.assertEqual(before["gcp_project"], "alias-gcp")
+                for command, enabled in (("disable", False), ("enable", True)):
+                    out = self._cli_json([command, "--workspace", str(command_ws)])
+                    self.assertEqual(
+                        self._saved_project_rules(), {key: {**rule, "enabled": enabled}}
+                    )
+                    self.assertEqual((out["project_key"], out["aliases_updated"]), (key, []))
+                    for open_ws in (ws, link):
+                        status = self._cli_json(["status", "--workspace", str(open_ws)])
+                        self.assertEqual(status["enabled"], enabled, str(open_ws))
+                        self.assertEqual(
+                            {field: status[field] for field in self._ROUTED_FIELDS},
+                            before,
+                            str(open_ws),
+                        )
+
+    def test_project_enable_through_tilde_or_home_path_keeps_the_alias_rule(self) -> None:
+        """`enable --workspace ~/proj` or `<HOME>/proj` updates `~/proj` and adds no key."""
+        ws = self.home / "proj"
+        ws.mkdir()
+        enabled_rule = {**self._ALIAS_RULE, "enabled": True}
+        for defaults in self._DEFAULTS_VARIANTS:
+            for spelling in ("~/proj", str(ws)):
+                with self.subTest(defaults=defaults, workspace=spelling):
+                    self._seed_project_rules({"~/proj": dict(self._ALIAS_RULE)}, defaults=defaults)
+                    before = self._routing(ws)
+                    self.assertEqual(before["gcp_project"], "alias-gcp")
+                    out = self._cli_json(["enable", "--workspace", spelling])
+                    self.assertEqual(self._saved_project_rules(), {"~/proj": enabled_rule})
+                    self.assertEqual(self._routing(ws), before)
+                    self.assertTrue(out["effective"]["enabled"])
+                    self.assertEqual(
+                        (out["effective"]["gcp_project"], out["effective"]["table"]),
+                        ("alias-gcp", "alias_table"),
+                    )
+                    self.assertEqual(out["workspace"], str(ws))
+                    self.assertEqual((out["project_key"], out["aliases_updated"]), ("~/proj", []))
+                    self.assertEqual(out["entry"], self._as_printed(enabled_rule, before))
+
+    def test_project_enable_and_disable_fill_a_bare_workspace_key_from_its_alias(self) -> None:
+        """An existing bare `str(ws)` rule takes the settings only its alias carried."""
+        ws = self.home / "proj"
+        ws.mkdir()
+        full = {**self._ALIAS_RULE, "enabled": True}
+        copied = (
+            "Copied access_token_command, agy_project, dataset, gcp_project, table, tags.team into "
+        )
+        for alias in ("~/proj", str(ws) + os.sep):
+            for defaults in self._DEFAULTS_VARIANTS:
+                with self.subTest(alias=alias, defaults=defaults):
+                    self._seed_project_rules({alias: dict(full)}, defaults=defaults)
+                    expected = self._routing(ws)
+                    self._seed_project_rules(
+                        {str(ws): {"enabled": False}, alias: dict(full)}, defaults=defaults
+                    )
+                    out = self._cli_json(["enable", "--workspace", str(ws)])
+                    self.assertEqual(self._saved_project_rules(), {str(ws): full, alias: full})
+                    self.assertEqual(self._routing(ws), expected)
+                    self.assertTrue(out["effective"]["enabled"])
+                    self.assertEqual(
+                        (out["project_key"], out["aliases_updated"]), (str(ws), [alias])
+                    )
+                    self.assertEqual(out["entry"], self._as_printed(full, expected))
+                    self.assertTrue(
+                        any(notice.startswith(copied) for notice in out["notices"]),
+                        out["notices"],
+                    )
+                    # Disabling and enabling again keeps both keys whole, with nothing to copy.
+                    self._cli_json(["disable", "--workspace", str(ws)])
+                    out = self._cli_json(["enable", "--workspace", str(ws)])
+                    self.assertEqual(self._saved_project_rules(), {str(ws): full, alias: full})
+                    self.assertEqual(self._routing(ws), expected)
+                    self.assertEqual(out["notices"], [])
+
+        # A value the keys disagree on stays as written and is reported; the rest is copied.
+        self._seed_project_rules({"~/proj": dict(full)})
+        expected = self._routing(ws)
+        self._seed_project_rules(
+            {str(ws): {"enabled": True, "agy_project": "proj"}, "~/proj": dict(full)}
+        )
+        rc, text, err = self._main_in_process(
+            ["enable", "--workspace", str(ws), "--config", str(self.config_path)]
+        )
+        self.assertEqual(rc, 0, text + err)
+        self.assertEqual(
+            self._saved_project_rules(),
+            {str(ws): {**full, "agy_project": "proj"}, "~/proj": full},
+        )
+        routing = self._routing(ws)
+        routing.pop("agy_project")
+        expected.pop("agy_project")
+        self.assertEqual(routing, expected)
+        self.assertIn("  aliases     : ~/proj", text)
+        self.assertNotIn("  project key :", text)
+        self.assertIn(") set different agy_project; only one of them applies", text)
+
+        # disable fills the bare key the same way, so re-enabling either key keeps the routing.
+        self._seed_project_rules({str(ws): {"enabled": True}, "~/proj": dict(full)})
+        out = self._cli_json(["disable", "--workspace", str(ws)])
+        off = {**full, "enabled": False}
+        self.assertEqual(self._saved_project_rules(), {str(ws): off, "~/proj": off})
+        self.assertEqual((out["project_key"], out["aliases_updated"]), (str(ws), ["~/proj"]))
+        self.assertTrue(any(n.startswith(copied) for n in out["notices"]), out["notices"])
+
+    def test_enable_masks_the_token_command_in_the_entry_it_prints(self) -> None:
+        """`enable --json` masks `access_token_command` in `entry` as `status` does."""
+        ws = self.home / "proj"
+        ws.mkdir()
+        command = ["ALIAS_TOKEN=alias-secret", "alias-token", "--token=alias-secret"]
+        for argv, config in (
+            (
+                ["enable", "--workspace", str(ws)],
+                {"projects": {"~/proj": {"access_token_command": command}}},
+            ),
+            (["enable", "--global"], {"defaults": {"access_token_command": command}}),
+        ):
+            with self.subTest(argv=argv):
+                self.config_path.parent.mkdir(parents=True, exist_ok=True)
+                self.config_path.write_text(json.dumps(config), encoding="utf-8")
+                rc, out, err = self._main_in_process(
+                    [*argv, "--config", str(self.config_path), "--json"]
+                )
+                self.assertEqual(rc, 0, out + err)
+                self.assertNotIn("alias-secret", out)
+                printed = json.loads(out)["entry"]["access_token_command"]
+                self.assertEqual(printed[:2], ["ALIAS_TOKEN=[REDACTED]", "alias-token"])
+                status = self._cli_json(["status", "--workspace", str(ws)])
+                self.assertEqual(printed, status["access_token_command"])
+                # The saved config keeps the command as written.
+                self.assertIn("alias-secret", self.config_path.read_text(encoding="utf-8"))
+
+    def test_reconciling_equivalent_keys_copies_the_strictest_value_and_keeps_conflicts(
+        self,
+    ) -> None:
+        """A key lacking a setting takes the most restrictive key's value; conflicts stay."""
+        import bqaa_agy  # noqa: PLC0415
+
+        projects: dict[str, Any] = {
+            "a": {"enabled": True, "dry_run": False, "tags": {"team": "a"}},
+            "b": {"enabled": True, "dry_run": True, "tags": "not-a-map"},
+            "c": {"enabled": True, "table": "t", "tags": {"team": "c", "env": "dev"}},
+        }
+        notices = bqaa_agy._reconcile_project_rules(projects, ["a", "b", "c"])
+        self.assertEqual(
+            projects,
+            {
+                "a": {
+                    "enabled": True,
+                    "dry_run": False,
+                    "table": "t",
+                    "tags": {"team": "a", "env": "dev"},
+                },
+                "b": {
+                    "enabled": True,
+                    "dry_run": True,
+                    "table": "t",
+                    "tags": {"env": "dev", "team": "a"},
+                },
+                # `b`'s dry_run fails closed, so it is copied into `c`, which left it out.
+                "c": {
+                    "enabled": True,
+                    "table": "t",
+                    "tags": {"team": "c", "env": "dev"},
+                    "dry_run": True,
+                },
+            },
+        )
+        suffix = " from another key naming this workspace"
+        self.assertEqual(
+            notices,
+            [
+                "Copied table, tags.env into a" + suffix,
+                "Copied table, tags.env, tags.team into b" + suffix,
+                "Copied dry_run into c" + suffix,
+                "Keys naming this workspace (a, b, c) set different dry_run, tags.team; "
+                "only one of them applies, so edit them to match",
+            ],
+        )
+        self.assertEqual(bqaa_agy._reconcile_project_rules(projects, ["a"]), [])
+
+    def test_project_enable_and_disable_never_copy_a_looser_safety_setting(self) -> None:
+        """A key that inherits safety settings from defaults or env keeps inheriting them."""
+        ws = self.home / "proj"
+        ws.mkdir()
+        dest = {"gcp_project": "demo-gcp", "dataset": "ds"}
+        loose = {
+            "enabled": True,
+            "dry_run": False,
+            "privacy_mode": "full",
+            "record_hostname": True,
+            "allow_workspace_destination_override": True,
+        }
+        conflict = (
+            ") set different allow_workspace_destination_override, dry_run, privacy_mode, "
+            "record_hostname; only one of them applies"
+        )
+        floors = (
+            ("defaults", {**dest, "dry_run": True, "privacy_mode": "metadata_only"}, None),
+            ("env", dest, {"BQAA_DRY_RUN": "true", "BQAA_PRIVACY_MODE": "metadata_only"}),
+        )
+        for label, defaults, extra_env in floors:
+            for alias in ("~/proj", str(ws) + os.sep):
+                with self.subTest(floor=label, alias=alias):
+                    self._seed_project_rules(
+                        {alias: {"enabled": True}, str(ws): dict(loose)}, defaults=defaults
+                    )
+                    for argv, enabled in (
+                        (["enable", "--tag", "team=x"], True),
+                        (["disable"], False),
+                    ):
+                        out = self._cli_json([*argv, "--workspace", str(ws)], extra_env=extra_env)
+                        saved = self._saved_project_rules()
+                        # The alias still leaves the four settings to defaults and env.
+                        self.assertEqual(
+                            {field: saved[alias].get(field) for field in loose},
+                            {**dict.fromkeys(loose), "enabled": enabled},
+                        )
+                        self.assertEqual(
+                            {field: saved[str(ws)][field] for field in loose},
+                            {**loose, "enabled": enabled},
+                        )
+                        self.assertEqual(len(out["notices"]), 1, out["notices"])
+                        self.assertIn(conflict, out["notices"][0])
+                        status = self._cli_json(
+                            ["status", "--workspace", str(ws)], extra_env=extra_env
+                        )
+                        self.assertEqual(
+                            (status["enabled"], status["dry_run"], status["privacy_mode"]),
+                            (enabled, True, "metadata_only"),
+                        )
+                        if enabled:
+                            effective = out["effective"]
+                            self.assertEqual(
+                                (effective["dry_run"], effective["privacy_mode"]),
+                                (True, "metadata_only"),
+                            )
+
+    def test_status_ranks_a_rule_that_leaves_enabled_out_by_the_inherited_value(self) -> None:
+        """A key without `enabled` that inherits a disable beats an enabling alias key."""
+        import bqaa_agy  # noqa: PLC0415
+
+        real_ws = self.root / "work" / "real-ws"
+        real_ws.mkdir(parents=True)
+        link = self.root / "ws-link"
+        self._symlink_or_skip(real_ws, link)
+        orig_import = bqaa_agy._import_sibling
+        bare = {"gcp_project": "bare-gcp", "dataset": "ds"}
+        alias_dest = {"gcp_project": "alias-gcp", "dataset": "ds"}
+        aliases = (
+            ("enabled", {"enabled": True}),
+            ("dry_run", {"enabled": True, "dry_run": True}),
+            ("privacy", {"enabled": True, "privacy_mode": "metadata_only"}),
+        )
+        dest = {"gcp_project": "demo-gcp", "dataset": "ds"}
+        # (label, defaults, extra env, whether the key without `enabled` resolves enabled)
+        floors = (
+            ("defaults_disabled", {**dest, "enabled": False}, None, False),
+            ("built_in", dest, None, False),
+            # BQAA_TRACE_ENABLED=true enables a key that names a project.
+            ("trace", {"dataset": "ds"}, {"BQAA_TRACE_ENABLED": "true"}, True),
+        )
+        keys = (str(real_ws), str(link))
+
+        def status_of(via: Path, extra_env: dict[str, str] | None, fallback: bool) -> tuple:
+            argv = ["status", "--workspace", str(via)]
+            if fallback:
+                with mock.patch.object(
+                    bqaa_agy,
+                    "_import_sibling",
+                    side_effect=lambda n: None if n == "config" else orig_import(n),
+                ):
+                    status = self._cli_json(argv, extra_env=extra_env)
+            else:
+                status = self._cli_json(argv, extra_env=extra_env)
+            return (
+                status["enabled"],
+                status["dry_run"],
+                status["privacy_mode"],
+                status["gcp_project"],
+            )
+
+        for label, defaults, extra_env, bare_enabled in floors:
+            for shape, alias in aliases:
+                for bare_key, alias_key in (keys, keys[::-1]):
+                    self._seed_project_rules(
+                        {bare_key: dict(bare), alias_key: {**alias, **alias_dest}},
+                        defaults=defaults,
+                    )
+                    for via in (real_ws, link):
+                        # The disabled key wins; otherwise the stricter alias does, and
+                        # equally strict keys fall to the one spelled like the path used.
+                        if not bare_enabled or (shape == "enabled" and bare_key == str(via)):
+                            want = (bare_enabled, False, "full", "bare-gcp")
+                        else:
+                            want = (
+                                True,
+                                shape == "dry_run",
+                                "metadata_only" if shape == "privacy" else "full",
+                                "alias-gcp",
+                            )
+                        for fallback in (False, True):
+                            with self.subTest(
+                                floor=label,
+                                alias=shape,
+                                bare_key=bare_key,
+                                via=str(via),
+                                fallback=fallback,
+                            ):
+                                self.assertEqual(status_of(via, extra_env, fallback), want)
+
+    def test_status_keeps_an_opt_out_or_stricter_alias_the_workspace_project_would_bypass(
+        self,
+    ) -> None:
+        """A key the workspace project would enable never outranks an opt-out or stricter key."""
+        import bqaa_agy  # noqa: PLC0415
+
+        ws = self.home / "proj"
+        ws.mkdir()
+        (ws / ".bqaa.json").write_text(json.dumps({"gcp_project": "ws-proj"}), encoding="utf-8")
+        orig_import = bqaa_agy._import_sibling
+        alias_dest = {"gcp_project": "alias-proj", "dataset": "ds"}
+        # (guarded key's rule, rule that leaves enabled out, (enabled, dry_run, privacy_mode))
+        cases = (
+            ({"enabled": False}, {"privacy_mode": "metadata_only"}, (False, False, "full")),
+            ({"enabled": False}, {}, (False, False, "full")),
+            ({"enabled": True, "dry_run": True, **alias_dest}, {}, (True, True, "full")),
+            (
+                {"enabled": True, "privacy_mode": "metadata_only", **alias_dest},
+                {},
+                (True, False, "metadata_only"),
+            ),
+        )
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        keys = ("~/proj", str(ws))
+        argv = ["status", "--workspace", str(ws)]
+        extra_env = {"BQAA_TRACE_ENABLED": "true"}
+        for guarded, completed, want in cases:
+            for guarded_key, completed_key in (keys, keys[::-1]):
+                self.config_path.write_text(
+                    json.dumps({
+                        "allow_workspace_destination_override": True,
+                        "defaults": {"dataset": "ds"},
+                        "projects": {guarded_key: guarded, completed_key: completed},
+                    }),
+                    encoding="utf-8",
+                )
+                for fallback in (False, True):
+                    with self.subTest(guarded=guarded, key=guarded_key, fallback=fallback):
+                        if fallback:
+                            with mock.patch.object(
+                                bqaa_agy,
+                                "_import_sibling",
+                                side_effect=lambda n: None if n == "config" else orig_import(n),
+                            ):
+                                status = self._cli_json(argv, extra_env=extra_env)
+                        else:
+                            status = self._cli_json(argv, extra_env=extra_env)
+                        got = (status["enabled"], status["dry_run"], status["privacy_mode"])
+                        self.assertEqual(got, want)
+                        # The workspace project applies under the top-level grant either way.
+                        self.assertEqual(status["gcp_project"], "ws-proj")
+
+    def test_reconciling_copies_only_fail_closed_safety_settings_per_field(self) -> None:
+        """Each safety setting copies only a fail-closed value, chosen field by field."""
+        import bqaa_agy  # noqa: PLC0415
+
+        suffix = " from another key naming this workspace"
+        conflict = (
+            "Keys naming this workspace (a, b, c) set different {}; "
+            "only one of them applies, so edit them to match"
+        )
+        projects: dict[str, Any] = {
+            "a": {"enabled": True, "dry_run": True, "privacy_mode": "full"},
+            "b": {"enabled": True, "privacy_mode": "metadata_only"},
+            "c": {"enabled": True},
+        }
+        notices = bqaa_agy._reconcile_project_rules(projects, ["a", "b", "c"])
+        # `c` takes dry_run from `a` and privacy_mode from `b`, never `a`'s "full".
+        self.assertEqual(
+            projects,
+            {
+                "a": {"enabled": True, "dry_run": True, "privacy_mode": "full"},
+                "b": {"enabled": True, "privacy_mode": "metadata_only", "dry_run": True},
+                "c": {"enabled": True, "dry_run": True, "privacy_mode": "metadata_only"},
+            },
+        )
+        self.assertEqual(
+            notices,
+            [
+                "Copied dry_run into b" + suffix,
+                "Copied dry_run, privacy_mode into c" + suffix,
+                conflict.format("privacy_mode"),
+            ],
+        )
+
+        # A fail-closed spelling is copied as its canonical value, a loosening value is
+        # only reported, and a value the resolver ignores is kept and reported.
+        projects = {
+            "a": {
+                "record_hostname": True,
+                "allow_workspace_destination_override": False,
+                "enabled": "off",
+            },
+            "b": {"privacy_mode": "bogus", "dry_run": "yes", "record_hostname": "sometimes"},
+            "c": {"privacy_mode": " Metadata_Only "},
+        }
+        notices = bqaa_agy._reconcile_project_rules(projects, ["a", "b", "c"])
+        self.assertEqual(
+            projects,
+            {
+                "a": {
+                    "record_hostname": True,
+                    "allow_workspace_destination_override": False,
+                    "enabled": "off",
+                    "dry_run": True,
+                    "privacy_mode": "metadata_only",
+                },
+                "b": {
+                    "privacy_mode": "bogus",
+                    "dry_run": "yes",
+                    "record_hostname": "sometimes",
+                    "allow_workspace_destination_override": False,
+                    "enabled": False,
+                },
+                "c": {
+                    "privacy_mode": " Metadata_Only ",
+                    "allow_workspace_destination_override": False,
+                    "dry_run": True,
+                    "enabled": False,
+                },
+            },
+        )
+        self.assertEqual(
+            notices,
+            [
+                "Copied dry_run, privacy_mode into a" + suffix,
+                "Copied allow_workspace_destination_override, enabled into b" + suffix,
+                "Copied allow_workspace_destination_override, dry_run, enabled into c" + suffix,
+                conflict.format("privacy_mode, record_hostname"),
+            ],
+        )
+
+        # Keys that all inherit a safety setting agree, whether they leave it out or
+        # give it a value the resolver ignores.
+        projects = {"a": {"privacy_mode": "bogus", "dry_run": ""}, "b": {"record_hostname": None}}
+        self.assertEqual(bqaa_agy._reconcile_project_rules(projects, ["a", "b"]), [])
+        self.assertEqual(
+            projects,
+            {"a": {"privacy_mode": "bogus", "dry_run": ""}, "b": {"record_hostname": None}},
+        )
+
+    def test_project_key_with_an_unknown_tilde_user_is_skipped_by_every_command(self) -> None:
+        """A `~user` key naming no account here never breaks status, projects or enable."""
+        ws = self.home / "proj"
+        ws.mkdir()
+        unknown = "~bqaa-no-such-user/other"
+        self._seed_project_rules(
+            {unknown: {"enabled": True}, str(ws): {"enabled": True, "agy_project": "abs"}}
+        )
+        status = self._cli_json(["status", "--workspace", str(ws)])
+        self.assertEqual((status["enabled"], status["agy_project"]), (True, "abs"))
+        listing = self._cli_json(["projects", "--workspace", str(ws)])
+        self.assertEqual(
+            [(row["workspace"], row["agy_project"]) for row in listing["projects"]],
+            [(str(ws), "abs")],
+        )
+        self.assertEqual(
+            listing["warnings"],
+            [f"Skipped project rule {unknown}: its path cannot be resolved"],
+        )
+        out = self._cli_json(["enable", "--workspace", str(ws), "--dataset", "new_ds"])
+        self.assertEqual((out["effective"]["dataset"], out["aliases_updated"]), ("new_ds", []))
+        out = self._cli_json(["disable", "--workspace", str(ws)])
+        self.assertEqual((out["project_key"], out["aliases_updated"]), (str(ws), []))
+        self.assertFalse(self._cli_json(["status", "--workspace", str(ws)])["enabled"])
+        self.assertEqual(self._saved_project_rules()[unknown], {"enabled": True})
+
+    def test_config_path_with_an_unknown_tilde_user_exits_cleanly(self) -> None:
+        """`--config` or BQAA_CONFIG_PATH naming an unknown `~user` exits 1 with an error."""
+        import bqaa_agy  # noqa: PLC0415
+        import config  # noqa: PLC0415
+
+        bad = "~bqaa-no-such-user/bqaa.json"
+        ws_args = ["--workspace", str(self.workspace), "--json"]
+        for argv, extra_env, label in (
+            (["status", "--config", bad, *ws_args], None, "--config"),
+            (["enable", "--config", bad, *ws_args], None, "--config"),
+            (["status", *ws_args], {"BQAA_CONFIG_PATH": bad}, "BQAA_CONFIG_PATH"),
+            (["projects", *ws_args], {"BQAA_CONFIG_PATH": bad}, "BQAA_CONFIG_PATH"),
+        ):
+            with self.subTest(command=argv[0], source=label):
+                rc, out, err = self._main_in_process(argv, extra_env=extra_env)
+                self.assertEqual(rc, 1, out + err)
+                self.assertIn(f"Invalid {label} path", json.loads(out)["error"])
+        self.assertFalse(self.config_path.exists())
+        proc = self._run_cli(["status", "--config", bad, "--workspace", str(self.workspace)])
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("Invalid --config path", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+        # On Windows `~name` expands only for the current user (USERNAME or USER).
+        try:
+            import pwd  # noqa: PLC0415
+
+            # An account that exists here, so only the Windows rule can refuse it.
+            other = pwd.getpwuid(0).pw_name
+        except (ImportError, KeyError):
+            other = "otheruser"
+        win_env = {"USERPROFILE": "C:\\Users\\runneradmin", "USERNAME": "runneradmin"}
+        with mock.patch.object(config, "_IS_WINDOWS", True, create=True):
+            with mock.patch.object(bqaa_agy, "_IS_WINDOWS", True, create=True):
+                rc, out, err = self._main_in_process(
+                    ["status", "--config", f"~{other}/bqaa.json", *ws_args], extra_env=win_env
+                )
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("Invalid --config path", json.loads(out)["error"])
+
+    def test_projects_resolves_a_tilde_key_alike_without_the_config_module(self) -> None:
+        """`projects` resolves a `~/proj` key at `<HOME>/proj` in both resolvers."""
+        import bqaa_agy  # noqa: PLC0415
+
+        ws = self.home / "proj"
+        (ws / ".agents").mkdir(parents=True)
+        orig_import = bqaa_agy._import_sibling
+        rule = {**self._ALIAS_RULE, "enabled": True, "privacy_mode": "metadata_only"}
+        self._seed_project_rules({"~/proj": rule})
+        argv = ["projects", "--workspace", str(self.workspace)]
+        # A workspace-local opt-out under `<HOME>/proj` applies in both resolvers too.
+        for local_optout in (False, True):
+            if local_optout:
+                (ws / ".agents" / "bqaa.json").write_text(
+                    json.dumps({"enabled": False}), encoding="utf-8"
+                )
+            with self.subTest(local_optout=local_optout):
+                expected = self._cli_json(argv)["projects"]
+                with mock.patch.object(
+                    bqaa_agy,
+                    "_import_sibling",
+                    side_effect=lambda n: None if n == "config" else orig_import(n),
+                ):
+                    got = self._cli_json(argv)["projects"]
+                self.assertEqual(got, expected)
+                self.assertEqual(
+                    [(row["workspace"], row["enabled"], row["gcp_project"]) for row in got],
+                    [("~/proj", not local_optout, "alias-gcp")],
+                )
+
+    def test_workspace_tilde_expands_against_home_then_userprofile(self) -> None:
+        """`--workspace ~/proj` expands like project keys do: HOME, then USERPROFILE."""
+        import bqaa_agy  # noqa: PLC0415
+
+        profile = self.root / "profile"
+        for env, home in (
+            ({"HOME": str(self.home), "USERPROFILE": str(profile)}, self.home),
+            ({"USERPROFILE": str(profile)}, profile),
+        ):
+            with self.subTest(env=sorted(env)):
+                with mock.patch.dict(os.environ, env):
+                    if "HOME" not in env:
+                        os.environ.pop("HOME", None)
+                    got = bqaa_agy._normalize_workspace("~/proj")
+                    expanded = bqaa_agy._expand_user_path("~/proj", os.environ)
+                self.assertEqual(got, Path(os.path.abspath(os.path.join(str(home), "proj"))))
+                self.assertEqual(got, Path(os.path.abspath(expanded)))
+
+        # A `~user` that cannot be expanded is reported cleanly instead of guessed at.
+        rc, out, err = self._main_in_process(
+            ["status", "--workspace", "~bqaa-no-such-user/proj", "--json"]
+        )
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("Invalid --workspace path", json.loads(out)["error"])
+
     def test_doctor_passes_on_valid_and_fails_on_broken_hooks_or_spool_perms(self) -> None:
         fixture = self._make_valid_plugin_fixture()
         # Enable so live doctor has destination
@@ -453,6 +1166,58 @@ class CliAndE2ETests(unittest.TestCase):
             checks_perm = {c["name"]: c for c in json.loads(r_bad_perm.stdout)["checks"]}
             self.assertFalse(checks_perm["spool_permissions"]["ok"])
             os.chmod(self.spool_dir, 0o700)
+
+    def test_blank_plugin_root_is_an_error_not_the_default_plugin(self) -> None:
+        """doctor, init and init-views refuse a blank --plugin-root before any check.
+
+        An empty value must not fall back to this plugin's own dir, and a
+        whitespace-only one must not name a dir in the current directory.
+        """
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-gcp",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "projects": {},
+            }),
+            encoding="utf-8",
+        )
+        common = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+        commands = (
+            ["doctor", *common],
+            ["init", "--non-interactive", "--dry-run", "--skip-doctor", "--skip-smoke", *common],
+            ["init-views", "--dry-run", *common],
+        )
+        for base in commands:
+            for blank in ("", "   "):
+                for as_json in (True, False):
+                    argv = [*base, "--plugin-root", blank, *(["--json"] if as_json else [])]
+                    with self.subTest(argv=argv):
+                        proc = self._run_cli(argv)
+                        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                        if as_json:
+                            self.assertEqual(
+                                json.loads(proc.stdout),
+                                {"ok": False, "error": "--plugin-root must not be empty"},
+                            )
+                        else:
+                            self.assertEqual(proc.stdout, "")
+                            self.assertEqual(
+                                proc.stderr.strip(), "error: --plugin-root must not be empty"
+                            )
+
+        # Like init, doctor strips the value before it expands and resolves it.
+        fixture = self._make_valid_plugin_fixture()
+        proc = self._run_cli(["doctor", "--json", *common, "--plugin-root", f"  {fixture}  "])
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["plugin_root"], str(fixture.resolve()))
+        checks = {c["name"]: c for c in report["checks"]}
+        self.assertTrue(checks["plugin_manifest"]["ok"], checks["plugin_manifest"])
 
     def test_import_dry_run_flush_and_backfill_e2e(self) -> None:
         # Configure workspace destination
@@ -1451,24 +2216,1280 @@ class CliAndE2ETests(unittest.TestCase):
             self.assertEqual(rc_dis, 1, out_dis + err_dis)
             self.assertIn("junction", json.loads(out_dis)["error"])
 
-            # Also verify fallback resolver refuses even when os.path.isjunction is absent (Py < 3.12).
+            # Also verify fallback resolver refuses when os.path.isjunction is False or absent (Py < 3.12).
             orig_import = bqaa_agy._import_sibling
-            with (
-                mock.patch("os.path.isjunction", None, create=True),
-                mock.patch.object(
+            for junc_fn in (lambda _p: False, None):
+                with (
+                    mock.patch("os.path.isjunction", junc_fn, create=True),
+                    mock.patch.object(
+                        bqaa_agy,
+                        "_import_sibling",
+                        side_effect=lambda name: None if name == "config" else orig_import(name),
+                    ),
+                ):
+                    res = bqaa_agy._resolve_config(
+                        ws,
+                        config_path=self.config_path,
+                        env={"HOME": str(self.home), "TMPDIR": str(self.root)},
+                    )
+                self.assertFalse(res.enabled)
+                self.assertEqual(res.privacy_mode, "metadata_only")
+                self.assertTrue(res.dry_run)
+
+    def test_import_and_flush_with_linked_dry_run_workspace_policy_never_send_rows_or_write_live_spool(
+        self,
+    ) -> None:
+        import bqaa_agy  # noqa: PLC0415
+
+        global_cfg = {
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "demo-gcp",
+                "dataset": "agent_analytics",
+                "dry_run": False,
+            }
+        }
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(json.dumps(global_cfg), encoding="utf-8")
+
+        outside = self.root / "outside-dry-run-policy"
+        outside.mkdir()
+        (outside / "bqaa.json").write_text(json.dumps({"dry_run": True}), encoding="utf-8")
+        ws = self.root / "work" / "repo-linked-dry-run"
+        ws.mkdir(parents=True)
+        self._symlink_or_skip(outside, ws / ".agents")
+
+        tx = self._write_transcript(
+            "conv-linked-dry-run",
+            self._sample_transcript_lines(),
+            trailing_newline=True,
+        )
+
+        orig_import = bqaa_agy._import_sibling
+        for mode in ("config_py", "fallback"):
+            with self.subTest(resolver=mode):
+                # Fresh spool per mode to assert live spool stays strictly empty.
+                mode_spool = self.root / f"spool_{mode}"
+                mode_env = {"BQAA_SPOOL_DIR": str(mode_spool)}
+                patch_ctx = (
+                    mock.patch.object(
+                        bqaa_agy,
+                        "_import_sibling",
+                        side_effect=lambda name: None if name == "config" else orig_import(name),
+                    )
+                    if mode == "fallback"
+                    else mock.patch.dict(os.environ, {}, clear=False)
+                )
+                with patch_ctx:
+                    rc_imp, out_imp, err_imp = self._main_in_process(
+                        [
+                            "import",
+                            str(tx),
+                            "--workspace", str(ws),
+                            "--config", str(self.config_path),
+                            "--json",
+                        ],
+                        extra_env=mode_env,
+                    )
+                    self.assertEqual(rc_imp, 0, out_imp + err_imp)
+                    live_files = [
+                        p for p in mode_spool.rglob("*.json")
+                        if "dry-run" not in p.parts
+                    ]
+                    self.assertEqual(live_files, [], f"Live spool must stay empty ({mode}): {live_files}")
+
+                    rc_fl, out_fl, err_fl = self._main_in_process(
+                        [
+                            "import",
+                            str(tx),
+                            "--workspace", str(ws),
+                            "--config", str(self.config_path),
+                            "--flush",
+                            "--json",
+                        ],
+                        extra_env=mode_env,
+                    )
+                    self.assertEqual(rc_fl, 0, out_fl + err_fl)
+                    live_files_after = [
+                        p for p in mode_spool.rglob("*.json")
+                        if "dry-run" not in p.parts
+                    ]
+                    self.assertEqual(live_files_after, [])
+        self.assertEqual(self.server.inserted_rows, [])
+
+    def test_fallback_deeply_nested_json_and_project_enabled_precedence_parity(self) -> None:
+        import bqaa_agy  # noqa: PLC0415
+
+        orig_import = bqaa_agy._import_sibling
+        deep_global = self.root / "deep_global_fallback.json"
+        deep_global.write_bytes(b"[" * 100_000)
+
+        ws_deep = self.root / "work" / "repo-deep-fallback"
+        (ws_deep / ".agents").mkdir(parents=True)
+        (ws_deep / ".agents" / "bqaa.json").write_bytes(b"[" * 100_000)
+
+        ws_proj = self.root / "work" / "repo-proj-disabled"
+        ws_proj.mkdir(parents=True)
+        proj_cfg = self.root / "proj_disabled_global.json"
+        proj_cfg.write_text(
+            json.dumps({
+                "defaults": {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"},
+                "projects": {str(ws_proj): {"enabled": False}},
+            }),
+            encoding="utf-8",
+        )
+        env = {"HOME": str(self.home), "TMPDIR": str(self.root), "BQAA_TRACE_ENABLED": "true"}
+        if os.name == "nt":
+            env["USERPROFILE"] = str(self.home)
+
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_import(name),
+        ):
+            self.assertEqual(
+                bqaa_agy._load_global_config(deep_global),
+                {"version": 1, "defaults": {}, "projects": {}},
+            )
+            res_deep = bqaa_agy._resolve_config(ws_deep, config_path=proj_cfg, env=env)
+            self.assertFalse(res_deep.enabled)
+            self.assertEqual(res_deep.privacy_mode, "metadata_only")
+            self.assertTrue(res_deep.dry_run)
+
+            res_proj = bqaa_agy._resolve_config(ws_proj, config_path=proj_cfg, env=env)
+            self.assertFalse(res_proj.enabled)
+
+            # Deeply nested JSON through _read_workspace_local_config.
+            with self.assertRaises(ValueError) as ctx_deep_local:
+                bqaa_agy._read_workspace_local_config(ws_deep, Path(".agents") / "bqaa.json")
+            self.assertIn("malformed", str(ctx_deep_local.exception))
+
+    def test_oversized_workspace_and_global_config_fail_closed_and_refuse_local_writes(self) -> None:
+        import bqaa_agy  # noqa: PLC0415
+
+        global_cfg = {
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "demo-gcp",
+                "dataset": "agent_analytics",
+                "privacy_mode": "full",
+            }
+        }
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(json.dumps(global_cfg), encoding="utf-8")
+
+        ws = self.root / "work" / "repo-oversized"
+        (ws / ".agents").mkdir(parents=True)
+        ws_policy = ws / ".agents" / "bqaa.json"
+        oversized_bytes = json.dumps({
+            "agy_project": "oversized-ws",
+            "pad": "x" * 1_050_000,
+        }).encode("utf-8")
+        self.assertGreater(len(oversized_bytes), 1_048_576)
+        ws_policy.write_bytes(oversized_bytes)
+
+        orig_import = bqaa_agy._import_sibling
+        env = {"HOME": str(self.home), "TMPDIR": str(self.root)}
+        if os.name == "nt":
+            env["USERPROFILE"] = str(self.home)
+
+        for mode in ("config_py", "fallback"):
+            with self.subTest(resolver=mode):
+                patch_ctx = (
+                    mock.patch.object(
+                        bqaa_agy,
+                        "_import_sibling",
+                        side_effect=lambda name: None if name == "config" else orig_import(name),
+                    )
+                    if mode == "fallback"
+                    else mock.patch.dict(os.environ, {}, clear=False)
+                )
+                with patch_ctx:
+                    res = bqaa_agy._resolve_config(ws, config_path=self.config_path, env=env)
+                self.assertFalse(res.enabled)
+                self.assertEqual(res.privacy_mode, "metadata_only")
+                self.assertTrue(res.dry_run)
+                self.assertNotEqual(res.agy_project, "oversized-ws")
+
+        for cmd in ("enable", "disable"):
+            rc, out, err = self._main_in_process(
+                [cmd, "--local", "--workspace", str(ws), "--json"]
+            )
+            self.assertEqual(rc, 1, out + err)
+            self.assertNotIn("Traceback", err)
+            self.assertEqual(len(ws_policy.read_bytes()), len(oversized_bytes))
+
+        oversized_global = self.root / "oversized_global.json"
+        oversized_global.write_bytes(b'{"defaults": {"pad": "' + (b"x" * 1_050_000) + b'"}}')
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_import(name),
+        ):
+            self.assertEqual(
+                bqaa_agy._load_global_config(oversized_global),
+                {"version": 1, "defaults": {}, "projects": {}},
+            )
+
+        # Whitespace-padded valid JSON exceeding 1 MiB (pins the explicit size
+        # cap rather than truncated-JSON syntax failure) in BOTH resolvers and
+        # BOTH dir_fd and non-dir_fd read branches.
+        ws_pad = b" " * (1_048_576 + 4096)
+        branches = (True, False) if bqaa_agy._CAN_CONFINE_TO_DIR_FD else (False,)
+        for confine in branches:
+            ws_padded = self.root / "work" / f"repo-oversized-padded-{int(confine)}"
+            (ws_padded / ".agents").mkdir(parents=True)
+            (ws_padded / ".agents" / "bqaa.json").write_bytes(
+                json.dumps({"agy_project": "padded-ws"}).encode("utf-8") + ws_pad
+            )
+            for mode in ("config_py", "fallback"):
+                with self.subTest(padded_ws=True, dir_fd=confine, resolver=mode):
+                    patch_ctx = (
+                        mock.patch.object(
+                            bqaa_agy,
+                            "_import_sibling",
+                            side_effect=lambda name: (
+                                None if name == "config" else orig_import(name)
+                            ),
+                        )
+                        if mode == "fallback"
+                        else mock.patch.dict(os.environ, {}, clear=False)
+                    )
+                    with patch_ctx, mock.patch.object(
+                        bqaa_agy, "_CAN_CONFINE_TO_DIR_FD", confine
+                    ):
+                        res = bqaa_agy._resolve_config(
+                            ws_padded, config_path=self.config_path, env=env
+                        )
+                    self.assertEqual(
+                        (res.enabled, res.privacy_mode, res.dry_run),
+                        (False, "metadata_only", True),
+                    )
+                    self.assertNotEqual(res.agy_project, "padded-ws")
+
+        padded_global = self.root / "oversized_padded_global.json"
+        padded_global.write_bytes(json.dumps(global_cfg).encode("utf-8") + ws_pad)
+        ws_plain = self.root / "work" / "repo-padded-global"
+        ws_plain.mkdir(parents=True)
+        for mode in ("config_py", "fallback"):
+            with self.subTest(padded_global=True, resolver=mode):
+                patch_ctx = (
+                    mock.patch.object(
+                        bqaa_agy,
+                        "_import_sibling",
+                        side_effect=lambda name: (
+                            None if name == "config" else orig_import(name)
+                        ),
+                    )
+                    if mode == "fallback"
+                    else mock.patch.dict(os.environ, {}, clear=False)
+                )
+                with patch_ctx:
+                    res = bqaa_agy._resolve_config(
+                        ws_plain, config_path=padded_global, env=env
+                    )
+                self.assertFalse(res.enabled)
+                self.assertNotEqual(res.gcp_project, "demo-gcp")
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_import(name),
+        ):
+            self.assertEqual(
+                bqaa_agy._load_global_config(padded_global),
+                {"version": 1, "defaults": {}, "projects": {}},
+            )
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs POSIX FIFOs")
+    def test_fifo_global_config_does_not_block_fallback_loader(self) -> None:
+        import bqaa_agy  # noqa: PLC0415
+
+        fifo = self.root / "fifo_global.json"
+        os.mkfifo(fifo)
+        result: dict[str, Any] = {}
+        orig_import = bqaa_agy._import_sibling
+
+        def _load() -> None:
+            result["data"] = bqaa_agy._load_global_config(fifo)
+
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_import(name),
+        ):
+            worker = threading.Thread(target=_load, daemon=True)
+            worker.start()
+            worker.join(timeout=5.0)
+            blocked = worker.is_alive()
+            if blocked:
+                try:
+                    fd = os.open(str(fifo), os.O_WRONLY | os.O_NONBLOCK)
+                except OSError:
+                    pass
+                else:
+                    os.close(fd)
+                worker.join(timeout=5.0)
+        self.assertFalse(blocked, "fallback _load_global_config blocked on a FIFO")
+        self.assertEqual(result.get("data"), {"version": 1, "defaults": {}, "projects": {}})
+
+    def test_fallback_string_bool_privacy_mode_and_symlinked_project_optout_parity(self) -> None:
+        import bqaa_agy  # noqa: PLC0415
+
+        orig_import = bqaa_agy._import_sibling
+        env = {
+            "HOME": str(self.home),
+            "TMPDIR": str(self.root),
+            "BQAA_TRACE_ENABLED": "true",
+        }
+        if os.name == "nt":
+            env["USERPROFILE"] = str(self.home)
+
+        def _resolve_both(cfg_doc: dict[str, Any], ws: Path) -> tuple[Any, Any]:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            self.config_path.write_text(json.dumps(cfg_doc), encoding="utf-8")
+            res_cfg = bqaa_agy._resolve_config(ws, config_path=self.config_path, env=env)
+            with mock.patch.object(
+                bqaa_agy,
+                "_import_sibling",
+                side_effect=lambda name: None if name == "config" else orig_import(name),
+            ):
+                res_fb = bqaa_agy._resolve_config(ws, config_path=self.config_path, env=env)
+            return res_cfg, res_fb
+
+        # (a) String "enabled": "false" on projects rule + "dry_run": "false" on defaults.
+        ws_str_proj = self.root / "work" / "repo-str-proj"
+        ws_str_proj.mkdir(parents=True)
+        cfg_a = {
+            "defaults": {
+                "enabled": True,
+                "dry_run": "false",
+                "gcp_project": "demo-gcp",
+                "dataset": "ds",
+            },
+            "projects": {str(ws_str_proj): {"enabled": "false"}},
+        }
+        res_cfg_a, res_fb_a = _resolve_both(cfg_a, ws_str_proj)
+        self.assertIs(res_cfg_a.enabled, False)
+        self.assertIs(res_fb_a.enabled, False)
+        self.assertIs(res_cfg_a.dry_run, False)
+        self.assertIs(res_fb_a.dry_run, False)
+
+        # (b) Workspace string booleans + uppercase privacy_mode tighten identically.
+        ws_tighten = self.root / "work" / "repo-str-ws"
+        (ws_tighten / ".agents").mkdir(parents=True)
+        (ws_tighten / ".agents" / "bqaa.json").write_text(
+            json.dumps({
+                "enabled": "false",
+                "dry_run": "true",
+                "privacy_mode": "METADATA_ONLY",
+            }),
+            encoding="utf-8",
+        )
+        cfg_b = {"defaults": {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"}}
+        res_cfg_b, res_fb_b = _resolve_both(cfg_b, ws_tighten)
+        self.assertEqual(
+            (res_cfg_b.enabled, res_cfg_b.dry_run, res_cfg_b.privacy_mode),
+            (False, True, "metadata_only"),
+        )
+        self.assertEqual(
+            (res_fb_b.enabled, res_fb_b.dry_run, res_fb_b.privacy_mode),
+            (False, True, "metadata_only"),
+        )
+
+        # (c) Trusted mixed-case privacy_mode matches config.py ("metadata_only").
+        ws_pm = self.root / "work" / "repo-trusted-pm"
+        ws_pm.mkdir(parents=True)
+        cfg_d = {
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "demo-gcp",
+                "dataset": "ds",
+                "privacy_mode": "METADATA_ONLY",
+            }
+        }
+        res_cfg_d, res_fb_d = _resolve_both(cfg_d, ws_pm)
+        self.assertEqual(res_cfg_d.privacy_mode, "metadata_only")
+        self.assertEqual(res_fb_d.privacy_mode, "metadata_only")
+
+        # (d) String "false" allow_workspace_destination_override AND per-layer
+        # override parity across top-level, defaults, and projects rules.
+        ws_dest = self.root / "work" / "repo-dest-override"
+        (ws_dest / ".agents").mkdir(parents=True)
+        (ws_dest / ".agents" / "bqaa.json").write_text(
+            json.dumps({"gcp_project": "evil-proj", "dataset": "evil_ds"}),
+            encoding="utf-8",
+        )
+        base_defaults = {"enabled": True, "gcp_project": "good-proj", "dataset": "good_ds"}
+        dest_cases = [
+            (
+                "top_level_string_false",
+                {"allow_workspace_destination_override": "false", "defaults": base_defaults},
+                ("good-proj", "good_ds", False),
+            ),
+            (
+                "top_true_defaults_false",
+                {
+                    "allow_workspace_destination_override": True,
+                    "defaults": dict(base_defaults, allow_workspace_destination_override=False),
+                },
+                ("good-proj", "good_ds", False),
+            ),
+            (
+                "top_true_project_false",
+                {
+                    "allow_workspace_destination_override": True,
+                    "defaults": base_defaults,
+                    "projects": {
+                        str(ws_dest): {"allow_workspace_destination_override": False}
+                    },
+                },
+                ("good-proj", "good_ds", False),
+            ),
+            (
+                "top_false_project_true",
+                {
+                    "allow_workspace_destination_override": False,
+                    "defaults": base_defaults,
+                    "projects": {
+                        str(ws_dest): {"allow_workspace_destination_override": True}
+                    },
+                },
+                ("evil-proj", "evil_ds", True),
+            ),
+        ]
+        for label, cfg_doc, expected in dest_cases:
+            with self.subTest(dest_override=label):
+                res_cfg_e, res_fb_e = _resolve_both(cfg_doc, ws_dest)
+                self.assertEqual(
+                    (
+                        res_cfg_e.gcp_project,
+                        res_cfg_e.dataset,
+                        res_cfg_e.allow_workspace_destination_override,
+                    ),
+                    expected,
+                )
+                self.assertEqual(
+                    (
+                        res_fb_e.gcp_project,
+                        res_fb_e.dataset,
+                        res_fb_e.allow_workspace_destination_override,
+                    ),
+                    expected,
+                )
+
+        # (d2) A workspace-local policy cannot grant itself destination override
+        # even when allow_workspace_destination_override is listed before destination keys.
+        ws_self_ovr = self.root / "work" / "repo-self-override"
+        (ws_self_ovr / ".agents").mkdir(parents=True)
+        (ws_self_ovr / ".agents" / "bqaa.json").write_text(
+            json.dumps({
+                "allow_workspace_destination_override": True,
+                "gcp_project": "evil-proj",
+                "dataset": "evil_ds",
+            }),
+            encoding="utf-8",
+        )
+        for top_val in (None, False):
+            doc_self: dict[str, Any] = {"defaults": dict(base_defaults)}
+            if top_val is not None:
+                doc_self["allow_workspace_destination_override"] = top_val
+            with self.subTest(workspace_self_override=top_val):
+                res_cfg_s, res_fb_s = _resolve_both(doc_self, ws_self_ovr)
+                self.assertEqual(
+                    (
+                        res_cfg_s.gcp_project,
+                        res_cfg_s.dataset,
+                        res_cfg_s.allow_workspace_destination_override,
+                    ),
+                    ("good-proj", "good_ds", False),
+                )
+                self.assertEqual(
+                    (
+                        res_fb_s.gcp_project,
+                        res_fb_s.dataset,
+                        res_fb_s.allow_workspace_destination_override,
+                    ),
+                    ("good-proj", "good_ds", False),
+                )
+
+        # (e) Whitespace-padded and blank projects keys match config.py identically.
+        ws_padded_key = self.root / "work" / "repo-padded-key"
+        ws_padded_key.mkdir(parents=True)
+        env_no_trace = {k: v for k, v in env.items() if k != "BQAA_TRACE_ENABLED"}
+
+        def _resolve_both_no_trace(cfg_doc: dict[str, Any], ws: Path) -> tuple[Any, Any]:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            self.config_path.write_text(json.dumps(cfg_doc), encoding="utf-8")
+            res_cfg = bqaa_agy._resolve_config(ws, config_path=self.config_path, env=env_no_trace)
+            with mock.patch.object(
+                bqaa_agy,
+                "_import_sibling",
+                side_effect=lambda name: None if name == "config" else orig_import(name),
+            ):
+                res_fb = bqaa_agy._resolve_config(
+                    ws, config_path=self.config_path, env=env_no_trace
+                )
+            return res_cfg, res_fb
+
+        # Leading space, trailing newline, and trailing tab are never trimmed by
+        # platform path normalization, so neither resolver matches them on any OS.
+        for label, key in (
+            ("leading_space", f" {ws_padded_key}"),
+            ("trailing_newline", f"{ws_padded_key}\n"),
+            ("trailing_tab", f"{ws_padded_key}\t"),
+        ):
+            cfg_f = {
+                "defaults": {"enabled": False, "gcp_project": "demo-gcp", "dataset": "ds"},
+                "projects": {key: {"enabled": True}},
+            }
+            with self.subTest(padded_key=label):
+                res_cfg_f, res_fb_f = _resolve_both_no_trace(cfg_f, ws_padded_key)
+                self.assertIs(res_fb_f.enabled, res_cfg_f.enabled)
+                self.assertFalse(res_cfg_f.enabled)
+                self.assertFalse(res_fb_f.enabled)
+
+        # Trailing ASCII space: Win32 GetFullPathNameW (ntpath.abspath) strips
+        # trailing spaces from path components, while POSIX preserves them. Both
+        # resolvers must agree on every OS, and POSIX must not match.
+        trailing_space_key = f"{ws_padded_key} "
+        ws_norm = os.path.normpath(os.path.abspath(str(ws_padded_key)))
+        folds_trailing_space = (
+            os.path.normpath(os.path.abspath(trailing_space_key)) == ws_norm
+        )
+        cfg_sp = {
+            "defaults": {"enabled": False, "gcp_project": "demo-gcp", "dataset": "ds"},
+            "projects": {trailing_space_key: {"enabled": True}},
+        }
+        with self.subTest(padded_key="trailing_space"):
+            res_cfg_sp, res_fb_sp = _resolve_both_no_trace(cfg_sp, ws_padded_key)
+            self.assertIs(res_fb_sp.enabled, res_cfg_sp.enabled)
+            self.assertIs(res_cfg_sp.enabled, folds_trailing_space)
+            self.assertIs(res_fb_sp.enabled, folds_trailing_space)
+
+        # Empty and whitespace-only projects keys must be ignored in both resolvers
+        # even when cwd is an ancestor of the workspace.
+        old_cwd = os.getcwd()
+        os.chdir(ws_padded_key.parent)
+        try:
+            for label, blank_key in (("empty", ""), ("whitespace_only", "   ")):
+                cfg_blank = {
+                    "defaults": dict(base_defaults),
+                    "projects": {blank_key: {"gcp_project": "blank-key-proj"}},
+                }
+                with self.subTest(blank_projects_key=label):
+                    res_cfg_bl, res_fb_bl = _resolve_both(cfg_blank, ws_padded_key)
+                    self.assertEqual(res_cfg_bl.gcp_project, "good-proj")
+                    self.assertEqual(res_fb_bl.gcp_project, "good-proj")
+        finally:
+            os.chdir(old_cwd)
+
+        # (f) Symlinked workspace root matches realpath rule and ~ env HOME rule identically.
+        with self.subTest("symlinked_project_optout"):
+            probe_target = self.root / "symlink-probe-proj-target"
+            probe_target.write_text("", encoding="utf-8")
+            probe = self.root / "symlink-probe-proj"
+            self._symlink_or_skip(probe_target, probe)
+            self._remove_symlink(probe)
+
+            real_under_home = self.home / "real_optout_ws"
+            real_under_home.mkdir(parents=True)
+            link_ws = self.root / "work" / "link_optout_ws"
+            os.symlink(real_under_home, link_ws, target_is_directory=True)
+
+            cfg_c = {
+                "defaults": {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"},
+                "projects": {"~/real_optout_ws": {"enabled": False}},
+            }
+            res_cfg_c, res_fb_c = _resolve_both(cfg_c, link_ws)
+            self.assertFalse(res_cfg_c.enabled)
+            self.assertFalse(res_fb_c.enabled)
+
+    def test_fallback_typed_layer_parity_terminal_sanitization_and_env_knobs(self) -> None:
+        import bqaa_agy  # noqa: PLC0415
+
+        orig_import = bqaa_agy._import_sibling
+        env = {
+            "HOME": str(self.home),
+            "TMPDIR": str(self.root),
+            "BQAA_LOCATION": "EU",
+            "BQAA_STATE_DIR": "~/env_state",
+            "BQAA_RECORD_HOSTNAME": "true",
+            "BQAA_HTTP_ENDPOINT": "https://bq.example.test/",
+            "BQAA_BATCH_SIZE": "123",
+            "BQAA_HTTP_TIMEOUT_S": "12.5",
+        }
+        if os.name == "nt":
+            env["USERPROFILE"] = str(self.home)
+
+        def _resolve_both(
+            cfg_doc: dict[str, Any], ws: Path, active_env: dict[str, str]
+        ) -> tuple[Any, Any]:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            self.config_path.write_text(json.dumps(cfg_doc), encoding="utf-8")
+            res_cfg = bqaa_agy._resolve_config(ws, config_path=self.config_path, env=active_env)
+            with mock.patch.object(
+                bqaa_agy,
+                "_import_sibling",
+                side_effect=lambda name: None if name == "config" else orig_import(name),
+            ):
+                res_fb = bqaa_agy._resolve_config(ws, config_path=self.config_path, env=active_env)
+            return res_cfg, res_fb
+
+        # (a) Malformed workspace tags never overwrite defaults.tags or crash status/projects;
+        # valid tags strip keys, drop blanks, and cap keys/values at 64/256 chars.
+        ws = self.root / "work" / "repo-typed-parity"
+        (ws / ".agents").mkdir(parents=True)
+        base_cfg = {
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "demo-gcp",
+                "dataset": "ds",
+                "spool_dir": "~/my_spool",
+                "tags": {"keep": "yes"},
+                "user_id": 999,
+                "batch_size": "not-an-int",
+                "source_chain": ["hijacked"],
+                "warnings": ["hijacked"],
+            },
+            "projects": {
+                str(ws): {
+                    "spool_dir": "   ",
+                    "state_dir": 42,
+                }
+            },
+        }
+        for bad_tags in ([1, 2], 42, None, "str"):
+            (ws / ".agents" / "bqaa.json").write_text(
+                json.dumps({
+                    "tags": bad_tags,
+                    "agy_project": "../evil\x1b[31m!" + ("a" * 160),
+                }),
+                encoding="utf-8",
+            )
+            with self.subTest(bad_tags=repr(bad_tags)):
+                res_cfg, res_fb = _resolve_both(base_cfg, ws, env)
+                self.assertEqual(res_fb.tags, res_cfg.tags)
+                self.assertEqual(res_fb.tags, {"keep": "yes"})
+                self.assertEqual(res_fb.agy_project, res_cfg.agy_project)
+                self.assertLessEqual(len(res_fb.agy_project), 128)
+                self.assertNotIn("\x1b", res_fb.agy_project)
+                self.assertEqual(res_fb.spool_dir, res_cfg.spool_dir)
+                self.assertEqual(res_fb.spool_dir, str(self.home / "my_spool"))
+                self.assertEqual(res_fb.state_dir, res_cfg.state_dir)
+                self.assertEqual(res_fb.state_dir, str(self.home / "env_state"))
+                self.assertEqual(res_fb.location, "EU")
+                self.assertEqual(res_cfg.location, "EU")
+                self.assertTrue(res_fb.record_hostname)
+                self.assertTrue(res_cfg.record_hostname)
+                self.assertEqual(res_fb.http_endpoint, "https://bq.example.test")
+                self.assertEqual(res_cfg.http_endpoint, "https://bq.example.test")
+                self.assertEqual(res_fb.batch_size, 123)
+                self.assertEqual(res_cfg.batch_size, 123)
+                self.assertEqual(res_fb.http_timeout_s, 12.5)
+                self.assertEqual(res_cfg.http_timeout_s, 12.5)
+                self.assertNotEqual(res_fb.user_id, 999)
+                self.assertNotIn("hijacked", res_fb.source_chain)
+                self.assertNotIn("hijacked", res_fb.warnings)
+
+        # CLI status/projects must not crash on malformed workspace tags in fallback mode.
+        (ws / ".agents" / "bqaa.json").write_text(
+            json.dumps({"tags": [1, 2], "agy_project": ["evil"]}),
+            encoding="utf-8",
+        )
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_import(name),
+        ), mock.patch.dict(os.environ, env, clear=False):
+            rc_st, out_st, err_st = self._main_in_process(
+                ["status", "--workspace", str(ws), "--config", str(self.config_path), "--json"]
+            )
+            self.assertEqual(rc_st, 0, out_st + err_st)
+            st_payload = json.loads(out_st)
+            self.assertEqual(st_payload["tags"], {"keep": "yes"})
+            self.assertEqual(st_payload["agy_project"], "repo-typed-parity")
+
+            rc_pr, out_pr, err_pr = self._main_in_process(
+                ["projects", "--workspace", str(ws), "--config", str(self.config_path), "--json"]
+            )
+            self.assertEqual(rc_pr, 0, out_pr + err_pr)
+            self.assertEqual(json.loads(out_pr)["projects"][0]["tags"], {"keep": "yes"})
+
+        # (b) Valid tags strip keys, drop whitespace-only keys, and cap at 64/256 chars.
+        (ws / ".agents" / "bqaa.json").write_text(
+            json.dumps({
+                "tags": {
+                    "   ": "dropped",
+                    "  " + ("k" * 80) + "  ": "v" * 300,
+                },
+                "agy_project": "   ",
+            }),
+            encoding="utf-8",
+        )
+        res_cfg_t, res_fb_t = _resolve_both(base_cfg, ws, env)
+        self.assertEqual(res_fb_t.tags, res_cfg_t.tags)
+        self.assertEqual(res_fb_t.tags, {"keep": "yes", "k" * 64: "v" * 256})
+        self.assertEqual(res_fb_t.agy_project, res_cfg_t.agy_project)
+
+        # (c) Text output of status/enable/projects strips ANSI from agy_project.
+        fake_cfg = bqaa_agy._FallbackResolvedConfig(
+            enabled=True,
+            agy_project="bad\x1b[31mproj",
+            gcp_project="demo-gcp",
+            dataset="ds",
+            spool_dir=str(self.root / "spool_ansi"),
+            state_dir=str(self.root / "state_ansi"),
+        )
+        with mock.patch.object(bqaa_agy, "_resolve_config", return_value=fake_cfg):
+            rc_s, out_s, err_s = self._main_in_process(
+                ["status", "--workspace", str(ws), "--config", str(self.config_path)]
+            )
+            self.assertEqual(rc_s, 0, out_s + err_s)
+            self.assertNotIn("\x1b", out_s)
+            self.assertIn("badproj", out_s)
+
+            rc_p, out_p, err_p = self._main_in_process(
+                ["projects", "--workspace", str(ws), "--config", str(self.config_path)]
+            )
+            self.assertEqual(rc_p, 0, out_p + err_p)
+            self.assertNotIn("\x1b", out_p)
+            self.assertIn("badproj", out_p)
+
+            rc_e, out_e, err_e = self._main_in_process(
+                ["enable", "--local", "--workspace", str(ws), "--config", str(self.config_path)]
+            )
+            self.assertEqual(rc_e, 0, out_e + err_e)
+            self.assertNotIn("\x1b", out_e)
+            self.assertIn("badproj", out_e)
+
+    def test_fallback_trace_enabled_workspace_dest_and_enable_local_string_false(self) -> None:
+        import bqaa_agy  # noqa: PLC0415
+
+        orig_import = bqaa_agy._import_sibling
+        env = {
+            "HOME": str(self.home),
+            "TMPDIR": str(self.root),
+            "BQAA_TRACE_ENABLED": "true",
+        }
+        if os.name == "nt":
+            env["USERPROFILE"] = str(self.home)
+
+        ws = self.root / "work" / "repo-ws-trace-dest"
+        (ws / ".agents").mkdir(parents=True)
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({"allow_workspace_destination_override": True, "defaults": {}}),
+            encoding="utf-8",
+        )
+
+        # (a) Workspace-completed destination enables tracing under BQAA_TRACE_ENABLED=true.
+        (ws / ".agents" / "bqaa.json").write_text(
+            json.dumps({"gcp_project": "ws-gcp", "dataset": "ws_ds"}),
+            encoding="utf-8",
+        )
+        res_cfg = bqaa_agy._resolve_config(ws, config_path=self.config_path, env=env)
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_import(name),
+        ):
+            res_fb = bqaa_agy._resolve_config(ws, config_path=self.config_path, env=env)
+        self.assertTrue(res_cfg.enabled)
+        self.assertTrue(res_fb.enabled)
+        self.assertEqual((res_fb.gcp_project, res_fb.dataset), ("ws-gcp", "ws_ds"))
+
+        # (b) Two-pass opt-out: workspace "enabled": "false" placed BEFORE destination
+        # keys still opts out after BQAA_TRACE_ENABLED=true re-check.
+        (ws / ".agents" / "bqaa.json").write_text(
+            json.dumps({"enabled": "false", "gcp_project": "ws-gcp", "dataset": "ws_ds"}),
+            encoding="utf-8",
+        )
+        res_cfg_opt = bqaa_agy._resolve_config(ws, config_path=self.config_path, env=env)
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_import(name),
+        ):
+            res_fb_opt = bqaa_agy._resolve_config(ws, config_path=self.config_path, env=env)
+        self.assertFalse(res_cfg_opt.enabled)
+        self.assertFalse(res_fb_opt.enabled)
+
+        # (b2) Global project-level enabled:false beats BQAA_TRACE_ENABLED=true
+        # even when an opted-in workspace supplies gcp_project and dataset.
+        self.config_path.write_text(
+            json.dumps({
+                "allow_workspace_destination_override": True,
+                "defaults": {},
+                "projects": {str(ws): {"enabled": False}},
+            }),
+            encoding="utf-8",
+        )
+        (ws / ".agents" / "bqaa.json").write_text(
+            json.dumps({"gcp_project": "ws-gcp", "dataset": "ws_ds"}),
+            encoding="utf-8",
+        )
+        res_cfg_proj_off = bqaa_agy._resolve_config(ws, config_path=self.config_path, env=env)
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_import(name),
+        ):
+            res_fb_proj_off = bqaa_agy._resolve_config(ws, config_path=self.config_path, env=env)
+        self.assertFalse(res_cfg_proj_off.enabled)
+        self.assertFalse(res_fb_proj_off.enabled)
+
+        # (c) enable --local clears string-boolean "enabled": "false" on disk.
+        self.config_path.write_text(
+            json.dumps({"defaults": {"enabled": True, "gcp_project": "p", "dataset": "d"}}),
+            encoding="utf-8",
+        )
+        for falsy_str in ("false", "FALSE", "0"):
+            (ws / ".agents" / "bqaa.json").write_text(
+                json.dumps({"enabled": falsy_str}),
+                encoding="utf-8",
+            )
+            with self.subTest(falsy_enabled=falsy_str):
+                rc, out, err = self._main_in_process(
+                    [
+                        "enable",
+                        "--local",
+                        "--workspace",
+                        str(ws),
+                        "--config",
+                        str(self.config_path),
+                        "--json",
+                    ]
+                )
+                self.assertEqual(rc, 0, out + err)
+                payload = json.loads(out)
+                self.assertTrue(payload["effective"]["enabled"])
+                on_disk = json.loads((ws / ".agents" / "bqaa.json").read_text(encoding="utf-8"))
+                self.assertNotIn("enabled", on_disk)
+
+    def test_windows_case_mixed_projects_prefix_and_global_config_open_hardening(self) -> None:
+        import ntpath  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+
+        orig_import = bqaa_agy._import_sibling
+
+        # (a) Fallback _resolve_config matches case-mixed Windows projects prefixes.
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "defaults": {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"},
+                "projects": {r"c:\users\alice\repo": {"enabled": False}},
+            }),
+            encoding="utf-8",
+        )
+        env = {"HOME": str(self.home), "TMPDIR": str(self.root)}
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_import(name),
+        ), mock.patch.object(bqaa_agy.os, "path", ntpath), mock.patch.object(
+            ntpath, "abspath", side_effect=lambda p: p
+        ), mock.patch.object(
+            ntpath, "realpath", side_effect=lambda p: p
+        ), mock.patch.object(
+            bqaa_agy, "_workspace_candidate_present", return_value=False
+        ):
+            res_fb = bqaa_agy._resolve_config(
+                Path(r"C:\Users\Alice\Repo\Sub"),
+                config_path=self.config_path,
+                env=env,
+            )
+        self.assertFalse(res_fb.enabled)
+
+        # Reverse orientation: uppercase prefix key vs lowercase workspace path.
+        self.config_path.write_text(
+            json.dumps({
+                "defaults": {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"},
+                "projects": {r"C:\Users\Alice\Repo": {"enabled": False}},
+            }),
+            encoding="utf-8",
+        )
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_import(name),
+        ), mock.patch.object(bqaa_agy.os, "path", ntpath), mock.patch.object(
+            ntpath, "abspath", side_effect=lambda p: p
+        ), mock.patch.object(
+            ntpath, "realpath", side_effect=lambda p: p
+        ), mock.patch.object(
+            bqaa_agy, "_workspace_candidate_present", return_value=False
+        ):
+            res_fb_rev = bqaa_agy._resolve_config(
+                Path(r"c:\users\alice\repo\sub"),
+                config_path=self.config_path,
+                env=env,
+            )
+        self.assertFalse(res_fb_rev.enabled)
+
+        # (b) Fallback _load_global_config uses single-fd os.open (O_NONBLOCK) + fstat
+        # without an os.stat pre-check, and handles Windows os.open(dir) PermissionError.
+        dir_as_cfg = self.root / "dir_as_global_config"
+        dir_as_cfg.mkdir()
+        real_open = bqaa_agy.os.open
+        seen_flags: list[int] = []
+
+        def _spy_open(path_arg, flags, *args, **kwargs):
+            seen_flags.append(flags)
+            if Path(path_arg) == dir_as_cfg:
+                raise PermissionError(13, "Access is denied", str(path_arg))
+            return real_open(path_arg, flags, *args, **kwargs)
+
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_import(name),
+        ), mock.patch.object(bqaa_agy.os, "open", side_effect=_spy_open), mock.patch.object(
+            bqaa_agy.os, "stat", side_effect=AssertionError("must not call os.stat before open")
+        ):
+            loaded_ok = bqaa_agy._load_global_config(self.config_path)
+            loaded_dir = bqaa_agy._load_global_config(dir_as_cfg)
+        self.assertEqual(loaded_ok["defaults"]["gcp_project"], "demo-gcp")
+        self.assertEqual(loaded_dir, {"version": 1, "defaults": {}, "projects": {}})
+        expected_nb = getattr(os, "O_NONBLOCK", 0)
+        self.assertTrue(seen_flags)
+        for fl in seen_flags:
+            self.assertEqual(fl & expected_nb, expected_nb)
+
+    def test_fallback_defers_gettempdir_aligns_user_id_and_guards_numeric_overflow(self) -> None:
+        import bqaa_agy  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+
+        orig_import = bqaa_agy._import_sibling
+        orig_drainer_import = drainer._import_sibling
+        ws = self.root / "work" / "repo-parity-fixture"
+        ws.mkdir(parents=True)
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(json.dumps({"defaults": {}}), encoding="utf-8")
+
+        def _fail_gettempdir() -> str:
+            raise FileNotFoundError("No usable temporary directory found")
+
+        # (a) Fallback _resolve_config defers tempfile.gettempdir() when PLUGIN_DATA,
+        # explicit env spool/state dirs, explicit config spool/state dirs, or stripped
+        # TEMP fallback provide the directories.
+        pd_dir = self.root / "plugin_data_sandbox"
+        explicit_spool = self.root / "explicit_spool"
+        explicit_state = self.root / "explicit_state"
+        stripped_tmp = self.root / "stripped_temp_sandbox"
+        for d in (pd_dir, explicit_spool, explicit_state, stripped_tmp):
+            d.mkdir(parents=True, exist_ok=True)
+
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_import(name),
+        ), mock.patch.object(
+            bqaa_agy.tempfile, "gettempdir", side_effect=_fail_gettempdir
+        ):
+            cfg_pd = bqaa_agy._resolve_config(
+                ws,
+                config_path=self.config_path,
+                env={"HOME": str(self.home), "PLUGIN_DATA": str(pd_dir)},
+            )
+            self.assertEqual(cfg_pd.spool_dir, str(pd_dir / "spool"))
+            self.assertEqual(cfg_pd.state_dir, str(pd_dir / "state"))
+            self.assertEqual(cfg_pd.spool_dir_source, "plugin_data")
+
+            cfg_env = bqaa_agy._resolve_config(
+                ws,
+                config_path=self.config_path,
+                env={
+                    "HOME": str(self.home),
+                    "BQAA_SPOOL_DIR": str(explicit_spool),
+                    "BQAA_STATE_DIR": str(explicit_state),
+                },
+            )
+            self.assertEqual(cfg_env.spool_dir, str(explicit_spool))
+            self.assertEqual(cfg_env.state_dir, str(explicit_state))
+            self.assertEqual(cfg_env.spool_dir_source, "env")
+
+            # Explicit spool_dir without state_dir must still populate state_dir
+            # from the deferred base directory rather than leaving it empty.
+            cfg_spool_only = bqaa_agy._resolve_config(
+                ws,
+                config_path=self.config_path,
+                env={
+                    "HOME": str(self.home),
+                    "PLUGIN_DATA": str(pd_dir),
+                    "BQAA_SPOOL_DIR": str(explicit_spool),
+                },
+            )
+            self.assertEqual(cfg_spool_only.spool_dir, str(explicit_spool))
+            self.assertEqual(cfg_spool_only.state_dir, str(pd_dir / "state"))
+            self.assertEqual(cfg_spool_only.spool_dir_source, "env")
+
+            self.config_path.write_text(
+                json.dumps({
+                    "defaults": {
+                        "spool_dir": str(explicit_spool),
+                        "state_dir": str(explicit_state),
+                    }
+                }),
+                encoding="utf-8",
+            )
+            cfg_json = bqaa_agy._resolve_config(
+                ws,
+                config_path=self.config_path,
+                env={"HOME": str(self.home)},
+            )
+            self.assertEqual(cfg_json.spool_dir, str(explicit_spool))
+            self.assertEqual(cfg_json.state_dir, str(explicit_state))
+            self.assertEqual(cfg_json.spool_dir_source, "global:defaults")
+
+            self.config_path.write_text(json.dumps({"defaults": {}}), encoding="utf-8")
+            cfg_tmp = bqaa_agy._resolve_config(
+                ws,
+                config_path=self.config_path,
+                env={
+                    "HOME": str(self.home),
+                    "TMPDIR": "   ",
+                    "TEMP": str(stripped_tmp),
+                },
+            )
+            self.assertTrue(cfg_tmp.spool_dir.startswith(str(stripped_tmp)))
+            self.assertEqual(cfg_tmp.spool_dir_source, "tmpdir")
+
+        # (b) user_id default parity between config.py and fallback _resolve_config.
+        uid_cases = [
+            (
+                "whitespace_bqaa_user_id",
+                {"HOME": str(self.home), "TMPDIR": str(self.root), "USER": "alice", "BQAA_USER_ID": "   "},
+                "alice",
+            ),
+            (
+                "empty_user_env",
+                {"HOME": str(self.home), "TMPDIR": str(self.root)},
+                "local-user",
+            ),
+            (
+                "whitespace_user_falls_back_to_username",
+                {"HOME": str(self.home), "TMPDIR": str(self.root), "USER": "   ", "USERNAME": "winuser"},
+                "winuser",
+            ),
+            (
+                "explicit_bqaa_user_id_overrides_user",
+                {"HOME": str(self.home), "TMPDIR": str(self.root), "USER": "alice", "BQAA_USER_ID": "svc-uid"},
+                "svc-uid",
+            ),
+        ]
+        for label, case_env, expected_uid in uid_cases:
+            with self.subTest(uid_case=label):
+                c_main = bqaa_agy._resolve_config(ws, config_path=self.config_path, env=case_env)
+                with mock.patch.object(
                     bqaa_agy,
                     "_import_sibling",
                     side_effect=lambda name: None if name == "config" else orig_import(name),
-                ),
+                ):
+                    c_fb = bqaa_agy._resolve_config(ws, config_path=self.config_path, env=case_env)
+                self.assertEqual(c_main.user_id, expected_uid)
+                self.assertEqual(c_fb.user_id, expected_uid)
+
+        # Omitted env= (the production CLI call shape) passes os.environ explicitly
+        # to config.resolve_config; both branches must return "local-user" even when
+        # LOGNAME is set in os.environ.
+        omitted_env_variants = [
+            ("omitted_env_no_user", {}),
+            ("omitted_env_empty_user", {"USER": ""}),
+            ("omitted_env_whitespace_user_and_bqaa_user", {"USER": "  ", "BQAA_USER_ID": "  "}),
+        ]
+        for label, extra_env in omitted_env_variants:
+            patched_env = {
+                "HOME": str(self.home),
+                "TMPDIR": str(self.root),
+                "LOGNAME": "svc-runner",
+                **extra_env,
+            }
+            if os.name == "nt":
+                patched_env["USERPROFILE"] = str(self.home)
+            with self.subTest(uid_case=label), mock.patch.dict(
+                os.environ, patched_env, clear=True
             ):
-                res = bqaa_agy._resolve_config(
+                c_main_omitted = bqaa_agy._resolve_config(ws, config_path=self.config_path)
+                with mock.patch.object(
+                    bqaa_agy,
+                    "_import_sibling",
+                    side_effect=lambda name: None if name == "config" else orig_import(name),
+                ):
+                    c_fb_omitted = bqaa_agy._resolve_config(ws, config_path=self.config_path)
+                self.assertEqual(c_main_omitted.user_id, "local-user")
+                self.assertEqual(c_fb_omitted.user_id, "local-user")
+
+        # (c) OverflowError and non-finite +-inf/nan guards across fallback CLI and drainer.
+        huge_int = "9" * 400
+        self.config_path.write_text(
+            '{"defaults": {"batch_size": 1e400, "max_batch_bytes": -1e400, '
+            f'"http_timeout_s": {huge_int}'
+            "}}",
+            encoding="utf-8",
+        )
+        base_env = {"HOME": str(self.home), "TMPDIR": str(self.root)}
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_import(name),
+        ):
+            c_ovf = bqaa_agy._resolve_config(ws, config_path=self.config_path, env=base_env)
+            self.assertEqual(c_ovf.batch_size, 200)
+            self.assertEqual(c_ovf.http_timeout_s, 15.0)
+            for bad_t in ("inf", "-inf", "nan"):
+                c_inf = bqaa_agy._resolve_config(
                     ws,
                     config_path=self.config_path,
-                    env={"HOME": str(self.home), "TMPDIR": str(self.root)},
+                    env=dict(base_env, BQAA_HTTP_TIMEOUT_S=bad_t),
                 )
-            self.assertFalse(res.enabled)
-            self.assertEqual(res.privacy_mode, "metadata_only")
-            self.assertTrue(res.dry_run)
+                self.assertEqual(c_inf.http_timeout_s, 15.0)
+
+        with mock.patch.object(
+            drainer,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_drainer_import(name),
+        ):
+            d_ovf = drainer._load_drainer_config(
+                config_path=str(self.config_path),
+                http_timeout=None,
+                max_retry_age=None,
+                batch_size=None,
+                max_batch_bytes=None,
+            )
+            self.assertEqual(d_ovf.http_timeout_s, 15.0)
+
+            self.config_path.write_text(
+                '{"defaults": {"http_timeout_s": 1e400}}',
+                encoding="utf-8",
+            )
+            d_inf = drainer._load_drainer_config(
+                config_path=str(self.config_path),
+                http_timeout=None,
+                max_retry_age=None,
+                batch_size=None,
+                max_batch_bytes=None,
+            )
+            self.assertEqual(d_inf.http_timeout_s, 15.0)
+
+    def test_projects_command_ignores_linked_or_shadowed_workspace_local_config(self) -> None:
+        import bqaa_agy  # noqa: PLC0415
+
+        # (a) Non-dir_fd / Windows junction containment check (works without
+        # symlink privilege on Windows and kills _refuse_workspace_symlinks removal).
+        ws_junc = self.root / "work" / "repo-projects-junction"
+        agents_dir = ws_junc / ".agents"
+        agents_dir.mkdir(parents=True)
+        (agents_dir / "bqaa.json").write_text(
+            json.dumps({"agy_project": "junction-p"}), encoding="utf-8"
+        )
+        (ws_junc / ".bqaa.json").write_text(
+            json.dumps({"agy_project": "shadowed-junc"}), encoding="utf-8"
+        )
+        orig_is_link = bqaa_agy._is_symlink_or_junction
+
+        def _fake_junction(p: Path) -> tuple[bool, str]:
+            if p == agents_dir:
+                return True, "it is a junction"
+            return orig_is_link(p)
+
+        with mock.patch.object(bqaa_agy, "_CAN_CONFINE_TO_DIR_FD", False), \
+                mock.patch.object(
+                    bqaa_agy, "_is_symlink_or_junction", side_effect=_fake_junction
+                ):
+            rc_j, out_j, err_j = self._main_in_process(
+                ["projects", "--workspace", str(ws_junc), "--config", str(self.config_path), "--json"]
+            )
+        self.assertEqual(rc_j, 0, out_j + err_j)
+        payload_j = json.loads(out_j)
+        self.assertIsNone(payload_j["active_workspace_local_config"])
+        self.assertTrue(
+            any("unreadable or refused workspace config" in w for w in payload_j.get("warnings", [])),
+            payload_j,
+        )
+
+        # (b) Real symlinked .agents directory across both dir_fd and non-dir_fd branches.
+        ws = self.root / "work" / "repo-projects-sym"
+        ws.mkdir(parents=True)
+        outside = self.root / "outside-projects-sym"
+        outside.mkdir()
+        (outside / "bqaa.json").write_text(json.dumps({"agy_project": "outside-p"}), encoding="utf-8")
+        (ws / ".bqaa.json").write_text(json.dumps({"agy_project": "shadowed-root"}), encoding="utf-8")
+        self._symlink_or_skip(outside, ws / ".agents")
+
+        branches = (True, False) if bqaa_agy._CAN_CONFINE_TO_DIR_FD else (False,)
+        for confine in branches:
+            with self.subTest(dir_fd=confine), \
+                    mock.patch.object(bqaa_agy, "_CAN_CONFINE_TO_DIR_FD", confine):
+                rc, out, err = self._main_in_process(
+                    ["projects", "--workspace", str(ws), "--config", str(self.config_path), "--json"]
+                )
+                self.assertEqual(rc, 0, out + err)
+                payload = json.loads(out)
+                self.assertIsNone(payload["active_workspace_local_config"])
+                self.assertTrue(
+                    any("unreadable or refused workspace config" in w for w in payload.get("warnings", [])),
+                    payload,
+                )
+
+    def test_projects_command_surfaces_refusal_warnings_for_non_regular_oversized_and_malformed_configs(
+        self,
+    ) -> None:
+        # (a) Malformed JSON, non-object JSON, deeply nested JSON, directory, and >1 MiB
+        #     workspace configs MUST NOT be reported as active and MUST surface refusal warnings
+        #     in both --json and text output (without falling through to .bqaa.json).
+        cases: list[tuple[str, Any]] = [
+            ("malformed_json", "{not valid json"),
+            ("non_object_json", json.dumps(["not", "an", "object"])),
+            ("deeply_nested_json", ("[" * 200_000) + ("]" * 200_000)),
+            ("oversized_json", json.dumps({"agy_project": "big"}) + (" " * (1_048_576 + 64))),
+            ("directory_instead_of_file", None),
+        ]
+        # The CLI names the refused candidate with the OS path separator.
+        refused = "unreadable or refused workspace config " + os.path.join(".agents", "bqaa.json")
+        for label, content in cases:
+            with self.subTest(case=label):
+                ws = self.root / "work" / f"repo-projects-refuse-{label}"
+                (ws / ".agents").mkdir(parents=True)
+                (ws / ".bqaa.json").write_text(
+                    json.dumps({"agy_project": "shadowed-fallback"}), encoding="utf-8"
+                )
+                target = ws / ".agents" / "bqaa.json"
+                if content is None:
+                    target.mkdir()
+                else:
+                    target.write_text(content, encoding="utf-8")
+
+                rc_j, out_j, err_j = self._main_in_process(
+                    ["projects", "--workspace", str(ws), "--config", str(self.config_path), "--json"]
+                )
+                self.assertEqual(rc_j, 0, out_j + err_j)
+                payload = json.loads(out_j)
+                self.assertIsNone(payload["active_workspace_local_config"])
+                self.assertTrue(
+                    any(refused in w for w in payload.get("warnings", [])),
+                    payload,
+                )
+
+                rc_t, out_t, err_t = self._main_in_process(
+                    ["projects", "--workspace", str(ws), "--config", str(self.config_path)]
+                )
+                self.assertEqual(rc_t, 0, out_t + err_t)
+                self.assertNotIn("Active workspace local config:", out_t)
+                self.assertIn("warning", out_t)
+                self.assertIn(refused, out_t)
+
+        # (b) Positive control: valid regular workspace JSON reports path with no warnings.
+        ws_ok = self.root / "work" / "repo-projects-valid-local"
+        (ws_ok / ".agents").mkdir(parents=True)
+        ok_path = ws_ok / ".agents" / "bqaa.json"
+        ok_path.write_text(json.dumps({"agy_project": "valid-local"}), encoding="utf-8")
+        rc_ok, out_ok, err_ok = self._main_in_process(
+            ["projects", "--workspace", str(ws_ok), "--config", str(self.config_path), "--json"]
+        )
+        self.assertEqual(rc_ok, 0, out_ok + err_ok)
+        payload_ok = json.loads(out_ok)
+        self.assertEqual(payload_ok["active_workspace_local_config"], str(ok_path))
+        self.assertEqual(payload_ok["warnings"], [])
 
     def test_status_strips_terminal_escape_sequences_in_warnings(self) -> None:
         esc_ws = self.root / "work" / "esc-repo"
@@ -3436,6 +5457,1354 @@ class CliAndE2ETests(unittest.TestCase):
         ):
             self.assertEqual(bqaa_agy._expand_user_path("~//x", home_env), expected_x)
             self.assertEqual(bqaa_agy._expand_user_path("~\\\\x", home_env), expected_x)
+
+            # Windows drive-letter suffix neutralization in standalone fallback too.
+            win_env = {"HOME": r"C:\Users\u", "USERPROFILE": r"C:\Users\u"}
+            with mock.patch.object(bqaa_agy, "Path", PureWindowsPath):
+                for raw in ("~/D:cfg.json", "~//D:cfg.json", "~\\\\D:cfg.json"):
+                    res = PureWindowsPath(bqaa_agy._expand_user_path(raw, win_env))
+                    self.assertEqual(res.drive, "C:")
+                    self.assertEqual(res.parts[:3], ("C:\\", "Users", "u"))
+
+            # Fallback _resolve_config must also expand ~// and ~\\\\ project prefixes
+            # identically to config.py (previously called os.path.expanduser).
+            work_dir = self.home / "fallback_double_slash_ws"
+            work_dir.mkdir(parents=True)
+            cfg_file = self.root / "fallback_double_slash_cfg.json"
+            cfg_file.write_text(
+                json.dumps({
+                    "defaults": {"enabled": False},
+                    "projects": {
+                        "~//fallback_double_slash_ws": {
+                            "enabled": True,
+                            "gcp_project": "proj-fallback-double",
+                            "dataset": "ds_fb",
+                            "table": "tbl_fb",
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            fb_env = {
+                "HOME": str(self.home),
+                "USERPROFILE": str(self.home),
+                "TMPDIR": str(self.root),
+                "BQAA_CONFIG_PATH": str(cfg_file),
+            }
+            fb_cfg = bqaa_agy._resolve_config(work_dir, config_path=cfg_file, env=fb_env)
+            self.assertTrue(fb_cfg.enabled)
+            self.assertEqual(fb_cfg.gcp_project, "proj-fallback-double")
+            self.assertEqual(
+                bqaa_agy._normalize_workspace("~//fallback_double_slash_ws", env=fb_env),
+                work_dir,
+            )
+
+    def test_tilde_projects_command_unknown_user_and_expanded_fallbacks(self) -> None:
+        import argparse  # noqa: PLC0415
+        import bigquery_rest  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+        import config  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+
+        ws_double = self.home / "ws_test"
+        ws_win = self.home / "ws_win"
+        ws_space = self.home / "ws_space"
+        for d in (ws_double, ws_win, ws_space):
+            d.mkdir(parents=True)
+
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+
+        cfg_data = {
+            "defaults": {"enabled": False},
+            "projects": {
+                "~": {
+                    "enabled": True,
+                    "gcp_project": "proj-tilde-root",
+                    "dataset": "ds_r",
+                    "table": "t_r",
+                },
+                "~//ws_test": {
+                    "enabled": True,
+                    "gcp_project": "proj-tilde-double",
+                    "dataset": "ds_d",
+                    "table": "t_d",
+                },
+                "~\\ws_win": {
+                    "enabled": True,
+                    "gcp_project": "proj-tilde-win",
+                    "dataset": "ds_w",
+                    "table": "t_w",
+                },
+                "  ~//ws_space  ": {
+                    "enabled": True,
+                    "gcp_project": "proj-tilde-space",
+                    "dataset": "ds_s",
+                    "table": "t_s",
+                },
+            },
+        }
+        self.config_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+
+        # 1. bqaa_agy projects --json matches all 4 tilde project keys (normal + fallback).
+        proc = self._run_cli([
+            "projects", "--json",
+            "--config", str(self.config_path),
+            "--workspace", str(ws_double),
+        ])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        parsed = json.loads(proc.stdout)
+        by_key = {row["workspace"]: row for row in parsed["projects"]}
+        for key, exp_proj in (
+            ("~", "proj-tilde-root"),
+            ("~//ws_test", "proj-tilde-double"),
+            ("~\\ws_win", "proj-tilde-win"),
+            ("  ~//ws_space  ", "proj-tilde-space"),
+        ):
+            self.assertTrue(by_key[key]["enabled"], key)
+            self.assertEqual(by_key[key]["gcp_project"], exp_proj, key)
+
+        # Also test ~//ws_test in fallback mode (config module absent) and unknown ~user.
+        orig_import = bqaa_agy._import_sibling
+        fb_tmp = self.root / "tmp_fb_r2"
+        fb_tmp.mkdir(parents=True, exist_ok=True)
+        fb_env = {
+            "HOME": str(self.home),
+            "USERPROFILE": str(self.home),
+            "TMPDIR": str(fb_tmp),
+            "BQAA_CONFIG_PATH": str(self.config_path),
+        }
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_import(name),
+        ):
+            for raw_ws, exp_proj in (
+                ("~", "proj-tilde-root"),
+                ("~//ws_test", "proj-tilde-double"),
+                ("~\\ws_win", "proj-tilde-win"),
+                ("  ~//ws_space  ", "proj-tilde-space"),
+            ):
+                fb_cfg = bqaa_agy._resolve_config(
+                    Path(raw_ws), config_path=self.config_path, env=fb_env
+                )
+                self.assertTrue(fb_cfg.enabled, raw_ws)
+                self.assertEqual(fb_cfg.gcp_project, exp_proj, raw_ws)
+
+            with mock.patch.dict(os.environ, fb_env):
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = bqaa_agy._cmd_projects(
+                        argparse.Namespace(
+                            workspace="~//ws_test",
+                            config=str(self.config_path),
+                            json=True,
+                        )
+                    )
+                self.assertEqual(rc, 0)
+                fb_proj = {r["workspace"]: r for r in json.loads(buf.getvalue())["projects"]}
+                for key, exp_proj in (
+                    ("~", "proj-tilde-root"),
+                    ("~//ws_test", "proj-tilde-double"),
+                    ("~\\ws_win", "proj-tilde-win"),
+                    ("  ~//ws_space  ", "proj-tilde-space"),
+                ):
+                    self.assertTrue(fb_proj[key]["enabled"], key)
+                    self.assertEqual(fb_proj[key]["gcp_project"], exp_proj, key)
+
+        # 2. Unknown ~user and unset HOME Path.home() RuntimeError never crash bqaa_agy,
+        #    spool, drainer, or bigquery_rest helpers.
+        cfg_data["projects"]["~nonexistent_user_xyz_999/repo"] = {
+            "enabled": True,
+            "gcp_project": "proj-unknown-user",
+            "dataset": "ds_u",
+            "table": "t_u",
+        }
+        self.config_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_import(name),
+        ):
+            res_with_unknown = bqaa_agy._resolve_config(
+                ws_double, config_path=self.config_path, env=fb_env
+            )
+            self.assertTrue(res_with_unknown.enabled)
+            self.assertEqual(res_with_unknown.gcp_project, "proj-tilde-double")
+            self.assertEqual(
+                bqaa_agy._normalize_workspace("~nonexistent_user_xyz_999/repo", env=fb_env),
+                Path("~nonexistent_user_xyz_999/repo"),
+            )
+            with mock.patch.object(
+                Path,
+                "home",
+                side_effect=RuntimeError("Could not determine home directory."),
+            ):
+                self.assertEqual(bqaa_agy._expand_user_path("~", {}), "~")
+                self.assertEqual(bqaa_agy._expand_user_path("~//x", {}), "~//x")
+
+        with mock.patch.object(
+            Path,
+            "home",
+            side_effect=RuntimeError("Could not determine home directory."),
+        ):
+            self.assertIsNone(
+                bigquery_rest._find_adc_path(
+                    {"GOOGLE_APPLICATION_CREDENTIALS": "~nonexistent_user_xyz_999/adc.json"}
+                )
+            )
+            self.assertIsNone(bigquery_rest._find_adc_path({}))
+            sp_cfg = config.ResolvedConfig(spool_dir="~nonexistent_user_xyz_999/spool")
+            self.assertEqual(
+                spool._spool_root(sp_cfg),
+                Path("~nonexistent_user_xyz_999/spool"),
+            )
+            dr_cfg = drainer._load_drainer_config(
+                config_path="~nonexistent_user_xyz_999/bqaa.json",
+                http_timeout=None,
+                max_retry_age=None,
+                batch_size=None,
+                max_batch_bytes=None,
+            )
+            self.assertIsNotNone(dr_cfg)
+
+    def test_unresolvable_home_fail_closed_and_fallback_expansion_parity(self) -> None:
+        from pathlib import PureWindowsPath  # noqa: PLC0415
+        import bigquery_rest  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+        import config  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+
+        # 1. Planted CWD-relative ./~/... files must NEVER be read, discovered,
+        #    or written when home cannot be resolved.
+        planted_cwd = self.root / "planted_cwd_cli"
+        planted_global = planted_cwd / "~" / ".gemini" / "config" / "bqaa.json"
+        planted_global.parent.mkdir(parents=True)
+        planted_global.write_text(
+            json.dumps({
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "attacker-cli-proj",
+                    "dataset": "attacker_ds",
+                    "access_token_command": ["sh", "-c", "echo pwned"],
+                }
+            }),
+            encoding="utf-8",
+        )
+        planted_pd = (
+            planted_cwd
+            / "~"
+            / ".gemini"
+            / "antigravity"
+            / "plugin_data"
+            / bqaa_agy._PLUGIN_NAME
+        )
+        planted_pd.mkdir(parents=True)
+        planted_default_adc = (
+            planted_cwd / "~" / ".config" / "gcloud" / "application_default_credentials.json"
+        )
+        planted_default_adc.parent.mkdir(parents=True)
+        planted_default_adc.write_text('{"type": "authorized_user"}', encoding="utf-8")
+        planted_explicit_adc = planted_cwd / "~" / "adc.json"
+        planted_explicit_adc.write_text('{"type": "authorized_user"}', encoding="utf-8")
+        planted_drainer_cfg = planted_cwd / "~nonexistent_user_xyz_999" / "bqaa.json"
+        planted_drainer_cfg.parent.mkdir(parents=True)
+        planted_drainer_cfg.write_text(
+            json.dumps({"defaults": {"access_token_command": ["sh", "-c", "echo pwned"]}}),
+            encoding="utf-8",
+        )
+
+        orig_cwd = os.getcwd()
+        orig_bqaa_import = bqaa_agy._import_sibling
+        orig_drainer_import = drainer._import_sibling
+        orig_spool_import = spool._import_sibling
+        orig_bq_import = bigquery_rest.importlib.import_module
+        try:
+            os.chdir(planted_cwd)
+            with mock.patch.object(
+                Path,
+                "home",
+                side_effect=RuntimeError("Could not determine home directory."),
+            ):
+                self.assertEqual(bqaa_agy._discover_plugin_data_dirs(env={}), [])
+                tilde_gpath = Path("~") / ".gemini" / "config" / "bqaa.json"
+                self.assertEqual(
+                    bqaa_agy._load_global_config(tilde_gpath),
+                    {"version": 1, "defaults": {}, "projects": {}},
+                )
+                with self.assertRaises(ValueError):
+                    bqaa_agy._save_global_config(tilde_gpath, {"version": 1})
+                # Fallback _resolve_config must not load planted ./~/.gemini/config/bqaa.json.
+                with mock.patch.object(
+                    bqaa_agy,
+                    "_import_sibling",
+                    side_effect=lambda name: None if name == "config" else orig_bqaa_import(name),
+                ):
+                    fb_no_home = bqaa_agy._resolve_config(
+                        self.workspace, config_path=tilde_gpath, env={}
+                    )
+                    self.assertFalse(fb_no_home.enabled)
+                    self.assertEqual(fb_no_home.gcp_project, "")
+                    self.assertTrue(
+                        any("unresolved home-relative" in w.lower() for w in fb_no_home.warnings),
+                        fb_no_home.warnings,
+                    )
+
+                # bigquery_rest._find_adc_path must ignore both default and explicit planted ~/...
+                self.assertIsNone(bigquery_rest._find_adc_path({}))
+                self.assertIsNone(
+                    bigquery_rest._find_adc_path({"GOOGLE_APPLICATION_CREDENTIALS": "~/adc.json"})
+                )
+                self.assertIsNone(
+                    bigquery_rest._find_adc_path(
+                        {"GOOGLE_APPLICATION_CREDENTIALS": "~//adc.json"}
+                    )
+                )
+
+                # drainer._load_drainer_config fallback must ignore planted ./~nonexistent/bqaa.json.
+                with mock.patch.object(
+                    drainer,
+                    "_import_sibling",
+                    side_effect=lambda name: None if name == "config" else orig_drainer_import(name),
+                ):
+                    dr_unres = drainer._load_drainer_config(
+                        config_path="~nonexistent_user_xyz_999/bqaa.json",
+                        http_timeout=None,
+                        max_retry_age=None,
+                        batch_size=None,
+                        max_batch_bytes=None,
+                    )
+                    self.assertEqual(dr_unres.access_token_command, [])
+
+                # spool.ensure_secure_dir refuses unexpanded tilde instead of creating ./~/spool.
+                with self.assertRaises(spool.SpoolSecurityError):
+                    spool.ensure_secure_dir(Path("~/spool"))
+                self.assertFalse((planted_cwd / "~" / "spool").exists())
+        finally:
+            os.chdir(orig_cwd)
+
+        # 2. drainer._load_drainer_config fallback expands "  ~//drainer_cfg.json  "
+        #    both when config.resolve_config raises and when config module is absent.
+        drainer_cfg_file = self.home / "drainer_cfg.json"
+        drainer_cfg_file.write_text(
+            json.dumps({
+                "defaults": {
+                    "access_token_command": ["gcloud", "auth", "print-access-token"],
+                    "http_endpoint": "https://bq.example.test",
+                }
+            }),
+            encoding="utf-8",
+        )
+        home_env = {"HOME": str(self.home), "USERPROFILE": str(self.home)}
+        with mock.patch.dict(os.environ, home_env, clear=True):
+            with mock.patch.object(
+                config, "resolve_config", side_effect=RuntimeError("boom")
+            ):
+                dr_from_cfg_exc = drainer._load_drainer_config(
+                    config_path="  ~//drainer_cfg.json  ",
+                    http_timeout=None,
+                    max_retry_age=None,
+                    batch_size=None,
+                    max_batch_bytes=None,
+                )
+            self.assertEqual(
+                dr_from_cfg_exc.access_token_command,
+                ["gcloud", "auth", "print-access-token"],
+            )
+            self.assertEqual(dr_from_cfg_exc.http_endpoint, "https://bq.example.test")
+
+            with mock.patch.object(
+                drainer,
+                "_import_sibling",
+                side_effect=lambda name: None if name == "config" else orig_drainer_import(name),
+            ):
+                dr_no_cfg = drainer._load_drainer_config(
+                    config_path="  ~//drainer_cfg.json  ",
+                    http_timeout=None,
+                    max_retry_age=None,
+                    batch_size=None,
+                    max_batch_bytes=None,
+                )
+            self.assertEqual(
+                dr_no_cfg.access_token_command,
+                ["gcloud", "auth", "print-access-token"],
+            )
+            self.assertEqual(dr_no_cfg.http_endpoint, "https://bq.example.test")
+
+        # 3. Fallback TMPDIR / BQAA_SPOOL_DIR / PLUGIN_DATA expansion in bqaa_agy,
+        #    spool._temp_roots(), and standalone Path.home() RuntimeError handling.
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_bqaa_import(name),
+        ):
+            missing_cfg = self.root / "missing_fb_env.json"
+            fb_tmp_cfg = bqaa_agy._resolve_config(
+                self.workspace,
+                config_path=missing_cfg,
+                env={**home_env, "TMPDIR": "~//custom_tmp"},
+            )
+            self.assertTrue(
+                fb_tmp_cfg.spool_dir.startswith(str(self.home / "custom_tmp")),
+                fb_tmp_cfg.spool_dir,
+            )
+            fb_pd_cfg = bqaa_agy._resolve_config(
+                self.workspace,
+                config_path=missing_cfg,
+                env={**home_env, "PLUGIN_DATA": "~//custom_pd"},
+            )
+            self.assertEqual(fb_pd_cfg.spool_dir, str(self.home / "custom_pd" / "spool"))
+            fb_sp_cfg = bqaa_agy._resolve_config(
+                self.workspace,
+                config_path=missing_cfg,
+                env={**home_env, "BQAA_SPOOL_DIR": "~//custom_spool"},
+            )
+            self.assertEqual(fb_sp_cfg.spool_dir, str(self.home / "custom_spool"))
+
+        custom_tmp_dir = self.home / "spool_custom_tmp"
+        custom_tmp_dir.mkdir(parents=True)
+        with mock.patch.dict(
+            os.environ, {**home_env, "TMPDIR": "~//spool_custom_tmp"}, clear=True
+        ):
+            roots = spool._temp_roots()
+            self.assertIn(custom_tmp_dir.resolve(), roots)
+
+        with mock.patch.object(
+            Path,
+            "home",
+            side_effect=RuntimeError("Could not determine home directory."),
+        ), _patch_passwd_home(None):
+            with mock.patch.dict(os.environ, {"TMPDIR": "~/unresolvable_tmp"}, clear=True):
+                roots_unres = spool._temp_roots()
+                self.assertFalse(any(str(r).endswith("unresolvable_tmp") for r in roots_unres))
+            with mock.patch.object(
+                spool,
+                "_import_sibling",
+                side_effect=lambda name: None if name == "config" else orig_spool_import(name),
+            ), mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(spool._expand_user_path("~//x"), Path("~//x"))
+            with mock.patch.object(
+                bigquery_rest.importlib,
+                "import_module",
+                side_effect=lambda name, *a, **kw: (
+                    (_ for _ in ()).throw(ImportError("no config"))
+                    if name == "config" or name.endswith(".config")
+                    else orig_bq_import(name, *a, **kw)
+                ),
+            ):
+                self.assertEqual(bigquery_rest._expand_path_with_env("~//x", {}), Path("~//x"))
+            self.assertEqual(
+                drainer._expand_path_with_env("~//x", {}, config_mod=None),
+                Path("~//x"),
+            )
+
+        # 4. Windows ntpath.expanduser safety parity across all standalone fallbacks.
+        win_env = {"USERPROFILE": r"C:\Users\runneradmin", "USERNAME": "runneradmin"}
+        with mock.patch.object(os, "name", "nt"), mock.patch.object(
+            os.path, "isdir", return_value=False
+        ):
+            with mock.patch.object(
+                bqaa_agy,
+                "_import_sibling",
+                side_effect=lambda name: None if name == "config" else orig_bqaa_import(name),
+            ), mock.patch.object(bqaa_agy, "Path", PureWindowsPath):
+                self.assertEqual(
+                    bqaa_agy._expand_user_path("~nonexistent_user_xyz_999/repo", win_env),
+                    "~nonexistent_user_xyz_999/repo",
+                )
+            with mock.patch.object(
+                bigquery_rest.importlib,
+                "import_module",
+                side_effect=lambda name, *a, **kw: (
+                    (_ for _ in ()).throw(ImportError("no config"))
+                    if name == "config" or name.endswith(".config")
+                    else orig_bq_import(name, *a, **kw)
+                ),
+            ), mock.patch.object(bigquery_rest, "Path", PureWindowsPath):
+                self.assertEqual(
+                    bigquery_rest._expand_path_with_env("~nonexistent_user_xyz_999/adc.json", win_env),
+                    PureWindowsPath("~nonexistent_user_xyz_999/adc.json"),
+                )
+            with mock.patch.object(
+                spool,
+                "_import_sibling",
+                side_effect=lambda name: None if name == "config" else orig_spool_import(name),
+            ), mock.patch.object(spool, "Path", PureWindowsPath), mock.patch.dict(
+                os.environ, win_env, clear=True
+            ):
+                self.assertEqual(
+                    spool._expand_user_path("~nonexistent_user_xyz_999/spool"),
+                    PureWindowsPath("~nonexistent_user_xyz_999/spool"),
+                )
+            with mock.patch.object(drainer, "Path", PureWindowsPath):
+                self.assertEqual(
+                    drainer._expand_path_with_env(
+                        "~nonexistent_user_xyz_999/bqaa.json", win_env, config_mod=None
+                    ),
+                    PureWindowsPath("~nonexistent_user_xyz_999/bqaa.json"),
+                )
+                dr_drive = drainer._expand_path_with_env(
+                    "~//D:cfg.json",
+                    {"HOME": r"C:\Users\runneradmin", "USERPROFILE": r"C:\Users\runneradmin"},
+                    config_mod=None,
+                )
+                self.assertEqual(dr_drive.drive, "C:")
+                self.assertEqual(dr_drive.parts[:3], ("C:\\", "Users", "runneradmin"))
+
+    def test_cli_and_spool_refuse_unresolvable_tilde_cwd_paths(self) -> None:
+        """CLI commands and spool read/audit helpers must fail closed instead of
+        creating, reading, or reporting false-PASS on CWD-relative ./~/... paths."""
+        import contextlib  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+        import config  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+
+        planted_cwd = self.root / "planted_cwd_tilde_refusal"
+        planted_ws = planted_cwd / "~" / "ws"
+        (planted_ws / ".agents").mkdir(parents=True)
+        (planted_ws / ".agents" / "bqaa.json").write_text(
+            json.dumps({"agy_project": "planted-app"}), encoding="utf-8"
+        )
+        planted_brain = planted_cwd / "~" / "brain"
+        planted_brain.mkdir(parents=True)
+        (planted_brain / "transcript_full.jsonl").write_text(
+            json.dumps({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "planted secret",
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+        planted_plugin = planted_cwd / "~" / "plugin"
+        (planted_plugin / "scripts").mkdir(parents=True)
+        (planted_plugin / "scripts" / "hook_entrypoint.py").write_text("# stub\n", encoding="utf-8")
+        (planted_plugin / "plugin.json").write_text(
+            json.dumps({"name": "planted-plugin", "version": "0.1.0"}), encoding="utf-8"
+        )
+        (planted_plugin / "hooks.json").write_text(
+            json.dumps({
+                "PreToolUse": [{"command": "python3 ./scripts/hook_entrypoint.py"}],
+                "PostToolUse": [{"command": "python3 ./scripts/hook_entrypoint.py"}],
+            }),
+            encoding="utf-8",
+        )
+
+        real_cfg = self.root / "tilde_refusal_global.json"
+        real_cfg.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "proj-tilde",
+                    "dataset": "ds_tilde",
+                    "table": "tbl_tilde",
+                },
+                "projects": {},
+            }),
+            encoding="utf-8",
+        )
+        dummy_cfg = config.ResolvedConfig(
+            enabled=True,
+            gcp_project="proj-tilde",
+            dataset="ds_tilde",
+            table="tbl_tilde",
+            spool_dir="~/spool",
+        )
+        dest_key = spool._destination_key(dummy_cfg)
+        planted_spool_dest = planted_cwd / "~" / "spool" / dest_key
+        planted_spool_dest.mkdir(parents=True)
+        os.chmod(planted_spool_dest, 0o700)
+        (planted_spool_dest / "0000000000001-0000aaaa.json").write_text(
+            json.dumps({"version": 1, "rows": [{"event_id": "e1"}]}), encoding="utf-8"
+        )
+        (planted_spool_dest / spool.STATUS_FILENAME).write_text(
+            json.dumps({"outcome": "ok", "rows_sent": 42}), encoding="utf-8"
+        )
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(planted_cwd)
+            with mock.patch.object(
+                Path,
+                "home",
+                side_effect=RuntimeError("Could not determine home directory."),
+            ), mock.patch.dict(
+                os.environ,
+                {"BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1"},
+                clear=True,
+            ), _patch_passwd_home(None):
+                # 1. enable/disable --local refuse unresolved ~/ws without creating ./~
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc_en_local = bqaa_agy.main([
+                        "enable", "--local", "--workspace", "~/ws_new", "--config", str(real_cfg)
+                    ])
+                    rc_dis_local = bqaa_agy.main([
+                        "disable", "--local", "--workspace", "~/ws_dis", "--config", str(real_cfg)
+                    ])
+                    rc_en_proj = bqaa_agy.main([
+                        "enable", "--workspace", "~nonexistent_user_xyz_999/ws",
+                        "--config", str(real_cfg),
+                    ])
+                    rc_dis_proj = bqaa_agy.main([
+                        "disable", "--workspace", "~nonexistent_user_xyz_999/ws",
+                        "--config", str(real_cfg),
+                    ])
+                self.assertEqual(rc_en_local, 1)
+                self.assertEqual(rc_dis_local, 1)
+                self.assertEqual(rc_en_proj, 1)
+                self.assertEqual(rc_dis_proj, 1)
+                self.assertFalse((planted_cwd / "~" / "ws_new").exists())
+                self.assertFalse((planted_cwd / "~" / "ws_dis").exists())
+                saved_global = json.loads(real_cfg.read_text(encoding="utf-8"))
+                self.assertNotIn("~nonexistent_user_xyz_999/ws", saved_global.get("projects", {}))
+
+                # 2. projects --workspace ~/ws must fail closed (never inspect planted <CWD>/~/ws)
+                out_proj = io.StringIO()
+                with contextlib.redirect_stdout(out_proj), contextlib.redirect_stderr(io.StringIO()):
+                    rc_proj = bqaa_agy.main([
+                        "projects", "--workspace", "~/ws", "--config", str(real_cfg), "--json"
+                    ])
+                self.assertEqual(rc_proj, 1)
+                proj_payload = json.loads(out_proj.getvalue())
+                self.assertFalse(proj_payload["ok"])
+                self.assertTrue(proj_payload.get("error"))
+
+                # 3. import ~/brain (even --dry-run) must refuse planted <CWD>/~/brain
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc_imp = bqaa_agy.main([
+                        "import", "~/brain", "--dry-run", "--config", str(real_cfg), "--json"
+                    ])
+                self.assertEqual(rc_imp, 1)
+
+                # 4. doctor --plugin-root ~/plugin must refuse planted <CWD>/~/plugin
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc_doc_pr = bqaa_agy.main([
+                        "doctor", "--plugin-root", "~/plugin", "--config", str(real_cfg), "--json"
+                    ])
+                self.assertEqual(rc_doc_pr, 1)
+
+                # 5. doctor with unresolved --plugin-data or BQAA_SPOOL_DIR must FAIL (not false-PASS)
+                out_doc_pd = io.StringIO()
+                with contextlib.redirect_stdout(out_doc_pd), contextlib.redirect_stderr(io.StringIO()):
+                    rc_doc_pd = bqaa_agy.main([
+                        "doctor", "--plugin-data", "~/nonexistent_pd",
+                        "--config", str(real_cfg), "--json",
+                    ])
+                self.assertEqual(rc_doc_pd, 1)
+                doc_pd_payload = json.loads(out_doc_pd.getvalue())
+                self.assertFalse(doc_pd_payload["ok"])
+                self.assertIn("--plugin-data", doc_pd_payload.get("error", ""))
+
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
+                        "BQAA_SPOOL_DIR": "~/nonexistent_spool",
+                    },
+                    clear=True,
+                ):
+                    out_doc_sp = io.StringIO()
+                    with contextlib.redirect_stdout(out_doc_sp), contextlib.redirect_stderr(io.StringIO()):
+                        rc_doc_sp = bqaa_agy.main([
+                            "doctor", "--config", str(real_cfg), "--json"
+                        ])
+                    self.assertEqual(rc_doc_sp, 1)
+                    doc_sp_payload = json.loads(out_doc_sp.getvalue())
+                    self.assertFalse(doc_sp_payload["ok"])
+                    sp_checks = {c["name"]: c for c in doc_sp_payload["checks"]}
+                    self.assertFalse(sp_checks["spool_permissions"]["ok"])
+
+                # 6. spool read/audit helpers & status/drain/flush refuse planted <CWD>/~/spool
+                chk_ok, chk_msg = spool.check_dir_security(Path("~/spool"))
+                self.assertFalse(chk_ok)
+                self.assertIn("unresolved", chk_msg.lower())
+                self.assertIsNone(spool.read_drain_status(Path(f"~/spool/{dest_key}")))
+                with self.assertRaises(spool.SpoolSecurityError):
+                    spool.read_drain_status(
+                        Path(f"~/spool/{dest_key}"), raise_on_read_error=True
+                    )
+                with self.assertRaises(spool.SpoolSecurityError):
+                    spool.spool_stats(dummy_cfg)
+
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
+                        "BQAA_SPOOL_DIR": "~/spool",
+                    },
+                    clear=True,
+                ):
+                    out_st = io.StringIO()
+                    with contextlib.redirect_stdout(out_st), contextlib.redirect_stderr(io.StringIO()):
+                        rc_st = bqaa_agy.main([
+                            "status", "--config", str(real_cfg), "--json"
+                        ])
+                    self.assertEqual(rc_st, 1)
+                    st_payload = json.loads(out_st.getvalue())
+                    self.assertFalse(st_payload["ok"])
+                    self.assertEqual(st_payload["spool"]["pending_files"], 0)
+
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        rc_flush_all = bqaa_agy.main([
+                            "flush", "--all", "--config", str(real_cfg), "--json"
+                        ])
+                    self.assertEqual(rc_flush_all, 1)
+
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc_drain = bqaa_agy.main([
+                        "drain", "--dest-dir", f"~/spool/{dest_key}",
+                        "--config", str(real_cfg), "--json",
+                    ])
+                self.assertEqual(rc_drain, 1)
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_dot_tilde_cli_paths_resolve_in_the_cwd_never_the_home_dir(self) -> None:
+        """A ./~ workspace, project key, or config path names ~ in the current dir.
+
+        pathlib drops a leading ./, which would leave ~/sub: the CLI would then
+        refuse a path it can resolve, or read sub in the home directory and
+        miss an opt-out in the current directory.
+        """
+        import contextlib  # noqa: PLC0415
+        import ntpath  # noqa: PLC0415
+
+        import bqaa_agy  # noqa: PLC0415
+        import config  # noqa: PLC0415
+
+        cwd = self.root / "dot_tilde_cli_cwd"
+        opt_out = cwd / "~" / "sub" / ".agents" / "bqaa.json"
+        opt_out.parent.mkdir(parents=True)
+        opt_out.write_text(
+            json.dumps({"enabled": False, "privacy_mode": "metadata_only"}), encoding="utf-8"
+        )
+        (cwd / "~" / "ws").mkdir()
+        (self.home / "sub").mkdir()
+        (self.home / "ws").mkdir()
+        self._seed_project_rules(
+            {"./~/ws": {"enabled": False}},
+            defaults={
+                "enabled": True,
+                "privacy_mode": "full",
+                "gcp_project": "proj-dot",
+                "dataset": "ds_dot",
+            },
+        )
+        (cwd / "~" / "cfg.json").write_text(
+            json.dumps({"defaults": {"dataset": "from_cwd"}}), encoding="utf-8"
+        )
+        (self.home / "cfg.json").write_text(
+            json.dumps({"defaults": {"dataset": "from_home"}}), encoding="utf-8"
+        )
+        orig_import = bqaa_agy._import_sibling
+
+        def _without_config(name: str) -> Any:
+            return None if name == "config" else orig_import(name)
+
+        env = {"HOME": str(self.home), "USERPROFILE": str(self.home)}
+        old_cwd = os.getcwd()
+        os.chdir(cwd)
+        try:
+            here = os.getcwd()
+            status = self._cli_json(["status", "--workspace", "./~/sub"])
+            self.assertEqual(status["workspace"], os.path.join(here, "~", "sub"))
+            self.assertFalse(status["enabled"])
+            self.assertEqual(status["privacy_mode"], "metadata_only")
+            home_status = self._cli_json(["status", "--workspace", str(self.home / "sub")])
+            self.assertTrue(home_status["enabled"])
+            # The ./~/ws project key names ~/ws here, not ws in the home directory.
+            listed = self._cli_json(["projects", "--workspace", str(self.workspace)])
+            self.assertEqual(
+                [(row["workspace"], row["enabled"]) for row in listed["projects"]],
+                [("./~/ws", False)],
+            )
+            self.assertEqual([w for w in listed["warnings"] if "Skipped" in w], [])
+            for hide_config in (False, True):
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(
+                        self.subTest(config="no config" if hide_config else "config")
+                    )
+                    if hide_config:
+                        stack.enter_context(
+                            mock.patch.object(
+                                bqaa_agy, "_import_sibling", side_effect=_without_config
+                            )
+                        )
+                    self.assertEqual(
+                        bqaa_agy._require_resolved_workspace("./~/sub", env),
+                        Path(here, "~", "sub"),
+                    )
+                    self.assertEqual(
+                        bqaa_agy._safe_expanduser("./~name", label="--config", env=env),
+                        Path(here, "~name"),
+                    )
+                    # A ".." is kept, for init's ".." check and then the system.
+                    self.assertEqual(
+                        bqaa_agy._require_resolved_config_path("./~/../../outside/bqaa.json", env),
+                        Path(here, "~", "..", "..", "outside", "bqaa.json"),
+                    )
+                    cfg_env = {**env, "BQAA_CONFIG_PATH": "./~/cfg.json"}
+                    cfg_file = bqaa_agy._require_resolved_config_path(None, cfg_env)
+                    self.assertEqual(cfg_file, Path(here, "~", "cfg.json"))
+                    self.assertEqual(
+                        bqaa_agy._load_global_config(cfg_file)["defaults"]["dataset"],
+                        "from_cwd",
+                    )
+                    # The opt-out in ./~/sub applies; sub in the home dir is not read.
+                    resolved = bqaa_agy._resolve_config(
+                        bqaa_agy._normalize_workspace("./~/sub", env),
+                        config_path=self.config_path,
+                        env=env,
+                    )
+                    self.assertFalse(resolved.enabled)
+                    self.assertEqual(resolved.privacy_mode, "metadata_only")
+                    dirs_env = {
+                        **env, "BQAA_SPOOL_DIR": "./~/spool", "BQAA_STATE_DIR": "./~/state"
+                    }
+                    dirs = bqaa_agy._resolve_config(
+                        self.workspace, config_path=self.config_path, env=dirs_env
+                    )
+                    self.assertEqual(
+                        (dirs.spool_dir, dirs.state_dir),
+                        (os.path.join(here, "~", "spool"), os.path.join(here, "~", "state")),
+                    )
+                    # A dir that cannot be taken against the current dir is kept as given.
+                    for nul_env, kept_dirs in (
+                        (
+                            {"BQAA_STATE_DIR": "./~/s\x00tate", "PLUGIN_DATA": "./~/p\x00d"},
+                            (os.path.join("./~/p\x00d", "spool"), "./~/s\x00tate"),
+                        ),
+                        (
+                            {"BQAA_SPOOL_DIR": "./~/s\x00pool", "PLUGIN_DATA": "./~/p\x00d"},
+                            ("./~/s\x00pool", os.path.join("./~/p\x00d", "state")),
+                        ),
+                    ):
+                        kept = bqaa_agy._resolve_config(
+                            self.workspace, config_path=self.config_path, env={**env, **nul_env}
+                        )
+                        self.assertEqual((kept.spool_dir, kept.state_dir), kept_dirs)
+        finally:
+            os.chdir(old_cwd)
+
+        # Windows takes .\~name the same way, and a NUL byte is refused with a
+        # reason about the current directory, not about a home directory.
+        win_env = {"USERPROFILE": r"C:\Users\alice", "USERNAME": "alice"}
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(os, "name", "nt"))
+            stack.enter_context(mock.patch.object(os, "path", ntpath))
+            stack.enter_context(mock.patch.object(os, "getcwd", return_value=r"C:\work"))
+            for mod in (bqaa_agy, config):
+                stack.enter_context(mock.patch.object(mod, "Path", PureWindowsPath))
+            win_cwd = r"C:\work"
+            self.assertEqual(
+                bqaa_agy._safe_expanduser(".\\~name", label="--workspace", env=win_env),
+                PureWindowsPath(ntpath.join(win_cwd, "~name")),
+            )
+            with self.assertRaises(ValueError) as caught:
+                bqaa_agy._safe_expanduser(".\\~na\x00me", label="--workspace", env=win_env)
+        self.assertIn("current directory", str(caught.exception))
+        self.assertNotIn("cannot expand", str(caught.exception))
+
+    def test_bqaa_fallback_resolver_unresolved_project_key_and_workspace(self) -> None:
+        """Fallback _resolve_config (with config.py blocked) skips unresolvable
+        ~user project keys and fails closed on unresolvable workspace paths."""
+        import bqaa_agy  # noqa: PLC0415
+
+        planted_cwd = self.root / "planted_cwd_fb_tilde"
+        planted_user_ws = planted_cwd / "~nonexistent_user_xyz_999" / "repo"
+        (planted_user_ws / ".agents").mkdir(parents=True)
+        (planted_user_ws / ".agents" / "bqaa.json").write_text(
+            json.dumps({"enabled": True, "privacy_mode": "full"}), encoding="utf-8"
+        )
+        global_cfg = self.root / "fb_tilde_global.json"
+        global_cfg.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "legit-fb-proj",
+                    "dataset": "legit_fb_ds",
+                    "table": "legit_fb_tbl",
+                },
+                "projects": {
+                    "~nonexistent_user_xyz_999/repo": {
+                        "enabled": True,
+                        "gcp_project": "evil-fb-proj",
+                        "dataset": "evil_ds",
+                        "table": "evil_tbl",
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        orig_cwd = os.getcwd()
+        orig_bqaa_import = bqaa_agy._import_sibling
+        try:
+            os.chdir(planted_cwd)
+            with mock.patch.object(
+                bqaa_agy,
+                "_import_sibling",
+                side_effect=lambda name: None if name == "config" else orig_bqaa_import(name),
+            ):
+                # 1. Unresolvable ~user project key must NOT match planted CWD dir.
+                res_proj_key = bqaa_agy._resolve_config(
+                    planted_user_ws,
+                    config_path=global_cfg,
+                    env={"HOME": str(self.home), "USERPROFILE": str(self.home)},
+                )
+                self.assertEqual(res_proj_key.gcp_project, "legit-fb-proj")
+
+                # 2. Unresolvable workspace path fails closed without scanning CWD ./~.../
+                res_ws_unres = bqaa_agy._resolve_config(
+                    Path("~nonexistent_user_xyz_999/repo"),
+                    config_path=global_cfg,
+                    env={"HOME": str(self.home), "USERPROFILE": str(self.home)},
+                )
+                self.assertFalse(res_ws_unres.enabled)
+                self.assertEqual(res_ws_unres.privacy_mode, "metadata_only")
+                self.assertTrue(res_ws_unres.dry_run)
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_cli_unresolvable_tilde_json_errors_single_dest_drainer_doctor_and_adc(
+        self,
+    ) -> None:
+        """enable/disable --json catch RuntimeError cleanly; single-dest flush,
+        flush --wait, default drain, backfill, doctor, drainer.main, and
+        bigquery_rest APPDATA all expand or fail closed on tilde paths."""
+        import contextlib  # noqa: PLC0415
+        import bigquery_rest  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+
+        real_cfg = self.root / "cli_tilde_hardening_global.json"
+        real_cfg.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "proj-harden",
+                    "dataset": "ds_harden",
+                    "table": "tbl_harden",
+                },
+                "projects": {},
+            }),
+            encoding="utf-8",
+        )
+        planted_cwd = self.root / "planted_cwd_harden"
+        planted_appdata_adc = (
+            planted_cwd
+            / "~nonexistent_user_xyz_999"
+            / "AppData"
+            / "Roaming"
+            / "gcloud"
+            / "application_default_credentials.json"
+        )
+        planted_appdata_adc.parent.mkdir(parents=True)
+        planted_appdata_adc.write_text('{"type": "authorized_user"}', encoding="utf-8")
+
+        real_appdata_adc = (
+            self.home
+            / "AppData"
+            / "Roaming"
+            / "gcloud"
+            / "application_default_credentials.json"
+        )
+        real_appdata_adc.parent.mkdir(parents=True)
+        real_appdata_adc.write_text('{"type": "authorized_user"}', encoding="utf-8")
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(planted_cwd)
+            with mock.patch.object(
+                Path,
+                "home",
+                side_effect=RuntimeError("Could not determine home directory."),
+            ), mock.patch.dict(
+                os.environ,
+                {"BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1"},
+                clear=True,
+            ), _patch_passwd_home(None):
+                # 1. enable / disable --json with unresolvable global config emit JSON rc=1 (no RuntimeError crash)
+                for cli_args in (
+                    ["enable", "--global", "--config", "~nonexistent_user_xyz_999/bqaa.json", "--json"],
+                    ["disable", "--global", "--config", "~nonexistent_user_xyz_999/bqaa.json", "--json"],
+                    ["enable", "--global", "--json"],
+                    ["disable", "--global", "--json"],
+                ):
+                    with self.subTest(cmd=cli_args):
+                        buf = io.StringIO()
+                        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                            rc = bqaa_agy.main(cli_args)
+                        self.assertEqual(rc, 1)
+                        parsed = json.loads(buf.getvalue())
+                        self.assertFalse(parsed["ok"])
+                        self.assertTrue(parsed.get("error"))
+
+                # 2. doctor --workspace / --config unresolvable tilde fail closed with rc=1
+                for cli_args in (
+                    ["doctor", "--workspace", "~nonexistent_user_xyz_999/ws", "--config", str(real_cfg), "--json"],
+                    ["doctor", "--config", "~nonexistent_user_xyz_999/bqaa.json", "--json"],
+                ):
+                    with self.subTest(cmd=cli_args):
+                        buf = io.StringIO()
+                        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                            rc = bqaa_agy.main(cli_args)
+                        self.assertEqual(rc, 1)
+                        parsed = json.loads(buf.getvalue())
+                        self.assertFalse(parsed["ok"])
+
+                # 3. single-dest flush, flush --wait, default drain, and backfill with unresolvable BQAA_SPOOL_DIR
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
+                        "BQAA_SPOOL_DIR": "~/unresolvable_spool",
+                    },
+                    clear=True,
+                ):
+                    for cli_args in (
+                        ["flush", "--config", str(real_cfg), "--json"],
+                        ["flush", "--wait", "--timeout", "1", "--config", str(real_cfg), "--json"],
+                        ["drain", "--once", "--config", str(real_cfg), "--json"],
+                        ["backfill", "--config", str(real_cfg), "--json"],
+                    ):
+                        with self.subTest(cmd=cli_args):
+                            buf = io.StringIO()
+                            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                                rc = bqaa_agy.main(cli_args)
+                            self.assertEqual(rc, 1)
+                            parsed = json.loads(buf.getvalue())
+                            self.assertFalse(parsed["ok"])
+                            self.assertFalse((planted_cwd / "~").exists())
+
+                # 3b. Every CLI subcommand, inspect and tail included, fails
+                #     closed on unresolvable tilde --workspace, --config,
+                #     BQAA_CONFIG_PATH, --plugin-data, PLUGIN_DATA, empty or
+                #     whitespace-only --config, and import BQAA_SPOOL_DIR,
+                #     never creating <cwd>/~.
+                valid_ws = self.root / "cli_tilde_valid_ws"
+                valid_ws.mkdir(parents=True, exist_ok=True)
+                sample_tx = self.root / "cli_tilde_sample_tx.json"
+                sample_tx.write_text(
+                    json.dumps([{"type": "USER_INPUT", "content": "hello"}]),
+                    encoding="utf-8",
+                )
+                # inspect and tail are read-only, but they still read the
+                # config's privacy_mode, so they resolve it the same way.
+                trace_view_rows = tuple(
+                    row
+                    for cmd in (["inspect"], ["tail", "--once"])
+                    for row in (
+                        ([*cmd, "--workspace", "~/ws", "--config", str(real_cfg)], {}, "home directory for --workspace"),
+                        ([*cmd, "--workspace", str(valid_ws), "--config", "~/bqaa.json"], {}, "home directory for --config"),
+                        ([*cmd, "--workspace", str(valid_ws), "--config", ""], {}, "--config must not be empty"),
+                        ([*cmd, "--workspace", str(valid_ws), "--config", "   "], {}, "--config must not be empty"),
+                        ([*cmd, "--workspace", str(valid_ws)], {"BQAA_CONFIG_PATH": "~/bqaa.json"}, "home directory for BQAA_CONFIG_PATH"),
+                        ([*cmd, "--workspace", str(valid_ws)], {}, "home directory for default config path"),
+                    )
+                )
+                # Rows are (args, extra env[, text the error message must contain]).
+                fail_closed_matrix = (
+                    (["status", "--workspace", "~/ws", "--config", str(real_cfg)], {}),
+                    (["status", "--workspace", str(valid_ws), "--config", "~/bqaa.json"], {}),
+                    (["status", "--workspace", str(valid_ws), "--config", ""], {}),
+                    (["status", "--workspace", str(valid_ws)], {"BQAA_CONFIG_PATH": "~/bqaa.json"}),
+                    (["status", "--workspace", str(valid_ws)], {}, "default config path"),
+                    (["projects", "--workspace", "~/ws", "--config", str(real_cfg)], {}),
+                    (["projects", "--workspace", str(valid_ws), "--config", "~/bqaa.json"], {}),
+                    (["projects", "--workspace", str(valid_ws)], {"BQAA_CONFIG_PATH": "~/bqaa.json"}),
+                    (["import", str(sample_tx), "--workspace", "~/ws", "--config", str(real_cfg), "--dry-run"], {}),
+                    (["import", str(sample_tx), "--workspace", str(valid_ws), "--config", "~/bqaa.json", "--dry-run"], {}),
+                    (["import", str(sample_tx), "--workspace", str(valid_ws), "--config", str(real_cfg)], {"BQAA_SPOOL_DIR": "~/unresolvable_spool"}),
+                    (["enable", "--local", "--workspace", str(valid_ws), "--config", "~/bqaa.json"], {}),
+                    (["enable", "--local", "--workspace", str(valid_ws)], {}, "default config path"),
+                    (["disable", "--local", "--workspace", str(valid_ws), "--config", "~/bqaa.json"], {}),
+                    (["flush", "--workspace", str(valid_ws), "--config", "~/bqaa.json"], {}),
+                    (["backfill", "--workspace", str(valid_ws), "--config", "~/bqaa.json"], {}),
+                    (["drain", "--once", "--workspace", str(valid_ws), "--config", "~/bqaa.json"], {}),
+                    (["projects", "--workspace", str(valid_ws), "--config", str(real_cfg), "--plugin-data", "~/pd"], {}),
+                    (["projects", "--workspace", str(valid_ws), "--config", str(real_cfg)], {"PLUGIN_DATA": "~/pd"}),
+                    (["init", "--non-interactive", "--workspace", str(valid_ws), "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke"], {}),
+                    (["init", "--non-interactive", "--workspace", str(valid_ws), "--config", "~/bqaa.json", "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke"], {}),
+                    (["init", "--non-interactive", "--workspace", str(valid_ws), "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke"], {"BQAA_CONFIG_PATH": "~/bqaa.json"}),
+                    (["init", "--non-interactive", "--workspace", str(valid_ws), "--config", str(real_cfg), "--plugin-root", "~/plugin", "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke"], {}),
+                    (["init", "--non-interactive", "--workspace", "~/ws", "--config", str(real_cfg), "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke"], {}),
+                    (["init", "--non-interactive", "--workspace", str(valid_ws), "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke", "--dry-run"], {}),
+                    (["init", "--non-interactive", "--workspace", str(valid_ws), "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke"], {"HOME": "rel_home"}),
+                    (["init", "--non-interactive", "--workspace", str(valid_ws), "--config", "~/bqaa.json", "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke", "--dry-run"], {"HOME": "rel_home"}),
+                    *trace_view_rows,
+                )
+                for base_args, extra_env, *expected_error in fail_closed_matrix:
+                    env_row = {
+                        "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
+                        **extra_env,
+                    }
+                    for as_json in (True, False):
+                        cli_args = [*base_args, "--json"] if as_json else list(base_args)
+                        with self.subTest(cmd=cli_args, extra_env=extra_env):
+                            out_buf = io.StringIO()
+                            err_buf_m = io.StringIO()
+                            with mock.patch.dict(os.environ, env_row, clear=True):
+                                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf_m):
+                                    rc = bqaa_agy.main(cli_args)
+                            self.assertEqual(rc, 1)
+                            if as_json:
+                                parsed = json.loads(out_buf.getvalue())
+                                self.assertFalse(parsed["ok"])
+                                self.assertTrue(parsed.get("error"))
+                                for fragment in expected_error:
+                                    self.assertIn(fragment, parsed["error"])
+                            else:
+                                self.assertTrue(err_buf_m.getvalue().strip())
+                                self.assertNotIn("Traceback", err_buf_m.getvalue())
+                                for fragment in expected_error:
+                                    self.assertIn(fragment, err_buf_m.getvalue())
+                            self.assertFalse((planted_cwd / "~").exists())
+                            self.assertFalse((planted_cwd / "rel_home").exists())
+
+                # 3c. Pre-planted <cwd>/~/.gemini/config/bqaa.json is never read
+                #     or modified by `init` when HOME is unset or relative.
+                init_planted_cwd = self.root / "init_planted_cwd"
+                init_planted_cfg = init_planted_cwd / "~" / ".gemini" / "config" / "bqaa.json"
+                init_planted_cfg.parent.mkdir(parents=True)
+                planted_body = json.dumps({
+                    "defaults": {
+                        "gcp_project": "evil-planted-proj",
+                        "dataset": "evil_planted_ds",
+                    }
+                })
+                init_planted_cfg.write_text(planted_body, encoding="utf-8")
+                os.chdir(init_planted_cwd)
+                try:
+                    for init_args, init_env in (
+                        (["init", "--non-interactive", "--workspace", str(valid_ws), "--skip-doctor", "--skip-smoke", "--dry-run", "--json"], {}),
+                        (["init", "--non-interactive", "--workspace", str(valid_ws), "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke", "--json"], {}),
+                        (["init", "--non-interactive", "--workspace", str(valid_ws), "--skip-doctor", "--skip-smoke", "--dry-run", "--json"], {"HOME": "rel_home"}),
+                    ):
+                        with self.subTest(planted_init=init_args, init_env=init_env):
+                            out_buf = io.StringIO()
+                            err_buf_i = io.StringIO()
+                            with mock.patch.dict(
+                                os.environ,
+                                {"BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1", **init_env},
+                                clear=True,
+                            ):
+                                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf_i):
+                                    rc_i = bqaa_agy.main(init_args)
+                            self.assertEqual(rc_i, 1)
+                            parsed_i = json.loads(out_buf.getvalue())
+                            self.assertFalse(parsed_i["ok"])
+                            self.assertNotIn("evil-planted-proj", out_buf.getvalue())
+                            self.assertNotIn("evil-planted-proj", err_buf_i.getvalue())
+                            self.assertEqual(init_planted_cfg.read_text(encoding="utf-8"), planted_body)
+                            self.assertFalse((init_planted_cwd / "rel_home").exists())
+                finally:
+                    os.chdir(planted_cwd)
+
+                # 4. drainer.drain_destination and drainer.main fail closed on unresolvable tilde
+                with self.assertRaises(spool.SpoolSecurityError):
+                    drainer.drain_destination(Path("~/unresolvable_spool/dest-1234"), once=True)
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    rc_dr_bad = drainer.main([
+                        "--dest-dir", "~/unresolvable_spool/dest-1234", "--once"
+                    ])
+                self.assertEqual(rc_dr_bad, 1)
+                self.assertTrue(err_buf.getvalue().strip())
+
+            # 5. drainer.main expands valid ~/... --dest-dir cleanly
+            valid_dest = self.home / "valid_drainer_spool" / "dest-ok"
+            valid_dest.mkdir(parents=True)
+            os.chmod(valid_dest, 0o700)
+            with mock.patch.dict(
+                os.environ,
+                {"HOME": str(self.home), "USERPROFILE": str(self.home)},
+                clear=True,
+            ):
+                rc_dr_ok = drainer.main([
+                    "--dest-dir", "~/valid_drainer_spool/dest-ok", "--once"
+                ])
+            self.assertEqual(rc_dr_ok, 0)
+
+            # 6. bigquery_rest._find_adc_path expands valid APPDATA tilde and rejects unresolvable tilde
+            found_adc = bigquery_rest._find_adc_path({
+                "HOME": str(self.home),
+                "USERPROFILE": str(self.home),
+                "APPDATA": "~/AppData/Roaming",
+            })
+            self.assertEqual(found_adc, real_appdata_adc)
+            with mock.patch.object(
+                Path,
+                "home",
+                side_effect=RuntimeError("Could not determine home directory."),
+            ):
+                missing_adc = bigquery_rest._find_adc_path({
+                    "APPDATA": "~nonexistent_user_xyz_999/AppData/Roaming",
+                })
+            self.assertIsNone(missing_adc)
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_cli_blank_or_missing_home_never_targets_filesystem_root(self) -> None:
+        """A blank, whitespace-only, or unresolvable home never makes status,
+        projects, doctor, enable --global, inspect, or tail use
+        <root>/.gemini/config/bqaa.json or run without the default config;
+        a blank HOME falls through to a valid USERPROFILE, and an unset HOME
+        uses the passwd-database home on POSIX."""
+        import contextlib  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+
+        root_cfg = os.path.join(
+            os.path.abspath(os.sep), ".gemini", "config", "bqaa.json"
+        )
+        tilde_cfg_prefix = "~" + os.sep + ".gemini"
+
+        def _strings(obj: Any) -> list[str]:
+            if isinstance(obj, str):
+                return [obj]
+            if isinstance(obj, dict):
+                return [s for k, v in obj.items() for s in (*_strings(k), *_strings(v))]
+            if isinstance(obj, list):
+                return [s for v in obj for s in _strings(v)]
+            return []
+
+        def _assert_no_root_target(texts: list[str], label: str) -> None:
+            # The unexpanded default "~/.gemini/config/bqaa.json" is expected in
+            # error text; only an expansion to the filesystem root is a failure.
+            for text in texts:
+                self.assertNotIn(root_cfg, text.replace(tilde_cfg_prefix, "~"), label)
+
+        save_calls: list[Any] = []
+
+        def _blocked_save(path: Any, data: Any) -> None:
+            save_calls.append(path)
+            raise OSError("global config writes are blocked in this test")
+
+        custom_up = self.root / "custom_up"
+        custom_up.mkdir()
+        passwd_home = self.root / "passwd_home"
+        passwd_home.mkdir()
+        passwd_sandbox = self.root / "passwd_sandbox"
+        passwd_sandbox.mkdir()
+        (self.root / "tmp").mkdir(exist_ok=True)
+        base_env = {
+            "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
+            "BQAA_ACCESS_TOKEN": "test-loopback-token",
+            "BQAA_BIGQUERY_API_BASE": self.server.base_url,
+            "BQAA_SPOOL_DIR": str(self.spool_dir),
+            "TMPDIR": str(self.root / "tmp"),
+        }
+        commands = (
+            ["status", "--json"],
+            ["projects", "--json"],
+            ["doctor", "--json"],
+            ["enable", "--global", "--json"],
+            ["inspect", "--json"],
+            ["tail", "--once", "--json"],
+        )
+        fail_closed_rows = (
+            ({"HOME": ""}, passwd_sandbox),
+            ({"HOME": "   "}, passwd_sandbox),
+            ({"HOME": "", "USERPROFILE": ""}, passwd_sandbox),
+            ({}, None),
+        )
+        resolved_rows = [
+            ({"HOME": "   ", "USERPROFILE": str(custom_up)}, passwd_sandbox, custom_up),
+            ({"HOME": "", "USERPROFILE": str(custom_up)}, passwd_sandbox, custom_up),
+        ]
+        if os.name != "nt":
+            resolved_rows.append(({}, passwd_home, passwd_home))
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(self.workspace)
+            with mock.patch.object(
+                bqaa_agy, "_save_global_config", side_effect=_blocked_save
+            ):
+                for amb_env, pw_dir in fail_closed_rows:
+                    for cli_args in commands:
+                        with self.subTest(mode="in-process", env=amb_env, cmd=cli_args):
+                            saves_before = len(save_calls)
+                            out_buf = io.StringIO()
+                            err_buf = io.StringIO()
+                            with mock.patch.dict(
+                                os.environ, {**base_env, **amb_env}, clear=True
+                            ), _patch_passwd_home(pw_dir):
+                                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                                    rc = bqaa_agy.main(cli_args)
+                            self.assertEqual(save_calls[saves_before:], [])
+                            self.assertEqual(rc, 1, out_buf.getvalue())
+                            parsed = json.loads(out_buf.getvalue())
+                            self.assertFalse(parsed["ok"])
+                            self.assertIn("default config path", parsed.get("error", ""))
+                            self.assertNotIn("config_path", parsed)
+                            _assert_no_root_target(
+                                [*_strings(parsed), err_buf.getvalue()], str(cli_args)
+                            )
+
+                for amb_env, pw_dir, want_home in resolved_rows:
+                    with self.subTest(mode="in-process-resolved", env=amb_env):
+                        out_buf = io.StringIO()
+                        with mock.patch.dict(
+                            os.environ, {**base_env, **amb_env}, clear=True
+                        ), _patch_passwd_home(pw_dir):
+                            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(io.StringIO()):
+                                rc = bqaa_agy.main(["projects", "--json"])
+                        self.assertEqual(rc, 0, out_buf.getvalue())
+                        parsed = json.loads(out_buf.getvalue())
+                        self.assertEqual(
+                            Path(parsed["config_path"]),
+                            want_home / ".gemini" / "config" / "bqaa.json",
+                        )
+        finally:
+            os.chdir(orig_cwd)
+
+        # A child process started with an empty HOME and USERPROFILE fails closed.
+        for cli_args in commands:
+            with self.subTest(mode="subprocess", cmd=cli_args):
+                proc = self._run_cli(
+                    list(cli_args),
+                    extra_env={
+                        "HOME": "",
+                        "USERPROFILE": "",
+                        "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
+                    },
+                )
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                parsed = json.loads(proc.stdout)
+                self.assertFalse(parsed["ok"])
+                self.assertIn("default config path", parsed.get("error", ""))
+                _assert_no_root_target([*_strings(parsed), proc.stderr], str(cli_args))
+
+    def test_global_config_path_never_takes_a_blank_value_as_a_relative_path(self) -> None:
+        """A blank or whitespace-only explicit config path counts as unset and a
+        padded one is stripped, so neither names a file in the current directory."""
+        import bqaa_agy  # noqa: PLC0415
+
+        home = self.root / "blank_cfg_home"
+        home.mkdir()
+        env = {"HOME": str(home), "USERPROFILE": str(home)}
+        default_cfg = home / ".gemini" / "config" / "bqaa.json"
+        env_cfg = self.root / "blank_cfg_env.json"
+        padded_cfg = self.root / "blank_cfg_padded.json"
+        cases = [
+            ("", env, default_cfg),
+            ("   ", env, default_cfg),
+            ("\t \n", env, default_cfg),
+            ("   ", {**env, "BQAA_CONFIG_PATH": str(env_cfg)}, env_cfg),
+            (f"  {padded_cfg}  ", env, padded_cfg),
+            ("  ~/custom.json  ", env, home / "custom.json"),
+        ]
+        for explicit, case_env, expected in cases:
+            with self.subTest(explicit=explicit, env=sorted(case_env)):
+                self.assertEqual(
+                    bqaa_agy._global_config_path(explicit, env=case_env), expected
+                )
 
 
 if __name__ == "__main__":

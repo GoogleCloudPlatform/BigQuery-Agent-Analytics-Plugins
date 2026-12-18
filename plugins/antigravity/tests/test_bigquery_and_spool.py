@@ -948,6 +948,150 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
                         client.token_provider.get_token()
                     self.assertIn("malformed", str(ctx_raw.exception).lower())
 
+    def test_load_drainer_config_fallback_clamps_and_http_endpoint(self) -> None:
+        """Pins all drainer._load_drainer_config fallback defaults, clamps, and endpoint parsing."""
+        root = Path(self.tmp.name)
+        orig_import = drainer._import_sibling
+
+        def _without_config(name: str) -> Any:
+            return None if name == "config" else orig_import(name)
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("BQAA_ACCESS_TOKEN_COMMAND", "BQAA_HTTP_ENDPOINT", "BQAA_BIGQUERY_API_BASE")
+        }
+
+        def _load(defaults_obj: dict[str, Any], *, extra_env: dict[str, str] | None = None) -> Any:
+            cfg_p = root / "drainer_clamp_cfg.json"
+            cfg_p.write_text(json.dumps({"defaults": defaults_obj}), encoding="utf-8")
+            env_map = dict(clean_env)
+            if extra_env:
+                env_map.update(extra_env)
+            with (
+                mock.patch.object(drainer, "_import_sibling", side_effect=_without_config),
+                mock.patch.dict(os.environ, env_map, clear=True),
+            ):
+                return drainer._load_drainer_config(
+                    config_path=str(cfg_p),
+                    http_timeout=None,
+                    max_retry_age=None,
+                    batch_size=None,
+                    max_batch_bytes=None,
+                )
+
+        # 1. Defaults when omitted.
+        d_def = _load({})
+        self.assertEqual(d_def.http_timeout_s, 15.0)
+        self.assertEqual(d_def.max_retry_age_s, 86_400)
+        self.assertEqual(d_def.batch_size, 200)
+        self.assertEqual(d_def.max_batch_bytes, 3 * 1024 * 1024)
+        self.assertEqual(d_def.http_endpoint, "")
+
+        # 2. Lower clamps.
+        d_lo = _load({
+            "http_timeout_s": 0.001,
+            "max_retry_age_s": 1,
+            "batch_size": 0,
+            "max_batch_bytes": 128,
+        })
+        self.assertEqual(d_lo.http_timeout_s, 0.1)
+        self.assertEqual(d_lo.max_retry_age_s, 60)
+        self.assertEqual(d_lo.batch_size, 1)
+        self.assertEqual(d_lo.max_batch_bytes, 4096)
+
+        # 3. Upper clamps.
+        d_hi = _load({
+            "http_timeout_s": 9999.0,
+            "max_retry_age_s": 99_999_999,
+            "batch_size": 99_999,
+            "max_batch_bytes": 999_999_999,
+        })
+        self.assertEqual(d_hi.http_timeout_s, 300.0)
+        self.assertEqual(d_hi.max_retry_age_s, 7 * 86_400)
+        self.assertEqual(d_hi.batch_size, 5000)
+        self.assertEqual(d_hi.max_batch_bytes, 10 * 1024 * 1024)
+
+        # 4. In-range pass-through.
+        d_mid = _load({
+            "http_timeout_s": 42.5,
+            "max_retry_age_s": 3600,
+            "batch_size": 250,
+            "max_batch_bytes": 2 * 1024 * 1024,
+            "http_endpoint": "https://bq.example.test///",
+        })
+        self.assertEqual(d_mid.http_timeout_s, 42.5)
+        self.assertEqual(d_mid.max_retry_age_s, 3600)
+        self.assertEqual(d_mid.batch_size, 250)
+        self.assertEqual(d_mid.max_batch_bytes, 2 * 1024 * 1024)
+        self.assertEqual(d_mid.http_endpoint, "https://bq.example.test")
+
+        # 5. Booleans, strings, non-finite floats, and slash-only endpoints are ignored.
+        d_bad = _load(
+            {
+                "http_timeout_s": True,
+                "max_retry_age_s": False,
+                "batch_size": True,
+                "max_batch_bytes": True,
+                "http_endpoint": "///",
+            },
+            extra_env={"BQAA_HTTP_ENDPOINT": "   ///   "},
+        )
+        self.assertEqual(d_bad.http_timeout_s, 15.0)
+        self.assertEqual(d_bad.max_retry_age_s, 86_400)
+        self.assertEqual(d_bad.batch_size, 200)
+        self.assertEqual(d_bad.max_batch_bytes, 3 * 1024 * 1024)
+        self.assertEqual(d_bad.http_endpoint, "")
+
+        # String timeout and float max_retry_age_s are ignored (type-checked).
+        d_types = _load(
+            {
+                "http_timeout_s": "12.5",
+                "max_retry_age_s": 120.5,
+            },
+            extra_env={"BQAA_BIGQUERY_API_BASE": "https://bq-base.example.test///"},
+        )
+        self.assertEqual(d_types.http_timeout_s, 15.0)
+        self.assertEqual(d_types.max_retry_age_s, 86_400)
+        self.assertEqual(d_types.http_endpoint, "https://bq-base.example.test")
+
+        # bigquery_rest.resolve_api_base ignores slash-only env vars and falls through to cfg.
+        cfg_ep_obj = types.SimpleNamespace(http_endpoint="https://cfg.example.test///")
+        self.assertEqual(
+            bigquery_rest.resolve_api_base(
+                cfg_ep_obj, env={"BQAA_HTTP_ENDPOINT": "///"}
+            ),
+            "https://cfg.example.test/bigquery/v2",
+        )
+        self.assertEqual(
+            bigquery_rest.resolve_api_base(
+                cfg_ep_obj, env={"BQAA_BIGQUERY_API_BASE": "   ///   "}
+            ),
+            "https://cfg.example.test/bigquery/v2",
+        )
+        self.assertEqual(
+            bigquery_rest.resolve_api_base(
+                cfg_ep_obj, api_base="///", env={}
+            ),
+            "https://cfg.example.test/bigquery/v2",
+        )
+
+        # Non-finite timeout strings/floats keep default 15.0.
+        cfg_nan = root / "drainer_nan_cfg.json"
+        cfg_nan.write_text('{"defaults": {"http_timeout_s": NaN}}', encoding="utf-8")
+        with (
+            mock.patch.object(drainer, "_import_sibling", side_effect=_without_config),
+            mock.patch.dict(os.environ, clean_env, clear=True),
+        ):
+            d_nan = drainer._load_drainer_config(
+                config_path=str(cfg_nan),
+                http_timeout=None,
+                max_retry_age=None,
+                batch_size=None,
+                max_batch_bytes=None,
+            )
+        self.assertEqual(d_nan.http_timeout_s, 15.0)
+
     def test_ensure_drainer_fails_closed_on_malformed_access_token_command(
         self,
     ) -> None:
@@ -3162,6 +3306,82 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def test_dot_tilde_spool_drain_and_credential_paths_are_in_the_cwd(self) -> None:
+        """./~ spool, drain, and credential paths name ~ in the current directory.
+
+        pathlib drops a leading ./, which would leave a ~ path: a spool or drain
+        dir in the home directory, or a credentials file that is never found.
+        """
+        import contextlib  # noqa: PLC0415
+
+        root = Path(os.path.realpath(self.tmp.name))
+        home = root / "home"
+        cwd = root / "dot_tilde_cwd"
+        for holder in (home, cwd / "~"):
+            holder.mkdir(parents=True)
+            (holder / "adc.json").write_text("{}", encoding="utf-8")
+        (cwd / "adc.json").write_text("{}", encoding="utf-8")
+        env = {"HOME": str(home), "USERPROFILE": str(home)}
+        real_import = bigquery_rest.importlib.import_module
+        real_sibling = spool._import_sibling
+
+        def _no_config_import(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name == "config" or name.endswith(".config"):
+                raise ImportError("no config")
+            return real_import(name, *args, **kwargs)
+
+        def _no_config_sibling(name: str) -> Any:
+            return None if name == "config" else real_sibling(name)
+
+        old_cwd = os.getcwd()
+        os.chdir(cwd)
+        try:
+            here = os.getcwd()
+            for hide_config in (False, True):
+                with contextlib.ExitStack() as stack:
+                    label = "no config" if hide_config else "config"
+                    stack.enter_context(self.subTest(config=label))
+                    stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
+                    if hide_config:
+                        stack.enter_context(
+                            mock.patch.object(
+                                spool, "_import_sibling", side_effect=_no_config_sibling
+                            )
+                        )
+                        stack.enter_context(
+                            mock.patch.object(
+                                bigquery_rest.importlib,
+                                "import_module",
+                                side_effect=_no_config_import,
+                            )
+                        )
+                    self.assertEqual(
+                        spool._spool_root(FakeConfig(spool_dir="./~/spool")),
+                        Path(here, "~", "spool"),
+                    )
+                    adc_env = {**env, "GOOGLE_APPLICATION_CREDENTIALS": "./~/adc.json"}
+                    self.assertEqual(
+                        bigquery_rest._find_adc_path(adc_env), Path(here, "~", "adc.json")
+                    )
+                    # A ".." is kept for the system to resolve.
+                    up_env = {**env, "GOOGLE_APPLICATION_CREDENTIALS": "./~/../adc.json"}
+                    self.assertEqual(
+                        bigquery_rest._find_adc_path(up_env), Path(here, "~", "..", "adc.json")
+                    )
+                    if os.name == "posix":
+                        # ~missing does not exist, so this names no file, though
+                        # adc.json is here. (Windows drops name\.. before a lookup.)
+                        gone = {**env, "GOOGLE_APPLICATION_CREDENTIALS": "./~missing/../adc.json"}
+                        self.assertIsNone(bigquery_rest._find_adc_path(gone))
+                    self.assertEqual(
+                        drainer._expand_path_with_env(
+                            "./~/dest", env, config_mod=None if hide_config else config
+                        ),
+                        Path(here, "~", "dest"),
+                    )
+        finally:
+            os.chdir(old_cwd)
 
     def test_0700_permissions_and_symlink_rejection(self) -> None:
         written = spool.enqueue_rows(self.cfg, [make_sample_row("evt-sec-1")])
