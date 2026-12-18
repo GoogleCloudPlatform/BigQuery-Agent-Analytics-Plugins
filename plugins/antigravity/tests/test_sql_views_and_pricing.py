@@ -11002,29 +11002,37 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         #     undrained and only call 0's step flushes before Turn 2 starts.
         #     Call 1's late step keeps its hook link whether the turn continues
         #     or the step flushes with Turn 2's USER_INPUT, so the view and
-        #     Query 3 keep one row per call.
-        def _partial_drain(append, fire, *, idle: bool) -> None:
+        #     Query 3 keep one row per call. The same holds when the early
+        #     step calls tools, and when call 0 shows no step and call 1's
+        #     step flushes early instead.
+        def _partial_drain(append, fire, *, idle: bool, variant: str) -> None:
           t1 = {"modelName": "gemini-2.5-pro", "executionId": "exec-1"}
           t2 = {"modelName": "gemini-2.5-pro", "executionId": "exec-2"}
           stop_kw = {"fullyIdle": True} if idle else {"fullyIdle": False, "continuationActive": True}
+          tools = {"tool_calls": [{"name": "bash", "id": "tc-1"}]} if variant == "tools" else {}
           append({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
           fire("PreInvocation", 1_000, invocationNum=0, lastUserInput="Q1", **t1)
           fire("PostInvocation", 1_300, invocationNum=0, modelOutput="Plan A", **t1)
           fire("PreInvocation", 1_400, invocationNum=1, **t1)
           fire("PostInvocation", 1_900, invocationNum=1, modelOutput="Plan B two", **t1)
           fire("Stop", 3_000, executionNum=1, terminationReason="COMPLETED", **stop_kw)
-          append({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "Plan A"})
+          early = "Plan B two" if variant == "call0-stepless" else "Plan A"
+          append({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": early, **tools})
           fire("PreInvocation", 5_000, invocationNum=0, lastUserInput="Q2" if idle else "Q1", **t2)
-          append({"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "Plan B two"})
+          idx = 2
+          if variant != "call0-stepless":
+            append({"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "Plan B two", **tools})
+            idx = 3
           if idle:
-            append({"step_index": 3, "type": "USER_INPUT", "status": "DONE", "content": "Q2"})
-          append({"step_index": 4 if idle else 3, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "Turn 2 reply"})
+            append({"step_index": idx, "type": "USER_INPUT", "status": "DONE", "content": "Q2"})
+            idx += 1
+          append({"step_index": idx, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "Turn 2 reply"})
           fire("PostInvocation", 5_600, invocationNum=0, modelOutput="Turn 2 reply", **t2)
           fire("Stop", 5_700, executionNum=2, terminationReason="COMPLETED", fullyIdle=True)
 
-        for idle in (False, True):
-          with self.subTest(idle=idle):
-            rows_pd = _run_case(mode, f"partial_drain_{idle}", functools.partial(_partial_drain, idle=idle))
+        for idle, variant in [(i, v) for i in (False, True) for v in ("plain", "tools", "call0-stepless")]:
+          with self.subTest(idle=idle, variant=variant):
+            rows_pd = _run_case(mode, f"partial_drain_{idle}_{variant}", functools.partial(_partial_drain, idle=idle, variant=variant))
             dedup_pd = [
                 r["total_latency_ms"]
                 for r in _eval_views_in_sqlite(rows_pd)["dedup"]
