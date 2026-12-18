@@ -1173,6 +1173,29 @@ class InitViewsCliAndRestTests(unittest.TestCase):
         self.assertIn("[planned] demo-gcp.agent_analytics.v_antigravity_events_dedup", proc_txt.stdout)
         self.assertEqual(self.server.requests, [])
 
+    def test_init_views_reports_config_warnings(self) -> None:
+        """init-views lists the resolved config's warnings, as status does."""
+        # A malformed dry_run fails closed to a dry run, and the warning says why.
+        self._write_config(extra_defaults={"dry_run": "flase"})
+        proc = self._run_cli(["init-views", "--json"], include_token=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["dry_run"])
+        self.assertTrue(data["warnings"])
+        self.assertTrue(all("dry_run" in w for w in data["warnings"]), data["warnings"])
+        proc_txt = self._run_cli(["init-views"], include_token=False)
+        self.assertEqual(proc_txt.returncode, 0, proc_txt.stdout + proc_txt.stderr)
+        self.assertIn("  warning: Invalid dry_run value", proc_txt.stdout)
+        self.assertEqual(self.server.requests, [])
+        # A clean config reports none.
+        self._write_config(dry_run=True)
+        clean = self._run_cli(["init-views", "--json"], include_token=False)
+        self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+        self.assertEqual(json.loads(clean.stdout)["warnings"], [])
+        clean_txt = self._run_cli(["init-views"], include_token=False)
+        self.assertEqual(clean_txt.returncode, 0, clean_txt.stdout + clean_txt.stderr)
+        self.assertNotIn("warning:", clean_txt.stdout)
+
     def test_invalid_or_missing_config_and_views_dataset_rejected_before_network(self) -> None:
         # Missing gcp_project
         self._write_config(gcp_project="", dataset="agent_analytics", table="agent_events")

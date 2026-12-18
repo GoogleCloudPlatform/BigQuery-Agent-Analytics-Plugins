@@ -2793,6 +2793,10 @@ def handle_hook(
         return saved_eff_root, ""
       return cand_child, cand_hash
 
+    # Set when a saved owner or child root has a workspace-local config that cannot
+    # be read safely, so its resolution failed closed (see below).
+    refusal_hits: list[bool] = []
+
     def _apply_saved_roots_policy(
         cur_cfg: Any,
         *,
@@ -2937,6 +2941,8 @@ def handle_hook(
             env=env_map,
             config_path=eff_cfg_path,
         )
+        if getattr(rcfg, "refused", False):
+          refusal_hits.append(True)
         if not rcfg.enabled:
           res = dataclasses.replace(
               rcfg,
@@ -3007,6 +3013,8 @@ def handle_hook(
             env=env_map,
             config_path=eff_cfg_path,
         )
+        if getattr(owner_cfg, "refused", False):
+          refusal_hits.append(True)
         cfg = _merge_child_with_owner_policy(
             cfg, owner_cfg, has_workspace_policy=has_workspace_policy, env=env_map
         )
@@ -3093,6 +3101,8 @@ def handle_hook(
               env=env_map,
               config_path=eff_cfg_path,
           )
+          if getattr(owner_cfg, "refused", False):
+            refusal_hits.append(True)
           cfg = _merge_child_with_owner_policy(
               cfg, owner_cfg, has_workspace_policy=has_workspace_policy, env=env_map
           )
@@ -3231,6 +3241,12 @@ def handle_hook(
     ):
       cfg = dataclasses.replace(cfg, dry_run=True)
       st["dry_run"] = True
+    if not cfg.enabled and refusal_hits:
+      # A saved root's workspace policy that cannot be read only blocks this event.
+      # Its fail-closed values are not a policy, so nothing is saved: storing them
+      # would keep this conversation in metadata_only and dry-run after the file
+      # is fixed. An explicit restriction is saved by the next readable event.
+      return response, []
     state_mod._drop_text_for_privacy_mode(st, cfg.privacy_mode, env=env_map)
     if st.pop("_unexpanded_tilde_root_scrubbed", False):
       scrubbed_unexpanded_root = True

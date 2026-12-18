@@ -19736,6 +19736,77 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(st_doc.get("workspace_root"), "")
     self.assertEqual(st_doc.get("effective_workspace_root"), "")
 
+  def test_a_transient_owner_policy_refusal_is_not_saved_to_the_conversation(
+      self,
+  ) -> None:
+    """An owner config that cannot be read blocks the event but is never remembered."""
+
+    def fire(env, conv_id, captured, event, fields, call_id=""):
+      payload = {"conversationId": conv_id, **fields}
+      if call_id:
+        payload["toolCall"] = {"id": call_id, "name": "read_file", "args": {}}
+      _resp, rows = hook_entrypoint.handle_hook(
+          event,
+          payload,
+          env=env,
+          enqueue_fn=lambda c, r: captured.append((c.dry_run, c.privacy_mode)),
+          drainer_fn=lambda _c: False,
+      )
+      return rows
+
+    # (label, payload fields for an event the saved owner root's policy governs)
+    placements = (
+        ("child_workspace", lambda child, _other: {"workspacePaths": [str(child)]}),
+        ("child_cwd", lambda child, _other: {"cwd": str(child)}),
+        ("unrelated_cwd", lambda _child, other: {"cwd": str(other)}),
+        ("no_workspace", lambda _child, _other: {}),
+    )
+    # (label, owner .agents/bqaa.json text during the second event)
+    owner_configs = (
+        ("merge_markers", "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> other\n"),
+        ("partial_write", '{"privacy_mode": "fu'),
+        # An explicit opt-out is a policy decision, so its restriction is kept.
+        ("explicit_opt_out", json.dumps({"enabled": False})),
+    )
+    for placement, fields_of in placements:
+      for label, owner_text in owner_configs:
+        with self.subTest(placement=placement, owner_config=label):
+          tag = f"refusal_{placement}_{label}"
+          owner = self.root / tag / "owner"
+          child = owner / "child"
+          child.mkdir(parents=True)
+          other = self.root / tag / "elsewhere"
+          other.mkdir()
+          policy = owner / ".agents" / "bqaa.json"
+          policy.parent.mkdir()
+          policy.write_text("{}", encoding="utf-8")
+          env = self._hook_env(tag)
+          conv_id = f"conv-{tag}"
+          captured: list[tuple[bool, str]] = []
+          fire(env, conv_id, captured, "SessionStart", {"workspacePaths": [str(owner)]})
+          owner_fields = {"workspacePaths": [str(owner)]}
+          self.assertTrue(fire(env, conv_id, captured, "PreToolUse", owner_fields, "tc-1"))
+          state_file = self._state_file(env)
+          before = state_file.read_bytes()
+          self.assertEqual(json.loads(before).get("privacy_mode"), "full")
+          policy.write_text(owner_text, encoding="utf-8")
+          fields = fields_of(child, other)
+          self.assertEqual(fire(env, conv_id, captured, "PreToolUse", fields, "tc-2"), [])
+          refused = label != "explicit_opt_out"
+          if refused:
+            self.assertEqual(state_file.read_bytes(), before)
+          else:
+            doc = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertEqual(doc.get("privacy_mode"), "metadata_only")
+          policy.write_text("{}", encoding="utf-8")
+          captured.clear()
+          self.assertTrue(fire(env, conv_id, captured, "PreToolUse", fields, "tc-3"))
+          want_pm = "full" if refused else "metadata_only"
+          self.assertTrue(captured)
+          self.assertEqual(set(captured), {(False, want_pm)})
+          doc = json.loads(state_file.read_text(encoding="utf-8"))
+          self.assertEqual((doc.get("privacy_mode"), doc.get("dry_run")), (want_pm, False))
+
   def test_has_completed_exec_call_exact_colon_prefix_matching(self) -> None:
     self.assertFalse(
         hook_entrypoint._has_completed_exec_call(

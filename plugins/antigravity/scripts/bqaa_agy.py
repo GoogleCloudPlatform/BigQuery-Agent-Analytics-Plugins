@@ -592,6 +592,140 @@ def _load_global_config(config_path: Path) -> dict[str, Any]:
     return {"version": 1, "defaults": {}, "projects": {}}
 
 
+def _load_global_config_for_update(
+    config_path: Path, section: str, *, hint: str = ""
+) -> dict[str, Any]:
+    """Reads the global config that `enable` or `disable` is about to rewrite.
+
+    Hooks and `status` read the global config leniently and ignore a file they
+    cannot use, but rewriting such a file would replace every setting in it, and
+    saving over a symlink would replace the link with a regular file. So this
+    reader fails closed: only a missing file starts a new config, and a file
+    that is a symlink or junction, not a regular file, unreadable, larger than
+    1 MiB, not strict UTF-8 (a byte order mark included), empty, not valid JSON,
+    nested too deeply, or not a JSON object is refused with ValueError, as is a
+    ``section`` (``defaults`` or ``projects``, the one the command changes) that
+    is not a JSON object. A null ``section`` counts as missing, and other
+    top-level values are kept as they are. ``hint`` is added to the refusal.
+    """
+
+    def refuse(reason: str) -> ValueError:
+        message = (
+            f"Refusing to update global config {config_path}: {reason}. Nothing was "
+            "changed; fix or move the file, then retry."
+        )
+        return ValueError(f"{message}\n{hint}" if hint else message)
+
+    try:
+        st = os.lstat(config_path)
+    except FileNotFoundError:
+        return {"version": 1, "defaults": {}, "projects": {}}
+    except OSError as exc:
+        raise refuse(f"it cannot be inspected ({exc.strerror or exc})") from exc
+    link_refusal = (
+        "is a symlink or junction, and saving would replace the link with a regular "
+        "file; pass --config with the file it points to"
+    )
+    if stat.S_ISLNK(st.st_mode) or _is_symlink_or_junction(config_path)[0]:
+        raise refuse(f"it {link_refusal}")
+    if not stat.S_ISREG(st.st_mode):
+        raise refuse("it is not a regular file")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(str(config_path), flags)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise refuse("it is not a regular file")
+        if info.st_size > _MAX_CONFIG_FILE_BYTES:
+            raise refuse(f"it is larger than {_MAX_CONFIG_FILE_BYTES} bytes")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(_MAX_CONFIG_FILE_BYTES + 1)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise refuse(f"it {link_refusal}") from exc
+        raise refuse(f"it cannot be read ({exc.strerror or exc})") from exc
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw) > _MAX_CONFIG_FILE_BYTES:
+        raise refuse(f"it is larger than {_MAX_CONFIG_FILE_BYTES} bytes")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise refuse("it starts with a UTF-8 byte order mark")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise refuse(f"it is not valid UTF-8 (byte {exc.start})") from exc
+    if not text.strip():
+        raise refuse("it is empty")
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise refuse(f"it is not valid JSON ({exc})") from exc
+    if _exceeds_json_depth(parsed, _MAX_EXPLICIT_CONFIG_DEPTH):
+        raise refuse(f"its JSON nests deeper than {_MAX_EXPLICIT_CONFIG_DEPTH} levels")
+    if not isinstance(parsed, dict):
+        raise refuse("it does not contain a JSON object")
+    current = parsed.get(section)
+    if current is None:
+        parsed[section] = {}
+    elif not isinstance(current, dict):
+        raise refuse(f"its {section!r} value is not a JSON object")
+    return parsed
+
+
+def _encode_config_file(path: Path, data: Mapping[str, Any]) -> bytes:
+    """Serializes a config file for `_write_json_atomic`, refusing one over the cap.
+
+    A config file over _MAX_CONFIG_FILE_BYTES is not read (the global one is
+    ignored and a workspace-local one fails closed), so saving one would drop
+    every setting in it, opt-outs included. Text stays UTF-8; a lone surrogate,
+    which UTF-8 cannot encode (an undecodable path byte as the OS hands it
+    over), is written as its JSON escape and reads back unchanged.
+    """
+    payload = (
+        json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    ).encode("utf-8", "backslashreplace")
+    if len(payload) > _MAX_CONFIG_FILE_BYTES:
+        raise ValueError(
+            f"Refusing to write config file {path}: it would be {len(payload)} bytes, "
+            f"over the {_MAX_CONFIG_FILE_BYTES}-byte limit above which config files "
+            "are not read. Nothing was changed; remove entries it no longer needs, "
+            "then retry."
+        )
+    return payload
+
+
+def _refuse_replacing_non_regular(path: Path) -> None:
+    """Raises OSError unless `path` is missing or a regular file.
+
+    Called just before a temp file is renamed over `path`: the rename would
+    replace a symlink or junction put there after the file was read, or turn a
+    special file into a regular one.
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+    junction = getattr(st, "st_reparse_tag", 0) == mount_tag
+    if junction or not stat.S_ISREG(st.st_mode):
+        raise OSError(
+            f"Refusing to replace {path}: it is a symlink, junction, or not a regular "
+            "file. Nothing was changed."
+        )
+
+
 def _write_json_atomic(
     path: Path,
     data: Mapping[str, Any],
@@ -601,10 +735,15 @@ def _write_json_atomic(
 ) -> None:
     """Writes JSON to `path` through a temp file in the same directory and a rename.
 
-    With `dir_fd` (an open descriptor for the directory that holds `path`), the
-    temp file, the rename, and cleanup all resolve relative to that descriptor,
-    so swapping a parent directory for a symlink cannot move the write elsewhere.
+    The size is checked first (see `_encode_config_file`), so a refused write
+    creates nothing. With `dir_fd` (an open descriptor for the directory that
+    holds `path`), the temp file, the rename, and cleanup all resolve relative
+    to that descriptor, so swapping a parent directory for a symlink cannot move
+    the write elsewhere, and the rename replaces a link planted at the file name
+    without following it. Without `dir_fd`, the rename is refused when `path`
+    has become a symlink, junction, or other non-regular file.
     """
+    payload = _encode_config_file(path, data)
     tmp_name = f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     at: dict[str, int] = {}
     rename_at: dict[str, int] = {}
@@ -617,9 +756,6 @@ def _write_json_atomic(
         final = path.name
         at = {"dir_fd": dir_fd}
         rename_at = {"src_dir_fd": dir_fd, "dst_dir_fd": dir_fd}
-    payload = (json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode(
-        "utf-8"
-    )
     flags = (
         os.O_WRONLY
         | getattr(os, "O_BINARY", 0)
@@ -637,6 +773,8 @@ def _write_json_atomic(
                 os.fsync(fh.fileno())
             except OSError:
                 pass
+        if dir_fd is None:
+            _refuse_replacing_non_regular(path)
         os.replace(tmp, final, **rename_at)
     except BaseException:
         if fd >= 0:
@@ -926,26 +1064,34 @@ def _write_workspace_local_config(
 
 
 def _save_global_config(config_path: Path, data: dict[str, Any]) -> None:
+    """Saves the global config with config.py, or without it when it is unusable.
+
+    The built-in writer stands in only when config.py, or its save_global_config,
+    is missing or has a signature that cannot be read or takes fewer than two
+    parameters. An error from the save itself (a refused size, a full disk)
+    propagates, so the command fails instead of a second writer trying again.
+    """
     if _has_unexpanded_tilde(config_path):
         raise ValueError(
             f"Cannot resolve home directory for global config path: {config_path}"
         )
     config_mod = _import_sibling("config")
-    if config_mod is not None and callable(getattr(config_mod, "save_global_config", None)):
+    save = getattr(config_mod, "save_global_config", None) if config_mod is not None else None
+    params: list[inspect.Parameter] = []
+    if callable(save):
         try:
-            sig = inspect.signature(config_mod.save_global_config)
-            params = list(sig.parameters.values())
-            if len(params) >= 2:
-                # Support both (data, path) and (path, data) conventions cleanly.
-                first_name = params[0].name.lower()
-                if "path" in first_name or "file" in first_name:
-                    config_mod.save_global_config(str(config_path), data)
-                else:
-                    config_mod.save_global_config(data, str(config_path))
-                return
-        except Exception:
-            pass
-    _write_json_atomic(config_path, data, mode=0o600)
+            params = list(inspect.signature(save).parameters.values())
+        except (TypeError, ValueError):
+            params = []
+    if len(params) < 2:
+        _write_json_atomic(config_path, data, mode=0o600)
+        return
+    # Support both (data, path) and (path, data) conventions.
+    first_name = params[0].name.lower()
+    if "path" in first_name or "file" in first_name:
+        save(str(config_path), data)
+    else:
+        save(data, str(config_path))
 
 
 @dataclasses.dataclass
@@ -977,6 +1123,9 @@ class _FallbackResolvedConfig:
     http_endpoint: str = "https://bigquery.googleapis.com"
     warnings: list[str] = dataclasses.field(default_factory=list)
     spool_dir_source: str = "default"
+    # True only when a workspace-local config exists but cannot be read safely, so
+    # this resolution failed closed. The values it forced are not a saved policy.
+    refused: bool = False
 
 
 def _parse_int(value: Any, *, minimum: int, maximum: int) -> int | None:
@@ -1155,6 +1304,7 @@ def _rule_restrictiveness(
     trace_enabled: bool = False,
     base_workspace_override: bool = False,
     workspace_gcp_project: str = "",
+    workspace_dry_run: bool = False,
 ) -> tuple[int, int, int]:
     """Returns the fail-closed rank used for tied or disjoint-space rule conflicts.
 
@@ -1168,9 +1318,12 @@ def _rule_restrictiveness(
     ``base_gcp_project``, else ``workspace_gcp_project``, the project of a
     readable workspace-local config, when the rule's own valid
     allow_workspace_destination_override, else ``base_workspace_override``, lets
-    the workspace config set it. A workspace config that fails closed supplies no
-    project. The workspace-local opt-out, dry_run, and privacy_mode and the kill
-    switch only tighten whichever rule wins, so they do not change the rank.
+    the workspace config set it. A readable workspace-local config that turns on
+    dry_run (``workspace_dry_run``; an unrecognized value fails closed to
+    dry_run=true) puts every rule in dry-run, so privacy_mode then decides. A
+    workspace config that fails closed supplies no project and no dry_run. The
+    workspace-local opt-out and privacy_mode and the kill switch only tighten
+    whichever rule wins, so they do not change the rank.
     """
     en = _parse_bool(entry.get("enabled"))
     if en is None:
@@ -1186,6 +1339,7 @@ def _rule_restrictiveness(
         enabled_rank = 0 if en else 2
     dr_val, dr_mal = _parse_dry_run(entry.get("dry_run"))
     dry_run = bool(base_dry_run) if dr_val is None and not dr_mal else dr_val is True
+    dry_run = dry_run or bool(workspace_dry_run)
     pm = _parse_privacy_mode(entry.get("privacy_mode"))
     if pm is None:
         pm = base_privacy_mode
@@ -1207,6 +1361,7 @@ def _select_project_rule(
     trace_enabled: bool = False,
     base_workspace_override: bool = False,
     workspace_gcp_project: str = "",
+    workspace_dry_run: bool = False,
 ) -> tuple[str, str, dict[str, Any]] | None:
     """Selects the winning project rule using same-space comparison + fail-closed disjoint tiebreak."""
     if best_real is None and best_lex is None:
@@ -1231,6 +1386,7 @@ def _select_project_rule(
             trace_enabled=trace_enabled,
             base_workspace_override=base_workspace_override,
             workspace_gcp_project=workspace_gcp_project,
+            workspace_dry_run=workspace_dry_run,
         )
 
     if rank(best_lex[2]) > rank(best_real[2]):
@@ -1584,10 +1740,14 @@ def _resolve_config(
         ws_found = (rel_cand, parsed if isinstance(parsed, dict) else None)
         break
     ws_project = ""
+    # A readable workspace dry_run (an unrecognized value fails closed to true)
+    # puts every rule in dry-run, so it takes part in the rank as in config.py.
+    ws_dry_run = False
     if ws_found is not None and ws_found[1] is not None:
         ws_project_raw = ws_found[1].get("gcp_project")
         if isinstance(ws_project_raw, str):
             ws_project = ws_project_raw.strip()
+        ws_dry_run = _parse_dry_run(ws_found[1].get("dry_run"))[0] is True
     ws_norm = ws_real = ""
     if not ws_unresolved:
         ws_norm = os.path.normpath(os.path.abspath(str(ws_path)))
@@ -1625,6 +1785,7 @@ def _resolve_config(
             trace_enabled=trace_env is True,
             base_workspace_override=cfg.allow_workspace_destination_override,
             workspace_gcp_project=ws_project,
+            workspace_dry_run=ws_dry_run,
         )
         normalized_spelling = int(raw_prefix == prefix_norm)
         if matched_real:
@@ -1663,6 +1824,7 @@ def _resolve_config(
         trace_enabled=trace_env is True,
         base_workspace_override=cfg.allow_workspace_destination_override,
         workspace_gcp_project=ws_project,
+        workspace_dry_run=ws_dry_run,
     )
     best_prefix = winner[1] if winner is not None else ""
     best_rule: Mapping[str, Any] | None = winner[2] if winner is not None else None
@@ -1709,6 +1871,7 @@ def _resolve_config(
             cfg.enabled = False
             cfg.privacy_mode = "metadata_only"
             cfg.dry_run = True
+            cfg.refused = True
             cfg.warnings.append(
                 "Disabled telemetry for workspace: unreadable or refused workspace config "
                 f"{rel_cand}"
@@ -2014,12 +2177,12 @@ def _cmd_enable(args: argparse.Namespace) -> int:
                 f"bqaa_agy.py enable --workspace {workspace} --gcp-project ... --dataset ..."
             )
     else:
-        data = _load_global_config(cfg_path)
+        # Fails closed: a global config that cannot be read is never overwritten.
+        data = _load_global_config_for_update(
+            cfg_path, "defaults" if args.is_global else "projects"
+        )
         if args.is_global:
-            section = data.setdefault("defaults", {})
-            if not isinstance(section, dict):
-                section = {}
-                data["defaults"] = section
+            section = data["defaults"]
             section.update(updates)
             if tags:
                 merged_tags = dict(section.get("tags") or {}) if isinstance(section.get("tags"), dict) else {}
@@ -2028,10 +2191,7 @@ def _cmd_enable(args: argparse.Namespace) -> int:
             scope = "global"
             entry = section
         else:
-            projects = data.setdefault("projects", {})
-            if not isinstance(projects, dict):
-                projects = {}
-                data["projects"] = projects
+            projects = data["projects"]
             # Keys naming the same directory under another spelling (`~/proj`, a
             # trailing separator, a symlink) tie on specificity. Update them all in
             # place and keep their settings in step, so no spelling can mask the
@@ -2116,25 +2276,35 @@ def _cmd_disable(args: argparse.Namespace) -> int:
                 local_rel = rel_cand
                 break
         target = workspace / local_rel
-        existing = _read_workspace_local_config(workspace, local_rel)
-        existing["enabled"] = False
-        _write_workspace_local_config(workspace, local_rel, existing)
+        hint = (
+            "To stop tracing this workspace meanwhile, run: bqaa_agy.py disable "
+            f"--workspace {workspace} (or set BQAA_TRACE_ENABLED=false)."
+        )
+        try:
+            existing = _read_workspace_local_config(workspace, local_rel)
+            existing["enabled"] = False
+            _write_workspace_local_config(workspace, local_rel, existing)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{exc}\n{hint}") from exc
         scope = "local"
         written_path = str(target)
     else:
-        data = _load_global_config(cfg_path)
         if args.is_global:
-            defaults = data.setdefault("defaults", {})
-            if not isinstance(defaults, dict):
-                defaults = {}
-                data["defaults"] = defaults
-            defaults["enabled"] = False
+            hint = "To stop tracing meanwhile, set BQAA_TRACE_ENABLED=false."
+        else:
+            hint = (
+                "To stop tracing this workspace meanwhile, run: bqaa_agy.py disable "
+                f"--local --workspace {workspace} (or set BQAA_TRACE_ENABLED=false)."
+            )
+        # Fails closed: a global config that cannot be read is never overwritten.
+        data = _load_global_config_for_update(
+            cfg_path, "defaults" if args.is_global else "projects", hint=hint
+        )
+        if args.is_global:
+            data["defaults"]["enabled"] = False
             scope = "global"
         else:
-            projects = data.setdefault("projects", {})
-            if not isinstance(projects, dict):
-                projects = {}
-                data["projects"] = projects
+            projects = data["projects"]
             # Opt out every key naming the same directory, in place, so an enabling
             # alias such as `~/proj` cannot survive the disable and a later enable
             # finds the alias's settings where they were.
@@ -2144,7 +2314,10 @@ def _cmd_disable(args: argparse.Namespace) -> int:
                 projects[target_key]["enabled"] = False
             notices.extend(_reconcile_project_rules(projects, target_keys))
             scope = "project"
-        _save_global_config(cfg_path, data)
+        try:
+            _save_global_config(cfg_path, data)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{exc}\n{hint}") from exc
         written_path = str(cfg_path)
 
     out = {
@@ -3706,6 +3879,46 @@ def _require_import_destination(cfg: Any, workspace: Path) -> None:
     )
 
 
+def _config_warnings(cfg: Any) -> list[str]:
+    """The resolved config's warnings, redacted for the terminal as `status` shows them."""
+    return [
+        _sanitize_terminal_text(_bq_rest.redact_diagnostic(str(w), max_chars=500))
+        for w in (getattr(cfg, "warnings", []) or [])
+    ]
+
+
+def _import_refusal(cfg: Any, workspace: Path) -> tuple[str, str] | None:
+    """Returns ``(reason, remedy)`` when tracing is off for ``workspace``, else None.
+
+    `import` follows the switch the hooks follow: no rows for a workspace that was
+    never enabled or opted out, one whose workspace-local config cannot be read
+    safely (the resolver failed closed), or one under the BQAA_TRACE_ENABLED kill
+    switch. A dry-run config does not turn tracing off; its rows go to the local
+    dry-run spool.
+    """
+    if getattr(cfg, "enabled", False) is True:
+        return None
+    preview = "or pass --dry-run to preview the rows"
+    if getattr(cfg, "refused", False) is True:
+        return (
+            f"the workspace config of {workspace} could not be read safely, so "
+            "tracing is off for this workspace",
+            f"Fix the file named in the warnings, then retry, {preview}.",
+        )
+    if "env:kill_switch" in (getattr(cfg, "source_chain", None) or []):
+        return (
+            "tracing is turned off by the BQAA_TRACE_ENABLED kill switch",
+            f"Unset BQAA_TRACE_ENABLED to import, {preview}.",
+        )
+    return (
+        f"BigQuery Agent Analytics is disabled for workspace {workspace} (it was "
+        "never enabled, or it opted out)",
+        f"Enable it with: bqaa_agy.py enable --workspace {workspace} --gcp-project "
+        "<project> --dataset <dataset> (a workspace-local opt-out is cleared with: "
+        f"bqaa_agy.py enable --local --workspace {workspace}), {preview}.",
+    )
+
+
 def _cmd_import(args: argparse.Namespace) -> int:
     workspace = _require_resolved_workspace(args.workspace)
     cfg_path = _require_resolved_config_path(args.config)
@@ -3715,7 +3928,43 @@ def _cmd_import(args: argparse.Namespace) -> int:
         raise ValueError(
             f"Cannot resolve home directory for import path: {target}"
         )
-    if not bool(args.dry_run):
+    preview = bool(args.dry_run)
+    # A dry-run config keeps the rows in the local dry-run spool, never uploaded.
+    dry_run = preview or bool(getattr(cfg, "dry_run", False))
+    enabled = getattr(cfg, "enabled", False) is True
+    refused = getattr(cfg, "refused", False) is True
+    warnings = _config_warnings(cfg)
+    notes: list[str] = []
+    # Checked before the destination and before any transcript is read or row
+    # written, so a workspace whose tracing is off never gets rows, even dry-run ones.
+    refusal = _import_refusal(cfg, workspace)
+    if refusal is not None:
+        reason, remedy = refusal
+        if not preview:
+            message = _sanitize_terminal_text(
+                f"import refused: {reason}. No rows were enqueued. {remedy}"
+            )
+            if bool(args.json):
+                _emit(
+                    {
+                        "action": "import",
+                        "ok": False,
+                        "error": message,
+                        "enabled": enabled,
+                        "refused": refused,
+                        "dry_run": dry_run,
+                        "warnings": warnings,
+                        "rows_enqueued": 0,
+                    },
+                    as_json=True,
+                )
+            else:
+                print(f"error: {message}", file=sys.stderr)
+                for warning in warnings:
+                    print(f"  warning: {warning}", file=sys.stderr)
+            return 1
+        notes.append(_sanitize_terminal_text(f"import would not enqueue these rows: {reason}"))
+    if not preview:
         _require_import_destination(cfg, workspace)
         spool_root = _spool._spool_root(cfg)
         if _has_unexpanded_tilde(spool_root):
@@ -3749,12 +3998,13 @@ def _cmd_import(args: argparse.Namespace) -> int:
 
     enqueued_files: list[str] = []
     drain_res: dict[str, Any] | None = None
-    dry_run = bool(args.dry_run)
+    if args.flush and dry_run:
+        notes.append("--flush skipped: dry-run rows are never uploaded")
 
-    if not dry_run and all_rows:
+    if not preview and all_rows:
         written = _spool.enqueue_rows(cfg, all_rows)
         enqueued_files = [str(p) for p in written]
-        if args.flush and not bool(getattr(cfg, "dry_run", False)):
+        if args.flush and not dry_run:
             dest = _spool.destination_dir(cfg)
             drain_res = _drainer.drain_destination(
                 dest,
@@ -3774,27 +4024,40 @@ def _cmd_import(args: argparse.Namespace) -> int:
             and drain_res.get("outcome") not in ("error", "timeout", "locked")
         )
 
-    payload = {
+    payload: dict[str, Any] = {
         "action": "import",
         "ok": ok,
         "dry_run": dry_run,
+        "enabled": enabled,
+        "refused": refused,
+        "warnings": warnings,
         "files_scanned": len(files),
         "rows_built": len(all_rows),
-        "rows_enqueued": 0 if dry_run else len(all_rows),
+        "rows_enqueued": 0 if preview else len(all_rows),
         "enqueued_files": enqueued_files,
         "event_ids": event_ids,
         "files": file_summaries,
         "drain": drain_res,
     }
-    lines = [
-        f"Import ({'dry-run' if dry_run else 'enqueued'}): "
-        f"{len(files)} file(s), {len(all_rows)} row(s)"
-    ]
+    if notes:
+        payload["notes"] = notes
+    summary = f"{len(files)} file(s), {len(all_rows)} row(s)"
+    if preview:
+        lines = [f"Import (dry-run): {summary}"]
+    elif dry_run:
+        lines = [
+            f"Import (dry-run): {summary} written to the local dry-run spool "
+            "(never uploaded)"
+        ]
+    else:
+        lines = [f"Import (enqueued): {summary}"]
     if drain_res is not None:
         lines.append(
             f"Flush result: outcome={drain_res['outcome']} sent={drain_res['rows_sent']} "
             f"dead_lettered={drain_res['rows_dead_lettered']}"
         )
+    lines.extend(f"  warning: {warning}" for warning in warnings)
+    lines.extend(f"  note: {note}" for note in notes)
     _emit(payload, as_json=bool(args.json), text_lines=lines)
     return 0 if ok else 1
 
@@ -4234,6 +4497,8 @@ def _cmd_init_views(args: argparse.Namespace) -> int:
     cfg = _get_resolved_config(
         args, workspace, cfg_path, global_config=validated_config
     )
+    # Reported as `status` reports them, e.g. why a malformed dry_run forced a dry run.
+    warnings = _config_warnings(cfg)
 
     gcp_project = getattr(cfg, "gcp_project", "")
     raw_dataset = getattr(cfg, "dataset", "")
@@ -4365,6 +4630,7 @@ def _cmd_init_views(args: argparse.Namespace) -> int:
         "views_dataset": effective_views_dataset,
         "table": table,
         "views": view_entries,
+        "warnings": warnings,
     }
     if notes:
         payload["notes"] = notes
@@ -4388,6 +4654,8 @@ def _cmd_init_views(args: argparse.Namespace) -> int:
             lines.append(f"--- SQL: {item['full_id']} ---")
             lines.append(_sanitize_multiline_terminal_text(str(item["query"])))
             lines.append(f"--- END SQL: {item['full_id']} ---")
+    for warning in warnings:
+        lines.append(f"  warning: {warning}")
     for note in notes:
         lines.append(f"  note: {_sanitize_terminal_text(note)}")
 
@@ -4587,7 +4855,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_import.add_argument("path", help="Path to a transcript_full.jsonl file or directory containing transcripts.")
     p_import.add_argument("--conversation-id", default=None, help="Override conversation_id when importing a single file.")
     p_import.add_argument("--dry-run", action="store_true", default=False, help="Parse and redact rows without writing to spool or BigQuery.")
-    p_import.add_argument("--flush", action="store_true", default=False, help="Immediately flush imported rows to BigQuery.")
+    p_import.add_argument(
+        "--flush",
+        action="store_true",
+        default=False,
+        help="Immediately flush imported rows to BigQuery (skipped under dry-run).",
+    )
     p_import.add_argument("--timeout", type=float, default=30.0)
     p_import.set_defaults(func=_cmd_import)
 

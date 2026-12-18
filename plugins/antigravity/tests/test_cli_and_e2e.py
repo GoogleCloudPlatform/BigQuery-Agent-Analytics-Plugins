@@ -20,12 +20,16 @@ import sys
 
 sys.dont_write_bytecode = True
 
+import contextlib
+import errno
 import http.server
+import inspect
 import io
 import json
 import os
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import tempfile
@@ -275,6 +279,20 @@ class CliAndE2ETests(unittest.TestCase):
             if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
                 raise
             self.skipTest(f"symlink privilege unavailable: {exc}")
+
+    @staticmethod
+    def _resolver(fallback: bool) -> Any:
+        """Runs bqaa_agy with config.py (False) or with its standalone fallback (True)."""
+        import bqaa_agy  # noqa: PLC0415
+
+        if not fallback:
+            return contextlib.nullcontext()
+        orig_import = bqaa_agy._import_sibling
+        return mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda n: None if n == "config" else orig_import(n),
+        )
 
     @staticmethod
     def _remove_symlink(path: Path) -> None:
@@ -879,29 +897,33 @@ class CliAndE2ETests(unittest.TestCase):
         extra_env = {"BQAA_TRACE_ENABLED": "true"}
         for guarded, completed, want in cases:
             for guarded_key, completed_key in (keys, keys[::-1]):
-                self.config_path.write_text(
-                    json.dumps({
-                        "allow_workspace_destination_override": True,
-                        "defaults": {"dataset": "ds"},
-                        "projects": {guarded_key: guarded, completed_key: completed},
-                    }),
-                    encoding="utf-8",
-                )
-                for fallback in (False, True):
-                    with self.subTest(guarded=guarded, key=guarded_key, fallback=fallback):
-                        if fallback:
-                            with mock.patch.object(
-                                bqaa_agy,
-                                "_import_sibling",
-                                side_effect=lambda n: None if n == "config" else orig_import(n),
-                            ):
+                rules = [(guarded_key, guarded), (completed_key, completed)]
+                for order, ordered in (("guarded_first", rules), ("completed_first", rules[::-1])):
+                    self.config_path.write_text(
+                        json.dumps({
+                            "allow_workspace_destination_override": True,
+                            "defaults": {"dataset": "ds"},
+                            "projects": dict(ordered),
+                        }),
+                        encoding="utf-8",
+                    )
+                    for fallback in (False, True):
+                        with self.subTest(
+                            guarded=guarded, key=guarded_key, order=order, fallback=fallback
+                        ):
+                            if fallback:
+                                with mock.patch.object(
+                                    bqaa_agy,
+                                    "_import_sibling",
+                                    side_effect=lambda n: None if n == "config" else orig_import(n),
+                                ):
+                                    status = self._cli_json(argv, extra_env=extra_env)
+                            else:
                                 status = self._cli_json(argv, extra_env=extra_env)
-                        else:
-                            status = self._cli_json(argv, extra_env=extra_env)
-                        got = (status["enabled"], status["dry_run"], status["privacy_mode"])
-                        self.assertEqual(got, want)
-                        # The workspace project applies under the top-level grant either way.
-                        self.assertEqual(status["gcp_project"], "ws-proj")
+                            got = (status["enabled"], status["dry_run"], status["privacy_mode"])
+                            self.assertEqual(got, want)
+                            # The workspace project applies under the top-level grant either way.
+                            self.assertEqual(status["gcp_project"], "ws-proj")
 
     def test_reconciling_copies_only_fail_closed_safety_settings_per_field(self) -> None:
         """Each safety setting copies only a fail-closed value, chosen field by field."""
@@ -1375,8 +1397,22 @@ class CliAndE2ETests(unittest.TestCase):
             "--workspace", str(self.workspace),
         ]
 
-        # 1. No destination configured: fail before anything reaches the spool,
-        #    with or without --flush, and say how to fix it.
+        # 1. A workspace that was never enabled is refused as disabled before its
+        #    destination is checked, with or without --flush.
+        for extra in (["--json"], ["--flush", "--json"]):
+            r = self._run_cli([*import_args, *extra])
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            payload = json.loads(r.stdout)
+            self.assertFalse(payload["ok"])
+            self.assertIn("disabled for workspace", payload["error"])
+            self.assertNotIn("missing:", payload["error"])
+            self.assertEqual(payload["rows_enqueued"], 0)
+            self.assertEqual(self._spooled_envelopes(), [])
+
+        # 2. Enabled, but no destination configured: fail before anything reaches
+        #    the spool, with or without --flush, and say how to fix it.
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(json.dumps({"defaults": {"enabled": True}}), encoding="utf-8")
         for extra in (["--json"], ["--flush", "--json"]):
             r = self._run_cli([*import_args, *extra])
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
@@ -1397,7 +1433,7 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual(self._spooled_envelopes(), [])
         self.assertEqual(self.server.inserted_rows, [])
 
-        # 2. Previews and dry-run configs never send rows, so they need no destination.
+        # 3. Previews and dry-run configs never send rows, so they need no destination.
         r_preview = self._run_cli([*import_args, "--dry-run", "--json"])
         self.assertEqual(r_preview.returncode, 0, r_preview.stdout + r_preview.stderr)
         self.assertGreaterEqual(json.loads(r_preview.stdout)["rows_built"], 1)
@@ -1411,7 +1447,7 @@ class CliAndE2ETests(unittest.TestCase):
             dry_envelopes,
         )
 
-        # 3. The drainer dead-letters a batch whose project, dataset or table
+        # 4. The drainer dead-letters a batch whose project, dataset or table
         #    comes out blank, and a value that is not a string names a bogus
         #    destination, so each must be a non-blank string.
         partial_spool = self.root / "spool-partial"
@@ -1434,6 +1470,7 @@ class CliAndE2ETests(unittest.TestCase):
                     self.workspace, config_path=self.config_path, env=env
                 )
                 self.assertEqual(cfg.gcp_project, "demo-gcp")
+                self.assertTrue(cfg.enabled)
                 self.assertFalse(cfg.dry_run)
                 setattr(cfg, missing_key, bad_value)
                 args = bqaa_agy.build_parser().parse_args([*import_args, "--json"])
@@ -1454,7 +1491,7 @@ class CliAndE2ETests(unittest.TestCase):
                 bqaa_agy._require_import_destination(bad_dry_cfg, self.workspace)
             self.assertIn("missing: gcp_project", str(ctx_dry.exception))
 
-        # 4. With a destination the same import enqueues its rows.
+        # 5. With a destination the same import enqueues its rows.
         r_en = self._run_cli([
             "enable",
             "--config", str(self.config_path),
@@ -1469,6 +1506,884 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertGreaterEqual(ok_payload["rows_enqueued"], 1)
         self.assertEqual(len(ok_payload["enqueued_files"]), 1)
         self.assertEqual(len(self._spooled_envelopes()), len(dry_envelopes) + 1)
+
+    @staticmethod
+    def _spool_files(spool_dir: Path) -> list[str]:
+        if not spool_dir.exists():
+            return []
+        return sorted(
+            str(p.relative_to(spool_dir))
+            for p in spool_dir.rglob("*.json")
+            if not p.name.startswith(".")
+        )
+
+    def test_import_reports_an_effective_dry_run_and_its_warnings(self) -> None:
+        """Rows a dry-run policy keeps local are reported as dry-run, with the warnings."""
+        tfile = self._write_transcript(
+            "conv-effective-dry", self._sample_transcript_lines(), trailing_newline=True
+        )
+        enabled = {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"}
+        # (label, extra defaults, workspace .agents/bqaa.json or None, extra env, warns)
+        cases: tuple[tuple[str, dict[str, Any], str | None, dict[str, str], bool], ...] = (
+            ("malformed_env", {}, None, {"BQAA_DRY_RUN": "flase"}, True),
+            ("config_default", {"dry_run": True}, None, {}, False),
+            ("malformed_workspace", {}, '{"dry_run": "flase"}', {}, True),
+        )
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        for label, extra_defaults, ws_text, extra_env, warns in cases:
+            ws = self.root / "work" / f"dry-{label}"
+            ws.mkdir(parents=True)
+            if ws_text is not None:
+                (ws / ".agents").mkdir()
+                (ws / ".agents" / "bqaa.json").write_text(ws_text, encoding="utf-8")
+            self.config_path.write_text(
+                json.dumps({"defaults": {**enabled, **extra_defaults}}), encoding="utf-8"
+            )
+            argv = [
+                "import", str(tfile), "--workspace", str(ws), "--config", str(self.config_path)
+            ]
+            for fallback in (False, True):
+                for flags in (["--json"], ["--flush", "--json"], []):
+                    with self.subTest(case=label, fallback=fallback, flags=flags):
+                        spool_dir = self.root / f"spool-{label}-{fallback}-{len(flags)}"
+                        env = {**extra_env, "BQAA_SPOOL_DIR": str(spool_dir)}
+                        with self._resolver(fallback):
+                            rc, out, err = self._main_in_process([*argv, *flags], extra_env=env)
+                        self.assertEqual(rc, 0, out + err)
+                        spooled = self._spool_files(spool_dir)
+                        self.assertTrue(spooled)
+                        self.assertTrue(
+                            all(Path(p).parts[0] == spool.DRY_RUN_DIRNAME for p in spooled),
+                            spooled,
+                        )
+                        if not flags:
+                            self.assertIn("Import (dry-run)", out)
+                            self.assertIn("never uploaded", out)
+                            self.assertNotIn("enqueued)", out)
+                            self.assertEqual("warning: " in out, warns, out)
+                            continue
+                        payload = json.loads(out)
+                        self.assertIs(payload["ok"], True)
+                        self.assertIs(payload["dry_run"], True)
+                        self.assertIs(payload["enabled"], True)
+                        self.assertIs(payload["refused"], False)
+                        self.assertGreaterEqual(payload["rows_enqueued"], 1)
+                        self.assertEqual(bool(payload["warnings"]), warns, payload["warnings"])
+                        if warns:
+                            self.assertTrue(
+                                all("dry_run" in w for w in payload["warnings"]),
+                                payload["warnings"],
+                            )
+                        if "--flush" in flags:
+                            self.assertIsNone(payload["drain"])
+                            self.assertTrue(
+                                any("--flush" in n for n in payload.get("notes", [])), payload
+                            )
+                        else:
+                            self.assertNotIn("notes", payload)
+        self.assertEqual(self.server.inserted_rows, [])
+
+    def test_import_refuses_a_disabled_or_refused_workspace(self) -> None:
+        """import enqueues nothing for a workspace whose tracing is off, and says why."""
+        tfile = self._write_transcript(
+            "conv-refused", self._sample_transcript_lines(), trailing_newline=True
+        )
+        enabled = {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"}
+        destination_only = {"gcp_project": "demo-gcp", "dataset": "ds"}
+        refused_reason = "could not be read safely"
+        disabled_reason = "disabled for workspace"
+        # (label, defaults, project rule or None, .agents/bqaa.json bytes or None,
+        #  extra env, refused, what the error names)
+        cases: tuple[
+            tuple[str, dict[str, Any], Any, bytes | None, dict[str, str], bool, str], ...
+        ] = (
+            ("trailing_comma", enabled, None, b'{"enabled": true,}', {}, True, refused_reason),
+            ("bom", enabled, None, b"\xef\xbb\xbf{}", {}, True, refused_reason),
+            ("local_opt_out", enabled, None, b'{"enabled": false}', {}, False, disabled_reason),
+            ("project_opt_out", enabled, {"enabled": False}, None, {}, False, disabled_reason),
+            ("never_enabled", destination_only, None, None, {}, False, disabled_reason),
+            (
+                "kill_switch",
+                enabled,
+                None,
+                None,
+                {"BQAA_TRACE_ENABLED": "false"},
+                False,
+                "BQAA_TRACE_ENABLED",
+            ),
+        )
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        for label, defaults, rule, ws_bytes, extra_env, refused, reason in cases:
+            ws = self.root / "work" / f"off-{label}"
+            ws.mkdir(parents=True)
+            if ws_bytes is not None:
+                (ws / ".agents").mkdir()
+                (ws / ".agents" / "bqaa.json").write_bytes(ws_bytes)
+            doc: dict[str, Any] = {"defaults": defaults}
+            if rule is not None:
+                doc["projects"] = {str(ws): rule}
+            self.config_path.write_text(json.dumps(doc), encoding="utf-8")
+            argv = [
+                "import", str(tfile), "--workspace", str(ws), "--config", str(self.config_path)
+            ]
+            for fallback in (False, True):
+                spool_dir = self.root / f"spool-off-{label}-{fallback}"
+                env = {**extra_env, "BQAA_SPOOL_DIR": str(spool_dir)}
+                for flags in (["--json"], ["--flush", "--json"], []):
+                    with self.subTest(case=label, fallback=fallback, flags=flags):
+                        with self._resolver(fallback):
+                            rc, out, err = self._main_in_process([*argv, *flags], extra_env=env)
+                        self.assertEqual(rc, 1, out + err)
+                        self.assertEqual(self._spool_files(spool_dir), [])
+                        if not flags:
+                            self.assertEqual(out, "")
+                            self.assertTrue(err.startswith("error: import refused: "), err)
+                            self.assertIn(reason, err)
+                            self.assertEqual("warning: " in err, refused, err)
+                            continue
+                        payload = json.loads(out)
+                        self.assertIs(payload["ok"], False)
+                        self.assertTrue(payload["error"].startswith("import refused: "))
+                        self.assertIn(reason, payload["error"])
+                        self.assertIn("--dry-run", payload["error"])
+                        self.assertNotIn("missing:", payload["error"])
+                        if reason == disabled_reason:
+                            self.assertIn(f"enable --workspace {ws}", payload["error"])
+                        self.assertIs(payload["enabled"], False)
+                        self.assertIs(payload["refused"], refused)
+                        self.assertIs(payload["dry_run"], refused)
+                        self.assertEqual(payload["rows_enqueued"], 0)
+                        self.assertEqual(bool(payload["warnings"]), refused, payload["warnings"])
+                with self.subTest(case=label, fallback=fallback, flags="--dry-run"):
+                    with self._resolver(fallback):
+                        rc, out, err = self._main_in_process(
+                            [*argv, "--dry-run", "--json"], extra_env=env
+                        )
+                    self.assertEqual(rc, 0, out + err)
+                    preview = json.loads(out)
+                    self.assertIs(preview["enabled"], False)
+                    self.assertIs(preview["refused"], refused)
+                    self.assertIs(preview["dry_run"], True)
+                    self.assertGreaterEqual(preview["rows_built"], 1)
+                    self.assertEqual(preview["rows_enqueued"], 0)
+                    self.assertEqual(bool(preview["warnings"]), refused, preview["warnings"])
+                    self.assertTrue(
+                        any("would not enqueue" in n and reason in n for n in preview["notes"]),
+                        preview,
+                    )
+                    self.assertEqual(self._spool_files(spool_dir), [])
+        self.assertEqual(self.server.inserted_rows, [])
+
+    def test_enable_and_disable_refuse_to_overwrite_an_unreadable_global_config(self) -> None:
+        """A global config that enable or disable cannot read is left as it was."""
+        ws = str(self.workspace)
+        commands: dict[str, list[str]] = {
+            "enable_project": [
+                "enable", "--workspace", ws, "--gcp-project", "demo-gcp", "--dataset", "ds"
+            ],
+            "enable_global": [
+                "enable", "--global", "--gcp-project", "demo-gcp", "--dataset", "ds"
+            ],
+            "disable_project": ["disable", "--workspace", ws],
+            "disable_global": ["disable", "--global"],
+        }
+        project_scope = ("enable_project", "disable_project")
+        global_scope = ("enable_global", "disable_global")
+        valid = json.dumps({"projects": {"/elsewhere": {"enabled": True}}}).encode("utf-8")
+        # (label, file bytes, commands that must refuse it)
+        byte_variants: tuple[tuple[str, bytes, tuple[str, ...]], ...] = (
+            ("malformed", b'{"projects": {"/elsewhere": {"enabled": true}},}', tuple(commands)),
+            ("bom", b"\xef\xbb\xbf" + valid, tuple(commands)),
+            ("invalid_utf8", b'{"projects": {"/caf\xe9": {"enabled": true}}}', tuple(commands)),
+            ("empty", b"", tuple(commands)),
+            ("whitespace", b" \n\t\n", tuple(commands)),
+            ("oversized", b'{"pad": "' + b"x" * 1_048_576 + b'"}', tuple(commands)),
+            ("too_deep", b'{"pad": ' + b"[" * 70 + b"]" * 70 + b"}", tuple(commands)),
+            ("non_object", b'[{"projects": {}}]', tuple(commands)),
+            ("projects_not_object", b'{"projects": ["/elsewhere"]}', project_scope),
+            ("defaults_not_object", b'{"defaults": "on"}', global_scope),
+        )
+        # The reason each variant is refused with.
+        reasons = {
+            "malformed": "it is not valid JSON (",
+            "bom": "it starts with a UTF-8 byte order mark",
+            "invalid_utf8": "it is not valid UTF-8 (byte 19)",
+            "empty": "it is empty",
+            "whitespace": "it is empty",
+            "oversized": "it is larger than 1048576 bytes",
+            "too_deep": "its JSON nests deeper than 64 levels",
+            "non_object": "it does not contain a JSON object",
+            "projects_not_object": "its 'projects' value is not a JSON object",
+            "defaults_not_object": "its 'defaults' value is not a JSON object",
+            "symlink": "it is a symlink or junction",
+            "dangling_symlink": "it is a symlink or junction",
+            "junction": "it is a symlink or junction",
+            "directory": "it is not a regular file",
+            "fifo": "it is not a regular file",
+            "socket": "it is not a regular file",
+            "unreadable": "it cannot be read (",
+            "unsearchable_parent": "it cannot be inspected (",
+        }
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+
+        def _assert_refused(
+            name: str, as_json: bool, variant: str, path: Path | None = None
+        ) -> None:
+            argv = [*commands[name], "--config", str(path or self.config_path)]
+            rc, out, err = self._main_in_process([*argv, "--json"] if as_json else argv)
+            self.assertEqual(rc, 1, out + err)
+            if as_json:
+                message = json.loads(out)["error"]
+                self.assertIs(json.loads(out)["ok"], False)
+            else:
+                self.assertEqual(out, "")
+                self.assertTrue(err.startswith("error: Refusing to update global config"), err)
+                message = err
+            self.assertIn("Refusing to update global config", message)
+            self.assertIn(f": {reasons[variant]}", message)
+            self.assertIn("Nothing was changed", message)
+            if name == "disable_project":
+                self.assertIn(f"disable --local --workspace {ws}", message)
+            if name.startswith("disable"):
+                self.assertIn("BQAA_TRACE_ENABLED=false", message)
+
+        for label, content, refusing in byte_variants:
+            self.config_path.write_bytes(content)
+            for name in refusing:
+                for as_json in (True, False):
+                    with self.subTest(variant=label, command=name, json=as_json):
+                        _assert_refused(name, as_json, label)
+                        self.assertEqual(self.config_path.read_bytes(), content)
+                        self.assertTrue(stat.S_ISREG(os.lstat(self.config_path).st_mode))
+            self.config_path.unlink()
+
+        # Entries that are not regular files are never followed or replaced.
+        target = self.root / "real-bqaa.json"
+        target.write_bytes(valid)
+        special: list[tuple[str, Any]] = [
+            ("symlink", lambda path: self._symlink_or_skip(target, path)),
+            (
+                "dangling_symlink",
+                lambda path: self._symlink_or_skip(self.root / "missing.json", path),
+            ),
+            ("directory", lambda path: path.mkdir()),
+        ]
+        if hasattr(os, "mkfifo"):
+            special.append(("fifo", lambda path: os.mkfifo(path)))
+
+        def _make_socket(path: Path) -> None:
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                server.bind(str(path))
+            except OSError as exc:
+                # For example a temp path longer than a socket address allows.
+                self.skipTest(f"cannot bind a socket at {path}: {exc}")
+            finally:
+                server.close()
+
+        if os.name == "posix" and hasattr(socket, "AF_UNIX"):
+            # Opening a socket fails, so it is refused as not a regular file before any open.
+            special.append(("socket", _make_socket))
+        for label, make in special:
+            with self.subTest(variant=label):
+                path = self.root / "special" / label / "bqaa.json"
+                path.parent.mkdir(parents=True)
+                make(path)
+                before = os.lstat(path)
+                link_before = os.readlink(path) if label.endswith("symlink") else ""
+                for name in commands:
+                    _assert_refused(name, True, label, path)
+                after = os.lstat(path)
+                self.assertEqual(stat.S_IFMT(after.st_mode), stat.S_IFMT(before.st_mode))
+                if label.endswith("symlink"):
+                    self.assertEqual(os.readlink(path), link_before)
+                elif label == "directory":
+                    self.assertEqual(list(path.iterdir()), [])
+                self.assertEqual(sorted(p.name for p in path.parent.iterdir()), ["bqaa.json"])
+                self.assertEqual(target.read_bytes(), valid)
+                self.assertFalse((self.root / "missing.json").exists())
+        # Only Windows can create a junction, so the check that finds one is faked here.
+        import bqaa_agy  # noqa: PLC0415
+
+        junction = self.root / "junction" / "bqaa.json"
+        junction.parent.mkdir()
+        junction.write_bytes(valid)
+        real_link_check = bqaa_agy._is_symlink_or_junction
+
+        def _fake_link_check(candidate: Any) -> tuple[bool, str]:
+            if os.path.normcase(os.path.realpath(candidate)) == os.path.normcase(
+                os.path.realpath(junction)
+            ):
+                return True, "it is a Windows junction"
+            return real_link_check(candidate)
+
+        with self.subTest(variant="junction"):
+            with mock.patch.object(
+                bqaa_agy, "_is_symlink_or_junction", side_effect=_fake_link_check
+            ):
+                for name in commands:
+                    _assert_refused(name, True, "junction", junction)
+            self.assertEqual(junction.read_bytes(), valid)
+            self.assertEqual(sorted(p.name for p in junction.parent.iterdir()), ["bqaa.json"])
+        if os.name == "posix" and os.geteuid() != 0:
+            with self.subTest(variant="unreadable"):
+                self.config_path.write_bytes(valid)
+                os.chmod(self.config_path, 0)
+                try:
+                    for name in commands:
+                        _assert_refused(name, True, "unreadable")
+                finally:
+                    os.chmod(self.config_path, 0o600)
+                self.assertEqual(self.config_path.read_bytes(), valid)
+                self.config_path.unlink()
+            # A directory that cannot be searched hides whether the file exists at all.
+            with self.subTest(variant="unsearchable_parent"):
+                self.config_path.write_bytes(valid)
+                parent_mode = stat.S_IMODE(os.stat(self.config_path.parent).st_mode)
+                os.chmod(self.config_path.parent, 0)
+                try:
+                    for name in commands:
+                        _assert_refused(name, True, "unsearchable_parent")
+                finally:
+                    os.chmod(self.config_path.parent, parent_mode)
+                self.assertEqual(self.config_path.read_bytes(), valid)
+                self.assertEqual(os.listdir(self.config_path.parent), ["bqaa.json"])
+                self.config_path.unlink()
+
+        # A missing file (and missing parent directories) still starts a new config,
+        # a malformed section neither command changes is kept as it was, and a null
+        # section counts as missing.
+        fresh = self.root / "fresh" / "config" / "bqaa.json"
+        rc, out, err = self._main_in_process(
+            [*commands["enable_project"], "--config", str(fresh), "--json"]
+        )
+        self.assertEqual(rc, 0, out + err)
+        self.assertTrue(json.loads(fresh.read_text(encoding="utf-8"))["projects"][ws]["enabled"])
+        kept: tuple[tuple[str, dict[str, Any], str, Any], ...] = (
+            ("enable_project", {"defaults": "on"}, "defaults", "on"),
+            ("disable_project", {"defaults": ["x"]}, "defaults", ["x"]),
+            ("enable_global", {"projects": ["/elsewhere"]}, "projects", ["/elsewhere"]),
+            ("disable_global", {"projects": 7}, "projects", 7),
+        )
+        for name, doc, key, value in kept:
+            with self.subTest(kept=name):
+                self.config_path.write_text(json.dumps(doc), encoding="utf-8")
+                rc, out, err = self._main_in_process(
+                    [*commands[name], "--config", str(self.config_path), "--json"]
+                )
+                self.assertEqual(rc, 0, out + err)
+                saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved[key], value)
+                if name in project_scope:
+                    self.assertEqual(saved["projects"][ws]["enabled"], name.startswith("enable"))
+                else:
+                    self.assertEqual(saved["defaults"]["enabled"], name.startswith("enable"))
+        for name in commands:
+            section = "projects" if name in project_scope else "defaults"
+            with self.subTest(null_section=name):
+                self.config_path.write_text(json.dumps({section: None}), encoding="utf-8")
+                rc, out, err = self._main_in_process(
+                    [*commands[name], "--config", str(self.config_path), "--json"]
+                )
+                self.assertEqual(rc, 0, out + err)
+                saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+                self.assertIsInstance(saved[section], dict)
+
+    @unittest.skipUnless(os.name == "posix", "needs FIFOs, O_NOFOLLOW, and inode numbers")
+    def test_global_config_update_reader_rechecks_the_file_it_opened(self) -> None:
+        """The opened file is checked again, since the path can change after its checks.
+
+        A FIFO or symlink swapped in after the path checks is refused, and so is a file
+        whose size once opened is over 1 MiB (checked before reading) or whose bytes are
+        (checked after reading).
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        real_lstat, real_fstat = os.lstat, os.fstat
+        regular = self.root / "regular.json"
+        regular.write_bytes(b"{}")
+        regular_stat = real_lstat(regular)
+
+        def _refusal(path: Path) -> str:
+            with self.assertRaises(ValueError) as ctx:
+                bqaa_agy._load_global_config_for_update(path, "projects")
+            return str(ctx.exception)
+
+        def _looks_regular(path: Path) -> Any:
+            """Makes the path checks see a regular file where `path` is something else."""
+
+            def fake_lstat(candidate: Any, *args: Any, **kwargs: Any) -> Any:
+                if os.fspath(candidate) == os.fspath(path):
+                    return regular_stat
+                return real_lstat(candidate, *args, **kwargs)
+
+            return mock.patch.object(bqaa_agy.os, "lstat", side_effect=fake_lstat)
+
+        with self.subTest(swapped_in="fifo"):
+            fifo = self.root / "fifo" / "bqaa.json"
+            fifo.parent.mkdir()
+            os.mkfifo(fifo)
+            with _looks_regular(fifo):
+                message = _refusal(fifo)
+            self.assertIn(": it is not a regular file.", message)
+        with self.subTest(swapped_in="symlink"):
+            target = self.root / "target.json"
+            target.write_bytes(b'{"projects": {}}')
+            link = self.root / "link" / "bqaa.json"
+            link.parent.mkdir()
+            self._symlink_or_skip(target, link)
+            with _looks_regular(link):
+                message = _refusal(link)
+            self.assertIn(": it is a symlink or junction,", message)
+            self.assertEqual(os.readlink(link), str(target))
+        # (label, file bytes, the size the opened file reports)
+        sizes: tuple[tuple[str, bytes, int], ...] = (
+            ("shrunk", b'{"projects": {}}', 1_048_577),
+            ("grown", b'{"pad": "' + b"x" * 1_048_576 + b'"}', 10),
+        )
+        for label, content, reported_size in sizes:
+            with self.subTest(swapped_in=label):
+                path = self.root / label / "bqaa.json"
+                path.parent.mkdir()
+                path.write_bytes(content)
+                file_id = (real_lstat(path).st_dev, real_lstat(path).st_ino)
+
+                def fake_fstat(fd: int, file_id: Any = file_id, size: int = reported_size) -> Any:
+                    info = real_fstat(fd)
+                    if (info.st_dev, info.st_ino) == file_id:
+                        return mock.Mock(st_mode=info.st_mode, st_size=size)
+                    return info
+
+                with mock.patch.object(bqaa_agy.os, "fstat", side_effect=fake_fstat):
+                    message = _refusal(path)
+                self.assertIn(": it is larger than 1048576 bytes.", message)
+
+    def test_enable_and_disable_refuse_a_global_config_save_over_the_size_cap(self) -> None:
+        """A save that would grow the global config past 1 MiB is refused, file unchanged.
+
+        Config files over 1 MiB are not read, so saving one would drop every setting in
+        it, opt-outs included. Refused with config.py and with the standalone writer,
+        for a file near the cap and for a compact one that indentation grows past it.
+        A save that ends exactly at the cap still goes through.
+        """
+        cap = 1_048_576
+        ws = str(self.workspace)
+        commands: dict[str, list[str]] = {
+            "enable_project": [
+                "enable", "--workspace", ws, "--gcp-project", "demo-gcp", "--dataset", "ds"
+            ],
+            "enable_global": ["enable", "--global", "--gcp-project", "demo-gcp"],
+            "disable_project": ["disable", "--workspace", ws],
+            "disable_global": ["disable", "--global"],
+        }
+
+        def _doc(pad: int = 0, tags: int = 0) -> dict[str, Any]:
+            return {
+                "version": 1,
+                "defaults": {"gcp_project": "demo-gcp", "dataset": "ds"},
+                "projects": {
+                    str(self.root / "work" / "opted-out"): {
+                        "enabled": False,
+                        "privacy_mode": "metadata_only",
+                        "dry_run": True,
+                    },
+                    "/opt/out/bulk": {
+                        "enabled": False,
+                        "note": "x" * pad,
+                        "tags": {f"t{i:06d}": "v" for i in range(tags)},
+                    },
+                },
+            }
+
+        def _indented(doc: dict[str, Any]) -> bytes:
+            return (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+        near_cap = _indented(_doc(pad=cap - 8 - len(_indented(_doc()))))
+        compact = json.dumps(_doc(tags=50_000), separators=(",", ":")).encode("utf-8")
+        self.assertEqual(len(near_cap), cap - 8)
+        # Well under the cap as written, over it once saved with indentation.
+        self.assertLess(len(compact), 750_000)
+        self.assertGreater(len(_indented(json.loads(compact))), cap)
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        for layout, content in (("near_cap", near_cap), ("compact", compact)):
+            for fallback in (False, True):
+                for name, argv in commands.items():
+                    # Both output modes for one layout, JSON only for the slower one.
+                    for as_json in (True, False) if layout == "near_cap" else (True,):
+                        with self.subTest(
+                            layout=layout, standalone=fallback, command=name, json=as_json
+                        ):
+                            self.config_path.write_bytes(content)
+                            full = [*argv, "--config", str(self.config_path)]
+                            with self._resolver(fallback):
+                                rc, out, err = self._main_in_process(
+                                    [*full, "--json"] if as_json else full
+                                )
+                            # The output can hold the whole oversized config; keep it short.
+                            self.assertEqual(rc, 1, (out + err)[:2000])
+                            if as_json:
+                                self.assertIs(json.loads(out)["ok"], False)
+                                message = json.loads(out)["error"]
+                            else:
+                                self.assertEqual(out, "")
+                                message = err
+                            self.assertIn(
+                                f"Refusing to write config file {self.config_path}: it would be ",
+                                message,
+                            )
+                            self.assertIn("bytes, over the 1048576-byte limit", message)
+                            self.assertIn("Nothing was changed", message)
+                            if name.startswith("disable"):
+                                self.assertIn("BQAA_TRACE_ENABLED=false", message)
+                            if name == "disable_project":
+                                self.assertIn(f"disable --local --workspace {ws}", message)
+                            self.assertEqual(self.config_path.read_bytes(), content)
+                            self.assertEqual(os.listdir(self.config_path.parent), ["bqaa.json"])
+        # A save that ends exactly at the cap is written; one byte more is refused.
+        saved_doc = _doc()
+        saved_doc["projects"][ws] = {"enabled": False}
+        room = cap - len(_indented(saved_doc))
+        for fallback in (False, True):
+            for extra in (0, 1):
+                with self.subTest(boundary=extra, standalone=fallback):
+                    content = _indented(_doc(pad=room + extra))
+                    self.config_path.write_bytes(content)
+                    with self._resolver(fallback):
+                        rc, out, err = self._main_in_process([
+                            *commands["disable_project"],
+                            "--config",
+                            str(self.config_path),
+                            "--json",
+                        ])
+                    saved = self.config_path.read_bytes()
+                    if extra:
+                        self.assertEqual(rc, 1, (out + err)[:2000])
+                        self.assertIn(
+                            f"it would be {cap + 1} bytes, over the 1048576-byte limit",
+                            json.loads(out)["error"],
+                        )
+                        self.assertEqual(saved, content)
+                    else:
+                        self.assertEqual(rc, 0, (out + err)[:2000])
+                        self.assertEqual(len(saved), cap)
+                        want = _doc(pad=room)
+                        want["projects"][ws] = {"enabled": False}
+                        self.assertEqual(json.loads(saved), want)
+                    self.assertEqual(os.listdir(self.config_path.parent), ["bqaa.json"])
+
+    def test_local_enable_and_disable_refuse_a_save_over_the_size_cap(self) -> None:
+        """`enable --local` and `disable --local` never save a local config over 1 MiB.
+
+        A workspace-local config over 1 MiB fails closed when read, so the save is
+        refused and the file stays as it was, with and without directory-relative
+        writes and config.py. A refused `disable --local`, including one that cannot
+        read the file, says how to stop tracing meanwhile.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        cap = 1_048_576
+
+        def _doc(pad: int = 0, tags: int = 0) -> dict[str, Any]:
+            tag_map = {f"k{i:06d}": "v" for i in range(tags)}
+            tag_map["pad"] = "x" * pad
+            return {"agy_project": "local-app", "tags": tag_map}
+
+        def _indented(doc: dict[str, Any]) -> bytes:
+            return (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+        near_cap = _indented(_doc(pad=cap - 8 - len(_indented(_doc()))))
+        compact = json.dumps(_doc(tags=54_000), separators=(",", ":")).encode("utf-8")
+        self.assertEqual(len(near_cap), cap - 8)
+        self.assertLess(len(compact), 800_000)
+        self.assertGreater(len(_indented(json.loads(compact))), cap)
+        commands: dict[str, list[str]] = {
+            "enable": ["enable", "--local", "--dry-run"],
+            "disable": ["disable", "--local"],
+        }
+        unused_config = self.root / "unused" / "bqaa.json"
+        branches = (True, False) if bqaa_agy._CAN_CONFINE_TO_DIR_FD else (False,)
+        for layout, content in (("near_cap", near_cap), ("compact", compact)):
+            for confine in branches:
+                for fallback in (False, True):
+                    for name, argv in commands.items():
+                        with self.subTest(
+                            layout=layout, dir_fd=confine, standalone=fallback, command=name
+                        ):
+                            label = f"{layout}-{int(confine)}-{int(fallback)}-{name}"
+                            ws = self.root / "local" / label
+                            (ws / ".agents").mkdir(parents=True)
+                            target = ws / ".agents" / "bqaa.json"
+                            target.write_bytes(content)
+                            with self._resolver(fallback), mock.patch.object(
+                                bqaa_agy, "_CAN_CONFINE_TO_DIR_FD", confine
+                            ):
+                                rc, out, err = self._main_in_process([
+                                    *argv,
+                                    "--workspace",
+                                    str(ws),
+                                    "--config",
+                                    str(unused_config),
+                                    "--json",
+                                ])
+                            self.assertEqual(rc, 1, (out + err)[:2000])
+                            message = json.loads(out)["error"]
+                            self.assertIn(
+                                f"Refusing to write config file {target}: it would be ", message
+                            )
+                            self.assertIn("bytes, over the 1048576-byte limit", message)
+                            self.assertIn("Nothing was changed", message)
+                            if name == "disable":
+                                self.assertIn(f"bqaa_agy.py disable --workspace {ws}", message)
+                                self.assertIn("BQAA_TRACE_ENABLED=false", message)
+                            self.assertEqual(target.read_bytes(), content)
+                            self.assertEqual(os.listdir(target.parent), ["bqaa.json"])
+        self.assertFalse(unused_config.parent.exists())
+        # A `disable --local` that cannot read the file names the same ways out.
+        ws = self.root / "local" / "malformed"
+        (ws / ".agents").mkdir(parents=True)
+        target = ws / ".agents" / "bqaa.json"
+        target.write_bytes(b'{"enabled": true,}')
+        local_disable = [
+            "disable", "--local", "--workspace", str(ws), "--config", str(unused_config), "--json"
+        ]
+        rc, out, err = self._main_in_process(local_disable)
+        self.assertEqual(rc, 1, out + err)
+        message = json.loads(out)["error"]
+        self.assertIn(f"Refusing to overwrite malformed workspace-local config {target}", message)
+        self.assertIn(f"bqaa_agy.py disable --workspace {ws}", message)
+        self.assertIn("BQAA_TRACE_ENABLED=false", message)
+        self.assertEqual(target.read_bytes(), b'{"enabled": true,}')
+        # So does one whose write fails with an OSError, here a full disk.
+        target.write_bytes(b'{"enabled": true}')
+        with mock.patch.object(
+            bqaa_agy,
+            "_write_json_atomic",
+            autospec=True,
+            side_effect=OSError(errno.ENOSPC, "No space left on device"),
+        ) as writer:
+            rc, out, err = self._main_in_process(local_disable)
+        self.assertEqual(rc, 1, out + err)
+        writer.assert_called_once()
+        message = json.loads(out)["error"]
+        self.assertIn("No space left on device", message)
+        self.assertIn(f"bqaa_agy.py disable --workspace {ws}", message)
+        self.assertIn("BQAA_TRACE_ENABLED=false", message)
+        self.assertEqual(target.read_bytes(), b'{"enabled": true}')
+
+    def test_enable_and_disable_fail_when_saving_the_global_config_fails(self) -> None:
+        """An error saving the global config fails the command; no second writer retries.
+
+        The standalone writer only stands in for a config.py whose save_global_config
+        is missing or whose signature cannot be read or used.
+        """
+        import bqaa_agy  # noqa: PLC0415
+        import config as config_mod  # noqa: PLC0415
+
+        ws = str(self.workspace)
+        content = json.dumps({"projects": {"/opted/out": {"enabled": False}}}).encode("utf-8")
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        commands: dict[str, list[str]] = {
+            "enable_project": ["enable", "--workspace", ws],
+            "enable_global": ["enable", "--global"],
+            "disable_project": ["disable", "--workspace", ws],
+            "disable_global": ["disable", "--global"],
+        }
+        errors: tuple[tuple[str, Exception, str], ...] = (
+            ("disk_full", OSError(errno.ENOSPC, "No space left on device"), "No space left"),
+            ("refused", ValueError("Refusing to write config file: simulated"), "simulated"),
+        )
+        for label, error, text in errors:
+            for name, argv in commands.items():
+                with self.subTest(error=label, command=name):
+                    self.config_path.write_bytes(content)
+                    with mock.patch.object(
+                        config_mod, "save_global_config", autospec=True, side_effect=error
+                    ) as save, mock.patch.object(
+                        bqaa_agy, "_write_json_atomic", wraps=bqaa_agy._write_json_atomic
+                    ) as standalone_writer:
+                        rc, out, err = self._main_in_process(
+                            [*argv, "--config", str(self.config_path), "--json"]
+                        )
+                    self.assertEqual(rc, 1, out + err)
+                    message = json.loads(out)["error"]
+                    self.assertIn(text, message)
+                    if name.startswith("disable"):
+                        self.assertIn("BQAA_TRACE_ENABLED=false", message)
+                    if name == "disable_project":
+                        self.assertIn(f"disable --local --workspace {ws}", message)
+                    save.assert_called_once()
+                    standalone_writer.assert_not_called()
+                    self.assertEqual(self.config_path.read_bytes(), content)
+                    self.assertEqual(os.listdir(self.config_path.parent), ["bqaa.json"])
+        # A signature that cannot be read still falls back to the standalone writer.
+        real_signature = inspect.signature
+
+        def _no_signature(obj: Any, *args: Any, **kwargs: Any) -> Any:
+            if obj is config_mod.save_global_config:
+                raise ValueError("no signature found")
+            return real_signature(obj, *args, **kwargs)
+
+        self.config_path.write_bytes(content)
+        with mock.patch.object(
+            bqaa_agy.inspect, "signature", side_effect=_no_signature
+        ), mock.patch.object(
+            bqaa_agy, "_write_json_atomic", wraps=bqaa_agy._write_json_atomic
+        ) as standalone_writer:
+            rc, out, err = self._main_in_process(
+                ["disable", "--workspace", ws, "--config", str(self.config_path), "--json"]
+            )
+        self.assertEqual(rc, 0, out + err)
+        standalone_writer.assert_called_once()
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            saved["projects"], {"/opted/out": {"enabled": False}, ws: {"enabled": False}}
+        )
+
+    @unittest.skipUnless(os.name == "posix", "needs FIFOs and unprivileged symlinks")
+    def test_global_config_save_refuses_a_file_swapped_after_the_read(self) -> None:
+        """A global config turned into a symlink, directory, or FIFO after the read stays.
+
+        Renaming the new file over it would replace the link with a regular file, or
+        turn the special file into one, so both writers check the path again just
+        before the rename, refuse, and change nothing.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        ws = str(self.workspace)
+        content = json.dumps({"projects": {"/opted/out": {"enabled": False}}}).encode("utf-8")
+        elsewhere = self.root / "elsewhere.json"
+        elsewhere.write_bytes(b"{}")
+        real_reader = bqaa_agy._load_global_config_for_update
+
+        def _swapping_reader(path: Path, swap_in: Any) -> Any:
+            def reader(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                data = real_reader(*args, **kwargs)
+                path.unlink()
+                swap_in(path)
+                return data
+
+            return reader
+
+        swaps: dict[str, Any] = {
+            "symlink": lambda path: os.symlink(elsewhere, path),
+            "directory": os.mkdir,
+            "fifo": os.mkfifo,
+        }
+        commands: dict[str, list[str]] = {
+            "enable_project": ["enable", "--workspace", ws],
+            "disable_global": ["disable", "--global"],
+        }
+        for kind, swap_in in swaps.items():
+            for fallback in (False, True):
+                for name, argv in commands.items():
+                    with self.subTest(swapped_in=kind, standalone=fallback, command=name):
+                        path = self.root / "swap" / f"{kind}-{int(fallback)}-{name}" / "bqaa.json"
+                        path.parent.mkdir(parents=True)
+                        path.write_bytes(content)
+                        with self._resolver(fallback), mock.patch.object(
+                            bqaa_agy,
+                            "_load_global_config_for_update",
+                            side_effect=_swapping_reader(path, swap_in),
+                        ):
+                            rc, out, err = self._main_in_process(
+                                [*argv, "--config", str(path), "--json"]
+                            )
+                        self.assertEqual(rc, 1, out + err)
+                        message = json.loads(out)["error"]
+                        self.assertIn(
+                            f"Refusing to replace {path}: it is a symlink, junction, or not a "
+                            "regular file. Nothing was changed.",
+                            message,
+                        )
+                        if name.startswith("disable"):
+                            self.assertIn("BQAA_TRACE_ENABLED=false", message)
+                        mode = os.lstat(path).st_mode
+                        if kind == "symlink":
+                            self.assertEqual(os.readlink(path), str(elsewhere))
+                        elif kind == "directory":
+                            self.assertTrue(stat.S_ISDIR(mode))
+                            self.assertEqual(os.listdir(path), [])
+                        else:
+                            self.assertTrue(stat.S_ISFIFO(mode))
+                        self.assertEqual(os.listdir(path.parent), ["bqaa.json"])
+                        self.assertEqual(elsewhere.read_bytes(), b"{}")
+
+    def test_config_writers_keep_utf8_and_check_size_and_target_before_writing(self) -> None:
+        """Both global config writers keep text as UTF-8 and check before they write.
+
+        A lone surrogate (an undecodable path byte as the OS hands it over) is written
+        as its JSON escape and reads back unchanged. Output over 1 MiB is refused before
+        any directory or temp file is created, and a symlink at the path is refused,
+        except by a write confined to a directory descriptor, which replaces a link
+        planted at the file name without following it.
+        """
+        import bqaa_agy  # noqa: PLC0415
+        import config as config_mod  # noqa: PLC0415
+
+        cap = 1_048_576
+        writers: dict[str, Any] = {
+            "config_py": lambda path, doc: config_mod.save_global_config(doc, config_path=path),
+            "standalone": lambda path, doc: bqaa_agy._write_json_atomic(path, doc),
+        }
+        text_doc = {"projects": {"/caf\u00e9/\u65e5\u672c": {"enabled": False}}}
+        surrogate_doc = {"projects": {"/raw/\udce9/caf\u00e9": {"enabled": False}}}
+        for name, write in writers.items():
+            with self.subTest(writer=name):
+                path = self.root / name / "bqaa.json"
+                path.parent.mkdir()
+                write(path, text_doc)
+                raw = path.read_bytes()
+                self.assertIn("/caf\u00e9/\u65e5\u672c".encode("utf-8"), raw)
+                self.assertNotIn(b"\\u", raw)
+                self.assertNotIn(b"\r", raw)
+                self.assertEqual(json.loads(raw.decode("utf-8")), text_doc)
+                write(path, surrogate_doc)
+                raw = path.read_bytes()
+                self.assertIn(b'"/raw/\\udce9/caf\xc3\xa9"', raw)
+                self.assertEqual(json.loads(raw.decode("utf-8")), surrogate_doc)
+                missing = self.root / name / "missing" / "bqaa.json"
+                with self.assertRaises(ValueError) as ctx:
+                    write(missing, {"pad": "x" * cap})
+                self.assertIn(
+                    f"Refusing to write config file {missing}: it would be ", str(ctx.exception)
+                )
+                self.assertFalse(missing.parent.exists())
+                # The limit counts bytes: fewer characters than the limit can exceed it.
+                with self.assertRaises(ValueError):
+                    write(path, {"pad": "\u00e9" * (cap // 2)})
+                self.assertEqual(json.loads(path.read_bytes().decode("utf-8")), surrogate_doc)
+                self.assertEqual(os.listdir(path.parent), ["bqaa.json"])
+                # A symlink at the path is refused; neither it nor its target changes.
+                link = self.root / name / "link" / "bqaa.json"
+                link.parent.mkdir()
+                target = self.root / name / "target.json"
+                target.write_bytes(b"{}")
+                self._symlink_or_skip(target, link)
+                link_before = os.readlink(link)
+                with self.assertRaises(OSError) as ctx_link:
+                    write(link, text_doc)
+                self.assertIn(
+                    f"Refusing to replace {link}: it is a symlink, junction, or not a regular",
+                    str(ctx_link.exception),
+                )
+                self.assertEqual(os.readlink(link), link_before)
+                self.assertEqual(target.read_bytes(), b"{}")
+                self.assertEqual(os.listdir(link.parent), ["bqaa.json"])
+        if bqaa_agy._CAN_CONFINE_TO_DIR_FD:
+            holder = self.root / "confined"
+            holder.mkdir()
+            target = self.root / "confined-target.json"
+            target.write_bytes(b"{}")
+            os.symlink(target, holder / "bqaa.json")
+            dir_fd = os.open(str(holder), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                bqaa_agy._write_json_atomic(holder / "bqaa.json", text_doc, dir_fd=dir_fd)
+            finally:
+                os.close(dir_fd)
+            self.assertFalse(os.path.islink(holder / "bqaa.json"))
+            self.assertEqual(json.loads((holder / "bqaa.json").read_bytes()), text_doc)
+            self.assertEqual(target.read_bytes(), b"{}")
+            self.assertEqual(os.listdir(holder), ["bqaa.json"])
 
     def test_import_reads_final_transcript_line_without_trailing_newline(self) -> None:
         import bqaa_agy  # noqa: PLC0415
@@ -2281,40 +3196,28 @@ class CliAndE2ETests(unittest.TestCase):
                     else mock.patch.dict(os.environ, {}, clear=False)
                 )
                 with patch_ctx:
-                    rc_imp, out_imp, err_imp = self._main_in_process(
-                        [
-                            "import",
-                            str(tx),
-                            "--workspace", str(ws),
-                            "--config", str(self.config_path),
-                            "--json",
-                        ],
-                        extra_env=mode_env,
-                    )
-                    self.assertEqual(rc_imp, 0, out_imp + err_imp)
-                    live_files = [
-                        p for p in mode_spool.rglob("*.json")
-                        if "dry-run" not in p.parts
-                    ]
-                    self.assertEqual(live_files, [], f"Live spool must stay empty ({mode}): {live_files}")
-
-                    rc_fl, out_fl, err_fl = self._main_in_process(
-                        [
-                            "import",
-                            str(tx),
-                            "--workspace", str(ws),
-                            "--config", str(self.config_path),
-                            "--flush",
-                            "--json",
-                        ],
-                        extra_env=mode_env,
-                    )
-                    self.assertEqual(rc_fl, 0, out_fl + err_fl)
-                    live_files_after = [
-                        p for p in mode_spool.rglob("*.json")
-                        if "dry-run" not in p.parts
-                    ]
-                    self.assertEqual(live_files_after, [])
+                    # The linked policy is refused, which turns tracing off for the
+                    # workspace, so import enqueues nothing, not even dry-run rows.
+                    for extra in ([], ["--flush"]):
+                        rc_imp, out_imp, err_imp = self._main_in_process(
+                            [
+                                "import",
+                                str(tx),
+                                "--workspace", str(ws),
+                                "--config", str(self.config_path),
+                                *extra,
+                                "--json",
+                            ],
+                            extra_env=mode_env,
+                        )
+                        self.assertEqual(rc_imp, 1, out_imp + err_imp)
+                        payload = json.loads(out_imp)
+                        self.assertFalse(payload["ok"])
+                        self.assertIs(payload["refused"], True)
+                        self.assertEqual(payload["rows_enqueued"], 0)
+                        self.assertIn("could not be read safely", payload["error"])
+                        spooled = list(mode_spool.rglob("*.json")) if mode_spool.exists() else []
+                        self.assertEqual(spooled, [], f"spool must stay empty ({mode}): {spooled}")
         self.assertEqual(self.server.inserted_rows, [])
 
     def test_fallback_deeply_nested_json_and_project_enabled_precedence_parity(self) -> None:
