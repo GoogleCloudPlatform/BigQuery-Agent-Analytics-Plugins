@@ -38,7 +38,7 @@ import shlex
 import shutil
 import stat
 import tempfile
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Mapping, Sequence
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -114,27 +114,63 @@ def _sanitize_project_name(name: str) -> str:
     return cleaned[:128]
 
 
-def _normalize_workspace(workspace: str | None) -> Path:
+def _has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
+    return os.fspath(path).lstrip().startswith("~")
+
+
+def _normalize_workspace(workspace: str | None, env: Mapping[str, str] | None = None) -> Path:
+    active_env = env if env is not None else os.environ
     raw = workspace or os.getcwd()
     # Expand `~` against HOME, then USERPROFILE, as config.py does for project keys
-    # (os.path.expanduser ignores HOME on Windows); an unknown `~user` is an error.
-    return Path(os.path.abspath(_safe_expanduser(raw, label="--workspace")))
+    # (os.path.expanduser ignores HOME on Windows). A `~` that cannot be expanded
+    # is returned as it is, never made relative to the current directory;
+    # _require_resolved_workspace() reports it as an error.
+    expanded = _expand_user_path(raw, active_env)
+    if _has_unexpanded_tilde(expanded):
+        return Path(expanded)
+    return Path(os.path.abspath(expanded))
 
 
 def _global_config_path(explicit: str | None = None, env: Mapping[str, str] | None = None) -> Path:
     active_env = env if env is not None else os.environ
-    # An unknown `~user` is reported as ValueError, which main() prints as an error.
+    # A blank or whitespace-only value counts as unset, never as a path
+    # relative to the current directory. A `--config` or BQAA_CONFIG_PATH whose
+    # `~` cannot be expanded raises ValueError, which main() prints as an error.
+    explicit = (explicit or "").strip()
     if explicit:
         return _safe_expanduser(explicit, label="--config", env=active_env)
     env_path = active_env.get("BQAA_CONFIG_PATH", "").strip()
     if env_path:
         return _safe_expanduser(env_path, label="BQAA_CONFIG_PATH", env=active_env)
-    home = (
-        active_env.get("HOME")
-        or active_env.get("USERPROFILE")
-        or ""
-    ).strip() or str(Path.home())
-    return Path(home) / ".gemini" / "config" / "bqaa.json"
+    return Path(_expand_user_path("~", active_env)) / ".gemini" / "config" / "bqaa.json"
+
+
+def _require_resolved_workspace(
+    workspace: str | None, env: Mapping[str, str] | None = None
+) -> Path:
+    ws = _normalize_workspace(workspace, env=env)
+    if _has_unexpanded_tilde(ws):
+        raise ValueError(_unexpanded_home_error("--workspace", str(workspace), env))
+    return ws
+
+
+def _require_resolved_config_path(
+    explicit: str | None = None, env: Mapping[str, str] | None = None
+) -> Path:
+    active_env = env if env is not None else os.environ
+    if explicit is not None:
+        if not isinstance(explicit, str) or not explicit.strip():
+            raise ValueError("--config must not be empty")
+        return _safe_expanduser(explicit.strip(), label="--config", env=active_env)
+    env_path = (active_env.get("BQAA_CONFIG_PATH") or "").strip()
+    if env_path:
+        return _safe_expanduser(env_path, label="BQAA_CONFIG_PATH", env=active_env)
+    default_path = _global_config_path(None, env=active_env)
+    if _has_unexpanded_tilde(default_path):
+        raise ValueError(
+            f"Cannot resolve home directory for default config path: {default_path}"
+        )
+    return default_path
 
 
 _PLUGIN_NAME = "bigquery-agent-analytics-antigravity"
@@ -158,42 +194,191 @@ _PLUGIN_DATA_INFO: dict[str, Any] = {"path": None, "source": "unset", "candidate
 _IS_WINDOWS = os.name == "nt"
 
 
+def _windows_rules() -> bool:
+    """Whether home paths follow Windows rules: on Windows, or a test says so."""
+    return _IS_WINDOWS or os.name == "nt"
+
+
+def _windows_user_names(env: Mapping[str, str]) -> frozenset[str]:
+    """USERNAME and USER from env, casefolded, without blanks.
+
+    On Windows these are the only names `~name` expands for: Windows has no
+    lookup for another account's profile directory (ntpath only guesses a
+    sibling of the current one).
+    """
+    names = {(env.get(var) or "").strip().casefold() for var in ("USERNAME", "USER")}
+    return frozenset(names - {""})
+
+
+def _unexpanded_home_error(label: str, raw: str, env: Mapping[str, str] | None = None) -> str:
+    """The error for a `label` path whose leading `~` could not be expanded.
+
+    A ./~name path (see _dot_tilde_path()) that cannot be taken against the
+    current directory is reported as such: it names no home directory.
+    """
+    active_env = env if env is not None else os.environ
+    cleaned = raw.strip()
+    if not cleaned.startswith("~"):
+        return f"Invalid {label} path {raw!r}: cannot resolve it against the current directory"
+    seps = [i for i in (cleaned.find("/"), cleaned.find("\\")) if i != -1]
+    prefix = cleaned[: min(seps)] if seps else cleaned
+    if (
+        _windows_rules()
+        and prefix != "~"
+        and prefix[1:].casefold() not in _windows_user_names(active_env)
+    ):
+        reason = (
+            f"cannot expand {prefix!r}: on Windows only the current user's home"
+            " directory is known"
+        )
+    else:
+        reason = f"cannot resolve home directory for {label}"
+    return f"Invalid {label} path {raw!r}: {reason}"
+
+
+def _expand_tilde_user_fallback(
+    cleaned: str, env: Mapping[str, str], home_path: Path | None
+) -> str:
+    """Expands `~user`; `home_path` is what `~` expands to, or None."""
+    sep_idx = -1
+    for idx, ch in enumerate(cleaned):
+        if ch in ("/", "\\"):
+            sep_idx = idx
+            break
+    if sep_idx == -1:
+        user_prefix = cleaned
+        rest = ""
+    else:
+        user_prefix = cleaned[:sep_idx]
+        rest = cleaned[sep_idx + 1 :]
+    target_user = user_prefix[1:]
+    if (
+        not target_user
+        or target_user != target_user.strip()
+        or not target_user.strip(" .")
+        or target_user.endswith(".")
+        or ":" in target_user
+    ):
+        return cleaned
+
+    user_dir: Path | None = None
+    if _windows_rules():
+        # Only the current user's name expands, to the same home as ~ itself.
+        if target_user.casefold() in _windows_user_names(env):
+            user_dir = home_path
+    else:
+        try:
+            expanded_user = Path(user_prefix).expanduser()
+        except (RuntimeError, KeyError, OSError):
+            return cleaned
+        if not _has_unexpanded_tilde(expanded_user) and expanded_user.is_absolute():
+            user_dir = expanded_user
+
+    if user_dir is None:
+        return cleaned
+    suffix = rest.lstrip("/\\")
+    if not suffix:
+        return str(user_dir)
+    return str(user_dir / f"./{suffix}")
+
+
+def _dot_tilde_path(raw: str | os.PathLike[str]) -> str | None:
+    """`raw` taken against the current directory if it is ./~name, else None.
+
+    pathlib drops a leading ./ (.\\ under Windows rules), which would turn
+    ./~name into ~name, a path in a home directory. The rest is joined to
+    os.getcwd() as given, never normalized, so the system resolves a ".." after
+    a link or a missing directory, as it does in ./name/../x. A path that cannot
+    be taken against the current directory (it holds a NUL byte, or os.getcwd()
+    gives no full path, as when the current directory is gone) is returned in
+    its ~ form, which callers refuse as a `~` that cannot be expanded.
+    """
+    if _has_unexpanded_tilde(raw):
+        return None
+    pure = PureWindowsPath if _windows_rules() else PurePosixPath
+    shortened = os.fspath(pure(raw))
+    if not _has_unexpanded_tilde(shortened):
+        return None
+    if "\x00" not in os.fspath(raw):
+        try:
+            cwd = os.getcwd()
+        except (OSError, ValueError):
+            cwd = ""
+        if "\x00" not in cwd and pure(cwd).is_absolute():
+            # "./" keeps a first part such as "~:x" from reading as a drive.
+            return os.fspath(pure(cwd) / f"./{shortened}")
+    return shortened
+
+
+def _stored_path_text(raw: str, expanded: str | os.PathLike[str], *tail: str) -> str:
+    """The text kept for configured dir `raw` (plus `tail`) once expanded.
+
+    A ./~ dir that could not be taken against the current directory expands to
+    a ~ path; it is kept as given instead, so that whoever reads it later never
+    expands that `~` into a home directory.
+    """
+    if raw and _has_unexpanded_tilde(expanded) and not _has_unexpanded_tilde(raw):
+        return os.path.join(raw, *tail)
+    return str(Path(expanded).joinpath(*tail))
+
+
 def _expand_user_path(raw: str, env: Mapping[str, str]) -> str:
-    """Expands `~` against env HOME/USERPROFILE (same rules as config.py)."""
+    """Expands `~` against env HOME/USERPROFILE (same rules as config.py).
+
+    Never raises: a `~` that cannot be expanded is returned unexpanded, and
+    callers that need a real path refuse it (see _safe_expanduser()). A
+    ./~name path is taken against the current directory (_dot_tilde_path()).
+    """
+    anchored = _dot_tilde_path(raw)
+    if anchored is not None:
+        return anchored
     config_mod = _import_sibling("config")
-    expand = getattr(config_mod, "_expand_path", None) if config_mod else None
+    expand = (
+        (
+            getattr(config_mod, "expand_home_path", None)
+            or getattr(config_mod, "_expand_path", None)
+        )
+        if config_mod
+        else None
+    )
     if callable(expand):
         return str(expand(raw, env))
-    home = (env.get("HOME") or env.get("USERPROFILE") or "").strip()
-    if home:
-        if raw == "~":
-            return home
-        if raw.startswith("~/") or raw.startswith("~\\"):
-            return str(Path(home) / raw[2:].lstrip("/\\"))
-    if _IS_WINDOWS and raw.startswith("~") and raw[1:2] not in ("", "/", "\\"):
-        return str(_expand_windows_tilde_user(raw, env))
-    return str(Path(raw).expanduser())
+    cleaned = raw.strip()
+    if cleaned.startswith("~"):
+        windows = _windows_rules()
+        home = (env.get("HOME") or "").strip() or (env.get("USERPROFILE") or "").strip()
+        if not home and windows:
+            homedrive = (env.get("HOMEDRIVE") or "").strip()
+            homepath = (env.get("HOMEPATH") or "").strip()
+            if homedrive and homepath and homepath[:1] in ("/", "\\"):
+                home = homedrive + homepath
+        if not home and not windows and env is os.environ and "HOME" not in env:
+            # Only the live environment with HOME unset may use the passwd home.
+            try:
+                import pwd  # noqa: PLC0415
 
-
-def _expand_windows_tilde_user(raw: str, env: Mapping[str, str]) -> Path:
-    """Expands `~name` on Windows, where only the current user's home is known.
-
-    Mirrors config.py: any name other than USERNAME or USER, compared
-    case-insensitively, raises ValueError instead of ntpath's sibling guess.
-    """
-    seps = [i for i in (raw.find("/"), raw.find("\\")) if i != -1]
-    end = min(seps) if seps else len(raw)
-    name = raw[1:end].casefold()
-    current = {(env.get(var) or "").strip().casefold() for var in ("USERNAME", "USER")}
-    if not name or name not in current - {""}:
-        raise ValueError(
-            f"cannot expand {raw[:end]!r}: on Windows only the current user's"
-            " home directory is known"
-        )
-    home = (env.get("HOME") or env.get("USERPROFILE") or "").strip()
-    base = Path(home) if home else Path.home()
-    rest = raw[end:].lstrip("/\\")
-    return base / rest if rest else base
+                home = pwd.getpwuid(os.getuid()).pw_dir or ""
+            except (ImportError, KeyError, OSError, AttributeError, TypeError):
+                home = ""
+        home_path: Path | None = None
+        if home and "\x00" not in home:
+            candidate_home = Path(home)
+            # Under Windows rules a path such as \Users\me, with no drive, is relative.
+            if (
+                PureWindowsPath(home).is_absolute()
+                if windows
+                else candidate_home.is_absolute()
+            ):
+                home_path = candidate_home
+        if cleaned != "~" and not cleaned.startswith(("~/", "~\\")):
+            return _expand_tilde_user_fallback(cleaned, env, home_path)
+        if home_path is None:
+            return cleaned
+        if cleaned == "~":
+            return str(home_path)
+        suffix = cleaned[2:].lstrip("/\\")
+        return str(home_path / f"./{suffix}") if suffix else str(home_path)
+    return raw
 
 
 def _lstat_dir_owned(path: Path, euid: int | None) -> os.stat_result | None:
@@ -273,6 +458,8 @@ def _discover_plugin_data_dirs(env: Mapping[str, str] | None = None) -> list[Pat
     """
     active_env = env if env is not None else os.environ
     home = Path(_expand_user_path("~", active_env))
+    if _has_unexpanded_tilde(home):
+        return []
     gemini_dir = home / ".gemini"
     getuid = getattr(os, "geteuid", None)
     euid = int(getuid()) if getuid is not None else None
@@ -312,10 +499,18 @@ def _apply_plugin_data_dir(explicit: str | None, env: Any = None) -> dict[str, A
         if not stripped:
             raise ValueError("--plugin-data must not be empty")
         path = _expand_user_path(stripped, active_env)
+        if _has_unexpanded_tilde(path):
+            raise ValueError(
+                f"Cannot resolve home directory for --plugin-data: {path}"
+            )
         active_env["PLUGIN_DATA"] = path
         info.update(path=path, source="flag")
     elif (active_env.get("PLUGIN_DATA") or "").strip():
         path = _expand_user_path(active_env["PLUGIN_DATA"].strip(), active_env)
+        if _has_unexpanded_tilde(path):
+            raise ValueError(
+                f"Cannot resolve home directory for PLUGIN_DATA: {path}"
+            )
         info.update(path=path, source="env")
     elif _truthy(active_env.get("BQAA_DISABLE_PLUGIN_DATA_DISCOVERY")):
         info["source"] = "discovery_disabled"
@@ -348,6 +543,8 @@ _MAX_CONFIG_FILE_BYTES = 1_048_576
 
 
 def _load_global_config(config_path: Path) -> dict[str, Any]:
+    if _has_unexpanded_tilde(config_path):
+        return {"version": 1, "defaults": {}, "projects": {}}
     config_mod = _import_sibling("config")
     if config_mod is not None and callable(getattr(config_mod, "load_global_config", None)):
         try:
@@ -682,6 +879,10 @@ def _read_workspace_local_bytes(
 
 def _read_workspace_local_config(workspace: Path, rel_path: Path) -> dict[str, Any]:
     """Loads an existing workspace-local config, or {} if absent."""
+    if _has_unexpanded_tilde(workspace):
+        raise ValueError(
+            f"Refusing workspace-local config for unresolved home directory: {workspace}"
+        )
     _refuse_workspace_symlinks(workspace, rel_path)
     raw = _read_workspace_local_bytes(workspace, rel_path, strict=True)
     if raw is None:
@@ -705,6 +906,10 @@ def _write_workspace_local_config(
     workspace: Path, rel_path: Path, data: Mapping[str, Any]
 ) -> None:
     """Atomically writes `workspace / rel_path` (mode 0o644) without leaving the workspace."""
+    if _has_unexpanded_tilde(workspace):
+        raise ValueError(
+            f"Refusing workspace-local config for unresolved home directory: {workspace}"
+        )
     _refuse_workspace_symlinks(workspace, rel_path)
     target = workspace / rel_path
     if not _CAN_CONFINE_TO_DIR_FD:
@@ -721,6 +926,10 @@ def _write_workspace_local_config(
 
 
 def _save_global_config(config_path: Path, data: dict[str, Any]) -> None:
+    if _has_unexpanded_tilde(config_path):
+        raise ValueError(
+            f"Cannot resolve home directory for global config path: {config_path}"
+        )
     config_mod = _import_sibling("config")
     if config_mod is not None and callable(getattr(config_mod, "save_global_config", None)):
         try:
@@ -823,6 +1032,82 @@ def _truthy(val: str | None) -> bool | None:
     if low in ("0", "false", "no", "off"):
         return False
     return None
+
+
+def _safe_temp_dir(env: Mapping[str, str]) -> Path:
+    """Returns an OS temp directory, skipping unexpanded ``~`` temp env vars."""
+    skipped_tilde: set[str] = set()
+
+    def _record_skipped(raw_val: str) -> None:
+        if not raw_val:
+            return
+        skipped_tilde.add(raw_val)
+        skipped_tilde.add(os.path.normpath(os.path.abspath(raw_val)))
+
+    for key in ("TMPDIR", "TEMP", "TMP"):
+        raw_val = env.get(key) or ""
+        val = raw_val.strip()
+        if not val:
+            continue
+        if val.startswith("~"):
+            _record_skipped(raw_val)
+            _record_skipped(val)
+        expanded = _expand_user_path(val, env)
+        if not _has_unexpanded_tilde(expanded):
+            return Path(expanded)
+        _record_skipped(expanded)
+
+    ambient_has_tilde = False
+    for key in ("TMPDIR", "TEMP", "TMP"):
+        amb_raw = os.environ.get(key) or ""
+        amb = amb_raw.strip()
+        if not amb:
+            continue
+        if amb.startswith("~"):
+            ambient_has_tilde = True
+            _record_skipped(amb_raw)
+            _record_skipped(amb)
+
+    sys_tmp = ""
+    if not ambient_has_tilde:
+        try:
+            sys_tmp = tempfile.gettempdir()
+        except OSError:
+            sys_tmp = ""
+
+    if sys_tmp and not _has_unexpanded_tilde(sys_tmp):
+        sys_candidates = {sys_tmp, os.path.normpath(os.path.abspath(sys_tmp))}
+        try:
+            sys_candidates.add(os.path.normpath(os.path.realpath(sys_tmp)))
+        except OSError:
+            pass
+        if not (sys_candidates & skipped_tilde):
+            return Path(sys_tmp)
+
+    if os.name == "nt":
+        # Same rules as config._safe_temp_dir: never a relative or
+        # NUL-bearing temp dir.
+        return Path(_windows_dir(env)) / "Temp"
+    return Path("/tmp")
+
+
+def _windows_dir(env: Mapping[str, str]) -> str:
+    """The Windows dir that env names: SystemRoot, else WINDIR, else C:\\Windows.
+
+    As in config._windows_temp_dirs(), each name is looked up in any case, as
+    Windows does, and each value is stripped and skipped on its own unless it
+    is a full path without NUL, so a blank or relative SystemRoot never hides
+    a full WINDIR.
+    """
+    for name in ("SystemRoot", "WINDIR"):
+        value = env.get(name)
+        if value is None:
+            folded = name.upper()
+            value = next((v for k, v in env.items() if str(k).upper() == folded), None)
+        root = value.strip() if isinstance(value, str) else ""
+        if root and "\x00" not in root and PureWindowsPath(root).is_absolute():
+            return root
+    return r"C:\Windows"
 
 
 def _parse_bool(val: Any) -> bool | None:
@@ -971,20 +1256,22 @@ def _resolve_config(
 ) -> Any:
     """Resolve layered config; ``global_config`` is pre-validated file content."""
     active_env = env if env is not None else os.environ
+    norm_workspace = _normalize_workspace(str(workspace), env=active_env)
     config_mod = _import_sibling("config")
     if config_mod is not None and callable(getattr(config_mod, "resolve_config", None)):
         extra: dict[str, Any] = {}
         if global_config is not None:
             extra["global_config"] = global_config
         return config_mod.resolve_config(
-            workspace_paths=[str(workspace)],
-            cwd=str(workspace),
+            workspace_paths=[str(norm_workspace)],
+            cwd=str(norm_workspace),
             env=active_env,
             config_path=str(config_path),
             **extra,
         )
 
     # Fallback resolver implementing spec precedence when config.py is absent.
+    workspace = norm_workspace
     default_user = (
         (active_env.get("USER") or "").strip()
         or (active_env.get("USERNAME") or "").strip()
@@ -1002,9 +1289,15 @@ def _resolve_config(
         user_id=default_user,
         spool_dir_source="",
     )
-    global_data = (
-        dict(global_config) if global_config is not None else _load_global_config(config_path)
-    )
+    if global_config is not None:
+        global_data: dict[str, Any] = dict(global_config)
+    elif _has_unexpanded_tilde(config_path):
+        global_data = {"version": 1, "defaults": {}, "projects": {}}
+        cfg.warnings.append(
+            f"Ignored unresolved home-relative global config path: {config_path}"
+        )
+    else:
+        global_data = _load_global_config(config_path)
     defaults = global_data.get("defaults") if isinstance(global_data.get("defaults"), dict) else {}
     projects = global_data.get("projects") if isinstance(global_data.get("projects"), dict) else {}
     cfg.allow_workspace_destination_override = (
@@ -1133,7 +1426,9 @@ def _resolve_config(
                     applied = True
             elif key == "spool_dir":
                 if isinstance(val, str) and val.strip():
-                    cfg.spool_dir = _expand_user_path(val.strip(), active_env)
+                    cfg.spool_dir = _stored_path_text(
+                        val.strip(), _expand_user_path(val.strip(), active_env)
+                    )
                     if label.startswith("global:defaults:"):
                         cfg.spool_dir_source = "global:defaults"
                     elif label.startswith("global:project:"):
@@ -1145,7 +1440,9 @@ def _resolve_config(
                     applied = True
             elif key == "state_dir":
                 if isinstance(val, str) and val.strip():
-                    cfg.state_dir = _expand_user_path(val.strip(), active_env)
+                    cfg.state_dir = _stored_path_text(
+                        val.strip(), _expand_user_path(val.strip(), active_env)
+                    )
                     applied = True
             elif key == "http_endpoint":
                 if isinstance(val, str):
@@ -1262,15 +1559,18 @@ def _resolve_config(
     # a project (directly, through what it inherits, or through the workspace-local
     # config when the workspace destination override applies to it).
     trace_env = _truthy(active_env.get("BQAA_TRACE_ENABLED"))
-    # Expand `~` in the workspace as config.py does (`projects` passes keys as is).
-    ws_path = Path(_expand_user_path(str(workspace), active_env))
+    # _normalize_workspace() expanded `~` in the workspace as config.py does. A
+    # workspace whose `~` could not be expanded names no directory: it matches no
+    # project rule, has no workspace-local config, and fails closed below.
+    ws_path = workspace
+    ws_unresolved = _has_unexpanded_tilde(ws_path)
     # Workspace-local config: the first present candidate wins. As in config.py, it
     # is read once, before the project rules are ranked, and one that cannot be read
     # safely as a JSON object (reached through a symlink/junction below the
     # workspace root, non-regular, unreadable, or malformed) is kept as None so it
     # fails closed below and never supplies a project to the ranking.
     ws_found: tuple[Path, dict[str, Any] | None] | None = None
-    for rel_cand in _WORKSPACE_LOCAL_CANDIDATES:
+    for rel_cand in (() if ws_unresolved else _WORKSPACE_LOCAL_CANDIDATES):
         if not _workspace_candidate_present(ws_path, rel_cand):
             continue
         parsed: Any = None
@@ -1288,24 +1588,28 @@ def _resolve_config(
         ws_project_raw = ws_found[1].get("gcp_project")
         if isinstance(ws_project_raw, str):
             ws_project = ws_project_raw.strip()
-    ws_norm = os.path.normpath(os.path.abspath(str(ws_path)))
-    ws_real = os.path.normpath(os.path.realpath(ws_norm))
+    ws_norm = ws_real = ""
+    if not ws_unresolved:
+        ws_norm = os.path.normpath(os.path.abspath(str(ws_path)))
+        ws_real = os.path.normpath(os.path.realpath(ws_norm))
     best_real: tuple[str, str, dict[str, Any], bool, bool] | None = None
     best_real_rank: tuple[int, ...] = ()
     best_lex: tuple[str, str, dict[str, Any], bool, bool] | None = None
     best_lex_rank: tuple[int, ...] = ()
 
-    for raw_prefix in sorted(k for k in projects if isinstance(k, str)):
+    project_keys = [] if ws_unresolved else sorted(k for k in projects if isinstance(k, str))
+    for raw_prefix in project_keys:
         rule = projects[raw_prefix]
         if not raw_prefix.strip() or not isinstance(rule, dict):
             continue
         try:
-            prefix_norm = os.path.normpath(
-                os.path.abspath(_expand_user_path(raw_prefix, active_env))
-            )
+            expanded_prefix = _expand_user_path(raw_prefix, active_env)
+            if _has_unexpanded_tilde(expanded_prefix):
+                # A key whose `~` cannot be expanded names no directory.
+                continue
+            prefix_norm = os.path.normpath(os.path.abspath(expanded_prefix))
             prefix_real = os.path.normpath(os.path.realpath(prefix_norm))
         except (OSError, RuntimeError, ValueError):
-            # A `~user` key that cannot be expanded names no directory.
             continue
         matched_direct = _is_path_within(ws_norm, prefix_norm)
         matched_real = _is_path_within(ws_real, prefix_real)
@@ -1381,8 +1685,16 @@ def _resolve_config(
 
     # Workspace-local config read above: a readable one applies under its guards,
     # and one that cannot be read safely fails closed (disabled, metadata_only,
-    # dry_run=True).
-    if ws_found is not None:
+    # dry_run=True), as does a workspace whose `~` could not be expanded.
+    if ws_unresolved:
+        cfg.enabled = False
+        cfg.privacy_mode = "metadata_only"
+        cfg.dry_run = True
+        cfg.warnings.append(
+            f"Disabled telemetry for workspace: unresolved home path {workspace}"
+        )
+        cfg.source_chain.append("workspace:unresolved:disabled")
+    elif ws_found is not None:
         rel_cand, ws_layer = ws_found
         cand = ws_path / rel_cand
         if ws_layer is not None:
@@ -1413,12 +1725,9 @@ def _resolve_config(
         if plugin_data_raw:
             base_dir = Path(_expand_user_path(plugin_data_raw, active_env))
         else:
-            tmp = (
-                (active_env.get("TMPDIR") or "").strip()
-                or (active_env.get("TEMP") or "").strip()
-                or (active_env.get("TMP") or "").strip()
-                or tempfile.gettempdir()
-            )
+            # Never a temp variable whose `~` cannot be expanded, which would be
+            # taken relative to the current directory.
+            tmp_dir = _safe_temp_dir(active_env)
             geteuid = getattr(os, "geteuid", None)
             if geteuid is not None:
                 uid_suffix = str(geteuid())
@@ -1433,12 +1742,12 @@ def _resolve_config(
                     except Exception:
                         raw_user = "user"
                 uid_suffix = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_user).strip("-") or "user"
-            base_dir = Path(tmp) / f"bqaa-antigravity-{uid_suffix}"
+            base_dir = tmp_dir / f"bqaa-antigravity-{uid_suffix}"
         if not cfg.spool_dir:
-            cfg.spool_dir = str(base_dir / "spool")
+            cfg.spool_dir = _stored_path_text(plugin_data_raw, str(base_dir), "spool")
             cfg.spool_dir_source = "plugin_data" if plugin_data_raw else "tmpdir"
         if not cfg.state_dir:
-            cfg.state_dir = str(base_dir / "state")
+            cfg.state_dir = _stored_path_text(plugin_data_raw, str(base_dir), "state")
 
     return cfg
 
@@ -1486,9 +1795,11 @@ def _equivalent_project_keys(projects: Mapping[str, Any], workspace: Path) -> li
         if not isinstance(projects[raw_key], dict):
             continue
         try:
-            key_norm = os.path.normpath(
-                os.path.abspath(_expand_user_path(raw_key, os.environ))
-            )
+            expanded_key = _expand_user_path(raw_key, os.environ)
+            if _has_unexpanded_tilde(expanded_key):
+                # A key whose `~` cannot be expanded names no directory.
+                continue
+            key_norm = os.path.normpath(os.path.abspath(expanded_key))
             key_real = os.path.normpath(os.path.realpath(key_norm))
         except (OSError, RuntimeError, ValueError):
             continue
@@ -1645,8 +1956,8 @@ def _project_key_lines(
 
 
 def _cmd_enable(args: argparse.Namespace) -> int:
-    workspace = _normalize_workspace(args.workspace)
-    cfg_path = _global_config_path(args.config)
+    workspace = _require_resolved_workspace(args.workspace)
+    cfg_path = _require_resolved_config_path(args.config)
     tags = _parse_tags(args.tag)
     project_key: str | None = None
     aliases_updated: list[str] = []
@@ -1792,8 +2103,8 @@ def _cmd_enable(args: argparse.Namespace) -> int:
 
 
 def _cmd_disable(args: argparse.Namespace) -> int:
-    workspace = _normalize_workspace(args.workspace)
-    cfg_path = _global_config_path(args.config)
+    workspace = _require_resolved_workspace(args.workspace)
+    cfg_path = _require_resolved_config_path(args.config)
     project_key: str | None = None
     aliases_updated: list[str] = []
     notices: list[str] = []
@@ -1855,8 +2166,8 @@ def _cmd_disable(args: argparse.Namespace) -> int:
 
 
 def _cmd_projects(args: argparse.Namespace) -> int:
-    workspace = _normalize_workspace(args.workspace)
-    cfg_path = _global_config_path(args.config)
+    workspace = _require_resolved_workspace(args.workspace)
+    cfg_path = _require_resolved_config_path(args.config)
     data = _load_global_config(cfg_path)
     defaults = data.get("defaults") if isinstance(data.get("defaults"), dict) else {}
     projects_map = data.get("projects") if isinstance(data.get("projects"), dict) else {}
@@ -1867,10 +2178,17 @@ def _cmd_projects(args: argparse.Namespace) -> int:
         rule = projects_map[path_key]
         if not isinstance(rule, dict):
             continue
-        try:
-            resolved = _resolve_config(Path(path_key), config_path=cfg_path)
-        except (OSError, RuntimeError, ValueError):
-            # For example a `~user` key naming an account that does not exist here.
+        resolved: Any = None
+        # A key whose `~` cannot be expanded, for example a `~user` key naming an
+        # account that does not exist here, names no directory. The expanded key
+        # is resolved, as Path("./~x") would be the home-relative ~x.
+        expanded_key = _expand_user_path(path_key, os.environ)
+        if not _has_unexpanded_tilde(expanded_key):
+            try:
+                resolved = _resolve_config(Path(expanded_key), config_path=cfg_path)
+            except (OSError, RuntimeError, ValueError):
+                resolved = None
+        if resolved is None:
             warnings.append(f"Skipped project rule {path_key}: its path cannot be resolved")
             continue
         rows.append({
@@ -2474,8 +2792,8 @@ def _spool_root_is_explicit(cfg: Any) -> bool:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    workspace = _normalize_workspace(args.workspace)
-    cfg_path = _global_config_path(args.config)
+    workspace = _require_resolved_workspace(args.workspace)
+    cfg_path = _require_resolved_config_path(args.config)
     cfg = _get_resolved_config(args, workspace, cfg_path)
     spool_error = ""
     try:
@@ -2691,10 +3009,26 @@ def _check_hooks_json(plugin_root: Path) -> tuple[bool, str]:
     return True, f"{len(events_found)} hook events validated"
 
 
+def _resolve_plugin_root(raw: Any) -> Path:
+    """The dir that --plugin-root names for init and doctor; unset means this plugin.
+
+    A blank or whitespace-only value is an error, never this plugin or a path in
+    the current directory.
+    """
+    if raw is None:
+        return _PLUGIN_ROOT
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("--plugin-root must not be empty")
+    expanded = _expand_user_path(raw.strip(), os.environ)
+    if _has_unexpanded_tilde(expanded):
+        raise ValueError(f"Cannot resolve home directory for --plugin-root: {expanded}")
+    return Path(expanded).resolve()
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
-    workspace = _normalize_workspace(args.workspace)
-    cfg_path = _global_config_path(args.config)
-    plugin_root = Path(args.plugin_root).expanduser().resolve() if args.plugin_root else _PLUGIN_ROOT
+    workspace = _require_resolved_workspace(args.workspace)
+    cfg_path = _require_resolved_config_path(args.config)
+    plugin_root = _resolve_plugin_root(getattr(args, "plugin_root", None))
 
     checks: list[dict[str, Any]] = []
 
@@ -2775,7 +3109,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
     state_dir_raw = str(getattr(cfg, "state_dir", "") or "").strip()
     if state_dir_raw:
-        st_ok, st_msg = _spool.check_dir_security(Path(state_dir_raw).expanduser())
+        st_ok, st_msg = _spool.check_dir_security(
+            Path(_expand_user_path(state_dir_raw, os.environ))
+        )
         _record("state_permissions", st_ok, f"{state_dir_raw}: {st_msg}")
 
     if args.live:
@@ -2868,9 +3204,28 @@ def _cmd_flush(args: argparse.Namespace) -> int:
                 "flush --wait needs --timeout to be a finite number of seconds >= 0 "
                 f"(got {args.timeout!r}); for example: --timeout 60"
             ) from None
-    workspace = _normalize_workspace(args.workspace)
-    cfg_path = _global_config_path(args.config)
+    workspace = _require_resolved_workspace(args.workspace)
+    cfg_path = _require_resolved_config_path(args.config)
     cfg = _get_resolved_config(args, workspace, cfg_path)
+
+    spool_root = _spool._spool_root(cfg)
+    if _has_unexpanded_tilde(spool_root):
+        raise ValueError(
+            f"Cannot resolve home directory for spool directory: {spool_root}"
+        )
+    if not args.all:
+        dest_check = _spool.destination_dir(cfg)
+        if _has_unexpanded_tilde(dest_check):
+            raise ValueError(
+                f"Cannot resolve home directory for destination spool directory: {dest_check}"
+            )
+    state_dir_raw_check = str(getattr(cfg, "state_dir", "") or "").strip()
+    if state_dir_raw_check:
+        expanded_state_dir = _expand_user_path(state_dir_raw_check, os.environ)
+        if _has_unexpanded_tilde(expanded_state_dir):
+            raise ValueError(
+                f"Cannot resolve home directory for state_dir: {expanded_state_dir}"
+            )
 
     if getattr(cfg, "dry_run", False) is True:
         try:
@@ -2931,6 +3286,10 @@ def _cmd_flush(args: argparse.Namespace) -> int:
     targets: list[Path] = []
     if args.all:
         root = _spool._spool_root(cfg)
+        if _has_unexpanded_tilde(root):
+            raise ValueError(
+                f"Cannot resolve home directory for spool directory: {root}"
+            )
         try:
             root_entries = sorted(root.iterdir())
         except FileNotFoundError:
@@ -3020,10 +3379,26 @@ def _cmd_flush(args: argparse.Namespace) -> int:
 
 
 def _cmd_backfill(args: argparse.Namespace) -> int:
-    workspace = _normalize_workspace(args.workspace)
-    cfg_path = _global_config_path(args.config)
+    workspace = _require_resolved_workspace(args.workspace)
+    cfg_path = _require_resolved_config_path(args.config)
     cfg = _get_resolved_config(args, workspace, cfg_path)
+    spool_root = _spool._spool_root(cfg)
+    if _has_unexpanded_tilde(spool_root):
+        raise ValueError(
+            f"Cannot resolve home directory for spool directory: {spool_root}"
+        )
     dest = _spool.destination_dir(cfg)
+    if _has_unexpanded_tilde(dest):
+        raise ValueError(
+            f"Cannot resolve home directory for destination spool directory: {dest}"
+        )
+    state_dir_raw_check = str(getattr(cfg, "state_dir", "") or "").strip()
+    if state_dir_raw_check:
+        expanded_state_dir = _expand_user_path(state_dir_raw_check, os.environ)
+        if _has_unexpanded_tilde(expanded_state_dir):
+            raise ValueError(
+                f"Cannot resolve home directory for state_dir: {expanded_state_dir}"
+            )
     try:
         replayed = _spool.replay_dead_letters(dest)
     except OSError as exc:
@@ -3332,12 +3707,26 @@ def _require_import_destination(cfg: Any, workspace: Path) -> None:
 
 
 def _cmd_import(args: argparse.Namespace) -> int:
-    workspace = _normalize_workspace(args.workspace)
-    cfg_path = _global_config_path(args.config)
+    workspace = _require_resolved_workspace(args.workspace)
+    cfg_path = _require_resolved_config_path(args.config)
     cfg = _get_resolved_config(args, workspace, cfg_path)
+    target = Path(_expand_user_path(args.path, os.environ))
+    if _has_unexpanded_tilde(target):
+        raise ValueError(
+            f"Cannot resolve home directory for import path: {target}"
+        )
     if not bool(args.dry_run):
         _require_import_destination(cfg, workspace)
-    target = Path(args.path).expanduser()
+        spool_root = _spool._spool_root(cfg)
+        if _has_unexpanded_tilde(spool_root):
+            raise ValueError(
+                f"Cannot resolve home directory for spool directory: {spool_root}"
+            )
+        dest_check = _spool.destination_dir(cfg)
+        if _has_unexpanded_tilde(dest_check):
+            raise ValueError(
+                f"Cannot resolve home directory for destination spool directory: {dest_check}"
+            )
     files = _discover_transcript_files(target)
     transcript_mod = _import_sibling("transcript")
 
@@ -3411,9 +3800,15 @@ def _cmd_import(args: argparse.Namespace) -> int:
 
 
 def _run_trace_inspector(args: argparse.Namespace, entry: str) -> int:
-    """Runs a read-only trace_inspector command; it never writes or calls the network."""
-    workspace = _normalize_workspace(args.workspace)
-    cfg_path = _global_config_path(args.config)
+    """Runs a read-only trace_inspector command; it never writes or calls the network.
+
+    Like the other commands, it refuses an empty --config, and a ~ in
+    --workspace, --config, BQAA_CONFIG_PATH, or the default config path whose
+    home directory cannot be found, so the privacy_mode set there is never
+    dropped and nothing is read relative to the current directory instead.
+    """
+    workspace = _require_resolved_workspace(args.workspace)
+    cfg_path = _require_resolved_config_path(args.config)
     cfg = _get_resolved_config(args, workspace, cfg_path)
     inspector = _import_sibling("trace_inspector")
     if inspector is None:
@@ -3469,6 +3864,8 @@ def _normalized_dest_paths(raw: str) -> list[Path]:
     like the OS kernel rather than collapsing ``active/..`` lexically first.
     """
     expanded = Path(_expand_user_path(raw, os.environ))
+    if _has_unexpanded_tilde(expanded):
+        return []
     forms: list[Path] = []
     try:
         resolved = expanded.resolve()
@@ -3519,20 +3916,33 @@ def _cmd_drain(args: argparse.Namespace) -> int:
       blocked (outcomes ``ok``, ``idle``, ``dry_run``); automation needing strict
       zero-retry/zero-dead-letter checks should inspect ``ok`` / ``outcome``.
     """
-    workspace = _normalize_workspace(args.workspace)
-    cfg_path = _global_config_path(args.config)
+    workspace = _require_resolved_workspace(args.workspace)
+    cfg_path = _require_resolved_config_path(args.config)
     cfg = _get_resolved_config(args, workspace, cfg_path)
     if args.dest_dir:
         # Keep the expanded argument for directory I/O so paths traversing a
         # symlink with `..` (e.g. shell/active/../queue) follow OS semantics
         # rather than lexical abspath() collapse.
         dest = Path(_expand_user_path(args.dest_dir, os.environ))
+        if _has_unexpanded_tilde(dest):
+            raise ValueError(
+                f"Cannot resolve home directory for --dest-dir: {dest}"
+            )
         skip = bool(getattr(cfg, "dry_run", False)) or _explicit_dest_path_is_dry_run(
             args.dest_dir, cfg
         )
     else:
         # Without --dest-dir the target is under dry-run/ only when cfg.dry_run.
+        spool_root = _spool._spool_root(cfg)
+        if _has_unexpanded_tilde(spool_root):
+            raise ValueError(
+                f"Cannot resolve home directory for spool directory: {spool_root}"
+            )
         dest = _spool.destination_dir(cfg)
+        if _has_unexpanded_tilde(dest):
+            raise ValueError(
+                f"Cannot resolve home directory for destination spool directory: {dest}"
+            )
         skip = bool(getattr(cfg, "dry_run", False))
     # Same guard as `flush`: dry-run envelopes are inspection copies and must
     # never be uploaded (or removed) by a foreground drain.
@@ -3663,11 +4073,14 @@ def _exceeds_json_depth(value: Any, max_depth: int) -> bool:
 def _safe_expanduser(
     raw: str, *, label: str, env: Mapping[str, str] | None = None
 ) -> Path:
-    """Expand ``~`` safely, reporting a ``~user`` that cannot be expanded as ValueError."""
+    """Expand ``~``, reporting a ``~`` that cannot be expanded as ValueError."""
     try:
-        return Path(_expand_user_path(raw, os.environ if env is None else env))
+        expanded = Path(_expand_user_path(raw, os.environ if env is None else env))
     except (RuntimeError, OSError, ValueError) as exc:
         raise ValueError(f"Invalid {label} path {raw!r}: {exc}") from exc
+    if _has_unexpanded_tilde(expanded):
+        raise ValueError(_unexpanded_home_error(label, raw, env))
+    return expanded
 
 
 def _validate_explicit_config_file(
@@ -3796,7 +4209,7 @@ def _validate_explicit_config_file(
 
 def _cmd_init_views(args: argparse.Namespace) -> int:
     """Create or refresh the 5 canonical Antigravity BigQuery views in dependency order."""
-    workspace = _normalize_workspace(args.workspace)
+    workspace = _require_resolved_workspace(args.workspace)
     raw_config_arg = getattr(args, "config", None)
     env_config_path = os.environ.get("BQAA_CONFIG_PATH", "").strip()
     validated_config: dict[str, Any] | None = None
@@ -3813,7 +4226,10 @@ def _cmd_init_views(args: argparse.Namespace) -> int:
             cfg_path, label="BQAA_CONFIG_PATH"
         )
     else:
-        cfg_path = _global_config_path(None)
+        # Like every other command, refuse a default path whose home dir cannot
+        # be found rather than skip the global config and build views from
+        # ambient project variables.
+        cfg_path = _require_resolved_config_path(None)
     # Resolve from the validated contents so the file is never re-read.
     cfg = _get_resolved_config(
         args, workspace, cfg_path, global_config=validated_config
@@ -4038,13 +4454,9 @@ def _cmd_init(args: argparse.Namespace) -> int:
     wizard_mod = _import_sibling("init_wizard")
     if wizard_mod is None or not callable(getattr(wizard_mod, "run_init_wizard", None)):
         raise RuntimeError("init_wizard module is unavailable")
-    workspace = _normalize_workspace(args.workspace)
-    cfg_path = _global_config_path(args.config)
-    plugin_root = (
-        Path(args.plugin_root).expanduser().resolve()
-        if getattr(args, "plugin_root", None)
-        else _PLUGIN_ROOT
-    )
+    workspace = _require_resolved_workspace(args.workspace)
+    cfg_path = _require_resolved_config_path(args.config)
+    plugin_root = _resolve_plugin_root(getattr(args, "plugin_root", None))
     rc, payload, lines = wizard_mod.run_init_wizard(
         workspace=workspace,
         config_path=cfg_path,
@@ -4328,8 +4740,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         info = _apply_plugin_data_dir(getattr(args, "plugin_data", None))
         resolved_cfg: Any = None
         if info["source"] == "discovered_ambiguous" and _command_needs_unambiguous_spool(args):
-            workspace = _normalize_workspace(getattr(args, "workspace", None))
-            cfg_path = _global_config_path(getattr(args, "config", None))
+            workspace = _require_resolved_workspace(getattr(args, "workspace", None))
+            cfg_path = _require_resolved_config_path(getattr(args, "config", None))
             try:
                 resolved_cfg = _resolve_config(workspace, config_path=cfg_path)
             except (ValueError, OSError):

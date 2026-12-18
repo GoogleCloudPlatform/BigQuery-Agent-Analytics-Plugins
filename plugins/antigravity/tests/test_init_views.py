@@ -48,6 +48,27 @@ import bigquery_rest  # noqa: E402
 import bqaa_agy  # noqa: E402
 
 
+def _patch_passwd_home(pw_dir: Any) -> Any:
+    """Patches the passwd-database home of the current uid (no-op on Windows).
+
+    ``None`` makes the lookup fail, as for a uid without a passwd entry.
+    """
+    import contextlib  # noqa: PLC0415
+
+    if os.name == "nt":
+        return contextlib.nullcontext()
+    import pwd  # noqa: PLC0415
+
+    if pw_dir is None:
+        return mock.patch.object(
+            pwd, "getpwuid", side_effect=KeyError("no passwd entry")
+        )
+    entry = pwd.struct_passwd(
+        ("bqaa-test", "x", os.getuid(), os.getgid(), "", str(pw_dir), "/bin/sh")
+    )
+    return mock.patch.object(pwd, "getpwuid", return_value=entry)
+
+
 def _symlink_or_skip(
     test_case: unittest.TestCase,
     src: Path,
@@ -2192,6 +2213,141 @@ class InitViewsCliAndRestTests(unittest.TestCase):
             post_reqs[0]["path"],
             "/bigquery/v2/projects/example.com%3Acorp-proj/datasets/agent_analytics/tables",
         )
+
+    def test_init_views_unresolvable_tilde_fails_closed(self) -> None:
+        """init-views rejects unresolvable tilde paths across flags/env before auth or HTTP."""
+        import contextlib  # noqa: PLC0415
+        import io  # noqa: PLC0415
+
+        self._write_config(
+            gcp_project="demo-gcp",
+            dataset="agent_analytics",
+            table="agent_events",
+        )
+        valid_cfg = self.config_path
+        valid_ws = self.root / "tilde_valid_ws"
+        valid_ws.mkdir(parents=True, exist_ok=True)
+        planted_cwd = self.root / "tilde_init_views_cwd"
+        planted_cwd.mkdir(parents=True, exist_ok=True)
+        cases = (
+            (["init-views", "--workspace", "~/ws", "--config", str(valid_cfg), "--dry-run"], {}),
+            (["init-views", "--workspace", str(valid_ws), "--config", "~/bqaa.json", "--dry-run"], {}),
+            (["init-views", "--workspace", str(valid_ws), "--dry-run"], {"BQAA_CONFIG_PATH": "~/bqaa.json"}),
+            (["init-views", "--workspace", str(valid_ws), "--config", str(valid_cfg), "--plugin-root", "~/plug", "--dry-run"], {}),
+            (["init-views", "--workspace", str(valid_ws), "--config", str(valid_cfg), "--plugin-data", "~/pd", "--dry-run"], {}),
+            (["init-views", "--workspace", str(valid_ws), "--config", str(valid_cfg), "--dry-run"], {"PLUGIN_DATA": "~/pd"}),
+        )
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(planted_cwd)
+            with mock.patch.object(
+                Path,
+                "home",
+                side_effect=RuntimeError("Could not determine home directory."),
+            ), _patch_passwd_home(None):
+                for base_args, extra_env in cases:
+                    env_row = {
+                        "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
+                        "TMPDIR": str(self.root),
+                        **extra_env,
+                    }
+                    for as_json in (True, False):
+                        argv = [*base_args, "--json"] if as_json else list(base_args)
+                        with self.subTest(argv=argv, extra_env=extra_env):
+                            self.server.requests.clear()
+                            out_buf = io.StringIO()
+                            err_buf = io.StringIO()
+                            with mock.patch.dict(os.environ, env_row, clear=True):
+                                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                                    rc = bqaa_agy.main(argv)
+                            self.assertEqual(rc, 1)
+                            self.assertEqual(self.server.requests, [])
+                            if as_json:
+                                data = json.loads(out_buf.getvalue())
+                                self.assertFalse(data["ok"])
+                                self.assertTrue(data.get("error"))
+                            else:
+                                self.assertTrue(err_buf.getvalue().strip())
+                                self.assertNotIn("Traceback", err_buf.getvalue())
+                            self.assertFalse((planted_cwd / "~").exists())
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_init_views_default_config_path_needs_a_home_dir(self) -> None:
+        """Without --config, init-views refuses a home it cannot find before any request.
+
+        A blank, relative or unset HOME leaves the default config path with an
+        unexpanded ~. init-views must then fail like the other commands, not
+        skip the global config and create views from an ambient project variable.
+        """
+        import contextlib  # noqa: PLC0415
+        import io  # noqa: PLC0415
+
+        self._write_config(gcp_project="cfg-proj", dataset="cfg_dataset")
+        ws = self.root / "default_cfg_ws"
+        ws.mkdir()
+        cwd = self.root / "default_cfg_cwd"
+        cwd.mkdir()
+        base_env = {
+            "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
+            "BQAA_SPOOL_DIR": str(self.spool_dir),
+            "TMPDIR": str(self.root),
+            "BQAA_ACCESS_TOKEN": "test-loopback-init-views-token",
+            "BQAA_BIGQUERY_API_BASE": self.server.base_url,
+        }
+
+        def run(env_row: dict[str, str], argv: list[str]) -> tuple[int, str, str]:
+            self.server.requests.clear()
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, env_row, clear=True):
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    rc = bqaa_agy.main(argv)
+            return rc, out_buf.getvalue(), err_buf.getvalue()
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(cwd)
+            with _patch_passwd_home(None):
+                for home in ("", "rel_home", None):
+                    for var in ("GOOGLE_CLOUD_PROJECT", "GCP_PROJECT_ID", "BQAA_PROJECT_ID"):
+                        env_row = {**base_env, var: "ambient-proj"}
+                        if home is not None:
+                            env_row["HOME"] = home
+                        for as_json in (True, False):
+                            argv = ["init-views", "--workspace", str(ws)]
+                            if as_json:
+                                argv.append("--json")
+                            with self.subTest(home=home, var=var, as_json=as_json):
+                                rc, out, err = run(env_row, argv)
+                                self.assertEqual(rc, 1, out + err)
+                                self.assertEqual(self.server.requests, [])
+                                if as_json:
+                                    data = json.loads(out)
+                                    self.assertFalse(data["ok"])
+                                    message = data["error"]
+                                else:
+                                    message = err
+                                    self.assertNotIn("Traceback", err)
+                                self.assertIn(
+                                    "Cannot resolve home directory for default config path",
+                                    message,
+                                )
+                self.assertEqual(os.listdir(cwd), [])
+
+                # A home that can be found still reads the default config.
+                env_row = {**base_env, "HOME": str(self.home), "GOOGLE_CLOUD_PROJECT": "p"}
+                if os.name == "nt":
+                    env_row["USERPROFILE"] = str(self.home)
+                    env_row["TEMP"] = str(self.root)
+                    env_row["TMP"] = str(self.root)
+                rc, out, err = run(env_row, ["init-views", "--workspace", str(ws), "--json"])
+                self.assertEqual(rc, 0, out + err)
+                self.assertEqual(json.loads(out)["raw_dataset"], "cfg_dataset")
+                self.assertEqual(
+                    len([r for r in self.server.requests if r["method"] == "POST"]), 5
+                )
+        finally:
+            os.chdir(orig_cwd)
 
 
 if __name__ == "__main__":

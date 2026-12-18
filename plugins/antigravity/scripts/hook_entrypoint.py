@@ -25,7 +25,7 @@ import hashlib
 import importlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import socket
 import stat
@@ -683,6 +683,7 @@ def _tail_transcript_into_state(
     transcript_mod: Any,
     drain_all: bool = False,
     privacy_mode: str = "",
+    env: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
   state.pop("_active_cursor_reset", None)
   if not transcript_path:
@@ -792,7 +793,9 @@ def _tail_transcript_into_state(
       )
     except Exception as exc:
       state_mod.append_error_log(
-          state_dir, f"Transcript tail skipped ({type(exc).__name__}): {exc}"
+          state_dir,
+          f"Transcript tail skipped ({type(exc).__name__}): {exc}",
+          env=env,
       )
       break
     collected.extend(steps)
@@ -2091,24 +2094,168 @@ def _steps_repeat_prompt_hash(
   return False
 
 
+def _has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
+  return os.fspath(path).lstrip().startswith("~")
+
+
+def _dot_tilde_path(raw: str | os.PathLike[str]) -> str | None:
+  """``raw`` taken against the current directory if it is ``./~name``, else None.
+
+  pathlib drops a leading ``./`` (``.\\`` on Windows), which would turn
+  ``./~name`` into ``~name``, a path in a home directory. The rest is joined to
+  ``os.getcwd()`` as given, never normalized, so the system resolves a ``..``
+  after a link or a missing directory, as it does in ``./name/../x``. A path
+  that cannot be taken against the current directory (it holds a NUL byte, or
+  ``os.getcwd()`` gives no full path, as when the current directory is gone) is
+  returned in its ``~`` form, which callers refuse as a ``~`` that cannot be
+  expanded.
+  """
+  if _has_unexpanded_tilde(raw):
+    return None
+  pure = PureWindowsPath if os.name == "nt" else PurePosixPath
+  shortened = os.fspath(pure(raw))
+  if not _has_unexpanded_tilde(shortened):
+    return None
+  if "\x00" not in os.fspath(raw):
+    try:
+      cwd = os.getcwd()
+    except (OSError, ValueError):
+      cwd = ""
+    if "\x00" not in cwd and pure(cwd).is_absolute():
+      # "./" keeps a first part such as "~:x" from reading as a drive.
+      return os.fspath(pure(cwd) / f"./{shortened}")
+  return shortened
+
+
+def _expand_tilde_user_fallback(
+    cleaned: str, env: Mapping[str, str], home_path: Path | None
+) -> str:
+  """Expands ``~user``; ``home_path`` is what ``~`` expands to, or None."""
+  sep_idx = -1
+  for idx, ch in enumerate(cleaned):
+    if ch in ("/", "\\"):
+      sep_idx = idx
+      break
+  if sep_idx == -1:
+    user_prefix = cleaned
+    rest = ""
+  else:
+    user_prefix = cleaned[:sep_idx]
+    rest = cleaned[sep_idx + 1 :]
+  target_user = user_prefix[1:]
+  if (
+      not target_user
+      or target_user != target_user.strip()
+      or not target_user.strip(" .")
+      or target_user.endswith(".")
+      or ":" in target_user
+  ):
+    return cleaned
+
+  user_dir: Path | None = None
+  if os.name == "nt":
+    # Windows has no lookup for another account's profile directory, so only
+    # the current user's name (USERNAME or USER) expands, to ~ itself.
+    names = {(env.get(var) or "").strip().casefold() for var in ("USERNAME", "USER")}
+    if target_user.casefold() in names - {""}:
+      user_dir = home_path
+  else:
+    try:
+      expanded_user = Path(user_prefix).expanduser()
+    except (RuntimeError, KeyError, OSError):
+      return cleaned
+    if not _has_unexpanded_tilde(expanded_user) and expanded_user.is_absolute():
+      user_dir = expanded_user
+
+  if user_dir is None:
+    return cleaned
+  suffix = rest.lstrip("/\\")
+  if not suffix:
+    return str(user_dir)
+  return str(user_dir / f"./{suffix}")
+
+
+def _expand_workspace_home(
+    raw: str,
+    env: Mapping[str, str] | None = None,
+    *,
+    config_mod: Any = None,
+) -> str:
+  """Expands ``~`` / ``~/`` / ``~\\`` without calling ``realpath``.
+
+  A ``./~name`` path is taken against the current directory (see
+  _dot_tilde_path()), with or without config.py.
+  """
+  cleaned = raw.strip()
+  if not cleaned:
+    return ""
+  anchored = _dot_tilde_path(cleaned)
+  if anchored is not None:
+    return anchored
+  if config_mod is None:
+    pkg = __package__ or ""
+    try:
+      config_mod = importlib.import_module(f"{pkg}.config" if pkg else "config")
+    except Exception:
+      config_mod = None
+  expand_fn = (
+      (
+          getattr(config_mod, "expand_home_path", None)
+          or getattr(config_mod, "_expand_path", None)
+      )
+      if config_mod is not None
+      else None
+  )
+  if callable(expand_fn):
+    return str(expand_fn(cleaned, env))
+  active_env = os.environ if env is None else env
+  if cleaned.startswith("~"):
+    home = (active_env.get("HOME") or "").strip() or (
+        active_env.get("USERPROFILE") or ""
+    ).strip()
+    if not home and os.name == "nt":
+      homedrive = (active_env.get("HOMEDRIVE") or "").strip()
+      homepath = (active_env.get("HOMEPATH") or "").strip()
+      if homedrive and homepath and homepath[:1] in ("/", "\\"):
+        home = homedrive + homepath
+    if (
+        not home
+        and os.name != "nt"
+        and active_env is os.environ
+        and "HOME" not in active_env
+    ):
+      # Only the live environment with HOME unset may use the passwd home.
+      try:
+        import pwd  # noqa: PLC0415
+
+        home = pwd.getpwuid(os.getuid()).pw_dir or ""
+      except (ImportError, KeyError, OSError, AttributeError, TypeError):
+        home = ""
+    home_path: Path | None = None
+    if home and "\x00" not in home:
+      candidate_home = Path(home)
+      if candidate_home.is_absolute():
+        home_path = candidate_home
+    if cleaned != "~" and not cleaned.startswith(("~/", "~\\")):
+      return _expand_tilde_user_fallback(cleaned, active_env, home_path)
+    if home_path is None:
+      return cleaned
+    if cleaned == "~":
+      return str(home_path)
+    suffix = cleaned[2:].lstrip("/\\")
+    return str(home_path / f"./{suffix}") if suffix else str(home_path)
+  return cleaned
+
+
 def _canonical_workspace_path(
     raw: str, env: Mapping[str, str] | None = None
 ) -> str:
   cleaned = raw.strip()
   if not cleaned:
     return ""
-  if cleaned == "~" or cleaned.startswith("~/") or cleaned.startswith("~\\"):
-    home = (
-        (env.get("HOME") or env.get("USERPROFILE") or "").strip()
-        if env is not None
-        else ""
-    )
-    if home:
-      expanded = str(Path(home) / cleaned[2:]) if len(cleaned) > 2 else home
-    else:
-      expanded = os.path.expanduser(cleaned)
-  else:
-    expanded = os.path.expanduser(cleaned)
+  expanded = _expand_workspace_home(cleaned, env=env)
+  if not expanded or _has_unexpanded_tilde(expanded):
+    return ""
   try:
     return os.path.normpath(os.path.realpath(os.path.abspath(expanded)))
   except OSError:
@@ -2672,7 +2819,9 @@ def _spawn_drainer(
       drainer_mod.ensure_drainer(cfg)
     except Exception as exc:
       state_mod.append_error_log(
-          cfg.state_dir, f"Drainer spawn error ({type(exc).__name__}): {exc}"
+          cfg.state_dir,
+          f"Drainer spawn error ({type(exc).__name__}): {exc}",
+          env=env_map,
       )
 
 
@@ -2701,7 +2850,9 @@ def _dispatch_to_spool_and_drainer(
       spool_mod.enqueue_rows(cfg, rows, batch_id=batch_id)
     except Exception as exc:
       state_mod.append_error_log(
-          cfg.state_dir, f"Spool enqueue error ({type(exc).__name__}): {exc}"
+          cfg.state_dir,
+          f"Spool enqueue error ({type(exc).__name__}): {exc}",
+          env=env_map,
       )
       return False
 
@@ -2757,7 +2908,9 @@ def handle_hook(
 
   if cfg.warnings:
     for warn in cfg.warnings:
-      state_mod.append_error_log(cfg.state_dir, f"config warning: {warn}")
+      state_mod.append_error_log(
+          cfg.state_dir, f"config warning: {warn}", env=env_map
+      )
 
   conversation_id = str(
       payload.get("conversationId")
@@ -2798,6 +2951,7 @@ def handle_hook(
             lock_timeout_s=lock_timeout_s,
             privacy_mode=None,
             write_back=False,
+            env=env_map,
         ) as peek_st:
           open_now = peek_st.get("open_tool_spans", {})
           if isinstance(open_now, Mapping) and _has_tool_span_entry(
@@ -2820,23 +2974,60 @@ def handle_hook(
       lock_timeout_s=lock_timeout_s,
       privacy_mode=None,
       write_back=False,
+      env=env_map,
   ) as st:
     pre_raw_bytes = state_mod.snapshot_raw_state_file(
-        cfg.state_dir, conversation_id
+        cfg.state_dir, conversation_id, env=env_map
     )
     prev_inv_id_at_start = str(st.get("invocation_id") or "")
+    scrubbed_unexpanded_root = bool(
+        st.pop("_unexpanded_tilde_root_scrubbed", False)
+    )
     saved_root = str(st.get("workspace_root") or "")
     saved_root_hash = str(st.get("workspace_root_hash") or "")
     saved_eff_root = str(st.get("effective_workspace_root") or "")
     saved_eff_root_hash = str(st.get("effective_workspace_root_hash") or "")
+    canon_saved_eff_root = ""
+    if saved_eff_root:
+      try:
+        expanded_saved_eff = _expand_workspace_home(
+            saved_eff_root, env=env_map, config_mod=config_mod
+        )
+        if expanded_saved_eff and not _has_unexpanded_tilde(expanded_saved_eff):
+          raw_eff_abs = os.path.normpath(os.path.abspath(expanded_saved_eff))
+          if not os.path.islink(raw_eff_abs):
+            canon_eff = os.path.normpath(os.path.realpath(raw_eff_abs))
+            if (
+                canon_eff
+                and not os.path.islink(canon_eff)
+                and (
+                    not saved_eff_root_hash
+                    or state_mod.path_hash(canon_eff) == saved_eff_root_hash
+                )
+            ):
+              canon_saved_eff_root = canon_eff
+      except (OSError, ValueError):
+        pass
+    resolved_saved_eff_root_hash = (
+        saved_eff_root_hash
+        or (
+            state_mod.path_hash(canon_saved_eff_root)
+            if canon_saved_eff_root
+            else ""
+        )
+    )
     match_root_hash = saved_root_hash
     if not match_root_hash and saved_root:
       try:
-        raw_saved_abs = os.path.normpath(os.path.abspath(saved_root))
-        if not os.path.islink(raw_saved_abs):
-          canon_saved_root = _canonical_workspace_path(saved_root, env=env_map)
-          if canon_saved_root and not os.path.islink(canon_saved_root):
-            match_root_hash = state_mod.path_hash(canon_saved_root)
+        expanded_saved_root = _expand_workspace_home(
+            saved_root, env=env_map, config_mod=config_mod
+        )
+        if expanded_saved_root and not _has_unexpanded_tilde(expanded_saved_root):
+          raw_saved_abs = os.path.normpath(os.path.abspath(expanded_saved_root))
+          if not os.path.islink(raw_saved_abs):
+            canon_saved_root = os.path.normpath(os.path.realpath(raw_saved_abs))
+            if canon_saved_root and not os.path.islink(canon_saved_root):
+              match_root_hash = state_mod.path_hash(canon_saved_root)
       except (OSError, ValueError):
         pass
     saved_cfg_path = str(st.get("config_path") or "")
@@ -2851,22 +3042,38 @@ def handle_hook(
     def _pick_child_effective_root(cand_child: str) -> tuple[str, str]:
       cand_hash = state_mod.path_hash(cand_child)
       if (
-          saved_eff_root
+          canon_saved_eff_root
           and _find_matching_ancestor(
-              saved_eff_root, cand_hash, state_mod.path_hash
+              canon_saved_eff_root, cand_hash, state_mod.path_hash
           )
           == cand_child
       ):
-        return saved_eff_root, state_mod.path_hash(saved_eff_root)
+        return canon_saved_eff_root, state_mod.path_hash(canon_saved_eff_root)
       if (
-          not saved_eff_root
+          not canon_saved_eff_root
           and saved_eff_root_hash
           and saved_eff_root_hash != cand_hash
           and not _find_matching_ancestor(
               cand_child, saved_eff_root_hash, state_mod.path_hash
           )
       ):
-        return "", saved_eff_root_hash
+        keep_eff_root = (
+            saved_eff_root
+            if (
+                saved_eff_root
+                and _has_unexpanded_tilde(
+                    _expand_workspace_home(
+                        saved_eff_root.strip(),
+                        env=env_map,
+                        config_mod=config_mod,
+                    )
+                )
+            )
+            else ""
+        )
+        return keep_eff_root, saved_eff_root_hash
+      if not canon_saved_eff_root and not saved_eff_root_hash and saved_eff_root:
+        return saved_eff_root, ""
       return cand_child, cand_hash
 
     def _apply_saved_roots_policy(
@@ -2884,6 +3091,25 @@ def handle_hook(
       covered_hashes: set[str] = set()
       all_roots_verified = True
       verified_count = 0
+      def _expand_saved_root(raw_root: str) -> str:
+        stripped_root = raw_root.strip()
+        if not stripped_root.startswith("~"):
+          return raw_root
+        return _expand_workspace_home(
+            stripped_root, env=env_map, config_mod=config_mod
+        )
+
+      def _root_sort_key(raw_root: str) -> tuple[int, int, int, str]:
+        exp = _expand_saved_root(raw_root)
+        if _has_unexpanded_tilde(exp):
+          return (1, len(Path(exp).parts), len(exp), raw_root)
+        norm = os.path.normpath(os.path.abspath(exp))
+        try:
+          canon = os.path.normpath(os.path.realpath(norm))
+        except OSError:
+          canon = norm
+        return (0, len(Path(canon).parts), len(canon), canon)
+
       for idx, rpath in enumerate(roots_to_check):
         if rpath:
           exp_h = (
@@ -2892,12 +3118,19 @@ def handle_hook(
               else ""
           )
           root_expected_hashes.setdefault(rpath, exp_h)
-          abs_r = os.path.normpath(os.path.abspath(rpath))
+          exp_r = _expand_saved_root(rpath)
+          if _has_unexpanded_tilde(exp_r):
+            all_roots_verified = False
+            if res.enabled:
+              res = dataclasses.replace(res, enabled=False)
+            continue
+          abs_r = os.path.normpath(os.path.abspath(exp_r))
           real_r = os.path.normpath(os.path.realpath(abs_r))
           if not os.path.islink(abs_r) and not os.path.islink(real_r) and (
               real_r == abs_r or not exp_h or state_mod.path_hash(real_r) == exp_h
           ):
             covered_hashes.add(state_mod.path_hash(rpath))
+            covered_hashes.add(state_mod.path_hash(abs_r))
             covered_hashes.add(state_mod.path_hash(real_r))
           if rpath not in candidate_roots:
             candidate_roots.append(rpath)
@@ -2906,17 +3139,25 @@ def handle_hook(
       }
       if uncovered_hashes:
         resolved_hashed: set[str] = set()
+        gpath_unexpanded = False
+        projects_has_unexpanded_tilde = False
         try:
           gpath = (
               config_mod._expand_path(eff_cfg_path, env_map)
               if eff_cfg_path is not None
               else config_mod.default_global_config_path(env_map)
           )
+          gpath_unexpanded = _has_unexpanded_tilde(gpath)
           global_cfg = None
-          if os.path.lexists(gpath):
+          if not gpath_unexpanded and os.path.lexists(gpath):
             global_cfg, _ = config_mod._read_json_dict(
                 gpath, reject_symlink=False
             )
+          projects_has_unexpanded_tilde = (
+              state_mod._global_projects_has_unexpanded_tilde(
+                  global_cfg, env=env_map, config_mod=config_mod
+              )
+          )
           hashed_roots, hashed_symlink = state_mod._matching_global_project_roots(
               uncovered_hashes,
               global_cfg=global_cfg,
@@ -2929,10 +3170,7 @@ def handle_hook(
               res = dataclasses.replace(res, privacy_mode="metadata_only")
             if meta_flag_out is not None:
               meta_flag_out.append(True)
-          for hpath in sorted(
-              hashed_roots,
-              key=lambda p: (len(Path(p).parts), len(p), p),
-          ):
+          for hpath in sorted(hashed_roots, key=_root_sort_key):
             resolved_hashed.add(state_mod.path_hash(hpath))
             root_expected_hashes.setdefault(hpath, state_mod.path_hash(hpath))
             if hpath not in candidate_roots:
@@ -2941,12 +3179,21 @@ def handle_hook(
           pass
         if not uncovered_hashes.issubset(resolved_hashed):
           all_roots_verified = False
-      candidate_roots.sort(key=lambda p: (len(Path(p).parts), len(p), p))
+          if gpath_unexpanded or projects_has_unexpanded_tilde:
+            if res.enabled:
+              res = dataclasses.replace(res, enabled=False)
+      candidate_roots.sort(key=_root_sort_key)
       adopted_owner: Any = None
       for rpath in candidate_roots:
         if not rpath:
           continue
-        abs_r = os.path.normpath(os.path.abspath(rpath))
+        exp_r = _expand_saved_root(rpath)
+        if _has_unexpanded_tilde(exp_r):
+          all_roots_verified = False
+          if res.enabled:
+            res = dataclasses.replace(res, enabled=False)
+          continue
+        abs_r = os.path.normpath(os.path.abspath(exp_r))
         real_r = os.path.normpath(os.path.realpath(abs_r))
         exp_h = root_expected_hashes.get(rpath, "")
         if (
@@ -3008,7 +3255,13 @@ def handle_hook(
       if adopt_owner_destination and adopted_owner is not None:
         if not res.enabled and adopted_owner.enabled:
           adopted_owner = dataclasses.replace(
-              adopted_owner, enabled=False, privacy_mode="metadata_only"
+              adopted_owner,
+              enabled=False,
+              privacy_mode=(
+                  "metadata_only"
+                  if res.privacy_mode == "metadata_only"
+                  else adopted_owner.privacy_mode
+              ),
           )
         if (
             res.privacy_mode == "metadata_only"
@@ -3040,9 +3293,10 @@ def handle_hook(
         cfg = _merge_child_with_owner_policy(
             cfg, owner_cfg, has_workspace_policy=has_workspace_policy, env=env_map
         )
+        eff_root_cmp = canon_saved_eff_root or saved_eff_root
         child_roots_chk = (
             (saved_eff_root,)
-            if (saved_eff_root and saved_eff_root != cand_ws)
+            if (saved_eff_root and eff_root_cmp != cand_ws)
             else ()
         )
         child_hashes_chk = (
@@ -3063,15 +3317,16 @@ def handle_hook(
         auth_root = cand_ws
         auth_root_hash = cand_ws_hash
         if matched_anc:
-          eff_root = saved_eff_root
+          eff_root = canon_saved_eff_root or saved_eff_root
           eff_root_hash = (
-              state_mod.path_hash(eff_root)
-              if eff_root
-              else saved_eff_root_hash
+              state_mod.path_hash(canon_saved_eff_root)
+              if canon_saved_eff_root
+              else resolved_saved_eff_root_hash
           )
+          eff_root_cmp = canon_saved_eff_root or saved_eff_root
           child_roots_chk = (
               (saved_eff_root,)
-              if (saved_eff_root and saved_eff_root != cand_ws)
+              if (saved_eff_root and eff_root_cmp != cand_ws)
               else ()
           )
           child_hashes_chk = (
@@ -3108,9 +3363,11 @@ def handle_hook(
           else ""
       )
       if matched_anc:
-        eff_root = saved_eff_root
+        eff_root = canon_saved_eff_root or saved_eff_root
         eff_root_hash = (
-            state_mod.path_hash(eff_root) if eff_root else saved_eff_root_hash
+            state_mod.path_hash(canon_saved_eff_root)
+            if canon_saved_eff_root
+            else resolved_saved_eff_root_hash
         )
         if matched_anc != cand_cwd:
           owner_cfg = config_mod.resolve_config(
@@ -3123,9 +3380,10 @@ def handle_hook(
               cfg, owner_cfg, has_workspace_policy=has_workspace_policy, env=env_map
           )
           eff_root, eff_root_hash = _pick_child_effective_root(cand_cwd)
+        eff_root_cmp = canon_saved_eff_root or saved_eff_root
         child_roots_chk = (
             (saved_eff_root,)
-            if (saved_eff_root and saved_eff_root != cand_cwd)
+            if (saved_eff_root and eff_root_cmp != cand_cwd)
             else ()
         )
         child_hashes_chk = (
@@ -3204,9 +3462,9 @@ def handle_hook(
         if cfg.dry_run:
           st["dry_run"] = True
         sweeper_workspace_hash = (
-            saved_eff_root_hash
-            or (state_mod.path_hash(saved_eff_root) if saved_eff_root else "")
+            resolved_saved_eff_root_hash
             or saved_root_hash
+            or match_root_hash
         )
     else:
       # Neither workspacePaths nor cwd: re-check saved owner + child workspace
@@ -3232,9 +3490,9 @@ def handle_hook(
       if cfg.dry_run:
         st["dry_run"] = True
       sweeper_workspace_hash = (
-          saved_eff_root_hash
-          or (state_mod.path_hash(saved_eff_root) if saved_eff_root else "")
+          resolved_saved_eff_root_hash
           or saved_root_hash
+          or match_root_hash
       )
     # One-way privacy & active-turn dry_run ratchets: once restricted to
     # metadata_only, never widen back to full; once dry_run is active on a
@@ -3256,7 +3514,11 @@ def handle_hook(
     ):
       cfg = dataclasses.replace(cfg, dry_run=True)
       st["dry_run"] = True
-    state_mod._drop_text_for_privacy_mode(st, cfg.privacy_mode)
+    state_mod._drop_text_for_privacy_mode(st, cfg.privacy_mode, env=env_map)
+    if st.pop("_unexpanded_tilde_root_scrubbed", False):
+      scrubbed_unexpanded_root = True
+    if scrubbed_unexpanded_root and cfg.enabled:
+      cfg = dataclasses.replace(cfg, enabled=False)
     if not cfg.enabled:
       disabled_by_owner = True
     emitted_steps: set[int] = {
@@ -5723,6 +5985,7 @@ def handle_hook(
           state_mod=state_mod,
           transcript_mod=transcript_mod,
           privacy_mode=cfg.privacy_mode,
+          env=env_map,
       )
       cur_tx_inode = int(st.get("transcript_inode") or 0)
       cur_tx_path_hash = str(st.get("transcript_path_hash") or "")
@@ -6688,6 +6951,7 @@ def handle_hook(
             state_mod=state_mod,
             transcript_mod=transcript_mod,
             privacy_mode=cfg.privacy_mode,
+            env=env_map,
         )
         eff_preseed_emitted = (
             set() if bool(st.get("_active_cursor_reset")) else emitted_steps
@@ -6752,6 +7016,7 @@ def handle_hook(
             state_mod=state_mod,
             transcript_mod=transcript_mod,
             privacy_mode=cfg.privacy_mode,
+            env=env_map,
         )
         dup_rotated = bool(
             st.get("_active_cursor_reset")
@@ -6799,6 +7064,7 @@ def handle_hook(
             state_mod=state_mod,
             transcript_mod=transcript_mod,
             privacy_mode=cfg.privacy_mode,
+            env=env_map,
         )
         eff_backlog_emitted = (
             set() if bool(st.get("_active_cursor_reset")) else emitted_steps
@@ -6837,6 +7103,7 @@ def handle_hook(
               state_mod=state_mod,
               transcript_mod=transcript_mod,
               privacy_mode=cfg.privacy_mode,
+              env=env_map,
           )
         pre_reconciled_meta: list[dict[str, int | None]] = []
         if bool(st.get("_active_cursor_reset")):
@@ -7115,6 +7382,7 @@ def handle_hook(
               state_mod=state_mod,
               transcript_mod=transcript_mod,
               privacy_mode=cfg.privacy_mode,
+              env=env_map,
           )
         pre_cur_inode = int(st.get("transcript_inode") or 0)
         pre_cur_path_hash = str(st.get("transcript_path_hash") or "")
@@ -7551,6 +7819,7 @@ def handle_hook(
           state_mod=state_mod,
           transcript_mod=transcript_mod,
           privacy_mode=cfg.privacy_mode,
+          env=env_map,
       )
       _record_prior_transcript_path_hash(
           st, pt_prev_path_hash, str(st.get("transcript_path_hash") or "")
@@ -8193,6 +8462,7 @@ def handle_hook(
               state_mod=state_mod,
               transcript_mod=transcript_mod,
               privacy_mode=cfg.privacy_mode,
+              env=env_map,
           )
           peek_d_rotated = _transcript_cursor_rotated(
               p_path_d, p_hash_d, p_off_d, p_ino_d, st
@@ -8493,6 +8763,7 @@ def handle_hook(
               state_mod=state_mod,
               transcript_mod=transcript_mod,
               privacy_mode=cfg.privacy_mode,
+              env=env_map,
           )
           if _transcript_cursor_rotated(
               pre_tail_path, pre_tail_path_hash, pre_tail_offset, pre_tail_inode, st
@@ -8679,6 +8950,7 @@ def handle_hook(
               state_mod=state_mod,
               transcript_mod=transcript_mod,
               privacy_mode=cfg.privacy_mode,
+              env=env_map,
           )
           if _transcript_cursor_rotated(
               pre_tail_path, pre_tail_path_hash, pre_tail_offset, pre_tail_inode, st
@@ -8728,6 +9000,7 @@ def handle_hook(
                 state_mod=state_mod,
                 transcript_mod=transcript_mod,
                 privacy_mode=cfg.privacy_mode,
+                env=env_map,
             )
             if _transcript_cursor_rotated(
                 pre_tail_path, pre_tail_path_hash, pre_tail_offset, pre_tail_inode, st
@@ -10102,6 +10375,7 @@ def handle_hook(
                 state_mod=state_mod,
                 transcript_mod=transcript_mod,
                 privacy_mode=cfg.privacy_mode,
+                env=env_map,
             )
             b_rot_chk = _transcript_cursor_rotated(
                 pre_tail_path_chk,
@@ -10243,6 +10517,7 @@ def handle_hook(
                     state_mod=state_mod,
                     transcript_mod=transcript_mod,
                     privacy_mode=cfg.privacy_mode,
+                    env=env_map,
                 )
                 b_rotated = _transcript_cursor_rotated(
                     pre_tail_path_b,
@@ -11317,6 +11592,7 @@ def handle_hook(
                 state_mod=state_mod,
                 transcript_mod=transcript_mod,
                 privacy_mode=cfg.privacy_mode,
+                env=env_map,
             )
         )
         post_reconciled_meta: list[dict[str, int | None]] = []
@@ -12264,6 +12540,7 @@ def handle_hook(
             transcript_mod=transcript_mod,
             drain_all=True,
             privacy_mode=cfg.privacy_mode,
+            env=env_map,
         )
         _record_prior_transcript_path_hash(
             st, stop_prev_path_hash, str(st.get("transcript_path_hash") or "")
@@ -12735,7 +13012,7 @@ def handle_hook(
       #     idempotent recovery by the next hook or bqaa_agy flush/backfill.
       if needs_enqueue:
         outbox_handle = state_mod.stage_inflight_outbox(
-            cfg.state_dir, conversation_id, rows, cfg=cfg
+            cfg.state_dir, conversation_id, rows, cfg=cfg, env=env_map
         )
     try:
       committed_bytes = state_mod.commit_locked_state(
@@ -12744,6 +13021,7 @@ def handle_hook(
           st,
           privacy_mode=cfg.privacy_mode,
           unlink_replay=not needs_enqueue,
+          env=env_map,
       )
     except BaseException:
       if outbox_handle is not None:
@@ -12810,6 +13088,7 @@ def handle_hook(
           conversation_id,
           lock_timeout_s=lock_timeout_s,
           privacy_mode=None,
+          env=env_map,
       ) as st_restore:
         if (
             not bool(st_restore.get("turn_active", False))
@@ -12838,12 +13117,14 @@ def handle_hook(
             exclude_paths=(
                 outbox_handle.all_paths() if outbox_handle is not None else None
             ),
+            env=env_map,
         )
         recovered_rows = int(outbox_res.get("recovered_rows") or 0)
       except Exception as exc:
         state_mod.append_error_log(
             cfg.state_dir,
             f"Outbox drain error ({type(exc).__name__}): {exc}",
+            env=env_map,
         )
 
     enqueued = (
@@ -12869,7 +13150,9 @@ def handle_hook(
         if outbox_handle is not None:
           state_mod.discard_inflight_outbox(outbox_handle)
           outbox_handle = None
-        state_mod.unlink_replay_if_present(cfg.state_dir, conversation_id)
+        state_mod.unlink_replay_if_present(
+            cfg.state_dir, conversation_id, env=env_map
+        )
       else:
         rolled_back = False
         if committed_bytes is not None:
@@ -12883,6 +13166,7 @@ def handle_hook(
                 lock_timeout_s=lock_timeout_s,
                 privacy_mode=cfg.privacy_mode,
                 write_back=False,
+                env=env_map,
             ) as st_rb:
               rolled_back = state_mod.rollback_locked_state(
                   cfg.state_dir,
@@ -12890,6 +13174,7 @@ def handle_hook(
                   expected_bytes=committed_bytes,
                   previous_raw_bytes=pre_raw_bytes,
                   privacy_mode=cfg.privacy_mode,
+                  env=env_map,
               )
               if (
                   rolled_back
@@ -12899,11 +13184,11 @@ def handle_hook(
                   and stop_exec_key
               ):
                 st_rb_path = (
-                    state_mod.ensure_private_dir(cfg.state_dir)
+                    state_mod.ensure_private_dir(cfg.state_dir, env=env_map)
                     / f"conv-{state_mod._conv_digest(conversation_id or 'default')}.json"
                 )
                 st_rb_doc = state_mod._read_state_file(
-                    st_rb_path, conversation_id, privacy_mode=None
+                    st_rb_path, conversation_id, privacy_mode=None, env=env_map
                 )
                 if (
                     pre_raw_bytes is None
@@ -12921,11 +13206,13 @@ def handle_hook(
                       st_rb_doc,
                       privacy_mode=cfg.privacy_mode,
                       unlink_replay=True,
+                      env=env_map,
                   )
           except Exception as exc:
             state_mod.append_error_log(
                 cfg.state_dir,
                 f"State rollback error ({type(exc).__name__}): {exc}",
+                env=env_map,
             )
         if outbox_handle is not None:
           if rolled_back:

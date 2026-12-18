@@ -34,7 +34,7 @@ import subprocess
 import time
 import uuid
 import weakref
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple
 
 try:
@@ -1419,6 +1419,10 @@ def drain_destination(
     ``outcome="locked"`` with ``last_error="lock_wait_timeout"``.
     """
     dest_dir = Path(dest_dir)
+    if _has_unexpanded_tilde(dest_dir):
+        raise _spool.SpoolSecurityError(
+            f"Refusing spool directory {dest_dir}: unable to resolve home directory"
+        )
     wait_budget_s = validate_wait_timeout_s(deadline_s) if wait_for_lock else 0.0
     wait_fields: dict[str, Any] = (
         {"lock_wait_s": 0.0, "lock_wait_timed_out": False} if wait_for_lock else {}
@@ -1814,6 +1818,151 @@ def drain_destinations_with_wait(
     return results
 
 
+def _has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
+    return os.fspath(path).lstrip().startswith("~")
+
+
+def _dot_tilde_path(raw: str | os.PathLike[str]) -> str | None:
+    """`raw` taken against the current directory if it is ./~name, else None.
+
+    pathlib drops a leading ./ (.\\ on Windows), which would turn ./~name into
+    ~name, a path in a home directory. The rest is joined to os.getcwd() as
+    given, never normalized, so the system resolves a ".." after a link or a
+    missing directory, as it does in ./name/../x. A path that cannot be taken
+    against the current directory (it holds a NUL byte, or os.getcwd() gives no
+    full path, as when the current directory is gone) is returned in its ~ form,
+    which callers refuse as a `~` that cannot be expanded.
+    """
+    if _has_unexpanded_tilde(raw):
+        return None
+    pure = PureWindowsPath if os.name == "nt" else PurePosixPath
+    shortened = os.fspath(pure(raw))
+    if not _has_unexpanded_tilde(shortened):
+        return None
+    if "\x00" not in os.fspath(raw):
+        try:
+            cwd = os.getcwd()
+        except (OSError, ValueError):
+            cwd = ""
+        if "\x00" not in cwd and pure(cwd).is_absolute():
+            # "./" keeps a first part such as "~:x" from reading as a drive.
+            return os.fspath(pure(cwd) / f"./{shortened}")
+    return shortened
+
+
+def _expand_tilde_user_fallback(
+    cleaned: str, env: Mapping[str, str], home_dir: Path | None
+) -> Path:
+    """Expands `~user`; `home_dir` is what `~` expands to, or None."""
+    sep_idx = -1
+    for idx, ch in enumerate(cleaned):
+        if ch in ("/", "\\"):
+            sep_idx = idx
+            break
+    if sep_idx == -1:
+        user_prefix = cleaned
+        rest = ""
+    else:
+        user_prefix = cleaned[:sep_idx]
+        rest = cleaned[sep_idx + 1 :]
+    target_user = user_prefix[1:]
+    if (
+        not target_user
+        or target_user != target_user.strip()
+        or not target_user.strip(" .")
+        or target_user.endswith(".")
+        or ":" in target_user
+    ):
+        return Path(cleaned)
+
+    user_dir: Path | None = None
+    if os.name == "nt":
+        # Windows has no lookup for another account's profile directory, so only
+        # the current user's name (USERNAME or USER) expands, to ~ itself.
+        names = {(env.get(var) or "").strip().casefold() for var in ("USERNAME", "USER")}
+        if target_user.casefold() in names - {""}:
+            user_dir = home_dir
+    else:
+        try:
+            expanded_user = Path(user_prefix).expanduser()
+        except (RuntimeError, KeyError, OSError):
+            return Path(cleaned)
+        if not _has_unexpanded_tilde(expanded_user) and expanded_user.is_absolute():
+            user_dir = expanded_user
+
+    if user_dir is None:
+        return Path(cleaned)
+    suffix = rest.lstrip("/\\")
+    if not suffix:
+        return user_dir
+    return user_dir / f"./{suffix}"
+
+
+def _expand_path_with_env(
+    raw: str,
+    env: Mapping[str, str] | None = None,
+    *,
+    config_mod: Any = None,
+) -> Path:
+    """Expands `~` as config.expand_home_path() does, with or without config.py.
+
+    A ./~name path is taken against the current directory (_dot_tilde_path()).
+    """
+    anchored = _dot_tilde_path(raw)
+    if anchored is not None:
+        return Path(anchored)
+    env_map = os.environ if env is None else env
+    expand_fn = (
+        (
+            getattr(config_mod, "expand_home_path", None)
+            or getattr(config_mod, "_expand_path", None)
+        )
+        if config_mod is not None
+        else None
+    )
+    if callable(expand_fn):
+        return Path(expand_fn(raw, env_map))
+    cleaned = raw.strip()
+    if cleaned.startswith("~"):
+        home_raw = (env_map.get("HOME") or "").strip() or (
+            env_map.get("USERPROFILE") or ""
+        ).strip()
+        if not home_raw and os.name == "nt":
+            homedrive = (env_map.get("HOMEDRIVE") or "").strip()
+            homepath = (env_map.get("HOMEPATH") or "").strip()
+            if homedrive and homepath and homepath[:1] in ("/", "\\"):
+                home_raw = homedrive + homepath
+        if (
+            not home_raw
+            and os.name != "nt"
+            and env_map is os.environ
+            and "HOME" not in env_map
+        ):
+            # Only the live environment with HOME unset may use the passwd home.
+            try:
+                import pwd  # noqa: PLC0415
+
+                home_raw = pwd.getpwuid(os.getuid()).pw_dir or ""
+            except (ImportError, KeyError, OSError, AttributeError, TypeError):
+                home_raw = ""
+        home_dir: Path | None = None
+        if home_raw and "\x00" not in home_raw:
+            cand_home = Path(home_raw)
+            if cand_home.is_absolute():
+                home_dir = cand_home
+        if cleaned != "~" and not cleaned.startswith(("~/", "~\\")):
+            return _expand_tilde_user_fallback(cleaned, env_map, home_dir)
+        if home_dir is None:
+            return Path(cleaned)
+        if cleaned == "~":
+            return home_dir
+        suffix = cleaned[2:].lstrip("/\\")
+        if not suffix:
+            return home_dir
+        return home_dir / f"./{suffix}"
+    return Path(raw)
+
+
 _RETENTION_NOT_FORWARDED: Any = object()
 
 
@@ -1860,7 +2009,14 @@ def _load_drainer_config(
         cfg.partition_expiration_days = None
         if config_path:
             try:
-                raw = json.loads(Path(config_path).expanduser().read_text(encoding="utf-8"))
+                cfg_file = _expand_path_with_env(
+                    config_path, os.environ, config_mod=config_mod
+                )
+                raw = (
+                    None
+                    if _has_unexpanded_tilde(cfg_file)
+                    else json.loads(cfg_file.read_text(encoding="utf-8"))
+                )
                 defaults = raw.get("defaults") if isinstance(raw, dict) else None
                 if isinstance(defaults, dict):
                     if "access_token_command" in defaults:
@@ -1973,14 +2129,27 @@ def main(argv: list[str] | None = None) -> int:
         max_batch_bytes=args.max_batch_bytes,
         partition_expiration_days=args.partition_expiration_days,
     )
-    res = drain_destination(
-        Path(args.dest_dir),
-        cfg,
-        once=args.once,
-        deadline_s=args.deadline,
-        ignore_backoff=args.ignore_backoff,
-        idle_exit_s=args.idle_exit,
+    config_mod = _import_sibling("config")
+    dest_dir = _expand_path_with_env(
+        args.dest_dir, os.environ, config_mod=config_mod
     )
+    try:
+        res = drain_destination(
+            dest_dir,
+            cfg,
+            once=args.once,
+            deadline_s=args.deadline,
+            ignore_backoff=args.ignore_backoff,
+            idle_exit_s=args.idle_exit,
+        )
+    except OSError as exc:
+        err = (
+            _bq_rest.redact_diagnostic(str(exc), 1000)
+            if _bq_rest is not None
+            else str(exc)
+        )
+        print(f"error: {err}", file=sys.stderr)
+        return 1
     return 1 if res.get("outcome") in ("error", "timeout", "locked") else 0
 
 
