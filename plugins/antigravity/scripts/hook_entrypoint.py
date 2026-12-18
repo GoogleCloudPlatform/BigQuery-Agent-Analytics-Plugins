@@ -1679,8 +1679,9 @@ def _planner_call_indices_for_steps(
   slot without taking a call of this turn, and its own call index stays
   pending. `content_call`, given a step and the candidate calls, returns the
   call whose recorded reply matches the step, or None; it confirms a step left
-  unassigned or only inferred. `firm_out` gets, per slot, whether a recorded
-  reply or the confirmed calls around the step settled its call.
+  unassigned or only inferred. `firm_out` gets, per slot, whether the
+  recorded step bounds or reply of a call, or the confirmed calls around
+  the step, settled its call.
   """
   if firm_out is not None:
     firm_out.clear()
@@ -1857,6 +1858,7 @@ def _planner_call_indices_for_steps(
         )
         if is_exact or not shared_with_other:
           assigned[pos] = cand
+          firm[pos] = True
           used_calls.add(cand)
           progress = True
       if not progress:
@@ -2162,7 +2164,20 @@ def _planner_call_indices_for_steps(
       if _is_firm(pos):
         continue
       firm_calls = {assigned[o] for o in range(len(assigned)) if _is_firm(o)}
-      cands = [c for c in candidates if c not in firm_calls]
+      # Only the calls between those of the confirmed steps around it.
+      lo = max(
+          (a for o, a in enumerate(assigned) if o < pos and _is_firm(o)),
+          default=-1,
+      )
+      hi = min(
+          (a for o, a in enumerate(assigned) if o > pos and _is_firm(o)),
+          default=None,
+      )
+      cands = [
+          c
+          for c in candidates
+          if c not in firm_calls and lo < c and (hi is None or c < hi)
+      ]
       c = content_call(target_step_objs[pos], cands) if cands else None
       if c is None or c not in cands or not _cand_compatible(pos, c):
         continue
@@ -4634,6 +4649,13 @@ def handle_hook(
         )
     )
     st["llm_fallback_latencies"] = llm_fallback_latencies
+    # This turn's calls that failed without a reply, by their error.
+    llm_call_errors: list[dict[str, Any]] = (
+        state_mod._sanitize_llm_call_errors(
+            st.get("llm_call_errors"), privacy_mode=cfg.privacy_mode
+        )
+    )
+    st["llm_call_errors"] = llm_call_errors
     st["pending_unindexed_empty_calls"] = (
         state_mod._sanitize_pending_unindexed_empty_calls(
             st.get("pending_unindexed_empty_calls")
@@ -4671,6 +4693,7 @@ def handle_hook(
       llm_call_latencies.clear()
       if clear_fallbacks:
         llm_fallback_latencies.clear()
+      llm_call_errors.clear()
       st["pending_unindexed_empty_calls"] = 0
       st["unindexed_post_latched"] = False
       st["tool_since_last_post"] = False
@@ -5146,28 +5169,46 @@ def handle_hook(
       }
       em_positions = set(out.error_message_positions)
 
-      def _prior_record_idxs(pos: int) -> list[int]:
-        """Returns the prior-turn records the step at `pos` matches."""
+      def _match_obj(pos: int) -> Mapping[str, Any]:
+        """Returns the step at `pos`, an error as its error reply."""
         s_obj: Mapping[str, Any] = steps[pos]
         if pos in em_positions:
           err = str(s_obj.get("error") or s_obj.get("content") or "")
-          if not err.strip():
-            return []
           s_obj = {"status": "ERROR", "error": err, "content": ""}
+        return s_obj
+
+      def _prior_record_idxs(pos: int) -> list[int]:
+        """Returns the prior-turn records the step at `pos` matches."""
         return _matching_fallback_indices_by_bucket(
-            s_obj, cur_inv_id=cur_inv_id, require_prior_turn=True
+            _match_obj(pos), cur_inv_id=cur_inv_id, require_prior_turn=True
         )[0]
 
+      cur_call_errors = [
+          ce for ce in llm_call_errors if ce.get("i") == norm_cur_inv_id
+      ]
+
       def _is_cur_turn_error(pos: int) -> bool:
-        """Tells whether only this turn's records match the error at `pos`."""
-        err = str(steps[pos].get("error") or steps[pos].get("content") or "")
-        return bool(
-            err.strip()
-            and not _prior_record_idxs(pos)
-            and _matching_fallback_indices_by_bucket(
-                {"status": "ERROR", "error": err, "content": ""},
-                cur_inv_id=cur_inv_id,
-            )[0]
+        """Tells whether the error at `pos` is of this turn's own call.
+
+        It is when no prior-turn record matches it and either this turn's
+        records do or it has the index of this turn's call that failed
+        with it without a reply, leaving no record.
+        """
+        if _prior_record_idxs(pos):
+          return False
+        s_obj = _match_obj(pos)
+        cur_recs = _matching_fallback_indices_by_bucket(
+            s_obj, cur_inv_id=cur_inv_id
+        )[0]
+        if cur_recs:
+          return True
+        raw_c = steps[pos].get("call_index")
+        if isinstance(raw_c, bool) or not isinstance(raw_c, int):
+          return False
+        sigs = {p[0] for p in _step_fallback_sig_spec(s_obj)[0]}
+        return any(
+            ce.get("c") == raw_c and ce.get("f") in sigs
+            for ce in cur_call_errors
         )
 
       def _take_prior_call(claim: int) -> None:
@@ -5205,8 +5246,9 @@ def handle_hook(
         """Claims the still pending prior-turn call the error at `pos` is of.
 
         An ERROR_MESSAGE with its own call index claims that call, unless the
-        call's prior-turn records show no such error. One without claims the
-        call of the prior-turn error record it matches.
+        error is of this turn's own call or the call's prior-turn records
+        show no such error. One without claims the call of the prior-turn
+        error record it matches.
         """
         raw_c = steps[pos].get("call_index")
         e_calls = [
@@ -5224,11 +5266,15 @@ def handle_hook(
               for fb in llm_fallback_latencies
               if fb.get("i") != norm_cur_inv_id and fb.get("c") == raw_c
           ]
-          if raw_c not in quota_left or (
-              c_recs
-              and (
-                  not all(fb.get("e") for fb in c_recs)
-                  or raw_c not in e_calls
+          if (
+              raw_c not in quota_left
+              or _is_cur_turn_error(pos)
+              or (
+                  c_recs
+                  and (
+                      not all(fb.get("e") for fb in c_recs)
+                      or raw_c not in e_calls
+                  )
               )
           ):
             return False
@@ -5254,6 +5300,40 @@ def handle_hook(
           and not st.get("prior_turn_clean_drain")
           and not quota_left
       )
+      lead_used: set[int] = set()
+
+      def _claim_lead_prior(pos: int) -> bool:
+        """Claims a prior-turn record for the leading step at `pos`.
+
+        Each record goes to one step. A step that this turn's records match
+        too is this turn's, unless more steps with its reply are left than
+        this turn has records for that reply.
+        """
+        avail = [i for i in _prior_record_idxs(pos) if i not in lead_used]
+        if not avail:
+          return False
+        s_obj = _match_obj(pos)
+        cur_n = sum(
+            1
+            for i in _matching_fallback_indices_by_bucket(
+                s_obj, cur_inv_id="", require_prior_turn=True
+            )[0]
+            if llm_fallback_latencies[i].get("i") == norm_cur_inv_id
+        )
+        if cur_n:
+          sig_key = _step_fallback_sig_spec(s_obj)[2]
+          n_left = sum(
+              1
+              for p in step_positions
+              if p >= pos
+              and (uh_pos is None or p <= uh_pos)
+              and _step_fallback_sig_spec(_match_obj(p))[2] == sig_key
+          )
+          if n_left <= cur_n:
+            return False
+        lead_used.add(avail[0])
+        return True
+
       for pos in step_positions:
         if not quota_left or out.prior_phantom:
           break
@@ -5295,7 +5375,7 @@ def handle_hook(
               before_u or out.awaiting_all_prior or pos in out.quota_prior_pos
           )
         if lead_prior:
-          lead_prior = is_prior = bool(_prior_record_idxs(pos))
+          lead_prior = is_prior = _claim_lead_prior(pos)
         if not is_prior:
           continue
         out.prior_positions.add(pos)
@@ -5843,8 +5923,17 @@ def handle_hook(
               len(matched_prior_idxs) != prior_exp or prior_err_ambig
           ):
             ambiguous_prior_sigs.add(sig_key_cur)
+            # The steps take the earliest of these records. Each other one
+            # of a call still pending stays, without its latency and hook
+            # link, so that the call still shows a record.
+            taken = set(matched_prior_idxs[:prior_exp])
             for d_idx in sorted(matched_prior_idxs, reverse=True):
-              llm_fallback_latencies.pop(d_idx)
+              d_fb = llm_fallback_latencies[d_idx]
+              if d_idx in taken or d_fb.get("c") not in split.quota_left:
+                llm_fallback_latencies.pop(d_idx)
+              else:
+                d_fb["lat"] = None
+                d_fb.pop("eid", None)
             effective[pos_key] = None
             continue
           if matched_prior_idxs:
@@ -12604,6 +12693,27 @@ def handle_hook(
         post_is_error_like = bool(payload.get("error")) or (
             model_output.lstrip().lower().startswith("error:")
         )
+        post_err_txt = str(payload.get("error") or "").strip()
+        if post_err_txt and eff_call_idx is not None:
+          # A call that fails without a reply leaves no record. Its error
+          # is noted, so that its ERROR_MESSAGE stays this turn's own.
+          err_rec = {
+              "i": norm_post_inv_id,
+              "c": eff_call_idx,
+              "f": _content_sigs(
+                  post_err_txt,
+                  "",
+                  privacy_mode=cfg.privacy_mode,
+                  sanitize_mod=state_mod.sanitize_mod,
+              )[0],
+          }
+          llm_call_errors[:] = [
+              ce
+              for ce in llm_call_errors
+              if ce.get("i") == norm_post_inv_id and ce != err_rec
+          ]
+          llm_call_errors.append(err_rec)
+          del llm_call_errors[: -state_mod._MAX_PENDING_LLM_CALLS]
         recorded_fb_rec: dict[str, Any] | None = None
         if (
             post_was_new_call

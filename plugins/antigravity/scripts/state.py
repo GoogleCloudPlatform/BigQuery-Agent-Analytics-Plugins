@@ -438,6 +438,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "llm_call_identity": {},
       "llm_call_latencies": {},
       "llm_fallback_latencies": [],
+      "llm_call_errors": [],
       "pending_unindexed_empty_calls": 0,
       "unindexed_post_latched": False,
       "tool_since_last_post": False,
@@ -1081,6 +1082,35 @@ def _sanitize_llm_fallback_latencies(
     if _is_valid_event_id(raw_eid):
       clean["eid"] = raw_eid
     out.append(clean)
+  return out
+
+
+def _sanitize_llm_call_errors(
+    raw: Any, *, privacy_mode: str | None = None
+) -> list[dict[str, Any]]:
+  """Keeps the valid notes of calls that failed without a reply."""
+  if not isinstance(raw, list):
+    return []
+  meta_only = privacy_mode == "metadata_only"
+  out: list[dict[str, Any]] = []
+  for item in raw[-_MAX_PENDING_LLM_CALLS:]:
+    if not isinstance(item, dict):
+      continue
+    inv_id = item.get("i")
+    call_num = item.get("c")
+    err_sig = item.get("f")
+    if (
+        not isinstance(inv_id, str)
+        or not inv_id
+        or not isinstance(call_num, int)
+        or isinstance(call_num, bool)
+        or call_num < 0
+        or not isinstance(err_sig, str)
+        or not (0 < len(err_sig) <= 48)
+        or (meta_only and not err_sig.startswith("bytes:"))
+    ):
+      continue
+    out.append({"i": normalize_inv_id(inv_id), "c": call_num, "f": err_sig})
   return out
 
 
@@ -2162,6 +2192,9 @@ def _read_state_file(
   merged["llm_fallback_latencies"] = _sanitize_llm_fallback_latencies(
       merged.get("llm_fallback_latencies"), privacy_mode=eff_pm_load
   )
+  merged["llm_call_errors"] = _sanitize_llm_call_errors(
+      merged.get("llm_call_errors"), privacy_mode=eff_pm_load
+  )
   merged["emitted_planner_step_records"] = _sanitize_planner_step_records(
       merged.get("emitted_planner_step_records"),
       privacy_mode=eff_pm_load,
@@ -2379,6 +2412,11 @@ def _drop_text_for_privacy_mode(
       state["llm_fallback_latencies"] = _sanitize_llm_fallback_latencies(
           fb_lats_drop, privacy_mode="metadata_only"
       )
+    call_errs_drop = state.get("llm_call_errors")
+    if isinstance(call_errs_drop, list):
+      state["llm_call_errors"] = _sanitize_llm_call_errors(
+          call_errs_drop, privacy_mode="metadata_only"
+      )
     retries = state.get("stop_retry_replies")
     if isinstance(retries, dict):
       for entry in retries.values():
@@ -2510,6 +2548,9 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   )
   state["llm_fallback_latencies"] = _sanitize_llm_fallback_latencies(
       state.get("llm_fallback_latencies"), privacy_mode=save_pm_records
+  )
+  state["llm_call_errors"] = _sanitize_llm_call_errors(
+      state.get("llm_call_errors"), privacy_mode=save_pm_records
   )
   state["pending_unindexed_empty_calls"] = (
       _sanitize_pending_unindexed_empty_calls(
