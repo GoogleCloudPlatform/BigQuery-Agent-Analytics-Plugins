@@ -1096,12 +1096,11 @@ def _sanitize_llm_call_errors(
   for item in raw[-_MAX_PENDING_LLM_CALLS:]:
     if not isinstance(item, dict):
       continue
-    inv_id = item.get("i")
+    norm_inv = normalize_inv_id(item.get("i"))
     call_num = item.get("c")
     err_sig = item.get("f")
     if (
-        not isinstance(inv_id, str)
-        or not inv_id
+        not norm_inv
         or not isinstance(call_num, int)
         or isinstance(call_num, bool)
         or call_num < 0
@@ -1110,7 +1109,7 @@ def _sanitize_llm_call_errors(
         or (meta_only and not err_sig.startswith("bytes:"))
     ):
       continue
-    out.append({"i": normalize_inv_id(inv_id), "c": call_num, "f": err_sig})
+    out.append({"i": norm_inv, "c": call_num, "f": err_sig})
   return out
 
 
@@ -1790,6 +1789,29 @@ def _read_replay_file(
     )
   else:
     merged["llm_fallback_latencies"] = []
+  raw_call_errors = parsed.get("llm_call_errors")
+  if isinstance(raw_call_errors, list):
+    expanded_call_errors: list[Any] = []
+    for item in raw_call_errors:
+      if isinstance(item, Mapping) and not item.get("i"):
+        raw_inv_n = item.get("inv_n")
+        if (
+            isinstance(raw_inv_n, int)
+            and not isinstance(raw_inv_n, bool)
+            and 0 < raw_inv_n <= _MAX_INT64
+        ):
+          item_copy = dict(item)
+          item_copy["i"] = normalize_inv_id(
+              f"{conversation_id}:inv-{raw_inv_n}"
+          )
+          expanded_call_errors.append(item_copy)
+          continue
+      expanded_call_errors.append(item)
+    merged["llm_call_errors"] = _sanitize_llm_call_errors(
+        expanded_call_errors, privacy_mode=eff_pm_early
+    )
+  else:
+    merged["llm_call_errors"] = []
   merged["emitted_planner_step_records"] = _sanitize_planner_step_records(
       parsed.get("emitted_planner_step_records"),
       privacy_mode=eff_pm_early,
@@ -4823,6 +4845,13 @@ def _build_replay_checkpoint(
           privacy_mode=effective_privacy_mode,
       )
   ]
+  llm_call_errors = [
+      _scrub_inv_field_for_checkpoint(ce, key="i")
+      for ce in _sanitize_llm_call_errors(
+          raw_state.get("llm_call_errors"),
+          privacy_mode=effective_privacy_mode,
+      )
+  ]
   pending_unindexed_empty_calls = _sanitize_pending_unindexed_empty_calls(
       raw_state.get("pending_unindexed_empty_calls")
   )
@@ -4977,6 +5006,7 @@ def _build_replay_checkpoint(
       and not llm_call_start_ms
       and not llm_call_latencies
       and not llm_fallback_latencies
+      and not llm_call_errors
       and pending_unindexed_empty_calls == 0
       and not unindexed_post_latched
       and not tool_since_last_post
@@ -5048,6 +5078,7 @@ def _build_replay_checkpoint(
       "llm_call_identity": llm_call_identity,
       "llm_call_latencies": llm_call_latencies,
       "llm_fallback_latencies": llm_fallback_latencies,
+      "llm_call_errors": llm_call_errors,
       "pending_unindexed_empty_calls": pending_unindexed_empty_calls,
       "unindexed_post_latched": unindexed_post_latched,
       "tool_since_last_post": tool_since_last_post,
