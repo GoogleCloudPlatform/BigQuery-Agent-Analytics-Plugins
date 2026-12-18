@@ -5137,7 +5137,8 @@ class TestInitWizard(unittest.TestCase):
 
         pathlib drops a leading ./, so the wizard takes such a path against the
         current directory, with or without config.py, and a relative temp dir
-        such as ./~/tmp never makes a link on its way trusted.
+        such as ./~/tmp never makes a link on its way trusted. A ".." in it is
+        kept, so init refuses such a --config path as it does any with "..".
         """
         base_root = Path(os.path.realpath(self.root))
         cwd = base_root / "dot_tilde_cwd"
@@ -5145,6 +5146,13 @@ class TestInitWizard(unittest.TestCase):
         (cwd / "~" / "sub").mkdir(parents=True)
         (self.home / "name").mkdir()
         env = {"HOME": str(self.home)}
+        rows = (
+            ("./~name", ("~name",)),
+            ("./~/sub", ("~", "sub")),
+            (".//~x", ("~x",)),
+            ("./~/../../outside/bqaa.json", ("~", "..", "..", "outside", "bqaa.json")),
+            ("./~link/../bqaa.json", ("~link", "..", "bqaa.json")),
+        )
         orig_cwd = os.getcwd()
         os.chdir(cwd)
         try:
@@ -5156,9 +5164,9 @@ class TestInitWizard(unittest.TestCase):
                         stack.enter_context(
                             mock.patch.object(init_wizard, "_import_sibling", return_value=None)
                         )
-                    for raw in ("./~name", "./~/sub", ".//~x"):
+                    for raw, parts in rows:
                         self.assertEqual(
-                            init_wizard._expand_user_path(raw, env=env), os.path.abspath(raw)
+                            init_wizard._expand_user_path(raw, env=env), os.path.join(here, *parts)
                         )
                     self.assertTrue(
                         init_wizard._same_workspace_path("./~name", Path(here, "~name"), env)
@@ -5171,7 +5179,9 @@ class TestInitWizard(unittest.TestCase):
                 # value were taken to would come back as trusted.
                 root_link = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
                 with mock.patch.object(
-                    init_wizard.tempfile, "gettempdir", side_effect=OSError("no temp dir")
+                    init_wizard.tempfile,
+                    "gettempdir",
+                    side_effect=AssertionError("tempfile.gettempdir() was called"),
                 ), mock.patch.object(
                     init_wizard.os, "lstat", return_value=root_link
                 ), mock.patch.dict(os.environ, {}, clear=True):
@@ -5180,6 +5190,120 @@ class TestInitWizard(unittest.TestCase):
                     )
         finally:
             os.chdir(orig_cwd)
+
+        # Without the ".." check, ./~/../../outside/bqaa.json would be written
+        # to work/outside, and ./~link/../bqaa.json to the workspace itself.
+        (self.workspace / "~").mkdir()
+        link_target = base_root / "link_target" / "sub"
+        link_target.mkdir(parents=True)
+        try:
+            os.symlink(link_target, self.workspace / "~link", target_is_directory=True)
+        except OSError:
+            if os.name != "nt":
+                raise
+        for cfg_arg, never_written in (
+            ("./~/../../outside/bqaa.json", [base_root / "work" / "outside" / "bqaa.json"]),
+            (
+                "./~link/../bqaa.json",
+                [self.workspace / "bqaa.json", link_target.parent / "bqaa.json"],
+            ),
+        ):
+            with self.subTest(config=cfg_arg):
+                proc = self._run_cli([
+                    "init",
+                    "--config", cfg_arg,
+                    "--workspace", str(self.workspace),
+                    "--project", "demo-gcp-proj",
+                    "--dataset", "agent_analytics",
+                    "--non-interactive",
+                    "--skip-doctor",
+                    "--skip-smoke",
+                    "--json",
+                ])
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("'..' traversal", proc.stdout + proc.stderr)
+                for path in never_written:
+                    self.assertFalse(path.exists(), path)
+
+    def test_relative_temp_values_never_make_tempfile_probe_the_current_dir(self) -> None:
+        """A TMPDIR that is not a full path never has tempfile.gettempdir() called.
+
+        tempfile.gettempdir() reads os.environ as given, takes a value that is
+        not a full path (./~/tmp, or a full path after a space) against the
+        current directory, writes a probe file in the dir that names and keeps
+        that dir for later temp files, even under init --dry-run. A value in
+        the env passed in counts as well. Skipped on Windows and as root, where
+        no links are looked for.
+        """
+        if os.name == "nt" or os.geteuid() == 0:
+            self.skipTest("temp dir links are only looked for on POSIX, when not root")
+        base_root = Path(os.path.realpath(self.root))
+        cwd = base_root / "rel_tmp_cwd"
+        cwd_tmp = cwd / "~" / "tmp"
+        cwd_tmp.mkdir(parents=True)
+        abs_tmp = base_root / "abs_tmp"
+        abs_tmp.mkdir()
+        old_ns = 1_600_000_000_000_000_000
+        ambient = {k: v for k, v in os.environ.items() if k not in ("TMPDIR", "TEMP", "TMP")}
+        orig_tempdir = tempfile.tempdir
+        orig_cwd = os.getcwd()
+        os.chdir(cwd)
+        try:
+            for case, env, ambient_tmpdir in (
+                ("env and os.environ", {"TMPDIR": "./~/tmp"}, "./~/tmp"),
+                ("os.environ only", {}, "./~/tmp"),
+                ("env only, os.environ a full path", {"TMPDIR": "./~/tmp"}, str(abs_tmp)),
+                ("os.environ a full path after a space", {}, " " + str(abs_tmp)),
+            ):
+                with self.subTest(case=case):
+                    for path in (cwd_tmp, abs_tmp):
+                        os.utime(path, ns=(old_ns, old_ns))
+                    tempfile.tempdir = None
+                    with mock.patch.dict(
+                        os.environ, {**ambient, "TMPDIR": ambient_tmpdir}, clear=True
+                    ):
+                        found = init_wizard._root_owned_temp_symlinks(env)
+                    self.assertEqual(found, set())
+                    self.assertIsNone(tempfile.tempdir)
+                    self.assertEqual(os.stat(cwd_tmp).st_mtime_ns, old_ns)
+                    self.assertEqual(os.stat(abs_tmp).st_mtime_ns, old_ns)
+                    self.assertEqual(os.listdir(cwd_tmp), [])
+            # With full paths it is called, which the checks above would see.
+            os.utime(abs_tmp, ns=(old_ns, old_ns))
+            tempfile.tempdir = None
+            with mock.patch.dict(os.environ, {**ambient, "TMPDIR": str(abs_tmp)}, clear=True):
+                init_wizard._root_owned_temp_symlinks({"TMPDIR": str(abs_tmp)})
+            self.assertEqual(tempfile.tempdir, str(abs_tmp))
+            self.assertNotEqual(os.stat(abs_tmp).st_mtime_ns, old_ns)
+        finally:
+            tempfile.tempdir = orig_tempdir
+            os.chdir(orig_cwd)
+
+        # init --dry-run, run in the workspace, leaves its ./~/tmp alone.
+        ws_tmp = self.workspace / "~" / "tmp"
+        ws_tmp.mkdir(parents=True)
+        os.utime(ws_tmp, ns=(old_ns, old_ns))
+        dry_env = {k: v for k, v in self.base_env.items() if k not in ("TEMP", "TMP")}
+        dry_env["TMPDIR"] = "./~/tmp"
+        proc = self._run_cli(
+            [
+                "init",
+                "--dry-run",
+                "--config", str(self.config_path),
+                "--workspace", str(self.workspace),
+                "--project", "demo-gcp-proj",
+                "--dataset", "agent_analytics",
+                "--non-interactive",
+                "--skip-doctor",
+                "--skip-smoke",
+                "--json",
+            ],
+            env=dry_env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(os.stat(ws_tmp).st_mtime_ns, old_ns)
+        self.assertEqual(os.listdir(ws_tmp), [])
+        self.assertFalse(self.config_path.exists())
 
     def test_init_keeps_project_rule_key_order_and_updates_the_rule_that_applies(self) -> None:
         other_ws = self.home / "work" / "other-svc"

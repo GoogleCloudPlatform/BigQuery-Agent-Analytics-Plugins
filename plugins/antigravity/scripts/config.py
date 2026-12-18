@@ -185,11 +185,14 @@ def has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
 def _dot_tilde_path(raw: str | os.PathLike[str]) -> str | None:
   """``raw`` taken against the current directory if it is ``./~name``, else None.
 
-  pathlib drops a leading ``./`` (``.\\`` under Windows rules), which would
-  turn ``./~name`` into ``~name``, a path in a home directory. A path that
-  cannot be taken against the current directory (it holds a NUL byte, or the
-  current directory is gone) is returned in its ``~`` form, which callers
-  refuse as a ``~`` that cannot be expanded.
+  pathlib drops a leading ``./`` (``.\\`` under Windows rules), which would turn
+  ``./~name`` into ``~name``, a path in a home directory. The rest is joined to
+  ``os.getcwd()`` as given, never normalized, so the system resolves a ``..``
+  after a link or a missing directory, as it does in ``./name/../x``. A path
+  that cannot be taken against the current directory (it holds a NUL byte, or
+  ``os.getcwd()`` gives no full path, as when the current directory is gone) is
+  returned in its ``~`` form, which callers refuse as a ``~`` that cannot be
+  expanded.
   """
   if has_unexpanded_tilde(raw):
     return None
@@ -199,9 +202,12 @@ def _dot_tilde_path(raw: str | os.PathLike[str]) -> str | None:
     return None
   if "\x00" not in os.fspath(raw):
     try:
-      return os.path.abspath(raw)
+      cwd = os.getcwd()
     except (OSError, ValueError):
-      pass
+      cwd = ""
+    if "\x00" not in cwd and pure(cwd).is_absolute():
+      # "./" keeps a first part such as "~:x" from reading as a drive.
+      return os.fspath(pure(cwd) / f"./{shortened}")
   return shortened
 
 

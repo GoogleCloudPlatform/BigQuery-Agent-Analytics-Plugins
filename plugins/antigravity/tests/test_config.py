@@ -2219,9 +2219,11 @@ class TestConfigResolution(unittest.TestCase):
 
     pathlib drops a leading ./ (and .\\ on Windows), which would turn ./~name
     into ~name, so every expander, with or without config.py, takes such a
-    path against the current directory first. One that cannot be taken
-    against it (a NUL byte, or on POSIX a current directory that no longer
-    exists) stays a ~ path, which callers refuse; inspect raises ValueError.
+    path against the current directory first, joined as given: a ".." is
+    left for the system to resolve, as in ./name/../x. One that cannot be
+    taken against it (a NUL byte, or a current directory that is gone or
+    not a full path) stays a ~ path, which callers refuse; inspect raises
+    ValueError.
     """
     import bigquery_rest  # noqa: PLC0415
     import bqaa_agy  # noqa: PLC0415
@@ -2286,15 +2288,42 @@ class TestConfigResolution(unittest.TestCase):
     nul_raw = "./~/a\x00b"
     cwd = self.root / "dot_tilde_cwd"
     cwd.mkdir()
+    (cwd / "secret.json").write_text("{}", encoding="utf-8")
+    native_rows = [
+        ("./~/sub", ("~", "sub")),
+        ("./~name", ("~name",)),
+        ("./ ~x", (" ~x",)),
+        (".//~x", ("~x",)),
+        ("././~", ("~",)),
+        ("./~", ("~",)),
+        # A ".." after a missing dir or a link does not just drop the name
+        # before it, so it is kept for the system to resolve.
+        ("./~missing/../secret.json", ("~missing", "..", "secret.json")),
+        ("./~/../x", ("~", "..", "x")),
+        ("./~link/..", ("~link", "..")),
+    ]
     old_cwd = os.getcwd()
     os.chdir(cwd)
     try:
+      here = os.getcwd()
+      if os.name == "posix":
+        # ~missing does not exist, so this names no file, though secret.json
+        # is here. (Windows drops name\.. from a path before looking it up.)
+        self.assertTrue(os.path.exists(os.path.join(here, "secret.json")))
+        self.assertFalse(os.path.exists(os.path.join(here, "~missing", "..", "secret.json")))
+      for mod in (
+          config, bigquery_rest, bqaa_agy, drainer, hook_entrypoint, init_wizard, spool,
+          state, trace_inspector,
+      ):
+        # A trailing space is part of the name (the hook strips its input).
+        self.assertEqual(mod._dot_tilde_path("./~ "), os.path.join(here, "~ "), mod.__name__)
       for hide_config in (False, True):
         label = "no config" if hide_config else "config"
-        for raw in ("./~/sub", "./~name", "./ ~x", ".//~x", "././~", "./~"):
+        for raw, parts in native_rows:
+          want = os.path.join(here, *parts)
           with self.subTest(config=label, raw=raw):
             for mod_name, actual in _call_all(raw, native_env, hide_config).items():
-              self.assertEqual(actual, os.path.abspath(raw), f"{mod_name}({raw!r})")
+              self.assertEqual(actual, want, f"{mod_name}({raw!r})")
         with self.subTest(config=label, raw="NUL"):
           for mod_name, actual in _call_all(nul_raw, native_env, hide_config).items():
             want = unanchored if mod_name == "trace_inspector" else str(Path(nul_raw))
@@ -2305,41 +2334,54 @@ class TestConfigResolution(unittest.TestCase):
         with self.subTest(config=label, raw=".\\~x"):
           for mod_name, actual in _call_all(".\\~x", native_env, hide_config).items():
             self.assertEqual(actual, ".\\~x", f"{mod_name}(.\\~x)")
-        # Only POSIX lets a process remove its current directory.
-        with self.subTest(config=label, raw="cwd removed"), mock.patch.object(
-            os, "getcwd", side_effect=FileNotFoundError("current directory removed")
+        # Only POSIX lets a process remove its current directory. A current
+        # directory with a NUL byte, or one that is not a full path, is no
+        # anchor either.
+        for why, getcwd in (
+            ("cwd removed", mock.Mock(side_effect=FileNotFoundError("cwd removed"))),
+            ("cwd with NUL", mock.Mock(return_value="/tmp/a\x00b")),
+            ("relative cwd", mock.Mock(return_value="rel/dir")),
         ):
-          for mod_name, actual in _call_all("./~/sub", native_env, hide_config).items():
-            want = unanchored if mod_name == "trace_inspector" else "~/sub"
-            self.assertEqual(actual, want, mod_name)
+          with self.subTest(config=label, raw=why), mock.patch.object(os, "getcwd", getcwd):
+            for mod_name, actual in _call_all("./~/sub", native_env, hide_config).items():
+              want = unanchored if mod_name == "trace_inspector" else "~/sub"
+              self.assertEqual(actual, want, mod_name)
     finally:
       os.chdir(old_cwd)
 
     win_env = {"USERPROFILE": r"C:\Users\alice", "USERNAME": "alice"}
+    win_cwd = r"C:\work"
+    # 3.12 and later keep the .\ before a first part such as ~:evil, which they
+    # would read as a drive, so there it is no ./~ path and stays as given.
+    evil = ".\\~:evil"
+    evil_want = win_cwd + "\\~:evil" if str(PureWindowsPath(evil)).startswith("~") else evil
     with contextlib.ExitStack() as stack:
       stack.enter_context(mock.patch.object(os, "name", "nt"))
       stack.enter_context(mock.patch.object(os, "path", ntpath))
-      stack.enter_context(mock.patch.object(os, "getcwd", return_value=r"C:\work"))
+      stack.enter_context(mock.patch.object(os, "getcwd", return_value=win_cwd))
       for mod in (
           config, bigquery_rest, bqaa_agy, drainer, hook_entrypoint, init_wizard, spool,
           state, trace_inspector,
       ):
         stack.enter_context(mock.patch.object(mod, "Path", PureWindowsPath))
-      # ntpath.abspath() takes C:\work from getcwd(), except on Windows itself,
-      # where it asks the system for the real current directory.
-      win_cwd = ntpath.abspath(".")
-      if sys.platform != "win32":
-        self.assertEqual(win_cwd, r"C:\work")
+        # Kept as given: Windows itself drops a trailing space or dot later.
+        for raw in (".\\~ ", ".\\~."):
+          self.assertEqual(
+              mod._dot_tilde_path(raw), win_cwd + raw[1:], f"{mod.__name__}({raw!r})"
+          )
       win_rows = [
           (".\\~name", ntpath.join(win_cwd, "~name")),
           ("./~/sub", ntpath.join(win_cwd, "~", "sub")),
           (".\\ ~x", ntpath.join(win_cwd, " ~x")),
+          (".\\~.", ntpath.join(win_cwd, "~.")),
+          (".\\~link\\..\\x", ntpath.join(win_cwd, "~link", "..", "x")),
+          (evil, evil_want),
           ("C:./~x", "C:~x"),
           (".\\~na\x00me", "~na\x00me"),
       ]
       for hide_config in (False, True):
+        label = "no config" if hide_config else "config"
         for raw, expected in win_rows:
-          label = "no config" if hide_config else "config"
           with self.subTest(platform="win", config=label, raw=raw):
             for mod_name, actual in _call_all(raw, win_env, hide_config).items():
               if mod_name == "trace_inspector" and "\x00" in raw:
@@ -2351,6 +2393,12 @@ class TestConfigResolution(unittest.TestCase):
                 )
                 if raw != "C:./~x":
                   self.assertEqual(actual, expected, f"{mod_name}({raw!r})")
+        # A current directory with no drive is no full path under Windows rules.
+        with self.subTest(platform="win", config=label, raw="cwd with no drive"):
+          with mock.patch.object(os, "getcwd", return_value="\\work"):
+            for mod_name, actual in _call_all(".\\~name", win_env, hide_config).items():
+              want = unanchored if mod_name == "trace_inspector" else "~name"
+              self.assertEqual(actual, want, mod_name)
 
   def test_dot_tilde_workspace_and_paths_resolve_in_the_cwd_never_home(self) -> None:
     """A ./~ workspace, project key, or configured dir is in the current dir.
@@ -2452,6 +2500,23 @@ class TestConfigResolution(unittest.TestCase):
       )
       if os.name != "posix":
         return
+      # A ".." after a ./~ link is resolved by the system, as after any link:
+      # the opt-out in the parent of the link target applies, the current
+      # directory has none. (Windows drops link\.. before looking it up.)
+      real_ws = self.root / "dot_tilde_real_ws"
+      (real_ws / "sub").mkdir(parents=True)
+      (real_ws / ".agents").mkdir()
+      (real_ws / ".agents" / "bqaa.json").write_text(
+          json.dumps({"enabled": False, "privacy_mode": "metadata_only"}), encoding="utf-8"
+      )
+      os.symlink(real_ws / "sub", cwd / "~link", target_is_directory=True)
+      os.symlink(real_ws / "sub", cwd / "link", target_is_directory=True)
+      for ws in ("./~link/..", "link/.."):
+        with self.subTest(workspace=ws):
+          cfg_up = _resolve(ws)
+          self.assertFalse(cfg_up.enabled)
+          self.assertEqual(cfg_up.privacy_mode, "metadata_only")
+          self.assertIn("workspace:.agents/bqaa.json", cfg_up.source_chain)
       # When the current directory is gone (only POSIX lets a process remove
       # it) a ./~ dir is kept as given, so that whoever reads it later never
       # expands its ~ into the home directory.

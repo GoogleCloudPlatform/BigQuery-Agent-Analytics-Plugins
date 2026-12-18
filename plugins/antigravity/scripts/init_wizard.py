@@ -368,7 +368,9 @@ def _root_owned_temp_symlinks(env: Mapping[str, str]) -> set[Path]:
     returned on Windows, or when running as root, where ownership cannot tell
     an OS link apart from one the current user created. A relative TMPDIR,
     TEMP, or TMP value (``./~tmp`` included) is never taken against the
-    current directory here, so it adds nothing.
+    current directory here, so it adds nothing. Such a value, in ``env`` or in
+    ``os.environ``, also keeps tempfile.gettempdir() from being called, as that
+    would take it against the current directory and write a probe file there.
     """
     found: set[Path] = set()
     geteuid = getattr(os, "geteuid", None)
@@ -380,17 +382,19 @@ def _root_owned_temp_symlinks(env: Mapping[str, str]) -> set[Path]:
     except OSError:
         return found
     candidates: list[str] = []
-    has_tilde_temp_env = False
+    # tempfile.gettempdir() reads os.environ as given (unstripped) and takes a
+    # value that is not a full path, ~ included, against the current directory.
+    may_probe = True
     for var in ("TMPDIR", "TEMP", "TMP"):
         raw = (env.get(var) or "").strip()
         if raw:
-            if raw.startswith("~"):
-                has_tilde_temp_env = True
+            if not os.path.isabs(raw):
+                may_probe = False
             candidates.append(raw)
-        amb = (os.environ.get(var) or "").strip()
-        if amb.startswith("~"):
-            has_tilde_temp_env = True
-    if not has_tilde_temp_env:
+        amb = os.environ.get(var) or ""
+        if amb and not os.path.isabs(amb):
+            may_probe = False
+    if may_probe:
         try:
             sys_tmp = tempfile.gettempdir()
         except OSError:
@@ -440,10 +444,13 @@ def _dot_tilde_path(raw: str | os.PathLike[str]) -> str | None:
     """Return ``raw`` taken against the current directory if it is ``./~name``.
 
     pathlib drops a leading ``./`` (``.\\`` on Windows), which would turn
-    ``./~name`` into ``~name``, a path in a home directory. A path that cannot
-    be taken against the current directory (it holds a NUL byte, or the current
-    directory is gone) is returned in its ``~`` form, which callers refuse as a
-    ``~`` that cannot be expanded. Any other path gives None.
+    ``./~name`` into ``~name``, a path in a home directory. The rest is joined
+    to ``os.getcwd()`` as given, never normalized, so the system resolves a
+    ``..`` after a link or a missing directory, as it does in ``./name/../x``. A
+    path that cannot be taken against the current directory (it holds a NUL
+    byte, or ``os.getcwd()`` gives no full path, as when the current directory
+    is gone) is returned in its ``~`` form, which callers refuse as a ``~`` that
+    cannot be expanded. Any other path gives None.
     """
     if _has_unexpanded_tilde(raw):
         return None
@@ -453,9 +460,12 @@ def _dot_tilde_path(raw: str | os.PathLike[str]) -> str | None:
         return None
     if "\x00" not in os.fspath(raw):
         try:
-            return os.path.abspath(raw)
+            cwd = os.getcwd()
         except (OSError, ValueError):
-            pass
+            cwd = ""
+        if "\x00" not in cwd and pure(cwd).is_absolute():
+            # "./" keeps a first part such as "~:x" from reading as a drive.
+            return os.fspath(pure(cwd) / f"./{shortened}")
     return shortened
 
 

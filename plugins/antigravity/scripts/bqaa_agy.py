@@ -286,10 +286,12 @@ def _dot_tilde_path(raw: str | os.PathLike[str]) -> str | None:
     """`raw` taken against the current directory if it is ./~name, else None.
 
     pathlib drops a leading ./ (.\\ under Windows rules), which would turn
-    ./~name into ~name, a path in a home directory. A path that cannot be
-    taken against the current directory (it holds a NUL byte, or the current
-    directory is gone) is returned in its ~ form, which callers refuse as a
-    `~` that cannot be expanded.
+    ./~name into ~name, a path in a home directory. The rest is joined to
+    os.getcwd() as given, never normalized, so the system resolves a ".." after
+    a link or a missing directory, as it does in ./name/../x. A path that cannot
+    be taken against the current directory (it holds a NUL byte, or os.getcwd()
+    gives no full path, as when the current directory is gone) is returned in
+    its ~ form, which callers refuse as a `~` that cannot be expanded.
     """
     if _has_unexpanded_tilde(raw):
         return None
@@ -299,9 +301,12 @@ def _dot_tilde_path(raw: str | os.PathLike[str]) -> str | None:
         return None
     if "\x00" not in os.fspath(raw):
         try:
-            return os.path.abspath(raw)
+            cwd = os.getcwd()
         except (OSError, ValueError):
-            pass
+            cwd = ""
+        if "\x00" not in cwd and pure(cwd).is_absolute():
+            # "./" keeps a first part such as "~:x" from reading as a drive.
+            return os.fspath(pure(cwd) / f"./{shortened}")
     return shortened
 
 
@@ -3004,18 +3009,26 @@ def _check_hooks_json(plugin_root: Path) -> tuple[bool, str]:
     return True, f"{len(events_found)} hook events validated"
 
 
+def _resolve_plugin_root(raw: Any) -> Path:
+    """The dir that --plugin-root names for init and doctor; unset means this plugin.
+
+    A blank or whitespace-only value is an error, never this plugin or a path in
+    the current directory.
+    """
+    if raw is None:
+        return _PLUGIN_ROOT
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("--plugin-root must not be empty")
+    expanded = _expand_user_path(raw.strip(), os.environ)
+    if _has_unexpanded_tilde(expanded):
+        raise ValueError(f"Cannot resolve home directory for --plugin-root: {expanded}")
+    return Path(expanded).resolve()
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
     workspace = _require_resolved_workspace(args.workspace)
     cfg_path = _require_resolved_config_path(args.config)
-    if args.plugin_root:
-        expanded_plugin_root = _expand_user_path(args.plugin_root, os.environ)
-        if _has_unexpanded_tilde(expanded_plugin_root):
-            raise ValueError(
-                f"Cannot resolve home directory for --plugin-root: {expanded_plugin_root}"
-            )
-        plugin_root = Path(expanded_plugin_root).resolve()
-    else:
-        plugin_root = _PLUGIN_ROOT
+    plugin_root = _resolve_plugin_root(getattr(args, "plugin_root", None))
 
     checks: list[dict[str, Any]] = []
 
@@ -4213,7 +4226,10 @@ def _cmd_init_views(args: argparse.Namespace) -> int:
             cfg_path, label="BQAA_CONFIG_PATH"
         )
     else:
-        cfg_path = _global_config_path(None)
+        # Like every other command, refuse a default path whose home dir cannot
+        # be found rather than skip the global config and build views from
+        # ambient project variables.
+        cfg_path = _require_resolved_config_path(None)
     # Resolve from the validated contents so the file is never re-read.
     cfg = _get_resolved_config(
         args, workspace, cfg_path, global_config=validated_config
@@ -4440,18 +4456,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         raise RuntimeError("init_wizard module is unavailable")
     workspace = _require_resolved_workspace(args.workspace)
     cfg_path = _require_resolved_config_path(args.config)
-    raw_plugin_root = getattr(args, "plugin_root", None)
-    if raw_plugin_root is not None:
-        if not isinstance(raw_plugin_root, str) or not raw_plugin_root.strip():
-            raise ValueError("--plugin-root must not be empty")
-        expanded_plugin_root = _expand_user_path(raw_plugin_root.strip(), os.environ)
-        if _has_unexpanded_tilde(expanded_plugin_root):
-            raise ValueError(
-                f"Cannot resolve home directory for --plugin-root: {expanded_plugin_root}"
-            )
-        plugin_root = Path(expanded_plugin_root).resolve()
-    else:
-        plugin_root = _PLUGIN_ROOT
+    plugin_root = _resolve_plugin_root(getattr(args, "plugin_root", None))
     rc, payload, lines = wizard_mod.run_init_wizard(
         workspace=workspace,
         config_path=cfg_path,

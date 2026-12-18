@@ -2219,11 +2219,12 @@ class InitViewsCliAndRestTests(unittest.TestCase):
         import contextlib  # noqa: PLC0415
         import io  # noqa: PLC0415
 
-        valid_cfg = self._write_config(
+        self._write_config(
             gcp_project="demo-gcp",
             dataset="agent_analytics",
             table="agent_events",
         )
+        valid_cfg = self.config_path
         valid_ws = self.root / "tilde_valid_ws"
         valid_ws.mkdir(parents=True, exist_ok=True)
         planted_cwd = self.root / "tilde_init_views_cwd"
@@ -2269,6 +2270,82 @@ class InitViewsCliAndRestTests(unittest.TestCase):
                                 self.assertTrue(err_buf.getvalue().strip())
                                 self.assertNotIn("Traceback", err_buf.getvalue())
                             self.assertFalse((planted_cwd / "~").exists())
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_init_views_default_config_path_needs_a_home_dir(self) -> None:
+        """Without --config, init-views refuses a home it cannot find before any request.
+
+        A blank, relative or unset HOME leaves the default config path with an
+        unexpanded ~. init-views must then fail like the other commands, not
+        skip the global config and create views from an ambient project variable.
+        """
+        import contextlib  # noqa: PLC0415
+        import io  # noqa: PLC0415
+
+        self._write_config(gcp_project="cfg-proj", dataset="cfg_dataset")
+        ws = self.root / "default_cfg_ws"
+        ws.mkdir()
+        cwd = self.root / "default_cfg_cwd"
+        cwd.mkdir()
+        base_env = {
+            "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
+            "BQAA_SPOOL_DIR": str(self.spool_dir),
+            "TMPDIR": str(self.root),
+            "BQAA_ACCESS_TOKEN": "test-loopback-init-views-token",
+            "BQAA_BIGQUERY_API_BASE": self.server.base_url,
+        }
+
+        def run(env_row: dict[str, str], argv: list[str]) -> tuple[int, str, str]:
+            self.server.requests.clear()
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, env_row, clear=True):
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    rc = bqaa_agy.main(argv)
+            return rc, out_buf.getvalue(), err_buf.getvalue()
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(cwd)
+            with _patch_passwd_home(None):
+                for home in ("", "rel_home", None):
+                    for var in ("GOOGLE_CLOUD_PROJECT", "GCP_PROJECT_ID", "BQAA_PROJECT_ID"):
+                        env_row = {**base_env, var: "ambient-proj"}
+                        if home is not None:
+                            env_row["HOME"] = home
+                        for as_json in (True, False):
+                            argv = ["init-views", "--workspace", str(ws)]
+                            if as_json:
+                                argv.append("--json")
+                            with self.subTest(home=home, var=var, as_json=as_json):
+                                rc, out, err = run(env_row, argv)
+                                self.assertEqual(rc, 1, out + err)
+                                self.assertEqual(self.server.requests, [])
+                                if as_json:
+                                    data = json.loads(out)
+                                    self.assertFalse(data["ok"])
+                                    message = data["error"]
+                                else:
+                                    message = err
+                                    self.assertNotIn("Traceback", err)
+                                self.assertIn(
+                                    "Cannot resolve home directory for default config path",
+                                    message,
+                                )
+                self.assertEqual(os.listdir(cwd), [])
+
+                # A home that can be found still reads the default config.
+                env_row = {**base_env, "HOME": str(self.home), "GOOGLE_CLOUD_PROJECT": "p"}
+                if os.name == "nt":
+                    env_row["USERPROFILE"] = str(self.home)
+                    env_row["TEMP"] = str(self.root)
+                    env_row["TMP"] = str(self.root)
+                rc, out, err = run(env_row, ["init-views", "--workspace", str(ws), "--json"])
+                self.assertEqual(rc, 0, out + err)
+                self.assertEqual(json.loads(out)["raw_dataset"], "cfg_dataset")
+                self.assertEqual(
+                    len([r for r in self.server.requests if r["method"] == "POST"]), 5
+                )
         finally:
             os.chdir(orig_cwd)
 

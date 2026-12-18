@@ -3241,6 +3241,7 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
         for holder in (home, cwd / "~"):
             holder.mkdir(parents=True)
             (holder / "adc.json").write_text("{}", encoding="utf-8")
+        (cwd / "adc.json").write_text("{}", encoding="utf-8")
         env = {"HOME": str(home), "USERPROFILE": str(home)}
         real_import = bigquery_rest.importlib.import_module
         real_sibling = spool._import_sibling
@@ -3283,6 +3284,16 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
                     self.assertEqual(
                         bigquery_rest._find_adc_path(adc_env), Path(here, "~", "adc.json")
                     )
+                    # A ".." is kept for the system to resolve.
+                    up_env = {**env, "GOOGLE_APPLICATION_CREDENTIALS": "./~/../adc.json"}
+                    self.assertEqual(
+                        bigquery_rest._find_adc_path(up_env), Path(here, "~", "..", "adc.json")
+                    )
+                    if os.name == "posix":
+                        # ~missing does not exist, so this names no file, though
+                        # adc.json is here. (Windows drops name\.. before a lookup.)
+                        gone = {**env, "GOOGLE_APPLICATION_CREDENTIALS": "./~missing/../adc.json"}
+                        self.assertIsNone(bigquery_rest._find_adc_path(gone))
                     self.assertEqual(
                         drainer._expand_path_with_env(
                             "./~/dest", env, config_mod=None if hide_config else config

@@ -1911,6 +1911,10 @@ class InspectAndTailTests(unittest.TestCase):
                             )
                         for raw in raws:
                             self.assertEqual(ti._expand_user(raw), Path(os.path.abspath(raw)))
+                        # A ".." is kept for the system to resolve.
+                        self.assertEqual(
+                            ti._expand_user("./~foo/../x"), Path(os.getcwd(), "~foo", "..", "x")
+                        )
                         # One that cannot be taken against it is refused.
                         with self.assertRaisesRegex(ValueError, "current directory"):
                             ti._expand_user("./~fo\x00o")
@@ -1929,6 +1933,15 @@ class InspectAndTailTests(unittest.TestCase):
                     ti._expand_user("foo")
             # So --transcript reads ./~foo/t.jsonl from the current directory.
             rc, out, err = self._main(["inspect", "--json", "--transcript", "./~foo/t.jsonl"])
+            if os.name == "posix":
+                # ~missing does not exist, so this names no file, though
+                # t.jsonl is here. (Windows drops name\.. before a lookup.)
+                (cwd / "t.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+                rc_up, out_up, err_up = self._main(
+                    ["inspect", "--json", "--transcript", "./~missing/../t.jsonl"]
+                )
+                self.assertEqual(rc_up, 1, err_up or out_up)
+                self.assertNotIn("USER_MESSAGE_RECEIVED", out_up)
         finally:
             os.chdir(old_cwd)
         self.assertEqual(rc, 0, err or out)

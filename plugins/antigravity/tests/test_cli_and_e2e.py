@@ -1167,6 +1167,58 @@ class CliAndE2ETests(unittest.TestCase):
             self.assertFalse(checks_perm["spool_permissions"]["ok"])
             os.chmod(self.spool_dir, 0o700)
 
+    def test_blank_plugin_root_is_an_error_not_the_default_plugin(self) -> None:
+        """doctor, init and init-views refuse a blank --plugin-root before any check.
+
+        An empty value must not fall back to this plugin's own dir, and a
+        whitespace-only one must not name a dir in the current directory.
+        """
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-gcp",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "projects": {},
+            }),
+            encoding="utf-8",
+        )
+        common = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+        commands = (
+            ["doctor", *common],
+            ["init", "--non-interactive", "--dry-run", "--skip-doctor", "--skip-smoke", *common],
+            ["init-views", "--dry-run", *common],
+        )
+        for base in commands:
+            for blank in ("", "   "):
+                for as_json in (True, False):
+                    argv = [*base, "--plugin-root", blank, *(["--json"] if as_json else [])]
+                    with self.subTest(argv=argv):
+                        proc = self._run_cli(argv)
+                        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                        if as_json:
+                            self.assertEqual(
+                                json.loads(proc.stdout),
+                                {"ok": False, "error": "--plugin-root must not be empty"},
+                            )
+                        else:
+                            self.assertEqual(proc.stdout, "")
+                            self.assertEqual(
+                                proc.stderr.strip(), "error: --plugin-root must not be empty"
+                            )
+
+        # Like init, doctor strips the value before it expands and resolves it.
+        fixture = self._make_valid_plugin_fixture()
+        proc = self._run_cli(["doctor", "--json", *common, "--plugin-root", f"  {fixture}  "])
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["plugin_root"], str(fixture.resolve()))
+        checks = {c["name"]: c for c in report["checks"]}
+        self.assertTrue(checks["plugin_manifest"]["ok"], checks["plugin_manifest"])
+
     def test_import_dry_run_flush_and_backfill_e2e(self) -> None:
         # Configure workspace destination
         r_en = self._run_cli([
@@ -6189,6 +6241,11 @@ class CliAndE2ETests(unittest.TestCase):
                         bqaa_agy._safe_expanduser("./~name", label="--config", env=env),
                         Path(here, "~name"),
                     )
+                    # A ".." is kept, for init's ".." check and then the system.
+                    self.assertEqual(
+                        bqaa_agy._require_resolved_config_path("./~/../../outside/bqaa.json", env),
+                        Path(here, "~", "..", "..", "outside", "bqaa.json"),
+                    )
                     cfg_env = {**env, "BQAA_CONFIG_PATH": "./~/cfg.json"}
                     cfg_file = bqaa_agy._require_resolved_config_path(None, cfg_env)
                     self.assertEqual(cfg_file, Path(here, "~", "cfg.json"))
@@ -6241,8 +6298,7 @@ class CliAndE2ETests(unittest.TestCase):
             stack.enter_context(mock.patch.object(os, "getcwd", return_value=r"C:\work"))
             for mod in (bqaa_agy, config):
                 stack.enter_context(mock.patch.object(mod, "Path", PureWindowsPath))
-            # On Windows itself ntpath.abspath() asks the system for the cwd.
-            win_cwd = ntpath.abspath(".")
+            win_cwd = r"C:\work"
             self.assertEqual(
                 bqaa_agy._safe_expanduser(".\\~name", label="--workspace", env=win_env),
                 PureWindowsPath(ntpath.join(win_cwd, "~name")),
