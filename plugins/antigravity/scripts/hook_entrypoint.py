@@ -78,6 +78,24 @@ def _drop_fallbacks_for_inv(
     fallbacks[:] = [fb for fb in fallbacks if fb.get("i") != norm_id]
 
 
+def _drop_drained_fallbacks_for_inv(
+    fallbacks: list[dict[str, Any]], inv_id: str, pending_calls: list[int]
+) -> None:
+  """Drops, in place, `inv_id`'s fallback latencies except pending calls'.
+
+  A record of a call still in `pending_calls` is kept, so the late transcript
+  step of that call can still claim its latency. Unindexed records (`c` of
+  -1) are never pending, so they are dropped.
+  """
+  norm_id = _normalize_inv_id(inv_id)
+  if norm_id:
+    fallbacks[:] = [
+        fb
+        for fb in fallbacks
+        if fb.get("i") != norm_id or fb.get("c") in pending_calls
+    ]
+
+
 def _keep_fallbacks_for_inv(
     fallbacks: list[dict[str, Any]], inv_id: str
 ) -> None:
@@ -3667,6 +3685,7 @@ def handle_hook(
         prev_stopped: Mapping[str, Any] | None = None,
         *,
         extra_completed_calls: list[dict[str, Any]] | None = None,
+        suppressed_calls_out: set[int] | None = None,
     ) -> list[dict[str, Any]]:
       """Deduplicates candidate prior-turn planner steps against unconsumed hook fallbacks for `p_inv`.
 
@@ -3677,7 +3696,8 @@ def handle_hook(
       with transcript steps, never double-counts across
       `last_turn_completed_calls` and `recent_fallbacks`, and retires Call 0's
       fallback on tool-calling steps while keeping their rows so tool_calls
-      metadata is preserved.
+      metadata is preserved. Adds the call index of each suppressed step whose
+      matched fallback has one to `suppressed_calls_out`.
       """
       paired_tx_calls: set[int] = set()
       if (
@@ -3897,13 +3917,14 @@ def handle_hook(
                   emitted_steps.add(p_idx_s)
                   emitted_planner_steps.add(p_idx_s)
                 matched_fb_c = matched_rec.get("c")
-                supp_call = (
-                    matched_fb_c
-                    if isinstance(matched_fb_c, int)
+                has_fb_c = (
+                    isinstance(matched_fb_c, int)
                     and not isinstance(matched_fb_c, bool)
                     and matched_fb_c >= 0
-                    else step_c
                 )
+                supp_call = matched_fb_c if has_fb_c else step_c
+                if has_fb_c and suppressed_calls_out is not None:
+                  suppressed_calls_out.add(matched_fb_c)
                 _pop_matching_fallback_latency(
                     p_step,
                     cur_inv_id=p_inv,
@@ -3993,11 +4014,13 @@ def handle_hook(
           prior_steps, emitted_planner_steps, state_mod=state_mod
       ):
         return steps, 0
+      suppressed_calls: set[int] = set()
       steps_for_rows = _filter_already_emitted_prior_steps(
           prior_steps,
           p_inv,
           prev_stopped=prev_stopped,
           extra_completed_calls=extra_completed_calls,
+          suppressed_calls_out=suppressed_calls,
       )
       base_prior_latencies = (
           prior_call_latencies
@@ -4006,6 +4029,11 @@ def handle_hook(
       )
       prior_meta: list[dict[str, int | None]] = []
       prior_inferred: list[bool] = []
+      if prior_pending_calls is not None:
+        # A suppressed step's call already has its row, so it is drained.
+        prior_pending_calls[:] = [
+            c for c in prior_pending_calls if c not in suppressed_calls
+        ]
       eff_prior_pending = (
           prior_pending_calls
           if prior_pending_calls is not None
@@ -4105,7 +4133,17 @@ def handle_hook(
       rows.extend(prior_rows)
       if emitted_meta_out is not None and prior_meta:
         emitted_meta_out.extend(prior_meta)
-      _drop_fallbacks_for_inv(llm_fallback_latencies, p_inv)
+      if prev_tx or remaining_steps:
+        # Past the next turn's USER_INPUT, no prior step is still to come. A
+        # rotated transcript does not track pending calls, so drop them all.
+        _drop_fallbacks_for_inv(llm_fallback_latencies, p_inv)
+        if prior_pending_calls is not None:
+          prior_pending_calls.clear()
+      else:
+        # Until then, keep the records of prior calls still pending.
+        _drop_drained_fallbacks_for_inv(
+            llm_fallback_latencies, p_inv, eff_prior_pending
+        )
       max_step = 0
       for s in prior_steps:
         s_idx = state_mod._sanitize_step_index(s.get("step_index"))
@@ -4164,6 +4202,11 @@ def handle_hook(
     st["prior_turn_clean_drain"] = bool(
         st.get("prior_turn_clean_drain") is True
     )
+    # A continued turn's still pending prior-turn calls (see the resolver).
+    prior_turn_pending_calls: list[int] = state_mod._sanitize_call_index_list(
+        st.get("prior_turn_pending_call_indices")
+    )
+    st["prior_turn_pending_call_indices"] = prior_turn_pending_calls
 
     _MAX_LLM_CALL_START_AGE_MS = 3_600_000
     _MAX_DUP_PRE_INVOCATION_AGE_MS = 15_000
@@ -4186,9 +4229,11 @@ def handle_hook(
       st["turn_seen_user_input"] = False
       st["turn_post_undrained"] = False
       st["prior_turn_clean_drain"] = False
+      prior_turn_pending_calls.clear()
 
     def _prune_fallback_latencies_for_rotation(cur_inv_id: str) -> None:
       _keep_fallbacks_for_inv(llm_fallback_latencies, cur_inv_id)
+      prior_turn_pending_calls.clear()
 
     def _is_valid_call_start(start: Any) -> bool:
       """True for a call start that is not after now and at most 1h old.
@@ -4633,6 +4678,7 @@ def handle_hook(
           seen_cur_turn_user = True
       if has_cur_turn_user and is_cur_turn_inv:
         st["turn_seen_user_input"] = True
+        prior_turn_pending_calls.clear()
 
       awaiting_cur_turn_user = bool(
           prior_turn_fallback_only_before_user
@@ -4644,6 +4690,10 @@ def handle_hook(
           and not was_turn_seen_user_input
           and not bool(st.get("prior_turn_clean_drain", False))
       )
+      # A continued turn has no USER_INPUT boundary. Its first steps can be the
+      # late ones of the prior turn's still pending calls, one per call.
+      prior_quota = len(prior_turn_pending_calls) if is_cur_turn_inv else 0
+      awaiting_all_prior = awaiting_cur_turn_user and not prior_quota
 
       def _has_error_message_before(
           pos_limit: int,
@@ -4801,6 +4851,44 @@ def handle_hook(
       rem_unassigned_active = 0
       has_assigned_non_explicit = False
       has_unassigned_non_explicit = False
+      quota_prior_pos: set[int] = set()
+      quota_left = list(prior_turn_pending_calls) if prior_quota else []
+      prior_rec_calls = {
+          fb.get("c")
+          for fb in llm_fallback_latencies
+          if fb.get("i") != norm_cur_inv_id
+      }
+      prior_phantom = False
+
+      def _claim_prior_quota(st_obj: Mapping[str, Any]) -> bool:
+        """Claims the still pending prior-turn call `st_obj` is a late step of.
+
+        A step matching a prior-turn record claims that record's call. An empty
+        step claims a call without a record, as an empty call leaves none.
+        """
+        q_idxs, _ = _matching_fallback_indices_by_bucket(
+            st_obj, cur_inv_id=cur_inv_id, require_prior_turn=True
+        )
+        claim = next(
+            (
+                llm_fallback_latencies[i].get("c")
+                for i in q_idxs
+                if llm_fallback_latencies[i].get("c") in quota_left
+            ),
+            None,
+        )
+        if claim is None and not (
+            _planner_step_text_field(st_obj).strip()
+            or str(st_obj.get("thinking") or "").strip()
+        ):
+          claim = next(
+              (c for c in quota_left if c not in prior_rec_calls), None
+          )
+        if claim is None:
+          return False
+        quota_left.remove(claim)
+        return True
+
       for step_pos, st_obj in unemitted_planners:
         raw_sc = st_obj.get("call_index")
         has_explicit_sc = (
@@ -4865,7 +4953,14 @@ def handle_hook(
         )
         if is_after_unhooked:
           continue
-        if is_before_u or awaiting_cur_turn_user:
+        if quota_left and not prior_phantom:
+          if _claim_prior_quota(st_obj):
+            quota_prior_pos.add(step_pos)
+          else:
+            # Steps come in order: past a step of this turn, the prior calls
+            # left show no step.
+            prior_phantom = True
+        if is_before_u or awaiting_all_prior or step_pos in quota_prior_pos:
           rem_prior_steps += 1
           if sig_key_s:
             prior_sig_counts[sig_key_s] = prior_sig_counts.get(sig_key_s, 0) + 1
@@ -5024,11 +5119,11 @@ def handle_hook(
           effective[pos_key] = None
           continue
 
-        if before_user or awaiting_cur_turn_user:
+        if before_user or awaiting_all_prior or step_pos in quota_prior_pos:
           cur_rem_prior = rem_prior_steps
           rem_prior_steps = max(0, rem_prior_steps - 1)
           if (
-              awaiting_cur_turn_user
+              awaiting_all_prior
               and step_call_idx is None
               and step_is_empty
               and rem_unidx_empty > 0
@@ -5553,6 +5648,14 @@ def handle_hook(
       while em_cursor < len(error_message_positions):
         _consume_error_message(error_message_positions[em_cursor])
         em_cursor += 1
+
+      if prior_phantom or (quota_prior_pos and not quota_left):
+        # The prior turn drained: its leftover records are stale now.
+        prior_turn_pending_calls.clear()
+        _keep_fallbacks_for_inv(llm_fallback_latencies, cur_inv_id)
+        st["prior_turn_clean_drain"] = True
+      elif quota_prior_pos:
+        prior_turn_pending_calls[:] = quota_left
 
       if unhooked_new_user_pos is not None:
         llm_fallback_latencies.clear()
@@ -6935,6 +7038,7 @@ def handle_hook(
           st["tool_since_last_post"] = False
           st["turn_post_undrained"] = False
           st["prior_turn_clean_drain"] = False
+          prior_turn_pending_calls.clear()
           if not is_same_active_unindexed_turn:
             st["pending_unindexed_empty_calls"] = 0
             st["turn_seen_user_input"] = False
@@ -7065,14 +7169,21 @@ def handle_hook(
                 prior_emitted_calls=prior_emitted_planner_call_indices,
             )
             prior_turn_planner_floor = max(prior_turn_planner_floor, drained_floor)
-          if prev_stopped_for_backlog and not any(
-              fb.get("i") != _norm_fb_inv(inv_id)
-              for fb in llm_fallback_latencies
+          # The split removes drained calls from the prior pending list.
+          if (
+              prev_stopped_for_backlog
+              and not prior_pending_llm_call_indices
+              and not any(
+                  fb.get("i") != _norm_fb_inv(inv_id)
+                  for fb in llm_fallback_latencies
+              )
           ):
             if prev_stopped_for_backlog.get("up") is False or (
                 prev_stopped_for_backlog.get("ca") is True and drained_floor > 0
             ):
               st["prior_turn_clean_drain"] = True
+          if prev_stopped_for_backlog.get("ca") is True:
+            prior_turn_pending_calls[:] = prior_pending_llm_call_indices
         has_new_turn_user_in_pre = False
         if is_same_active_unindexed_turn:
           for s in new_steps:
@@ -10494,13 +10605,9 @@ def handle_hook(
             attrs["step_index"] = fb_step_idx
           if eff_call_idx is not None:
             attrs["call_index"] = eff_call_idx
+          # A matched fallback without "lat" was untimed; keep it untimed
+          # rather than borrow a later attempt's latency.
           retry_lat_val = matched_same_turn_fb.get("lat")
-          if not (
-              isinstance(retry_lat_val, int)
-              and not isinstance(retry_lat_val, bool)
-              and retry_lat_val >= 0
-          ) and eff_call_idx is not None:
-            retry_lat_val = llm_call_latencies.get(str(eff_call_idx))
           retry_lat_ms = (
               {"total_ms": retry_lat_val}
               if isinstance(retry_lat_val, int)
@@ -10565,7 +10672,7 @@ def handle_hook(
                 and cand_att_lat >= 0
             ):
               attach_lat_val = cand_att_lat
-          if attach_lat_val is None:
+          if attach_lat_val is None and matched_same_turn_fb is None:
             cand_att_lat = (
                 llm_call_latencies.get(str(eff_call_idx))
                 if eff_call_idx is not None
@@ -11293,8 +11400,12 @@ def handle_hook(
               prior_call_bounds=prior_llm_call_bounds_post,
               prior_emitted_calls=prior_emitted_planner_call_indices_post,
           )
-          if not any(
-              fb.get("i") != norm_post_inv_id for fb in llm_fallback_latencies
+          if (
+              not prior_pending_llm_call_indices_post
+              and not any(
+                  fb.get("i") != norm_post_inv_id
+                  for fb in llm_fallback_latencies
+              )
           ) and (
               prev_stopped_post_backlog.get("up") is False
               or (
@@ -11308,11 +11419,16 @@ def handle_hook(
             and not stop_tx_rotated
             and prev_stopped_post_backlog
             and prev_stopped_post_backlog.get("up") is False
+            and not prior_pending_llm_call_indices_post
             and not any(
                 fb.get("i") != norm_post_inv_id for fb in llm_fallback_latencies
             )
         ):
           st["prior_turn_clean_drain"] = True
+        if prev_stopped_post_backlog.get("ca") is True and not st.get(
+            "turn_transcript_rotated"
+        ):
+          prior_turn_pending_calls[:] = prior_pending_llm_call_indices_post
         prior_emitted_floor = (
             (max(emitted_planner_steps) + 1) if emitted_planner_steps else 0
         )
@@ -12488,6 +12604,10 @@ def handle_hook(
         st["turn_seen_user_input"] = False
         st["turn_post_undrained"] = False
         st["prior_turn_clean_drain"] = False
+        if prior_turn_pending_calls:
+          # Past this turn, the prior turn's undrained calls are given up.
+          prior_turn_pending_calls.clear()
+          _keep_fallbacks_for_inv(llm_fallback_latencies, inv_id)
         if not pending_llm_call_indices:
           llm_call_bounds.clear()
           llm_call_latencies.clear()
@@ -12525,6 +12645,7 @@ def handle_hook(
     st["step_tool_meta"] = step_tool_meta
     st["pending_planner_tool_names"] = pending_planner_tool_names[-64:]
     st["pending_llm_call_indices"] = pending_llm_call_indices[-64:]
+    st["prior_turn_pending_call_indices"] = prior_turn_pending_calls[-64:]
     st["llm_call_bounds"] = llm_call_bounds
     st["llm_call_start_ms"] = state_mod._sanitize_llm_call_start_ms(
         llm_call_start_ms

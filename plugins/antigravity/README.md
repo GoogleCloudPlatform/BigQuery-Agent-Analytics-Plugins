@@ -70,7 +70,11 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   `exit_code` (including generic tool steps and `"Command exited with code <N>."`
   diagnostics). Live `LLM_RESPONSE` rows record hook-observed wall time from
   `PreInvocation` to `PostInvocation` in `latency_ms.total_ms` (falling back to
-  transcript step latency or timestamps during static `import`).
+  transcript step latency or timestamps during static `import`). A repeated
+  `PreInvocation` for the same call within 15 s that reports no different
+  model or execution counts as a duplicate delivery and keeps the earliest
+  start; any other repeat, such as a retry after a lost `PostInvocation`, is
+  timed from its own start.
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication

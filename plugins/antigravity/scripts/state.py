@@ -274,6 +274,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "fallback_seq": 0,
       "current_call_index": None,
       "pending_llm_call_indices": [],
+      "prior_turn_pending_call_indices": [],
       "llm_call_bounds": {},
       "llm_call_start_ms": {},
       "llm_call_identity": {},
@@ -1501,6 +1502,9 @@ def _read_replay_file(
   merged["pending_llm_call_indices"] = _sanitize_call_index_list(
       parsed.get("pending_llm_call_indices")
   )
+  merged["prior_turn_pending_call_indices"] = _sanitize_call_index_list(
+      parsed.get("prior_turn_pending_call_indices")
+  )
   merged["llm_call_bounds"] = _sanitize_llm_call_bounds(
       parsed.get("llm_call_bounds")
   )
@@ -1913,6 +1917,9 @@ def _read_state_file(
   merged["pending_llm_call_indices"] = _sanitize_call_index_list(
       merged.get("pending_llm_call_indices")
   )
+  merged["prior_turn_pending_call_indices"] = _sanitize_call_index_list(
+      merged.get("prior_turn_pending_call_indices")
+  )
   merged["llm_call_bounds"] = _sanitize_llm_call_bounds(
       merged.get("llm_call_bounds")
   )
@@ -2272,6 +2279,9 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   call_hist = state.get("pending_llm_call_indices")
   if isinstance(call_hist, list) and len(call_hist) > _MAX_PENDING_LLM_CALLS:
     state["pending_llm_call_indices"] = call_hist[-_MAX_PENDING_LLM_CALLS:]
+  state["prior_turn_pending_call_indices"] = _sanitize_call_index_list(
+      state.get("prior_turn_pending_call_indices")
+  )
 
   call_bounds = state.get("llm_call_bounds")
   if isinstance(call_bounds, dict) and len(call_bounds) > _MAX_PENDING_LLM_CALLS:
@@ -4406,6 +4416,9 @@ def _build_replay_checkpoint(
   pending_llm_calls = _sanitize_call_index_list(
       raw_state.get("pending_llm_call_indices")
   )
+  prior_turn_pending_calls = _sanitize_call_index_list(
+      raw_state.get("prior_turn_pending_call_indices")
+  )
   llm_call_bounds = _sanitize_llm_call_bounds(
       raw_state.get("llm_call_bounds")
   )
@@ -4574,6 +4587,7 @@ def _build_replay_checkpoint(
       and fallback_seq == 0
       and current_call_idx is None
       and not pending_llm_calls
+      and not prior_turn_pending_calls
       and not llm_call_bounds
       and not llm_call_start_ms
       and not llm_call_latencies
@@ -4643,6 +4657,7 @@ def _build_replay_checkpoint(
       "fallback_seq": fallback_seq,
       "current_call_index": current_call_idx,
       "pending_llm_call_indices": pending_llm_calls,
+      "prior_turn_pending_call_indices": prior_turn_pending_calls,
       "llm_call_bounds": llm_call_bounds,
       "llm_call_start_ms": llm_call_start_ms,
       "llm_call_identity": llm_call_identity,

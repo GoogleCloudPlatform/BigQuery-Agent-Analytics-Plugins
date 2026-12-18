@@ -569,13 +569,40 @@ def _bq_json_value(raw_json: object, path: object) -> str | None:
   return str(cur)
 
 
+_BQ_INT64_HEX_RE = re.compile(r"([+-]?)0[xX]([0-9a-fA-F]+)[ \t\n\v\f\r]*")
+_BQ_INT64_DEC_RE = re.compile(r"[ \t\n\v\f\r]*([+-]?)([0-9]+)[ \t\n\v\f\r]*")
+
+
 def _bq_safe_cast_int64(val: object) -> int | None:
-  if val is None or isinstance(val, bool):
+  """Emulates BigQuery SAFE_CAST(x AS INT64) for a NULL, INT64, or STRING x.
+
+  A string follows the GoogleSQL rules: after any leading spaces, an optional
+  sign and a 0x or 0X prefix select hex digits; otherwise it needs an optional
+  sign and ASCII decimal digits. Only ASCII whitespace may surround the number,
+  and only spaces may precede a hex number. A malformed string or a value
+  outside the INT64 range is NULL. Other types raise instead of guessing (for
+  example, BigQuery rounds a FLOAT64).
+  """
+  if val is None:
     return None
-  try:
-    return int(val)
-  except (ValueError, TypeError):
-    return None
+  if isinstance(val, bool) or not isinstance(val, (int, str)):
+    raise TypeError(f"Unsupported SAFE_CAST input: {type(val).__name__}")
+  if isinstance(val, int):
+    num = val
+  else:
+    text = val.lstrip(" ")
+    m_num = _BQ_INT64_HEX_RE.fullmatch(text)
+    base = 16
+    if m_num is None:
+      m_num = _BQ_INT64_DEC_RE.fullmatch(text)
+      base = 10
+    if m_num is None:
+      return None
+    digits = m_num.group(2).lstrip("0") or "0"
+    if len(digits) > 19:  # Out of range; also avoids int()'s digit limit.
+      return None
+    num = int(m_num.group(1) + digits, base)
+  return num if -(2**63) <= num < 2**63 else None
 
 
 _TIMESTAMP_DIFF_DIVISORS_US: dict[str, int] = {
@@ -10393,7 +10420,12 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
           self.assertEqual([json.loads(str(r["latency_ms"])) for r in dedup], [{"total_ms": 250}])
 
   def test_sample_query_3_safe_cast_int64_matches_bigquery(self) -> None:
-    """Query 3 reads total_ms as NULL unless it is a decimal INT64 string."""
+    """Query 3 and the views share one BigQuery SAFE_CAST(... AS INT64) emulator.
+
+    A sign, a 0x hex prefix, and ASCII whitespace are allowed; underscores,
+    non-ASCII digits or spaces, fractions, exponents, and values outside the
+    INT64 range read as NULL.
+    """
     cfg_sc = config.ResolvedConfig(
         enabled=True,
         agy_project="sql-lat-proj",
@@ -10403,17 +10435,47 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     )
     for total_ms, expected in (
         (" 250 ", 250),
+        ("\t\n250\r\f\v", 250),
+        ("+7", 7),
         ("-5", -5),
+        ("007", 7),
+        ("0" * 30 + "7", 7),
+        ("0x1F", 31),
+        ("0X1f", 31),
+        ("+0x1F", 31),
+        ("-0x10", -16),
+        ("  0x1F\t\n", 31),
         (str(2**63 - 1), 2**63 - 1),
+        ("0x7fffffffffffffff", 2**63 - 1),
+        ("-0x8000000000000000", -(2**63)),
+        ("\t0x1F", None),
+        ("\u00a0250", None),
+        ("250\u3000", None),
+        ("\x1c250", None),
         ("4_2", None),
         ("\u0664\u0662", None),
         ("1.5", None),
         (1.5, None),
+        ("1e3", None),
         ("", None),
+        (" ", None),
+        ("+", None),
+        ("- 5", None),
+        ("+-5", None),
+        ("0x", None),
+        ("-0x", None),
+        ("0x 1F", None),
+        ("0x-1F", None),
+        ("1F", None),
+        ("0x8000000000000000", None),
+        ("-0x8000000000000001", None),
+        ("1" * 5000, None),
         (str(2**63), None),
         (str(-(2**63) - 1), None),
     ):
-      with self.subTest(total_ms=total_ms):
+      with self.subTest(total_ms=repr(total_ms)[:40]):
+        if isinstance(total_ms, str):
+          self.assertEqual(_bq_safe_cast_int64(total_ms), expected)
         row = schema.make_row(
             event_type="LLM_RESPONSE",
             span_id="0" * 15 + "5",
@@ -10431,6 +10493,13 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         )
         row["latency_ms"] = json.dumps({"total_ms": total_ms})
         self.assertEqual(self._eval_verbatim_query3([row]), [expected])
+    self.assertIsNone(_bq_safe_cast_int64(None))
+    self.assertEqual(_bq_safe_cast_int64(-(2**63)), -(2**63))
+    self.assertIsNone(_bq_safe_cast_int64(2**63))
+    for bad in (1.5, True, b"7"):
+      with self.subTest(bad=bad):
+        with self.assertRaises(TypeError):
+          _bq_safe_cast_int64(bad)
 
   def _eval_verbatim_query3(self, rows: list[dict[str, object]]) -> list[int | None]:
     sample_sql = (_PLUGIN_ROOT / "sql" / "sample_queries.sql").read_text(
@@ -10461,17 +10530,6 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
       if isinstance(cur, bool):
         return "true" if cur else "false"
       return str(cur)
-
-    def _safe_cast_int64(val: object) -> int | None:
-      # Like BigQuery SAFE_CAST(... AS INT64): an optional "-" and ASCII digits
-      # (surrounding whitespace allowed) within the INT64 range, else NULL.
-      if isinstance(val, int) and not isinstance(val, bool):
-        num = val
-      elif isinstance(val, str) and re.fullmatch(r"-?[0-9]+", val.strip()):
-        num = int(val.strip())
-      else:
-        return None
-      return num if -(2**63) <= num < 2**63 else None
 
     # Mechanically adapt the verbatim BigQuery Query 3 CTEs to SQLite.
     sql = q3_sql
@@ -10507,7 +10565,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
 
     conn = sqlite3.connect(":memory:")
     conn.create_function("JSON_VALUE", 2, _json_value)
-    conn.create_function("SAFE_CAST_INT64", 1, _safe_cast_int64)
+    conn.create_function("SAFE_CAST_INT64", 1, _bq_safe_cast_int64)
     conn.execute(
         "CREATE TABLE events (event_id TEXT, timestamp TEXT, event_type TEXT,"
         " session_id TEXT, invocation_id TEXT, agent TEXT, attributes TEXT,"
@@ -10693,7 +10751,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertEqual(_eval_verbatim_query3(_run_scenario("untimed_retry_idx", _untimed_retry_idx)), [None, 200])
 
   def test_dedup_view_fallback_event_id_parity_and_legacy_guard(self) -> None:
-    """v_antigravity_events_dedup and Sample Query 3 agree across unindexed, cross-invocation, error, ERROR_MESSAGE, explicit-CTE guard, and legacy-guard cases."""
+    """v_antigravity_events_dedup and Sample Query 3 agree across unindexed, cross-invocation, error, ERROR_MESSAGE, partial prior-turn drain, explicit-CTE guard, and legacy-guard cases."""
     sample_sql = (_PLUGIN_ROOT / "sql" / "sample_queries.sql").read_text(encoding="utf-8")
     q3_stmts = [
         s.strip()
@@ -10939,6 +10997,41 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         )
         self.assertEqual(dedup_em_ci, [300])
         self.assertEqual(_eval_q3(rows_em_ci), dedup_em_ci)
+
+        # 3c. Partial prior-turn drain: Turn 1 stops with calls 0 and 1
+        #     undrained and only call 0's step flushes before Turn 2 starts.
+        #     Call 1's late step keeps its hook link whether the turn continues
+        #     or the step flushes with Turn 2's USER_INPUT, so the view and
+        #     Query 3 keep one row per call.
+        def _partial_drain(append, fire, *, idle: bool) -> None:
+          t1 = {"modelName": "gemini-2.5-pro", "executionId": "exec-1"}
+          t2 = {"modelName": "gemini-2.5-pro", "executionId": "exec-2"}
+          stop_kw = {"fullyIdle": True} if idle else {"fullyIdle": False, "continuationActive": True}
+          append({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+          fire("PreInvocation", 1_000, invocationNum=0, lastUserInput="Q1", **t1)
+          fire("PostInvocation", 1_300, invocationNum=0, modelOutput="Plan A", **t1)
+          fire("PreInvocation", 1_400, invocationNum=1, **t1)
+          fire("PostInvocation", 1_900, invocationNum=1, modelOutput="Plan B two", **t1)
+          fire("Stop", 3_000, executionNum=1, terminationReason="COMPLETED", **stop_kw)
+          append({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "Plan A"})
+          fire("PreInvocation", 5_000, invocationNum=0, lastUserInput="Q2" if idle else "Q1", **t2)
+          append({"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "Plan B two"})
+          if idle:
+            append({"step_index": 3, "type": "USER_INPUT", "status": "DONE", "content": "Q2"})
+          append({"step_index": 4 if idle else 3, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "Turn 2 reply"})
+          fire("PostInvocation", 5_600, invocationNum=0, modelOutput="Turn 2 reply", **t2)
+          fire("Stop", 5_700, executionNum=2, terminationReason="COMPLETED", fullyIdle=True)
+
+        for idle in (False, True):
+          with self.subTest(idle=idle):
+            rows_pd = _run_case(mode, f"partial_drain_{idle}", functools.partial(_partial_drain, idle=idle))
+            dedup_pd = [
+                r["total_latency_ms"]
+                for r in _eval_views_in_sqlite(rows_pd)["dedup"]
+                if r["event_type"] == "LLM_RESPONSE"
+            ]
+            self.assertCountEqual(dedup_pd, [300, 500, 600])
+            self.assertEqual(_eval_q3(rows_pd), [300, 500, 600])
 
     # 4. Legacy fallback guard: an authoritative row with fallback_event_id = eid_a MUST NOT
     #    also suppress an unrelated provisional fallback eid_b sharing call_index = 0.

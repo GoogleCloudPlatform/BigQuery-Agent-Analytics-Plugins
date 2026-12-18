@@ -43528,6 +43528,15 @@ class TestLlmResponseLatency(unittest.TestCase):
       self.assertEqual(got["starts"], [2_000, 2_500])
       self.assertEqual(got["post"], [{"total_ms": 200}])
 
+    with self.subTest(case="dup-missing-fields-then-retry"):
+      # A field-less duplicate keeps the known identity, so a later retry
+      # under another model still times from its own start.
+      got = _run("dup-missing-fields-then-retry", [(2_150, {}), (2_500, {**first, "modelName": "other-model"})], first)
+      self.assertEqual(got["identities"][:2], [first_identity, first_identity])
+      self.assertEqual(got["starts"], [2_000, 2_500])
+      self.assertEqual(got["post"], [{"total_ms": 200}])
+      self.assertEqual(got["stop"], [{"total_ms": 200}])
+
   def test_bare_int_call_start_from_older_state_file_still_times_calls(self) -> None:
     """A state file with bare call starts and no identities keeps working."""
     model = "gemini-2.5-pro"
@@ -45927,7 +45936,7 @@ class TestLlmResponseLatency(unittest.TestCase):
     self.assertEqual(auth_t2i.get(2), (None, None))
 
   def test_split_undrained_prior_steps_prunes_fallback_when_remaining_empty(self) -> None:
-    """Draining prior-turn backlog with remaining_steps == [] still prunes leftover p_inv fallbacks."""
+    """Draining prior-turn backlog with remaining_steps == [] keeps only still-pending p_inv fallbacks until the next USER_INPUT prunes them."""
     tx = self.root / "split_empty_rem.jsonl"
     cid = "conv-split-empty-rem"
     self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
@@ -45940,7 +45949,8 @@ class TestLlmResponseLatency(unittest.TestCase):
     self._fire("PreInvocation", cid, tx, now_ms=3_000, invocationNum=0, lastUserInput="Q2", modelName="gemini-2.5-pro")
     st_path = self.state_dir / f"{state._state_prefix(cid)}.json"
     st_doc = json.loads(st_path.read_text(encoding="utf-8"))
-    self.assertEqual(st_doc.get("llm_fallback_latencies"), [])
+    self.assertEqual([(fb["c"], fb["lat"]) for fb in st_doc["llm_fallback_latencies"]], [(0, 300)])
+    t1_inv = st_doc["llm_fallback_latencies"][0]["i"]
     self._append_step(tx, {"step_index": 2, "type": "USER_INPUT", "status": "DONE", "content": "Q2"})
     self._append_step(tx, {"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "call_index": 0, "model": "gemini-2.5-pro", "content": "Shared text"})
     self._append_step(tx, {"step_index": 4, "type": "PLANNER_RESPONSE", "status": "DONE", "call_index": 1, "model": "gemini-2.5-pro", "content": "T2 final"})
@@ -45955,6 +45965,8 @@ class TestLlmResponseLatency(unittest.TestCase):
         and json.loads(str(r["attributes"])).get("step_type") == "PLANNER_RESPONSE"
     }
     self.assertEqual(auth_t2.get(3), (None, None))
+    st_doc = json.loads(st_path.read_text(encoding="utf-8"))
+    self.assertNotIn(t1_inv, [fb.get("i") for fb in st_doc["llm_fallback_latencies"]])
 
   def test_mixed_error_message_and_planner_batch_cleans_up_and_guards_indexed_errors(self) -> None:
     """Mixed ERROR_MESSAGE + PLANNER_RESPONSE batches consume error fallbacks and guard indexed error steps."""
@@ -46443,6 +46455,7 @@ class TestLlmResponseLatency(unittest.TestCase):
         st_data["turn_seen_user_input"] = True
         st_data["turn_post_undrained"] = True
         st_data["prior_turn_clean_drain"] = True
+        st_data["prior_turn_pending_call_indices"] = [1, 2]
         st_path.write_text(json.dumps(st_data), encoding="utf-8")
 
         self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Fresh prompt"})
@@ -46458,6 +46471,7 @@ class TestLlmResponseLatency(unittest.TestCase):
         self.assertFalse(st_after.get("tool_since_last_post"))
         self.assertFalse(st_after.get("turn_post_undrained"))
         self.assertFalse(st_after.get("prior_turn_clean_drain"))
+        self.assertEqual(st_after.get("prior_turn_pending_call_indices"), [])
         if case == "backlog":
           self.assertFalse(st_after.get("turn_seen_user_input"))
 
@@ -47329,6 +47343,474 @@ class TestLlmResponseLatency(unittest.TestCase):
       self.assertLessEqual(len(a), max_l)
       self.assertLessEqual(len(b), max_l)
       self.assertNotEqual(a, b)
+
+  _CONT_STOP = {"fullyIdle": False, "continuationActive": True}
+
+  def _run_prior_turn(self, cid: str, tx: Path, outs: list[str], stop_kw: dict[str, object]) -> list[str]:
+    """Runs Turn 1 with one call per output (300, 500, 700ms), none of whose steps flush before Stop.
+
+    Returns the event_id of each call's hook LLM_RESPONSE row.
+    """
+    self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+    eids: list[str] = []
+    start = 1_000
+    for k, (out, lat) in enumerate(zip(outs, (300, 500, 700))):
+      first = {"lastUserInput": "Q1"} if k == 0 else {}
+      self._fire("PreInvocation", cid, tx, now_ms=start, invocationNum=k, modelName="gemini-2.5-pro", executionId="exec-1", **first)
+      post = self._fire("PostInvocation", cid, tx, now_ms=start + lat, invocationNum=k, modelName="gemini-2.5-pro", executionId="exec-1", modelOutput=out)
+      eids.append(next((str(r["event_id"]) for r in post if r["event_type"] == "LLM_RESPONSE"), ""))
+      start += lat + 100
+    self._fire("Stop", cid, tx, now_ms=3_000, executionNum=1, terminationReason="COMPLETED", **stop_kw)
+    return eids
+
+  def _add_planner(self, tx: Path, idx: int, content: str, *, tools: bool = False, **extra: object) -> None:
+    step: dict[str, object] = {"step_index": idx, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": content, **extra}
+    if tools:
+      step["tool_calls"] = [{"name": "bash", "id": f"tc-{idx}"}]
+    self._append_step(tx, step)
+
+  def _planner_lats(self, rows: list[dict[str, object]]) -> dict[object, tuple[object, object]]:
+    """Maps each PLANNER_RESPONSE row's step_index to (total_ms, fallback_event_id)."""
+    out: dict[object, tuple[object, object]] = {}
+    for r in rows:
+      if r["event_type"] != "LLM_RESPONSE":
+        continue
+      attrs = json.loads(str(r["attributes"]))
+      if attrs.get("step_type") == "PLANNER_RESPONSE":
+        lat = json.loads(str(r["latency_ms"]))["total_ms"] if r["latency_ms"] else None
+        out[attrs["step_index"]] = (lat, attrs.get("fallback_event_id"))
+    return out
+
+  def _prior_turn_state(self, cid: str) -> tuple[object, object, list[tuple[str, object, object]]]:
+    """Returns (prior_turn_clean_drain, prior-turn pending calls, [(inv, call, lat)] of fallbacks)."""
+    doc = self._state_doc(cid)
+    fbs = [(str(fb.get("i")).rsplit(":", 1)[-1], fb.get("c"), fb.get("lat")) for fb in doc.get("llm_fallback_latencies") or []]
+    return doc.get("prior_turn_clean_drain"), doc.get("prior_turn_pending_call_indices"), fbs
+
+  def _t2_pre(self, cid: str, tx: Path, user: str = "Q1") -> list[dict[str, object]]:
+    return self._fire("PreInvocation", cid, tx, now_ms=5_000, invocationNum=0, lastUserInput=user, modelName="gemini-2.5-pro", executionId="exec-2")
+
+  def _t2_post(self, cid: str, tx: Path, out: str | None = "Turn 2 reply", **extra: object) -> list[dict[str, object]]:
+    kw: dict[str, object] = dict(extra) if out is None else {"modelOutput": out, **extra}
+    return self._fire("PostInvocation", cid, tx, now_ms=5_600, invocationNum=0, modelName="gemini-2.5-pro", executionId="exec-2", **kw)
+
+  def _t2_stop(self, cid: str, tx: Path, **stop_kw: object) -> list[dict[str, object]]:
+    return self._fire("Stop", cid, tx, now_ms=5_700, executionNum=2, terminationReason="COMPLETED", **(stop_kw or {"fullyIdle": True}))
+
+  def test_continued_turn_keeps_undrained_prior_call_fallback_until_its_step(self) -> None:
+    """A continued turn keeps a prior call's fallback until that call's late step flushes.
+
+    Turn 1 stops with its continuation active and calls 0 and 1 undrained, and
+    only call 0's step flushes before Turn 2 starts. Call 1's late step keeps
+    its 500ms and hook link, and Turn 2's step keeps its own 600ms.
+    """
+    for case in ("plain", "tools", "t2-step-at-stop", "t2-no-output"):
+      with self.subTest(case=case):
+        tx = self.root / f"cont_partial_{case}.jsonl"
+        cid = f"conv-cont-partial-{case}"
+        tools = case in ("tools", "t2-no-output")
+        eids = self._run_prior_turn(cid, tx, ["T1 call0", "T1 call1"], self._CONT_STOP)
+        self._add_planner(tx, 1, "T1 call0", tools=tools)
+        self._t2_pre(cid, tx)
+        pre_state = self._prior_turn_state(cid)
+        self._add_planner(tx, 2, "T1 call1", tools=tools)
+        if case in ("plain", "tools"):
+          self._add_planner(tx, 3, "Turn 2 reply")
+        rows = self._t2_post(cid, tx, None if case == "t2-no-output" else "Turn 2 reply")
+        post_state = self._prior_turn_state(cid)
+        if case not in ("plain", "tools"):
+          self._add_planner(tx, 3, "Turn 2 reply", tools=case == "t2-no-output")
+        rows += self._t2_stop(cid, tx)
+        self.assertEqual(self._planner_lats(rows), {2: (500, eids[1]), 3: (600, None)})
+        self.assertEqual(pre_state, (False, [1], [("inv-1", 1, 500)]))
+        self.assertEqual(post_state[:2], (True, []))
+        self.assertNotIn("inv-1", [inv for inv, _, _ in post_state[2]])
+
+  def test_idle_turn_keeps_undrained_prior_call_fallback_until_user_input(self) -> None:
+    """An idle Stop keeps a prior call's fallback until the next turn's USER_INPUT flushes.
+
+    Turn 1 stops idle with calls 0 and 1 undrained, and only call 0's step
+    flushes before Turn 2 starts. Call 1's late step flushes with Turn 2's
+    USER_INPUT: it keeps its 500ms and hook link, so it collapses against its
+    hook row instead of adding a NULL-latency duplicate.
+    """
+    for tools in (False, True):
+      with self.subTest(tools=tools):
+        tx = self.root / f"idle_partial_{tools}.jsonl"
+        cid = f"conv-idle-partial-{tools}"
+        eids = self._run_prior_turn(cid, tx, ["T1 call0", "T1 call1"], {"fullyIdle": True})
+        self._add_planner(tx, 1, "T1 call0", tools=tools)
+        self._t2_pre(cid, tx, user="Q2")
+        pre_state = self._prior_turn_state(cid)
+        self._add_planner(tx, 2, "T1 call1", tools=tools)
+        self._append_step(tx, {"step_index": 3, "type": "USER_INPUT", "status": "DONE", "content": "Q2"})
+        self._add_planner(tx, 4, "Turn 2 reply")
+        rows = self._t2_post(cid, tx)
+        rows += self._t2_stop(cid, tx)
+        self.assertEqual(self._planner_lats(rows), {2: (500, eids[1]), 4: (600, None)})
+        self.assertEqual(pre_state, (False, [], [("inv-1", 1, 500)]))
+        self.assertEqual(self._prior_turn_state(cid), (False, [], []))
+
+  def test_prior_turn_clean_drain_needs_every_pending_call_drained(self) -> None:
+    """Only a full drain of the prior turn's pending calls marks it clean."""
+    t1_outs = ["T1 call0", "T1 call1", "T1 call2"]
+    with self.subTest(case="two-of-three-before-pre"):
+      tx = self.root / "drain_2of3.jsonl"
+      cid = "conv-drain-2of3"
+      eids = self._run_prior_turn(cid, tx, t1_outs, self._CONT_STOP)
+      self._add_planner(tx, 1, "T1 call0")
+      self._add_planner(tx, 2, "T1 call1")
+      self._t2_pre(cid, tx)
+      pre_state = self._prior_turn_state(cid)
+      self._add_planner(tx, 3, "T1 call2")
+      self._add_planner(tx, 4, "Turn 2 reply")
+      rows = self._t2_post(cid, tx)
+      self.assertEqual(self._planner_lats(rows), {3: (700, eids[2]), 4: (600, None)})
+      self.assertEqual(pre_state, (False, [2], [("inv-1", 2, 700)]))
+      self.assertEqual(self._prior_turn_state(cid), (True, [], []))
+
+    with self.subTest(case="two-of-two-before-pre"):
+      tx = self.root / "drain_2of2.jsonl"
+      cid = "conv-drain-2of2"
+      self._run_prior_turn(cid, tx, t1_outs[:2], self._CONT_STOP)
+      self._add_planner(tx, 1, "T1 call0")
+      self._add_planner(tx, 2, "T1 call1")
+      self._t2_pre(cid, tx)
+      self.assertEqual(self._prior_turn_state(cid), (True, [], []))
+      self._add_planner(tx, 3, "Turn 2 reply")
+      self.assertEqual(self._planner_lats(self._t2_post(cid, tx)), {3: (600, None)})
+
+    with self.subTest(case="two-pending-drain-one-hook-apart"):
+      tx = self.root / "drain_one_per_hook.jsonl"
+      cid = "conv-drain-one-per-hook"
+      eids = self._run_prior_turn(cid, tx, t1_outs, self._CONT_STOP)
+      self._add_planner(tx, 1, "T1 call0")
+      self._t2_pre(cid, tx)
+      pre_state = self._prior_turn_state(cid)
+      self._add_planner(tx, 2, "T1 call1")
+      rows = self._t2_post(cid, tx, "T2 call0")
+      post_state = self._prior_turn_state(cid)
+      self._add_planner(tx, 3, "T1 call2")
+      self._add_planner(tx, 4, "T2 call0", tools=True)
+      rows += self._t2_stop(cid, tx)
+      self.assertEqual(self._planner_lats(rows), {2: (500, eids[1]), 3: (700, eids[2]), 4: (600, None)})
+      self.assertEqual(pre_state, (False, [1, 2], [("inv-1", 1, 500), ("inv-1", 2, 700)]))
+      self.assertEqual(post_state, (False, [2], [("inv-1", 2, 700), ("inv-2", 0, 600)]))
+      self.assertEqual(self._prior_turn_state(cid), (False, [], []))
+
+  def test_pending_prior_call_without_late_step_leaves_current_turn_latency(self) -> None:
+    """A pending prior call whose step never flushes leaves the current turn's latency alone.
+
+    Steps flush in order, so once a step of the current turn shows, the prior
+    calls left show no step: their fallbacks are dropped and the prior turn
+    counts as drained.
+    """
+    with self.subTest(case="no-late-step"):
+      tx = self.root / "phantom_no_step.jsonl"
+      cid = "conv-phantom-no-step"
+      self._run_prior_turn(cid, tx, ["T1 call0", "T1 call1"], self._CONT_STOP)
+      self._add_planner(tx, 1, "T1 call0")
+      self._t2_pre(cid, tx)
+      self.assertEqual(self._prior_turn_state(cid), (False, [1], [("inv-1", 1, 500)]))
+      self._add_planner(tx, 2, "Turn 2 reply")
+      self.assertEqual(self._planner_lats(self._t2_post(cid, tx)), {2: (600, None)})
+      self.assertEqual(self._prior_turn_state(cid), (True, [], []))
+      # The next continued turn is not held back either.
+      self._t2_stop(cid, tx, **self._CONT_STOP)
+      self._fire("PreInvocation", cid, tx, now_ms=8_000, invocationNum=0, lastUserInput="Q1", modelName="gemini-2.5-pro", executionId="exec-3")
+      self._add_planner(tx, 3, "Turn 3 reply")
+      t3_rows = self._fire("PostInvocation", cid, tx, now_ms=8_400, invocationNum=0, modelName="gemini-2.5-pro", executionId="exec-3", modelOutput="Turn 3 reply")
+      self.assertEqual(self._planner_lats(t3_rows), {3: (400, None)})
+
+    for case, outs, step2, post_kw in (
+        # Call 1 had no output, so it left no fallback record.
+        ("record-less-call", ["T1 call0", ""], {"content": "Turn 2 reply"}, {"out": "Turn 2 reply"}),
+        # An empty current step matches no prior record of a call with output.
+        ("empty-current-step", ["T1 call0", "T1 call1"], {"content": "", "tools": True}, {"out": ""}),
+        # A thinking-only current step is not an empty late step of call 1.
+        ("thinking-only-current-step", ["T1 call0", ""], {"content": "", "thinking": "Pondering"}, {"out": "", "modelThinking": "Pondering"}),
+    ):
+      with self.subTest(case=case):
+        tx = self.root / f"phantom_{case}.jsonl"
+        cid = f"conv-phantom-{case}"
+        self._run_prior_turn(cid, tx, outs, self._CONT_STOP)
+        self._add_planner(tx, 1, "T1 call0")
+        self._t2_pre(cid, tx)
+        self.assertEqual(self._prior_turn_state(cid)[:2], (False, [1]))
+        self._add_planner(tx, 2, **step2)
+        self.assertEqual(self._planner_lats(self._t2_post(cid, tx, **post_kw)), {2: (600, None)})
+        self.assertEqual(self._prior_turn_state(cid), (True, [], []))
+
+    with self.subTest(case="second-pending-call-flushes-past-a-missing-step"):
+      tx = self.root / "phantom_second.jsonl"
+      cid = "conv-phantom-second"
+      eids = self._run_prior_turn(cid, tx, ["T1 call0", "T1 call1", "T1 call2"], self._CONT_STOP)
+      self._add_planner(tx, 1, "T1 call0")
+      self._t2_pre(cid, tx)
+      self.assertEqual(self._prior_turn_state(cid)[1], [1, 2])
+      self._add_planner(tx, 3, "T1 call2")
+      self._add_planner(tx, 4, "Turn 2 reply")
+      self.assertEqual(self._planner_lats(self._t2_post(cid, tx)), {3: (700, eids[2]), 4: (600, None)})
+      self.assertEqual(self._prior_turn_state(cid), (True, [], []))
+
+    with self.subTest(case="claimed-call-is-not-claimed-twice"):
+      tx = self.root / "phantom_same_text.jsonl"
+      cid = "conv-phantom-same-text"
+      eids = self._run_prior_turn(cid, tx, ["T1 call0", "Same", "T1 call2"], self._CONT_STOP)
+      self._add_planner(tx, 1, "T1 call0")
+      self._t2_pre(cid, tx)
+      self._add_planner(tx, 2, "Same")
+      self._add_planner(tx, 3, "Same")
+      self.assertEqual(self._planner_lats(self._t2_post(cid, tx, "Same")), {2: (500, eids[1]), 3: (600, None)})
+      self.assertEqual(self._prior_turn_state(cid), (True, [], []))
+
+    with self.subTest(case="claimed-step-text-repeats-in-current-steps-at-stop"):
+      tx = self.root / "phantom_same_text_stop.jsonl"
+      cid = "conv-phantom-same-text-stop"
+      eids = self._run_prior_turn(cid, tx, ["X", "Same", "T1 call2"], self._CONT_STOP)
+      self._add_planner(tx, 1, "X")
+      self._t2_pre(cid, tx)
+      t2_rows = self._t2_post(cid, tx, "Same")
+      self._fire("PreInvocation", cid, tx, now_ms=5_700, invocationNum=1, modelName="gemini-2.5-pro", executionId="exec-2")
+      t2_rows += self._fire("PostInvocation", cid, tx, now_ms=6_100, invocationNum=1, modelName="gemini-2.5-pro", executionId="exec-2", modelOutput="Same")
+      t2_eids = [str(r["event_id"]) for r in t2_rows if r["event_type"] == "LLM_RESPONSE"]
+      # The claimed late step of call 1 does not count as a current "Same" step.
+      self._add_planner(tx, 2, "Same", tools=True)
+      self._add_planner(tx, 3, "Same", tools=True)
+      self._add_planner(tx, 4, "Same")
+      rows = self._fire("Stop", cid, tx, now_ms=6_200, executionNum=2, terminationReason="COMPLETED", fullyIdle=True)
+      self.assertEqual(self._planner_lats(rows), {2: (500, eids[1]), 3: (600, t2_eids[0]), 4: (400, t2_eids[1])})
+
+    with self.subTest(case="empty-current-step-after-a-current-step"):
+      tx = self.root / "phantom_after_current.jsonl"
+      cid = "conv-phantom-after-current"
+      self._run_prior_turn(cid, tx, ["T1 call0", ""], self._CONT_STOP)
+      self._add_planner(tx, 1, "T1 call0")
+      self._t2_pre(cid, tx)
+      t2_post = self._t2_post(cid, tx, "Turn 2 text")
+      t2_eid = next(str(r["event_id"]) for r in t2_post if r["event_type"] == "LLM_RESPONSE")
+      self._fire("PreInvocation", cid, tx, now_ms=5_700, invocationNum=1, modelName="gemini-2.5-pro", executionId="exec-2")
+      rows = self._fire("PostInvocation", cid, tx, now_ms=6_100, invocationNum=1, modelName="gemini-2.5-pro", executionId="exec-2")
+      # Turn 2's text step shows first, so the empty step after it is Turn 2's call 1.
+      self._add_planner(tx, 2, "Turn 2 text")
+      self._add_planner(tx, 3, "", tools=True)
+      rows += self._fire("Stop", cid, tx, now_ms=6_200, executionNum=2, terminationReason="COMPLETED", fullyIdle=True)
+      self.assertEqual(self._planner_lats(rows), {2: (600, t2_eid), 3: (400, None)})
+
+  def test_empty_late_step_of_record_less_prior_call_stays_untimed(self) -> None:
+    """An empty late step of a prior call that left no record claims that call, not the current latency."""
+    with self.subTest(case="tool-only-call-0-steps-before-post"):
+      tx = self.root / "late_empty_post.jsonl"
+      cid = "conv-late-empty-post"
+      eids = self._run_prior_turn(cid, tx, ["", "T1 call1"], self._CONT_STOP)
+      self._t2_pre(cid, tx)
+      self.assertEqual(self._prior_turn_state(cid), (False, [0, 1], [("inv-1", 1, 500)]))
+      self._add_planner(tx, 1, "", tools=True)
+      self._add_planner(tx, 2, "T1 call1")
+      self._add_planner(tx, 3, "Turn 2 reply")
+      self.assertEqual(self._planner_lats(self._t2_post(cid, tx)), {1: (None, None), 2: (500, eids[1]), 3: (600, None)})
+      self.assertEqual(self._prior_turn_state(cid), (True, [], []))
+
+    with self.subTest(case="tool-only-call-0-steps-at-stop"):
+      tx = self.root / "late_empty_stop.jsonl"
+      cid = "conv-late-empty-stop"
+      eids = self._run_prior_turn(cid, tx, ["", "T1 call1"], self._CONT_STOP)
+      self._t2_pre(cid, tx)
+      t2_post = self._t2_post(cid, tx)
+      t2_eid = next(str(r["event_id"]) for r in t2_post if r["event_type"] == "LLM_RESPONSE")
+      self._add_planner(tx, 1, "", tools=True)
+      self._add_planner(tx, 2, "T1 call1")
+      self._add_planner(tx, 3, "Turn 2 reply")
+      self.assertEqual(self._planner_lats(self._t2_stop(cid, tx)), {1: (None, None), 2: (500, eids[1]), 3: (600, t2_eid)})
+
+    with self.subTest(case="empty-call-1-then-empty-current-step"):
+      tx = self.root / "late_empty_both.jsonl"
+      cid = "conv-late-empty-both"
+      self._run_prior_turn(cid, tx, ["T1 call0", ""], self._CONT_STOP)
+      self._add_planner(tx, 1, "T1 call0")
+      self._t2_pre(cid, tx)
+      self._add_planner(tx, 2, "", tools=True)
+      post_lats = self._planner_lats(self._t2_post(cid, tx, ""))
+      post_state = self._prior_turn_state(cid)
+      self._add_planner(tx, 3, "", tools=True)
+      self.assertEqual((post_lats, self._planner_lats(self._t2_stop(cid, tx))), ({2: (None, None)}, {3: (600, None)}))
+      self.assertEqual(post_state, (True, [], []))
+
+  def test_prior_turn_pending_calls_clear_at_turn_boundaries(self) -> None:
+    """Prior-turn pending calls clear at USER_INPUT, a new turn, a rotation and the next Stop."""
+    with self.subTest(case="user-input-boundary"):
+      tx = self.root / "ptp_user_input.jsonl"
+      cid = "conv-ptp-user-input"
+      self._run_prior_turn(cid, tx, ["T1 call0", "T1 call1"], self._CONT_STOP)
+      self._add_planner(tx, 1, "T1 call0")
+      self._t2_pre(cid, tx, user="Q2")
+      self.assertEqual(self._prior_turn_state(cid)[1], [1])
+      self._append_step(tx, {"step_index": 2, "type": "USER_INPUT", "status": "DONE", "content": "Q2"})
+      self._t2_post(cid, tx)
+      self.assertEqual(self._prior_turn_state(cid)[1:], ([], [("inv-2", 0, 600)]))
+
+    with self.subTest(case="new-turn-after-lost-stop"):
+      tx = self.root / "ptp_lost_stop.jsonl"
+      cid = "conv-ptp-lost-stop"
+      eids = self._run_prior_turn(cid, tx, ["T1 call0", "T1 call1"], self._CONT_STOP)
+      self._add_planner(tx, 1, "T1 call0")
+      self._t2_pre(cid, tx)
+      t2_post = self._t2_post(cid, tx)
+      t2_eid = next(str(r["event_id"]) for r in t2_post if r["event_type"] == "LLM_RESPONSE")
+      self._fire("PreInvocation", cid, tx, now_ms=8_000, invocationNum=0, lastUserInput="Q3", modelName="gemini-2.5-pro", executionId="exec-3")
+      self.assertEqual(self._prior_turn_state(cid)[1:], ([], [("inv-1", 1, 500), ("inv-2", 0, 600)]))
+      self._add_planner(tx, 2, "T1 call1")
+      self._add_planner(tx, 3, "Turn 2 reply")
+      self._append_step(tx, {"step_index": 4, "type": "USER_INPUT", "status": "DONE", "content": "Q3"})
+      self._add_planner(tx, 5, "Turn 3 reply")
+      t3_rows = self._fire("PostInvocation", cid, tx, now_ms=8_400, invocationNum=0, modelName="gemini-2.5-pro", executionId="exec-3", modelOutput="Turn 3 reply")
+      self.assertEqual(self._planner_lats(t3_rows), {2: (500, eids[1]), 3: (600, t2_eid), 5: (400, None)})
+
+    with self.subTest(case="mid-turn-rotation"):
+      tx = self.root / "ptp_rot_a.jsonl"
+      tx_b = self.root / "ptp_rot_b.jsonl"
+      cid = "conv-ptp-rot"
+      self._run_prior_turn(cid, tx, ["T1 call0", "T1 call1"], self._CONT_STOP)
+      self._add_planner(tx, 1, "T1 call0")
+      self._t2_pre(cid, tx)
+      self._t2_post(cid, tx, "T2 call0")
+      self.assertEqual(self._prior_turn_state(cid)[1], [1])
+      # The new transcript has no step yet, so only the rotation clears them.
+      tx_b.write_text("", encoding="utf-8")
+      self._fire("PreInvocation", cid, tx_b, now_ms=5_700, invocationNum=1, modelName="gemini-2.5-pro", executionId="exec-2")
+      state_rot = self._prior_turn_state(cid)
+      self.assertEqual(state_rot[1], [])
+      self.assertNotIn("inv-1", [inv for inv, _, _ in state_rot[2]])
+
+    with self.subTest(case="lost-pre-invocation-on-rotated-transcript"):
+      tx = self.root / "ptp_rot_lost_pre_a.jsonl"
+      tx_b = self.root / "ptp_rot_lost_pre_b.jsonl"
+      cid = "conv-ptp-rot-lost-pre"
+      self._run_prior_turn(cid, tx, ["T1 call0", "T1 call1"], self._CONT_STOP)
+      self._add_planner(tx_b, 0, "", tools=True)
+      self._t2_post(cid, tx_b, None, lastUserInput="Q1")
+      self.assertEqual(self._prior_turn_state(cid)[1], [])
+      self._fire("PreInvocation", cid, tx_b, now_ms=6_000, invocationNum=1, modelName="gemini-2.5-pro", executionId="exec-2")
+      self._add_planner(tx_b, 1, "", tools=True)
+      rows = self._fire("PostInvocation", cid, tx_b, now_ms=6_400, invocationNum=1, modelName="gemini-2.5-pro", executionId="exec-2")
+      self.assertEqual(self._planner_lats(rows), {1: (400, None)})
+
+    with self.subTest(case="next-stop"):
+      tx = self.root / "ptp_next_stop.jsonl"
+      cid = "conv-ptp-next-stop"
+      self._run_prior_turn(cid, tx, ["T1 call0", "T1 call1"], self._CONT_STOP)
+      self._add_planner(tx, 1, "T1 call0")
+      self._t2_pre(cid, tx)
+      self._t2_post(cid, tx)
+      self.assertEqual(self._prior_turn_state(cid)[1], [1])
+      self._t2_stop(cid, tx)
+      self.assertEqual(self._prior_turn_state(cid), (False, [], [("inv-2", 0, 600)]))
+
+    with self.subTest(case="split-reaches-user-input"):
+      tx = self.root / "ptp_split_user.jsonl"
+      cid = "conv-ptp-split-user"
+      self._run_prior_turn(cid, tx, ["T1 call0", "T1 call1"], self._CONT_STOP)
+      self._add_planner(tx, 1, "T1 call0")
+      self._append_step(tx, {"step_index": 2, "type": "USER_INPUT", "status": "DONE", "content": "Q2"})
+      self._t2_pre(cid, tx, user="Q2")
+      self.assertEqual(self._prior_turn_state(cid), (True, [], []))
+
+  def test_prior_turn_pending_calls_persist_sanitized(self) -> None:
+    """prior_turn_pending_call_indices round-trips through state and replay files, sanitized and capped."""
+    cid = "conv-ptp-persist"
+    key = "prior_turn_pending_call_indices"
+    dirty = [5, True, -1, "2", None, 2.0, 7]
+    capped = list(range(70))
+    default = state._default_state(cid)
+    self.assertEqual(default[key], [])
+
+    for raw, want in ((dirty, [5, 7]), (capped, capped[-state._MAX_PENDING_LLM_CALLS:]), ("bad", [])):
+      with self.subTest(raw=str(raw)[:16]):
+        written = self.root / "ptp_written.json"
+        state._write_state_atomic(written, {**default, key: raw})
+        self.assertEqual(json.loads(written.read_text(encoding="utf-8"))[key], want)
+        loaded = self.root / "ptp_loaded.json"
+        loaded.write_text(json.dumps({**default, key: raw}), encoding="utf-8")
+        self.assertEqual(state._read_state_file(loaded, cid)[key], want)
+        ckpt = state._build_replay_checkpoint({**default, key: raw, "transcript_offset": 10})
+        assert ckpt is not None
+        self.assertEqual(ckpt[key], want)
+        ckpt[key] = raw
+        replay = self.root / "ptp_replay.json"
+        replay.write_text(json.dumps(ckpt) + "\n", encoding="utf-8")
+        self.assertEqual(state._read_replay_file(replay, cid)[key], want)
+
+    # Pending prior calls alone still need a checkpoint.
+    self.assertIsNone(state._build_replay_checkpoint({key: []}))
+    ckpt_only = state._build_replay_checkpoint({key: [1]})
+    assert ckpt_only is not None
+    self.assertEqual(ckpt_only[key], [1])
+
+  def test_redelivered_untimed_attempt_does_not_borrow_retry_latency(self) -> None:
+    """A redelivered PostInvocation of an untimed attempt stays untimed after its turn stops.
+
+    Call 1's first attempt is untimed (its PostInvocation precedes its
+    PreInvocation), and its retry under another model measures 300ms. When the
+    untimed attempt's PostInvocation is delivered again after Stop, its row
+    keeps NULL latency instead of borrowing the retry's 300ms.
+    """
+    model = "gemini-2.5-pro"
+    for case, exec_kw, stops in (
+        ("stopped-turn-retry", {"executionId": "exec-1"}, (1,)),
+        ("post-stop-attach", {}, (1, 2)),
+    ):
+      with self.subTest(case=case):
+        tx = self.root / f"untimed_{case}.jsonl"
+        cid = f"conv-untimed-{case}"
+        self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+        self._fire("PreInvocation", cid, tx, now_ms=1_000, invocationNum=0, lastUserInput="Q1", modelName=model, **exec_kw)
+        self._fire("PostInvocation", cid, tx, now_ms=1_300, invocationNum=0, modelName=model, modelOutput="Zero", **exec_kw)
+        self._fire("PreInvocation", cid, tx, now_ms=1_400, invocationNum=1, modelName=model, **exec_kw)
+        untimed = self._fire("PostInvocation", cid, tx, now_ms=1_350, invocationNum=1, modelName=model, modelOutput="Alpha", **exec_kw)
+        self._fire("PreInvocation", cid, tx, now_ms=2_000, invocationNum=1, modelName="other-model", **exec_kw)
+        retry = self._fire("PostInvocation", cid, tx, now_ms=2_300, invocationNum=1, modelName="other-model", modelOutput="Bravo", **exec_kw)
+        for n in stops:
+          self._fire("Stop", cid, tx, now_ms=2_900 + 100 * n, executionNum=n, terminationReason="COMPLETED", fullyIdle=True)
+        again = self._fire("PostInvocation", cid, tx, now_ms=3_500, invocationNum=1, modelName=model, modelOutput="Alpha", **exec_kw)
+        untimed_llm, retry_llm, again_llm = ([r for r in rows if r["event_type"] == "LLM_RESPONSE"] for rows in (untimed, retry, again))
+        self.assertEqual([r["latency_ms"] for r in untimed_llm], [None])
+        self.assertEqual([json.loads(str(r["latency_ms"])) for r in retry_llm], [{"total_ms": 300}])
+        self.assertEqual([r["latency_ms"] for r in again_llm], [None])
+        self.assertEqual(again_llm[0]["event_id"], untimed_llm[0]["event_id"])
+        self.assertEqual(json.loads(str(again_llm[0]["attributes"])).get("call_index"), 1)
+
+  def test_continued_turn_after_lost_pre_invocation_keeps_prior_call_fallbacks(self) -> None:
+    """A continued turn whose first PreInvocation is lost keeps the prior turn's pending calls.
+
+    Turn 2's first PostInvocation arrives without its PreInvocation, before any
+    late step of Turn 1 flushes. Turn 1's late steps keep their latency and hook
+    links, and a partial drain does not mark the prior turn clean.
+    """
+    with self.subTest(case="late-steps-after-post"):
+      tx = self.root / "lost_pre_late.jsonl"
+      cid = "conv-lost-pre-late"
+      eids = self._run_prior_turn(cid, tx, ["T1 call0", "T1 call1"], self._CONT_STOP)
+      t2_post = self._t2_post(cid, tx, "T2 call0", lastUserInput="Q1")
+      t2_eid = next(str(r["event_id"]) for r in t2_post if r["event_type"] == "LLM_RESPONSE")
+      self.assertEqual(self._prior_turn_state(cid)[:2], (False, [0, 1]))
+      self._add_planner(tx, 1, "T1 call0")
+      self._add_planner(tx, 2, "T1 call1")
+      self._add_planner(tx, 3, "T2 call0", tools=True)
+      rows = self._fire("PreInvocation", cid, tx, now_ms=5_700, invocationNum=1, modelName="gemini-2.5-pro", executionId="exec-2")
+      self.assertEqual(self._planner_lats(rows), {1: (300, eids[0]), 2: (500, eids[1]), 3: (None, t2_eid)})
+      self.assertEqual(self._prior_turn_state(cid), (True, [], []))
+
+    with self.subTest(case="partial-drain-of-record-less-call"):
+      tx = self.root / "lost_pre_partial.jsonl"
+      cid = "conv-lost-pre-partial"
+      self._run_prior_turn(cid, tx, ["T1 call0", ""], self._CONT_STOP)
+      self._add_planner(tx, 1, "T1 call0")
+      t2_post = self._t2_post(cid, tx, lastUserInput="Q1")
+      t2_eid = next(str(r["event_id"]) for r in t2_post if r["event_type"] == "LLM_RESPONSE")
+      self.assertEqual(self._prior_turn_state(cid), (False, [1], [("inv-2", 0, None)]))
+      self._add_planner(tx, 2, "", tools=True)
+      self._add_planner(tx, 3, "Turn 2 reply")
+      self.assertEqual(self._planner_lats(self._t2_stop(cid, tx)), {2: (None, None), 3: (None, t2_eid)})
 
 
 if __name__ == "__main__":
