@@ -41,7 +41,7 @@ import stat
 import tempfile
 import time
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Mapping, TextIO
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -320,24 +320,40 @@ def _trusted_system_ancestors(env: Mapping[str, str] | None = None) -> set[Path]
     These are HOME/USERPROFILE themselves and their ancestors (for example a
     home directory that links to another volume, or ``/home`` when it is a
     link), the macOS ``/var``, ``/tmp``, and ``/etc`` links, and root-owned
-    symlinks on the way to the temp directory. Nothing below HOME is trusted,
-    so a symlinked ``~/.gemini``, ``~/.gemini/config``, or ``bqaa.json`` is
-    still refused. A directory is never trusted just because TMPDIR, TEMP, or
-    TMP points at or below it, so a user-created symlink stays refused wherever
-    those variables point.
+    symlinks on the way to the temp directory. A home value counts only when
+    it is absolute, and is used as given (on Windows, HOMEDRIVE plus HOMEPATH
+    counts too); a relative one, or one that starts with ``~``, adds nothing.
+    Nothing below HOME is trusted, so a symlinked ``~/.gemini``,
+    ``~/.gemini/config``, or ``bqaa.json`` is still refused. A directory is
+    never trusted just because TMPDIR, TEMP, or TMP points at or below it, so
+    a user-created symlink stays refused wherever those variables point.
     """
     trusted: set[Path] = set()
     active_env = env if env is not None else os.environ
+    home_candidates: list[str] = []
     for var in ("HOME", "USERPROFILE"):
         raw = (active_env.get(var) or "").strip()
         if raw:
-            try:
-                p = Path(os.path.abspath(_expand_user_path(raw, active_env)))
-                trusted.add(p)
-                for anc in p.parents:
-                    trusted.add(anc)
-            except OSError:
-                pass
+            home_candidates.append(raw)
+    homedrive = (active_env.get("HOMEDRIVE") or "").strip()
+    homepath = (active_env.get("HOMEPATH") or "").strip()
+    if os.name == "nt" and homedrive and homepath and homepath[:1] in ("/", "\\"):
+        home_candidates.append(homedrive + homepath)
+    for raw in home_candidates:
+        if _has_unexpanded_tilde(raw):
+            continue
+        raw_path = Path(raw)
+        if not raw_path.is_absolute():
+            continue
+        try:
+            p = Path(os.path.normpath(raw))
+            if not p.is_absolute():
+                continue
+            trusted.add(p)
+            for anc in p.parents:
+                trusted.add(anc)
+        except OSError:
+            pass
     trusted.update(_root_owned_temp_symlinks(active_env))
     if sys.platform == "darwin":
         for sys_dir in ("/var", "/tmp", "/etc"):
@@ -350,7 +366,11 @@ def _root_owned_temp_symlinks(env: Mapping[str, str]) -> set[Path]:
 
     These are OS-managed links such as a ``/tmp`` mount alias. Nothing is
     returned on Windows, or when running as root, where ownership cannot tell
-    an OS link apart from one the current user created.
+    an OS link apart from one the current user created. A relative TMPDIR,
+    TEMP, or TMP value (``./~tmp`` included) is never taken against the
+    current directory here, so it adds nothing. Such a value, in ``env`` or in
+    ``os.environ``, also keeps tempfile.gettempdir() from being called, as that
+    would take it against the current directory and write a probe file there.
     """
     found: set[Path] = set()
     geteuid = getattr(os, "geteuid", None)
@@ -362,17 +382,34 @@ def _root_owned_temp_symlinks(env: Mapping[str, str]) -> set[Path]:
     except OSError:
         return found
     candidates: list[str] = []
+    # tempfile.gettempdir() reads os.environ as given (unstripped) and takes a
+    # value that is not a full path, ~ included, against the current directory.
+    may_probe = True
     for var in ("TMPDIR", "TEMP", "TMP"):
         raw = (env.get(var) or "").strip()
         if raw:
+            if not os.path.isabs(raw):
+                may_probe = False
             candidates.append(raw)
-    try:
-        candidates.append(tempfile.gettempdir())
-    except OSError:
-        pass
+        amb = os.environ.get(var) or ""
+        if amb and not os.path.isabs(amb):
+            may_probe = False
+    if may_probe:
+        try:
+            sys_tmp = tempfile.gettempdir()
+        except OSError:
+            sys_tmp = ""
+        if sys_tmp and not _has_unexpanded_tilde(sys_tmp):
+            candidates.append(sys_tmp)
     for raw in candidates:
         try:
-            p = Path(os.path.abspath(_expand_user_path(raw, env)))
+            # Only a ~ value is expanded, so a relative one stays relative.
+            expanded = _expand_user_path(raw, env) if _has_unexpanded_tilde(raw) else raw
+            if _has_unexpanded_tilde(expanded):
+                continue
+            if not Path(expanded).is_absolute():
+                continue
+            p = Path(os.path.normpath(expanded))
         except (OSError, ValueError):
             continue
         for comp in (p, *p.parents):
@@ -398,25 +435,161 @@ def _has_parent_traversal_segment(raw_path: str) -> bool:
     return False
 
 
+def _has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
+    """Return True when ``path`` still begins with an unexpanded ``~`` prefix."""
+    return os.fspath(path).lstrip().startswith("~")
+
+
+def _dot_tilde_path(raw: str | os.PathLike[str]) -> str | None:
+    """Return ``raw`` taken against the current directory if it is ``./~name``.
+
+    pathlib drops a leading ``./`` (``.\\`` on Windows), which would turn
+    ``./~name`` into ``~name``, a path in a home directory. The rest is joined
+    to ``os.getcwd()`` as given, never normalized, so the system resolves a
+    ``..`` after a link or a missing directory, as it does in ``./name/../x``. A
+    path that cannot be taken against the current directory (it holds a NUL
+    byte, or ``os.getcwd()`` gives no full path, as when the current directory
+    is gone) is returned in its ``~`` form, which callers refuse as a ``~`` that
+    cannot be expanded. Any other path gives None.
+    """
+    if _has_unexpanded_tilde(raw):
+        return None
+    pure = PureWindowsPath if os.name == "nt" else PurePosixPath
+    shortened = os.fspath(pure(raw))
+    if not _has_unexpanded_tilde(shortened):
+        return None
+    if "\x00" not in os.fspath(raw):
+        try:
+            cwd = os.getcwd()
+        except (OSError, ValueError):
+            cwd = ""
+        if "\x00" not in cwd and pure(cwd).is_absolute():
+            # "./" keeps a first part such as "~:x" from reading as a drive.
+            return os.fspath(pure(cwd) / f"./{shortened}")
+    return shortened
+
+
+def _expand_tilde_user_fallback(
+    cleaned: str, env_map: Mapping[str, str], home_path: Path | None
+) -> str:
+    """Expand ``~user``; ``home_path`` is what ``~`` expands to, or None."""
+    sep_idx = -1
+    for idx, ch in enumerate(cleaned):
+        if ch in ("/", "\\"):
+            sep_idx = idx
+            break
+    if sep_idx == -1:
+        user_prefix = cleaned
+        rest = ""
+    else:
+        user_prefix = cleaned[:sep_idx]
+        rest = cleaned[sep_idx + 1 :]
+    target_user = user_prefix[1:]
+    if (
+        not target_user
+        or target_user != target_user.strip()
+        or not target_user.strip(" .")
+        or target_user.endswith(".")
+        or ":" in target_user
+    ):
+        return cleaned
+    user_dir: Path | None = None
+    if os.name == "nt":
+        # Windows has no lookup for another account's profile directory, so only
+        # the current user's name (USERNAME or USER) expands, to ~ itself.
+        names = {
+            (env_map.get(var) or "").strip().casefold() for var in ("USERNAME", "USER")
+        }
+        if target_user.casefold() in names - {""}:
+            user_dir = home_path
+    else:
+        try:
+            expanded_user = Path(user_prefix).expanduser()
+        except (RuntimeError, KeyError, OSError):
+            return cleaned
+        if not _has_unexpanded_tilde(expanded_user) and expanded_user.is_absolute():
+            user_dir = expanded_user
+    if user_dir is None:
+        return cleaned
+    suffix = rest.lstrip("/\\")
+    if not suffix:
+        return str(user_dir)
+    return str(user_dir / f"./{suffix}")
+
+
 def _expand_user_path(raw: str, env: Mapping[str, str] | None = None) -> str:
-    """Expand leading '~' against env HOME/USERPROFILE (matching config.py)."""
+    """Expand leading '~' via config.expand_home_path (with matching fallback).
+
+    A ``./~name`` path is taken against the current directory (see
+    _dot_tilde_path()), with or without config.py.
+    """
+    anchored = _dot_tilde_path(raw)
+    if anchored is not None:
+        return anchored
     active_env = env if env is not None else os.environ
-    if raw == "~" or raw.startswith("~/") or raw.startswith("~\\"):
-        home = (active_env.get("HOME") or active_env.get("USERPROFILE") or "").strip()
-        if home:
-            if raw == "~":
-                return home
-            return str(Path(home) / raw[2:].lstrip("/\\"))
-    try:
-        return os.path.expanduser(raw)
-    except (RuntimeError, OSError):
-        return raw
+    config_mod = _import_sibling("config")
+    expand_fn = (
+        getattr(config_mod, "expand_home_path", None) if config_mod is not None else None
+    )
+    if callable(expand_fn):
+        return str(expand_fn(raw, active_env))
+    cleaned = raw.strip()
+    if cleaned.startswith("~"):
+        home = (active_env.get("HOME") or "").strip() or (
+            active_env.get("USERPROFILE") or ""
+        ).strip()
+        if not home and os.name == "nt":
+            homedrive = (active_env.get("HOMEDRIVE") or "").strip()
+            homepath = (active_env.get("HOMEPATH") or "").strip()
+            if homedrive and homepath and homepath[:1] in ("/", "\\"):
+                home = homedrive + homepath
+        if (
+            not home
+            and os.name != "nt"
+            and active_env is os.environ
+            and "HOME" not in active_env
+        ):
+            # Only the live environment with HOME unset may use the passwd home.
+            try:
+                import pwd  # noqa: PLC0415
+
+                home = pwd.getpwuid(os.getuid()).pw_dir or ""
+            except (ImportError, KeyError, OSError, AttributeError, TypeError):
+                home = ""
+        home_path: Path | None = None
+        if home and "\x00" not in home:
+            candidate = Path(home)
+            if candidate.is_absolute():
+                home_path = candidate
+        if cleaned != "~" and not cleaned.startswith(("~/", "~\\")):
+            return _expand_tilde_user_fallback(cleaned, active_env, home_path)
+        if home_path is None:
+            return cleaned
+        if cleaned == "~":
+            return str(home_path)
+        suffix = cleaned[2:].lstrip("/\\")
+        if not suffix:
+            return str(home_path)
+        return str(home_path / f"./{suffix}")
+    return raw
+
+
+def _require_resolved_workspace_path(
+    workspace: Path, env: Mapping[str, str] | None = None
+) -> Path:
+    """Expand leading '~' on ``workspace`` and fail closed if unresolvable."""
+    expanded = _expand_user_path(str(workspace), env)
+    if _has_unexpanded_tilde(expanded):
+        raise ValueError(
+            f"Cannot resolve home directory for workspace: {expanded}"
+        )
+    return Path(os.path.abspath(expanded))
 
 
 def _normalize_safe_config_path(
     config_path: Path, *, env: Mapping[str, str] | None = None
 ) -> tuple[Path, Path, str]:
-    """Reject '..' traversal segments before normalizing ``config_path``."""
+    """Reject '..' traversal and unresolvable '~' before normalizing ``config_path``."""
     raw = str(config_path)
     if _has_parent_traversal_segment(raw):
         raise ValueError(
@@ -425,7 +598,17 @@ def _normalize_safe_config_path(
         )
     if not config_path.name or config_path.name in (".", ".."):
         raise ValueError(f"Invalid config file path: {config_path}")
-    abs_path = Path(os.path.abspath(_expand_user_path(raw, env)))
+    expanded = _expand_user_path(raw, env)
+    if _has_unexpanded_tilde(expanded):
+        raise ValueError(
+            f"Cannot resolve home directory for config path: {expanded}"
+        )
+    if _has_parent_traversal_segment(expanded):
+        raise ValueError(
+            f"Refusing config path with '..' traversal segment: {config_path} "
+            "(pass --config with a resolved non-symlink path)"
+        )
+    abs_path = Path(os.path.abspath(expanded))
     name = abs_path.name
     if not name or name in (".", ".."):
         raise ValueError(f"Invalid config file path: {config_path}")
@@ -736,6 +919,10 @@ def _same_workspace_path(
     key: str, workspace: Path, env: Mapping[str, str]
 ) -> bool:
     """Return True if project rule ``key`` names ``workspace`` itself."""
+    key_expanded = _expand_user_path(key, env)
+    ws_expanded = _expand_user_path(str(workspace), env)
+    if _has_unexpanded_tilde(key_expanded) or _has_unexpanded_tilde(ws_expanded):
+        return False
     config_mod = _import_sibling("config")
     normalize = (
         getattr(config_mod, "_normalize_path", None) if config_mod is not None else None
@@ -745,8 +932,10 @@ def _same_workspace_path(
             key_norm = str(normalize(key, env))
             ws_norm = str(normalize(str(workspace), env))
         else:
-            key_norm = os.path.normpath(os.path.abspath(_expand_user_path(key, env)))
-            ws_norm = os.path.normpath(os.path.abspath(str(workspace)))
+            key_norm = os.path.normpath(os.path.abspath(key_expanded))
+            ws_norm = os.path.normpath(os.path.abspath(ws_expanded))
+        if _has_unexpanded_tilde(key_norm) or _has_unexpanded_tilde(ws_norm):
+            return False
         if os.path.normcase(key_norm) == os.path.normcase(ws_norm):
             return True
         return os.path.normcase(os.path.realpath(key_norm)) == os.path.normcase(
@@ -1168,9 +1357,12 @@ def write_init_config(
     value is not None. The serialized file must stay within the 1 MiB cap.
     Returns ``(scope, updated_entry, full_config_dict)``.
     """
-    abs_path, abs_parent, name = _normalize_safe_config_path(config_path, env=env)
+    active_env = env if env is not None else os.environ
+    abs_path, abs_parent, name = _normalize_safe_config_path(config_path, env=active_env)
+    if not is_global:
+        workspace = _require_resolved_workspace_path(workspace, env=active_env)
 
-    _ensure_parent_dir_nofollow(abs_parent, env=env)
+    _ensure_parent_dir_nofollow(abs_parent, env=active_env)
 
     o_binary = getattr(os, "O_BINARY", 0)
     o_cloexec = getattr(os, "O_CLOEXEC", 0)
@@ -1594,10 +1786,18 @@ def _run_doctor_checks(
             _record("spool_permissions", d_ok, f"{dest_dir}: {d_msg}")
         state_dir_raw = str(getattr(cfg, "state_dir", "") or "").strip()
         if state_dir_raw:
-            st_ok, st_msg = spool_mod.check_dir_security(
-                Path(_expand_user_path(state_dir_raw, env))
-            )
-            _record("state_permissions", st_ok, f"{state_dir_raw}: {st_msg}")
+            state_dir_expanded = _expand_user_path(state_dir_raw, env)
+            if _has_unexpanded_tilde(state_dir_expanded):
+                _record(
+                    "state_permissions",
+                    False,
+                    f"{state_dir_raw}: cannot resolve home directory",
+                )
+            else:
+                st_ok, st_msg = spool_mod.check_dir_security(
+                    Path(state_dir_expanded)
+                )
+                _record("state_permissions", st_ok, f"{state_dir_raw}: {st_msg}")
 
     live_result: dict[str, Any] | None = None
     if live:
@@ -2416,6 +2616,8 @@ def run_init_wizard(
     # Resolve leading '~' against active_env and validate traversal segments
     # once so read, resolve_config, write, and output all agree on the same path.
     resolved_config_path, _, _ = _normalize_safe_config_path(config_path, env=active_env)
+    if not is_global:
+        workspace = _require_resolved_workspace_path(workspace, env=active_env)
 
     # Validate existing config file safely before prompting or writing (fails
     # closed on symlinks/junctions, non-regular files, >1 MiB files, corrupt

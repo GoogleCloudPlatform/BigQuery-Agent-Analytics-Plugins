@@ -37,7 +37,7 @@ import stat
 import subprocess
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -877,17 +877,158 @@ def classify_insert_response(response: HttpResponse, row_count: int) -> InsertOu
     return InsertOutcome(kind="retry", message=message, status_code=status)
 
 
+def _has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
+    return os.fspath(path).lstrip().startswith("~")
+
+
+def _dot_tilde_path(raw: str | os.PathLike[str]) -> str | None:
+    """`raw` taken against the current directory if it is ./~name, else None.
+
+    pathlib drops a leading ./ (.\\ on Windows), which would turn ./~name into
+    ~name, a path in a home directory. The rest is joined to os.getcwd() as
+    given, never normalized, so the system resolves a ".." after a link or a
+    missing directory, as it does in ./name/../x. A path that cannot be taken
+    against the current directory (it holds a NUL byte, or os.getcwd() gives no
+    full path, as when the current directory is gone) is returned in its ~ form,
+    which callers refuse as a `~` that cannot be expanded.
+    """
+    if _has_unexpanded_tilde(raw):
+        return None
+    pure = PureWindowsPath if os.name == "nt" else PurePosixPath
+    shortened = os.fspath(pure(raw))
+    if not _has_unexpanded_tilde(shortened):
+        return None
+    if "\x00" not in os.fspath(raw):
+        try:
+            cwd = os.getcwd()
+        except (OSError, ValueError):
+            cwd = ""
+        if "\x00" not in cwd and pure(cwd).is_absolute():
+            # "./" keeps a first part such as "~:x" from reading as a drive.
+            return os.fspath(pure(cwd) / f"./{shortened}")
+    return shortened
+
+
+def _expand_tilde_user_fallback(
+    cleaned: str, env: Mapping[str, str], home_path: Path | None
+) -> Path:
+    """Expands `~user`; `home_path` is what `~` expands to, or None."""
+    sep_idx = -1
+    for idx, ch in enumerate(cleaned):
+        if ch in ("/", "\\"):
+            sep_idx = idx
+            break
+    if sep_idx == -1:
+        user_prefix = cleaned
+        rest = ""
+    else:
+        user_prefix = cleaned[:sep_idx]
+        rest = cleaned[sep_idx + 1 :]
+    target_user = user_prefix[1:]
+    if (
+        not target_user
+        or target_user != target_user.strip()
+        or not target_user.strip(" .")
+        or target_user.endswith(".")
+        or ":" in target_user
+    ):
+        return Path(cleaned)
+
+    user_dir: Path | None = None
+    if os.name == "nt":
+        # Windows has no lookup for another account's profile directory, so only
+        # the current user's name (USERNAME or USER) expands, to ~ itself.
+        names = {(env.get(var) or "").strip().casefold() for var in ("USERNAME", "USER")}
+        if target_user.casefold() in names - {""}:
+            user_dir = home_path
+    else:
+        try:
+            expanded_user = Path(user_prefix).expanduser()
+        except (RuntimeError, KeyError, OSError):
+            return Path(cleaned)
+        if not _has_unexpanded_tilde(expanded_user) and expanded_user.is_absolute():
+            user_dir = expanded_user
+
+    if user_dir is None:
+        return Path(cleaned)
+    suffix = rest.lstrip("/\\")
+    return user_dir / f"./{suffix}" if suffix else user_dir
+
+
+def _expand_path_with_env(raw: str, env: Mapping[str, str]) -> Path:
+    """Expands `~` as config.expand_home_path() does, with or without config.py.
+
+    A ./~name path is taken against the current directory (_dot_tilde_path()).
+    """
+    anchored = _dot_tilde_path(raw)
+    if anchored is not None:
+        return Path(anchored)
+    pkg = __package__
+    config_mod = None
+    try:
+        config_mod = importlib.import_module(f"{pkg}.config" if pkg else "config")
+    except Exception:
+        config_mod = None
+    expand_fn = (
+        (
+            getattr(config_mod, "expand_home_path", None)
+            or getattr(config_mod, "_expand_path", None)
+        )
+        if config_mod is not None
+        else None
+    )
+    if callable(expand_fn):
+        return Path(expand_fn(raw, env))
+    cleaned = raw.strip()
+    home = (env.get("HOME") or "").strip() or (env.get("USERPROFILE") or "").strip()
+    if not home and os.name == "nt":
+        homedrive = (env.get("HOMEDRIVE") or "").strip()
+        homepath = (env.get("HOMEPATH") or "").strip()
+        if homedrive and homepath and homepath[:1] in ("/", "\\"):
+            home = homedrive + homepath
+    if not home and os.name != "nt" and env is os.environ and "HOME" not in env:
+        # Only the live environment with HOME unset may use the passwd home.
+        try:
+            import pwd  # noqa: PLC0415
+
+            home = pwd.getpwuid(os.getuid()).pw_dir or ""
+        except (ImportError, KeyError, OSError, AttributeError, TypeError):
+            home = ""
+    home_path: Path | None = None
+    if home and "\x00" not in home:
+        cand_home = Path(home)
+        if cand_home.is_absolute():
+            home_path = cand_home
+    if cleaned == "~":
+        return home_path if home_path is not None else Path(cleaned)
+    if cleaned.startswith("~/") or cleaned.startswith("~\\"):
+        if home_path is None:
+            return Path(cleaned)
+        suffix = cleaned[2:].lstrip("/\\")
+        return home_path / f"./{suffix}" if suffix else home_path
+    if cleaned.startswith("~"):
+        return _expand_tilde_user_fallback(cleaned, env, home_path)
+    return Path(raw)
+
+
 def _find_adc_path(env: Mapping[str, str]) -> Path | None:
     explicit = env.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
     if explicit:
-        p = Path(explicit).expanduser()
+        p = _expand_path_with_env(explicit, env)
+        if _has_unexpanded_tilde(p):
+            return None
         return p if p.is_file() else None
     appdata = env.get("APPDATA", "").strip()
     candidates: list[Path] = []
     if appdata:
-        candidates.append(Path(appdata) / "gcloud" / "application_default_credentials.json")
-    home = env.get("HOME") or str(Path.home())
-    candidates.append(Path(home) / ".config" / "gcloud" / "application_default_credentials.json")
+        appdata_path = _expand_path_with_env(appdata, env)
+        if not _has_unexpanded_tilde(appdata_path):
+            candidates.append(
+                appdata_path / "gcloud" / "application_default_credentials.json"
+            )
+    home_dir = _expand_path_with_env("~", env)
+    if not _has_unexpanded_tilde(home_dir):
+        candidates.append(home_dir / ".config" / "gcloud" / "application_default_credentials.json")
     for cand in candidates:
         if cand.is_file():
             return cand

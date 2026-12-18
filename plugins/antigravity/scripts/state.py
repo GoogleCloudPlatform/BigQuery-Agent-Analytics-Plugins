@@ -23,7 +23,7 @@ import hashlib
 import importlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import stat
 import time
@@ -121,9 +121,167 @@ def _check_private_dir_stat(info: os.stat_result, path: Path) -> None:
     )
 
 
-def ensure_private_dir(path: str | os.PathLike[str]) -> Path:
+def _has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
+  return os.fspath(path).lstrip().startswith("~")
+
+
+def _dot_tilde_path(raw: str | os.PathLike[str]) -> str | None:
+  """``raw`` taken against the current directory if it is ``./~name``, else None.
+
+  pathlib drops a leading ``./`` (``.\\`` on Windows), which would turn
+  ``./~name`` into ``~name``, a path in a home directory. The rest is joined to
+  ``os.getcwd()`` as given, never normalized, so the system resolves a ``..``
+  after a link or a missing directory, as it does in ``./name/../x``. A path
+  that cannot be taken against the current directory (it holds a NUL byte, or
+  ``os.getcwd()`` gives no full path, as when the current directory is gone) is
+  returned in its ``~`` form, which callers refuse as a ``~`` that cannot be
+  expanded.
+  """
+  if _has_unexpanded_tilde(raw):
+    return None
+  pure = PureWindowsPath if os.name == "nt" else PurePosixPath
+  shortened = os.fspath(pure(raw))
+  if not _has_unexpanded_tilde(shortened):
+    return None
+  if "\x00" not in os.fspath(raw):
+    try:
+      cwd = os.getcwd()
+    except (OSError, ValueError):
+      cwd = ""
+    if "\x00" not in cwd and pure(cwd).is_absolute():
+      # "./" keeps a first part such as "~:x" from reading as a drive.
+      return os.fspath(pure(cwd) / f"./{shortened}")
+  return shortened
+
+
+def _expand_tilde_user_fallback(
+    cleaned: str, env: Mapping[str, str], home_path: Path | None
+) -> Path:
+  """Expands ``~user``; ``home_path`` is what ``~`` expands to, or None."""
+  sep_idx = -1
+  for idx, ch in enumerate(cleaned):
+    if ch in ("/", "\\"):
+      sep_idx = idx
+      break
+  if sep_idx == -1:
+    user_prefix = cleaned
+    rest = ""
+  else:
+    user_prefix = cleaned[:sep_idx]
+    rest = cleaned[sep_idx + 1 :]
+  target_user = user_prefix[1:]
+  if (
+      not target_user
+      or target_user != target_user.strip()
+      or not target_user.strip(" .")
+      or target_user.endswith(".")
+      or ":" in target_user
+  ):
+    return Path(cleaned)
+
+  user_dir: Path | None = None
+  if os.name == "nt":
+    # Windows has no lookup for another account's profile directory, so only
+    # the current user's name (USERNAME or USER) expands, to ~ itself.
+    names = {(env.get(var) or "").strip().casefold() for var in ("USERNAME", "USER")}
+    if target_user.casefold() in names - {""}:
+      user_dir = home_path
+  else:
+    try:
+      expanded_user = Path(user_prefix).expanduser()
+    except (RuntimeError, KeyError, OSError):
+      return Path(cleaned)
+    if not _has_unexpanded_tilde(expanded_user) and expanded_user.is_absolute():
+      user_dir = expanded_user
+
+  if user_dir is None:
+    return Path(cleaned)
+  suffix = rest.lstrip("/\\")
+  if not suffix:
+    return user_dir
+  return user_dir / f"./{suffix}"
+
+
+def _expand_home_path(
+    raw: str, env: Mapping[str, str] | None = None
+) -> Path:
+  """Expands ``~`` / ``~/`` / ``~\\`` identically to ``config.expand_home_path``.
+
+  A ``./~name`` path is taken against the current directory (see
+  _dot_tilde_path()), with or without config.py.
+  """
+  anchored = _dot_tilde_path(raw)
+  if anchored is not None:
+    return Path(anchored)
+  try:
+    config_mod = importlib.import_module(f"{_pkg}.config" if _pkg else "config")
+  except Exception:
+    config_mod = None
+  expand_fn = (
+      (
+          getattr(config_mod, "expand_home_path", None)
+          or getattr(config_mod, "_expand_path", None)
+      )
+      if config_mod is not None
+      else None
+  )
+  if callable(expand_fn):
+    return Path(expand_fn(raw, env))
+  active_env = os.environ if env is None else env
+  cleaned = raw.strip()
+  if cleaned.startswith("~"):
+    home = (active_env.get("HOME") or "").strip() or (
+        active_env.get("USERPROFILE") or ""
+    ).strip()
+    if not home and os.name == "nt":
+      homedrive = (active_env.get("HOMEDRIVE") or "").strip()
+      homepath = (active_env.get("HOMEPATH") or "").strip()
+      if homedrive and homepath and homepath[:1] in ("/", "\\"):
+        home = homedrive + homepath
+    if (
+        not home
+        and os.name != "nt"
+        and active_env is os.environ
+        and "HOME" not in active_env
+    ):
+      # Only the live environment with HOME unset may use the passwd home.
+      try:
+        import pwd  # noqa: PLC0415
+
+        home = pwd.getpwuid(os.getuid()).pw_dir or ""
+      except (ImportError, KeyError, OSError, AttributeError, TypeError):
+        home = ""
+    home_path: Path | None = None
+    if home and "\x00" not in home:
+      candidate_home = Path(home)
+      if candidate_home.is_absolute():
+        home_path = candidate_home
+    if cleaned != "~" and not cleaned.startswith(("~/", "~\\")):
+      return _expand_tilde_user_fallback(cleaned, active_env, home_path)
+    if home_path is None:
+      return Path(cleaned)
+    if cleaned == "~":
+      return home_path
+    suffix = cleaned[2:].lstrip("/\\")
+    return home_path / f"./{suffix}" if suffix else home_path
+  return Path(raw)
+
+
+def ensure_private_dir(
+    path: str | os.PathLike[str],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path:
   """Creates or validates an owner-only (0o700) non-symlink directory."""
-  directory = Path(path).expanduser()
+  directory = (
+      path
+      if isinstance(path, Path) and not _has_unexpanded_tilde(path)
+      else _expand_home_path(os.fspath(path), env=env)
+  )
+  if _has_unexpanded_tilde(directory):
+    raise PermissionError(
+        f"Refusing state dir {directory}: unresolved home directory"
+    )
   missing: list[Path] = []
   cur = directory
   while not os.path.lexists(cur):
@@ -884,15 +1042,45 @@ def _sanitize_prior_tx_meta(raw: Any) -> list[str]:
   return out[-_MAX_PRIOR_TX_META:]
 
 
-def _canonical_root_hash(raw: Any) -> str:
+def _normalize_unexpanded_tilde_literal(raw: str) -> str:
+  """Canonicalizes an unexpanded tilde path using POSIX separators across OSes."""
+  text = raw.strip()
+  if not text.startswith("~"):
+    return text
+  sep_idx = -1
+  for idx, ch in enumerate(text):
+    if ch in ("/", "\\"):
+      sep_idx = idx
+      break
+  if sep_idx == -1:
+    return text
+  prefix = text[:sep_idx]
+  rest = text[sep_idx:]
+  parts = [
+      seg for seg in rest.replace("\\", "/").split("/") if seg and seg != "."
+  ]
+  return f"{prefix}/{'/'.join(parts)}" if parts else prefix
+
+
+def _canonical_root_hash(
+    raw: Any, env: Mapping[str, str] | None = None
+) -> str:
   if not isinstance(raw, str):
     return ""
   cleaned = raw.strip()
   if not cleaned:
     return ""
-  expanded = os.path.expanduser(cleaned)
-  if "\x00" in expanded:
-    return path_hash(expanded)
+  # Hash NUL roots before any Path conversion: Windows pathlib renders "/" as a
+  # backslash, and POSIX ~user lookups raise ValueError on NUL bytes.
+  if "\x00" in cleaned:
+    return path_hash(_normalize_unexpanded_tilde_literal(cleaned))
+  expanded = str(_expand_home_path(cleaned, env=env))
+  if _has_unexpanded_tilde(expanded):
+    if not cleaned.startswith("~"):
+      # A ./~ root that cannot be taken against the current directory hashes
+      # as given, as ./sub would, never as the home-relative ~ path.
+      return path_hash(cleaned)
+    return path_hash(_normalize_unexpanded_tilde_literal(expanded))
   try:
     abs_p = os.path.normpath(os.path.abspath(expanded))
     if os.path.islink(abs_p):
@@ -906,7 +1094,8 @@ def _canonical_root_hash(raw: Any) -> str:
     real_p = os.path.normpath(os.path.realpath(abs_p))
     return path_hash(real_p)
   except (OSError, ValueError):
-    return path_hash(expanded)
+    # Non-tilde roots hash verbatim so the result is host-independent.
+    return path_hash(expanded if cleaned.startswith("~") else cleaned)
 
 
 def _sanitize_completed_turn_calls(raw: Any) -> list[dict[str, Any]]:
@@ -1098,6 +1287,7 @@ def _read_replay_file(
     conversation_id: str,
     *,
     privacy_mode: str | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
   merged = _default_state(conversation_id)
   try:
@@ -1214,7 +1404,7 @@ def _read_replay_file(
     merged["last_assistant_text"] = reply_text
     _re_redact_loaded_reply_text(merged, is_legacy=False)
   elif privacy_mode == "metadata_only":
-    _drop_text_for_privacy_mode(merged, privacy_mode)
+    _drop_text_for_privacy_mode(merged, privacy_mode, env=env)
   last_model = parsed.get("last_model")
   if isinstance(last_model, str) and last_model:
     merged["last_model"] = last_model[:128]
@@ -1336,14 +1526,16 @@ def _read_replay_file(
       stripped_ws_root = replay_ws_root.strip()
       merged["workspace_root"] = stripped_ws_root[:1024]
       if not merged["workspace_root_hash"]:
-        merged["workspace_root_hash"] = _canonical_root_hash(stripped_ws_root)
+        merged["workspace_root_hash"] = _canonical_root_hash(
+            stripped_ws_root, env=env
+        )
     replay_eff_ws = parsed.get("effective_workspace_root")
     if isinstance(replay_eff_ws, str) and replay_eff_ws.strip():
       stripped_eff_ws = replay_eff_ws.strip()
       merged["effective_workspace_root"] = stripped_eff_ws[:1024]
       if not merged["effective_workspace_root_hash"]:
         merged["effective_workspace_root_hash"] = _canonical_root_hash(
-            stripped_eff_ws
+            stripped_eff_ws, env=env
         )
     replay_cfg_path = parsed.get("config_path")
     if isinstance(replay_cfg_path, str) and replay_cfg_path.strip():
@@ -1390,7 +1582,7 @@ def _read_replay_file(
       privacy_mode=effective_replay_pm,
   )
   if effective_replay_pm == "metadata_only":
-    _drop_text_for_privacy_mode(merged, "metadata_only")
+    _drop_text_for_privacy_mode(merged, "metadata_only", env=env)
   emitted = parsed.get("emitted_steps")
   if isinstance(emitted, list):
     merged["emitted_steps"] = [
@@ -1461,19 +1653,20 @@ def _read_state_file(
     *,
     privacy_mode: str | None = None,
     replay_path: Path | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
   try:
     parsed = _read_json_nofollow(path, raise_on_io_error=True)
   except FileNotFoundError:
     if replay_path is not None:
       return _read_replay_file(
-          replay_path, conversation_id, privacy_mode=privacy_mode
+          replay_path, conversation_id, privacy_mode=privacy_mode, env=env
       )
     return _default_state(conversation_id)
   if parsed is None:
     if replay_path is not None:
       return _read_replay_file(
-          replay_path, conversation_id, privacy_mode=privacy_mode
+          replay_path, conversation_id, privacy_mode=privacy_mode, env=env
       )
     return _default_state(conversation_id)
   merged = _default_state(conversation_id)
@@ -1685,7 +1878,7 @@ def _read_state_file(
       merged.get("stop_retry_destinations")
   )
   if effective_load_pm == "metadata_only":
-    _drop_text_for_privacy_mode(merged, "metadata_only")
+    _drop_text_for_privacy_mode(merged, "metadata_only", env=env)
   else:
     # Re-redact idempotently on every load (bounded <= 32 KiB) so even a
     # downgrade/upgrade cycle (v2 -> 0.1.0 -> v2) cannot leave raw secrets.
@@ -1753,7 +1946,10 @@ def remember_reply_text(
 
 
 def _drop_text_for_privacy_mode(
-    state: dict[str, Any], privacy_mode: str | None
+    state: dict[str, Any],
+    privacy_mode: str | None,
+    *,
+    env: Mapping[str, str] | None = None,
 ) -> None:
   # metadata_only keeps only byte counts and opaque hashes — never plaintext
   # reply text or filesystem paths on disk.
@@ -1767,8 +1963,22 @@ def _drop_text_for_privacy_mode(
     ):
       raw_val = state.get(path_key)
       if isinstance(raw_val, str) and raw_val.strip():
-        if not _is_hex_hash(state.get(hash_key)):
-          state[hash_key] = path_hash(raw_val.strip())
+        cleaned_val = raw_val.strip()
+        if path_key in ("workspace_root", "effective_workspace_root"):
+          # NUL roots are never expanded, matching _canonical_root_hash.
+          exp_val = (
+              cleaned_val
+              if "\x00" in cleaned_val
+              else str(_expand_home_path(cleaned_val, env=env))
+          )
+          if _has_unexpanded_tilde(exp_val):
+            state["_unexpanded_tilde_root_scrubbed"] = True
+          if not _is_hex_hash(state.get(hash_key)):
+            canon_h = _canonical_root_hash(cleaned_val, env=env)
+            if canon_h:
+              state[hash_key] = canon_h
+        elif not _is_hex_hash(state.get(hash_key)):
+          state[hash_key] = path_hash(cleaned_val)
       state[path_key] = ""
     state["config_path"] = ""
     state["transcript_prefix_digest"] = ""
@@ -1940,6 +2150,7 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
     ]
 
   state.pop("_active_cursor_reset", None)
+  state.pop("_unexpanded_tilde_root_scrubbed", None)
   save_privacy_mode = _sanitize_privacy_mode(state.get("privacy_mode"))
   if save_privacy_mode == "metadata_only":
     state["transcript_prefix_digest"] = ""
@@ -2012,9 +2223,11 @@ def _acquire_flock_bounded(lock_fd: int, timeout_s: float = 0.1) -> bool:
 def snapshot_raw_state_file(
     state_dir: str | os.PathLike[str],
     conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
 ) -> bytes | None:
   """Returns the exact raw bytes of ``conv-<digest>.json`` or ``None`` if absent."""
-  directory = ensure_private_dir(state_dir)
+  directory = ensure_private_dir(state_dir, env=env)
   digest = _conv_digest(conversation_id or "default")
   state_path = directory / f"conv-{digest}.json"
   flags = (
@@ -2045,9 +2258,11 @@ def snapshot_raw_state_file(
 def unlink_replay_if_present(
     state_dir: str | os.PathLike[str],
     conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
 ) -> None:
   """Removes ``replay-<digest>.json`` after durable enqueue completes."""
-  directory = ensure_private_dir(state_dir)
+  directory = ensure_private_dir(state_dir, env=env)
   digest = _conv_digest(conversation_id or "default")
   replay_path = directory / f"replay-{digest}.json"
   if os.path.lexists(replay_path) and not os.path.islink(replay_path):
@@ -2064,9 +2279,10 @@ def commit_locked_state(
     *,
     privacy_mode: str | None = None,
     unlink_replay: bool = True,
+    env: Mapping[str, str] | None = None,
 ) -> bytes | None:
   """Persists ``state`` atomically while the caller holds the conversation lock."""
-  directory = ensure_private_dir(state_dir)
+  directory = ensure_private_dir(state_dir, env=env)
   digest = _conv_digest(conversation_id or "default")
   state_path = directory / f"conv-{digest}.json"
   normalized_pm = _sanitize_privacy_mode(privacy_mode)
@@ -2083,10 +2299,10 @@ def commit_locked_state(
   )
   if save_pm == "metadata_only":
     state["privacy_mode"] = "metadata_only"
-  _drop_text_for_privacy_mode(state, save_pm)
+  _drop_text_for_privacy_mode(state, save_pm, env=env)
   written = _write_state_atomic(state_path, state)
   if unlink_replay:
-    unlink_replay_if_present(state_dir, conversation_id)
+    unlink_replay_if_present(state_dir, conversation_id, env=env)
   return written
 
 
@@ -2094,6 +2310,7 @@ def _sanitize_rollback_bytes(
     raw_bytes: bytes | None,
     *,
     privacy_mode: str | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> bytes | None:
   """Sanitizes rollback snapshot bytes under the active ``privacy_mode``."""
   if raw_bytes is None:
@@ -2117,7 +2334,12 @@ def _sanitize_rollback_bytes(
             raw_text.encode("utf-8", errors="replace")
         )
     parsed["privacy_mode"] = "metadata_only"
-    _drop_text_for_privacy_mode(parsed, privacy_mode)
+    _drop_text_for_privacy_mode(parsed, privacy_mode, env=env)
+    for transient_key in (
+        "_active_cursor_reset",
+        "_unexpanded_tilde_root_scrubbed",
+    ):
+      parsed.pop(transient_key, None)
     return (
         json.dumps(parsed, ensure_ascii=False, separators=(",", ":")) + "\n"
     ).encode("utf-8")
@@ -2152,16 +2374,17 @@ def rollback_locked_state(
     expected_bytes: bytes,
     previous_raw_bytes: bytes | None,
     privacy_mode: str | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> bool:
   """Restores ``previous_raw_bytes`` iff ``conv-<digest>.json`` still matches ``expected_bytes``."""
-  directory = ensure_private_dir(state_dir)
+  directory = ensure_private_dir(state_dir, env=env)
   digest = _conv_digest(conversation_id or "default")
   state_path = directory / f"conv-{digest}.json"
-  current_bytes = snapshot_raw_state_file(state_dir, conversation_id)
+  current_bytes = snapshot_raw_state_file(state_dir, conversation_id, env=env)
   if current_bytes != expected_bytes:
     return False
   restored_bytes = _sanitize_rollback_bytes(
-      previous_raw_bytes, privacy_mode=privacy_mode
+      previous_raw_bytes, privacy_mode=privacy_mode, env=env
   )
   if restored_bytes is None:
     try:
@@ -2227,11 +2450,16 @@ def _unlink_regular_matching_inode(
     return False
 
 
-def _normalized_spool_dir_for_outbox(cfg: Any) -> str:
+def _normalized_spool_dir_for_outbox(
+    cfg: Any, *, env: Mapping[str, str] | None = None
+) -> str:
   raw = str(getattr(cfg, "spool_dir", "") or "").strip()
   if not raw or "\x00" in raw:
     return ""
-  return os.path.abspath(os.path.expanduser(raw))
+  expanded = str(_expand_home_path(raw, env=env))
+  if _has_unexpanded_tilde(expanded):
+    return ""
+  return os.path.abspath(expanded)
 
 
 def _parse_optional_retention_days(val: Any) -> int | None:
@@ -2255,6 +2483,7 @@ def _serialize_outbox_envelope(
     created_at: float,
     cfg: Any,
     rows: Sequence[Mapping[str, Any]],
+    env: Mapping[str, str] | None = None,
 ) -> bytes:
   dest_meta: dict[str, Any] = {
       "project": str(getattr(cfg, "gcp_project", "") or ""),
@@ -2274,7 +2503,7 @@ def _serialize_outbox_envelope(
       "created_at": created_at,
       "privacy_mode": str(getattr(cfg, "privacy_mode", "full") or "full"),
       "dry_run": bool(getattr(cfg, "dry_run", False)),
-      "spool_dir": _normalized_spool_dir_for_outbox(cfg),
+      "spool_dir": _normalized_spool_dir_for_outbox(cfg, env=env),
       "destination": dest_meta,
       "rows": [dict(r) for r in rows],
   }
@@ -2365,6 +2594,7 @@ def stage_inflight_outbox(
     *,
     cfg: Any,
     max_bytes: int = _MAX_OUTBOX_BYTES,
+    env: Mapping[str, str] | None = None,
 ) -> OutboxHandle:
   """Persists a durable 0o600 in-flight outbox batch before releasing conv_lock.
 
@@ -2375,7 +2605,7 @@ def stage_inflight_outbox(
   files so every staged file stays within the drain read cap; raises
   ``_OversizedStateFileError`` if a single row exceeds ``max_bytes``.
   """
-  directory = ensure_private_dir(state_dir)
+  directory = ensure_private_dir(state_dir, env=env)
   digest = _conv_digest(conversation_id or "default")
   now_wall = time.time()
   base_ms = int(now_wall * 1000)
@@ -2386,6 +2616,7 @@ def stage_inflight_outbox(
       created_at=now_wall,
       cfg=cfg,
       rows=rows,
+      env=env,
   )
   if len(full_payload) <= max_bytes:
     return _stage_single_inflight_outbox(
@@ -2407,6 +2638,7 @@ def stage_inflight_outbox(
           created_at=now_wall,
           cfg=cfg,
           rows=[],
+          env=env,
       )
   )
   cur_est = base_overhead
@@ -2424,6 +2656,7 @@ def stage_inflight_outbox(
           created_at=now_wall,
           cfg=cfg,
           rows=[row],
+          env=env,
       )
       if len(single_payload) > max_bytes:
         raise _OversizedStateFileError(
@@ -2437,6 +2670,7 @@ def stage_inflight_outbox(
           created_at=now_wall,
           cfg=cfg,
           rows=cur_rows,
+          env=env,
       )
       if len(cpayload) > max_bytes:
         raise _OversizedStateFileError(
@@ -2455,6 +2689,7 @@ def stage_inflight_outbox(
         created_at=now_wall,
         cfg=cfg,
         rows=cur_rows,
+        env=env,
     )
     if len(cpayload) > max_bytes:
       raise _OversizedStateFileError(
@@ -2580,21 +2815,37 @@ def sanitize_outbox_rows_for_privacy(
 
 
 def _resolve_validated_outbox_spool_dir(
-    cfg: Any, env: Mapping[str, Any], spool_mod: Any | None = None
+    cfg: Any,
+    env: Mapping[str, Any],
+    spool_mod: Any | None = None,
+    *,
+    proc_env: Mapping[str, str] | None = None,
 ) -> str:
   raw_stored = env.get("spool_dir")
   stored = str(raw_stored or "").strip() if raw_stored is not None else ""
   if not stored:
-    return str(getattr(cfg, "spool_dir", "") or "")
+    raw_cfg_spool = str(getattr(cfg, "spool_dir", "") or "").strip()
+    if not raw_cfg_spool:
+      return ""
+    exp_cfg_spool = str(_expand_home_path(raw_cfg_spool, env=proc_env))
+    if _has_unexpanded_tilde(exp_cfg_spool):
+      raise PermissionError(
+          f"Cannot resolve home directory for outbox spool_dir: {exp_cfg_spool}"
+      )
+    return exp_cfg_spool
   if "\x00" in stored:
     raise _PermanentOutboxSpoolError(
         "Refusing outbox spool_dir containing NUL byte"
     )
-  expanded = os.path.expanduser(stored)
+  expanded = str(_expand_home_path(stored, env=proc_env))
+  if _has_unexpanded_tilde(expanded):
+    raise PermissionError(
+        f"Cannot resolve home directory for outbox spool_dir: {expanded}"
+    )
   mod = spool_mod
   if mod is None:
     mod = importlib.import_module(f"{_pkg}.spool" if _pkg else "spool")
-  cfg_spool = _normalized_spool_dir_for_outbox(cfg)
+  cfg_spool = _normalized_spool_dir_for_outbox(cfg, env=proc_env)
   if not os.path.isabs(expanded):
     # Legacy outbox files written before config.py absolutized spool_dir can
     # carry a relative spool_dir (e.g. "spool" or "./spool"). Recover them
@@ -2602,7 +2853,15 @@ def _resolve_validated_outbox_spool_dir(
     # Validation failures on the caller's own cfg.spool_dir raise PermissionError
     # (not _PermanentOutboxSpoolError) so fixing permissions recovers the rows.
     if not cfg_spool:
-      return str(getattr(cfg, "spool_dir", "") or "")
+      raw_cfg_spool = str(getattr(cfg, "spool_dir", "") or "").strip()
+      if not raw_cfg_spool:
+        return ""
+      exp_cfg_spool = str(_expand_home_path(raw_cfg_spool, env=proc_env))
+      if _has_unexpanded_tilde(exp_cfg_spool):
+        raise PermissionError(
+            f"Cannot resolve home directory for outbox spool_dir: {exp_cfg_spool}"
+        )
+      return exp_cfg_spool
     cfg_target = Path(cfg_spool)
     if os.path.islink(cfg_target):
       raise PermissionError(f"Refusing symlink outbox spool_dir: {cfg_target}")
@@ -2734,12 +2993,16 @@ def _resolve_validated_outbox_spool_dir(
 
 
 def _build_outbox_target_cfg(
-    cfg: Any, env: Mapping[str, Any], *, spool_mod: Any | None = None
+    cfg: Any,
+    env: Mapping[str, Any],
+    *,
+    spool_mod: Any | None = None,
+    proc_env: Mapping[str, str] | None = None,
 ) -> Any:
   dest = env.get("destination")
   dest_map = dest if isinstance(dest, Mapping) else {}
   validated_spool_dir = _resolve_validated_outbox_spool_dir(
-      cfg, env, spool_mod=spool_mod
+      cfg, env, spool_mod=spool_mod, proc_env=proc_env
   )
   target_kwargs: dict[str, Any] = {
       "gcp_project": str(
@@ -2811,14 +3074,24 @@ def _outbox_target_is_cfg_destination(
   )
 
 
-def _outbox_matches_cfg_destination(cfg: Any, env: Mapping[str, Any]) -> bool:
+def _outbox_matches_cfg_destination(
+    cfg: Any,
+    env: Mapping[str, Any],
+    *,
+    proc_env: Mapping[str, str] | None = None,
+) -> bool:
   if bool(env.get("dry_run", False)) != bool(getattr(cfg, "dry_run", False)):
     return False
   stored_spool = str(env.get("spool_dir") or "").strip()
-  cfg_spool = _normalized_spool_dir_for_outbox(cfg)
-  if stored_spool and cfg_spool and "\x00" not in stored_spool:
-    exp_stored = os.path.expanduser(stored_spool)
-    if os.path.isabs(exp_stored):
+  raw_cfg_spool = str(getattr(cfg, "spool_dir", "") or "").strip()
+  cfg_spool = _normalized_spool_dir_for_outbox(cfg, env=proc_env)
+  if raw_cfg_spool and not cfg_spool:
+    return False
+  if stored_spool and "\x00" not in stored_spool:
+    exp_stored = str(_expand_home_path(stored_spool, env=proc_env))
+    if _has_unexpanded_tilde(exp_stored):
+      return False
+    if cfg_spool and os.path.isabs(exp_stored):
       abs_stored = os.path.abspath(exp_stored)
       if os.path.islink(abs_stored) or os.path.islink(cfg_spool):
         if abs_stored != cfg_spool:
@@ -2997,14 +3270,18 @@ def _quarantine_outbox_file(
     return None
 
 
-def outbox_status(state_dir: str | os.PathLike[str]) -> dict[str, int]:
+def outbox_status(
+    state_dir: str | os.PathLike[str],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, int]:
   """Returns counts of pending and quarantined outbox files in ``state_dir``."""
   counts = {"pending_files": 0, "quarantined_files": 0}
-  target = Path(state_dir).expanduser()
-  if not os.path.lexists(target):
+  target = _expand_home_path(os.fspath(state_dir), env=env)
+  if _has_unexpanded_tilde(target) or not os.path.lexists(target):
     return counts
   try:
-    directory = ensure_private_dir(target)
+    directory = ensure_private_dir(target, env=env)
     for entry in os.listdir(directory):
       if _OUTBOX_QUARANTINED_FILE_RE.match(entry) is not None:
         try:
@@ -3035,6 +3312,7 @@ def drain_pending_outbox(
     match_all_destinations: bool = False,
     inflight_stale_s: float = _OUTBOX_INFLIGHT_STALE_S,
     exclude_paths: Collection[Path] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, int]:
   """Publishes surviving durable outbox batches into spool idempotently."""
   summary = {
@@ -3044,10 +3322,10 @@ def drain_pending_outbox(
       "skipped_files": 0,
       "quarantined_files": 0,
   }
-  target = Path(state_dir).expanduser()
-  if not os.path.lexists(target):
+  target = _expand_home_path(os.fspath(state_dir), env=env)
+  if _has_unexpanded_tilde(target) or not os.path.lexists(target):
     return summary
-  directory = ensure_private_dir(target)
+  directory = ensure_private_dir(target, env=env)
   filter_digest = (
       _conv_digest(conversation_id or "default")
       if conversation_id is not None
@@ -3171,7 +3449,7 @@ def drain_pending_outbox(
           continue
         raw_bytes = b"".join(chunks)
         try:
-          env = json.loads(raw_bytes.decode("utf-8"))
+          envelope_doc = json.loads(raw_bytes.decode("utf-8"))
         except Exception as exc:
           summary["failed_files"] += 1
           append_error_log(
@@ -3182,7 +3460,7 @@ def drain_pending_outbox(
               path, ino=finfo.st_ino, dev=finfo.st_dev
           )
           continue
-        if not isinstance(env, dict):
+        if not isinstance(envelope_doc, dict):
           summary["failed_files"] += 1
           append_error_log(
               directory,
@@ -3192,7 +3470,7 @@ def drain_pending_outbox(
               path, ino=finfo.st_ino, dev=finfo.st_dev
           )
           continue
-        raw_rows = env.get("rows")
+        raw_rows = envelope_doc.get("rows")
         if isinstance(raw_rows, list) and not raw_rows:
           summary["skipped_files"] += 1
           _unlink_regular_matching_inode(
@@ -3211,15 +3489,17 @@ def drain_pending_outbox(
               path, ino=finfo.st_ino, dev=finfo.st_dev
           )
           continue
-        env_dry_run = bool(env.get("dry_run", False))
+        env_dry_run = bool(envelope_doc.get("dry_run", False))
         if env_dry_run != active_dry_run:
           continue
         if conversation_id is None and not match_all_destinations:
-          if not _outbox_matches_cfg_destination(cfg, env):
+          if not _outbox_matches_cfg_destination(
+              cfg, envelope_doc, proc_env=env
+          ):
             continue
         try:
           target_cfg = _build_outbox_target_cfg(
-              cfg, env, spool_mod=spool_mod
+              cfg, envelope_doc, spool_mod=spool_mod, proc_env=env
           )
         except _PermanentOutboxSpoolError as exc:
           summary["failed_files"] += 1
@@ -3255,11 +3535,13 @@ def drain_pending_outbox(
           continue
         safe_rows = sanitize_outbox_rows_for_privacy(
             raw_rows,
-            source_privacy_mode=str(env.get("privacy_mode") or "full"),
+            source_privacy_mode=str(
+                envelope_doc.get("privacy_mode") or "full"
+            ),
             active_privacy_mode=active_privacy,
             max_row_bytes=max_row_bytes,
         )
-        eff_batch_id = str(env.get("batch_id") or batch_id)
+        eff_batch_id = str(envelope_doc.get("batch_id") or batch_id)
         try:
           if enqueue_fn is not None:
             enqueue_fn(target_cfg, safe_rows)
@@ -3371,11 +3653,13 @@ def drain_pending_outbox(
         if env_dry_run != active_dry_run:
           continue
         if conversation_id is None and not match_all_destinations:
-          if not _outbox_matches_cfg_destination(cfg, parsed_env):
+          if not _outbox_matches_cfg_destination(
+              cfg, parsed_env, proc_env=env
+          ):
             continue
         try:
           target_cfg = _build_outbox_target_cfg(
-              cfg, parsed_env, spool_mod=spool_mod
+              cfg, parsed_env, spool_mod=spool_mod, proc_env=env
           )
         except _PermanentOutboxSpoolError as exc:
           summary["failed_files"] += 1
@@ -3471,9 +3755,10 @@ def locked_conversation_state(
     lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
     privacy_mode: str | None = None,
     write_back: bool = True,
+    env: Mapping[str, str] | None = None,
 ) -> Iterator[dict[str, Any]]:
   """Acquires a bounded per-conversation lock and loads state, saving when write_back is True."""
-  directory = ensure_private_dir(state_dir)
+  directory = ensure_private_dir(state_dir, env=env)
   digest = _conv_digest(conversation_id or "default")
   lock_path = directory / f"conv-{digest}.lock"
   state_path = directory / f"conv-{digest}.json"
@@ -3541,6 +3826,7 @@ def locked_conversation_state(
         conversation_id,
         privacy_mode=privacy_mode,
         replay_path=replay_path,
+        env=env,
     )
     # Applied on load and again before saving, so neither an older file nor
     # a caller can put reply text on disk under metadata_only.
@@ -3548,7 +3834,7 @@ def locked_conversation_state(
         _sanitize_privacy_mode(privacy_mode)
         or _sanitize_privacy_mode(state.get("privacy_mode"))
     )
-    _drop_text_for_privacy_mode(state, load_pm)
+    _drop_text_for_privacy_mode(state, load_pm, env=env)
     yield state
     if write_back:
       commit_locked_state(
@@ -3557,6 +3843,7 @@ def locked_conversation_state(
           state,
           privacy_mode=privacy_mode,
           unlink_replay=True,
+          env=env,
       )
   finally:
     if lock_fd is not None:
@@ -3576,10 +3863,11 @@ def append_error_log(
     message: str,
     *,
     max_bytes: int = 262_144,
+    env: Mapping[str, str] | None = None,
 ) -> None:
   """Appends a single redacted diagnostic line to <state_dir>/errors.log."""
   try:
-    directory = ensure_private_dir(state_dir)
+    directory = ensure_private_dir(state_dir, env=env)
     log_path = directory / "errors.log"
     if os.path.islink(log_path):
       return
@@ -3622,6 +3910,8 @@ def append_error_log(
 _SWEEP_PATH_ENV_KEYS = frozenset({
     "HOME",
     "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
     "XDG_CONFIG_HOME",
     "APPDATA",
     "LOCALAPPDATA",
@@ -3654,17 +3944,25 @@ def _matching_global_project_roots(
       continue
     cleaned_raw = raw_prefix.strip()
     try:
-      expanded = str(config_mod._expand_path(cleaned_raw, env))
+      expand_fn = getattr(config_mod, "expand_home_path", None) or config_mod._expand_path
+      expanded = str(expand_fn(cleaned_raw, env))
+      if _has_unexpanded_tilde(expanded):
+        # As in config.resolve_config, a `~user` key that cannot be expanded
+        # names no directory, so it cannot match a saved workspace root.
+        continue
       abs_norm = os.path.normpath(os.path.abspath(expanded))
       real_norm = os.path.normpath(os.path.realpath(abs_norm))
     except (OSError, RuntimeError, ValueError):
-      # As in config.resolve_config, a `~user` key that cannot be expanded names
-      # no directory, so it cannot match a saved workspace root.
       continue
-    if any(
-        path_hash(cand) in target_hashes
-        for cand in (real_norm, abs_norm, cleaned_raw)
-    ):
+    norm_tilde = (
+        _normalize_unexpanded_tilde_literal(cleaned_raw)
+        if cleaned_raw.startswith("~")
+        else ""
+    )
+    candidates = [real_norm, abs_norm, cleaned_raw]
+    if norm_tilde and norm_tilde not in candidates:
+      candidates.append(norm_tilde)
+    if any(path_hash(cand) in target_hashes for cand in candidates):
       if (
           os.path.islink(abs_norm)
           or os.path.islink(real_norm)
@@ -3675,6 +3973,27 @@ def _matching_global_project_roots(
         matched.append(real_norm)
   matched.sort(key=lambda p: (len(Path(p).parts), len(p), p))
   return matched, has_symlink
+
+
+def _global_projects_has_unexpanded_tilde(
+    global_cfg: Mapping[str, Any] | None,
+    *,
+    env: Mapping[str, str],
+    config_mod: Any,
+) -> bool:
+  """Returns True if any global.projects key remains an unexpanded tilde."""
+  if not isinstance(global_cfg, Mapping):
+    return False
+  projects_sec = global_cfg.get("projects")
+  if not isinstance(projects_sec, Mapping):
+    return False
+  expand_fn = getattr(config_mod, "expand_home_path", None) or config_mod._expand_path
+  for raw_prefix in projects_sec:
+    if not isinstance(raw_prefix, str) or not raw_prefix.strip():
+      continue
+    if _has_unexpanded_tilde(str(expand_fn(raw_prefix.strip(), env))):
+      return True
+  return False
 
 
 def _resolve_state_current_policy(
@@ -3696,6 +4015,17 @@ def _resolve_state_current_policy(
           else None
       )
   )
+  # Isolate disk policy evaluation from the sweeping process's BQAA_* shell
+  # overrides so another conversation's sweep never flips this conversation's
+  # privacy_mode or dry_run against its own disk configs.
+  src_env = env if env is not None else os.environ
+  clean_env = {k: v for k, v in src_env.items() if k in _SWEEP_PATH_ENV_KEYS}
+  if os.name != "nt" and src_env is os.environ and "HOME" not in src_env:
+    # The filtered copy is no longer the live environment, so carry over the
+    # passwd home the hook itself resolves `~` against when HOME is unset.
+    passwd_home = _expand_home_path("~", env=src_env)
+    if not _has_unexpanded_tilde(passwd_home):
+      clean_env["HOME"] = str(passwd_home)
   roots: list[str] = []
   has_symlink_root = False
   raw_owner_hash = raw_state.get("workspace_root_hash")
@@ -3704,7 +4034,15 @@ def _resolve_state_current_policy(
   for raw_r, saved_h in ((owner_root, raw_owner_hash), (child_root, raw_eff_hash)):
     if isinstance(raw_r, str) and raw_r.strip():
       cleaned = raw_r.strip()
-      abs_cleaned = os.path.normpath(os.path.abspath(cleaned))
+      exp_cleaned = (
+          str(_expand_home_path(cleaned, env=clean_env))
+          if cleaned.startswith("~")
+          else cleaned
+      )
+      if _has_unexpanded_tilde(exp_cleaned):
+        has_symlink_root = True
+        continue
+      abs_cleaned = os.path.normpath(os.path.abspath(exp_cleaned))
       real_cleaned = os.path.normpath(os.path.realpath(abs_cleaned))
       if os.path.islink(abs_cleaned) or os.path.islink(real_cleaned):
         has_symlink_root = True
@@ -3726,16 +4064,13 @@ def _resolve_state_current_policy(
     return "metadata_only", bool(raw_state.get("dry_run") is True)
   live_pm: str | None = "metadata_only" if has_symlink_root else None
   live_dry_run = False
-  # Isolate disk policy evaluation from the sweeping process's BQAA_* shell
-  # overrides so another conversation's sweep never flips this conversation's
-  # privacy_mode or dry_run against its own disk configs.
-  src_env = env if env is not None else os.environ
-  clean_env = {k: v for k, v in src_env.items() if k in _SWEEP_PATH_ENV_KEYS}
   gpath = (
       config_mod._expand_path(eff_cfg_path, clean_env)
       if eff_cfg_path is not None
       else config_mod.default_global_config_path(clean_env)
   )
+  if _has_unexpanded_tilde(gpath):
+    return "metadata_only", bool(raw_state.get("dry_run") is True)
   has_global_cfg = os.path.lexists(gpath)
   global_cfg: dict[str, Any] | None = None
   global_explicitly_disabled = False
@@ -3775,9 +4110,18 @@ def _resolve_state_current_policy(
     )
     if hashed_symlink:
       live_pm = "metadata_only"
+    resolved_hashes: set[str] = set()
     for hr in hashed_roots:
+      resolved_hashes.add(path_hash(hr))
       if hr not in roots:
         roots.append(hr)
+    if (
+        not uncovered_hashes.issubset(resolved_hashes)
+        and _global_projects_has_unexpanded_tilde(
+            global_cfg, env=clean_env, config_mod=config_mod
+        )
+    ):
+      live_pm = "metadata_only"
   probe_env = dict(clean_env)
   if not global_explicitly_disabled:
     probe_env["BQAA_TRACE_ENABLED"] = "true"
@@ -3916,11 +4260,11 @@ def _build_replay_checkpoint(
   if _is_hex_hash(raw_owner_hash):
     saved_owner_hash = str(raw_owner_hash)
   else:
-    saved_owner_hash = _canonical_root_hash(raw_owner_root)
+    saved_owner_hash = _canonical_root_hash(raw_owner_root, env=env)
   if _is_hex_hash(raw_eff_hash):
     saved_eff_hash = str(raw_eff_hash)
   else:
-    saved_eff_hash = _canonical_root_hash(raw_eff_root)
+    saved_eff_hash = _canonical_root_hash(raw_eff_root, env=env)
   sweeper_owner_hash = (
       str(owner_workspace_hash) if _is_hex_hash(owner_workspace_hash) else ""
   )
@@ -4305,11 +4649,11 @@ def cleanup_stale_states(
 ) -> int:
   """Expires stale conversation state/lock pairs into replay checkpoints."""
   removed = 0
-  target = Path(state_dir).expanduser()
-  if not os.path.lexists(target):
+  target = _expand_home_path(os.fspath(state_dir), env=env)
+  if _has_unexpanded_tilde(target) or not os.path.lexists(target):
     return 0
   try:
-    directory = ensure_private_dir(target)
+    directory = ensure_private_dir(target, env=env)
     now = time.time()
     cutoff = now - ttl_s
     replay_cutoff = now - max(ttl_s, replay_ttl_s)
