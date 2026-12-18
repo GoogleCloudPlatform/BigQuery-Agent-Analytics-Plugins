@@ -331,11 +331,24 @@ being written to spool or BigQuery:
   attributes (`Path`, `Domain`, `Expires`, `Max-Age`, `SameSite`, `Priority`,
   `Version`, `Secure`, `HttpOnly`, `Partitioned`), and tightly bounded
   canonical `Cookie` attributes (`Path=/`, `Max-Age` `0..86400`, safe
-  `Domain`, `Expires`, `SameSite`, `Priority`, `Version`, and flag
-  attributes) stay readable while unbounded request `Cookie` values redact.
+  `Domain`, `Expires`, `SameSite`, `Priority`, and flag attributes) stay
+  readable while unbounded request `Cookie` values (including `Version`)
+  redact. Wrapped cookie lines follow the same rules: pairs with whitespace
+  around `=` or repeated or mixed leading `;`/`,` delimiters redact, a request
+  `Cookie` `Path` in any spelling other than lowercase (`PATH=`, `pAtH=`)
+  gets the request bound (lowercase diagnostic fields such as
+  `path=/api/v1/query` stay readable),
+  attribute or flag lines that end in a delimiter, carry an out-of-bounds
+  value, or run past the bounded scan window fail closed so the wrapped value
+  after them stays redacted, and a sensitive header after a cookie value on
+  the next line or the same line (`Cookie:`, `Set-Cookie:`, `Authorization:`,
+  ...) is redacted with its own rules.
 - **Redact before truncate**: Redaction runs before field truncation and row
   byte capping (`512 KiB` default), ensuring secrets straddling a size limit
   never leak a prefix.
+- **BigQuery API errors**: REST error bodies are redacted with the same rules
+  before they are logged or raised; if redaction fails on a body, the message
+  becomes `HTTP <status>: [REDACTED]`.
 - **`privacy_mode = "metadata_only"`**: Strips prompts, model responses,
   reasoning traces, tool arguments, tool results, arbitrary error text
   (`content.error`, `content.message`, `content.reason`, and free-text

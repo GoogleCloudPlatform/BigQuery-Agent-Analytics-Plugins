@@ -3217,6 +3217,86 @@ class RedactDiagnosticTests(unittest.TestCase):
         self.assertNotIn(password_val, truncated)
         self.assertNotIn(token_val, truncated)
 
+    def test_redact_diagnostic_fails_closed_when_sanitize_raises(self) -> None:
+        sanitize_mod = bigquery_rest._import_sibling("sanitize")
+        self.assertIsNotNone(sanitize_mod)
+        raw = "Cookie: sid=CookieCanary123; Path=/billing/123456"
+        with mock.patch.object(
+            sanitize_mod, "redact_diagnostic", side_effect=ValueError("boom")
+        ), mock.patch.object(
+            sanitize_mod, "redact_text", side_effect=ValueError("boom")
+        ):
+            self.assertEqual(bigquery_rest.redact_diagnostic(raw), "[REDACTED]")
+            msg = bigquery_rest.format_api_error(401, raw)
+        self.assertEqual(msg, "HTTP 401: [REDACTED]")
+        self.assertNotIn("CookieCanary123", msg)
+        # Without sanitize.py the linear fallback patterns still run.
+        with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+            fallback = bigquery_rest.redact_diagnostic("err token=abcd1234567890 x")
+        self.assertEqual(fallback, "err token=[REDACTED] x")
+
+    def test_redact_diagnostic_fails_closed_when_only_diag_sanitizer_fails(
+        self,
+    ) -> None:
+        sanitize_mod = bigquery_rest._import_sibling("sanitize")
+        self.assertIsNotNone(sanitize_mod)
+        raw = "Cookie: sid=CookieCanary123; Path=/billing/123456"
+        failures = (
+            ("raises", {"side_effect": ValueError("boom")}),
+            ("returns_non_str", {"return_value": None}),
+        )
+        for label, kwargs in failures:
+            with self.subTest(case=label):
+                # The row sanitizer still works, but its result must not be
+                # used in place of a failed diagnostic sanitizer.
+                with mock.patch.object(
+                    sanitize_mod, "redact_diagnostic", **kwargs
+                ):
+                    out = bigquery_rest.redact_diagnostic(raw)
+                    msg = bigquery_rest.format_api_error(401, raw)
+                self.assertEqual(out, "[REDACTED]")
+                self.assertEqual(msg, "HTTP 401: [REDACTED]")
+        # A sanitize module without redact_diagnostic still uses redact_text.
+        with mock.patch.object(sanitize_mod, "redact_diagnostic", None):
+            row_only = bigquery_rest.redact_diagnostic(raw)
+        self.assertNotIn("CookieCanary123", row_only)
+        self.assertTrue(row_only.startswith("Cookie: sid=[REDACTED]"))
+
+    def test_redact_diagnostic_row_sanitizer_tuple_needs_text_first(
+        self,
+    ) -> None:
+        sanitize_mod = bigquery_rest._import_sibling("sanitize")
+        self.assertIsNotNone(sanitize_mod)
+        raw = "Cookie: sid=CookieCanary123; Path=/billing/123456"
+        # Without redact_diagnostic, a row sanitizer tuple is a result only
+        # when its first item is the text; anything else fails closed.
+        bad_results = (
+            ("empty_tuple", ()),
+            ("none_first", (None,)),
+            ("bytes_first", (raw.encode(),)),
+            ("int_first", (7, True)),
+        )
+        for label, res in bad_results:
+            with self.subTest(case=label):
+                with mock.patch.object(
+                    sanitize_mod, "redact_diagnostic", None
+                ), mock.patch.object(
+                    sanitize_mod, "redact_text", return_value=res
+                ):
+                    out = bigquery_rest.redact_diagnostic(raw)
+                    msg = bigquery_rest.format_api_error(401, raw)
+                self.assertEqual(out, "[REDACTED]")
+                self.assertEqual(msg, "HTTP 401: [REDACTED]")
+        with mock.patch.object(
+            sanitize_mod, "redact_diagnostic", None
+        ), mock.patch.object(
+            sanitize_mod,
+            "redact_text",
+            return_value=("Cookie: sid=[REDACTED]", True),
+        ):
+            out = bigquery_rest.redact_diagnostic(raw)
+        self.assertEqual(out, "Cookie: sid=[REDACTED]")
+
 
 class SpoolSecurityAndLockTests(unittest.TestCase):
     def setUp(self) -> None:
