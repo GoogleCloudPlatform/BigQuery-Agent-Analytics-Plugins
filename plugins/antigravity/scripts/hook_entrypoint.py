@@ -1680,11 +1680,10 @@ def _planner_call_indices_for_steps(
   pending. `content_call`, given a step and the candidate calls, returns the
   call whose recorded reply matches the step, or None; it confirms a step left
   unassigned or only inferred. `firm_out` gets, per slot, whether the
-  recorded step bounds or reply of a call, or the confirmed calls around
-  the step, settled its call.
+  recorded step bounds or reply of a call, the count of the calls left, or
+  the confirmed calls around the step settled its call. Phase 3 moves only
+  the calls of steps that are not firm.
   """
-  if firm_out is not None:
-    firm_out.clear()
   seen_step_indices: set[int] = set()
   explicit_call_indices: list[int] = []
   target_steps: list[int | None] = []
@@ -1759,6 +1758,8 @@ def _planner_call_indices_for_steps(
   if not target_steps:
     if inferred_out is not None:
       inferred_out[:] = [False] * len(prior_slots)
+    if firm_out is not None:
+      firm_out[:] = [False] * len(prior_slots)
     return [None] * len(prior_slots)
 
   already_emitted_calls: set[int] = (
@@ -1788,6 +1789,8 @@ def _planner_call_indices_for_steps(
     n_slots = len(target_steps) + len(prior_slots)
     if inferred_out is not None:
       inferred_out[:] = [False] * n_slots
+    if firm_out is not None:
+      firm_out[:] = [False] * n_slots
     return [None] * n_slots
 
   bounds_map = _extract_bounds_map(state)
@@ -1890,20 +1893,22 @@ def _planner_call_indices_for_steps(
         #    `len(rem_pos) == len(rem_cands)`): pairs all remaining transcript
         #    steps 1-to-1 in chronological order with all remaining calls (e.g.
         #    a 1-call turn or complete multi-call Stop flush) and stays
-        #    confirmed (`is_ambig=False`, `inferred=False`).
+        #    confirmed (`is_ambig=False`, `inferred=False`, `firm=True`).
         # 2. Pending-call subset (`match_cands = rem_pending`, where
         #    `explicit_call_num is None` and `len(rem_pos) == len(rem_pending)`
         #    with extra candidate calls left in `rem_cands`, so
         #    `len(rem_cands) > len(rem_pos)`): pairs against the pending
         #    fallback subset, but marks each match ambiguous (`is_ambig=True`,
-        #    `inferred=True`).
+        #    `inferred=True`, `firm=False`).
         is_ambig = len(rem_cands) > len(rem_pos)
         for pos, cand in zip(rem_pos, match_cands):
           assigned[pos] = cand
           used_calls.add(cand)
-          if is_ambig:
-            inferred[pos] = True
+          inferred[pos] = is_ambig
+          firm[pos] = not is_ambig
     elif not strict_ambiguous:
+      # Pairs made by step order alone are guesses: none is firm, even
+      # when, with fewer calls than steps, it is not inferred.
       is_ambig = len(rem_cands) > len(rem_pos)
       for pos, cand in zip(rem_pos, rem_cands):
         if _cand_compatible(pos, cand):
@@ -2103,6 +2108,7 @@ def _planner_call_indices_for_steps(
       if matching_pos:
         match_pos = matching_pos[-1]
         assigned[match_pos] = explicit_call_num
+        firm[match_pos] = True
         used_calls.add(explicit_call_num)
         rem_pos_after = [i for i, a in enumerate(assigned) if a is None]
         rem_cands_after = [c for c in candidates if c not in used_calls]
@@ -2116,6 +2122,7 @@ def _planner_call_indices_for_steps(
         ):
           for pos, cand in zip(rem_pos_after, rem_cands_after):
             assigned[pos] = cand
+            firm[pos] = True
             used_calls.add(cand)
       elif all(_contradicts_explicit(pos) for pos in rem_pos):
         other_pending = [
@@ -2135,9 +2142,6 @@ def _planner_call_indices_for_steps(
             assigned[pos] = cand
             inferred[pos] = True
             used_calls.add(cand)
-
-  def _is_firm(pos: int) -> bool:
-    return assigned[pos] is not None and not inferred[pos]
 
   def _set_call(pos: int, call: int | None) -> None:
     if assigned[pos] is not None:
@@ -2166,25 +2170,29 @@ def _planner_call_indices_for_steps(
     while progressed:
       progressed = False
       for pos in range(len(assigned)):
-        if _is_firm(pos):
+        if firm[pos]:
           continue
-        firm_calls = {assigned[o] for o in range(len(assigned)) if _is_firm(o)}
-        # Only the calls between those of the confirmed steps around it.
+        firm_calls = {assigned[o] for o in range(len(assigned)) if firm[o]}
+        # Only the calls between those of the confirmed steps around it,
+        # and only those the step can take.
         lo = max(
-            (a for o, a in enumerate(assigned) if o < pos and _is_firm(o)),
+            (a for o, a in enumerate(assigned) if o < pos and firm[o]),
             default=-1,
         )
         hi = min(
-            (a for o, a in enumerate(assigned) if o > pos and _is_firm(o)),
+            (a for o, a in enumerate(assigned) if o > pos and firm[o]),
             default=None,
         )
         cands = [
             c
             for c in candidates
-            if c not in firm_calls and lo < c and (hi is None or c < hi)
+            if c not in firm_calls
+            and lo < c
+            and (hi is None or c < hi)
+            and _cand_compatible(pos, c)
         ]
         c = content_call(target_step_objs[pos], cands) if cands else None
-        if c is None or c not in cands or not _cand_compatible(pos, c):
+        if c is None or c not in cands:
           continue
         out_of_order = [
             o_pos
@@ -2193,7 +2201,7 @@ def _planner_call_indices_for_steps(
             and a is not None
             and (a >= c if o_pos < pos else a <= c)
         ]
-        if any(_is_firm(o_pos) for o_pos in out_of_order):
+        if any(firm[o_pos] for o_pos in out_of_order):
           continue
         for o_pos in out_of_order:
           _set_call(o_pos, None)
@@ -2203,11 +2211,11 @@ def _planner_call_indices_for_steps(
       # of the confirmed steps around it, when they are exactly as many.
       run_start = 0
       while run_start < len(assigned):
-        if _is_firm(run_start):
+        if firm[run_start]:
           run_start += 1
           continue
         run_end = run_start
-        while run_end < len(assigned) and not _is_firm(run_end):
+        while run_end < len(assigned) and not firm[run_end]:
           run_end += 1
         run = range(run_start, run_end)
         lo = assigned[run_start - 1] if run_start else -1
@@ -2221,6 +2229,10 @@ def _planner_call_indices_for_steps(
         if len(free) == len(run) and all(
             _fits(pos, c) for pos, c in zip(run, free)
         ):
+          # Clear the whole run first, so that no step drops the call that
+          # an earlier step of the run has just taken.
+          for pos in run:
+            _set_call(pos, None)
           for pos, c in zip(run, free):
             _set_call(pos, c)
           progressed = True
@@ -2235,6 +2247,8 @@ def _planner_call_indices_for_steps(
       ):
         _set_call(pos, None)
 
+  # Phase 3 moves calls between steps: drain the calls the steps hold now.
+  used_calls = {a for a in assigned if a is not None}
   if used_calls and pending_llm_call_indices:
     pending_llm_call_indices[:] = [
         c for c in pending_llm_call_indices if c not in used_calls
@@ -5229,7 +5243,9 @@ def handle_hook(
           ce for ce in llm_call_errors if ce.get("i") != norm_cur_inv_id
       ]
 
-      def _is_cur_turn_error(pos: int) -> bool:
+      def _is_cur_turn_error(
+          pos: int, prior_claim: int | None = None
+      ) -> bool:
         """Tells whether the error at `pos` is of this turn's own call.
 
         A call of this turn must have failed with it, as its record or, for
@@ -5238,6 +5254,10 @@ def handle_hook(
         errors like it left from `pos` on are no more than this turn's
         failed calls, as the prior turn's late ones come first. An error
         with its own call index counts only the calls with that index.
+        With `prior_claim`, the pending prior call the error would claim,
+        it is the prior turn's when the next planner step is the late step
+        of a later pending prior call, as this turn's own errors can still
+        be to come then.
         """
         s_obj = _match_obj(pos)
         em_c = _em_call(pos)
@@ -5273,6 +5293,21 @@ def handle_hook(
         )
         if not prior_match:
           return True
+        if prior_claim is not None:
+          next_pos = next(
+              (
+                  p
+                  for p, _ in out.unemitted_planners
+                  if p > pos and (uh_pos is None or p <= uh_pos)
+              ),
+              None,
+          )
+          if next_pos is not None and any(
+              llm_fallback_latencies[i].get("c") in quota_left
+              and llm_fallback_latencies[i].get("c") > prior_claim
+              for i in _prior_record_idxs(next_pos)
+          ):
+            return False
         sig_key = _em_sig_key(pos)
         n_left = sum(
             1
@@ -5321,11 +5356,10 @@ def handle_hook(
 
         An error of this turn's own call claims none. An ERROR_MESSAGE with
         its own call index claims that call, unless the call's prior-turn
-        records show no such error. One without claims the call of the
-        prior-turn error record it matches.
+        records show no such error. One without claims the earliest call
+        of the prior-turn error records it matches or, for a call that
+        failed without a reply, of the prior-turn notes.
         """
-        if _is_cur_turn_error(pos):
-          return False
         raw_c = _em_call(pos)
         e_calls = [
             llm_fallback_latencies[i].get("c")
@@ -5346,11 +5380,24 @@ def handle_hook(
               )
           ):
             return False
-          _take_prior_call(raw_c)
-          return True
-        if not e_calls:
+          claim = raw_c
+        else:
+          sigs = {
+              p[0]
+              for p in _step_fallback_sig_spec(_match_obj(pos))[0]
+              if p[0]
+          }
+          e_calls.extend(
+              ce.get("c")
+              for ce in prior_call_errors
+              if ce.get("f") in sigs and ce.get("c") in quota_left
+          )
+          if not e_calls:
+            return False
+          claim = min(e_calls)
+        if _is_cur_turn_error(pos, prior_claim=claim):
           return False
-        _take_prior_call(min(e_calls))
+        _take_prior_call(claim)
         return True
 
       step_positions = sorted(
@@ -5620,6 +5667,19 @@ def handle_hook(
           return True
         return False
 
+      # This turn's calls whose note an ERROR_MESSAGE without a call index
+      # took. The note shows that the call failed with that error, so the
+      # message is the call's step, like one with its call index, and the
+      # call drains once the batch is resolved. A reply that the message
+      # matches by its text alone settles no call.
+      em_calls: set[int] = set()
+
+      def _drain_em_calls() -> None:
+        if is_cur_turn_inv and em_calls:
+          pending_llm_call_indices[:] = [
+              c for c in pending_llm_call_indices if c not in em_calls
+          ]
+
       def _consume_error_message(ep: int) -> None:
         if unhooked_new_user_pos is not None and ep > unhooked_new_user_pos:
           return
@@ -5627,6 +5687,13 @@ def handle_hook(
         em_obj = steps[ep]
         raw_em_call = em_obj.get("call_index")
         em_err_str = str(em_obj.get("error") or em_obj.get("content") or "")
+        em_sigs = {
+            p[0]
+            for p in _step_fallback_sig_spec(
+                {"status": "ERROR", "error": em_err_str, "content": ""}
+            )[0]
+            if p[0]
+        }
         if (
             isinstance(raw_em_call, int)
             and not isinstance(raw_em_call, bool)
@@ -5652,12 +5719,6 @@ def handle_hook(
             ]
           # So does the note of that call, if it failed with this error
           # without a reply.
-          em_sigs = {
-              p[0]
-              for p in _step_fallback_sig_spec(
-                  {"status": "ERROR", "error": em_err_str, "content": ""}
-              )[0]
-          }
           llm_call_errors[:] = [
               ce
               for ce in llm_call_errors
@@ -5674,10 +5735,12 @@ def handle_hook(
               require_prior_turn=em_is_prior,
               prefer_prior_turn=False,
           )
+        popped_calls: set[Any] = set()
         if em_idxs:
           for d_idx in sorted(em_idxs, reverse=True):
             popped_em_fb = llm_fallback_latencies.pop(d_idx)
             popped_em_c = popped_em_fb.get("c")
+            popped_calls.add(popped_em_c)
             if (
                 not em_is_prior
                 and isinstance(base_latencies, dict)
@@ -5706,6 +5769,25 @@ def handle_hook(
                   and fb.get("e") is True
               )
           ]
+        # So does the note, in the error's turn, of a call that failed with
+        # it: of each call whose record it took or, when it took none, of
+        # the earliest call that left only a note.
+        em_notes = [
+            ce
+            for ce in llm_call_errors
+            if ce.get("f") in em_sigs
+            and (ce.get("i") == norm_cur_inv_id) != em_is_prior
+        ]
+        if em_idxs:
+          drop_notes = [ce for ce in em_notes if ce.get("c") in popped_calls]
+        else:
+          drop_notes = sorted(em_notes, key=lambda ce: ce.get("c"))[:1]
+        if drop_notes:
+          llm_call_errors[:] = [
+              ce for ce in llm_call_errors if ce not in drop_notes
+          ]
+          if not em_is_prior:
+            em_calls.update(ce.get("c") for ce in drop_notes)
 
       def _settle_prior_quota() -> None:
         claimed = split.quota_prior_pos or split.prior_em_pos
@@ -5736,6 +5818,7 @@ def handle_hook(
         for ep in error_message_positions:
           _consume_error_message(ep)
         _settle_prior_quota()
+        _drain_em_calls()
         if unhooked_new_user_pos is not None:
           llm_fallback_latencies.clear()
           llm_call_errors.clear()
@@ -5744,9 +5827,7 @@ def handle_hook(
           if is_cur_turn_inv:
             st["pending_unindexed_empty_calls"] = 0
         elif is_cur_turn_inv and cur_turn_user_pos is not None:
-          llm_fallback_latencies[:] = [
-              fb for fb in llm_fallback_latencies if fb.get("i") == norm_cur_inv_id
-          ]
+          _keep_fallbacks_for_inv(llm_fallback_latencies, cur_inv_id)
           _keep_fallbacks_for_inv(llm_call_errors, cur_inv_id)
         return effective, False
 
@@ -6538,6 +6619,7 @@ def handle_hook(
         em_cursor += 1
 
       _settle_prior_quota()
+      _drain_em_calls()
 
       if unhooked_new_user_pos is not None:
         llm_fallback_latencies.clear()
@@ -6546,9 +6628,7 @@ def handle_hook(
           base_latencies.clear()
         rem_unidx_empty = 0
       elif is_cur_turn_inv and cur_turn_user_pos is not None:
-        llm_fallback_latencies[:] = [
-            fb for fb in llm_fallback_latencies if fb.get("i") == norm_cur_inv_id
-        ]
+        _keep_fallbacks_for_inv(llm_fallback_latencies, cur_inv_id)
         _keep_fallbacks_for_inv(llm_call_errors, cur_inv_id)
       if is_cur_turn_inv:
         st["pending_unindexed_empty_calls"] = rem_unidx_empty
