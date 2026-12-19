@@ -52,6 +52,15 @@ _MS_PER_DAY = 86_400_000
 _UNSET: Any = object()
 _MAX_VIEW_SQL_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap for SQL templates
 
+# Client attribution sent with BigQuery API requests, so BigQuery's own request
+# and audit logs can tell this plugin's requests, and its versions, apart. It
+# is the plugin's name and version only: no user, session, project, dataset,
+# table, or path. OAuth token requests never carry it. The name and version
+# repeat PLUGIN_NAME and PLUGIN_VERSION in schema.py (and plugin.json) rather
+# than import them, so that sending a request never loads schema.py and,
+# through it, sanitize.py; tests/test_client_attribution.py holds them equal.
+CLIENT_ATTRIBUTION = "bigquery-agent-analytics-antigravity/0.1.0"
+
 # Canonical Antigravity BigQuery views in strict dependency order:
 # (view_name, sql_filename, deploy_in_raw_dataset)
 CANONICAL_VIEW_SPECS: tuple[tuple[str, str, bool], ...] = (
@@ -1401,6 +1410,8 @@ class BigQueryRestClient:
         headers.update({
             "Authorization": f"Bearer {safe_token}",
             "Accept": "application/json",
+            "User-Agent": CLIENT_ATTRIBUTION,
+            "X-Goog-Api-Client": CLIENT_ATTRIBUTION,
         })
         if body is not None:
             headers["Content-Type"] = "application/json; charset=utf-8"

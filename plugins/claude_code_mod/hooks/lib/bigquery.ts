@@ -17,7 +17,7 @@
 // HTTP/1.1) and tables.insert for the optional create-on-first-use. The
 // Storage Write API is gRPC only, which `$.http.fetch` does not speak.
 
-import type { Config } from './config.ts'
+import { type Config, WRITER_LABEL } from './config.ts'
 import { AGENT_EVENTS_SCHEMA, type BqaaRow } from './rows.ts'
 import { redactDiagnostic } from './sanitize.ts'
 
@@ -32,6 +32,18 @@ export const tablesUrl = (c: Config): string => `${API}/projects/${seg(c.project
 // Google's token information endpoint: names the account a token was issued
 // to. The token goes in a POST body, never in the URL.
 export const TOKEN_INFO_URL = 'https://oauth2.googleapis.com/tokeninfo'
+
+// Client attribution: the mod's name and version (the label each row's
+// `attributes.writer` carries), so BigQuery's own request and audit logs can
+// tell this mod's requests, and its versions, apart. It holds nothing of the
+// person, the session or the destination.
+export const CLIENT_HEADERS: Readonly<Record<string, string>> = { 'user-agent': WRITER_LABEL, 'x-goog-api-client': WRITER_LABEL }
+
+// The headers of a request to `url`: a BigQuery API request also carries the
+// client attribution; a request to anything else (the token information
+// endpoint) is sent as it is.
+export const requestHeaders = (url: string, headers: Record<string, string>): Record<string, string> =>
+  url.startsWith(`${API}/`) ? { ...headers, ...CLIENT_HEADERS } : headers
 
 // `insertId` is the row's event_id, so BigQuery can drop a retried row on a
 // best-effort basis; event_id stays in the row for exact dedup in SQL.

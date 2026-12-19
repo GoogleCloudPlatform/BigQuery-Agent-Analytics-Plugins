@@ -33,7 +33,7 @@
 // takes clears it.
 
 import { type Config, canDeliver, deadLetterPartition, destinationDir, joinPath, tableRef } from './config.ts'
-import { type HttpAnswer, TOKEN_INFO_URL, apiErrorMessage, classifyInsert, createTableBody, insertAllBody, insertAllUrl, isDatasetMissing, tablesUrl } from './bigquery.ts'
+import { type HttpAnswer, TOKEN_INFO_URL, apiErrorMessage, classifyInsert, createTableBody, insertAllBody, insertAllUrl, isDatasetMissing, requestHeaders, tablesUrl } from './bigquery.ts'
 import { type DeadLetterKind, type DeadLetterLine, HOST_FILE_BYTES, MAX_FILE_BYTES, type ParsedFile, fileName, fnv1a, isDeadLetterKind, kindOf, lineText, packBodies, packFiles, packLines, parseFile, sealFile } from './deadletter.ts'
 import { randomHex } from './ids.ts'
 import { BoundedQueue, type Queued } from './queue.ts'
@@ -2696,7 +2696,9 @@ export class Writer {
     const timeout = new Promise<typeof TIMED_OUT>(resolve => {
       timer = this.io.after(timeoutMs, () => resolve(TIMED_OUT))
     })
-    const request = this.io.fetch(url, init).then(
+    // Every request leaves here, so BigQuery's are the ones that carry the
+    // client attribution, and the token information lookup never does.
+    const request = this.io.fetch(url, { ...init, headers: requestHeaders(url, init.headers) }).then(
       answer => answer,
       err => ({ error: `request failed: ${errorText(err)}` }),
     )
