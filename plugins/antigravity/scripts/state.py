@@ -371,6 +371,62 @@ def _sanitize_privacy_mode(raw: Any) -> str | None:
   return cleaned if cleaned in _ALLOWED_PRIVACY_MODES else None
 
 
+# The most child workspaces a conversation lists, and the most directory levels
+# below its owner workspace one may lie at to be found again by hashes alone.
+_MAX_CHILD_ROOTS = 32
+_MAX_CHILD_CHAIN = 32
+
+
+def _sanitize_child_roots(
+    raw: Any, *, privacy_mode: str | None = None
+) -> list[dict[str, Any]]:
+  """Returns the valid ``child_workspace_roots`` entries, oldest first.
+
+  Each entry names a child workspace the conversation ran steps in: ``h`` is
+  the hash of its path; ``r`` the path itself, never kept under metadata_only;
+  ``c`` the hashes of each directory from just below the owner workspace down
+  to it; ``o`` the hash of that owner; ``b`` whether its policy could not be
+  read when last checked; and ``p`` whether an event that sent nothing ran
+  since its policy was last read, so steps run in it may wait for that policy.
+  Only the last entry for a child is kept.
+  """
+  if not isinstance(raw, list):
+    return []
+  out: dict[str, dict[str, Any]] = {}
+  for item in raw[-_MAX_CHILD_ROOTS:]:
+    if not isinstance(item, Mapping) or not _is_hex_hash(item.get("h")):
+      continue
+    h = str(item["h"])
+    r = item.get("r")
+    keep_r = (
+        privacy_mode != "metadata_only"
+        and isinstance(r, str)
+        and bool(r.strip())
+        and len(r) <= 1024
+        and "\x00" not in r
+        and os.path.isabs(r)
+    )
+    raw_c = item.get("c")
+    c = (
+        [str(x) for x in raw_c]
+        if isinstance(raw_c, list)
+        and len(raw_c) <= _MAX_CHILD_CHAIN
+        and all(_is_hex_hash(x) for x in raw_c)
+        else []
+    )
+    o = item.get("o")
+    out.pop(h, None)
+    out[h] = {
+        "h": h,
+        "r": r if keep_r else "",
+        "c": c,
+        "o": str(o) if c and _is_hex_hash(o) else "",
+        "b": item.get("b") is True,
+        "p": item.get("p") is True,
+    }
+  return list(out.values())
+
+
 def _has_call_tracking_schema(parsed: Mapping[str, Any]) -> bool:
   raw_flag = parsed.get("call_tracking_v2")
   if raw_flag is True:
@@ -389,6 +445,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "workspace_root_hash": "",
       "effective_workspace_root": "",
       "effective_workspace_root_hash": "",
+      "child_workspace_roots": [],
       "owner_destination_key": "",
       "config_path": "",
       "updated_at": 0.0,
@@ -1540,6 +1597,9 @@ def _read_replay_file(
     replay_cfg_path = parsed.get("config_path")
     if isinstance(replay_cfg_path, str) and replay_cfg_path.strip():
       merged["config_path"] = replay_cfg_path.strip()[:1024]
+  merged["child_workspace_roots"] = _sanitize_child_roots(
+      parsed.get("child_workspace_roots"), privacy_mode=effective_replay_pm
+  )
   raw_stop_retries = parsed.get("stop_retry_replies")
   expanded_stop_retries = (
       {
@@ -1877,6 +1937,9 @@ def _read_state_file(
   merged["stop_retry_destinations"] = _sanitize_stop_retry_destinations(
       merged.get("stop_retry_destinations")
   )
+  merged["child_workspace_roots"] = _sanitize_child_roots(
+      merged.get("child_workspace_roots"), privacy_mode=effective_load_pm
+  )
   if effective_load_pm == "metadata_only":
     _drop_text_for_privacy_mode(merged, "metadata_only", env=env)
   else:
@@ -1982,6 +2045,10 @@ def _drop_text_for_privacy_mode(
       state[path_key] = ""
     state["config_path"] = ""
     state["transcript_prefix_digest"] = ""
+    if "child_workspace_roots" in state:
+      state["child_workspace_roots"] = _sanitize_child_roots(
+          state.get("child_workspace_roots"), privacy_mode="metadata_only"
+      )
     prior_offsets = state.get("prior_transcript_offsets")
     if isinstance(prior_offsets, dict):
       state["prior_transcript_offsets"] = _sanitize_prior_transcript_offsets(
@@ -4056,8 +4123,32 @@ def _resolve_state_current_policy(
   has_symlink_root = False
   raw_owner_hash = raw_state.get("workspace_root_hash")
   raw_eff_hash = raw_state.get("effective_workspace_root_hash")
+  child_entries = _sanitize_child_roots(raw_state.get("child_workspace_roots"))
+  # A child whose policy could not be read when last checked, and that cannot
+  # be checked again here, fails closed.
+  blocked_child_unchecked = False
+  for entry in child_entries:
+    if entry["b"]:
+      child_r = entry["r"]
+      try:
+        checkable = bool(child_r) and (
+            not os.path.islink(child_r)
+            and os.path.isdir(child_r)
+            and os.path.normpath(os.path.realpath(child_r))
+            == os.path.normpath(child_r)
+        )
+      except (OSError, ValueError):
+        checkable = False
+      if not checkable:
+        blocked_child_unchecked = True
+  stored_dry_run = bool(raw_state.get("dry_run") is True)
+  fail_closed_dry_run = stored_dry_run or blocked_child_unchecked
   covered_hashes: set[str] = set()
-  for raw_r, saved_h in ((owner_root, raw_owner_hash), (child_root, raw_eff_hash)):
+  for raw_r, saved_h in (
+      (owner_root, raw_owner_hash),
+      (child_root, raw_eff_hash),
+      *((e["r"], e["h"]) for e in child_entries if e["r"]),
+  ):
     if isinstance(raw_r, str) and raw_r.strip():
       cleaned = raw_r.strip()
       exp_cleaned = (
@@ -4087,7 +4178,7 @@ def _resolve_state_current_policy(
   try:
     config_mod = importlib.import_module(f"{_pkg}.config" if _pkg else "config")
   except Exception:
-    return "metadata_only", bool(raw_state.get("dry_run") is True)
+    return "metadata_only", fail_closed_dry_run
   live_pm: str | None = "metadata_only" if has_symlink_root else None
   live_dry_run = False
   gpath = (
@@ -4096,7 +4187,7 @@ def _resolve_state_current_policy(
       else config_mod.default_global_config_path(clean_env)
   )
   if _has_unexpanded_tilde(gpath):
-    return "metadata_only", bool(raw_state.get("dry_run") is True)
+    return "metadata_only", fail_closed_dry_run
   has_global_cfg = os.path.lexists(gpath)
   global_cfg: dict[str, Any] | None = None
   global_explicitly_disabled = False
@@ -4106,7 +4197,7 @@ def _resolve_state_current_policy(
     )
     if global_cfg is None:
       # Fail closed on malformed/unreadable global config file.
-      return "metadata_only", bool(raw_state.get("dry_run") is True)
+      return "metadata_only", fail_closed_dry_run
     defaults_sec = global_cfg.get("defaults")
     defaults_enabled = (
         config_mod._parse_bool(defaults_sec.get("enabled"))
@@ -4124,7 +4215,7 @@ def _resolve_state_current_policy(
   covered_hashes.update(path_hash(r) for r in roots)
   uncovered_hashes = {
       str(h)
-      for h in (raw_owner_hash, raw_eff_hash)
+      for h in (raw_owner_hash, raw_eff_hash, *(e["h"] for e in child_entries))
       if _is_hex_hash(h) and str(h) not in covered_hashes
   }
   if uncovered_hashes and global_cfg is not None:
@@ -4171,6 +4262,9 @@ def _resolve_state_current_policy(
     # Legacy owner-less state has no verifiable owner workspace on disk; fail
     # closed to metadata_only so an upgraded tightened workspace never leaks.
     live_pm = "metadata_only"
+  if blocked_child_unchecked:
+    live_pm = "metadata_only"
+    live_dry_run = True
   return live_pm, live_dry_run
 
 
@@ -4317,6 +4411,10 @@ def _build_replay_checkpoint(
   else:
     effective_privacy_mode = sweeper_pm
   effective_dry_run = bool(raw_state.get("dry_run") is True) or live_dry_run
+  child_roots = _sanitize_child_roots(
+      raw_state.get("child_workspace_roots"),
+      privacy_mode=effective_privacy_mode,
+  )
   raw_ver = raw_state.get("version")
   is_legacy_src = (
       not isinstance(raw_ver, int)
@@ -4522,6 +4620,7 @@ def _build_replay_checkpoint(
       and not open_spans
       and not completed_spans
       and not tool_meta
+      and not child_roots
   ):
     return None
   ckpt: dict[str, Any] = {
@@ -4594,6 +4693,8 @@ def _build_replay_checkpoint(
     ckpt["workspace_root_hash"] = saved_owner_hash
   if saved_eff_hash:
     ckpt["effective_workspace_root_hash"] = saved_eff_hash
+  if child_roots:
+    ckpt["child_workspace_roots"] = child_roots
   raw_owner_dest = raw_state.get("owner_destination_key")
   if _is_dest_key(raw_owner_dest):
     ckpt["owner_destination_key"] = str(raw_owner_dest)

@@ -625,6 +625,7 @@ def _tail_transcript_into_state(
     drain_all: bool = False,
     privacy_mode: str = "",
     env: Mapping[str, str] | None = None,
+    drained_out: list[bool] | None = None,
 ) -> list[dict[str, Any]]:
   state.pop("_active_cursor_reset", None)
   if not transcript_path:
@@ -745,6 +746,17 @@ def _tail_transcript_into_state(
     cur_inode = new_inode
     if not drain_all or not progressed or time.monotonic() >= deadline:
       break
+  if drained_out is not None:
+    # Whether every complete step in the file is read now.
+    try:
+      tail_st = os.lstat(tpath)
+      drained_out.append(
+          stat.S_ISREG(tail_st.st_mode)
+          and tail_st.st_size <= cur_offset
+          and (not cur_inode or tail_st.st_ino == cur_inode)
+      )
+    except OSError:
+      drained_out.append(False)
 
   if skip_digest or cur_offset <= 0:
     cur_digest = ""
@@ -2586,12 +2598,113 @@ _CONVERSATION_POLICY_KEYS = (
     "workspace_root_hash",
     "effective_workspace_root",
     "effective_workspace_root_hash",
+    "child_workspace_roots",
     "config_path",
     "privacy_mode",
     "dry_run",
     "owner_destination_key",
 )
 _UNSET = object()
+# How many directory entries finding one child workspace again from the hashes
+# of its path may read in all (see _find_child_dir).
+_MAX_CHILD_SCAN = 4096
+
+
+def _policy_unreadable(rc: Any) -> bool:
+  """Whether a policy is off only because a config it needs cannot be read.
+
+  That is a workspace-local config refused as unreadable or unsafe, or a global
+  config that cannot be read when nothing else, such as a workspace-local
+  opt-out, turned tracing off. Neither is a policy decision.
+  """
+  if getattr(rc, "refused", False):
+    return True
+  return bool(
+      getattr(rc, "global_refused", False)
+      and not rc.enabled
+      and not getattr(rc, "workspace_opt_out", False)
+  )
+
+
+def _child_dir_hashes(
+    owner: str, child: str, hash_fn: Callable[[str], str], max_depth: int
+) -> list[str]:
+  """Hashes of each directory from just below ``owner`` down to ``child``.
+
+  Empty when ``child`` is not strictly under ``owner`` or lies more than
+  ``max_depth`` levels below it.
+  """
+  try:
+    rel = os.path.relpath(child, owner)
+  except ValueError:
+    return []
+  parts = Path(rel).parts
+  if (
+      not parts
+      or rel == os.curdir
+      or parts[0] == os.pardir
+      or len(parts) > max_depth
+      or os.path.join(owner, *parts) != child
+  ):
+    return []
+  hashes: list[str] = []
+  cur = owner
+  try:
+    for part in parts:
+      cur = os.path.join(cur, part)
+      hashes.append(hash_fn(cur))
+  except UnicodeError:
+    return []
+  return hashes
+
+
+def _find_child_dir(
+    owner: str,
+    hashes: Iterable[str],
+    hash_fn: Callable[[str], str],
+    *,
+    is_link: Callable[[str], bool],
+    scan_cap: int = _MAX_CHILD_SCAN,
+) -> tuple[str, str]:
+  """Finds the directory below ``owner`` whose path hashes to ``hashes``.
+
+  Returns ("found", path); ("gone", "") when no such directory is there; or
+  ("lost", "") when that cannot be told: a link or junction on the way, a
+  directory that cannot be listed, or more than ``scan_cap`` entries read.
+  """
+  cur = owner
+  scanned = 0
+  for want in hashes:
+    match = ""
+    try:
+      with os.scandir(cur) as entries:
+        for entry in entries:
+          scanned += 1
+          if scanned > scan_cap:
+            return "lost", ""
+          try:
+            if hash_fn(os.path.join(cur, entry.name)) == want:
+              match = os.path.join(cur, entry.name)
+              break
+          except UnicodeError:
+            continue
+    except (FileNotFoundError, NotADirectoryError):
+      return "gone", ""
+    except OSError:
+      return "lost", ""
+    if not match:
+      return "gone", ""
+    try:
+      if is_link(match):
+        return "lost", ""
+      if not stat.S_ISDIR(os.lstat(match).st_mode):
+        return "gone", ""
+    except FileNotFoundError:
+      return "gone", ""
+    except OSError:
+      return "lost", ""
+    cur = match
+  return "found", cur
 
 
 def _workspace_policy_applies(source_chain: Iterable[str]) -> bool:
@@ -2646,17 +2759,25 @@ def handle_hook(
       env=env_map,
       config_path=config_path,
   )
+  own_cfg = cfg
   # A conversation already traced in an owner workspace can run steps in a
   # child workspace whose own policy is off or cannot be read. Such an event
   # sends nothing, but a later one (Stop in the owner, say) sends the steps it
-  # left, so the conversation still records where they ran (see below). A
-  # conversation that was never traced gets no file, and the kill switch stops
-  # everything.
+  # left, so the conversation still records where they ran (see below). That
+  # holds as well when the global config cannot be read, as it may hold a
+  # project rule that opts the child out. A conversation that was never traced
+  # gets no file, and the kill switch stops everything.
   skip_own_policy = False
   if not cfg.enabled:
+    own_chain = list(cfg.source_chain or ())
+    global_unreadable = (
+        bool(getattr(cfg, "global_refused", False))
+        and "env:kill_switch" not in own_chain
+        and "workspace:unresolved:disabled" not in own_chain
+    )
     if not (
         (has_explicit_ws_paths or cwd_clean)
-        and _workspace_policy_applies(cfg.source_chain)
+        and (_workspace_policy_applies(own_chain) or global_unreadable)
         and state_mod.conversation_state_exists(
             cfg.state_dir, conversation_id, env=env_map
         )
@@ -2804,12 +2925,10 @@ def handle_hook(
         key: st.get(key, _UNSET) for key in _CONVERSATION_POLICY_KEYS
     }
     # For an event that sends nothing (see below): the limits of every policy
-    # it read that could be read, whether the owner policy reads as enabled,
-    # and whether the event ran in a child of the saved owner workspace.
+    # it read that could be read, and whether the event ran in a child of the
+    # saved owner workspace.
     readable_limits: set[str] = set()
-    owner_enabled_now: list[bool] = []
     child_event = False
-    saved_child_refused = False
 
     def _note_readable_limits(rc: Any) -> None:
       if getattr(rc, "refused", False) or (
@@ -2820,7 +2939,7 @@ def handle_hook(
         readable_limits.add("metadata_only")
       if rc.dry_run:
         readable_limits.add("dry_run")
-      if not rc.enabled:
+      if not rc.enabled and not _policy_unreadable(rc):
         readable_limits.add("opted_out")
 
     _note_readable_limits(cfg)
@@ -2874,6 +2993,7 @@ def handle_hook(
         meta_flag_out: list[bool] | None = None,
         adopt_owner_destination: bool = False,
         owner_verified_out: list[bool] | None = None,
+        owner_path_out: list[str] | None = None,
     ) -> Any:
       res = cur_cfg
       candidate_roots: list[str] = []
@@ -3003,6 +3123,12 @@ def handle_hook(
           continue
         if os.path.isdir(real_r):
           verified_count += 1
+          if (
+              owner_path_out is not None
+              and match_root_hash
+              and state_mod.path_hash(real_r) == match_root_hash
+          ):
+            owner_path_out.append(real_r)
         else:
           all_roots_verified = False
         rcfg = config_mod.resolve_config(
@@ -3011,7 +3137,7 @@ def handle_hook(
             config_path=eff_cfg_path,
         )
         _note_readable_limits(rcfg)
-        if getattr(rcfg, "refused", False):
+        if _policy_unreadable(rcfg):
           refusal_hits.append(True)
         if not rcfg.enabled:
           res = dataclasses.replace(
@@ -3068,6 +3194,182 @@ def handle_hook(
         return adopted_owner
       return res
 
+    # The child workspaces the conversation ran steps in that may not be sent
+    # yet, newest last. A blocked event in one child must not drop another, so
+    # every event that may send steps checks the policy of each one again.
+    # Under metadata_only an entry keeps no path, only the hashes of the
+    # directories from the owner workspace down to the child to find it with.
+    # An event that sends nothing marks each entry, as steps run in the child
+    # may then wait for its policy. An event that cannot look for a marked
+    # child waits; one that finds it replaced by a link, or cannot find it
+    # within the limits, sends them as if that policy could not be read.
+    child_roots: list[dict[str, Any]] = [
+        dict(e)
+        for e in state_mod._sanitize_child_roots(
+            st.get("child_workspace_roots"), privacy_mode=stored_pm
+        )
+    ]
+    if canon_saved_eff_root:
+      saved_eff_hash_now = state_mod.path_hash(canon_saved_eff_root)
+      if all(e["h"] != saved_eff_hash_now for e in child_roots):
+        # A state saved before the list was kept names only its last child.
+        child_roots.insert(0, {
+            "h": saved_eff_hash_now,
+            "r": canon_saved_eff_root,
+            "c": [],
+            "o": "",
+            "b": False,
+            "p": False,
+        })
+    # The limits a child that can no longer be checked fails closed to.
+    child_fail_closed: set[str] = set()
+
+    def _remember_child(child: str, owner: str, unreadable: bool) -> None:
+      child_hash = state_mod.path_hash(child)
+      child_roots[:] = [e for e in child_roots if e["h"] != child_hash]
+      chain = (
+          _child_dir_hashes(
+              owner, child, state_mod.path_hash, state_mod._MAX_CHILD_CHAIN
+          )
+          if owner
+          else []
+      )
+      child_roots.append({
+          "h": child_hash,
+          "r": (
+              child
+              if stored_pm != "metadata_only" and len(child) <= 1024
+              else ""
+          ),
+          "c": chain,
+          "o": state_mod.path_hash(owner) if chain else "",
+          "b": bool(unreadable),
+          "p": False,
+      })
+
+    def _locate_child_root(
+        entry: Mapping[str, Any], owner_path: str
+    ) -> tuple[str, str]:
+      root = entry["r"]
+      if root:
+        try:
+          if not os.path.lexists(root):
+            return "gone", ""
+          if config_mod._is_symlink_or_junction(Path(root))[0]:
+            return "lost", ""
+          real = os.path.normpath(os.path.realpath(root))
+          if real != root or state_mod.path_hash(real) != entry["h"]:
+            return "lost", ""
+          if not os.path.isdir(real):
+            return "gone", ""
+        except (OSError, ValueError, UnicodeError):
+          return "lost", ""
+        return "found", real
+      if not entry["c"]:
+        return "lost", ""
+      if not owner_path:
+        # Only an event that names the owner or the child can find it.
+        return "unknown", ""
+      if entry["o"] != state_mod.path_hash(owner_path):
+        return "lost", ""
+      where, path = _find_child_dir(
+          owner_path,
+          entry["c"],
+          state_mod.path_hash,
+          is_link=lambda p: config_mod._is_symlink_or_junction(Path(p))[0],
+      )
+      if where == "found" and state_mod.path_hash(path) != entry["h"]:
+        return "lost", ""
+      return where, path
+
+    def _recheck_child_roots(
+        cur_cfg: Any,
+        owner_path: str,
+        *,
+        skip_hash: str = "",
+        meta_flag_out: list[bool] | None = None,
+    ) -> Any:
+      res = cur_cfg
+
+      def _fail_closed(dry_run_too: bool) -> None:
+        nonlocal res
+        child_fail_closed.add("metadata_only")
+        if res.privacy_mode != "metadata_only":
+          res = dataclasses.replace(res, privacy_mode="metadata_only")
+        if meta_flag_out is not None:
+          meta_flag_out.append(True)
+        if dry_run_too:
+          child_fail_closed.add("dry_run")
+          if not res.dry_run:
+            res = dataclasses.replace(res, dry_run=True)
+
+      # Past the cap the oldest child is not kept, so the steps left may have
+      # run under any policy.
+      while len(child_roots) > state_mod._MAX_CHILD_ROOTS:
+        del child_roots[0]
+        _fail_closed(True)
+      kept: list[dict[str, Any]] = []
+      for entry in child_roots:
+        if entry["h"] == skip_hash:
+          kept.append(entry)
+          continue
+        where, path = _locate_child_root(entry, owner_path)
+        if where == "unknown":
+          if entry["b"] or entry["p"]:
+            refusal_hits.append(True)
+            if res.enabled:
+              res = dataclasses.replace(res, enabled=False)
+          kept.append(entry)
+          continue
+        if where == "gone":
+          # A child removed is forgotten, but one whose own policy could not
+          # be read when last checked fails closed.
+          if entry["b"]:
+            _fail_closed(True)
+          continue
+        if where == "lost":
+          # One replaced by a link, or that cannot be found, is never followed.
+          # Steps that wait for its policy go out as if it could not be read.
+          _fail_closed(bool(entry["b"] or entry["p"]))
+          continue
+        rcfg = config_mod.resolve_config(
+            workspace_paths=[path], env=env_map, config_path=eff_cfg_path
+        )
+        _note_readable_limits(rcfg)
+        entry["b"] = _policy_unreadable(rcfg)
+        entry["p"] = False
+        if entry["b"]:
+          refusal_hits.append(True)
+          if res.enabled:
+            res = dataclasses.replace(res, enabled=False)
+        elif not rcfg.enabled:
+          res = dataclasses.replace(
+              res,
+              enabled=False,
+              privacy_mode="metadata_only",
+              dry_run=bool(res.dry_run or rcfg.dry_run),
+          )
+          if meta_flag_out is not None:
+            meta_flag_out.append(True)
+        else:
+          if rcfg.privacy_mode == "metadata_only":
+            if res.privacy_mode != "metadata_only":
+              res = dataclasses.replace(res, privacy_mode="metadata_only")
+            if meta_flag_out is not None:
+              meta_flag_out.append(True)
+          if rcfg.dry_run and not res.dry_run:
+            res = dataclasses.replace(res, dry_run=True)
+        if owner_path and not entry["c"]:
+          chain = _child_dir_hashes(
+              owner_path, path, state_mod.path_hash, state_mod._MAX_CHILD_CHAIN
+          )
+          if chain:
+            entry["c"] = chain
+            entry["o"] = state_mod.path_hash(owner_path)
+        kept.append(entry)
+      child_roots[:] = kept
+      return res
+
     if has_explicit_ws_paths:
       cand_ws = _canonical_workspace_path(explicit_ws_paths[0], env=env_map)
       cand_ws_hash = state_mod.path_hash(cand_ws)
@@ -3083,10 +3385,9 @@ def handle_hook(
             env=env_map,
             config_path=eff_cfg_path,
         )
-        if getattr(owner_cfg, "refused", False):
+        if _policy_unreadable(owner_cfg):
           refusal_hits.append(True)
         _note_readable_limits(owner_cfg)
-        owner_enabled_now.append(bool(owner_cfg.enabled))
         child_event = True
         cfg = _merge_child_with_owner_policy(
             cfg, owner_cfg, has_workspace_policy=has_workspace_policy, env=env_map
@@ -3103,13 +3404,13 @@ def handle_hook(
             else ()
         )
         if child_roots_chk or child_hashes_chk:
-          hits_before = len(refusal_hits)
           cfg = _apply_saved_roots_policy(
               cfg,
               roots_to_check=child_roots_chk,
               hashes_to_check=child_hashes_chk,
           )
-          saved_child_refused = len(refusal_hits) > hits_before
+        _remember_child(cand_ws, matched_anc, _policy_unreadable(own_cfg))
+        cfg = _recheck_child_roots(cfg, matched_anc, skip_hash=cand_ws_hash)
         auth_root = matched_anc
         auth_root_hash = saved_root_hash or match_root_hash
         eff_root, eff_root_hash = _pick_child_effective_root(cand_ws)
@@ -3143,6 +3444,7 @@ def handle_hook(
         else:
           eff_root = ""
           eff_root_hash = ""
+        cfg = _recheck_child_roots(cfg, cand_ws)
       st["workspace_root"] = auth_root
       st["workspace_root_hash"] = auth_root_hash
       st["effective_workspace_root"] = eff_root
@@ -3176,10 +3478,9 @@ def handle_hook(
               env=env_map,
               config_path=eff_cfg_path,
           )
-          if getattr(owner_cfg, "refused", False):
+          if _policy_unreadable(owner_cfg):
             refusal_hits.append(True)
           _note_readable_limits(owner_cfg)
-          owner_enabled_now.append(bool(owner_cfg.enabled))
           child_event = True
           cfg = _merge_child_with_owner_policy(
               cfg, owner_cfg, has_workspace_policy=has_workspace_policy, env=env_map
@@ -3197,13 +3498,16 @@ def handle_hook(
             else ()
         )
         if child_roots_chk or child_hashes_chk:
-          hits_before = len(refusal_hits)
           cfg = _apply_saved_roots_policy(
               cfg,
               roots_to_check=child_roots_chk,
               hashes_to_check=child_hashes_chk,
           )
-          saved_child_refused = len(refusal_hits) > hits_before
+        if child_event:
+          _remember_child(cand_cwd, matched_anc, _policy_unreadable(own_cfg))
+        cfg = _recheck_child_roots(
+            cfg, matched_anc, skip_hash=cand_cwd_hash if child_event else ""
+        )
         st["workspace_root"] = matched_anc
         st["workspace_root_hash"] = saved_root_hash or match_root_hash
         st["effective_workspace_root"] = eff_root
@@ -3235,6 +3539,9 @@ def handle_hook(
           auth_root_hash = cand_cwd_hash
           eff_root = ""
           eff_root_hash = ""
+        if eff_root:
+          _remember_child(eff_root, auth_root, _policy_unreadable(own_cfg))
+        cfg = _recheck_child_roots(cfg, auth_root, skip_hash=eff_root_hash)
         st["workspace_root"] = auth_root
         st["workspace_root_hash"] = auth_root_hash
         st["effective_workspace_root"] = eff_root
@@ -3251,11 +3558,17 @@ def handle_hook(
         # widen a saved metadata_only / dry_run restriction.
         saved_meta_hit: list[bool] = []
         owner_ver_list: list[bool] = []
+        owner_found: list[str] = []
         cfg = _apply_saved_roots_policy(
             cfg,
             meta_flag_out=saved_meta_hit,
             adopt_owner_destination=True,
             owner_verified_out=owner_ver_list,
+            owner_path_out=owner_found,
+        )
+        cfg = _recheck_child_roots(
+            cfg, owner_found[0] if owner_found else "",
+            meta_flag_out=saved_meta_hit,
         )
         owner_dest_verified = bool(owner_ver_list)
         if cfg.config_path and not st.get("config_path"):
@@ -3279,11 +3592,17 @@ def handle_hook(
       # privacy/dry_run/opt-out take effect immediately.
       saved_meta_hit = []
       owner_ver_list = []
+      owner_found = []
       cfg = _apply_saved_roots_policy(
           cfg,
           meta_flag_out=saved_meta_hit,
           adopt_owner_destination=True,
           owner_verified_out=owner_ver_list,
+          owner_path_out=owner_found,
+      )
+      cfg = _recheck_child_roots(
+          cfg, owner_found[0] if owner_found else "",
+          meta_flag_out=saved_meta_hit,
       )
       owner_dest_verified = bool(owner_ver_list)
       if cfg.config_path and not st.get("config_path"):
@@ -3301,6 +3620,7 @@ def handle_hook(
           or saved_root_hash
           or match_root_hash
       )
+    st["child_workspace_roots"] = [dict(e) for e in child_roots]
     # One-way privacy & active-turn dry_run ratchets: once restricted to
     # metadata_only, never widen back to full; once dry_run is active on a
     # conversation (other than an explicit idle SessionStart transition), never
@@ -3322,19 +3642,23 @@ def handle_hook(
       cfg = dataclasses.replace(cfg, dry_run=True)
       st["dry_run"] = True
     if skip_own_policy or (not cfg.enabled and refusal_hits):
-      # This event sends nothing: its own policy is off, or a workspace policy
-      # that cannot be read safely blocks it. The steps it ran stay in the
-      # transcript for a later event, which must still apply the limits that
-      # held here. So only the child workspace is kept (the later event
-      # re-checks its policy), with the restrictions of the policies that could
-      # be read. What a refused policy fails closed to is not a policy and is
-      # never kept: it would hold after the file is fixed. An opt-out counts
-      # only when the owner policy reads as enabled, as a global config that
-      # cannot be read turns tracing off too.
+      # This event sends nothing: its own policy is off, or a policy that cannot
+      # be read, or a child it cannot find to check, blocks it. The steps it ran
+      # stay in the transcript for a later event, which must still apply the
+      # limits that held here. So only the child workspaces are kept, each
+      # marked to wait for a later event to check its policy again, with the
+      # restrictions of the policies that could be read, and those of a child
+      # that can no longer be checked. What a policy that cannot be read fails
+      # closed to is not a policy and is never kept: it would hold after the
+      # file is fixed. An opt-out is kept as metadata_only; a global config that
+      # cannot be read is not an opt-out.
       blocked_eff_root = (
           st.get("effective_workspace_root"),
           st.get("effective_workspace_root_hash"),
       )
+      blocked_children = [
+          {**e, "p": True} for e in st.get("child_workspace_roots") or []
+      ]
       for key, value in policy_before.items():
         if value is _UNSET:
           st.pop(key, None)
@@ -3343,23 +3667,23 @@ def handle_hook(
       if skip_own_policy and not child_event:
         return response, []
       keep_changes = False
-      if child_event and not saved_child_refused and blocked_eff_root != (
+      if child_event and blocked_eff_root != (
           st.get("effective_workspace_root"),
           st.get("effective_workspace_root_hash"),
       ):
         st["effective_workspace_root"] = blocked_eff_root[0]
         st["effective_workspace_root_hash"] = blocked_eff_root[1]
         keep_changes = True
-      opt_out_counts = not skip_own_policy or (
-          bool(owner_enabled_now) and all(owner_enabled_now)
-      )
+      if blocked_children != (st.get("child_workspace_roots") or []):
+        st["child_workspace_roots"] = blocked_children
+        keep_changes = True
+      limits = readable_limits | child_fail_closed
       if stored_pm != "metadata_only" and (
-          "metadata_only" in readable_limits
-          or ("opted_out" in readable_limits and opt_out_counts)
+          "metadata_only" in limits or "opted_out" in limits
       ):
         st["privacy_mode"] = "metadata_only"
         keep_changes = True
-      if not stored_dry_run and "dry_run" in readable_limits:
+      if not stored_dry_run and "dry_run" in limits:
         st["dry_run"] = True
         keep_changes = True
       if keep_changes:
@@ -3374,6 +3698,9 @@ def handle_hook(
       cfg = dataclasses.replace(cfg, enabled=False)
     if not cfg.enabled:
       disabled_by_owner = True
+      # Its steps wait for a later event, as those of a blocked one do.
+      for entry in st.get("child_workspace_roots") or []:
+        entry["p"] = True
     emitted_steps: set[int] = {
         int(x) for x in st.get("emitted_steps", []) if isinstance(x, int)
     }
@@ -9984,6 +10311,7 @@ def handle_hook(
           stop_tx_path = str(st.get("transcript_path") or "")
           if not stop_tx_path:
             stop_undrained_tx_hash = stop_prev_path_hash
+        stop_drained: list[bool] = []
         new_steps = _tail_transcript_into_state(
             st,
             stop_tx_path,
@@ -9993,7 +10321,22 @@ def handle_hook(
             drain_all=True,
             privacy_mode=cfg.privacy_mode,
             env=env_map,
+            drained_out=stop_drained,
         )
+        if (
+            stop_drained
+            and stop_drained[0]
+            and not stop_undrained_tx_hash
+            and not st.get("prior_transcript_offsets")
+        ):
+          # Every step the conversation left is read now, under the limits of
+          # each child it ran in, so only the child it is in stays listed.
+          st["child_workspace_roots"] = [
+              e
+              for e in (st.get("child_workspace_roots") or [])
+              if isinstance(e, Mapping)
+              and e.get("h") == st.get("effective_workspace_root_hash")
+          ]
         _record_prior_transcript_path_hash(
             st, stop_prev_path_hash, str(st.get("transcript_path_hash") or "")
         )

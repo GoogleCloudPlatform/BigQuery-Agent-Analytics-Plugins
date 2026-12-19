@@ -1837,8 +1837,9 @@ class CliAndE2ETests(unittest.TestCase):
         """A command an error or notice suggests uses the --config file that was passed."""
         import bqaa_agy  # noqa: PLC0415
 
-        # A space needs quoting in a POSIX shell; Windows hints are not split here.
-        gap = "_" if os.name == "nt" else " "
+        # Spaces need quoting in a POSIX shell, and two in a row must stay two;
+        # Windows hints are not split here.
+        gap = "_" if os.name == "nt" else "  "
         custom = self.root / f"custom{gap}cfg" / "bqaa.json"
         custom.parent.mkdir(parents=True)
         ws = self.root / "work" / f"hinted{gap}ws"
@@ -1855,11 +1856,16 @@ class CliAndE2ETests(unittest.TestCase):
         def quoted(path: Path) -> str:
             return str(path) if os.name == "nt" else shlex.quote(str(path))
 
-        def suggested(message: str, after: str) -> list[str]:
-            found = re.search(re.escape(after) + r" bqaa_agy\.py (.+?) \(or set", message)
-            self.assertIsNotNone(found, message)
-            text = found.group(1)
-            return text.split() if os.name == "nt" else shlex.split(text)
+        def suggested(message: str) -> list[list[str]]:
+            """The commands the message suggests, each on a line of its own."""
+            prefix = "  bqaa_agy.py "
+            found = [
+                line[len(prefix):] for line in message.splitlines() if line.startswith(prefix)
+            ]
+            self.assertTrue(found, message)
+            return [text.split() if os.name == "nt" else shlex.split(text) for text in found]
+
+        destination = ["--gcp-project", "<project>", "--dataset", "<dataset>"]
 
         def run(argv: list[str], *, fail_writes: bool = False) -> tuple[int, str]:
             patch = (
@@ -1889,7 +1895,7 @@ class CliAndE2ETests(unittest.TestCase):
                     fail_writes=True,
                 )
                 self.assertEqual(rc, 1, message)
-                cmd = suggested(message, "run:")
+                (cmd,) = suggested(message)
                 self.assertEqual(cmd, ["disable", "--workspace", str(ws), *config_args])
                 rc, message = run(cmd)
                 self.assertEqual(rc, 0, message)
@@ -1902,7 +1908,7 @@ class CliAndE2ETests(unittest.TestCase):
                 cfg_file.write_text('{"projects": {},}', encoding="utf-8")
                 rc, message = run(["disable", "--workspace", str(ws), *config_args])
                 self.assertEqual(rc, 1, message)
-                cmd = suggested(message, "run:")
+                (cmd,) = suggested(message)
                 self.assertEqual(cmd, ["disable", "--local", "--workspace", str(ws), *config_args])
                 rc, message = run(cmd)
                 self.assertEqual(rc, 0, message)
@@ -1913,8 +1919,13 @@ class CliAndE2ETests(unittest.TestCase):
                 cfg_file.write_text(json.dumps({"defaults": {"dataset": "ds"}}), encoding="utf-8")
                 rc, message = run(["import", str(tfile), "--workspace", str(off), *config_args])
                 self.assertEqual(rc, 1, message)
-                self.assertIn(f"enable --workspace {quoted(off)}{hint_tail} --gcp-project", message)
-                self.assertIn(f"enable --local --workspace {quoted(off)}{hint_tail})", message)
+                self.assertEqual(
+                    suggested(message),
+                    [
+                        ["enable", "--workspace", str(off), *config_args, *destination],
+                        ["enable", "--local", "--workspace", str(off), *config_args],
+                    ],
+                )
                 if not with_config:
                     self.assertNotIn("--config", message)
             with self.subTest(hint="import destination", with_config=with_config):
@@ -1923,7 +1934,10 @@ class CliAndE2ETests(unittest.TestCase):
                 )
                 rc, message = run(["import", str(tfile), "--workspace", str(off), *config_args])
                 self.assertEqual(rc, 1, message)
-                self.assertIn(f"enable --workspace {quoted(off)}{hint_tail} --gcp-project", message)
+                self.assertEqual(
+                    suggested(message),
+                    [["enable", "--workspace", str(off), *config_args, *destination]],
+                )
                 if not with_config:
                     self.assertNotIn("--config", message)
             with self.subTest(hint="enable --local notices", with_config=with_config):
@@ -1942,6 +1956,124 @@ class CliAndE2ETests(unittest.TestCase):
                     self.assertNotIn("--config", message)
                 shutil.rmtree(off / ".agents")
         self.assertEqual(self._spool_files(self.spool_dir), [])
+
+    def test_suggested_commands_are_shown_whole_however_long(self) -> None:
+        """A suggested command keeps every space and its --config past the line cap."""
+        gap = "_" if os.name == "nt" else "  "
+        custom = self.root / f"long{gap}cfg" / "bqaa.json"
+        custom.parent.mkdir(parents=True)
+        # Longer than the cap on other error lines, except where paths stay short.
+        depth = 1 if os.name == "nt" else 3
+        ws = self.root.joinpath("work", *(f"long{gap}ws{n}" + "w" * 180 for n in range(depth)))
+        ws.mkdir(parents=True)
+        tfile = self._write_transcript(
+            "conv-long-hints", self._sample_transcript_lines(), trailing_newline=True
+        )
+
+        def quoted(path: Path) -> str:
+            return str(path) if os.name == "nt" else shlex.quote(str(path))
+
+        target = f"--workspace {quoted(ws)} --config {quoted(custom)}"
+        destination = f"enable {target} --gcp-project <project> --dataset <dataset>"
+        # (case, global config, the commands the error suggests, in order)
+        cases = (
+            ("destination", {"defaults": {"enabled": True, "dataset": "ds"}}, [destination]),
+            (
+                "refusal",
+                {"defaults": {"dataset": "ds"}},
+                [destination, f"enable --local {target}"],
+            ),
+        )
+        argv = ["import", str(tfile), "--workspace", str(ws), "--config", str(custom)]
+        for case, doc, commands in cases:
+            custom.write_text(json.dumps(doc), encoding="utf-8")
+            want = [f"  bqaa_agy.py {command}" for command in commands]
+            if os.name != "nt":
+                self.assertGreater(min(map(len, want)), 500)
+            for flags in (["--json"], []):
+                with self.subTest(case=case, flags=flags):
+                    rc, out, err = self._main_in_process([*argv, *flags])
+                    self.assertEqual(rc, 1, out + err)
+                    text = json.loads(out)["error"] if flags else err
+                    shown = [
+                        line for line in text.splitlines() if line.startswith("  bqaa_agy.py ")
+                    ]
+                    self.assertEqual(shown, want)
+        self.assertEqual(self._spool_files(self.spool_dir), [])
+
+    def test_suggested_command_lines_are_redacted_but_never_cut(self) -> None:
+        """An error keeps a suggested command whole and spaced as it was.
+
+        Secrets and terminal control characters are taken out of it. One the
+        message was cut inside is left out instead.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        line = f"  bqaa_agy.py disable --workspace '/w  x/{secret}/y' --config '/c  d/bqaa.json'"
+        first, shown = bqaa_agy._redact_error_lines(ValueError(f"Refusing:\n{line}"))
+        self.assertEqual(first, "Refusing:")
+        self.assertNotIn(secret, shown)
+        self.assertTrue(shown.startswith("  bqaa_agy.py disable --workspace '/w  "), shown)
+        self.assertTrue(shown.endswith(" --config '/c  d/bqaa.json'"), shown)
+        # Far longer than the cap on other lines, and still shown whole.
+        long_line = "  bqaa_agy.py disable --workspace '/w" + "/seg  x" * 800 + "'"
+        self.assertEqual(
+            bqaa_agy._redact_error_lines(ValueError(f"first\n{long_line}")),
+            ["first", long_line],
+        )
+        cut_line = "  bqaa_agy.py disable --workspace '/w/" + "y" * 70_000 + "'"
+        self.assertEqual(
+            bqaa_agy._redact_error_lines(ValueError(f"first\n{cut_line}")),
+            ["first", "  (a suggested command was cut off here)"],
+        )
+
+        # Each word is kept only if redacting the line and the whole message keep it.
+        def redact(text: str, max_chars: int = 0) -> str:
+            del max_chars
+            return " ".join(text.replace("hunter2", "[REDACTED]").split())
+
+        spaced = "  bqaa_agy.py disable --workspace '/a  hunter2/b'  --config 'c  d'"
+        self.assertEqual(
+            bqaa_agy._redact_command_line(spaced, redact(spaced), redact),
+            "  bqaa_agy.py disable --workspace '/a  [REDACTED]  --config 'c  d'",
+        )
+        hidden = "[REDACTED]"
+        self.assertEqual(
+            bqaa_agy._redact_command_line(spaced, "bqaa_agy.py disable --workspace", redact),
+            f"  bqaa_agy.py disable --workspace {hidden}  {hidden}  {hidden} {hidden}  {hidden}",
+        )
+        raw = "  bqaa_agy.py disable --workspace '/w\x1b[2J  x\x07y'"
+        self.assertEqual(
+            bqaa_agy._sanitize_message_lines(f"first\x1b[31m  line\n{raw}"),
+            "first line\n  bqaa_agy.py disable --workspace '/w  x y'",
+        )
+
+    def test_suggested_commands_quote_windows_shell_characters(self) -> None:
+        """Under Windows rules an argument with a cmd.exe special character is quoted."""
+        import bqaa_agy  # noqa: PLC0415
+
+        cases = {
+            "C:\\Users\\Alice&Bob\\bqaa.json": '"C:\\Users\\Alice&Bob\\bqaa.json"',
+            "C:\\plain\\path": "C:\\plain\\path",
+            "C:\\a b\\": '"C:\\a b\\\\"',
+            "": '""',
+            'a"b': '"a\\"b"',
+            'x\\"y z': '"x\\\\\\"y z"',
+        }
+        for special in "&|<>^%!(),;=":
+            cases[f"a{special}b"] = f'"a{special}b"'
+        with mock.patch.object(bqaa_agy, "_IS_WINDOWS", True):
+            for raw, want in cases.items():
+                with self.subTest(raw=raw):
+                    self.assertEqual(bqaa_agy._shell_arg(raw), want)
+                    if raw and any(ch.isspace() for ch in raw):
+                        # The same escaping as the standard library's, where it quotes.
+                        self.assertEqual(want, subprocess.list2cmdline([raw]))
+        if os.name != "nt":
+            for raw in cases:
+                with self.subTest(raw=raw, rules="posix"):
+                    self.assertEqual(bqaa_agy._shell_arg(raw), shlex.quote(raw))
 
     def test_enable_and_disable_refuse_to_overwrite_an_unreadable_global_config(self) -> None:
         """A global config that enable or disable cannot read is left as it was."""

@@ -37,10 +37,9 @@ import secrets
 import shlex
 import shutil
 import stat
-import subprocess
 import tempfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 _PLUGIN_ROOT = _SCRIPTS_DIR.parent
@@ -2132,11 +2131,56 @@ def _project_key_lines(
     return lines
 
 
+# Characters cmd.exe acts on outside double quotes (to chain, pipe or redirect
+# commands, escape, or expand a variable) or splits arguments at.
+_WINDOWS_SHELL_SPECIAL = frozenset('&|<>^%!()",;=')
+
+
+def _windows_shell_arg(value: str) -> str:
+    """`value` quoted for cmd.exe and the C runtime's argument parsing.
+
+    It is double-quoted when blank or when it holds whitespace or a character
+    in _WINDOWS_SHELL_SPECIAL. Inside the quotes, a double quote is escaped
+    with a backslash, and the backslashes before one, or before the closing
+    quote, are doubled.
+    """
+    if value and not any(ch.isspace() or ch in _WINDOWS_SHELL_SPECIAL for ch in value):
+        return value
+    out = ['"']
+    backslashes = 0
+    for ch in value:
+        if ch == "\\":
+            backslashes += 1
+            continue
+        if ch == '"':
+            out.append("\\" * (backslashes * 2 + 1) + '"')
+        else:
+            out.append("\\" * backslashes + ch)
+        backslashes = 0
+    out.append("\\" * (backslashes * 2) + '"')
+    return "".join(out)
+
+
 def _shell_arg(value: str) -> str:
     """`value` quoted for the user's shell, so a suggested command can be pasted."""
-    if os.name == "nt":
-        return subprocess.list2cmdline([value])
+    if _windows_rules():
+        return _windows_shell_arg(value)
     return shlex.quote(value)
+
+
+# A command that an error suggests sits on a line of its own that starts with
+# this prefix. Such a line is shown whole and with its exact spacing (see
+# _redact_error_lines), as a cut or respaced command would run something else.
+_COMMAND_LINE_PREFIX = "  bqaa_agy.py "
+
+
+def _suggested_command(args: str) -> str:
+    """The line suggesting the command `bqaa_agy.py <args>`."""
+    return f"{_COMMAND_LINE_PREFIX}{args}"
+
+
+def _is_command_line(line: str) -> bool:
+    return line.startswith(_COMMAND_LINE_PREFIX)
 
 
 def _config_hint(config_arg: str | None, cfg_path: Path) -> str:
@@ -2313,8 +2357,9 @@ def _cmd_disable(args: argparse.Namespace) -> int:
         local_rel = _active_workspace_local_rel(workspace)
         target = workspace / local_rel
         hint = (
-            "To stop tracing this workspace meanwhile, run: bqaa_agy.py disable "
-            f"--workspace {ws_arg}{config_hint} (or set BQAA_TRACE_ENABLED=false)."
+            "To stop tracing this workspace meanwhile, run this command (or set "
+            "BQAA_TRACE_ENABLED=false):\n"
+            + _suggested_command(f"disable --workspace {ws_arg}{config_hint}")
         )
         try:
             existing = _read_workspace_local_config(workspace, local_rel)
@@ -2329,9 +2374,9 @@ def _cmd_disable(args: argparse.Namespace) -> int:
             hint = "To stop tracing meanwhile, set BQAA_TRACE_ENABLED=false."
         else:
             hint = (
-                "To stop tracing this workspace meanwhile, run: bqaa_agy.py disable "
-                f"--local --workspace {ws_arg}{config_hint} (or set "
-                "BQAA_TRACE_ENABLED=false)."
+                "To stop tracing this workspace meanwhile, run this command (or set "
+                "BQAA_TRACE_ENABLED=false):\n"
+                + _suggested_command(f"disable --local --workspace {ws_arg}{config_hint}")
             )
         # Fails closed: a global config that cannot be read is never overwritten.
         data = _load_global_config_for_update(
@@ -2481,6 +2526,20 @@ def _sanitize_multiline_terminal_text(text: str) -> str:
     """Strip ANSI escapes and control chars while preserving tabs and newlines."""
     cleaned = _ANSI_ESCAPE_RE.sub("", text)
     return _MULTILINE_CONTROL_CHARS_RE.sub(" ", cleaned)
+
+
+def _sanitize_message_lines(text: str) -> str:
+    """`text` made safe for the terminal line by line.
+
+    A suggested command line keeps its exact spacing; other lines are cleaned
+    as _sanitize_terminal_text does.
+    """
+    return "\n".join(
+        _sanitize_multiline_terminal_text(line)
+        if _is_command_line(line)
+        else _sanitize_terminal_text(line)
+        for line in text.split("\n")
+    )
 
 
 _ASCII_WHITESPACE = " \t\r\n\f\v"
@@ -3911,11 +3970,13 @@ def _require_import_destination(
         return
     raise ValueError(
         "import cannot enqueue rows: no BigQuery destination is configured for "
-        f"workspace {workspace} (missing: {', '.join(missing)}). Configure one with: "
-        f"bqaa_agy.py enable --workspace {_shell_arg(str(workspace))}{config_hint} "
-        "--gcp-project <project> "
-        "--dataset <dataset> (or set BQAA_PROJECT_ID and BQAA_DATASET), or pass "
-        "--dry-run to preview the rows without enqueuing them."
+        f"workspace {workspace} (missing: {', '.join(missing)}).\n"
+        "Configure one with this command (or set BQAA_PROJECT_ID and BQAA_DATASET), "
+        "or pass --dry-run to preview the rows without enqueuing them:\n"
+        + _suggested_command(
+            f"enable --workspace {_shell_arg(str(workspace))}{config_hint} "
+            "--gcp-project <project> --dataset <dataset>"
+        )
     )
 
 
@@ -3956,10 +4017,14 @@ def _import_refusal(
     return (
         f"BigQuery Agent Analytics is disabled for workspace {workspace} (it was "
         "never enabled, or it opted out)",
-        f"Enable it with: bqaa_agy.py enable --workspace {ws_arg}{config_hint} "
-        "--gcp-project <project> --dataset <dataset> (a workspace-local opt-out is "
-        f"cleared with: bqaa_agy.py enable --local --workspace {ws_arg}{config_hint}), "
-        f"{preview}.",
+        "Enable it with the first command below, clear a workspace-local opt-out "
+        f"with the second, {preview}:\n"
+        + _suggested_command(
+            f"enable --workspace {ws_arg}{config_hint} --gcp-project <project> "
+            "--dataset <dataset>"
+        )
+        + "\n"
+        + _suggested_command(f"enable --local --workspace {ws_arg}{config_hint}"),
     )
 
 
@@ -3988,7 +4053,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
     if refusal is not None:
         reason, remedy = refusal
         if not preview:
-            message = _sanitize_terminal_text(
+            message = _sanitize_message_lines(
                 f"import refused: {reason}. No rows were enqueued. {remedy}"
             )
             if bool(args.json):
@@ -5012,15 +5077,31 @@ _PRIVATE_KEY_BLOCK_RE = re.compile(
 )
 
 
+def _redact_command_line(line: str, whole: str, redact: Callable[..., str]) -> str:
+    """Redacts a suggested command line word by word, keeping its exact spacing.
+
+    A word is kept only when redacting the line, and the whole message, keeps
+    it; any other becomes [REDACTED]. The line is never cut.
+    """
+    kept = set(redact(line, max_chars=0).split())
+    return "".join(
+        part if part.isspace() or (part in kept and part in whole) else "[REDACTED]"
+        for part in re.split(r"(\s+)", line)
+        if part
+    )
+
+
 def _redact_error_lines(exc: BaseException) -> list[str]:
     """Redact an error message for display while keeping its first lines apart.
 
     Some secrets span lines (a PEM or PGP private-key block, or a credential
     wrapped onto the next line), so the message is redacted as a whole before
     it is split. Each line is then redacted and capped on its own, and any word
-    that redacting the message as one line would hide is masked as well. The
-    message is withheld, never printed raw, when redaction is unavailable or
-    fails.
+    that redacting the message as one line would hide is masked as well. A
+    suggested command line (see _COMMAND_LINE_PREFIX) is redacted the same way
+    but keeps its spacing and is never capped; one the message was cut inside
+    is left out. The message is withheld, never printed raw, when redaction is
+    unavailable or fails.
     """
     if _bq_rest is not None:
         redact = _bq_rest.redact_diagnostic
@@ -5031,15 +5112,29 @@ def _redact_error_lines(exc: BaseException) -> list[str]:
     try:
         text = str(exc)
         if _sanitize is not None:
-            text = _sanitize.sanitize_string(text, max_chars=_ERROR_SCAN_MAX_CHARS)
+            stats = _sanitize.SanitizeStats()
+            text = _sanitize.sanitize_string(
+                text, max_chars=_ERROR_SCAN_MAX_CHARS, stats=stats
+            )
+            cut = bool(stats.truncated)
         else:
+            cut = len(text) > _ERROR_SCAN_MAX_CHARS
             text = _PRIVATE_KEY_BLOCK_RE.sub(
                 "[REDACTED:private-key]", text[:_ERROR_SCAN_MAX_CHARS]
             )
-        lines = (text.splitlines() or [text])[:_ERROR_MAX_LINES]
+        all_lines = text.splitlines() or [text]
+        # The line the message was cut inside, if it was cut.
+        cut_index = len(all_lines) - 1 if cut else -1
+        lines = all_lines[:_ERROR_MAX_LINES]
         whole = redact("\n".join(lines), max_chars=0)
         out: list[str] = []
-        for line in lines:
+        for index, line in enumerate(lines):
+            if _is_command_line(line):
+                if index == cut_index:
+                    out.append("  (a suggested command was cut off here)")
+                else:
+                    out.append(_redact_command_line(line, whole, redact))
+                continue
             words = redact(line, max_chars=_ERROR_MAX_LINE_CHARS).split()
             out.append(" ".join(
                 word
@@ -5093,9 +5188,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 failure["warnings"] = warnings
             print(json.dumps(failure, indent=2))
         else:
-            safe = "\n".join(
-                _sanitize_terminal_text(line) for line in redacted_lines
-            )
+            safe = _sanitize_message_lines(redacted_err)
             print(f"error: {safe}", file=sys.stderr)
             for warning in warnings:
                 print(f"  warning: {warning}", file=sys.stderr)

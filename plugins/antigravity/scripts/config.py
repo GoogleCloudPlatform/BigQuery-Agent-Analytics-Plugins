@@ -127,6 +127,12 @@ class ResolvedConfig:
   # True only when a workspace-local config exists but cannot be read safely, so
   # this resolution failed closed. The values it forced are not a saved policy.
   refused: bool = False
+  # True when the user-global config exists but cannot be read, or its home
+  # relative path cannot be resolved, so none of its settings or project rules
+  # applied.
+  global_refused: bool = False
+  # True when a workspace-local config turned tracing off (enabled: false).
+  workspace_opt_out: bool = False
 
 
 def _get_env_map(env: Mapping[str, str] | None) -> Mapping[str, str]:
@@ -1777,6 +1783,7 @@ def resolve_config(
     global_cfg = dict(global_config)
   elif has_unexpanded_tilde(gpath):
     global_cfg = {}
+    cfg.global_refused = True
     cfg.warnings.append(
         f"Ignored unresolved home-relative global config path: {gpath}"
     )
@@ -1785,6 +1792,7 @@ def resolve_config(
     if global_warn:
       cfg.warnings.append(global_warn)
     if global_cfg is None:
+      cfg.global_refused = bool(global_warn)
       global_cfg = {}
 
   enabled_overridden_by_project = False
@@ -1999,7 +2007,7 @@ def resolve_config(
     if ws_warn:
       cfg.warnings.append(ws_warn)
     if ws_cfg is not None:
-      _apply_workspace_layer(
+      cfg.workspace_opt_out = _apply_workspace_layer(
           cfg,
           ws_cfg,
           env_trace_true=env_trace_true,

@@ -320,19 +320,41 @@ tighten-only**:
   file belongs to a workspace the conversation already saved (for example the
   workspace of a child directory an event comes from), that event sends no
   rows. The steps it ran are sent by a later event (for example `Stop` in the
-  parent workspace), so the conversation keeps only the child workspace the
-  event ran in, whose policy that later event checks again, and the
+  parent workspace), so the conversation keeps the child workspaces its events
+  ran in (up to 32), whose policies that later event checks again, and the
   restrictions of the configs that could be read (a child's `dry_run` or
   `metadata_only`), which still hold if that config changes before the later
-  event. The values an unreadable file fails closed to are never kept, so
-  once the file is fixed the conversation follows it again instead of staying
-  in `dry_run` and `metadata_only`.
+  event. The same holds while the user-global config cannot be read, as a
+  project rule in it may opt the child out. The values an unreadable file
+  fails closed to are never kept, so once the file is fixed the conversation
+  follows it again instead of staying in `dry_run` and `metadata_only`.
+- **Child workspaces checked again**: Under `metadata_only` the conversation
+  keeps no path of a child workspace, only hashes of each directory from the
+  parent workspace down to it (up to 32 levels), and an event in the parent
+  workspace finds the child again by reading at most 4096 directory entries. An
+  event that names no workspace, or whose working directory is outside the
+  parent workspace, finds the child too if a project rule in the user-global
+  config names the parent workspace. Without one it cannot find the child, so it
+  sends nothing while steps run in the child wait for the child's config: after
+  an event that sent nothing, until an event that finds the child sends again,
+  and while that config could not be read when last checked. Otherwise it
+  applies the limits saved when the child was last checked. A child that can no
+  longer be checked fails closed, and one more than 32 levels below the parent
+  workspace does so at once. One that was removed is forgotten, but if its
+  config could not be read when last checked, the steps left go out as metadata
+  only and in `dry_run`. One replaced by a link, or reached through one, or not
+  found within those limits (or by an event that names an unrelated workspace),
+  sends them as metadata only, and in `dry_run` too if its config could not be
+  read when last checked or steps run in it wait for that config. Past 32
+  children, the oldest is dropped and the steps left go out as metadata only and
+  in `dry_run`. Once a `Stop` reads every step the conversation left, only the
+  child workspace it is in stays listed.
 - **Child workspaces that opt out**: When a conversation traced in a parent
   workspace runs steps in a child workspace that opts out, the child's events
   send nothing, and the steps they leave for a later event are sent as
   metadata only, never with their text, and in `dry_run` when a config those
   events read was in `dry_run`, even if the opt-out or `dry_run` is lifted
-  before that event.
+  before that event, and also when the parent workspace opted out as well.
 
 ## Privacy, Secret Redaction, and `privacy_mode`
 
@@ -473,12 +495,16 @@ read it. Each refusal exits `1`, names the reason, and changes nothing. When
 `disable` cannot read or save a config file, it says how to stop tracing
 meanwhile: set `BQAA_TRACE_ENABLED=false`, or, for one workspace, use the
 other file (`disable --local` when the global config fails, `disable` without
-`--local` when the workspace-local one does). A command that an error or note
-suggests passes the same `--config` file, quoted for the shell when needed,
-whenever `--config` was given, so it changes the same config. When `import`
-or `init-views` stops on a failed check, the error is followed by the config
-warnings (in `warnings` with `--json`), which often say why, for example a
-workspace-local `gcp_project` that was ignored.
+`--local` when the workspace-local one does). A command that an error suggests
+is on a line of its own, shown whole with its exact spacing however long, with
+any secret in it redacted and terminal control characters taken out. Suggested
+commands are quoted for the shell: with POSIX quoting, or on Windows with double
+quotes around an argument that holds whitespace or a `cmd.exe` special character
+such as `&`, `^`, or `%`. They pass the same `--config` file whenever `--config`
+was given, so they change the same config. When `import` or `init-views` stops
+on a failed check, the error is followed by the config warnings (in `warnings`
+with `--json`), which often say why, for example a workspace-local `gcp_project`
+that was ignored.
 
 Notes on `bqaa_agy.py init`:
 
