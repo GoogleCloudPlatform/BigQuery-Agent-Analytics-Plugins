@@ -338,11 +338,15 @@ being written to spool or BigQuery:
   `Cookie` `Path` in any spelling other than lowercase (`PATH=`, `pAtH=`)
   gets the request bound (lowercase diagnostic fields such as
   `path=/api/v1/query` stay readable),
-  attribute or flag lines that end in a delimiter, carry an out-of-bounds
-  value, or run past the bounded scan window fail closed so the wrapped value
-  after them stays redacted, and a sensitive header after a cookie value on
-  the next line or the same line (`Cookie:`, `Set-Cookie:`, `Authorization:`,
-  ...) is redacted with its own rules.
+  attribute or flag lines that end in a delimiter or run past the bounded
+  scan window fail closed so the wrapped value after them stays redacted, a
+  request `Cookie` attribute line with an out-of-bounds value
+  (`Max-Age=123456`) has that value redacted and, unless it ends in `;` or
+  `,`, ends the cookie value, so an unindented `name=value` line after it
+  that no `;` or `,` leads (`session=...`) is read as a separate line and
+  stays readable, and a sensitive header after a cookie value on the next
+  line or the same line (`Cookie:`, `Set-Cookie:`, `Authorization:`, ...) is
+  redacted with its own rules.
 - **Redact before truncate**: Redaction runs before field truncation and row
   byte capping (`512 KiB` default), ensuring secrets straddling a size limit
   never leak a prefix.
