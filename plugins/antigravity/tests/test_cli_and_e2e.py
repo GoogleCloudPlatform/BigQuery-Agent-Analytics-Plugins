@@ -1683,6 +1683,79 @@ class CliAndE2ETests(unittest.TestCase):
                     self.assertEqual(self._spool_files(spool_dir), [])
         self.assertEqual(self.server.inserted_rows, [])
 
+    def test_import_refuses_while_the_global_config_cannot_be_read(self) -> None:
+        """import enqueues nothing while the global config cannot be read safely.
+
+        That file may opt the workspace out or limit it, so BQAA_TRACE_ENABLED=true
+        does not turn tracing on meanwhile. The error names the global config, not
+        the workspace, and a dry-run import only previews the rows.
+        """
+        tfile = self._write_transcript(
+            "conv-global-refused", self._sample_transcript_lines(), trailing_newline=True
+        )
+        ws = self.root / "work" / "global-refused"
+        ws.mkdir(parents=True)
+        garbled = self.root / "global-garbled.json"
+        garbled.write_text('{"defaults": {"enabled": true,', encoding="utf-8")
+        non_object = self.root / "global-list.json"
+        non_object.write_text("[]", encoding="utf-8")
+        directory = self.root / "global-dir.json"
+        directory.mkdir()
+        trace_on = {
+            "BQAA_TRACE_ENABLED": "true",
+            "BQAA_PROJECT_ID": "demo-gcp",
+            "BQAA_DATASET": "ds",
+        }
+        broken = (("garbled", garbled), ("non_object", non_object), ("directory", directory))
+        for label, cfg_file in broken:
+            argv = ["import", str(tfile), "--workspace", str(ws), "--config", str(cfg_file)]
+            for fallback in (False, True):
+                spool_dir = self.root / f"spool-global-{label}-{fallback}"
+                env = {**trace_on, "BQAA_SPOOL_DIR": str(spool_dir)}
+                for flags in (["--json"], ["--flush", "--json"], []):
+                    with self.subTest(global_config=label, fallback=fallback, flags=flags):
+                        with self._resolver(fallback):
+                            rc, out, err = self._main_in_process([*argv, *flags], extra_env=env)
+                        self.assertEqual(rc, 1, out + err)
+                        self.assertEqual(self._spool_files(spool_dir), [])
+                        if not flags:
+                            self.assertEqual(out, "")
+                            self.assertTrue(err.startswith("error: import refused: "), err)
+                            self.assertIn("global config", err.splitlines()[0])
+                            self.assertIn("\n  warning: ", err)
+                            continue
+                        payload = json.loads(out)
+                        self.assertIs(payload["ok"], False)
+                        self.assertTrue(payload["error"].startswith("import refused: "))
+                        self.assertIn("global config", payload["error"])
+                        self.assertIn("--dry-run", payload["error"])
+                        self.assertNotIn("disabled for workspace", payload["error"])
+                        self.assertIs(payload["enabled"], False)
+                        self.assertIs(payload["refused"], False)
+                        self.assertIs(payload["dry_run"], True)
+                        self.assertEqual(payload["rows_enqueued"], 0)
+                        self.assertTrue(payload["warnings"], payload)
+                with self.subTest(global_config=label, fallback=fallback, flags="--dry-run"):
+                    with self._resolver(fallback):
+                        rc, out, err = self._main_in_process(
+                            [*argv, "--dry-run", "--json"], extra_env=env
+                        )
+                    self.assertEqual(rc, 0, out + err)
+                    preview = json.loads(out)
+                    self.assertIs(preview["enabled"], False)
+                    self.assertIs(preview["dry_run"], True)
+                    self.assertGreaterEqual(preview["rows_built"], 1)
+                    self.assertEqual(preview["rows_enqueued"], 0)
+                    self.assertTrue(
+                        any(
+                            "would not enqueue" in n and "global config" in n
+                            for n in preview["notes"]
+                        ),
+                        preview,
+                    )
+                    self.assertEqual(self._spool_files(spool_dir), [])
+        self.assertEqual(self.server.inserted_rows, [])
+
     def test_import_keeps_the_config_warnings_when_a_check_fails(self) -> None:
         """An import that fails a check still reports the config warnings it found."""
         tfile = self._write_transcript(
@@ -1957,6 +2030,106 @@ class CliAndE2ETests(unittest.TestCase):
                 shutil.rmtree(off / ".agents")
         self.assertEqual(self._spool_files(self.spool_dir), [])
 
+    def test_messages_that_name_the_workspace_are_redacted(self) -> None:
+        """A secret in the workspace path never reaches an import or enable message.
+
+        An import refusal, a dry-run note, and what enable and disable print, their
+        notices included, are redacted as errors are; a suggested command keeps its
+        spacing. JSON fields that hold a path keep it as given.
+        """
+        secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        gap = "_" if os.name == "nt" else "  "
+        ws = self.root / "work" / f"{secret}{gap}dir"
+        ws.mkdir(parents=True)
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(json.dumps({"defaults": {"dataset": "ds"}}), encoding="utf-8")
+        tfile = self._write_transcript(
+            "conv-secret-ws", self._sample_transcript_lines(), trailing_newline=True
+        )
+        common = ["--workspace", str(ws), "--config", str(self.config_path)]
+        enable = ["enable", "--local", *common, "--gcp-project", "demo-gcp"]
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback, command="import"):
+                with self._resolver(fallback):
+                    rc, out, err = self._main_in_process(["import", str(tfile), *common])
+                self.assertEqual(rc, 1, out + err)
+                self.assertTrue(err.startswith("error: import refused: "), err)
+                self.assertNotIn(secret, out + err)
+                self.assertIn("[REDACTED", err)
+            with self.subTest(fallback=fallback, command="import --json"):
+                with self._resolver(fallback):
+                    rc, out, err = self._main_in_process(
+                        ["import", str(tfile), *common, "--json"]
+                    )
+                self.assertEqual(rc, 1, out + err)
+                self.assertNotIn(secret, out + err)
+                error = json.loads(out)["error"]
+                self.assertTrue(error.startswith("import refused: "), error)
+                self.assertIn("[REDACTED", error)
+            with self.subTest(fallback=fallback, command="import --dry-run"):
+                with self._resolver(fallback):
+                    rc, out, err = self._main_in_process(
+                        ["import", str(tfile), *common, "--dry-run", "--json"]
+                    )
+                self.assertEqual(rc, 0, out + err)
+                self.assertNotIn(secret, out + err)
+                (note,) = json.loads(out)["notes"]
+                self.assertTrue(note.startswith("import would not enqueue these rows: "), note)
+                self.assertIn("[REDACTED", note)
+            with self.subTest(fallback=fallback, command="enable --local"):
+                with self._resolver(fallback):
+                    rc, out, err = self._main_in_process(enable)
+                self.assertEqual(rc, 0, out + err)
+                self.assertNotIn(secret, out + err)
+                self.assertTrue(out.startswith("Enabled BigQuery Agent Analytics (local) in "))
+                self.assertIn("[REDACTED", out.splitlines()[0])
+            shutil.rmtree(ws / ".agents")
+            with self.subTest(fallback=fallback, command="enable --local --json"):
+                with self._resolver(fallback):
+                    rc, out, err = self._main_in_process([*enable, "--json"])
+                self.assertEqual(rc, 0, out + err)
+                payload = json.loads(out)
+                self.assertEqual(payload["workspace"], str(ws))
+                self.assertEqual(len(payload["notices"]), 2, payload["notices"])
+                for notice in payload["notices"]:
+                    self.assertNotIn(secret, notice)
+                    self.assertRegex(notice, r"bqaa_agy\.py enable --workspace \S*\[REDACTED")
+                    if os.name != "nt":
+                        # The suggested workspace keeps the two spaces in its name.
+                        self.assertRegex(notice, r"\[REDACTED[^\]]*\]  dir'")
+            shutil.rmtree(ws / ".agents")
+            with self.subTest(fallback=fallback, command="disable --local"):
+                with self._resolver(fallback):
+                    rc, out, err = self._main_in_process(["disable", "--local", *common])
+                self.assertEqual(rc, 0, out + err)
+                self.assertNotIn(secret, out + err)
+                self.assertTrue(out.startswith("Disabled BigQuery Agent Analytics (local) in "))
+                self.assertIn("[REDACTED", out)
+            shutil.rmtree(ws / ".agents")
+            with self.subTest(fallback=fallback, command="disable with keys that disagree"):
+                # Two keys name the workspace with different agy_project values, so
+                # disable prints a notice that names both.
+                self._seed_project_rules(
+                    {str(ws): {"agy_project": "a"}, str(ws) + os.sep: {"agy_project": "b"}}
+                )
+                for flags in ([], ["--json"]):
+                    with self._resolver(fallback):
+                        rc, out, err = self._main_in_process(["disable", *common, *flags])
+                    self.assertEqual(rc, 0, out + err)
+                    if flags:
+                        notices = json.loads(out)["notices"]
+                    else:
+                        self.assertNotIn(secret, out + err)
+                        notices = [line for line in out.splitlines() if line.startswith("  note")]
+                    self.assertTrue(any("set different agy_project" in n for n in notices), out)
+                    for notice in notices:
+                        self.assertNotIn(secret, notice)
+                        self.assertIn("[REDACTED", notice)
+            self.config_path.write_text(
+                json.dumps({"defaults": {"dataset": "ds"}}), encoding="utf-8"
+            )
+        self.assertEqual(self._spool_files(self.spool_dir), [])
+
     def test_suggested_commands_are_shown_whole_however_long(self) -> None:
         """A suggested command keeps every space and its --config past the line cap."""
         gap = "_" if os.name == "nt" else "  "
@@ -2043,11 +2216,127 @@ class CliAndE2ETests(unittest.TestCase):
             bqaa_agy._redact_command_line(spaced, "bqaa_agy.py disable --workspace", redact),
             f"  bqaa_agy.py disable --workspace {hidden}  {hidden}  {hidden} {hidden}  {hidden}",
         )
+        # Terminal control characters are taken out before the words are compared,
+        # so a word that holds one is shown cleaned, not hidden.
         raw = "  bqaa_agy.py disable --workspace '/w\x1b[2J  x\x07y'"
+        self.assertEqual(
+            bqaa_agy._redact_error_lines(ValueError(f"first\x1b[31m  line\n{raw}")),
+            ["first line", "  bqaa_agy.py disable --workspace '/w  x y'"],
+        )
         self.assertEqual(
             bqaa_agy._sanitize_message_lines(f"first\x1b[31m  line\n{raw}"),
             "first line\n  bqaa_agy.py disable --workspace '/w  x y'",
         )
+
+    def test_error_lines_never_show_a_secret_split_by_a_hidden_character(self) -> None:
+        """A character that does not show never splits a secret past redaction.
+
+        Invisible and bidi characters are taken out before redaction, so neither
+        half of a token split by one is shown, nor is the character. A token split
+        by a control character is masked as well when sanitize.py is missing, in a
+        suggested command too.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        head, tail = "ghp_A1b2C3d4E5f6G7", "h8I9j0K1l2M3n4O5p6Q7r8"
+
+        def check(mark: str) -> None:
+            lines = bqaa_agy._redact_error_lines(ValueError(f"tok {head}{mark}{tail} end"))
+            shown = "\n".join(lines)
+            self.assertNotIn(head, shown)
+            self.assertNotIn(tail, shown)
+            self.assertNotIn(mark, shown)
+            self.assertIn("[REDACTED", shown)
+            self.assertEqual((lines[0].split()[0], lines[-1].split()[-1]), ("tok", "end"))
+
+        for mark in ("\u200b", "\u2060", "\ufeff", "\u202e", "\x07", "\x1b[0m"):
+            with self.subTest(mark=repr(mark)):
+                check(mark)
+        with self.subTest(case="path"):
+            line = "  bqaa_agy.py disable --workspace '/w/\u202ecba  x\u200by'"
+            self.assertEqual(
+                bqaa_agy._redact_error_lines(ValueError(f"first\n{line}")),
+                ["first", "  bqaa_agy.py disable --workspace '/w/cba  xy'"],
+            )
+        orig_import = bqaa_agy._bq_rest._import_sibling
+        with mock.patch.object(bqaa_agy, "_sanitize", None), mock.patch.object(
+            bqaa_agy._bq_rest,
+            "_import_sibling",
+            side_effect=lambda n: None if n == "sanitize" else orig_import(n),
+        ):
+            for mark in ("\x07", "\u200b"):
+                with self.subTest(mark=repr(mark), sanitize="missing"):
+                    check(mark)
+            with self.subTest(case="command", sanitize="missing"):
+                line = f"  bqaa_agy.py disable --workspace '/w/{head}\x07{tail}'"
+                shown = "\n".join(bqaa_agy._redact_error_lines(ValueError(f"first\n{line}")))
+                self.assertNotIn(head, shown)
+                self.assertNotIn(tail, shown)
+                self.assertIn("  bqaa_agy.py disable --workspace [REDACTED", shown)
+
+    def test_error_with_a_control_character_in_a_path_keeps_the_command(self) -> None:
+        """A suggested command naming a path with a control character is not hidden.
+
+        The character is shown as a space, in the JSON error as on stderr, and the
+        rest of the command is kept as it was.
+        """
+        if os.name == "nt":
+            self.skipTest("Windows file names cannot hold control characters")
+        ws = self.root / "work" / "bell\x07ws"
+        ws.mkdir(parents=True)
+        bad = self.root / "garbled global.json"
+        bad.write_text('{"projects": {', encoding="utf-8")
+        argv = ["disable", "--workspace", str(ws), "--config", str(bad)]
+        want = (
+            "  bqaa_agy.py disable --local --workspace "
+            + shlex.quote(str(ws)).replace("\x07", " ")
+            + " --config "
+            + shlex.quote(str(bad))
+        )
+        for flags in (["--json"], []):
+            with self.subTest(flags=flags):
+                rc, out, err = self._main_in_process([*argv, *flags])
+                self.assertEqual(rc, 1, out + err)
+                text = json.loads(out)["error"] if flags else err
+                self.assertIn(want, text.splitlines())
+                self.assertNotIn("[REDACTED", text)
+                self.assertNotIn("\x07", text)
+        self.assertEqual(bad.read_text(encoding="utf-8"), '{"projects": {')
+
+    def test_the_json_error_reads_as_the_error_on_stderr(self) -> None:
+        """--json reports an error as stderr shows it: redacted, then made safe.
+
+        A suggested command keeps its spacing with its control characters shown
+        as spaces, and a message cut inside one reads the same either way.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        def shown_for(message: str) -> str:
+            """The error main() prints for `message`, checked to match under --json."""
+            error = ValueError(message)
+            with mock.patch.object(bqaa_agy, "_cmd_status", side_effect=error):
+                rc, out, err = self._main_in_process(["status"])
+                rc_json, out_json, err_json = self._main_in_process(["status", "--json"])
+            self.assertEqual((rc, out), (1, ""), err)
+            self.assertEqual((rc_json, err_json), (1, ""), out_json)
+            self.assertTrue(err.startswith("error: ") and err.endswith("\n"), err)
+            shown = err[len("error: "):-1]
+            self.assertEqual(json.loads(out_json)["error"], shown)
+            self.assertNotRegex(shown, r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
+            return shown
+
+        raw = "  bqaa_agy.py disable --workspace '/w\x1b[2J  x\x07y'"
+        with self.subTest(case="control characters"):
+            self.assertEqual(
+                shown_for(f"first\x1b[31m  line\n{raw}"),
+                "first line\n  bqaa_agy.py disable --workspace '/w  x y'",
+            )
+        cut_line = "  bqaa_agy.py disable --workspace '/w/" + "y" * 70_000 + "'"
+        with self.subTest(case="cut command"):
+            shown = shown_for(f"first\n{cut_line}")
+            self.assertEqual(shown.splitlines()[0], "first")
+            self.assertIn("(a suggested command was cut off here)", shown)
+            self.assertNotIn("y" * 100, shown)
 
     def test_suggested_commands_quote_windows_shell_characters(self) -> None:
         """Under Windows rules an argument with a cmd.exe special character is quoted."""

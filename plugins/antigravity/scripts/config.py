@@ -129,10 +129,15 @@ class ResolvedConfig:
   refused: bool = False
   # True when the user-global config exists but cannot be read, or its home
   # relative path cannot be resolved, so none of its settings or project rules
-  # applied.
+  # applied and tracing is off, metadata_only and dry-run.
   global_refused: bool = False
   # True when a workspace-local config turned tracing off (enabled: false).
   workspace_opt_out: bool = False
+  # privacy_mode and dry_run as the layers that could be read set them, before
+  # a global config that cannot be read forced metadata_only and dry-run;
+  # otherwise the same as privacy_mode and dry_run.
+  readable_privacy_mode: Literal["full", "metadata_only"] = "full"
+  readable_dry_run: bool = False
 
 
 def _get_env_map(env: Mapping[str, str] | None) -> Mapping[str, str]:
@@ -1987,8 +1992,10 @@ def resolve_config(
         enabled_overridden_by_project = True
       cfg.source_chain.append(f"global:project:{matched_prefix}")
 
-  # Apply trusted env BQAA_TRACE_ENABLED=true before workspace-local narrowing.
-  if env_trace_true and not enabled_overridden_by_project:
+  # Apply trusted env BQAA_TRACE_ENABLED=true before workspace-local narrowing,
+  # but never past a global config that cannot be read: it may opt out.
+  env_may_enable = env_trace_true and not cfg.global_refused
+  if env_may_enable and not enabled_overridden_by_project:
     if cfg.gcp_project and cfg.dataset:
       cfg.enabled = True
 
@@ -2010,7 +2017,7 @@ def resolve_config(
       cfg.workspace_opt_out = _apply_workspace_layer(
           cfg,
           ws_cfg,
-          env_trace_true=env_trace_true,
+          env_trace_true=env_may_enable,
           enabled_overridden_by_project=enabled_overridden_by_project,
       )
       cfg.source_chain.append(f"workspace:{rel_candidate}")
@@ -2026,6 +2033,19 @@ def resolve_config(
           f" config {rel_candidate}"
       )
       cfg.source_chain.append(f"workspace:{rel_candidate}:disabled")
+
+  # A global config that cannot be read may opt this workspace out or limit
+  # it, so tracing stays off, metadata_only and dry-run, until it can be read.
+  # What the readable layers set is kept for the hooks (see readable_dry_run).
+  cfg.readable_privacy_mode = cfg.privacy_mode
+  cfg.readable_dry_run = cfg.dry_run
+  if cfg.global_refused:
+    cfg.enabled = False
+    cfg.privacy_mode = "metadata_only"
+    cfg.dry_run = True
+    cfg.warnings.append(
+        "Disabled telemetry: the global config cannot be read safely"
+    )
 
   # Layer 1: Emergency kill switch unconditionally disables telemetry.
   if env_kill_switch:

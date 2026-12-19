@@ -542,6 +542,61 @@ def _ambiguous_plugin_data_error(command: str, candidates: Sequence[str]) -> str
 _MAX_CONFIG_FILE_BYTES = 1_048_576
 
 
+def _read_global_config_file(
+    config_path: Path,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Reads the global config file as config.py does, without config.py.
+
+    Returns (data, None) for a JSON object, (None, None) when the file does not
+    exist, and (None, warning) when it exists but cannot be read safely: it is
+    not a regular file, is over _MAX_CONFIG_FILE_BYTES, cannot be read, or is
+    not a JSON object. One open with O_NONBLOCK, checked with fstat, so a FIFO
+    never blocks and nothing is stat-ed before the open.
+    """
+    name = config_path.name
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = -1
+    try:
+        try:
+            fd = os.open(str(config_path), flags)
+        except FileNotFoundError:
+            return None, None
+        except OSError as exc:
+            # Also covers Windows os.open() PermissionError on directories.
+            return None, f"Unable to read config file {name}: {exc.strerror or exc}"
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"Refusing non-regular config file: {name}"
+        if st.st_size > _MAX_CONFIG_FILE_BYTES:
+            return None, f"Ignoring oversized config file: {name}"
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw_bytes = fh.read(_MAX_CONFIG_FILE_BYTES + 1)
+        if len(raw_bytes) > _MAX_CONFIG_FILE_BYTES:
+            return None, f"Ignoring oversized config file: {name}"
+        text = raw_bytes.decode("utf-8")
+    except Exception as exc:
+        return None, f"Unable to read config file {name}: {type(exc).__name__}"
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):
+        return None, f"Ignoring invalid JSON in config file: {name}"
+    if not isinstance(parsed, dict):
+        return None, f"Ignoring non-object JSON in config file: {name}"
+    return parsed, None
+
+
 def _load_global_config(config_path: Path) -> dict[str, Any]:
     if _has_unexpanded_tilde(config_path):
         return {"version": 1, "defaults": {}, "projects": {}}
@@ -557,39 +612,13 @@ def _load_global_config(config_path: Path) -> dict[str, Any]:
                 return data
         except Exception:
             pass
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-    )
-    fd = -1
-    try:
-        fd = os.open(str(config_path), flags)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_CONFIG_FILE_BYTES:
-            return {"version": 1, "defaults": {}, "projects": {}}
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            raw_bytes = fh.read(_MAX_CONFIG_FILE_BYTES + 1)
-        if len(raw_bytes) > _MAX_CONFIG_FILE_BYTES:
-            return {"version": 1, "defaults": {}, "projects": {}}
-        parsed = json.loads(raw_bytes.decode("utf-8"))
-        if isinstance(parsed, dict):
-            parsed.setdefault("version", 1)
-            parsed.setdefault("defaults", {})
-            parsed.setdefault("projects", {})
-            return parsed
-    except (OSError, ValueError, RecursionError):
-        # Also covers Windows os.open() PermissionError on directories.
-        pass
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-    return {"version": 1, "defaults": {}, "projects": {}}
+    parsed, _ = _read_global_config_file(config_path)
+    if parsed is None:
+        return {"version": 1, "defaults": {}, "projects": {}}
+    parsed.setdefault("version", 1)
+    parsed.setdefault("defaults", {})
+    parsed.setdefault("projects", {})
+    return parsed
 
 
 def _load_global_config_for_update(
@@ -1139,6 +1168,10 @@ class _FallbackResolvedConfig:
     # True only when a workspace-local config exists but cannot be read safely, so
     # this resolution failed closed. The values it forced are not a saved policy.
     refused: bool = False
+    # True when the global config exists but cannot be read safely, or its `~`
+    # cannot be expanded: it may hold an opt-out or limits, so tracing is off,
+    # metadata_only and dry-run, whatever BQAA_TRACE_ENABLED says.
+    global_refused: bool = False
 
 
 def _parse_int(value: Any, *, minimum: int, maximum: int) -> int | None:
@@ -1462,11 +1495,16 @@ def _resolve_config(
         global_data: dict[str, Any] = dict(global_config)
     elif _has_unexpanded_tilde(config_path):
         global_data = {"version": 1, "defaults": {}, "projects": {}}
+        cfg.global_refused = True
         cfg.warnings.append(
             f"Ignored unresolved home-relative global config path: {config_path}"
         )
     else:
-        global_data = _load_global_config(config_path)
+        read_data, read_warning = _read_global_config_file(config_path)
+        if read_warning:
+            cfg.warnings.append(read_warning)
+            cfg.global_refused = True
+        global_data = read_data if read_data is not None else {}
     defaults = global_data.get("defaults") if isinstance(global_data.get("defaults"), dict) else {}
     projects = global_data.get("projects") if isinstance(global_data.get("projects"), dict) else {}
     cfg.allow_workspace_destination_override = (
@@ -1848,9 +1886,11 @@ def _resolve_config(
         _apply_layer(best_rule, f"global:project:{best_prefix}")
 
     # Apply BQAA_TRACE_ENABLED=true before workspace-local narrowing so a
-    # workspace refusal, opt-out, or global project rule cannot be overridden.
+    # workspace refusal, opt-out, or global project rule cannot be overridden,
+    # but never past a global config that cannot be read: it may opt out.
+    env_may_enable = trace_env is True and not cfg.global_refused
     if (
-        trace_env is True
+        env_may_enable
         and not enabled_overridden_by_project
         and cfg.gcp_project
         and cfg.dataset
@@ -1877,7 +1917,7 @@ def _resolve_config(
                 ws_layer,
                 f"workspace:{cand}",
                 workspace_local=True,
-                env_trace_true=(trace_env is True),
+                env_trace_true=env_may_enable,
                 enabled_overridden_by_project=enabled_overridden_by_project,
             )
         else:
@@ -1890,6 +1930,16 @@ def _resolve_config(
                 f"{rel_cand}"
             )
             cfg.source_chain.append(f"workspace:{cand}:disabled")
+
+    # A global config that cannot be read may opt this workspace out or limit
+    # it, so tracing stays off, metadata_only and dry-run until it can be read.
+    if cfg.global_refused:
+        cfg.enabled = False
+        cfg.privacy_mode = "metadata_only"
+        cfg.dry_run = True
+        cfg.warnings.append(
+            "Disabled telemetry: the global config cannot be read safely"
+        )
 
     # Trace emergency kill switch
     if trace_env is False:
@@ -2304,6 +2354,9 @@ def _cmd_enable(args: argparse.Namespace) -> int:
             "workspace in global config with: bqaa_agy.py enable --workspace "
             f"{ws_arg}{config_hint}"
         )
+    # Notices and text name paths, which may hold a secret, so they are redacted
+    # as errors are. JSON fields that hold a path keep it as given, as in `status`.
+    notices = [_redact_display_line(notice) for notice in notices]
     # Print the token command the way `status` and `projects` do, with secrets masked.
     entry_out = dict(entry)
     if "access_token_command" in entry_out:
@@ -2328,12 +2381,15 @@ def _cmd_enable(args: argparse.Namespace) -> int:
         },
     }
     text_lines = [
-        f"Enabled BigQuery Agent Analytics ({scope}) in {written_path}",
-        f"  agy_project : {_sanitize_terminal_text(str(out['effective']['agy_project']))}",
-        f"  destination : {out['effective']['gcp_project']}.{out['effective']['dataset']}.{out['effective']['table']}",
-        f"  privacy_mode: {out['effective']['privacy_mode']}",
+        _redact_display_line(line)
+        for line in (
+            f"Enabled BigQuery Agent Analytics ({scope}) in {written_path}",
+            f"  agy_project : {_sanitize_terminal_text(str(out['effective']['agy_project']))}",
+            f"  destination : {out['effective']['gcp_project']}.{out['effective']['dataset']}.{out['effective']['table']}",
+            f"  privacy_mode: {out['effective']['privacy_mode']}",
+            *_project_key_lines(workspace, project_key, aliases_updated),
+        )
     ]
-    text_lines.extend(_project_key_lines(workspace, project_key, aliases_updated))
     for notice in notices:
         text_lines.append(f"  note        : {notice}")
     _emit(
@@ -2402,6 +2458,8 @@ def _cmd_disable(args: argparse.Namespace) -> int:
             raise ValueError(f"{exc}\n{hint}") from exc
         written_path = str(cfg_path)
 
+    # Redacted as enable's are (see _cmd_enable).
+    notices = [_redact_display_line(notice) for notice in notices]
     out = {
         "action": "disable",
         "scope": scope,
@@ -2412,8 +2470,13 @@ def _cmd_disable(args: argparse.Namespace) -> int:
         "aliases_updated": aliases_updated,
         "notices": notices,
     }
-    text_lines = [f"Disabled BigQuery Agent Analytics ({scope}) in {written_path}"]
-    text_lines.extend(_project_key_lines(workspace, project_key, aliases_updated))
+    text_lines = [
+        _redact_display_line(line)
+        for line in (
+            f"Disabled BigQuery Agent Analytics ({scope}) in {written_path}",
+            *_project_key_lines(workspace, project_key, aliases_updated),
+        )
+    ]
     for notice in notices:
         text_lines.append(f"  note        : {notice}")
     _emit(out, as_json=bool(args.json), text_lines=text_lines)
@@ -2513,6 +2576,19 @@ _ANSI_ESCAPE_RE = re.compile(
 )
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _MULTILINE_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]+")
+# Characters that show as nothing: the soft hyphen, zero-width and bidi format
+# characters, the byte order mark, and tag characters. A message has them
+# deleted before it is redacted (see _redact_message_lines), so none can split
+# a secret into pieces that each look harmless, or reorder what is shown.
+_INVISIBLE_CHARS_RE = re.compile(
+    "[\xad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff"
+    "\ufff9-\ufffb\U0001d173-\U0001d17a\U000e0000-\U000e007f]+"
+)
+# Deleted, with the above and ANSI escapes, from the joined view of a message
+# (see _joined_message_text): every control character but tab and newline, and
+# the Unicode line and paragraph separators, as str.splitlines() breaks lines
+# at most of them.
+_JOINED_DELETED_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]+")
 
 
 def _sanitize_terminal_text(text: str) -> str:
@@ -3995,9 +4071,11 @@ def _import_refusal(
 
     `import` follows the switch the hooks follow: no rows for a workspace that was
     never enabled or opted out, one whose workspace-local config cannot be read
-    safely (the resolver failed closed), or one under the BQAA_TRACE_ENABLED kill
-    switch. A dry-run config does not turn tracing off; its rows go to the local
-    dry-run spool.
+    safely (the resolver failed closed), any workspace while the global config
+    cannot be read safely or its `~` cannot be expanded (it may opt the workspace
+    out, so BQAA_TRACE_ENABLED=true does not count), or one under the
+    BQAA_TRACE_ENABLED kill switch. A dry-run config does not turn tracing off;
+    its rows go to the local dry-run spool.
     """
     if getattr(cfg, "enabled", False) is True:
         return None
@@ -4007,6 +4085,12 @@ def _import_refusal(
             f"the workspace config of {workspace} could not be read safely, so "
             "tracing is off for this workspace",
             f"Fix the file named in the warnings, then retry, {preview}.",
+        )
+    if getattr(cfg, "global_refused", False) is True:
+        return (
+            "the global config could not be read safely, so tracing is off",
+            "Fix the file named in the warnings, or set HOME if its ~ cannot be "
+            f"expanded, then retry, {preview}.",
         )
     if "env:kill_switch" in (getattr(cfg, "source_chain", None) or []):
         return (
@@ -4053,9 +4137,11 @@ def _cmd_import(args: argparse.Namespace) -> int:
     if refusal is not None:
         reason, remedy = refusal
         if not preview:
-            message = _sanitize_message_lines(
-                f"import refused: {reason}. No rows were enqueued. {remedy}"
-            )
+            # Redacted as an error is: the workspace path may hold a secret.
+            message = "\n".join(_redact_message_lines(
+                f"import refused: {reason}. No rows were enqueued. {remedy}",
+                label="import refused",
+            ))
             if bool(args.json):
                 _emit(
                     {
@@ -4075,7 +4161,9 @@ def _cmd_import(args: argparse.Namespace) -> int:
                 for warning in warnings:
                     print(f"  warning: {warning}", file=sys.stderr)
             return 1
-        notes.append(_sanitize_terminal_text(f"import would not enqueue these rows: {reason}"))
+        notes.append(" ".join(_redact_message_lines(
+            f"import would not enqueue these rows: {reason}", label="note"
+        )))
     if not preview:
         _require_import_destination(cfg, workspace, config_hint=config_hint)
         spool_root = _spool._spool_root(cfg)
@@ -5077,40 +5165,84 @@ _PRIVATE_KEY_BLOCK_RE = re.compile(
 )
 
 
-def _redact_command_line(line: str, whole: str, redact: Callable[..., str]) -> str:
+def _redact_command_line(
+    line: str,
+    whole: str,
+    redact: Callable[..., str],
+    *,
+    joined: str | None = None,
+) -> str:
     """Redacts a suggested command line word by word, keeping its exact spacing.
 
-    A word is kept only when redacting the line, and the whole message, keeps
-    it; any other becomes [REDACTED]. The line is never cut.
+    A word is kept only when redacting the line, and the whole message (and,
+    when given, its joined view; see _redact_message_lines), keeps it; any other
+    becomes [REDACTED]. The line is never cut.
     """
     kept = set(redact(line, max_chars=0).split())
     return "".join(
-        part if part.isspace() or (part in kept and part in whole) else "[REDACTED]"
+        part
+        if part.isspace()
+        or (part in kept and part in whole and (joined is None or part in joined))
+        else "[REDACTED]"
         for part in re.split(r"(\s+)", line)
         if part
     )
 
 
-def _redact_error_lines(exc: BaseException) -> list[str]:
-    """Redact an error message for display while keeping its first lines apart.
+def _clean_message_line(line: str, *, keep_spacing: bool) -> str:
+    """`line` without what a terminal would act on, before it is redacted.
 
-    Some secrets span lines (a PEM or PGP private-key block, or a credential
-    wrapped onto the next line), so the message is redacted as a whole before
-    it is split. Each line is then redacted and capped on its own, and any word
-    that redacting the message as one line would hide is masked as well. A
-    suggested command line (see _COMMAND_LINE_PREFIX) is redacted the same way
-    but keeps its spacing and is never capped; one the message was cut inside
-    is left out. The message is withheld, never printed raw, when redaction is
-    unavailable or fails.
+    ANSI escape sequences are deleted and any other control character becomes
+    a space. Every run of whitespace then becomes one space unless
+    `keep_spacing` is set.
+    """
+    cleaned = _ANSI_ESCAPE_RE.sub("", line)
+    if keep_spacing:
+        return _MULTILINE_CONTROL_CHARS_RE.sub(" ", cleaned)
+    return " ".join(_CONTROL_CHARS_RE.sub(" ", cleaned).split())
+
+
+def _joined_message_text(text: str) -> str:
+    """`text` with invisible characters, ANSI escapes and control characters deleted.
+
+    Only tabs and newlines are left, so a secret that one of the others splits
+    reads whole here and redaction finds it.
+    """
+    cleaned = _ANSI_ESCAPE_RE.sub("", _INVISIBLE_CHARS_RE.sub("", text))
+    return _JOINED_DELETED_RE.sub("", cleaned)
+
+
+def _shown_in(word: str, text: str) -> bool:
+    """Whether `word`, or what was left of it before a cut's "...", is in `text`."""
+    return word in text or (word.endswith("...") and word[:-3] in text)
+
+
+def _redact_message_lines(
+    text: str, *, label: str, keep_spacing: bool = False
+) -> list[str]:
+    """Redacts a message for display while keeping its first lines apart.
+
+    Invisible characters (see _INVISIBLE_CHARS_RE) are deleted first. Some
+    secrets span lines (a PEM or PGP private-key block, or a credential wrapped
+    onto the next line), so the message is then redacted as a whole before it
+    is split. Each line is cleaned (see _clean_message_line), then redacted and
+    capped on its own, and a word is masked as well when redacting the message
+    as one line would hide it, or redacting its joined view would (see
+    _joined_message_text), so no control character can split a secret past
+    redaction. A suggested command line (see _COMMAND_LINE_PREFIX), and with
+    `keep_spacing` every line, is redacted the same way but keeps its spacing
+    and is never capped; a command line the message was cut inside is left out.
+    The message is withheld, and `label` shown instead, when redaction is
+    unavailable or fails: it is never shown raw.
     """
     if _bq_rest is not None:
         redact = _bq_rest.redact_diagnostic
     elif _sanitize is not None:
         redact = _sanitize.redact_diagnostic
     else:
-        return [f"{type(exc).__name__} (details withheld: redaction is unavailable)"]
+        return [f"{label} (details withheld: redaction is unavailable)"]
     try:
-        text = str(exc)
+        text = _INVISIBLE_CHARS_RE.sub("", text)
         if _sanitize is not None:
             stats = _sanitize.SanitizeStats()
             text = _sanitize.sanitize_string(
@@ -5125,26 +5257,47 @@ def _redact_error_lines(exc: BaseException) -> list[str]:
         all_lines = text.splitlines() or [text]
         # The line the message was cut inside, if it was cut.
         cut_index = len(all_lines) - 1 if cut else -1
-        lines = all_lines[:_ERROR_MAX_LINES]
+        raw_lines = all_lines[:_ERROR_MAX_LINES]
+        spaced = [keep_spacing or _is_command_line(line) for line in raw_lines]
+        lines = [
+            _clean_message_line(line, keep_spacing=keep)
+            for line, keep in zip(raw_lines, spaced)
+        ]
         whole = redact("\n".join(lines), max_chars=0)
+        # The lines shown, with what splits lines other than a newline deleted.
+        shown = "".join(text.splitlines(keepends=True)[:_ERROR_MAX_LINES])
+        joined = redact(_joined_message_text(shown), max_chars=0)
         out: list[str] = []
-        for index, line in enumerate(lines):
-            if _is_command_line(line):
-                if index == cut_index:
+        for index, (raw, line, keep) in enumerate(zip(raw_lines, lines, spaced)):
+            if keep:
+                if index == cut_index and _is_command_line(raw):
                     out.append("  (a suggested command was cut off here)")
                 else:
-                    out.append(_redact_command_line(line, whole, redact))
+                    out.append(_redact_command_line(line, whole, redact, joined=joined))
                 continue
             words = redact(line, max_chars=_ERROR_MAX_LINE_CHARS).split()
             out.append(" ".join(
-                word
-                if word in whole or (word.endswith("...") and word[:-3] in whole)
-                else "[REDACTED]"
+                word if _shown_in(word, whole) and _shown_in(word, joined) else "[REDACTED]"
                 for word in words
             ))
         return out
     except Exception:
-        return [f"{type(exc).__name__} (details withheld: redaction failed)"]
+        return [f"{label} (details withheld: redaction failed)"]
+
+
+def _redact_error_lines(exc: BaseException) -> list[str]:
+    """An error message redacted for display (see _redact_message_lines)."""
+    label = type(exc).__name__
+    try:
+        text = str(exc)
+    except Exception:
+        return [f"{label} (details withheld: redaction failed)"]
+    return _redact_message_lines(text, label=label)
+
+
+def _redact_display_line(text: str) -> str:
+    """One line of command output redacted as an error is, keeping its spacing."""
+    return " ".join(_redact_message_lines(text, label="output", keep_spacing=True))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -5174,8 +5327,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("error: interrupted by user", file=sys.stderr)
         return 130
     except (ValueError, FileNotFoundError, OSError, RecursionError) as exc:
-        redacted_lines = _redact_error_lines(exc)
-        redacted_err = "\n".join(redacted_lines)
+        # Redacted, then made safe for the terminal, for the JSON error as well.
+        safe = _sanitize_message_lines("\n".join(_redact_error_lines(exc)))
         # Warnings a command found before a check failed, already redacted: they
         # often explain the failure (a workspace project that was ignored, say).
         warnings = [
@@ -5183,12 +5336,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             if isinstance(w, str)
         ]
         if bool(getattr(args, "json", False)):
-            failure: dict[str, Any] = {"ok": False, "error": redacted_err}
+            failure: dict[str, Any] = {"ok": False, "error": safe}
             if warnings:
                 failure["warnings"] = warnings
             print(json.dumps(failure, indent=2))
         else:
-            safe = _sanitize_message_lines(redacted_err)
             print(f"error: {safe}", file=sys.stderr)
             for warning in warnings:
                 print(f"  warning: {warning}", file=sys.stderr)

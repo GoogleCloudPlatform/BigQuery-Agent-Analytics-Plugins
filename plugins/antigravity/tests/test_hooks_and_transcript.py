@@ -20170,7 +20170,10 @@ class TestParityAndTranscript(unittest.TestCase):
         self._assert_turn_sent(turn.take_calls(), (False, "metadata_only"))
 
   def test_a_broken_global_config_is_not_kept_as_a_child_opt_out(self) -> None:
-    """A global config that cannot be read never counts as a child's opt-out."""
+    """A global config that cannot be read never counts as a child's opt-out.
+
+    Nor does BQAA_TRACE_ENABLED=true send the child's steps meanwhile.
+    """
     good = json.dumps({
         "defaults": {
             "enabled": True,
@@ -20178,12 +20181,18 @@ class TestParityAndTranscript(unittest.TestCase):
             "dataset": "agent_analytics",
         }
     })
-    for stop_at in ("owner", "no_workspace"):
-      with self.subTest(stop_at=stop_at):
-        tag = f"broken_global_{stop_at}"
+    runs = [
+        (env_trace, stop_at)
+        for env_trace in ("unset", "true")
+        for stop_at in ("owner", "no_workspace")
+    ]
+    for env_trace, stop_at in runs:
+      with self.subTest(env_trace=env_trace, stop_at=stop_at):
+        tag = f"broken_global_{env_trace}_{stop_at}"
         env = self._hook_env(tag)
-        env.pop("BQAA_TRACE_ENABLED")
-        env.pop("BQAA_PROJECT_ID")
+        if env_trace == "unset":
+          env.pop("BQAA_TRACE_ENABLED")
+          env.pop("BQAA_PROJECT_ID")
         gpath = config.default_global_config_path(env)
         gpath.parent.mkdir(parents=True)
         gpath.write_text(good, encoding="utf-8")
@@ -20517,7 +20526,8 @@ class TestParityAndTranscript(unittest.TestCase):
     Its events keep the child for a later check, which finds the opt-out of a
     project rule once the file reads again (or its home-relative path resolves
     again), and log none of the file's warnings. An opt-out in the child's
-    workspace-local config counts at once.
+    workspace-local config counts at once. BQAA_TRACE_ENABLED=true changes none
+    of this.
     """
     defaults = {
         "enabled": True,
@@ -20525,17 +20535,21 @@ class TestParityAndTranscript(unittest.TestCase):
         "dataset": "agent_analytics",
     }
     runs = [
-        (opt_out, broken, stop_at, via_cwd)
+        (env_trace, opt_out, broken, stop_at, via_cwd)
+        for env_trace in ("unset", "true")
         for opt_out, broken in (("rule", "garbled"), ("rule", "no_home"), ("local", "garbled"))
         for stop_at in ("owner", "no_workspace")
         for via_cwd in (False, True)
     ]
-    for opt_out, broken, stop_at, via_cwd in runs:
-      with self.subTest(opt_out=opt_out, broken=broken, stop_at=stop_at, via_cwd=via_cwd):
-        tag = f"out_broken_{opt_out}_{broken}_{stop_at}_{via_cwd}"
+    for env_trace, opt_out, broken, stop_at, via_cwd in runs:
+      with self.subTest(
+          env_trace=env_trace, opt_out=opt_out, broken=broken, stop_at=stop_at, via_cwd=via_cwd
+      ):
+        tag = f"out_broken_{env_trace}_{opt_out}_{broken}_{stop_at}_{via_cwd}"
         env = self._hook_env(tag)
-        env.pop("BQAA_TRACE_ENABLED")
-        env.pop("BQAA_PROJECT_ID")
+        if env_trace == "unset":
+          env.pop("BQAA_TRACE_ENABLED")
+          env.pop("BQAA_PROJECT_ID")
         turn = _ChildTurn(self.root, env, tag)
         turn.child_via_cwd = via_cwd
         local = '{"enabled": false}' if opt_out == "local" else None
@@ -20598,9 +20612,10 @@ class TestParityAndTranscript(unittest.TestCase):
     In the owner or an unrelated workspace (with or without a workspace-local
     config), or in a child under the kill switch, such an event sends nothing,
     leaves the conversation state as it was, and logs none of the file's
-    warnings. A global config removed is no refusal: like the kill switch it
-    turns tracing off, so an event in a child without a policy of its own
-    changes nothing either.
+    warnings, with or without BQAA_TRACE_ENABLED=true. A global config removed
+    is no refusal: without that switch it turns tracing off like the kill
+    switch, so an event in a child without a policy of its own changes nothing
+    either, and with it the event is traced as usual.
     """
     good = json.dumps({
         "defaults": {
@@ -20610,13 +20625,19 @@ class TestParityAndTranscript(unittest.TestCase):
         }
     })
     cases = ("owner", "unrelated", "unrelated_local", "kill_switch_child", "removed_child")
-    runs = [(case, via_cwd) for case in cases for via_cwd in (False, True)]
-    for case, via_cwd in runs:
-      with self.subTest(case=case, via_cwd=via_cwd):
-        tag = f"broken_outside_{case}_{via_cwd}"
+    runs = [
+        (env_trace, case, via_cwd)
+        for env_trace in ("unset", "true")
+        for case in cases
+        for via_cwd in (False, True)
+    ]
+    for env_trace, case, via_cwd in runs:
+      with self.subTest(env_trace=env_trace, case=case, via_cwd=via_cwd):
+        tag = f"broken_outside_{env_trace}_{case}_{via_cwd}"
         env = self._hook_env(tag)
-        env.pop("BQAA_TRACE_ENABLED")
-        env.pop("BQAA_PROJECT_ID")
+        if env_trace == "unset":
+          env.pop("BQAA_TRACE_ENABLED")
+          env.pop("BQAA_PROJECT_ID")
         gpath = config.default_global_config_path(env)
         gpath.parent.mkdir(parents=True)
         gpath.write_text(good, encoding="utf-8")
@@ -20643,9 +20664,142 @@ class TestParityAndTranscript(unittest.TestCase):
           gpath.write_text('{"projects": {', encoding="utf-8")
         turn.start(where)
         turn.reply(where)
+        if case == "removed_child" and env_trace == "true":
+          self._assert_turn_sent(turn.take_calls(), (False, "full"))
+          continue
         self.assertEqual(turn.take_calls(), [])
         self.assertEqual(state_file.read_bytes(), before)
         self.assertFalse((Path(env["BQAA_STATE_DIR"]) / "errors.log").exists())
+
+  def test_a_broken_global_config_keeps_its_limits_under_the_env_switch(self) -> None:
+    """BQAA_TRACE_ENABLED=true sends nothing while the global config cannot be read.
+
+    The file may make the conversation dry-run and metadata_only. While it is
+    malformed, or its home-relative path does not resolve, the switch must not
+    send the turn's text, nor anything else; once the file reads again, a Stop
+    sends the turn under its limits.
+    """
+    limited = json.dumps({
+        "defaults": {
+            "enabled": True,
+            "gcp_project": "gcp-demo",
+            "dataset": "agent_analytics",
+            "privacy_mode": "metadata_only",
+            "dry_run": True,
+        }
+    })
+    runs = [
+        (broken, begun)
+        for broken in ("garbled", "non_object", "no_home")
+        for begun in (False, True)
+    ]
+    for broken, begun in runs:
+      with self.subTest(broken=broken, begun=begun):
+        tag = f"limits_{broken}_{begun}"
+        env = self._hook_env(tag)
+        gpath = config.default_global_config_path(env)
+        gpath.parent.mkdir(parents=True)
+        gpath.write_text(limited, encoding="utf-8")
+        turn = _ChildTurn(self.root, env, tag)
+        if begun:
+          turn.fire("SessionStart", turn.owner)
+          turn.take_calls()
+          doc = turn.state_doc()
+          self.assertEqual((doc.get("privacy_mode"), doc.get("dry_run")), ("metadata_only", True))
+        home = env["HOME"]
+        if broken == "no_home":
+          del env["HOME"]
+        else:
+          gpath.write_text("[]" if broken == "non_object" else '{"defaults": {', encoding="utf-8")
+        if not begun:
+          turn.fire("SessionStart", turn.owner)
+        turn.start(turn.owner)
+        turn.reply(turn.owner)
+        turn.stop(turn.owner)
+        self.assertEqual(turn.take_calls(), [])
+        state_text = "".join(
+            p.read_text(encoding="utf-8") for p in Path(env["BQAA_STATE_DIR"]).glob("*.json")
+        )
+        self.assertNotIn(_CHILD_SECRET, state_text)
+        env["HOME"] = home
+        gpath.write_text(limited, encoding="utf-8")
+        if begun:
+          turn.stop(turn.owner)
+          self._assert_turn_sent(turn.take_calls(), (True, "metadata_only"))
+
+  def test_a_held_child_waits_for_a_broken_global_config_under_the_env_switch(
+      self,
+  ) -> None:
+    """BQAA_TRACE_ENABLED=true never sends a held child while the file is broken.
+
+    A child held because the global config cannot be read stays held through a
+    Stop in the owner, and one naming no workspace, until the file reads again;
+    the next Stop then sends its steps under the child's own policy. That holds
+    whether the switch was set all along or only by the time of the Stop.
+    """
+    good = json.dumps({
+        "defaults": {
+            "enabled": True,
+            "gcp_project": "gcp-demo",
+            "dataset": "agent_analytics",
+        }
+    })
+    runs = [
+        (switch, via_cwd)
+        for switch in ("throughout", "at_stop")
+        for via_cwd in (False, True)
+    ]
+    for switch, via_cwd in runs:
+      with self.subTest(switch=switch, via_cwd=via_cwd):
+        tag = f"held_switch_{switch}_{via_cwd}"
+        env = self._hook_env(tag)
+        if switch == "at_stop":
+          env.pop("BQAA_TRACE_ENABLED")
+        gpath = config.default_global_config_path(env)
+        gpath.parent.mkdir(parents=True)
+        gpath.write_text(good, encoding="utf-8")
+        turn = _ChildTurn(self.root, env, tag)
+        turn.child_via_cwd = via_cwd
+        child = turn.child("child", '{"dry_run": true}')
+        turn.fire("SessionStart", turn.owner)
+        turn.take_calls()
+        gpath.write_text('{"projects": {', encoding="utf-8")
+        turn.start(child)
+        turn.reply(child)
+        self.assertEqual(turn.take_calls(), [])
+        env["BQAA_TRACE_ENABLED"] = "true"
+        turn.stop(turn.owner)
+        turn.stop(None)
+        self.assertEqual(turn.take_calls(), [])
+        gpath.write_text(good, encoding="utf-8")
+        turn.stop(turn.owner)
+        self._assert_turn_sent(turn.take_calls(), (True, "full"))
+
+  def test_a_broken_global_config_is_unreadable_even_for_a_policy_that_is_on(
+      self,
+  ) -> None:
+    """A policy whose global config cannot be read is held, even if it is on.
+
+    The resolver turns such a policy off; the hooks hold it without relying on
+    that. Only a workspace-local opt-out makes it a policy decision.
+    """
+    import types  # noqa: PLC0415
+
+    def policy(**fields: object) -> types.SimpleNamespace:
+      base: dict[str, object] = {
+          "refused": False,
+          "global_refused": True,
+          "enabled": True,
+          "workspace_opt_out": False,
+      }
+      return types.SimpleNamespace(**{**base, **fields})
+
+    unreadable = hook_entrypoint._policy_unreadable
+    self.assertIs(unreadable(policy()), True)
+    self.assertIs(unreadable(policy(enabled=False)), True)
+    self.assertIs(unreadable(policy(enabled=False, workspace_opt_out=True)), False)
+    self.assertIs(unreadable(policy(global_refused=False)), False)
+    self.assertIs(unreadable(policy(global_refused=False, enabled=False, refused=True)), True)
 
   def test_too_many_children_in_one_turn_fail_closed(self) -> None:
     """Past the cap on child workspaces kept, steps go out dry-run metadata_only.

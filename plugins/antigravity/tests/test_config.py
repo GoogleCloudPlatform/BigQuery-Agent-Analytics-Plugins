@@ -3900,6 +3900,99 @@ class TestConfigResolution(unittest.TestCase):
       self.assertIs(res.refused, False)
       self.assertFalse(res.enabled)
 
+  def test_a_global_config_that_cannot_be_read_turns_tracing_off(self) -> None:
+    """BQAA_TRACE_ENABLED=true never traces past a global config it cannot read.
+
+    Such a file may hold an opt-out or limits, so tracing is off, dry-run and
+    metadata_only, while what the readable layers set is kept apart. A missing
+    file is no refusal, and neither is a global config passed in.
+    """
+    env = {**self.base_env, "BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "env-proj"}
+    plain = self.root / "refused-global-plain"
+    plain.mkdir()
+    limited = self.root / "refused-global-limited"
+    (limited / ".agents").mkdir(parents=True)
+    (limited / ".agents" / "bqaa.json").write_text(
+        '{"privacy_mode": "metadata_only", "dry_run": true}', encoding="utf-8"
+    )
+    opted_out = self.root / "refused-global-opted-out"
+    (opted_out / ".agents").mkdir(parents=True)
+    (opted_out / ".agents" / "bqaa.json").write_text('{"enabled": false}', encoding="utf-8")
+    # A workspace-local enabled=true is ignored; nothing turned tracing on.
+    claims_on = self.root / "refused-global-claims-on"
+    (claims_on / ".agents").mkdir(parents=True)
+    (claims_on / ".agents" / "bqaa.json").write_text('{"enabled": true}', encoding="utf-8")
+    garbled = self.root / "refused-global-garbled.json"
+    garbled.write_text('{"defaults": {"enabled": tr', encoding="utf-8")
+    non_object = self.root / "refused-global-list.json"
+    non_object.write_text("[]", encoding="utf-8")
+    oversized = self.root / "refused-global-oversized.json"
+    oversized.write_bytes(b" " * config._MAX_CONFIG_FILE_BYTES + b"{}")
+    directory = self.root / "refused-global-dir.json"
+    directory.mkdir()
+    no_home = {k: v for k, v in env.items() if k != "HOME"}
+    unresolved = config.default_global_config_path(no_home)
+    self.assertTrue(config.has_unexpanded_tilde(unresolved))
+    # (workspace, (privacy_mode, dry_run) its readable layers set, opted out there)
+    workspaces = (
+        (plain, ("full", False), False),
+        (limited, ("metadata_only", True), False),
+        (opted_out, ("full", False), True),
+        (claims_on, ("full", False), False),
+    )
+    broken = [
+        ("garbled", garbled, env),
+        ("non_object", non_object, env),
+        ("oversized", oversized, env),
+        ("directory", directory, env),
+        ("unresolved_home", unresolved, no_home),
+    ]
+    if os.name == "posix" and getattr(os, "geteuid", lambda: 0)() != 0:
+      # Mode 0 needs no restoring: removing the file only needs its directory.
+      unreadable = self.root / "refused-global-unreadable.json"
+      unreadable.write_text("{}", encoding="utf-8")
+      os.chmod(unreadable, 0)
+      broken.append(("unreadable", unreadable, env))
+    for label, cfg_path, run_env in broken:
+      for ws, readable, ws_opt_out in workspaces:
+        with self.subTest(global_config=label, workspace=ws.name):
+          c_res, b_res = self._resolve_with_both(ws, cfg_path, env=run_env)
+          for res in (c_res, b_res):
+            self.assertIs(res.global_refused, True)
+            self.assertIs(res.refused, False)
+            self.assertEqual(
+                (res.enabled, res.privacy_mode, res.dry_run), (False, "metadata_only", True)
+            )
+            self.assertTrue(any("global config" in w for w in res.warnings), res.warnings)
+            # Either resolver names the file it could not read.
+            self.assertTrue(any(cfg_path.name in w for w in res.warnings), res.warnings)
+            self.assertNotIn("env:BQAA_TRACE_ENABLED", res.source_chain)
+            ignored_on = any("Ignored workspace-local enabled=true" in w for w in res.warnings)
+            self.assertIs(ignored_on, ws is claims_on, res.warnings)
+          self.assertEqual((c_res.readable_privacy_mode, c_res.readable_dry_run), readable)
+          self.assertIs(c_res.workspace_opt_out, ws_opt_out)
+    with self.subTest(global_config="garbled", kill_switch=True):
+      kill = {**env, "BQAA_TRACE_ENABLED": "false"}
+      for res in self._resolve_with_both(plain, garbled, env=kill):
+        self.assertIs(res.global_refused, True)
+        self.assertFalse(res.enabled)
+        self.assertIn("env:kill_switch", res.source_chain)
+    missing = self.root / "refused-global-missing.json"
+    for ws, readable, ws_opt_out in workspaces:
+      with self.subTest(global_config="missing", workspace=ws.name):
+        for res in self._resolve_with_both(ws, missing, env=env):
+          self.assertIs(res.global_refused, False)
+          self.assertEqual(res.enabled, not ws_opt_out)
+          self.assertEqual((res.privacy_mode, res.dry_run), readable)
+    with self.subTest(global_config="passed_in"):
+      passed = config.resolve_config(
+          workspace_paths=[str(plain)],
+          env=no_home,
+          global_config={"defaults": {"dataset": "ds"}},
+      )
+      self.assertIs(passed.global_refused, False)
+      self.assertEqual((passed.enabled, passed.privacy_mode, passed.dry_run), (True, "full", False))
+
   def test_a_rule_the_workspace_destination_enables_never_outranks_a_stricter_one(
       self,
   ) -> None:

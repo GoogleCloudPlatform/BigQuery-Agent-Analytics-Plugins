@@ -2614,14 +2614,14 @@ def _policy_unreadable(rc: Any) -> bool:
   """Whether a policy is off only because a config it needs cannot be read.
 
   That is a workspace-local config refused as unreadable or unsafe, or a global
-  config that cannot be read when nothing else, such as a workspace-local
-  opt-out, turned tracing off. Neither is a policy decision.
+  config that cannot be read, unless a workspace-local opt-out turned tracing
+  off. Neither is a policy decision. The resolver turns a policy off while its
+  global config cannot be read, but this does not rely on that.
   """
   if getattr(rc, "refused", False):
     return True
   return bool(
       getattr(rc, "global_refused", False)
-      and not rc.enabled
       and not getattr(rc, "workspace_opt_out", False)
   )
 
@@ -2935,9 +2935,15 @@ def handle_hook(
           "workspace:unresolved:disabled" in (rc.source_chain or ())
       ):
         return
-      if rc.privacy_mode == "metadata_only":
+      # A global config that cannot be read forces metadata_only and dry-run,
+      # which is no limit to keep; what the readable layers set still counts.
+      privacy_mode, dry_run = rc.privacy_mode, rc.dry_run
+      if getattr(rc, "global_refused", False):
+        privacy_mode = getattr(rc, "readable_privacy_mode", privacy_mode)
+        dry_run = getattr(rc, "readable_dry_run", dry_run)
+      if privacy_mode == "metadata_only":
         readable_limits.add("metadata_only")
-      if rc.dry_run:
+      if dry_run:
         readable_limits.add("dry_run")
       if not rc.enabled and not _policy_unreadable(rc):
         readable_limits.add("opted_out")
