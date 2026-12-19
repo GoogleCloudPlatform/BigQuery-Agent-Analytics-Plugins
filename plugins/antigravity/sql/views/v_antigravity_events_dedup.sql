@@ -34,7 +34,19 @@
 --      with deterministic usage, latency, and `event_id` tie-breakers.
 --   3. For `PostInvocation` hook-only fallback `LLM_RESPONSE` rows
 --      (`attributes.source = 'hook'`, `attributes.step_type IS NULL`, and no
---      `usage_metadata`), pair them causally (`h.timestamp >= t.timestamp`, or
+--      `usage_metadata`), first collapse each one into the transcript
+--      `LLM_RESPONSE` or `LLM_ERROR` row of the same `session_id` whose
+--      `attributes.fallback_event_id` is the hook row's `event_id`. The
+--      writer sets that link on a transcript step it matched to the reply a
+--      hook row recorded, also on a late step that flushes in a later
+--      invocation, so the link can cross `invocation_id`. When several
+--      transcript rows link to one hook row, the one in the hook's
+--      `invocation_id` wins, then the nearest `timestamp`, then transcript
+--      `invocation_id` and row order. The linked hook row is dropped, and
+--      its `model` fills the winning transcript row when that row has none.
+--      Linked hook rows, and transcript rows that carry a
+--      `fallback_event_id`, stay out of the correlation-ID pairing below.
+--      Otherwise, pair them causally (`h.timestamp >= t.timestamp`, or
 --      regardless of flush timestamp when a unique 1-to-1 hook + transcript
 --      pair either shares a valid non-negative integer `step_index` with no
 --      invalid negative `call_index`, or has a `transcript_pending = true`
