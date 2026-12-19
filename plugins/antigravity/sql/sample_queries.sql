@@ -80,18 +80,91 @@ GROUP BY agy_project, model
 ORDER BY sum_total_tokens DESC;
 
 -- 3. Model response latency percentiles (p50 / p95) by Antigravity project and model.
-WITH llm_latency_cte AS (
+-- `latency_ms.total_ms` on live `LLM_RESPONSE` rows records hook-observed wall time
+-- (`PreInvocation` to `PostInvocation`), falling back to transcript latency/timestamps
+-- on static imports. Suppresses provisional `PostInvocation` hook-fallback rows
+-- (`transcript_pending = true`) when a corresponding authoritative transcript row
+-- (`LLM_RESPONSE` or `LLM_ERROR`) exists -- matching either by exact `fallback_event_id`
+-- (across unindexed calls and invocation boundaries) or by same-invocation
+-- `step_index`/`call_index` for legacy rows without `fallback_event_id` -- so late
+-- flushes and failed calls are not double-weighted. Same-timestamp `event_id`
+-- duplicates prefer a populated `latency_ms.total_ms` and `fallback_event_id` (deploy
+-- `v_antigravity_events_dedup` for full token/model/latency deterministic tie-breaking).
+WITH llm_latency_event_id_deduped_cte AS (
   SELECT
+    event_id,
+    event_type,
+    session_id,
+    invocation_id,
     agent AS project_name,
     JSON_VALUE(attributes, '$.model') AS model_name,
+    JSON_VALUE(attributes, '$.source') AS event_source,
+    JSON_VALUE(attributes, '$.transcript_pending') AS transcript_pending,
+    JSON_VALUE(attributes, '$.step_type') AS step_type,
+    JSON_VALUE(attributes, '$.call_index_inferred') AS call_index_inferred,
+    NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') AS fallback_event_id,
+    COALESCE(
+      NULLIF(JSON_VALUE(attributes, '$.step_index'), ''),
+      NULLIF(JSON_VALUE(attributes, '$._step_index'), '')
+    ) AS step_index_key,
+    COALESCE(
+      NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
+      NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
+    ) AS call_index_key,
     SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS elapsed_ms,
     SAFE_CAST(JSON_VALUE(latency_ms, '$.time_to_first_token_ms') AS INT64) AS ttft_ms
   FROM `{PROJECT}.{DATASET}.{TABLE}`
-  WHERE event_type = 'LLM_RESPONSE'
+  WHERE event_type IN ('LLM_RESPONSE', 'LLM_ERROR')
     AND timestamp BETWEEN @start AND @end
     AND JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
   QUALIFY event_id IS NULL
-    OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1
+    OR ROW_NUMBER() OVER (
+      PARTITION BY event_id
+      ORDER BY
+        timestamp ASC,
+        CASE WHEN SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL THEN 0 ELSE 1 END ASC,
+        CASE WHEN NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') IS NOT NULL THEN 0 ELSE 1 END ASC
+    ) = 1
+),
+llm_latency_cte AS (
+  SELECT
+    e.project_name,
+    e.model_name,
+    e.elapsed_ms,
+    e.ttft_ms
+  FROM llm_latency_event_id_deduped_cte AS e
+  WHERE e.event_type = 'LLM_RESPONSE'
+    AND NOT (
+      (
+        COALESCE(e.transcript_pending, '') = 'true'
+        OR (COALESCE(e.event_source, '') = 'hook' AND e.step_type IS NULL)
+      )
+      AND EXISTS (
+        SELECT 1
+        FROM llm_latency_event_id_deduped_cte AS a
+        WHERE a.session_id = e.session_id
+          AND a.event_type IN ('LLM_RESPONSE', 'LLM_ERROR')
+          AND NOT (
+            COALESCE(a.transcript_pending, '') = 'true'
+            OR (COALESCE(a.event_source, '') = 'hook' AND a.step_type IS NULL)
+          )
+          AND (
+            (e.event_id IS NOT NULL AND a.fallback_event_id = e.event_id)
+            OR (
+              a.fallback_event_id IS NULL
+              AND COALESCE(a.invocation_id, '') = COALESCE(e.invocation_id, '')
+              AND (
+                (e.step_index_key IS NOT NULL AND a.step_index_key = e.step_index_key)
+                OR (
+                  e.call_index_key IS NOT NULL
+                  AND a.call_index_key = e.call_index_key
+                  AND LOWER(a.call_index_inferred) = 'false'
+                )
+              )
+            )
+          )
+      )
+    )
 )
 SELECT
   project_name AS agy_project,

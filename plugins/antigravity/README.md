@@ -68,7 +68,13 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   `total_token_count = input_tokens + cache_read_tokens + cache_write_tokens + output_tokens`—along
   with `model`, `content`, `thinking`, `tool_calls`, and tool/command
   `exit_code` (including generic tool steps and `"Command exited with code <N>."`
-  diagnostics).
+  diagnostics). Live `LLM_RESPONSE` rows record hook-observed wall time from
+  `PreInvocation` to `PostInvocation` in `latency_ms.total_ms` (falling back to
+  transcript step latency or timestamps during static `import`). A repeated
+  `PreInvocation` for the same call within 15 s that reports no different
+  model or execution counts as a duplicate delivery and keeps the earliest
+  start; any other repeat, such as a retry after a lost `PostInvocation`, is
+  timed from its own start.
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication
@@ -532,8 +538,9 @@ the rows rebuilt from its `transcript_full.jsonl` (found through the hook
 state), else its pending rows. Once a session has gone live, its older dry-run
 rows stay hidden even when no live rows are left to show; a warning then says so
 (`--source dry-run` still shows them). Rows rebuilt for a live session come with
-a warning that their trace, span, and invocation ids can differ from the rows
-the plugin sends to BigQuery. Choose with `--source dry-run|spool|state`,
+a warning that their trace, span, and invocation ids, and their `latency_ms`
+(from the transcript, not hook timing), can differ from the rows the plugin
+sends to BigQuery. Choose with `--source dry-run|spool|state`,
 `--session <id>`, or `--transcript <file>` (a transcript or one spool envelope
 `.json`). Each event shows its `event_type`, `trace_id`, token and cache counts,
 tool, exit code, latency, and a preview of its payload. The preview masks the

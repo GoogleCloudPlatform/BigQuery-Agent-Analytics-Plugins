@@ -1038,7 +1038,10 @@ class InspectAndTailTests(unittest.TestCase):
         live = self._main_json(["inspect"])
         self.assertEqual((live["source"]["kind"], len(live["events"])), ("state", 3))
         self.assertTrue(
-            any("rebuilt from its transcript" in w and "trace" in w for w in live["warnings"]),
+            any(
+                "rebuilt from its transcript" in w and "trace" in w and "latency_ms" in w
+                for w in live["warnings"]
+            ),
             live["warnings"],
         )
         self._write_state("sess-ids", str(path), updated_at=updated, dry_run=True)
