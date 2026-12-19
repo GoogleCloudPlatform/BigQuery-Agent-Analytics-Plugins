@@ -31534,8 +31534,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     is readable, a last run that may run on (`Secure`) stays readable, and
     every entry point returns the same text on a second pass. A value that
     runs to the end of its line after such a name ends at the separator
-    after that name, so a header name on a later line keeps its own
-    value."""
+    after that name and the run after that separator is masked on its own,
+    so a header name on a later line keeps its own value."""
     cases = (
         (
             "u2028_api_key_chain_then_secure",
@@ -31612,7 +31612,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "u2028_value_then_empty_api_key_secure_then_wrapped_proxy",
             "Authorization:\u2028ZqV28211 X-Api-Key:\u2028Secure\nretry "
             "Proxy-Authorization:\nZqK28211",
-            "Authorization:[REDACTED]\u2028Secure\nretry "
+            "Authorization:[REDACTED]\u2028[REDACTED]\nretry "
             "Proxy-Authorization:\n[REDACTED]",
             "Authorization: [REDACTED]",
             ("ZqV28211", "ZqK28211"),
@@ -31621,7 +31621,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "u2028_value_then_empty_api_key_path_then_wrapped_proxy",
             "Authorization:\u2028ZqV28212; X-Api-Key:\u2028; Path=/\nsee "
             "Proxy-Authorization:\nBearer ZqK28212",
-            "Authorization:[REDACTED]\u2028; Path=/\nsee "
+            "Authorization:[REDACTED]\u2028[REDACTED]\nsee "
             "Proxy-Authorization:\nBearer [REDACTED]",
             "Authorization: [REDACTED]",
             ("ZqV28212", "ZqK28212"),
@@ -32550,6 +32550,820 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     )
     self._assert_wrapped_cookie_error_surface_cases(cases)
     self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_line_separator_name_chains_before_line_breaks_and_cookie_names(
+      self,
+  ) -> None:
+    """Locks chains of empty sensitive header names that end runs at
+    a U+2028 or U+2029 separator, with LF or CRLF line breaks: when the
+    run after the last name ends its line (also before a `Secure` line),
+    or the chain goes on past a cookie header name (`Cookie:`,
+    `Set-Cookie:`), the value ends at the separator after the name that
+    ends its run, and the run after that separator is masked on its own,
+    up to the next sensitive header name, which is read as a header of
+    its own (also `Authorization: Bearer` after a cookie pair), and short
+    of a word with a quote or backslash in it, which is kept as it is; a
+    bracket in that mask does not change how a masked value after it is
+    read on a second pass. A last name wrapped at a line break takes the
+    next line as its value. No value is readable, and every entry point
+    returns the same text on a second pass."""
+    cases = (
+        (
+            "u2028_api_key_chain_then_line_break",
+            "Cookie: sid=ZqS29101; X-Api-Key:\u2028ZqV29101; "
+            "X-Api-Key:\u2028ZqK29101\n",
+            "Cookie: sid=[REDACTED]; X-Api-Key:[REDACTED]\u2028[REDACTED]\n",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29101", "ZqV29101", "ZqK29101"),
+        ),
+        (
+            "u2028_api_key_chain_then_secure_line",
+            "Cookie: sid=ZqS29102; X-Api-Key:\u2028ZqV29102; "
+            "X-Api-Key:\u2028ZqK29102\nSecure",
+            "Cookie: sid=[REDACTED]; X-Api-Key:[REDACTED]\u2028[REDACTED]\n"
+            "Secure",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29102", "ZqV29102", "ZqK29102"),
+        ),
+        (
+            "u2029_api_key_chain_then_secure_line",
+            "Cookie: sid=ZqS29103; X-Api-Key:\u2029ZqV29103; "
+            "X-Api-Key:\u2029ZqK29103\nSecure",
+            "Cookie: sid=[REDACTED]; X-Api-Key:[REDACTED]\u2029[REDACTED]\n"
+            "Secure",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29103", "ZqV29103", "ZqK29103"),
+        ),
+        (
+            "u2028_api_key_chain_of_three_then_line_break",
+            "Cookie: sid=ZqS29104; X-Api-Key:\u2028ZqV29104; "
+            "X-Api-Key:\u2028ZqK29104; X-Api-Key:\u2028ZqK29105\n",
+            "Cookie: sid=[REDACTED]; X-Api-Key:[REDACTED]\u2028[REDACTED]; "
+            "X-Api-Key:[REDACTED]\n",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29104", "ZqV29104", "ZqK29104", "ZqK29105"),
+        ),
+        (
+            "u2028_api_key_chain_with_glued_name",
+            "Cookie: sid=ZqS29105; X-Api-Key:\u2028ZqV29105; "
+            "X-Api-Key:\u2028b=ZqK29106#X-Api-Key:\u2028ZqK29107",
+            "Cookie: sid=[REDACTED]; "
+            "X-Api-Key:[REDACTED]\u2028[REDACTED]X-Api-Key:[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29105", "ZqV29105", "ZqK29106", "ZqK29107"),
+        ),
+        (
+            "top_level_u2028_api_key_chain_then_line_break",
+            "X-Api-Key:\u2028ZqV29106; X-Api-Key:\u2028ZqK29108\n",
+            "X-Api-Key:[REDACTED]\u2028[REDACTED]\n",
+            "X-Api-Key: [REDACTED]",
+            ("ZqV29106", "ZqK29108"),
+        ),
+        (
+            "u2028_authorization_then_api_key_then_secure_line",
+            "Authorization:\u2028ZqV29107; X-Api-Key:\u2028ZqK29109\nSecure",
+            "Authorization:[REDACTED]\u2028[REDACTED]\nSecure",
+            "Authorization: [REDACTED]",
+            ("ZqV29107", "ZqK29109"),
+        ),
+        (
+            "u2028_api_key_then_cookie_name_then_secure",
+            "Cookie: sid=ZqS29106; X-Api-Key:\u2028ZqV29108; "
+            "Cookie:\u2028b=ZqK29110\u2028Secure",
+            "Cookie: sid=[REDACTED]; "
+            "X-Api-Key:[REDACTED]\u2028[REDACTED]\u2028Secure",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29106", "ZqV29108", "ZqK29110"),
+        ),
+        (
+            "u2028_api_key_then_cookie_name_then_long_path",
+            "Cookie: sid=ZqS29107; X-Api-Key:\u2028ZqV29109; "
+            "Cookie:\u2028b=ZqK29111\u2028; Path=/admin/ZqP29101",
+            "Cookie: sid=[REDACTED]; X-Api-Key:[REDACTED]\u2028[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29107", "ZqV29109", "ZqK29111", "ZqP29101"),
+        ),
+        (
+            "u2028_api_key_then_set_cookie_name_then_secure",
+            "Cookie: sid=ZqS29108; X-Api-Key:\u2028ZqV29110; "
+            "Set-Cookie:\u2028b=ZqK29112\u2028Secure",
+            "Cookie: sid=[REDACTED]; "
+            "X-Api-Key:[REDACTED]\u2028[REDACTED]\u2028Secure",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29108", "ZqV29110", "ZqK29112"),
+        ),
+        (
+            "top_level_u2028_api_key_then_cookie_name_then_secure",
+            "X-Api-Key:\u2028ZqV29111; Cookie:\u2028b=ZqK29113\u2028Secure",
+            "X-Api-Key:[REDACTED]\u2028[REDACTED]\u2028Secure",
+            "X-Api-Key: [REDACTED]",
+            ("ZqV29111", "ZqK29113"),
+        ),
+        (
+            "u2028_authorization_then_set_cookie_name_then_secure",
+            "Authorization:\u2028ZqV29112; "
+            "Set-Cookie:\u2028b=ZqK29114\u2028Secure",
+            "Authorization:[REDACTED]\u2028[REDACTED]\u2028Secure",
+            "Authorization: [REDACTED]",
+            ("ZqV29112", "ZqK29114"),
+        ),
+        (
+            "u2028_api_key_then_cookie_name_then_pair_run",
+            "Cookie: sid=ZqS29109; X-Api-Key:\u2028ZqV29113; "
+            "Cookie:\u2028b=ZqK29115\u2028; c=ZqC29101",
+            "Cookie: sid=[REDACTED]; X-Api-Key:[REDACTED]\u2028[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29109", "ZqV29113", "ZqK29115", "ZqC29101"),
+        ),
+        (
+            "u2028_api_key_then_cookie_name_then_line_break",
+            "Cookie: sid=ZqS29110; X-Api-Key:\u2028ZqV29114; "
+            "Cookie:\u2028b=ZqK29116\n",
+            "Cookie: sid=[REDACTED]; X-Api-Key:[REDACTED]\u2028[REDACTED]\n",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29110", "ZqV29114", "ZqK29116"),
+        ),
+        (
+            "u2028_api_key_then_cookie_name_then_api_key_chain",
+            "Cookie: sid=ZqS29111; X-Api-Key:\u2028ZqV29115; "
+            "Cookie:\u2028b=ZqK29117; X-Api-Key:\u2028ZqK29118\n",
+            "Cookie: sid=[REDACTED]; X-Api-Key:[REDACTED]\u2028[REDACTED]; "
+            "X-Api-Key:[REDACTED]\n",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29111", "ZqV29115", "ZqK29117", "ZqK29118"),
+        ),
+        (
+            "set_cookie_u2028_api_key_then_set_cookie_name_then_next_line",
+            "Set-Cookie: sid=ZqS29112; X-Api-Key:\u2028ZqV29116; "
+            "Set-Cookie:\u2028b=ZqK29119\u2028Secure\nnext",
+            "Set-Cookie: sid=[REDACTED]; "
+            "X-Api-Key:[REDACTED]\u2028[REDACTED]\u2028Secure\nnext",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29112", "ZqV29116", "ZqK29119"),
+        ),
+        (
+            "u2028_api_key_then_api_key_wrapped_at_line_break",
+            "Cookie: sid=ZqS29113; X-Api-Key:\u2028ZqV29117; X-Api-Key:\n"
+            "ZqK29120",
+            "Cookie: sid=[REDACTED]; X-Api-Key:[REDACTED]; X-Api-Key:\n"
+            "[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29113", "ZqV29117", "ZqK29120"),
+        ),
+        (
+            "u2028_api_key_then_authorization_wrapped_at_line_break",
+            "Cookie: sid=ZqS29114; X-Api-Key:\u2028ZqV29118; Authorization:\n"
+            "Bearer ZqK47",
+            "Cookie: sid=[REDACTED]; X-Api-Key:[REDACTED]; Authorization:\n"
+            "[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29114", "ZqV29118", "ZqK47"),
+        ),
+        (
+            "set_cookie_u2028_api_key_then_api_key_wrapped_then_secure",
+            "Set-Cookie: sid=ZqS29115; X-Api-Key:\u2028ZqV29120; X-Api-Key:\n"
+            "ZqK29123\nSecure",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key:[REDACTED]; X-Api-Key:\n"
+            "[REDACTED]\nSecure",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29115", "ZqV29120", "ZqK29123"),
+        ),
+        (
+            "value_then_u2028_api_key_then_cookie_name_wrapped",
+            "Authorization: ZqA29101; X-Api-Key:\u2028ZqV29121; Cookie:\n"
+            "b=ZqK29124",
+            "Authorization: [REDACTED]\u2028[REDACTED]; Cookie:\nb=[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("ZqA29101", "ZqV29121", "ZqK29124"),
+        ),
+        (
+            "value_then_u2028_api_key_then_delimiters_and_cookie_name_wrapped",
+            "Authorization: ZqA29102; X-Api-Key:\u2028; Cookie:\nb=ZqK29125",
+            "Authorization: [REDACTED]\u2028; Cookie:\nb=[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("ZqA29102", "ZqK29125"),
+        ),
+        (
+            "value_then_u2029_api_key_then_authorization_wrapped",
+            "Authorization: ZqA29103; X-Api-Key:\u2029ZqV29122 "
+            "Proxy-Authorization:\nBearer ZqK48",
+            "Authorization: [REDACTED]\u2029[REDACTED] Proxy-Authorization:\n"
+            "[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("ZqA29103", "ZqV29122", "ZqK48"),
+        ),
+        (
+            "cookie_value_then_u2028_api_key_then_cookie_name_wrapped",
+            "Cookie: sid=ZqS29116; X-Api-Key: ZqA29104; "
+            "X-Api-Key:\u2028ZqV29123; Cookie:\nb=ZqK29126",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\u2028[REDACTED]; "
+            "Cookie:\nb=[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29116", "ZqA29104", "ZqV29123", "ZqK29126"),
+        ),
+        (
+            "top_level_value_then_u2028_api_key_then_api_key_wrapped",
+            "X-Api-Key: ZqA29105; X-Api-Key:\u2028ZqV29124; X-Api-Key:\n"
+            "ZqK29127",
+            "X-Api-Key: [REDACTED]\u2028[REDACTED]; X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("ZqA29105", "ZqV29124", "ZqK29127"),
+        ),
+        (
+            "u2028_api_key_then_cookie_name_then_authorization_bearer",
+            "Cookie: sid=ZqS29117; X-Api-Key:\u2028ZqV29125; Cookie:\u2028b=1 "
+            "Authorization: Bearer\u2028 ZqK49",
+            "Cookie: sid=[REDACTED]; X-Api-Key:[REDACTED]\u2028[REDACTED] "
+            "Authorization: [REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29117", "ZqV29125", "ZqK49"),
+        ),
+        (
+            "u2028_api_key_then_cookie_pairs_then_authorization_bearer",
+            "Cookie: sid=ZqS29118; X-Api-Key:\u2028ZqV29126; "
+            "Cookie:\u2028b=1\u2028; c=2 Authorization: Bearer\u2028 ZqK50",
+            "Cookie: sid=[REDACTED]; X-Api-Key:[REDACTED]\u2028[REDACTED] "
+            "Authorization: [REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29118", "ZqV29126", "ZqK50"),
+        ),
+        (
+            "u2028_authorization_then_api_key_then_word_with_quote",
+            "Authorization:\u2028ZqV29127; X-Api-Key:\u2028ZqK29128 it's set\n",
+            "Authorization:[REDACTED]\u2028[REDACTED] it's set\n",
+            "Authorization: [REDACTED]",
+            ("ZqV29127", "ZqK29128"),
+        ),
+        (
+            "u2028_api_key_chain_then_double_quoted_word",
+            "Cookie: sid=ZqS29119; X-Api-Key:\u2028ZqV29129; "
+            "X-Api-Key:\u2028ZqK29129 \"note\"\n",
+            "Cookie: sid=[REDACTED]; X-Api-Key:[REDACTED]\u2028[REDACTED] "
+            "\"note\"\n",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29119", "ZqV29129", "ZqK29129"),
+        ),
+        (
+            "u2028_api_key_chain_then_word_with_backslash",
+            "Cookie: sid=ZqS29120; X-Api-Key:\u2028ZqV29130; "
+            "X-Api-Key:\u2028ZqK29130 C:\\tmp\n",
+            "Cookie: sid=[REDACTED]; X-Api-Key:[REDACTED]\u2028[REDACTED] "
+            "C:\\tmp\n",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29120", "ZqV29130", "ZqK29130"),
+        ),
+        (
+            "top_level_u2028_api_key_then_cookie_name_then_chain_at_end",
+            "X-Api-Key:\u2028ZqV29132; Cookie:\u2028b=1; "
+            "X-Api-Key:\u2028ZqC29102; X-Api-Key:\u2028ZqK29132",
+            "X-Api-Key:[REDACTED]\u2028[REDACTED]; X-Api-Key:[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("ZqV29132", "ZqC29102", "ZqK29132"),
+        ),
+        (
+            "u2028_authorization_then_api_key_then_value_with_semicolon",
+            "Authorization:\u2028ZqV29133; X-Api-Key:\u2028ZqK29133;\nnext",
+            "Authorization:[REDACTED]\u2028[REDACTED]\nnext",
+            "Authorization: [REDACTED]",
+            ("ZqV29133", "ZqK29133"),
+        ),
+        (
+            "u2028_api_key_chain_then_bracket_and_masked_header",
+            "Cookie: sid=ZqS29122; X-Api-Key:\u2028ZqV29134; "
+            "X-Api-Key:\u2028(ZqK29134 X-Api-Key: [REDACTED]) k=v\nnext",
+            "Cookie: sid=[REDACTED]; X-Api-Key:[REDACTED]\u2028[REDACTED] "
+            "X-Api-Key: [REDACTED]\nnext",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29122", "ZqV29134", "ZqK29134"),
+        ),
+        (
+            "u2028_authorization_then_api_key_then_bracket_and_masked_header",
+            "Authorization:\u2028ZqV29135; X-Api-Key:\u2028[ZqK29135 "
+            "X-Api-Key: [REDACTED]] k=v\nnext",
+            "Authorization:[REDACTED]\u2028[REDACTED] X-Api-Key: [REDACTED]\n"
+            "next",
+            "Authorization: [REDACTED]",
+            ("ZqV29135", "ZqK29135"),
+        ),
+        (
+            "u2028_api_key_chain_then_semicolon_and_word_with_quote",
+            "Cookie: sid=ZqS29121; X-Api-Key:\u2028ZqV29131; "
+            "X-Api-Key:\u2028ZqK29131; it's set\n",
+            "Cookie: sid=[REDACTED]; X-Api-Key:[REDACTED]\u2028[REDACTED]; "
+            "it's set\n",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29121", "ZqV29131", "ZqK29131"),
+        ),
+    )
+
+    def crlf(s: str) -> str:
+      return s.replace("\r\n", "\n").replace("\n", "\r\n")
+
+    cases += tuple(
+        (label + "_crlf", crlf(raw), crlf(rt), rd, leaked)
+        for label, raw, rt, rd, leaked in cases
+        if "\n" in raw
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_cookie_list_after_chains_of_wrapped_empty_header_names(self) -> None:
+    """Locks a cookie line that ends in a chain of two or more empty
+    sensitive header names, each with its value on the next line, or a
+    cookie list line after a status line that ends in such a name, then a
+    `;`- or `,`-led line that goes on with the cookie list (also after a
+    status line), with LF or CRLF line breaks: the pair on that line is
+    redacted, and every entry point returns the same text on a second
+    pass. A single such name is masked whole as a list item."""
+    cases = (
+        (
+            "api_key_chain_of_two_then_cookie_pair_line",
+            "Cookie: sid=ZqS29201; X-Api-Key:\nZqV29201; X-Api-Key:\n"
+            "ZqK29201\n; c=ZqC29201",
+            "Cookie: sid=[REDACTED]; X-Api-Key:\n[REDACTED]; X-Api-Key:\n"
+            "[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29201", "ZqV29201", "ZqK29201", "ZqC29201"),
+        ),
+        (
+            "api_key_chain_of_three_then_cookie_pair_line",
+            "Cookie: sid=ZqS29202; X-Api-Key:\nZqV29202; X-Api-Key:\n"
+            "ZqV29203; X-Api-Key:\nZqK29202\n; c=ZqC29202",
+            "Cookie: sid=[REDACTED]; X-Api-Key:\n[REDACTED]; X-Api-Key:\n"
+            "[REDACTED]; X-Api-Key:\n[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29202", "ZqV29202", "ZqV29203", "ZqK29202", "ZqC29202"),
+        ),
+        (
+            "api_key_chain_then_status_line_then_cookie_pair_line",
+            "Cookie: sid=ZqS29203; X-Api-Key:\nZqV29204; X-Api-Key:\n"
+            "ZqK29203\nstatus=403\n; c=ZqC29203",
+            "Cookie: sid=[REDACTED]; X-Api-Key:\n[REDACTED]; X-Api-Key:\n"
+            "[REDACTED]\nstatus=403\n; c=[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29203", "ZqV29204", "ZqK29203", "ZqC29203"),
+        ),
+        (
+            "api_key_chain_then_long_status_line_then_cookie_pair_line",
+            "Cookie: sid=ZqS29204; X-Api-Key:\nZqV29205; X-Api-Key:\n"
+            "ZqK29204\nstatus=403, path=/api/v1/query\n; c=ZqC29204",
+            "Cookie: sid=[REDACTED]; X-Api-Key:\n[REDACTED]; X-Api-Key:\n"
+            "[REDACTED]\nstatus=403, path=/api/v1/query\n; c=[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29204", "ZqV29205", "ZqK29204", "ZqC29204"),
+        ),
+        (
+            "authorization_then_api_key_chain_then_cookie_pair_line",
+            "Cookie: sid=ZqS29205; Authorization:\nZqV29206; X-Api-Key:\n"
+            "ZqK29205\n; c=ZqC29205",
+            "Cookie: sid=[REDACTED]; Authorization:\n[REDACTED]; X-Api-Key:\n"
+            "[REDACTED]",
+            "Cookie: sid=[REDACTED]; Authorization: [REDACTED]",
+            ("ZqS29205", "ZqV29206", "ZqK29205", "ZqC29205"),
+        ),
+        (
+            "set_cookie_api_key_chain_then_comma_cookie_pair_line",
+            "Set-Cookie: sid=ZqS29206; X-Api-Key:\nZqV29207; X-Api-Key:\n"
+            "ZqK29206\n, c=ZqC29206",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key:\n[REDACTED]; X-Api-Key:\n"
+            "[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29206", "ZqV29207", "ZqK29206", "ZqC29206"),
+        ),
+        (
+            "api_key_status_then_otp_then_empty_api_key_then_pair_line",
+            "Cookie: sid=ZqS29207; X-Api-Key: ZqA29207\nstatus=403\n; "
+            "otp=ZqO29207; X-Api-Key:\nZqK29207\n; c=ZqC29207",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\nstatus=403\n; "
+            "otp=[REDACTED]; X-Api-Key:\n[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29207", "ZqA29207", "ZqO29207", "ZqK29207", "ZqC29207"),
+        ),
+        (
+            "api_key_status_then_otp_then_empty_api_key_then_comma_pair",
+            "Cookie: sid=ZqS29208; X-Api-Key: ZqA29208\nstatus=403\n; "
+            "otp=ZqO29208; X-Api-Key:\nZqK29208\n, c=ZqC29208",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\nstatus=403\n; "
+            "otp=[REDACTED]; X-Api-Key:\n[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29208", "ZqA29208", "ZqO29208", "ZqK29208", "ZqC29208"),
+        ),
+        (
+            "set_cookie_api_key_status_then_otp_then_empty_api_key_comma",
+            "Set-Cookie: sid=ZqS29209; X-Api-Key: ZqA29209\nstatus=403\n, "
+            "otp=ZqO29209; X-Api-Key:\nZqK29209\n, c=ZqC29209",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\nstatus=403\n, "
+            "otp=[REDACTED]; X-Api-Key:\n[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29209", "ZqA29209", "ZqO29209", "ZqK29209", "ZqC29209"),
+        ),
+        (
+            "masked_api_key_status_then_otp_then_empty_api_key_then_pair",
+            "Cookie: sid=ZqS29210; X-Api-Key: [REDACTED]\nstatus=403\n; "
+            "otp=ZqO29210; X-Api-Key:\nZqK29210\n; c=ZqC29210",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\nstatus=403\n; "
+            "otp=[REDACTED]; X-Api-Key:\n[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29210", "ZqO29210", "ZqK29210", "ZqC29210"),
+        ),
+        (
+            "empty_api_key_status_then_otp_then_empty_api_key_then_pair",
+            "Cookie: sid=ZqS29211; X-Api-Key:\nstatus=403, "
+            "path=/api/v1/query\n; otp=ZqO29211; X-Api-Key:\nZqK29211\n; "
+            "c=ZqC29211",
+            "Cookie: sid=[REDACTED]; X-Api-Key:\nstatus=403, "
+            "path=/api/v1/query\n; otp=[REDACTED]; X-Api-Key:\n[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29211", "ZqO29211", "ZqK29211", "ZqC29211"),
+        ),
+        (
+            "api_key_status_then_otp_then_empty_authorization_then_pair",
+            "Cookie: sid=ZqS29212; X-Api-Key: ZqA29212\nstatus=403\n; "
+            "otp=ZqO29212; Authorization:\nBearer ZqK29212\n; c=ZqC29212",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\nstatus=403\n; "
+            "otp=[REDACTED]; Authorization:\n[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29212", "ZqA29212", "ZqO29212", "ZqK29212", "ZqC29212"),
+        ),
+        (
+            "api_key_empty_then_cookie_pair_line",
+            "Cookie: sid=ZqS29213; X-Api-Key:\nZqK29213\n; c=ZqC29213",
+            "Cookie: sid=[REDACTED]; [REDACTED]; c=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; c=[REDACTED]",
+            ("ZqS29213", "ZqK29213", "ZqC29213"),
+        ),
+    )
+
+    def crlf(s: str) -> str:
+      return s.replace("\r\n", "\n").replace("\n", "\r\n")
+
+    cases += tuple(
+        (label + "_crlf", crlf(raw), crlf(rt), rd, leaked)
+        for label, raw, rt, rd, leaked in cases
+        if "\n" in raw
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_cookie_pair_line_after_comma_ended_cookie_line_and_empty_header(
+      self,
+  ) -> None:
+    """Locks a request cookie value that ends its line with `,`, then
+    a `;`-led line with bare tokens or a pair that ends in an empty
+    sensitive header name, the name's value line and a `;`-led cookie pair
+    line, with LF or CRLF line breaks: the diagnostic text redacts every
+    value, also the last pair, on the first pass, and the diagnostic text,
+    the formatted API error and the row text return the same text on a
+    second pass."""
+    diag_cases = (
+        (
+            "set_cookie_inline_cookie_comma_token_empty_api_key_then_pair",
+            "Set-Cookie: s=ZqS29301; Cookie: b=ZqB29301,\n; ZqT29301; "
+            "X-Api-Key:\nZqK29301\n; c=ZqC29301",
+            "Set-Cookie: s=[REDACTED]; Cookie: b=[REDACTED]; [REDACTED]; "
+            "X-Api-Key: [REDACTED]",
+            ("ZqS29301", "ZqB29301", "ZqT29301", "ZqK29301", "ZqC29301"),
+        ),
+        (
+            "cookie_comma_token_empty_api_key_then_pair",
+            "Cookie: b=ZqB29302,\n; ZqT29302; X-Api-Key:\nZqK29302\n; "
+            "c=ZqC29302",
+            "Cookie: b=[REDACTED]; [REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqB29302", "ZqT29302", "ZqK29302", "ZqC29302"),
+        ),
+        (
+            "cookie_comma_pair_empty_api_key_then_pair",
+            "Cookie: b=ZqB29303,\n; d=ZqD29303; X-Api-Key:\nZqK29303\n; "
+            "c=ZqC29303",
+            "Cookie: b=[REDACTED]; d=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqB29303", "ZqD29303", "ZqK29303", "ZqC29303"),
+        ),
+        (
+            "cookie_comma_token_empty_authorization_then_pair",
+            "Cookie: b=ZqB29304,\n; ZqT29304; Authorization:\nBearer "
+            "ZqK29304\n; c=ZqC29304",
+            "Cookie: b=[REDACTED]; [REDACTED]; Authorization: [REDACTED]",
+            ("ZqB29304", "ZqT29304", "ZqK29304", "ZqC29304"),
+        ),
+        (
+            "cookie_comma_two_tokens_empty_api_key_then_pair",
+            "Cookie: b=ZqB29305,\n; ZqT29305; ZqU29305; X-Api-Key:\nZqK29305\n"
+            "; c=ZqC29305",
+            "Cookie: b=[REDACTED]; [REDACTED]; [REDACTED]; X-Api-Key: "
+            "[REDACTED]",
+            ("ZqB29305", "ZqT29305", "ZqU29305", "ZqK29305", "ZqC29305"),
+        ),
+    )
+
+    def crlf(s: str) -> str:
+      return s.replace("\r\n", "\n").replace("\n", "\r\n")
+
+    for label, raw, expect_rd, leaked in diag_cases:
+      for src in (raw, crlf(raw)):
+        with self.subTest(case=label, raw=src):
+          rd1 = sanitize.redact_diagnostic(src, max_chars=2000)
+          self.assertEqual(rd1, expect_rd)
+          self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+          rt1 = sanitize.redact_text(src)
+          self.assertEqual(sanitize.redact_text(rt1), rt1)
+          body = json.dumps({"error": {"code": 403, "message": src}})
+          for api in (
+              bigquery_rest.format_api_error(401, src),
+              bigquery_rest.format_api_error(403, body),
+          ):
+            self.assertEqual(
+                sanitize.redact_diagnostic(api, max_chars=2000), api
+            )
+            for sec in leaked:
+              self.assertNotIn(sec, api)
+          for sec in leaked:
+            self.assertNotIn(sec, rd1)
+
+  def test_empty_header_name_after_kept_cookie_flags_takes_next_line(
+      self,
+  ) -> None:
+    """Locks a cookie line with an inline sensitive header (masked, raw or
+    empty), then cookie flags (`; Secure;`, `; Secure `, `; HttpOnly;` with
+    `SameSite=Lax;`) or a space after the mask, and an empty non-cookie
+    sensitive header name at its end (`Authorization:`, `X-Api-Key:`,
+    `Proxy-Authorization:`), with LF or CRLF line breaks: the name stays
+    readable and takes the next line as its value, which is redacted on the
+    first pass (also a short `Bearer` token, and with a `; Path=/` line or
+    a header line, also an indented one, after it), as is a cookie pair
+    line after a status line. The name is masked with the value before it
+    instead when it ends a run at a U+2028 separator (along with its own
+    value), is `Cookie:` or `Set-Cookie:`, or comes after words that are no
+    cookie flags (`Bearer`), when the next line holds a sensitive header
+    name or the line after it holds one other than at its start, and after
+    a cookie header that ends its own line. Every entry point returns the
+    same text on a second pass."""
+    cases = (
+        (
+            "set_cookie_masked_api_key_secure_then_empty_authorization_bearer",
+            "Set-Cookie: sid=ZqS29401; X-Api-Key: [REDACTED]; Secure; "
+            "Authorization:\nBearer ZqK41",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; Secure; "
+            "Authorization:\n[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29401", "ZqK41"),
+        ),
+        (
+            "set_cookie_masked_api_key_secure_word_empty_authorization_bearer",
+            "Set-Cookie: sid=ZqS29402; X-Api-Key: [REDACTED]; Secure "
+            "Authorization:\nBearer ZqK42",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; Secure "
+            "Authorization:\n[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29402", "ZqK42"),
+        ),
+        (
+            "cookie_masked_api_key_secure_then_empty_api_key",
+            "Cookie: sid=ZqS29403; X-Api-Key: [REDACTED]; Secure; X-Api-Key:\n"
+            "ZqK29403",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; Secure; "
+            "X-Api-Key:\n[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29403", "ZqK29403"),
+        ),
+        (
+            "set_cookie_api_key_secure_then_empty_authorization_bearer",
+            "Set-Cookie: sid=ZqS29404; X-Api-Key: ZqA29404; Secure; "
+            "Authorization:\nBearer ZqK43",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; "
+            "Authorization:\n[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29404", "ZqA29404", "ZqK43"),
+        ),
+        (
+            "set_cookie_masked_api_key_flags_then_empty_api_key",
+            "Set-Cookie: sid=ZqS29405; X-Api-Key: [REDACTED]; HttpOnly; "
+            "SameSite=Lax; X-Api-Key:\nZqK29405",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; HttpOnly; "
+            "SameSite=Lax; X-Api-Key:\n[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29405", "ZqK29405"),
+        ),
+        (
+            "cookie_masked_api_key_secure_then_empty_proxy_authorization",
+            "Cookie: sid=ZqS29406; X-Api-Key: [REDACTED]; Secure; "
+            "Proxy-Authorization:\nZqK29406",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; Secure; "
+            "Proxy-Authorization:\n[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29406", "ZqK29406"),
+        ),
+        (
+            "set_cookie_masked_api_key_secure_empty_authorization_then_path",
+            "Set-Cookie: sid=ZqS29407; X-Api-Key: [REDACTED]; Secure; "
+            "Authorization:\nBearer ZqK44\n; Path=/",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; Secure; "
+            "Authorization:\n[REDACTED]\n; Path=/",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29407", "ZqK44"),
+        ),
+        (
+            "set_cookie_comma_flag_masked_api_key_secure_empty_authorization",
+            "Set-Cookie: sid=ZqS29408, Secure; X-Api-Key: [REDACTED]; Secure; "
+            "Authorization:\nBearer ZqK45",
+            "Set-Cookie: sid=[REDACTED], [REDACTED]; X-Api-Key: [REDACTED]; "
+            "Secure; Authorization:\n[REDACTED]",
+            "Set-Cookie: sid=[REDACTED], [REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29408", "ZqK45"),
+        ),
+        (
+            "set_cookie_masked_api_key_secure_empty_authorization_u2028",
+            "Set-Cookie: sid=ZqS29409; X-Api-Key: [REDACTED]; Secure; "
+            "Authorization:\u2028Bearer ZqK46",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29409", "ZqK46"),
+        ),
+        (
+            "set_cookie_masked_api_key_secure_samesite_word_empty_api_key",
+            "Set-Cookie: sid=ZqS29410; X-Api-Key: [REDACTED]; Secure "
+            "SameSite=Lax X-Api-Key:\nZqK29410",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] X-Api-Key:\n"
+            "[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29410", "ZqK29410"),
+        ),
+        (
+            "set_cookie_masked_api_key_secure_then_empty_authorization_bare",
+            "Set-Cookie: sid=ZqS29411; X-Api-Key: [REDACTED]; Secure; "
+            "Authorization:\nZqK29411",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; Secure; "
+            "Authorization:\n[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29411", "ZqK29411"),
+        ),
+        (
+            "cookie_masked_api_key_secure_empty_api_key_then_status_and_pair",
+            "Cookie: sid=ZqS29412; X-Api-Key: [REDACTED]; Secure; X-Api-Key:\n"
+            "ZqK29412\nstatus=403\n; c=ZqC29412",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; Secure; "
+            "X-Api-Key:\n[REDACTED]\nstatus=403\n; c=[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29412", "ZqK29412", "ZqC29412"),
+        ),
+        (
+            "cookie_empty_api_key_secure_then_empty_authorization_bearer",
+            "Cookie: sid=ZqS29413; X-Api-Key: ; Secure; Authorization:\n"
+            "Bearer ZqK51",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; Authorization:\n"
+            "[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29413", "ZqK51"),
+        ),
+        (
+            "cookie_masked_api_key_space_then_empty_api_key",
+            "Cookie: sid=ZqS29414; X-Api-Key: [REDACTED] X-Api-Key:\nZqK29414",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] X-Api-Key:\n"
+            "[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29414", "ZqK29414"),
+        ),
+        (
+            "set_cookie_masked_api_key_secure_empty_authorization_then_header",
+            "Set-Cookie: sid=ZqS29415; X-Api-Key: [REDACTED]; Secure; "
+            "Authorization:\nBearer ZqK52\nX-Api-Key: ZqL29415",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; Secure; "
+            "Authorization:\n[REDACTED]\nX-Api-Key: [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29415", "ZqK52", "ZqL29415"),
+        ),
+        (
+            "set_cookie_masked_api_key_secure_empty_authorization_then_indent",
+            "Set-Cookie: sid=ZqS29416; X-Api-Key: [REDACTED]; Secure; "
+            "Authorization:\nBearer ZqK53\n  X-Api-Key: ZqL29416",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; Secure; "
+            "Authorization:\n[REDACTED]\n  X-Api-Key: [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqS29416", "ZqK53", "ZqL29416"),
+        ),
+        (
+            "set_cookie_comma_api_key_bearer_then_set_cookie_name_wrapped",
+            "Set-Cookie: a=ZqA29407, X-Api-Key: \u2029Bearer Set-Cookie:\nk",
+            "Set-Cookie: a=[REDACTED], X-Api-Key: [REDACTED]\nk",
+            "Set-Cookie: a=[REDACTED], X-Api-Key: [REDACTED]",
+            ("ZqA29407",),
+        ),
+        (
+            "set_cookie_masked_api_key_secure_bearer_then_set_cookie_name",
+            "Set-Cookie: a=ZqA29408; X-Api-Key: [REDACTED]; Secure; Bearer "
+            "Set-Cookie:\nk",
+            "Set-Cookie: a=[REDACTED]; X-Api-Key: [REDACTED]\nk",
+            "Set-Cookie: a=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqA29408",),
+        ),
+        (
+            "cookie_masked_api_key_then_empty_set_cookie_name_then_status",
+            "Cookie: sid=ZqS29417; X-Api-Key: [REDACTED]; Set-Cookie:\n"
+            "status=403",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\nstatus=403",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] status=403",
+            ("ZqS29417",),
+        ),
+        (
+            "wrapped_cookie_api_key_then_empty_api_key_then_status",
+            "Cookie:\nZqC29418; X-Api-Key: ZqV29418; X-Api-Key:\nstatus=403",
+            "Cookie:\n[REDACTED]; X-Api-Key: [REDACTED]\nstatus=403",
+            "Cookie: [REDACTED]; X-Api-Key: [REDACTED] status=403",
+            ("ZqC29418", "ZqV29418"),
+        ),
+        (
+            "cookie_then_wrapped_u2028_cookie_masked_api_key_empty_api_key",
+            "Cookie: a=ZqA29419\nCookie:\n\u2028ZqC29419; X-Api-Key:"
+            "\u2028\u2028[REDACTED] X-Api-Key:\nstatus=403",
+            "Cookie: a=[REDACTED]\nCookie:\n[REDACTED]; X-Api-Key:[REDACTED]\n"
+            "status=403",
+            "Cookie: a=[REDACTED]; [REDACTED] X-Api-Key: [REDACTED]",
+            ("ZqA29419", "ZqC29419"),
+        ),
+        (
+            "set_cookie_comma_api_key_bearer_empty_authorization_then_path",
+            "Set-Cookie: a=ZqA29420, X-Api-Key: Bearer Authorization:\n"
+            "; Path=/",
+            "Set-Cookie: a=[REDACTED], X-Api-Key: [REDACTED]\n; Path=/",
+            "Set-Cookie: a=[REDACTED], X-Api-Key: [REDACTED]",
+            ("ZqA29420",),
+        ),
+        (
+            "cookie_masked_api_key_empty_token_then_glued_name_line",
+            "Cookie: a=ZqA29421; X-Api-Key: [REDACTED]; X-Auth-Token:\n"
+            "w1'Authorization:\u2028ZqK29421",
+            "Cookie: a=[REDACTED]; X-Api-Key: [REDACTED]\n"
+            "w1'Authorization:[REDACTED]",
+            "Cookie: a=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("ZqA29421", "ZqK29421"),
+        ),
+        (
+            "cookie_masked_authorization_empty_proxy_then_line_with_name",
+            "Cookie: a=ZqA29422; Authorization: [REDACTED]; "
+            "Proxy-Authorization:\nSecure\nretry Proxy-Authorization:\n"
+            "ZqW29422",
+            "Cookie: a=[REDACTED]; Authorization: [REDACTED]\nSecure\n"
+            "retry Proxy-Authorization:\n[REDACTED]",
+            "Cookie: a=[REDACTED]; Authorization: [REDACTED]",
+            ("ZqA29422", "ZqW29422"),
+        ),
+    )
+
+    def crlf(s: str) -> str:
+      return s.replace("\r\n", "\n").replace("\n", "\r\n")
+
+    cases += tuple(
+        (label + "_crlf", crlf(raw), crlf(rt), rd, leaked)
+        for label, raw, rt, rd, leaked in cases
+        if "\n" in raw
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_word_then_cookie_flags_and_plain_value_line_helpers(self) -> None:
+    """Locks `_is_word_then_cookie_flags`, which passes a value that holds
+    no more than one word (or none) with no whitespace, `;` or `,` in it,
+    after any horizontal whitespace and line or paragraph separators, and
+    then a `;`, a `,` or cookie flags, or the mask and then only horizontal
+    whitespace, and `_is_plain_wrapped_value_line`, which passes the line
+    after a line end (and any horizontal whitespace before it) when that
+    line holds no sensitive header name with its colon, and the line after
+    it, if any, holds one only at its start (after any horizontal
+    whitespace) or none. Both read only up to the end they are given."""
+    word = sanitize._is_word_then_cookie_flags
+    for text, want in (
+        ("[REDACTED]; Secure; ", True),
+        ("abc; ", True),
+        ("; Secure; ", True),
+        ("\u2028abc; HttpOnly; SameSite=Lax ", True),
+        ("abc; Secure SameSite=Lax ", True),
+        ("[REDACTED];Secure", True),
+        ("[REDACTED] ", True),
+        (" \t[REDACTED]", True),
+        ("abc ", False),
+        ("Bearer ", False),
+        ("a b; ", False),
+        ("abc; Bearer ", False),
+        ("", False),
+    ):
+      with self.subTest(helper="word_then_flags", text=text):
+        self.assertEqual(word(text, 0, len(text)), want)
+    self.assertTrue(word("abc; Secure; Authorization:", 0, 13))
+    plain = sanitize._is_plain_wrapped_value_line
+    for text, want in (
+        ("A:\nBearer abc", True),
+        ("A: \nabc", True),
+        ("A:\r\nBearer abc\r\nX-Api-Key: k", True),
+        ("A:\nBearer abc\n  X-Api-Key: k", True),
+        ("A:\nBearer abc\n; Path=/", True),
+        ("A:", False),
+        ("A: x", False),
+        ("A:\nw1 X-Api-Key: k", False),
+        ("A:\nw1Authorization:\nk", False),
+        ("A:\nabc\nretry Proxy-Authorization:", False),
+    ):
+      with self.subTest(helper="plain_value_line", text=text):
+        self.assertEqual(plain(text, 2, len(text)), want)
+    self.assertTrue(plain("A:\nabc\nretry Proxy-Authorization:", 2, 6))
 
   def test_header_after_line_separator_folds_as_after_line_break(
       self,
