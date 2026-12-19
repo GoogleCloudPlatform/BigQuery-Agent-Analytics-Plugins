@@ -5243,21 +5243,13 @@ def handle_hook(
           ce for ce in llm_call_errors if ce.get("i") != norm_cur_inv_id
       ]
 
-      def _is_cur_turn_error(
-          pos: int, prior_claim: int | None = None
-      ) -> bool:
-        """Tells whether the error at `pos` is of this turn's own call.
+      def _cur_error_count(pos: int) -> int:
+        """Counts this turn's calls that failed with the error at `pos`.
 
-        A call of this turn must have failed with it, as its record or, for
-        a call that failed without a reply, its note shows. When a call of
-        the prior turn failed with it too, it is this turn's only if the
-        errors like it left from `pos` on are no more than this turn's
-        failed calls, as the prior turn's late ones come first. An error
-        with its own call index counts only the calls with that index.
-        With `prior_claim`, the pending prior call the error would claim,
-        it is the prior turn's when the next planner step is the late step
-        of a later pending prior call, as this turn's own errors can still
-        be to come then.
+        A call counts once, by its records or, for a call that failed
+        without a reply, by its note, and each record of an unknown call
+        counts too. An error with its own call index counts only the calls
+        with that index.
         """
         s_obj = _match_obj(pos)
         em_c = _em_call(pos)
@@ -5282,6 +5274,70 @@ def handle_hook(
           ):
             cur_calls.add(ce_c)
             cur_err_n += 1
+        return cur_err_n
+
+      def _prior_error_calls(pos: int) -> list[Any]:
+        """Returns the pending prior-turn calls the error at `pos` can be of.
+
+        An ERROR_MESSAGE with its own call index can be of that call only,
+        unless the call's prior-turn records show no such error. One without
+        can be of each call whose prior-turn error record or, for a call
+        that failed without a reply, prior-turn note it matches.
+        """
+        raw_c = _em_call(pos)
+        e_calls = [
+            llm_fallback_latencies[i].get("c")
+            for i in _prior_record_idxs(pos)
+            if llm_fallback_latencies[i].get("c") in quota_left
+        ]
+        if raw_c is not None:
+          c_recs = [
+              fb
+              for fb in llm_fallback_latencies
+              if fb.get("i") != norm_cur_inv_id and fb.get("c") == raw_c
+          ]
+          if raw_c not in quota_left or (
+              c_recs
+              and (
+                  not all(fb.get("e") for fb in c_recs)
+                  or raw_c not in e_calls
+              )
+          ):
+            return []
+          return [raw_c]
+        sigs = {
+            p[0]
+            for p in _step_fallback_sig_spec(_match_obj(pos))[0]
+            if p[0]
+        }
+        e_calls.extend(
+            ce.get("c")
+            for ce in prior_call_errors
+            if ce.get("f") in sigs and ce.get("c") in quota_left
+        )
+        return e_calls
+
+      def _is_cur_turn_error(
+          pos: int, prior_claim: int | None = None
+      ) -> bool:
+        """Tells whether the error at `pos` is of this turn's own call.
+
+        A call of this turn must have failed with it, as its record or, for
+        a call that failed without a reply, its note shows. When a call of
+        the prior turn failed with it too, it is this turn's only if the
+        errors like it left from `pos` on are no more than this turn's
+        failed calls, as the prior turn's late ones come first. An error
+        with its own call index counts only the calls with that index.
+        With `prior_claim`, the pending prior call the error would claim,
+        it is the prior turn's when the next planner step, or a later error
+        that no call of this turn failed with, is the late step of a later
+        pending prior call, as this turn's own errors can still be to come
+        then.
+        """
+        s_obj = _match_obj(pos)
+        em_c = _em_call(pos)
+        sigs = {p[0] for p in _step_fallback_sig_spec(s_obj)[0] if p[0]}
+        cur_err_n = _cur_error_count(pos)
         if not cur_err_n:
           return False
         prior_match = any(
@@ -5306,6 +5362,15 @@ def handle_hook(
               llm_fallback_latencies[i].get("c") in quota_left
               and llm_fallback_latencies[i].get("c") > prior_claim
               for i in _prior_record_idxs(next_pos)
+          ):
+            return False
+          if any(
+              pos < ep2
+              and (uh_pos is None or ep2 <= uh_pos)
+              and not transcript_mod._is_denied_tool_error(steps[ep2])
+              and not _cur_error_count(ep2)
+              and any(c > prior_claim for c in _prior_error_calls(ep2))
+              for ep2 in out.error_message_positions
           ):
             return False
         sig_key = _em_sig_key(pos)
@@ -5360,41 +5425,10 @@ def handle_hook(
         of the prior-turn error records it matches or, for a call that
         failed without a reply, of the prior-turn notes.
         """
-        raw_c = _em_call(pos)
-        e_calls = [
-            llm_fallback_latencies[i].get("c")
-            for i in _prior_record_idxs(pos)
-            if llm_fallback_latencies[i].get("c") in quota_left
-        ]
-        if raw_c is not None:
-          c_recs = [
-              fb
-              for fb in llm_fallback_latencies
-              if fb.get("i") != norm_cur_inv_id and fb.get("c") == raw_c
-          ]
-          if raw_c not in quota_left or (
-              c_recs
-              and (
-                  not all(fb.get("e") for fb in c_recs)
-                  or raw_c not in e_calls
-              )
-          ):
-            return False
-          claim = raw_c
-        else:
-          sigs = {
-              p[0]
-              for p in _step_fallback_sig_spec(_match_obj(pos))[0]
-              if p[0]
-          }
-          e_calls.extend(
-              ce.get("c")
-              for ce in prior_call_errors
-              if ce.get("f") in sigs and ce.get("c") in quota_left
-          )
-          if not e_calls:
-            return False
-          claim = min(e_calls)
+        e_calls = _prior_error_calls(pos)
+        if not e_calls:
+          return False
+        claim = min(e_calls)
         if _is_cur_turn_error(pos, prior_claim=claim):
           return False
         _take_prior_call(claim)
@@ -5522,6 +5556,137 @@ def handle_hook(
           out.call_free_pos.add(pos)
       return out
 
+    def _em_error_sigs(em_obj: Mapping[str, Any]) -> tuple[str, set[str]]:
+      """Returns an ERROR_MESSAGE's error and the keys its notes match by."""
+      err = str(em_obj.get("error") or em_obj.get("content") or "")
+      sigs = {
+          p[0]
+          for p in _step_fallback_sig_spec(
+              {"status": "ERROR", "error": err, "content": ""}
+          )[0]
+          if p[0]
+      }
+      return err, sigs
+
+    def _note_taken_by_error(
+        rec_calls: Iterable[Any], notes: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+      """Returns the note an ERROR_MESSAGE without a call index takes.
+
+      The message is the step of one call: the earliest call that failed
+      with its error, by the records it took, of `rec_calls`, or by the
+      `notes` it matches. It takes that call's note, if the call left one.
+      A record of an unknown call leaves its call unknown, so the message
+      takes no note then.
+      """
+      rec_set = set(rec_calls)
+      if -1 in rec_set:
+        return None
+      calls = [
+          c
+          for c in [*rec_set, *(ce.get("c") for ce in notes)]
+          if isinstance(c, int) and not isinstance(c, bool) and c >= 0
+      ]
+      if not calls:
+        return None
+      earliest = min(calls)
+      return next((ce for ce in notes if ce.get("c") == earliest), None)
+
+    def _calls_settled_ahead(
+        steps: list[dict[str, Any]],
+        pending: list[int],
+        split: _TurnSteps,
+        cur_inv_id: str,
+    ) -> set[int]:
+      """Returns this turn's calls the errors ahead of its first step settle.
+
+      The latency resolution consumes each ERROR_MESSAGE before the planner
+      steps after it. This replays, without changing the state, how it
+      consumes the ones ahead of this turn's first planner step, and returns
+      the calls whose notes they take. Like an ERROR_MESSAGE with its own
+      call index, each such message is its call's step, so no planner step
+      of the batch takes that call.
+      """
+      norm_cur = _norm_fb_inv(cur_inv_id)
+      settled: set[int] = set()
+      first_pos = min(
+          (
+              p
+              for p, _ in split.unemitted_planners
+              if p not in split.call_free_pos
+          ),
+          default=None,
+      )
+      if first_pos is None:
+        return settled
+      uh_pos = split.unhooked_new_user_pos
+      used_fbs: set[int] = set()
+      used_notes: set[int] = set()
+      for ep in split.error_message_positions:
+        if ep > first_pos or (uh_pos is not None and ep > uh_pos):
+          break
+        if ep in split.prior_positions:
+          continue
+        err, sigs = _em_error_sigs(steps[ep])
+        raw_c = steps[ep].get("call_index")
+        if (
+            isinstance(raw_c, int)
+            and not isinstance(raw_c, bool)
+            and raw_c >= 0
+        ):
+          used_fbs.update(
+              i
+              for i, fb in enumerate(llm_fallback_latencies)
+              if fb.get("i") == norm_cur and fb.get("c") == raw_c
+          )
+          used_notes.update(
+              j
+              for j, ce in enumerate(llm_call_errors)
+              if ce.get("i") == norm_cur
+              and ce.get("c") == raw_c
+              and ce.get("f") in sigs
+          )
+          continue
+        idxs: list[int] = []
+        if err.strip():
+          idxs = [
+              i
+              for i in _matching_fallback_indices_by_bucket(
+                  {"status": "ERROR", "error": err, "content": ""},
+                  cur_inv_id=cur_inv_id,
+              )[0]
+              if i not in used_fbs
+          ]
+        rec_calls = {llm_fallback_latencies[i].get("c") for i in idxs}
+        if not idxs:
+          idxs = [
+              i
+              for i, fb in enumerate(llm_fallback_latencies)
+              if i not in used_fbs
+              and fb.get("i") == norm_cur
+              and fb.get("c") == -1
+              and fb.get("e") is True
+          ]
+        used_fbs.update(idxs)
+        waiting = set(pending) - settled
+        note = _note_taken_by_error(
+            rec_calls,
+            [
+                ce
+                for j, ce in enumerate(llm_call_errors)
+                if j not in used_notes
+                and ce.get("i") == norm_cur
+                and ce.get("f") in sigs
+                and ce.get("c") in waiting
+            ],
+        )
+        if note is not None:
+          used_notes.update(
+              j for j, ce in enumerate(llm_call_errors) if ce == note
+          )
+          settled.add(note["c"])
+      return settled
+
     def _assign_planner_calls(
         steps: list[dict[str, Any]],
         pending: list[int],
@@ -5540,7 +5705,8 @@ def handle_hook(
 
       The flags must match the latency resolution of the same batch, so both
       split it the same way. With `confirm_by_content`, a step's recorded
-      reply confirms its call.
+      reply confirms its call. A call of this turn whose note an error ahead
+      of the turn's first step takes goes to no step.
       """
       split = _classify_turn_steps(
           steps,
@@ -5569,15 +5735,29 @@ def handle_hook(
         ]
         return hits[0] if len(hits) == 1 else None
 
-      return _planner_call_indices_for_steps(
+      settled = (
+          _calls_settled_ahead(steps, pending, split, cur_inv_id)
+          if pending
+          and cur_inv_id
+          and cur_inv_id == str(st.get("invocation_id") or "")
+          else set()
+      )
+      work = [c for c in pending if c not in settled] if settled else pending
+      assigned = _planner_call_indices_for_steps(
           st,
           steps,
-          pending,
+          work,
           explicit_call_num,
           prior_step_positions=split.call_free_pos,
           content_call=_content_call if confirm_by_content else None,
           **kwargs,
       )
+      if settled:
+        # A settled call stays pending until the resolution of the batch
+        # drains it, so that the resolution consumes the errors alike.
+        kept = set(work)
+        pending[:] = [c for c in pending if c in settled or c in kept]
+      return assigned
 
     def _resolve_planner_step_latencies(
         steps: list[dict[str, Any]],
@@ -5671,7 +5851,9 @@ def handle_hook(
       # took. The note shows that the call failed with that error, so the
       # message is the call's step, like one with its call index, and the
       # call drains once the batch is resolved. A reply that the message
-      # matches by its text alone settles no call.
+      # matches by its text alone settles no call. The call assignment of
+      # the batch gave no step the calls that the messages ahead of this
+      # turn's first step settle.
       em_calls: set[int] = set()
 
       def _drain_em_calls() -> None:
@@ -5686,14 +5868,7 @@ def handle_hook(
         em_is_prior = ep in prior_positions
         em_obj = steps[ep]
         raw_em_call = em_obj.get("call_index")
-        em_err_str = str(em_obj.get("error") or em_obj.get("content") or "")
-        em_sigs = {
-            p[0]
-            for p in _step_fallback_sig_spec(
-                {"status": "ERROR", "error": em_err_str, "content": ""}
-            )[0]
-            if p[0]
-        }
+        em_err_str, em_sigs = _em_error_sigs(em_obj)
         if (
             isinstance(raw_em_call, int)
             and not isinstance(raw_em_call, bool)
@@ -5769,25 +5944,28 @@ def handle_hook(
                   and fb.get("e") is True
               )
           ]
-        # So does the note, in the error's turn, of a call that failed with
-        # it: of each call whose record it took or, when it took none, of
-        # the earliest call that left only a note.
+        # It also takes the note, in its turn, of the one call it is the step
+        # of, and that call drains without its latency. A note of this turn's
+        # call that is no longer pending is stale, so it takes no such note.
         em_notes = [
             ce
             for ce in llm_call_errors
             if ce.get("f") in em_sigs
             and (ce.get("i") == norm_cur_inv_id) != em_is_prior
         ]
-        if em_idxs:
-          drop_notes = [ce for ce in em_notes if ce.get("c") in popped_calls]
-        else:
-          drop_notes = sorted(em_notes, key=lambda ce: ce.get("c"))[:1]
-        if drop_notes:
+        if is_cur_turn_inv and not em_is_prior:
+          waiting = set(pending_llm_call_indices) - em_calls
+          em_notes = [ce for ce in em_notes if ce.get("c") in waiting]
+        drop_note = _note_taken_by_error(popped_calls, em_notes)
+        if drop_note is not None:
           llm_call_errors[:] = [
-              ce for ce in llm_call_errors if ce not in drop_notes
+              ce for ce in llm_call_errors if ce != drop_note
           ]
           if not em_is_prior:
-            em_calls.update(ce.get("c") for ce in drop_notes)
+            drop_c = drop_note.get("c")
+            em_calls.add(drop_c)
+            if isinstance(base_latencies, dict):
+              base_latencies.pop(str(drop_c), None)
 
       def _settle_prior_quota() -> None:
         claimed = split.quota_prior_pos or split.prior_em_pos
