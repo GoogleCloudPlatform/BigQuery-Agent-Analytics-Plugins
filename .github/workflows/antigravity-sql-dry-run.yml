@@ -1,0 +1,167 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Optional manual (workflow_dispatch) BigQuery SQL dry-run verification for
+# plugins/antigravity/sql/*.sql and plugins/antigravity/sql/views/*.sql.
+#
+# Never runs automatically on pull requests so uncredentialed forks stay green.
+# To enable live BigQuery validation in your repository or test environment,
+# configure two GitHub Actions secrets for Workload Identity Federation (WIF):
+#   - BQAA_SQL_WIF_PROVIDER: full Workload Identity Provider resource name
+#   - BQAA_SQL_SERVICE_ACCOUNT: service account email with roles/bigquery.jobUser
+#     (plus dataset create/edit/delete permissions when bootstrap_ephemeral=true,
+#     or read-only metadata/view access on an existing test dataset otherwise)
+
+name: Antigravity SQL Dry-Run
+
+on:
+  workflow_dispatch:
+    inputs:
+      project_id:
+        description: "GCP project ID for BigQuery dry-run execution"
+        required: true
+        type: string
+      dataset:
+        description: "Existing reporting dataset ID (ignored when bootstrap_ephemeral is true)"
+        required: false
+        default: "agent_analytics"
+        type: string
+      raw_dataset:
+        description: "Optional separate raw dataset ID for Recipe C setups (defaults to dataset)"
+        required: false
+        default: ""
+        type: string
+      table:
+        description: "Base events table name"
+        required: false
+        default: "agent_events"
+        type: string
+      location:
+        description: "BigQuery location/region (for example US, EU, or us-central1)"
+        required: false
+        default: "US"
+        type: string
+      bootstrap_ephemeral:
+        description: "Create temporary dataset(s) with 1h expiration, validate DDL/views/pricing/queries, and delete on exit"
+        required: false
+        default: true
+        type: boolean
+      split_datasets:
+        description: "With bootstrap_ephemeral, create separate _raw and _reporting temporary datasets (Recipe C)"
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: antigravity-sql-dry-run-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sql-dry-run:
+    name: BigQuery SQL dry-run (Antigravity)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Validate workflow inputs and offline SQL plan
+        env:
+          BQAA_PROJECT: ${{ inputs.project_id }}
+          BQAA_DATASET: ${{ inputs.dataset }}
+          BQAA_RAW_DATASET: ${{ inputs.raw_dataset }}
+          BQAA_TABLE: ${{ inputs.table }}
+          BQAA_LOCATION: ${{ inputs.location }}
+          BQAA_BOOTSTRAP_EPHEMERAL: ${{ inputs.bootstrap_ephemeral }}
+          BQAA_SPLIT_DATASETS: ${{ inputs.split_datasets }}
+          BQAA_WIF_CONFIGURED: ${{ secrets.BQAA_SQL_WIF_PROVIDER != '' && secrets.BQAA_SQL_SERVICE_ACCOUNT != '' }}
+        run: |
+          set -euo pipefail
+          if [ "${BQAA_SPLIT_DATASETS}" = "true" ] && [ "${BQAA_BOOTSTRAP_EPHEMERAL}" != "true" ]; then
+            echo "::error::split_datasets=true requires bootstrap_ephemeral=true."
+            exit 2
+          fi
+          args=(
+            plugins/antigravity/scripts/sql_dry_run.py
+            --project "${BQAA_PROJECT}"
+            --dataset "${BQAA_DATASET:-agent_analytics}"
+            --table "${BQAA_TABLE:-agent_events}"
+            --offline
+          )
+          if [ -n "${BQAA_RAW_DATASET}" ]; then
+            args+=(--raw-dataset "${BQAA_RAW_DATASET}")
+          fi
+          if [ -n "${BQAA_LOCATION}" ]; then
+            args+=(--location "${BQAA_LOCATION}")
+          fi
+          python3 -B "${args[@]}"
+          if [ "${BQAA_WIF_CONFIGURED}" != "true" ]; then
+            echo "::error::Configure BQAA_SQL_WIF_PROVIDER and BQAA_SQL_SERVICE_ACCOUNT secrets before running live BigQuery dry-run validation."
+            exit 1
+          fi
+
+      # Install the pinned Cloud SDK before auth so no download/unpack runs
+      # while WIF credentials exist on disk.
+      - name: Set up Cloud SDK (pinned version, before credentials exist)
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db  # v3.0.1
+        with:
+          version: "593.0.0"
+
+      - name: Authenticate to Google Cloud via Workload Identity Federation
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093  # v3.0.0
+        with:
+          workload_identity_provider: ${{ secrets.BQAA_SQL_WIF_PROVIDER }}
+          service_account: ${{ secrets.BQAA_SQL_SERVICE_ACCOUNT }}
+
+      - name: Run BigQuery SQL dry-run validation
+        env:
+          BQAA_PROJECT: ${{ inputs.project_id }}
+          BQAA_DATASET: ${{ inputs.dataset }}
+          BQAA_RAW_DATASET: ${{ inputs.raw_dataset }}
+          BQAA_TABLE: ${{ inputs.table }}
+          BQAA_LOCATION: ${{ inputs.location }}
+          BQAA_BOOTSTRAP_EPHEMERAL: ${{ inputs.bootstrap_ephemeral }}
+          BQAA_SPLIT_DATASETS: ${{ inputs.split_datasets }}
+        run: |
+          set -euo pipefail
+          args=(
+            plugins/antigravity/scripts/sql_dry_run.py
+            --project "${BQAA_PROJECT}"
+            --dataset "${BQAA_DATASET:-agent_analytics}"
+            --table "${BQAA_TABLE:-agent_events}"
+            --step-summary "${GITHUB_STEP_SUMMARY}"
+          )
+          if [ -n "${BQAA_RAW_DATASET}" ]; then
+            args+=(--raw-dataset "${BQAA_RAW_DATASET}")
+          fi
+          if [ -n "${BQAA_LOCATION}" ]; then
+            args+=(--location "${BQAA_LOCATION}")
+          fi
+          if [ "${BQAA_BOOTSTRAP_EPHEMERAL}" = "true" ]; then
+            args+=(--bootstrap-ephemeral)
+            if [ "${BQAA_SPLIT_DATASETS}" = "true" ]; then
+              args+=(--split-datasets)
+            fi
+          fi
+          python3 -B "${args[@]}"
