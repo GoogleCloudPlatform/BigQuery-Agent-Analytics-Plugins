@@ -1196,6 +1196,29 @@ class InitViewsCliAndRestTests(unittest.TestCase):
         self.assertEqual(clean_txt.returncode, 0, clean_txt.stdout + clean_txt.stderr)
         self.assertNotIn("warning:", clean_txt.stdout)
 
+    def test_init_views_keeps_config_warnings_when_validation_fails(self) -> None:
+        """A failed check still lists the warnings that explain the config."""
+        # The workspace names a project the global config does not allow it to
+        # set, so the project stays empty and the views cannot be rendered.
+        self._write_config(gcp_project="")
+        local = self.workspace / ".agents" / "bqaa.json"
+        local.parent.mkdir(parents=True)
+        local.write_text(json.dumps({"gcp_project": "ws-proj"}), encoding="utf-8")
+        ignored = "Ignored workspace-local destination override key: gcp_project"
+        argv = ["init-views", "--workspace", str(self.workspace), "--dry-run"]
+        proc = self._run_cli([*argv, "--json"], include_token=False)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertFalse(data["ok"])
+        self.assertTrue(data["error"])
+        self.assertTrue(any(ignored in w for w in data.get("warnings", [])), data)
+        proc_txt = self._run_cli(argv, include_token=False)
+        self.assertEqual(proc_txt.returncode, 1, proc_txt.stdout + proc_txt.stderr)
+        self.assertEqual(proc_txt.stdout, "")
+        self.assertTrue(proc_txt.stderr.startswith("error: "), proc_txt.stderr)
+        self.assertIn(f"\n  warning: {ignored}", proc_txt.stderr)
+        self.assertEqual(self.server.requests, [])
+
     def test_invalid_or_missing_config_and_views_dataset_rejected_before_network(self) -> None:
         # Missing gcp_project
         self._write_config(gcp_project="", dataset="agent_analytics", table="agent_events")

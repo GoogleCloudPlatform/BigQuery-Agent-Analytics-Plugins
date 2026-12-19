@@ -27,6 +27,7 @@ import inspect
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -1626,11 +1627,17 @@ class CliAndE2ETests(unittest.TestCase):
             argv = [
                 "import", str(tfile), "--workspace", str(ws), "--config", str(self.config_path)
             ]
-            for fallback in (False, True):
-                spool_dir = self.root / f"spool-off-{label}-{fallback}"
+            runs = [(fallback, env_dry) for fallback in (False, True) for env_dry in (False, True)]
+            for fallback, env_dry_run in runs:
+                spool_dir = self.root / f"spool-off-{label}-{fallback}-{env_dry_run}"
                 env = {**extra_env, "BQAA_SPOOL_DIR": str(spool_dir)}
+                if env_dry_run:
+                    # A dry-run setting keeps rows local, but never lifts the refusal.
+                    env["BQAA_DRY_RUN"] = "true"
                 for flags in (["--json"], ["--flush", "--json"], []):
-                    with self.subTest(case=label, fallback=fallback, flags=flags):
+                    with self.subTest(
+                        case=label, fallback=fallback, env_dry_run=env_dry_run, flags=flags
+                    ):
                         with self._resolver(fallback):
                             rc, out, err = self._main_in_process([*argv, *flags], extra_env=env)
                         self.assertEqual(rc, 1, out + err)
@@ -1651,10 +1658,12 @@ class CliAndE2ETests(unittest.TestCase):
                             self.assertIn(f"enable --workspace {ws}", payload["error"])
                         self.assertIs(payload["enabled"], False)
                         self.assertIs(payload["refused"], refused)
-                        self.assertIs(payload["dry_run"], refused)
+                        self.assertIs(payload["dry_run"], refused or env_dry_run)
                         self.assertEqual(payload["rows_enqueued"], 0)
                         self.assertEqual(bool(payload["warnings"]), refused, payload["warnings"])
-                with self.subTest(case=label, fallback=fallback, flags="--dry-run"):
+                with self.subTest(
+                    case=label, fallback=fallback, env_dry_run=env_dry_run, flags="--dry-run"
+                ):
                     with self._resolver(fallback):
                         rc, out, err = self._main_in_process(
                             [*argv, "--dry-run", "--json"], extra_env=env
@@ -1673,6 +1682,266 @@ class CliAndE2ETests(unittest.TestCase):
                     )
                     self.assertEqual(self._spool_files(spool_dir), [])
         self.assertEqual(self.server.inserted_rows, [])
+
+    def test_import_keeps_the_config_warnings_when_a_check_fails(self) -> None:
+        """An import that fails a check still reports the config warnings it found."""
+        tfile = self._write_transcript(
+            "conv-warned", self._sample_transcript_lines(), trailing_newline=True
+        )
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        # No project anywhere: the workspace-local one is ignored, with a warning.
+        self.config_path.write_text(
+            json.dumps({"defaults": {"enabled": True, "dataset": "ds"}}), encoding="utf-8"
+        )
+        ws = self.root / "work" / "warned"
+        (ws / ".agents").mkdir(parents=True)
+        (ws / ".agents" / "bqaa.json").write_text(
+            json.dumps({"gcp_project": "ws-proj"}), encoding="utf-8"
+        )
+        argv = ["import", str(tfile), "--workspace", str(ws), "--config", str(self.config_path)]
+
+        def ignored_project(warning: str) -> bool:
+            return "Ignored workspace-local destination" in warning and "gcp_project" in warning
+
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback, output="json"):
+                with self._resolver(fallback):
+                    rc, out, err = self._main_in_process([*argv, "--json"])
+                self.assertEqual(rc, 1, out + err)
+                payload = json.loads(out)
+                self.assertIs(payload["ok"], False)
+                self.assertIn("import cannot enqueue rows", payload["error"])
+                self.assertTrue(any(map(ignored_project, payload.get("warnings", []))), payload)
+            with self.subTest(fallback=fallback, output="text"):
+                with self._resolver(fallback):
+                    rc, out, err = self._main_in_process(argv)
+                self.assertEqual(rc, 1, out + err)
+                self.assertEqual(out, "")
+                first, *rest = err.splitlines()
+                self.assertTrue(first.startswith("error: import cannot enqueue rows"), err)
+                prefix = "  warning: "
+                warned = [line[len(prefix):] for line in rest if line.startswith(prefix)]
+                self.assertTrue(any(map(ignored_project, warned)), err)
+        self.assertEqual(self._spool_files(self.spool_dir), [])
+
+    def test_enable_and_disable_local_edit_the_workspace_file_in_effect(self) -> None:
+        """`--local` edits the workspace-local config the resolver reads, never a new one."""
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({"defaults": {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"}}),
+            encoding="utf-8",
+        )
+        tfile = self._write_transcript(
+            "conv-local-in-effect", self._sample_transcript_lines(), trailing_newline=True
+        )
+        # (label, the opt-out in the file, the setting it also carries, that value)
+        opt_outs: tuple[tuple[str, dict[str, Any], str, Any], ...] = (
+            ("dry_run", {"enabled": False, "dry_run": True}, "dry_run", True),
+            (
+                "metadata_only",
+                {"enabled": False, "privacy_mode": "metadata_only"},
+                "privacy_mode",
+                "metadata_only",
+            ),
+        )
+        for tag, rel in (("dot_file", ".bqaa.json"), ("agents_dir", "_agents/bqaa.json")):
+            for label, opt_out, key, kept in opt_outs:
+                for fallback in (False, True):
+                    with self.subTest(file=rel, opt_out=label, fallback=fallback):
+                        ws = self.root / "work" / f"in-effect-{tag}-{label}-{fallback}"
+                        active = ws / rel
+                        active.parent.mkdir(parents=True, exist_ok=True)
+                        active.write_text(json.dumps(opt_out), encoding="utf-8")
+                        common = ["--workspace", str(ws), "--config", str(self.config_path)]
+                        # The refusal names `enable --local` as the way to clear this opt-out.
+                        with self._resolver(fallback):
+                            rc, out, err = self._main_in_process(
+                                ["import", str(tfile), *common, "--json"]
+                            )
+                        self.assertEqual(rc, 1, out + err)
+                        self.assertIn("enable --local --workspace", json.loads(out)["error"])
+                        with self._resolver(fallback):
+                            rc, out, err = self._main_in_process(
+                                ["enable", "--local", *common, "--json"]
+                            )
+                        self.assertEqual(rc, 0, out + err)
+                        payload = json.loads(out)
+                        self.assertTrue(
+                            os.path.samefile(payload["config_file"], active), payload
+                        )
+                        self.assertFalse((ws / ".agents").exists())
+                        on_disk = json.loads(active.read_text(encoding="utf-8"))
+                        self.assertNotIn("enabled", on_disk)
+                        self.assertEqual(on_disk[key], kept)
+                        self.assertIs(payload["effective"]["enabled"], True)
+                        self.assertEqual(payload["effective"][key], kept)
+                        with self._resolver(fallback):
+                            rc, out, err = self._main_in_process(
+                                ["import", str(tfile), *common, "--dry-run", "--json"]
+                            )
+                        self.assertEqual(rc, 0, out + err)
+                        self.assertIs(json.loads(out)["enabled"], True)
+                        with self._resolver(fallback):
+                            rc, out, err = self._main_in_process(
+                                ["disable", "--local", *common, "--json"]
+                            )
+                        self.assertEqual(rc, 0, out + err)
+                        self.assertTrue(
+                            os.path.samefile(json.loads(out)["config_file"], active), out
+                        )
+                        on_disk = json.loads(active.read_text(encoding="utf-8"))
+                        self.assertIs(on_disk["enabled"], False)
+                        self.assertEqual(on_disk[key], kept)
+                        self.assertFalse((ws / ".agents").exists())
+
+        with self.subTest(case="shadowed_file_left_alone"):
+            ws = self.root / "work" / "in-effect-shadowed"
+            in_effect = ws / "_agents" / "bqaa.json"
+            in_effect.parent.mkdir(parents=True)
+            in_effect.write_text(json.dumps({"enabled": False, "dry_run": True}), encoding="utf-8")
+            shadowed = ws / ".bqaa.json"
+            shadowed_bytes = b'{"enabled": false, "privacy_mode": "metadata_only"}'
+            shadowed.write_bytes(shadowed_bytes)
+            for command in ("enable", "disable"):
+                rc, out, err = self._main_in_process([
+                    command, "--local", "--workspace", str(ws),
+                    "--config", str(self.config_path), "--json",
+                ])
+                self.assertEqual(rc, 0, out + err)
+                self.assertTrue(os.path.samefile(json.loads(out)["config_file"], in_effect), out)
+                self.assertEqual(shadowed.read_bytes(), shadowed_bytes)
+                self.assertFalse((ws / ".agents").exists())
+
+        # A file in effect that cannot be read safely is refused, not worked around.
+        for case in ("symlink", "malformed"):
+            for command in ("enable", "disable"):
+                with self.subTest(case=case, command=command):
+                    ws = self.root / "work" / f"in-effect-{case}-{command}"
+                    ws.mkdir(parents=True)
+                    planted = self.root / f"planted-{case}-{command}.json"
+                    planted.write_text('{"enabled": false}', encoding="utf-8")
+                    if case == "symlink":
+                        self._symlink_or_skip(planted, ws / ".bqaa.json")
+                    else:
+                        (ws / ".bqaa.json").write_text('{"enabled": false,', encoding="utf-8")
+                    rc, out, err = self._main_in_process([
+                        command, "--local", "--workspace", str(ws),
+                        "--config", str(self.config_path), "--json",
+                    ])
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertIs(json.loads(out)["ok"], False)
+                    self.assertFalse((ws / ".agents").exists())
+                    self.assertEqual(planted.read_text(encoding="utf-8"), '{"enabled": false}')
+
+    def test_suggested_commands_keep_the_config_file_passed(self) -> None:
+        """A command an error or notice suggests uses the --config file that was passed."""
+        import bqaa_agy  # noqa: PLC0415
+
+        # A space needs quoting in a POSIX shell; Windows hints are not split here.
+        gap = "_" if os.name == "nt" else " "
+        custom = self.root / f"custom{gap}cfg" / "bqaa.json"
+        custom.parent.mkdir(parents=True)
+        ws = self.root / "work" / f"hinted{gap}ws"
+        ws.mkdir(parents=True)
+        off = self.root / "work" / f"hinted{gap}off"
+        off.mkdir(parents=True)
+        enabled_doc = json.dumps({
+            "projects": {str(ws): {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"}}
+        })
+        tfile = self._write_transcript(
+            "conv-hinted", self._sample_transcript_lines(), trailing_newline=True
+        )
+
+        def quoted(path: Path) -> str:
+            return str(path) if os.name == "nt" else shlex.quote(str(path))
+
+        def suggested(message: str, after: str) -> list[str]:
+            found = re.search(re.escape(after) + r" bqaa_agy\.py (.+?) \(or set", message)
+            self.assertIsNotNone(found, message)
+            text = found.group(1)
+            return text.split() if os.name == "nt" else shlex.split(text)
+
+        def run(argv: list[str], *, fail_writes: bool = False) -> tuple[int, str]:
+            patch = (
+                mock.patch.object(
+                    bqaa_agy,
+                    "_write_json_atomic",
+                    side_effect=PermissionError(errno.EACCES, "Permission denied"),
+                )
+                if fail_writes
+                else contextlib.nullcontext()
+            )
+            with patch:
+                rc, out, err = self._main_in_process([*argv, "--json"])
+            payload = json.loads(out)
+            return rc, payload.get("error") or " ".join(payload.get("notices") or [])
+
+        for with_config in (True, False):
+            # Without --config the commands use the default file, and so do the hints.
+            cfg_file = custom if with_config else self.config_path
+            cfg_file.parent.mkdir(parents=True, exist_ok=True)
+            config_args = ["--config", str(custom)] if with_config else []
+            hint_tail = f" --config {quoted(custom)}" if with_config else ""
+            with self.subTest(hint="disable --local", with_config=with_config):
+                cfg_file.write_text(enabled_doc, encoding="utf-8")
+                rc, message = run(
+                    ["disable", "--local", "--workspace", str(ws), *config_args],
+                    fail_writes=True,
+                )
+                self.assertEqual(rc, 1, message)
+                cmd = suggested(message, "run:")
+                self.assertEqual(cmd, ["disable", "--workspace", str(ws), *config_args])
+                rc, message = run(cmd)
+                self.assertEqual(rc, 0, message)
+                rules = json.loads(cfg_file.read_text(encoding="utf-8"))["projects"]
+                self.assertTrue(rules)
+                self.assertTrue(all(r.get("enabled") is False for r in rules.values()), rules)
+                if with_config:
+                    self.assertFalse(self.config_path.exists())
+            with self.subTest(hint="disable --workspace", with_config=with_config):
+                cfg_file.write_text('{"projects": {},}', encoding="utf-8")
+                rc, message = run(["disable", "--workspace", str(ws), *config_args])
+                self.assertEqual(rc, 1, message)
+                cmd = suggested(message, "run:")
+                self.assertEqual(cmd, ["disable", "--local", "--workspace", str(ws), *config_args])
+                rc, message = run(cmd)
+                self.assertEqual(rc, 0, message)
+                local_file = ws / ".agents" / "bqaa.json"
+                self.assertIs(json.loads(local_file.read_text(encoding="utf-8"))["enabled"], False)
+                shutil.rmtree(ws / ".agents")
+            with self.subTest(hint="import refusal", with_config=with_config):
+                cfg_file.write_text(json.dumps({"defaults": {"dataset": "ds"}}), encoding="utf-8")
+                rc, message = run(["import", str(tfile), "--workspace", str(off), *config_args])
+                self.assertEqual(rc, 1, message)
+                self.assertIn(f"enable --workspace {quoted(off)}{hint_tail} --gcp-project", message)
+                self.assertIn(f"enable --local --workspace {quoted(off)}{hint_tail})", message)
+                if not with_config:
+                    self.assertNotIn("--config", message)
+            with self.subTest(hint="import destination", with_config=with_config):
+                cfg_file.write_text(
+                    json.dumps({"defaults": {"enabled": True, "dataset": "ds"}}), encoding="utf-8"
+                )
+                rc, message = run(["import", str(tfile), "--workspace", str(off), *config_args])
+                self.assertEqual(rc, 1, message)
+                self.assertIn(f"enable --workspace {quoted(off)}{hint_tail} --gcp-project", message)
+                if not with_config:
+                    self.assertNotIn("--config", message)
+            with self.subTest(hint="enable --local notices", with_config=with_config):
+                cfg_file.write_text(json.dumps({"defaults": {"dataset": "ds"}}), encoding="utf-8")
+                rc, message = run([
+                    "enable", "--local", "--workspace", str(off), "--gcp-project", "demo-gcp",
+                    *config_args,
+                ])
+                self.assertEqual(rc, 0, message)
+                enable_cmd = f"bqaa_agy.py enable --workspace {quoted(off)}{hint_tail}"
+                # The notice names the global config file the command used.
+                self.assertIn(f"true in {cfg_file}. For per-project routing", message)
+                self.assertIn(f"prefer: {enable_cmd} --gcp-project", message)
+                self.assertTrue(message.endswith(f"with: {enable_cmd}"), message)
+                if not with_config:
+                    self.assertNotIn("--config", message)
+                shutil.rmtree(off / ".agents")
+        self.assertEqual(self._spool_files(self.spool_dir), [])
 
     def test_enable_and_disable_refuse_to_overwrite_an_unreadable_global_config(self) -> None:
         """A global config that enable or disable cannot read is left as it was."""

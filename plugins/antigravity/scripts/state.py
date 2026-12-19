@@ -2255,6 +2255,32 @@ def snapshot_raw_state_file(
         pass
 
 
+def conversation_state_exists(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+  """Returns True when ``conv-<digest>.json`` is a regular file.
+
+  Unlike the helpers that read or write state, this never creates or repairs
+  the state directory, so asking leaves nothing on disk.
+  """
+  try:
+    directory = (
+        state_dir
+        if isinstance(state_dir, Path) and not _has_unexpanded_tilde(state_dir)
+        else _expand_home_path(os.fspath(state_dir), env=env)
+    )
+    if _has_unexpanded_tilde(directory):
+      return False
+    digest = _conv_digest(conversation_id or "default")
+    info = os.lstat(directory / f"conv-{digest}.json")
+  except (OSError, RuntimeError, ValueError):
+    return False
+  return stat.S_ISREG(info.st_mode)
+
+
 def unlink_replay_if_present(
     state_dir: str | os.PathLike[str],
     conversation_id: str,

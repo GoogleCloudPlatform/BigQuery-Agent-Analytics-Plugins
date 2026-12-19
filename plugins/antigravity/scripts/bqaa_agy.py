@@ -37,6 +37,7 @@ import secrets
 import shlex
 import shutil
 import stat
+import subprocess
 import tempfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Mapping, Sequence
@@ -877,6 +878,19 @@ def _workspace_candidate_present(workspace: Path, rel_cand: Path) -> bool:
         return False
     except OSError:
         return True
+
+
+def _active_workspace_local_rel(workspace: Path) -> Path:
+    """The workspace-local config file the resolver reads for `workspace`.
+
+    That is the first present candidate, in the resolver's order, else
+    `.agents/bqaa.json` for a workspace that has none yet. Writing any other
+    file would leave the one in effect, and its opt-out, as it was.
+    """
+    for rel_cand in _WORKSPACE_LOCAL_CANDIDATES:
+        if _workspace_candidate_present(workspace, rel_cand):
+            return rel_cand
+    return _WORKSPACE_LOCAL_CANDIDATES[0]
 
 
 def _open_workspace_config_dir(workspace: Path, rel_path: Path, *, create: bool) -> int:
@@ -2118,9 +2132,29 @@ def _project_key_lines(
     return lines
 
 
+def _shell_arg(value: str) -> str:
+    """`value` quoted for the user's shell, so a suggested command can be pasted."""
+    if os.name == "nt":
+        return subprocess.list2cmdline([value])
+    return shlex.quote(value)
+
+
+def _config_hint(config_arg: str | None, cfg_path: Path) -> str:
+    """` --config <file>` for a suggested command when --config was passed, else "".
+
+    The suggested command must edit the same config file as the command that
+    suggests it.
+    """
+    if config_arg is None:
+        return ""
+    return f" --config {_shell_arg(str(cfg_path))}"
+
+
 def _cmd_enable(args: argparse.Namespace) -> int:
     workspace = _require_resolved_workspace(args.workspace)
     cfg_path = _require_resolved_config_path(args.config)
+    ws_arg = _shell_arg(str(workspace))
+    config_hint = _config_hint(args.config, cfg_path)
     tags = _parse_tags(args.tag)
     project_key: str | None = None
     aliases_updated: list[str] = []
@@ -2146,7 +2180,9 @@ def _cmd_enable(args: argparse.Namespace) -> int:
     notices: list[str] = []
 
     if args.local:
-        local_rel = _WORKSPACE_LOCAL_CANDIDATES[0]
+        # Edit the file the resolver reads, so an opt-out kept in `.bqaa.json` or
+        # `_agents/bqaa.json` is cleared there instead of shadowed.
+        local_rel = _active_workspace_local_rel(workspace)
         target = workspace / local_rel
         existing = _read_workspace_local_config(workspace, local_rel)
         # Workspace-local configs are opt-out only for `enabled` and tighten-only
@@ -2173,8 +2209,9 @@ def _cmd_enable(args: argparse.Namespace) -> int:
             notices.append(
                 "Workspace-local destination overrides (gcp_project/dataset/table/location) "
                 "require \"allow_workspace_destination_override\": true in "
-                "~/.gemini/config/bqaa.json. For per-project routing, prefer: "
-                f"bqaa_agy.py enable --workspace {workspace} --gcp-project ... --dataset ..."
+                f"{cfg_path}. For per-project routing, prefer: "
+                f"bqaa_agy.py enable --workspace {ws_arg}{config_hint} --gcp-project ... "
+                "--dataset ..."
             )
     else:
         # Fails closed: a global config that cannot be read is never overwritten.
@@ -2220,7 +2257,8 @@ def _cmd_enable(args: argparse.Namespace) -> int:
     if args.local and not bool(getattr(resolved, "enabled", False)):
         notices.append(
             "Workspace-local config cannot enable tracing on its own; enable this "
-            f"workspace in global config with: bqaa_agy.py enable --workspace {workspace}"
+            "workspace in global config with: bqaa_agy.py enable --workspace "
+            f"{ws_arg}{config_hint}"
         )
     # Print the token command the way `status` and `projects` do, with secrets masked.
     entry_out = dict(entry)
@@ -2265,20 +2303,18 @@ def _cmd_enable(args: argparse.Namespace) -> int:
 def _cmd_disable(args: argparse.Namespace) -> int:
     workspace = _require_resolved_workspace(args.workspace)
     cfg_path = _require_resolved_config_path(args.config)
+    ws_arg = _shell_arg(str(workspace))
+    config_hint = _config_hint(args.config, cfg_path)
     project_key: str | None = None
     aliases_updated: list[str] = []
     notices: list[str] = []
 
     if args.local:
-        local_rel = _WORKSPACE_LOCAL_CANDIDATES[0]
-        for rel_cand in _WORKSPACE_LOCAL_CANDIDATES:
-            if _workspace_candidate_present(workspace, rel_cand):
-                local_rel = rel_cand
-                break
+        local_rel = _active_workspace_local_rel(workspace)
         target = workspace / local_rel
         hint = (
             "To stop tracing this workspace meanwhile, run: bqaa_agy.py disable "
-            f"--workspace {workspace} (or set BQAA_TRACE_ENABLED=false)."
+            f"--workspace {ws_arg}{config_hint} (or set BQAA_TRACE_ENABLED=false)."
         )
         try:
             existing = _read_workspace_local_config(workspace, local_rel)
@@ -2294,7 +2330,8 @@ def _cmd_disable(args: argparse.Namespace) -> int:
         else:
             hint = (
                 "To stop tracing this workspace meanwhile, run: bqaa_agy.py disable "
-                f"--local --workspace {workspace} (or set BQAA_TRACE_ENABLED=false)."
+                f"--local --workspace {ws_arg}{config_hint} (or set "
+                "BQAA_TRACE_ENABLED=false)."
             )
         # Fails closed: a global config that cannot be read is never overwritten.
         data = _load_global_config_for_update(
@@ -3851,7 +3888,9 @@ def _steps_to_rows(
     return rows
 
 
-def _require_import_destination(cfg: Any, workspace: Path) -> None:
+def _require_import_destination(
+    cfg: Any, workspace: Path, *, config_hint: str = ""
+) -> None:
     """Raises ValueError when `import` would enqueue rows that no drain can deliver.
 
     The project, dataset and table must be non-blank strings before any
@@ -3873,7 +3912,8 @@ def _require_import_destination(cfg: Any, workspace: Path) -> None:
     raise ValueError(
         "import cannot enqueue rows: no BigQuery destination is configured for "
         f"workspace {workspace} (missing: {', '.join(missing)}). Configure one with: "
-        f"bqaa_agy.py enable --workspace {workspace} --gcp-project <project> "
+        f"bqaa_agy.py enable --workspace {_shell_arg(str(workspace))}{config_hint} "
+        "--gcp-project <project> "
         "--dataset <dataset> (or set BQAA_PROJECT_ID and BQAA_DATASET), or pass "
         "--dry-run to preview the rows without enqueuing them."
     )
@@ -3887,7 +3927,9 @@ def _config_warnings(cfg: Any) -> list[str]:
     ]
 
 
-def _import_refusal(cfg: Any, workspace: Path) -> tuple[str, str] | None:
+def _import_refusal(
+    cfg: Any, workspace: Path, *, config_hint: str = ""
+) -> tuple[str, str] | None:
     """Returns ``(reason, remedy)`` when tracing is off for ``workspace``, else None.
 
     `import` follows the switch the hooks follow: no rows for a workspace that was
@@ -3910,12 +3952,14 @@ def _import_refusal(cfg: Any, workspace: Path) -> tuple[str, str] | None:
             "tracing is turned off by the BQAA_TRACE_ENABLED kill switch",
             f"Unset BQAA_TRACE_ENABLED to import, {preview}.",
         )
+    ws_arg = _shell_arg(str(workspace))
     return (
         f"BigQuery Agent Analytics is disabled for workspace {workspace} (it was "
         "never enabled, or it opted out)",
-        f"Enable it with: bqaa_agy.py enable --workspace {workspace} --gcp-project "
-        "<project> --dataset <dataset> (a workspace-local opt-out is cleared with: "
-        f"bqaa_agy.py enable --local --workspace {workspace}), {preview}.",
+        f"Enable it with: bqaa_agy.py enable --workspace {ws_arg}{config_hint} "
+        "--gcp-project <project> --dataset <dataset> (a workspace-local opt-out is "
+        f"cleared with: bqaa_agy.py enable --local --workspace {ws_arg}{config_hint}), "
+        f"{preview}.",
     )
 
 
@@ -3934,10 +3978,13 @@ def _cmd_import(args: argparse.Namespace) -> int:
     enabled = getattr(cfg, "enabled", False) is True
     refused = getattr(cfg, "refused", False) is True
     warnings = _config_warnings(cfg)
+    # Listed with the error too if a later check fails (see main()).
+    args._config_warnings = warnings
+    config_hint = _config_hint(args.config, cfg_path)
     notes: list[str] = []
     # Checked before the destination and before any transcript is read or row
     # written, so a workspace whose tracing is off never gets rows, even dry-run ones.
-    refusal = _import_refusal(cfg, workspace)
+    refusal = _import_refusal(cfg, workspace, config_hint=config_hint)
     if refusal is not None:
         reason, remedy = refusal
         if not preview:
@@ -3965,7 +4012,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
             return 1
         notes.append(_sanitize_terminal_text(f"import would not enqueue these rows: {reason}"))
     if not preview:
-        _require_import_destination(cfg, workspace)
+        _require_import_destination(cfg, workspace, config_hint=config_hint)
         spool_root = _spool._spool_root(cfg)
         if _has_unexpanded_tilde(spool_root):
             raise ValueError(
@@ -4499,6 +4546,8 @@ def _cmd_init_views(args: argparse.Namespace) -> int:
     )
     # Reported as `status` reports them, e.g. why a malformed dry_run forced a dry run.
     warnings = _config_warnings(cfg)
+    # Listed with the error too if a later check fails (see main()).
+    args._config_warnings = warnings
 
     gcp_project = getattr(cfg, "gcp_project", "")
     raw_dataset = getattr(cfg, "dataset", "")
@@ -5032,13 +5081,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (ValueError, FileNotFoundError, OSError, RecursionError) as exc:
         redacted_lines = _redact_error_lines(exc)
         redacted_err = "\n".join(redacted_lines)
+        # Warnings a command found before a check failed, already redacted: they
+        # often explain the failure (a workspace project that was ignored, say).
+        warnings = [
+            w for w in (getattr(args, "_config_warnings", None) or [])
+            if isinstance(w, str)
+        ]
         if bool(getattr(args, "json", False)):
-            print(json.dumps({"ok": False, "error": redacted_err}, indent=2))
+            failure: dict[str, Any] = {"ok": False, "error": redacted_err}
+            if warnings:
+                failure["warnings"] = warnings
+            print(json.dumps(failure, indent=2))
         else:
             safe = "\n".join(
                 _sanitize_terminal_text(line) for line in redacted_lines
             )
             print(f"error: {safe}", file=sys.stderr)
+            for warning in warnings:
+                print(f"  warning: {warning}", file=sys.stderr)
         return 1
     finally:
         # Do not leak the resolved PLUGIN_DATA into in-process callers.

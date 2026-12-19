@@ -68,6 +68,108 @@ def _patch_passwd_home(pw_dir):
   return mock.patch.object(pwd, "getpwuid", return_value=entry)
 
 
+_CHILD_SECRET = "CHILD_PRIVATE_REPLY"
+
+
+class _ChildTurn:
+  """A conversation in an owner workspace whose turn runs in a child workspace.
+
+  The turn's steps are written to a real transcript, so steps an event does not
+  send are left for a later event, such as Stop, to send.
+  """
+
+  def __init__(self, root: Path, env: dict[str, str], tag: str) -> None:
+    self.owner = root / tag / "owner"
+    self.owner.mkdir(parents=True)
+    self.set_policy(self.owner, "{}")
+    self.transcript = root / tag / "transcript.jsonl"
+    self.transcript.write_text("", encoding="utf-8")
+    self.env = env
+    self.conv_id = f"conv-{tag}"
+    self.calls: list[tuple[str, bool, str, list[dict[str, object]]]] = []
+    self._next_step = 0
+    # Whether events in a child name it by cwd instead of workspacePaths.
+    self.child_via_cwd = False
+
+  @staticmethod
+  def set_policy(workspace: Path, text: str) -> None:
+    path = workspace / ".agents" / "bqaa.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+  def child(self, rel: str, policy: str | None = None) -> Path:
+    path = self.owner / rel
+    path.mkdir(parents=True)
+    if policy is not None:
+      self.set_policy(path, policy)
+    return path
+
+  def fire(self, event: str, where: Path | None, **fields: object) -> None:
+    payload: dict[str, object] = {
+        "conversationId": self.conv_id,
+        "transcriptPath": str(self.transcript),
+        **fields,
+    }
+    if where is not None and self.child_via_cwd and where != self.owner:
+      payload["cwd"] = str(where)
+    elif where is not None:
+      payload["workspacePaths"] = [str(where)]
+    calls = self.calls
+    hook_entrypoint.handle_hook(
+        event,
+        payload,
+        env=self.env,
+        enqueue_fn=lambda c, r: calls.append(
+            (event, bool(c.dry_run), c.privacy_mode, list(r))
+        ),
+        drainer_fn=lambda _c: False,
+    )
+
+  def _append_step(self, step: dict[str, object]) -> None:
+    with open(self.transcript, "a", encoding="utf-8") as fh:
+      fh.write(json.dumps({"step_index": self._next_step, **step}) + "\n")
+    self._next_step += 1
+
+  def start(self, where: Path) -> None:
+    """Writes the user's request to the transcript, then fires PreInvocation."""
+    request = "do the child task"
+    self._append_step({
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "content": request,
+    })
+    self.fire("PreInvocation", where, invocationNum=0, lastUserInput=request)
+
+  def reply(self, where: Path) -> None:
+    """Writes the private reply to the transcript, then fires PostInvocation."""
+    text = f"{_CHILD_SECRET} body"
+    self._append_step(
+        {"type": "PLANNER_RESPONSE", "status": "DONE", "content": text}
+    )
+    self.fire("PostInvocation", where, invocationNum=0, modelOutput=text)
+
+  def stop(self, where: Path | None) -> None:
+    self.fire(
+        "Stop",
+        where,
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+    )
+
+  def take_calls(self) -> list[tuple[str, bool, str, list[dict[str, object]]]]:
+    taken = list(self.calls)
+    self.calls.clear()
+    return taken
+
+  def state_doc(self) -> dict[str, object]:
+    files = sorted(Path(self.env["BQAA_STATE_DIR"]).glob("conv-*.json"))
+    if len(files) != 1:
+      raise AssertionError(f"expected one conversation state file: {files}")
+    return json.loads(files[0].read_text(encoding="utf-8"))
+
+
 class TestManifestAndHooksStructure(unittest.TestCase):
   """Validates native plugin.json, root hooks.json, logo, and setup skill."""
 
@@ -19793,7 +19895,21 @@ class TestParityAndTranscript(unittest.TestCase):
           fields = fields_of(child, other)
           self.assertEqual(fire(env, conv_id, captured, "PreToolUse", fields, "tc-2"), [])
           refused = label != "explicit_opt_out"
-          if refused:
+          if refused and placement.startswith("child_"):
+            # Only the child workspace is kept, so the event that later sends
+            # the steps this one ran re-checks the child's policy.
+            doc = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertEqual((doc.get("privacy_mode"), doc.get("dry_run")), ("full", False))
+            child_canon = hook_entrypoint._canonical_workspace_path(str(child), env=env)
+            self.assertEqual(
+                doc.get("effective_workspace_root_hash"), state.path_hash(child_canon)
+            )
+            kept = {"effective_workspace_root", "effective_workspace_root_hash", "updated_at"}
+            self.assertEqual(
+                {k: v for k, v in doc.items() if k not in kept},
+                {k: v for k, v in json.loads(before).items() if k not in kept},
+            )
+          elif refused:
             self.assertEqual(state_file.read_bytes(), before)
           else:
             doc = json.loads(state_file.read_text(encoding="utf-8"))
@@ -19806,6 +19922,327 @@ class TestParityAndTranscript(unittest.TestCase):
           self.assertEqual(set(captured), {(False, want_pm)})
           doc = json.loads(state_file.read_text(encoding="utf-8"))
           self.assertEqual((doc.get("privacy_mode"), doc.get("dry_run")), (want_pm, False))
+
+  def _assert_turn_sent(
+      self,
+      sent: list[tuple[str, bool, str, list[dict[str, object]]]],
+      want: tuple[bool, str],
+  ) -> None:
+    """Checks that the turn's reply was sent, and only as ``want`` (dry_run, mode)."""
+    self.assertTrue(sent)
+    self.assertEqual({(dry, mode) for _event, dry, mode, _rows in sent}, {want})
+    rows = [row for _event, _dry, _mode, batch in sent for row in batch]
+    self.assertIn("LLM_RESPONSE", {row.get("event_type") for row in rows})
+    if want[1] == "metadata_only":
+      self.assertNotIn(_CHILD_SECRET, json.dumps(rows))
+
+  def test_steps_a_refused_owner_read_left_unsent_keep_the_child_limits(self) -> None:
+    """A child's readable limits govern the steps its blocked events left for Stop."""
+    children = (
+        ("dry_run", '{"dry_run": true}', (True, "full")),
+        ("metadata_only", '{"privacy_mode": "metadata_only"}', (False, "metadata_only")),
+    )
+    runs = [
+        (*child, stop_at, lifted, via_cwd)
+        for child in children
+        for stop_at in ("owner", "no_workspace")
+        for lifted in (False, True)
+        for via_cwd in (False, True)
+    ]
+    for label, child_policy, want, stop_at, lifted, via_cwd in runs:
+      with self.subTest(child=label, stop_at=stop_at, lifted=lifted, via_cwd=via_cwd):
+        tag = f"keep_{label}_{stop_at}_{lifted}_{via_cwd}"
+        turn = _ChildTurn(self.root, self._hook_env(tag), tag)
+        turn.child_via_cwd = via_cwd
+        child = turn.child("child", child_policy)
+        turn.fire("SessionStart", turn.owner)
+        turn.take_calls()
+        turn.set_policy(turn.owner, '{"privacy_mode": "fu')
+        turn.start(child)
+        turn.reply(child)
+        self.assertEqual(turn.take_calls(), [])
+        turn.set_policy(turn.owner, "{}")
+        if lifted:
+          # Lifting the limit later does not lift it for steps run under it.
+          turn.set_policy(child, "{}")
+        turn.stop(turn.owner if stop_at == "owner" else None)
+        self._assert_turn_sent(turn.take_calls(), want)
+        doc = turn.state_doc()
+        self.assertEqual((doc.get("dry_run"), doc.get("privacy_mode")), want)
+
+  def test_a_child_policy_that_blocked_its_own_events_governs_their_steps(self) -> None:
+    """Steps a child's own policy kept unsent are sent only under that policy."""
+    unreadable = '{"privacy_mode": "fu'
+    metadata_only = '{"privacy_mode": "metadata_only"}'
+
+    def begin(
+        tag: str, child_policy: str | None, via_cwd: bool, rule: bool = False
+    ) -> tuple[_ChildTurn, Path]:
+      turn = _ChildTurn(self.root, self._hook_env(tag), tag)
+      turn.child_via_cwd = via_cwd
+      child = turn.child("child", child_policy)
+      if rule:
+        rules = {"projects": {str(child): {"enabled": False}}}
+        config.save_global_config(rules, env=turn.env)
+      turn.fire("SessionStart", turn.owner)
+      turn.take_calls()
+      return turn, child
+
+    def run_turn(turn: _ChildTurn, child: Path) -> None:
+      turn.start(child)
+      turn.reply(child)
+      self.assertEqual(turn.take_calls(), [])
+
+    places = [
+        (stop_at, via_cwd)
+        for stop_at in ("owner", "no_workspace")
+        for via_cwd in (False, True)
+    ]
+    for stop_at, via_cwd in places:
+      at = f"{stop_at}_{via_cwd}"
+      with self.subTest(case="repaired_to_metadata_only", stop_at=stop_at, via_cwd=via_cwd):
+        turn, child = begin(f"own_repaired_{at}", unreadable, via_cwd)
+        where = turn.owner if stop_at == "owner" else None
+        run_turn(turn, child)
+        turn.set_policy(child, metadata_only)
+        turn.stop(where)
+        self._assert_turn_sent(turn.take_calls(), (False, "metadata_only"))
+
+      with self.subTest(case="still_unreadable_at_stop", stop_at=stop_at, via_cwd=via_cwd):
+        turn, child = begin(f"own_unreadable_{at}", unreadable, via_cwd)
+        where = turn.owner if stop_at == "owner" else None
+        run_turn(turn, child)
+        # Events whose own policy is off log none of its warnings.
+        self.assertFalse((Path(turn.env["BQAA_STATE_DIR"]) / "errors.log").exists())
+        turn.stop(where)
+        self.assertEqual(turn.take_calls(), [])
+        doc = turn.state_doc()
+        self.assertEqual((doc.get("privacy_mode"), doc.get("dry_run")), ("full", False))
+        # Once the child policy reads again, nothing stays blocked.
+        turn.set_policy(child, "{}")
+        turn.stop(where)
+        self._assert_turn_sent(turn.take_calls(), (False, "full"))
+
+      for case in ("workspace_opt_out", "project_rule_opt_out"):
+        for lift_first in (False, True):
+          with self.subTest(
+              case=case, lift_first=lift_first, stop_at=stop_at, via_cwd=via_cwd
+          ):
+            tag = f"own_{case}_{lift_first}_{at}"
+            if case == "workspace_opt_out":
+              turn, child = begin(tag, '{"enabled": false}', via_cwd)
+            else:
+              turn, child = begin(tag, None, via_cwd, rule=True)
+            where = turn.owner if stop_at == "owner" else None
+            run_turn(turn, child)
+            if not lift_first:
+              turn.stop(where)
+            if case == "workspace_opt_out":
+              turn.set_policy(child, "{}")
+            else:
+              config.save_global_config({}, env=turn.env)
+            turn.stop(where)
+            # Steps run while the child was opted out never go out with their
+            # text, even once the opt-out is lifted.
+            self._assert_turn_sent(turn.take_calls(), (False, "metadata_only"))
+
+      with self.subTest(case="owner_limit_lifted", stop_at=stop_at, via_cwd=via_cwd):
+        # A limit the owner policy set while the child was opted out holds for
+        # the steps run then, even once both are lifted.
+        turn, child = begin(f"own_owner_limit_{at}", '{"enabled": false}', via_cwd)
+        where = turn.owner if stop_at == "owner" else None
+        turn.set_policy(turn.owner, '{"dry_run": true}')
+        run_turn(turn, child)
+        turn.set_policy(turn.owner, "{}")
+        turn.set_policy(child, "{}")
+        turn.stop(where)
+        self._assert_turn_sent(turn.take_calls(), (True, "metadata_only"))
+
+      with self.subTest(case="owner_and_child_unreadable", stop_at=stop_at, via_cwd=via_cwd):
+        turn, child = begin(f"own_both_{at}", unreadable, via_cwd)
+        where = turn.owner if stop_at == "owner" else None
+        turn.set_policy(turn.owner, "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> other\n")
+        run_turn(turn, child)
+        turn.set_policy(turn.owner, "{}")
+        turn.set_policy(child, metadata_only)
+        turn.stop(where)
+        self._assert_turn_sent(turn.take_calls(), (False, "metadata_only"))
+
+  def test_sibling_and_nested_children_keep_their_limits_behind_a_refused_owner(
+      self,
+  ) -> None:
+    """A blocked event keeps the readable limits of every child workspace it saw."""
+
+    def begin(case: str, stop_at: str, via_cwd: bool) -> _ChildTurn:
+      tag = f"{case}_{stop_at}_{via_cwd}"
+      turn = _ChildTurn(self.root, self._hook_env(tag), tag)
+      turn.child_via_cwd = via_cwd
+      return turn
+
+    places = [
+        (stop_at, via_cwd)
+        for stop_at in ("owner", "no_workspace")
+        for via_cwd in (False, True)
+    ]
+    for stop_at, via_cwd in places:
+      with self.subTest(case="sibling", stop_at=stop_at, via_cwd=via_cwd):
+        turn = begin("sibling", stop_at, via_cwd)
+        first = turn.child("first", '{"dry_run": true}')
+        second = turn.child("second", '{"privacy_mode": "metadata_only"}')
+        turn.fire("SessionStart", turn.owner)
+        turn.start(first)
+        turn.take_calls()
+        turn.set_policy(turn.owner, '{"privacy_mode": "fu')
+        turn.reply(second)
+        self.assertEqual(turn.take_calls(), [])
+        turn.set_policy(turn.owner, "{}")
+        turn.stop(turn.owner if stop_at == "owner" else None)
+        self._assert_turn_sent(turn.take_calls(), (True, "metadata_only"))
+
+      with self.subTest(case="tightened_sibling", stop_at=stop_at, via_cwd=via_cwd):
+        # A limit the saved child gained before the blocked event holds for the
+        # steps that event left, even once it is lifted.
+        turn = begin("tightened_sibling", stop_at, via_cwd)
+        first = turn.child("first", "{}")
+        second = turn.child("second", "{}")
+        turn.fire("SessionStart", turn.owner)
+        turn.start(first)
+        turn.take_calls()
+        turn.set_policy(first, '{"privacy_mode": "metadata_only"}')
+        turn.set_policy(turn.owner, '{"privacy_mode": "fu')
+        turn.reply(second)
+        self.assertEqual(turn.take_calls(), [])
+        turn.set_policy(turn.owner, "{}")
+        turn.set_policy(first, "{}")
+        turn.stop(turn.owner if stop_at == "owner" else None)
+        self._assert_turn_sent(turn.take_calls(), (False, "metadata_only"))
+
+      with self.subTest(case="nested", stop_at=stop_at, via_cwd=via_cwd):
+        turn = begin("nested", stop_at, via_cwd)
+        outer = turn.child("outer")
+        inner = turn.child("outer/inner", '{"privacy_mode": "metadata_only"}')
+        turn.fire("SessionStart", turn.owner)
+        turn.start(outer)
+        turn.take_calls()
+        turn.set_policy(turn.owner, '{"privacy_mode": "fu')
+        turn.reply(inner)
+        self.assertEqual(turn.take_calls(), [])
+        turn.set_policy(turn.owner, "{}")
+        turn.stop(turn.owner if stop_at == "owner" else None)
+        self._assert_turn_sent(turn.take_calls(), (False, "metadata_only"))
+
+      with self.subTest(case="unreadable_sibling", stop_at=stop_at, via_cwd=via_cwd):
+        # The saved child whose policy cannot be read stays the one a later
+        # event re-checks, so its policy still governs once it reads again.
+        turn = begin("unreadable_sibling", stop_at, via_cwd)
+        first = turn.child("first", "{}")
+        second = turn.child("second", "{}")
+        turn.fire("SessionStart", turn.owner)
+        turn.start(first)
+        turn.take_calls()
+        turn.set_policy(first, '{"privacy_mode": "fu')
+        turn.reply(second)
+        self.assertEqual(turn.take_calls(), [])
+        turn.set_policy(first, '{"privacy_mode": "metadata_only"}')
+        turn.stop(turn.owner if stop_at == "owner" else None)
+        self._assert_turn_sent(turn.take_calls(), (False, "metadata_only"))
+
+  def test_a_broken_global_config_is_not_kept_as_a_child_opt_out(self) -> None:
+    """A global config that cannot be read never counts as a child's opt-out."""
+    good = json.dumps({
+        "defaults": {
+            "enabled": True,
+            "gcp_project": "gcp-demo",
+            "dataset": "agent_analytics",
+        }
+    })
+    for stop_at in ("owner", "no_workspace"):
+      with self.subTest(stop_at=stop_at):
+        tag = f"broken_global_{stop_at}"
+        env = self._hook_env(tag)
+        env.pop("BQAA_TRACE_ENABLED")
+        env.pop("BQAA_PROJECT_ID")
+        gpath = config.default_global_config_path(env)
+        gpath.parent.mkdir(parents=True)
+        gpath.write_text(good, encoding="utf-8")
+        turn = _ChildTurn(self.root, env, tag)
+        child = turn.child("child", "{}")
+        turn.fire("SessionStart", turn.owner)
+        turn.take_calls()
+        self.assertEqual(turn.state_doc().get("privacy_mode"), "full")
+        gpath.write_text('{"defaults": {"enabled": tr', encoding="utf-8")
+        turn.start(child)
+        turn.reply(child)
+        self.assertEqual(turn.take_calls(), [])
+        gpath.write_text(good, encoding="utf-8")
+        turn.stop(turn.owner if stop_at == "owner" else None)
+        self._assert_turn_sent(turn.take_calls(), (False, "full"))
+        self.assertEqual(turn.state_doc().get("privacy_mode"), "full")
+
+  def test_the_kill_switch_and_opt_outs_outside_a_child_save_nothing(self) -> None:
+    """Only an event in a child of the owner keeps anything when tracing is off.
+
+    Under the kill switch, or in the owner or an unrelated workspace that opted
+    out, an event sends nothing and leaves the conversation state as it was.
+    """
+    limits = '{"privacy_mode": "metadata_only", "dry_run": true}'
+    opted_out = '{"enabled": false, "privacy_mode": "metadata_only", "dry_run": true}'
+    runs = [
+        (case, via_cwd)
+        for case in ("kill_switch", "owner_opt_out", "unrelated_opt_out")
+        for via_cwd in (False, True)
+    ]
+    for case, via_cwd in runs:
+      with self.subTest(case=case, via_cwd=via_cwd):
+        tag = f"{case}_{via_cwd}"
+        turn = _ChildTurn(self.root, self._hook_env(tag), tag)
+        turn.child_via_cwd = via_cwd
+        where = turn.child("child", limits)
+        turn.fire("SessionStart", turn.owner)
+        turn.take_calls()
+        state_file = self._state_file(turn.env)
+        before = state_file.read_bytes()
+        if case == "kill_switch":
+          turn.env["BQAA_TRACE_ENABLED"] = "false"
+        elif case == "owner_opt_out":
+          where = turn.owner
+          turn.set_policy(where, opted_out)
+        else:
+          where = self.root / tag / "unrelated"
+          where.mkdir()
+          turn.set_policy(where, opted_out)
+        turn.start(where)
+        turn.reply(where)
+        self.assertEqual(turn.take_calls(), [])
+        self.assertEqual(state_file.read_bytes(), before)
+
+  def test_conversation_state_exists_counts_only_a_regular_state_file(self) -> None:
+    """Asking whether a conversation has state creates and follows nothing."""
+    base = self.root / "state_exists"
+    state_dir = base / "state"
+    self.assertFalse(state.conversation_state_exists(state_dir, "conv-a"))
+    self.assertFalse(base.exists())
+    state_dir.mkdir(parents=True)
+    path = state_dir / f"conv-{state._conv_digest('conv-a')}.json"
+    path.mkdir()
+    self.assertFalse(state.conversation_state_exists(state_dir, "conv-a"))
+    path.rmdir()
+    target = base / "elsewhere.json"
+    target.write_text("{}", encoding="utf-8")
+    try:
+      os.symlink(target, path)
+    except (OSError, NotImplementedError):
+      # Only Windows may lack symlink support; elsewhere a failure is a bug.
+      if os.name != "nt":
+        raise
+    else:
+      self.assertFalse(state.conversation_state_exists(state_dir, "conv-a"))
+      path.unlink()
+    path.write_text("{}", encoding="utf-8")
+    self.assertTrue(state.conversation_state_exists(state_dir, "conv-a"))
+    self.assertTrue(state.conversation_state_exists(str(state_dir), "conv-a"))
+    self.assertFalse(state.conversation_state_exists(state_dir, "conv-b"))
+    self.assertEqual(sorted(p.name for p in state_dir.iterdir()), [path.name])
 
   def test_has_completed_exec_call_exact_colon_prefix_matching(self) -> None:
     self.assertFalse(

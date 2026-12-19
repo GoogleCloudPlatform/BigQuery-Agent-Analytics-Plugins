@@ -2580,6 +2580,32 @@ def _dispatch_to_spool_and_drainer(
   return True
 
 
+# The conversation state keys that record which workspace policy governs it.
+_CONVERSATION_POLICY_KEYS = (
+    "workspace_root",
+    "workspace_root_hash",
+    "effective_workspace_root",
+    "effective_workspace_root_hash",
+    "config_path",
+    "privacy_mode",
+    "dry_run",
+    "owner_destination_key",
+)
+_UNSET = object()
+
+
+def _workspace_policy_applies(source_chain: Iterable[str]) -> bool:
+  """Whether a workspace or project policy, not the kill switch, decided it."""
+  chain = list(source_chain or ())
+  if "env:kill_switch" in chain:
+    return False
+  return any(
+      (s.startswith("workspace:") and s != "workspace:unresolved:disabled")
+      or s.startswith("global:project:")
+      for s in chain
+  )
+
+
 def handle_hook(
     event_name: str,
     payload: Mapping[str, Any],
@@ -2608,6 +2634,11 @@ def handle_hook(
   ]
   cwd_clean = cwd.strip() if isinstance(cwd, str) and cwd.strip() else ""
   has_explicit_ws_paths = bool(explicit_ws_paths)
+  conversation_id = str(
+      payload.get("conversationId")
+      or env_map.get("ANTIGRAVITY_CONVERSATION_ID")
+      or "unknown-conversation"
+  )
 
   cfg = config_mod.resolve_config(
       workspace_paths=workspace_paths,
@@ -2615,25 +2646,35 @@ def handle_hook(
       env=env_map,
       config_path=config_path,
   )
+  # A conversation already traced in an owner workspace can run steps in a
+  # child workspace whose own policy is off or cannot be read. Such an event
+  # sends nothing, but a later one (Stop in the owner, say) sends the steps it
+  # left, so the conversation still records where they ran (see below). A
+  # conversation that was never traced gets no file, and the kill switch stops
+  # everything.
+  skip_own_policy = False
   if not cfg.enabled:
-    return response, []
+    if not (
+        (has_explicit_ws_paths or cwd_clean)
+        and _workspace_policy_applies(cfg.source_chain)
+        and state_mod.conversation_state_exists(
+            cfg.state_dir, conversation_id, env=env_map
+        )
+    ):
+      return response, []
+    skip_own_policy = True
   has_workspace_policy = any(
       s.startswith("workspace:") for s in cfg.source_chain
   )
   matched_proj_prefix = _matched_project_prefix(cfg.source_chain)
   has_project_policy = bool(matched_proj_prefix)
 
-  if cfg.warnings:
+  if cfg.warnings and not skip_own_policy:
     for warn in cfg.warnings:
       state_mod.append_error_log(
           cfg.state_dir, f"config warning: {warn}", env=env_map
       )
 
-  conversation_id = str(
-      payload.get("conversationId")
-      or env_map.get("ANTIGRAVITY_CONVERSATION_ID")
-      or "unknown-conversation"
-  )
   transcript_path = str(payload.get("transcriptPath") or "")
   extra_1p = _extract_correlation_attrs(payload)
   now_ms = _now_ms()
@@ -2650,7 +2691,11 @@ def handle_hook(
       if event_name == "PreToolUse"
       else state_mod.DEFAULT_LOCK_TIMEOUT_S
   )
-  if event_name == "PostToolUse" and _POST_TOOL_WAIT_OPEN_SPAN_S > 0:
+  if (
+      event_name == "PostToolUse"
+      and _POST_TOOL_WAIT_OPEN_SPAN_S > 0
+      and not skip_own_policy
+  ):
     pt_tool_call = payload.get("toolCall")
     pt_tc_map = pt_tool_call if isinstance(pt_tool_call, Mapping) else {}
     pt_tool_call_id = str(pt_tc_map.get("id") or "")
@@ -2755,6 +2800,30 @@ def handle_hook(
         if isinstance(config_path, str) and config_path.strip()
         else (saved_cfg_path or None)
     )
+    policy_before = {
+        key: st.get(key, _UNSET) for key in _CONVERSATION_POLICY_KEYS
+    }
+    # For an event that sends nothing (see below): the limits of every policy
+    # it read that could be read, whether the owner policy reads as enabled,
+    # and whether the event ran in a child of the saved owner workspace.
+    readable_limits: set[str] = set()
+    owner_enabled_now: list[bool] = []
+    child_event = False
+    saved_child_refused = False
+
+    def _note_readable_limits(rc: Any) -> None:
+      if getattr(rc, "refused", False) or (
+          "workspace:unresolved:disabled" in (rc.source_chain or ())
+      ):
+        return
+      if rc.privacy_mode == "metadata_only":
+        readable_limits.add("metadata_only")
+      if rc.dry_run:
+        readable_limits.add("dry_run")
+      if not rc.enabled:
+        readable_limits.add("opted_out")
+
+    _note_readable_limits(cfg)
 
     def _pick_child_effective_root(cand_child: str) -> tuple[str, str]:
       cand_hash = state_mod.path_hash(cand_child)
@@ -2941,6 +3010,7 @@ def handle_hook(
             env=env_map,
             config_path=eff_cfg_path,
         )
+        _note_readable_limits(rcfg)
         if getattr(rcfg, "refused", False):
           refusal_hits.append(True)
         if not rcfg.enabled:
@@ -3015,6 +3085,9 @@ def handle_hook(
         )
         if getattr(owner_cfg, "refused", False):
           refusal_hits.append(True)
+        _note_readable_limits(owner_cfg)
+        owner_enabled_now.append(bool(owner_cfg.enabled))
+        child_event = True
         cfg = _merge_child_with_owner_policy(
             cfg, owner_cfg, has_workspace_policy=has_workspace_policy, env=env_map
         )
@@ -3030,11 +3103,13 @@ def handle_hook(
             else ()
         )
         if child_roots_chk or child_hashes_chk:
+          hits_before = len(refusal_hits)
           cfg = _apply_saved_roots_policy(
               cfg,
               roots_to_check=child_roots_chk,
               hashes_to_check=child_hashes_chk,
           )
+          saved_child_refused = len(refusal_hits) > hits_before
         auth_root = matched_anc
         auth_root_hash = saved_root_hash or match_root_hash
         eff_root, eff_root_hash = _pick_child_effective_root(cand_ws)
@@ -3103,6 +3178,9 @@ def handle_hook(
           )
           if getattr(owner_cfg, "refused", False):
             refusal_hits.append(True)
+          _note_readable_limits(owner_cfg)
+          owner_enabled_now.append(bool(owner_cfg.enabled))
+          child_event = True
           cfg = _merge_child_with_owner_policy(
               cfg, owner_cfg, has_workspace_policy=has_workspace_policy, env=env_map
           )
@@ -3119,11 +3197,13 @@ def handle_hook(
             else ()
         )
         if child_roots_chk or child_hashes_chk:
+          hits_before = len(refusal_hits)
           cfg = _apply_saved_roots_policy(
               cfg,
               roots_to_check=child_roots_chk,
               hashes_to_check=child_hashes_chk,
           )
+          saved_child_refused = len(refusal_hits) > hits_before
         st["workspace_root"] = matched_anc
         st["workspace_root_hash"] = saved_root_hash or match_root_hash
         st["effective_workspace_root"] = eff_root
@@ -3241,11 +3321,51 @@ def handle_hook(
     ):
       cfg = dataclasses.replace(cfg, dry_run=True)
       st["dry_run"] = True
-    if not cfg.enabled and refusal_hits:
-      # A saved root's workspace policy that cannot be read only blocks this event.
-      # Its fail-closed values are not a policy, so nothing is saved: storing them
-      # would keep this conversation in metadata_only and dry-run after the file
-      # is fixed. An explicit restriction is saved by the next readable event.
+    if skip_own_policy or (not cfg.enabled and refusal_hits):
+      # This event sends nothing: its own policy is off, or a workspace policy
+      # that cannot be read safely blocks it. The steps it ran stay in the
+      # transcript for a later event, which must still apply the limits that
+      # held here. So only the child workspace is kept (the later event
+      # re-checks its policy), with the restrictions of the policies that could
+      # be read. What a refused policy fails closed to is not a policy and is
+      # never kept: it would hold after the file is fixed. An opt-out counts
+      # only when the owner policy reads as enabled, as a global config that
+      # cannot be read turns tracing off too.
+      blocked_eff_root = (
+          st.get("effective_workspace_root"),
+          st.get("effective_workspace_root_hash"),
+      )
+      for key, value in policy_before.items():
+        if value is _UNSET:
+          st.pop(key, None)
+        else:
+          st[key] = value
+      if skip_own_policy and not child_event:
+        return response, []
+      keep_changes = False
+      if child_event and not saved_child_refused and blocked_eff_root != (
+          st.get("effective_workspace_root"),
+          st.get("effective_workspace_root_hash"),
+      ):
+        st["effective_workspace_root"] = blocked_eff_root[0]
+        st["effective_workspace_root_hash"] = blocked_eff_root[1]
+        keep_changes = True
+      opt_out_counts = not skip_own_policy or (
+          bool(owner_enabled_now) and all(owner_enabled_now)
+      )
+      if stored_pm != "metadata_only" and (
+          "metadata_only" in readable_limits
+          or ("opted_out" in readable_limits and opt_out_counts)
+      ):
+        st["privacy_mode"] = "metadata_only"
+        keep_changes = True
+      if not stored_dry_run and "dry_run" in readable_limits:
+        st["dry_run"] = True
+        keep_changes = True
+      if keep_changes:
+        state_mod.commit_locked_state(
+            cfg.state_dir, conversation_id, st, unlink_replay=False, env=env_map
+        )
       return response, []
     state_mod._drop_text_for_privacy_mode(st, cfg.privacy_mode, env=env_map)
     if st.pop("_unexpanded_tilde_root_scrubbed", False):

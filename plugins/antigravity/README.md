@@ -319,9 +319,20 @@ tighten-only**:
   that workspace, and `bqaa_agy.py status` lists it under `warnings`. When the
   file belongs to a workspace the conversation already saved (for example the
   workspace of a child directory an event comes from), that event sends no
-  rows and leaves the conversation state untouched, so once the file is fixed
-  the conversation follows it again instead of staying in `dry_run` and
-  `metadata_only`.
+  rows. The steps it ran are sent by a later event (for example `Stop` in the
+  parent workspace), so the conversation keeps only the child workspace the
+  event ran in, whose policy that later event checks again, and the
+  restrictions of the configs that could be read (a child's `dry_run` or
+  `metadata_only`), which still hold if that config changes before the later
+  event. The values an unreadable file fails closed to are never kept, so
+  once the file is fixed the conversation follows it again instead of staying
+  in `dry_run` and `metadata_only`.
+- **Child workspaces that opt out**: When a conversation traced in a parent
+  workspace runs steps in a child workspace that opts out, the child's events
+  send nothing, and the steps they leave for a later event are sent as
+  metadata only, never with their text, and in `dry_run` when a config those
+  events read was in `dry_run`, even if the opt-out or `dry_run` is lifted
+  before that event.
 
 ## Privacy, Secret Redaction, and `privacy_mode`
 
@@ -388,7 +399,7 @@ python3 -B plugins/antigravity/scripts/bqaa_agy.py enable \
 python3 -B plugins/antigravity/scripts/bqaa_agy.py enable \
   --global --gcp-project my-gcp-project --dataset agent_analytics
 
-# Write tighten-only workspace metadata in .agents/bqaa.json (requires global enablement)
+# Write tighten-only workspace metadata in the workspace-local config (requires global enablement)
 python3 -B plugins/antigravity/scripts/bqaa_agy.py enable \
   --local --workspace /path/to/workspace --agy-project my-service --privacy-mode metadata_only --tag repo=my-service
 
@@ -441,8 +452,17 @@ symlink or junction (pass `--config` with the file it points to), anything but
 a regular file, a file that cannot be read, is larger than 1 MiB, starts with a
 UTF-8 byte order mark, is not valid UTF-8, is empty, is not valid JSON, nests
 too deeply, or is not a JSON object, or one whose `"defaults"` (with
-`--global`) or `"projects"` value is not a JSON object. They then exit `1`,
-name the reason, and change nothing; only a missing file starts a new config.
+`--global`) or `"projects"` value is neither a JSON object nor `null` (a
+`null` one counts as missing). They then exit `1`, name the reason, and change
+nothing; only a missing file starts a new config.
+
+`enable --local` and `disable --local` edit the workspace-local config the
+resolver reads: the first of `.agents/bqaa.json`, `_agents/bqaa.json`, and
+`.bqaa.json` that exists, else a new `.agents/bqaa.json`. So `enable --local`
+clears an opt-out where it is kept and keeps the file's other settings, such
+as `dry_run` or `metadata_only`, and it never writes a file that hides
+another. A file in effect that is a symlink or cannot be read is refused
+(exit `1`, nothing changed).
 
 Config files larger than 1 MiB are not read (the global one is ignored and a
 workspace-local one turns tracing off for its workspace), so `enable` and
@@ -453,7 +473,12 @@ read it. Each refusal exits `1`, names the reason, and changes nothing. When
 `disable` cannot read or save a config file, it says how to stop tracing
 meanwhile: set `BQAA_TRACE_ENABLED=false`, or, for one workspace, use the
 other file (`disable --local` when the global config fails, `disable` without
-`--local` when the workspace-local one does).
+`--local` when the workspace-local one does). A command that an error or note
+suggests passes the same `--config` file, quoted for the shell when needed,
+whenever `--config` was given, so it changes the same config. When `import`
+or `init-views` stops on a failed check, the error is followed by the config
+warnings (in `warnings` with `--json`), which often say why, for example a
+workspace-local `gcp_project` that was ignored.
 
 Notes on `bqaa_agy.py init`:
 
