@@ -341,12 +341,14 @@ being written to spool or BigQuery:
   attribute or flag lines that end in a delimiter or run past the bounded
   scan window fail closed so the wrapped value after them stays redacted, a
   request `Cookie` attribute line with an out-of-bounds value
-  (`Max-Age=123456`) has that value redacted and, unless it ends in `;` or
-  `,`, ends the cookie value, so an unindented `name=value` line after it
-  that no `;` or `,` leads (`session=...`) is read as a separate line and
-  stays readable, and a sensitive header after a cookie value on the next
-  line or the same line (`Cookie:`, `Set-Cookie:`, `Authorization:`, ...) is
-  redacted with its own rules.
+  (`Max-Age=123456`) has that value redacted and, if the cookie line before
+  it ends in `;` and the attribute line ends in neither `;` nor `,`, ends
+  the cookie value, so an unindented `name=value` line after it that no `;`
+  or `,` leads (`theme=dark`) is read as a separate line and stays readable
+  (if the cookie line does not end in `;`, the lines after it stay in the
+  redacted cookie value), and a sensitive header after a cookie value on the
+  next line or the same line (`Cookie:`, `Set-Cookie:`, `Authorization:`,
+  ...) is redacted with its own rules.
 - **Redact before truncate**: Redaction runs before field truncation and row
   byte capping (`512 KiB` default), ensuring secrets straddling a size limit
   never leak a prefix.
