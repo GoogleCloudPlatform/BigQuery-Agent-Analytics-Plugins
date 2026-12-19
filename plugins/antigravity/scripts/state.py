@@ -433,6 +433,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "current_call_index": None,
       "pending_llm_call_indices": [],
       "prior_turn_pending_call_indices": [],
+      "prior_turn_cut_call_indices": [],
       "llm_call_bounds": {},
       "llm_call_start_ms": {},
       "llm_call_identity": {},
@@ -753,6 +754,9 @@ def _sanitize_last_stopped_turn(
     })[-32:]
     if clean_ec:
       clean_lst["ec"] = clean_ec
+  clean_cx = _sanitize_call_index_list(raw.get("cx"))
+  if clean_cx:
+    clean_lst["cx"] = clean_cx
   raw_et = raw.get("et")
   if isinstance(raw_et, int) and not isinstance(raw_et, bool) and raw_et > 0:
     clean_lst["et"] = raw_et
@@ -1724,6 +1728,9 @@ def _read_replay_file(
   merged["prior_turn_pending_call_indices"] = _sanitize_call_index_list(
       parsed.get("prior_turn_pending_call_indices")
   )
+  merged["prior_turn_cut_call_indices"] = _sanitize_call_index_list(
+      parsed.get("prior_turn_cut_call_indices")
+  )
   merged["llm_call_bounds"] = _sanitize_llm_call_bounds(
       parsed.get("llm_call_bounds")
   )
@@ -2165,6 +2172,9 @@ def _read_state_file(
   merged["prior_turn_pending_call_indices"] = _sanitize_call_index_list(
       merged.get("prior_turn_pending_call_indices")
   )
+  merged["prior_turn_cut_call_indices"] = _sanitize_call_index_list(
+      merged.get("prior_turn_cut_call_indices")
+  )
   merged["llm_call_bounds"] = _sanitize_llm_call_bounds(
       merged.get("llm_call_bounds")
   )
@@ -2551,6 +2561,9 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
     state["pending_llm_call_indices"] = call_hist[-_MAX_PENDING_LLM_CALLS:]
   state["prior_turn_pending_call_indices"] = _sanitize_call_index_list(
       state.get("prior_turn_pending_call_indices")
+  )
+  state["prior_turn_cut_call_indices"] = _sanitize_call_index_list(
+      state.get("prior_turn_cut_call_indices")
   )
 
   call_bounds = state.get("llm_call_bounds")
@@ -4826,6 +4839,9 @@ def _build_replay_checkpoint(
   prior_turn_pending_calls = _sanitize_call_index_list(
       raw_state.get("prior_turn_pending_call_indices")
   )
+  prior_turn_cut_calls = _sanitize_call_index_list(
+      raw_state.get("prior_turn_cut_call_indices")
+  )
   llm_call_bounds = _sanitize_llm_call_bounds(
       raw_state.get("llm_call_bounds")
   )
@@ -5073,6 +5089,7 @@ def _build_replay_checkpoint(
       "current_call_index": current_call_idx,
       "pending_llm_call_indices": pending_llm_calls,
       "prior_turn_pending_call_indices": prior_turn_pending_calls,
+      "prior_turn_cut_call_indices": prior_turn_cut_calls,
       "llm_call_bounds": llm_call_bounds,
       "llm_call_start_ms": llm_call_start_ms,
       "llm_call_identity": llm_call_identity,
