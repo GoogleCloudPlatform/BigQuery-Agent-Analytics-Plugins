@@ -5676,7 +5676,10 @@ def handle_hook(
               and fb.get("e") is True
           ]
         used_fbs.update(idxs)
-        waiting = {*pending, failed_call} - settled
+        waiting = set(pending)
+        if failed_call is not None:
+          waiting.add(failed_call)
+        waiting -= settled
         note = _note_taken_by_error(
             rec_calls,
             [
@@ -5990,7 +5993,10 @@ def handle_hook(
             and (ce.get("i") == norm_cur_inv_id) != em_is_prior
         ]
         if is_cur_turn_inv and not em_is_prior:
-          waiting = {*pending_llm_call_indices, failed_call} - em_calls
+          waiting = set(pending_llm_call_indices)
+          if failed_call is not None:
+            waiting.add(failed_call)
+          waiting -= em_calls
           em_notes = [ce for ce in em_notes if ce.get("c") in waiting]
         drop_note = _note_taken_by_error(popped_calls, em_notes)
         if drop_note is not None:
@@ -12699,10 +12705,31 @@ def handle_hook(
         post_err_rec: dict[str, Any] | None = None
         post_failed_call: int | None = None
         post_settled_calls: set[int] = set()
-        if post_err_txt and eff_call_idx is not None:
+        post_turn_exec = str(st.get("turn_execution_id") or "")
+        if (
+            post_err_txt
+            and eff_call_idx is not None
+            and not (
+                post_turn_exec
+                and exec_id_str
+                and exec_id_str[:128] != post_turn_exec
+            )
+            and (
+                post_was_new_call
+                or (
+                    eff_call_idx not in pending_llm_call_indices
+                    and eff_call_idx not in prev_emitted_planner_call_indices
+                    and not prev_completed_exec_had_key
+                )
+            )
+        ):
           # A call that fails without a reply leaves no record. Its error
           # is noted instead, so that its ERROR_MESSAGE goes with its turn.
           # The note comes ahead of the batch, as that message can be in it.
+          # A late PostInvocation of another execution, or a repeated one
+          # for a call that is pending, has a step or completed, notes
+          # nothing: its message must not settle a live call, or bring back
+          # a note that one already took.
           post_failed_call = eff_call_idx
           post_err_rec = {
               "i": norm_post_inv_id,
