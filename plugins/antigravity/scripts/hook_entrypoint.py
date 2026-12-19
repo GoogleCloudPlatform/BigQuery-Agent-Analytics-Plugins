@@ -5597,6 +5597,7 @@ def handle_hook(
         pending: list[int],
         split: _TurnSteps,
         cur_inv_id: str,
+        failed_call: int | None = None,
     ) -> set[int]:
       """Returns this turn's calls the errors ahead of its first step settle.
 
@@ -5605,7 +5606,10 @@ def handle_hook(
       consumes the ones ahead of this turn's first planner step, and returns
       the calls whose notes they take. Like an ERROR_MESSAGE with its own
       call index, each such message is its call's step, so no planner step
-      of the batch takes that call.
+      of the batch takes that call. `failed_call`, the call that failed in
+      this hook, waits for its step like a pending call. An ERROR_MESSAGE
+      with its index settles it too, as the call assignment would still
+      give it to a step as the hook's own call.
       """
       norm_cur = _norm_fb_inv(cur_inv_id)
       settled: set[int] = set()
@@ -5646,6 +5650,10 @@ def handle_hook(
               and ce.get("c") == raw_c
               and ce.get("f") in sigs
           )
+          if raw_c == failed_call and not (
+              transcript_mod._is_denied_tool_error(steps[ep])
+          ):
+            settled.add(raw_c)
           continue
         idxs: list[int] = []
         if err.strip():
@@ -5668,7 +5676,7 @@ def handle_hook(
               and fb.get("e") is True
           ]
         used_fbs.update(idxs)
-        waiting = set(pending) - settled
+        waiting = {*pending, failed_call} - settled
         note = _note_taken_by_error(
             rec_calls,
             [
@@ -5699,6 +5707,7 @@ def handle_hook(
         await_cur_turn_user: bool = False,
         is_pre_inv_before_append: bool = False,
         confirm_by_content: bool = False,
+        failed_call: int | None = None,
         **kwargs: Any,
     ) -> list[int | None]:
       """Assigns call indices to `steps`, leaving late prior-turn steps theirs.
@@ -5706,7 +5715,9 @@ def handle_hook(
       The flags must match the latency resolution of the same batch, so both
       split it the same way. With `confirm_by_content`, a step's recorded
       reply confirms its call. A call of this turn whose note an error ahead
-      of the turn's first step takes goes to no step.
+      of the turn's first step takes goes to no step. So it is with
+      `failed_call`, the call that failed in this hook, whose ERROR_MESSAGE
+      is ahead of the turn's first step, unless a step matches its reply.
       """
       split = _classify_turn_steps(
           steps,
@@ -5736,12 +5747,24 @@ def handle_hook(
         return hits[0] if len(hits) == 1 else None
 
       settled = (
-          _calls_settled_ahead(steps, pending, split, cur_inv_id)
-          if pending
+          _calls_settled_ahead(steps, pending, split, cur_inv_id, failed_call)
+          if (pending or failed_call is not None)
           and cur_inv_id
           and cur_inv_id == str(st.get("invocation_id") or "")
           else set()
       )
+      if (
+          failed_call is not None
+          and failed_call in settled
+          and not str(kwargs.get("explicit_call_output") or "").strip()
+          and not str(kwargs.get("explicit_call_thinking") or "").strip()
+      ):
+        # Nor does a step take the failed call as the hook's own, as the
+        # call left no reply for a step to match.
+        kwargs["emitted_planner_call_indices"] = {
+            *(kwargs.get("emitted_planner_call_indices") or ()),
+            failed_call,
+        }
       work = [c for c in pending if c not in settled] if settled else pending
       assigned = _planner_call_indices_for_steps(
           st,
@@ -5783,6 +5806,8 @@ def handle_hook(
         diag_out: dict[str, bool] | None = None,
         fallback_eids_out: dict[str, str] | None = None,
         prior_steps_out: set[int] | None = None,
+        failed_call: int | None = None,
+        settled_calls_out: set[int] | None = None,
     ) -> tuple[dict[str, int | None], bool]:
       effective: dict[str, int | None] = {}
       norm_cur_inv_id = _norm_fb_inv(cur_inv_id)
@@ -5853,7 +5878,10 @@ def handle_hook(
       # call drains once the batch is resolved. A reply that the message
       # matches by its text alone settles no call. The call assignment of
       # the batch gave no step the calls that the messages ahead of this
-      # turn's first step settle.
+      # turn's first step settle. `failed_call`, the call that failed in this
+      # hook, waits for its step like a pending call, and
+      # `settled_calls_out` gets each call of this turn whose step an
+      # ERROR_MESSAGE is.
       em_calls: set[int] = set()
 
       def _drain_em_calls() -> None:
@@ -5875,6 +5903,14 @@ def handle_hook(
             and raw_em_call >= 0
         ):
           if not em_is_prior:
+            # A denied tool's error leaves its call pending, as in the call
+            # assignment. The failed call drains with the batch, as the call
+            # assignment kept it pending if it was.
+            if not transcript_mod._is_denied_tool_error(em_obj):
+              if settled_calls_out is not None:
+                settled_calls_out.add(raw_em_call)
+              if raw_em_call == failed_call:
+                em_calls.add(raw_em_call)
             if isinstance(base_latencies, dict):
               base_latencies.pop(str(raw_em_call), None)
             llm_fallback_latencies[:] = [
@@ -5954,7 +5990,7 @@ def handle_hook(
             and (ce.get("i") == norm_cur_inv_id) != em_is_prior
         ]
         if is_cur_turn_inv and not em_is_prior:
-          waiting = set(pending_llm_call_indices) - em_calls
+          waiting = {*pending_llm_call_indices, failed_call} - em_calls
           em_notes = [ce for ce in em_notes if ce.get("c") in waiting]
         drop_note = _note_taken_by_error(popped_calls, em_notes)
         if drop_note is not None:
@@ -5964,6 +6000,8 @@ def handle_hook(
           if not em_is_prior:
             drop_c = drop_note.get("c")
             em_calls.add(drop_c)
+            if settled_calls_out is not None:
+              settled_calls_out.add(drop_c)
             if isinstance(base_latencies, dict):
               base_latencies.pop(str(drop_c), None)
 
@@ -12657,6 +12695,30 @@ def handle_hook(
         post_planner_meta: list[dict[str, int | None]] = []
         matched_current_post_in_tail = False
         post_lat_diag: dict[str, bool] = {}
+        post_err_txt = str(payload.get("error") or "").strip()
+        post_err_rec: dict[str, Any] | None = None
+        post_failed_call: int | None = None
+        post_settled_calls: set[int] = set()
+        if post_err_txt and eff_call_idx is not None:
+          # A call that fails without a reply leaves no record. Its error
+          # is noted instead, so that its ERROR_MESSAGE goes with its turn.
+          # The note comes ahead of the batch, as that message can be in it.
+          post_failed_call = eff_call_idx
+          post_err_rec = {
+              "i": norm_post_inv_id,
+              "c": eff_call_idx,
+              "f": _content_sigs(
+                  post_err_txt,
+                  "",
+                  privacy_mode=cfg.privacy_mode,
+                  sanitize_mod=state_mod.sanitize_mod,
+              )[0],
+          }
+          llm_call_errors[:] = [
+              ce for ce in llm_call_errors if ce != post_err_rec
+          ]
+          llm_call_errors.append(post_err_rec)
+          del llm_call_errors[: -state_mod._MAX_PENDING_LLM_CALLS]
         if new_steps:
           prev_emitted_before_post = set(emitted_steps)
           post_call_inferred: list[bool] = []
@@ -12669,6 +12731,7 @@ def handle_hook(
               was_new_call=post_was_new_call,
               prior_turn_fallback_only_before_user=True,
               await_cur_turn_user=True,
+              failed_call=post_failed_call,
               emitted_steps=emitted_steps,
               emitted_planner_call_indices=emitted_planner_call_indices,
               strict_ambiguous=True,
@@ -12706,6 +12769,8 @@ def handle_hook(
                   diag_out=post_lat_diag,
                   fallback_eids_out=post_fb_eids,
                   prior_steps_out=post_prior_steps,
+                  failed_call=post_failed_call,
+                  settled_calls_out=post_settled_calls,
               )
           )
           emitted_rows = transcript_mod.steps_to_rows(
@@ -12795,6 +12860,20 @@ def handle_hook(
             )
           rows.extend(emitted_rows)
 
+        # The failed call's ERROR_MESSAGE in the batch is its step: the call
+        # is not pending then, and leaves no note, record or latency.
+        post_call_settled = (
+            post_failed_call is not None
+            and post_failed_call in post_settled_calls
+        )
+        if post_err_rec is not None:
+          llm_call_errors[:] = [
+              ce for ce in llm_call_errors if ce != post_err_rec
+          ]
+          if not post_call_settled:
+            llm_call_errors.append(post_err_rec)
+            del llm_call_errors[: -state_mod._MAX_PENDING_LLM_CALLS]
+
         post_combined_meta = _merge_planner_meta_in_transcript_order(
             post_reconciled_meta, post_planner_meta
         )
@@ -12860,8 +12939,10 @@ def handle_hook(
             idx >= baseline for idx in prev_emitted_planner_steps
         )
         if eff_call_idx is not None:
-          saw_planner = saw_current_in_tail or (
-              eff_call_idx in prev_emitted_planner_call_indices
+          saw_planner = (
+              saw_current_in_tail
+              or post_call_settled
+              or eff_call_idx in prev_emitted_planner_call_indices
           )
           is_legacy_untracked_state = (
               not bool(st.get("call_tracking_v2", False))
@@ -13001,6 +13082,7 @@ def handle_hook(
         )
         already_emitted_for_call = (
             matched_current_post_in_tail
+            or post_call_settled
             or prev_completed_exec_had_key
             or (
                 saw_planner
@@ -13064,23 +13146,6 @@ def handle_hook(
         post_is_error_like = bool(payload.get("error")) or (
             model_output.lstrip().lower().startswith("error:")
         )
-        post_err_txt = str(payload.get("error") or "").strip()
-        if post_err_txt and eff_call_idx is not None:
-          # A call that fails without a reply leaves no record. Its error
-          # is noted instead, so that its ERROR_MESSAGE goes with its turn.
-          err_rec = {
-              "i": norm_post_inv_id,
-              "c": eff_call_idx,
-              "f": _content_sigs(
-                  post_err_txt,
-                  "",
-                  privacy_mode=cfg.privacy_mode,
-                  sanitize_mod=state_mod.sanitize_mod,
-              )[0],
-          }
-          llm_call_errors[:] = [ce for ce in llm_call_errors if ce != err_rec]
-          llm_call_errors.append(err_rec)
-          del llm_call_errors[: -state_mod._MAX_PENDING_LLM_CALLS]
         recorded_fb_rec: dict[str, Any] | None = None
         if (
             post_was_new_call

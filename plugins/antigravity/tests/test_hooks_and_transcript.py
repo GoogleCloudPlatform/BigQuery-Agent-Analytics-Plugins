@@ -52258,7 +52258,7 @@ class TestLlmResponseLatency(unittest.TestCase):
           rows += self._fire("Stop", cid, tx, now_ms=2_800, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
           lats, calls = self._named_lats(rows, post1=post1, post2=post2), self._planner_calls(rows)
           self.assertEqual((lats.get(2), calls.get(2)), ((500, "post1" if out1 else None), (1, False)))
-          if post2:
+          if flush_at == "PreInvocation":
             self.assertEqual((lats.get(3), calls.get(3)), ((700, "post2"), (2, False)))
           doc = self._state_doc(cid)
           self.assertEqual((doc.get("llm_call_errors"), doc.get("pending_llm_call_indices")), ([], []))
@@ -52388,6 +52388,8 @@ class TestLlmResponseLatency(unittest.TestCase):
         self.assertEqual((lats[4][0], calls.get(4)), (450, (1, False)))
         if em_call is not None:
           self.assertEqual(lats[4][1], "post1")
+        else:
+          self.assertIsNone(lats[4][1])
         doc = self._state_doc(cid)
         self.assertEqual((doc.get("llm_call_errors"), doc.get("pending_llm_call_indices")), ([], []))
 
@@ -52494,6 +52496,301 @@ class TestLlmResponseLatency(unittest.TestCase):
         self.assertEqual(sorted(calls), [1, 3])
         self.assertIn(calls[1][0], (0, None))
         self.assertIn(calls[3][0], (2, None))
+
+  def test_failed_calls_error_messages_at_the_second_calls_own_post_invocation_settle_both_calls(self) -> None:
+    """ERROR_MESSAGEs of two failed calls that flush at the second call's own PostInvocation settle both calls, with or without call indices.
+
+    Turn 1's call 0 fails without a reply with one error and call 1 with
+    another, and Turn 1 stops with its continuation active. Turn 2's calls
+    0 and 1 fail alike, and Turn 2's two ERROR_MESSAGEs flush at call 1's
+    own PostInvocation. Call 1's error is noted ahead of the batch, so the
+    errors are Turn 2's: they take Turn 2's notes and calls, and no note,
+    record, latency or pending call of either turn is left then. Turn 2's
+    step of call 2 keeps call 2, its 450ms and hook link, and no call
+    stays pending.
+    """
+    errs = ("rate limit", "timeout")
+    for em_calls in ((0, 1), (None, None)):
+      with self.subTest(em_call_indices=em_calls):
+        tx = self.root / f"own_ems_at_own_post_{em_calls[0]}.jsonl"
+        cid = f"conv-own-ems-at-own-post-{em_calls[0]}"
+        self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+        for k, (start, err) in enumerate(zip((1_000, 1_400), errs)):
+          first: dict[str, object] = {"lastUserInput": "Q1"} if k == 0 else {}
+          self._fire("PreInvocation", cid, tx, now_ms=start, invocationNum=k, modelName="gemini-2.5-pro", executionId="exec-1", **first)
+          self._fire("PostInvocation", cid, tx, now_ms=start + 300, invocationNum=k, modelName="gemini-2.5-pro", executionId="exec-1", error=err)
+        self._fire("Stop", cid, tx, now_ms=2_000, executionNum=1, terminationReason="COMPLETED", **self._CONT_STOP)
+        self._t2_hook("PreInvocation", cid, tx, 3_000, 0, lastUserInput="Q1")
+        self._t2_hook("PostInvocation", cid, tx, 3_300, 0, error=errs[0])
+        self._t2_hook("PreInvocation", cid, tx, 3_400, 1)
+        for i, (err, c) in enumerate(zip(errs, em_calls), start=1):
+          em: dict[str, object] = {"step_index": i, "type": "ERROR_MESSAGE", "status": "ERROR", "error": err}
+          if c is not None:
+            em["call_index"] = c
+          self._append_step(tx, em)
+        rows = self._t2_hook("PostInvocation", cid, tx, 3_700, 1, error=errs[1])
+        doc = self._state_doc(cid)
+        self.assertEqual(
+            (self._call_notes(cid), doc.get("pending_llm_call_indices"), self._prior_turn_state(cid)[1:], doc.get("llm_call_latencies") or {}),
+            ([], [], ([], []), {}),
+        )
+        rows += self._t2_hook("PreInvocation", cid, tx, 3_800, 2)
+        post2 = self._t2_hook("PostInvocation", cid, tx, 4_250, 2, modelOutput="T2 ok")
+        self._add_planner(tx, 3, "T2 ok")
+        rows += post2 + self._t2_idle_stop(cid, tx, 4_300)
+        lats, calls = self._named_lats(rows, post2=post2), self._planner_calls(rows)
+        self.assertEqual((lats.get(3), calls.get(3)), ((450, "post2"), (2, False)))
+        self.assertEqual(self._state_doc(cid).get("pending_llm_call_indices"), [])
+
+  def test_error_message_at_its_failed_calls_own_post_invocation_leaves_no_note_record_or_call(self) -> None:
+    """An ERROR_MESSAGE that flushes at its failed call's own PostInvocation settles the call, so no note, record, latency or pending call is left.
+
+    Call 0 fails, without a reply or also with an error reply, and its
+    ERROR_MESSAGE, with or without its call index, flushes at call 0's own
+    PostInvocation; with its call index, its error can differ from the one
+    the hook reports. Call 0's error is noted ahead of the batch, and the
+    message settles call 0, so no note, record, latency or call is left
+    then. Call 1 replies in 500ms and its step flushes at Stop, keeping
+    call 1, its 500ms and hook link, and no note or call is left.
+    """
+    cases = (
+        # (case, ERROR_MESSAGE call index, its error, call 0 reply)
+        ("indexed", 0, "boom", None),
+        ("unindexed", None, "boom", None),
+        ("indexed-error-reply", 0, "boom", "Error: boom"),
+        ("unindexed-error-reply", None, "boom", "Error: boom"),
+        ("indexed-other-error", 0, "internal error", None),
+    )
+    for case, em_call, em_err, out0 in cases:
+      with self.subTest(case=case):
+        tx = self.root / f"em_at_own_post_{case}.jsonl"
+        cid = f"conv-em-at-own-post-{case}"
+        em: dict[str, object] = {"step_index": 1, "type": "ERROR_MESSAGE", "status": "ERROR", "error": em_err}
+        if em_call is not None:
+          em["call_index"] = em_call
+        out: dict[str, object] = {"error": "boom"}
+        if out0 is not None:
+          out["modelOutput"] = out0
+        self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+        rows = self._fire("PreInvocation", cid, tx, now_ms=1_000, invocationNum=0, lastUserInput="Q1", modelName="gemini-2.5-pro", executionId="exec-1")
+        self._append_step(tx, em)
+        rows += self._fire("PostInvocation", cid, tx, now_ms=1_300, invocationNum=0, modelName="gemini-2.5-pro", executionId="exec-1", **out)
+        doc = self._state_doc(cid)
+        self.assertEqual(
+            (self._call_notes(cid), doc.get("pending_llm_call_indices"), doc.get("llm_fallback_latencies") or [], doc.get("llm_call_latencies") or {}),
+            ([], [], [], {}),
+        )
+        rows += self._fire("PreInvocation", cid, tx, now_ms=1_400, invocationNum=1, modelName="gemini-2.5-pro", executionId="exec-1")
+        post1 = self._fire("PostInvocation", cid, tx, now_ms=1_900, invocationNum=1, modelName="gemini-2.5-pro", executionId="exec-1", modelOutput="Final")
+        self._add_planner(tx, 2, "Final")
+        rows += post1 + self._fire("Stop", cid, tx, now_ms=2_000, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        lats, calls = self._named_lats(rows, post1=post1), self._planner_calls(rows)
+        self.assertEqual((lats.get(2), calls.get(2)), ((500, "post1"), (1, False)))
+        doc = self._state_doc(cid)
+        self.assertEqual((doc.get("llm_call_errors"), doc.get("pending_llm_call_indices")), ([], []))
+
+  def test_error_message_at_its_own_post_invocation_ahead_of_an_earlier_calls_step_keeps_its_call(self) -> None:
+    """A failed call's ERROR_MESSAGE at its own PostInvocation ahead of an earlier call's step settles the failed call, so the step keeps its call.
+
+    Call 0 replies in 300ms, and call 1 fails without a reply, at once or
+    after a first attempt that failed alike. Call 1's ERROR_MESSAGE, with
+    or without its call index, and call 0's step flush together at call
+    1's own PostInvocation. The message settles call 1 ahead of the step,
+    and call 1 left no reply for the step to match, so the step keeps call
+    0, its 300ms and hook link, and no note or call is left then. Call 2
+    replies in 700ms and its step flushes at Stop, keeping call 2, its
+    700ms and hook link, and no note or call is left.
+    """
+    for retry in (False, True):
+      for em_call in (1, None):
+        with self.subTest(retry=retry, em_call_index=em_call):
+          tx = self.root / f"own_em_ahead_of_late_step_{retry}_{em_call}.jsonl"
+          cid = f"conv-own-em-ahead-of-late-step-{retry}-{em_call}"
+          em: dict[str, object] = {"step_index": 1, "type": "ERROR_MESSAGE", "status": "ERROR", "error": "boom"}
+          if em_call is not None:
+            em["call_index"] = em_call
+          self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+          rows = self._fire("PreInvocation", cid, tx, now_ms=1_000, invocationNum=0, lastUserInput="Q1", modelName="gemini-2.5-pro", executionId="exec-1")
+          post0 = self._fire("PostInvocation", cid, tx, now_ms=1_300, invocationNum=0, modelName="gemini-2.5-pro", executionId="exec-1", modelOutput="Done0")
+          rows += post0 + self._fire("PreInvocation", cid, tx, now_ms=1_400, invocationNum=1, modelName="gemini-2.5-pro", executionId="exec-1")
+          if retry:
+            rows += self._fire("PostInvocation", cid, tx, now_ms=1_700, invocationNum=1, modelName="gemini-2.5-pro", executionId="exec-1", error="boom")
+            rows += self._fire("PreInvocation", cid, tx, now_ms=1_800, invocationNum=1, modelName="gemini-2.5-pro", executionId="exec-1")
+          self._append_step(tx, em)
+          self._add_planner(tx, 2, "Done0")
+          rows += self._fire("PostInvocation", cid, tx, now_ms=1_900, invocationNum=1, modelName="gemini-2.5-pro", executionId="exec-1", error="boom")
+          doc = self._state_doc(cid)
+          self.assertEqual((doc.get("llm_call_errors"), doc.get("pending_llm_call_indices")), ([], []))
+          rows += self._fire("PreInvocation", cid, tx, now_ms=2_000, invocationNum=2, modelName="gemini-2.5-pro", executionId="exec-1")
+          post2 = self._fire("PostInvocation", cid, tx, now_ms=2_700, invocationNum=2, modelName="gemini-2.5-pro", executionId="exec-1", modelOutput="Final")
+          self._add_planner(tx, 3, "Final")
+          rows += post2 + self._fire("Stop", cid, tx, now_ms=2_800, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+          lats, calls = self._named_lats(rows, post0=post0, post2=post2), self._planner_calls(rows)
+          self.assertEqual(
+              {k: (lats.get(k), calls.get(k)) for k in (2, 3)},
+              {2: ((300, "post0"), (0, False)), 3: ((700, "post2"), (2, False))},
+          )
+          doc = self._state_doc(cid)
+          self.assertEqual((doc.get("llm_call_errors"), doc.get("pending_llm_call_indices")), ([], []))
+
+  def test_failed_calls_reply_step_after_its_error_message_keeps_the_call_at_either_flush(self) -> None:
+    """A failed call's reply step that flushes after its ERROR_MESSAGE at the call's own PostInvocation keeps the call, as when both flush later.
+
+    Call 0 fails with an error reply, or with thinking only, and its
+    ERROR_MESSAGE, with or without its call index, and then its reply step
+    flush together at call 0's own PostInvocation, or later at call 1's
+    PreInvocation. The message settles call 0 ahead of the step, and the
+    step matches call 0's reply, so it keeps call 0, without a latency
+    when it flushes at the PostInvocation, and no note or call is left
+    after call 1's PreInvocation. Call 1 replies in 500ms and its step
+    flushes at Stop, keeping call 1, its 500ms and hook link, and no note
+    or call is left.
+    """
+    replies = (
+        # (case, call 0 reply, its step's text fields)
+        ("error-reply", {"modelOutput": "Error: boom"}, {"content": "Error: boom"}),
+        ("thinking-only", {"modelThinking": "Weighing boom"}, {"content": "", "thinking": "Weighing boom"}),
+    )
+    for case, out0, text in replies:
+      for em_call in (0, None):
+        for flush_at in ("PostInvocation", "PreInvocation"):
+          with self.subTest(case=case, em_call_index=em_call, flush_at=flush_at):
+            tx = self.root / f"reply_after_own_em_{case}_{em_call}_{flush_at}.jsonl"
+            cid = f"conv-reply-after-own-em-{case}-{em_call}-{flush_at}"
+            em: dict[str, object] = {"step_index": 1, "type": "ERROR_MESSAGE", "status": "ERROR", "error": "boom"}
+            if em_call is not None:
+              em["call_index"] = em_call
+            step: dict[str, object] = {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", **text}
+            self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+            rows = self._fire("PreInvocation", cid, tx, now_ms=1_000, invocationNum=0, lastUserInput="Q1", modelName="gemini-2.5-pro", executionId="exec-1")
+            if flush_at == "PostInvocation":
+              self._append_step(tx, em)
+              self._append_step(tx, step)
+            rows += self._fire("PostInvocation", cid, tx, now_ms=1_300, invocationNum=0, modelName="gemini-2.5-pro", executionId="exec-1", error="boom", **out0)
+            if flush_at == "PreInvocation":
+              self._append_step(tx, em)
+              self._append_step(tx, step)
+            rows += self._fire("PreInvocation", cid, tx, now_ms=1_400, invocationNum=1, modelName="gemini-2.5-pro", executionId="exec-1")
+            doc = self._state_doc(cid)
+            self.assertEqual((doc.get("llm_call_errors"), doc.get("pending_llm_call_indices")), ([], []))
+            post1 = self._fire("PostInvocation", cid, tx, now_ms=1_900, invocationNum=1, modelName="gemini-2.5-pro", executionId="exec-1", modelOutput="Final")
+            self._add_planner(tx, 3, "Final")
+            rows += post1 + self._fire("Stop", cid, tx, now_ms=2_000, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+            lats, calls = self._named_lats(rows, post1=post1), self._planner_calls(rows)
+            self.assertEqual(calls.get(2), (0, False))
+            if flush_at == "PostInvocation":
+              self.assertEqual(lats.get(2), (None, None))
+            self.assertEqual((lats.get(3), calls.get(3)), ((500, "post1"), (1, False)))
+            doc = self._state_doc(cid)
+            self.assertEqual((doc.get("llm_call_errors"), doc.get("pending_llm_call_indices")), ([], []))
+
+  def test_error_message_matching_a_record_of_an_unknown_call_takes_no_note_of_this_turn(self) -> None:
+    """An ERROR_MESSAGE without a call index that matches the record of an unknown call takes no note, so a noted call waits for its own.
+
+    The first call, without an invocation number, fails with an error
+    reply, which leaves a record of an unknown call, and call 1 fails with
+    the same error without a reply, which leaves a note. An ERROR_MESSAGE
+    without a call index flushes at call 2's PreInvocation and takes the
+    unknown call's record, so it can be that call's step: it takes no
+    note, and call 1 stays pending with its note then. Call 1's own
+    ERROR_MESSAGE flushes at call 2's PostInvocation and takes call 1's
+    note and call 1. Call 2's step keeps call 2 and its 700ms, and no note
+    or call is left.
+    """
+    tx = self.root / "em_of_unknown_call_record.jsonl"
+    cid = "conv-em-of-unknown-call-record"
+    em: dict[str, object] = {"type": "ERROR_MESSAGE", "status": "ERROR", "error": "boom"}
+    self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+    self._fire("PreInvocation", cid, tx, now_ms=1_000, lastUserInput="Q1", modelName="gemini-2.5-pro", executionId="exec-1")
+    self._fire("PostInvocation", cid, tx, now_ms=1_300, modelName="gemini-2.5-pro", executionId="exec-1", modelOutput="Error: boom")
+    self._fire("PreInvocation", cid, tx, now_ms=1_400, invocationNum=1, modelName="gemini-2.5-pro", executionId="exec-1")
+    self._fire("PostInvocation", cid, tx, now_ms=1_900, invocationNum=1, modelName="gemini-2.5-pro", executionId="exec-1", error="boom")
+    doc = self._state_doc(cid)
+    self.assertEqual(
+        ([(fb.get("c"), fb.get("e")) for fb in doc.get("llm_fallback_latencies") or []], self._call_notes(cid), doc.get("pending_llm_call_indices")),
+        ([(-1, True)], [("inv-1", 1)], [1]),
+    )
+    self._append_step(tx, {"step_index": 1, **em})
+    rows = self._fire("PreInvocation", cid, tx, now_ms=2_000, invocationNum=2, modelName="gemini-2.5-pro", executionId="exec-1")
+    self.assertEqual((self._call_notes(cid), self._state_doc(cid).get("pending_llm_call_indices")), ([("inv-1", 1)], [1]))
+    self._append_step(tx, {"step_index": 2, **em})
+    rows += self._fire("PostInvocation", cid, tx, now_ms=2_700, invocationNum=2, modelName="gemini-2.5-pro", executionId="exec-1", modelOutput="Final")
+    self.assertEqual((self._call_notes(cid), self._state_doc(cid).get("pending_llm_call_indices")), ([], [2]))
+    self._add_planner(tx, 3, "Final")
+    rows += self._fire("Stop", cid, tx, now_ms=2_800, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    self.assertEqual((self._planner_lats(rows).get(3, (None,))[0], self._planner_calls(rows).get(3)), (700, (2, False)))
+    doc = self._state_doc(cid)
+    self.assertEqual((doc.get("llm_call_errors"), doc.get("pending_llm_call_indices")), ([], []))
+
+  def test_late_prior_error_messages_ahead_of_this_turns_steps_settle_none_of_its_calls(self) -> None:
+    """Late prior ERROR_MESSAGEs ahead of this turn's first step in a batch settle none of its calls, with or without call indices.
+
+    Turn 1's call 0 fails without a reply with one error and call 1 with
+    another, and Turn 1 stops with its continuation active. Turn 2's call
+    0 fails with Turn 1's first error and an error reply, which leaves a
+    record and a note. Turn 1's two late ERROR_MESSAGEs and Turn 2's error
+    step flush together at Turn 2's PreInvocation of call 1. The late
+    errors are Turn 1's, so they settle no call of Turn 2 ahead of its
+    step: Turn 2's error step keeps call 0, its 400ms and hook link, and
+    no call of either turn is pending then. Turn 2's step of call 1 keeps
+    call 1, its 450ms and hook link, and no note or call is left.
+    """
+    for em_calls in ((None, None), (0, 1)):
+      with self.subTest(em_call_indices=em_calls):
+        tx = self.root / f"late_prior_em_ahead_of_step_{em_calls[0]}.jsonl"
+        cid = f"conv-late-prior-em-ahead-of-step-{em_calls[0]}"
+        self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+        for k, (start, lat, err) in enumerate(((1_000, 300, "rate limit"), (1_400, 500, "timeout"))):
+          first: dict[str, object] = {"lastUserInput": "Q1"} if k == 0 else {}
+          self._fire("PreInvocation", cid, tx, now_ms=start, invocationNum=k, modelName="gemini-2.5-pro", executionId="exec-1", **first)
+          self._fire("PostInvocation", cid, tx, now_ms=start + lat, invocationNum=k, modelName="gemini-2.5-pro", executionId="exec-1", error=err)
+        self._fire("Stop", cid, tx, now_ms=2_000, executionNum=1, terminationReason="COMPLETED", **self._CONT_STOP)
+        rows = self._t2_hook("PreInvocation", cid, tx, 3_000, 0, lastUserInput="Q1")
+        post0 = self._t2_hook("PostInvocation", cid, tx, 3_400, 0, error="rate limit", modelOutput="Error: rate limit")
+        rows += post0
+        for i, (err, c) in enumerate((("rate limit", em_calls[0]), ("timeout", em_calls[1])), start=1):
+          em: dict[str, object] = {"step_index": i, "type": "ERROR_MESSAGE", "status": "ERROR", "error": err}
+          if c is not None:
+            em["call_index"] = c
+          self._append_step(tx, em)
+        self._add_planner(tx, 3, "Error: rate limit")
+        rows += self._t2_hook("PreInvocation", cid, tx, 3_500, 1)
+        self.assertEqual((self._state_doc(cid).get("pending_llm_call_indices"), self._prior_turn_state(cid)[1]), ([], []))
+        post1 = self._t2_hook("PostInvocation", cid, tx, 3_950, 1, modelOutput="T2 ok")
+        self._add_planner(tx, 4, "T2 ok")
+        rows += post1 + self._t2_idle_stop(cid, tx, 4_000)
+        lats, calls = self._named_lats(rows, post0=post0, post1=post1), self._planner_calls(rows)
+        self.assertEqual(
+            {k: (lats.get(k), calls.get(k)) for k in (3, 4)},
+            {3: ((400, "post0"), (0, False)), 4: ((450, "post1"), (1, False))},
+        )
+        doc = self._state_doc(cid)
+        self.assertEqual((doc.get("llm_call_errors"), doc.get("pending_llm_call_indices")), ([], []))
+
+  def test_denied_tool_error_message_of_a_failed_call_settles_no_call_at_either_flush(self) -> None:
+    """A failed call's ERROR_MESSAGE that reads as a denied tool's settles no call, whether it flushes at the call's own PostInvocation or later.
+
+    Call 0 fails with an error that reads as a denied tool's, and its
+    ERROR_MESSAGE, with its call index, flushes at call 0's own
+    PostInvocation or at call 1's PreInvocation. A denied tool's error
+    leaves its call pending, so call 0 is pending after call 1's
+    PreInvocation either way.
+    """
+    err = "tool run_command denied"
+    for flush_at in ("PostInvocation", "PreInvocation"):
+      with self.subTest(flush_at=flush_at):
+        tx = self.root / f"denied_em_of_failed_call_{flush_at}.jsonl"
+        cid = f"conv-denied-em-of-failed-call-{flush_at}"
+        em: dict[str, object] = {"step_index": 1, "type": "ERROR_MESSAGE", "status": "ERROR", "error": err, "call_index": 0}
+        self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+        self._fire("PreInvocation", cid, tx, now_ms=1_000, invocationNum=0, lastUserInput="Q1", modelName="gemini-2.5-pro", executionId="exec-1")
+        if flush_at == "PostInvocation":
+          self._append_step(tx, em)
+        self._fire("PostInvocation", cid, tx, now_ms=1_300, invocationNum=0, modelName="gemini-2.5-pro", executionId="exec-1", error=err)
+        if flush_at == "PreInvocation":
+          self._append_step(tx, em)
+        self._fire("PreInvocation", cid, tx, now_ms=1_400, invocationNum=1, modelName="gemini-2.5-pro", executionId="exec-1")
+        self.assertEqual(self._state_doc(cid).get("pending_llm_call_indices"), [0])
 
   def test_failed_call_error_notes_persist_sanitized(self) -> None:
     """llm_call_errors round-trips through the state file and the replay checkpoint sanitized, normalized and capped, as byte counts only under metadata_only."""
