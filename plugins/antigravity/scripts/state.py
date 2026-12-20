@@ -1082,6 +1082,10 @@ def _sanitize_llm_fallback_latencies(
       clean["m"] = normalize_model_tag(raw_m)
     if item.get("e") is True:
       clean["e"] = True
+    # Marks the record of a call whose ERROR_MESSAGE came: only the step of
+    # its partial reply can still take it.
+    if item.get("r") is True:
+      clean["r"] = True
     raw_eid = item.get("eid")
     if _is_valid_event_id(raw_eid):
       clean["eid"] = raw_eid
@@ -1118,6 +1122,9 @@ def _sanitize_llm_call_errors(
     # message without a call index came.
     if item.get("s") is True:
       note["s"] = True
+    # Marks the note of an earlier attempt whose call another attempt runs.
+    if item.get("a") is True:
+      note["a"] = True
     out.append(note)
   return out
 

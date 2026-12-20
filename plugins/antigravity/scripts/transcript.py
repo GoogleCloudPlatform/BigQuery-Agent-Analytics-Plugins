@@ -682,13 +682,18 @@ def steps_to_rows(
       if not _is_valid_event_id(fb_eid):
         fb_eid = None
       # A step without its own model gets the one of the hook call that it
-      # is linked to, not the one of the hook that reads it.
+      # is linked to, none if that call had none, not the one of the hook
+      # that reads it.
       model_name = str(step.get("model") or "")
-      if not model_name and fb_eid and isinstance(
-          planner_fallback_models, Mapping
-      ):
-        model_name = str(planner_fallback_models.get(fb_eid) or "")
-      model_name = model_name or fallback_model
+      if not model_name:
+        if (
+            fb_eid
+            and isinstance(planner_fallback_models, Mapping)
+            and fb_eid in planner_fallback_models
+        ):
+          model_name = str(planner_fallback_models.get(fb_eid) or "")
+        else:
+          model_name = fallback_model
       if model_name:
         attrs["model"] = model_name
       if usage_metadata:

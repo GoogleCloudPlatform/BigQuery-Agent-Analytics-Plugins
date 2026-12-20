@@ -55498,29 +55498,34 @@ class TestLlmResponseLatency(unittest.TestCase):
     The turn's only call runs without call numbers from 1000ms to 1400ms,
     and its step, which the transcript marks as call 0's, flushes before
     its PostInvocation or after it, with a text reply or an empty tool
-    call. Each way the step takes call 0 and the 400ms, and no record,
-    latency or pending call is left.
+    call, under either privacy mode. Each way the step takes call 0 and the
+    400ms, the reply counts once, and no record, latency or pending call is
+    left.
     """
-    for reply in ("text", "tool"):
-      for flush in ("before_post", "after_post"):
-        with self.subTest(reply=reply, flush=flush):
-          self._check_unindexed_measurement_call_index_zero(reply, flush)
+    for privacy in ("full", "metadata_only"):
+      for reply in ("text", "tool"):
+        for flush in ("before_post", "after_post"):
+          with self.subTest(privacy=privacy, reply=reply, flush=flush):
+            self._check_unindexed_measurement_call_index_zero(privacy, reply, flush)
 
-  def _check_unindexed_measurement_call_index_zero(self, reply: str, flush: str) -> None:
-    tx = self.root / f"unindexed_measurement_call_index_zero_{reply}_{flush}.jsonl"
-    cid = f"conv-unindexed-measurement-call-index-zero-{reply}-{flush.replace('_', '-')}"
+  def _check_unindexed_measurement_call_index_zero(self, privacy: str, reply: str, flush: str) -> None:
+    tag = f"{privacy}_{reply}_{flush}"
+    tx = self.root / f"unindexed_measurement_call_index_zero_{tag}.jsonl"
+    cid = f"conv-unindexed-measurement-call-index-zero-{tag.replace('_', '-')}"
+    env = {**self.env, "BQAA_PRIVACY_MODE": privacy}
     text = "Answer" if reply == "text" else ""
     self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
-    rows = self._t1_hook("PreInvocation", cid, tx, 1_000, None, lastUserInput="Q1")
+    rows = self._t1_hook("PreInvocation", cid, tx, 1_000, None, env=env, lastUserInput="Q1")
     if flush == "before_post":
       self._add_planner(tx, 1, text, tools=not text, call_index=0)
-    post = self._t1_hook("PostInvocation", cid, tx, 1_400, None, **({"modelOutput": text} if text else {}))
+    post = self._t1_hook("PostInvocation", cid, tx, 1_400, None, env=env, **({"modelOutput": text} if text else {}))
     if flush == "after_post":
       self._add_planner(tx, 1, text, tools=not text, call_index=0)
-    rows += post + self._t1_idle_stop(cid, tx, 1_500)
+    rows += post + self._fire("Stop", cid, tx, now_ms=1_500, env=env, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
     want_link = "post" if text and flush == "after_post" else None
     lats = self._named_lats(rows, post=post)
     self.assertEqual((lats.get(1), self._planner_calls(rows).get(1)), ((400, want_link), (0, False)))
+    self.assertEqual(self._view_replies(rows), [("gemini-2.5-pro", 400)])
     self.assertEqual(self._calls_left(cid), ([], [], [], {}))
 
   def test_model_less_step_takes_the_model_of_its_linked_hook_call(self) -> None:
@@ -55880,6 +55885,506 @@ class TestLlmResponseLatency(unittest.TestCase):
     replay = self.root / "alike_mark_replay.json"
     replay.write_text(json.dumps(ckpt) + "\n", encoding="utf-8")
     self.assertEqual(state._read_replay_file(replay, cid)[key], want)
+
+  def _view_replies(self, rows: list[dict[str, object]]) -> list[tuple[object, object]]:
+    """Returns the sorted (model, total_latency_ms) of the dedup view's LLM_RESPONSE rows, which Sample Query 3 must report alike."""
+    tests_dir = str(Path(__file__).resolve().parent)
+    if tests_dir not in sys.path:
+      sys.path.insert(0, tests_dir)
+    import test_sql_views_and_pricing as sql_tests  # noqa: PLC0415
+
+    view = sorted(
+        ((r["model"], r["total_latency_ms"]) for r in sql_tests._eval_views_in_sqlite(rows)["dedup"] if r["event_type"] == "LLM_RESPONSE"),
+        key=repr,
+    )
+    self.assertEqual(sorted(sql_tests._eval_sample_query3_rows(rows), key=repr), view)
+    return view
+
+  def test_retried_first_call_without_new_user_input_times_its_tool_and_later_flushed_steps(self) -> None:
+    """A retry of call 0 that brings no new USER_INPUT times its tool step and its later steps, and receives the prompt once.
+
+    Call 0's first attempt starts at 1000ms and never reports. 19s later a
+    retry of call 0 starts with the same prompt, in the same execution or
+    in another one, so no new USER_INPUT step comes for it, and it reports
+    at 400ms. Its step, a reply or a tool call, with thinking or without,
+    flushes before that report, at Stop, or at call 1's PreInvocation or
+    PostInvocation, under either privacy mode. That step takes call 0 and
+    the 400ms, call 1's step takes call 1 and its 300ms, the prompt is
+    received once, each reply counts once, and no note, record, latency or
+    pending call is left.
+    """
+    pro = "gemini-2.5-pro"
+    for flush, reply, execution, privacy in (
+        ("before_post", "tool", "exec-1", "full"),
+        ("before_post", "think_tool", "exec-1", "full"),
+        ("before_post", "tool", "exec-2", "full"),
+        ("pre1", "text", "exec-1", "full"),
+        ("pre1", "tool", "exec-1", "full"),
+        ("pre1", "think_text", "exec-1", "full"),
+        ("pre1", "text", "exec-1", "metadata_only"),
+        ("post1", "text", "exec-1", "full"),
+        ("post1", "tool", "exec-1", "full"),
+        ("stop", "text", "exec-1", "full"),
+        ("stop", "tool", "exec-1", "full"),
+    ):
+      with self.subTest(flush=flush, reply=reply, execution=execution, privacy=privacy):
+        tag = f"{flush}-{reply}-{execution}-{privacy}".lower().replace("_", "-")
+        tx = self.root / f"retried_first_call_later_{tag}.jsonl"
+        cid = f"conv-retried-first-call-later-{tag}"
+        env = {**self.env, "BQAA_PRIVACY_MODE": privacy}
+        retry = {"invocationNum": 0, "modelName": pro, "executionId": execution}
+        call1 = {"invocationNum": 1, "modelName": pro, "executionId": execution}
+        text = "Answer" if reply.endswith("text") else ""
+        thinking = {"thinking": "Hmm"} if reply.startswith("think") else {}
+        stop = {"executionNum": 1, "terminationReason": "COMPLETED", "fullyIdle": True}
+        self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+        rows = self._fire("PreInvocation", cid, tx, now_ms=1_000, env=env, invocationNum=0, lastUserInput="Q1", modelName=pro, executionId="exec-1")
+        rows += self._fire("PreInvocation", cid, tx, now_ms=20_000, env=env, lastUserInput="Q1", **retry)
+        if flush == "before_post":
+          self._add_planner(tx, 1, text, tools=not text, **thinking)
+        post = self._fire("PostInvocation", cid, tx, now_ms=20_400, env=env, **retry, **({"modelOutput": text} if text else {}))
+        rows += post
+        named = {"post": post}
+        if flush in ("stop", "pre1"):
+          self._add_planner(tx, 1, text, tools=not text, **thinking)
+        if flush in ("pre1", "post1"):
+          rows += self._fire("PreInvocation", cid, tx, now_ms=20_500, env=env, **call1)
+          if flush == "post1":
+            self._add_planner(tx, 1, text, tools=not text, **thinking)
+            self._add_planner(tx, 2, "Final")
+          post1 = self._fire("PostInvocation", cid, tx, now_ms=20_800, env=env, modelOutput="Final", **call1)
+          rows += post1
+          named["post1"] = post1
+          if flush == "pre1":
+            self._add_planner(tx, 2, "Final")
+        rows += self._fire("Stop", cid, tx, now_ms=21_000, env=env, **stop)
+        want = {1: ((400, "post" if text and flush != "before_post" else None), (0, False))}
+        replies = [(pro, 400)]
+        if flush in ("pre1", "post1"):
+          want[2] = ((300, "post1" if flush == "pre1" else None), (1, False))
+          replies.append((pro, 300))
+        lats, calls = self._named_lats(rows, **named), self._planner_calls(rows)
+        self.assertEqual({k: (lats.get(k), calls.get(k)) for k in calls}, want)
+        self.assertEqual([r["event_type"] for r in rows].count("USER_MESSAGE_RECEIVED"), 1)
+        self.assertEqual(self._view_replies(rows), sorted(replies, key=repr))
+        self.assertEqual(self._calls_left(cid), ([], [], [], {}))
+
+  def test_first_call_after_a_turn_with_a_reply_or_with_another_prompt_receives_its_prompt(self) -> None:
+    """A first call that repeats the prompt of a turn that got a reply, or that brings another prompt, receives its prompt in its own turn.
+
+    Turn 1's call 0 starts at 1000ms with Q1 and asks for a tool, whose
+    step call 1's PreInvocation reads, or gets no reply, and Turn 1's Stop
+    never comes. 19s later call 0 starts again, with Q1 after the tool step
+    or with Q2 after no reply, and no USER_INPUT step comes for it. That
+    call starts a turn of its own: its hook receives its prompt in that
+    turn, Turn 1's prompt stays received once in Turn 1, the call's step
+    takes call 0 and its 400ms, and no note, record, latency or pending
+    call is left.
+    """
+    pro = "gemini-2.5-pro"
+    for turn1, prompt in (("tool", "Q1"), ("none", "Q2")):
+      with self.subTest(turn1=turn1, prompt=prompt):
+        tx = self.root / f"first_call_own_turn_{turn1}.jsonl"
+        cid = f"conv-first-call-own-turn-{turn1}"
+        self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+        rows = self._t1_hook("PreInvocation", cid, tx, 1_000, 0, lastUserInput="Q1")
+        step = 1
+        if turn1 == "tool":
+          self._add_planner(tx, 1, "", tools=True)
+          rows += self._t1_hook("PreInvocation", cid, tx, 1_500, 1)
+          step = 2
+        rows += self._t1_hook("PreInvocation", cid, tx, 20_000, 0, lastUserInput=prompt)
+        self._add_planner(tx, step, "Answer")
+        rows += self._t1_hook("PostInvocation", cid, tx, 20_400, 0, modelOutput="Answer")
+        rows += self._t1_idle_stop(cid, tx, 21_000)
+        users = [
+            (
+                json.loads(str(r["attributes"])).get("source"),
+                str(r["invocation_id"]).rsplit(":", 1)[-1],
+                json.loads(str(r["content"])).get("text_summary"),
+            )
+            for r in rows
+            if r["event_type"] == "USER_MESSAGE_RECEIVED"
+        ]
+        self.assertEqual(users, [("USER_EXPLICIT", "inv-1", "Q1"), ("hook", "inv-2", prompt)])
+        self.assertEqual((self._planner_lats(rows).get(step), self._planner_calls(rows).get(step)), ((400, None), (0, False)))
+        replies = [(pro, 400)] + ([(pro, None)] if turn1 == "tool" else [])
+        self.assertEqual(self._view_replies(rows), sorted(replies, key=repr))
+        self.assertEqual(self._calls_left(cid), ([], [], [], {}))
+
+  def test_step_flushed_at_a_later_unindexed_report_takes_its_own_calls_record(self) -> None:
+    """A step that flushes at a later PostInvocation without a call number takes its own call's record, not that report's latency.
+
+    Calls 0 and 1 run without call numbers, call 0 from 1000ms to 1300ms
+    and call 1 from 1400ms to 2300ms. Call 0's step, which the transcript
+    marks as call 0's, flushes only at call 1's PostInvocation, and call
+    1's step, marked as call 1's, at Stop. With the same reply for both
+    calls or not, under either privacy mode, call 0's step takes its own
+    record and the 300ms, call 1's step takes the 900ms, each reply counts
+    once, and no record, latency or pending call is left.
+    """
+    pro = "gemini-2.5-pro"
+    for privacy, out0, out1 in (("full", "Same", "Same"), ("full", "Alpha", "Bravo"), ("metadata_only", "Same", "Same")):
+      with self.subTest(privacy=privacy, out0=out0, out1=out1):
+        tag = f"{privacy}-{out0}-{out1}".lower().replace("_", "-")
+        tx = self.root / f"later_unindexed_report_{tag}.jsonl"
+        cid = f"conv-later-unindexed-report-{tag}"
+        env = {**self.env, "BQAA_PRIVACY_MODE": privacy}
+        self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+        rows = self._t1_hook("PreInvocation", cid, tx, 1_000, None, env=env, lastUserInput="Q1")
+        post0 = self._t1_hook("PostInvocation", cid, tx, 1_300, None, env=env, modelOutput=out0)
+        rows += post0 + self._t1_hook("PreInvocation", cid, tx, 1_400, None, env=env)
+        self._add_planner(tx, 1, out0, call_index=0)
+        post1 = self._t1_hook("PostInvocation", cid, tx, 2_300, None, env=env, modelOutput=out1)
+        self._add_planner(tx, 2, out1, call_index=1)
+        rows += post1 + self._fire("Stop", cid, tx, now_ms=2_400, env=env, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        lats, calls = self._named_lats(rows, post0=post0, post1=post1), self._planner_calls(rows)
+        self.assertEqual(
+            {k: (lats.get(k), calls.get(k)) for k in calls},
+            {1: ((300, "post0"), (0, False)), 2: ((900, None), (1, False))},
+        )
+        self.assertEqual(self._view_replies(rows), sorted([(pro, 300), (pro, 900)], key=repr))
+        self.assertEqual(self._calls_left(cid), ([], [], [], {}))
+
+  def test_empty_unindexed_measurement_times_no_step_of_two_that_could_be_its(self) -> None:
+    """An empty PostInvocation without a call number times no empty step when two could each be its call's.
+
+    The turn's only measured call runs without call numbers from 1000ms to
+    1500ms and reports no reply. Two empty tool steps flush at Stop, the
+    first marked as call 0's and the second as call 1's or without a call
+    index: either may be the measured call's, so neither takes the 500ms.
+    A lone empty step, marked as call 0's or call 1's, still takes it, and
+    no latency or pending call is left.
+    """
+    for step_calls in ((0, 1), (0, None), (0,), (1,)):
+      with self.subTest(step_calls=step_calls):
+        tag = "-".join(str(c).lower() for c in step_calls)
+        tx = self.root / f"empty_unindexed_measurement_{tag}.jsonl"
+        cid = f"conv-empty-unindexed-measurement-{tag}"
+        self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+        rows = self._t1_hook("PreInvocation", cid, tx, 1_000, None, lastUserInput="Q1")
+        rows += self._t1_hook("PostInvocation", cid, tx, 1_500, None)
+        for k, call in enumerate(step_calls, start=1):
+          self._add_planner(tx, k, "", tools=True, **({} if call is None else {"call_index": call}))
+        rows += self._t1_idle_stop(cid, tx, 2_100)
+        want = {1: (500, None)} if len(step_calls) == 1 else {1: (None, None), 2: (None, None)}
+        self.assertEqual(self._planner_lats(rows), want)
+        self.assertEqual(self._calls_left(cid), ([], [], [], {}))
+
+  def test_model_less_step_linked_to_a_hook_call_without_a_model_takes_no_model(self) -> None:
+    """A late step without its own model, linked to a hook call that named no model, takes no model rather than that of the hook that reads it.
+
+    Call 0's hooks name no model, and call 1 runs on gemini-2.5-flash.
+    Call 0's step, without a model, flushes only at call 1's PreInvocation,
+    and call 1's step comes with its model or without one. Call 0's step
+    keeps call 0's latency and takes no model, call 1's step keeps its own
+    latency and model, and the dedup view and Sample Query 3 report each
+    reply with that model.
+    """
+    flash_model = "gemini-2.5-flash"
+    for step2_has_model in (True, False):
+      with self.subTest(step2_has_model=step2_has_model):
+        tag = str(step2_has_model).lower()
+        tx = self.root / f"model_less_hook_call_{tag}.jsonl"
+        cid = f"conv-model-less-hook-call-{tag}"
+        call0 = {"invocationNum": 0, "executionId": "exec-1"}
+        flash = {"invocationNum": 1, "modelName": flash_model, "executionId": "exec-1"}
+        step2: dict[str, object] = {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Bravo"}
+        if step2_has_model:
+          step2["model"] = flash_model
+        self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+        rows = self._fire("PreInvocation", cid, tx, now_ms=1_000, lastUserInput="Q1", **call0)
+        post0 = self._fire("PostInvocation", cid, tx, now_ms=1_300, modelOutput="Alpha", **call0)
+        self._append_step(tx, {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Alpha"})
+        rows += post0 + self._fire("PreInvocation", cid, tx, now_ms=1_400, **flash)
+        post1 = self._fire("PostInvocation", cid, tx, now_ms=1_800, modelOutput="Bravo", **flash)
+        self._append_step(tx, step2)
+        rows += post1 + self._t1_idle_stop(cid, tx, 1_900)
+        lats, models = self._named_lats(rows, post0=post0, post1=post1), self._planner_models(rows)
+        self.assertEqual(
+            {k: (lats.get(k), models.get(k)) for k in (1, 2)},
+            {1: ((300, "post0"), None), 2: ((400, "post1"), flash_model)},
+        )
+        self.assertEqual(self._view_replies(rows), sorted([(None, 300), (flash_model, 400)], key=repr))
+
+  def test_record_of_a_failed_calls_partial_reply_whose_step_never_comes_takes_no_later_step(self) -> None:
+    """The record of a failed call's partial reply whose step never comes takes no later step, and goes when the turn ends.
+
+    Call 0 fails after a partial reply at 411ms, and only its ERROR_MESSAGE
+    comes, without a call index, at call 1's PreInvocation, at its
+    PostInvocation or at Stop, or with call 0's index at call 1's
+    PreInvocation. Call 1 then replies or asks for a tool at 300ms. Call
+    1's step keeps call 1 and its 300ms, and Turn 1's idle Stop drops call
+    0's record and latency: Turn 2's tool step keeps Turn 2's call 0 and
+    its 350ms, call 0 counts once by its hook row, and no note, record,
+    latency or pending call is left.
+    """
+    pro = "gemini-2.5-pro"
+    cases = [(call1, at, False) for call1 in ("text", "tool") for at in ("pre1", "post1", "stop")]
+    cases += [("text", "pre1", True), ("tool", "pre1", True)]
+    for call1, at, indexed in cases:
+      with self.subTest(call1=call1, at=at, indexed=indexed):
+        tag = f"{call1}-{at}-{indexed}".lower()
+        tx = self.root / f"partial_reply_never_comes_{tag}.jsonl"
+        cid = f"conv-partial-reply-never-comes-{tag}"
+        em0 = self._error_step(1, "boom", 0 if indexed else None)
+        text = "Recovered1" if call1 == "text" else ""
+        self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+        rows = self._t1_hook("PreInvocation", cid, tx, 1_000, 0, lastUserInput="Q1")
+        rows += self._t1_hook("PostInvocation", cid, tx, 1_411, 0, error="boom", modelOutput="Partial0")
+        if at == "pre1":
+          self._append_step(tx, em0)
+        rows += self._t1_hook("PreInvocation", cid, tx, 1_500, 1)
+        if at == "post1":
+          self._append_step(tx, em0)
+        post1 = self._t1_hook("PostInvocation", cid, tx, 1_800, 1, **({"modelOutput": text} if text else {}))
+        rows += post1
+        if at == "stop":
+          self._append_step(tx, em0)
+        self._add_planner(tx, 2, text, tools=not text)
+        rows += self._t1_idle_stop(cid, tx, 1_900)
+        rows += self._t2_hook("PreInvocation", cid, tx, 5_000, 0, lastUserInput="Q2")
+        self._add_planner(tx, 3, "", tools=True)
+        rows += self._t2_hook("PostInvocation", cid, tx, 5_350, 0)
+        self._append_step(tx, {"step_index": 4, "type": "USER_INPUT", "status": "DONE", "content": "Q2"})
+        rows += self._t2_idle_stop(cid, tx, 5_400)
+        lats, calls = self._named_lats(rows, post1=post1), self._planner_calls(rows)
+        self.assertEqual(
+            {k: (lats.get(k), calls.get(k)) for k in calls},
+            {2: ((300, "post1" if text else None), (1, False)), 3: ((350, None), (0, False))},
+        )
+        self.assertEqual(self._view_replies(rows), sorted([(pro, 300), (pro, 350), (pro, 411)], key=repr))
+        self.assertEqual(self._calls_left(cid), ([], [], [], {}))
+
+  def test_next_turn_drops_the_alike_note_of_a_turn_whose_stop_was_lost(self) -> None:
+    """The next turn's PreInvocation drops the alike note of a turn whose Stop was lost.
+
+    Calls 0 and 1 of Turn 1 fail with the same error, and the turn's only
+    ERROR_MESSAGE, without a call index, flushes at Turn 2's
+    PreInvocation, as Turn 1's Stop never comes. That message settles call
+    0, and call 1 may have left it just as well, so the PreInvocation drops
+    call 1's note, as such a Stop would. Turn 2's call 0, which fails
+    alike, then takes its own message, which flushes ahead of Turn 2's
+    USER_INPUT at its PostInvocation or at Stop, and no note, latency or
+    pending call is left.
+    """
+    for flush in ("post", "stop"):
+      with self.subTest(flush=flush):
+        tx = self.root / f"alike_note_lost_stop_{flush}.jsonl"
+        cid = f"conv-alike-note-lost-stop-{flush}"
+        turn2_steps = [self._error_step(2, "boom", None), {"step_index": 3, "type": "USER_INPUT", "status": "DONE", "content": "Q2"}]
+        self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+        rows = self._t1_hook("PreInvocation", cid, tx, 1_000, 0, lastUserInput="Q1")
+        rows += self._t1_hook("PostInvocation", cid, tx, 1_300, 0, error="boom")
+        rows += self._t1_hook("PreInvocation", cid, tx, 1_400, 1)
+        rows += self._t1_hook("PostInvocation", cid, tx, 1_700, 1, error="boom")
+        self._append_step(tx, self._error_step(1, "boom", None))
+        rows += self._t2_hook("PreInvocation", cid, tx, 5_000, 0, lastUserInput="Q2")
+        if flush == "post":
+          for s in turn2_steps:
+            self._append_step(tx, s)
+        rows += self._t2_hook("PostInvocation", cid, tx, 5_300, 0, error="boom")
+        if flush == "stop":
+          for s in turn2_steps:
+            self._append_step(tx, s)
+        rows += self._t2_idle_stop(cid, tx, 5_400)
+        errs = [json.loads(str(r["attributes"])).get("step_index") for r in rows if r["event_type"] == "LLM_ERROR"]
+        self.assertEqual(errs, [1, 2])
+        self.assertEqual(self._calls_left(cid), ([], [], [], {}))
+
+  def test_delayed_report_of_an_earlier_attempt_leaves_the_running_retry_its_call(self) -> None:
+    """A delayed report of an earlier attempt of a call leaves that call, with its records and latency, to the retry that runs.
+
+    Call 1 starts at 2000ms, and a retry of it starts at 2500ms with
+    another model or in another execution. Only then, at 2700ms, does the
+    first attempt report: it failed, and its ERROR_MESSAGE, with call 1's
+    index or without one, flushes at the retry's PreInvocation, at that
+    report or after the retry's own report, or it replied with a step of
+    its own. That report adds no reply row and settles no call. The
+    retry's step, a reply or a tool call, keeps call 1 and the retry's
+    500ms, the attempt's reply step stays untimed, and no note, record,
+    latency or pending call is left.
+    """
+    pro = "gemini-2.5-pro"
+    cases = [
+        (kind, shape, indexed)
+        for kind in ("model", "execution")
+        for shape in ("message_at_retry_start", "message_at_report", "message_after_tool_retry")
+        for indexed in (True, False)
+    ]
+    cases += [("model", "reply", False), ("execution", "reply", False)]
+    for kind, shape, indexed in cases:
+      with self.subTest(kind=kind, shape=shape, indexed=indexed):
+        tag = f"{kind}-{shape}-{indexed}".lower().replace("_", "-")
+        tx = self.root / f"delayed_attempt_report_{tag}.jsonl"
+        cid = f"conv-delayed-attempt-report-{tag}"
+        retry_model = "gemini-2.5-flash" if kind == "model" else pro
+        retry = {"invocationNum": 1, "modelName": retry_model, "executionId": "exec-2" if kind == "execution" else "exec-1"}
+        em1 = self._error_step(2, "boom", 1 if indexed else None)
+        tool = shape == "message_after_tool_retry"
+        self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+        rows = self._t1_hook("PreInvocation", cid, tx, 1_000, 0, lastUserInput="Q1")
+        self._add_planner(tx, 1, "Plan")
+        rows += self._t1_hook("PostInvocation", cid, tx, 1_200, 0, modelOutput="Plan")
+        rows += self._t1_hook("PreInvocation", cid, tx, 2_000, 1)
+        if shape == "message_at_retry_start":
+          self._append_step(tx, em1)
+        rows += self._fire("PreInvocation", cid, tx, now_ms=2_500, **retry)
+        if shape == "message_at_report":
+          self._append_step(tx, em1)
+        if shape == "reply":
+          self._add_planner(tx, 2, "Alpha")
+        late = self._t1_hook("PostInvocation", cid, tx, 2_700, 1, **({"modelOutput": "Alpha"} if shape == "reply" else {"error": "boom"}))
+        post2 = self._fire("PostInvocation", cid, tx, now_ms=3_000, **retry, **({} if tool else {"modelOutput": "Bravo"}))
+        rows += late + post2
+        if tool:
+          self._append_step(tx, em1)
+        self._add_planner(tx, 3, "" if tool else "Bravo", tools=tool, model=retry_model)
+        rows += self._t1_idle_stop(cid, tx, 3_100)
+        # The attempts of a call share their hook row's event ID when only
+        # the model changes, so only the retry's report is named.
+        lats, calls = self._named_lats(rows, post2=post2), self._planner_calls(rows)
+        want = {1: ((200, None), (0, False)), 3: ((500, None if tool else "post2"), (1, False))}
+        replies = [(pro, 200), (retry_model, 500)]
+        if shape == "reply":
+          want[2] = ((None, None), (1, False))
+          replies.append((pro, None))
+        self.assertEqual({k: (lats.get(k), calls.get(k)) for k in calls}, want)
+        self.assertEqual(self._hook_calls(late), [])
+        self.assertEqual(self._view_replies(rows), sorted(replies, key=repr))
+        self.assertEqual(self._calls_left(cid), ([], [], [], {}))
+
+  def test_steps_flushed_before_an_earlier_attempts_delayed_report_leave_the_retry_its_call(self) -> None:
+    """Steps of an earlier attempt and of its retry that flush before the attempt's delayed report leave the retry its call.
+
+    Call 1 starts at 2000ms, and a retry of it starts at 2500ms with
+    another model or in another execution; the first attempt reports only
+    at 2700ms. When the attempt's reply step flushes at the retry's
+    PreInvocation, the retry's step, which flushes at Stop, keeps call 1
+    and the retry's 500ms, and the attempt's step stays untimed. When the
+    attempt's ERROR_MESSAGE, with call 1's index or without one, and the
+    retry's step both flush before that report, the retry's step keeps
+    call 1. Each way, and when the attempt's reply and the retry's step
+    flush before that report, or when both attempts fail alike, no note,
+    record, latency or pending call is left.
+    """
+    pro = "gemini-2.5-pro"
+    for kind in ("model", "execution"):
+      for shape, indexed in (
+          ("reply_at_retry_start", False),
+          ("message_and_retry_step", True),
+          ("message_and_retry_step", False),
+          ("reply_and_retry_step", False),
+          ("both_fail", False),
+          ("both_fail_message_at_retry_start", False),
+      ):
+        with self.subTest(kind=kind, shape=shape, indexed=indexed):
+          tag = f"{kind}-{shape}-{indexed}".lower().replace("_", "-")
+          tx = self.root / f"steps_before_delayed_report_{tag}.jsonl"
+          cid = f"conv-steps-before-delayed-report-{tag}"
+          retry_model = "gemini-2.5-flash" if kind == "model" else pro
+          retry = {"invocationNum": 1, "modelName": retry_model, "executionId": "exec-2" if kind == "execution" else "exec-1"}
+          em1 = self._error_step(2, "boom", 1 if indexed else None)
+          replied = shape.startswith("reply")
+          both_fail = shape.startswith("both_fail")
+          self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+          rows = self._t1_hook("PreInvocation", cid, tx, 1_000, 0, lastUserInput="Q1")
+          self._add_planner(tx, 1, "Plan")
+          rows += self._t1_hook("PostInvocation", cid, tx, 1_200, 0, modelOutput="Plan")
+          rows += self._t1_hook("PreInvocation", cid, tx, 2_000, 1)
+          if shape == "reply_at_retry_start":
+            self._add_planner(tx, 2, "Alpha")
+          if shape == "both_fail_message_at_retry_start":
+            self._append_step(tx, em1)
+          rows += self._fire("PreInvocation", cid, tx, now_ms=2_500, **retry)
+          if shape in ("message_and_retry_step", "both_fail"):
+            self._append_step(tx, em1)
+          if shape == "reply_and_retry_step":
+            self._add_planner(tx, 2, "Alpha")
+          if shape in ("message_and_retry_step", "reply_and_retry_step"):
+            self._add_planner(tx, 3, "Bravo", model=retry_model)
+          rows += self._t1_hook("PostInvocation", cid, tx, 2_700, 1, **({"modelOutput": "Alpha"} if replied else {"error": "boom"}))
+          rows += self._fire("PostInvocation", cid, tx, now_ms=3_000, **retry, **({"error": "boom"} if both_fail else {"modelOutput": "Bravo"}))
+          if both_fail:
+            self._append_step(tx, self._error_step(3, "boom", 1 if indexed else None))
+          elif shape == "reply_at_retry_start":
+            self._add_planner(tx, 3, "Bravo", model=retry_model)
+          rows += self._t1_idle_stop(cid, tx, 3_100)
+          lats, calls = self._planner_lats(rows), self._planner_calls(rows)
+          if shape == "reply_at_retry_start":
+            self.assertEqual(
+                {k: (lats.get(k), calls.get(k)) for k in calls},
+                {1: ((200, None), (0, False)), 2: ((None, None), (1, False)), 3: ((500, None), (1, False))},
+            )
+            self.assertEqual(self._view_replies(rows), sorted([(pro, 200), (pro, None), (retry_model, 500)], key=repr))
+          elif shape == "message_and_retry_step":
+            self.assertEqual(calls.get(3), (1, False))
+          elif shape == "reply_and_retry_step":
+            self.assertEqual(len(self._view_replies(rows)), 3)
+          else:
+            errs = [json.loads(str(r["attributes"])).get("step_index") for r in rows if r["event_type"] == "LLM_ERROR"]
+            self.assertEqual(errs, [2, 3])
+          self.assertEqual(self._calls_left(cid), ([], [], [], {}))
+
+  def test_failed_later_call_in_another_execution_is_settled_by_its_message(self) -> None:
+    """A later call that runs in another execution and fails is settled by its ERROR_MESSAGE.
+
+    Call 0 runs in exec-1, and call 1 runs in exec-2 from 2000ms and fails
+    at 2400ms without a reply. Its ERROR_MESSAGE, with call 1's index or
+    without one, flushes at its PostInvocation or at Stop. That message is
+    call 1's step, and no note, latency or pending call is left.
+    """
+    for flush, indexed in (("post", True), ("post", False), ("stop", True), ("stop", False)):
+      with self.subTest(flush=flush, indexed=indexed):
+        tag = f"{flush}-{indexed}".lower()
+        tx = self.root / f"failed_call_other_execution_{tag}.jsonl"
+        cid = f"conv-failed-call-other-execution-{tag}"
+        ex2 = {"invocationNum": 1, "modelName": "gemini-2.5-pro", "executionId": "exec-2"}
+        em1 = self._error_step(2, "boom", 1 if indexed else None)
+        self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+        rows = self._t1_hook("PreInvocation", cid, tx, 1_000, 0, lastUserInput="Q1")
+        self._add_planner(tx, 1, "Plan")
+        rows += self._t1_hook("PostInvocation", cid, tx, 1_200, 0, modelOutput="Plan")
+        rows += self._fire("PreInvocation", cid, tx, now_ms=2_000, **ex2)
+        if flush == "post":
+          self._append_step(tx, em1)
+        rows += self._fire("PostInvocation", cid, tx, now_ms=2_400, error="boom", **ex2)
+        if flush == "stop":
+          self._append_step(tx, em1)
+        rows += self._t1_idle_stop(cid, tx, 2_500)
+        errs = [json.loads(str(r["attributes"])).get("step_index") for r in rows if r["event_type"] == "LLM_ERROR"]
+        self.assertEqual(errs, [2])
+        self.assertEqual(self._calls_left(cid), ([], [], [], {}))
+
+  def test_attempt_note_and_partial_reply_record_marks_persist_only_as_true(self) -> None:
+    """The marks on an earlier attempt's note and on a partial reply's record round-trip through the state file and the replay checkpoint only when True."""
+    cid = "conv-attempt-and-reply-marks"
+    # A size signature, which a checkpoint of either privacy mode keeps.
+    sig = "bytes:7:0"
+    inv = f"{cid}:inv-1"
+    marks = (True, 1, "yes", False, None)
+    for key, mark, extra, sanitizer in (
+        ("llm_call_errors", "a", {}, state._sanitize_llm_call_errors),
+        ("llm_fallback_latencies", "r", {"lat": 300}, state._sanitize_llm_fallback_latencies),
+    ):
+      with self.subTest(key=key):
+        raw = [{"i": inv, "c": c, "f": sig, **extra, **({} if m is None else {mark: m})} for c, m in enumerate(marks)]
+        want = [{"i": inv, "c": c, "f": sig, **extra, **({mark: True} if m is True else {})} for c, m in enumerate(marks)]
+        self.assertEqual(sanitizer(raw), want)
+        default = state._default_state(cid)
+        written = self.root / f"{key}_mark_written.json"
+        state._write_state_atomic(written, {**default, key: [dict(n) for n in raw]})
+        self.assertEqual(json.loads(written.read_text(encoding="utf-8"))[key], want)
+        loaded = self.root / f"{key}_mark_loaded.json"
+        loaded.write_text(json.dumps({**default, key: raw}), encoding="utf-8")
+        self.assertEqual(state._read_state_file(loaded, cid)[key], want)
+        ckpt = state._build_replay_checkpoint({**default, key: [dict(n) for n in raw], "transcript_offset": 10})
+        assert ckpt is not None
+        self.assertEqual(ckpt[key], [{"inv_n": 1, **{k: v for k, v in n.items() if k != "i"}} for n in want])
+        ckpt[key] = [{"inv_n": 1, **{k: v for k, v in n.items() if k != "i"}} for n in raw]
+        replay = self.root / f"{key}_mark_replay.json"
+        replay.write_text(json.dumps(ckpt) + "\n", encoding="utf-8")
+        self.assertEqual(state._read_replay_file(replay, cid)[key], want)
 
 
 if __name__ == "__main__":
