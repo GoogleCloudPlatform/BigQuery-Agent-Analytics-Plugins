@@ -33,6 +33,7 @@ import dataclasses
 import errno
 import importlib
 import json
+import math
 import os
 import re
 import secrets
@@ -732,12 +733,30 @@ def _assert_json_max_depth(
                     stack.append((item, next_depth))
 
 
+def _reject_json_constant(name: str) -> Any:
+    """Refuses NaN, Infinity, and -Infinity, which are not JSON values."""
+    raise ValueError(f"{name} is not a JSON value")
+
+
+def _finite_json_float(text: str) -> float:
+    """Parses a JSON number, refusing one too large for a float (1e999)."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"the number {text} is out of range")
+    return value
+
+
 def _parse_existing_config_bytes(raw: bytes, path: Path) -> dict[str, Any]:
     if not raw.strip():
         return {"version": 1, "defaults": {}, "projects": {}}
     try:
         text = raw.removeprefix(b"\xef\xbb\xbf").decode("utf-8")
-        parsed = json.loads(text)
+        # Refuses what other JSON readers reject, as a save would write it.
+        parsed = json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            parse_float=_finite_json_float,
+        )
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise ValueError(
             f"Existing config {path} contains invalid JSON: {_redact(str(exc), max_chars=200)}"
@@ -831,11 +850,18 @@ def _serialize_config_payload(data: Mapping[str, Any], path: Path) -> bytes:
     reorders the file. Which project rule applies never depends on key order:
     ``config._match_project_rule`` ranks equally specific rules by what they
     resolve to and then by spelling. The same cap applies when reading, so a
-    write must never produce a file that the next read would refuse.
+    write must never produce a file that the next read would refuse; nor one
+    holding a number JSON cannot represent (NaN or an infinity).
     """
-    payload = (
-        json.dumps(data, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
-    ).encode("utf-8")
+    try:
+        text = json.dumps(
+            data, indent=2, sort_keys=False, ensure_ascii=False, allow_nan=False
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"Refusing to write config file {path}: {exc}. Nothing was changed."
+        ) from exc
+    payload = (text + "\n").encode("utf-8")
     if len(payload) > _MAX_CONFIG_BYTES:
         raise ValueError(
             f"Refusing to write config larger than 1 MiB ({len(payload)} bytes): {path}"

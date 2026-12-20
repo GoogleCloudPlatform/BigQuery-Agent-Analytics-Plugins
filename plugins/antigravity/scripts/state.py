@@ -75,6 +75,7 @@ _MAX_OUTBOX_BYTES = 16 * 1024 * 1024
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 _CONV_STATE_FILE_RE = re.compile(r"^conv-([0-9a-f]{24})\.(json|lock)$")
 _REPLAY_STATE_FILE_RE = re.compile(r"^replay-([0-9a-f]{24})\.json$")
+_HELD_FILE_RE = re.compile(r"^held-([0-9a-f]{24})\.json$")
 _OUTBOX_PENDING_FILE_RE = re.compile(
     r"^outbox-([0-9a-f]{24})-([0-9]+-[0-9a-f]{8})\.json$"
 )
@@ -1563,6 +1564,8 @@ def _read_replay_file(
     merged["privacy_mode"] = replay_pm
   if parsed.get("dry_run") is True:
     merged["dry_run"] = True
+  if parsed.get("held_steps") is True:
+    merged["held_steps"] = True
   replay_ws_hash = parsed.get("workspace_root_hash")
   if _is_hex_hash(replay_ws_hash):
     merged["workspace_root_hash"] = str(replay_ws_hash)
@@ -1762,6 +1765,8 @@ def _read_state_file(
   )
   merged["privacy_mode"] = _sanitize_privacy_mode(merged.get("privacy_mode")) or ""
   merged["dry_run"] = bool(merged.get("dry_run") is True)
+  if merged.get("held_steps") is not True:
+    merged.pop("held_steps", None)
   raw_ws_root = merged.get("workspace_root")
   merged["workspace_root"] = (
       raw_ws_root[:1024]
@@ -2333,6 +2338,24 @@ def conversation_state_exists(
   Unlike the helpers that read or write state, this never creates or repairs
   the state directory, so asking leaves nothing on disk.
   """
+  path = _existing_state_path(state_dir, "conv", conversation_id, env=env)
+  try:
+    return path is not None and stat.S_ISREG(os.lstat(path).st_mode)
+  except (OSError, ValueError):
+    return False
+
+
+def _existing_state_path(
+    state_dir: str | os.PathLike[str],
+    kind: str,
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+  """Returns ``<kind>-<digest>.json`` in ``state_dir``, creating nothing.
+
+  None when the directory keeps a `~` whose home directory cannot be found.
+  """
   try:
     directory = (
         state_dir
@@ -2340,12 +2363,84 @@ def conversation_state_exists(
         else _expand_home_path(os.fspath(state_dir), env=env)
     )
     if _has_unexpanded_tilde(directory):
-      return False
+      return None
     digest = _conv_digest(conversation_id or "default")
-    info = os.lstat(directory / f"conv-{digest}.json")
   except (OSError, RuntimeError, ValueError):
+    return None
+  return directory / f"{kind}-{digest}.json"
+
+
+def replay_checkpoint_exists(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+  """Returns True when ``replay-<digest>.json`` is a regular file of a JSON object.
+
+  Like conversation_state_exists, this creates and repairs nothing.
+  """
+  path = _existing_state_path(state_dir, "replay", conversation_id, env=env)
+  try:
+    return (
+        path is not None
+        and stat.S_ISREG(os.lstat(path).st_mode)
+        and _read_json_nofollow(path) is not None
+    )
+  except Exception:
     return False
-  return stat.S_ISREG(info.st_mode)
+
+
+def mark_transcript_held(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> None:
+  """Records that a conversation with no state ran steps no policy allowed.
+
+  An event that sends nothing because a policy it needs cannot be read leaves
+  its steps in the transcript, and a conversation with no state would read
+  the transcript from its start once the policy can be read again. With this
+  marker the next event skips what the transcript holds by then instead (see
+  held_marker_exists). Rewriting the marker keeps it fresh for the sweep.
+  Best effort: nothing is raised.
+  """
+  try:
+    directory = ensure_private_dir(state_dir, env=env)
+    digest = _conv_digest(conversation_id or "default")
+    _write_json_atomic(directory / f"held-{digest}.json", {"version": 1})
+  except (OSError, RuntimeError, ValueError):
+    pass
+
+
+def held_marker_exists(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+  """Returns True when ``held-<digest>.json`` is a regular file; creates nothing."""
+  path = _existing_state_path(state_dir, "held", conversation_id, env=env)
+  try:
+    return path is not None and stat.S_ISREG(os.lstat(path).st_mode)
+  except (OSError, ValueError):
+    return False
+
+
+def unlink_held_marker(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> None:
+  """Removes ``held-<digest>.json`` when it is a regular file; best effort."""
+  path = _existing_state_path(state_dir, "held", conversation_id, env=env)
+  try:
+    if path is not None and stat.S_ISREG(os.lstat(path).st_mode):
+      os.unlink(path)
+  except (OSError, ValueError):
+    pass
 
 
 def unlink_replay_if_present(
@@ -4094,8 +4189,15 @@ def _resolve_state_current_policy(
     *,
     env: Mapping[str, str] | None = None,
     config_path: str | None = None,
+    refused_out: set[str] | None = None,
 ) -> tuple[str | None, bool]:
-  """Re-resolves current disk privacy_mode & dry_run for a paused conversation."""
+  """Re-resolves current disk privacy_mode & dry_run for a paused conversation.
+
+  With ``refused_out``, a workspace whose own config cannot be read adds the
+  hash of its path there and counts only with what the layers that could be
+  read set, so the caller can have its policy checked again later. Without
+  it, such a workspace counts as metadata_only and dry-run.
+  """
   owner_root = raw_state.get("workspace_root")
   child_root = raw_state.get("effective_workspace_root")
   saved_cfg = raw_state.get("config_path")
@@ -4257,13 +4359,30 @@ def _resolve_state_current_policy(
     except Exception:
       live_pm = "metadata_only"
       continue
+    refused = bool(getattr(rcfg, "refused", False))
+    if refused and ws_arg is not None and refused_out is not None:
+      # What a config that cannot be read fails closed to is no policy: kept,
+      # it would hold after the file is fixed.
+      refused_out.add(path_hash(ws_arg[0]))
+      readable_pm = getattr(rcfg, "readable_privacy_mode", "metadata_only")
+      if readable_pm == "metadata_only":
+        live_pm = "metadata_only"
+      elif live_pm is None:
+        live_pm = _sanitize_privacy_mode(readable_pm)
+      if getattr(rcfg, "readable_dry_run", True):
+        live_dry_run = True
+      continue
     if rcfg.privacy_mode == "metadata_only" or not rcfg.enabled:
       live_pm = "metadata_only"
     elif live_pm is None and ws_arg is not None:
       live_pm = _sanitize_privacy_mode(rcfg.privacy_mode)
     # A dry_run that only a global config it cannot read forced is not kept:
     # that file may set none once it can be read again.
-    if getattr(rcfg, "readable_dry_run", rcfg.dry_run):
+    if (
+        rcfg.dry_run
+        if refused
+        else getattr(rcfg, "readable_dry_run", rcfg.dry_run)
+    ):
       live_dry_run = True
   if not roots:
     # Legacy owner-less state has no verifiable owner workspace on disk; fail
@@ -4395,9 +4514,27 @@ def _build_replay_checkpoint(
   sweeper_owner_hash = (
       str(owner_workspace_hash) if _is_hex_hash(owner_workspace_hash) else ""
   )
+  refused_hashes: set[str] = set()
   live_pm, live_dry_run = _resolve_state_current_policy(
-      raw_state, env=env, config_path=config_path
+      raw_state, env=env, config_path=config_path, refused_out=refused_hashes
   )
+  # A workspace whose own config cannot be read now is listed as a child whose
+  # policy waits to be checked again, as a blocked event lists it, instead of
+  # what that config fails closed to being kept. With no room left to list it,
+  # the conversation fails closed.
+  listed_hashes = {
+      e["h"] for e in _sanitize_child_roots(raw_state.get("child_workspace_roots"))
+  }
+  add_eff_root = bool(
+      saved_eff_hash
+      and saved_eff_hash in refused_hashes
+      and saved_eff_hash != saved_owner_hash
+      and saved_eff_hash not in listed_hashes
+  )
+  if add_eff_root and len(listed_hashes) >= _MAX_CHILD_ROOTS:
+    add_eff_root = False
+    live_pm = "metadata_only"
+    live_dry_run = True
   if owner_privacy_mode == "metadata_only":
     effective_privacy_mode: str | None = "metadata_only"
   elif live_pm == "metadata_only":
@@ -4418,10 +4555,19 @@ def _build_replay_checkpoint(
   else:
     effective_privacy_mode = sweeper_pm
   effective_dry_run = bool(raw_state.get("dry_run") is True) or live_dry_run
+  held_steps = raw_state.get("held_steps") is True
   child_roots = _sanitize_child_roots(
       raw_state.get("child_workspace_roots"),
       privacy_mode=effective_privacy_mode,
   )
+  if add_eff_root:
+    child_roots = _sanitize_child_roots(
+        [*child_roots, {"h": saved_eff_hash, "r": raw_eff_root, "b": True}],
+        privacy_mode=effective_privacy_mode,
+    )
+  for entry in child_roots:
+    if entry["h"] in refused_hashes:
+      entry["b"] = True
   raw_ver = raw_state.get("version")
   is_legacy_src = (
       not isinstance(raw_ver, int)
@@ -4628,6 +4774,7 @@ def _build_replay_checkpoint(
       and not completed_spans
       and not tool_meta
       and not child_roots
+      and not held_steps
   ):
     return None
   ckpt: dict[str, Any] = {
@@ -4696,6 +4843,8 @@ def _build_replay_checkpoint(
     ckpt["privacy_mode"] = ckpt_pm
   if effective_dry_run:
     ckpt["dry_run"] = True
+  if held_steps:
+    ckpt["held_steps"] = True
   if saved_owner_hash:
     ckpt["workspace_root_hash"] = saved_owner_hash
   if saved_eff_hash:
@@ -4793,8 +4942,9 @@ def cleanup_stale_states(
     replay_cutoff = now - max(ttl_s, replay_ttl_s)
     groups: dict[str, dict[str, tuple[Path, os.stat_result]]] = {}
     replay_files: list[tuple[str, Path, os.stat_result]] = []
+    held_files: list[tuple[str, Path, os.stat_result]] = []
     for entry in os.listdir(directory):
-      rm = _REPLAY_STATE_FILE_RE.match(entry)
+      rm = _REPLAY_STATE_FILE_RE.match(entry) or _HELD_FILE_RE.match(entry)
       if rm is not None:
         full = directory / entry
         try:
@@ -4802,7 +4952,8 @@ def cleanup_stale_states(
         except OSError:
           continue
         if stat.S_ISREG(st.st_mode):
-          replay_files.append((rm.group(1), full, st))
+          found = replay_files if entry.startswith("replay-") else held_files
+          found.append((rm.group(1), full, st))
         continue
       cm = _CONV_STATE_FILE_RE.match(entry)
       if cm is None:
@@ -4970,6 +5121,26 @@ def cleanup_stale_states(
         cur_st = os.lstat(rpath)
         if stat.S_ISREG(cur_st.st_mode) and cur_st.st_mtime < replay_cutoff:
           os.unlink(rpath)
+          removed += 1
+      except OSError:
+        continue
+
+    # A held marker (see mark_transcript_held) of a conversation that has had
+    # no state for as long as a replay checkpoint is kept is not needed.
+    for digest, hpath, hst in held_files:
+      if hst.st_mtime >= replay_cutoff or any(
+          os.path.lexists(directory / name)
+          for name in (
+              f"conv-{digest}.json",
+              f"conv-{digest}.lock",
+              f"replay-{digest}.json",
+          )
+      ):
+        continue
+      try:
+        cur_st = os.lstat(hpath)
+        if stat.S_ISREG(cur_st.st_mode) and cur_st.st_mtime < replay_cutoff:
+          os.unlink(hpath)
           removed += 1
       except OSError:
         continue

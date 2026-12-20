@@ -134,8 +134,10 @@ class ResolvedConfig:
   # True when a workspace-local config turned tracing off (enabled: false).
   workspace_opt_out: bool = False
   # privacy_mode and dry_run as the layers that could be read set them, before
-  # a global config that cannot be read forced metadata_only and dry-run;
-  # otherwise the same as privacy_mode and dry_run.
+  # a config that cannot be read forced metadata_only and dry-run; otherwise
+  # the same as privacy_mode and dry_run. When a workspace-local config cannot
+  # be read and the layers before it left tracing off, privacy_mode here is
+  # metadata_only, as an opt-out is kept.
   readable_privacy_mode: Literal["full", "metadata_only"] = "full"
   readable_dry_run: bool = False
 
@@ -1079,11 +1081,20 @@ def _encode_config_file(data: Mapping[str, Any], path: Path) -> bytes:
   """Serializes a config file, refusing output that readers would not load.
 
   A file over _MAX_CONFIG_FILE_BYTES is not read, so saving one would drop
-  every setting in it, opt-outs included. Text stays UTF-8; a lone surrogate,
-  which UTF-8 cannot encode (an undecodable path byte as the OS hands it
-  over), is written as its JSON escape and reads back unchanged.
+  every setting in it, opt-outs included. A number JSON cannot represent (NaN
+  or an infinity) is refused as well: other JSON readers reject the file. Text
+  stays UTF-8; a lone surrogate, which UTF-8 cannot encode (an undecodable
+  path byte as the OS hands it over), is written as its JSON escape and reads
+  back unchanged.
   """
-  text = json.dumps(dict(data), indent=2, sort_keys=False, ensure_ascii=False)
+  try:
+    text = json.dumps(
+        dict(data), indent=2, sort_keys=False, ensure_ascii=False, allow_nan=False
+    )
+  except ValueError as exc:
+    raise ValueError(
+        f"Refusing to write config file {path}: {exc}. Nothing was changed."
+    ) from exc
   payload = (text + "\n").encode("utf-8", "backslashreplace")
   if len(payload) > _MAX_CONFIG_FILE_BYTES:
     raise ValueError(
@@ -1124,9 +1135,10 @@ def save_global_config(
 
   Raises, before anything is created, RuntimeError when the path keeps a `~`
   whose home directory cannot be found and ValueError when the file would be
-  larger than readers accept. Raises OSError, leaving the file as it was, when
-  the path has become a symlink, junction, or other non-regular file by the
-  time the new file would be renamed over it.
+  larger than readers accept or hold a number JSON cannot represent. Raises
+  OSError, leaving the file as it was, when the path has become a symlink,
+  junction, or other non-regular file by the time the new file would be
+  renamed over it.
   """
   env_map = _get_env_map(env)
   path = (
@@ -2021,6 +2033,7 @@ def resolve_config(
       cfg.enabled = True
 
   # Layer 2: Workspace-local config (first existing file in strict order).
+  readable: tuple[str, bool] | None = None
   if ws_unresolved:
     # Fail closed: the workspace policy cannot be found, so it may be an opt-out.
     cfg.enabled = False
@@ -2045,6 +2058,14 @@ def resolve_config(
     else:
       # Fail closed when an existing workspace policy cannot be read safely
       # so an opted-out or restricted workspace never reverts to full capture.
+      # What the layers before it set is kept for the hooks (see
+      # readable_dry_run), with tracing they left off kept as metadata_only.
+      readable = (
+          "metadata_only"
+          if not cfg.enabled and not cfg.global_refused
+          else cfg.privacy_mode,
+          cfg.dry_run,
+      )
       cfg.enabled = False
       cfg.privacy_mode = "metadata_only"
       cfg.dry_run = True
@@ -2058,8 +2079,9 @@ def resolve_config(
   # A global config that cannot be read may opt this workspace out or limit
   # it, so tracing stays off, metadata_only and dry-run, until it can be read.
   # What the readable layers set is kept for the hooks (see readable_dry_run).
-  cfg.readable_privacy_mode = cfg.privacy_mode
-  cfg.readable_dry_run = cfg.dry_run
+  if readable is None:
+    readable = (cfg.privacy_mode, cfg.dry_run)
+  cfg.readable_privacy_mode, cfg.readable_dry_run = readable
   if cfg.global_refused:
     cfg.enabled = False
     cfg.privacy_mode = "metadata_only"

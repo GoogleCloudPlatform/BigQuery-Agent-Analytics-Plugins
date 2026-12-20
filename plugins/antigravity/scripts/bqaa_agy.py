@@ -639,6 +639,26 @@ def _load_global_config(config_path: Path) -> dict[str, Any]:
     return parsed
 
 
+def _reject_json_constant(name: str) -> Any:
+    """Refuses NaN, Infinity, and -Infinity, which are not JSON values."""
+    raise ValueError(f"{name} is not a JSON value")
+
+
+def _finite_json_float(text: str) -> float:
+    """Parses a JSON number, refusing one too large for a float (1e999)."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"the number {text} is out of range")
+    return value
+
+
+def _loads_strict_json(text: str) -> Any:
+    """`json.loads` that refuses with ValueError what other JSON readers reject."""
+    return json.loads(
+        text, parse_constant=_reject_json_constant, parse_float=_finite_json_float
+    )
+
+
 def _load_global_config_for_update(
     config_path: Path, section: str, *, hint: str = ""
 ) -> dict[str, Any]:
@@ -649,8 +669,9 @@ def _load_global_config_for_update(
     saving over a symlink would replace the link with a regular file. So this
     reader fails closed: only a missing file starts a new config, and a file
     that is a symlink or junction, not a regular file, unreadable, larger than
-    1 MiB, not strict UTF-8 (a byte order mark included), empty, not valid JSON,
-    nested too deeply, or not a JSON object is refused with ValueError, as is a
+    1 MiB, not strict UTF-8 (a byte order mark included), empty, not valid JSON
+    (NaN, an infinity, or a number too large for a float included), nested too
+    deeply, or not a JSON object is refused with ValueError, as is a
     ``section`` (``defaults`` or ``projects``, the one the command changes) that
     is not a JSON object. A null ``section`` counts as missing, and other
     top-level values are kept as they are. ``hint`` is added to the refusal.
@@ -716,7 +737,7 @@ def _load_global_config_for_update(
     if not text.strip():
         raise refuse("it is empty")
     try:
-        parsed = json.loads(text)
+        parsed = _loads_strict_json(text)
     except (ValueError, RecursionError) as exc:
         raise refuse(f"it is not valid JSON ({exc})") from exc
     if _exceeds_json_depth(parsed, _MAX_EXPLICIT_CONFIG_DEPTH):
@@ -736,13 +757,21 @@ def _encode_config_file(path: Path, data: Mapping[str, Any]) -> bytes:
 
     A config file over _MAX_CONFIG_FILE_BYTES is not read (the global one is
     ignored and a workspace-local one fails closed), so saving one would drop
-    every setting in it, opt-outs included. Text stays UTF-8; a lone surrogate,
-    which UTF-8 cannot encode (an undecodable path byte as the OS hands it
-    over), is written as its JSON escape and reads back unchanged.
+    every setting in it, opt-outs included. A number JSON cannot represent (NaN
+    or an infinity) is refused as well: other JSON readers reject the file.
+    Text stays UTF-8; a lone surrogate, which UTF-8 cannot encode (an
+    undecodable path byte as the OS hands it over), is written as its JSON
+    escape and reads back unchanged.
     """
-    payload = (
-        json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-    ).encode("utf-8", "backslashreplace")
+    try:
+        text = json.dumps(
+            data, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"Refusing to write config file {path}: {exc}. Nothing was changed."
+        ) from exc
+    payload = (text + "\n").encode("utf-8", "backslashreplace")
     if len(payload) > _MAX_CONFIG_FILE_BYTES:
         raise ValueError(
             f"Refusing to write config file {path}: it would be {len(payload)} bytes, "
@@ -1087,7 +1116,7 @@ def _read_workspace_local_config(workspace: Path, rel_path: Path) -> dict[str, A
         return {}
     target = workspace / rel_path
     try:
-        loaded = json.loads(raw.decode("utf-8"))
+        loaded = _loads_strict_json(raw.decode("utf-8"))
     except (ValueError, RecursionError) as exc:
         raise ValueError(
             f"Refusing to overwrite malformed workspace-local config {target}: {exc}"
@@ -5385,6 +5414,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 resolved_cfg = _resolve_config(workspace, config_path=cfg_path)
             except (ValueError, OSError):
                 raise ValueError(_ambiguous_plugin_data_error(args.command, info["candidates"]))
+            # Listed with the error below, as a command lists them (a config
+            # file that cannot be read, say).
+            args._config_warnings = _config_warnings(resolved_cfg)
             if not _spool_root_is_explicit(resolved_cfg):
                 raise ValueError(_ambiguous_plugin_data_error(args.command, info["candidates"]))
         args._resolved_cfg = resolved_cfg

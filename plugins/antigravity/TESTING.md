@@ -81,8 +81,10 @@ python3 -B plugins/antigravity/scripts/bqaa_agy.py import \
 `--dry-run`, `import` needs a workspace whose tracing is on (`status` reports
 `"enabled": true`), also under `BQAA_DRY_RUN=true`: it then writes the rows to
 the local dry-run spool and reports `"dry_run": true`. For a workspace that is
-not enabled, opted out, or has a workspace-local config that cannot be read, it
-exits `1` and enqueues nothing.
+not enabled, opted out, or has a workspace-local config that cannot be read,
+for any workspace while the user-global config cannot be read (even with
+`BQAA_TRACE_ENABLED=true`), and under the `BQAA_TRACE_ENABLED=false` kill
+switch, it exits `1` and enqueues nothing.
 
 ## 5. Testing Scrubbed Hook Payloads (IDE / CLI Parity)
 

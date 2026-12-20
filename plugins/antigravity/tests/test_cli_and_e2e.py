@@ -2868,6 +2868,98 @@ class CliAndE2ETests(unittest.TestCase):
                 self.assertIsInstance(saved[section], dict)
 
     @unittest.skipUnless(os.name == "posix", "needs FIFOs, O_NOFOLLOW, and inode numbers")
+    def test_config_edits_refuse_numbers_json_cannot_represent(self) -> None:
+        """Config edits refuse NaN, an infinity, or a number too large for a float.
+
+        Other JSON readers reject a file that holds one, so enable and disable leave
+        such a global or workspace-local config as it was, and neither config writer
+        saves one.
+        """
+        import bqaa_agy  # noqa: PLC0415
+        import config  # noqa: PLC0415
+
+        ws = str(self.workspace)
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        global_commands: dict[str, list[str]] = {
+            "enable_project": [
+                "enable", "--workspace", ws, "--gcp-project", "demo-gcp", "--dataset", "ds"
+            ],
+            "enable_global": ["enable", "--global", "--gcp-project", "demo-gcp"],
+            "disable_project": ["disable", "--workspace", ws],
+            "disable_global": ["disable", "--global"],
+        }
+        local_commands: dict[str, list[str]] = {
+            "enable_local": ["enable", "--local", "--dry-run"],
+            "disable_local": ["disable", "--local"],
+        }
+        unused_config = self.root / "unused" / "bqaa.json"
+        # (the number as the file spells it, the reason the refusal gives)
+        literals = (
+            ("NaN", "NaN is not a JSON value"),
+            ("Infinity", "Infinity is not a JSON value"),
+            ("-Infinity", "-Infinity is not a JSON value"),
+            ("1e999", "the number 1e999 is out of range"),
+            ("-1e999", "the number -1e999 is out of range"),
+        )
+        for literal, reason in literals:
+            content = (
+                '{"projects": {"/elsewhere": {"enabled": false, "http_timeout_s": %s}}}'
+                % literal
+            ).encode("utf-8")
+            for name, argv in global_commands.items():
+                with self.subTest(literal=literal, command=name):
+                    self.config_path.write_bytes(content)
+                    rc, out, err = self._main_in_process(
+                        [*argv, "--config", str(self.config_path), "--json"]
+                    )
+                    self.assertEqual(rc, 1, out + err)
+                    message = json.loads(out)["error"]
+                    self.assertIn("Refusing to update global config", message)
+                    self.assertIn(f": it is not valid JSON ({reason})", message)
+                    self.assertIn("Nothing was changed", message)
+                    self.assertEqual(self.config_path.read_bytes(), content)
+            for name, argv in local_commands.items():
+                with self.subTest(literal=literal, command=name):
+                    local_ws = self.root / "local" / f"{name}-{literal}"
+                    (local_ws / ".agents").mkdir(parents=True)
+                    target = local_ws / ".agents" / "bqaa.json"
+                    local_content = ('{"dry_run": %s}' % literal).encode("utf-8")
+                    target.write_bytes(local_content)
+                    rc, out, err = self._main_in_process([
+                        *argv,
+                        "--workspace",
+                        str(local_ws),
+                        "--config",
+                        str(unused_config),
+                        "--json",
+                    ])
+                    self.assertEqual(rc, 1, out + err)
+                    message = json.loads(out)["error"]
+                    self.assertIn(
+                        f"Refusing to overwrite malformed workspace-local config {target}: "
+                        f"{reason}",
+                        message,
+                    )
+                    self.assertEqual(target.read_bytes(), local_content)
+                    self.assertEqual(os.listdir(target.parent), ["bqaa.json"])
+        self.assertFalse(unused_config.parent.exists())
+        # Neither writer saves such a number, and a refused save creates nothing.
+        for value in (float("nan"), float("inf"), float("-inf")):
+            doc = {"version": 1, "defaults": {"http_timeout_s": value}, "projects": {}}
+            writers = (
+                ("config", lambda path, d=doc: config.save_global_config(d, path)),
+                ("standalone", lambda path, d=doc: bqaa_agy._write_json_atomic(path, d)),
+            )
+            for label, save in writers:
+                with self.subTest(value=repr(value), writer=label):
+                    path = self.root / "writers" / label / "bqaa.json"
+                    with self.assertRaises(ValueError) as ctx:
+                        save(path)
+                    message = str(ctx.exception)
+                    self.assertIn(f"Refusing to write config file {path}: ", message)
+                    self.assertIn("Nothing was changed.", message)
+                    self.assertFalse(path.parent.exists())
+
     def test_global_config_update_reader_rechecks_the_file_it_opened(self) -> None:
         """The opened file is checked again, since the path can change after its checks.
 

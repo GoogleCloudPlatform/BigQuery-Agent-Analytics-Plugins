@@ -615,6 +615,74 @@ def _matches_consumed_transcript_step_in_memory(
   return matched
 
 
+def _skip_unverified_transcript_prefix(
+    state: dict[str, Any],
+    transcript_path: str,
+    *,
+    state_mod: Any,
+    skip_digest: bool,
+) -> bool:
+  """Moves the transcript cursor past every complete line the file holds now.
+
+  For a conversation with no state that was held while a policy it needed
+  could not be read (see state.mark_transcript_held): its steps may have run
+  under limits nothing kept, so none of them is read. A last line still being
+  written is read once complete. Returns False, leaving ``state`` as it was,
+  when the transcript is not a regular file that can be read, or holds data
+  but no complete line yet.
+  """
+  flags = (
+      os.O_RDONLY
+      | getattr(os, "O_BINARY", 0)
+      | getattr(os, "O_NOFOLLOW", 0)
+      | getattr(os, "O_CLOEXEC", 0)
+      | getattr(os, "O_NONBLOCK", 0)
+  )
+  try:
+    fd = os.open(transcript_path, flags)
+  except (OSError, ValueError):
+    return False
+  try:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+      return False
+    inode = int(info.st_ino)
+    size = int(info.st_size)
+    end = 0
+    pos = size
+    while pos > 0:
+      start = max(0, pos - _PREFIX_DIGEST_CHUNK_SIZE)
+      os.lseek(fd, start, os.SEEK_SET)
+      chunk = _read_exact_fd(fd, pos - start)
+      if chunk is None:
+        return False
+      newline = chunk.rfind(b"\n")
+      if newline >= 0:
+        end = start + newline + 1
+        break
+      pos = start
+    if size > 0 and end == 0:
+      return False
+    digest = (
+        "" if skip_digest or end == 0 else _transcript_prefix_digest_fd(fd, end)
+    )
+    if end > 0 and not skip_digest and not digest:
+      return False
+  except OSError:
+    return False
+  finally:
+    try:
+      os.close(fd)
+    except OSError:
+      pass
+  state["transcript_path"] = transcript_path
+  state["transcript_path_hash"] = state_mod.path_hash(transcript_path)
+  state["transcript_offset"] = end
+  state["transcript_inode"] = inode
+  state["transcript_prefix_digest"] = digest
+  return True
+
+
 def _tail_transcript_into_state(
     state: dict[str, Any],
     transcript_path: str,
@@ -2626,6 +2694,32 @@ def _policy_unreadable(rc: Any) -> bool:
   )
 
 
+def _readable_limits_of(rc: Any) -> set[str]:
+  """The limits the layers of a policy that could be read set.
+
+  What a config that cannot be read forces (metadata_only and dry-run) is no
+  limit: kept, it would hold after the file is fixed. What the layers before
+  it set still counts (see config.ResolvedConfig.readable_dry_run). A policy
+  whose workspace cannot be found sets none. "opted_out" stands for tracing
+  that a policy that could be read turned off.
+  """
+  chain = rc.source_chain or ()
+  if "workspace:unresolved:disabled" in chain:
+    return set()
+  privacy_mode, dry_run = rc.privacy_mode, rc.dry_run
+  if getattr(rc, "refused", False) or getattr(rc, "global_refused", False):
+    privacy_mode = getattr(rc, "readable_privacy_mode", privacy_mode)
+    dry_run = getattr(rc, "readable_dry_run", dry_run)
+  limits: set[str] = set()
+  if privacy_mode == "metadata_only":
+    limits.add("metadata_only")
+  if dry_run:
+    limits.add("dry_run")
+  if not rc.enabled and not _policy_unreadable(rc):
+    limits.add("opted_out")
+  return limits
+
+
 def _child_dir_hashes(
     owner: str, child: str, hash_fn: Callable[[str], str], max_depth: int
 ) -> list[str]:
@@ -2765,23 +2859,41 @@ def handle_hook(
   # sends nothing, but a later one (Stop in the owner, say) sends the steps it
   # left, so the conversation still records where they ran (see below). That
   # holds as well when the global config cannot be read, as it may hold a
-  # project rule that opts the child out. A conversation that was never traced
-  # gets no file, and the kill switch stops everything.
+  # project rule that opts the child out. A conversation counts as traced
+  # while its state, or the replay checkpoint a sweep left of it, is kept.
+  # One with neither gets no state, as its policy may never let it be traced;
+  # when a policy it needs cannot be read, an event that names its transcript
+  # leaves a marker instead, so the event that next traces it skips what that
+  # transcript holds by then (see state.mark_transcript_held). One that names
+  # none leaves no file, as other events that send nothing. The kill switch
+  # stops everything.
   skip_own_policy = False
   if not cfg.enabled:
     own_chain = list(cfg.source_chain or ())
-    global_unreadable = (
-        bool(getattr(cfg, "global_refused", False))
-        and "env:kill_switch" not in own_chain
-        and "workspace:unresolved:disabled" not in own_chain
+    policy_bypassed = (
+        "env:kill_switch" in own_chain
+        or "workspace:unresolved:disabled" in own_chain
     )
-    if not (
-        (has_explicit_ws_paths or cwd_clean)
-        and (_workspace_policy_applies(own_chain) or global_unreadable)
-        and state_mod.conversation_state_exists(
+    global_unreadable = (
+        bool(getattr(cfg, "global_refused", False)) and not policy_bypassed
+    )
+    applies = bool(has_explicit_ws_paths or cwd_clean) and (
+        _workspace_policy_applies(own_chain) or global_unreadable
+    )
+    held_by_refusal = _policy_unreadable(cfg) and not policy_bypassed
+    traced = (applies or held_by_refusal) and (
+        state_mod.conversation_state_exists(
             cfg.state_dir, conversation_id, env=env_map
         )
-    ):
+        or state_mod.replay_checkpoint_exists(
+            cfg.state_dir, conversation_id, env=env_map
+        )
+    )
+    if not (applies and traced):
+      if held_by_refusal and not traced and payload.get("transcriptPath"):
+        state_mod.mark_transcript_held(
+            cfg.state_dir, conversation_id, env=env_map
+        )
       return response, []
     skip_own_policy = True
   has_workspace_policy = any(
@@ -2805,6 +2917,7 @@ def handle_hook(
   stop_exec_key = ""
   sweeper_workspace_hash = ""
   disabled_by_owner = False
+  held_marker_consumed = False
   owner_dest_verified = False
 
   lock_timeout_s = (
@@ -2926,27 +3039,13 @@ def handle_hook(
     }
     # For an event that sends nothing (see below): the limits of every policy
     # it read that could be read, and whether the event ran in a child of the
-    # saved owner workspace.
+    # saved owner workspace or in that workspace itself.
     readable_limits: set[str] = set()
     child_event = False
+    owner_event = False
 
     def _note_readable_limits(rc: Any) -> None:
-      if getattr(rc, "refused", False) or (
-          "workspace:unresolved:disabled" in (rc.source_chain or ())
-      ):
-        return
-      # A global config that cannot be read forces metadata_only and dry-run,
-      # which is no limit to keep; what the readable layers set still counts.
-      privacy_mode, dry_run = rc.privacy_mode, rc.dry_run
-      if getattr(rc, "global_refused", False):
-        privacy_mode = getattr(rc, "readable_privacy_mode", privacy_mode)
-        dry_run = getattr(rc, "readable_dry_run", dry_run)
-      if privacy_mode == "metadata_only":
-        readable_limits.add("metadata_only")
-      if dry_run:
-        readable_limits.add("dry_run")
-      if not rc.enabled and not _policy_unreadable(rc):
-        readable_limits.add("opted_out")
+      readable_limits.update(_readable_limits_of(rc))
 
     _note_readable_limits(cfg)
 
@@ -3424,6 +3523,7 @@ def handle_hook(
         auth_root = cand_ws
         auth_root_hash = cand_ws_hash
         if matched_anc:
+          owner_event = True
           eff_root = canon_saved_eff_root or saved_eff_root
           eff_root_hash = (
               state_mod.path_hash(canon_saved_eff_root)
@@ -3471,6 +3571,7 @@ def handle_hook(
           else ""
       )
       if matched_anc:
+        owner_event = matched_anc == cand_cwd
         eff_root = canon_saved_eff_root or saved_eff_root
         eff_root_hash = (
             state_mod.path_hash(canon_saved_eff_root)
@@ -3639,6 +3740,7 @@ def handle_hook(
         and not cfg.dry_run
         and (
             event_name != "SessionStart"
+            or st.get("held_steps") is True
             or bool(st.get("turn_active", False))
             or bool(st.get("turn_preseeded", False))
             or bool(st.get("stop_retry_replies"))
@@ -3654,10 +3756,13 @@ def handle_hook(
       # limits that held here. So only the child workspaces are kept, each
       # marked to wait for a later event to check its policy again, with the
       # restrictions of the policies that could be read, and those of a child
-      # that can no longer be checked. What a policy that cannot be read fails
-      # closed to is not a policy and is never kept: it would hold after the
-      # file is fixed. An opt-out is kept as metadata_only; a global config that
-      # cannot be read is not an opt-out.
+      # that can no longer be checked. An event in the owner workspace whose
+      # own policy cannot be read keeps only what the layers of it that could
+      # be read set. What a policy that cannot be read fails closed to is not a
+      # policy and is never kept: it would hold after the file is fixed. An
+      # opt-out is kept as metadata_only; a global config that cannot be read
+      # is not an opt-out. While the conversation is restricted, held_steps
+      # keeps dry_run on until a later event has read these steps.
       blocked_eff_root = (
           st.get("effective_workspace_root"),
           st.get("effective_workspace_root_hash"),
@@ -3670,20 +3775,23 @@ def handle_hook(
           st.pop(key, None)
         else:
           st[key] = value
-      if skip_own_policy and not child_event:
-        return response, []
       keep_changes = False
-      if child_event and blocked_eff_root != (
-          st.get("effective_workspace_root"),
-          st.get("effective_workspace_root_hash"),
-      ):
-        st["effective_workspace_root"] = blocked_eff_root[0]
-        st["effective_workspace_root_hash"] = blocked_eff_root[1]
-        keep_changes = True
-      if blocked_children != (st.get("child_workspace_roots") or []):
-        st["child_workspace_roots"] = blocked_children
-        keep_changes = True
-      limits = readable_limits | child_fail_closed
+      if skip_own_policy and not child_event:
+        if not (owner_event and _policy_unreadable(own_cfg)):
+          return response, []
+        limits = _readable_limits_of(own_cfg)
+      else:
+        if child_event and blocked_eff_root != (
+            st.get("effective_workspace_root"),
+            st.get("effective_workspace_root_hash"),
+        ):
+          st["effective_workspace_root"] = blocked_eff_root[0]
+          st["effective_workspace_root_hash"] = blocked_eff_root[1]
+          keep_changes = True
+        if blocked_children != (st.get("child_workspace_roots") or []):
+          st["child_workspace_roots"] = blocked_children
+          keep_changes = True
+        limits = readable_limits | child_fail_closed
       if stored_pm != "metadata_only" and (
           "metadata_only" in limits or "opted_out" in limits
       ):
@@ -3691,6 +3799,11 @@ def handle_hook(
         keep_changes = True
       if not stored_dry_run and "dry_run" in limits:
         st["dry_run"] = True
+        keep_changes = True
+      if st.get("held_steps") is not True and (
+          st.get("dry_run") is True or st.get("privacy_mode") == "metadata_only"
+      ):
+        st["held_steps"] = True
         keep_changes = True
       if keep_changes:
         state_mod.commit_locked_state(
@@ -3707,6 +3820,33 @@ def handle_hook(
       # Its steps wait for a later event, as those of a blocked one do.
       for entry in st.get("child_workspace_roots") or []:
         entry["p"] = True
+    if (
+        not disabled_by_owner
+        and transcript_path
+        and state_mod.held_marker_exists(
+            cfg.state_dir, conversation_id, env=env_map
+        )
+    ):
+      # The conversation ran steps while a policy it needed could not be read,
+      # before it had state (see the start of this function). What its
+      # transcript holds now is skipped; a transcript that cannot be read yet
+      # is left for a later event. A cursor already past the start means an
+      # earlier event saved the skip but stopped before it removed the marker,
+      # so nothing more is skipped.
+      if int(st.get("transcript_offset") or 0):
+        held_marker_consumed = True
+      elif _skip_unverified_transcript_prefix(
+          st,
+          transcript_path,
+          state_mod=state_mod,
+          skip_digest=(
+              cfg.privacy_mode == "metadata_only"
+              or st.get("privacy_mode") == "metadata_only"
+          ),
+      ):
+        held_marker_consumed = True
+      else:
+        transcript_path = ""
     emitted_steps: set[int] = {
         int(x) for x in st.get("emitted_steps", []) if isinstance(x, int)
     }
@@ -4583,6 +4723,7 @@ def handle_hook(
       prev_tx_inode = int(st.get("transcript_inode") or 0)
       prev_tx_path_hash = str(st.get("transcript_path_hash") or "")
       prev_tx_offset = int(st.get("transcript_offset") or 0)
+      ss_drained: list[bool] = []
       new_steps = _tail_transcript_into_state(
           st,
           transcript_path,
@@ -4591,7 +4732,11 @@ def handle_hook(
           transcript_mod=transcript_mod,
           privacy_mode=cfg.privacy_mode,
           env=env_map,
+          drained_out=ss_drained,
       )
+      if ss_drained and ss_drained[0] and not st.get("prior_transcript_offsets"):
+        # The steps a blocked event left are read now, under what it kept.
+        st.pop("held_steps", None)
       cur_tx_inode = int(st.get("transcript_inode") or 0)
       cur_tx_path_hash = str(st.get("transcript_path_hash") or "")
       _record_prior_transcript_path_hash(st, prev_tx_path_hash, cur_tx_path_hash)
@@ -10336,7 +10481,9 @@ def handle_hook(
             and not st.get("prior_transcript_offsets")
         ):
           # Every step the conversation left is read now, under the limits of
-          # each child it ran in, so only the child it is in stays listed.
+          # each child it ran in, so only the child it is in stays listed, and
+          # no step a blocked event left is held any more.
+          st.pop("held_steps", None)
           st["child_workspace_roots"] = [
               e
               for e in (st.get("child_workspace_roots") or [])
@@ -10742,6 +10889,10 @@ def handle_hook(
         state_mod.discard_inflight_outbox(outbox_handle)
         outbox_handle = None
       raise
+    # With rows to send, the state may still be rolled back (see below), and
+    # the skip must then hold for the next event.
+    if held_marker_consumed and not needs_enqueue:
+      state_mod.unlink_held_marker(cfg.state_dir, conversation_id, env=env_map)
 
   if disabled_by_owner:
     return response, []
@@ -10867,6 +11018,10 @@ def handle_hook(
         state_mod.unlink_replay_if_present(
             cfg.state_dir, conversation_id, env=env_map
         )
+        if held_marker_consumed:
+          state_mod.unlink_held_marker(
+              cfg.state_dir, conversation_id, env=env_map
+          )
       else:
         rolled_back = False
         if committed_bytes is not None:

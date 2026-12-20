@@ -4004,6 +4004,63 @@ class TestConfigResolution(unittest.TestCase):
       self.assertIs(passed.global_refused, False)
       self.assertEqual((passed.enabled, passed.privacy_mode, passed.dry_run), (True, "full", False))
 
+  def test_a_local_config_that_cannot_be_read_keeps_what_the_layers_before_it_set(
+      self,
+  ) -> None:
+    """What the layers before a local config that cannot be read set is kept.
+
+    The workspace fails closed (tracing off, dry-run and metadata_only), while
+    readable_privacy_mode and readable_dry_run keep the limits the global
+    defaults, a project rule or the environment set for it, and none that the
+    broken file forces. Tracing those layers leave off is kept as
+    metadata_only, as an opt-out is; a global config that cannot be read is no
+    opt-out.
+    """
+    ws = self.root / "refused-local-layers"
+    (ws / ".agents").mkdir(parents=True)
+    (ws / ".agents" / "bqaa.json").write_text('{"privacy_mode": "fu', encoding="utf-8")
+    defaults = {"gcp_project": "demo-gcp", "dataset": "ds"}
+    limits = {"privacy_mode": "metadata_only", "dry_run": True}
+    on = {**self.base_env, "BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "env-proj"}
+    garbled = self.root / "refused-local-layers-garbled.json"
+    garbled.write_text('{"defaults": {', encoding="utf-8")
+    # (label, global config, or the path of one that cannot be read, env,
+    # (privacy_mode, dry_run) kept)
+    cases: tuple[tuple[str, Any, dict[str, str], tuple[str, bool]], ...] = (
+        ("no_limits", {"defaults": defaults}, on, ("full", False)),
+        ("defaults_dry_run", {"defaults": {**defaults, "dry_run": True}}, on, ("full", True)),
+        (
+            "rule_limits",
+            {"defaults": defaults, "projects": {str(ws): limits}},
+            on,
+            ("metadata_only", True),
+        ),
+        (
+            "rule_opt_out",
+            {"defaults": defaults, "projects": {str(ws): {"enabled": False}}},
+            on,
+            ("metadata_only", False),
+        ),
+        ("tracing_off", {"defaults": defaults}, self.base_env, ("metadata_only", False)),
+        ("env_dry_run", {"defaults": defaults}, {**on, "BQAA_DRY_RUN": "true"}, ("full", True)),
+        ("global_unreadable", garbled, {**on, "BQAA_DRY_RUN": "true"}, ("full", True)),
+    )
+    for label, doc, env, kept in cases:
+      with self.subTest(case=label):
+        if isinstance(doc, Path):
+          cfg_path = doc
+        else:
+          cfg_path = self.root / f"refused-local-layers-{label}.json"
+          cfg_path.write_text(json.dumps(doc), encoding="utf-8")
+        c_res, b_res = self._resolve_with_both(ws, cfg_path, env=env)
+        for res in (c_res, b_res):
+          self.assertIs(res.refused, True)
+          self.assertEqual(
+              (res.enabled, res.privacy_mode, res.dry_run), (False, "metadata_only", True)
+          )
+        self.assertIs(c_res.global_refused, label == "global_unreadable")
+        self.assertEqual((c_res.readable_privacy_mode, c_res.readable_dry_run), kept)
+
   def test_a_link_to_a_missing_global_config_turns_tracing_off(self) -> None:
     """A global config path that is a link to nothing is refused, not missing.
 

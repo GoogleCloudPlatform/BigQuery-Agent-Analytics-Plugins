@@ -4995,6 +4995,59 @@ class TestInitWizard(unittest.TestCase):
         with self.assertRaises(ValueError):
             init_wizard._serialize_config_payload({"blob": "x" * (cap - overhead + 1)}, near_cap)
 
+    def test_config_writes_refuse_numbers_json_cannot_represent(self) -> None:
+        """init refuses NaN, an infinity, or a number too large for a float.
+
+        Other JSON readers reject a file that holds one: an existing config that
+        does is left as it was, before any request is made, and a config holding
+        one is never written.
+        """
+        cfg_dir = self.root / "constants"
+        cfg_dir.mkdir()
+        path = cfg_dir / "bqaa.json"
+        # (the number as the file spells it, the reason the refusal gives)
+        literals = (
+            ("NaN", "NaN is not a JSON value"),
+            ("Infinity", "Infinity is not a JSON value"),
+            ("-Infinity", "-Infinity is not a JSON value"),
+            ("1e999", "the number 1e999 is out of range"),
+            ("-1e999", "the number -1e999 is out of range"),
+        )
+        for literal, reason in literals:
+            with self.subTest(literal=literal):
+                raw = (
+                    '{"version": 1, "defaults": {"http_timeout_s": %s}, "projects": {}}'
+                    % literal
+                ).encode("utf-8")
+                path.write_bytes(raw)
+                with self.assertRaises(ValueError) as parse_ctx:
+                    init_wizard._parse_existing_config_bytes(raw, path)
+                self.assertIn(
+                    f"Existing config {path} contains invalid JSON: {reason}",
+                    str(parse_ctx.exception),
+                )
+                with self.assertRaises(ValueError) as run_ctx:
+                    init_wizard.run_init_wizard(
+                        workspace=self.workspace,
+                        config_path=path,
+                        plugin_root=_PLUGIN_ROOT,
+                        gcp_project="demo-gcp-proj",
+                        non_interactive=True,
+                        env=self.base_env,
+                    )
+                self.assertIn("contains invalid JSON", str(run_ctx.exception))
+                self.assertEqual(path.read_bytes(), raw)
+                self.assertEqual(sorted(p.name for p in cfg_dir.iterdir()), ["bqaa.json"])
+        self.assertEqual(self.server.requests, [])
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=repr(value)):
+                with self.assertRaises(ValueError) as ctx:
+                    init_wizard._serialize_config_payload(
+                        {"version": 1, "defaults": {"http_timeout_s": value}}, path
+                    )
+                self.assertIn(f"Refusing to write config file {path}: ", str(ctx.exception))
+                self.assertIn("Nothing was changed.", str(ctx.exception))
+
     def test_smoke_table_created_reports_only_a_2xx_table_create(self) -> None:
         for skip_doctor in (False, True):
             for create_status, expected in ((200, True), (409, False)):
