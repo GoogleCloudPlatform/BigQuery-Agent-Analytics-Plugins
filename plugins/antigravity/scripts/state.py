@@ -1036,11 +1036,11 @@ def _sanitize_llm_call_identity(
   equals the start it describes, so an older state file without identities,
   or an entry left behind by a changed start, reads as unknown.
 
-  The entry of a call with a call number can also hold "l", the earlier
-  attempts of the call that a retry left (see `_sanitize_left_call_attempts`).
-  Those outlast the start, so that a late report of such an attempt is still
-  known after the retry's report ended the start: a call without a pending
-  start keeps an entry of "l" only.
+  The entry of a call, with a call number or under "_" without one, can
+  also hold "l", the earlier attempts of the call that a retry left (see
+  `_sanitize_left_call_attempts`). Those outlast the start, so that a late
+  report of such an attempt is still known after the retry's report ended
+  the start: a call without a pending start keeps an entry of "l" only.
   """
   if not isinstance(raw, dict):
     return {}
@@ -1070,7 +1070,7 @@ def _sanitize_llm_call_identity(
         entry = {}
     left = (
         _sanitize_left_call_attempts(item.get("l"))
-        if _is_call_number_key(key)
+        if key == "_" or _is_call_number_key(key)
         else []
     )
     if left:
@@ -1082,7 +1082,7 @@ def _sanitize_llm_call_identity(
       break
     if (
         key in starts
-        or not _is_call_number_key(key)
+        or not (key == "_" or _is_call_number_key(key))
         or not isinstance(item, dict)
     ):
       continue
@@ -1148,6 +1148,10 @@ def _sanitize_llm_fallback_latencies(
       clean["m"] = normalize_model_tag(raw_m)
     if item.get("e") is True:
       clean["e"] = True
+      # Marks the record of a failed call's partial reply: that reply's step
+      # is no error step, and still takes it.
+      if item.get("p") is True:
+        clean["p"] = True
     # Marks the record of a call whose ERROR_MESSAGE came: only the step of
     # its partial reply can still take it.
     if item.get("r") is True:

@@ -4804,7 +4804,13 @@ def handle_hook(
         model: str = "",
         exec_id: str = "",
         exec_num: int | None = None,
+        retried: Mapping[str, Any] | None = None,
     ) -> None:
+      """Records the start of a call, with its model and execution.
+
+      `retried` is the identity of the pending start of a call without a
+      call number that this call, without one too, retries in its turn.
+      """
       st["unindexed_post_latched"] = False
       st["tool_since_last_post"] = False
       if now_ms <= 0 or now_ms > _MAX_INT64:
@@ -4836,7 +4842,8 @@ def handle_hook(
       # with its model and execution again: the running attempt reports
       # while its start is pending, and a later report of either cannot be
       # told apart. A PreInvocation without a call number starts a new
-      # invocation, which drops the starts first, so it leaves none.
+      # invocation, which drops the starts first: the start that it retries
+      # comes as `retried` then.
       left: list[Any] = []
       if call_num is not None:
         left = list(old_id.get("l") or [])
@@ -4844,6 +4851,15 @@ def handle_hook(
           left.append(
               {k: str(old_id[k]) for k in ("m", "x") if old_id.get(k)}
           )
+      elif retried:
+        left = list(retried.get("l") or [])
+        r_m = str(retried.get("m") or "")
+        r_x = str(retried.get("x") or "")
+        if (r_m and model and r_m != model) or (
+            r_x and exec_id and r_x != exec_id[:128]
+        ):
+          left.append({k: v for k, v in (("m", r_m), ("x", r_x)) if v})
+      if left:
         left = [
             e
             for i, e in enumerate(left)
@@ -4905,6 +4921,19 @@ def handle_hook(
           )
       )
 
+    def _is_partial_reply(out_text: str, think_text: str) -> bool:
+      """True when a failed call's report carries a partial reply.
+
+      That is its thinking, or an output that is not its error message.
+      """
+      return bool(
+          think_text.strip()
+          or (
+              out_text.strip()
+              and not out_text.lstrip().lower().startswith("error:")
+          )
+      )
+
     def _record_fallback_latency(
         *,
         inv_id_val: str,
@@ -4951,6 +4980,10 @@ def handle_hook(
         rec["m"] = m_clean
       if is_error_like:
         rec["e"] = True
+        if _is_partial_reply(out_text, think_text):
+          # The record of a failed call's partial reply: that reply's step
+          # is no error, and takes the record as a reply step.
+          rec["p"] = True
       if not is_new:
         for existing in llm_fallback_latencies:
           if (
@@ -5188,14 +5221,19 @@ def handle_hook(
           # own, the step that the transcript names as that call's takes it
           # by its bytes, as it would by content, once each earlier call of
           # the turn has its step: an earlier call without one may be the
-          # record's.
+          # record's. An error step takes only a failed call's record, and a
+          # reply step only another record or that of a failed call's
+          # partial reply: a failed call's error alone is no reply.
           sole_fb = llm_fallback_latencies[unidx_in_bucket[0]]
           if (
               (
                   is_meta_only
                   or str(sole_fb.get("f") or "").startswith("bytes:")
               )
-              and bool(sole_fb.get("e")) is is_err_step_fb
+              and (
+                  bool(sole_fb.get("e")) is is_err_step_fb
+                  or (not is_err_step_fb and sole_fb.get("p") is True)
+              )
               and any(
                   _fallback_matches_sigs(
                       sole_fb,
@@ -6538,17 +6576,23 @@ def handle_hook(
             ):
               base_latencies.pop(str(popped_em_c), None)
         elif not em_is_prior:
-          n_fbs = len(llm_fallback_latencies)
-          llm_fallback_latencies[:] = [
-              fb
-              for fb in llm_fallback_latencies
-              if not (
-                  fb.get("i") == norm_cur_inv_id
-                  and fb.get("c") == -1
-                  and fb.get("e") is True
-              )
-          ]
-          took_unknown = len(llm_fallback_latencies) != n_fbs
+          # It takes the records of calls without a call number that failed.
+          # That of a failed call's partial reply stays for that reply's step,
+          # which alone can still take it: it is marked so, as when such a
+          # message took the call's note.
+          kept_unknown_fbs: list[dict[str, Any]] = []
+          for fb in llm_fallback_latencies:
+            if (
+                fb.get("i") == norm_cur_inv_id
+                and fb.get("c") == -1
+                and fb.get("e") is True
+            ):
+              took_unknown = True
+              if fb.get("p") is not True:
+                continue
+              fb["r"] = True
+            kept_unknown_fbs.append(fb)
+          llm_fallback_latencies[:] = kept_unknown_fbs
         else:
           llm_fallback_latencies[:] = [
               fb
@@ -9056,6 +9100,9 @@ def handle_hook(
         is_same_active_unindexed_turn = False
         is_unanswered_prompt_retry = False
         retiring_call_unanswered = False
+        # The identity of the pending start of a call without a call number,
+        # which a PreInvocation of the same turn retries.
+        prior_unidx_identity: dict[str, Any] = {}
         if is_adopt_preseeded or is_adopt_backlog_continuation:
           prior_completed_for_backlog: list[dict[str, Any]] = []
           prior_llm_call_latencies: dict[str, int] = {}
@@ -9120,6 +9167,8 @@ def handle_hook(
           prior_pending_llm_call_indices = list(pending_llm_call_indices)
           prior_llm_call_bounds = dict(llm_call_bounds)
           prior_emitted_planner_call_indices = set(emitted_planner_call_indices)
+          if "_" in llm_call_start_ms:
+            prior_unidx_identity = dict(llm_call_identity.get("_") or {})
           pending_llm_call_indices.clear()
           llm_call_bounds.clear()
           llm_call_start_ms.clear()
@@ -9312,6 +9361,14 @@ def handle_hook(
                   and fb.get("i") == norm_prev_pre
               ):
                 fb["i"] = norm_new_pre
+            if not pre_rotated:
+              # The turn goes on, and so do its calls: those whose steps it
+              # emitted keep them, so that a later call's step can take the
+              # turn's record without a call number (see
+              # `_matching_fallback_indices_by_bucket`).
+              emitted_planner_call_indices.update(
+                  prior_emitted_planner_call_indices
+              )
         if retiring_call_unanswered and not pre_rotated:
           # A reply step of the active turn's call, ahead of any new
           # USER_INPUT in this batch while its PostInvocation was lost, shows
@@ -9460,6 +9517,19 @@ def handle_hook(
             )
           rows.extend(emitted_pre_rows)
         retiring_reply_steps.clear()
+        if (
+            is_same_active_unindexed_turn
+            and not has_new_turn_user_in_pre
+            and not pre_rotated
+            and emitted_planner_steps
+        ):
+          # The steps that the transcript held at this PreInvocation of the
+          # turn are those of its earlier calls, or of the attempt that this
+          # call retries, also those that this batch emitted: the steps that
+          # this call's report can take start past them.
+          prior_turn_planner_floor = max(
+              prior_turn_planner_floor, max(emitted_planner_steps) + 1
+          )
         if not (is_same_active_unindexed_turn and not has_new_turn_user_in_pre):
           # The prior turn ended, though its Stop may be lost: like a Stop
           # that ends a turn, this drops its marked notes, and the records
@@ -9488,6 +9558,12 @@ def handle_hook(
             model=state_mod.normalize_model_tag(payload.get("modelName")),
             exec_id=cur_pre_exec_id,
             exec_num=cur_pre_exec_num,
+            retried=(
+                prior_unidx_identity
+                if is_same_active_unindexed_turn
+                and not has_new_turn_user_in_pre
+                else None
+            ),
         )
 
         if last_user and not is_adopt_backlog_continuation:
@@ -13426,6 +13502,10 @@ def handle_hook(
         # Whether this PostInvocation left the pending start of its call to
         # another attempt.
         post_of_other_attempt = False
+        # Whether it is the report of an attempt that a retry left, coming
+        # after the retry's own report ended the start: no attempt of its
+        # call runs then.
+        post_left_after_report = False
         # The execution of the start that this PostInvocation ended, if its
         # PreInvocation named one.
         post_start_exec = ""
@@ -13448,6 +13528,7 @@ def handle_hook(
               )
           )
           post_of_other_attempt = other_attempt or left_after_report
+          post_left_after_report = left_after_report
           rep_ok, rep_lat, _ = (
               _matching_same_turn_fallback_latency(eff_call_idx)
               if post_of_other_attempt
@@ -13497,16 +13578,28 @@ def handle_hook(
           unidx_other_attempt = _start_of_other_attempt(
               "_", post_model_tag, exec_id_str
           )
+          # So is the report of an attempt that a retry left when it comes
+          # after the retry's own report ended the start.
+          unidx_left_after_report = (
+              not unidx_other_attempt
+              and "_" not in llm_call_start_ms
+              and _report_of_left_attempt("_", post_model_tag, exec_id_str)
+          )
           # A late report of an earlier attempt reports no call: it leaves the
           # running attempt's report to latch the call.
-          post_of_other_attempt = unidx_other_attempt
+          post_of_other_attempt = (
+              unidx_other_attempt or unidx_left_after_report
+          )
+          post_left_after_report = unidx_left_after_report
           if not post_of_other_attempt:
             st["unindexed_post_latched"] = True
           call_start_ms = (
               None if post_of_other_attempt else llm_call_start_ms.pop("_", None)
           )
           if not post_of_other_attempt:
-            llm_call_identity.pop("_", None)
+            ended_unidx_id = llm_call_identity.pop("_", None) or {}
+            if ended_unidx_id.get("l"):
+              llm_call_identity["_"] = {"l": ended_unidx_id["l"]}
           post_was_new_call = call_start_ms is not None
           if _is_valid_call_start(call_start_ms):
             post_call_latency_ms = now_ms - call_start_ms
@@ -13515,6 +13608,9 @@ def handle_hook(
             llm_call_latencies.pop("_", None)
           elif unidx_other_attempt:
             llm_call_latencies.pop("_", None)
+          elif unidx_left_after_report:
+            # The latency of the retry that ran the call stays the call's.
+            pass
           elif not was_unidx_post_latched or was_tool_since_last_post:
             llm_call_latencies.pop("_", None)
           elif has_post_txt_p:
@@ -13795,12 +13891,21 @@ def handle_hook(
         if new_steps:
           prev_emitted_before_post = set(emitted_steps)
           post_call_inferred: list[bool] = []
+          # The report of an attempt that a retry left, coming after the
+          # retry's own report, owns no step of the batch: it drains the batch
+          # as a hook that reports no call does, so that the retry's steps
+          # take the retry's records and latency, and its reply is no step's.
+          post_owns_batch = not post_left_after_report
+          post_call_arg = eff_call_idx if post_owns_batch else None
+          post_out_arg = model_output if post_owns_batch else ""
+          post_think_arg = model_thinking if post_owns_batch else ""
+          post_model_arg = model_name if post_owns_batch else ""
           post_call_indices = _assign_planner_calls(
               new_steps,
               pending_llm_call_indices,
-              explicit_call_num=eff_call_idx,
+              explicit_call_num=post_call_arg,
               cur_inv_id=inv_id,
-              is_post_invocation=True,
+              is_post_invocation=post_owns_batch,
               was_new_call=post_was_new_call,
               prior_turn_fallback_only_before_user=True,
               await_cur_turn_user=True,
@@ -13810,12 +13915,16 @@ def handle_hook(
               emitted_planner_call_indices=emitted_planner_call_indices,
               strict_ambiguous=True,
               inferred_out=post_call_inferred,
-              explicit_call_output=model_output,
-              explicit_call_thinking=model_thinking,
-              explicit_call_model=model_name,
+              explicit_call_output=post_out_arg,
+              explicit_call_thinking=post_think_arg,
+              explicit_call_model=post_model_arg,
               min_explicit_step=baseline,
-              explicit_call_output_truncated=model_output_truncated,
-              explicit_call_thinking_truncated=model_thinking_truncated,
+              explicit_call_output_truncated=(
+                  model_output_truncated and post_owns_batch
+              ),
+              explicit_call_thinking_truncated=(
+                  model_thinking_truncated and post_owns_batch
+              ),
           )
           post_fb_eids: dict[str, str] = {}
           post_prior_steps: set[int] = set()
@@ -13827,17 +13936,19 @@ def handle_hook(
                   assigned_call_indices=post_call_indices,
                   assigned_call_inferred=post_call_inferred,
                   strict_call_assignment=True,
-                  explicit_call_num=eff_call_idx,
-                  is_post_invocation=True,
+                  explicit_call_num=post_call_arg,
+                  is_post_invocation=post_owns_batch,
                   was_new_call=post_was_new_call,
                   cur_call_untimed=(
                       post_was_new_call and post_call_latency_ms is None
                   ),
-                  model_output=model_output,
-                  model_thinking=model_thinking,
-                  model_name=model_name,
-                  output_truncated=model_output_truncated,
-                  thinking_truncated=model_thinking_truncated,
+                  model_output=post_out_arg,
+                  model_thinking=post_think_arg,
+                  model_name=post_model_arg,
+                  output_truncated=model_output_truncated and post_owns_batch,
+                  thinking_truncated=(
+                      model_thinking_truncated and post_owns_batch
+                  ),
                   prior_turn_fallback_only_before_user=True,
                   await_cur_turn_user=True,
                   diag_out=post_lat_diag,
@@ -13979,8 +14090,11 @@ def handle_hook(
         # A reply step of the batch that no call took can be the running
         # attempt's reply, which this report cannot tell from another step.
         # This call is then left as emitted, so that the running attempt's
-        # report adds no second row for that reply.
-        post_left_running_call = post_of_other_attempt and not any(
+        # report adds no second row for that reply. Once the retry reported,
+        # no attempt runs: the steps of the batch are the retry's then.
+        post_left_running_call = (
+            post_of_other_attempt and not post_left_after_report
+        ) and not any(
             not m.get("is_error")
             and m.get("call_index") is None
             and (
@@ -14155,13 +14269,7 @@ def handle_hook(
         # so the call stays pending with its latency until that step takes
         # it. Its note goes, as its message is in the batch. So it is when
         # this PostInvocation repeats the report of the failed call.
-        post_partial_reply = bool(
-            model_thinking.strip()
-            or (
-                model_output.strip()
-                and not model_output.lstrip().lower().startswith("error:")
-            )
-        )
+        post_partial_reply = _is_partial_reply(model_output, model_thinking)
         post_reply_open = (
             post_call_settled
             and post_partial_reply
