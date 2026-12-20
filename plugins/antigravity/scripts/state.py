@@ -428,6 +428,38 @@ def _sanitize_child_roots(
   return list(out.values())
 
 
+def _child_dir_hashes(
+    owner: str, child: str, hash_fn: Callable[[str], str], max_depth: int
+) -> list[str]:
+  """Hashes of each directory from just below ``owner`` down to ``child``.
+
+  Empty when ``child`` is not strictly under ``owner`` or lies more than
+  ``max_depth`` levels below it.
+  """
+  try:
+    rel = os.path.relpath(child, owner)
+  except ValueError:
+    return []
+  parts = Path(rel).parts
+  if (
+      not parts
+      or rel == os.curdir
+      or parts[0] == os.pardir
+      or len(parts) > max_depth
+      or os.path.join(owner, *parts) != child
+  ):
+    return []
+  hashes: list[str] = []
+  cur = owner
+  try:
+    for part in parts:
+      cur = os.path.join(cur, part)
+      hashes.append(hash_fn(cur))
+  except UnicodeError:
+    return []
+  return hashes
+
+
 def _has_call_tracking_schema(parsed: Mapping[str, Any]) -> bool:
   raw_flag = parsed.get("call_tracking_v2")
   if raw_flag is True:
@@ -2399,12 +2431,13 @@ def mark_transcript_held(
 ) -> None:
   """Records that a conversation with no state ran steps no policy allowed.
 
-  An event that sends nothing because a policy it needs cannot be read leaves
-  its steps in the transcript, and a conversation with no state would read
-  the transcript from its start once the policy can be read again. With this
-  marker the next event skips what the transcript holds by then instead (see
-  held_marker_exists). Rewriting the marker keeps it fresh for the sweep.
-  Best effort: nothing is raised.
+  An event that sends nothing because a policy it needs cannot be read, or
+  because a child workspace opted out under one that may trace, leaves its
+  steps in the transcript, and a conversation with no state would read the
+  transcript from its start once an event is traced. With this marker the
+  events left of that turn send nothing, and the next turn's start skips what
+  the transcript holds by then instead (see held_marker_exists). Rewriting the
+  marker keeps it fresh for the sweep. Best effort: nothing is raised.
   """
   try:
     directory = ensure_private_dir(state_dir, env=env)
@@ -4190,13 +4223,16 @@ def _resolve_state_current_policy(
     env: Mapping[str, str] | None = None,
     config_path: str | None = None,
     refused_out: set[str] | None = None,
+    resolved_out: dict[str, str] | None = None,
 ) -> tuple[str | None, bool]:
   """Re-resolves current disk privacy_mode & dry_run for a paused conversation.
 
   With ``refused_out``, a workspace whose own config cannot be read adds the
   hash of its path there and counts only with what the layers that could be
   read set, so the caller can have its policy checked again later. Without
-  it, such a workspace counts as metadata_only and dry-run.
+  it, such a workspace counts as metadata_only and dry-run. With
+  ``resolved_out``, each workspace path found on disk is added there under
+  the hash of that path.
   """
   owner_root = raw_state.get("workspace_root")
   child_root = raw_state.get("effective_workspace_root")
@@ -4343,6 +4379,9 @@ def _resolve_state_current_policy(
         )
     ):
       live_pm = "metadata_only"
+  if resolved_out is not None:
+    for r in roots:
+      resolved_out.setdefault(path_hash(r), r)
   if global_unreadable:
     live_pm = "metadata_only"
     live_dry_run = fail_closed_dry_run
@@ -4515,13 +4554,19 @@ def _build_replay_checkpoint(
       str(owner_workspace_hash) if _is_hex_hash(owner_workspace_hash) else ""
   )
   refused_hashes: set[str] = set()
+  resolved_roots: dict[str, str] = {}
   live_pm, live_dry_run = _resolve_state_current_policy(
-      raw_state, env=env, config_path=config_path, refused_out=refused_hashes
+      raw_state,
+      env=env,
+      config_path=config_path,
+      refused_out=refused_hashes,
+      resolved_out=resolved_roots,
   )
   # A workspace whose own config cannot be read now is listed as a child whose
   # policy waits to be checked again, as a blocked event lists it, instead of
-  # what that config fails closed to being kept. With no room left to list it,
-  # the conversation fails closed.
+  # what that config fails closed to being kept, with the hashes of its path
+  # below the owner so it is found again under metadata_only, which keeps no
+  # path. With no room left to list it, the conversation fails closed.
   listed_hashes = {
       e["h"] for e in _sanitize_child_roots(raw_state.get("child_workspace_roots"))
   }
@@ -4561,8 +4606,24 @@ def _build_replay_checkpoint(
       privacy_mode=effective_privacy_mode,
   )
   if add_eff_root:
+    owner_path = resolved_roots.get(saved_owner_hash, "")
+    eff_path = resolved_roots.get(saved_eff_hash, "")
+    chain = (
+        _child_dir_hashes(owner_path, eff_path, path_hash, _MAX_CHILD_CHAIN)
+        if owner_path and eff_path
+        else []
+    )
     child_roots = _sanitize_child_roots(
-        [*child_roots, {"h": saved_eff_hash, "r": raw_eff_root, "b": True}],
+        [
+            *child_roots,
+            {
+                "h": saved_eff_hash,
+                "r": raw_eff_root,
+                "c": chain,
+                "o": saved_owner_hash if chain else "",
+                "b": True,
+            },
+        ],
         privacy_mode=effective_privacy_mode,
     )
   for entry in child_roots:
