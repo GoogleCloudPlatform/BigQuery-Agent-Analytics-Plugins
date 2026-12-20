@@ -5701,7 +5701,10 @@ def handle_hook(
       The steps of this turn ahead of a message hold the calls they name, or
       the call whose recorded reply, by `content_call`, one alone matches,
       and the others take the earliest calls that no step or message names,
-      so the message takes no note or record of any of those calls.
+      so the message takes no note or record of any of those calls, nor of
+      a call before the last of them, as the steps come in call order: no
+      later message takes the alike note of such an earlier call, and one
+      that waits shows no step, so it is returned too.
       `failed_call`, the call that failed in this hook, waits for its step
       like a pending call. A message after a step that holds it may still
       take its note, as its error, but the call keeps that step, so it is
@@ -5781,6 +5784,7 @@ def handle_hook(
             free.remove(hit)
         taken.update(free[:n_left])
         waiting -= taken
+        floor = max(taken, default=-1)
         idxs: list[int] = []
         if err.strip():
           idxs = [
@@ -5791,6 +5795,7 @@ def handle_hook(
               )[0]
               if i not in used_fbs
               and llm_fallback_latencies[i].get("c") not in taken
+              and not _call_before(llm_fallback_latencies[i].get("c"), floor)
           ]
         rec_calls = {llm_fallback_latencies[i].get("c") for i in idxs}
         if not idxs:
@@ -5803,15 +5808,21 @@ def handle_hook(
               and fb.get("e") is True
           ]
         used_fbs.update(idxs)
+        alike = [
+            (j, ce)
+            for j, ce in enumerate(llm_call_errors)
+            if j not in used_notes
+            and ce.get("i") == norm_cur
+            and ce.get("f") in sigs
+        ]
+        gone = [(j, ce) for j, ce in alike if _call_before(ce.get("c"), floor)]
         note = _note_taken_by_error(
             rec_calls,
             [
                 ce
-                for j, ce in enumerate(llm_call_errors)
-                if j not in used_notes
-                and ce.get("i") == norm_cur
-                and ce.get("f") in sigs
-                and ce.get("c") in waiting
+                for _, ce in alike
+                if ce.get("c") in waiting
+                and not _call_before(ce.get("c"), floor)
             ],
         )
         if note is not None:
@@ -5819,6 +5830,8 @@ def handle_hook(
               j for j, ce in enumerate(llm_call_errors) if ce == note
           )
           settled.add(note["c"])
+        used_notes.update(j for j, _ in gone)
+        settled.update(ce["c"] for _, ce in gone if ce.get("c") in waiting)
       return settled
 
     def _assign_planner_calls(
@@ -6136,9 +6149,10 @@ def handle_hook(
         )
         # The steps come in call order, so a message after a call's step is
         # the error of that call or of a later one: it takes no record or
-        # note of an earlier call. A pending earlier call that failed alike,
-        # and that no step ahead of it holds, shows no step then: it goes
-        # with its note and records, as when such a message took its note.
+        # note of an earlier call, and no later message is the error of one.
+        # The alike note of each earlier call goes then, and a pending one
+        # that no step ahead of it holds shows no step: it goes with its
+        # records too, as when such a message took its note.
         floor = max(ahead, default=-1)
         em_idxs = [
             i
@@ -6195,18 +6209,17 @@ def handle_hook(
             and (ce.get("i") == norm_cur_inv_id) != em_is_prior
         ]
         left_notes: list[dict[str, Any]] = []
+        gone_notes: set[int] = set()
         gone: set[int] = set()
         if own_pending is not None and not em_is_prior:
           waiting = set(own_pending)
           if failed_call is not None:
             waiting.add(failed_call)
           waiting -= em_calls
-          gone = {
-              ce.get("c")
-              for ce in em_notes
-              if _call_before(ce.get("c"), floor)
-              and ce.get("c") in waiting - ahead
+          gone_notes = {
+              ce.get("c") for ce in em_notes if _call_before(ce.get("c"), floor)
           }
+          gone = gone_notes & (waiting - ahead)
           em_notes = [
               ce
               for ce in em_notes
@@ -6216,6 +6229,14 @@ def handle_hook(
           left_notes = [ce for ce in em_notes if ce.get("c") not in waiting]
           em_notes = [ce for ce in em_notes if ce.get("c") in waiting]
         drop_note = _note_taken_by_error(popped_calls, em_notes)
+        if drop_note is not None:
+          # It is that call's step then, so no later message is the error of
+          # an earlier call: the alike notes such calls left go too.
+          gone_notes.update(
+              ce.get("c")
+              for ce in left_notes
+              if _call_before(ce.get("c"), drop_note.get("c"))
+          )
         if drop_note is None and not popped_calls and not took_unknown:
           drop_note = _note_taken_by_error((), left_notes)
         if drop_note is not None:
@@ -6229,12 +6250,13 @@ def handle_hook(
               settled_calls_out.add(drop_c)
             if isinstance(base_latencies, dict):
               base_latencies.pop(str(drop_c), None)
-        if gone and own_pending is not None:
+        if gone_notes:
           llm_call_errors[:] = [
               ce
               for ce in llm_call_errors
-              if ce.get("i") != norm_cur_inv_id or ce.get("c") not in gone
+              if ce.get("i") != norm_cur_inv_id or ce.get("c") not in gone_notes
           ]
+        if gone and own_pending is not None:
           llm_fallback_latencies[:] = [
               fb
               for fb in llm_fallback_latencies
