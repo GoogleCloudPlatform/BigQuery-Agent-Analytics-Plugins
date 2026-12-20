@@ -5653,6 +5653,10 @@ def handle_hook(
       }
       return err, sigs
 
+    def _call_before(c: Any, floor: int) -> bool:
+      """Returns whether `c` is a call before the call `floor`."""
+      return isinstance(c, int) and not isinstance(c, bool) and 0 <= c < floor
+
     def _note_taken_by_error(
         rec_calls: Iterable[Any], notes: list[dict[str, Any]]
     ) -> dict[str, Any] | None:
@@ -5683,6 +5687,9 @@ def handle_hook(
         split: _TurnSteps,
         cur_inv_id: str,
         failed_call: int | None = None,
+        content_call: (
+            Callable[[Mapping[str, Any], list[int]], int | None] | None
+        ) = None,
     ) -> set[int]:
       """Returns this turn's calls that the errors in the batch settle.
 
@@ -5691,15 +5698,16 @@ def handle_hook(
       consumes the ones of this turn, and returns the calls whose notes they
       take. Like an ERROR_MESSAGE with its own call index, each such message
       is its call's step, so no planner step of the batch takes that call.
-      The steps of this turn ahead of a message hold the calls they name,
-      and those that have no call index of their own take the earliest
-      calls that no step or message names, so the message takes no note or
-      record of any of those calls. `failed_call`, the call that failed in
-      this hook, waits for its step like a pending call. A message after a
-      step that holds it may still take its note, as its error, but the
-      call keeps that step, so it is not returned then. An ERROR_MESSAGE
-      with its index settles it too, as the call assignment would still give
-      it to a step as the hook's own call.
+      The steps of this turn ahead of a message hold the calls they name, or
+      the call whose recorded reply, by `content_call`, one alone matches,
+      and the others take the earliest calls that no step or message names,
+      so the message takes no note or record of any of those calls.
+      `failed_call`, the call that failed in this hook, waits for its step
+      like a pending call. A message after a step that holds it may still
+      take its note, as its error, but the call keeps that step, so it is
+      not returned then. An ERROR_MESSAGE with its index settles it too, as
+      the call assignment would still give it to a step as the hook's own
+      call.
       """
       norm_cur = _norm_fb_inv(cur_inv_id)
       settled: set[int] = set()
@@ -5759,9 +5767,19 @@ def handle_hook(
         if failed_call is not None:
           waiting.add(failed_call)
         waiting -= settled
-        named_ahead = {c for p, c in cur_planners if p < ep and c is not None}
-        n_ahead = sum(1 for p, c in cur_planners if p < ep and c is None)
-        taken = named_ahead | set(sorted(waiting - named)[:n_ahead])
+        taken = {c for p, c in cur_planners if p < ep and c is not None}
+        free = sorted(waiting - named)
+        n_left = 0
+        for p, c in cur_planners:
+          if p >= ep or c is not None:
+            continue
+          hit = content_call(steps[p], free) if content_call else None
+          if hit is None:
+            n_left += 1
+          else:
+            taken.add(hit)
+            free.remove(hit)
+        taken.update(free[:n_left])
         waiting -= taken
         idxs: list[int] = []
         if err.strip():
@@ -5863,7 +5881,16 @@ def handle_hook(
         return hits[0] if len(hits) == 1 else None
 
       settled = (
-          _calls_settled_ahead(steps, pending, split, cur_inv_id, failed_call)
+          _calls_settled_ahead(
+              steps,
+              pending,
+              split,
+              cur_inv_id,
+              failed_call,
+              _content_call
+              if confirm_by_content or confirm_after_errors
+              else None,
+          )
           if (pending or failed_call is not None)
           and cur_inv_id
           and (own_inv or cur_inv_id == str(st.get("invocation_id") or ""))
@@ -6034,10 +6061,12 @@ def handle_hook(
       # The calls that this turn's planner steps hold, by their position,
       # whether by their own call index or by the call assignment. A message
       # takes no record of a call that a step ahead of it holds, as in the
-      # call assignment. Nor does it take the note of such a call, as the
-      # call assignment took it off the pending calls, unless it is the call
-      # that failed in this hook: a message after that call's step is the
-      # call's own error.
+      # call assignment. It takes the note of such a call, which the call
+      # assignment took off the pending calls, only when it is the call that
+      # failed in this hook, as a message after that call's step is the
+      # call's own error, or when the message took no record and no waiting
+      # call failed with its error, as it is then the error of a call that
+      # left its step without draining its note.
       step_call_at: dict[int, int] = {}
 
       def _drain_em_calls() -> None:
@@ -6105,10 +6134,17 @@ def handle_hook(
             if em_is_prior
             else {c for p, c in step_call_at.items() if p < ep}
         )
+        # The steps come in call order, so a message after a call's step is
+        # the error of that call or of a later one: it takes no record or
+        # note of an earlier call. A pending earlier call that failed alike,
+        # and that no step ahead of it holds, shows no step then: it goes
+        # with its note and records, as when such a message took its note.
+        floor = max(ahead, default=-1)
         em_idxs = [
             i
             for i in em_idxs
             if llm_fallback_latencies[i].get("c") not in ahead
+            and not _call_before(llm_fallback_latencies[i].get("c"), floor)
         ]
         popped_calls: set[Any] = set()
         took_unknown = False
@@ -6148,21 +6184,40 @@ def handle_hook(
               )
           ]
         # It also takes the note, in its turn, of the one call it is the step
-        # of, and that call drains without its latency. A note of this turn's
-        # call that is no longer pending is stale, so it takes no such note.
+        # of, and that call drains without its latency: a pending call's
+        # first. Else, when it took no record, it is the error of a call
+        # that left a step without draining its note, ahead of it or in an
+        # earlier batch, so it takes that call's note.
         em_notes = [
             ce
             for ce in llm_call_errors
             if ce.get("f") in em_sigs
             and (ce.get("i") == norm_cur_inv_id) != em_is_prior
         ]
+        left_notes: list[dict[str, Any]] = []
+        gone: set[int] = set()
         if own_pending is not None and not em_is_prior:
           waiting = set(own_pending)
           if failed_call is not None:
             waiting.add(failed_call)
           waiting -= em_calls
+          gone = {
+              ce.get("c")
+              for ce in em_notes
+              if _call_before(ce.get("c"), floor)
+              and ce.get("c") in waiting - ahead
+          }
+          em_notes = [
+              ce
+              for ce in em_notes
+              if not _call_before(ce.get("c"), floor)
+              and ce.get("c") not in em_calls
+          ]
+          left_notes = [ce for ce in em_notes if ce.get("c") not in waiting]
           em_notes = [ce for ce in em_notes if ce.get("c") in waiting]
         drop_note = _note_taken_by_error(popped_calls, em_notes)
+        if drop_note is None and not popped_calls and not took_unknown:
+          drop_note = _note_taken_by_error((), left_notes)
         if drop_note is not None:
           llm_call_errors[:] = [
               ce for ce in llm_call_errors if ce != drop_note
@@ -6174,6 +6229,21 @@ def handle_hook(
               settled_calls_out.add(drop_c)
             if isinstance(base_latencies, dict):
               base_latencies.pop(str(drop_c), None)
+        if gone and own_pending is not None:
+          llm_call_errors[:] = [
+              ce
+              for ce in llm_call_errors
+              if ce.get("i") != norm_cur_inv_id or ce.get("c") not in gone
+          ]
+          llm_fallback_latencies[:] = [
+              fb
+              for fb in llm_fallback_latencies
+              if fb.get("i") != norm_cur_inv_id or fb.get("c") not in gone
+          ]
+          if isinstance(base_latencies, dict):
+            for gone_c in gone:
+              base_latencies.pop(str(gone_c), None)
+          own_pending[:] = [c for c in own_pending if c not in gone]
         em_step = em_obj.get("step_index")
         if (
             error_owners_out is not None
@@ -14149,6 +14219,50 @@ def handle_hook(
             and stop_uh_val in pending_hook_user_hashes
         )
         stop_turn_tx_steps = int(st.get("turn_emitted_tx_count") or 0)
+        # A pending call that failed without a reply shows no step once a
+        # later call's step came, as steps come in order, or once an idle
+        # stop errs or is canceled. Nor does the message of a call that so
+        # failed after its partial reply's step took it. Their notes and
+        # pending calls go then, so the next turn's errors are not taken as
+        # theirs and the turn has no call left undrained for them.
+        stop_norm_inv = _norm_fb_inv(inv_id)
+        stop_last_call = max(emitted_planner_call_indices, default=-1)
+        stop_ends_calls = not stop_content["continuation_active"] and (
+            is_err or term_reason.upper() in ("CANCELED", "CANCELLED")
+        )
+        stop_dead_calls = {
+            c
+            for c in (
+                ce.get("c")
+                for ce in llm_call_errors
+                if ce.get("i") == stop_norm_inv
+            )
+            if isinstance(c, int)
+            and not isinstance(c, bool)
+            and (stop_ends_calls or c < stop_last_call)
+            and not any(
+                fb.get("i") == stop_norm_inv and fb.get("c") in (c, -1)
+                for fb in llm_fallback_latencies
+            )
+        }
+        if stop_dead_calls:
+          llm_call_errors[:] = [
+              ce
+              for ce in llm_call_errors
+              if ce.get("i") != stop_norm_inv
+              or ce.get("c") not in stop_dead_calls
+          ]
+          pending_llm_call_indices[:] = [
+              c for c in pending_llm_call_indices if c not in stop_dead_calls
+          ]
+          if (
+              not pending_llm_call_indices
+              and int(st.get("pending_unindexed_empty_calls") or 0) == 0
+              and not any(
+                  fb.get("i") == stop_norm_inv for fb in llm_fallback_latencies
+              )
+          ):
+            st["turn_post_undrained"] = False
         stop_has_undrained = bool(
             st.get("turn_post_undrained", False)
             or pending_llm_call_indices
@@ -14238,37 +14352,6 @@ def handle_hook(
         st["turn_seen_user_input"] = False
         st["turn_post_undrained"] = False
         st["prior_turn_clean_drain"] = False
-        # A pending call that failed without a reply shows no step once a
-        # later call's step came, as steps come in order, or once an idle
-        # stop errs or is canceled. Its note and pending call go then, so
-        # the next turn's errors are not taken as its.
-        stop_norm_inv = _norm_fb_inv(inv_id)
-        stop_last_call = max(emitted_planner_call_indices, default=-1)
-        stop_ends_calls = not stop_content["continuation_active"] and (
-            is_err or term_reason.upper() in ("CANCELED", "CANCELLED")
-        )
-        stop_dead_calls = {
-            ce.get("c")
-            for ce in llm_call_errors
-            if ce.get("i") == stop_norm_inv
-            and ce.get("c") in pending_llm_call_indices
-            and (stop_ends_calls or ce.get("c") < stop_last_call)
-            and not any(
-                fb.get("i") == stop_norm_inv
-                and fb.get("c") in (ce.get("c"), -1)
-                for fb in llm_fallback_latencies
-            )
-        }
-        if stop_dead_calls:
-          llm_call_errors[:] = [
-              ce
-              for ce in llm_call_errors
-              if ce.get("i") != stop_norm_inv
-              or ce.get("c") not in stop_dead_calls
-          ]
-          pending_llm_call_indices[:] = [
-              c for c in pending_llm_call_indices if c not in stop_dead_calls
-          ]
         if prior_turn_pending_calls:
           # Past this turn, the prior turn's undrained calls are given up.
           prior_turn_pending_calls.clear()
