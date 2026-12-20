@@ -136,6 +136,16 @@ the `agent_events` table (never `bigquery.tables.getData` if writers should not
 read team prompts; see Recipe A in
 [`examples/README.md`](examples/README.md)).
 
+### Client Attribution Headers
+
+BigQuery API requests carry `User-Agent` and `X-Goog-Api-Client` headers that
+name the plugin and its version
+(`bigquery-agent-analytics-antigravity/<version>`), so BigQuery's request and
+audit logs can tell the plugin's traffic apart (for example
+`protoPayload.requestMetadata.callerSuppliedUserAgent` in Cloud Audit Logs).
+The value is the same for every user and destination: it holds no user,
+session, project, dataset, table, or path. OAuth token requests never carry it.
+
 ## Installation
 
 > Note: This plugin is for Antigravity and is **not** part of the Claude Code
