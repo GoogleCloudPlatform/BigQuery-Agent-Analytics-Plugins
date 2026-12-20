@@ -535,7 +535,10 @@ def http_request(
 
     try:
         req_headers = dict(headers or {})
-        req_headers.setdefault("Connection", "close")
+        # Header names are case-insensitive: a caller's own "connection"
+        # header, however it is spelled, stands in place of the default.
+        if not any(name.lower() == "connection" for name in req_headers):
+            req_headers["Connection"] = "close"
         conn.connect()
         conn._arm_socket_timeout()
         conn.request(method.upper(), path, body=body, headers=req_headers)
@@ -1406,15 +1409,24 @@ class BigQueryRestClient:
         extra_headers: Mapping[str, str] | None = None,
     ) -> HttpResponse:
         safe_token = _validate_bearer_token(token, exc_cls=TransportError)
-        headers = dict(extra_headers or {})
-        headers.update({
+        own = {
             "Authorization": f"Bearer {safe_token}",
             "Accept": "application/json",
             "User-Agent": CLIENT_ATTRIBUTION,
             "X-Goog-Api-Client": CLIENT_ATTRIBUTION,
-        })
+        }
         if body is not None:
-            headers["Content-Type"] = "application/json; charset=utf-8"
+            own["Content-Type"] = "application/json; charset=utf-8"
+        # Header names are case-insensitive: a caller's own spelling of a
+        # header set here ("user-agent") is dropped, or it would go out as a
+        # second line beside this one.
+        taken = {name.lower() for name in own}
+        headers = {
+            name: value
+            for name, value in (extra_headers or {}).items()
+            if name.lower() not in taken
+        }
+        headers.update(own)
         return http_request(
             method,
             url,

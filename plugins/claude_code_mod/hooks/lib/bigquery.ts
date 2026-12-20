@@ -41,9 +41,14 @@ export const CLIENT_HEADERS: Readonly<Record<string, string>> = { 'user-agent': 
 
 // The headers of a request to `url`: a BigQuery API request also carries the
 // client attribution; a request to anything else (the token information
-// endpoint) is sent as it is.
-export const requestHeaders = (url: string, headers: Record<string, string>): Record<string, string> =>
-  url.startsWith(`${API}/`) ? { ...headers, ...CLIENT_HEADERS } : headers
+// endpoint) is sent as it is. Header names are case-insensitive, so a
+// caller's own spelling of an attribution header (`User-Agent`) is dropped:
+// kept, it would be sent beside the mod's and the two values joined.
+export const requestHeaders = (url: string, headers: Record<string, string>): Record<string, string> => {
+  if (!url.startsWith(`${API}/`)) return headers
+  const others = Object.entries(headers).filter(([name]) => !Object.hasOwn(CLIENT_HEADERS, name.toLowerCase()))
+  return { ...Object.fromEntries(others), ...CLIENT_HEADERS }
+}
 
 // `insertId` is the row's event_id, so BigQuery can drop a retried row on a
 // best-effort basis; event_id stays in the row for exact dedup in SQL.

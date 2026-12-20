@@ -217,6 +217,7 @@ class ClientAttributionRequestTests(unittest.TestCase):
                 self.assertEqual(self._attribution(req), [[_EXPECTED], [_EXPECTED]])
                 self.assertEqual(req["headers"].get("authorization"), ["Bearer tok-attribution"])
                 self.assertEqual(req["headers"].get("accept"), ["application/json"])
+                self.assertEqual(req["headers"].get("connection"), ["close"])
                 if req["method"] != "GET":
                     self.assertEqual(
                         req["headers"].get("content-type"),
@@ -226,20 +227,60 @@ class ClientAttributionRequestTests(unittest.TestCase):
         self.assertEqual(self.server.requests[-1]["headers"].get("if-match"), ["etag-123=="])
 
     def test_a_callers_headers_cannot_replace_it(self) -> None:
+        # Header names are case-insensitive. However a caller spells a header
+        # the transport sets, one line goes out under that name, and it is the
+        # transport's: never the caller's, and never both.
+        url = f"{self.server.origin}/bigquery/v2/projects/test-gcp-proj/datasets/agent_analytics"
+        expected = {
+            "user-agent": [_EXPECTED],
+            "x-goog-api-client": [_EXPECTED],
+            "authorization": ["Bearer tok-attribution"],
+            "accept": ["application/json"],
+            "content-type": ["application/json; charset=utf-8"],
+            # ``Connection: close`` is only a default: a caller's own value
+            # goes out in its place, once.
+            "connection": ["keep-alive"],
+            # A header the transport does not set stays the caller's.
+            "if-match": ["etag-123=="],
+        }
+        for spell in (str, str.lower, str.upper, str.swapcase):
+            with self.subTest(spelling=spell("User-Agent")):
+                response = self.client._authed_request(
+                    "POST",
+                    url,
+                    body=b"{}",
+                    token="tok-attribution",
+                    extra_headers={
+                        spell("User-Agent"): "another-client/9.9",
+                        spell("X-Goog-Api-Client"): "another-client/9.9",
+                        spell("Authorization"): "Bearer another-token",
+                        spell("Accept"): "text/plain",
+                        spell("Content-Type"): "text/plain",
+                        spell("Connection"): "keep-alive",
+                        spell("If-Match"): "etag-123==",
+                    },
+                )
+                self.assertEqual(response.status, 200)
+                sent = self.server.requests[-1]["headers"]
+                # Every value sent under each name: one, not two or a merged pair.
+                self.assertEqual({name: sent.get(name) for name in expected}, expected)
+        # A caller's header spelled twice over is dropped both times. A request
+        # without a body sets no Content-Type, so there the caller's stays.
         response = self.client._authed_request(
             "GET",
-            f"{self.server.origin}/bigquery/v2/projects/test-gcp-proj/datasets/agent_analytics",
+            url,
             token="tok-attribution",
             extra_headers={
-                "User-Agent": "another-client/9.9",
-                "X-Goog-Api-Client": "another-client/9.9",
-                "If-Match": "etag-123==",
+                "USER-AGENT": "another-client/9.9",
+                "user-agent": "another-client/1.0",
+                "content-type": "text/plain",
             },
         )
         self.assertEqual(response.status, 200)
         req = self.server.requests[-1]
         self.assertEqual(self._attribution(req), [[_EXPECTED], [_EXPECTED]])
-        self.assertEqual(req["headers"].get("if-match"), ["etag-123=="])
+        self.assertEqual(req["headers"].get("content-type"), ["text/plain"])
+        self.assertEqual(req["headers"].get("connection"), ["close"])
 
     def test_it_is_the_same_for_every_destination(self) -> None:
         for project, dataset, table in (

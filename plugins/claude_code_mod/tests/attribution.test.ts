@@ -28,6 +28,9 @@ import { ACCESS_TOKEN, COMMAND, HOME, OK_INSERT, OPTIONS, SESSION_ID, TOKEN_INFO
 const CLIENT = `bigquery-agent-analytics-mod/${PLUGIN_VERSION}`
 const BIGQUERY = 'https://bigquery.googleapis.com/bigquery/v2/'
 const ATTRIBUTION = ['user-agent', 'x-goog-api-client'] as const
+// The Fetch API's own reading of a header record: names compared without
+// case, and the values sent under one name joined.
+declare const Headers: new (init: Record<string, string>) => { get(name: string): string | null }
 
 const TABLE_MISSING = {
   status: 404,
@@ -51,7 +54,21 @@ test('only a BigQuery API URL gets the client attribution, and a caller cannot r
     expect(url.startsWith(BIGQUERY)).toBe(true)
     expect(requestHeaders(url, { authorization: 'Bearer t' })).toEqual({ authorization: 'Bearer t', 'user-agent': CLIENT, 'x-goog-api-client': CLIENT })
   }
-  expect(requestHeaders(insertAllUrl(c), { 'user-agent': 'another', 'x-goog-api-client': 'another' })).toEqual({ 'user-agent': CLIENT, 'x-goog-api-client': CLIENT })
+  // Header names are case-insensitive: however a caller spells either name,
+  // even twice over, the request carries the mod's value once.
+  const spelled: Record<string, string>[] = [
+    { 'user-agent': 'another/9.9', 'x-goog-api-client': 'another/9.9' },
+    { 'User-Agent': 'another/9.9', 'X-Goog-Api-Client': 'another/9.9' },
+    { 'USER-AGENT': 'another/9.9', 'X-GOOG-API-CLIENT': 'another/9.9' },
+    { 'User-Agent': 'another/9.9', 'uSeR-aGeNt': 'another/1.0', 'X-Goog-Api-Client': 'another/9.9', 'X-GOOG-API-CLIENT': 'another/1.0' },
+  ]
+  for (const theirs of spelled) {
+    const sent = requestHeaders(insertAllUrl(c), { ...theirs, authorization: 'Bearer t' })
+    // As a Fetch implementation reads the record: one value under each name.
+    const read = new Headers(sent)
+    for (const name of ATTRIBUTION) expect(read.get(name)).toBe(CLIENT)
+    expect(sent).toEqual({ authorization: 'Bearer t', 'user-agent': CLIENT, 'x-goog-api-client': CLIENT })
+  }
   // The token information endpoint, and addresses on other hosts that only
   // look like the API's.
   const elsewhere = [
