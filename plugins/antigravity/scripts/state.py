@@ -4186,18 +4186,20 @@ def _resolve_state_current_policy(
       if eff_cfg_path is not None
       else config_mod.default_global_config_path(clean_env)
   )
-  if _has_unexpanded_tilde(gpath):
-    return "metadata_only", fail_closed_dry_run
-  has_global_cfg = os.path.lexists(gpath)
+  # A global config that cannot be read (a link to nothing included), or whose
+  # home-relative path cannot be resolved, may hold an opt-out or limits: the
+  # conversation stays metadata_only with its stored dry_run, and no global
+  # project rule is matched. The workspace configs are still read below, so a
+  # dry_run one of them sets is kept. A missing file is no refusal.
+  global_unreadable = _has_unexpanded_tilde(gpath)
   global_cfg: dict[str, Any] | None = None
   global_explicitly_disabled = False
-  if has_global_cfg:
-    global_cfg, _global_warn = config_mod._read_json_dict(
+  if not global_unreadable:
+    global_cfg, global_warn = config_mod._read_json_dict(
         gpath, reject_symlink=False
     )
-    if global_cfg is None:
-      # Fail closed on malformed/unreadable global config file.
-      return "metadata_only", fail_closed_dry_run
+    global_unreadable = global_cfg is None and bool(global_warn)
+  if global_cfg is not None:
     defaults_sec = global_cfg.get("defaults")
     defaults_enabled = (
         config_mod._parse_bool(defaults_sec.get("enabled"))
@@ -4239,6 +4241,9 @@ def _resolve_state_current_policy(
         )
     ):
       live_pm = "metadata_only"
+  if global_unreadable:
+    live_pm = "metadata_only"
+    live_dry_run = fail_closed_dry_run
   probe_env = dict(clean_env)
   if not global_explicitly_disabled:
     probe_env["BQAA_TRACE_ENABLED"] = "true"
@@ -4256,7 +4261,9 @@ def _resolve_state_current_policy(
       live_pm = "metadata_only"
     elif live_pm is None and ws_arg is not None:
       live_pm = _sanitize_privacy_mode(rcfg.privacy_mode)
-    if rcfg.dry_run:
+    # A dry_run that only a global config it cannot read forced is not kept:
+    # that file may set none once it can be read again.
+    if getattr(rcfg, "readable_dry_run", rcfg.dry_run):
       live_dry_run = True
   if not roots:
     # Legacy owner-less state has no verifiable owner workspace on disk; fail

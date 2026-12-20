@@ -1756,6 +1756,63 @@ class CliAndE2ETests(unittest.TestCase):
                     self.assertEqual(self._spool_files(spool_dir), [])
         self.assertEqual(self.server.inserted_rows, [])
 
+    def test_import_refuses_while_a_link_to_the_global_config_is_broken(self) -> None:
+        """import enqueues nothing while the global config is a link to nothing.
+
+        The default global config, or the folder holding it, may link into a
+        dotfiles folder that is not there now. The file it stands for may opt
+        the workspace out, so it is refused as an unreadable global config is,
+        not taken for a missing one, and BQAA_TRACE_ENABLED=true does not turn
+        tracing on meanwhile.
+        """
+        tfile = self._write_transcript(
+            "conv-global-link", self._sample_transcript_lines(), trailing_newline=True
+        )
+        ws = self.root / "work" / "global-link"
+        ws.mkdir(parents=True)
+        opted_out = json.dumps({"projects": {str(ws): {"enabled": False}}})
+        file_target = self.root / "dotfiles-file" / "bqaa.json"
+        file_target.parent.mkdir()
+        file_target.write_text(opted_out, encoding="utf-8")
+        file_home = self.root / "home-file-link"
+        (file_home / ".gemini" / "config").mkdir(parents=True)
+        self._symlink_or_skip(file_target, file_home / ".gemini" / "config" / "bqaa.json")
+        dir_target = self.root / "dotfiles-dir"
+        dir_target.mkdir()
+        (dir_target / "bqaa.json").write_text(opted_out, encoding="utf-8")
+        dir_home = self.root / "home-dir-link"
+        (dir_home / ".gemini").mkdir(parents=True)
+        self._symlink_or_skip(dir_target, dir_home / ".gemini" / "config")
+        os.replace(file_target, file_target.with_name("moved.json"))
+        os.replace(dir_target, self.root / "dotfiles-dir-moved")
+        argv = ["import", str(tfile), "--workspace", str(ws)]
+        for label, home in (("file", file_home), ("directory", dir_home)):
+            for fallback in (False, True):
+                spool_dir = self.root / f"spool-global-link-{label}-{fallback}"
+                env = {
+                    "HOME": str(home),
+                    "BQAA_TRACE_ENABLED": "true",
+                    "BQAA_PROJECT_ID": "demo-gcp",
+                    "BQAA_DATASET": "ds",
+                    "BQAA_SPOOL_DIR": str(spool_dir),
+                }
+                for flags in (["--json"], []):
+                    with self.subTest(link=label, fallback=fallback, flags=flags):
+                        with self._resolver(fallback):
+                            rc, out, err = self._main_in_process([*argv, *flags], extra_env=env)
+                        self.assertEqual(rc, 1, out + err)
+                        self.assertEqual(self._spool_files(spool_dir), [])
+                        self.assertIn("broken symlink", out + err)
+                        if flags:
+                            error = json.loads(out)["error"]
+                        else:
+                            self.assertEqual(out, "")
+                            self.assertTrue(err.startswith("error: "), err)
+                            error = err[len("error: "):]
+                        self.assertTrue(error.startswith("import refused: "), error)
+                        self.assertIn("global config", error.splitlines()[0])
+        self.assertEqual(self.server.inserted_rows, [])
+
     def test_import_keeps_the_config_warnings_when_a_check_fails(self) -> None:
         """An import that fails a check still reports the config warnings it found."""
         tfile = self._write_transcript(
@@ -2130,6 +2187,145 @@ class CliAndE2ETests(unittest.TestCase):
             )
         self.assertEqual(self._spool_files(self.spool_dir), [])
 
+    def test_enable_and_disable_redact_alias_keys_as_given(self) -> None:
+        """A project key naming the workspace under another path is redacted as given.
+
+        Its control characters are not turned into spaces first, so neither part
+        of a secret one splits is shown, in the text output or in the JSON
+        notices, and a key's own spacing is kept. That holds for the key in use
+        when no key is the workspace path itself, and for a key a setting is
+        copied into, and the names of the tags copied or set differently keep
+        their spacing too.
+        """
+        if os.name == "nt":
+            self.skipTest("Windows file names cannot hold control characters")
+        head, tail = "ghp_A1b2C3", "d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        split = self.root / "work" / f"alias-{head}\x07{tail}"
+        spaced = self.root / "work" / "my   spaced   alias"
+        self._symlink_or_skip(self.workspace, split)
+        self._symlink_or_skip(self.workspace, spaced)
+        # (seed, rules, the key in use, the other keys updated)
+        seeds = (
+            (
+                "workspace key",
+                {
+                    str(self.workspace): {"dataset": "ds_a"},
+                    str(split): {"dataset": "ds_b"},
+                    str(spaced): {"dataset": "ds_c"},
+                },
+                str(self.workspace),
+                [str(split), str(spaced)],
+            ),
+            (
+                # The first key is the one in use. Only the other sets a table and
+                # one of the tags, so both are copied into the first, and the keys
+                # set different values for the other tag.
+                "aliases only",
+                {
+                    str(split): {"dataset": "ds_b", "tags": {"team   x": "v"}},
+                    str(spaced): {
+                        "dataset": "ds_c",
+                        "table": "t_c",
+                        "tags": {"team   x": "w", "cost   center": "c"},
+                    },
+                },
+                str(split),
+                [str(spaced)],
+            ),
+        )
+        common = ["--workspace", str(self.workspace), "--config", str(self.config_path)]
+        commands = (
+            ("enable", ["enable", *common, "--gcp-project", "demo-gcp"]),
+            ("disable", ["disable", *common]),
+        )
+        for seed, rules, key_in_use, others in seeds:
+            for fallback in (False, True):
+                for name, argv in commands:
+                    for flags in ([], ["--json"]):
+                        with self.subTest(seed=seed, fallback=fallback, command=name, flags=flags):
+                            self._seed_project_rules({k: dict(v) for k, v in rules.items()})
+                            with self._resolver(fallback):
+                                rc, out, err = self._main_in_process([*argv, *flags])
+                            self.assertEqual(rc, 0, out + err)
+                            lines = out.splitlines()
+                            if flags:
+                                payload = json.loads(out)
+                                self.assertEqual(payload["project_key"], key_in_use)
+                                self.assertEqual(sorted(payload["aliases_updated"]), sorted(others))
+                                notices = payload["notices"]
+                                shown = "\n".join(notices)
+                            else:
+                                shown = out + err
+                                notices = [
+                                    line[len("  note        : "):]
+                                    for line in lines
+                                    if line.startswith("  note        : ")
+                                ]
+                                (aliases,) = [
+                                    line for line in lines if line.startswith("  aliases")
+                                ]
+                                self.assertIn("my   spaced   alias", aliases)
+                                keys = [line for line in lines if line.startswith("  project key")]
+                                if seed == "aliases only":
+                                    self.assertIn("[REDACTED", keys[0])
+                                else:
+                                    self.assertEqual(keys, [])
+                                    self.assertIn("[REDACTED", aliases)
+                            self.assertTrue(
+                                any("set different dataset" in n for n in notices), notices
+                            )
+                            if seed == "aliases only":
+                                (copied,) = [n for n in notices if n.startswith("Copied ")]
+                                self.assertTrue(
+                                    copied.startswith("Copied table, tags.cost   center into "),
+                                    copied,
+                                )
+                                self.assertIn("[REDACTED", copied)
+                                (differ,) = [n for n in notices if "set different" in n]
+                                self.assertIn(", tags.team   x;", differ)
+                            self.assertNotIn(head, shown)
+                            self.assertNotIn(tail, shown)
+                            self.assertNotIn("\x07", shown)
+                            for notice in notices:
+                                self.assertIn("[REDACTED", notice)
+
+    def test_projects_warnings_are_redacted(self) -> None:
+        """A project key that names no directory is redacted in the warning naming it.
+
+        The warning reads the same in the JSON output as in the text output, with
+        the key's own spacing, and a control character in the key cannot split a
+        secret past redaction.
+        """
+        head, tail = "ghp_A1b2C3", "d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        for label, sep in (("plain", ""), ("split", "\x07")):
+            key = f"~bqaa-no-such-user-{head}{sep}{tail}/x/my   proj"
+            for fallback in (False, True):
+                with self.subTest(key=label, fallback=fallback):
+                    self._seed_project_rules({key: {"enabled": True}})
+                    argv = ["projects", "--workspace", str(self.workspace)]
+                    argv += ["--config", str(self.config_path)]
+                    with self._resolver(fallback):
+                        rc, out, err = self._main_in_process(argv)
+                        rc_json, out_json, err_json = self._main_in_process([*argv, "--json"])
+                    self.assertEqual((rc, rc_json), (0, 0), out + err + out_json + err_json)
+                    warnings = [
+                        line[len("  warning     : "):]
+                        for line in out.splitlines()
+                        if line.startswith("  warning     : ")
+                    ]
+                    self.assertEqual(json.loads(out_json)["warnings"], warnings)
+                    (warning,) = warnings
+                    self.assertTrue(warning.startswith("Skipped project rule "), warning)
+                    self.assertTrue(
+                        warning.endswith("/x/my   proj: its path cannot be resolved"), warning
+                    )
+                    self.assertIn("[REDACTED", warning)
+                    for shown in (out + err, out_json + err_json):
+                        self.assertNotIn(head, shown)
+                        self.assertNotIn(tail, shown)
+                        self.assertNotIn("\x07", shown)
+                        self.assertNotIn("\\u0007", shown)
+
     def test_suggested_commands_are_shown_whole_however_long(self) -> None:
         """A suggested command keeps every space and its --config past the line cap."""
         gap = "_" if os.name == "nt" else "  "
@@ -2274,6 +2470,50 @@ class CliAndE2ETests(unittest.TestCase):
                 self.assertNotIn(tail, shown)
                 self.assertIn("  bqaa_agy.py disable --workspace [REDACTED", shown)
 
+    def test_a_message_cut_without_sanitize_never_shows_part_of_a_secret(self) -> None:
+        """Without sanitize.py, the word a long message is cut inside is left out.
+
+        A message is cut to a bounded length before it is redacted, and redaction
+        cannot recognize what is left of a secret the cut splits. So that word is
+        left out, even where a hidden character splits it before the cut, and
+        "..." marks the cut.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        def padded(unit: str, size: int) -> str:
+            """`unit` repeated to `size` characters, ending in a space."""
+            return unit * (size // len(unit)) + " " * (size % len(unit))
+
+        limit = bqaa_agy._ERROR_SCAN_MAX_CHARS
+        head, tail = "ghp_A1b2C3", "d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        # 19 long lines, then a short last line the message is cut inside.
+        long_lines = ("y" * 3447 + "\n") * 19
+        orig_import = bqaa_agy._bq_rest._import_sibling
+        with mock.patch.object(bqaa_agy, "_sanitize", None), mock.patch.object(
+            bqaa_agy._bq_rest,
+            "_import_sibling",
+            side_effect=lambda n: None if n == "sanitize" else orig_import(n),
+        ):
+            for sep in ("", "\r", "\u2028", "\x07"):
+                token = f"{head}{sep}{tail}"
+                # The cut falls four characters into the tail, past any separator.
+                before_cut = len(head) + len(sep) + 4
+                filler = padded("x ", limit - before_cut)
+                short = padded("z ", limit - before_cut - len(long_lines))
+                with self.subTest(sep=repr(sep), case="display line"):
+                    shown = bqaa_agy._redact_display_line(filler + token)
+                    self.assertNotIn(head, shown)
+                    self.assertNotIn(tail[:4], shown)
+                    self.assertTrue(shown.startswith("x x x"), shown[:40])
+                    self.assertTrue(shown.endswith("..."), shown[-40:])
+                with self.subTest(sep=repr(sep), case="error lines"):
+                    lines = bqaa_agy._redact_error_lines(ValueError(long_lines + short + token))
+                    shown = "\n".join(lines)
+                    self.assertNotIn(head, shown)
+                    self.assertNotIn(tail[:4], shown)
+                    self.assertTrue(lines[19].startswith("z z z"), lines[19:])
+                    self.assertTrue(shown.endswith("..."), shown[-40:])
+
     def test_error_with_a_control_character_in_a_path_keeps_the_command(self) -> None:
         """A suggested command naming a path with a control character is not hidden.
 
@@ -2337,6 +2577,54 @@ class CliAndE2ETests(unittest.TestCase):
             self.assertEqual(shown.splitlines()[0], "first")
             self.assertIn("(a suggested command was cut off here)", shown)
             self.assertNotIn("y" * 100, shown)
+
+    def test_a_secret_split_past_the_last_line_shown_is_never_shown(self) -> None:
+        """A secret split across the last line an error shows is hidden all the same.
+
+        A carriage return or a Unicode line or paragraph separator splits lines,
+        so it can split a secret between the last line shown and a line past it.
+        The whole message is read for secrets, so no part of one is shown, on
+        stderr or in the JSON error, and the lines before it are kept. That holds
+        too for a secret a hidden character glues to the word before it in a
+        suggested command.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        def shown_for(message: str) -> str:
+            """The error main() prints for `message`, checked to match under --json."""
+            error = ValueError(message)
+            with mock.patch.object(bqaa_agy, "_cmd_status", side_effect=error):
+                rc, out, err = self._main_in_process(["status"])
+                rc_json, out_json, err_json = self._main_in_process(["status", "--json"])
+            self.assertEqual((rc, out), (1, ""), err)
+            self.assertEqual((rc_json, err_json), (1, ""), out_json)
+            shown = err[len("error: "):-1]
+            self.assertEqual(json.loads(out_json)["error"], shown)
+            return shown
+
+        key = "AIza" + "A" * 34
+        head, tail = "ghp_A1b2C3d4E5f6G7", "h8I9j0K1l2M3n4O5p6Q7r8"
+        for sep in ("\r", "\u2028", "\u2029"):
+            with self.subTest(sep=repr(sep), case="last line shown"):
+                shown = shown_for(("step\r" * 19) + key + sep + "B")
+                self.assertNotIn(key, shown)
+                self.assertEqual(shown.splitlines()[:19], ["step"] * 19)
+                self.assertIn("[REDACTED", shown.splitlines()[19])
+            with self.subTest(sep=repr(sep), case="after a word"):
+                # The secret starts on a line of its own after another word.
+                lines = bqaa_agy._redact_error_lines(ValueError(f"tok{sep}{head}{sep}{tail} end"))
+                shown = "\n".join(lines)
+                self.assertNotIn(head, shown)
+                self.assertNotIn(tail, shown)
+                self.assertEqual((lines[0], lines[-1].split()[-1]), ("tok", "end"))
+            with self.subTest(sep=repr(sep), case="command"):
+                line = f"  bqaa_agy.py disable --workspace '/w/tok\x07{head}{sep}{tail}'"
+                lines = bqaa_agy._redact_error_lines(ValueError(f"first\n{line}"))
+                shown = "\n".join(lines)
+                self.assertNotIn(head, shown)
+                self.assertNotIn(tail, shown)
+                self.assertEqual(lines[0], "first")
+                self.assertIn("  bqaa_agy.py disable --workspace '/w/tok [REDACTED", shown)
 
     def test_suggested_commands_quote_windows_shell_characters(self) -> None:
         """Under Windows rules an argument with a cmd.exe special character is quoted."""

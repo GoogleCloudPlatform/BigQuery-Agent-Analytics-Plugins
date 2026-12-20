@@ -331,11 +331,13 @@ tighten-only**:
 - **An unreadable user-global config fails closed too**: A user-global config
   that exists but is refused or cannot be read (anything but a regular file,
   larger than 1 MiB, unreadable, empty or not valid JSON, or not a JSON object),
-  or whose path's `~` cannot be expanded (for example with `HOME` unset), may
-  hold an opt-out or limits for any workspace. Until it can be read, tracing is
-  off for every workspace, in `dry_run` and `metadata_only`, even with
-  `BQAA_TRACE_ENABLED=true`, and `import` refuses; `bqaa_agy.py status` lists
-  the file under `warnings`. A missing file is no refusal.
+  whose path runs through a symlink to nothing (for example into a dotfiles
+  folder that is not mounted), or whose path's `~` cannot be expanded (for
+  example with `HOME` unset), may hold an opt-out or limits for any workspace.
+  Until it can be read, tracing is off for every workspace, in `dry_run` and
+  `metadata_only`, even with `BQAA_TRACE_ENABLED=true`, and `import` refuses;
+  `bqaa_agy.py status` lists the file under `warnings`. A missing file is no
+  refusal.
 - **Child workspaces checked again**: Under `metadata_only` the conversation
   keeps no path of a child workspace, only hashes of each directory from the
   parent workspace down to it (up to 32 levels), and an event in the parent
@@ -508,10 +510,11 @@ when the workspace-local one does). A command that an error suggests is on a
 line of its own, shown whole with its exact spacing however long, with any
 secret in it redacted and terminal control characters taken out; characters that
 show as nothing, such as zero-width and bidi ones, are deleted before redaction,
-so none can split a secret past it. An `import` refusal or dry-run note, and
-what `enable` and `disable` print, notices included, can name the workspace, so
-they are redacted as errors are; JSON fields that hold a path, such as
-`workspace` and `config_file`, keep it as given. Suggested commands are quoted
+so none can split a secret past it. An `import` refusal or dry-run note, what
+`enable` and `disable` print, notices included, and the warnings `projects`
+prints can name the workspace or a project key, so they are redacted as
+errors are; JSON fields that hold a path, such as `workspace` and
+`config_file`, keep it as given. Suggested commands are quoted
 for the shell: with POSIX quoting, or on Windows with double quotes around an
 argument that holds whitespace or a `cmd.exe` special character such as `&`,
 `^`, or `%`. They pass the same `--config` file whenever `--config` was given,

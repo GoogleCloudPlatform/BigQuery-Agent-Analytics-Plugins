@@ -542,6 +542,20 @@ def _ambiguous_plugin_data_error(command: str, candidates: Sequence[str]) -> str
 _MAX_CONFIG_FILE_BYTES = 1_048_576
 
 
+def _crosses_broken_link(path: Path) -> bool:
+    """Whether `path` is missing because it, or a folder above it, links to nothing.
+
+    A link whose target is gone, such as one into a dotfiles folder that is not
+    mounted, stands for a file that cannot be read now, not for no file.
+    """
+    for cur in (path, *path.parents):
+        if os.path.exists(cur):
+            return False
+        if os.path.lexists(cur):
+            return True
+    return False
+
+
 def _read_global_config_file(
     config_path: Path,
 ) -> tuple[dict[str, Any] | None, str | None]:
@@ -550,8 +564,10 @@ def _read_global_config_file(
     Returns (data, None) for a JSON object, (None, None) when the file does not
     exist, and (None, warning) when it exists but cannot be read safely: it is
     not a regular file, is over _MAX_CONFIG_FILE_BYTES, cannot be read, or is
-    not a JSON object. One open with O_NONBLOCK, checked with fstat, so a FIFO
-    never blocks and nothing is stat-ed before the open.
+    not a JSON object. A path that is missing because it, or a folder above it,
+    is a link to nothing cannot be read either (see _crosses_broken_link). One
+    open with O_NONBLOCK, checked with fstat, so a FIFO never blocks and nothing
+    is stat-ed before the open.
     """
     name = config_path.name
     flags = (
@@ -565,6 +581,8 @@ def _read_global_config_file(
         try:
             fd = os.open(str(config_path), flags)
         except FileNotFoundError:
+            if _crosses_broken_link(config_path):
+                return None, f"Unable to read config file {name}: broken symlink"
             return None, None
         except OSError as exc:
             # Also covers Windows os.open() PermissionError on directories.
@@ -2149,19 +2167,21 @@ def _reconcile_project_rules(projects: Mapping[str, Any], keys: Sequence[str]) -
             if name not in tags:
                 tags[name] = copy.deepcopy(values[0])
                 copied[k].append(f"tags.{name}")
+    # Keys and names are left as written: callers redact each notice as a whole
+    # (see _redact_display_line), which also makes it safe for the terminal.
     notices = [
         "Copied "
-        + ", ".join(_sanitize_terminal_text(name) for name in names)
-        + f" into {_sanitize_terminal_text(k)} from another key naming this workspace"
+        + ", ".join(names)
+        + f" into {k} from another key naming this workspace"
         for k, names in copied.items()
         if names
     ]
     if disagreements:
         notices.append(
             "Keys naming this workspace ("
-            + ", ".join(_sanitize_terminal_text(k) for k in keys)
+            + ", ".join(keys)
             + ") set different "
-            + ", ".join(_sanitize_terminal_text(name) for name in disagreements)
+            + ", ".join(disagreements)
             + "; only one of them applies, so edit them to match"
         )
     return notices
@@ -2170,14 +2190,16 @@ def _reconcile_project_rules(projects: Mapping[str, Any], keys: Sequence[str]) -
 def _project_key_lines(
     workspace: Path, project_key: str | None, aliases: Sequence[str]
 ) -> list[str]:
-    """Text output lines naming the project keys an enable/disable updated."""
+    """Text output lines naming the project keys an enable/disable updated.
+
+    The keys are left as written: callers redact each line (see
+    _redact_display_line), which also makes it safe for the terminal.
+    """
     lines: list[str] = []
     if project_key is not None and project_key != str(workspace):
-        lines.append(f"  project key : {_sanitize_terminal_text(project_key)}")
+        lines.append(f"  project key : {project_key}")
     if aliases:
-        lines.append(
-            "  aliases     : " + ", ".join(_sanitize_terminal_text(k) for k in aliases)
-        )
+        lines.append("  aliases     : " + ", ".join(aliases))
     return lines
 
 
@@ -2384,7 +2406,7 @@ def _cmd_enable(args: argparse.Namespace) -> int:
         _redact_display_line(line)
         for line in (
             f"Enabled BigQuery Agent Analytics ({scope}) in {written_path}",
-            f"  agy_project : {_sanitize_terminal_text(str(out['effective']['agy_project']))}",
+            f"  agy_project : {out['effective']['agy_project']}",
             f"  destination : {out['effective']['gcp_project']}.{out['effective']['dataset']}.{out['effective']['table']}",
             f"  privacy_mode: {out['effective']['privacy_mode']}",
             *_project_key_lines(workspace, project_key, aliases_updated),
@@ -2546,6 +2568,9 @@ def _cmd_projects(args: argparse.Namespace) -> int:
         defaults_out["access_token_command"] = _redacted_command(
             defaults_out["access_token_command"]
         )
+    # A warning may name a project key, which may hold a secret, so it is
+    # redacted as an error is, the same for --json as for the text output.
+    warnings = [_redact_display_line(w) for w in warnings]
     payload = {
         "config_path": str(cfg_path),
         "defaults": defaults_out,
@@ -2566,7 +2591,7 @@ def _cmd_projects(args: argparse.Namespace) -> int:
     if local_cfg_path:
         lines.append(f"Active workspace local config: {local_cfg_path}")
     for w in warnings:
-        lines.append(f"  warning     : {_sanitize_terminal_text(w)}")
+        lines.append(f"  warning     : {w}")
     _emit(payload, as_json=bool(args.json), text_lines=lines)
     return 0
 
@@ -2584,10 +2609,10 @@ _INVISIBLE_CHARS_RE = re.compile(
     "[\xad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff"
     "\ufff9-\ufffb\U0001d173-\U0001d17a\U000e0000-\U000e007f]+"
 )
-# Deleted, with the above and ANSI escapes, from the joined view of a message
-# (see _joined_message_text): every control character but tab and newline, and
-# the Unicode line and paragraph separators, as str.splitlines() breaks lines
-# at most of them.
+# Deleted or marked, with the above and ANSI escapes deleted, in the joined
+# views of a message (see _joined_message_text): every control character but
+# tab and newline, and the Unicode line and paragraph separators, as
+# str.splitlines() breaks lines at most of them.
 _JOINED_DELETED_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]+")
 
 
@@ -5170,19 +5195,19 @@ def _redact_command_line(
     whole: str,
     redact: Callable[..., str],
     *,
-    joined: str | None = None,
+    joined_views: Sequence[str] = (),
 ) -> str:
     """Redacts a suggested command line word by word, keeping its exact spacing.
 
-    A word is kept only when redacting the line, and the whole message (and,
-    when given, its joined view; see _redact_message_lines), keeps it; any other
-    becomes [REDACTED]. The line is never cut.
+    A word is kept only when redacting the line, and the whole message (and
+    each of its joined views given; see _redact_message_lines), keeps it; any
+    other becomes [REDACTED]. The line is never cut.
     """
     kept = set(redact(line, max_chars=0).split())
     return "".join(
         part
         if part.isspace()
-        or (part in kept and part in whole and (joined is None or part in joined))
+        or (part in kept and part in whole and all(part in view for view in joined_views))
         else "[REDACTED]"
         for part in re.split(r"(\s+)", line)
         if part
@@ -5202,14 +5227,46 @@ def _clean_message_line(line: str, *, keep_spacing: bool) -> str:
     return " ".join(_CONTROL_CHARS_RE.sub(" ", cleaned).split())
 
 
-def _joined_message_text(text: str) -> str:
-    """`text` with invisible characters, ANSI escapes and control characters deleted.
+# Stands for a deleted run in one joined view of a message (see
+# _joined_message_text). sanitize.py reads such a control character as a break
+# that a secret may start after, and also joins the parts of a secret it splits.
+_JOINED_MARK = "\x01"
 
-    Only tabs and newlines are left, so a secret that one of the others splits
-    reads whole here and redaction finds it.
+
+def _joined_message_text(text: str, *, mark: str = "") -> str:
+    """`text` with what could split a secret deleted, or marked.
+
+    Invisible characters and ANSI escapes are deleted, and each run of the
+    characters in _JOINED_DELETED_RE is replaced by `mark`. With no mark, only
+    tabs and newlines are left, so a secret that one of the others splits reads
+    whole here and redaction finds it. Deleting a run also glues what follows
+    it to the word before it, which hides the start of a secret from
+    redaction; with _JOINED_MARK, the secret keeps its start, and sanitize.py
+    still joins its parts.
     """
     cleaned = _ANSI_ESCAPE_RE.sub("", _INVISIBLE_CHARS_RE.sub("", text))
-    return _JOINED_DELETED_RE.sub("", cleaned)
+    return _JOINED_DELETED_RE.sub(mark, cleaned)
+
+
+def _ends_a_word(ch: str) -> bool:
+    """Whether `ch` ends a word: whitespace that no joined view deletes."""
+    return ch.isspace() and not _JOINED_DELETED_RE.match(ch)
+
+
+def _cut_before_word(text: str, limit: int) -> str:
+    """`text` cut to at most `limit` characters, without the word the cut splits.
+
+    Redaction cannot recognize what is left of a secret a cut splits, so the
+    whole word is left out, even when a character the joined views delete (see
+    _ends_a_word) splits it before the cut.
+    """
+    head = text[:limit]
+    if len(text) > limit and not _ends_a_word(text[limit]):
+        end = len(head)
+        while end and not _ends_a_word(head[end - 1]):
+            end -= 1
+        head = head[:end]
+    return head
 
 
 def _shown_in(word: str, text: str) -> bool:
@@ -5226,12 +5283,15 @@ def _redact_message_lines(
     secrets span lines (a PEM or PGP private-key block, or a credential wrapped
     onto the next line), so the message is then redacted as a whole before it
     is split. Each line is cleaned (see _clean_message_line), then redacted and
-    capped on its own, and a word is masked as well when redacting the message
-    as one line would hide it, or redacting its joined view would (see
-    _joined_message_text), so no control character can split a secret past
-    redaction. A suggested command line (see _COMMAND_LINE_PREFIX), and with
-    `keep_spacing` every line, is redacted the same way but keeps its spacing
-    and is never capped; a command line the message was cut inside is left out.
+    capped on its own, and a word is masked as well when redacting the lines
+    shown as one would hide it, or redacting either joined view of the whole
+    message would (see _joined_message_text), so no control character can
+    split a secret past redaction, not even across the last line shown. A
+    suggested command line (see _COMMAND_LINE_PREFIX), and with `keep_spacing`
+    every line, is redacted the same way but keeps its spacing and is never
+    capped; a command line the message was cut inside is left out. A message
+    is cut to _ERROR_SCAN_MAX_CHARS first, without the word the cut splits when
+    sanitize.py is missing (see _cut_before_word), and "..." marks the cut.
     The message is withheld, and `label` shown instead, when redaction is
     unavailable or fails: it is never shown raw.
     """
@@ -5252,8 +5312,10 @@ def _redact_message_lines(
         else:
             cut = len(text) > _ERROR_SCAN_MAX_CHARS
             text = _PRIVATE_KEY_BLOCK_RE.sub(
-                "[REDACTED:private-key]", text[:_ERROR_SCAN_MAX_CHARS]
+                "[REDACTED:private-key]", _cut_before_word(text, _ERROR_SCAN_MAX_CHARS)
             )
+            if cut:
+                text += "..."
         all_lines = text.splitlines() or [text]
         # The line the message was cut inside, if it was cut.
         cut_index = len(all_lines) - 1 if cut else -1
@@ -5264,20 +5326,27 @@ def _redact_message_lines(
             for line, keep in zip(raw_lines, spaced)
         ]
         whole = redact("\n".join(lines), max_chars=0)
-        # The lines shown, with what splits lines other than a newline deleted.
-        shown = "".join(text.splitlines(keepends=True)[:_ERROR_MAX_LINES])
-        joined = redact(_joined_message_text(shown), max_chars=0)
+        # Both joined views read the whole message, not only the lines shown: a
+        # character that splits lines may split a secret across the last one.
+        joined_views = (
+            redact(_joined_message_text(text), max_chars=0),
+            redact(_joined_message_text(text, mark=_JOINED_MARK), max_chars=0),
+        )
         out: list[str] = []
         for index, (raw, line, keep) in enumerate(zip(raw_lines, lines, spaced)):
             if keep:
                 if index == cut_index and _is_command_line(raw):
                     out.append("  (a suggested command was cut off here)")
                 else:
-                    out.append(_redact_command_line(line, whole, redact, joined=joined))
+                    out.append(
+                        _redact_command_line(line, whole, redact, joined_views=joined_views)
+                    )
                 continue
             words = redact(line, max_chars=_ERROR_MAX_LINE_CHARS).split()
             out.append(" ".join(
-                word if _shown_in(word, whole) and _shown_in(word, joined) else "[REDACTED]"
+                word
+                if _shown_in(word, whole) and all(_shown_in(word, v) for v in joined_views)
+                else "[REDACTED]"
                 for word in words
             ))
         return out

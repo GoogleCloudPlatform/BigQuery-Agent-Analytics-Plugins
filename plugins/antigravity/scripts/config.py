@@ -953,6 +953,20 @@ def _open_nofollow_within(
     return None, f"{unreadable_prefix} {path.name}: {exc.strerror or exc}"
 
 
+def _crosses_broken_link(path: Path) -> bool:
+  """Whether `path` is missing because it, or a folder above it, links to nothing.
+
+  A link whose target is gone, such as one into a dotfiles folder that is not
+  mounted, stands for a file that cannot be read now, not for no file.
+  """
+  for cur in (path, *path.parents):
+    if os.path.exists(cur):
+      return False
+    if os.path.lexists(cur):
+      return True
+  return False
+
+
 def _read_json_dict(
     path: Path,
     *,
@@ -960,7 +974,12 @@ def _read_json_dict(
     workspace_root: Path | None = None,
     disable_on_error: bool = False,
 ) -> tuple[dict[str, Any] | None, str | None]:
-  """Reads a JSON object from disk, optionally refusing symlinks."""
+  """Reads a JSON object from disk, optionally refusing symlinks.
+
+  Returns (None, None) when the file does not exist. When symlinks are
+  allowed, a path that is missing because it, or a folder above it, is a
+  link to nothing is unreadable instead (see _crosses_broken_link).
+  """
   action_prefix = (
       "Disabling telemetry due to" if disable_on_error else "Ignoring"
   )
@@ -993,6 +1012,8 @@ def _read_json_dict(
     try:
       fd = os.open(path, flags)
     except FileNotFoundError:
+      if _crosses_broken_link(path):
+        return None, f"{unreadable_prefix} {path.name}: broken symlink"
       return None, None
     except OSError as exc:
       if isinstance(exc, PermissionError) or exc.errno in (

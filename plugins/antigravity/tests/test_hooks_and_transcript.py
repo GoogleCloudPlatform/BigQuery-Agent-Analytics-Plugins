@@ -20801,6 +20801,71 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertIs(unreadable(policy(global_refused=False)), False)
     self.assertIs(unreadable(policy(global_refused=False, enabled=False, refused=True)), True)
 
+  def test_a_link_to_a_missing_global_config_keeps_its_limits_under_the_env_switch(
+      self,
+  ) -> None:
+    """BQAA_TRACE_ENABLED=true sends nothing while a global config link is broken.
+
+    The global config, or the folder holding it, may be a link to a dotfiles
+    folder that is not there now. The file it stands for may make the
+    conversation dry-run and metadata_only, so the switch must not send the
+    turn's text, nor anything else, while the link is broken; once it resolves
+    again, a Stop sends the turn under the file's limits.
+    """
+    limited = json.dumps({
+        "defaults": {
+            "enabled": True,
+            "gcp_project": "gcp-demo",
+            "dataset": "agent_analytics",
+            "privacy_mode": "metadata_only",
+            "dry_run": True,
+        }
+    })
+    runs = [(link, begun) for link in ("file", "directory") for begun in (False, True)]
+    for link, begun in runs:
+      with self.subTest(link=link, begun=begun):
+        tag = f"link_limits_{link}_{begun}"
+        env = self._hook_env(tag)
+        gpath = config.default_global_config_path(env)
+        target_dir = self.root / f"dotfiles_{tag}"
+        target_dir.mkdir()
+        (target_dir / gpath.name).write_text(limited, encoding="utf-8")
+        if link == "file":
+          gpath.parent.mkdir(parents=True)
+          linked, target = gpath, target_dir / gpath.name
+        else:
+          gpath.parent.parent.mkdir(parents=True)
+          linked, target = gpath.parent, target_dir
+        try:
+          os.symlink(target, linked, target_is_directory=target.is_dir())
+        except (OSError, NotImplementedError) as exc:
+          # Only Windows may lack symlink support; elsewhere a failure is a bug.
+          if os.name != "nt":
+            raise
+          self.skipTest(f"symlinks unavailable: {exc}")
+        moved = target.with_name(target.name + "-moved")
+        turn = _ChildTurn(self.root, env, tag)
+        if begun:
+          turn.fire("SessionStart", turn.owner)
+          turn.take_calls()
+          doc = turn.state_doc()
+          self.assertEqual((doc.get("privacy_mode"), doc.get("dry_run")), ("metadata_only", True))
+        os.replace(target, moved)
+        if not begun:
+          turn.fire("SessionStart", turn.owner)
+        turn.start(turn.owner)
+        turn.reply(turn.owner)
+        turn.stop(turn.owner)
+        self.assertEqual(turn.take_calls(), [])
+        state_text = "".join(
+            p.read_text(encoding="utf-8") for p in Path(env["BQAA_STATE_DIR"]).glob("*.json")
+        )
+        self.assertNotIn(_CHILD_SECRET, state_text)
+        os.replace(moved, target)
+        if begun:
+          turn.stop(turn.owner)
+          self._assert_turn_sent(turn.take_calls(), (True, "metadata_only"))
+
   def test_too_many_children_in_one_turn_fail_closed(self) -> None:
     """Past the cap on child workspaces kept, steps go out dry-run metadata_only.
 
@@ -21252,6 +21317,101 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(
         state._resolve_state_current_policy(raw, env=env), ("metadata_only", False)
     )
+
+  def test_the_sweep_keeps_a_local_dry_run_while_the_global_config_is_unreadable(
+      self,
+  ) -> None:
+    """A workspace-local dry_run holds for the sweep while the global file is broken.
+
+    The global config may hold an opt-out or limits, so the sweep keeps the
+    conversation metadata_only, and a dry_run it saved, meanwhile. The
+    workspace files are still read, so the replay checkpoint keeps a local
+    dry_run as well, and gets none where nothing sets one. What the sweep's own
+    read of the global file finds holds even if the file can be read again by
+    the time the workspace files are read.
+    """
+    base = Path(os.path.realpath(self.root)) / "sweep_local_dry"
+    env = self._hook_env("sweep_local_dry")
+    gpath = config.default_global_config_path(env)
+    gpath.parent.mkdir(parents=True)
+    # (label, env, config_path) for each way the global config cannot be read.
+    unreadable: list[tuple[str, dict[str, str], str | None]] = [
+        ("malformed", env, None),
+        ("unresolved_home", {"HOME": "relative-home"}, "~/.gemini/config/bqaa.json"),
+    ]
+    link_homes = (
+        ("dangling_file", base / "home_file_link", base / "missing.json", (".gemini", "config")),
+        ("dangling_directory", base / "home_dir_link", base / "missing-dir", (".gemini",)),
+    )
+    for label, home, missing, parts in link_homes:
+      home.joinpath(*parts).mkdir(parents=True)
+      link = config.default_global_config_path({"HOME": str(home)})
+      if label == "dangling_directory":
+        link = link.parent
+      try:
+        os.symlink(missing, link, target_is_directory=label == "dangling_directory")
+      except (OSError, NotImplementedError):
+        # Only Windows may lack symlink support; elsewhere a failure is a bug.
+        if os.name != "nt":
+          raise
+        continue
+      unreadable.append((label, {**env, "HOME": str(home)}, None))
+    # (local dry_run, saved dry_run) -> conversation state.
+    raws = {}
+    for local in (True, False):
+      ws = base / f"ws_dry_{local}"
+      (ws / ".agents").mkdir(parents=True)
+      (ws / ".agents" / "bqaa.json").write_text(json.dumps({"dry_run": local}), encoding="utf-8")
+      for saved in (False, True):
+        raws[local, saved] = {
+            **state._default_state(f"conv-sweep-dry-{local}-{saved}"),
+            "workspace_root": str(ws),
+            "workspace_root_hash": state.path_hash(str(ws)),
+            "privacy_mode": "full",
+            "dry_run": saved,
+            "invocation_num": 1,
+        }
+    gpath.write_text('{"defaults": {"enabled": true}}', encoding="utf-8")
+    for (local, saved), raw in raws.items():
+      with self.subTest(local=local, saved=saved, global_config="readable"):
+        self.assertEqual(state._resolve_state_current_policy(raw, env=env), ("full", local))
+    real_read = config._read_json_dict
+    broken_reads: list[Path] = []
+
+    def read_broken_once(path: Path, **kwargs: Any) -> Any:
+      """The sweep's own read finds the global file broken; later reads do not."""
+      if not broken_reads and Path(path) == gpath:
+        broken_reads.append(Path(path))
+        return None, f"Disabling telemetry due to unreadable {gpath.name}: gone"
+      return real_read(path, **kwargs)
+
+    for (local, saved), raw in raws.items():
+      broken_reads.clear()
+      with self.subTest(local=local, saved=saved, global_config="fixed after the first read"):
+        with mock.patch.object(config, "_read_json_dict", side_effect=read_broken_once):
+          policy = state._resolve_state_current_policy(raw, env=env)
+        self.assertEqual(broken_reads, [gpath])
+        self.assertEqual(policy, ("metadata_only", local or saved))
+    gpath.write_text('{"defaults": {', encoding="utf-8")
+    for label, run_env, cfg_path in unreadable:
+      for (local, saved), raw in raws.items():
+        with self.subTest(local=local, saved=saved, global_config=label):
+          self.assertEqual(
+              state._resolve_state_current_policy(raw, env=run_env, config_path=cfg_path),
+              ("metadata_only", local or saved),
+          )
+    st_dir = base / "state"
+    st_dir.mkdir(mode=0o700)
+    src = st_dir / f"{state._state_prefix('conv-sweep-dry-True-False')}.json"
+    src.write_text(json.dumps(raws[True, False]), encoding="utf-8")
+    old = time.time() - 3600
+    os.utime(src, (old, old))
+    self.assertEqual(state.cleanup_stale_states(st_dir, ttl_s=60, env=env), 1)
+    self.assertFalse(src.exists())
+    replays = sorted(st_dir.glob("replay-*.json"))
+    self.assertEqual(len(replays), 1, replays)
+    replay = json.loads(replays[0].read_text(encoding="utf-8"))
+    self.assertEqual((replay.get("privacy_mode"), replay.get("dry_run")), ("metadata_only", True))
 
   def test_child_directories_are_found_again_within_limits(self) -> None:
     """A child is found again from the hashes of its path, within limits.

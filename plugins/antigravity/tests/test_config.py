@@ -3263,6 +3263,17 @@ class TestConfigResolution(unittest.TestCase):
         raise
       self.skipTest(f"symlink privilege unavailable: {exc}")
 
+  def _symlink_or_skip(self, target: Path, link: Path) -> None:
+    """Links `link` to `target`, a file or directory that exists."""
+    try:
+      os.symlink(target, link, target_is_directory=target.is_dir())
+    except NotImplementedError as exc:
+      self.skipTest(f"symlinks unavailable: {exc}")
+    except OSError as exc:
+      if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+        raise
+      self.skipTest(f"symlink privilege unavailable: {exc}")
+
   def test_equivalent_project_keys_fail_closed_in_any_key_order(self) -> None:
     """Keys naming the same directory tie on specificity, so the stricter rule wins."""
     proj = self.home / "proj"
@@ -3992,6 +4003,66 @@ class TestConfigResolution(unittest.TestCase):
       )
       self.assertIs(passed.global_refused, False)
       self.assertEqual((passed.enabled, passed.privacy_mode, passed.dry_run), (True, "full", False))
+
+  def test_a_link_to_a_missing_global_config_turns_tracing_off(self) -> None:
+    """A global config path that is a link to nothing is refused, not missing.
+
+    The link, to the file or to its folder, stands for a config file that is
+    not there now, for example on a drive that is not mounted, and that file
+    may hold an opt-out or limits. So BQAA_TRACE_ENABLED=true does not turn
+    tracing on meanwhile. A file that is simply missing from a folder reached
+    through a link that resolves is still no refusal.
+    """
+    env = {**self.base_env, "BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "env-proj"}
+    ws = self.root / "linked-global-ws"
+    ws.mkdir()
+    limits = '{"defaults": {"privacy_mode": "metadata_only"}}'
+    file_target = self.root / "dotfiles-file" / "bqaa.json"
+    file_target.parent.mkdir()
+    file_target.write_text(limits, encoding="utf-8")
+    file_home = self.root / "home-file-link"
+    (file_home / ".gemini" / "config").mkdir(parents=True)
+    self._symlink_or_skip(file_target, file_home / ".gemini" / "config" / "bqaa.json")
+    dir_target = self.root / "dotfiles-dir"
+    dir_target.mkdir()
+    (dir_target / "bqaa.json").write_text(limits, encoding="utf-8")
+    dir_home = self.root / "home-dir-link"
+    (dir_home / ".gemini").mkdir(parents=True)
+    self._symlink_or_skip(dir_target, dir_home / ".gemini" / "config")
+    homes = (("file", file_home), ("directory", dir_home))
+    for label, home in homes:
+      run_env = {**env, "HOME": str(home)}
+      with self.subTest(link=label, target="present"):
+        cfg_path = config.default_global_config_path(run_env)
+        for res in self._resolve_with_both(ws, cfg_path, env=run_env):
+          self.assertIs(res.global_refused, False)
+          self.assertEqual((res.enabled, res.privacy_mode), (True, "metadata_only"))
+    os.replace(file_target, file_target.with_name("moved.json"))
+    os.replace(dir_target, self.root / "dotfiles-dir-moved")
+    for label, home in homes:
+      run_env = {**env, "HOME": str(home)}
+      with self.subTest(link=label, target="missing"):
+        cfg_path = config.default_global_config_path(run_env)
+        defaulted = config.resolve_config(workspace_paths=[str(ws)], env=run_env)
+        for res in (*self._resolve_with_both(ws, cfg_path, env=run_env), defaulted):
+          self.assertIs(res.global_refused, True)
+          self.assertEqual(
+              (res.enabled, res.privacy_mode, res.dry_run), (False, "metadata_only", True)
+          )
+          self.assertIn("Unable to read config file bqaa.json: broken symlink", res.warnings)
+          self.assertNotIn("env:BQAA_TRACE_ENABLED", res.source_chain)
+    empty_target = self.root / "dotfiles-empty"
+    empty_target.mkdir()
+    missing_home = self.root / "home-missing-behind-link"
+    (missing_home / ".gemini").mkdir(parents=True)
+    self._symlink_or_skip(empty_target, missing_home / ".gemini" / "config")
+    run_env = {**env, "HOME": str(missing_home)}
+    with self.subTest(global_config="missing_behind_link"):
+      cfg_path = config.default_global_config_path(run_env)
+      for res in self._resolve_with_both(ws, cfg_path, env=run_env):
+        self.assertIs(res.global_refused, False)
+        self.assertEqual((res.enabled, res.privacy_mode, res.dry_run), (True, "full", False))
+        self.assertFalse(any("broken symlink" in w for w in res.warnings), res.warnings)
 
   def test_a_rule_the_workspace_destination_enables_never_outranks_a_stricter_one(
       self,
