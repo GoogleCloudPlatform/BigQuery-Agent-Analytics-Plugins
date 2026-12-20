@@ -334,10 +334,12 @@ tighten-only**:
   ran in (up to 32), whose policies that later event checks again, and the
   restrictions of the configs that could be read (a child's `dry_run` or
   `metadata_only`), which still hold if that config changes before the later
-  event. The same holds while the user-global config cannot be read, as a
-  project rule in it may opt the child out. The values an unreadable file
-  fails closed to are never kept, so once the file is fixed the conversation
-  follows it again instead of staying in `dry_run` and `metadata_only`.
+  event. They hold until each transcript such events left steps in (up to 16)
+  is read to its end, and past 16 for the rest of the conversation. The same
+  holds while the user-global config cannot be read, as a project rule in it
+  may opt the child out. The values an unreadable file fails closed to are
+  never kept, so once the file is fixed the conversation follows it again
+  instead of staying in `dry_run` and `metadata_only`.
 - **An unreadable user-global config fails closed too**: A user-global config
   that exists but is refused or cannot be read (anything but a regular file,
   larger than 1 MiB, unreadable, empty or not valid JSON, or not a JSON object),
@@ -367,14 +369,30 @@ tighten-only**:
   sends them as metadata only, and in `dry_run` too if its config could not be
   read when last checked or steps run in it wait for that config. Past 32
   children, the oldest is dropped and the steps left go out as metadata only and
-  in `dry_run`. Once a `Stop` reads every step the conversation left, only the
-  child workspace it is in stays listed.
+  in `dry_run`. The sweep that saves an idle conversation for later does the
+  same, finding the parent workspace from a project rule or as a directory
+  above another workspace it found. Without it, a child kept by hashes keeps the
+  conversation in `dry_run` and `metadata_only`; so does a child kept only as
+  the last workspace the conversation ran in that a search below the parent
+  workspace, within the same limits, does not find. Once a `Stop` reads every
+  step the conversation left, only the child workspace it is in stays listed.
 - **Child workspaces that opt out**: When a conversation traced in a parent
   workspace runs steps in a child workspace that opts out, the child's events
   send nothing, and the steps they leave for a later event are sent as
   metadata only, never with their text, and in `dry_run` when a config those
   events read was in `dry_run`, even if the opt-out or `dry_run` is lifted
   before that event, and also when the parent workspace opted out as well.
+- **Conversations held before they are traced**: An event of a conversation
+  with no saved state sends nothing when a config it needs cannot be read, or
+  when its workspace opts out while tracing may be on elsewhere: by the
+  defaults or the environment, in another workspace the event names, or in a
+  directory above one of them. It leaves a marker in the state directory that
+  lists the transcripts such events named (up to 16). Once the conversation is
+  traced, nothing goes out until its next turn starts, which skips what its
+  transcript holds by then, and each other transcript listed is read only from
+  where it ends when first read. With more than 16, or a marker that cannot be
+  read, the conversation stays in `dry_run` and `metadata_only` for good. An
+  event that opts out while tracing is on nowhere else leaves no file.
 
 ## Privacy, Secret Redaction, and `privacy_mode`
 

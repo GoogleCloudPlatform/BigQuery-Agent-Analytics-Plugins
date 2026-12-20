@@ -29,7 +29,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import socket
 import stat
 import time
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 import uuid
 
 
@@ -683,6 +683,76 @@ def _skip_unverified_transcript_prefix(
   return True
 
 
+def _hold_transcript(
+    state: dict[str, Any], held_hash: str, *, state_mod: Any
+) -> bool:
+  """Lists a transcript as holding steps that keep their limits until read.
+
+  Past the most kept, the oldest is dropped and the loss recorded, so the
+  conversation stays restricted for good. Returns whether ``state`` changed.
+  """
+  raw = state.get("held_transcript_hashes")
+  held = list(raw) if isinstance(raw, list) else []
+  if held_hash in held:
+    return False
+  held.append(held_hash)
+  keep = int(state_mod._MAX_HELD_TRANSCRIPTS)
+  if len(held) > keep:
+    del held[: len(held) - keep]
+    state["held_transcript_hashes_overflowed"] = True
+  state["held_transcript_hashes"] = held
+  return True
+
+
+def _held_transcript_drained(state: dict[str, Any]) -> bool:
+  """Takes the transcript just read to its end off the held list.
+
+  Returns whether no transcript that holds steps waiting for limits is left,
+  and none was lost track of.
+  """
+  raw = state.get("held_transcript_hashes")
+  read = state.get("transcript_path_hash")
+  held = [h for h in raw if h != read] if isinstance(raw, list) else []
+  if held:
+    state["held_transcript_hashes"] = held
+  else:
+    state.pop("held_transcript_hashes", None)
+  return not held and state.get("held_transcript_hashes_overflowed") is not True
+
+
+def _skip_held_transcripts(
+    state: dict[str, Any],
+    hashes: Sequence[str],
+    lost: bool,
+    *,
+    state_mod: Any,
+) -> bool:
+  """Lists transcripts a held turn ran in, to be read only from where they end.
+
+  For those a held marker lists (see state.mark_transcript_held) other than
+  the one whose cursor was just moved past it: each is read only from where
+  it ends when first read. When the marker lost track of one, or more are
+  listed than kept, the conversation stays dry-run metadata_only for good.
+  Returns whether it does.
+  """
+  raw = state.get("skip_transcript_hashes")
+  skip = list(raw) if isinstance(raw, list) else []
+  for held_hash in hashes:
+    if held_hash in skip:
+      skip.remove(held_hash)
+    skip.append(held_hash)
+  keep = int(state_mod._MAX_HELD_TRANSCRIPTS)
+  lost = bool(lost or len(skip) > keep)
+  if skip:
+    state["skip_transcript_hashes"] = skip[-keep:]
+  if lost:
+    state["held_steps"] = True
+    state["held_transcript_hashes_overflowed"] = True
+    state["dry_run"] = True
+    state["privacy_mode"] = "metadata_only"
+  return lost
+
+
 def _tail_transcript_into_state(
     state: dict[str, Any],
     transcript_path: str,
@@ -792,6 +862,33 @@ def _tail_transcript_into_state(
         active_reset = True
       elif cur_inode <= 0 and validated_ino > 0:
         cur_inode = validated_ino
+
+  skip_listed = state.get("skip_transcript_hashes")
+  if (
+      cur_offset <= 0
+      and isinstance(skip_listed, list)
+      and cur_path_hash in skip_listed
+  ):
+    # A held turn ran in this transcript before the conversation had state
+    # (see _skip_held_transcripts), so whatever it holds when read from its
+    # start is skipped. It stays listed, so it is never read from its start.
+    skipped: dict[str, Any] = {}
+    if not _skip_unverified_transcript_prefix(
+        skipped, transcript_path, state_mod=state_mod, skip_digest=True
+    ):
+      if drained_out is not None:
+        drained_out.append(False)
+      state["transcript_path"] = transcript_path
+      state["transcript_path_hash"] = cur_path_hash
+      state["transcript_offset"] = 0
+      state["transcript_inode"] = 0
+      state["transcript_prefix_digest"] = ""
+      if active_reset:
+        state["_active_cursor_reset"] = True
+      return []
+    cur_offset = int(skipped["transcript_offset"])
+    cur_inode = int(skipped["transcript_inode"])
+    cur_digest = ""
 
   collected: list[dict[str, Any]] = []
   max_iters = _STOP_DRAIN_MAX_CHUNKS if drain_all else 1
@@ -2673,9 +2770,6 @@ _CONVERSATION_POLICY_KEYS = (
     "owner_destination_key",
 )
 _UNSET = object()
-# How many directory entries finding one child workspace again from the hashes
-# of its path may read in all (see _find_child_dir).
-_MAX_CHILD_SCAN = 4096
 
 
 def _policy_unreadable(rc: Any) -> bool:
@@ -2720,55 +2814,6 @@ def _readable_limits_of(rc: Any) -> set[str]:
   return limits
 
 
-def _find_child_dir(
-    owner: str,
-    hashes: Iterable[str],
-    hash_fn: Callable[[str], str],
-    *,
-    is_link: Callable[[str], bool],
-    scan_cap: int = _MAX_CHILD_SCAN,
-) -> tuple[str, str]:
-  """Finds the directory below ``owner`` whose path hashes to ``hashes``.
-
-  Returns ("found", path); ("gone", "") when no such directory is there; or
-  ("lost", "") when that cannot be told: a link or junction on the way, a
-  directory that cannot be listed, or more than ``scan_cap`` entries read.
-  """
-  cur = owner
-  scanned = 0
-  for want in hashes:
-    match = ""
-    try:
-      with os.scandir(cur) as entries:
-        for entry in entries:
-          scanned += 1
-          if scanned > scan_cap:
-            return "lost", ""
-          try:
-            if hash_fn(os.path.join(cur, entry.name)) == want:
-              match = os.path.join(cur, entry.name)
-              break
-          except UnicodeError:
-            continue
-    except (FileNotFoundError, NotADirectoryError):
-      return "gone", ""
-    except OSError:
-      return "lost", ""
-    if not match:
-      return "gone", ""
-    try:
-      if is_link(match):
-        return "lost", ""
-      if not stat.S_ISDIR(os.lstat(match).st_mode):
-        return "gone", ""
-    except FileNotFoundError:
-      return "gone", ""
-    except OSError:
-      return "lost", ""
-    cur = match
-  return "found", cur
-
-
 def _workspace_policy_applies(source_chain: Iterable[str]) -> bool:
   """Whether a workspace or project policy, not the kill switch, decided it."""
   chain = list(source_chain or ())
@@ -2781,56 +2826,69 @@ def _workspace_policy_applies(source_chain: Iterable[str]) -> bool:
   )
 
 
-def _inside_traced_workspace(
-    workspace: str,
+def _may_trace_elsewhere(
+    paths: Sequence[str],
     *,
     env: Mapping[str, str],
     config_path: str | None,
     config_mod: Any,
 ) -> bool:
-  """Whether a directory above ``workspace`` has a policy that may trace it.
+  """Whether tracing may be on for a conversation whose event opted out.
 
-  That is a workspace config, or a project rule of the global config, that
-  turns tracing on there or cannot be read. A conversation traced in such a
-  directory may run steps in ``workspace``. Tracing that only the defaults or
-  the environment turn on is not looked for, nor a project rule of a global
-  config that cannot be read now. True as well when the directories above
-  cannot be checked.
+  ``paths`` are the workspaces the event names, its policy taken from the
+  first. That is so when the defaults or the environment turn tracing on;
+  when another of ``paths`` has a policy that turns it on or cannot be read;
+  or when a directory above one of them has a workspace config, or a project
+  rule of the global config, that does. A later event of the conversation in
+  such a place may read the transcript this one leaves. True as well when
+  that cannot be checked.
   """
   try:
-    expanded = _expand_workspace_home(workspace, env, config_mod=config_mod)
-    if not expanded or _has_unexpanded_tilde(expanded):
-      return False
-    starts = [os.path.normpath(os.path.abspath(expanded))]
-    canonical = _canonical_workspace_path(workspace, env=env)
-    if canonical:
-      starts.append(canonical)
+    base = config_mod.resolve_config(
+        workspace_paths=None, env=env, config_path=config_path
+    )
+    if base.enabled or _policy_unreadable(base):
+      return True
+    for other in paths[1:]:
+      other_cfg = config_mod.resolve_config(
+          workspace_paths=[other], env=env, config_path=config_path
+      )
+      if other_cfg.enabled or _policy_unreadable(other_cfg):
+        return True
     projects = config_mod.load_global_config(config_path, env).get("projects")
     has_rules = isinstance(projects, Mapping) and bool(projects)
     seen: set[str] = set()
-    for start in starts:
-      for above in Path(start).parents:
-        key = os.path.normcase(str(above))
-        if key in seen:
-          continue
-        seen.add(key)
-        # Only a directory with a policy of its own is resolved.
-        if not any(
-            config_mod._workspace_candidate_present(above / rel, above)
-            for rel in config_mod.WORKSPACE_CONFIG_CANDIDATES
-        ) and not (
-            has_rules
-            and config_mod._match_project_rule(projects, str(above), env)
-            is not None
-        ):
-          continue
-        above_cfg = config_mod.resolve_config(
-            workspace_paths=[str(above)], env=env, config_path=config_path
-        )
-        if _workspace_policy_applies(above_cfg.source_chain) and (
-            above_cfg.enabled or _policy_unreadable(above_cfg)
-        ):
-          return True
+    for workspace in paths:
+      expanded = _expand_workspace_home(workspace, env, config_mod=config_mod)
+      if not expanded or _has_unexpanded_tilde(expanded):
+        continue
+      starts = [os.path.normpath(os.path.abspath(expanded))]
+      canonical = _canonical_workspace_path(workspace, env=env)
+      if canonical:
+        starts.append(canonical)
+      for start in starts:
+        for above in Path(start).parents:
+          key = os.path.normcase(str(above))
+          if key in seen:
+            continue
+          seen.add(key)
+          # Only a directory with a policy of its own is resolved.
+          if not any(
+              config_mod._workspace_candidate_present(above / rel, above)
+              for rel in config_mod.WORKSPACE_CONFIG_CANDIDATES
+          ) and not (
+              has_rules
+              and config_mod._match_project_rule(projects, str(above), env)
+              is not None
+          ):
+            continue
+          above_cfg = config_mod.resolve_config(
+              workspace_paths=[str(above)], env=env, config_path=config_path
+          )
+          if _workspace_policy_applies(above_cfg.source_chain) and (
+              above_cfg.enabled or _policy_unreadable(above_cfg)
+          ):
+            return True
   except (OSError, RuntimeError, ValueError):
     return True
   return False
@@ -2886,12 +2944,13 @@ def handle_hook(
   # while its state, or the replay checkpoint a sweep left of it, is kept.
   # One with neither gets no state, as its policy may never let it be traced.
   # An event of one that names its transcript leaves a marker instead when a
-  # policy it needs cannot be read, or when its workspace opted out below one
-  # whose policy may trace, so no later event sends that turn and the next
-  # turn start skips what the transcript holds by then (see
-  # state.mark_transcript_held). One that names none, or opted out with no
-  # such workspace above it, leaves no file, as other events that send
-  # nothing. The kill switch stops everything.
+  # policy it needs cannot be read, or when its workspace opted out while
+  # tracing may be on elsewhere: by the defaults or the environment, in
+  # another workspace the event names, or in a directory above one of them.
+  # Then no later event sends that turn, and the next turn start skips what
+  # the transcripts it ran in hold (see state.mark_transcript_held). One that
+  # names none, or opted out with tracing on nowhere else, leaves no file, as
+  # other events that send nothing. The kill switch stops everything.
   skip_own_policy = False
   if not cfg.enabled:
     own_chain = list(cfg.source_chain or ())
@@ -2915,6 +2974,9 @@ def handle_hook(
         )
     )
     if not (applies and traced):
+      held_paths = list(dict.fromkeys(explicit_ws_paths))
+      if cwd_clean and cwd_clean not in held_paths:
+        held_paths.append(cwd_clean)
       if (
           not traced
           and payload.get("transcriptPath")
@@ -2923,17 +2985,23 @@ def handle_hook(
               or (
                   applies
                   and not policy_bypassed
-                  and _inside_traced_workspace(
-                      explicit_ws_paths[0] if explicit_ws_paths else cwd_clean,
-                      env=env_map,
-                      config_path=config_path,
-                      config_mod=config_mod,
+                  and (
+                      global_unreadable
+                      or _may_trace_elsewhere(
+                          held_paths,
+                          env=env_map,
+                          config_path=config_path,
+                          config_mod=config_mod,
+                      )
                   )
               )
           )
       ):
         state_mod.mark_transcript_held(
-            cfg.state_dir, conversation_id, env=env_map
+            cfg.state_dir,
+            conversation_id,
+            str(payload.get("transcriptPath") or ""),
+            env=env_map,
         )
       return response, []
     skip_own_policy = True
@@ -2959,6 +3027,7 @@ def handle_hook(
   sweeper_workspace_hash = ""
   disabled_by_owner = False
   held_marker_consumed = False
+  held_seen: tuple[list[str], bool] | None = None
   owner_dest_verified = False
 
   lock_timeout_s = (
@@ -3418,7 +3487,7 @@ def handle_hook(
         return "unknown", ""
       if entry["o"] != state_mod.path_hash(owner_path):
         return "lost", ""
-      where, path = _find_child_dir(
+      where, path = state_mod._find_child_dir(
           owner_path,
           entry["c"],
           state_mod.path_hash,
@@ -3846,19 +3915,15 @@ def handle_hook(
       ):
         st["held_steps"] = True
         keep_changes = True
-      if transcript_path and st.get("held_steps") is True:
-        # Steps left in another transcript than the one read keep the limits
-        # until it is read: it is listed as not read from its start.
-        held_hash = state_mod.path_hash(transcript_path)
-        prior = st.get("prior_transcript_offsets")
-        prior = dict(prior) if isinstance(prior, dict) else {}
-        if (
-            held_hash != st.get("transcript_path_hash")
-            and held_hash not in prior
-        ):
-          prior[held_hash] = 0
-          keep = int(getattr(state_mod, "_MAX_PRIOR_TRANSCRIPT_OFFSETS", 16))
-          st["prior_transcript_offsets"] = dict(list(prior.items())[-keep:])
+      if st.get("held_steps") is True:
+        # The transcript the steps were left in keeps the limits until it is
+        # read to its end; with none named, the one read last stands for it.
+        held_hash = (
+            state_mod.path_hash(transcript_path)
+            if transcript_path
+            else str(st.get("transcript_path_hash") or "")
+        )
+        if held_hash and _hold_transcript(st, held_hash, state_mod=state_mod):
           keep_changes = True
       if keep_changes:
         state_mod.commit_locked_state(
@@ -3875,18 +3940,22 @@ def handle_hook(
       # Its steps wait for a later event, as those of a blocked one do.
       for entry in st.get("child_workspace_roots") or []:
         entry["p"] = True
-    if not disabled_by_owner and state_mod.held_marker_exists(
-        cfg.state_dir, conversation_id, env=env_map
-    ):
+    if not disabled_by_owner:
+      held_seen = state_mod.read_held_marker(
+          cfg.state_dir, conversation_id, env=env_map
+      )
+    if held_seen is not None:
       # The conversation ran steps a policy held before it had state (see the
       # start of this function). The events left of that turn may carry its
       # output inline, so none sends anything until the next turn starts. That
       # start skips what its transcript holds by then; the request it carries
-      # still goes out. One whose transcript cannot be read yet leaves the
-      # marker for the next. A cursor already past the start means a turn
-      # start saved the skip but stopped before it removed the marker: the
-      # held turn is over, so any event removes it and nothing more is
-      # skipped.
+      # still goes out. Each other transcript the marker lists is read only
+      # from where it ends when first read. One whose transcript cannot be
+      # read yet leaves the marker for the next. A cursor already past the
+      # start means a turn start saved the skip but stopped before it removed
+      # the marker: the held turn is over, so any event removes it and nothing
+      # more is skipped in that transcript. A marker that lost track of a
+      # transcript keeps the conversation dry-run metadata_only for good.
       raw_inv = payload.get("invocationNum")
       turn_start = (
           event_name == "PreInvocation"
@@ -3912,6 +3981,18 @@ def handle_hook(
         held_marker_consumed = True
       else:
         return response, []
+      carried = [
+          h for h in held_seen[0] if h != st.get("transcript_path_hash")
+      ]
+      if _skip_held_transcripts(
+          st, carried, held_seen[1], state_mod=state_mod
+      ):
+        cfg = dataclasses.replace(
+            cfg, dry_run=True, privacy_mode="metadata_only"
+        )
+        state_mod._drop_text_for_privacy_mode(
+            st, "metadata_only", env=env_map
+        )
     emitted_steps: set[int] = {
         int(x) for x in st.get("emitted_steps", []) if isinstance(x, int)
     }
@@ -4799,8 +4880,8 @@ def handle_hook(
           env=env_map,
           drained_out=ss_drained,
       )
-      if ss_drained and ss_drained[0] and not st.get("prior_transcript_offsets"):
-        # The steps a blocked event left are read now, under what it kept.
+      if ss_drained and ss_drained[0] and _held_transcript_drained(st):
+        # The steps blocked events left are read now, under what they kept.
         st.pop("held_steps", None)
       cur_tx_inode = int(st.get("transcript_inode") or 0)
       cur_tx_path_hash = str(st.get("transcript_path_hash") or "")
@@ -10539,16 +10620,16 @@ def handle_hook(
             env=env_map,
             drained_out=stop_drained,
         )
-        if (
-            stop_drained
-            and stop_drained[0]
-            and not stop_undrained_tx_hash
-            and not st.get("prior_transcript_offsets")
-        ):
+        held_done = False
+        if stop_drained and stop_drained[0] and not stop_undrained_tx_hash:
+          # No step a blocked event left is held any more once each
+          # transcript it was left in is read to its end.
+          held_done = _held_transcript_drained(st)
+          if held_done:
+            st.pop("held_steps", None)
+        if held_done and not st.get("prior_transcript_offsets"):
           # Every step the conversation left is read now, under the limits of
-          # each child it ran in, so only the child it is in stays listed, and
-          # no step a blocked event left is held any more.
-          st.pop("held_steps", None)
+          # each child it ran in, so only the child it is in stays listed.
           st["child_workspace_roots"] = [
               e
               for e in (st.get("child_workspace_roots") or [])
@@ -10957,7 +11038,9 @@ def handle_hook(
     # With rows to send, the state may still be rolled back (see below), and
     # the skip must then hold for the next event.
     if held_marker_consumed and not needs_enqueue:
-      state_mod.unlink_held_marker(cfg.state_dir, conversation_id, env=env_map)
+      state_mod.unlink_held_marker(
+          cfg.state_dir, conversation_id, env=env_map, seen=held_seen
+      )
 
   if disabled_by_owner:
     return response, []
@@ -11085,7 +11168,7 @@ def handle_hook(
         )
         if held_marker_consumed:
           state_mod.unlink_held_marker(
-              cfg.state_dir, conversation_id, env=env_map
+              cfg.state_dir, conversation_id, env=env_map, seen=held_seen
           )
       else:
         rolled_back = False
