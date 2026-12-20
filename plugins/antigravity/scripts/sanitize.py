@@ -2023,6 +2023,7 @@ def _inline_cookie_cut_can_wait(
     base_indent: int,
     limit: int,
     fold_memo: _FoldedLineMemo,
+    curl_cache: dict[str, tuple[int, int]],
 ) -> bool:
   """Returns True when a cookie value that `_find_inline_sensitive_header`
   ends at `cut` would otherwise run to `hdr_stop`, the end of its line, and
@@ -2057,6 +2058,10 @@ def _inline_cookie_cut_can_wait(
   `_uni_seps_then_cookie_pairs`, which also reads the line after a run of
   cookie flags that ends this one, up to `limit`), but for one that only
   whitespace parts from the header name, whose run is that header's value.
+  The search for a curl header option on the line (`-H X-Api-Key: ...`)
+  shares `curl_cache`, the line's cache for
+  `_find_inline_curl_header_cached`, so that each cookie value on a line
+  that repeats them does not read the rest of the line again.
   """
   hm = _INLINE_SENSITIVE_HDR_RE.search(text, cut, end)
   if hm is None:
@@ -2121,7 +2126,8 @@ def _inline_cookie_cut_can_wait(
           next_line_limit=limit,
           base_indent=base_indent,
       )
-      and _find_inline_curl_header_cached(text, start, hdr_stop, None) == -1
+      and _find_inline_curl_header_cached(text, start, hdr_stop, curl_cache)
+      == -1
   )
 
 
@@ -12539,7 +12545,9 @@ def _clamp_already_redacted_header_before_safe_kv(
   `cookie_cut_raw`), and no tail that may hold a pair of that cookie list
   is kept (see `_cookie_cut_tail_has_pair`), but cookie flags or kept
   attributes and then a diagnostic tail or a sensitive header are (see
-  `_semi_cookie_flags_end`).
+  `_semi_cookie_flags_end`), and so is a tail of only status, code and
+  method fields with valid values (`status=401; method=GET`, see
+  `_is_safe_cookie_comma_diag_tail`) without `cookie_cut_raw`.
   """
   if "\x00" in text[start:end]:
     return end
@@ -12603,6 +12611,18 @@ def _clamp_already_redacted_header_before_safe_kv(
     tail_pos += 1
   if not saw_sep or tail_pos >= end:
     return end
+  if (
+      cookie_cut
+      and not cookie_cut_raw
+      and _is_safe_cookie_comma_diag_tail(
+          text, tail_pos, end, closer, allow_semicolon=True
+      )
+  ):
+    # Status, code and method fields with valid values hold no pair of
+    # that cookie list to mask, also when a `;` parts them (`status=401;
+    # method=GET`), as a first `redact_diagnostic` pass keeps such a line
+    # after the header's line and joins it.
+    return red_end
   if cookie_cut and _cookie_cut_tail_has_pair(
       text,
       red_end,
@@ -14135,6 +14155,7 @@ def _collect_sensitive_header_spans(
               base_indent=base_indent,
               limit=next_nul,
               fold_memo=fold_memos[header == "set-cookie"],
+              curl_cache=ctx.char_cache,
           )
       ):
         # A wrapped line may still continue the cookie list after the

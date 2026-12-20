@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Callable
 import cProfile
 import json
 import math
@@ -37919,6 +37920,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
                   base_indent=0,
                   limit=limit,
                   fold_memo=sanitize._FoldedLineMemo(),
+                  curl_cache={},
               ),
               want,
           )
@@ -40213,6 +40215,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
                   base_indent=0,
                   limit=lim,
                   fold_memo=sanitize._FoldedLineMemo(),
+                  curl_cache={},
               ),
               want,
           )
@@ -43520,6 +43523,199 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         out = sanitize.redact_diagnostic(make(400), max_chars=0)
         for sec in secrets:
           self.assertNotIn(sec, out)
+
+  def test_status_and_method_tail_after_cookie_and_sibling_header_lines(
+      self,
+  ) -> None:
+    """Locks status, code and method fields that a `;` parts on the line
+    after a cookie header line and a sibling sensitive header line
+    (`Cookie: sid=...`, then `X-Api-Key: ...`, then `status=401;
+    method=GET`), with LF or CRLF line breaks, after Bearer and Basic
+    schemes, after `Set-Cookie` and after lines that end with `;`. The
+    fields stay readable on every entry point, and `redact_diagnostic`,
+    which joins the lines, keeps them when it runs again on its own
+    output, as `bigquery_rest.format_api_error` does. A tail with a
+    cookie pair, a flag, another secret, or a method or status value that
+    is not valid stays masked."""
+    cookie, cookie_red = "Cookie: sid=SecA111", "Cookie: sid=[REDACTED]"
+    key, key_red = "X-Api-Key: SecK333", "X-Api-Key: [REDACTED]"
+    tail = "status=401; method=GET"
+    kept_tails = (
+        ("status_method", tail),
+        ("status_code_method", "status=401; code=403; method=GET"),
+        ("method_first", "method=post; status=503"),
+        ("trailing_semicolon", "status=401; method=GET;"),
+        ("short_code", "code=7; method=HEAD"),
+        ("status_code_field", "status_code=503; method=DELETE"),
+        ("masked_values", "status=[REDACTED]; method=[REDACTED]"),
+    )
+    masked_tails = (
+        ("session_pair", "status=401; method=GET; session=SecS444"),
+        ("cookie_pair", "status=401; sid=SecT555"),
+        ("bad_method", "status=401; method=SecM666"),
+        ("bad_status", "status=999x; method=GET"),
+        ("token_pair", "status=401; method=GET; token=SecQ777"),
+        ("plain_pair", "status=401; method=GET; theme=dark"),
+        ("flag", "status=401; method=GET; Secure"),
+    )
+    lines = [
+        (label, (cookie, key, t), (cookie_red, key_red, t))
+        for label, t in kept_tails
+    ]
+    lines += [
+        (label, (cookie, key, t), (cookie_red, key_red))
+        for label, t in masked_tails
+    ]
+    lines += [
+        (
+            "set_cookie",
+            ("Set-Cookie: sid=SecA111", key, tail),
+            ("Set-Cookie: sid=[REDACTED]", key_red, tail),
+        ),
+        (
+            "bearer",
+            (cookie, "Authorization: Bearer SecK333", tail),
+            (cookie_red, "Authorization: Bearer [REDACTED]", tail),
+        ),
+        (
+            "basic",
+            (cookie, "Proxy-Authorization: Basic SecK333", tail),
+            (cookie_red, "Proxy-Authorization: Basic [REDACTED]", tail),
+        ),
+        (
+            "semicolon_lines",
+            (cookie + ";", key + ";", tail),
+            (cookie_red + ";", key_red, tail),
+        ),
+    ]
+    leaked = (
+        "SecA111", "SecK333", "SecS444", "SecT555", "SecM666", "SecQ777"
+    )
+    cases = tuple(
+        (
+            f"{brk_name}_{label}",
+            brk.join(raw_lines),
+            brk.join(red_lines),
+            " ".join(red_lines),
+            leaked,
+        )
+        for brk_name, brk in (("lf", "\n"), ("crlf", "\r\n"))
+        for label, raw_lines, red_lines in lines
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_status_and_method_tail_after_masked_cookie_and_sibling_header(
+      self,
+  ) -> None:
+    """Locks the one line that `redact_diagnostic` makes of a cookie header
+    line, a sibling sensitive header line and a line of status, code and
+    method fields (`Cookie: sid=[REDACTED] X-Api-Key: [REDACTED]
+    status=401; method=GET`), which `bigquery_rest.format_api_error` reads
+    again: the fields stay readable after the masked values, also after a
+    `;` or `,`, after `Set-Cookie` and after a bare `Authorization:`
+    marker. A cookie value that is not masked yet, a cookie pair, a flag,
+    another secret, a cookie header, or a method or status value that is
+    not valid still masks the tail."""
+    head = "Cookie: sid=[REDACTED] X-Api-Key: [REDACTED]"
+    kept = (
+        ("status_method", head + " status=401; method=GET"),
+        ("semicolon_led", head + " ; method=GET"),
+        ("comma_led", head + " , status=401; method=GET"),
+        (
+            "set_cookie",
+            "Set-Cookie: sid=[REDACTED] X-Api-Key: [REDACTED] status=401;"
+            " method=GET",
+        ),
+        (
+            "bare_authorization",
+            "Cookie: sid=[REDACTED] Authorization: [REDACTED]; method=GET",
+        ),
+    )
+    masked = (
+        (
+            "raw_cookie_value",
+            "Cookie: sid=SecA111 X-Api-Key: [REDACTED] status=401;"
+            " method=GET",
+        ),
+        ("cookie_pair", head + " status=401; sid=SecT555"),
+        ("bad_method", head + " status=401; method=SecM666"),
+        ("bad_status", head + " status=999x; method=GET"),
+        ("token_pair", head + " status=401; method=GET; token=SecQ777"),
+        ("session_pair", head + " status=401; method=GET; session=SecS444"),
+        ("flag", head + " status=401; method=GET; Secure"),
+        ("cookie_header", head + " status=401; method=GET Cookie: b=SecB888"),
+    )
+    leaked = (
+        "SecA111", "SecS444", "SecT555", "SecM666", "SecQ777", "SecB888"
+    )
+    cases = tuple((label, raw, raw, raw, leaked) for label, raw in kept)
+    cases += tuple((label, raw, head, head, leaked) for label, raw in masked)
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+
+  def test_repeated_cookie_values_curl_option_search_scales_by_work_counter(
+      self,
+  ) -> None:
+    """Locks the work of the search for a curl header option (`-H
+    X-Api-Key: ...`, `--header ...`) on a long line that repeats cookie
+    headers whose values a masked inline header cuts (`Cookie:
+    a=[REDACTED]; X-Api-Key: [REDACTED]; Secure ...`). The cookie values
+    on the line share one search, so the characters that the option
+    pattern reads grow linearly with the line on every entry point, and
+    no value leaks."""
+    orig = sanitize._INLINE_CURL_HEADER_FLAG_HEAD_RE
+    payloads = {
+        "masked_values_then_curl_option": lambda n: (
+            "Cookie: a=[REDACTED]; X-Api-Key: [REDACTED]; Secure " * n
+            + "-H X-Api-Key: SecZ999"
+        ),
+        "set_cookie_values_then_long_option": lambda n: (
+            "Set-Cookie: a=[REDACTED]; X-Api-Key: [REDACTED]; Secure " * n
+            + "--header X-Api-Key: SecZ999"
+        ),
+        "raw_values_then_curl_option": lambda n: (
+            "Cookie: a=SecA111; X-Api-Key: [REDACTED]; Secure " * n
+            + "-H X-Api-Key: SecZ999"
+        ),
+        "bearer_values_then_curl_option": lambda n: (
+            "Cookie: a=SecA111; Authorization: Bearer [REDACTED]; HttpOnly "
+            * n
+            + "-H Authorization: Bearer SecZ999"
+        ),
+        "masked_values_without_option": lambda n: (
+            "Cookie: a=[REDACTED]; X-Api-Key: [REDACTED]; Secure " * n
+            + "; s=SecZ999"
+        ),
+    }
+    entries = (
+        ("redact_text", sanitize.redact_text),
+        ("sanitize_string", sanitize.sanitize_string),
+        (
+            "redact_diagnostic",
+            lambda s: sanitize.redact_diagnostic(s, max_chars=0),
+        ),
+    )
+    for label, make in payloads.items():
+      for name, fn in entries:
+        with self.subTest(scaling=label, entry=name):
+          work = {}
+          for n in (100, 200, 400):
+            counter = _CountingRegex(orig)
+            with mock.patch.object(
+                sanitize, "_INLINE_CURL_HEADER_FLAG_HEAD_RE", counter
+            ):
+              out = fn(make(n))
+            for sec in ("SecA111", "SecZ999"):
+              self.assertNotIn(sec, out)
+            work[n] = counter.window_chars
+          self.assertGreater(work[100], 0)
+          for small, large in ((100, 200), (200, 400)):
+            self.assertLessEqual(
+                work[large] / work[small],
+                2.2,
+                f"{label} {name} read the line super-linearly: "
+                f"{small}={work[small]}, {large}={work[large]}",
+            )
 
 
 if __name__ == "__main__":

@@ -3297,6 +3297,91 @@ class RedactDiagnosticTests(unittest.TestCase):
             out = bigquery_rest.redact_diagnostic(raw)
         self.assertEqual(out, "Cookie: sid=[REDACTED]")
 
+    def test_format_api_error_drops_body_status_prefix_when_body_fails_closed(
+        self,
+    ) -> None:
+        """Locks the message for a response body that starts with its own
+        status (`HTTP 403: ...`) when sanitize.py fails on the body: the
+        body fails closed to a bare redaction marker, so the message carries
+        only the response's status, as when both passes fail. A direct call
+        that fails closed keeps the text's status prefix unless asked not
+        to, and a body that does not fail keeps its text."""
+        sanitize_mod = bigquery_rest._import_sibling("sanitize")
+        self.assertIsNotNone(sanitize_mod)
+        real = sanitize_mod.redact_diagnostic
+        raw = "HTTP 403: SessionCanary123"
+        body = json.dumps({"error": {"code": 403, "message": raw}})
+
+        def failing_calls(fails: set[int]) -> Any:
+            calls = []
+
+            def side_effect(text: str, *args: Any, **kwargs: Any) -> str:
+                calls.append(text)
+                if len(calls) in fails:
+                    raise ValueError("boom")
+                return real(text, *args, **kwargs)
+
+            return side_effect
+
+        for label, fails in (("body_pass", {1}), ("both_passes", {1, 2})):
+            for src_label, src in (("raw", raw), ("json", body)):
+                with self.subTest(case=label, body=src_label):
+                    with mock.patch.object(
+                        sanitize_mod,
+                        "redact_diagnostic",
+                        side_effect=failing_calls(fails),
+                    ):
+                        msg = bigquery_rest.format_api_error(502, src)
+                    self.assertEqual(msg, "HTTP 502: [REDACTED]")
+        with mock.patch.object(
+            sanitize_mod, "redact_diagnostic", side_effect=ValueError("boom")
+        ):
+            kept = bigquery_rest.redact_diagnostic(raw)
+            bare = bigquery_rest.redact_diagnostic(
+                raw, keep_status_prefix=False
+            )
+        self.assertEqual(kept, "HTTP 403: [REDACTED]")
+        self.assertEqual(bare, "[REDACTED]")
+        self.assertEqual(
+            bigquery_rest.format_api_error(502, "HTTP 403: quota exceeded"),
+            "HTTP 502: HTTP 403: quota exceeded",
+        )
+
+    def test_format_api_error_keeps_status_and_method_after_cookie_lines(
+        self,
+    ) -> None:
+        """Locks `status=401; method=GET` on the line after a cookie header
+        line and a sibling sensitive header line: `format_api_error` runs
+        `redact_diagnostic` on the body and again on the message, and the
+        second pass keeps the fields that the first one joined after the
+        masked values, while a cookie pair there stays masked."""
+        lines = ("Cookie: sid=demo", "X-Api-Key: sample")
+        masked = "Cookie: sid=[REDACTED] X-Api-Key: [REDACTED]"
+        cases = (
+            (
+                "status_method",
+                "status=401; method=GET",
+                masked + " status=401; method=GET",
+            ),
+            ("cookie_pair", "status=401; sid=CookieCanary123", masked),
+        )
+        for brk_label, brk in (("lf", "\n"), ("crlf", "\r\n")):
+            for label, tail, expect in cases:
+                raw = brk.join(lines + (tail,))
+                body = json.dumps({"error": {"code": 401, "message": raw}})
+                with self.subTest(case=label, line_break=brk_label):
+                    once = bigquery_rest.redact_diagnostic(raw, max_chars=900)
+                    self.assertEqual(once, expect)
+                    self.assertEqual(
+                        bigquery_rest.redact_diagnostic(once, max_chars=900),
+                        once,
+                    )
+                    for src in (raw, body):
+                        msg = bigquery_rest.format_api_error(401, src)
+                        self.assertEqual(msg, "HTTP 401: " + expect)
+                        for sec in ("demo", "sample", "CookieCanary123"):
+                            self.assertNotIn(sec, msg)
+
 
 class SpoolSecurityAndLockTests(unittest.TestCase):
     def setUp(self) -> None:

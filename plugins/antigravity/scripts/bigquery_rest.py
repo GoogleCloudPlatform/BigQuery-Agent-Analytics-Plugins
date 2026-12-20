@@ -260,8 +260,15 @@ def _get_table_schema() -> dict[str, Any]:
     return _FALLBACK_AGENT_EVENTS_TABLE_SCHEMA
 
 
-def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
-    """Redact credentials from diagnostic text BEFORE truncating to max_chars."""
+def redact_diagnostic(
+    text: str, max_chars: int = 1000, *, keep_status_prefix: bool = True
+) -> str:
+    """Redact credentials from diagnostic text BEFORE truncating to max_chars.
+
+    When sanitize.py is present but fails on the text, the result is a
+    redaction marker, alone or after the text's leading status prefix
+    (`HTTP 403: `) when `keep_status_prefix` is set.
+    """
     if not text:
         return ""
     cleaned = str(text)
@@ -300,7 +307,11 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
             if not used_text and (callable(diag_fn) or callable(text_fn)):
                 # sanitize.py is present but failed on this input: fail closed
                 # instead of returning text only the fallback patterns saw.
-                prefix = _HTTP_STATUS_PREFIX_RE.match(cleaned)
+                prefix = (
+                    _HTTP_STATUS_PREFIX_RE.match(cleaned)
+                    if keep_status_prefix
+                    else None
+                )
                 cleaned = (prefix.group(0) if prefix else "") + "[REDACTED]"
     for idx, pat in enumerate(_DIAG_SECRET_PATTERNS):
         if idx == 0:
@@ -749,8 +760,11 @@ def format_api_error(status: int, text: str) -> str:
     else:
         raw_msg = text
     # Redact before cutting so credentials straddling the truncation boundary
-    # cannot leak a prefix.
-    redacted_body = redact_diagnostic(raw_msg, max_chars=900)
+    # cannot leak a prefix. A body that fails closed keeps no status prefix
+    # of its own, so the message gets only the response's status.
+    redacted_body = redact_diagnostic(
+        raw_msg, max_chars=900, keep_status_prefix=False
+    )
     return redact_diagnostic(f"HTTP {status}: {redacted_body}", max_chars=1000)
 
 
