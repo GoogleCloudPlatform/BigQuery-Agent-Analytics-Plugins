@@ -9026,6 +9026,85 @@ def _no_list_line_before_blank(text: str, line_end: int) -> bool:
   return False
 
 
+def _list_tail_stop_line(
+    text: str, at: int, end: int, hdr_after_sep: bool = False
+) -> tuple[int, int]:
+  """Returns where a sensitive header name other than `Cookie:` or
+  `Set-Cookie:` (`Authorization:`) starts in `text[at:end]` after its last
+  line break, at the start of a line or after a `;`, `,` or horizontal
+  whitespace, and where the first line or paragraph separator (U+2028,
+  U+2029) of the next line ends, when only horizontal whitespace follows
+  `end` on its line and that line starts, after horizontal whitespace,
+  with a diagnostic stop field and holds such a separator (`code=7`, a
+  separator and `; session=...`). That line may hold no sensitive header
+  name, or, with `hdr_after_sep`, none before its first separator.
+  Returns (-1, -1) otherwise. Runs in O(end - at) time, plus the length of
+  the next line and of the whitespace before it."""
+  brk = max(text.rfind("\n", at, end), text.rfind("\r", at, end))
+  if brk == -1:
+    return -1, -1
+  k = end
+  while k < len(text) and _is_horiz_ws(text[k]):
+    k += 1
+  if k >= len(text) or text[k] not in "\r\n":
+    return -1, -1
+  s = k + (2 if text.startswith("\r\n", k) else 1)
+  while s < len(text) and _is_horiz_ws(text[s]):
+    s += 1
+  e = _line_stop(text, s)
+  if s >= e:
+    return -1, -1
+  if _match_diag_kv_prefix(text, s, e) not in _DIAG_STOP_KEYS:
+    sm = _SPACED_DIAG_KEY_RE.match(text, s, e)
+    if sm is None or sm.group(1).lower() not in _DIAG_STOP_KEYS:
+      return -1, -1
+  sep = _LINE_SEP_RE.search(text, s, e)
+  if sep is None:
+    return -1, -1
+  hdr_stop = sep.start() if hdr_after_sep else e
+  if _INLINE_SENSITIVE_HDR_RE.search(text, s, hdr_stop) is not None:
+    return -1, -1
+  hm = _INLINE_SENSITIVE_HDR_RE.search(text, brk + 1, end)
+  while hm is not None:
+    h = hm.start()
+    if (
+        text[h - 1] in ";,\r\n" or _is_horiz_ws(text[h - 1])
+    ) and hm.group(0)[:-1].strip().lower() not in ("cookie", "set-cookie"):
+      return h, sep.end()
+    hm = _INLINE_SENSITIVE_HDR_RE.search(text, hm.end(), end)
+  return -1, -1
+
+
+def _list_tail_stop_line_rest(text: str, at: int, end: int) -> tuple[int, int]:
+  """Returns where the text after the separators of the stop line that
+  `_list_tail_stop_line` finds after `text[at:end]` starts, after
+  horizontal whitespace and more separators (`; session=...`), and where
+  it ends: where that line ends before trailing horizontal whitespace, or
+  before the `;`, `,` or whitespace that comes before the first sensitive
+  header name there (`; otp=...`, then `; X-Api-Key: ...`). Returns
+  (-1, -1) when that function finds no such line, when no such boundary
+  comes before that name, or when only horizontal whitespace, separators
+  and delimiters come before that end. A cookie list that masks the
+  header before that line as one of its items keeps the stop line, while
+  the value of the header read on its own would take in that text (see
+  `_list_tail_header_before_stop_line`); a sensitive header after that
+  text keeps its own value. Runs in the time of that function."""
+  hdr_at, k = _list_tail_stop_line(text, at, end, hdr_after_sep=True)
+  if hdr_at == -1:
+    return -1, -1
+  e = _line_stop(text, k)
+  while e > k and _is_horiz_ws(text[e - 1]):
+    e -= 1
+  while k < e and (_is_horiz_ws(text[k]) or text[k] in "\u2028\u2029"):
+    k += 1
+  hm = _INLINE_SENSITIVE_HDR_RE.search(text, k, e)
+  if hm is not None:
+    e = _inline_sensitive_header_value_end(text, k, hm.start())
+  if k >= e:
+    return -1, -1
+  return k, e
+
+
 def _list_tail_header_before_stop_line(text: str, at: int, end: int) -> int:
   """Returns where a sensitive header name other than `Cookie:` or
   `Set-Cookie:` (`Authorization:`) starts in `text[at:end]` after its last
@@ -9053,28 +9132,11 @@ def _list_tail_header_before_stop_line(text: str, at: int, end: int) -> int:
   stop line and a second pass gives the same text. Runs in O(end - at)
   time, plus the length of the lines read after `end`'s line and of the
   whitespace after them."""
-  brk = max(text.rfind("\n", at, end), text.rfind("\r", at, end))
-  if brk == -1:
+  hdr_at, k = _list_tail_stop_line(text, at, end)
+  if hdr_at == -1:
     return -1
-  k = end
-  while k < len(text) and _is_horiz_ws(text[k]):
-    k += 1
-  if k >= len(text) or text[k] not in "\r\n":
-    return -1
-  s = k + (2 if text.startswith("\r\n", k) else 1)
-  while s < len(text) and _is_horiz_ws(text[s]):
-    s += 1
-  e = _line_stop(text, s)
-  if s >= e:
-    return -1
-  if _match_diag_kv_prefix(text, s, e) not in _DIAG_STOP_KEYS:
-    sm = _SPACED_DIAG_KEY_RE.match(text, s, e)
-    if sm is None or sm.group(1).lower() not in _DIAG_STOP_KEYS:
-      return -1
-  sep = _LINE_SEP_RE.search(text, s, e)
-  if sep is None or _INLINE_SENSITIVE_HDR_RE.search(text, s, e) is not None:
-    return -1
-  pair_after = text.find("=", sep.end(), e) != -1
+  e = _line_stop(text, k)
+  pair_after = text.find("=", k, e) != -1
   k = e + (2 if text.startswith("\r\n", e) else 1)
   while k < len(text) and _is_horiz_ws(text[k]):
     k += 1
@@ -9104,15 +9166,7 @@ def _list_tail_header_before_stop_line(text: str, at: int, end: int) -> int:
       return -1
     if not _no_list_line_before_blank(text, e):
       return -1
-  hm = _INLINE_SENSITIVE_HDR_RE.search(text, brk + 1, end)
-  while hm is not None:
-    h = hm.start()
-    if (
-        text[h - 1] in ";,\r\n" or _is_horiz_ws(text[h - 1])
-    ) and hm.group(0)[:-1].strip().lower() not in ("cookie", "set-cookie"):
-      return h
-    hm = _INLINE_SENSITIVE_HDR_RE.search(text, hm.end(), end)
-  return -1
+  return hdr_at
 
 
 def _spans_cover_line_breaks(
@@ -13547,7 +13601,9 @@ def _collect_sensitive_header_spans(
         # value, which is how it is read here.
         tail_at = -1
         val_end = pend_end
-        if strict_row_wrap and pend_h < pos and pend_end == pend_ec:
+        list_tail = strict_row_wrap and pend_h < pos and pend_end == pend_ec
+        tail_from = pos
+        if list_tail:
           tail_at = _list_tail_header_before_stop_line(text, pos, pend_end)
           if tail_at != -1:
             val_end = tail_at
@@ -13585,6 +13641,32 @@ def _collect_sensitive_header_spans(
           ck_cut_hdr_set_cookie = pend_set_cookie
           ck_cut_hdr_wrapped = False
           ck_cut_hdr_raw = len(spans) > pend_len
+        elif list_tail:
+          # Otherwise the stop line stays, and the text after its separator,
+          # which that header's value would take in, is masked as items of
+          # the cookie list up to a sensitive header there, which keeps its
+          # own value (see `_list_tail_stop_line_rest`; `; session=` and a
+          # mask), as a stop line that goes on with the list is.
+          rest_at, rest_end = _list_tail_stop_line_rest(
+              text, tail_from, pend_end
+          )
+          if rest_at != -1:
+            ctx.advance_to(text, rest_at)
+            pos = rest_end
+            ctx.advance_past_value(pos)
+            _append_cookie_value_spans(
+                text,
+                rest_at,
+                rest_end,
+                pend_set_cookie or text.startswith(",", rest_at, rest_end),
+                "",
+                True,
+                intervals,
+                earlier_cursor,
+                spans,
+                ctx,
+                after_pair=True,
+            )
         pend_h = -1
         continue
       pend_h = -1

@@ -45293,6 +45293,106 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         tuple((label, raw, rt, "", leaked) for label, raw, rt in cases)
     )
 
+  def test_cookie_list_masks_text_after_separator_of_kept_stop_line(
+      self,
+  ) -> None:
+    """Locks a log where the last line that a cookie list keeps after an
+    inline header cut its value ends in a sensitive header that the list
+    masks as one of its items (`  , b=2, Authorization: ...`), the next
+    line starts with a stop field and holds a line or paragraph separator
+    (`  status=500`, U+2028 or U+2029) with text after it, and the text
+    after that line keeps the stop line (`  a=b`, `  status=200`,
+    `  path=...`, or a line that starts with `;` after a line of text).
+    The text after the separator is masked as items of the cookie list
+    (`; [REDACTED]`, `session=[REDACTED]`), cookie attributes there stay
+    (`Domain=example.com`) and a sensitive header after a pair there keeps
+    its own value: in a `Set-Cookie` or a request `Cookie` header, with
+    LF, CR or CRLF line breaks, after two separators or a `,`, after
+    `, b=2, ` and a `Basic` scheme, and in logs indented with tabs. The
+    row entry points hide each secret on a first pass and a second pass
+    returns the same text."""
+    leaked = ("SecA111", "SecK444", "SecO333", "SecO666", "SecT777")
+    ab = "Authorization: [REDACTED]"
+    cases = []
+    for brk_name, brk in (("lf", "\n"), ("cr", "\r"), ("crlf", "\r\n")):
+      for sep_name, sep in (("u2028", "\u2028"), ("u2029", "\u2029")):
+        cases.append((
+            f"tabs_{brk_name}_{sep_name}",
+            f"\tcookie: sid=SecA111; X-Api-Key: [REDACTED]{brk}\tcode=5{brk}"
+            f"\t, b=2, {ab}{brk}\tstatus=500{sep}; SecT777{brk}\ta=b",
+            f"\tcookie: sid=[REDACTED]; [REDACTED]{brk}"
+            f"\tstatus=500{sep}; [REDACTED]{brk}\ta=b",
+        ))
+    head = (
+        "  cookie: sid=SecA111; X-Api-Key: [REDACTED]\n  code=5\n"
+        f"  , b=2, {ab}\n"
+    )
+    kept = "  cookie: sid=[REDACTED]; [REDACTED]\n"
+    for name, after in (
+        ("status_line", "  status=200"),
+        ("path_line", "  path=/a/b?x=1&y=2\n  done"),
+        ("url_line", "  url=http://x.example/y"),
+        ("semicolon_led_line", "  plain text\n  ; z=1"),
+    ):
+      cases.append((
+          f"{name}_after_stop_line",
+          f"{head}  status=500\u2028; SecT777\n{after}",
+          f"{kept}  status=500\u2028; [REDACTED]\n{after}",
+      ))
+    later = "  plain text\n  ; z=1"
+    for name, rest, red in (
+        (
+            "two_separators",
+            "\u2028 session=SecT777",
+            "\u2028 session=[REDACTED]",
+        ),
+        (
+            "attribute_then_pair",
+            "; Domain=example.com; session=SecT777",
+            "; Domain=example.com; session=[REDACTED]",
+        ),
+        ("comma_led", ", session=SecT777", ", session=[REDACTED]"),
+        ("attribute_alone", "; Domain=example.com", "; Domain=example.com"),
+        (
+            "header_after_pair",
+            "; otp=SecO333; X-Api-Key: SecK444",
+            "; otp=[REDACTED]; X-Api-Key: [REDACTED]",
+        ),
+    ):
+      cases.append((
+          f"rest_{name}",
+          f"{head}  status=500\u2028{rest}\n{later}",
+          f"{kept}  status=500\u2028{red}\n{later}",
+      ))
+    stop = "  status=403, path=/api/v1/query \u2029"
+    for name, hdr, item, red in (
+        (
+            "set_cookie",
+            "Set-Cookie",
+            "Authorization: Bearer SecO666",
+            "Set-Cookie: sid=[REDACTED]; Path=/; [REDACTED], b=[REDACTED],"
+            " [REDACTED]",
+        ),
+        (
+            "cookie_basic",
+            "Cookie",
+            "Proxy-Authorization: Basic SecO666",
+            "Cookie: sid=[REDACTED]; Path=/; [REDACTED]",
+        ),
+    ):
+      cases.append((
+          f"{name}_crlf",
+          f"  {hdr}: sid=SecA111; Path=/; X-Auth-Token: [REDACTED]\r\n"
+          f"  msg=denied\r\n  , b=2, {item}\r\n{stop}; SecT777\r\n  a=b",
+          f"  {red}\r\n{stop}; [REDACTED]\r\n  a=b",
+      ))
+    self._assert_row_text_cases(
+        tuple((label, raw, rt, leaked) for label, raw, rt in cases)
+    )
+    self._assert_hidden_and_stable_on_second_pass(
+        tuple((label, raw, rt, "", leaked) for label, raw, rt in cases)
+    )
+
 
 if __name__ == "__main__":
   unittest.main()
