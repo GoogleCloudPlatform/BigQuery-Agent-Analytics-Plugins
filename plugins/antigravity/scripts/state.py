@@ -1113,7 +1113,12 @@ def _sanitize_llm_call_errors(
         or (meta_only and not err_sig.startswith("bytes:"))
     ):
       continue
-    out.append({"i": norm_inv, "c": call_num, "f": err_sig})
+    note: dict[str, Any] = {"i": norm_inv, "c": call_num, "f": err_sig}
+    # Marks the note of a call that failed alike after an earlier call whose
+    # message without a call index came.
+    if item.get("s") is True:
+      note["s"] = True
+    out.append(note)
   return out
 
 

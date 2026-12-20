@@ -789,6 +789,39 @@ def _eval_views_in_sqlite(
     conn.close()
 
 
+def _eval_sample_query3_rows(rows: list[dict[str, object]]) -> list[tuple[object, object]]:
+  """Runs the shipped Sample Query 3 on raw rows and returns its per-row output.
+
+  The query keeps every CTE as shipped. Only its time filter is dropped, and
+  the final percentile rollup is swapped for the `(model_name, elapsed_ms)`
+  rows of `llm_latency_cte`, sorted by elapsed_ms (NULL first), then model.
+  """
+  sample_sql = (_PLUGIN_ROOT / "sql" / "sample_queries.sql").read_text(encoding="utf-8")
+  q3_start = sample_sql.index("-- 3. Model response latency percentiles")
+  q4_start = sample_sql.index("-- 4. Tool usage")
+  q3_sql = _strip_sql_comments_preserving_strings(sample_sql[q3_start:q4_start])
+  q3_sql, n_filters = re.subn(r"AND\s+timestamp\s+BETWEEN\s+@start\s+AND\s+@end", "", q3_sql)
+  if n_filters != 1:
+    raise AssertionError(f"Expected one Query 3 time filter, found {n_filters}")
+  final_sel_idx = q3_sql.rindex("\nSELECT\n")
+  q3_sql = (
+      q3_sql[:final_sel_idx]
+      + "\nSELECT model_name, elapsed_ms FROM llm_latency_cte"
+      + " ORDER BY elapsed_ms ASC, model_name ASC"
+  )
+  conn = _open_sqlite_with_agent_events(rows)
+  try:
+    out = conn.execute(_transpile_bq_query_to_sqlite(q3_sql)).fetchall()
+  finally:
+    conn.close()
+  return [(r[0], r[1]) for r in out]
+
+
+def _eval_sample_query3(rows: list[dict[str, object]]) -> list[object]:
+  """Returns the elapsed_ms of each Sample Query 3 latency row (NULL first)."""
+  return [elapsed for _model, elapsed in _eval_sample_query3_rows(rows)]
+
+
 def _find_over_windows(sql_code: str) -> list[str]:
   """Extracts parenthesized window specs after OVER (...) in comment/string-stripped SQL."""
   windows: list[str] = []
@@ -10501,95 +10534,8 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         with self.assertRaises(TypeError):
           _bq_safe_cast_int64(bad)
 
-  def _eval_verbatim_query3(self, rows: list[dict[str, object]]) -> list[int | None]:
-    sample_sql = (_PLUGIN_ROOT / "sql" / "sample_queries.sql").read_text(
-        encoding="utf-8"
-    )
-    q3_start = sample_sql.index("-- 3. Model response latency percentiles")
-    q4_start = sample_sql.index("-- 4. Tool usage")
-    q3_sql = sample_sql[q3_start:q4_start]
-
-    def _json_value(raw: object, path: object) -> str | None:
-      if raw is None or path is None:
-        return None
-      try:
-        obj = json.loads(str(raw))
-      except Exception:
-        return None
-      p = str(path)
-      if not p.startswith("$."):
-        return None
-      cur = obj
-      for seg in p[2:].split("."):
-        if isinstance(cur, dict) and seg in cur:
-          cur = cur[seg]
-        else:
-          return None
-      if cur is None or isinstance(cur, (dict, list)):
-        return None
-      if isinstance(cur, bool):
-        return "true" if cur else "false"
-      return str(cur)
-
-    # Mechanically adapt the verbatim BigQuery Query 3 CTEs to SQLite.
-    sql = q3_sql
-    sql = sql.replace("`{PROJECT}.{DATASET}.{TABLE}`", "events")
-    sql = re.sub(r"AND\s+timestamp\s+BETWEEN\s+@start\s+AND\s+@end", "", sql)
-    sql = re.sub(
-        r"SAFE_CAST\((.+?)\s+AS\s+INT64\)",
-        r"SAFE_CAST_INT64(\1)",
-        sql,
-    )
-    # Rewrite QUALIFY ... in llm_latency_event_id_deduped_cte into a wrapper CTE.
-    qualify_pat = re.compile(
-        r"WITH\s+llm_latency_event_id_deduped_cte\s+AS\s*\(\s*SELECT\s+(.*?)\s+FROM\s+events\s+(WHERE.*?)\s+QUALIFY\s+event_id\s+IS\s+NULL\s+OR\s+ROW_NUMBER\(\)\s+OVER\s*\((.*?)\)\s*=\s*1\s*\),",
-        re.DOTALL,
-    )
-    m_q = qualify_pat.search(sql)
-    self.assertIsNotNone(m_q, "Query 3 QUALIFY clause structure changed unexpectedly")
-    assert m_q is not None
-    sel_body, where_body, win_body = m_q.group(1), m_q.group(2), m_q.group(3)
-    rewritten_head = (
-        "WITH _q3_ranked AS (\n"
-        f"  SELECT event_id AS _q3_eid, ROW_NUMBER() OVER ({win_body}) AS _q3_rn, {sel_body}\n"
-        f"  FROM events\n  {where_body}\n"
-        "),\n"
-        "llm_latency_event_id_deduped_cte AS (\n"
-        "  SELECT * FROM _q3_ranked WHERE _q3_eid IS NULL OR _q3_rn = 1\n"
-        "),"
-    )
-    sql = sql[: m_q.start()] + rewritten_head + sql[m_q.end() :]
-    # Replace final APPROX_QUANTILES projection with raw elapsed_ms list from llm_latency_cte.
-    final_sel_idx = sql.rindex("\nSELECT\n")
-    sql = sql[:final_sel_idx] + "\nSELECT elapsed_ms FROM llm_latency_cte ORDER BY elapsed_ms ASC;\n"
-
-    conn = sqlite3.connect(":memory:")
-    conn.create_function("JSON_VALUE", 2, _json_value)
-    conn.create_function("SAFE_CAST_INT64", 1, _bq_safe_cast_int64)
-    conn.execute(
-        "CREATE TABLE events (event_id TEXT, timestamp TEXT, event_type TEXT,"
-        " session_id TEXT, invocation_id TEXT, agent TEXT, attributes TEXT,"
-        " latency_ms TEXT)"
-    )
-    conn.executemany(
-        "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        [
-            (
-                r.get("event_id"),
-                r.get("timestamp"),
-                r.get("event_type"),
-                r.get("session_id"),
-                r.get("invocation_id"),
-                r.get("agent"),
-                r.get("attributes"),
-                r.get("latency_ms"),
-            )
-            for r in rows
-        ],
-    )
-    out = [row[0] for row in conn.execute(sql).fetchall()]
-    conn.close()
-    return out
+  def _eval_verbatim_query3(self, rows: list[dict[str, object]]) -> list[object]:
+    return _eval_sample_query3(rows)
 
   def test_sample_query_3_suppresses_unindexed_cross_invocation_and_error_twins(self) -> None:
     """Verbatim Sample Query 3 dedups unindexed, cross-invocation, and LLM_ERROR twins without merging distinct calls."""
@@ -10759,59 +10705,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         if "llm_latency_event_id_deduped_cte" in s
     ]
     self.assertEqual(len(q3_stmts), 1)
-    q3_sql = q3_stmts[0]
-
-    def _eval_q3(rows: list[dict[str, object]]) -> list[int | None]:
-      sql = q3_sql.replace("`{PROJECT}.{DATASET}.{TABLE}`", "events")
-      sql = re.sub(r"AND\s+timestamp\s+BETWEEN\s+@start\s+AND\s+@end", "", sql)
-      sql = re.sub(r"SAFE_CAST\((.+?)\s+AS\s+INT64\)", r"bq_safe_cast_int64(\1)", sql)
-      qualify_pat = re.compile(
-          r"WITH\s+llm_latency_event_id_deduped_cte\s+AS\s*\(\s*SELECT\s+(.*?)\s+FROM\s+events\s+(WHERE.*?)\s+QUALIFY\s+event_id\s+IS\s+NULL\s+OR\s+ROW_NUMBER\(\)\s+OVER\s*\((.*?)\)\s*=\s*1\s*\),",
-          re.DOTALL,
-      )
-      m_q = qualify_pat.search(sql)
-      self.assertIsNotNone(m_q)
-      assert m_q is not None
-      sel_body, where_body, win_body = m_q.group(1), m_q.group(2), m_q.group(3)
-      rewritten = (
-          "WITH _q3_ranked AS (\n"
-          f"  SELECT event_id AS _q3_eid, ROW_NUMBER() OVER ({win_body}) AS _q3_rn, {sel_body}\n"
-          f"  FROM events\n  {where_body}\n"
-          "),\n"
-          "llm_latency_event_id_deduped_cte AS (\n"
-          "  SELECT * FROM _q3_ranked WHERE _q3_eid IS NULL OR _q3_rn = 1\n"
-          "),"
-      )
-      sql = sql[: m_q.start()] + rewritten + sql[m_q.end() :]
-      final_sel_idx = sql.rindex("\nSELECT\n")
-      sql = sql[:final_sel_idx] + "\nSELECT elapsed_ms FROM llm_latency_cte ORDER BY elapsed_ms ASC;\n"
-      conn = sqlite3.connect(":memory:")
-      conn.create_function("JSON_VALUE", 2, _bq_json_value)
-      conn.create_function("bq_safe_cast_int64", 1, _bq_safe_cast_int64)
-      conn.execute(
-          "CREATE TABLE events (event_id TEXT, timestamp TEXT, event_type TEXT,"
-          " session_id TEXT, invocation_id TEXT, agent TEXT, attributes TEXT,"
-          " latency_ms TEXT)"
-      )
-      conn.executemany(
-          "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-          [
-              (
-                  r.get("event_id"),
-                  r.get("timestamp"),
-                  r.get("event_type"),
-                  r.get("session_id"),
-                  r.get("invocation_id"),
-                  r.get("agent"),
-                  r.get("attributes"),
-                  r.get("latency_ms"),
-              )
-              for r in rows
-          ],
-      )
-      out = [row[0] for row in conn.execute(sql).fetchall()]
-      conn.close()
-      return out
+    _eval_q3 = _eval_sample_query3
 
     def _run_case(mode: str, name: str, steps_fn) -> list[dict[str, object]]:
       with tempfile.TemporaryDirectory() as tmpdir:
@@ -11704,10 +11598,11 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
           self.assertEqual(len({r["invocation_id"] for r in dedup_l}), 2)
           self.assertEqual(_eval_q3(rows_l), [300, 550])
 
-    # 10b. Hybrid live hook fallback + offline transcript.steps_to_rows (used by
-    #      import and SessionStart has_existing_ids=False) for a 600-char
-    #      conversation_id MUST emit identical normalized invocation_ids so
-    #      v_antigravity_events_dedup and Query 3 deduplicate them to 1 row.
+    # 10b. Hybrid live hook fallback + static import transcript.steps_to_rows
+    #      for a 600-char conversation_id MUST emit identical normalized
+    #      invocation_ids so v_antigravity_events_dedup and Query 3
+    #      deduplicate them to 1 row. Only the static import reads the step's
+    #      own timing.
     with self.subTest(long_cid_hybrid_import=600):
       cid_hyb = f"conv-{'h' * 600}"
       expected_hyb_inv = state.normalize_inv_id(f"{cid_hyb}:inv-1")
@@ -11762,6 +11657,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
           cfg_hyb,
           cid_hyb,
           planner_call_indices=[0],
+          writer_mode="import",
       )
       offline_llm_rows = [r for r in offline_tx_rows if r["event_type"] == "LLM_RESPONSE"]
       self.assertEqual(len(offline_llm_rows), 1)
@@ -11776,6 +11672,251 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
       self.assertEqual(dedup_hyb[0]["invocation_id"], expected_hyb_inv)
       self.assertEqual(dedup_hyb[0]["total_latency_ms"], 420)
       self.assertEqual(_eval_q3(hyb_rows), [420])
+
+  def test_sample_query_3_pairs_hook_fallbacks_like_the_dedup_view(self) -> None:
+    """Sample Query 3 drops a pending hook row only for a compatible transcript row, one for one, and reports the model as the dedup view does.
+
+    A pending hook row stands in for a transcript row of the same call only
+    when their models, executions and steps agree, and for one such row
+    only, even when each of two hook rows could pair with each of two
+    transcript rows. A step shared with another call's confirmed row is no
+    match, and a hook row that a transcript row names pairs with no other
+    row. A transcript row without a model takes the model of the hook row
+    that it is linked to, or of the hook row that it pairs with when every
+    hook row that could pair with it has that model. Each case also holds
+    for the dedup view's LLM_RESPONSE rows.
+    """
+    cfg = config.ResolvedConfig(
+        enabled=True,
+        agy_project="sql-lat-proj",
+        gcp_project="gcp-sql",
+        dataset="agent_analytics",
+        user_id="dev",
+    )
+    pro, flash = "gemini-2.5-pro", "gemini-2.5-flash"
+    hook = {"source": "hook", "transcript_pending": True, "model": pro, "call_index": 0}
+    step = {"source": "transcript", "step_type": "PLANNER_RESPONSE", "step_index": 1, "call_index": 0, "call_index_inferred": False, "model": pro}
+    model_less = {k: v for k, v in step.items() if k != "model"}
+
+    def _row(letter: str, attrs: dict[str, object], total_ms: int | None, second: int) -> dict[str, object]:
+      return schema.make_row(
+          event_type="LLM_RESPONSE",
+          span_id="0" * 15 + str("abcd".index(letter) + 1),
+          timestamp=f"2026-12-03T10:10:0{second}Z",
+          content={"content": "x"},
+          attributes=attrs,
+          latency_ms=None if total_ms is None else {"total_ms": total_ms},
+          status="OK",
+          event_id=letter * 32,
+          session_id="conv-q3-pairing",
+          invocation_id="conv-q3-pairing:inv-1",
+          trace_id="0" * 32,
+          parent_span_id="0" * 16,
+          cfg=cfg,
+      )
+
+    for name, rows, want in (
+        ("other_model", [_row("a", hook, 500, 1), _row("b", {**step, "model": flash}, None, 0)], [(flash, None), (pro, 500)]),
+        (
+            "other_execution",
+            [_row("a", {**hook, "execution_id": "exec-1"}, 500, 1), _row("b", {**step, "execution_id": "exec-2"}, None, 0)],
+            [(pro, None), (pro, 500)],
+        ),
+        ("other_step", [_row("a", {**hook, "step_index": 5}, 500, 1), _row("b", step, None, 0)], [(pro, None), (pro, 500)]),
+        ("one_for_one", [_row("a", hook, 500, 1), _row("c", hook, 700, 2), _row("b", step, None, 0)], [(pro, None), (pro, 700)]),
+        (
+            "hook_ahead_of_two_steps",
+            [_row("a", hook, 500, 0), _row("b", step, None, 1), _row("c", {**step, "step_index": 2}, None, 1)],
+            [(pro, None), (pro, None), (pro, 500)],
+        ),
+        ("linked_model_less", [_row("a", hook, 500, 1), _row("b", {**model_less, "fallback_event_id": "a" * 32}, 500, 2)], [(pro, 500)]),
+        ("paired_model_less", [_row("a", hook, 500, 1), _row("b", model_less, None, 0)], [(pro, None)]),
+        (
+            "model_less_between_two_models",
+            [_row("a", hook, 500, 1), _row("c", {**hook, "model": flash}, 700, 2), _row("b", model_less, None, 0)],
+            [(None, None), (flash, 700)],
+        ),
+        (
+            "model_less_paired_with_the_first_of_two_models",
+            [_row("a", {**hook, "model": flash}, 500, 1), _row("c", hook, 700, 2), _row("b", model_less, None, 0)],
+            [(None, None), (pro, 700)],
+        ),
+        (
+            "other_call_on_the_step",
+            [_row("a", {**hook, "step_index": 1, "call_index": 1}, 500, 1), _row("b", step, None, 0)],
+            [(pro, None), (pro, 500)],
+        ),
+        (
+            "linked_hook_pairs_no_other_step",
+            [
+                _row("a", hook, 500, 1),
+                _row("b", {**step, "fallback_event_id": "a" * 32}, 500, 2),
+                _row("c", hook, 700, 3),
+                _row("d", {**step, "step_index": 2}, None, 0),
+            ],
+            [(pro, 500), (pro, None)],
+        ),
+        (
+            "two_hooks_each_fit_two_model_less_steps",
+            [
+                _row("a", hook, 500, 1),
+                _row("c", hook, 700, 2),
+                _row("b", model_less, None, 0),
+                _row("d", {**model_less, "step_index": 2}, None, 0),
+            ],
+            [(pro, None), (pro, None)],
+        ),
+        # Compatible rows pair as before.
+        ("same_model", [_row("a", {**hook, "model": flash}, 500, 1), _row("b", {**step, "model": flash}, None, 0)], [(flash, None)]),
+        (
+            "two_steps",
+            [_row("a", hook, 500, 1), _row("b", step, None, 0), _row("c", {**step, "step_index": 2}, None, 0)],
+            [(pro, None), (pro, None)],
+        ),
+        ("hook_ahead_of_one_step", [_row("a", hook, 500, 0), _row("b", step, None, 1)], [(pro, None)]),
+    ):
+      with self.subTest(case=name):
+        view = [
+            (r["model"], r["total_latency_ms"])
+            for r in _eval_views_in_sqlite(rows)["dedup"]
+            if r["event_type"] == "LLM_RESPONSE"
+        ]
+        self.assertEqual(sorted(_eval_sample_query3_rows(rows), key=repr), sorted(want, key=repr))
+        self.assertEqual(sorted(view, key=repr), sorted(want, key=repr))
+
+  def test_dedup_view_and_sample_query_3_count_a_failed_calls_partial_reply_once(self) -> None:
+    """The dedup view and Sample Query 3 keep one row per reply when a failed call's partial reply comes ahead of a later failure.
+
+    Call 1 fails after a partial reply at 411ms and call 2 fails at 522ms.
+    Whatever the order of call 1's step and message, the timing of their
+    flush and call 2's error, the turn has one LLM_RESPONSE row, call 1's,
+    and Sample Query 3 reports that row as the view does. The same holds
+    for a tool step without a call index at 522ms ahead of a step with its
+    call index at 300ms in one Stop batch.
+    """
+    pro = "gemini-2.5-pro"
+
+    def _run(name: str, steps_fn) -> list[dict[str, object]]:
+      with tempfile.TemporaryDirectory() as tmpdir:
+        root = Path(tmpdir)
+        ws = root / "ws"
+        ws.mkdir(parents=True, exist_ok=True)
+        (root / "home").mkdir(parents=True, exist_ok=True)
+        (root / "tmp").mkdir(parents=True, exist_ok=True)
+        tx = root / f"{name}.jsonl"
+        tx.write_text("", encoding="utf-8")
+        env = {
+            "HOME": str(root / "home"),
+            "TMPDIR": str(root / "tmp"),
+            "USER": "dev",
+            "BQAA_TRACE_ENABLED": "true",
+            "BQAA_PROJECT_ID": "gcp-sql",
+            "BQAA_DATASET": "agent_analytics",
+            "BQAA_AGY_PROJECT": "sql-lat-proj",
+            "BQAA_STATE_DIR": str(root / "state"),
+            "BQAA_SPOOL_DIR": str(root / "spool"),
+            "BQAA_PRIVACY_MODE": "full",
+            "BQAA_NO_SPAWN_DRAINER": "1",
+        }
+        emitted: list[dict[str, object]] = []
+
+        def append(step: dict[str, object]) -> None:
+          with tx.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(step) + "\n")
+
+        def fire(ev: str, now_ms: int, **extra: object) -> None:
+          if ev != "Stop":
+            extra = {"modelName": pro, "executionId": "exec-1", **extra}
+          with mock.patch.object(hook_entrypoint, "_now_ms", return_value=now_ms):
+            hook_entrypoint.handle_hook(
+                ev,
+                {
+                    "conversationId": f"conv-q3-{name}",
+                    "workspacePaths": [str(ws)],
+                    "transcriptPath": str(tx),
+                    **extra,
+                },
+                env=env,
+                enqueue_fn=lambda _c, r: emitted.extend(r),
+                drainer_fn=lambda _c: False,
+            )
+
+        append({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+        steps_fn(append, fire)
+        fire("Stop", 3_000, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        return emitted
+
+    def _err(idx: int, error: str, call: int | None) -> dict[str, object]:
+      em: dict[str, object] = {"step_index": idx, "type": "ERROR_MESSAGE", "status": "ERROR", "error": error}
+      if call is not None:
+        em["call_index"] = call
+      return em
+
+    def _planner(idx: int, content: str, **extra: object) -> dict[str, object]:
+      return {"step_index": idx, "type": "PLANNER_RESPONSE", "status": "DONE", "model": pro, "content": content, **extra}
+
+    def _partial_reply(em_first: bool, err2: str, at: str, indexed: bool):
+      step = 3 if em_first else 2
+      call1 = [_planner(step, "Partial1"), _err(5 - step, "boom", 1 if indexed else None)]
+      if em_first:
+        call1.reverse()
+
+      def steps(append, fire) -> None:
+        fire("PreInvocation", 1_000, invocationNum=0, lastUserInput="Q1")
+        append(_err(1, "boom", 0 if indexed else None))
+        fire("PostInvocation", 1_300, invocationNum=0, error="boom")
+        fire("PreInvocation", 1_400, invocationNum=1)
+        fire("PostInvocation", 1_811, invocationNum=1, error="boom", modelOutput="Partial1")
+        fire("PreInvocation", 2_000, invocationNum=2)
+        if at == "post2":
+          for s in call1:
+            append(s)
+        fire("PostInvocation", 2_522, invocationNum=2, error=err2)
+        if at == "stop":
+          for s in call1:
+            append(s)
+        append(_err(4, err2, 2 if indexed else None))
+
+      return steps
+
+    def _tool_step(em_indexed: bool):
+      def steps(append, fire) -> None:
+        fire("PreInvocation", 1_000, invocationNum=0, lastUserInput="Q1")
+        append(_err(1, "boom", 0 if em_indexed else None))
+        fire("PostInvocation", 1_300, invocationNum=0, error="boom")
+        fire("PreInvocation", 1_400, invocationNum=1)
+        append(_err(2, "boom", 1 if em_indexed else None))
+        fire("PostInvocation", 1_700, invocationNum=1, error="boom")
+        fire("PreInvocation", 2_000, invocationNum=2)
+        fire("PostInvocation", 2_522, invocationNum=2, modelOutput="Calling")
+        fire("PreInvocation", 2_600, invocationNum=3)
+        fire("PostInvocation", 2_900, invocationNum=3, modelOutput="Final")
+        append(_planner(3, "Calling", tool_calls=[{"name": "bash", "id": "tc-3"}]))
+        append(_planner(4, "Final", call_index=3))
+
+      return steps
+
+    cases = [
+        (
+            f"partial-{em_first}-{err2}-{at}-{indexed}".lower(),
+            _partial_reply(em_first, err2, at, indexed),
+            [(pro, None if em_first and indexed else 411)],
+        )
+        for em_first in (False, True)
+        for err2 in ("boom", "kaput")
+        for at in ("post2", "stop")
+        for indexed in (False, True)
+    ]
+    cases += [(f"tool-step-{em_indexed}".lower(), _tool_step(em_indexed), [(pro, 300), (pro, 522)]) for em_indexed in (False, True)]
+    for name, steps_fn, want in cases:
+      with self.subTest(case=name):
+        rows = _run(name, steps_fn)
+        view = sorted(
+            ((r["model"], r["total_latency_ms"]) for r in _eval_views_in_sqlite(rows)["dedup"] if r["event_type"] == "LLM_RESPONSE"),
+            key=repr,
+        )
+        self.assertEqual(view, want)
+        self.assertEqual(sorted(_eval_sample_query3_rows(rows), key=repr), want)
 
 
 if __name__ == "__main__":

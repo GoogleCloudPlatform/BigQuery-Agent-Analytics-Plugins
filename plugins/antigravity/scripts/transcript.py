@@ -439,6 +439,7 @@ def steps_to_rows(
     planner_call_inferred: list[bool] | None = None,
     planner_call_latencies: Mapping[str | int, int | None] | None = None,
     planner_fallback_event_ids: Mapping[str, str] | None = None,
+    planner_fallback_models: Mapping[str, str] | None = None,
     emitted_planner_meta: list[dict[str, int | None]] | None = None,
     hook_context: Mapping[str, Any] | None = None,
     writer_mode: str = "hook+transcript",
@@ -673,7 +674,21 @@ def steps_to_rows(
       if call_index_val is not None:
         attrs["call_index"] = call_index_val
         attrs["call_index_inferred"] = bool(call_index_inferred)
-      model_name = str(step.get("model") or fallback_model or "")
+      fb_eid: Any = None
+      if isinstance(planner_fallback_event_ids, Mapping):
+        fb_eid = planner_fallback_event_ids.get(f"pos:{step_pos}")
+        if not fb_eid and has_int_idx:
+          fb_eid = planner_fallback_event_ids.get(f"step:{step_idx}")
+      if not _is_valid_event_id(fb_eid):
+        fb_eid = None
+      # A step without its own model gets the one of the hook call that it
+      # is linked to, not the one of the hook that reads it.
+      model_name = str(step.get("model") or "")
+      if not model_name and fb_eid and isinstance(
+          planner_fallback_models, Mapping
+      ):
+        model_name = str(planner_fallback_models.get(fb_eid) or "")
+      model_name = model_name or fallback_model
       if model_name:
         attrs["model"] = model_name
       if usage_metadata:
@@ -743,14 +758,16 @@ def steps_to_rows(
               and 0 <= raw_unidx_lat <= _MAX_INT64
           ):
             planner_latency_ms = {"total_ms": raw_unidx_lat}
-      if planner_latency_ms is None and not explicit_none_tombstone:
+      # The transcript's own step timing is a static import fallback only:
+      # a live row without a hook measurement stays untimed.
+      if (
+          planner_latency_ms is None
+          and not explicit_none_tombstone
+          and writer_mode != "hook+transcript"
+      ):
         planner_latency_ms = _extract_step_latency_ms(step)
-      if isinstance(planner_fallback_event_ids, Mapping):
-        fb_eid = planner_fallback_event_ids.get(f"pos:{step_pos}")
-        if not fb_eid and has_int_idx:
-          fb_eid = planner_fallback_event_ids.get(f"step:{step_idx}")
-        if _is_valid_event_id(fb_eid):
-          attrs["fallback_event_id"] = fb_eid
+      if fb_eid:
+        attrs["fallback_event_id"] = fb_eid
 
       row = schema_mod.make_row(
           event_type=event_type,
