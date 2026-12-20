@@ -11789,10 +11789,10 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
 
     Call 1 fails after a partial reply at 411ms and call 2 fails at 522ms.
     Whatever the order of call 1's step and message, the timing of their
-    flush and call 2's error, the turn has one LLM_RESPONSE row, call 1's,
-    and Sample Query 3 reports that row as the view does. The same holds
-    for a tool step without a call index at 522ms ahead of a step with its
-    call index at 300ms in one Stop batch.
+    flush and call 2's error, the turn has one LLM_RESPONSE row, call 1's
+    with its 411ms, and Sample Query 3 reports that row as the view does.
+    The same holds for a tool step without a call index at 522ms ahead of
+    a step with its call index at 300ms in one Stop batch.
     """
     pro = "gemini-2.5-pro"
 
@@ -11900,7 +11900,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         (
             f"partial-{em_first}-{err2}-{at}-{indexed}".lower(),
             _partial_reply(em_first, err2, at, indexed),
-            [(pro, None if em_first and indexed else 411)],
+            [(pro, 411)],
         )
         for em_first in (False, True)
         for err2 in ("boom", "kaput")

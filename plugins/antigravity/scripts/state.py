@@ -45,6 +45,7 @@ _MAX_USER_INPUT_HASHES = 32
 _MAX_OPEN_TOOL_SPANS = 256
 _MAX_COMPLETED_TOOL_SPANS = 256
 _MAX_PENDING_LLM_CALLS = 64
+_MAX_LEFT_CALL_ATTEMPTS = 4
 _MAX_LLM_FALLBACK_LATENCIES = 32
 _MAX_INT64 = (1 << 63) - 1
 _MAX_PLANNER_STEPS = 64
@@ -987,6 +988,44 @@ def _sanitize_llm_call_start_ms(raw: Any) -> dict[str, int]:
   return _sanitize_llm_call_int_map(raw, min_value=1)
 
 
+def _sanitize_left_call_attempts(raw: Any) -> list[dict[str, str]]:
+  """Keeps the earlier attempts that a call's retry left, as {"m", "x"}.
+
+  Each is the model and execution ID of an attempt, with absent fields
+  unknown; an attempt with neither is dropped. The list keeps the last
+  `_MAX_LEFT_CALL_ATTEMPTS` distinct ones.
+  """
+  if not isinstance(raw, list):
+    return []
+  out: list[dict[str, str]] = []
+  for item in raw:
+    if not isinstance(item, dict):
+      continue
+    entry: dict[str, str] = {}
+    model = normalize_model_tag(item.get("m"))
+    if model:
+      entry["m"] = model
+    exec_id = item.get("x")
+    if isinstance(exec_id, str) and exec_id:
+      entry["x"] = exec_id[:128]
+    if entry:
+      if entry in out:
+        out.remove(entry)
+      out.append(entry)
+  return out[-_MAX_LEFT_CALL_ATTEMPTS:]
+
+
+def _is_call_number_key(key: Any) -> bool:
+  """True for the key of a call with a call number, such as "3"."""
+  return (
+      isinstance(key, str)
+      and 0 < len(key) <= 9
+      and key.isascii()
+      and key.isdigit()
+      and str(int(key)) == key
+  )
+
+
 def _sanitize_llm_call_identity(
     raw: Any, starts: dict[str, int]
 ) -> dict[str, dict[str, Any]]:
@@ -996,6 +1035,12 @@ def _sanitize_llm_call_identity(
   "n": execution_num}, with absent fields unknown. It is kept only while "t"
   equals the start it describes, so an older state file without identities,
   or an entry left behind by a changed start, reads as unknown.
+
+  The entry of a call with a call number can also hold "l", the earlier
+  attempts of the call that a retry left (see `_sanitize_left_call_attempts`).
+  Those outlast the start, so that a late report of such an attempt is still
+  known after the retry's report ended the start: a call without a pending
+  start keeps an entry of "l" only.
   """
   if not isinstance(raw, dict):
     return {}
@@ -1004,25 +1049,46 @@ def _sanitize_llm_call_identity(
     item = raw.get(key)
     if not isinstance(item, dict):
       continue
+    entry: dict[str, Any] = {}
     t = item.get("t")
-    if not isinstance(t, int) or isinstance(t, bool) or t != start:
-      continue
-    entry: dict[str, Any] = {"t": start}
-    model = normalize_model_tag(item.get("m"))
-    if model:
-      entry["m"] = model
-    exec_id = item.get("x")
-    if isinstance(exec_id, str) and exec_id:
-      entry["x"] = exec_id[:128]
-    exec_num = item.get("n")
-    if (
-        isinstance(exec_num, int)
-        and not isinstance(exec_num, bool)
-        and 0 <= exec_num <= _MAX_INT64
-    ):
-      entry["n"] = exec_num
-    if len(entry) > 1:
+    if isinstance(t, int) and not isinstance(t, bool) and t == start:
+      entry["t"] = start
+      model = normalize_model_tag(item.get("m"))
+      if model:
+        entry["m"] = model
+      exec_id = item.get("x")
+      if isinstance(exec_id, str) and exec_id:
+        entry["x"] = exec_id[:128]
+      exec_num = item.get("n")
+      if (
+          isinstance(exec_num, int)
+          and not isinstance(exec_num, bool)
+          and 0 <= exec_num <= _MAX_INT64
+      ):
+        entry["n"] = exec_num
+      if len(entry) == 1:
+        entry = {}
+    left = (
+        _sanitize_left_call_attempts(item.get("l"))
+        if _is_call_number_key(key)
+        else []
+    )
+    if left:
+      entry["l"] = left
+    if entry:
       out[key] = entry
+  for key, item in list(raw.items())[-_MAX_PENDING_LLM_CALLS:]:
+    if len(out) >= _MAX_PENDING_LLM_CALLS:
+      break
+    if (
+        key in starts
+        or not _is_call_number_key(key)
+        or not isinstance(item, dict)
+    ):
+      continue
+    left = _sanitize_left_call_attempts(item.get("l"))
+    if left:
+      out[key] = {"l": left}
   return out
 
 
