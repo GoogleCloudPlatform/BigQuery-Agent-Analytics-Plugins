@@ -22,6 +22,13 @@
 #   - BQAA_SQL_SERVICE_ACCOUNT: service account email with roles/bigquery.jobUser
 #     (plus dataset create/edit/delete permissions when bootstrap_ephemeral=true,
 #     or read-only metadata/view access on an existing test dataset otherwise)
+#
+# Security recommendation: target a dedicated sandbox GCP project and restrict
+# the WIF provider `attribute_condition` to this repository and `refs/heads/main`
+# (or attach a protected GitHub `environment:`), because `bootstrap_ephemeral`
+# grants `bigquery.datasets.delete`. Ephemeral datasets carry the label
+# `managed_by:bqaa_sql_dry_run` and a 1-hour default expiration for tables/views
+# (BigQuery datasets themselves do not auto-expire).
 
 name: Antigravity SQL Dry-Run
 
@@ -53,7 +60,7 @@ on:
         default: "US"
         type: string
       bootstrap_ephemeral:
-        description: "Create temporary dataset(s) with 1h expiration, validate DDL/views/pricing/queries, and delete on exit"
+        description: "Create temporary dataset(s) (1h table/view expiration; datasets do not auto-expire), validate DDL/views/pricing/queries, and delete on exit"
         required: false
         default: true
         type: boolean
@@ -150,6 +157,7 @@ jobs:
             --project "${BQAA_PROJECT}"
             --dataset "${BQAA_DATASET:-agent_analytics}"
             --table "${BQAA_TABLE:-agent_events}"
+            --max-duration 720
             --step-summary "${GITHUB_STEP_SUMMARY}"
           )
           if [ -n "${BQAA_RAW_DATASET}" ]; then

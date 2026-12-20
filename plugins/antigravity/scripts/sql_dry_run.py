@@ -26,11 +26,13 @@ Modes:
     checks all ``@param`` bindings.
   - Default (live read-only): Runs ``bq query --use_legacy_sql=false --dry_run``
     against an existing dataset without creating or modifying any resources.
-  - ``--bootstrap-ephemeral``: Creates temporary BigQuery dataset(s) with a
-    1-hour default table expiration safety net, dry-runs and deploys DDL/views/
-    pricing inside the temporary dataset(s), dry-runs all analytical queries
-    against the real BigQuery schemas, and unconditionally removes the
-    temporary dataset(s) in a ``finally`` block.
+  - ``--bootstrap-ephemeral``: Creates temporary BigQuery dataset(s) labeled
+    ``managed_by:bqaa_sql_dry_run`` with a 1-hour default table expiration
+    (applies to tables/views; datasets themselves do not auto-expire), verifies
+    every bootstrap statement targets only the generated temporary dataset(s),
+    dry-runs and deploys DDL/views/pricing inside the temporary dataset(s),
+    dry-runs all analytical queries against the real BigQuery schemas, and
+    unconditionally removes the temporary dataset(s) in a ``finally`` block.
 
 Zero external Python dependencies (standard library only; Python 3.9+).
 """
@@ -50,7 +52,10 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -67,14 +72,42 @@ _BQ_LOCATION_RE = re.compile(
     r"^[A-Za-z][A-Za-z0-9-]{0,62}[A-Za-z0-9]\Z", re.ASCII
 )
 _TRACE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z", re.ASCII)
+_ISO_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[Tt](\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?([Zz]|[+-]\d{2}:\d{2})\Z",
+    re.ASCII,
+)
 
 _SQL_PLACEHOLDER_RE = re.compile(r"\{(PROJECT|RAW_DATASET|DATASET|TABLE)\}")
 _UNRESOLVED_PLACEHOLDER_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
-_QUERY_PARAM_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z_][A-Za-z0-9_]*)")
+# Exclude BigQuery `@@` system variables (e.g. @@project_id, @@dataset_id).
+_QUERY_PARAM_RE = re.compile(r"(?<![A-Za-z0-9_@])@([A-Za-z_][A-Za-z0-9_]*)")
+_BQ_ERROR_HINT_RE = re.compile(
+    r"(?:bigquery error|error in |syntax error|access denied|not found|"
+    r"invalid|permission denied|exceeded|failed)",
+    re.IGNORECASE,
+)
+
+# Strictly supported DDL/view/pricing headers allowed to execute non-dry-run in
+# --bootstrap-ephemeral mode (checked after stripping comments outside quotes).
+_BOOTSTRAP_HEADER_RE = re.compile(
+    r"^\s*(?:"
+    r"CREATE\s+(?:OR\s+REPLACE\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"|ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?"
+    r"|CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"|MERGE\s+(?:INTO\s+)?"
+    r")",
+    re.IGNORECASE | re.ASCII,
+)
+_FORBIDDEN_BOOTSTRAP_SQL_RE = re.compile(
+    r"\bEXECUTE\s+IMMEDIATE\b",
+    re.IGNORECASE | re.ASCII,
+)
 
 _MAX_SQL_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB per SQL template safety cap
 _DEFAULT_TIMEOUT_S = 120.0
+_DEFAULT_MAX_DURATION_S = 720.0  # 12 min budget leaving teardown margin in 15 min CI jobs
 _EPHEMERAL_TABLE_EXPIRATION_S = 3600
+_EPHEMERAL_LABEL = "managed_by:bqaa_sql_dry_run"
 _DEFAULT_TRACE_ID = "00000000000000000000000000000000"
 
 # Canonical dependency ordering: (relative posix path under sql/, phase, uses_raw_as_dataset)
@@ -116,6 +149,7 @@ class RenderedStatement:
     sql: str
     parameters: tuple[str, ...]
     bootstrap_execute: bool
+    target_dataset: str
 
 
 @dataclasses.dataclass
@@ -176,22 +210,34 @@ def validate_location(value: str) -> str:
     return value
 
 
-def validate_iso_timestamp(value: str, *, label: str = "timestamp") -> str:
-    """Validates an RFC3339 / ISO-8601 UTC timestamp string for TIMESTAMP params."""
+def _parse_utc_timestamp(value: str, *, label: str = "timestamp") -> datetime.datetime:
+    """Parses an RFC3339 / ISO-8601 timestamp with timezone into UTC (Python 3.9+ safe)."""
     if not isinstance(value, str) or not value or any(c.isspace() for c in value):
         raise ValueError(f"Invalid {label} {value!r}: expected RFC3339 UTC timestamp")
-    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+    match = _ISO_TS_RE.match(value)
+    if not match:
+        raise ValueError(
+            f"Invalid {label} {value!r}: expected ISO-8601 timestamp with timezone "
+            f"(e.g. 2026-01-01T00:00:00Z)"
+        )
+    date_part, time_part, frac_part, tz_part = match.groups()
+    # Python 3.9 datetime.fromisoformat only accepts 0, 3, or 6 fractional digits.
+    frac_norm = f".{frac_part.ljust(6, '0')}" if frac_part else ""
+    tz_norm = "+00:00" if tz_part in ("Z", "z") else tz_part
     try:
-        parsed = datetime.datetime.fromisoformat(normalized)
+        parsed = datetime.datetime.fromisoformat(f"{date_part}T{time_part}{frac_norm}{tz_norm}")
     except ValueError as exc:
         raise ValueError(
-            f"Invalid {label} {value!r}: expected ISO-8601 timestamp (e.g. 2026-01-01T00:00:00Z)"
+            f"Invalid {label} {value!r}: calendar or time value out of range"
         ) from exc
-    if parsed.tzinfo is None:
-        raise ValueError(
-            f"Invalid {label} {value!r}: timestamp must include timezone offset or trailing 'Z'"
-        )
-    utc_dt = parsed.astimezone(datetime.timezone.utc)
+    return parsed.astimezone(datetime.timezone.utc)
+
+
+def validate_iso_timestamp(value: str, *, label: str = "timestamp") -> str:
+    """Validates an RFC3339 / ISO-8601 timestamp, preserving fractional seconds."""
+    utc_dt = _parse_utc_timestamp(value, label=label)
+    if utc_dt.microsecond:
+        return utc_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     return utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -212,14 +258,20 @@ def default_sql_dir() -> Path:
 def discover_sql_files(sql_dir: Path) -> list[SqlAsset]:
     """Discovers every ``*.sql`` template under ``sql_dir`` in dependency order.
 
-    Rejects symlinked SQL files or subdirectories to match plugin hygiene rules.
+    Rejects symlinked SQL files/subdirectories and raises on directory traversal
+    errors instead of silently skipping unreadable subdirectories.
     """
     resolved_dir = sql_dir.resolve()
     if sql_dir.is_symlink() or not resolved_dir.is_dir():
         raise ValueError(f"SQL directory does not exist or is a symlink: {sql_dir}")
 
+    def _raise_walk_error(exc: OSError) -> None:
+        raise exc
+
     discovered: dict[str, Path] = {}
-    for dirpath, dirnames, filenames in os.walk(resolved_dir, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(
+        resolved_dir, followlinks=False, onerror=_raise_walk_error
+    ):
         current = Path(dirpath)
         for dname in sorted(dirnames):
             candidate_dir = current / dname
@@ -264,11 +316,7 @@ def discover_sql_files(sql_dir: Path) -> list[SqlAsset]:
 
 
 def _scan_sql_code_only(sql: str) -> str:
-    """Returns SQL with comments and string/backtick literals replaced by spaces.
-
-    Preserves structure outside literals so placeholder and ``@param`` checks do
-    not match comments or string contents.
-    """
+    """Returns SQL with comments and string/backtick literals replaced by placeholders."""
     out: list[str] = []
     n = len(sql)
     i = 0
@@ -317,6 +365,77 @@ def _scan_sql_code_only(sql: str) -> str:
                     break
                 i += 1
             out.append("''" if quote != "`" else "``")
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _strip_comments_and_quotes_keep_backticks(sql: str) -> str:
+    """Strips comments and string literals while preserving backtick identifiers verbatim."""
+    out: list[str] = []
+    n = len(sql)
+    i = 0
+    while i < n:
+        ch = sql[i]
+        # Line comments (-- ... or # ...).
+        if (ch == "-" and i + 1 < n and sql[i + 1] == "-") or ch == "#":
+            i += 2 if ch == "-" else 1
+            while i < n and sql[i] != "\n":
+                i += 1
+            out.append(" ")
+            continue
+        # Block comments (/* ... */).
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            end = sql.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            out.append(" ")
+            continue
+        # Backtick identifiers: preserve verbatim without triggering comment/quote scanning.
+        if ch == "`":
+            out.append("`")
+            i += 1
+            while i < n:
+                if sql[i] == "\\" and i + 1 < n:
+                    out.append(sql[i : i + 2])
+                    i += 2
+                    continue
+                out.append(sql[i])
+                if sql[i] == "`":
+                    i += 1
+                    break
+                i += 1
+            continue
+        # Triple-quoted strings.
+        if ch in ("'", '"') and i + 2 < n and sql[i : i + 3] == ch * 3:
+            delim = ch * 3
+            i += 3
+            while i < n:
+                if sql[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if sql[i : i + 3] == delim:
+                    i += 3
+                    break
+                i += 1
+            out.append("''")
+            continue
+        # Single-quoted or double-quoted strings.
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            while i < n:
+                if sql[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if sql[i] == quote and i + 1 < n and sql[i + 1] == quote:
+                    i += 2
+                    continue
+                if sql[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            out.append("''")
             continue
         out.append(ch)
         i += 1
@@ -423,7 +542,8 @@ def render_sql_statement(
     """Renders ``{PROJECT}``, ``{RAW_DATASET}``, ``{DATASET}``, and ``{TABLE}``.
 
     Uses single-pass regex replacement so substituted values are never re-scanned,
-    then verifies that no unresolved ``{PLACEHOLDER}`` remains in executable SQL.
+    then verifies that no unresolved ``{PLACEHOLDER}`` remains in executable SQL
+    or backtick-quoted identifiers.
     """
     mapping = {
         "PROJECT": project,
@@ -432,8 +552,6 @@ def render_sql_statement(
         "TABLE": table,
     }
     rendered = _SQL_PLACEHOLDER_RE.sub(lambda m: mapping[m.group(1)], stmt)
-    # Check both raw executable code (excluding string literals) and backtick
-    # table identifiers (where `{PROJECT}.{DATASET}.{TABLE}` lives).
     code_and_idents = _strip_comments_and_quotes_keep_backticks(rendered)
     leftover = sorted(set(_UNRESOLVED_PLACEHOLDER_RE.findall(code_and_idents)))
     if leftover:
@@ -441,56 +559,126 @@ def render_sql_statement(
     return rendered
 
 
-def _strip_comments_and_quotes_keep_backticks(sql: str) -> str:
-    """Strips comments and single/double-quoted strings while keeping backticks."""
-    out: list[str] = []
-    n = len(sql)
+def _parse_leading_qualified_target(rest: str) -> tuple[str, str, str]:
+    """Parses a 3-part BigQuery object identifier at the start of ``rest``.
+
+    Supports `` `project.dataset.object` `` (including domain-scoped projects
+    like `` `example.com:project.dataset.object` ``), component-quoted
+    `` `project`.`dataset`.`object` ``, and unquoted ``project.dataset.object``.
+    """
+    s = rest.lstrip()
+    if not s:
+        raise ValueError("Missing target object identifier in bootstrap statement")
+
+    parts: list[tuple[str, bool]] = []
     i = 0
-    while i < n:
-        ch = sql[i]
-        if (ch == "-" and i + 1 < n and sql[i + 1] == "-") or ch == "#":
-            i += 2 if ch == "-" else 1
-            while i < n and sql[i] != "\n":
+    n = len(s)
+
+    while True:
+        if i >= n:
+            break
+        if s[i] == "`":
+            end = s.find("`", i + 1)
+            if end == -1:
+                raise ValueError("Unterminated backtick identifier in bootstrap target")
+            parts.append((s[i + 1 : end], True))
+            i = end + 1
+        else:
+            start = i
+            while i < n and not s[i].isspace() and s[i] not in (".", "(", ";", ",", "`"):
                 i += 1
-            out.append(" ")
+            if i == start:
+                raise ValueError(f"Malformed target identifier near {s[i : i + 24]!r}")
+            parts.append((s[start:i], False))
+        # Allow optional whitespace around dot separator.
+        j = i
+        while j < n and s[j].isspace():
+            j += 1
+        if j < n and s[j] == ".":
+            j += 1
+            while j < n and s[j].isspace():
+                j += 1
+            i = j
             continue
-        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
-            end = sql.find("*/", i + 2)
-            i = n if end == -1 else end + 2
-            out.append(" ")
-            continue
-        if ch in ("'", '"') and i + 2 < n and sql[i : i + 3] == ch * 3:
-            delim = ch * 3
-            i += 3
-            while i < n:
-                if sql[i] == "\\" and i + 1 < n:
-                    i += 2
-                    continue
-                if sql[i : i + 3] == delim:
-                    i += 3
-                    break
-                i += 1
-            out.append("''")
-            continue
-        if ch in ("'", '"'):
-            quote = ch
-            i += 1
-            while i < n:
-                if sql[i] == "\\" and i + 1 < n:
-                    i += 2
-                    continue
-                if sql[i] == quote and i + 1 < n and sql[i + 1] == quote:
-                    i += 2
-                    continue
-                if sql[i] == quote:
-                    i += 1
-                    break
-                i += 1
-            out.append("''")
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+        break
+
+    # Ensure the parsed target is cleanly terminated by whitespace, `(`, `;`, or EOF.
+    if i < n and not s[i].isspace() and s[i] not in ("(", ";"):
+        raise ValueError(f"Unexpected trailing token after bootstrap target: {s[i : i + 24]!r}")
+
+    if len(parts) == 1:
+        raw_ident, was_quoted = parts[0]
+        if not was_quoted:
+            raise ValueError(
+                f"Bootstrap target {raw_ident!r} must be fully qualified as project.dataset.object"
+            )
+        split_parts = raw_ident.rsplit(".", 2)
+        if len(split_parts) != 3:
+            raise ValueError(
+                f"Bootstrap target `{raw_ident}` must be fully qualified as project.dataset.object"
+            )
+        target_project, target_dataset, target_object = split_parts
+    elif len(parts) == 3:
+        target_project, target_dataset, target_object = (
+            parts[0][0],
+            parts[1][0],
+            parts[2][0],
+        )
+    elif len(parts) > 3:
+        # Handle unquoted domain-scoped project (e.g. example.com:proj.ds.tbl).
+        target_project = ".".join(p[0] for p in parts[:-2])
+        target_dataset = parts[-2][0]
+        target_object = parts[-1][0]
+    else:
+        joined = ".".join(p[0] for p in parts)
+        raise ValueError(
+            f"Bootstrap target {joined!r} must be fully qualified as project.dataset.object"
+        )
+
+    validate_project_id(target_project)
+    validate_dataset_id(target_dataset, label="bootstrap target dataset")
+    validate_table_id(target_object)
+    return target_project, target_dataset, target_object
+
+
+def validate_bootstrap_statement_target(
+    stmt: str,
+    *,
+    expected_project: str,
+    expected_dataset: str,
+    rel_path: str = "<sql>",
+    statement_index: int = 1,
+) -> tuple[str, str, str]:
+    """Ensures a non-dry-run bootstrap statement writes ONLY to the ephemeral dataset.
+
+    Rejects unsupported SQL operations (e.g. DROP, DELETE, EXECUTE IMMEDIATE) and
+    any hardcoded or mismatched project/dataset target so ``--bootstrap-ephemeral``
+    can never mutate a persistent dataset.
+    """
+    code_only = _scan_sql_code_only(stmt)
+    if _FORBIDDEN_BOOTSTRAP_SQL_RE.search(code_only):
+        raise ValueError(
+            f"Refusing bootstrap execution of {rel_path}#{statement_index}: "
+            f"dynamic SQL (EXECUTE IMMEDIATE) is not allowed in ephemeral bootstrap mode"
+        )
+    cleaned = _strip_comments_and_quotes_keep_backticks(stmt)
+    header_match = _BOOTSTRAP_HEADER_RE.match(cleaned)
+    if not header_match:
+        snippet = " ".join(cleaned.split())[:60]
+        raise ValueError(
+            f"Refusing bootstrap execution of {rel_path}#{statement_index}: "
+            f"unsupported bootstrap statement {snippet!r} "
+            f"(only CREATE/ALTER TABLE, CREATE VIEW, and MERGE into ephemeral datasets are allowed)"
+        )
+    rest = cleaned[header_match.end() :]
+    target_project, target_dataset, target_object = _parse_leading_qualified_target(rest)
+    if target_project != expected_project or target_dataset != expected_dataset:
+        raise ValueError(
+            f"Refusing bootstrap execution of {rel_path}#{statement_index}: "
+            f"target `{target_project}.{target_dataset}.{target_object}` does not match "
+            f"ephemeral destination `{expected_project}.{expected_dataset}.*`"
+        )
+    return target_project, target_dataset, target_object
 
 
 def detect_query_parameters(stmt: str) -> tuple[str, ...]:
@@ -536,7 +724,7 @@ def load_and_render_plan(
     trace_id: str,
     bootstrap_ephemeral: bool = False,
 ) -> tuple[list[SqlAsset], list[RenderedStatement]]:
-    """Discovers, splits, renders, and parameter-checks all Antigravity SQL."""
+    """Discovers, splits, renders, and parameter-/target-checks all Antigravity SQL."""
     assets = discover_sql_files(sql_dir)
     plan: list[RenderedStatement] = []
     for asset in assets:
@@ -549,6 +737,8 @@ def load_and_render_plan(
         stmts = split_sql_statements(text)
         if not stmts:
             raise ValueError(f"SQL file {asset.rel_path} contains no statements")
+        assigned_dataset = raw_dataset if asset.uses_raw_as_dataset else dataset
+        will_bootstrap = bootstrap_ephemeral and asset.phase in _BOOTSTRAP_PHASES
         for idx, stmt in enumerate(stmts, start=1):
             rendered = render_sql_statement(
                 stmt,
@@ -558,6 +748,14 @@ def load_and_render_plan(
                 table=table,
                 uses_raw_as_dataset=asset.uses_raw_as_dataset,
             )
+            if will_bootstrap:
+                validate_bootstrap_statement_target(
+                    rendered,
+                    expected_project=project,
+                    expected_dataset=assigned_dataset,
+                    rel_path=asset.rel_path,
+                    statement_index=idx,
+                )
             params = detect_query_parameters(rendered)
             # Validate parameter bindings upfront even in --offline mode.
             build_parameter_flags(
@@ -570,8 +768,8 @@ def load_and_render_plan(
                     phase=asset.phase,
                     sql=rendered,
                     parameters=params,
-                    bootstrap_execute=bootstrap_ephemeral
-                    and asset.phase in _BOOTSTRAP_PHASES,
+                    bootstrap_execute=will_bootstrap,
+                    target_dataset=assigned_dataset,
                 )
             )
     return assets, plan
@@ -641,6 +839,7 @@ def build_bq_mk_dataset_cmd(
         "mk",
         "--dataset",
         f"--default_table_expiration={_EPHEMERAL_TABLE_EXPIRATION_S}",
+        f"--label={_EPHEMERAL_LABEL}",
         "--description=Ephemeral CI dataset for Antigravity SQL dry-run validation",
         f"{project}:{dataset}",
     ])
@@ -697,26 +896,51 @@ def _parse_bq_dry_run_output(stdout: str) -> tuple[int | None, str | None]:
 
 
 def _compact_error(proc: subprocess.CompletedProcess[str]) -> str:
-    """Produces a single-line bounded error diagnostic from a failed ``bq`` run."""
-    combined = (proc.stderr or "").strip() or (proc.stdout or "").strip()
-    if not combined:
+    """Produces a bounded error diagnostic preserving both stdout and stderr.
+
+    BigQuery CLI frequently prints ``BigQuery error in query operation: ...`` on
+    ``stdout`` while emitting Python/Cloud SDK warnings on ``stderr``. Prioritize
+    lines matching BigQuery error markers while preserving context from both streams.
+    """
+    stdout_lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+    stderr_lines = [line.strip() for line in (proc.stderr or "").splitlines() if line.strip()]
+    if not stdout_lines and not stderr_lines:
         return f"bq exited with code {proc.returncode}"
-    lines = [line.strip() for line in combined.splitlines() if line.strip()]
-    msg = " | ".join(lines[:4])
+    prioritized: list[str] = []
+    secondary: list[str] = []
+    seen: set[str] = set()
+    for line in (*stdout_lines, *stderr_lines):
+        if line in seen:
+            continue
+        seen.add(line)
+        if _BQ_ERROR_HINT_RE.search(line):
+            prioritized.append(line)
+        else:
+            secondary.append(line)
+    ordered = prioritized + secondary
+    msg = " | ".join(ordered[:6])
     return msg[:600]
 
 
 def _default_runner(
-    cmd: Sequence[str], *, input_text: str | None = None, timeout: float = _DEFAULT_TIMEOUT_S
+    cmd: Sequence[str],
+    *,
+    input_text: str | None = None,
+    timeout: float = _DEFAULT_TIMEOUT_S,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        list(cmd),
-        input=input_text,
-        text=True,
-        capture_output=True,
-        timeout=timeout,
-        check=False,
-    )
+    kwargs: dict[str, Any] = {
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "capture_output": True,
+        "timeout": timeout,
+        "check": False,
+    }
+    if input_text is not None:
+        kwargs["input"] = input_text
+    else:
+        kwargs["stdin"] = subprocess.DEVNULL
+    return subprocess.run(list(cmd), **kwargs)
 
 
 def run_validation(
@@ -735,6 +959,7 @@ def run_validation(
     split_datasets: bool,
     bq_bin: str | None = None,
     timeout_s: float = _DEFAULT_TIMEOUT_S,
+    max_duration_s: float = _DEFAULT_MAX_DURATION_S,
     runner: Callable[..., subprocess.CompletedProcess[str]] = _default_runner,
 ) -> dict[str, Any]:
     """Executes offline or live ``bq query --dry_run`` validation across all SQL."""
@@ -742,20 +967,28 @@ def run_validation(
     validate_table_id(table)
     if location is not None:
         validate_location(location)
-    start_ts = validate_iso_timestamp(start_ts, label="start")
-    end_ts = validate_iso_timestamp(end_ts, label="end")
-    if start_ts >= end_ts:
+    start_dt = _parse_utc_timestamp(start_ts, label="start")
+    end_dt = _parse_utc_timestamp(end_ts, label="end")
+    if start_dt >= end_dt:
         raise ValueError(
             f"Invalid time window: --start ({start_ts}) must be earlier than --end ({end_ts})"
         )
+    start_ts = validate_iso_timestamp(start_ts, label="start")
+    end_ts = validate_iso_timestamp(end_ts, label="end")
     validate_trace_id(trace_id)
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError(f"Invalid timeout_s: {timeout_s!r}")
+    if not math.isfinite(max_duration_s) or max_duration_s <= 0:
+        raise ValueError(f"Invalid max_duration_s: {max_duration_s!r}")
 
     ephemeral_targets: list[str] = []
     if bootstrap_ephemeral:
         raw_dataset, dataset = generate_ephemeral_dataset_names(
             split_datasets=split_datasets
         )
-        ephemeral_targets = [raw_dataset] if raw_dataset == dataset else [raw_dataset, dataset]
+        ephemeral_targets = (
+            [raw_dataset] if raw_dataset == dataset else [raw_dataset, dataset]
+        )
     else:
         validate_dataset_id(raw_dataset, label="raw_dataset")
         validate_dataset_id(dataset, label="dataset")
@@ -816,15 +1049,41 @@ def run_validation(
     teardown_errors: list[str] = []
     results: list[StatementResult] = []
     bootstrap_error: str | None = None
+    budget_error: str | None = None
+    deadline = time.monotonic() + max_duration_s
+
+    prev_sigterm: Any = None
+    installed_sigterm = False
+    if (
+        bootstrap_ephemeral
+        and hasattr(signal, "SIGTERM")
+        and threading.current_thread() is threading.main_thread()
+    ):
+        def _handle_sigterm(signum: int, _frame: Any) -> None:
+            raise SystemExit(128 + signum)
+
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+            installed_sigterm = True
+        except (OSError, ValueError):
+            installed_sigterm = False
 
     try:
         if bootstrap_ephemeral:
             for ds in ephemeral_targets:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    budget_error = (
+                        f"Wall-clock budget ({max_duration_s:.0f}s) exhausted before creating {ds}"
+                    )
+                    break
                 mk_cmd = build_bq_mk_dataset_cmd(
                     bq_bin=resolved_bq, project=project, dataset=ds, location=location
                 )
                 try:
-                    proc = runner(mk_cmd, input_text=None, timeout=timeout_s)
+                    proc = runner(
+                        mk_cmd, input_text=None, timeout=min(timeout_s, remaining)
+                    )
                 except subprocess.TimeoutExpired as exc:
                     # Dataset creation may have completed server-side; attempt cleanup.
                     created_ephemeral.append(ds)
@@ -837,8 +1096,16 @@ def run_validation(
                     break
                 created_ephemeral.append(ds)
 
-        if bootstrap_error is None:
+        if bootstrap_error is None and budget_error is None:
             for item in plan:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    budget_error = (
+                        f"Wall-clock budget ({max_duration_s:.0f}s) exhausted before "
+                        f"{item.rel_path}#{item.statement_index}; stopping to preserve teardown margin"
+                    )
+                    break
+                cmd_timeout = min(timeout_s, remaining)
                 param_flags = build_parameter_flags(
                     item.parameters,
                     start_ts=start_ts,
@@ -853,7 +1120,7 @@ def run_validation(
                     param_flags=param_flags,
                 )
                 try:
-                    dry_proc = runner(dry_cmd, input_text=item.sql, timeout=timeout_s)
+                    dry_proc = runner(dry_cmd, input_text=item.sql, timeout=cmd_timeout)
                 except subprocess.TimeoutExpired as exc:
                     results.append(
                         StatementResult(
@@ -862,10 +1129,11 @@ def run_validation(
                             phase=item.phase,
                             parameters=list(item.parameters),
                             ok=False,
-                            error=f"Dry-run timed out after {timeout_s}s: {exc}",
+                            error=f"Dry-run timed out after {cmd_timeout:.1f}s: {exc}",
                         )
                     )
-                    if item.bootstrap_execute:
+                    if bootstrap_ephemeral:
+                        # Stop on first timeout in ephemeral mode to preserve CI teardown margin.
                         break
                     continue
 
@@ -889,6 +1157,22 @@ def run_validation(
                 bootstrapped = False
 
                 if item.bootstrap_execute:
+                    # Defense in depth: re-verify ephemeral destination immediately before execution.
+                    validate_bootstrap_statement_target(
+                        item.sql,
+                        expected_project=project,
+                        expected_dataset=item.target_dataset,
+                        rel_path=item.rel_path,
+                        statement_index=item.statement_index,
+                    )
+                    exec_remaining = deadline - time.monotonic()
+                    if exec_remaining <= 0:
+                        budget_error = (
+                            f"Wall-clock budget ({max_duration_s:.0f}s) exhausted before "
+                            f"bootstrapping {item.rel_path}#{item.statement_index}"
+                        )
+                        break
+                    exec_timeout = min(timeout_s, exec_remaining)
                     exec_cmd = build_bq_query_cmd(
                         bq_bin=resolved_bq,
                         project=project,
@@ -897,7 +1181,9 @@ def run_validation(
                         param_flags=param_flags,
                     )
                     try:
-                        exec_proc = runner(exec_cmd, input_text=item.sql, timeout=timeout_s)
+                        exec_proc = runner(
+                            exec_cmd, input_text=item.sql, timeout=exec_timeout
+                        )
                     except subprocess.TimeoutExpired as exc:
                         results.append(
                             StatementResult(
@@ -908,7 +1194,7 @@ def run_validation(
                                 ok=False,
                                 bytes_processed=bytes_val,
                                 statement_type=stmt_type,
-                                error=f"Bootstrap execution timed out after {timeout_s}s: {exc}",
+                                error=f"Bootstrap execution timed out after {exec_timeout:.1f}s: {exc}",
                             )
                         )
                         break
@@ -955,6 +1241,11 @@ def run_validation(
                 deleted_ephemeral.append(ds)
             else:
                 teardown_errors.append(f"{ds}: {_compact_error(rm_proc)}")
+        if installed_sigterm:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (OSError, ValueError):
+                pass
 
     passed = sum(1 for r in results if r.ok)
     failed = sum(1 for r in results if not r.ok)
@@ -962,6 +1253,7 @@ def run_validation(
     all_checked = len(results) == len(plan)
     ok = (
         bootstrap_error is None
+        and budget_error is None
         and all_checked
         and failed == 0
         and not teardown_errors
@@ -990,19 +1282,25 @@ def run_validation(
     }
     if bootstrap_error is not None:
         report["bootstrap_error"] = bootstrap_error
+    if budget_error is not None:
+        report["budget_error"] = budget_error
     return report
 
 
 def format_markdown_summary(report: Mapping[str, Any]) -> str:
     """Formats a Markdown table suitable for ``$GITHUB_STEP_SUMMARY``."""
     status_badge = "PASS" if report.get("ok") else "FAIL"
+    passed = report.get("statements_passed", 0)
+    checked = report.get("statements_checked", 0)
+    total = report.get("statements_total", checked)
+    files_checked = report.get("files_checked", 0)
     lines = [
         f"### Antigravity SQL Dry-Run Validation — {status_badge}",
         "",
         f"- **Mode:** `{report.get('mode')}`",
         f"- **Project:** `{report.get('project')}`",
         f"- **Raw dataset:** `{report.get('raw_dataset')}` | **Reporting dataset:** `{report.get('dataset')}` | **Table:** `{report.get('table')}`",
-        f"- **Statements:** `{report.get('statements_passed')}/{report.get('statements_checked')}` passed (`{report.get('files_checked')}` SQL files)",
+        f"- **Statements:** `{passed}/{total}` passed (`{checked}` checked across `{files_checked}` SQL files)",
         "",
         "| SQL File | Stmt | Phase | Status | Bytes (Dry-Run) | Notes |",
         "| --- | ---: | --- | --- | ---: | --- |",
@@ -1022,6 +1320,8 @@ def format_markdown_summary(report: Mapping[str, Any]) -> str:
         )
     if report.get("bootstrap_error"):
         lines.extend(["", f"**Bootstrap error:** `{report['bootstrap_error']}`"])
+    if report.get("budget_error"):
+        lines.extend(["", f"**Budget error:** `{report['budget_error']}`"])
     if report.get("teardown_errors"):
         lines.extend(["", f"**Teardown errors:** `{'; '.join(report['teardown_errors'])}`"])
     lines.append("")
@@ -1118,6 +1418,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Per-command timeout in seconds (default: {_DEFAULT_TIMEOUT_S:.0f}).",
     )
     parser.add_argument(
+        "--max-duration",
+        type=float,
+        default=_DEFAULT_MAX_DURATION_S,
+        help=(
+            f"Total wall-clock budget in seconds before stopping to reserve "
+            f"ephemeral teardown time (default: {_DEFAULT_MAX_DURATION_S:.0f})."
+        ),
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -1125,9 +1434,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--step-summary",
-        type=Path,
+        type=str,
         default=None,
-        help="Optional path (e.g. $GITHUB_STEP_SUMMARY) to append a Markdown summary.",
+        help=(
+            "Optional file path (e.g. $GITHUB_STEP_SUMMARY) to append a Markdown "
+            "summary. Empty/whitespace values are ignored."
+        ),
     )
     return parser
 
@@ -1142,11 +1454,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--split-datasets requires --bootstrap-ephemeral")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be a finite positive number")
+    if not math.isfinite(args.max_duration) or args.max_duration <= 0:
+        parser.error("--max-duration must be a finite positive number")
 
     default_start, default_end = _default_window_bounds()
     start_ts = args.start or default_start
     end_ts = args.end or default_end
     raw_dataset = args.raw_dataset or args.dataset
+    step_summary_raw = (args.step_summary or "").strip()
+    step_summary_path = Path(step_summary_raw) if step_summary_raw else None
 
     try:
         report = run_validation(
@@ -1164,6 +1480,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             split_datasets=args.split_datasets,
             bq_bin=args.bq_bin,
             timeout_s=args.timeout,
+            max_duration_s=args.max_duration,
         )
     except (ValueError, RuntimeError, OSError) as exc:
         if args.as_json:
@@ -1172,22 +1489,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
         return 2 if isinstance(exc, ValueError) else 1
 
-    if args.step_summary is not None:
-        summary_md = format_markdown_summary(report)
-        with args.step_summary.open("a", encoding="utf-8") as fh:
-            fh.write(summary_md)
-
+    # Always emit primary report before best-effort step-summary append.
     if args.as_json:
         print(json.dumps(report, indent=2))
     else:
         status = "OK" if report["ok"] else "FAILED"
         print(
             f"Antigravity SQL dry-run [{report['mode']}]: {status} "
-            f"({report['statements_passed']}/{report['statements_checked']} statements "
-            f"across {report['files_checked']} files)"
+            f"({report['statements_passed']}/{report['statements_total']} statements "
+            f"passed, {report['statements_checked']} checked across {report['files_checked']} files)"
         )
         if report.get("bootstrap_error"):
             print(f"  bootstrap error: {report['bootstrap_error']}", file=sys.stderr)
+        if report.get("budget_error"):
+            print(f"  budget error: {report['budget_error']}", file=sys.stderr)
         for row in report["results"]:
             if not row["ok"]:
                 print(
@@ -1196,6 +1511,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
         for err in report.get("teardown_errors", []):
             print(f"  teardown error: {err}", file=sys.stderr)
+
+    if step_summary_path is not None:
+        try:
+            summary_md = format_markdown_summary(report)
+            with step_summary_path.open("a", encoding="utf-8") as fh:
+                fh.write(summary_md)
+        except OSError as exc:
+            print(
+                f"error: failed writing --step-summary {step_summary_path}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
 
     return 0 if report["ok"] else 1
 

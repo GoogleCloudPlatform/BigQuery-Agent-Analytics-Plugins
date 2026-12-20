@@ -20,7 +20,9 @@ import sys
 
 sys.dont_write_bytecode = True
 
+import contextlib
 import errno
+import io
 import json
 import os
 import re
@@ -29,6 +31,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Sequence
+from unittest import mock
 
 _TESTS_DIR = Path(__file__).resolve().parent
 _PLUGIN_ROOT = _TESTS_DIR.parent
@@ -86,6 +89,7 @@ class TestValidation(unittest.TestCase):
 
     def test_project_id_validation(self) -> None:
         self.assertEqual(sql_dry_run.validate_project_id("my-gcp-project"), "my-gcp-project")
+        self.assertEqual(sql_dry_run.validate_project_id("my--gcp-project"), "my--gcp-project")
         self.assertEqual(
             sql_dry_run.validate_project_id("example.com:my-proj-1"),
             "example.com:my-proj-1",
@@ -121,7 +125,7 @@ class TestValidation(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     sql_dry_run.validate_location(bad_loc)
 
-    def test_timestamp_and_trace_id_validation(self) -> None:
+    def test_timestamp_fractional_seconds_and_trace_id_validation(self) -> None:
         self.assertEqual(
             sql_dry_run.validate_iso_timestamp("2026-12-01T00:00:00Z"),
             "2026-12-01T00:00:00Z",
@@ -130,7 +134,62 @@ class TestValidation(unittest.TestCase):
             sql_dry_run.validate_iso_timestamp("2026-12-01T05:30:00+05:30"),
             "2026-12-01T00:00:00Z",
         )
-        for bad_ts in ("", "2026-12-01", "2026-12-01T00:00:00", "not-a-date", "2026-12-01T00:00:00Z "):
+        # Preserve sub-second fractional precision (Python 3.9+ safe for 1..6 digits).
+        self.assertEqual(
+            sql_dry_run.validate_iso_timestamp("2026-12-01T00:00:00.1Z"),
+            "2026-12-01T00:00:00.100000Z",
+        )
+        self.assertEqual(
+            sql_dry_run.validate_iso_timestamp("2026-12-01T00:00:00.100Z"),
+            "2026-12-01T00:00:00.100000Z",
+        )
+        self.assertEqual(
+            sql_dry_run.validate_iso_timestamp("2026-12-01T00:00:00.900Z"),
+            "2026-12-01T00:00:00.900000Z",
+        )
+        # Sub-second interval within the same second must succeed; reversed must fail.
+        subsec_ok = sql_dry_run.run_validation(
+            sql_dir=_SQL_DIR,
+            project="demo-proj",
+            raw_dataset="ds",
+            dataset="ds",
+            table="agent_events",
+            location="US",
+            start_ts="2026-12-01T00:00:00.100Z",
+            end_ts="2026-12-01T00:00:00.900Z",
+            trace_id="t1",
+            offline=True,
+            bootstrap_ephemeral=False,
+            split_datasets=False,
+        )
+        self.assertTrue(subsec_ok["ok"])
+        self.assertEqual(subsec_ok["start"], "2026-12-01T00:00:00.100000Z")
+        self.assertEqual(subsec_ok["end"], "2026-12-01T00:00:00.900000Z")
+
+        with self.assertRaises(ValueError):
+            sql_dry_run.run_validation(
+                sql_dir=_SQL_DIR,
+                project="demo-proj",
+                raw_dataset="ds",
+                dataset="ds",
+                table="agent_events",
+                location="US",
+                start_ts="2026-12-01T00:00:00.900Z",
+                end_ts="2026-12-01T00:00:00.100Z",
+                trace_id="t1",
+                offline=True,
+                bootstrap_ephemeral=False,
+                split_datasets=False,
+            )
+
+        for bad_ts in (
+            "",
+            "2026-12-01",
+            "2026-12-01T00:00:00",
+            "not-a-date",
+            "2026-12-01T00:00:00Z ",
+            "2026-12-01T00:00:00.1234567Z",
+        ):
             with self.subTest(bad_ts=bad_ts):
                 with self.assertRaises(ValueError):
                     sql_dry_run.validate_iso_timestamp(bad_ts)
@@ -142,7 +201,7 @@ class TestValidation(unittest.TestCase):
 
 
 class TestDiscoveryAndLexing(unittest.TestCase):
-    """SQL discovery order, symlink refusal, lexing, placeholders, and params."""
+    """SQL discovery order, traversal errors, symlink refusal, lexing, placeholders, and params."""
 
     def test_discovers_all_real_sql_files_in_dependency_order(self) -> None:
         assets = sql_dry_run.discover_sql_files(_SQL_DIR)
@@ -150,10 +209,8 @@ class TestDiscoveryAndLexing(unittest.TestCase):
         expected_canonical = [item[0] for item in sql_dry_run.CANONICAL_SQL_ORDER]
         for path in expected_canonical:
             self.assertIn(path, rels)
-        # Verify canonical relative order holds.
         positions = [rels.index(p) for p in expected_canonical]
         self.assertEqual(positions, sorted(positions))
-        # Every *.sql file on disk under sql/ must be included.
         disk_sqls = sorted(
             p.relative_to(_SQL_DIR).as_posix() for p in _SQL_DIR.rglob("*.sql")
         )
@@ -193,20 +250,36 @@ class TestDiscoveryAndLexing(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sql_dry_run.discover_sql_files(sql_dir)
 
-    def test_statement_splitter_handles_quotes_comments_and_semicolons(self) -> None:
-        sample = """
-        -- Header with ; and {IGNORED} and @ignored
-        # Hash comment with ; too
-        /* Block comment
-           with ; semicolon */
-        SELECT 'semi;colon', "double;quote", '''triple;single''', \"\"\"triple;double\"\"\",
-               'escaped''quote;here' AS col1
-        FROM `proj.ds.tbl`;
-        SELECT 2;
-        -- trailing comment only
-        """
+    def test_os_walk_traversal_error_raises_instead_of_partial_success(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "agent_events_ddl.sql").write_text("SELECT 1;", encoding="utf-8")
+
+            def fake_walk(top: Any, followlinks: bool = False, onerror: Any = None):
+                if onerror is not None:
+                    onerror(PermissionError(errno.EACCES, "Permission denied", str(root / "views")))
+                yield str(top), [], ["agent_events_ddl.sql"]
+
+            with mock.patch.object(os, "walk", side_effect=fake_walk):
+                with self.assertRaises(PermissionError):
+                    sql_dry_run.discover_sql_files(root)
+
+    def test_statement_splitter_handles_quotes_escapes_comments_and_semicolons(self) -> None:
+        sample = (
+            "-- Header with ; and {IGNORED} and @ignored\n"
+            "# Hash comment with ; too\n"
+            "/* Block comment\n"
+            "   with ; semicolon */\n"
+            "SELECT 'semi;colon', 'a\\';b', \"double;quote\", '''it's; ok''',\n"
+            "       \"\"\"triple;double\"\"\", 'escaped''quote;here' AS col1\n"
+            "FROM `proj.ds.tbl`;\n"
+            "SELECT 2;\n"
+            "-- trailing comment only\n"
+        )
         stmts = sql_dry_run.split_sql_statements(sample)
         self.assertEqual(len(stmts), 2)
+        self.assertIn("'a\\';b'", stmts[0])
+        self.assertIn("'''it's; ok'''", stmts[0])
         self.assertIn("escaped''quote;here", stmts[0])
         self.assertEqual(stmts[1], "SELECT 2")
 
@@ -218,7 +291,7 @@ class TestDiscoveryAndLexing(unittest.TestCase):
         with self.assertRaises(ValueError):
             sql_dry_run.split_sql_statements("SELECT '''unclosed triple")
 
-    def test_render_statement_split_datasets_and_placeholder_guard(self) -> None:
+    def test_render_statement_split_datasets_and_backtick_placeholder_guard(self) -> None:
         raw_stmt = sql_dry_run.render_sql_statement(
             "SELECT * FROM `{PROJECT}.{DATASET}.{TABLE}`;",
             project="proj-a",
@@ -240,19 +313,42 @@ class TestDiscoveryAndLexing(unittest.TestCase):
         self.assertIn("`proj-a.rep_ds.v_x`", rep_stmt)
         self.assertIn("`proj-a.raw_ds.v_dedup`", rep_stmt)
 
-        # Unknown placeholder in executable SQL fails; inside string literal passes.
+        # Regression: consecutive hyphens (`--`), `#`, or `/*` inside backtick
+        # identifiers must NOT be lexed as SQL comments that blind placeholder checks.
+        for tricky_proj in ("my--gcp-project", "a--b--c"):
+            with self.subTest(tricky_proj=tricky_proj):
+                with self.assertRaises(ValueError):
+                    sql_dry_run.render_sql_statement(
+                        "SELECT * FROM `{PROJECT}.{DATASET}.{TYPO}`",
+                        project=tricky_proj,
+                        raw_dataset="ds",
+                        dataset="ds",
+                        table="t",
+                        uses_raw_as_dataset=True,
+                    )
         with self.assertRaises(ValueError):
             sql_dry_run.render_sql_statement(
-                "SELECT * FROM `{PROJECT}.{UNKNOWN_DS}.tbl`",
+                "SELECT * FROM `my#proj.ds.{TYPO}`",
                 project="proj-a",
-                raw_dataset="raw_ds",
-                dataset="rep_ds",
-                table="agent_events",
-                uses_raw_as_dataset=False,
+                raw_dataset="ds",
+                dataset="ds",
+                table="t",
+                uses_raw_as_dataset=True,
             )
+        with self.assertRaises(ValueError):
+            sql_dry_run.render_sql_statement(
+                "SELECT * FROM `my/*proj.ds.{TYPO}`",
+                project="proj-a",
+                raw_dataset="ds",
+                dataset="ds",
+                table="t",
+                uses_raw_as_dataset=True,
+            )
+
+        # Placeholder inside a string literal is allowed; inside backticks is rejected.
         ok_str = sql_dry_run.render_sql_statement(
             "SELECT '{NOT_A_PLACEHOLDER}' AS msg FROM `{PROJECT}.{DATASET}.tbl`",
-            project="proj-a",
+            project="my--gcp-project",
             raw_dataset="raw_ds",
             dataset="rep_ds",
             table="agent_events",
@@ -260,15 +356,68 @@ class TestDiscoveryAndLexing(unittest.TestCase):
         )
         self.assertIn("'{NOT_A_PLACEHOLDER}'", ok_str)
 
-    def test_parameter_detection_and_unknown_parameter_rejection(self) -> None:
+    def test_recipe_c_real_corpus_dataset_mapping(self) -> None:
+        _, plan = sql_dry_run.load_and_render_plan(
+            _SQL_DIR,
+            project="proj-c",
+            raw_dataset="raw_ds",
+            dataset="rep_ds",
+            table="agent_events",
+            start_ts="2026-11-20T00:00:00Z",
+            end_ts="2026-12-18T00:00:00Z",
+            trace_id="00000000000000000000000000000000",
+            bootstrap_ephemeral=False,
+        )
+        by_file: dict[str, list[str]] = {}
+        for item in plan:
+            by_file.setdefault(item.rel_path, []).append(item.sql)
+
+        # Raw-dataset assets must target raw_ds and never rep_ds.
+        for raw_file in (
+            "agent_events_ddl.sql",
+            "views/v_antigravity_events_dedup.sql",
+            "sample_queries.sql",
+        ):
+            combined = "\n".join(by_file[raw_file])
+            self.assertIn("`proj-c.raw_ds.", combined, raw_file)
+            self.assertNotIn("`proj-c.rep_ds.", combined, raw_file)
+
+        # Rollup views create in rep_ds and read v_antigravity_events_dedup from raw_ds.
+        for rollup in (
+            "views/v_antigravity_daily_usage_by_project.sql",
+            "views/v_antigravity_daily_usage_by_model.sql",
+            "views/v_antigravity_daily_usage_by_user.sql",
+            "views/v_antigravity_tool_health.sql",
+        ):
+            combined = "\n".join(by_file[rollup])
+            self.assertIn("CREATE OR REPLACE VIEW `proj-c.rep_ds.", combined, rollup)
+            self.assertIn("`proj-c.raw_ds.v_antigravity_events_dedup`", combined, rollup)
+
+        # Pricing creates table/view in rep_ds.
+        pricing_sql = "\n".join(by_file["model_pricing.sql"])
+        self.assertIn("`proj-c.rep_ds.antigravity_model_pricing`", pricing_sql)
+        self.assertIn("`proj-c.rep_ds.v_antigravity_daily_estimated_cost`", pricing_sql)
+        self.assertNotIn("`proj-c.raw_ds.", pricing_sql)
+
+        # Value queries read both raw_ds (dedup view) and rep_ds (rollup/cost views).
+        value_sql = "\n".join(by_file["value_queries.sql"])
+        self.assertIn("`proj-c.raw_ds.v_antigravity_events_dedup`", value_sql)
+        self.assertIn("`proj-c.rep_ds.v_antigravity_daily_estimated_cost`", value_sql)
+
+    def test_parameter_detection_ignores_system_variables_and_rejects_unknown(self) -> None:
         sql = """
         -- @ignored_comment
-        SELECT '@ignored_string', email FROM `p.d.t`
+        SELECT '@ignored_string', @@project_id, @@dataset_id, @@script.bytes_billed
+        FROM `p.d.t`
         WHERE ts >= @start AND ts < @end AND trace_id = @trace_id
         """
         self.assertEqual(
             sql_dry_run.detect_query_parameters(sql),
             ("end", "start", "trace_id"),
+        )
+        self.assertEqual(
+            sql_dry_run.detect_query_parameters("SELECT @@project_id, @@dataset_id"),
+            (),
         )
         with self.assertRaises(ValueError):
             sql_dry_run.build_parameter_flags(
@@ -279,10 +428,138 @@ class TestDiscoveryAndLexing(unittest.TestCase):
             )
 
 
+class TestBootstrapTargetGuard(unittest.TestCase):
+    """Defense-in-depth checks preventing bootstrap mode from mutating persistent datasets."""
+
+    def test_accepts_valid_ephemeral_targets_including_domain_project(self) -> None:
+        cases = (
+            "CREATE TABLE IF NOT EXISTS `my-proj.eph_ds.agent_events` (x INT64)",
+            "ALTER TABLE `my-proj.eph_ds.agent_events` ADD COLUMN IF NOT EXISTS event_id STRING",
+            "CREATE OR REPLACE VIEW `my-proj.eph_ds.v_test` AS SELECT 1",
+            "MERGE `my-proj.eph_ds.antigravity_model_pricing` AS t USING (SELECT 1) s ON FALSE WHEN NOT MATCHED THEN INSERT (x) VALUES (1)",
+            "CREATE OR REPLACE VIEW `my-proj`.`eph_ds`.`v_comp` AS SELECT 1",
+            "CREATE OR REPLACE VIEW my-proj.eph_ds.v_unquoted AS SELECT 1",
+        )
+        for stmt in cases:
+            with self.subTest(stmt=stmt):
+                proj, ds, _ = sql_dry_run.validate_bootstrap_statement_target(
+                    stmt, expected_project="my-proj", expected_dataset="eph_ds"
+                )
+                self.assertEqual((proj, ds), ("my-proj", "eph_ds"))
+
+        proj, ds, obj = sql_dry_run.validate_bootstrap_statement_target(
+            "CREATE OR REPLACE VIEW `example.com:my-proj.eph_ds.v_dom` AS SELECT 1",
+            expected_project="example.com:my-proj",
+            expected_dataset="eph_ds",
+        )
+        self.assertEqual((proj, ds, obj), ("example.com:my-proj", "eph_ds", "v_dom"))
+
+    def test_rejects_prefilled_persistent_dataset_and_unsupported_ddl(self) -> None:
+        bad_stmts = (
+            # Pre-filled persistent dataset instead of ephemeral destination
+            "CREATE OR REPLACE VIEW `my-proj.prod_analytics.v_live` AS SELECT 1",
+            # Wrong project
+            "CREATE OR REPLACE VIEW `other-proj.eph_ds.v_live` AS SELECT 1",
+            # Unqualified target
+            "CREATE OR REPLACE VIEW v_unqualified AS SELECT 1",
+            "CREATE OR REPLACE VIEW `eph_ds.v_two_part` AS SELECT 1",
+            # Unsupported / destructive statements
+            "DROP TABLE `my-proj.eph_ds.agent_events`",
+            "DELETE FROM `my-proj.eph_ds.agent_events` WHERE TRUE",
+            "SELECT 1",
+            "CREATE OR REPLACE VIEW `my-proj.eph_ds.v_dyn` AS SELECT 1; EXECUTE IMMEDIATE 'DROP TABLE x'",
+        )
+        for stmt in bad_stmts:
+            with self.subTest(stmt=stmt):
+                with self.assertRaises(ValueError):
+                    sql_dry_run.validate_bootstrap_statement_target(
+                        stmt, expected_project="my-proj", expected_dataset="eph_ds"
+                    )
+
+    def test_bootstrap_aborts_before_bq_mk_on_prefilled_view_file(self) -> None:
+        calls: list[list[str]] = []
+
+        def guard_runner(
+            cmd: Sequence[str], *, input_text: str | None = None, timeout: float = 120.0
+        ) -> subprocess.CompletedProcess[str]:
+            calls.append(list(cmd))
+            return _completed(cmd, returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sql_dir = Path(tmp) / "sql"
+            (sql_dir / "views").mkdir(parents=True)
+            (sql_dir / "views" / "v_prefilled.sql").write_text(
+                "CREATE OR REPLACE VIEW `my-gcp-project.prod_dataset.v_live` AS SELECT 1;\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx:
+                sql_dry_run.run_validation(
+                    sql_dir=sql_dir,
+                    project="my-gcp-project",
+                    raw_dataset="unused",
+                    dataset="unused",
+                    table="agent_events",
+                    location="US",
+                    start_ts="2026-11-20T00:00:00Z",
+                    end_ts="2026-12-18T00:00:00Z",
+                    trace_id="t1",
+                    offline=False,
+                    bootstrap_ephemeral=True,
+                    split_datasets=False,
+                    bq_bin="/fake/bq",
+                    runner=guard_runner,
+                )
+            self.assertIn("prod_dataset", str(ctx.exception))
+            # Zero BigQuery commands must have been invoked.
+            self.assertEqual(calls, [])
+
+
+class TestCompactErrorAndSummary(unittest.TestCase):
+    """Dual-stream error formatting and partial-run Markdown summaries."""
+
+    def test_compact_error_preserves_stdout_bq_error_when_stderr_has_warnings(self) -> None:
+        proc = _completed(
+            ["bq"],
+            returncode=1,
+            stdout="BigQuery error in query operation: Syntax error: Unexpected keyword",
+            stderr="WARNING: Python 3.9 is deprecated and will not be supported.",
+        )
+        msg = sql_dry_run._compact_error(proc)
+        self.assertIn("BigQuery error in query operation: Syntax error: Unexpected keyword", msg)
+        self.assertIn("WARNING: Python 3.9 is deprecated", msg)
+        # Real BigQuery error appears first so it is never truncated out.
+        self.assertLess(msg.index("BigQuery error"), msg.index("WARNING:"))
+
+        empty_msg = sql_dry_run._compact_error(_completed(["bq"], returncode=2))
+        self.assertEqual(empty_msg, "bq exited with code 2")
+
+    def test_markdown_summary_reports_passed_over_total_on_partial_abort(self) -> None:
+        report = {
+            "ok": False,
+            "mode": "bootstrap-ephemeral",
+            "project": "demo-proj",
+            "raw_dataset": "eph_ds",
+            "dataset": "eph_ds",
+            "table": "agent_events",
+            "files_checked": 9,
+            "statements_total": 23,
+            "statements_checked": 0,
+            "statements_passed": 0,
+            "statements_failed": 0,
+            "bootstrap_error": "Failed to create ephemeral dataset eph_ds",
+            "results": [],
+        }
+        md = sql_dry_run.format_markdown_summary(report)
+        self.assertIn("Antigravity SQL Dry-Run Validation — FAIL", md)
+        self.assertIn("`0/23` passed (`0` checked across `9` SQL files)", md)
+        self.assertIn("Failed to create ephemeral dataset eph_ds", md)
+
+
 class TestOfflineAndCli(unittest.TestCase):
-    """Offline CLI execution, step summary, argument guards, and zero __pycache__."""
+    """Offline CLI execution, step summary safety, argument guards, and zero __pycache__."""
 
     def test_offline_cli_validates_all_real_sql_and_writes_step_summary(self) -> None:
+        existing_pycache = set(_SCRIPTS_DIR.rglob("__pycache__"))
         with tempfile.TemporaryDirectory() as tmp:
             summary_path = Path(tmp) / "summary.md"
             proc = subprocess.run(
@@ -323,8 +600,55 @@ class TestOfflineAndCli(unittest.TestCase):
             self.assertIn("`agent_events_ddl.sql`", summary)
             self.assertIn("`value_queries.sql`", summary)
 
-            # Confirm running with -B never left __pycache__ inside scripts/.
-            self.assertEqual(list(_SCRIPTS_DIR.rglob("__pycache__")), [])
+            # Confirm running with -B created no new __pycache__ directories.
+            new_pycache = set(_SCRIPTS_DIR.rglob("__pycache__")) - existing_pycache
+            self.assertEqual(new_pycache, set())
+
+    def test_step_summary_empty_string_is_ignored_and_dir_error_is_handled_cleanly(self) -> None:
+        for empty_val in ("", "   "):
+            with self.subTest(empty_val=empty_val):
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(_CLI_PATH),
+                        "--project",
+                        "demo-proj",
+                        "--offline",
+                        "--json",
+                        "--step-summary",
+                        empty_val,
+                    ],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                self.assertTrue(json.loads(proc.stdout)["ok"])
+                self.assertNotIn("Traceback", proc.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(_CLI_PATH),
+                    "--project",
+                    "demo-proj",
+                    "--offline",
+                    "--json",
+                    "--step-summary",
+                    tmp,
+                ],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            # Primary JSON output was emitted BEFORE failing on the directory path.
+            self.assertTrue(json.loads(proc.stdout)["ok"])
+            self.assertIn("failed writing --step-summary", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
 
     def test_cli_rejects_conflicting_or_invalid_arguments(self) -> None:
         bad_invocations = [
@@ -332,6 +656,7 @@ class TestOfflineAndCli(unittest.TestCase):
             ["--project", "demo-proj", "--split-datasets"],
             ["--project", "demo-proj", "--offline", "--timeout", "0"],
             ["--project", "demo-proj", "--offline", "--timeout", "nan"],
+            ["--project", "demo-proj", "--offline", "--max-duration", "0"],
             ["--project", "BAD PROJECT", "--offline"],
             [
                 "--project",
@@ -410,13 +735,72 @@ class TestLiveBqExecution(unittest.TestCase):
             self.assertNotIn("rm", cmd)
             self.assertIsNotNone(sql_in)
 
-        # Verify query 6 of sample_queries.sql receives @trace_id parameter flag.
         trace_cmds = [
             c for c, _ in calls if any(a.startswith("--parameter=trace_id:STRING:") for a in c)
         ]
         self.assertEqual(len(trace_cmds), 1)
         self.assertIn("--parameter=start:TIMESTAMP:2026-11-20T00:00:00Z", trace_cmds[0])
         self.assertIn("--parameter=end:TIMESTAMP:2026-12-18T00:00:00Z", trace_cmds[0])
+
+    def test_readonly_failing_analytical_query_marks_not_ok_and_exits_one(self) -> None:
+        # Regression guard: even when all statements are checked (all_checked=True),
+        # a single failing read-only query MUST mark ok=False and return exit code 1.
+        def one_fail_runner(
+            cmd: Sequence[str], *, input_text: str | None = None, timeout: float = 120.0
+        ) -> subprocess.CompletedProcess[str]:
+            if input_text and "llm_latency_cte" in input_text:
+                return _completed(
+                    cmd,
+                    returncode=1,
+                    stdout="BigQuery error in query operation: Unrecognized name: elapsed_ms",
+                    stderr="WARNING: deprecation notice",
+                )
+            return _completed(
+                cmd,
+                returncode=0,
+                stdout='{"statistics":{"totalBytesProcessed":"0"}}',
+            )
+
+        report = sql_dry_run.run_validation(
+            sql_dir=_SQL_DIR,
+            project="my-gcp-project",
+            raw_dataset="raw_ds",
+            dataset="rep_ds",
+            table="agent_events",
+            location="US",
+            start_ts="2026-11-20T00:00:00Z",
+            end_ts="2026-12-18T00:00:00Z",
+            trace_id="00000000000000000000000000000000",
+            offline=False,
+            bootstrap_ephemeral=False,
+            split_datasets=False,
+            bq_bin="/fake/bq",
+            runner=one_fail_runner,
+        )
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["statements_checked"], report["statements_total"])
+        self.assertEqual(report["statements_failed"], 1)
+        failed_rows = [r for r in report["results"] if not r["ok"]]
+        self.assertEqual(len(failed_rows), 1)
+        self.assertIn("Unrecognized name: elapsed_ms", failed_rows[0]["error"])
+
+        # Also verify main() returns exit code 1 when a read-only dry-run fails.
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with mock.patch.object(sql_dry_run, "_default_runner", side_effect=one_fail_runner):
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = sql_dry_run.main([
+                    "--project",
+                    "my-gcp-project",
+                    "--dataset",
+                    "rep_ds",
+                    "--raw-dataset",
+                    "raw_ds",
+                    "--bq-bin",
+                    "/fake/bq",
+                    "--json",
+                ])
+        self.assertEqual(rc, 1)
+        self.assertFalse(json.loads(out_buf.getvalue())["ok"])
 
     def test_bootstrap_ephemeral_split_datasets_and_reverse_teardown(self) -> None:
         calls: list[tuple[list[str], str | None]] = []
@@ -457,7 +841,6 @@ class TestLiveBqExecution(unittest.TestCase):
             report["ephemeral_datasets_created"],
             [report["raw_dataset"], report["dataset"]],
         )
-        # Deleted in reverse order: reporting dataset first, then raw dataset.
         self.assertEqual(
             report["ephemeral_datasets_deleted"],
             [report["dataset"], report["raw_dataset"]],
@@ -470,26 +853,101 @@ class TestLiveBqExecution(unittest.TestCase):
         self.assertEqual(len(rm_calls), 2)
         for mk in mk_calls:
             self.assertIn("--default_table_expiration=3600", mk)
+            self.assertIn("--label=managed_by:bqaa_sql_dry_run", mk)
             self.assertIn("--location=us-central1", mk)
+
+        # Verify exact bq rm flags and reverse deletion order (reporting BEFORE raw).
+        for rm in rm_calls:
+            self.assertIn("--recursive", rm)
+            self.assertIn("--force", rm)
+            self.assertIn("--dataset", rm)
+        self.assertEqual(rm_calls[0][-1], f"my-gcp-project:{report['dataset']}")
+        self.assertEqual(rm_calls[1][-1], f"my-gcp-project:{report['raw_dataset']}")
 
         # Analytical query files (sample_queries.sql, value_queries.sql) are NEVER executed live.
         live_exec_sqls = [
             sql_in for c, sql_in in calls if "query" in c and "--dry_run" not in c
         ]
-        # Only DDL (2) + 5 views + pricing (3) = 10 bootstrap statements executed live.
         self.assertEqual(len(live_exec_sqls), 10)
         for sql_in in live_exec_sqls:
             self.assertNotIn("@start", sql_in or "")
 
-    def test_ephemeral_teardown_runs_on_mid_run_failure_and_timeout(self) -> None:
+    def test_bq_mk_failure_skips_rm_and_mk_timeout_attempts_rm(self) -> None:
+        fail_calls: list[list[str]] = []
+
+        def mk_fail_runner(
+            cmd: Sequence[str], *, input_text: str | None = None, timeout: float = 120.0
+        ) -> subprocess.CompletedProcess[str]:
+            fail_calls.append(list(cmd))
+            if "mk" in cmd:
+                return _completed(cmd, returncode=1, stderr="Permission denied creating dataset")
+            return _completed(cmd, returncode=0)
+
+        fail_report = sql_dry_run.run_validation(
+            sql_dir=_SQL_DIR,
+            project="my-gcp-project",
+            raw_dataset="unused",
+            dataset="unused",
+            table="agent_events",
+            location="US",
+            start_ts="2026-11-20T00:00:00Z",
+            end_ts="2026-12-18T00:00:00Z",
+            trace_id="00000000000000000000000000000000",
+            offline=False,
+            bootstrap_ephemeral=True,
+            split_datasets=False,
+            bq_bin="/fake/bq",
+            runner=mk_fail_runner,
+        )
+        self.assertFalse(fail_report["ok"])
+        self.assertIn("Failed to create ephemeral dataset", fail_report["bootstrap_error"])
+        self.assertEqual(fail_report["ephemeral_datasets_created"], [])
+        self.assertFalse(any("rm" in c for c in fail_calls))
+
+        timeout_calls: list[list[str]] = []
+
+        def mk_timeout_runner(
+            cmd: Sequence[str], *, input_text: str | None = None, timeout: float = 120.0
+        ) -> subprocess.CompletedProcess[str]:
+            timeout_calls.append(list(cmd))
+            if "mk" in cmd:
+                raise subprocess.TimeoutExpired(cmd=list(cmd), timeout=timeout)
+            return _completed(cmd, returncode=0)
+
+        timeout_report = sql_dry_run.run_validation(
+            sql_dir=_SQL_DIR,
+            project="my-gcp-project",
+            raw_dataset="unused",
+            dataset="unused",
+            table="agent_events",
+            location="US",
+            start_ts="2026-11-20T00:00:00Z",
+            end_ts="2026-12-18T00:00:00Z",
+            trace_id="00000000000000000000000000000000",
+            offline=False,
+            bootstrap_ephemeral=True,
+            split_datasets=False,
+            bq_bin="/fake/bq",
+            runner=mk_timeout_runner,
+        )
+        self.assertFalse(timeout_report["ok"])
+        self.assertIn("Timed out creating ephemeral dataset", timeout_report["bootstrap_error"])
+        self.assertEqual(len(timeout_report["ephemeral_datasets_created"]), 1)
+        self.assertEqual(
+            timeout_report["ephemeral_datasets_deleted"],
+            timeout_report["ephemeral_datasets_created"],
+        )
+        self.assertTrue(any("rm" in c for c in timeout_calls))
+
+    def test_ephemeral_stops_on_first_query_timeout_and_runs_teardown(self) -> None:
         calls: list[list[str]] = []
 
-        def failing_runner(
+        def query_timeout_runner(
             cmd: Sequence[str], *, input_text: str | None = None, timeout: float = 120.0
         ) -> subprocess.CompletedProcess[str]:
             calls.append(list(cmd))
-            if "query" in cmd and "--dry_run" in cmd and input_text and "v_antigravity_events_dedup" in input_text:
-                return _completed(cmd, returncode=1, stderr="Syntax error: simulated failure")
+            if "query" in cmd and "--dry_run" in cmd and input_text and "recent_event_id_deduped_cte" in input_text:
+                raise subprocess.TimeoutExpired(cmd=list(cmd), timeout=timeout)
             return _completed(cmd, returncode=0, stdout='{"statistics":{"totalBytesProcessed":"0"}}')
 
         report = sql_dry_run.run_validation(
@@ -506,51 +964,76 @@ class TestLiveBqExecution(unittest.TestCase):
             bootstrap_ephemeral=True,
             split_datasets=False,
             bq_bin="/fake/bq",
-            runner=failing_runner,
+            timeout_s=5.0,
+            runner=query_timeout_runner,
         )
         self.assertFalse(report["ok"])
+        # Stopped immediately on the first analytical query timeout (11 checked, not all 23).
+        self.assertEqual(report["statements_checked"], 11)
         self.assertEqual(report["statements_failed"], 1)
-        self.assertEqual(len(report["ephemeral_datasets_created"]), 1)
         self.assertEqual(
             report["ephemeral_datasets_deleted"],
             report["ephemeral_datasets_created"],
         )
         self.assertTrue(any("rm" in c for c in calls))
 
-        # Also verify timeout during query triggers teardown.
-        timeout_calls: list[list[str]] = []
+    def test_budget_exhaustion_stops_early_and_tears_down_ephemeral(self) -> None:
+        calls: list[list[str]] = []
+        clock = [1000.0]
 
-        def timeout_runner(
+        def fake_monotonic() -> float:
+            return clock[0]
+
+        def slow_runner(
             cmd: Sequence[str], *, input_text: str | None = None, timeout: float = 120.0
         ) -> subprocess.CompletedProcess[str]:
-            timeout_calls.append(list(cmd))
+            calls.append(list(cmd))
             if "query" in cmd:
-                raise subprocess.TimeoutExpired(cmd=list(cmd), timeout=timeout)
-            return _completed(cmd, returncode=0)
+                # Advance past max_duration_s after first query call.
+                clock[0] += 50.0
+            return _completed(cmd, returncode=0, stdout='{"statistics":{"totalBytesProcessed":"0"}}')
 
-        t_report = sql_dry_run.run_validation(
-            sql_dir=_SQL_DIR,
-            project="my-gcp-project",
-            raw_dataset="unused",
-            dataset="unused",
-            table="agent_events",
-            location="US",
-            start_ts="2026-11-20T00:00:00Z",
-            end_ts="2026-12-18T00:00:00Z",
-            trace_id="00000000000000000000000000000000",
-            offline=False,
-            bootstrap_ephemeral=True,
-            split_datasets=False,
-            bq_bin="/fake/bq",
-            timeout_s=5.0,
-            runner=timeout_runner,
-        )
-        self.assertFalse(t_report["ok"])
+        with mock.patch.object(sql_dry_run.time, "monotonic", side_effect=fake_monotonic):
+            report = sql_dry_run.run_validation(
+                sql_dir=_SQL_DIR,
+                project="my-gcp-project",
+                raw_dataset="unused",
+                dataset="unused",
+                table="agent_events",
+                location="US",
+                start_ts="2026-11-20T00:00:00Z",
+                end_ts="2026-12-18T00:00:00Z",
+                trace_id="00000000000000000000000000000000",
+                offline=False,
+                bootstrap_ephemeral=True,
+                split_datasets=False,
+                bq_bin="/fake/bq",
+                timeout_s=10.0,
+                max_duration_s=20.0,
+                runner=slow_runner,
+            )
+        self.assertFalse(report["ok"])
+        self.assertIn("budget_error", report)
+        self.assertLess(report["statements_checked"], report["statements_total"])
         self.assertEqual(
-            t_report["ephemeral_datasets_deleted"],
-            t_report["ephemeral_datasets_created"],
+            report["ephemeral_datasets_deleted"],
+            report["ephemeral_datasets_created"],
         )
-        self.assertTrue(any("rm" in c for c in timeout_calls))
+        self.assertTrue(any("rm" in c for c in calls))
+
+    def test_default_runner_uses_utf8_replace_and_devnull_when_no_input(self) -> None:
+        with mock.patch.object(subprocess, "run", return_value=_completed(["bq"])) as run_mock:
+            sql_dry_run._default_runner(["bq", "version"], input_text=None, timeout=15.0)
+            _, kwargs = run_mock.call_args
+            self.assertEqual(kwargs["encoding"], "utf-8")
+            self.assertEqual(kwargs["errors"], "replace")
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            self.assertNotIn("input", kwargs)
+
+            sql_dry_run._default_runner(["bq", "query"], input_text="SELECT 1", timeout=15.0)
+            _, kwargs2 = run_mock.call_args
+            self.assertEqual(kwargs2["input"], "SELECT 1")
+            self.assertNotIn("stdin", kwargs2)
 
     def test_teardown_failure_marks_report_not_ok(self) -> None:
         def rm_fail_runner(
@@ -596,7 +1079,7 @@ class TestSqlDryRunWorkflow(unittest.TestCase):
 
         # 2. Manual workflow_dispatch only (never runs uncredentialed on PR/push).
         self.assertIn("workflow_dispatch:", text)
-        self.assertNotRegex(text, r"(?m)^\s{2}(?:push|pull_request)\s*:")
+        self.assertNotRegex(text, r"(?m)^\s{2}(?:push|pull_request|pull_request_target)\s*:")
 
         # 3. Least-privilege permissions and safe concurrency.
         self.assertIn("permissions: {}", text)
@@ -620,22 +1103,33 @@ class TestSqlDryRunWorkflow(unittest.TestCase):
             "setup-gcloud must run BEFORE google-github-actions/auth so downloads never run with WIF creds on disk",
         )
 
-        # 6. No direct `${{ inputs.* }}` or `${{ github.event.inputs.* }}` inside run: blocks.
-        in_run = False
+        # 6. No direct `${{ inputs.* }}` or `${{ github.event.inputs.* }}` inside
+        # single-line, literal (`|`, `|-`, `|+`), or folded (`>`, `>-`, `>+`) run: steps.
+        input_expr_re = re.compile(r"\$\{\{\s*(?:inputs|github\.event\.inputs)\.")
+        in_run_block = False
         run_indent = 0
         for lineno, line in enumerate(lines, start=1):
             stripped = line.lstrip()
             indent = len(line) - len(stripped)
-            if in_run and stripped and indent <= run_indent:
-                in_run = False
-            if re.match(r"^-?\s*run:\s*\|", stripped):
-                in_run = True
-                run_indent = indent
+            if in_run_block and stripped and indent <= run_indent:
+                in_run_block = False
+            run_match = re.match(r"^(?:-\s+)?run:\s*(.*)$", stripped)
+            if run_match:
+                rhs = run_match.group(1).strip()
+                if re.match(r"^[|>][+-]?(?:\s+#.*)?$", rhs):
+                    in_run_block = True
+                    run_indent = indent
+                else:
+                    self.assertNotRegex(
+                        rhs,
+                        input_expr_re,
+                        f"Line {lineno} interpolates workflow input directly into inline run: step",
+                    )
                 continue
-            if in_run:
+            if in_run_block:
                 self.assertNotRegex(
                     line,
-                    r"\$\{\{\s*(?:inputs|github\.event\.inputs)\.",
+                    input_expr_re,
                     f"Line {lineno} interpolates workflow input directly into shell run: block",
                 )
 
