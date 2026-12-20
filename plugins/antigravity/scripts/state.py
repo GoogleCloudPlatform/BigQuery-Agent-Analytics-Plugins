@@ -386,10 +386,13 @@ def _sanitize_child_roots(
   Each entry names a child workspace the conversation ran steps in: ``h`` is
   the hash of its path; ``r`` the path itself, never kept under metadata_only;
   ``c`` the hashes of each directory from just below the owner workspace down
-  to it; ``o`` the hash of that owner; ``b`` whether its policy could not be
-  read when last checked; and ``p`` whether an event that sent nothing ran
-  since its policy was last read, so steps run in it may wait for that policy.
-  Only the last entry for a child is kept.
+  to it; ``o`` the hash of that owner, kept without ``c`` for a child kept
+  only by the hash of its own path, which is searched for below the owner;
+  ``b`` whether its policy could not be read when last checked; ``p``
+  whether an event that sent nothing ran since its policy was last read, so
+  steps run in it may wait for that policy; and ``d``, kept only when set,
+  whether a Stop read every step left since an event last ran in it. Only
+  the last entry for a child is kept.
   """
   if not isinstance(raw, list):
     return []
@@ -421,10 +424,12 @@ def _sanitize_child_roots(
         "h": h,
         "r": r if keep_r else "",
         "c": c,
-        "o": str(o) if c and _is_hex_hash(o) else "",
+        "o": str(o) if _is_hex_hash(o) else "",
         "b": item.get("b") is True,
         "p": item.get("p") is True,
     }
+    if item.get("d") is True:
+      out[h]["d"] = True
   return list(out.values())
 
 
@@ -562,6 +567,40 @@ def _scan_for_child_dir(
   return ""
 
 
+def _find_listed_child(
+    owner: str,
+    entry: Mapping[str, Any],
+    hash_fn: Callable[[str], str],
+    *,
+    is_link: Callable[[str], bool],
+) -> tuple[str, str]:
+  """Finds a child that ``entry`` keeps only by hashes, below ``owner``.
+
+  Returns what _find_child_dir does, or ("unknown", "") when ``owner`` is not
+  known, so the child cannot be looked for. One listed below another owner,
+  or by no hash to find it with, is lost. One kept by the hash of its own
+  path alone is searched for (see _scan_for_child_dir); not found that way,
+  it is lost too, as it cannot be told whether it is gone.
+  """
+  if not entry["c"] and not entry["o"]:
+    return "lost", ""
+  if not owner:
+    return "unknown", ""
+  try:
+    if entry["o"] != hash_fn(owner):
+      return "lost", ""
+    if entry["c"]:
+      where, path = _find_child_dir(owner, entry["c"], hash_fn, is_link=is_link)
+    else:
+      path = _scan_for_child_dir(owner, entry["h"], hash_fn, is_link=is_link)
+      where = "found" if path else "lost"
+    if where == "found" and hash_fn(path) != entry["h"]:
+      return "lost", ""
+  except UnicodeError:
+    return "lost", ""
+  return where, path
+
+
 def _owner_root_of(roots: Sequence[str], owner_hash: str) -> str:
   """The owner workspace among ``roots``, or above one of them, by its hash.
 
@@ -643,6 +682,21 @@ def _put_held_transcripts(
       target[key] = value
     else:
       target.pop(key, None)
+
+
+def _note_legacy_child_roots(
+    merged: dict[str, Any], parsed: Mapping[str, Any]
+) -> None:
+  """Marks ``merged`` as loaded from a file saved before children were listed.
+
+  Such a file names only the last child workspace the conversation ran in,
+  and under metadata_only only by the hash of its path, so the hook searches
+  for it (see handle_hook). The mark is never saved.
+  """
+  if "child_workspace_roots" in parsed:
+    merged.pop("_legacy_child_roots", None)
+  else:
+    merged["_legacy_child_roots"] = True
 
 
 def _has_call_tracking_schema(parsed: Mapping[str, Any]) -> bool:
@@ -1821,6 +1875,7 @@ def _read_replay_file(
   merged["child_workspace_roots"] = _sanitize_child_roots(
       parsed.get("child_workspace_roots"), privacy_mode=effective_replay_pm
   )
+  _note_legacy_child_roots(merged, parsed)
   raw_stop_retries = parsed.get("stop_retry_replies")
   expanded_stop_retries = (
       {
@@ -2164,6 +2219,7 @@ def _read_state_file(
   merged["child_workspace_roots"] = _sanitize_child_roots(
       merged.get("child_workspace_roots"), privacy_mode=effective_load_pm
   )
+  _note_legacy_child_roots(merged, parsed)
   if effective_load_pm == "metadata_only":
     _drop_text_for_privacy_mode(merged, "metadata_only", env=env)
   else:
@@ -2443,6 +2499,7 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
 
   state.pop("_active_cursor_reset", None)
   state.pop("_unexpanded_tilde_root_scrubbed", None)
+  state.pop("_legacy_child_roots", None)
   save_privacy_mode = _sanitize_privacy_mode(state.get("privacy_mode"))
   if save_privacy_mode == "metadata_only":
     state["transcript_prefix_digest"] = ""
@@ -2611,6 +2668,44 @@ def replay_checkpoint_exists(
     return False
 
 
+@contextlib.contextmanager
+def _held_marker_lock(directory: Path, timeout_s: float) -> Iterator[bool]:
+  """Keeps held markers in ``directory`` from changing meanwhile; best effort.
+
+  The lock is taken on the directory itself, so it leaves no file. Yields
+  whether it is held: not when it cannot be taken within ``timeout_s``.
+  Where files cannot be locked there is nothing to wait for.
+  """
+  if fcntl is None:
+    yield True
+    return
+  fd = -1
+  held = False
+  try:
+    fd = os.open(
+        directory,
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_CLOEXEC", 0),
+    )
+    held = _acquire_flock_bounded(fd, timeout_s=timeout_s)
+  except OSError:
+    held = False
+  try:
+    yield held
+  finally:
+    if fd >= 0:
+      if held:
+        try:
+          fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+          pass
+      try:
+        os.close(fd)
+      except OSError:
+        pass
+
+
 def _held_marker_doc(path: Path | None) -> tuple[list[str], bool] | None:
   """Reads the held marker at ``path`` (see read_held_marker)."""
   if path is None:
@@ -2648,6 +2743,7 @@ def mark_transcript_held(
     transcript_path: str = "",
     *,
     env: Mapping[str, str] | None = None,
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
 ) -> None:
   """Records that a conversation with no state ran steps no policy allowed.
 
@@ -2656,31 +2752,35 @@ def mark_transcript_held(
   its steps in its transcript, and a conversation with no state would read
   that transcript from its start once an event is traced. With this marker
   the events left of that turn send nothing, and the next turn's start skips
-  what its transcript holds by then, and what each other transcript the
-  marker lists holds when it is first read (see read_held_marker). The marker
-  lists the hash of each transcript such an event names, the last
-  _MAX_HELD_TRANSCRIPTS of them; past that it records that one was lost track
-  of. Rewriting it keeps it fresh for the sweep. Best effort: nothing is
-  raised.
+  what its transcript holds by then. Each transcript the marker lists, but
+  that one when it was empty, is then read only from where it ends whenever
+  it would be read from its start. The marker lists the hash of each
+  transcript such an event names, the last _MAX_HELD_TRANSCRIPTS of them;
+  past that it records that one was lost track of (see read_held_marker).
+  Rewriting it keeps it fresh for the sweep. It is rewritten under a
+  lock that unlink_held_marker takes too, so a transcript marked meanwhile
+  is not lost; one that cannot be taken within ``lock_timeout_s`` is not
+  waited for. Best effort: nothing is raised.
   """
   try:
     directory = ensure_private_dir(state_dir, env=env)
     digest = _conv_digest(conversation_id or "default")
     path = directory / f"held-{digest}.json"
-    seen = _held_marker_doc(path)
-    hashes, over = seen if seen is not None else ([], False)
-    held = path_hash(transcript_path)
-    if held:
-      if held in hashes:
-        hashes.remove(held)
-      hashes.append(held)
-      if len(hashes) > _MAX_HELD_TRANSCRIPTS:
-        del hashes[: len(hashes) - _MAX_HELD_TRANSCRIPTS]
-        over = True
-    doc: dict[str, Any] = {"version": 1, "t": hashes}
-    if over:
-      doc["x"] = True
-    _write_json_atomic(path, doc)
+    with _held_marker_lock(directory, lock_timeout_s):
+      seen = _held_marker_doc(path)
+      hashes, over = seen if seen is not None else ([], False)
+      held = path_hash(transcript_path)
+      if held:
+        if held in hashes:
+          hashes.remove(held)
+        hashes.append(held)
+        if len(hashes) > _MAX_HELD_TRANSCRIPTS:
+          del hashes[: len(hashes) - _MAX_HELD_TRANSCRIPTS]
+          over = True
+      doc: dict[str, Any] = {"version": 1, "t": hashes}
+      if over:
+        doc["x"] = True
+      _write_json_atomic(path, doc)
   except (OSError, RuntimeError, ValueError):
     pass
 
@@ -2708,24 +2808,30 @@ def unlink_held_marker(
     *,
     env: Mapping[str, str] | None = None,
     seen: tuple[Sequence[str], bool] | None = None,
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
 ) -> None:
   """Removes ``held-<digest>.json`` when it is a regular file; best effort.
 
   With ``seen``, what read_held_marker returned earlier, it is removed only
   while it lists nothing more than that, so a transcript marked held since
-  then is not forgotten.
+  then is not forgotten. That is checked under the lock mark_transcript_held
+  rewrites it under; one that cannot be taken within ``lock_timeout_s``
+  leaves the marker.
   """
   path = _existing_state_path(state_dir, "held", conversation_id, env=env)
+  if path is None:
+    return
   try:
-    if path is None or not stat.S_ISREG(os.lstat(path).st_mode):
-      return
-    if seen is not None:
-      now = _held_marker_doc(path)
-      if now is None or not set(now[0]) <= set(seen[0]):
+    with _held_marker_lock(path.parent, lock_timeout_s) as held:
+      if not held or not stat.S_ISREG(os.lstat(path).st_mode):
         return
-      if now[1] and not seen[1]:
-        return
-    os.unlink(path)
+      if seen is not None:
+        now = _held_marker_doc(path)
+        if now is None or not set(now[0]) <= set(seen[0]):
+          return
+        if now[1] and not seen[1]:
+          return
+      os.unlink(path)
   except (OSError, ValueError):
     pass
 
@@ -4479,6 +4585,7 @@ def _resolve_state_current_policy(
     refused_out: set[str] | None = None,
     resolved_out: dict[str, str] | None = None,
     scanned_out: dict[str, str] | None = None,
+    pending_out: set[str] | None = None,
 ) -> tuple[str | None, bool]:
   """Re-resolves current disk privacy_mode & dry_run for a paused conversation.
 
@@ -4489,7 +4596,10 @@ def _resolve_state_current_policy(
   ``resolved_out``, each workspace path found on disk is added there under
   the hash of that path. With ``scanned_out``, a child the conversation kept
   only as the last one it ran in, found by a search below the owner, is added
-  there under the hash of its path, so the caller can list it.
+  there under the hash of its path, so the caller can list it. With
+  ``pending_out``, such a child that cannot be searched for, as the owner
+  cannot be found, adds that hash there instead of failing closed, so the
+  caller can list it to be checked by a later event that finds the owner.
   """
   owner_root = raw_state.get("workspace_root")
   child_root = raw_state.get("effective_workspace_root")
@@ -4644,9 +4754,12 @@ def _resolve_state_current_policy(
   # found again below the owner, itself found as a workspace found above or
   # its own directory, so its policy is checked. A child kept only as the last
   # one the conversation ran in is searched for below the owner. Steps run in
-  # one that cannot be found or checked may still wait to be sent, so the
-  # conversation fails closed; one known to be gone is forgotten, unless its
-  # policy could not be read when last checked.
+  # one that cannot be found may still wait to be sent, so the conversation
+  # fails closed; one known to be gone is forgotten, unless its policy could
+  # not be read when last checked. While the owner cannot be found, as when
+  # the global config cannot be read, nothing about a child is told, so none
+  # of what it fails closed to is kept: the child stays listed, and a later
+  # event checks it (see handle_hook).
   found_hashes = covered_hashes | {path_hash(r) for r in roots}
   owner_hash = (
       str(raw_owner_hash)
@@ -4664,28 +4777,15 @@ def _resolve_state_current_policy(
   for entry in child_entries:
     if entry["r"] or entry["h"] in found_hashes:
       continue
-    if not entry["c"]:
-      where, path = "lost", ""
-    elif not owner_path:
-      where, path = "unknown", ""
-    elif entry["o"] != owner_hash:
-      where, path = "lost", ""
-    else:
-      where, path = _find_child_dir(
-          owner_path, entry["c"], path_hash, is_link=is_link
-      )
-      if where == "found" and path_hash(path) != entry["h"]:
-        where, path = "lost", ""
+    where, path = _find_listed_child(
+        owner_path, entry, path_hash, is_link=is_link
+    )
     if where == "found":
       roots.append(path)
       found_hashes.add(entry["h"])
-    elif where == "unknown":
+    elif where == "lost" or (where == "gone" and entry["b"]):
       live_pm = "metadata_only"
       live_dry_run = True
-    elif where == "lost" or entry["b"]:
-      live_pm = "metadata_only"
-      if entry["b"] or entry["p"]:
-        live_dry_run = True
   eff_hash = str(raw_eff_hash) if _is_hex_hash(raw_eff_hash) else ""
   if (
       eff_hash
@@ -4704,6 +4804,8 @@ def _resolve_state_current_policy(
       found_hashes.add(eff_hash)
       if scanned_out is not None:
         scanned_out[eff_hash] = scanned
+    elif not owner_path and pending_out is not None:
+      pending_out.add(eff_hash)
     else:
       live_pm = "metadata_only"
       live_dry_run = True
@@ -4885,6 +4987,7 @@ def _build_replay_checkpoint(
   refused_hashes: set[str] = set()
   resolved_roots: dict[str, str] = {}
   scanned_roots: dict[str, str] = {}
+  pending_roots: set[str] = set()
   live_pm, live_dry_run = _resolve_state_current_policy(
       raw_state,
       env=env,
@@ -4892,20 +4995,27 @@ def _build_replay_checkpoint(
       refused_out=refused_hashes,
       resolved_out=resolved_roots,
       scanned_out=scanned_roots,
+      pending_out=pending_roots,
   )
   # A workspace whose own config cannot be read now is listed as a child whose
   # policy waits to be checked again, as a blocked event lists it, instead of
   # what that config fails closed to being kept, with the hashes of its path
   # below the owner so it is found again under metadata_only, which keeps no
   # path. So is a child kept only as the last one the conversation ran in that
-  # a search found. With no room left to list it, the conversation fails
+  # a search found, or that could not be searched for, as the owner could not
+  # be found: that one is listed by the hash of its path, to be searched for
+  # by a later event. With no room left to list it, the conversation fails
   # closed.
   listed_hashes = {
       e["h"] for e in _sanitize_child_roots(raw_state.get("child_workspace_roots"))
   }
   add_eff_root = bool(
       saved_eff_hash
-      and (saved_eff_hash in refused_hashes or saved_eff_hash in scanned_roots)
+      and (
+          saved_eff_hash in refused_hashes
+          or saved_eff_hash in scanned_roots
+          or saved_eff_hash in pending_roots
+      )
       and saved_eff_hash != saved_owner_hash
       and saved_eff_hash not in listed_hashes
   )
@@ -4948,6 +5058,7 @@ def _build_replay_checkpoint(
         if owner_path and eff_path
         else []
     )
+    pending = saved_eff_hash in pending_roots
     child_roots = _sanitize_child_roots(
         [
             *child_roots,
@@ -4955,8 +5066,9 @@ def _build_replay_checkpoint(
                 "h": saved_eff_hash,
                 "r": raw_eff_root,
                 "c": chain,
-                "o": saved_owner_hash if chain else "",
+                "o": saved_owner_hash if chain or pending else "",
                 "b": saved_eff_hash in refused_hashes,
+                "p": pending,
             },
         ],
         privacy_mode=effective_privacy_mode,
@@ -5240,6 +5352,19 @@ def _build_replay_checkpoint(
     ckpt["privacy_mode"] = ckpt_pm
   if effective_dry_run:
     ckpt["dry_run"] = True
+    if raw_state.get("dry_run") is not True:
+      # A dry_run set here holds, as one a blocked event sets does, until the
+      # steps left in the transcript read last are read: an idle SessionStart
+      # must not lift it before then.
+      held_steps = True
+      if tpath_hash:
+        held = list(held_keys.get("held_transcript_hashes") or [])
+        if tpath_hash not in held:
+          held.append(tpath_hash)
+        if len(held) > _MAX_HELD_TRANSCRIPTS:
+          del held[: len(held) - _MAX_HELD_TRANSCRIPTS]
+          held_keys["held_transcript_hashes_overflowed"] = True
+        held_keys["held_transcript_hashes"] = held
   if held_steps:
     ckpt["held_steps"] = True
   ckpt.update(held_keys)
@@ -5247,7 +5372,9 @@ def _build_replay_checkpoint(
     ckpt["workspace_root_hash"] = saved_owner_hash
   if saved_eff_hash:
     ckpt["effective_workspace_root_hash"] = saved_eff_hash
-  if child_roots:
+  if child_roots or "child_workspace_roots" in raw_state:
+    # Kept even when empty, so the state it is loaded into is not taken for
+    # one saved before children were listed (see _note_legacy_child_roots).
     ckpt["child_workspace_roots"] = child_roots
   raw_owner_dest = raw_state.get("owner_destination_key")
   if _is_dest_key(raw_owner_dest):

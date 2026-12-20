@@ -20466,7 +20466,7 @@ class TestParityAndTranscript(unittest.TestCase):
 
       if stop_at == "no_workspace":
         with self.subTest(case="sent_once_found", via_cwd=via_cwd):
-          # Once an event that finds the child sends the steps left in it, an
+          # Once a Stop that finds the child sends the steps left in it, an
           # event that names no workspace sends again.
           turn = begin("sent_once_found", '{"privacy_mode": "metadata_only"}')
           child = turn.child("secret_child", "{}")
@@ -20942,12 +20942,11 @@ class TestParityAndTranscript(unittest.TestCase):
 
     A child removed is forgotten, but if its policy could not be read when last
     checked, its steps go out dry-run metadata_only. A link put in place of the
-    child, or of a directory on the way to it, is never followed: the steps go
-    out metadata_only, and dry-run too if the policy could not be read or steps
-    that events which sent nothing left in the child wait for it. The same holds
-    when a metadata_only conversation moves to an unrelated workspace, as the
-    child can then not be found from the hashes kept for it. Either way the
-    child is no longer listed for a later event to check.
+    child, or of a directory on the way to it, is never followed: what its
+    policy is cannot be told, so the steps go out dry-run metadata_only. The
+    same holds when a metadata_only conversation moves to an unrelated
+    workspace, as the child can then not be found from the hashes kept for it.
+    Either way the child is no longer listed for a later event to check.
     """
     # (case, child policy, whether the owner policy blocks the child's events)
     cases = (
@@ -21011,7 +21010,7 @@ class TestParityAndTranscript(unittest.TestCase):
         if kind == "gone" and case != "unreadable":
           want = (False, "metadata_only" if metadata_only else "full")
         else:
-          want = (case != "sent", "metadata_only")
+          want = (True, "metadata_only")
         self._assert_turn_sent(turn.take_calls(), want)
         kept = turn.state_doc().get("child_workspace_roots") or []
         self.assertNotIn(child_hash, [e.get("h") for e in kept])
@@ -21220,9 +21219,16 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(state._sanitize_child_roots({"h": good_hash}), [])
     long_chain = {"h": good_hash, "c": [good_hash] * (state._MAX_CHILD_CHAIN + 1)}
     self.assertEqual(state._sanitize_child_roots([long_chain])[0]["c"], [])
-    # An owner hash is kept only with a valid one and a chain.
+    # An owner hash is kept only when valid, also without a chain, for a child
+    # kept only by the hash of its own path.
     bad_owner = {"h": good_hash, "c": [good_hash], "o": "nope"}
     self.assertEqual(state._sanitize_child_roots([bad_owner])[0]["o"], "")
+    hash_only = {"h": good_hash, "c": [], "o": owner_hash}
+    self.assertEqual(state._sanitize_child_roots([hash_only])[0]["o"], owner_hash)
+    # Whether a Stop read every step left in a child is kept only when set.
+    self.assertIs(state._sanitize_child_roots([{**good, "d": True}])[0]["d"], True)
+    for not_set in (False, 1, "yes", None):
+      self.assertNotIn("d", state._sanitize_child_roots([{**good, "d": not_set}])[0])
     # The last entry for a child is kept, in its place.
     other = {"h": owner_hash, "r": "", "c": [], "o": "", "b": False, "p": False}
     self.assertEqual(
@@ -23191,8 +23197,10 @@ class TestParityAndTranscript(unittest.TestCase):
     child below the owner again, and searches for one kept only as the last
     one the conversation ran in, so a dry-run its config sets by then holds
     the steps left unread, even once the child is moved away. One that
-    cannot be found, or whose owner cannot be, keeps the conversation
-    dry-run until a turn start finds nothing more to hold.
+    cannot be found keeps the conversation dry-run until a turn start finds
+    nothing more to hold. While the owner cannot be found, nothing about the
+    child can be told, so the sweep keeps no dry-run for it: the child stays
+    listed, and the next event that finds it checks its policy.
     """
     rule = {"enabled": True, "gcp_project": "gcp-demo", "dataset": "agent_analytics"}
     limits = {"privacy_mode": "metadata_only"}
@@ -23201,6 +23209,7 @@ class TestParityAndTranscript(unittest.TestCase):
         "legacy_child_dry_run",
         "legacy_child_gone",
         "unknown_owner",
+        "unknown_owner_tightened",
     ):
       with self.subTest(case=case):
         tag = f"sweep_hashes_{case}"
@@ -23210,7 +23219,8 @@ class TestParityAndTranscript(unittest.TestCase):
         turn = _ChildTurn(Path(os.path.realpath(self.root)), env, tag)
         turn.set_policy(turn.owner, json.dumps(limits))
         child = turn.child("child", "{}")
-        projects = {} if case == "unknown_owner" else {str(turn.owner): limits}
+        unknown_owner = case.startswith("unknown_owner")
+        projects = {} if unknown_owner else {str(turn.owner): limits}
         gpath.write_text(json.dumps({"defaults": rule, "projects": projects}), encoding="utf-8")
         turn.fire("SessionStart", turn.owner)
         turn.start(child)
@@ -23254,6 +23264,17 @@ class TestParityAndTranscript(unittest.TestCase):
                   "p": False,
               }],
           )
+          continue
+        if unknown_owner:
+          self.assertIsNot(replay.get("dry_run"), True)
+          self.assertIsNot(replay.get("held_steps"), True)
+          self.assertIn(
+              state.path_hash(str(child)),
+              [e["h"] for e in replay.get("child_workspace_roots") or []],
+          )
+          # An event in the owner finds the child and applies its policy.
+          want = (case == "unknown_owner_tightened", "metadata_only")
+          self._assert_turn_sent(turn.owner_turn("resumed reply"), want)
           continue
         sent = turn.owner_turn("resumed reply")
         self.assertTrue(sent)
@@ -23411,12 +23432,13 @@ class TestParityAndTranscript(unittest.TestCase):
 
     A child kept only by the hashes of its path is found again below its
     owner and checked, so a policy that could not be read before holds no
-    more once it can be. One listed below another owner counts as
-    metadata_only, and dry-run as well when its policy could not be read
-    when last checked or steps may wait for it. One known to be gone is
-    forgotten, unless its policy could not be read. One whose owner cannot be
-    found keeps the conversation dry-run, also while the global config cannot
-    be read. The last workspace the conversation ran in is searched for only
+    more once it can be. One listed below another owner counts as dry-run
+    metadata_only, as what its policy is cannot be told. One known to be gone
+    is forgotten, unless its policy could not be read. One whose owner cannot
+    be found counts with nothing it would fail closed to, so none is kept
+    once the owner is found again; a global config that cannot be read still
+    counts as metadata_only. The last workspace the conversation ran in is
+    searched for only
     when nothing else keeps it: not when it is a listed child, the owner, or
     kept as a path.
     """
@@ -23453,7 +23475,7 @@ class TestParityAndTranscript(unittest.TestCase):
     meta, dry = "metadata_only", True
     cases: list[tuple[str, dict[str, object], tuple[str | None, bool]]] = [
         ("found_was_blocked", listed(child_hash, b=True), ("full", False)),
-        ("other_owner", listed(child_hash, **elsewhere), (meta, False)),
+        ("other_owner", listed(child_hash, **elsewhere), (meta, dry)),
         ("other_owner_pending", listed(child_hash, p=True, **elsewhere), (meta, dry)),
         ("other_owner_blocked", listed(child_hash, b=True, **elsewhere), (meta, dry)),
         ("gone", listed(gone_hash), ("full", False)),
@@ -23462,7 +23484,7 @@ class TestParityAndTranscript(unittest.TestCase):
         (
             "unknown_owner_global_unreadable",
             {"workspace_root": "", **listed(child_hash)},
-            (meta, dry),
+            (meta, False),
         ),
         (
             "last_is_a_gone_child",
@@ -23498,6 +23520,447 @@ class TestParityAndTranscript(unittest.TestCase):
             **fields,
         }
         self.assertEqual(state._resolve_state_current_policy(raw, env=env), want)
+
+  def test_a_held_transcript_stays_skipped_once_read_from_its_start(self) -> None:
+    """A transcript a held turn ran in is skipped whenever read from its start.
+
+    The turn start that skips what a held turn left in its transcript keeps
+    that transcript listed to skip, so an event that reads it from its start
+    again, as once it is rewritten or where it was read to is no longer kept,
+    never sends the held steps.
+    """
+    for case in ("rewritten", "dropped", "held_only_dropped"):
+      with self.subTest(case=case):
+        tag = f"held_reread_{case}"
+        env = self._hook_env(tag)
+        turn = _ChildTurn(self.root, env, tag)
+        child = turn.child("child", '{"enabled": false}')
+        turn.start(child)
+        turn.reply(child)
+        self.assertEqual(turn.take_calls(), [])
+        marker = Path(env["BQAA_STATE_DIR"]) / f"held-{state._conv_digest(turn.conv_id)}.json"
+        self.assertTrue(marker.is_file())
+        held = turn.transcript.read_text(encoding="utf-8")
+        if case == "held_only_dropped":
+          # The next turn starts before its request reaches the transcript.
+          turn.fire("PreInvocation", turn.owner, invocationNum=0, lastUserInput="next")
+        else:
+          turn.start(turn.owner)
+        turn.stop(turn.owner)
+        self.assertNotIn(_CHILD_SECRET, json.dumps(turn.take_calls()))
+        self.assertFalse(marker.exists())
+        if case == "rewritten":
+          turn.transcript.write_text(held, encoding="utf-8")
+          turn.stop(turn.owner)
+        else:
+          for i in range(state._MAX_PRIOR_TRANSCRIPT_OFFSETS + 1):
+            other = turn.transcript.with_name(f"other{i}.jsonl")
+            turn.write_step(other, "USER_INPUT", f"switch {i}")
+            turn.fire(
+                "PreInvocation",
+                turn.owner,
+                transcriptPath=str(other),
+                invocationNum=0,
+                lastUserInput=f"switch {i}",
+            )
+            turn.stop(turn.owner, transcriptPath=str(other))
+          turn.fire("SessionStart", turn.owner)
+        self.assertNotIn(_CHILD_SECRET, json.dumps(turn.take_calls()))
+        later = turn.owner_turn("later reply")
+        self._assert_turn_sent(later, (False, "full"))
+        self.assertNotIn(_CHILD_SECRET, json.dumps(later))
+
+  def test_a_held_marker_marked_again_meanwhile_waits_for_a_turn_start(self) -> None:
+    """A held marker that lists another transcript since it was read waits.
+
+    A turn start that skips what a held turn left keeps the marker when an
+    event held meanwhile marked another transcript, or when it can no longer
+    be read, so it lost track of one. The events left of that held turn then
+    send nothing, not even what they carry inline, until the next turn
+    starts, which a marker that lost track of a transcript keeps dry-run
+    metadata_only for good.
+    """
+    for case, later_want in (
+        ("marked", (False, "full")),
+        ("lost", (True, "metadata_only")),
+    ):
+      with self.subTest(case=case):
+        tag = f"held_marked_again_{case}"
+        env = self._hook_env(tag)
+        turn = _ChildTurn(self.root, env, tag)
+        turn.set_policy(turn.owner, '{"privacy_mode": ')
+        turn.start(turn.owner)
+        self.assertEqual(turn.take_calls(), [])
+        st_dir = Path(env["BQAA_STATE_DIR"])
+        marker = st_dir / f"held-{state._conv_digest(turn.conv_id)}.json"
+        self.assertTrue(marker.is_file())
+        turn.set_policy(turn.owner, "{}")
+        other = turn.transcript.with_name("other.jsonl")
+        real_unlink = state.unlink_held_marker
+
+        def marked_meanwhile(*args: object, **kwargs: object) -> None:
+          if case == "marked":
+            state.mark_transcript_held(st_dir, turn.conv_id, str(other), env=env)
+          else:
+            marker.write_text("{", encoding="utf-8")
+          real_unlink(*args, **kwargs)
+
+        with mock.patch.object(state, "unlink_held_marker", side_effect=marked_meanwhile):
+          turn.start(turn.owner)
+        self.assertTrue(marker.is_file())
+        self.assertNotIn(_CHILD_SECRET, json.dumps(turn.take_calls()))
+        inline = f"{_CHILD_SECRET} inline"
+        turn.write_step(other, "PLANNER_RESPONSE", inline)
+        turn.fire(
+            "PostInvocation",
+            turn.owner,
+            transcriptPath=str(other),
+            invocationNum=0,
+            modelOutput=inline,
+        )
+        turn.stop(turn.owner, transcriptPath=str(other), finalModelOutput=inline)
+        self.assertEqual(turn.take_calls(), [])
+        self.assertTrue(marker.is_file())
+        later = turn.owner_turn("later reply")
+        self.assertFalse(marker.exists())
+        self._assert_turn_sent(later, later_want)
+        self.assertNotIn(_CHILD_SECRET, json.dumps(later))
+
+  @unittest.skipIf(state.fcntl is None, "files cannot be locked here")
+  def test_the_held_marker_is_changed_and_removed_under_a_lock(self) -> None:
+    """The held marker is rewritten and removed under one lock, leaving no file.
+
+    A transcript marked while the marker is being removed is not lost: the
+    mark waits for the removal, then lists it alone. A removal that cannot
+    take the lock in time removes nothing; a mark rewrites the marker anyway.
+    """
+    env = self._hook_env("held_lock")
+    st_dir = Path(env["BQAA_STATE_DIR"])
+    conv = "conv-held-lock"
+    txs = [str(self.root / f"held_lock_{i}.jsonl") for i in range(2)]
+    hashes = [state.path_hash(t) for t in txs]
+    marker = st_dir / f"held-{state._conv_digest(conv)}.json"
+    state.mark_transcript_held(st_dir, conv, txs[0], env=env)
+    real_doc = state._held_marker_doc
+    real_flock = state._acquire_flock_bounded
+    racers: list[threading.Thread] = []
+
+    def read_then_race(path: Path | None) -> tuple[list[str], bool] | None:
+      seen = real_doc(path)
+      if not racers:
+        racer = threading.Thread(
+            target=state.mark_transcript_held,
+            args=(st_dir, conv, txs[1]),
+            kwargs={"env": env},
+        )
+        racers.append(racer)
+        racer.start()
+        racer.join(0.5)
+      return seen
+
+    def patient_flock(fd: int, timeout_s: float = 0.1) -> bool:
+      if threading.current_thread() is not threading.main_thread():
+        timeout_s = 60.0
+      return real_flock(fd, timeout_s=timeout_s)
+
+    with mock.patch.object(state, "_held_marker_doc", side_effect=read_then_race):
+      with mock.patch.object(state, "_acquire_flock_bounded", side_effect=patient_flock):
+        state.unlink_held_marker(st_dir, conv, env=env, seen=([hashes[0]], False))
+        racers[0].join(60)
+    self.assertFalse(racers[0].is_alive())
+    self.assertEqual(state.read_held_marker(st_dir, conv, env=env), ([hashes[1]], False))
+    self.assertEqual(os.listdir(st_dir), [marker.name])
+    fd = os.open(st_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+      state.fcntl.flock(fd, state.fcntl.LOCK_EX)
+      state.unlink_held_marker(st_dir, conv, env=env, lock_timeout_s=0.05)
+      self.assertTrue(marker.is_file())
+      state.mark_transcript_held(st_dir, conv, txs[0], env=env, lock_timeout_s=0.05)
+      self.assertEqual(state.read_held_marker(st_dir, conv, env=env), (hashes[::-1], False))
+    finally:
+      os.close(fd)
+    state.unlink_held_marker(st_dir, conv, env=env, seen=(hashes, False))
+    self.assertEqual(os.listdir(st_dir), [])
+
+  def test_a_dry_run_the_sweep_sets_holds_until_the_steps_are_read(self) -> None:
+    """A dry-run the sweep sets for a child holds until the steps left are read.
+
+    The sweep keeps a conversation dry-run when a child it ran in has since
+    turned dry-run, or cannot be found. The steps left unread then go out
+    dry-run even when the conversation resumes with SessionStart, which lifts
+    a dry-run kept for no step left to read.
+    """
+    rule = {"enabled": True, "gcp_project": "gcp-demo", "dataset": "agent_analytics"}
+    limits = {"privacy_mode": "metadata_only"}
+    deep = "/".join(f"d{i}" for i in range(state._MAX_CHILD_CHAIN + 1))
+    for case in ("tightened_then_moved", "too_deep_legacy"):
+      with self.subTest(case=case):
+        tag = f"sweep_dry_holds_{case}"
+        env = self._hook_env(tag)
+        gpath = config.default_global_config_path(env)
+        gpath.parent.mkdir(parents=True)
+        turn = _ChildTurn(Path(os.path.realpath(self.root)), env, tag)
+        turn.set_policy(turn.owner, json.dumps(limits))
+        gpath.write_text(
+            json.dumps({"defaults": rule, "projects": {str(turn.owner): limits}}),
+            encoding="utf-8",
+        )
+        child = turn.child("child" if case == "tightened_then_moved" else deep, "{}")
+        turn.fire("SessionStart", turn.owner)
+        turn.start(child)
+        turn.reply(child)
+        turn.stop(child)
+        self._assert_turn_sent(turn.take_calls(), (False, "metadata_only"))
+        if case == "too_deep_legacy":
+          # As a conversation saved before child workspaces were listed keeps it.
+          st_file = Path(env["BQAA_STATE_DIR"]) / f"{state._state_prefix(turn.conv_id)}.json"
+          doc = json.loads(st_file.read_text(encoding="utf-8"))
+          doc.pop("child_workspace_roots", None)
+          st_file.write_text(json.dumps(doc), encoding="utf-8")
+        else:
+          turn.set_policy(child, '{"dry_run": true}')
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} late")
+        replay = json.loads(self._sweep_conversation(turn).read_text(encoding="utf-8"))
+        if case == "tightened_then_moved":
+          child.rename(child.with_name("moved"))
+        turn.fire("SessionStart", turn.owner)
+        sent = turn.take_calls()
+        self.assertTrue(sent)
+        self.assertEqual([call for call in sent if not call[1]], [])
+        self.assertEqual((replay.get("dry_run"), replay.get("held_steps")), (True, True))
+        self.assertIn(
+            state.path_hash(str(turn.transcript)),
+            replay.get("held_transcript_hashes") or [],
+        )
+
+  def test_a_conversation_saved_before_children_were_listed_finds_its_child(self) -> None:
+    """A conversation saved before children were listed still checks its child.
+
+    Such a state names only the last child workspace it ran in, and under
+    metadata_only only by the hash of its path. An event in the owner searches
+    for that child below it and follows its current policy, before and after
+    a sweep. A sweep that cannot find the owner lists the child to be searched
+    for later, instead of failing closed.
+    """
+    limits = {"privacy_mode": "metadata_only"}
+    meta = "metadata_only"
+    for name, policy, want in (
+        ("dry_run", '{"dry_run": true}', (True, meta)),
+        ("opted_out", '{"enabled": false}', None),
+        ("unreadable", '{"dry_run": ', None),
+    ):
+      for swept in (False, True):
+        with self.subTest(policy=name, swept=swept):
+          tag = f"legacy_child_{name}_{swept}"
+          env = self._hook_env(tag)
+          turn = _ChildTurn(Path(os.path.realpath(self.root)), env, tag)
+          turn.set_policy(turn.owner, json.dumps(limits))
+          child = turn.child("child", "{}")
+          turn.fire("SessionStart", turn.owner)
+          turn.start(child)
+          turn.reply(child)
+          turn.stop(child)
+          self._assert_turn_sent(turn.take_calls(), (False, meta))
+          st_file = Path(env["BQAA_STATE_DIR"]) / f"{state._state_prefix(turn.conv_id)}.json"
+          doc = json.loads(st_file.read_text(encoding="utf-8"))
+          doc.pop("child_workspace_roots", None)
+          st_file.write_text(json.dumps(doc), encoding="utf-8")
+          turn.set_policy(child, policy)
+          turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} late")
+          if swept:
+            replay = json.loads(self._sweep_conversation(turn).read_text(encoding="utf-8"))
+            self.assertIsNot(replay.get("dry_run"), True)
+            self.assertEqual(
+                replay.get("child_workspace_roots"),
+                [{
+                    "h": state.path_hash(str(child)),
+                    "r": "",
+                    "c": [],
+                    "o": state.path_hash(str(turn.owner)),
+                    "b": False,
+                    "p": True,
+                }],
+            )
+          turn.stop(turn.owner)
+          if want is None:
+            self.assertEqual(turn.take_calls(), [])
+          else:
+            self._assert_turn_sent(turn.take_calls(), want)
+
+  def test_a_listed_child_that_cannot_be_checked_holds_its_steps(self) -> None:
+    """Steps run in a listed child wait while its policy cannot be checked.
+
+    An event that cannot find the owner, so cannot look for the child, sends
+    nothing, even when no event that sent nothing marked the child, or when
+    it names no transcript as the conversation keeps one; one that cannot
+    reach it sends dry-run metadata_only. Once an event finds the child, its
+    current policy applies. A child that ran again since a Stop read every
+    step left waits as well.
+    """
+    meta = "metadata_only"
+    for case in ("unknown", "unknown_unnamed", "unreachable", "ran_again"):
+      with self.subTest(case=case):
+        if case == "unreachable" and (os.name != "posix" or os.geteuid() == 0):
+          self.skipTest("needs a directory that cannot be searched")
+        tag = f"listed_unchecked_{case}"
+        env = self._hook_env(tag)
+        turn = _ChildTurn(Path(os.path.realpath(self.root)), env, tag)
+        turn.set_policy(turn.owner, json.dumps({"privacy_mode": meta}))
+        child = turn.child("sub/child", "{}")
+        child_hash = state.path_hash(str(child))
+
+        def marks() -> list[object]:
+          entries = turn.state_doc().get("child_workspace_roots") or []
+          return [e.get("d") for e in entries if e["h"] == child_hash]
+
+        turn.fire("SessionStart", turn.owner)
+        if case == "ran_again":
+          turn.start(child)
+          turn.reply(child)
+          turn.stop(child)
+          self.assertEqual(marks(), [True])
+          turn.take_calls()
+        turn.start(child)
+        self.assertTrue(turn.take_calls())
+        self.assertEqual(marks(), [None])
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} late")
+        if case == "unreachable":
+          turn.set_policy(child, '{"dry_run": true}')
+          os.chmod(child.parent, 0)
+          try:
+            turn.stop(turn.owner)
+          finally:
+            os.chmod(child.parent, 0o700)
+        else:
+          turn.set_policy(child, '{"dry_run": ')
+          unnamed = {"transcriptPath": None} if case == "unknown_unnamed" else {}
+          turn.stop(None, **unnamed)
+          self.assertEqual(turn.take_calls(), [])
+          turn.set_policy(child, '{"dry_run": true}')
+          turn.stop(turn.owner)
+        self._assert_turn_sent(turn.take_calls(), (True, meta))
+
+  def test_a_child_an_event_cannot_find_holds_dry_run_until_read(self) -> None:
+    """A child an event cannot find keeps dry_run until the steps left are read.
+
+    An event that cannot find a listed child within the limits sends dry-run
+    metadata_only, as what its policy is cannot be told. That dry-run holds,
+    as for an event that sent nothing, until the transcript is read to its
+    end: an idle SessionStart once the child is found again still sends the
+    steps left dry-run, and only one after that lifts it.
+    """
+    if os.name != "posix" or os.geteuid() == 0:
+      self.skipTest("needs a directory that cannot be searched")
+    meta = "metadata_only"
+    tag = "lost_child_holds"
+    env = self._hook_env(tag)
+    turn = _ChildTurn(Path(os.path.realpath(self.root)), env, tag)
+    turn.set_policy(turn.owner, json.dumps({"privacy_mode": meta}))
+    child = turn.child("sub/child", "{}")
+    turn.fire("SessionStart", turn.owner)
+    turn.start(child)
+    turn.reply(child)
+    self.assertEqual({call[1:3] for call in turn.take_calls()}, {(False, meta)})
+    turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} late")
+    # The Stop can neither find the child nor read the steps left.
+    away = turn.transcript.with_name("away.jsonl")
+    turn.transcript.rename(away)
+    os.chmod(child.parent, 0)
+    try:
+      turn.stop(turn.owner)
+    finally:
+      os.chmod(child.parent, 0o700)
+      away.rename(turn.transcript)
+    self.assertEqual({call[1:3] for call in turn.take_calls()}, {(True, meta)})
+    doc = turn.state_doc()
+    self.assertEqual((doc.get("turn_active"), doc.get("held_steps")), (False, True))
+    turn.fire("SessionStart", turn.owner)
+    sent = turn.take_calls()
+    self.assertTrue(sent)
+    self.assertEqual({call[1:3] for call in sent}, {(True, meta)})
+    self.assertNotIn("held_steps", turn.state_doc())
+    turn.fire("SessionStart", turn.owner)
+    turn.take_calls()
+    self._assert_turn_sent(turn.owner_turn("later reply"), (False, meta))
+
+  def test_the_sweep_keeps_no_dry_run_it_cannot_tell(self) -> None:
+    """A sweep that cannot find the owner keeps no dry-run for its children.
+
+    While the global config cannot be read, the owner of a conversation kept
+    under metadata_only cannot be found, so nothing about its children can be
+    told. Once the file reads again, the conversation follows the policies
+    found then instead of staying dry-run.
+    """
+    rule = {"enabled": True, "gcp_project": "gcp-demo", "dataset": "agent_analytics"}
+    limits = {"privacy_mode": "metadata_only"}
+    tag = "sweep_cannot_tell"
+    env = self._hook_env(tag)
+    gpath = config.default_global_config_path(env)
+    gpath.parent.mkdir(parents=True)
+    turn = _ChildTurn(Path(os.path.realpath(self.root)), env, tag)
+    turn.set_policy(turn.owner, json.dumps(limits))
+    good = json.dumps({"defaults": rule, "projects": {str(turn.owner): limits}})
+    gpath.write_text(good, encoding="utf-8")
+    child = turn.child("child", "{}")
+    turn.fire("SessionStart", turn.owner)
+    turn.start(child)
+    turn.reply(child)
+    turn.stop(child)
+    self._assert_turn_sent(turn.take_calls(), (False, "metadata_only"))
+    gpath.write_text('{"defaults": ', encoding="utf-8")
+    st_dir = Path(env["BQAA_STATE_DIR"])
+    prefix = state._state_prefix(turn.conv_id)
+    old = time.time() - 3600
+    for name in (f"{prefix}.json", f"{prefix}.lock"):
+      os.utime(st_dir / name, (old, old))
+    state.cleanup_stale_states(st_dir, ttl_s=60, privacy_mode="metadata_only", env=env)
+    self.assertFalse((st_dir / f"{prefix}.json").exists())
+    replay_path = st_dir / f"replay-{state._conv_digest(turn.conv_id)}.json"
+    replay = json.loads(replay_path.read_text(encoding="utf-8"))
+    self.assertIsNot(replay.get("dry_run"), True)
+    self.assertIn(
+        state.path_hash(str(child)),
+        [e["h"] for e in replay.get("child_workspace_roots") or []],
+    )
+    gpath.write_text(good, encoding="utf-8")
+    self._assert_turn_sent(turn.owner_turn("resumed reply"), (False, "metadata_only"))
+
+  def test_a_state_saved_before_children_were_listed_is_told_apart(self) -> None:
+    """A state saved before children were listed is told apart from one with none.
+
+    Only a state or checkpoint with no list of children at all is marked so
+    when read, and the mark is never saved. A checkpoint of a state that
+    listed none keeps its empty list, so it is not taken for an older one.
+    """
+    env = self._hook_env("legacy_children")
+    st_dir = Path(env["BQAA_STATE_DIR"])
+    st_dir.mkdir(mode=0o700)
+    conv = "conv-legacy-children"
+    saved = {
+        "transcript_offset": 10,
+        "transcript_path_hash": state.path_hash(str(self.root / "legacy.jsonl")),
+    }
+    for listed in (False, True):
+      with self.subTest(listed=listed):
+        doc = {**saved, "child_workspace_roots": []} if listed else dict(saved)
+        path = st_dir / f"saved_{listed}.json"
+        replay = st_dir / f"replay_{listed}.json"
+        for target in (path, replay):
+          target.write_text(json.dumps(doc), encoding="utf-8")
+          os.chmod(target, 0o600)
+        want = None if listed else True
+        loaded = state._read_state_file(path, conv, env=env)
+        self.assertIs(loaded.get("_legacy_child_roots"), want)
+        self.assertIs(
+            state._read_replay_file(replay, conv, env=env).get("_legacy_child_roots"),
+            want,
+        )
+        state.commit_locked_state(st_dir, conv, loaded, env=env)
+        written = st_dir / f"{state._state_prefix(conv)}.json"
+        self.assertNotIn("_legacy_child_roots", json.loads(written.read_text(encoding="utf-8")))
+        ckpt = state._build_replay_checkpoint(dict(doc), env=env)
+        self.assertIsNotNone(ckpt)
+        self.assertEqual(ckpt.get("child_workspace_roots"), [] if listed else None)
 
   def test_has_completed_exec_call_exact_colon_prefix_matching(self) -> None:
     self.assertFalse(

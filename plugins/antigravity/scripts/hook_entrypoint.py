@@ -729,11 +729,11 @@ def _skip_held_transcripts(
 ) -> bool:
   """Lists transcripts a held turn ran in, to be read only from where they end.
 
-  For those a held marker lists (see state.mark_transcript_held) other than
-  the one whose cursor was just moved past it: each is read only from where
-  it ends when first read. When the marker lost track of one, or more are
-  listed than kept, the conversation stays dry-run metadata_only for good.
-  Returns whether it does.
+  Each of ``hashes``, from a held marker (see state.mark_transcript_held), is
+  from then on read only from where it ends whenever it would be read from
+  its start (see _tail_transcript_into_state). When the marker lost track of
+  one, or more are listed than kept, the conversation stays dry-run
+  metadata_only for good. Returns whether it does.
   """
   raw = state.get("skip_transcript_hashes")
   skip = list(raw) if isinstance(raw, list) else []
@@ -2951,6 +2951,11 @@ def handle_hook(
   # the transcripts it ran in hold (see state.mark_transcript_held). One that
   # names none, or opted out with tracing on nowhere else, leaves no file, as
   # other events that send nothing. The kill switch stops everything.
+  lock_timeout_s = (
+      state_mod.PRE_TOOL_LOCK_TIMEOUT_S
+      if event_name == "PreToolUse"
+      else state_mod.DEFAULT_LOCK_TIMEOUT_S
+  )
   skip_own_policy = False
   if not cfg.enabled:
     own_chain = list(cfg.source_chain or ())
@@ -3002,6 +3007,7 @@ def handle_hook(
             conversation_id,
             str(payload.get("transcriptPath") or ""),
             env=env_map,
+            lock_timeout_s=lock_timeout_s,
         )
       return response, []
     skip_own_policy = True
@@ -3030,11 +3036,6 @@ def handle_hook(
   held_seen: tuple[list[str], bool] | None = None
   owner_dest_verified = False
 
-  lock_timeout_s = (
-      state_mod.PRE_TOOL_LOCK_TIMEOUT_S
-      if event_name == "PreToolUse"
-      else state_mod.DEFAULT_LOCK_TIMEOUT_S
-  )
   if (
       event_name == "PostToolUse"
       and _POST_TOOL_WAIT_OPEN_SPAN_S > 0
@@ -3089,6 +3090,7 @@ def handle_hook(
     scrubbed_unexpanded_root = bool(
         st.pop("_unexpanded_tilde_root_scrubbed", False)
     )
+    legacy_child_roots = bool(st.pop("_legacy_child_roots", False))
     saved_root = str(st.get("workspace_root") or "")
     saved_root_hash = str(st.get("workspace_root_hash") or "")
     saved_eff_root = str(st.get("effective_workspace_root") or "")
@@ -3415,9 +3417,10 @@ def handle_hook(
     # Under metadata_only an entry keeps no path, only the hashes of the
     # directories from the owner workspace down to the child to find it with.
     # An event that sends nothing marks each entry, as steps run in the child
-    # may then wait for its policy. An event that cannot look for a marked
-    # child waits; one that finds it replaced by a link, or cannot find it
-    # within the limits, sends them as if that policy could not be read.
+    # may then wait for its policy. An event that cannot look for a child, as
+    # it cannot find the owner, waits; one that finds a child replaced by a
+    # link, or cannot find it within the limits, sends the steps dry-run and
+    # metadata_only, as what its policy is cannot be told.
     child_roots: list[dict[str, Any]] = [
         dict(e)
         for e in state_mod._sanitize_child_roots(
@@ -3436,6 +3439,23 @@ def handle_hook(
             "b": False,
             "p": False,
         })
+    elif (
+        legacy_child_roots
+        and not saved_eff_root
+        and state_mod._is_hex_hash(saved_eff_root_hash)
+        and saved_eff_root_hash != match_root_hash
+        and all(e["h"] != saved_eff_root_hash for e in child_roots)
+    ):
+      # One saved so under metadata_only names that child only by the hash
+      # of its path, so it is searched for below the owner.
+      child_roots.insert(0, {
+          "h": saved_eff_root_hash,
+          "r": "",
+          "c": [],
+          "o": match_root_hash,
+          "b": False,
+          "p": True,
+      })
     # The limits a child that can no longer be checked fails closed to.
     child_fail_closed: set[str] = set()
 
@@ -3480,22 +3500,25 @@ def handle_hook(
         except (OSError, ValueError, UnicodeError):
           return "lost", ""
         return "found", real
-      if not entry["c"]:
-        return "lost", ""
-      if not owner_path:
-        # Only an event that names the owner or the child can find it.
-        return "unknown", ""
-      if entry["o"] != state_mod.path_hash(owner_path):
-        return "lost", ""
-      where, path = state_mod._find_child_dir(
+      # Only an event that finds the owner can look for one kept by hashes.
+      return state_mod._find_listed_child(
           owner_path,
-          entry["c"],
+          entry,
           state_mod.path_hash,
           is_link=lambda p: config_mod._is_symlink_or_junction(Path(p))[0],
       )
-      if where == "found" and state_mod.path_hash(path) != entry["h"]:
-        return "lost", ""
-      return where, path
+
+    # A conversation that names and keeps no transcript has no step left in
+    # one to wait for the policy of a child.
+    no_transcript = not (
+        transcript_path
+        or st.get("transcript_path")
+        or st.get("transcript_path_hash")
+        or st.get("prior_transcript_path_hashes")
+        or st.get("prior_transcript_offsets")
+        or st.get("held_transcript_hashes")
+        or st.get("skip_transcript_hashes")
+    )
 
     def _recheck_child_roots(
         cur_cfg: Any,
@@ -3530,7 +3553,15 @@ def handle_hook(
           continue
         where, path = _locate_child_root(entry, owner_path)
         if where == "unknown":
-          if entry["b"] or entry["p"]:
+          # Its policy may have changed since it was last read, so steps run
+          # in it wait for an event that can check it. None is left to wait
+          # once a Stop read them all, while no event ran in it since, nor
+          # in a conversation with no transcript.
+          if not (
+              (entry.get("d") or no_transcript)
+              and not entry["b"]
+              and not entry["p"]
+          ):
             refusal_hits.append(True)
             if res.enabled:
               res = dataclasses.replace(res, enabled=False)
@@ -3544,8 +3575,9 @@ def handle_hook(
           continue
         if where == "lost":
           # One replaced by a link, or that cannot be found, is never followed.
-          # Steps that wait for its policy go out as if it could not be read.
-          _fail_closed(bool(entry["b"] or entry["p"]))
+          # Steps run in it may wait to be sent, under a policy that cannot be
+          # told now, so they go out dry-run and metadata_only.
+          _fail_closed(True)
           continue
         rcfg = config_mod.resolve_config(
             workspace_paths=[path], env=env_map, config_path=eff_cfg_path
@@ -3930,6 +3962,17 @@ def handle_hook(
             cfg.state_dir, conversation_id, st, unlink_replay=False, env=env_map
         )
       return response, []
+    if "dry_run" in child_fail_closed:
+      # Steps run in a child that can no longer be checked keep dry_run, as
+      # those a blocked event left do, until the transcript is read.
+      st["held_steps"] = True
+      held_hash = (
+          state_mod.path_hash(transcript_path)
+          if transcript_path
+          else str(st.get("transcript_path_hash") or "")
+      )
+      if held_hash:
+        _hold_transcript(st, held_hash, state_mod=state_mod)
     state_mod._drop_text_for_privacy_mode(st, cfg.privacy_mode, env=env_map)
     if st.pop("_unexpanded_tilde_root_scrubbed", False):
       scrubbed_unexpanded_root = True
@@ -3949,12 +3992,15 @@ def handle_hook(
       # start of this function). The events left of that turn may carry its
       # output inline, so none sends anything until the next turn starts. That
       # start skips what its transcript holds by then; the request it carries
-      # still goes out. Each other transcript the marker lists is read only
-      # from where it ends when first read. One whose transcript cannot be
-      # read yet leaves the marker for the next. A cursor already past the
-      # start means a turn start saved the skip but stopped before it removed
-      # the marker: the held turn is over, so any event removes it and nothing
-      # more is skipped in that transcript. A marker that lost track of a
+      # still goes out. Each transcript the marker lists, but that one when
+      # it was empty, is then read only from where it ends whenever it is
+      # read from its start. One whose transcript cannot be read yet leaves
+      # the marker for the next. A cursor already past the start, with each
+      # transcript the marker lists skipped so, means a turn start saved the
+      # skip but stopped before it removed the marker: the held turn is over,
+      # so any event removes it. A marker that lists more than that, as when
+      # a held event marked another transcript since, waits for the next turn
+      # start, which keeps the cursor. A marker that lost track of a
       # transcript keeps the conversation dry-run metadata_only for good.
       raw_inv = payload.get("invocationNum")
       turn_start = (
@@ -3963,10 +4009,19 @@ def handle_hook(
           and not isinstance(raw_inv, bool)
           and raw_inv == 0
       )
-      if int(st.get("transcript_offset") or 0):
+      has_cursor = int(st.get("transcript_offset") or 0) > 0
+      raw_skip = st.get("skip_transcript_hashes")
+      skipped_all = set(held_seen[0]) <= set(
+          raw_skip if isinstance(raw_skip, list) else ()
+      ) and (
+          not held_seen[1]
+          or st.get("held_transcript_hashes_overflowed") is True
+      )
+      if has_cursor and (skipped_all or turn_start):
         held_marker_consumed = True
       elif (
           turn_start
+          and not has_cursor
           and transcript_path
           and _skip_unverified_transcript_prefix(
               st,
@@ -3981,9 +4036,12 @@ def handle_hook(
         held_marker_consumed = True
       else:
         return response, []
-      carried = [
-          h for h in held_seen[0] if h != st.get("transcript_path_hash")
-      ]
+      # A transcript that was empty at the turn start held none of the turn.
+      carried = (
+          list(held_seen[0])
+          if int(st.get("transcript_offset") or 0) > 0
+          else [h for h in held_seen[0] if h != st.get("transcript_path_hash")]
+      )
       if _skip_held_transcripts(
           st, carried, held_seen[1], state_mod=state_mod
       ):
@@ -10629,9 +10687,10 @@ def handle_hook(
             st.pop("held_steps", None)
         if held_done and not st.get("prior_transcript_offsets"):
           # Every step the conversation left is read now, under the limits of
-          # each child it ran in, so only the child it is in stays listed.
+          # each child it ran in, so only the child it is in stays listed,
+          # marked as having no step left to wait for its policy.
           st["child_workspace_roots"] = [
-              e
+              {**e, "d": True}
               for e in (st.get("child_workspace_roots") or [])
               if isinstance(e, Mapping)
               and e.get("h") == st.get("effective_workspace_root_hash")
@@ -11039,7 +11098,11 @@ def handle_hook(
     # the skip must then hold for the next event.
     if held_marker_consumed and not needs_enqueue:
       state_mod.unlink_held_marker(
-          cfg.state_dir, conversation_id, env=env_map, seen=held_seen
+          cfg.state_dir,
+          conversation_id,
+          env=env_map,
+          seen=held_seen,
+          lock_timeout_s=lock_timeout_s,
       )
 
   if disabled_by_owner:
@@ -11168,7 +11231,11 @@ def handle_hook(
         )
         if held_marker_consumed:
           state_mod.unlink_held_marker(
-              cfg.state_dir, conversation_id, env=env_map, seen=held_seen
+              cfg.state_dir,
+              conversation_id,
+              env=env_map,
+              seen=held_seen,
+              lock_timeout_s=lock_timeout_s,
           )
       else:
         rolled_back = False
