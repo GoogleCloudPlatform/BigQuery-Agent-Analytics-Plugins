@@ -2008,6 +2008,38 @@ def _folded_lines_go_on(
   return ans
 
 
+def _inline_value_is_redacted(text: str, name_end: int, stop: int) -> bool:
+  """Returns True when the value of an inline header whose name and colon
+  end at `name_end`, read up to `stop` without the horizontal whitespace
+  around it, is only a redaction marker (`[REDACTED]`, `Bearer
+  [REDACTED]`), as a first pass leaves it."""
+  v_s = name_end
+  v_e = stop
+  while v_s < v_e and _is_horiz_ws(text[v_s]):
+    v_s += 1
+  while v_e > v_s and _is_horiz_ws(text[v_e - 1]):
+    v_e -= 1
+  return _REDACTED_VALUE_RE.fullmatch(text, v_s, v_e) is not None
+
+
+def _uni_sep_in_line_pair(text: str, at: int, stop: int, limit: int) -> bool:
+  """Returns True when a line or paragraph separator (U+2028, U+2029) is in
+  text[at:stop] or in the line after a line break at `stop`, which is read
+  up to `limit`."""
+  end = stop
+  if text.startswith("\r\n", stop, limit):
+    end = stop + 2
+  elif stop < limit and text[stop] in "\r\n":
+    end = stop + 1
+  if end > stop:
+    m = _LINE_BREAK_RE.search(text, end, limit)
+    end = limit if m is None else m.start()
+  return (
+      text.find("\u2028", at, end) != -1
+      or text.find("\u2029", at, end) != -1
+  )
+
+
 def _inline_cookie_cut_can_wait(
     text: str,
     start: int,
@@ -2051,7 +2083,18 @@ def _inline_cookie_cut_can_wait(
   ` morekey` then `Secure; session=...`, see `_folded_lines_go_on`, which
   reads lines up to `limit`, folds them under `base_indent`, the indent of
   the cookie header's line, and keeps what it read for that kind of cookie
-  header in `fold_memo`). Without an enclosing quote, a line or paragraph
+  header in `fold_memo`). It may wait, too, when the next line has text
+  that is folded (indented more than `base_indent`) or starts with a
+  diagnostic stop field (`status=403`; see `_match_diag_kv_prefix`), and a
+  line led by horizontal whitespace follows it (`  ; theme=...` in an
+  indented log; see `_has_following_obs_fold`): no stop line ends that
+  header's value there (see `_is_safe_wrapped_diag_stop_line`), so the
+  value would take in the next line, and the line after it, which may go
+  on with the cookie list, could be left to neither value. Neither line
+  may hold a line or paragraph separator (U+2028, U+2029; see
+  `_uni_sep_in_line_pair`) then, as a scan of the cookie value may end at
+  such a line on a first pass and take it in on a second.
+  Without an enclosing quote, a line or paragraph
   separator (U+2028, U+2029) after the inline header lets it
   wait only when each such separator comes before a run that goes on with
   the cookie list (`X-Api-Key:`, U+2028, `; session=...`; see
@@ -2068,13 +2111,7 @@ def _inline_cookie_cut_can_wait(
   hm = _INLINE_SENSITIVE_HDR_RE.search(text, cut, end)
   if hm is None:
     return False
-  rv_s = hm.end()
-  rv_e = hdr_stop
-  while rv_s < rv_e and _is_horiz_ws(text[rv_s]):
-    rv_s += 1
-  while rv_e > rv_s and _is_horiz_ws(text[rv_e - 1]):
-    rv_e -= 1
-  if _REDACTED_VALUE_RE.fullmatch(text, rv_s, rv_e) is not None:
+  if _inline_value_is_redacted(text, hm.end(), hdr_stop):
     nx = hdr_stop
     while nx < limit and _is_horiz_ws(text[nx]):
       nx += 1
@@ -2098,6 +2135,16 @@ def _inline_cookie_cut_can_wait(
         )
         and not _folded_lines_go_on(
             text, ln, base_indent, limit, fold_memo, set_cookie=set_cookie
+        )
+        and not (
+            nx < nx_stop
+            and (
+                nx - ln > base_indent
+                or _match_diag_kv_prefix(text, nx, nx_stop, closer)
+                in _DIAG_STOP_KEYS
+            )
+            and _has_following_obs_fold(text, nx_stop)
+            and not _uni_sep_in_line_pair(text, nx, nx_stop, limit)
         )
     ):
       return False
@@ -12946,7 +12993,9 @@ def _collect_sensitive_header_spans(
   # scan state there, the span count and cookie cursor before the cut
   # value's spans, the value start, its enclosing quote, and the header.
   # When a line separator follows that inline header, `pend_line_end` is
-  # the end of its line before trailing whitespace, else -1.
+  # the end of its line before trailing whitespace, else -1. `pend_marker`
+  # tells whether that header's value is only a redaction marker (see
+  # `_inline_value_is_redacted`).
   pend_h = -1
   pend_ec = -1
   pend_snap: tuple = ()
@@ -12956,6 +13005,7 @@ def _collect_sensitive_header_spans(
   pend_closer = ""
   pend_set_cookie = False
   pend_line_end = -1
+  pend_marker = False
   # Start of a sensitive header line that ended a forced
   # `redact_diagnostic` cookie span (see the wrapped loop below).
   rd_sib_force_at = -1
@@ -18532,13 +18582,17 @@ def _collect_sensitive_header_spans(
                   and not is_cookie_hdr
                   and (after_ck_cut or after_ck_inline_cut)
                   and not closer
-                  and pend_h == -1
+                  and (pend_h == -1 or (pend_marker and pend_ec <= line_start))
               ):
                 # The value of a header at a cookie cut ends at a stop line
                 # that the cookie list goes on after (`status=403`, then `;
                 # otp=...`), as that cookie value would, and the loop top
                 # masks the lines that go on with the list as its values, so
                 # the stop line stays and a second pass reads the same lines.
+                # So does a value that is only a redaction marker after a cut
+                # that waited (see the deferred cut) when the scan without
+                # the cut ended before the stop line, as the loop top then
+                # keeps this value.
                 stop_run_cookie = bool(
                     (after_ck_inline_cut and ck_inline_cut_cookie)
                     or (after_ck_cut and not ck_cut_hdr_set_cookie)
@@ -22195,6 +22249,7 @@ def _collect_sensitive_header_spans(
         pend_closer = closer
         pend_set_cookie = header == "set-cookie"
         pend_line_end = sep_line_end
+        pend_marker = _inline_value_is_redacted(text, hm_at.end(), hdr_stop)
       end = deferred_cut
       rejected_scheme_wrap = False
       ctx.restore(cut_snap)
