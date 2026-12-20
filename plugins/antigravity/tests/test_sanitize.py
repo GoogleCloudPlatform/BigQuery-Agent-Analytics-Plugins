@@ -43717,6 +43717,381 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
                 f"{small}={work[small]}, {large}={work[large]}",
             )
 
+  def test_masked_inline_header_before_cookie_attributes_and_status_line(
+      self,
+  ) -> None:
+    """Locks a cookie value that a masked inline header cuts (`Set-Cookie:
+    sid=...; X-Api-Key: [REDACTED]; Path=/; Secure`) before a line of
+    status and path fields (`status=403, path=/api/v1/query`). The
+    attributes and flags after the masked header and the status line stay
+    readable on every entry point, with LF or CRLF line breaks, in a
+    `Cookie` header, after a masked `Authorization: Bearer` header and
+    after a masked cookie value: the search for the end of the header
+    value stops at the same cookie boundaries as the masking. A pair after
+    the masked header or at the end of the status line, or a header value
+    that is not masked yet, still masks the rest of the text."""
+    status = "status=403, path=/api/v1/query"
+    key = "X-Api-Key: [REDACTED]"
+    kept = (
+        ("set_cookie_path_secure", "Set-Cookie", key, "Path=/; Secure"),
+        ("cookie_path_secure", "Cookie", key, "Path=/; Secure"),
+        ("httponly_secure", "Set-Cookie", key, "HttpOnly; Secure"),
+        ("samesite", "Set-Cookie", key, "SameSite=Lax"),
+        ("domain_path", "Set-Cookie", key, "Domain=example.com; Path=/"),
+        ("max_age", "Set-Cookie", key, "Max-Age=3600"),
+        ("billing_path", "Set-Cookie", key, "Path=/billing/123456; Secure"),
+        (
+            "bearer",
+            "Set-Cookie",
+            "Authorization: Bearer [REDACTED]",
+            "Path=/; Secure",
+        ),
+    )
+    masked = (
+        (
+            "pair_after_status_fields",
+            key + "; Path=/; Secure",
+            ", session=SecS444",
+        ),
+        ("pair_after_masked_header", key + "; Path=/; theme=SecT555", ""),
+        ("raw_header_value", "X-Api-Key: SecK333; Path=/; Secure", ""),
+    )
+    cut = "Set-Cookie: sid=[REDACTED]; " + key
+    leaked = ("SecA111", "SecK333", "SecS444", "SecT555")
+    cases = []
+    for brk_name, brk in (("lf", "\n"), ("crlf", "\r\n")):
+      for label, name, hdr, attrs in kept:
+        red = f"{name}: sid=[REDACTED]; {hdr}; {attrs}"
+        cases.append((
+            f"{label}_{brk_name}",
+            f"{name}: sid=SecA111; {hdr}; {attrs}{brk}{status}",
+            red + brk + status,
+            red + " " + status,
+            leaked,
+        ))
+      red = cut + "; Path=/; Secure"
+      cases.append((
+          f"masked_cookie_value_{brk_name}",
+          red + brk + status,
+          red + brk + status,
+          red + " " + status,
+          leaked,
+      ))
+      for label, value, after in masked:
+        cases.append((
+            f"{label}_{brk_name}",
+            f"Set-Cookie: sid=SecA111; {value}{brk}{status}{after}",
+            cut,
+            cut,
+            leaked,
+        ))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+
+  def test_status_and_method_line_after_flags_after_masked_inline_header(
+      self,
+  ) -> None:
+    """Locks a line of status and method fields (`status=401; method=GET`)
+    after the cookie flags or attributes that follow a masked inline header
+    in a cookie value (`Set-Cookie: sid=...; X-Api-Key: [REDACTED];
+    Secure`). `redact_diagnostic` joins the lines, and
+    `bigquery_rest.format_api_error` runs it again on that output: the
+    fields stay readable on the second pass as on the first, with LF or
+    CRLF line breaks, after `HttpOnly; Secure` or `Path=/; Secure`, in a
+    `Cookie` header, after a masked `Authorization: Bearer` header, with a
+    code field or with the method first, and when the text is one line
+    already. A pair, a flag or a method value that is not valid after the
+    fields still masks the tail, as does a cookie value on the same line
+    that is not masked yet, and a pair before the fields is masked."""
+    fields = "status=401; method=GET"
+    key = "X-Api-Key: [REDACTED]"
+    bearer = "Authorization: Bearer [REDACTED]"
+    kept = (
+        ("secure_lf", "\n", "Set-Cookie", key, "Secure", fields),
+        ("secure_crlf", "\r\n", "Set-Cookie", key, "Secure", fields),
+        (
+            "httponly_secure",
+            "\n",
+            "Set-Cookie",
+            key,
+            "HttpOnly; Secure",
+            fields,
+        ),
+        ("path_secure", "\n", "Set-Cookie", key, "Path=/; Secure", fields),
+        ("request_cookie", "\n", "Cookie", key, "Secure", fields),
+        ("bearer", "\n", "Set-Cookie", bearer, "Secure", fields),
+        (
+            "code_field",
+            "\n",
+            "Set-Cookie",
+            key,
+            "Secure",
+            "status=401; code=403; method=GET",
+        ),
+        (
+            "method_first",
+            "\n",
+            "Set-Cookie",
+            key,
+            "Secure",
+            "method=post; status=503",
+        ),
+    )
+    leaked = ("SecA111", "SecS444", "SecT555", "SecM666")
+    cases = []
+    for label, brk, name, hdr, attrs, line in kept:
+      red = f"{name}: sid=[REDACTED]; {hdr}; {attrs}"
+      cases.append((
+          label,
+          f"{name}: sid=SecA111; {hdr}; {attrs}{brk}{line}",
+          red + brk + line,
+          red + " " + line,
+          leaked,
+      ))
+    raw = "Set-Cookie: sid=SecA111; " + key
+    cut = "Set-Cookie: sid=[REDACTED]; " + key
+    for label, flags in (
+        ("one_line", "Secure"),
+        ("one_line_httponly_secure", "HttpOnly; Secure"),
+    ):
+      text = f"{cut}; {flags} {fields}"
+      cases.append((label, text, text, text, leaked))
+    for label, text in (
+        ("session_pair", f"{raw}; Secure\n{fields}; session=SecS444"),
+        ("bad_method", f"{raw}; Secure\nstatus=401; method=SecM666"),
+        ("cookie_pair", f"{raw}; Secure\nstatus=401; sid=SecT555"),
+        ("flag", f"{raw}; Secure\n{fields}; Secure"),
+        ("one_line_session_pair", f"{cut}; Secure {fields}; session=SecS444"),
+        ("one_line_bad_method", f"{cut}; Secure status=401; method=SecM666"),
+        ("one_line_raw_cookie_value", f"{raw}; Secure {fields}"),
+    ):
+      cases.append((label, text, cut, cut, leaked))
+    cases.append((
+        "pair_before_fields",
+        f"{raw}; theme=SecT555\n{fields}",
+        f"{cut}\n{fields}",
+        f"{cut} {fields}",
+        leaked,
+    ))
+    self._assert_wrapped_cookie_error_surface_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(tuple(cases))
+
+  def test_repeated_escaped_quote_cookie_headers_scale_linearly(
+      self,
+  ) -> None:
+    """Locks the work on one long line, such as a field of a JSON log
+    record, that repeats cookie headers whose values have escaped quotes
+    around them and that a masked inline header cuts (`Cookie: sid=...;
+    X-Api-Key: [REDACTED]; Secure`). A value does not read the rest of the
+    line again to find where its header value ends, so the calls that
+    `redact_text` and `redact_diagnostic` make grow linearly with the line
+    (see `_assert_calls_scale_linearly`), also in `Set-Cookie` headers,
+    after a masked `Authorization: Bearer` header, before a secret header
+    at the end of the line, and in text that is not JSON. Every value is
+    masked, and the masked headers and the flags stay readable."""
+    key = "X-Api-Key: [REDACTED]; Secure "
+    bearer = "Authorization: Bearer [REDACTED]; HttpOnly "
+    shapes = (
+        ("json_api_key", "Cookie", "demo", key, "", ""),
+        ("json_set_cookie", "Set-Cookie", "SecA111", key, "", ""),
+        ("json_bearer", "Cookie", "SecA111", bearer, "", ""),
+        (
+            "json_api_key_then_secret",
+            "Cookie",
+            "demo",
+            key,
+            "X-Api-Key: SecZ999",
+            "X-Api-Key: [REDACTED]",
+        ),
+    )
+    for label, name, value, hdr, tail, red_tail in shapes:
+      unit = f'{name}: sid=\\"{value}\\"; {hdr}'
+      red_unit = f"{name}: sid=[REDACTED]; {hdr}"
+      outs = self._assert_calls_scale_linearly(
+          label, _unit_run('{"log": "', unit, tail + '"}')
+      )
+      for (entry, n), out in outs.items():
+        with self.subTest(scaling=label, entry=entry, n=n):
+          self.assertEqual(out, '{"log": "' + red_unit * n + red_tail + '"}')
+    label = "escaped_quotes_without_json"
+    unit = 'Cookie: sid=\\"SecA111\\"; ' + key
+    red_unit = "Cookie: sid=[REDACTED]; " + key
+    outs = self._assert_calls_scale_linearly(label, _unit_run("", unit))
+    for (entry, n), out in outs.items():
+      with self.subTest(scaling=label, entry=entry, n=n):
+        expect = red_unit * n
+        if entry == "redact_diagnostic":
+          expect = expect.rstrip()
+        self.assertEqual(out, expect)
+
+  def test_cookie_flag_line_before_compact_http_status_line_in_row(
+      self,
+  ) -> None:
+    """Locks a compact HTTP transcript with no blank line before the status
+    line: a cookie header line that ends with `;`, a line with one flag or
+    attribute (`HttpOnly`, `Secure`, `Path=/`), and then an HTTP status
+    line (`HTTP/1.1 401 Unauthorized`, `HTTP/2 403 Forbidden`, `401
+    Unauthorized`). On the row entry points the flag line and the status
+    line stay readable, as before an HTTP request line, with LF or CRLF
+    line breaks, in a `Cookie` header, after a request line, and before
+    another cookie header, whose value is masked, as is a secret on the
+    status line. A pair, a single word (also an HTTP method), words that
+    do not start an HTTP line, or an indented line after the flag line
+    still go into the masked cookie value."""
+    status = "HTTP/1.1 401 Unauthorized"
+    leaked = ("SecA111", "SecB888", "SecQ777", "SecS444")
+    kept = (
+        ("httponly_lf", "Set-Cookie", "\n", "HttpOnly", status),
+        ("httponly_crlf", "Set-Cookie", "\r\n", "HttpOnly", status),
+        ("secure_http2", "Set-Cookie", "\n", "Secure", "HTTP/2 403 Forbidden"),
+        ("path_status_code", "Set-Cookie", "\n", "Path=/", "401 Unauthorized"),
+        ("request_cookie", "Cookie", "\n", "HttpOnly", status),
+        ("flag_trailing_space", "Set-Cookie", "\n", "HttpOnly ", status),
+    )
+    cases = []
+    for label, name, brk, flag, line in kept:
+      cases.append((
+          label,
+          f"{name}: sid=SecA111;{brk}{flag}{brk}{line}",
+          f"{name}: sid=[REDACTED];{brk}{flag}{brk}{line}",
+          leaked,
+      ))
+    raw = "Set-Cookie: sid=SecA111;\nHttpOnly\n"
+    red = "Set-Cookie: sid=[REDACTED];\nHttpOnly\n"
+    cases += [
+        (
+            "after_request_line",
+            f"GET /api HTTP/1.1\nCookie: sid=SecA111;\nHttpOnly\n{status}"
+            "\nWWW-Authenticate: Bearer",
+            f"GET /api HTTP/1.1\nCookie: sid=[REDACTED];\nHttpOnly\n{status}"
+            "\nWWW-Authenticate: Bearer",
+            leaked,
+        ),
+        (
+            "before_set_cookie",
+            f"{raw}{status}\nSet-Cookie: b=SecB888",
+            f"{red}{status}\nSet-Cookie: b=[REDACTED]",
+            leaked,
+        ),
+        (
+            "status_line_token",
+            f"{raw}{status} token=SecQ777",
+            f"{red}{status} token=[REDACTED]",
+            leaked,
+        ),
+    ]
+    for label, line in (
+        ("pair_line", "session=SecS444"),
+        ("single_word", "HTTP/1.1"),
+        ("single_method_word", "POST"),
+        ("plain_words", "SecS444 tail"),
+        ("indented_status", "  " + status),
+    ):
+      cases.append((
+          label,
+          raw + line,
+          "Set-Cookie: sid=[REDACTED];\n[REDACTED]",
+          leaked,
+      ))
+    self._assert_row_text_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(
+        tuple((label, text, rt, "", sec) for label, text, rt, sec in cases)
+    )
+
+  def test_bare_first_attribute_of_cookie_list_resumed_after_status_line(
+      self,
+  ) -> None:
+    """Locks a wrapped list of cookie attributes and pairs that goes on
+    after a status line, below a cookie value that an inline sensitive
+    header cuts (`Set-Cookie: sid=...; X-Api-Key: [REDACTED]`, a line
+    `status=403`, then `Path=/; theme=...`). The first attribute of the
+    list (`Path=/`, `HttpOnly; Secure`, `SameSite=Lax`,
+    `Domain=example.com`, `Max-Age=3600`, `Path=/billing/123456` in
+    `Set-Cookie`) stays readable with or without a `;` before it, and the
+    pairs after it are masked, on the row entry points with LF or CRLF
+    line breaks, in a `Cookie` header, after an empty or raw `X-Api-Key`
+    value, and after a masked `Authorization: Bearer` header. A `Path`
+    value that is not a path is masked in both forms."""
+    heads = (
+        (
+            "set_cookie",
+            "Set-Cookie: sid=SecA111; X-Api-Key: [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+        ),
+        (
+            "request_cookie",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+        ),
+        (
+            "empty_header",
+            "Set-Cookie: sid=SecA111; X-Api-Key:",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key:",
+        ),
+        (
+            "raw_header",
+            "Set-Cookie: sid=SecA111; X-Api-Key: SecK333",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+        ),
+        (
+            "bearer",
+            "Set-Cookie: sid=SecA111; Authorization: Bearer [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; Authorization: Bearer [REDACTED]",
+        ),
+    )
+    lists = (
+        ("path", "Path=/; theme=SecT555", "Path=/; theme=[REDACTED]"),
+        (
+            "flags",
+            "HttpOnly; Secure; theme=SecT555",
+            "HttpOnly; Secure; theme=[REDACTED]",
+        ),
+        (
+            "samesite",
+            "SameSite=Lax; theme=SecT555",
+            "SameSite=Lax; theme=[REDACTED]",
+        ),
+        (
+            "domain",
+            "Domain=example.com; session=SecS444",
+            "Domain=example.com; session=[REDACTED]",
+        ),
+        (
+            "max_age",
+            "Max-Age=3600; theme=SecT555",
+            "Max-Age=3600; theme=[REDACTED]",
+        ),
+        (
+            "secret_path",
+            "Path=SecP999; theme=SecT555",
+            "Path=[REDACTED]; theme=[REDACTED]",
+        ),
+    )
+    billing = (
+        "billing_path",
+        "Path=/billing/123456; theme=SecT555",
+        "Path=/billing/123456; theme=[REDACTED]",
+    )
+    combos = [("lf", "\n", head, lst) for head in heads for lst in lists]
+    combos += [("crlf", "\r\n", heads[0], lst) for lst in lists]
+    combos.append(("lf", "\n", heads[0], billing))
+    leaked = ("SecA111", "SecK333", "SecP999", "SecS444", "SecT555")
+    cases = []
+    for brk_name, brk, head, lst in combos:
+      head_name, raw_head, red_head = head
+      list_name, raw_list, red_list = lst
+      for lead_name, lead in (("bare", ""), ("semicolon", "; ")):
+        cases.append((
+            f"{head_name}_{list_name}_{brk_name}_{lead_name}",
+            f"{raw_head}{brk}status=403{brk}{lead}{raw_list}",
+            f"{red_head}{brk}status=403{brk}{lead}{red_list}",
+            leaked,
+        ))
+    self._assert_row_text_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(
+        tuple((label, text, rt, "", sec) for label, text, rt, sec in cases)
+    )
+
 
 if __name__ == "__main__":
   unittest.main()
