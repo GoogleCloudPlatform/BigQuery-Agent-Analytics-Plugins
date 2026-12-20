@@ -411,6 +411,8 @@ _REDACTED_VALUE_RE = re.compile(
     r"(?:\[REDACTED(?::[^\]\r\n]{0,64})?\])+"
 )
 _LINE_BREAK_RE = re.compile(r"[\r\n]")
+# A line break or a line or paragraph separator (U+2028, U+2029).
+_LINE_BREAK_OR_SEP_RE = re.compile(r"[\r\n\u2028\u2029]")
 _COOKIE_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _QUOTE_SCAN_RE = re.compile(r"[\"'`\\\r\n]")
 _INLINE_CURL_HEADER_FLAG_HEAD_RE = re.compile(r"(?:-H|(?i:--header))")
@@ -2022,21 +2024,38 @@ def _inline_value_is_redacted(text: str, name_end: int, stop: int) -> bool:
   return _REDACTED_VALUE_RE.fullmatch(text, v_s, v_e) is not None
 
 
-def _uni_sep_in_line_pair(text: str, at: int, stop: int, limit: int) -> bool:
+def _uni_sep_in_line_pair(
+    text: str, at: int, stop: int, limit: int, *, set_cookie: bool
+) -> bool:
   """Returns True when a line or paragraph separator (U+2028, U+2029) is in
   text[at:stop] or in the line after a line break at `stop`, which is read
-  up to `limit`."""
-  end = stop
+  up to `limit`. That line does not count when it starts, after horizontal
+  whitespace, with `;` or `,` or with a cookie flag or attribute that goes
+  on with a cookie list (`  ; theme=...`, or `  Domain=example.com`, then
+  U+2028 and `; session=...`; see `_starts_cookie_list_segment`, which
+  gets `set_cookie`)."""
+  if (
+      text.find("\u2028", at, stop) != -1
+      or text.find("\u2029", at, stop) != -1
+  ):
+    return True
   if text.startswith("\r\n", stop, limit):
-    end = stop + 2
+    nx = stop + 2
   elif stop < limit and text[stop] in "\r\n":
-    end = stop + 1
-  if end > stop:
-    m = _LINE_BREAK_RE.search(text, end, limit)
-    end = limit if m is None else m.start()
+    nx = stop + 1
+  else:
+    return False
+  m = _LINE_BREAK_RE.search(text, nx, limit)
+  end = limit if m is None else m.start()
+  while nx < end and _is_horiz_ws(text[nx]):
+    nx += 1
+  if text.startswith((";", ","), nx, end) or _starts_cookie_list_segment(
+      text, nx, end, set_cookie=set_cookie
+  ):
+    return False
   return (
-      text.find("\u2028", at, end) != -1
-      or text.find("\u2029", at, end) != -1
+      text.find("\u2028", nx, end) != -1
+      or text.find("\u2029", nx, end) != -1
   )
 
 
@@ -2087,11 +2106,20 @@ def _inline_cookie_cut_can_wait(
   that is folded (indented more than `base_indent`) or starts with a
   diagnostic stop field (`status=403`; see `_match_diag_kv_prefix`), and a
   line led by horizontal whitespace follows it (`  ; theme=...` in an
-  indented log; see `_has_following_obs_fold`): no stop line ends that
-  header's value there (see `_is_safe_wrapped_diag_stop_line`), so the
-  value would take in the next line, and the line after it, which may go
-  on with the cookie list, could be left to neither value. Neither line
-  may hold a line or paragraph separator (U+2028, U+2029; see
+  indented log; see `_has_following_obs_fold`), or when that line starts
+  with a stop field but is not a safe stop line on its own
+  (`error=forbidden`): no stop line ends that header's value there (see
+  `_is_safe_wrapped_diag_stop_line`), so the value would take in the next
+  line, and a line after it, which may go on with the cookie list, could
+  be left to neither value. It does not wait so when lines that go on with
+  the cookie list after such lines end in a sensitive header name that a
+  stop line follows (`, b=2, X-Api-Key: k`, then `status=500`; see
+  `_list_header_line_before_stop_line`): the cookie value would mask that
+  header as an item of its list and leave that stop line, which the value
+  of the header read on its own may take in, to neither value. Neither the
+  next line nor the line after it,
+  unless that one goes on with the cookie list (`  ; theme=...`), may hold
+  a line or paragraph separator (U+2028, U+2029; see
   `_uni_sep_in_line_pair`) then, as a scan of the cookie value may end at
   such a line on a first pass and take it in on a second.
   Without an enclosing quote, a line or paragraph
@@ -2125,6 +2153,11 @@ def _inline_cookie_cut_can_wait(
     while nx < limit and _is_horiz_ws(text[nx]):
       nx += 1
     nx_stop = min(_line_stop(text, nx), limit)
+    stop_key = (
+        nx < nx_stop
+        and _match_diag_kv_prefix(text, nx, nx_stop, closer)
+        in _DIAG_STOP_KEYS
+    )
     if (
         not text.startswith((";", ","), nx, limit)
         and not _starts_cookie_list_segment(
@@ -2139,12 +2172,23 @@ def _inline_cookie_cut_can_wait(
         and not (
             nx < nx_stop
             and (
-                nx - ln > base_indent
-                or _match_diag_kv_prefix(text, nx, nx_stop, closer)
-                in _DIAG_STOP_KEYS
+                (
+                    (nx - ln > base_indent or stop_key)
+                    and _has_following_obs_fold(text, nx_stop)
+                )
+                or (
+                    stop_key
+                    and not _is_safe_wrapped_diag_stop_line(
+                        text, nx, limit, closer, allow_quoted_msg=True
+                    )
+                    and not _list_header_line_before_stop_line(
+                        text, nx_stop, limit, base_indent, set_cookie=set_cookie
+                    )
+                )
             )
-            and _has_following_obs_fold(text, nx_stop)
-            and not _uni_sep_in_line_pair(text, nx, nx_stop, limit)
+            and not _uni_sep_in_line_pair(
+                text, nx, nx_stop, limit, set_cookie=set_cookie
+            )
         )
     ):
       return False
@@ -8752,6 +8796,346 @@ def _cut_cookie_list_run_end(
   return clip_end, clip_at
 
 
+# Most safe stop lines read before the lines that go on with a cut cookie
+# list (see `_stop_lines_then_cut_list_run`).
+_MAX_STOP_LINES_BEFORE_CUT_LIST = 8
+
+
+def _stop_lines_then_cut_list_run(
+    text: str,
+    line_end: int,
+    limit: int,
+    base_indent: int,
+    closer: str,
+    *,
+    cookie: bool,
+    set_cookie: bool,
+    earlier_starts: Sequence[int],
+    earlier_ends: Sequence[int],
+    secret_tokens: Sequence[str],
+    secrets_truncated: bool,
+) -> tuple[int, int, int]:
+  """Returns where the last of the lines after the line break at
+  `line_end` that each start with a diagnostic stop field and are safe
+  stop lines ends (`status=401`; see `_is_safe_wrapped_diag_stop_line`,
+  which gets `closer` and the rest and here lets a line led by horizontal
+  whitespace follow), when the lines after them go on with the list of a
+  cookie value that a cut ended (`  ; otp=...`), and where those lines
+  end and a sensitive header name that ends them starts (see
+  `_cut_cookie_list_run_end`, which gets `base_indent`, `cookie` and
+  `set_cookie`). Returns (-1, -1, -1) when no such lines come after the
+  first `_MAX_STOP_LINES_BEFORE_CUT_LIST` stop lines or fewer, or when one
+  of them holds a line or paragraph separator (U+2028, U+2029). So it does
+  when the first of the lines that go on with the list does not start with
+  `;` or `,` after horizontal whitespace (`  HttpOnly; theme=...`), or when
+  they mask a sensitive header as an item of the list (see
+  `_cut_list_run_masks_header`): the header's value would then take in
+  those lines and the lines after them. Lines are read before `limit`.
+  Runs in O(length of the lines read) time."""
+  p = line_end
+  for _ in range(_MAX_STOP_LINES_BEFORE_CUT_LIST):
+    if text.startswith("\r\n", p, limit):
+      q = p + 2
+    elif p < limit and text[p] in "\r\n":
+      q = p + 1
+    else:
+      break
+    while q < limit and _is_horiz_ws(text[q]):
+      q += 1
+    e = min(_line_stop(text, q), limit)
+    if (
+        text.find("\u2028", q, e) != -1
+        or text.find("\u2029", q, e) != -1
+        or _match_diag_kv_prefix(text, q, e, closer) not in _DIAG_STOP_KEYS
+        or not _is_safe_wrapped_diag_stop_line(
+            text,
+            q,
+            limit,
+            closer,
+            allow_quoted_msg=True,
+            earlier_starts=earlier_starts,
+            earlier_ends=earlier_ends,
+            secret_tokens=secret_tokens,
+            secrets_truncated=secrets_truncated,
+            fold_ok=True,
+        )
+    ):
+      break
+    run_end, hdr_at = _cut_cookie_list_run_end(
+        text, e, limit, base_indent, cookie=cookie, set_cookie=set_cookie
+    )
+    if run_end != -1:
+      q = e + (2 if text.startswith("\r\n", e, limit) else 1)
+      while q < run_end and _is_horiz_ws(text[q]):
+        q += 1
+      if q >= run_end or text[q] not in ";,":
+        break
+      if _cut_list_run_masks_header(text, q, run_end):
+        break
+      return e, run_end, hdr_at
+    p = e
+  return -1, -1, -1
+
+
+def _line_after_break_folds_in(
+    text: str, brk: int, end: int, base_indent: int
+) -> bool:
+  """True when the line after the line break at `brk`, read before `end`,
+  is led by horizontal whitespace but no more of it than `base_indent`, the
+  indent of a header's line: a wrapped value of that header does not take
+  in such a line, while a check of a stop line before it reads it as a
+  folded line (see `_is_safe_wrapped_diag_stop_line`). Runs in O(length of
+  the whitespace) time."""
+  q = brk + (2 if text.startswith("\r\n", brk, end) else 1)
+  k = q
+  while k < end and _is_horiz_ws(text[k]):
+    k += 1
+  return q < k and k - q <= base_indent
+
+
+def _cut_list_run_masks_header(text: str, at: int, end: int) -> bool:
+  """True when a sensitive header name (`X-Api-Key:`) starts in
+  `text[at:end]`, lines that go on with the list of a cookie value that a
+  cut ended (see `_cut_cookie_list_run_end`), at `at`, at the start of a
+  line or after a `;`, `,` or horizontal whitespace: those lines mask that
+  header as an item of the list, so a value of it that wraps onto the
+  lines after them is not masked with it. Runs in O(end - at) time."""
+  hm = _INLINE_SENSITIVE_HDR_RE.search(text, at, end)
+  while hm is not None:
+    k = hm.start()
+    if k == at or text[k - 1] in ";,\r\n" or _is_horiz_ws(text[k - 1]):
+      return True
+    hm = _INLINE_SENSITIVE_HDR_RE.search(text, hm.end(), end)
+  return False
+
+
+def _cut_list_run_holds_pair(text: str, at: int, end: int) -> bool:
+  """True when a line in `text[at:end]`, lines that go on with the list of
+  a cookie value that a cut ended (see `_cut_cookie_list_run_end`), holds
+  more than cookie flags and attributes (see `_is_cookie_flag_or_attr_run`;
+  `; theme=...`, not `; Secure`). Runs in O(end - at) time."""
+  p = at
+  while p < end:
+    e = p
+    while e < end and text[e] not in "\r\n":
+      e += 1
+    if not _is_cookie_flag_or_attr_run(text, p, e):
+      return True
+    p = e
+    while p < end and text[p] in "\r\n":
+      p += 1
+  return False
+
+
+_LINE_SEP_RE = re.compile("[\u2028\u2029]")
+_DELIM_OR_LINE_SEP_RE = re.compile("[;,\u2028\u2029]")
+
+
+def _stop_line_after(text: str, at: int) -> bool:
+  """True when the line after the line that holds `at` starts, after
+  horizontal whitespace, with a diagnostic stop field that has no spaces
+  around its `=` (`status=500`, while a cookie list may go on over
+  `status = 500`). Runs in O(length of the two lines) time."""
+  e = _line_stop(text, at)
+  if e >= len(text):
+    return False
+  s = e + (2 if text.startswith("\r\n", e) else 1)
+  while s < len(text) and _is_horiz_ws(text[s]):
+    s += 1
+  e = _line_stop(text, s)
+  return s < e and _match_diag_kv_prefix(text, s, e) in _DIAG_STOP_KEYS
+
+
+def _list_header_line_before_stop_line(
+    text: str,
+    line_end: int,
+    limit: int,
+    base_indent: int,
+    *,
+    set_cookie: bool,
+) -> bool:
+  """True when, after the line break at `line_end` and any lines after it
+  that start with a diagnostic stop field (`msg=denied`), up to
+  `_MAX_STOP_LINES_BEFORE_CUT_LIST` of them, lines go on with a cookie list
+  (see `_cut_cookie_list_run_end`, which gets `base_indent` and
+  `set_cookie`), the last of them holds a sensitive header name (`, b=2,
+  X-Api-Key: k`), and the line after it starts with a diagnostic stop
+  field (see `_stop_line_after`). A cookie value that took in those lines
+  would mask that header as an item of its list and end before that stop
+  line, while the value of the header read on its own may take in the stop
+  line and lines after it (`status=500`, U+2028 and `session=...`, which
+  `redact_diagnostic` reads as two lines). Lines are read before `limit`.
+  Runs in O(length of the lines read) time."""
+  p = line_end
+  for _ in range(_MAX_STOP_LINES_BEFORE_CUT_LIST):
+    if text.startswith("\r\n", p, limit):
+      q = p + 2
+    elif p < limit and text[p] in "\r\n":
+      q = p + 1
+    else:
+      return False
+    while q < limit and _is_horiz_ws(text[q]):
+      q += 1
+    e = min(_line_stop(text, q), limit)
+    if q >= e or _match_diag_kv_prefix(text, q, e) not in _DIAG_STOP_KEYS:
+      break
+    p = e
+  else:
+    return False
+  run_end, hdr_at = _cut_cookie_list_run_end(
+      text, p, limit, base_indent, cookie=not set_cookie, set_cookie=set_cookie
+  )
+  if run_end == -1:
+    return False
+  last = hdr_at if hdr_at != -1 else run_end
+  if hdr_at == -1:
+    ls = last
+    while ls > p and text[ls - 1] not in "\r\n":
+      ls -= 1
+    if not _cut_list_run_masks_header(text, ls, run_end):
+      return False
+  return _stop_line_after(text, last)
+
+
+# Most lines read after the line that follows the stop line after a header
+# at the end of a cut cookie list (see `_list_tail_header_before_stop_line`).
+_MAX_TAIL_TEXT_LINES = 8
+
+
+def _no_list_line_before_blank(text: str, line_end: int) -> bool:
+  """True when none of the lines after the line break at `line_end`, up to
+  a blank line or the end of the text, starts with `;` or `,` after
+  horizontal whitespace (`  ; z=1`), and a blank line or the end of the
+  text comes after `_MAX_TAIL_TEXT_LINES` such lines or fewer. The value
+  of a sensitive header that took in the lines before `line_end` stops
+  before such a line, which a second pass then reads as going on with a
+  cookie list. Runs in O(length of the lines read) time."""
+  p = line_end
+  for _ in range(_MAX_TAIL_TEXT_LINES + 1):
+    if p >= len(text):
+      return True
+    q = p + (2 if text.startswith("\r\n", p) else 1)
+    while q < len(text) and _is_horiz_ws(text[q]):
+      q += 1
+    e = _line_stop(text, q)
+    if q >= e:
+      return True
+    if text[q] in ";,":
+      return False
+    p = e
+  return False
+
+
+def _list_tail_header_before_stop_line(text: str, at: int, end: int) -> int:
+  """Returns where a sensitive header name other than `Cookie:` or
+  `Set-Cookie:` (`Authorization:`) starts in `text[at:end]` after its last
+  line break, at the start of a line or after a `;`, `,` or horizontal
+  whitespace, when only horizontal whitespace follows `end` on its line,
+  the next line starts, after horizontal whitespace, with a diagnostic stop
+  field and holds a line or paragraph separator (U+2028, U+2029; `code=7`,
+  a separator and `; session=...`), and the line after that holds text
+  (`  plain text`). Neither of those two lines may hold a sensitive header
+  name. When the line after the stop line holds cookie flags or attributes
+  alone (`  HttpOnly`, `  SameSite=Lax`), they must be safe ones that only
+  `;` parts (see `_is_safe_cookie_attr_only_line`; not `  HttpOnly
+  Secure`), and only whitespace and line breaks may follow that line.
+  Otherwise no line after it up to a blank line may start with `;` or `,`
+  after horizontal whitespace (see `_no_list_line_before_blank`), and when
+  it holds `=` (`  status=200`), it must hold no `;`, `,` or separator and
+  the stop line must hold `=` after its first separator. Returns -1
+  otherwise. `text[at:end]` is the rest,
+  after an inline header, of the wrapped lines of a cookie value that the
+  inline header cut (see `_collect_sensitive_header_spans`): a cookie list
+  read there masks such a header as one of its items and stops before that
+  stop line, while the value of the header read on its own may take in the
+  stop line, as it does with no cookie header before it. The limits on the
+  line after the stop line keep to shapes where that value takes in the
+  stop line and a second pass gives the same text. Runs in O(end - at)
+  time, plus the length of the lines read after `end`'s line and of the
+  whitespace after them."""
+  brk = max(text.rfind("\n", at, end), text.rfind("\r", at, end))
+  if brk == -1:
+    return -1
+  k = end
+  while k < len(text) and _is_horiz_ws(text[k]):
+    k += 1
+  if k >= len(text) or text[k] not in "\r\n":
+    return -1
+  s = k + (2 if text.startswith("\r\n", k) else 1)
+  while s < len(text) and _is_horiz_ws(text[s]):
+    s += 1
+  e = _line_stop(text, s)
+  if s >= e:
+    return -1
+  if _match_diag_kv_prefix(text, s, e) not in _DIAG_STOP_KEYS:
+    sm = _SPACED_DIAG_KEY_RE.match(text, s, e)
+    if sm is None or sm.group(1).lower() not in _DIAG_STOP_KEYS:
+      return -1
+  sep = _LINE_SEP_RE.search(text, s, e)
+  if sep is None or _INLINE_SENSITIVE_HDR_RE.search(text, s, e) is not None:
+    return -1
+  pair_after = text.find("=", sep.end(), e) != -1
+  k = e + (2 if text.startswith("\r\n", e) else 1)
+  while k < len(text) and _is_horiz_ws(text[k]):
+    k += 1
+  e = _line_stop(text, k)
+  if k >= e or _INLINE_SENSITIVE_HDR_RE.search(text, k, e) is not None:
+    return -1
+  if _is_cookie_flag_or_attr_run(text, k, e):
+    if not _is_safe_cookie_attr_only_line(text, k, e, set_cookie=False):
+      return -1
+    p = k
+    while p < e:
+      q = text.find(";", p, e)
+      if q == -1:
+        q = e
+      if _ws_parted_cookie_attr_run_kind(text, p, q, set_cookie=False):
+        return -1
+      p = q + 1
+    k = e
+    while k < len(text) and (text[k] in "\r\n" or _is_horiz_ws(text[k])):
+      k += 1
+    if k < len(text):
+      return -1
+  else:
+    if text.find("=", k, e) != -1 and (
+        not pair_after or _DELIM_OR_LINE_SEP_RE.search(text, k, e)
+    ):
+      return -1
+    if not _no_list_line_before_blank(text, e):
+      return -1
+  hm = _INLINE_SENSITIVE_HDR_RE.search(text, brk + 1, end)
+  while hm is not None:
+    h = hm.start()
+    if (
+        text[h - 1] in ";,\r\n" or _is_horiz_ws(text[h - 1])
+    ) and hm.group(0)[:-1].strip().lower() not in ("cookie", "set-cookie"):
+      return h
+    hm = _INLINE_SENSITIVE_HDR_RE.search(text, hm.end(), end)
+  return -1
+
+
+def _spans_cover_line_breaks(
+    text: str,
+    start: int,
+    end: int,
+    spans: Sequence[tuple[int, int, str, int, int]],
+    first: int,
+) -> bool:
+  """True when each line break and line or paragraph separator (U+2028,
+  U+2029) in `text[start:end]` lies inside one of the spans of `spans` from
+  index `first` on, which are in order of position, so that their masks
+  replace it. Runs in O(end - start + len(spans) - first) time."""
+  k = first
+  for m in _LINE_BREAK_OR_SEP_RE.finditer(text, start, end):
+    p = m.start()
+    while k < len(spans) and spans[k][1] <= p:
+      k += 1
+    if k >= len(spans) or spans[k][0] > p:
+      return False
+  return True
+
+
 def _line_is_delim_led(text: str, pos: int) -> bool:
   """True when the line that holds `pos` starts with `;` or `,` after any
   horizontal whitespace. Runs in O(length of that line) time."""
@@ -11054,12 +11438,15 @@ def _is_safe_wrapped_diag_stop_line(
     secrets_truncated: bool = False,
     cookie_semicolon_strict: bool = False,
     request_cookie: bool = False,
+    fold_ok: bool = False,
 ) -> bool:
   """Validates an entire wrapped diagnostic-stop line and rejects obs-fold continuations.
 
   With `request_cookie=True` (a wrapped request `Cookie` header), any field
   that is a canonical cookie attribute must also pass the request attribute
   bounds, so `status=200 Path=/billing/123456` is not a safe stop line.
+  With `fold_ok`, a line led by horizontal whitespace may follow, as the
+  caller reads that line itself.
   """
   diag_ln_end = _hard_line_stop_bounded(text, content_start, next_nul)
   if (
@@ -11119,9 +11506,13 @@ def _is_safe_wrapped_diag_stop_line(
   # continuation, unless it holds only cookie flags (`  ; Secure`), which no
   # secret can be part of, and the stop line is not on a line led by `;` or
   # `,` (a second pass reads such a line on as part of the value before it).
-  if _has_following_obs_fold(text, diag_ln_end) and (
-      not _fold_line_holds_only_cookie_flags(text, diag_ln_end)
-      or _line_is_delim_led(text, content_start)
+  if (
+      not fold_ok
+      and _has_following_obs_fold(text, diag_ln_end)
+      and (
+          not _fold_line_holds_only_cookie_flags(text, diag_ln_end)
+          or _line_is_delim_led(text, content_start)
+      )
   ):
     return False
   return True
@@ -12995,7 +13386,9 @@ def _collect_sensitive_header_spans(
   # When a line separator follows that inline header, `pend_line_end` is
   # the end of its line before trailing whitespace, else -1. `pend_marker`
   # tells whether that header's value is only a redaction marker (see
-  # `_inline_value_is_redacted`).
+  # `_inline_value_is_redacted`). The indent of the cookie header's line
+  # and the bound of the lines read after it are `pend_base_indent` and
+  # `pend_limit`.
   pend_h = -1
   pend_ec = -1
   pend_snap: tuple = ()
@@ -13006,6 +13399,8 @@ def _collect_sensitive_header_spans(
   pend_set_cookie = False
   pend_line_end = -1
   pend_marker = False
+  pend_base_indent = 0
+  pend_limit = 0
   # Start of a sensitive header line that ended a forced
   # `redact_diagnostic` cookie span (see the wrapped loop below).
   rd_sib_force_at = -1
@@ -13029,6 +13424,11 @@ def _collect_sensitive_header_spans(
   ck_inline_cut_cookie = False
   ck_inline_cut_set_cookie = False
   ck_inline_cut_folded = False
+  # Start of a sensitive header name that ends the lines that go on with a
+  # cookie list after a value at a cut (see the loop top), or -1. The value
+  # of a header there takes in a stop line with a line or paragraph
+  # separator (see the stop lines of the wrapped loop below).
+  list_cut_at = -1
   # Start of such a header name where the value of a header before it
   # handed the cut on after a separator ended that value (see where the
   # walk over line separators below ends), or -1. A header there takes in
@@ -13093,25 +13493,98 @@ def _collect_sensitive_header_spans(
       # the wrapped lines after all: drop the spans from the cut on and
       # redact the value to `pend_ec`, as without the inline header. After
       # a line separator, only a value that runs to the end of its line
-      # ends first; one that a separator ends keeps the cut.
-      if pos < pend_ec and not (pend_h < pos < pend_line_end):
-        del spans[pend_len:]
-        earlier_cursor[0] = pend_cursor
-        ctx.restore(pend_snap)
-        pos = pend_ec
-        ctx.advance_past_value(pos)
-        _append_cookie_value_spans(
+      # ends first; one that a separator ends keeps the cut. On the row
+      # path, a value that ends at a line end where lines that go on with
+      # the cookie list come next (`  status=401`, then `; theme=...`),
+      # when no stop line before them ended it (see `cut_run_at`), ends
+      # first too, and the cookie value runs on to the end of those lines
+      # (see `_cut_cookie_list_run_end`), as it does on a second pass,
+      # which reads that value as the redaction marker this pass leaves.
+      # The value keeps the cut when those lines hold cookie flags alone
+      # (`; Secure`), which need no mask, or mask a sensitive header as an
+      # item of the list (see `_cut_list_run_masks_header`).
+      pend_end = pend_ec
+      if (
+          strict_row_wrap
+          and pend_ec <= pos
+          and pend_h < pos
+          and pend_line_end == -1
+          and cut_run_at == -1
+      ):
+        brk = pos
+        while brk < pend_limit and _is_horiz_ws(text[brk]):
+          brk += 1
+        list_end, list_hdr_at = _cut_cookie_list_run_end(
             text,
-            pend_start,
-            pend_ec,
-            pend_set_cookie,
-            pend_closer,
-            True,
-            intervals,
-            earlier_cursor,
-            spans,
-            ctx,
+            brk,
+            pend_limit,
+            pend_base_indent,
+            cookie=not pend_set_cookie,
+            set_cookie=pend_set_cookie,
         )
+        if (
+            list_end > pos
+            and _cut_list_run_holds_pair(text, brk, list_end)
+            and not _cut_list_run_masks_header(text, brk, list_end)
+        ):
+          pend_end = list_end
+          if list_hdr_at != -1:
+            # A sensitive header name ends those lines: it is read as at
+            # a cut of the cookie value, as after the lines below.
+            ck_inline_cut_at = list_cut_at = list_hdr_at
+            ck_inline_cut_cookie = not pend_set_cookie
+            ck_inline_cut_set_cookie = pend_set_cookie
+            ck_inline_cut_folded = True
+      if pos < pend_end and not (pend_h < pos < pend_line_end):
+        # On the row path, the cookie value ends before a sensitive header
+        # name on the last line that it keeps when a stop line with a line
+        # or paragraph separator comes next (see
+        # `_list_tail_header_before_stop_line`): that name starts a header
+        # of its own, whose value may take in the stop line. It does so only
+        # when the masks of the value replace each line break before that
+        # name (see `_spans_cover_line_breaks`), so that a second pass finds
+        # the header on the cookie header's line, at a cut of the cookie
+        # value, which is how it is read here.
+        tail_at = -1
+        val_end = pend_end
+        if strict_row_wrap and pend_h < pos and pend_end == pend_ec:
+          tail_at = _list_tail_header_before_stop_line(text, pos, pend_end)
+          if tail_at != -1:
+            val_end = tail_at
+            while text[val_end - 1] in ";," or _is_horiz_ws(text[val_end - 1]):
+              val_end -= 1
+        while True:
+          del spans[pend_len:]
+          earlier_cursor[0] = pend_cursor
+          ctx.restore(pend_snap)
+          ctx.advance_past_value(val_end)
+          _append_cookie_value_spans(
+              text,
+              pend_start,
+              val_end,
+              pend_set_cookie,
+              pend_closer,
+              True,
+              intervals,
+              earlier_cursor,
+              spans,
+              ctx,
+          )
+          if tail_at == -1 or _spans_cover_line_breaks(
+              text, pend_start, val_end, spans, pend_len
+          ):
+            break
+          tail_at, val_end = -1, pend_end
+        pos = val_end
+        if tail_at != -1:
+          fold_hdr_at, fold_base_indent = tail_at, pend_base_indent
+          ck_inline_cut_at = ck_cut_hdr_at = tail_at
+          ck_inline_cut_cookie = not pend_set_cookie
+          ck_inline_cut_set_cookie = pend_set_cookie
+          ck_inline_cut_folded = False
+          ck_cut_hdr_set_cookie = pend_set_cookie
+          ck_cut_hdr_wrapped = False
+          ck_cut_hdr_raw = len(spans) > pend_len
         pend_h = -1
         continue
       pend_h = -1
@@ -13183,6 +13656,10 @@ def _collect_sensitive_header_spans(
       after_ck_inline_cut = m.start() == ck_inline_cut_at
       ck_inline_cut_at = -1
     after_ck_fold_cut = after_ck_inline_cut and ck_inline_cut_folded
+    after_list_cut = False
+    if list_cut_at != -1 and m.start() >= list_cut_at:
+      after_list_cut = after_ck_inline_cut and m.start() == list_cut_at
+      list_cut_at = -1
     after_ck_chain_cut = False
     if ck_chain_cut_at != -1 and m.start() >= ck_chain_cut_at:
       after_ck_chain_cut = after_ck_inline_cut and (
@@ -18583,6 +19060,13 @@ def _collect_sensitive_header_spans(
                   and (after_ck_cut or after_ck_inline_cut)
                   and not closer
                   and (pend_h == -1 or (pend_marker and pend_ec <= line_start))
+                  and not (
+                      after_list_cut
+                      and _LINE_SEP_RE.search(
+                          text, content_start, cur_next_ln_end
+                      )
+                      is not None
+                  )
               ):
                 # The value of a header at a cookie cut ends at a stop line
                 # that the cookie list goes on after (`status=403`, then `;
@@ -18592,7 +19076,11 @@ def _collect_sensitive_header_spans(
                 # So does a value that is only a redaction marker after a cut
                 # that waited (see the deferred cut) when the scan without
                 # the cut ended before the stop line, as the loop top then
-                # keeps this value.
+                # keeps this value. A header that ends lines that go on with
+                # the cookie list after a value at a cut (see `list_cut_at`)
+                # takes in a stop line with a line or paragraph separator
+                # (U+2028, U+2029), which the check of a stop line does not
+                # read past, as such a header on a line of its own does.
                 stop_run_cookie = bool(
                     (after_ck_inline_cut and ck_inline_cut_cookie)
                     or (after_ck_cut and not ck_cut_hdr_set_cookie)
@@ -18609,10 +19097,63 @@ def _collect_sensitive_header_spans(
                     cookie=stop_run_cookie,
                     set_cookie=stop_run_set_cookie,
                 )
+                stop_run_brk = cur_next_ln_end
+                if (
+                    stop_run_end == -1
+                    and text.find("\u2028", content_start, cur_next_ln_end)
+                    == -1
+                    and text.find("\u2029", content_start, cur_next_ln_end)
+                    == -1
+                ):
+                  # More safe stop lines may come before the list goes on
+                  # (`status=401`, then `  ; otp=...`), and they stay, too,
+                  # unless this stop line holds a line or paragraph
+                  # separator (U+2028, U+2029), which the check of a stop
+                  # line does not read past.
+                  stop_run_brk, stop_run_end, stop_run_hdr = (
+                      _stop_lines_then_cut_list_run(
+                          text,
+                          cur_next_ln_end,
+                          next_nul,
+                          base_indent,
+                          closer,
+                          cookie=stop_run_cookie,
+                          set_cookie=stop_run_set_cookie,
+                          earlier_starts=earlier_starts,
+                          earlier_ends=earlier_ends,
+                          secret_tokens=_get_hdr_secret_tokens(),
+                          secrets_truncated=_get_hdr_secrets_truncated(),
+                      )
+                  )
+                  if (
+                      stop_run_end != -1
+                      and not _line_after_break_folds_in(
+                          text, stop_run_brk, stop_run_end, base_indent
+                      )
+                      and (
+                          _next_line_absorbs_on_row_pass2(
+                              cur_next_ln_end, end
+                          )
+                          or (
+                              cur_after_follow_cred
+                              and _has_following_eq_arrow_cont_from(
+                                  cur_next_ln_end, end
+                              )
+                          )
+                      )
+                  ):
+                    # The value goes on as without those lines when it
+                    # would not end at this stop line (see below) and the
+                    # list line is not led by horizontal whitespace, or is
+                    # indented deeper than the header's line: the value
+                    # may then take in that line and lines after it,
+                    # which ending it here would leave unmasked.
+                    stop_run_brk = cur_next_ln_end
+                    stop_run_end = stop_run_hdr = -1
                 if stop_run_end != -1:
-                  cut_run_at = cur_next_ln_end + (
+                  cut_run_at = stop_run_brk + (
                       2
-                      if text.startswith("\r\n", cur_next_ln_end, next_nul)
+                      if text.startswith("\r\n", stop_run_brk, next_nul)
                       else 1
                   )
                   while cut_run_at < stop_run_end and _is_horiz_ws(
@@ -22250,6 +22791,8 @@ def _collect_sensitive_header_spans(
         pend_set_cookie = header == "set-cookie"
         pend_line_end = sep_line_end
         pend_marker = _inline_value_is_redacted(text, hm_at.end(), hdr_stop)
+        pend_base_indent = base_indent
+        pend_limit = next_nul
       end = deferred_cut
       rejected_scheme_wrap = False
       ctx.restore(cut_snap)

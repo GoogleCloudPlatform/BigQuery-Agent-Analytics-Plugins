@@ -44367,5 +44367,932 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertNotIn(sec, api)
 
 
+  def test_cookie_list_after_inline_header_and_stop_line_runs(self) -> None:
+    """Locks a log where a cookie value that an inline header cuts
+    (`  Cookie: sid=...; X-Api-Key: [REDACTED]`) goes on with its list after
+    one or more lines that start with a stop field. The row entry points
+    mask each pair on a first pass and a second pass returns the same text
+    when a line or paragraph separator (U+2028, U+2029) comes inside the
+    list line after a stop line (`  ; theme=...`, then `; Secure`), in a
+    `Set-Cookie` or a request `Cookie` header, after a masked `X-Api-Key`
+    or `Authorization: Bearer` header, when the stop field line is not a
+    safe stop line on its own (`  error=forbidden`), with LF, CR or CRLF
+    line breaks, and when more stop lines, or the same stop line twice,
+    come before the list line, also after a raw header value and when the
+    list line starts with a comma. A short run of safe stop lines before a
+    list line indented no deeper than the header stays readable, also with
+    more text after the list, and so do the last lines of a long one. A
+    stop line that holds a separator ends that run, and the header's value
+    takes in the stop lines before it. Before a list line that is not
+    indented, is indented deeper, or does not start with `;` or `,`, the
+    header's value may take in the stop lines and the lines after them,
+    which stay masked. The header keeps its own value, also when it wraps
+    to the next line, before a line of flags alone."""
+    leaked = (
+        "SecA111",
+        "SecK555",
+        "SecO666",
+        "SecS666",
+        "SecT777",
+        "SecZ999",
+    )
+    hk = "X-Api-Key: [REDACTED]"
+    ab = "Authorization: Bearer [REDACTED]"
+    cases = []
+    for sep_name, sep in (("u2028", "\u2028"), ("u2029", "\u2029")):
+      for hdr in ("Set-Cookie", "Cookie"):
+        for h2_name, h2 in (("key", hk), ("bearer", ab)):
+          head = f"  {hdr}: sid=SecA111; {h2}\n  status=403\n"
+          red = f"  {hdr}: sid=[REDACTED]; [REDACTED]"
+          name = f"{hdr.lower()}_{h2_name}_{sep_name}"
+          cases += [
+              (
+                  f"flags_{name}",
+                  f"{head}  ; theme=SecT777{sep}; Secure",
+                  f"{red}; theme=[REDACTED]; Secure",
+              ),
+              (
+                  f"domain_{name}",
+                  f"{head}  Domain=example.com{sep}; session=SecS666",
+                  f"{red}; session=[REDACTED]",
+              ),
+          ]
+    for brk_name, brk in (("lf", "\n"), ("cr", "\r"), ("crlf", "\r\n")):
+      for hdr in ("Cookie", "Set-Cookie"):
+        for h2_name, h2 in (("bearer", ab), ("key", hk)):
+          cases.append((
+              f"error_line_{hdr.lower()}_{h2_name}_{brk_name}",
+              f"  {hdr}: sid=SecA111; {h2}{brk}  error=forbidden{brk}"
+              f"; Secure{brk}    ; theme=SecT777",
+              f"  {hdr}: sid=[REDACTED]; [REDACTED]; Secure{brk}"
+              "    ; theme=[REDACTED]",
+          ))
+    rc = f"  Cookie: sid=SecA111; {hk}"
+    raw_rc = "  Cookie: sid=SecA111; X-Api-Key: SecK555"
+    sc = f"  Set-Cookie: sid=SecA111; {hk}"
+    red_rc = "  Cookie: sid=[REDACTED]; [REDACTED]"
+    red_sc = "  Set-Cookie: sid=[REDACTED]; [REDACTED]"
+    kept_rc = f"  Cookie: sid=[REDACTED]; {hk}"
+    cases += [
+        (
+            "two_stop_lines",
+            f"{rc}\n  status=403\nstatus=401\n  ; otp=SecO666",
+            f"{kept_rc}\n  status=403\nstatus=401\n  ; otp=[REDACTED]",
+        ),
+        (
+            "two_stop_lines_raw_value",
+            f"{raw_rc}\n  status=403\nstatus=401\n  ; otp=SecO666",
+            f"{kept_rc}\n  status=403\nstatus=401\n  ; otp=[REDACTED]",
+        ),
+        (
+            "two_stop_lines_raw_value_list_not_indented",
+            f"{raw_rc}\n  status=403\nstatus=401\n; otp=SecO666",
+            f"{kept_rc}\nstatus=401\n; otp=[REDACTED]",
+        ),
+        (
+            "three_stop_lines",
+            f"{rc}\n  status=403\nstatus=401\n  status=402\n  ; otp=SecO666",
+            f"{kept_rc}\n  status=403\nstatus=401\n  status=402\n"
+            "  ; otp=[REDACTED]",
+        ),
+        (
+            "same_stop_line_twice",
+            f"{sc}\n  status=401\n  status=401\n; theme=SecT777",
+            f"{red_sc}; theme=[REDACTED]",
+        ),
+        (
+            "same_stop_line_twice_after_attrs",
+            f"{sc}; Path=/; Secure\n  status=401; method=GET\n"
+            "  status=401\n; theme=SecT777",
+            f"{red_sc}; Path=/; [REDACTED]; method=[REDACTED];"
+            " theme=[REDACTED]",
+        ),
+        (
+            "error_line_then_stop_line",
+            f"{rc}\n  error=forbidden\nstatus=401\n  ; otp=SecO666",
+            f"{red_rc}; otp=[REDACTED]",
+        ),
+        (
+            "error_line_list_not_indented",
+            f"{rc}\n  error=forbidden\n; theme=SecT777",
+            f"{red_rc}; theme=[REDACTED]",
+        ),
+        (
+            "error_line_flags_alone",
+            f"{rc}\n  error=forbidden\n  ; Secure",
+            f"{kept_rc}\n  ; Secure",
+        ),
+        (
+            "stop_line_flags_alone_u2028",
+            f"{rc}\n  status=403\n  ; Secure\u2028",
+            f"{kept_rc}\n  status=403\n  ; Secure\u2028",
+        ),
+        (
+            "two_stop_lines_then_text",
+            f"{rc}\n  status=403\nstatus=401\n  ; otp=SecO666\n  done",
+            f"{kept_rc}\n  status=403\nstatus=401\n  ; otp=[REDACTED]\n"
+            "  done",
+        ),
+        (
+            "two_stop_lines_crlf",
+            f"{rc}\r\n  status=403\r\nstatus=401\r\n  ; otp=SecO666",
+            f"{kept_rc}\r\n  status=403\r\nstatus=401\r\n  ; otp=[REDACTED]",
+        ),
+        (
+            "list_not_indented_then_folded_text",
+            "Set-Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n"
+            "status=403, path=/api/v1/query\nstatus=403 request_id=req-1\n"
+            "; Path=/; theme=SecT777\n  more SecZ999",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+        ),
+        (
+            "list_deeper_then_folded_text",
+            "  Cookie: sid=SecA111; Authorization: Bearer SecK555\r\n"
+            "status=403\r\nstatus=401; method=GET\r\n  \t; theme=SecT777\r\n"
+            "    more SecZ999",
+            "  Cookie: sid=[REDACTED]; Authorization: [REDACTED]",
+        ),
+        (
+            "comma_list_after_two_stop_lines",
+            "Set-Cookie: sid=SecA111; X-Api-Key: [REDACTED]; Path=/\n"
+            "status=403\nstatus=401\n, Path=/billing/1\n; theme=SecT777",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; Path=/\n"
+            "status=403\nstatus=401\n, Path=[REDACTED]\n; theme=[REDACTED]",
+        ),
+        (
+            "separator_in_second_stop_line",
+            f"{rc}\n  status=403\nstatus=401\u2029\n  ; otp=SecO666",
+            f"{kept_rc}\nstatus=401\u2029\n  ; otp=[REDACTED]",
+        ),
+        (
+            "two_stop_lines_then_list_without_delimiter",
+            f"{rc}\n  status=403\nstatus=401\n  HttpOnly; theme=SecT777",
+            kept_rc,
+        ),
+        (
+            "wrapped_value_then_flags_alone",
+            "Cookie: sid=SecA111; X-Api-Key:\n  SecK555\n; HttpOnly\nSecure\n"
+            "status=200",
+            "Cookie: sid=[REDACTED]; X-Api-Key:\n  [REDACTED]\n; HttpOnly\n"
+            "Secure\nstatus=200",
+        ),
+    ]
+    self._assert_row_text_cases(
+        tuple((label, raw, rt, leaked) for label, raw, rt in cases)
+    )
+    self._assert_hidden_and_stable_on_second_pass(
+        tuple((label, raw, rt, "", leaked) for label, raw, rt in cases)
+    )
+    runs = []
+    for n in (9, 10, 12, 40):
+      lines = "".join(
+          ("  " if i % 2 == 0 else "") + f"status={400 + i}\n"
+          for i in range(n)
+      )
+      runs.append((f"stop_run_{n}", n, f"{rc}\n{lines}  ; otp=SecO666"))
+    for label, n, raw in runs:
+      with self.subTest(case=label, surface="row"):
+        once = sanitize.redact_text(raw)
+        self.assertTrue(
+            once.endswith(f"status={399 + n}\n  ; otp=[REDACTED]"), once
+        )
+        self.assertEqual(sanitize.sanitize_string(raw), once)
+    self._assert_hidden_and_stable_on_second_pass(
+        tuple((label, raw, "", "", leaked) for label, _, raw in runs)
+    )
+
+  def test_cookie_list_tail_header_before_separator_stop_line(self) -> None:
+    """Locks a log where the last line that a cookie list keeps after an
+    inline header cut its value ends in a sensitive header, as in
+    `  ; a=1; Authorization: Bearer ...`, the next line starts with a stop
+    field and holds a line or paragraph separator, as in `  code=7` with
+    U+2028 or U+2029 and `; session=...`, and a line of plain text comes
+    after it. The header keeps its own value, which takes in that stop
+    line, so the row entry points hide each secret on a first pass and a
+    second pass returns the same text: in a `Set-Cookie` or a request
+    `Cookie` header, with LF, CR or CRLF line breaks, after stop lines that
+    go on with the list (`  status = 403`) or right after the cookie
+    header's line, with whitespace after the header's value, with a
+    separator in a value of the list or between the inline header and its
+    masked value, with a text line that starts with `;` or `,` or holds a
+    separator, with a `key=value` line after a stop line that holds `=`
+    after its separator (`  a=b`, `  status=200`, `  token=...`), with
+    cookie flags or attributes at the end of the text (`  HttpOnly`,
+    `  Secure`), after `, b=2, ` and a `Basic` scheme, and in logs whose
+    lines are not indented or are indented with tabs. The list masks the
+    header as one of its items and the stop line stays when the stop
+    line ends with its separator and a `key=value` line follows it
+    (`  status=200`), when that line holds `;`, `,` or a separator
+    (`  x=1; y=2`) or the line after it starts with `;` or `,`
+    (`  ; z=1`), when cookie flags come before more text (`  HttpOnly`,
+    then `  done`), or when a stop line whose line break the masks keep
+    comes between the cookie header's line and the header's line. With
+    spaces around the stop field's `=` (`code = 7`), the stop
+    line goes on with the list. A second `redact_diagnostic` pass is not
+    checked with a separator in a value of the list."""
+    leaked = ("SecA111", "SecK222", "SecO666", "SecT777", "SecE888")
+    ab = "Authorization: Bearer SecO666"
+    st = "Domain=example.com; session=SecT777"
+    plain = "  plain text here"
+    cases = []
+    for name, brk, sep in (
+        ("cr", "\r", "\u2028"),
+        ("lf", "\n", "\u2028"),
+        ("crlf", "\r\n", "\u2028"),
+        ("cr_u2029", "\r", "\u2029"),
+    ):
+      cases.append((
+          f"stop_lines_then_header_{name}",
+          f"  Set-Cookie: sid=SecA111; Path=/; X-Auth-Token: [REDACTED]{brk}"
+          f"  status=403, path=/api/v1/query{brk}"
+          f"  \tstatus=401; method=GET{brk}  status = 403{brk}"
+          f"  ; a=1; {ab}{brk}  code=7{sep}; {st}{brk}{plain}{brk}  done",
+          "  Set-Cookie: sid=[REDACTED]; Path=/; [REDACTED],"
+          " path=[REDACTED]; method=[REDACTED]; a=[REDACTED];"
+          f" Authorization: [REDACTED]{brk}{plain}{brk}  done",
+      ))
+    for name, hdr, brk, sep in (
+        ("cookie", "Cookie", "\n", "\u2028"),
+        ("set_cookie_crlf", "Set-Cookie", "\r\n", "\u2028"),
+        ("cookie_u2029", "Cookie", "\n", "\u2029"),
+    ):
+      cases.append((
+          f"header_line_after_{name}_line",
+          f"  {hdr}: a=1; X-Api-Key: [REDACTED]{brk}  ; b=2; {ab}{brk}"
+          f"  code=7{sep}; {st}{brk}{plain}{brk}  done",
+          f"  {hdr}: a=[REDACTED]; [REDACTED]; b=[REDACTED];"
+          f" Authorization: [REDACTED]{brk}{plain}{brk}  done",
+      ))
+    for name, hdr, sep, brk in (
+        ("cookie", "Cookie", "\u2028", "\n"),
+        ("set_cookie_u2029", "Set-Cookie", "\u2029", "\n"),
+        ("set_cookie_crlf", "Set-Cookie", "\u2028", "\r\n"),
+    ):
+      cases.append((
+          f"separator_before_masked_value_{name}",
+          f"  {hdr}: a=1; X-Api-Key:{sep}[REDACTED]{brk}  ; b=2; {ab}{brk}"
+          f"  code=7\u2028; {st}{brk}{plain}{brk}  done",
+          f"  {hdr}: a=[REDACTED]; [REDACTED]; b=[REDACTED];"
+          f" Authorization: [REDACTED]{brk}{plain}{brk}  done",
+      ))
+    for name, text in (
+        ("semicolon_led", "  ; plain text here"),
+        ("comma_led", "  , plain text here"),
+        ("separator_in_text", "  plain\u2028 text here"),
+    ):
+      cases.append((
+          f"text_line_{name}",
+          f"  Cookie: a=1; X-Api-Key: [REDACTED]\n  ; b=2; {ab}\n"
+          f"  code=7\u2028; {st}\n{text}\n  done",
+          "  Cookie: a=[REDACTED]; [REDACTED]; b=[REDACTED];"
+          f" Authorization: [REDACTED]\n{text}\n  done",
+      ))
+    for name, after in (
+        ("key_value", "  status=200"),
+        ("cookie_flags", "  HttpOnly"),
+    ):
+      cases.append((
+          f"{name}_line_after_stop_line",
+          f"  Cookie: a=1; X-Api-Key: [REDACTED]\n  ; b=2; {ab}\n"
+          f"  code=7\u2028\n{after}\n  done",
+          "  Cookie: a=[REDACTED]; [REDACTED]; b=[REDACTED]; [REDACTED]\n"
+          f"  code=7\u2028\n{after}\n  done",
+      ))
+    cases += [
+        (
+            "unindented_log",
+            "log Set-Cookie: a=1; X-Api-Key: [REDACTED]\n; b=2;"
+            f" X-Auth-Token: SecO666\ncode=7\u2028; {st}\ndone",
+            "log Set-Cookie: a=[REDACTED]; [REDACTED]; b=[REDACTED];"
+            " X-Auth-Token: [REDACTED]\ndone",
+        ),
+        (
+            "stop_line_then_header",
+            "  Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n  status=403\n"
+            f"  ; a=1; {ab}\n  code=7\u2028; {st}\n{plain}\n  done",
+            "  Cookie: sid=[REDACTED]; [REDACTED]; a=[REDACTED];"
+            f" Authorization: [REDACTED]\n{plain}\n  done",
+        ),
+        (
+            "kept_break_before_header_line",
+            "  Set-Cookie: sid=SecA111; X-Api-Key: SecK222\n"
+            f"  code=7\u2028 ; Max-Age=987654\n  ; a=1; {ab}\n"
+            f"  code=7\u2028\n{plain}\n  done",
+            "  Set-Cookie: sid=[REDACTED]; [REDACTED]; Max-Age=987654\n"
+            f"  ; a=[REDACTED]; [REDACTED]\n  code=7\u2028\n{plain}\n  done",
+        ),
+        (
+            "whitespace_after_header_value",
+            "  Cookie: a=1; X-Api-Key: [REDACTED]\n  ; b=2;"
+            f" {ab} \t\n  code=7\u2028; {st}\n{plain}\n  done",
+            "  Cookie: a=[REDACTED]; [REDACTED]; b=[REDACTED];"
+            f" Authorization: [REDACTED]\n{plain}\n  done",
+        ),
+        (
+            "separator_in_list_value",
+            "  Cookie: a=1; X-Api-Key: [REDACTED]\n  ; b=\u2028x;"
+            f" {ab}\n  code=7\u2028; {st}\n{plain}\n  done",
+            "  Cookie: a=[REDACTED]; [REDACTED]; b=[REDACTED];"
+            f" Authorization: [REDACTED]\n{plain}\n  done",
+        ),
+        (
+            "spaced_stop_field",
+            "  Cookie: a=1; X-Api-Key: [REDACTED]\n  ; b=2; "
+            f"{ab}\n  code = 7\u2028; {st}\n{plain}\n  done",
+            "  Cookie: a=[REDACTED]; [REDACTED]; b=[REDACTED]; [REDACTED];"
+            f" Domain=example.com; session=[REDACTED]\n{plain}\n  done",
+        ),
+    ]
+    for name, brk in (("lf", "\n"), ("crlf", "\r\n"), ("cr", "\r")):
+      for kind, after, kept in (
+          ("a_b", "  a=b", f"{brk}  a=b"),
+          ("status", "  status=200", ""),
+          ("token", "  token=SecE888", f"{brk}  token=[REDACTED]"),
+      ):
+        cases.append((
+            f"pair_line_after_stop_line_{kind}_{name}",
+            f"  Cookie: a=1; X-Api-Key: [REDACTED]{brk}  ; b=2; {ab}{brk}"
+            f"  code=7\u2028; {st}{brk}{after}{brk}  done",
+            "  Cookie: a=[REDACTED]; [REDACTED]; b=[REDACTED];"
+            f" Authorization: [REDACTED]{kept}{brk}  done",
+        ))
+    sc = "  Set-Cookie: sid=SecA111; Path=/; X-Api-Key: [REDACTED]\n"
+    for kind, flags, end in (
+        ("httponly", "  HttpOnly", ""),
+        ("httponly_break", "  HttpOnly", "\n"),
+        ("httponly_secure", "  HttpOnly; Secure", "\n\n"),
+        ("same_site", "  SameSite=Lax", ""),
+    ):
+      kept = "\n  SameSite=Lax" if kind == "same_site" else end
+      cases.append((
+          f"cookie_flags_end_text_{kind}",
+          f"{sc}  ; a=1; {ab}\n  code=7\u2028; session=SecT777\n{flags}{end}",
+          "  Set-Cookie: sid=[REDACTED]; Path=/; [REDACTED]; a=[REDACTED];"
+          f" Authorization: [REDACTED]{kept}",
+      ))
+    cases += [
+        (
+            "pair_line_ends_text",
+            "  Cookie: a=1; X-Api-Key: [REDACTED]\n  ; b=2;"
+            f" {ab}\n  code=7\u2028; {st}\n  a=b",
+            "  Cookie: a=[REDACTED]; [REDACTED]; b=[REDACTED];"
+            " Authorization: [REDACTED]\n  a=b",
+        ),
+        (
+            "pair_line_after_comma_led_list_line",
+            "    cookie: junk; X-Auth-Token: [REDACTED]\r    code=5\r"
+            "    , b=2, Authorization: [REDACTED]\r"
+            "    code=7\u2028\u2028 session=SecT777\r    a=b",
+            "    cookie: [REDACTED]; [REDACTED], Authorization: [REDACTED]\r"
+            "    a=b",
+        ),
+        (
+            "pair_line_after_basic_scheme",
+            "  cookie: theme=SecA111;  X-Api-Key: [REDACTED]\r"
+            "  status=403, path=/api/v1/query\r"
+            "  , b=2, Proxy-Authorization: Basic SecO666\r"
+            "  status=500\u2028\u2028 session=SecT777\r  a=b\r  done",
+            "  cookie: theme=[REDACTED];  [REDACTED], Proxy-Authorization:"
+            " [REDACTED]\r  a=b\r  done",
+        ),
+        (
+            "pair_line_in_unindented_log",
+            "cookie: sid=SecA111; Path=/; X-Api-Key: SecK222\n"
+            "msg=denied\n; a=1 X-Api-Key: SecO666\n"
+            f"status=500\u2028; {st}\nstatus=200\ndone",
+            "cookie: sid=[REDACTED]; Path=/; [REDACTED]; a=[REDACTED]"
+            " X-Api-Key: [REDACTED]\ndone",
+        ),
+        (
+            "pair_line_after_tab_indented_list",
+            "\tCookie: theme=SecA111;  X-Api-Key: [REDACTED]\r\n"
+            f"\t; a=1; {ab}\r\n\tcode=7\u2028\u2028; {st}\r\n\ta=b",
+            "\tCookie: theme=[REDACTED];  [REDACTED]; a=[REDACTED];"
+            " Authorization: [REDACTED]\r\n\ta=b",
+        ),
+        (
+            "cookie_flags_end_text_crlf_comma_led",
+            "  Cookie: sid=SecA111; Path=/; X-Auth-Token: [REDACTED]\r\n"
+            "  code=5\r\n  , b=2, X-Api-Key: SecO666\r\n"
+            "  code=7\u2028\u2028; SecT777\r\n  HttpOnly",
+            "  Cookie: sid=[REDACTED]; Path=/; [REDACTED], X-Api-Key:"
+            " [REDACTED]",
+        ),
+        (
+            "cookie_flags_end_text_cr_secure",
+            "  Set-Cookie: sid=SecA111; Path=/; X-Auth-Token: [REDACTED]\r"
+            f"  ; a=1; {ab}\r  code=7\u2028; {st}\r  Secure",
+            "  Set-Cookie: sid=[REDACTED]; Path=/; [REDACTED]; a=[REDACTED];"
+            " Authorization: [REDACTED]\r  Secure",
+        ),
+    ]
+    stop = "  code=7\u2028; Domain=example.com"
+    for name, brk in (("lf", "\n"), ("crlf", "\r\n"), ("cr", "\r")):
+      for kind, lead in (("semicolon", ";"), ("comma", ",")):
+        cases.append((
+            f"{kind}_led_line_after_pair_line_{name}",
+            f"  Cookie: a=1; X-Api-Key: [REDACTED]{brk}  ; b=2; {ab}{brk}"
+            f"{stop}{brk}  status=200{brk}  {lead} z=1",
+            "  Cookie: a=[REDACTED]; [REDACTED]; b=[REDACTED]; [REDACTED]"
+            f"{brk}{stop}{brk}  status=200{brk}  {lead} z=1",
+        ))
+    for kind, line in (
+        ("semicolon", "  x=1; y=2"),
+        ("comma", "  a=b, c=d"),
+        ("separator", "  k=v\u2028 z=1"),
+    ):
+      cases.append((
+          f"pair_line_with_{kind}_after_stop_line",
+          f"  Cookie: a=1; X-Api-Key: [REDACTED]\n  ; b=2; {ab}\n{stop}\n"
+          f"{line}\n  done",
+          "  Cookie: a=[REDACTED]; [REDACTED]; b=[REDACTED]; [REDACTED]\n"
+          f"{stop}\n{line}\n  done",
+      ))
+    cases.append((
+        "cookie_flags_and_pair_line_after_stop_line",
+        f"{sc}  ; a=1; {ab}\n{stop}\n  HttpOnly; Secure; theme=1",
+        "  Set-Cookie: sid=[REDACTED]; Path=/; [REDACTED]; a=[REDACTED];"
+        f" [REDACTED]\n{stop}\n  HttpOnly; Secure; theme=1",
+    ))
+    self._assert_row_text_cases(
+        tuple((label, raw, rt, leaked) for label, raw, rt in cases)
+    )
+    self._assert_hidden_and_stable_on_second_pass(
+        tuple(
+            (label, raw, rt, "", leaked)
+            for label, raw, rt in cases
+            if label != "separator_in_list_value"
+        )
+    )
+
+  def test_cookie_list_tail_cut_needs_plain_text_after_stop_line(
+      self,
+  ) -> None:
+    """Locks the limits on the text after the stop line in a log where the
+    last line that a cookie list keeps after an inline header cut its value
+    ends in a sensitive header (`  ; b=2; Authorization: Bearer ...`) and
+    the next line starts with a stop field and holds a line or paragraph
+    separator (`  code=7`, U+2028 and `; ...`). The header keeps its own
+    value, which takes in the stop line, when no more than nine lines of
+    text come after the stop line before a blank line or the end of the
+    text, with LF, CR or CRLF line breaks, also when a line that starts with
+    `;` comes after the blank line. The list masks the header as one of its
+    items and the stop line stays when a line after the first line of text
+    starts with `;` or `,` after horizontal whitespace before a blank line
+    or the end of the text (`  plain text`, then `  ; z=1`, also after
+    `  status=200`), when ten or more lines of text come after the stop
+    line, when a blank line or a line of whitespace comes right after the
+    stop line or whitespace ends the text there, when the stop line or the
+    line after it holds a sensitive header or a `Cookie` header (whose value
+    is masked on its own), or when the line after it holds cookie flags and
+    attributes that are not parted by `;` alone (`  HttpOnly Secure`,
+    `  HttpOnly, Secure`, `  Secure,`, `  SameSite=Lax Secure`), that a `;`
+    leads (`  ; HttpOnly`), or more than 32 of them. The row entry points
+    hide each secret on a first pass and a second pass returns the same
+    text."""
+    leaked = ("SecA111", "SecK444", "SecO666", "SecT777", "SecZ999")
+    head = (
+        "  Cookie: a=1; X-Api-Key: [REDACTED]\n"
+        "  ; b=2; Authorization: Bearer SecO666\n"
+    )
+    kept = "  Cookie: a=[REDACTED]; [REDACTED]; b=[REDACTED]; [REDACTED]\n"
+    took = (
+        "  Cookie: a=[REDACTED]; [REDACTED]; b=[REDACTED];"
+        " Authorization: [REDACTED]\n"
+    )
+    stop = "  code=7\u2028; Domain=example.com\n"
+    secret_stop = "  code=7\u2028; session=SecT777\n"
+    eight = "".join(f"  line {i}\n" for i in range(8))
+    nine = f"{eight}  line 8\n"
+    ten = f"{nine}  line 9\n"
+    cases = []
+    for name, after in (
+        ("semicolon_led_line_after_text", "  plain text\n  more\n  ; z=1"),
+        ("comma_led_line_after_text", "  plain text\n  , z=1"),
+        ("semicolon_led_line_after_pair_line", "  status=200\n  done\n  ; z=1"),
+        ("semicolon_led_line_after_nine_lines", f"{nine}  ; z=1"),
+        ("ten_lines", ten),
+        ("ten_lines_without_final_break", ten[:-1]),
+        ("ten_lines_then_blank_line", f"{ten}\n  ; z=1"),
+        ("blank_line_then_text", "\n  done"),
+        ("blank_line_ends_text", "\n"),
+        ("whitespace_line_then_text", "   \n  done"),
+        ("tab_line_then_text", " \t\n  done"),
+        ("whitespace_ends_text", "   "),
+    ):
+      cases.append((name, f"{head}{stop}{after}", f"{kept}{stop}{after}"))
+    for name, after, red in (
+        (
+            "header_line_after_stop_line",
+            "  Authorization: Bearer SecK444\n",
+            "  Authorization: Bearer [REDACTED]\n",
+        ),
+        (
+            "cookie_line_after_stop_line",
+            "  Cookie: z=SecZ999\n",
+            "  Cookie: z=[REDACTED]\n",
+        ),
+    ):
+      cases.append((name, f"{head}{stop}{after}", f"{kept}{stop}{red}"))
+    for name, item, red, after in (
+        (
+            "header_on_stop_line",
+            "X-Api-Key: SecK444",
+            "X-Api-Key: [REDACTED]",
+            "  plain text\n  done",
+        ),
+        (
+            "cookie_on_stop_line",
+            "Cookie: z=SecZ999",
+            "Cookie: z=[REDACTED]",
+            "  plain text\n",
+        ),
+    ):
+      cases.append((
+          name,
+          f"{head}  code=7\u2028; {item}\n{after}",
+          f"{kept}  code=7\u2028; {red}\n{after}",
+      ))
+    for name, stop_line, after in (
+        ("eight_lines_then_blank_line", secret_stop, f"{eight}\n  ; z=1"),
+        ("nine_lines_end_text", secret_stop, nine),
+        ("nine_lines_without_final_break", stop, nine[:-1]),
+        ("blank_line_after_text", secret_stop, "  plain text\n\n  ; z=1"),
+    ):
+      cases.append((name, f"{head}{stop_line}{after}", f"{took}{after}"))
+    picked = [
+        case
+        for case in cases
+        if case[0]
+        in (
+            "semicolon_led_line_after_text",
+            "comma_led_line_after_text",
+            "blank_line_then_text",
+            "header_line_after_stop_line",
+            "nine_lines_end_text",
+            "blank_line_after_text",
+        )
+    ]
+    for brk_name, brk in (("crlf", "\r\n"), ("cr", "\r")):
+      for label, raw, rt in picked:
+        cases.append((
+            f"{label}_{brk_name}",
+            raw.replace("\n", brk),
+            rt.replace("\n", brk),
+        ))
+    sc_head = (
+        "  Set-Cookie: sid=SecA111; Path=/; X-Api-Key: [REDACTED]\n"
+        "  ; a=1; Authorization: Bearer SecO666\n"
+    )
+    sc_kept = (
+        "  Set-Cookie: sid=[REDACTED]; Path=/; [REDACTED]; a=[REDACTED];"
+        " [REDACTED]\n"
+    )
+    for name, flags in (
+        ("whitespace_parted", "  HttpOnly Secure"),
+        ("comma_parted", "  HttpOnly, Secure"),
+        ("trailing_comma", "  Secure,"),
+        ("semicolon_led", "  ; HttpOnly"),
+        ("same_site_then_flag", "  SameSite=Lax Secure"),
+        ("long_run", "  " + "; ".join(["Secure"] * 33)),
+    ):
+      cases.append((
+          f"cookie_flags_{name}",
+          f"{sc_head}{stop}{flags}",
+          f"{sc_kept}{stop}{flags}",
+      ))
+    self._assert_row_text_cases(
+        tuple((label, raw, rt, leaked) for label, raw, rt in cases)
+    )
+    self._assert_hidden_and_stable_on_second_pass(
+        tuple((label, raw, rt, "", leaked) for label, raw, rt in cases)
+    )
+
+  def test_list_cut_header_takes_in_separator_stop_line(self) -> None:
+    """Locks a log where an inline header cuts a cookie value, the cookie
+    list goes on over the lines after that header's value (a folded
+    `status=401; method=GET` line, or stop lines such as `msg=denied`, then
+    `; a=1; X-Api-Key: ...`), and the last of those lines ends in a
+    sensitive header. When the next line starts with a stop field and holds
+    a line or paragraph separator (U+2028, U+2029; `code=7`, U+2029 and
+    `, session=...`), that header takes in this line and the lines after it
+    that go on with the list (`, x=...`), so the row entry points hide each
+    secret on a first pass and a second pass returns the same text: in a
+    `Set-Cookie` or a request `Cookie` header, with an empty or raw value of
+    the inline header and a raw or masked value of the header that ends the
+    list, with LF, CR or CRLF line breaks, in a list that `;` or `,` parts,
+    with both separators or the same one twice, with a masked stop value
+    (`code=[REDACTED]`), with pairs or a sensitive header after the
+    separator, with a `Basic` scheme, with cookie flags in the list or after
+    the stop line, and when the separator ends the stop line. A stop line
+    that holds pairs and no separator is taken in, too, while one that holds
+    a stop field alone (`status=200`) stays and the list line after it is
+    masked."""
+    leaked = (
+        "SecA111",
+        "SecE888",
+        "SecK222",
+        "SecK444",
+        "SecO333",
+        "SecO666",
+        "SecQ111",
+        "SecT777",
+        "SecX111",
+        "SecZ888",
+        "SecZ999",
+    )
+    cases = (
+        (
+            "set_cookie_lf_empty_inline_value",
+            "msg=set-cookie: junk; X-Api-Key:\n\tstatus=401; method=GET\n"
+            "status=403\n; a=1; X-Api-Key: SecO666\n"
+            "status=200 Path=/billing/123456\u2028; SecT777\n"
+            ", x=SecX111\n\n",
+            "msg=set-cookie: [REDACTED]; [REDACTED]; method=[REDACTED]; "
+            "a=[REDACTED]; X-Api-Key: [REDACTED]\n\n",
+        ),
+        (
+            "cookie_u2029_then_flag_and_list_lines",
+            "cookie: sid=SecA111; Authorization: Bearer SecQ111\n"
+            "\tstatus=401; method=GET\nstatus=403\n"
+            "; otp=SecO333; Authorization: [REDACTED]\n"
+            "code=7 \u2029, session=SecT777\n  Partitioned\n"
+            "; z=SecZ999\nCookie: z=SecZ888",
+            "cookie: sid=[REDACTED]; [REDACTED]; method=[REDACTED]; "
+            "otp=[REDACTED]; Authorization: [REDACTED]\n"
+            "Cookie: z=[REDACTED]",
+        ),
+        (
+            "cr_comma_list_two_separators",
+            "Cookie: sid=SecA111; X-Api-Key: SecK222\r"
+            "\tstatus=401; method=GET\rstatus=403, path=/api/v1/query\r"
+            ", b=2, X-Auth-Token: SecO666\rstatus=403, "
+            "path=/api/v1/query\u2028\u2029, session=SecT777\r"
+            ", x=SecX111\r; Secure",
+            "Cookie: sid=[REDACTED]; [REDACTED]; method=[REDACTED], "
+            "X-Auth-Token: [REDACTED]\r; Secure",
+        ),
+        (
+            "masked_stop_value_then_flags",
+            "msg=cookie: sid=SecA111; X-Api-Key:\n\tstatus=401; method=GET\n"
+            "status=403\n; otp=SecO333; X-Api-Key: [REDACTED]\n"
+            "code=[REDACTED]\u2028\u2029, session=SecT777\n"
+            "Secure\n; Secure",
+            "msg=cookie: sid=[REDACTED]; [REDACTED]; method=[REDACTED]; "
+            "otp=[REDACTED]; X-Api-Key: [REDACTED]\n; Secure",
+        ),
+        (
+            "crlf_basic_scheme_header_after_separator",
+            "cookie: theme=SecA111;  X-Api-Key:\r\n\tstatus=401; method=GET\r"
+            "\nstatus=403\r\n; a=1 Proxy-Authorization: Basic SecO666\r\n"
+            "status=200 Path=/billing/123456\u2028; otp=SecO333; X-Api-Key: "
+            "SecK444\r\n  ; HttpOnly\r\n\r\n",
+            "cookie: theme=[REDACTED];  [REDACTED]; method=[REDACTED]; "
+            "a=[REDACTED] Proxy-Authorization: [REDACTED]\r\n"
+            "\r\n",
+        ),
+        (
+            "crlf_two_stop_lines_then_flags_and_pair",
+            "msg=set-cookie: sid=SecA111; X-Api-Key: SecK222\r\n"
+            "msg=denied\r\ncode=5\r\n; a=1; Authorization: Bearer SecO666\r\n"
+            "status=200 Path=/billing/123456 \u2029, session=SecT777\r\n"
+            "HttpOnly; Secure; theme=SecE888\r\n\r\n",
+            "msg=set-cookie: sid=[REDACTED]; [REDACTED]; a=[REDACTED]; "
+            "Authorization: [REDACTED]\r\n\r\n",
+        ),
+        (
+            "two_separators_then_list_and_stop_line",
+            "token= Set-Cookie: sid=SecA111; Authorization: Bearer SecQ111\n"
+            "msg=denied\nstatus=403, path=/api/v1/query\n"
+            "; otp=SecO333; Authorization: [REDACTED]\n"
+            "status=403, path=/api/v1/query\u2028\u2028session=SecT777\n"
+            "; x=SecX111\ncode=7\u2028; Domain=example.com\n\n",
+            "token= [REDACTED] sid=[REDACTED]; [REDACTED], path=[REDACTED]; "
+            "otp=[REDACTED]; Authorization: [REDACTED]\n"
+            "code=7\u2028; Domain=example.com\n\n",
+        ),
+        (
+            "separator_ends_stop_line",
+            "token= cookie: sid=SecA111; X-Api-Key: SecK222\n"
+            "\tstatus=401; method=GET\ncode=5\n"
+            "; otp=SecO333; X-Api-Key: SecO666\nstatus=500 \u2029\n"
+            "  , x=SecX111\ndone",
+            "token= [REDACTED] sid=[REDACTED]; [REDACTED]; method=[REDACTED]; "
+            "otp=[REDACTED]; X-Api-Key: [REDACTED]\ndone",
+        ),
+        (
+            "flags_line_in_list_then_separators",
+            "token= Set-Cookie: sid=SecA111; X-Api-Key:\r\n"
+            "\tstatus=401; method=GET\r\nHttpOnly; Secure\r\n"
+            "code=5\r\n; a=1 Proxy-Authorization: Basic SecO666\r\n"
+            "code=7\u2028\u2028\r\n; x=SecX111",
+            "token= [REDACTED] sid=[REDACTED]; [REDACTED]; method=[REDACTED]; "
+            "[REDACTED]; a=[REDACTED] Proxy-Authorization: [REDACTED]",
+        ),
+        (
+            "pair_on_stop_line_without_separator",
+            "msg=set-cookie: junk; X-Api-Key:\n\tstatus=401; method=GET\n"
+            "status=403\n; a=1; X-Api-Key: SecO666\n"
+            "status=200 Path=/billing/123456; SecT777\n, x=SecX111\n\n",
+            "msg=set-cookie: [REDACTED]; [REDACTED]; method=[REDACTED]; "
+            "a=[REDACTED]; X-Api-Key: [REDACTED]\n\n",
+        ),
+        (
+            "stop_field_alone_stays",
+            "msg=set-cookie: junk; X-Api-Key:\n\tstatus=401; method=GET\n"
+            "status=403\n; a=1; X-Api-Key: SecO666\nstatus=200\n"
+            "; x=SecX111\n\n",
+            "msg=set-cookie: [REDACTED]; [REDACTED]; method=[REDACTED]; "
+            "a=[REDACTED]; X-Api-Key: [REDACTED]\nstatus=200\n"
+            "; x=[REDACTED]\n\n",
+        ),
+    )
+    self._assert_row_text_cases(
+        tuple((label, raw, rt, leaked) for label, raw, rt in cases)
+    )
+    self._assert_hidden_and_stable_on_second_pass(
+        tuple((label, raw, rt, "", leaked) for label, raw, rt in cases)
+    )
+
+  def test_masked_inline_header_before_header_item_and_stop_line(
+      self,
+  ) -> None:
+    """Locks a log where an inline header with a masked value cuts a cookie
+    value (`token= Cookie: theme=...;  X-Api-Key: [REDACTED]`), the next
+    line starts with a stop field (`msg=denied`), and the line after it
+    goes on with the cookie list and ends in a sensitive header (`, b=2,
+    X-Api-Key: ...`). When a line that starts with a stop field with no
+    spaces around its `=` comes after the list line (`status=403, path=...`,
+    with or without line or paragraph separators, U+2028 and U+2029), both
+    headers keep their own values, and that of the header in the list takes
+    in the stop line and the lines after it (`  , x=...`), so the row entry
+    points hide each secret on a first pass and a second pass returns the
+    same text, also with LF line breaks, an indented stop line or a pair
+    after the header (`, c=3`). With spaces around the stop field's `=`
+    (`status = 403`) or with no stop line, the cookie value masks the inline
+    header as one of its items and takes in the lines after it, and so it
+    does up to a sensitive header that starts a list line of its own, which
+    keeps its value. In an indented log where the line after the inline
+    header is not a safe stop line on its own (`  error=forbidden`), the
+    cookie list masks a sensitive header that ends a list line after it
+    (`  ; a=1; X-Api-Key: ...`) as one of its items, also with a second stop
+    line before the list line, and goes on over a stop line after it
+    (`  status=500` or `  status = 500`, then `  ; theme=...`) or ends at
+    plain text or the end of the text, as it does with a pair in place of
+    the header. A second `redact_diagnostic` pass is not checked when both
+    headers keep their own values."""
+    leaked = ("SecA111", "SecB222", "SecO666", "SecT777", "SecX111")
+    cases = (
+        (
+            "spaced_stop_field",
+            "token= Cookie: theme=SecA111;  X-Api-Key: [REDACTED]\r\n"
+            "msg=denied\r\n, b=2, X-Api-Key: SecO666\r\n"
+            "status = 403, path=/api/v1/query\u2028\u2028\r\n"
+            "  , x=SecX111\r\n",
+            "token= [REDACTED] theme=[REDACTED];  [REDACTED]\r\n",
+        ),
+        (
+            "spaced_stop_field_lf",
+            "token= Cookie: theme=SecA111;  X-Api-Key: [REDACTED]\n"
+            "msg=denied\n, b=2, X-Api-Key: SecO666\n"
+            "status = 403, path=/api/v1/query\u2028\u2028\n"
+            "  , x=SecX111\n",
+            "token= [REDACTED] theme=[REDACTED];  [REDACTED]\n",
+        ),
+        (
+            "list_line_without_stop_line",
+            "token= Cookie: theme=SecA111;  X-Api-Key: [REDACTED]\r\n"
+            "msg=denied\r\n, b=2, X-Api-Key: SecO666\r\n"
+            "  , x=SecX111\r\n",
+            "token= [REDACTED] theme=[REDACTED];  [REDACTED]\r\n",
+        ),
+        (
+            "header_on_own_list_line",
+            "token= Cookie: theme=SecA111;  X-Api-Key: [REDACTED]\r\n"
+            "msg=denied\r\n, b=2\r\n, X-Api-Key: SecO666\r\n"
+            "status=403, path=/api/v1/query\u2028\u2028\r\n"
+            "  , x=SecX111\r\n",
+            "token= [REDACTED] theme=[REDACTED];  [REDACTED]\r\n"
+            ", X-Api-Key: [REDACTED]\r\n",
+        ),
+        (
+            "error_line_then_header_item_and_stop_line",
+            "  Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n"
+            "  error=forbidden\n  ; a=1; X-Api-Key: SecO666\n"
+            "  status=500\n  ; theme=SecT777",
+            "  Cookie: sid=[REDACTED]; [REDACTED]; a=[REDACTED]; [REDACTED]; "
+            "theme=[REDACTED]",
+        ),
+        (
+            "error_line_two_stop_lines",
+            "  Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n"
+            "  error=forbidden\n  status=403\n  ; a=1; X-Api-Key: SecO666\n"
+            "  status=500\n  ; theme=SecT777",
+            "  Cookie: sid=[REDACTED]; [REDACTED]; a=[REDACTED]; [REDACTED]; "
+            "theme=[REDACTED]",
+        ),
+        (
+            "error_line_spaced_stop_field",
+            "  Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n"
+            "  error=forbidden\n  ; a=1; X-Api-Key: SecO666\n"
+            "  status = 500\n  ; theme=SecT777",
+            "  Cookie: sid=[REDACTED]; [REDACTED]; a=[REDACTED]; [REDACTED]; "
+            "theme=[REDACTED]",
+        ),
+        (
+            "error_line_header_item_ends_text",
+            "  Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n"
+            "  error=forbidden\n  ; a=1; X-Api-Key: SecO666",
+            "  Cookie: sid=[REDACTED]; [REDACTED]; a=[REDACTED]; [REDACTED]",
+        ),
+        (
+            "error_line_header_item_then_text",
+            "  Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n"
+            "  error=forbidden\n  ; a=1; X-Api-Key: SecO666\n"
+            "  plain text",
+            "  Cookie: sid=[REDACTED]; [REDACTED]; a=[REDACTED]; [REDACTED]\n"
+            "  plain text",
+        ),
+        (
+            "error_line_header_item_then_list_line",
+            "  Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n"
+            "  error=forbidden\n  ; a=1; X-Api-Key: SecO666\n"
+            "  ; theme=SecT777",
+            "  Cookie: sid=[REDACTED]; [REDACTED]; a=[REDACTED]; [REDACTED]; "
+            "theme=[REDACTED]",
+        ),
+        (
+            "error_line_no_header_item",
+            "  Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n"
+            "  error=forbidden\n  ; a=1; b=SecB222\n  status=500\n"
+            "  ; theme=SecT777",
+            "  Cookie: sid=[REDACTED]; [REDACTED]; a=[REDACTED]; "
+            "b=[REDACTED]; theme=[REDACTED]",
+        ),
+    )
+    row_only = (
+        (
+            "stop_line_with_separators",
+            "token= Cookie: theme=SecA111;  X-Api-Key: [REDACTED]\r\n"
+            "msg=denied\r\n, b=2, X-Api-Key: SecO666\r\n"
+            "status=403, path=/api/v1/query\u2028\u2028\r\n"
+            "  , x=SecX111\r\n",
+            "token= [REDACTED] theme=[REDACTED];  X-Api-Key: [REDACTED]\r\n"
+            ", b=2, X-Api-Key: [REDACTED]\r\n",
+        ),
+        (
+            "stop_line_without_separators",
+            "token= Cookie: theme=SecA111;  X-Api-Key: [REDACTED]\r\n"
+            "msg=denied\r\n, b=2, X-Api-Key: SecO666\r\n"
+            "status=403, path=/api/v1/query\r\n  , x=SecX111\r\n",
+            "token= [REDACTED] theme=[REDACTED];  X-Api-Key: [REDACTED]\r\n"
+            ", b=2, X-Api-Key: [REDACTED]\r\n",
+        ),
+        (
+            "indented_stop_line",
+            "token= Cookie: theme=SecA111;  X-Api-Key: [REDACTED]\r\n"
+            "msg=denied\r\n, b=2, X-Api-Key: SecO666\r\n"
+            "  status=403, path=/api/v1/query\u2028\u2028\r\n"
+            "  , x=SecX111\r\n",
+            "token= [REDACTED] theme=[REDACTED];  X-Api-Key: [REDACTED]\r\n"
+            ", b=2, X-Api-Key: [REDACTED]\r\n",
+        ),
+        (
+            "pair_after_header",
+            "token= Cookie: theme=SecA111;  X-Api-Key: [REDACTED]\r\n"
+            "msg=denied\r\n, b=2, X-Api-Key: SecO666, c=3\r\n"
+            "status=403, path=/api/v1/query\u2028\u2028\r\n"
+            "  , x=SecX111\r\n",
+            "token= [REDACTED] theme=[REDACTED];  X-Api-Key: [REDACTED]\r\n"
+            ", b=2, X-Api-Key: [REDACTED]\r\n",
+        ),
+        (
+            "lf",
+            "token= Cookie: theme=SecA111;  X-Api-Key: [REDACTED]\n"
+            "msg=denied\n, b=2, X-Api-Key: SecO666\n"
+            "status=403, path=/api/v1/query\u2028\u2028\n"
+            "  , x=SecX111\n",
+            "token= [REDACTED] theme=[REDACTED];  X-Api-Key: [REDACTED]\n"
+            ", b=2, X-Api-Key: [REDACTED]\n",
+        ),
+        (
+            "lf_without_separators",
+            "token= Cookie: theme=SecA111;  X-Api-Key: [REDACTED]\n"
+            "msg=denied\n, b=2, X-Api-Key: SecO666\n"
+            "status=403, path=/api/v1/query\n  , x=SecX111\n",
+            "token= [REDACTED] theme=[REDACTED];  X-Api-Key: [REDACTED]\n"
+            ", b=2, X-Api-Key: [REDACTED]\n",
+        ),
+    )
+    self._assert_row_text_cases(
+        tuple(
+            (label, raw, rt, leaked) for label, raw, rt in cases + row_only
+        )
+    )
+    self._assert_hidden_and_stable_on_second_pass(
+        tuple((label, raw, rt, "", leaked) for label, raw, rt in cases)
+    )
+
+
 if __name__ == "__main__":
   unittest.main()
