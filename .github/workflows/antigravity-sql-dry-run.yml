@@ -20,15 +20,21 @@
 # configure two GitHub Actions secrets for Workload Identity Federation (WIF):
 #   - BQAA_SQL_WIF_PROVIDER: full Workload Identity Provider resource name
 #   - BQAA_SQL_SERVICE_ACCOUNT: service account email with roles/bigquery.jobUser
-#     (plus dataset create/edit/delete permissions when bootstrap_ephemeral=true,
-#     or read-only metadata/view access on an existing test dataset otherwise)
+#     plus:
+#     * when bootstrap_ephemeral=true: dataset create/edit/delete permissions
+#       (temporary datasets are created and deleted inside the target project)
+#     * when bootstrap_ephemeral=false (existing dataset): read/query access on
+#       BOTH `raw_dataset` and `dataset` because `sample_queries.sql` and
+#       `value_queries.sql` query raw objects directly (dashboard viewers remain
+#       reporting-dataset-only via Authorized Views)
 #
 # Security recommendation: target a dedicated sandbox GCP project and restrict
 # the WIF provider `attribute_condition` to this repository and `refs/heads/main`
 # (or attach a protected GitHub `environment:`), because `bootstrap_ephemeral`
-# grants `bigquery.datasets.delete`. Ephemeral datasets carry the label
-# `managed_by:bqaa_sql_dry_run` and a 1-hour default expiration for tables/views
-# (BigQuery datasets themselves do not auto-expire).
+# grants `bigquery.datasets.delete`. Ephemeral datasets carry labels
+# `managed_by:bqaa_sql_dry_run` and a per-run `bqaa_run_id:<id>` plus a 1-hour
+# default expiration for tables/views (BigQuery datasets themselves do not
+# auto-expire).
 
 name: Antigravity SQL Dry-Run
 
@@ -45,7 +51,7 @@ on:
         default: "agent_analytics"
         type: string
       raw_dataset:
-        description: "Optional separate raw dataset ID for Recipe C setups (defaults to dataset)"
+        description: "Optional separate raw dataset ID for Recipe C setups (ignored when bootstrap_ephemeral is true; defaults to dataset)"
         required: false
         default: ""
         type: string
@@ -112,12 +118,22 @@ jobs:
           args=(
             plugins/antigravity/scripts/sql_dry_run.py
             --project "${BQAA_PROJECT}"
-            --dataset "${BQAA_DATASET:-agent_analytics}"
             --table "${BQAA_TABLE:-agent_events}"
             --offline
           )
-          if [ -n "${BQAA_RAW_DATASET}" ]; then
-            args+=(--raw-dataset "${BQAA_RAW_DATASET}")
+          if [ "${BQAA_BOOTSTRAP_EPHEMERAL}" = "true" ]; then
+            # dataset/raw_dataset inputs are ignored in bootstrap_ephemeral mode;
+            # mirror single- vs. split-dataset rendering in offline preflight.
+            if [ "${BQAA_SPLIT_DATASETS}" = "true" ]; then
+              args+=(--dataset bqaa_preflight_reporting --raw-dataset bqaa_preflight_raw)
+            else
+              args+=(--dataset bqaa_preflight)
+            fi
+          else
+            args+=(--dataset "${BQAA_DATASET:-agent_analytics}")
+            if [ -n "${BQAA_RAW_DATASET}" ]; then
+              args+=(--raw-dataset "${BQAA_RAW_DATASET}")
+            fi
           fi
           if [ -n "${BQAA_LOCATION}" ]; then
             args+=(--location "${BQAA_LOCATION}")
@@ -152,17 +168,15 @@ jobs:
           BQAA_SPLIT_DATASETS: ${{ inputs.split_datasets }}
         run: |
           set -euo pipefail
+          # 600s validation budget inside the 15m (900s) job reserves headroom
+          # for Cloud SDK setup and up to two bounded (60s) ephemeral deletes.
           args=(
             plugins/antigravity/scripts/sql_dry_run.py
             --project "${BQAA_PROJECT}"
-            --dataset "${BQAA_DATASET:-agent_analytics}"
             --table "${BQAA_TABLE:-agent_events}"
-            --max-duration 720
+            --max-duration 600
             --step-summary "${GITHUB_STEP_SUMMARY}"
           )
-          if [ -n "${BQAA_RAW_DATASET}" ]; then
-            args+=(--raw-dataset "${BQAA_RAW_DATASET}")
-          fi
           if [ -n "${BQAA_LOCATION}" ]; then
             args+=(--location "${BQAA_LOCATION}")
           fi
@@ -171,5 +185,11 @@ jobs:
             if [ "${BQAA_SPLIT_DATASETS}" = "true" ]; then
               args+=(--split-datasets)
             fi
+          else
+            args+=(--dataset "${BQAA_DATASET:-agent_analytics}")
+            if [ -n "${BQAA_RAW_DATASET}" ]; then
+              args+=(--raw-dataset "${BQAA_RAW_DATASET}")
+            fi
           fi
-          python3 -B "${args[@]}"
+          # exec replaces bash so GitHub Actions cancellation signals reach Python directly.
+          exec python3 -B "${args[@]}"
