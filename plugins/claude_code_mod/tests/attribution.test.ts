@@ -69,8 +69,10 @@ test('only a BigQuery API URL gets the client attribution, and a caller cannot r
     for (const name of ATTRIBUTION) expect(read.get(name)).toBe(CLIENT)
     expect(sent).toEqual({ authorization: 'Bearer t', 'user-agent': CLIENT, 'x-goog-api-client': CLIENT })
   }
-  // The token information endpoint, and addresses on other hosts that only
-  // look like the API's.
+  // The token information endpoint, addresses on other hosts that only look
+  // like the API's, and addresses on the API's own host outside
+  // `/bigquery/v2/`: a version that only starts with `v2`, the root without
+  // its slash, and the upload path.
   const elsewhere = [
     TOKEN_INFO_URL,
     'https://oauth2.googleapis.com/token',
@@ -79,6 +81,9 @@ test('only a BigQuery API URL gets the client attribution, and a caller cannot r
     'https://example.com/bigquery/v2/projects/p/datasets/d/tables',
     'https://example.com/?next=https://bigquery.googleapis.com/bigquery/v2/',
     'http://bigquery.googleapis.com/bigquery/v2/projects/p/datasets/d/tables',
+    'https://bigquery.googleapis.com/bigquery/v20/projects/p/datasets/d/tables',
+    'https://bigquery.googleapis.com/bigquery/v2',
+    'https://bigquery.googleapis.com/upload/bigquery/v2/projects/p/datasets/d/tables',
   ]
   for (const url of elsewhere) {
     const headers = { 'content-type': 'application/x-www-form-urlencoded' }
