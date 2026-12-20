@@ -6133,6 +6133,27 @@ def handle_hook(
               or ce.get("f") not in em_sigs
               or (ce.get("i") == norm_cur_inv_id) == em_is_prior
           ]
+          if (
+              own_pending is not None
+              and not em_is_prior
+              and not transcript_mod._is_denied_tool_error(em_obj)
+          ):
+            # It is that call's step, and the steps come in call order, so
+            # no later message is the error of an earlier call that left its
+            # step: the alike notes of such calls go too. One that still
+            # waits keeps its note, as the call assignment may give it a step.
+            waiting = set(own_pending)
+            if failed_call is not None:
+              waiting.add(failed_call)
+            waiting -= em_calls
+            llm_call_errors[:] = [
+                ce
+                for ce in llm_call_errors
+                if ce.get("i") != norm_cur_inv_id
+                or ce.get("f") not in em_sigs
+                or not _call_before(ce.get("c"), raw_em_call)
+                or ce.get("c") in waiting
+            ]
           return
         em_idxs: list[int] = []
         if em_err_str.strip():

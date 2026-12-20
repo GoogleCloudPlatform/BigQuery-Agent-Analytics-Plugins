@@ -55018,42 +55018,44 @@ class TestLlmResponseLatency(unittest.TestCase):
     Call 0 fails after a partial reply in 450ms, and its partial reply step
     flushes at call 1's PreInvocation or at its PostInvocation. Call 1
     fails with the same error after a partial reply in 450ms, and its
-    partial reply step and an ERROR_MESSAGE without a call index flush at
-    its PostInvocation, both steps with their calls' indices or neither.
-    The steps come in call order, so the message is call 1's and no later
-    message is call 0's: call 0's note goes. Call 2 then replies with an
-    alike message, which is its step, or Turn 1's stop is lost and Turn 2's
-    calls fail alike and reply, or Turn 1 stops idle: each step keeps its
-    call and latency, and no note or call is left at the end.
+    partial reply step and an ERROR_MESSAGE, with or without call 1's
+    index, flush at its PostInvocation, both partial reply steps with
+    their calls' indices or neither. The steps come in call order, so the
+    message is call 1's and no later message is call 0's: call 0's note
+    goes. Call 2 then replies with an alike message, which is its step, or
+    Turn 1's stop is lost and Turn 2's calls fail alike and reply, or Turn
+    1 stops idle: each step keeps its call and latency, and no note or
+    call is left at the end.
     """
     for numbered in (True, False):
       for split in (True, False):
         for follow in ("call2", "lost", "idle"):
-          with self.subTest(step_call_indices=numbered, split=split, follow=follow):
-            tag = f"{numbered}_{split}_{follow}"
-            tx = self.root / f"alike_note_of_earlier_call_goes_{tag}.jsonl"
-            cid = f"conv-alike-note-of-earlier-call-goes-{tag}"
-            idx0: dict[str, object] = {"call_index": 0} if numbered else {}
-            idx1: dict[str, object] = {"call_index": 1} if numbered else {}
-            self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
-            rows = self._t1_hook("PreInvocation", cid, tx, 1_000, 0, lastUserInput="Q1")
-            post0 = self._t1_hook("PostInvocation", cid, tx, 1_450, 0, error="boom", modelOutput="Partial0")
-            rows += post0
-            if split:
-              self._add_planner(tx, 1, "Partial0", **idx0)
-            rows += self._t1_hook("PreInvocation", cid, tx, 1_500, 1)
-            if not split:
-              self._add_planner(tx, 1, "Partial0", **idx0)
-            self._add_planner(tx, 2, "Partial1", **idx1)
-            self._append_step(tx, self._error_step(3, "boom", None))
-            rows += self._t1_hook("PostInvocation", cid, tx, 1_950, 1, error="boom", modelOutput="Partial1")
-            self.assertEqual((self._call_notes(cid), self._state_doc(cid).get("pending_llm_call_indices")), ([], []))
-            tail, want = self._run_after_dropped_alike_note(cid, tx, 4, follow)
-            rows += tail
-            want.update({1: ((450, "post0"), (0, False)), 2: ((450, None), (1, False))})
-            lats, calls = self._named_lats(rows, post0=post0), self._planner_calls(rows)
-            self.assertEqual({k: (lats.get(k), calls.get(k)) for k in want}, want)
-            self.assertEqual((self._call_notes(cid), self._state_doc(cid).get("pending_llm_call_indices")), ([], []))
+          for em_call in (None, 1):
+            with self.subTest(step_call_indices=numbered, split=split, follow=follow, message_call_index=em_call):
+              tag = f"{numbered}_{split}_{follow}_{em_call}"
+              tx = self.root / f"alike_note_of_earlier_call_goes_{tag}.jsonl"
+              cid = f"conv-alike-note-of-earlier-call-goes-{tag}"
+              idx0: dict[str, object] = {"call_index": 0} if numbered else {}
+              idx1: dict[str, object] = {"call_index": 1} if numbered else {}
+              self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+              rows = self._t1_hook("PreInvocation", cid, tx, 1_000, 0, lastUserInput="Q1")
+              post0 = self._t1_hook("PostInvocation", cid, tx, 1_450, 0, error="boom", modelOutput="Partial0")
+              rows += post0
+              if split:
+                self._add_planner(tx, 1, "Partial0", **idx0)
+              rows += self._t1_hook("PreInvocation", cid, tx, 1_500, 1)
+              if not split:
+                self._add_planner(tx, 1, "Partial0", **idx0)
+              self._add_planner(tx, 2, "Partial1", **idx1)
+              self._append_step(tx, self._error_step(3, "boom", em_call))
+              rows += self._t1_hook("PostInvocation", cid, tx, 1_950, 1, error="boom", modelOutput="Partial1")
+              self.assertEqual((self._call_notes(cid), self._state_doc(cid).get("pending_llm_call_indices")), ([], []))
+              tail, want = self._run_after_dropped_alike_note(cid, tx, 4, follow)
+              rows += tail
+              want.update({1: ((450, "post0"), (0, False)), 2: ((450, None), (1, False))})
+              lats, calls = self._named_lats(rows, post0=post0), self._planner_calls(rows)
+              self.assertEqual({k: (lats.get(k), calls.get(k)) for k in want}, want)
+              self.assertEqual((self._call_notes(cid), self._state_doc(cid).get("pending_llm_call_indices")), ([], []))
 
   def test_message_taking_a_failed_calls_note_drops_alike_notes_of_earlier_calls_whose_steps_came(self) -> None:
     """A failed call's ERROR_MESSAGE that takes its note drops the alike note of an earlier call whose step came, so no later message takes it.
@@ -55061,35 +55063,36 @@ class TestLlmResponseLatency(unittest.TestCase):
     Call 0 fails after a partial reply in 450ms, and its partial reply
     step, with or without call 0's index, flushes at call 1's
     PreInvocation. Call 1 fails with the same error without a reply in
-    300ms, and an ERROR_MESSAGE without a call index flushes alone at its
-    PostInvocation. The message takes call 1's note, as its step, and the
-    steps come in call order, so no later message is call 0's: call 0's
-    note goes. Call 2 then replies with an alike message, which is its
-    step, or Turn 1's stop is lost and Turn 2's calls fail alike and reply,
-    or Turn 1 stops idle: each step keeps its call and latency, and no note
-    or call is left at the end.
+    300ms, and an ERROR_MESSAGE, with or without call 1's index, flushes
+    alone at its PostInvocation. The message takes call 1's note, as its
+    step, and the steps come in call order, so no later message is call
+    0's: call 0's note goes. Call 2 then replies with an alike message,
+    which is its step, or Turn 1's stop is lost and Turn 2's calls fail
+    alike and reply, or Turn 1 stops idle: each step keeps its call and
+    latency, and no note or call is left at the end.
     """
     for step_call in (0, None):
       for follow in ("call2", "lost", "idle"):
-        with self.subTest(step_call_index=step_call, follow=follow):
-          tag = f"{step_call}_{follow}"
-          tx = self.root / f"message_takes_note_drops_earlier_alike_{tag}.jsonl"
-          cid = f"conv-message-takes-note-drops-earlier-alike-{tag}"
-          self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
-          rows = self._t1_hook("PreInvocation", cid, tx, 1_000, 0, lastUserInput="Q1")
-          post0 = self._t1_hook("PostInvocation", cid, tx, 1_450, 0, error="boom", modelOutput="Partial0")
-          rows += post0
-          self._add_planner(tx, 1, "Partial0", **({} if step_call is None else {"call_index": step_call}))
-          rows += self._t1_hook("PreInvocation", cid, tx, 1_500, 1)
-          self._append_step(tx, self._error_step(2, "boom", None))
-          rows += self._t1_hook("PostInvocation", cid, tx, 1_800, 1, error="boom")
-          self.assertEqual((self._call_notes(cid), self._state_doc(cid).get("pending_llm_call_indices")), ([], []))
-          tail, want = self._run_after_dropped_alike_note(cid, tx, 3, follow)
-          rows += tail
-          want[1] = ((450, "post0"), (0, False))
-          lats, calls = self._named_lats(rows, post0=post0), self._planner_calls(rows)
-          self.assertEqual({k: (lats.get(k), calls.get(k)) for k in want}, want)
-          self.assertEqual((self._call_notes(cid), self._state_doc(cid).get("pending_llm_call_indices")), ([], []))
+        for em_call in (None, 1):
+          with self.subTest(step_call_index=step_call, follow=follow, message_call_index=em_call):
+            tag = f"{step_call}_{follow}_{em_call}"
+            tx = self.root / f"message_takes_note_drops_earlier_alike_{tag}.jsonl"
+            cid = f"conv-message-takes-note-drops-earlier-alike-{tag}"
+            self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+            rows = self._t1_hook("PreInvocation", cid, tx, 1_000, 0, lastUserInput="Q1")
+            post0 = self._t1_hook("PostInvocation", cid, tx, 1_450, 0, error="boom", modelOutput="Partial0")
+            rows += post0
+            self._add_planner(tx, 1, "Partial0", **({} if step_call is None else {"call_index": step_call}))
+            rows += self._t1_hook("PreInvocation", cid, tx, 1_500, 1)
+            self._append_step(tx, self._error_step(2, "boom", em_call))
+            rows += self._t1_hook("PostInvocation", cid, tx, 1_800, 1, error="boom")
+            self.assertEqual((self._call_notes(cid), self._state_doc(cid).get("pending_llm_call_indices")), ([], []))
+            tail, want = self._run_after_dropped_alike_note(cid, tx, 3, follow)
+            rows += tail
+            want[1] = ((450, "post0"), (0, False))
+            lats, calls = self._named_lats(rows, post0=post0), self._planner_calls(rows)
+            self.assertEqual({k: (lats.get(k), calls.get(k)) for k in want}, want)
+            self.assertEqual((self._call_notes(cid), self._state_doc(cid).get("pending_llm_call_indices")), ([], []))
 
   def test_error_message_with_the_hooks_step_after_a_calls_step_takes_no_earlier_alike_call(self) -> None:
     """An ERROR_MESSAGE with the hook's step after a call's step takes no alike call before that step, which goes, so the hook's step keeps its call.
@@ -55176,6 +55179,138 @@ class TestLlmResponseLatency(unittest.TestCase):
             (((450, "post1"), (1, False)), ((500, "post2"), (2, False))),
         )
         self.assertEqual((self._call_notes(cid), self._state_doc(cid).get("pending_llm_call_indices")), ([], []))
+
+  def test_error_message_with_a_call_index_keeps_earlier_notes_it_cannot_rule_out(self) -> None:
+    """An ERROR_MESSAGE with call 1's index keeps call 0's note if call 0 still waits or failed otherwise, or if it is a denied tool's message.
+
+    Call 0 fails in 450ms, without a reply or step yet, or after a partial
+    reply whose step flushes at call 1's PreInvocation. Call 1 fails
+    without a reply, and an ERROR_MESSAGE with call 1's index flushes at
+    its PostInvocation. Call 0's note is kept when call 0 still waits, as
+    the call assignment may yet give it a later step, when call 0 failed
+    with another error than call 1, as the message drops only the notes of
+    its own error, or when the message is a denied tool's, which leaves
+    call 1 pending, so it is no step of call 1. Call 0's partial reply
+    step keeps call 0, its 450ms and hook link, and unless the message is
+    a denied tool's, no note or call is left after Turn 1's idle stop.
+    """
+    # case: (call 0's partial reply, call 1's error, denied tool, notes and
+    # pending after call 1's PostInvocation)
+    cases: dict[str, tuple[str, str, bool, tuple[list[tuple[str, int]], list[int]]]] = {
+        "waiting": ("", "boom", False, ([("inv-1", 0)], [0])),
+        "unlike": ("Partial0", "kaboom", False, ([("inv-1", 0)], [])),
+        "denied": ("Partial0", "boom", True, ([("inv-1", 0), ("inv-1", 1)], [1])),
+    }
+    for case, (reply0, err1, denied, mid) in cases.items():
+      with self.subTest(case=case):
+        tx = self.root / f"message_with_call_index_keeps_earlier_note_{case}.jsonl"
+        cid = f"conv-message-with-call-index-keeps-earlier-note-{case}"
+        self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+        rows = self._t1_hook("PreInvocation", cid, tx, 1_000, 0, lastUserInput="Q1")
+        post0 = self._t1_hook("PostInvocation", cid, tx, 1_450, 0, error="boom", **({"modelOutput": reply0} if reply0 else {}))
+        rows += post0
+        if reply0:
+          self._add_planner(tx, 1, reply0)
+        rows += self._t1_hook("PreInvocation", cid, tx, 1_500, 1)
+        em = self._error_step(2 if reply0 else 1, err1, 1)
+        if denied:
+          em["tool_calls"] = [{"name": "bash", "id": "tc-2"}]
+        self._append_step(tx, em)
+        rows += self._t1_hook("PostInvocation", cid, tx, 1_800, 1, error=err1)
+        self.assertEqual((self._call_notes(cid), self._state_doc(cid).get("pending_llm_call_indices")), mid)
+        rows += self._t1_idle_stop(cid, tx, 2_000)
+        if reply0:
+          lats, calls = self._named_lats(rows, post0=post0), self._planner_calls(rows)
+          self.assertEqual((lats.get(1), calls.get(1)), ((450, "post0"), (0, False)))
+        if not denied:
+          self.assertEqual((self._call_notes(cid), self._state_doc(cid).get("pending_llm_call_indices")), ([], []))
+
+  def test_error_message_with_a_call_index_keeps_the_alike_note_of_a_later_call(self) -> None:
+    """An ERROR_MESSAGE with call 0's index keeps the alike note of call 1, a later call whose step came, so call 1's own message takes it.
+
+    Call 0 fails without a reply in 300ms. Call 1 fails with the same
+    error after a partial reply in 450ms. An ERROR_MESSAGE with call 0's
+    index and call 1's partial reply step flush at call 2's PreInvocation:
+    the message is call 0's step, and call 1 is no earlier call, so its
+    note is kept. An ERROR_MESSAGE without a call index then flushes at
+    call 2's PostInvocation, which reports a reply in 500ms: it takes call
+    1's note, as call 1's error, so call 2 keeps its hook row. Call 1's
+    step keeps call 1, its 450ms and hook link, and call 2's step keeps
+    call 2, its 500ms and hook link. No note or call is left after Turn
+    1's idle stop.
+    """
+    tx = self.root / "message_with_call_index_keeps_later_alike_note.jsonl"
+    cid = "conv-message-with-call-index-keeps-later-alike-note"
+    self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+    rows = self._t1_hook("PreInvocation", cid, tx, 1_000, 0, lastUserInput="Q1")
+    rows += self._t1_hook("PostInvocation", cid, tx, 1_300, 0, error="boom")
+    rows += self._t1_hook("PreInvocation", cid, tx, 1_400, 1)
+    post1 = self._t1_hook("PostInvocation", cid, tx, 1_850, 1, error="boom", modelOutput="Partial1")
+    rows += post1
+    self._append_step(tx, self._error_step(1, "boom", 0))
+    self._add_planner(tx, 2, "Partial1")
+    rows += self._t1_hook("PreInvocation", cid, tx, 2_000, 2)
+    self.assertEqual((self._call_notes(cid), self._state_doc(cid).get("pending_llm_call_indices")), ([("inv-1", 1)], []))
+    self._append_step(tx, self._error_step(3, "boom", None))
+    post2 = self._t1_hook("PostInvocation", cid, tx, 2_500, 2, modelOutput="Final2")
+    self.assertEqual(self._hook_calls(post2), [(2, 500)])
+    self._add_planner(tx, 4, "Final2")
+    rows += post2 + self._t1_idle_stop(cid, tx, 2_600)
+    lats, calls = self._named_lats(rows, post1=post1, post2=post2), self._planner_calls(rows)
+    self.assertEqual(
+        ((lats.get(2), calls.get(2)), (lats.get(4), calls.get(4))),
+        (((450, "post1"), (1, False)), ((500, "post2"), (2, False))),
+    )
+    self.assertEqual((self._call_notes(cid), self._state_doc(cid).get("pending_llm_call_indices")), ([], []))
+
+  def test_prior_turn_error_message_with_a_call_index_keeps_this_turns_alike_notes(self) -> None:
+    """A prior turn's late ERROR_MESSAGE with a call index drops no alike note of this turn, so this turn's call 0 keeps its note for its own message.
+
+    Turn 1's call 0 fails after a partial reply in 450ms, whose step
+    flushes at call 1's PreInvocation, and call 1 fails with the same
+    error without a reply. Turn 1's stop is lost. Turn 2's call 0 fails
+    alike after a partial reply in 450ms, and Turn 1's ERROR_MESSAGE with
+    call 1's index, Turn 2's USER_INPUT and call 0's partial reply step
+    flush at Turn 2's call 1's PreInvocation. The message is Turn 1's, so
+    Turn 2's call 0 keeps its note: Turn 2's ERROR_MESSAGE without a call
+    index, which flushes at call 1's PostInvocation with a reply in 500ms,
+    takes it, and call 1 keeps its hook row. Each step keeps its call,
+    latency and hook link, and no note or call is left after Turn 2's idle
+    stop.
+    """
+    tx = self.root / "prior_message_with_call_index_keeps_this_turns_note.jsonl"
+    cid = "conv-prior-message-with-call-index-keeps-this-turns-note"
+    self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+    rows = self._t1_hook("PreInvocation", cid, tx, 1_000, 0, lastUserInput="Q1")
+    post0 = self._t1_hook("PostInvocation", cid, tx, 1_450, 0, error="boom", modelOutput="Partial0")
+    rows += post0
+    self._add_planner(tx, 1, "Partial0")
+    rows += self._t1_hook("PreInvocation", cid, tx, 1_500, 1)
+    rows += self._t1_hook("PostInvocation", cid, tx, 1_800, 1, error="boom")
+    rows += self._t2_hook("PreInvocation", cid, tx, 3_000, 0, lastUserInput="Q2")
+    t2post0 = self._t2_hook("PostInvocation", cid, tx, 3_450, 0, error="boom", modelOutput="PartialB")
+    rows += t2post0
+    self._append_step(tx, self._error_step(2, "boom", 1))
+    self._append_step(tx, {"step_index": 3, "type": "USER_INPUT", "status": "DONE", "content": "Q2"})
+    self._add_planner(tx, 4, "PartialB")
+    rows += self._t2_hook("PreInvocation", cid, tx, 3_500, 1)
+    self.assertEqual((self._call_notes(cid), self._state_doc(cid).get("pending_llm_call_indices")), ([("inv-2", 0)], []))
+    self._append_step(tx, self._error_step(5, "boom", None))
+    t2post1 = self._t2_hook("PostInvocation", cid, tx, 4_000, 1, modelOutput="Final1")
+    self.assertEqual(self._hook_calls(t2post1), [(1, 500)])
+    self._add_planner(tx, 6, "Final1")
+    rows += t2post1 + self._t2_idle_stop(cid, tx, 4_100)
+    lats = self._named_lats(rows, post0=post0, t2post0=t2post0, t2post1=t2post1)
+    calls = self._planner_calls(rows)
+    self.assertEqual(
+        {k: (lats.get(k), calls.get(k)) for k in (1, 4, 6)},
+        {
+            1: ((450, "post0"), (0, False)),
+            4: ((450, "t2post0"), (0, False)),
+            6: ((500, "t2post1"), (1, False)),
+        },
+    )
+    self.assertEqual((self._call_notes(cid), self._state_doc(cid).get("pending_llm_call_indices")), ([], []))
 
   def test_prior_turn_cut_calls_persist_sanitized(self) -> None:
     """prior_turn_cut_call_indices and a stopped turn's cut calls round-trip through state and replay files, sanitized and capped."""
