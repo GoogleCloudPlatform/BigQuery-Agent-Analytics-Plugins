@@ -1153,6 +1153,15 @@ def _sanitize_llm_fallback_latencies(
       # is no error step, and still takes it.
       if item.get("p") is True:
         clean["p"] = True
+      # The signature of the failed call's error, which tells its report
+      # from that of a call that failed with another error.
+      raw_es = item.get("es")
+      if (
+          isinstance(raw_es, str)
+          and 0 < len(raw_es) <= 48
+          and (not meta_only or raw_es.startswith("bytes:"))
+      ):
+        clean["es"] = raw_es
     # Marks the record of a call whose ERROR_MESSAGE came: only the step of
     # its partial reply can still take it.
     if item.get("r") is True:
@@ -1203,6 +1212,12 @@ def _sanitize_llm_call_errors(
 def _sanitize_pending_unindexed_empty_calls(raw: Any) -> int:
   if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
     return min(raw, _MAX_LLM_FALLBACK_LATENCIES)
+  return 0
+
+
+def _sanitize_tool_planner_floor(raw: Any) -> int:
+  if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+    return raw
   return 0
 
 
@@ -2288,6 +2303,9 @@ def _read_state_file(
   merged["tool_since_last_post"] = bool(
       merged.get("tool_since_last_post") is True
   )
+  merged["tool_planner_floor"] = _sanitize_tool_planner_floor(
+      merged.get("tool_planner_floor")
+  )
   merged["turn_seen_user_input"] = bool(
       merged.get("turn_seen_user_input") is True
   )
@@ -2687,6 +2705,9 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   )
   state["tool_since_last_post"] = bool(
       state.get("tool_since_last_post") is True
+  )
+  state["tool_planner_floor"] = _sanitize_tool_planner_floor(
+      state.get("tool_planner_floor")
   )
   state["turn_seen_user_input"] = bool(
       state.get("turn_seen_user_input") is True
