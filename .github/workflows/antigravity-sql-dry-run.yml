@@ -35,10 +35,12 @@
 #       dataset, since BigQuery enforces bigquery.tables.create/update on DDL
 #       dry-runs).
 #
-# Security & cleanup notes: target a dedicated sandbox GCP project and restrict
-# the WIF provider `attribute_condition` to this repository and `refs/heads/main`
-# (or attach a protected GitHub `environment:`), because `bootstrap_ephemeral`
-# grants `bigquery.datasets.delete`. Ephemeral datasets carry labels
+# Security & cleanup notes: target a dedicated sandbox GCP project and keep a
+# repository-scoped WIF provider `attribute_condition` requiring this repository
+# plus `refs/heads/main` or a protected GitHub `environment` OIDC claim
+# (optionally complemented by binding this job to that protected GitHub
+# `environment:` with required reviewers and branch policies), because
+# `bootstrap_ephemeral=true` uses `bigquery.datasets.delete`. Ephemeral datasets carry labels
 # `managed_by:bqaa_sql_dry_run` and a per-run `bqaa_run_id:<id>` plus a 1-hour
 # default expiration for tables/views (BigQuery datasets themselves do not
 # auto-expire). Because GitHub Actions sends SIGKILL ~10s after cancellation if
@@ -97,12 +99,14 @@ jobs:
     name: BigQuery SQL dry-run (Antigravity)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    # Optional hardening: bind this job to a protected GitHub Environment
-    # (for example `environment: bqaa-sql-dry-run` with required reviewers and
-    # a `main`-only deployment branch policy) and scope BQAA_SQL_WIF_PROVIDER
-    # and BQAA_SQL_SERVICE_ACCOUNT to that environment. Keep the authoritative
-    # branch/repo restriction in the WIF provider `attribute_condition` or
-    # GitHub Environment policy rather than a branch-editable `if:` guard.
+    # Optional defense-in-depth: bind this job to a protected GitHub Environment
+    # (for example `environment: bqaa-sql-dry-run` with required reviewers and a
+    # `main`-only deployment branch policy) and scope BQAA_SQL_WIF_PROVIDER and
+    # BQAA_SQL_SERVICE_ACCOUNT to it. A GitHub Environment complements rather
+    # than replaces a repository-scoped WIF provider `attribute_condition`
+    # requiring this repository plus `refs/heads/main` or the protected
+    # environment claim, especially because `bootstrap_ephemeral=true` requires
+    # `bigquery.datasets.delete` in the target sandbox project.
     permissions:
       contents: read
       id-token: write

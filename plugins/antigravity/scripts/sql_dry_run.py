@@ -27,7 +27,8 @@ Modes:
     checks all ``@param`` bindings.
   - ``--queries-only``: Reader-compatible live dry-run mode for existing
     datasets. Offline-validates all 9 SQL files, runs ``bq query --dry_run``
-    ONLY on analytical ``SELECT`` queries (requiring only
+    ONLY on analytical ``SELECT``/``WITH`` queries (cross-checking BigQuery's
+    returned ``statementType`` when present; requiring only
     ``roles/bigquery.jobUser`` + ``roles/bigquery.dataViewer`` on both
     ``raw_dataset`` and ``dataset``), and explicitly reports skipped
     DDL/view/pricing checks that require ``--bootstrap-ephemeral`` (or dataset
@@ -194,6 +195,7 @@ class StatementResult:
     ok: bool
     bytes_processed: int | None = None
     statement_type: str | None = None
+    dry_run_ok: bool = False
     bootstrapped: bool = False
     skipped: bool = False
     skip_reason: str | None = None
@@ -797,10 +799,11 @@ def load_and_render_plan(
         # Strip leading UTF-8 BOM to match bigquery_rest.render_canonical_views.
         text = raw_bytes.decode("utf-8-sig")
         if asset.phase == "view":
-            # Check view placeholders on the raw template text BEFORE
-            # split_sql_statements strips comments, matching
-            # bigquery_rest.render_canonical_views (which retains comments
-            # inside the view body when rejecting unresolved `{IDENT}`).
+            # Check view placeholders across the entire raw template file BEFORE
+            # split_sql_statements strips comments (including leading preamble
+            # and trailing comments — intentionally stricter than
+            # bigquery_rest.render_canonical_views, which discards comments
+            # outside OPTIONS(description=...) and the AS <query> body).
             render_sql_statement(
                 text,
                 project=project,
@@ -1206,6 +1209,7 @@ def run_validation(
     deleted_ephemeral: list[str] = []
     teardown_errors: list[str] = []
     results: list[StatementResult] = []
+    dry_run_estimates: list[int | None] = []
     bootstrap_error: str | None = None
     budget_error: str | None = None
     interrupted_signal: int | None = None
@@ -1402,7 +1406,27 @@ def run_validation(
                         continue
 
                     bytes_val, stmt_type = _parse_bq_dry_run_output(dry_proc.stdout)
+                    dry_run_estimates.append(bytes_val)
                     bootstrapped = False
+
+                    if queries_only and stmt_type is not None and stmt_type.upper() != "SELECT":
+                        results.append(
+                            StatementResult(
+                                rel_path=item.rel_path,
+                                statement_index=item.statement_index,
+                                phase=item.phase,
+                                parameters=list(item.parameters),
+                                ok=False,
+                                bytes_processed=bytes_val,
+                                statement_type=stmt_type,
+                                dry_run_ok=True,
+                                error=(
+                                    f"Unexpected non-SELECT statementType {stmt_type!r} "
+                                    f"returned in --queries-only mode"
+                                ),
+                            )
+                        )
+                        continue
 
                     if item.bootstrap_execute:
                         # Defense in depth: re-verify ephemeral destination immediately before execution.
@@ -1418,6 +1442,19 @@ def run_validation(
                             budget_error = (
                                 f"Wall-clock budget ({max_duration_s:.0f}s) exhausted before "
                                 f"bootstrapping {item.rel_path}#{item.statement_index}"
+                            )
+                            results.append(
+                                StatementResult(
+                                    rel_path=item.rel_path,
+                                    statement_index=item.statement_index,
+                                    phase=item.phase,
+                                    parameters=list(item.parameters),
+                                    ok=False,
+                                    bytes_processed=bytes_val,
+                                    statement_type=stmt_type,
+                                    dry_run_ok=True,
+                                    error=budget_error,
+                                )
                             )
                             break
                         exec_timeout = min(timeout_s, exec_remaining)
@@ -1443,6 +1480,7 @@ def run_validation(
                                     ok=False,
                                     bytes_processed=bytes_val,
                                     statement_type=stmt_type,
+                                    dry_run_ok=True,
                                     error=f"Bootstrap execution timed out after {exec_timeout:.1f}s: {exc}",
                                 )
                             )
@@ -1457,6 +1495,7 @@ def run_validation(
                                     ok=False,
                                     bytes_processed=bytes_val,
                                     statement_type=stmt_type,
+                                    dry_run_ok=True,
                                     error=f"Failed to execute bq bootstrap statement: {exc}",
                                 )
                             )
@@ -1471,6 +1510,7 @@ def run_validation(
                                     ok=False,
                                     bytes_processed=bytes_val,
                                     statement_type=stmt_type,
+                                    dry_run_ok=True,
                                     error=f"Bootstrap execution failed: {_compact_error(exec_proc)}",
                                 )
                             )
@@ -1486,6 +1526,7 @@ def run_validation(
                             ok=True,
                             bytes_processed=bytes_val,
                             statement_type=stmt_type,
+                            dry_run_ok=True,
                             bootstrapped=bootstrapped,
                         )
                     )
@@ -1561,15 +1602,12 @@ def run_validation(
     checked = len(results) - skipped
     passed = sum(1 for r in results if r.ok and not r.skipped)
     failed = sum(1 for r in results if not r.ok)
-    passed_results = [r for r in results if r.ok and not r.skipped]
-    unknown_bytes = sum(1 for r in passed_results if r.bytes_processed is None)
+    unknown_bytes = sum(1 for b in dry_run_estimates if b is None)
     total_bytes: int | None
-    if not passed_results or unknown_bytes > 0:
+    if not dry_run_estimates or unknown_bytes > 0:
         total_bytes = None
     else:
-        total_bytes = sum(
-            r.bytes_processed for r in passed_results if r.bytes_processed is not None
-        )
+        total_bytes = sum(b for b in dry_run_estimates if b is not None)
     all_accounted = len(results) == len(plan)
     effective_signal = interrupted_signal if interrupted_signal is not None else deferred_signal
     ok = (
@@ -1687,7 +1725,7 @@ def format_markdown_summary(report: Mapping[str, Any]) -> str:
         elif unknown_bytes > 0:
             lines.append(
                 f"- **Total bytes (dry-run):** unknown "
-                f"(`{unknown_bytes}` passed statement(s) missing `totalBytesProcessed`)"
+                f"(`{unknown_bytes}` dry-run(s) missing `totalBytesProcessed`)"
             )
     lines.extend([
         "",
@@ -1700,9 +1738,12 @@ def format_markdown_summary(report: Mapping[str, Any]) -> str:
         else:
             st = "PASS" if row.get("ok") else "FAIL"
         bval = row.get("bytes_processed")
+        dry_ok = row.get("dry_run_ok")
         if bval is not None:
             bstr = str(bval)
-        elif not is_offline and row.get("ok") and not row.get("skipped"):
+        elif not is_offline and not row.get("skipped") and (
+            dry_ok is True or (dry_ok is None and row.get("ok"))
+        ):
             bstr = "unknown"
         else:
             bstr = "-"
@@ -1823,7 +1864,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Reader-compatible live mode for existing datasets: offline-validates all "
-            "SQL files, dry-runs only analytical SELECT queries (requiring only "
+            "SQL files, dry-runs only analytical SELECT/WITH queries (cross-checking "
+            "BigQuery's returned statementType when present; requiring only "
             "bigquery.jobUser + bigquery.dataViewer), and reports skipped DDL/view/pricing "
             "checks that require --bootstrap-ephemeral or dataset editor IAM."
         ),
