@@ -88,6 +88,24 @@ def _completed(
     )
 
 
+def _seed_minimal_canonical_sql(sql_dir: Path) -> None:
+    """Seeds all 9 canonical Antigravity SQL files with minimal valid placeholder SQL."""
+    (sql_dir / "views").mkdir(parents=True, exist_ok=True)
+    templates: dict[str, str] = {
+        "agent_events_ddl.sql": "CREATE TABLE IF NOT EXISTS `{PROJECT}.{DATASET}.{TABLE}` (x INT64);\n",
+        "views/v_antigravity_events_dedup.sql": "CREATE OR REPLACE VIEW `{PROJECT}.{DATASET}.v_antigravity_events_dedup` AS SELECT 1;\n",
+        "views/v_antigravity_daily_usage_by_project.sql": "CREATE OR REPLACE VIEW `{PROJECT}.{DATASET}.v_antigravity_daily_usage_by_project` AS SELECT 1;\n",
+        "views/v_antigravity_daily_usage_by_model.sql": "CREATE OR REPLACE VIEW `{PROJECT}.{DATASET}.v_antigravity_daily_usage_by_model` AS SELECT 1;\n",
+        "views/v_antigravity_daily_usage_by_user.sql": "CREATE OR REPLACE VIEW `{PROJECT}.{DATASET}.v_antigravity_daily_usage_by_user` AS SELECT 1;\n",
+        "views/v_antigravity_tool_health.sql": "CREATE OR REPLACE VIEW `{PROJECT}.{DATASET}.v_antigravity_tool_health` AS SELECT 1;\n",
+        "model_pricing.sql": "CREATE TABLE IF NOT EXISTS `{PROJECT}.{DATASET}.antigravity_model_pricing` (model STRING);\n",
+        "sample_queries.sql": "SELECT 1 FROM `{PROJECT}.{DATASET}.{TABLE}`;\n",
+        "value_queries.sql": "SELECT 1 FROM `{PROJECT}.{DATASET}.v_antigravity_daily_usage_by_project`;\n",
+    }
+    for rel, body in templates.items():
+        (sql_dir / rel).write_text(body, encoding="utf-8")
+
+
 class TestValidation(unittest.TestCase):
     """Strict BigQuery identifier, location, and parameter validation."""
 
@@ -223,12 +241,8 @@ class TestDiscoveryAndLexing(unittest.TestCase):
     def test_extra_views_ordered_before_pricing_and_queries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "views").mkdir()
-            (root / "agent_events_ddl.sql").write_text("SELECT 1;", encoding="utf-8")
-            (root / "views" / "v_antigravity_events_dedup.sql").write_text("SELECT 1;", encoding="utf-8")
-            (root / "views" / "v_antigravity_tool_health.sql").write_text("SELECT 1;", encoding="utf-8")
+            _seed_minimal_canonical_sql(root)
             (root / "views" / "v_antigravity_extra.sql").write_text("SELECT 1;", encoding="utf-8")
-            (root / "model_pricing.sql").write_text("SELECT 1;", encoding="utf-8")
             (root / "z_extra_queries.sql").write_text("SELECT 1;", encoding="utf-8")
             rels = [a.rel_path for a in sql_dry_run.discover_sql_files(root)]
             self.assertEqual(
@@ -236,12 +250,27 @@ class TestDiscoveryAndLexing(unittest.TestCase):
                 [
                     "agent_events_ddl.sql",
                     "views/v_antigravity_events_dedup.sql",
+                    "views/v_antigravity_daily_usage_by_project.sql",
+                    "views/v_antigravity_daily_usage_by_model.sql",
+                    "views/v_antigravity_daily_usage_by_user.sql",
                     "views/v_antigravity_tool_health.sql",
                     "views/v_antigravity_extra.sql",
                     "model_pricing.sql",
+                    "sample_queries.sql",
+                    "value_queries.sql",
                     "z_extra_queries.sql",
                 ],
             )
+
+    def test_discover_sql_files_fails_closed_when_canonical_file_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_minimal_canonical_sql(root)
+            (root / "views" / "v_antigravity_tool_health.sql").unlink()
+            with self.assertRaises(ValueError) as ctx:
+                sql_dry_run.discover_sql_files(root)
+            self.assertIn("Missing required canonical SQL file", str(ctx.exception))
+            self.assertIn("views/v_antigravity_tool_health.sql", str(ctx.exception))
 
     def test_rejects_symlinked_sql_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -251,8 +280,9 @@ class TestDiscoveryAndLexing(unittest.TestCase):
             outside = root / "outside.sql"
             outside.write_text("SELECT 1;", encoding="utf-8")
             _symlink_or_skip(self, outside, sql_dir / "linked.sql")
-            with self.assertRaises(ValueError):
+            with self.assertRaises(ValueError) as ctx:
                 sql_dry_run.discover_sql_files(sql_dir)
+            self.assertIn("symlink", str(ctx.exception).lower())
 
     def test_rejects_symlinked_subdirectories(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -265,8 +295,9 @@ class TestDiscoveryAndLexing(unittest.TestCase):
             _symlink_or_skip(
                 self, outside_dir, sql_dir / "views", target_is_directory=True
             )
-            with self.assertRaises(ValueError):
+            with self.assertRaises(ValueError) as ctx:
                 sql_dry_run.discover_sql_files(sql_dir)
+            self.assertIn("symlink", str(ctx.exception).lower())
 
     def test_os_walk_traversal_error_raises_instead_of_partial_success(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -288,8 +319,8 @@ class TestDiscoveryAndLexing(unittest.TestCase):
             "# Hash comment with ; too\n"
             "/* Block comment\n"
             "   with ; semicolon */\n"
-            "SELECT 'semi;colon', 'a\\';b', \"double;quote\", '''it's; ok''',\n"
-            "       \"\"\"triple;double\"\"\", 'escaped''quote;here' AS col1\n"
+            "SELECT 'semi;colon', 'a\\';b', \"double;quote\", '', '''it's;\n ok''',\n"
+            "       \"\"\"triple;\ndouble\"\"\", 'escaped\\'quote;here' AS col1\n"
             "FROM `proj.ds.tbl`;\n"
             "SELECT 2;\n"
             "-- trailing comment only\n"
@@ -297,17 +328,35 @@ class TestDiscoveryAndLexing(unittest.TestCase):
         stmts = sql_dry_run.split_sql_statements(sample)
         self.assertEqual(len(stmts), 2)
         self.assertIn("'a\\';b'", stmts[0])
-        self.assertIn("'''it's; ok'''", stmts[0])
-        self.assertIn("escaped''quote;here", stmts[0])
+        self.assertIn("''", stmts[0])
+        self.assertIn("'''it's;\n ok'''", stmts[0])
+        self.assertIn("escaped\\'quote;here", stmts[0])
         self.assertEqual(stmts[1], "SELECT 2")
 
     def test_statement_splitter_rejects_unterminated_literals_and_comments(self) -> None:
+        for bad_sql in (
+            "SELECT /* unclosed comment",
+            "SELECT 'unclosed string",
+            "SELECT '''unclosed triple",
+            # BigQuery GoogleSQL forbids raw CR/LF inside single-line quoted literals.
+            "SELECT 'line1\nline2'",
+            "SELECT 'line1\rline2'",
+            'SELECT "line1\nline2"',
+        ):
+            with self.subTest(bad_sql=bad_sql):
+                with self.assertRaises(ValueError):
+                    sql_dry_run.split_sql_statements(bad_sql)
+
+        # BigQuery GoogleSQL does not treat '' as an escaped quote inside a string:
+        # `'a''; DROP TABLE x` closes after 'a' and leaves a trailing unterminated literal.
         with self.assertRaises(ValueError):
-            sql_dry_run.split_sql_statements("SELECT /* unclosed comment")
+            sql_dry_run.split_sql_statements("SELECT 'a''; DROP TABLE x")
         with self.assertRaises(ValueError):
-            sql_dry_run.split_sql_statements("SELECT 'unclosed string")
-        with self.assertRaises(ValueError):
-            sql_dry_run.split_sql_statements("SELECT '''unclosed triple")
+            sql_dry_run.validate_bootstrap_statement_target(
+                "CREATE OR REPLACE VIEW `my-proj.eph_ds.v_a` AS SELECT 'x''; DROP TABLE `my-proj.prod.t`",
+                expected_project="my-proj",
+                expected_dataset="eph_ds",
+            )
 
     def test_standalone_cr_line_comment_termination_across_lexers(self) -> None:
         # BigQuery terminates `--` and `#` line comments on standalone `\r` (CR).
@@ -344,15 +393,15 @@ class TestDiscoveryAndLexing(unittest.TestCase):
     def test_utf8_bom_and_strict_view_placeholder_parity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sql_dir = Path(tmp) / "sql"
-            (sql_dir / "views").mkdir(parents=True)
+            _seed_minimal_canonical_sql(sql_dir)
             # UTF-8 BOM on view template must be stripped cleanly (matches bigquery_rest.py).
             bom_view = (
                 b"\xef\xbb\xbf"
-                b"CREATE OR REPLACE VIEW `{PROJECT}.{DATASET}.v_bom`\n"
+                b"CREATE OR REPLACE VIEW `{PROJECT}.{DATASET}.v_antigravity_events_dedup`\n"
                 b"OPTIONS(description='Clean description')\n"
                 b"AS SELECT 1;\n"
             )
-            (sql_dir / "views" / "v_bom.sql").write_bytes(bom_view)
+            (sql_dir / "views" / "v_antigravity_events_dedup.sql").write_bytes(bom_view)
             # Non-view queries may contain `{IDENT}` inside string literals.
             (sql_dir / "sample_queries.sql").write_text(
                 "SELECT '{LITERAL_ONLY}' AS msg FROM `{PROJECT}.{DATASET}.{TABLE}`;\n",
@@ -369,8 +418,9 @@ class TestDiscoveryAndLexing(unittest.TestCase):
                 trace_id="t1",
                 bootstrap_ephemeral=False,
             )
-            self.assertEqual(len(plan), 2)
-            self.assertTrue(plan[0].sql.startswith("CREATE OR REPLACE VIEW"))
+            self.assertEqual(len(plan), 9)
+            dedup_stmt = [p for p in plan if p.rel_path == "views/v_antigravity_events_dedup.sql"][0]
+            self.assertTrue(dedup_stmt.sql.startswith("CREATE OR REPLACE VIEW"))
 
             # View templates MUST reject `{IDENT}` even inside string literals (OPTIONS/SELECT)
             # to stay aligned with bigquery_rest.render_canonical_views.
@@ -601,7 +651,7 @@ class TestBootstrapTargetGuard(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             sql_dir = Path(tmp) / "sql"
-            (sql_dir / "views").mkdir(parents=True)
+            _seed_minimal_canonical_sql(sql_dir)
             (sql_dir / "views" / "v_prefilled.sql").write_text(
                 "CREATE OR REPLACE VIEW `my-gcp-project.prod_dataset.v_live` AS SELECT 1;\n",
                 encoding="utf-8",
@@ -695,6 +745,8 @@ class TestCompactErrorAndSummary(unittest.TestCase):
         # Ensure error lines contain no embedded CRs or broken multiline code spans.
         for line in md.splitlines():
             self.assertNotIn("\r", line)
+        self.assertEqual(sql_dry_run._md_inline_code("   \n\r "), "(empty)")
+        self.assertEqual(sql_dry_run._md_inline_code("a|b", escape_pipes=True), "`a\\|b`")
 
 
 class TestOfflineAndCli(unittest.TestCase):
@@ -795,6 +847,7 @@ class TestOfflineAndCli(unittest.TestCase):
     def test_cli_rejects_conflicting_or_invalid_arguments(self) -> None:
         bad_invocations = [
             ["--project", "demo-proj", "--offline", "--bootstrap-ephemeral"],
+            ["--project", "demo-proj", "--queries-only", "--bootstrap-ephemeral"],
             ["--project", "demo-proj", "--split-datasets"],
             ["--project", "demo-proj", "--offline", "--timeout", "0"],
             ["--project", "demo-proj", "--offline", "--timeout", "nan"],
@@ -1000,6 +1053,161 @@ class TestLiveBqExecution(unittest.TestCase):
         self.assertEqual(mock_runner.call_count, payload["statements_total"])
         self.assertEqual(payload["total_bytes_processed"], 512 * payload["statements_total"])
 
+    def test_queries_only_mode_succeeds_under_viewer_only_iam_and_reports_skipped_ddl(self) -> None:
+        # Simulate BigQuery IAM enforcement for roles/bigquery.jobUser + roles/bigquery.dataViewer:
+        # SELECT dry-runs succeed, while CREATE/ALTER/MERGE dry-runs fail with Access Denied.
+        mutating_re = re.compile(
+            r"^\s*(?:CREATE|ALTER|MERGE|DROP|DELETE|INSERT|UPDATE)\b",
+            re.IGNORECASE | re.ASCII,
+        )
+        seen_sqls: list[str] = []
+
+        def viewer_only_bq_runner(
+            cmd: Sequence[str], *, input_text: str | None = None, timeout: float = 120.0
+        ) -> subprocess.CompletedProcess[str]:
+            sql = input_text or ""
+            seen_sqls.append(sql)
+            if mutating_re.match(sql):
+                return _completed(
+                    cmd,
+                    returncode=1,
+                    stdout=(
+                        "BigQuery error in query operation: Access Denied: Dataset "
+                        "my-gcp-project:rep_ds: User does not have bigquery.tables.create "
+                        "permission in project my-gcp-project."
+                    ),
+                )
+            return _completed(
+                cmd,
+                returncode=0,
+                stdout='{"statistics":{"totalBytesProcessed":"2048","query":{"statementType":"SELECT"}}}',
+            )
+
+        # 1. Full mode (queries_only=False) submits all 10 DDL/view/pricing statements and fails.
+        full_report = sql_dry_run.run_validation(
+            sql_dir=_SQL_DIR,
+            project="my-gcp-project",
+            raw_dataset="raw_ds",
+            dataset="rep_ds",
+            table="agent_events",
+            location="US",
+            start_ts="2026-11-20T00:00:00Z",
+            end_ts="2026-12-18T00:00:00Z",
+            trace_id="00000000000000000000000000000000",
+            offline=False,
+            bootstrap_ephemeral=False,
+            split_datasets=False,
+            queries_only=False,
+            bq_bin="/fake/bq",
+            runner=viewer_only_bq_runner,
+        )
+        self.assertFalse(full_report["ok"])
+        self.assertEqual(full_report["statements_failed"], 10)
+        self.assertEqual(full_report["statements_passed"], 13)
+        self.assertEqual(full_report["statements_skipped"], 0)
+
+        # 2. Reader-compatible mode (queries_only=True) succeeds under viewer-only IAM,
+        # skips all 10 DDL/view/pricing statements without calling bq on them, and reports them.
+        seen_sqls.clear()
+        reader_report = sql_dry_run.run_validation(
+            sql_dir=_SQL_DIR,
+            project="my-gcp-project",
+            raw_dataset="raw_ds",
+            dataset="rep_ds",
+            table="agent_events",
+            location="US",
+            start_ts="2026-11-20T00:00:00Z",
+            end_ts="2026-12-18T00:00:00Z",
+            trace_id="00000000000000000000000000000000",
+            offline=False,
+            bootstrap_ephemeral=False,
+            split_datasets=False,
+            queries_only=True,
+            bq_bin="/fake/bq",
+            runner=viewer_only_bq_runner,
+        )
+        self.assertTrue(reader_report["ok"])
+        self.assertEqual(reader_report["mode"], "dry-run-queries-only")
+        self.assertEqual(reader_report["statements_total"], 23)
+        self.assertEqual(reader_report["statements_checked"], 13)
+        self.assertEqual(reader_report["statements_passed"], 13)
+        self.assertEqual(reader_report["statements_skipped"], 10)
+        self.assertEqual(reader_report["statements_failed"], 0)
+        self.assertEqual(len(seen_sqls), 13)
+        self.assertFalse(any(mutating_re.match(s) for s in seen_sqls))
+        skipped_rows = [r for r in reader_report["results"] if r["skipped"]]
+        self.assertEqual(len(skipped_rows), 10)
+        self.assertTrue(all("--bootstrap-ephemeral" in (r["skip_reason"] or "") for r in skipped_rows))
+
+        md = sql_dry_run.format_markdown_summary(reader_report)
+        self.assertIn("Antigravity SQL Dry-Run Validation — PASS", md)
+        self.assertIn("| SKIP |", md)
+        self.assertIn("10` DDL/view/pricing skipped", md)
+        self.assertIn("bootstrap_ephemeral=true", md)
+
+        # 3. CLI main() with --queries-only exits 0 under viewer-only IAM.
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with mock.patch.object(
+            sql_dry_run.subprocess,
+            "run",
+            side_effect=AssertionError("real subprocess.run must not be invoked"),
+        ):
+            with mock.patch.object(
+                sql_dry_run, "_default_runner", side_effect=viewer_only_bq_runner
+            ) as mock_runner:
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    rc = sql_dry_run.main([
+                        "--project",
+                        "my-gcp-project",
+                        "--dataset",
+                        "rep_ds",
+                        "--raw-dataset",
+                        "raw_ds",
+                        "--queries-only",
+                        "--bq-bin",
+                        "/fake/bq",
+                        "--json",
+                    ])
+        self.assertEqual(rc, 0, err_buf.getvalue())
+        self.assertEqual(mock_runner.call_count, 13)
+        payload = json.loads(out_buf.getvalue())
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["statements_skipped"], 10)
+        self.assertEqual(payload["statements_passed"], 13)
+
+        # 4. Combining queries_only and bootstrap_ephemeral fails closed.
+        with self.assertRaises(ValueError):
+            sql_dry_run.run_validation(
+                sql_dir=_SQL_DIR,
+                project="my-gcp-project",
+                raw_dataset="raw_ds",
+                dataset="rep_ds",
+                table="agent_events",
+                location="US",
+                start_ts="2026-11-20T00:00:00Z",
+                end_ts="2026-12-18T00:00:00Z",
+                trace_id="t1",
+                offline=False,
+                bootstrap_ephemeral=True,
+                split_datasets=False,
+                queries_only=True,
+                bq_bin="/fake/bq",
+                runner=viewer_only_bq_runner,
+            )
+
+    def test_main_unexpected_exception_emits_valid_json_and_exits_one(self) -> None:
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with mock.patch.object(
+            sql_dry_run, "run_validation", side_effect=KeyError("unexpected_key")
+        ):
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = sql_dry_run.main(["--project", "my-gcp-project", "--offline", "--json"])
+        self.assertEqual(rc, 1)
+        payload = json.loads(out_buf.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertIn("unexpected_key", payload["error"])
+        self.assertNotIn("Traceback", err_buf.getvalue())
+
     def test_bootstrap_ephemeral_split_datasets_and_reverse_teardown(self) -> None:
         calls: list[tuple[list[str], str | None, float]] = []
 
@@ -1079,22 +1287,49 @@ class TestLiveBqExecution(unittest.TestCase):
             )
             self.assertNotIn("@start", sql_in or "")
 
-    def test_bq_mk_failure_skips_rm_and_uncertain_mk_reconciles_by_run_id(self) -> None:
+    def test_bq_mk_nonzero_and_timeout_reconcile_by_run_id(self) -> None:
         def _extract_run_id(cmd: Sequence[str]) -> str:
             for arg in cmd:
                 if arg.startswith("--label=bqaa_run_id:"):
                     return arg.split(":", 1)[1]
             return ""
 
-        # 1. Clean non-zero bq mk (e.g. Already Exists / Access Denied) MUST NOT call show or rm.
+        # Tighten _is_not_found_error: only BigQuery dataset-not-found matches, not generic CLI errors.
+        self.assertTrue(
+            sql_dry_run._is_not_found_error(
+                _completed(
+                    ["bq"],
+                    returncode=1,
+                    stdout="BigQuery error in show operation: Not found: Dataset p:ds",
+                )
+            )
+        )
+        self.assertFalse(
+            sql_dry_run._is_not_found_error(
+                _completed(["bq"], returncode=127, stderr="bq: command not found")
+            )
+        )
+        self.assertFalse(
+            sql_dry_run._is_not_found_error(
+                _completed(["bq"], returncode=1, stderr="Access Denied: BigQuery show denied")
+            )
+        )
+
+        # 1. Nonzero bq mk + bq show confirms Not found: Dataset -> no rm, zero teardown_errors.
         fail_calls: list[list[str]] = []
 
-        def mk_fail_runner(
+        def mk_fail_not_found_runner(
             cmd: Sequence[str], *, input_text: str | None = None, timeout: float = 120.0
         ) -> subprocess.CompletedProcess[str]:
             fail_calls.append(list(cmd))
             if "mk" in cmd:
                 return _completed(cmd, returncode=1, stderr="Permission denied creating dataset")
+            if "show" in cmd:
+                return _completed(
+                    cmd,
+                    returncode=1,
+                    stdout="BigQuery error in show operation: Not found: Dataset my-gcp-project:ds",
+                )
             return _completed(cmd, returncode=0)
 
         fail_report = sql_dry_run.run_validation(
@@ -1111,15 +1346,171 @@ class TestLiveBqExecution(unittest.TestCase):
             bootstrap_ephemeral=True,
             split_datasets=False,
             bq_bin="/fake/bq",
-            runner=mk_fail_runner,
+            runner=mk_fail_not_found_runner,
         )
         self.assertFalse(fail_report["ok"])
         self.assertIn("Failed to create ephemeral dataset", fail_report["bootstrap_error"])
         self.assertEqual(fail_report["ephemeral_datasets_created"], [])
         self.assertEqual(fail_report["ephemeral_datasets_deleted"], [])
-        self.assertFalse(any("show" in c or "rm" in c for c in fail_calls))
+        self.assertEqual(fail_report["teardown_errors"], [])
+        self.assertTrue(any("show" in c and "--dataset" in c for c in fail_calls))
+        self.assertFalse(any("rm" in c for c in fail_calls))
 
-        # 2. bq mk timeout + bq show confirms matching managed_by + bqaa_run_id -> deletes dataset.
+        # 2. Ambiguous nonzero bq mk (e.g. exit 2 Already Exists after dropped response + CLI retry)
+        # where bq show confirms BOTH managed_by and bqaa_run_id match -> deletes self-owned orphan
+        # while still preserving bootstrap_error (ok=False).
+        self_dup_calls: list[list[str]] = []
+        self_dup_run_id = [""]
+
+        def mk_self_duplicate_runner(
+            cmd: Sequence[str], *, input_text: str | None = None, timeout: float = 120.0
+        ) -> subprocess.CompletedProcess[str]:
+            self_dup_calls.append(list(cmd))
+            if "mk" in cmd:
+                self_dup_run_id[0] = _extract_run_id(cmd)
+                return _completed(
+                    cmd,
+                    returncode=2,
+                    stdout="BigQuery error in mk operation: Already Exists: Dataset my-gcp-project:ds",
+                )
+            if "show" in cmd:
+                return _completed(
+                    cmd,
+                    returncode=0,
+                    stdout=json.dumps({
+                        "labels": {
+                            "managed_by": "bqaa_sql_dry_run",
+                            "bqaa_run_id": self_dup_run_id[0],
+                        }
+                    }),
+                )
+            return _completed(cmd, returncode=0)
+
+        self_dup_report = sql_dry_run.run_validation(
+            sql_dir=_SQL_DIR,
+            project="my-gcp-project",
+            raw_dataset="unused",
+            dataset="unused",
+            table="agent_events",
+            location="US",
+            start_ts="2026-11-20T00:00:00Z",
+            end_ts="2026-12-18T00:00:00Z",
+            trace_id="00000000000000000000000000000000",
+            offline=False,
+            bootstrap_ephemeral=True,
+            split_datasets=False,
+            bq_bin="/fake/bq",
+            runner=mk_self_duplicate_runner,
+        )
+        self.assertFalse(self_dup_report["ok"])
+        self.assertIn("Already Exists", self_dup_report["bootstrap_error"])
+        self.assertEqual(len(self_dup_report["ephemeral_datasets_uncertain"]), 1)
+        self.assertEqual(
+            self_dup_report["ephemeral_datasets_deleted"],
+            self_dup_report["ephemeral_datasets_uncertain"],
+        )
+        self.assertEqual(self_dup_report["teardown_errors"], [])
+        self.assertTrue(any("rm" in c for c in self_dup_calls))
+
+        # 3. Foreign duplicate on nonzero bq mk (empty labels, wrong run_id, OR wrong managed_by
+        # even with matching run_id) -> MUST refuse bq rm and record refusal in teardown_errors.
+        for case_name in ("empty", "wrong_run_id", "wrong_managed_by"):
+            with self.subTest(foreign_case=case_name):
+                foreign_calls: list[list[str]] = []
+                seen_id = [""]
+
+                def mk_foreign_dup_runner(
+                    cmd: Sequence[str], *, input_text: str | None = None, timeout: float = 120.0
+                ) -> subprocess.CompletedProcess[str]:
+                    foreign_calls.append(list(cmd))
+                    if "mk" in cmd:
+                        seen_id[0] = _extract_run_id(cmd)
+                        return _completed(
+                            cmd,
+                            returncode=2,
+                            stdout="BigQuery error in mk operation: Already Exists: Dataset my-gcp-project:ds",
+                        )
+                    if "show" in cmd:
+                        if case_name == "empty":
+                            labels: dict[str, str] = {}
+                        elif case_name == "wrong_run_id":
+                            labels = {
+                                "managed_by": "bqaa_sql_dry_run",
+                                "bqaa_run_id": "different_run",
+                            }
+                        else:
+                            labels = {
+                                "managed_by": "someone_else",
+                                "bqaa_run_id": seen_id[0],
+                            }
+                        return _completed(cmd, returncode=0, stdout=json.dumps({"labels": labels}))
+                    return _completed(cmd, returncode=0)
+
+                foreign_report = sql_dry_run.run_validation(
+                    sql_dir=_SQL_DIR,
+                    project="my-gcp-project",
+                    raw_dataset="unused",
+                    dataset="unused",
+                    table="agent_events",
+                    location="US",
+                    start_ts="2026-11-20T00:00:00Z",
+                    end_ts="2026-12-18T00:00:00Z",
+                    trace_id="00000000000000000000000000000000",
+                    offline=False,
+                    bootstrap_ephemeral=True,
+                    split_datasets=False,
+                    bq_bin="/fake/bq",
+                    runner=mk_foreign_dup_runner,
+                )
+                self.assertFalse(foreign_report["ok"])
+                self.assertEqual(foreign_report["ephemeral_datasets_deleted"], [])
+                self.assertEqual(len(foreign_report["teardown_errors"]), 1)
+                self.assertIn(
+                    "refusing to delete uncertain dataset",
+                    foreign_report["teardown_errors"][0],
+                )
+                self.assertFalse(any("rm" in c for c in foreign_calls))
+
+        # 4. Access Denied on bq show during reconciliation -> refuses rm and records reconcile error.
+        denied_calls: list[list[str]] = []
+
+        def mk_show_denied_runner(
+            cmd: Sequence[str], *, input_text: str | None = None, timeout: float = 120.0
+        ) -> subprocess.CompletedProcess[str]:
+            denied_calls.append(list(cmd))
+            if "mk" in cmd:
+                return _completed(cmd, returncode=1, stderr="Access Denied creating dataset")
+            if "show" in cmd:
+                return _completed(
+                    cmd,
+                    returncode=1,
+                    stdout="BigQuery error in show operation: Access Denied: Dataset my-gcp-project:ds",
+                )
+            return _completed(cmd, returncode=0)
+
+        denied_report = sql_dry_run.run_validation(
+            sql_dir=_SQL_DIR,
+            project="my-gcp-project",
+            raw_dataset="unused",
+            dataset="unused",
+            table="agent_events",
+            location="US",
+            start_ts="2026-11-20T00:00:00Z",
+            end_ts="2026-12-18T00:00:00Z",
+            trace_id="00000000000000000000000000000000",
+            offline=False,
+            bootstrap_ephemeral=True,
+            split_datasets=False,
+            bq_bin="/fake/bq",
+            runner=mk_show_denied_runner,
+        )
+        self.assertFalse(denied_report["ok"])
+        self.assertEqual(denied_report["ephemeral_datasets_deleted"], [])
+        self.assertEqual(len(denied_report["teardown_errors"]), 1)
+        self.assertIn("reconcile show failed", denied_report["teardown_errors"][0])
+        self.assertFalse(any("rm" in c for c in denied_calls))
+
+        # 5. bq mk timeout + bq show confirms matching managed_by + bqaa_run_id -> deletes dataset.
         matched_calls: list[list[str]] = []
         seen_run_id = [""]
 
@@ -1171,82 +1562,7 @@ class TestLiveBqExecution(unittest.TestCase):
         self.assertTrue(any("show" in c and "--dataset" in c for c in matched_calls))
         self.assertTrue(any("rm" in c for c in matched_calls))
 
-        # 3. bq mk timeout + bq show returns Not Found -> skips bq rm cleanly with zero teardown_errors.
-        not_found_calls: list[list[str]] = []
-
-        def mk_timeout_not_found_runner(
-            cmd: Sequence[str], *, input_text: str | None = None, timeout: float = 120.0
-        ) -> subprocess.CompletedProcess[str]:
-            not_found_calls.append(list(cmd))
-            if "mk" in cmd:
-                raise subprocess.TimeoutExpired(cmd=list(cmd), timeout=timeout)
-            if "show" in cmd:
-                return _completed(
-                    cmd,
-                    returncode=1,
-                    stdout="BigQuery error in show operation: Not found: Dataset my-gcp-project:ds",
-                )
-            return _completed(cmd, returncode=0)
-
-        nf_report = sql_dry_run.run_validation(
-            sql_dir=_SQL_DIR,
-            project="my-gcp-project",
-            raw_dataset="unused",
-            dataset="unused",
-            table="agent_events",
-            location="US",
-            start_ts="2026-11-20T00:00:00Z",
-            end_ts="2026-12-18T00:00:00Z",
-            trace_id="00000000000000000000000000000000",
-            offline=False,
-            bootstrap_ephemeral=True,
-            split_datasets=False,
-            bq_bin="/fake/bq",
-            runner=mk_timeout_not_found_runner,
-        )
-        self.assertFalse(nf_report["ok"])
-        self.assertEqual(nf_report["ephemeral_datasets_deleted"], [])
-        self.assertEqual(nf_report["teardown_errors"], [])
-        self.assertFalse(any("rm" in c for c in not_found_calls))
-
-        # 4. bq mk timeout + bq show returns missing or mismatched run_id -> REFUSES bq rm.
-        for bad_labels in ({}, {"managed_by": "bqaa_sql_dry_run", "bqaa_run_id": "other_run"}):
-            with self.subTest(bad_labels=bad_labels):
-                refuse_calls: list[list[str]] = []
-
-                def mk_timeout_mismatch_runner(
-                    cmd: Sequence[str], *, input_text: str | None = None, timeout: float = 120.0
-                ) -> subprocess.CompletedProcess[str]:
-                    refuse_calls.append(list(cmd))
-                    if "mk" in cmd:
-                        raise subprocess.TimeoutExpired(cmd=list(cmd), timeout=timeout)
-                    if "show" in cmd:
-                        return _completed(cmd, returncode=0, stdout=json.dumps({"labels": bad_labels}))
-                    return _completed(cmd, returncode=0)
-
-                refuse_report = sql_dry_run.run_validation(
-                    sql_dir=_SQL_DIR,
-                    project="my-gcp-project",
-                    raw_dataset="unused",
-                    dataset="unused",
-                    table="agent_events",
-                    location="US",
-                    start_ts="2026-11-20T00:00:00Z",
-                    end_ts="2026-12-18T00:00:00Z",
-                    trace_id="00000000000000000000000000000000",
-                    offline=False,
-                    bootstrap_ephemeral=True,
-                    split_datasets=False,
-                    bq_bin="/fake/bq",
-                    runner=mk_timeout_mismatch_runner,
-                )
-                self.assertFalse(refuse_report["ok"])
-                self.assertEqual(refuse_report["ephemeral_datasets_deleted"], [])
-                self.assertEqual(len(refuse_report["teardown_errors"]), 1)
-                self.assertIn("refusing to delete uncertain dataset", refuse_report["teardown_errors"][0])
-                self.assertFalse(any("rm" in c for c in refuse_calls))
-
-        # 5. Signal interruption during SECOND bq mk in split mode reconciles _reporting and deletes both.
+        # 6. Signal interruption during SECOND bq mk in split mode reconciles _reporting and deletes both.
         split_calls: list[list[str]] = []
         split_run_id = [""]
         mk_count = [0]
@@ -1910,7 +2226,8 @@ class TestSqlDryRunWorkflow(unittest.TestCase):
                     job_perms[perm_m.group(1)] = perm_m.group(2)
         self.assertEqual(job_perms, {"contents": "read", "id-token": "write"})
 
-        # 4. Timeout budget: timeout-minutes leaves explicit headroom above --max-duration for teardown.
+        # 4. Timeout budget: timeout-minutes leaves explicit headroom above --max-duration
+        # for Cloud SDK setup plus up to 4 bounded (60s) split reconcile/delete calls.
         tm_match = re.search(r"(?m)^\s+timeout-minutes:\s*(\d+)\b", text)
         self.assertIsNotNone(tm_match, "Job must declare timeout-minutes")
         timeout_minutes = int(tm_match.group(1))
@@ -1919,8 +2236,8 @@ class TestSqlDryRunWorkflow(unittest.TestCase):
         max_duration = int(md_match.group(1))
         self.assertGreaterEqual(
             timeout_minutes * 60,
-            max_duration + int(2 * sql_dry_run._MAX_TEARDOWN_TIMEOUT_S),
-            "timeout-minutes must leave headroom for setup + two bounded ephemeral deletes",
+            max_duration + int(4 * sql_dry_run._MAX_TEARDOWN_TIMEOUT_S) + 120,
+            "timeout-minutes must leave headroom for setup + up to four bounded teardown calls",
         )
 
         # 5. Every `uses:` action must be pinned to a full 40-char commit SHA.
@@ -1930,7 +2247,7 @@ class TestSqlDryRunWorkflow(unittest.TestCase):
         for ref in uses_matches:
             self.assertRegex(ref, sha_re, f"Action must be pinned to a 40-char SHA: {ref}")
 
-        # 6. Checkout disables persisted credentials; setup-gcloud runs BEFORE auth.
+        # 6. Checkout disables persisted credentials; pinned setup-gcloud runs BEFORE auth.
         self.assertIn("persist-credentials: false", text)
         gcloud_idx = text.index("google-github-actions/setup-gcloud@")
         auth_idx = text.index("google-github-actions/auth@")
@@ -1939,8 +2256,14 @@ class TestSqlDryRunWorkflow(unittest.TestCase):
             auth_idx,
             "setup-gcloud must run BEFORE google-github-actions/auth so downloads never run with WIF creds on disk",
         )
+        self.assertRegex(
+            text[gcloud_idx:auth_idx],
+            r'(?m)^\s+version:\s*"\d+\.\d+\.\d+"',
+            "setup-gcloud must pin an explicit Cloud SDK version",
+        )
 
-        # 7. Live run step uses `exec python3 -B "${args[@]}"` so cancellation reaches Python directly.
+        # 7. Live run step uses `exec python3 -B "${args[@]}"` and passes `--queries-only`
+        # for existing-dataset mode so documented viewer IAM matches live execution.
         blocks = self._extract_run_blocks(lines)
         self.assertEqual(len(blocks), 2)
         preflight_script = blocks[0][1]
@@ -1948,6 +2271,7 @@ class TestSqlDryRunWorkflow(unittest.TestCase):
         live_non_empty = [ln.strip() for ln in live_script.splitlines() if ln.strip() and not ln.strip().startswith("#")]
         self.assertEqual(live_non_empty[-1], 'exec python3 -B "${args[@]}"')
         self.assertIn("--dataset bqaa_preflight_reporting --raw-dataset bqaa_preflight_raw", preflight_script)
+        self.assertIn("--queries-only", live_script)
 
         # 8. No direct `${{ inputs.* }}` or `${{ github.event.inputs.* }}` inside
         # single-line, literal (`|`, `|-`, `|+`), or folded (`>`, `>-`, `>+`) run: steps.
@@ -2008,6 +2332,35 @@ class TestSqlDryRunWorkflow(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("Antigravity SQL dry-run [offline]: OK", proc.stdout)
+
+        # WIF fail-closed branch: missing WIF secrets exits 1 with clear error annotation.
+        env_no_wif = dict(env)
+        env_no_wif["BQAA_WIF_CONFIGURED"] = "false"
+        proc_no_wif = subprocess.run(
+            [bash_bin, "-c", preflight_script],
+            cwd=str(_REPO_ROOT),
+            env=env_no_wif,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc_no_wif.returncode, 1)
+        self.assertIn("::error::Configure BQAA_SQL_WIF_PROVIDER", proc_no_wif.stdout)
+
+        # Split-without-ephemeral guard: exits 2 before running sql_dry_run.py.
+        env_bad_split = dict(env)
+        env_bad_split["BQAA_BOOTSTRAP_EPHEMERAL"] = "false"
+        env_bad_split["BQAA_SPLIT_DATASETS"] = "true"
+        proc_bad_split = subprocess.run(
+            [bash_bin, "-c", preflight_script],
+            cwd=str(_REPO_ROOT),
+            env=env_bad_split,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc_bad_split.returncode, 2)
+        self.assertIn("::error::split_datasets=true requires bootstrap_ephemeral=true", proc_bad_split.stdout)
 
 
 if __name__ == "__main__":

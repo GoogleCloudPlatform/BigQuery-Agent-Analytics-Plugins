@@ -22,19 +22,29 @@
 #   - BQAA_SQL_SERVICE_ACCOUNT: service account email with roles/bigquery.jobUser
 #     plus:
 #     * when bootstrap_ephemeral=true: dataset create/edit/delete permissions
-#       (temporary datasets are created and deleted inside the target project)
-#     * when bootstrap_ephemeral=false (existing dataset): read/query access on
-#       BOTH `raw_dataset` and `dataset` because `sample_queries.sql` and
+#       (validates all 23 DDL, view, pricing, and query statements inside
+#       temporary dataset(s) created and deleted in the target sandbox project)
+#     * when bootstrap_ephemeral=false (existing dataset): passes --queries-only,
+#       requiring only roles/bigquery.dataViewer (read/query access) on BOTH
+#       `raw_dataset` and `dataset` because `sample_queries.sql` and
 #       `value_queries.sql` query raw objects directly (dashboard viewers remain
-#       reporting-dataset-only via Authorized Views)
+#       reporting-dataset-only via Authorized Views). All 9 SQL files are still
+#       offline-validated, while the 10 DDL/view/pricing live dry-runs are skipped
+#       and reported as requiring bootstrap_ephemeral=true (or direct CLI runs
+#       without --queries-only using roles/bigquery.dataEditor on a sandbox
+#       dataset, since BigQuery enforces bigquery.tables.create/update on DDL
+#       dry-runs).
 #
-# Security recommendation: target a dedicated sandbox GCP project and restrict
+# Security & cleanup notes: target a dedicated sandbox GCP project and restrict
 # the WIF provider `attribute_condition` to this repository and `refs/heads/main`
 # (or attach a protected GitHub `environment:`), because `bootstrap_ephemeral`
 # grants `bigquery.datasets.delete`. Ephemeral datasets carry labels
 # `managed_by:bqaa_sql_dry_run` and a per-run `bqaa_run_id:<id>` plus a 1-hour
 # default expiration for tables/views (BigQuery datasets themselves do not
-# auto-expire).
+# auto-expire). Because GitHub Actions sends SIGKILL ~10s after cancellation if
+# cleanup is still in flight, inspect and delete any orphaned datasets manually:
+#   bq --project_id=<PROJECT> ls --datasets --filter="labels.managed_by:bqaa_sql_dry_run"
+#   bq --project_id=<PROJECT> rm --recursive --force --dataset <PROJECT>:<DATASET>
 
 name: Antigravity SQL Dry-Run
 
@@ -86,7 +96,7 @@ jobs:
   sql-dry-run:
     name: BigQuery SQL dry-run (Antigravity)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
       id-token: write
@@ -168,8 +178,9 @@ jobs:
           BQAA_SPLIT_DATASETS: ${{ inputs.split_datasets }}
         run: |
           set -euo pipefail
-          # 600s validation budget inside the 15m (900s) job reserves headroom
-          # for Cloud SDK setup and up to two bounded (60s) ephemeral deletes.
+          # 600s validation budget inside the 20m (1200s) job reserves explicit
+          # headroom for Cloud SDK setup plus up to four bounded (60s) split
+          # teardown commands (bq show + bq rm per ephemeral dataset).
           args=(
             plugins/antigravity/scripts/sql_dry_run.py
             --project "${BQAA_PROJECT}"
@@ -186,7 +197,10 @@ jobs:
               args+=(--split-datasets)
             fi
           else
-            args+=(--dataset "${BQAA_DATASET:-agent_analytics}")
+            # Reader-compatible existing-dataset mode: dry-run analytical queries
+            # under dataViewer IAM and clearly report DDL/view/pricing checks that
+            # require bootstrap_ephemeral=true.
+            args+=(--queries-only --dataset "${BQAA_DATASET:-agent_analytics}")
             if [ -n "${BQAA_RAW_DATASET}" ]; then
               args+=(--raw-dataset "${BQAA_RAW_DATASET}")
             fi

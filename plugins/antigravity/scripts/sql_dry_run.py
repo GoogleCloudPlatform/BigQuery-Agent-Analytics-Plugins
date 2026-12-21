@@ -20,20 +20,33 @@ plugin (table DDL, canonical deduplication and rollup views, model pricing
 table/view, sample queries, and value/ROI queries) in strict dependency order.
 
 Modes:
-  - ``--offline``: Zero Google Cloud calls. Discovers all ``*.sql`` files,
-    splits statements with a quote/comment-aware lexer, renders validated
+  - ``--offline``: Zero Google Cloud calls. Discovers all canonical and extra
+    ``*.sql`` files (failing closed if any canonical file is missing), splits
+    statements with a GoogleSQL quote/comment-aware lexer, renders validated
     BigQuery identifiers, verifies zero unresolved placeholders remain, and
     checks all ``@param`` bindings.
-  - Default (live read-only): Runs ``bq query --use_legacy_sql=false --dry_run``
-    against an existing dataset without creating or modifying any resources.
+  - ``--queries-only``: Reader-compatible live dry-run mode for existing
+    datasets. Offline-validates all 9 SQL files, runs ``bq query --dry_run``
+    ONLY on analytical ``SELECT`` queries (requiring only
+    ``roles/bigquery.jobUser`` + ``roles/bigquery.dataViewer`` on both
+    ``raw_dataset`` and ``dataset``), and explicitly reports skipped
+    DDL/view/pricing checks that require ``--bootstrap-ephemeral`` (or dataset
+    editor IAM).
+  - Default (live dry-run all): Runs ``bq query --use_legacy_sql=false --dry_run``
+    across all statements (including DDL, views, and pricing) without executing
+    mutations. Because BigQuery enforces IAM during DDL/view dry-runs, this mode
+    requires ``bigquery.tables.create``, ``bigquery.tables.update``, and
+    ``bigquery.tables.updateData`` (e.g. ``roles/bigquery.dataEditor``) on a
+    sandbox dataset.
   - ``--bootstrap-ephemeral``: Creates temporary BigQuery dataset(s) labeled
     ``managed_by:bqaa_sql_dry_run`` and a per-run ``bqaa_run_id:<id>`` with a
     1-hour default expiration for tables/views (datasets themselves do not
     auto-expire), verifies every bootstrap statement targets only the generated
     temporary dataset(s), dry-runs and deploys DDL/views/pricing inside the
     temporary dataset(s), dry-runs all analytical queries against the real
-    BigQuery schemas, and removes the temporary dataset(s) with signal-safe,
-    bounded cleanup in ``finally``.
+    BigQuery schemas, reconciles uncertain or failed ``bq mk`` creates via
+    ``bq show --dataset`` before deleting only self-owned datasets, and removes
+    the temporary dataset(s) with signal-safe, bounded cleanup in ``finally``.
 
 Zero external Python dependencies (standard library only; Python 3.9+).
 """
@@ -87,6 +100,7 @@ _BQ_ERROR_HINT_RE = re.compile(
     r"invalid|permission denied|exceeded|failed)",
     re.IGNORECASE,
 )
+_DATASET_NOT_FOUND_RE = re.compile(r"not\s+found\s*:\s*dataset\b", re.IGNORECASE)
 
 # Strictly supported DDL/view/pricing headers allowed to execute non-dry-run in
 # --bootstrap-ephemeral mode (checked after stripping comments outside quotes).
@@ -175,6 +189,8 @@ class StatementResult:
     bytes_processed: int | None = None
     statement_type: str | None = None
     bootstrapped: bool = False
+    skipped: bool = False
+    skip_reason: str | None = None
     error: str | None = None
 
 
@@ -297,16 +313,24 @@ def discover_sql_files(sql_dir: Path) -> list[SqlAsset]:
             rel_posix = fpath.relative_to(resolved_dir).as_posix()
             discovered[rel_posix] = fpath
 
+    # Fail closed if any required canonical Antigravity SQL file is absent.
+    missing_canonical = [
+        rel for rel, _, _ in CANONICAL_SQL_ORDER if rel not in discovered
+    ]
+    if missing_canonical:
+        raise ValueError(
+            f"Missing required canonical SQL file(s) under {sql_dir}: {missing_canonical}"
+        )
+
     ordered: list[SqlAsset] = []
     seen: set[str] = set()
 
-    # 1. Canonical dependency-ordered assets that exist.
+    # 1. Canonical dependency-ordered assets.
     canonical_map = {rel: (phase, raw_flag) for rel, phase, raw_flag in CANONICAL_SQL_ORDER}
     # Insert canonical views first, then any extra views/*.sql before pricing/queries.
     for rel, phase, uses_raw in CANONICAL_SQL_ORDER:
-        if rel in discovered:
-            ordered.append(SqlAsset(rel, discovered[rel], phase, uses_raw))
-            seen.add(rel)
+        ordered.append(SqlAsset(rel, discovered[rel], phase, uses_raw))
+        seen.add(rel)
         if rel == "views/v_antigravity_tool_health.sql":
             extra_views = sorted(
                 p for p in discovered if p.startswith("views/") and p not in canonical_map
@@ -370,6 +394,8 @@ def _scan_sql_code_only(sql: str) -> str:
             out.append("''")
             continue
         # Single-quoted, double-quoted, or backtick-quoted spans.
+        # BigQuery GoogleSQL uses backslash escapes (`\'`, `\"`), not SQL-92 doubled
+        # quotes, and forbids raw CR/LF inside single-line quoted literals.
         if ch in ("'", '"', "`"):
             quote = ch
             i += 1
@@ -377,9 +403,8 @@ def _scan_sql_code_only(sql: str) -> str:
                 if sql[i] == "\\" and i + 1 < n:
                     i += 2
                     continue
-                if quote != "`" and sql[i] == quote and i + 1 < n and sql[i + 1] == quote:
-                    i += 2
-                    continue
+                if sql[i] in ("\n", "\r"):
+                    break
                 if sql[i] == quote:
                     i += 1
                     break
@@ -438,7 +463,7 @@ def _strip_comments_and_quotes_keep_backticks(sql: str) -> str:
                 i += 1
             out.append("''")
             continue
-        # Single-quoted or double-quoted strings.
+        # Single-quoted or double-quoted strings (GoogleSQL backslash escapes; no raw CR/LF).
         if ch in ("'", '"'):
             quote = ch
             i += 1
@@ -446,9 +471,8 @@ def _strip_comments_and_quotes_keep_backticks(sql: str) -> str:
                 if sql[i] == "\\" and i + 1 < n:
                     i += 2
                     continue
-                if sql[i] == quote and i + 1 < n and sql[i + 1] == quote:
-                    i += 2
-                    continue
+                if sql[i] in ("\n", "\r"):
+                    break
                 if sql[i] == quote:
                     i += 1
                     break
@@ -503,7 +527,7 @@ def split_sql_statements(sql: str) -> list[str]:
             if not closed:
                 raise ValueError(f"Unterminated {delim} string literal in SQL")
             continue
-        # Quoted string or backtick identifier.
+        # Quoted string or backtick identifier (GoogleSQL backslash escapes; no raw CR/LF).
         if ch in ("'", '"', "`"):
             quote = ch
             buf.append(quote)
@@ -514,10 +538,10 @@ def split_sql_statements(sql: str) -> list[str]:
                     buf.append(sql[i : i + 2])
                     i += 2
                     continue
-                if quote != "`" and sql[i] == quote and i + 1 < n and sql[i + 1] == quote:
-                    buf.append(sql[i : i + 2])
-                    i += 2
-                    continue
+                if sql[i] in ("\n", "\r"):
+                    raise ValueError(
+                        f"Unterminated {quote} literal before newline in SQL"
+                    )
                 buf.append(sql[i])
                 if sql[i] == quote:
                     i += 1
@@ -673,7 +697,13 @@ def validate_bootstrap_statement_target(
     project/dataset target so ``--bootstrap-ephemeral`` can never mutate a
     persistent dataset.
     """
-    code_only = _scan_sql_code_only(stmt)
+    split_stmts = split_sql_statements(stmt)
+    if len(split_stmts) != 1:
+        raise ValueError(
+            f"Refusing bootstrap execution of {rel_path}#{statement_index}: "
+            f"expected exactly 1 statement, got {len(split_stmts)}"
+        )
+    code_only = _scan_sql_code_only(split_stmts[0])
     if ";" in code_only.rstrip().rstrip(";"):
         raise ValueError(
             f"Refusing bootstrap execution of {rel_path}#{statement_index}: "
@@ -936,9 +966,9 @@ def _parse_dataset_labels(stdout: str) -> dict[str, str] | None:
 
 
 def _is_not_found_error(proc: subprocess.CompletedProcess[str]) -> bool:
-    """Returns True when ``bq show`` indicates the dataset does not exist."""
-    combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".lower()
-    return "not found" in combined
+    """Returns True when ``bq show`` indicates the BigQuery dataset does not exist."""
+    combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    return _DATASET_NOT_FOUND_RE.search(combined) is not None
 
 
 def _parse_bq_dry_run_output(stdout: str) -> tuple[int | None, str | None]:
@@ -1035,6 +1065,7 @@ def run_validation(
     offline: bool,
     bootstrap_ephemeral: bool,
     split_datasets: bool,
+    queries_only: bool = False,
     bq_bin: str | None = None,
     timeout_s: float = _DEFAULT_TIMEOUT_S,
     max_duration_s: float = _DEFAULT_MAX_DURATION_S,
@@ -1045,6 +1076,8 @@ def run_validation(
     # Late-bind default runner so callers/tests patching `_default_runner` take effect.
     active_runner = _default_runner if runner is None else runner
 
+    if queries_only and bootstrap_ephemeral:
+        raise ValueError("queries_only and bootstrap_ephemeral cannot be combined")
     validate_project_id(project)
     validate_table_id(table)
     if location is not None:
@@ -1119,6 +1152,7 @@ def run_validation(
             "statements_checked": len(results),
             "statements_passed": len(results),
             "statements_failed": 0,
+            "statements_skipped": 0,
             "total_bytes_processed": 0,
             "ephemeral_datasets_created": [],
             "ephemeral_datasets_deleted": [],
@@ -1218,8 +1252,11 @@ def run_validation(
                         )
                         break
                     if proc.returncode != 0:
-                        # Clean non-zero exit (e.g. already exists or access denied):
-                        # never register for deletion so pre-existing datasets stay untouched.
+                        # Nonzero `bq mk` may still have created the dataset server-side
+                        # (for example a dropped response followed by an internal CLI retry
+                        # hitting 409 Already Exists). Reconcile via read-only `bq show`
+                        # and delete ONLY if both managed_by and bqaa_run_id match this run.
+                        uncertain_ephemeral.append(ds)
                         bootstrap_error = (
                             f"Failed to create ephemeral dataset {ds}: {_compact_error(proc)}"
                         )
@@ -1228,6 +1265,28 @@ def run_validation(
 
             if bootstrap_error is None and budget_error is None:
                 for item in plan:
+                    if queries_only and (
+                        item.phase in _BOOTSTRAP_PHASES
+                        or _BOOTSTRAP_HEADER_RE.match(
+                            _strip_comments_and_quotes_keep_backticks(item.sql)
+                        )
+                        is not None
+                    ):
+                        results.append(
+                            StatementResult(
+                                rel_path=item.rel_path,
+                                statement_index=item.statement_index,
+                                phase=item.phase,
+                                parameters=list(item.parameters),
+                                ok=True,
+                                skipped=True,
+                                skip_reason=(
+                                    "Requires --bootstrap-ephemeral (or dataset editor IAM) "
+                                    "for DDL/view/pricing dry-run"
+                                ),
+                            )
+                        )
+                        continue
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         budget_error = (
@@ -1453,23 +1512,33 @@ def run_validation(
             except (OSError, ValueError):
                 pass
 
-    passed = sum(1 for r in results if r.ok)
+    skipped = sum(1 for r in results if r.skipped)
+    checked = len(results) - skipped
+    passed = sum(1 for r in results if r.ok and not r.skipped)
     failed = sum(1 for r in results if not r.ok)
     total_bytes = sum(r.bytes_processed or 0 for r in results)
-    all_checked = len(results) == len(plan)
+    all_accounted = len(results) == len(plan)
     effective_signal = interrupted_signal if interrupted_signal is not None else deferred_signal
     ok = (
         bootstrap_error is None
         and budget_error is None
         and effective_signal is None
-        and all_checked
+        and all_accounted
         and failed == 0
+        and (not queries_only or checked > 0)
         and not teardown_errors
     )
 
+    if bootstrap_ephemeral:
+        mode = "bootstrap-ephemeral"
+    elif queries_only:
+        mode = "dry-run-queries-only"
+    else:
+        mode = "dry-run-readonly"
+
     report: dict[str, Any] = {
         "ok": ok,
-        "mode": "bootstrap-ephemeral" if bootstrap_ephemeral else "dry-run-readonly",
+        "mode": mode,
         "project": project,
         "raw_dataset": raw_dataset,
         "dataset": dataset,
@@ -1479,9 +1548,10 @@ def run_validation(
         "end": end_ts,
         "files_checked": len(assets),
         "statements_total": len(plan),
-        "statements_checked": len(results),
+        "statements_checked": checked,
         "statements_passed": passed,
         "statements_failed": failed,
+        "statements_skipped": skipped,
         "total_bytes_processed": total_bytes,
         "ephemeral_datasets_created": created_ephemeral,
         "ephemeral_datasets_deleted": deleted_ephemeral,
@@ -1501,11 +1571,15 @@ def run_validation(
     return report
 
 
-def _md_inline_code(value: str) -> str:
+def _md_inline_code(value: str, *, escape_pipes: bool = False) -> str:
     """Formats ``value`` safely as a Markdown inline code span without breaking backticks."""
     cleaned = " ".join(
         value.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").split()
     )
+    if not cleaned:
+        return "(empty)"
+    if escape_pipes:
+        cleaned = cleaned.replace("|", "\\|")
     longest = max((len(m.group(0)) for m in re.finditer(r"`+", cleaned)), default=0)
     fence = "`" * (longest + 1)
     if cleaned.startswith("`") or cleaned.endswith("`"):
@@ -1518,21 +1592,34 @@ def format_markdown_summary(report: Mapping[str, Any]) -> str:
     status_badge = "PASS" if report.get("ok") else "FAIL"
     passed = report.get("statements_passed", 0)
     checked = report.get("statements_checked", 0)
-    total = report.get("statements_total", checked)
+    skipped = report.get("statements_skipped", 0)
+    total = report.get("statements_total", checked + skipped)
     files_checked = report.get("files_checked", 0)
+    if skipped:
+        stmt_summary = (
+            f"`{passed}/{checked}` live passed (`{skipped}` DDL/view/pricing skipped — "
+            f"require `--bootstrap-ephemeral`; `{total}` total across `{files_checked}` SQL files)"
+        )
+    else:
+        stmt_summary = (
+            f"`{passed}/{total}` passed (`{checked}` checked across `{files_checked}` SQL files)"
+        )
     lines = [
         f"### Antigravity SQL Dry-Run Validation — {status_badge}",
         "",
         f"- **Mode:** `{report.get('mode')}`",
         f"- **Project:** `{report.get('project')}`",
         f"- **Raw dataset:** `{report.get('raw_dataset')}` | **Reporting dataset:** `{report.get('dataset')}` | **Table:** `{report.get('table')}`",
-        f"- **Statements:** `{passed}/{total}` passed (`{checked}` checked across `{files_checked}` SQL files)",
+        f"- **Statements:** {stmt_summary}",
         "",
         "| SQL File | Stmt | Phase | Status | Bytes (Dry-Run) | Notes |",
         "| --- | ---: | --- | --- | ---: | --- |",
     ]
     for row in report.get("results", []):
-        st = "PASS" if row.get("ok") else "FAIL"
+        if row.get("skipped"):
+            st = "SKIP"
+        else:
+            st = "PASS" if row.get("ok") else "FAIL"
         bval = row.get("bytes_processed")
         bstr = "-" if bval is None else str(bval)
         note = ""
@@ -1547,18 +1634,36 @@ def format_markdown_summary(report: Mapping[str, Any]) -> str:
                 )[:180]
                 .replace("|", "\\|")
             )
+        elif row.get("skipped"):
+            note = (
+                " ".join(
+                    str(row.get("skip_reason") or "requires --bootstrap-ephemeral").split()
+                )[:180]
+                .replace("|", "\\|")
+            )
         elif row.get("bootstrapped"):
             note = "dry-run + ephemeral bootstrap"
         lines.append(
             f"| `{row['rel_path']}` | {row['statement_index']} | `{row['phase']}` "
             f"| {st} | {bstr} | {note} |"
         )
+    if skipped:
+        lines.extend([
+            "",
+            f"> **Note:** `{skipped}` DDL/view/pricing statements were offline-validated "
+            f"and skipped from live BigQuery dry-run because BigQuery enforces "
+            f"`bigquery.tables.create`/`update` IAM on DDL dry-runs. Re-run with "
+            f"`bootstrap_ephemeral=true` (or dataset editor permissions) to dry-run all `{total}` statements.",
+        ])
     if report.get("bootstrap_error"):
         lines.extend(["", f"**Bootstrap error:** {_md_inline_code(str(report['bootstrap_error']))}"])
     if report.get("budget_error"):
         lines.extend(["", f"**Budget error:** {_md_inline_code(str(report['budget_error']))}"])
     if report.get("interrupted_signal") is not None:
-        lines.extend(["", f"**Interrupted by signal:** `{report['interrupted_signal']}`"])
+        lines.extend([
+            "",
+            f"**Interrupted by signal:** {_md_inline_code(str(report['interrupted_signal']))}",
+        ])
     if report.get("teardown_errors"):
         joined = "; ".join(str(e) for e in report["teardown_errors"])
         lines.extend(["", f"**Teardown errors:** {_md_inline_code(joined)}"])
@@ -1629,6 +1734,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Validate SQL discovery, splitting, rendering, and parameters without calling bq.",
     )
     parser.add_argument(
+        "--queries-only",
+        action="store_true",
+        help=(
+            "Reader-compatible live mode for existing datasets: offline-validates all "
+            "SQL files, dry-runs only analytical SELECT queries (requiring only "
+            "bigquery.jobUser + bigquery.dataViewer), and reports skipped DDL/view/pricing "
+            "checks that require --bootstrap-ephemeral or dataset editor IAM."
+        ),
+    )
+    parser.add_argument(
         "--bootstrap-ephemeral",
         action="store_true",
         help=(
@@ -1697,6 +1812,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.offline and args.bootstrap_ephemeral:
         parser.error("--offline and --bootstrap-ephemeral cannot be combined")
+    if args.queries_only and args.bootstrap_ephemeral:
+        parser.error("--queries-only and --bootstrap-ephemeral cannot be combined")
     if args.split_datasets and not args.bootstrap_ephemeral:
         parser.error("--split-datasets requires --bootstrap-ephemeral")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -1727,12 +1844,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             offline=args.offline,
             bootstrap_ephemeral=args.bootstrap_ephemeral,
             split_datasets=args.split_datasets,
+            queries_only=args.queries_only,
             bq_bin=args.bq_bin,
             timeout_s=args.timeout,
             max_duration_s=args.max_duration,
             bootstrap_max_bytes_billed=args.bootstrap_max_bytes_billed,
         )
-    except (ValueError, RuntimeError, OSError) as exc:
+    except Exception as exc:  # noqa: BLE001
         if args.as_json:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
         else:
@@ -1744,11 +1862,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
     else:
         status = "OK" if report["ok"] else "FAILED"
-        print(
-            f"Antigravity SQL dry-run [{report['mode']}]: {status} "
-            f"({report['statements_passed']}/{report['statements_total']} statements "
-            f"passed, {report['statements_checked']} checked across {report['files_checked']} files)"
-        )
+        skipped = report.get("statements_skipped", 0)
+        if skipped:
+            print(
+                f"Antigravity SQL dry-run [{report['mode']}]: {status} "
+                f"({report['statements_passed']}/{report['statements_checked']} live passed, "
+                f"{skipped} DDL/view/pricing skipped [require --bootstrap-ephemeral], "
+                f"{report['statements_total']} total across {report['files_checked']} files)"
+            )
+        else:
+            print(
+                f"Antigravity SQL dry-run [{report['mode']}]: {status} "
+                f"({report['statements_passed']}/{report['statements_total']} statements "
+                f"passed, {report['statements_checked']} checked across {report['files_checked']} files)"
+            )
         if report.get("bootstrap_error"):
             print(f"  bootstrap error: {report['bootstrap_error']}", file=sys.stderr)
         if report.get("budget_error"):
