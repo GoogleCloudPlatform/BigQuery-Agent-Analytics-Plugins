@@ -433,6 +433,31 @@ def _sanitize_child_roots(
   return list(out.values())
 
 
+def _same_below_owner(owner_real: str, path_abs: str, path_real: str) -> bool:
+  """Whether a path resolves to where it lies below the owner workspace.
+
+  The owner is the first directory on the way down ``path_abs`` that
+  resolves to ``owner_real``. ``path_real``, what ``path_abs`` resolves to,
+  must lie below ``owner_real`` as ``path_abs`` lies below that directory.
+  So a link above the owner, or to it, is followed as the owner is, while no
+  link from the owner down to the path may lead elsewhere. False when the
+  owner is not known, or the path does not lie below it.
+  """
+  if not owner_real or not path_abs:
+    return False
+  try:
+    parts = Path(path_abs).parts
+    for depth in range(1, len(parts) + 1):
+      anchor = os.path.join(*parts[:depth])
+      if os.path.normpath(os.path.realpath(anchor)) != owner_real:
+        continue
+      rel = os.path.relpath(path_abs, anchor)
+      return os.path.normpath(os.path.join(owner_real, rel)) == path_real
+  except (OSError, ValueError):
+    return False
+  return False
+
+
 def _child_dir_hashes(
     owner: str, child: str, hash_fn: Callable[[str], str], max_depth: int
 ) -> list[str]:
@@ -4703,23 +4728,29 @@ def _resolve_state_current_policy(
   # the conversation ran in. Unless that is the owner, it is a child whose
   # steps may not be sent yet, as is each child listed with its path; one of
   # them reached through a link cannot be checked, so the conversation fails
-  # closed. The owner reached so, or a last workspace the list stands for,
-  # only counts as metadata_only.
+  # closed. So does a last workspace below the owner named by a ~ that cannot
+  # be expanded, listed or not: no path of it is known to list. The owner
+  # reached through a link, or a last workspace the list stands for, only
+  # counts as metadata_only. A path kept without its hash that resolves
+  # elsewhere than where it lies below the owner is reached through a link.
   legacy_list = "child_workspace_roots" not in raw_state
-  eff_is_child = bool(
-      legacy_list
-      and isinstance(child_root, str)
+  eff_below_owner = bool(
+      isinstance(child_root, str)
       and child_root.strip()
       and child_root.strip()
       != (owner_root.strip() if isinstance(owner_root, str) else "")
       and not (_is_hex_hash(raw_eff_hash) and raw_eff_hash == raw_owner_hash)
   )
+  eff_is_child = legacy_list and eff_below_owner
   covered_hashes: set[str] = set()
-  for raw_r, saved_h, is_child in (
-      (owner_root, raw_owner_hash, False),
-      (child_root, raw_eff_hash, eff_is_child),
-      *((e["r"], e["h"], True) for e in child_entries if e["r"]),
+  owner_real = ""
+  for role, raw_r, saved_h in (
+      ("owner", owner_root, raw_owner_hash),
+      ("last", child_root, raw_eff_hash),
+      *(("child", e["r"], e["h"]) for e in child_entries if e["r"]),
   ):
+    is_child = role == "child" or (role == "last" and eff_is_child)
+    below_owner = role == "child" or (role == "last" and eff_below_owner)
     if isinstance(raw_r, str) and raw_r.strip():
       cleaned = raw_r.strip()
       exp_cleaned = (
@@ -4729,26 +4760,36 @@ def _resolve_state_current_policy(
       )
       if _has_unexpanded_tilde(exp_cleaned):
         has_symlink_root = True
-        blocked_child_unchecked = blocked_child_unchecked or is_child
+        blocked_child_unchecked = blocked_child_unchecked or below_owner
         continue
       abs_cleaned = os.path.normpath(os.path.abspath(exp_cleaned))
       real_cleaned = os.path.normpath(os.path.realpath(abs_cleaned))
-      if os.path.islink(abs_cleaned) or os.path.islink(real_cleaned):
+      saved_h_str = saved_h.strip() if isinstance(saved_h, str) else ""
+      if (
+          os.path.islink(abs_cleaned)
+          or os.path.islink(real_cleaned)
+          or (
+              real_cleaned != abs_cleaned
+              and (
+                  path_hash(real_cleaned) != saved_h_str
+                  if saved_h_str
+                  else (
+                      below_owner
+                      and not _same_below_owner(
+                          owner_real, abs_cleaned, real_cleaned
+                      )
+                  )
+              )
+          )
+      ):
         has_symlink_root = True
         blocked_child_unchecked = blocked_child_unchecked or is_child
-      elif real_cleaned != abs_cleaned:
-        saved_h_str = saved_h.strip() if isinstance(saved_h, str) else ""
-        if saved_h_str and path_hash(real_cleaned) != saved_h_str:
-          has_symlink_root = True
-          blocked_child_unchecked = blocked_child_unchecked or is_child
-        else:
-          covered_hashes.add(path_hash(abs_cleaned))
-          if real_cleaned not in roots:
-            roots.append(real_cleaned)
-      else:
-        covered_hashes.add(path_hash(abs_cleaned))
-        if abs_cleaned not in roots:
-          roots.append(abs_cleaned)
+        continue
+      if role == "owner":
+        owner_real = real_cleaned
+      covered_hashes.add(path_hash(abs_cleaned))
+      if real_cleaned not in roots:
+        roots.append(real_cleaned)
   try:
     config_mod = importlib.import_module(f"{_pkg}.config" if _pkg else "config")
   except Exception:
@@ -5316,6 +5357,25 @@ def _build_replay_checkpoint(
           privacy_mode=effective_privacy_mode,
       )
   )
+  if live_dry_run and (raw_state.get("dry_run") is not True or held_steps):
+    # A dry_run set here holds, as one a blocked event sets does, until the
+    # steps left unread are read: those in the transcript read last, and in
+    # each the conversation left before it was read to its end. An idle
+    # SessionStart must not lift it before then, nor may the conversation
+    # start over with no state, which reads its transcript from the start
+    # under no such limit. One the conversation keeps only until held steps
+    # are read binds these too, as they may hold steps run where it is set
+    # now; one it keeps for good needs no list.
+    held_steps = True
+    held = list(held_keys.get("held_transcript_hashes") or [])
+    for unread in (*prior_tx_offsets, tpath_hash):
+      if unread and unread not in held:
+        held.append(unread)
+    if len(held) > _MAX_HELD_TRANSCRIPTS:
+      del held[: len(held) - _MAX_HELD_TRANSCRIPTS]
+      held_keys["held_transcript_hashes_overflowed"] = True
+    if held:
+      held_keys["held_transcript_hashes"] = held
   if (
       offset == 0
       and inv_num == 0
@@ -5425,21 +5485,6 @@ def _build_replay_checkpoint(
     ckpt["privacy_mode"] = ckpt_pm
   if effective_dry_run:
     ckpt["dry_run"] = True
-    if raw_state.get("dry_run") is not True:
-      # A dry_run set here holds, as one a blocked event sets does, until the
-      # steps left unread are read: those in the transcript read last, and in
-      # each the conversation left before it was read to its end. An idle
-      # SessionStart must not lift it before then.
-      held_steps = True
-      held = list(held_keys.get("held_transcript_hashes") or [])
-      for unread in (*prior_tx_offsets, tpath_hash):
-        if unread and unread not in held:
-          held.append(unread)
-      if len(held) > _MAX_HELD_TRANSCRIPTS:
-        del held[: len(held) - _MAX_HELD_TRANSCRIPTS]
-        held_keys["held_transcript_hashes_overflowed"] = True
-      if held:
-        held_keys["held_transcript_hashes"] = held
   if held_steps:
     ckpt["held_steps"] = True
   ckpt.update(held_keys)

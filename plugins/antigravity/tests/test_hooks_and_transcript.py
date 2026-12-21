@@ -23492,12 +23492,17 @@ class TestParityAndTranscript(unittest.TestCase):
     counts as metadata_only. A child reached through a link, or by a path with
     a ``~`` that cannot be expanded, cannot be checked, so it counts as
     dry-run metadata_only: one listed with its path, or the last workspace a
-    state saved before children were listed ran in. The owner reached so, or a
-    last workspace a list stands for, counts as metadata_only only. The last
-    workspace the conversation ran in is searched for only by a state saved
-    before children were listed, and only when nothing else keeps it: not
-    when it is a listed child, the owner, or kept as a path. Once children are
-    listed, one the list no longer holds was forgotten.
+    state saved before children were listed ran in. So does a last workspace
+    named by such a ``~`` in any state, as no path of it is known to list. The
+    owner reached through a link, or a last workspace a list stands for,
+    counts as metadata_only only. A path kept without its hash is reached
+    through a link when it resolves elsewhere than where it lies below the
+    owner, even back to the owner; a link above the owner leads both alike,
+    however the owner is kept. The last workspace the conversation ran in is
+    searched for only by a state saved before children were listed, and only
+    when nothing else keeps it: not when it is a listed child, the owner, or
+    kept as a path. Once children are listed, one the list no longer holds was
+    forgotten.
     """
     base = Path(os.path.realpath(self.root)) / "sweep_children"
     owner = base / "owner"
@@ -23576,6 +23581,14 @@ class TestParityAndTranscript(unittest.TestCase):
             },
             (meta, dry),
         ),
+        (
+            "last_kept_with_a_tilde",
+            {
+                "effective_workspace_root": "~bqaa-no-such-user/child",
+                "effective_workspace_root_hash": child_hash,
+            },
+            (meta, dry),
+        ),
     ]
     if link is not None:
       link_hash = state.path_hash(str(link))
@@ -23601,6 +23614,52 @@ class TestParityAndTranscript(unittest.TestCase):
           (
               "listed_through_a_linked_directory",
               listed(state.path_hash(via_link), r=via_link, c=[child_hash]),
+              (meta, dry),
+          ),
+      ]
+      # A directory below the owner swapped for a link to elsewhere, one that
+      # leads back to the owner, and a link above the owner.
+      (base / "elsewhere" / "child").mkdir(parents=True)
+      swapped = owner / "swapped"
+      os.symlink(base / "elsewhere", swapped, target_is_directory=True)
+      back = owner / "back"
+      os.symlink(owner, back, target_is_directory=True)
+      above = base.parent / "sweep_children_above"
+      os.symlink(base, above, target_is_directory=True)
+      unhashed_via_swapped = {
+          "effective_workspace_root": str(swapped / "child"),
+          "effective_workspace_root_hash": "",
+      }
+      cases += [
+          (
+              "legacy_last_kept_unhashed_through_a_link",
+              unhashed_via_swapped,
+              (meta, dry),
+          ),
+          ("last_kept_unhashed_through_a_link", unhashed_via_swapped, (meta, False)),
+          (
+              "legacy_last_kept_unhashed_below_a_link_above_the_owner",
+              {
+                  "workspace_root": str(above / "owner"),
+                  "effective_workspace_root": str(above / "owner" / "child"),
+                  "effective_workspace_root_hash": "",
+              },
+              ("full", False),
+          ),
+          (
+              "legacy_last_kept_unhashed_through_a_link_above_the_owner",
+              {
+                  "effective_workspace_root": str(above / "owner" / "child"),
+                  "effective_workspace_root_hash": "",
+              },
+              ("full", False),
+          ),
+          (
+              "legacy_last_kept_unhashed_through_a_link_back_to_the_owner",
+              {
+                  "effective_workspace_root": str(back / "child"),
+                  "effective_workspace_root_hash": "",
+              },
               (meta, dry),
           ),
       ]
@@ -23970,24 +24029,37 @@ class TestParityAndTranscript(unittest.TestCase):
         self.assertTrue(marker.is_file())
         fd = os.open(st_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
+          # The lock stays taken for the whole turn, so no event of it can
+          # remove the marker.
           state.fcntl.flock(fd, state.fcntl.LOCK_EX)
           with mock.patch.object(state, "DEFAULT_LOCK_TIMEOUT_S", 0.02):
             turn.fire(
                 "PreInvocation", turn.owner, invocationNum=0, lastUserInput="second request"
             )
+            self.assertTrue(marker.is_file())
+            if case == "swept_meanwhile":
+              self._sweep_conversation(turn)
+              self.assertTrue(marker.is_file())
+            turn.write_step(turn.transcript, "USER_INPUT", "second request")
+            # Only the transcript carries this step, so it is sent only if read there.
+            turn.write_step(turn.transcript, "PLANNER_RESPONSE", "second thought")
+            turn.write_step(turn.transcript, "PLANNER_RESPONSE", "second reply")
+            turn.fire(
+                "PostInvocation", turn.owner, invocationNum=0, modelOutput="second reply"
+            )
+            second = turn.take_calls()
+            turn.stop(turn.owner)
+            stopped = turn.take_calls()
+            self.assertTrue(marker.is_file())
         finally:
           os.close(fd)
-        self.assertTrue(marker.is_file())
-        if case == "swept_meanwhile":
-          self._sweep_conversation(turn)
-          self.assertTrue(marker.is_file())
-        turn.write_step(turn.transcript, "USER_INPUT", "second request")
-        # Only the transcript carries this step, so it is sent only if read there.
-        turn.write_step(turn.transcript, "PLANNER_RESPONSE", "second thought")
-        turn.write_step(turn.transcript, "PLANNER_RESPONSE", "second reply")
-        turn.fire("PostInvocation", turn.owner, invocationNum=0, modelOutput="second reply")
-        turn.stop(turn.owner)
-        second = turn.take_calls()
+        # The stop sends too, while the marker is kept.
+        self.assertEqual({(dry, mode) for _event, dry, mode, _rows in stopped}, {(False, "full")})
+        self.assertIn(
+            "INVOCATION_COMPLETED",
+            {row.get("event_type") for _e, _d, _m, rows in stopped for row in rows},
+        )
+        second += stopped
         self._assert_turn_sent(second, (False, "full"))
         self.assertIn("second thought", json.dumps(second))
         self.assertIn("second reply", json.dumps(second))
@@ -24037,6 +24109,34 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertFalse(marker.exists())
     self._assert_turn_sent(later, (False, "full"))
     self.assertNotIn(_CHILD_SECRET, json.dumps(later))
+
+  def test_a_turn_start_that_lost_a_held_transcript_reads_no_digest(self) -> None:
+    """A turn start whose held marker lost track of a transcript reads no digest.
+
+    Such a marker keeps the conversation dry-run metadata_only for good, which
+    keeps no digest of what was read of a transcript, so the turn start skips
+    what its transcript holds without reading it for one.
+    """
+    tag = "held_lost_no_digest"
+    env = self._hook_env(tag)
+    turn = _ChildTurn(self.root, env, tag)
+    self._assert_turn_sent(turn.owner_turn("first reply"), (False, "full"))
+    st_dir = Path(env["BQAA_STATE_DIR"])
+    state.mark_transcript_held(st_dir, turn.conv_id, str(turn.transcript), env=env)
+    marker = st_dir / f"held-{state._conv_digest(turn.conv_id)}.json"
+    # A marker that cannot be read lost track of what it listed.
+    marker.write_text("{", encoding="utf-8")
+    turn.write_step(turn.transcript, "USER_INPUT", "second request")
+    with mock.patch.object(
+        hook_entrypoint,
+        "_transcript_prefix_digest_fd",
+        wraps=hook_entrypoint._transcript_prefix_digest_fd,
+    ) as digest:
+      turn.fire("PreInvocation", turn.owner, invocationNum=0, lastUserInput="second request")
+    self.assertEqual(digest.call_count, 0)
+    sent = turn.take_calls()
+    self.assertTrue(sent)
+    self.assertEqual({call[1:3] for call in sent}, {(True, "metadata_only")})
 
   def test_a_child_replaced_by_a_link_keeps_its_steps_dry_run(self) -> None:
     """Steps run in a child whose path is now a link go out dry-run.
@@ -24091,6 +24191,175 @@ class TestParityAndTranscript(unittest.TestCase):
         else:
           turn.stop(turn.owner)
         self._assert_turn_sent(turn.take_calls(), (True, "metadata_only"))
+
+  def test_a_last_workspace_named_by_a_tilde_it_cannot_expand_holds_its_steps(
+      self,
+  ) -> None:
+    """Steps left in a last workspace named by a ~ that cannot be expanded wait.
+
+    A conversation may keep the last workspace it ran in only by a path whose
+    ``~`` cannot be expanded, so that child can be neither listed nor checked.
+    The steps it may have left unread go out dry-run metadata_only once the
+    conversation is swept: whether or not the transcript was read before, and
+    whether or not an event ran first in a state saved before children were
+    listed. In such a state that event fails closed, so the next sends them
+    so even with no sweep. So they go out when the state lists children but
+    not that one, as an older version saved it.
+    """
+    cases = (
+        "read_then_event",
+        "unread_then_event",
+        "unread_then_events",
+        "unread_swept",
+        "listed_swept",
+    )
+    for case in cases:
+      with self.subTest(case=case):
+        tag = f"tilde_last_{case}"
+        env = self._hook_env(tag)
+        turn = _ChildTurn(Path(os.path.realpath(self.root)), env, tag)
+        turn.fire("SessionStart", turn.owner)
+        if case in ("read_then_event", "listed_swept"):
+          self._assert_turn_sent(turn.owner_turn("first reply"), (False, "full"))
+        turn.take_calls()
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} late")
+        st_file = Path(env["BQAA_STATE_DIR"]) / f"{state._state_prefix(turn.conv_id)}.json"
+        doc = json.loads(st_file.read_text(encoding="utf-8"))
+        if case == "listed_swept":
+          doc["child_workspace_roots"] = []
+        else:
+          # As a state saved before children were listed keeps it.
+          doc.pop("child_workspace_roots", None)
+        doc["effective_workspace_root"] = "~bqaa-no-such-user/child"
+        doc["effective_workspace_root_hash"] = ""
+        st_file.write_text(json.dumps(doc), encoding="utf-8")
+        if case.endswith(("_event", "_events")):
+          turn.stop(turn.owner)
+          self.assertEqual([call for call in turn.take_calls() if not call[1]], [])
+        if case.endswith("_events"):
+          turn.stop(turn.owner)
+          self._assert_turn_sent(turn.take_calls(), (True, "metadata_only"))
+          continue
+        replay = json.loads(self._sweep_conversation(turn).read_text(encoding="utf-8"))
+        turn.fire("SessionStart", turn.owner)
+        self._assert_turn_sent(turn.take_calls(), (True, "metadata_only"))
+        self.assertEqual((replay.get("dry_run"), replay.get("held_steps")), (True, True))
+
+  def test_a_last_workspace_kept_without_its_hash_is_not_followed_through_a_link(
+      self,
+  ) -> None:
+    """A last workspace kept without its hash is not followed through a link.
+
+    A state saved before the hash of the last workspace was kept names it only
+    by its path. Once a directory between the owner and that workspace is a
+    link, even one back to the owner, the path leads elsewhere, so the child
+    cannot be checked: the steps it may have left go out dry-run
+    metadata_only, at once and once the conversation is swept. A link above
+    the owner, which the path to the owner follows too, leads nowhere else.
+    """
+    real_root = Path(os.path.realpath(self.root))
+    for case in ("live", "swept", "link_back_to_the_owner", "link_above_the_owner"):
+      with self.subTest(case=case):
+        tag = f"unhashed_last_{case}"
+        env = self._hook_env(tag)
+        turn = _ChildTurn(real_root, env, tag)
+        above_owner = case == "link_above_the_owner"
+        turn.child("sub/child", "{}" if above_owner else '{"enabled": false}')
+        elsewhere = turn.owner.parent / "elsewhere"
+        (elsewhere / "child").mkdir(parents=True)
+        turn.fire("SessionStart", turn.owner)
+        turn.take_calls()
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} late")
+        saved_owner = turn.owner
+        try:
+          if above_owner:
+            saved_owner = real_root / f"{tag}_above" / "owner"
+            os.symlink(turn.owner.parent, saved_owner.parent, target_is_directory=True)
+          else:
+            shutil.rmtree(turn.owner / "sub")
+            target = elsewhere
+            if case == "link_back_to_the_owner":
+              # So that the path leads to a directory there.
+              target = turn.owner
+              (turn.owner / "child").mkdir()
+            os.symlink(target, turn.owner / "sub", target_is_directory=True)
+        except (OSError, NotImplementedError):
+          # Only Windows may lack symlink support; elsewhere a failure is a bug.
+          if os.name != "nt":
+            raise
+          self.skipTest("symlinks are not supported here")
+        st_file = Path(env["BQAA_STATE_DIR"]) / f"{state._state_prefix(turn.conv_id)}.json"
+        doc = json.loads(st_file.read_text(encoding="utf-8"))
+        # As a state saved before children were listed, and before the hash
+        # of the last workspace was kept, names them.
+        doc.pop("child_workspace_roots", None)
+        doc["workspace_root"] = str(saved_owner)
+        doc["effective_workspace_root"] = str(saved_owner / "sub" / "child")
+        doc["effective_workspace_root_hash"] = ""
+        st_file.write_text(json.dumps(doc), encoding="utf-8")
+        replay: dict[str, object] = {}
+        if case == "swept":
+          replay = json.loads(self._sweep_conversation(turn).read_text(encoding="utf-8"))
+          turn.fire("SessionStart", turn.owner)
+        else:
+          turn.stop(turn.owner)
+        want = (False, "full") if above_owner else (True, "metadata_only")
+        self._assert_turn_sent(turn.take_calls(), want)
+        if case == "swept":
+          self.assertEqual((replay.get("dry_run"), replay.get("held_steps")), (True, True))
+
+  def test_a_path_kept_without_its_hash_is_taken_only_below_its_owner(self) -> None:
+    """A path kept without its hash is taken only as it lies below its owner.
+
+    The owner is the first directory on the way down the path that resolves
+    to where the owner does, so a link above the owner leads both alike, while
+    one below it that leads elsewhere, even back to the owner, does not. The
+    hook takes the owner as the sweep does: not when it is a link, its ``~``
+    cannot be expanded, or it resolves elsewhere than the path its hash was
+    taken of.
+    """
+    base = Path(os.path.realpath(self.root)) / "below_owner"
+    owner = base / "owner"
+    above = base.parent / "below_owner_above"
+    (owner / "sub" / "child").mkdir(parents=True)
+    (base / "elsewhere" / "child").mkdir(parents=True)
+    try:
+      os.symlink(base, above, target_is_directory=True)
+      os.symlink(base / "elsewhere", owner / "swapped", target_is_directory=True)
+      os.symlink(owner, owner / "back", target_is_directory=True)
+    except (OSError, NotImplementedError):
+      # Only Windows may lack symlink support; elsewhere a failure is a bug.
+      if os.name != "nt":
+        raise
+      self.skipTest("symlinks are not supported here")
+    for case, path, want in (
+        ("below", owner / "sub" / "child", True),
+        ("the_owner", owner, True),
+        ("through_a_link_above", above / "owner" / "sub" / "child", True),
+        ("through_a_link_below", owner / "swapped" / "child", False),
+        ("through_a_link_back_to_the_owner", owner / "back" / "sub" / "child", False),
+        ("not_below", base / "elsewhere" / "child", False),
+    ):
+      with self.subTest(case=case):
+        real = os.path.normpath(os.path.realpath(path))
+        self.assertEqual(state._same_below_owner(str(owner), str(path), real), want)
+        self.assertFalse(state._same_below_owner("", str(path), real))
+    owner_hash = state.path_hash(str(owner))
+    for case, raw, saved_hash, want_root in (
+        ("as_saved", str(owner), owner_hash, str(owner)),
+        ("through_a_link_above", str(above / "owner"), owner_hash, str(owner)),
+        ("through_a_link_above_unhashed", str(above / "owner"), "", str(owner)),
+        ("moved", str(above / "owner"), state.path_hash(str(above / "owner")), ""),
+        ("home", "~/owner", owner_hash, str(owner)),
+        ("tilde", "~bqaa-no-such-user/owner", "", ""),
+        ("a_link", str(owner / "back"), "", ""),
+        ("empty", "", "", ""),
+    ):
+      with self.subTest(owner=case):
+        got = hook_entrypoint._saved_root_real(
+            raw, saved_hash, state_mod=state, env={"HOME": str(base)}
+        )
+        self.assertEqual(got, want_root)
 
   def test_the_sweep_does_not_bring_back_a_forgotten_child(self) -> None:
     """A sweep does not bring back a child the conversation forgot.
@@ -24231,6 +24500,76 @@ class TestParityAndTranscript(unittest.TestCase):
         turn.take_calls()
         turn.fire("SessionStart", turn.owner)
         self._assert_turn_sent(turn.take_calls(), (True, "metadata_only"))
+
+  def test_a_sweep_while_steps_are_held_waits_for_the_transcript_read_last(
+      self,
+  ) -> None:
+    """A sweep that finds a child turned dry-run waits for its transcript too.
+
+    While the conversation stays dry-run only until held steps are read, it
+    may run in another child, in another transcript, that turns dry-run
+    before the sweep. The sweep then waits for that transcript as well, so
+    reading the transcripts held before does not lift the dry-run while the
+    steps that child left there wait to be read.
+    """
+    rule = {"enabled": True, "gcp_project": "gcp-demo", "dataset": "agent_analytics"}
+    limits = {"privacy_mode": "metadata_only"}
+    meta = "metadata_only"
+    tag = "sweep_while_held"
+    env = self._hook_env(tag)
+    gpath = config.default_global_config_path(env)
+    gpath.parent.mkdir(parents=True)
+    turn = _ChildTurn(Path(os.path.realpath(self.root)), env, tag)
+    turn.set_policy(turn.owner, json.dumps(limits))
+    gpath.write_text(
+        json.dumps({"defaults": rule, "projects": {str(turn.owner): limits}}),
+        encoding="utf-8",
+    )
+    first = turn.child("first", "{}")
+    second = turn.child("second", "{}")
+    empty = turn.transcript.with_name("empty.jsonl")
+    empty.write_text("", encoding="utf-8")
+    tx1 = turn.transcript.with_name("tx1.jsonl")
+    elsewhere = turn.owner.parent / "elsewhere"
+    elsewhere.mkdir()
+    turn.fire("SessionStart", turn.owner)
+    turn.start(first)
+    turn.reply(first)
+    turn.stop(first)
+    self._assert_turn_sent(turn.take_calls(), (False, meta))
+    turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} first")
+    shutil.rmtree(first)
+    try:
+      os.symlink(elsewhere, first, target_is_directory=True)
+    except (OSError, NotImplementedError):
+      # Only Windows may lack symlink support; elsewhere a failure is a bug.
+      if os.name != "nt":
+        raise
+      self.skipTest("symlinks are not supported here")
+    # The first child can no longer be checked, so the steps it left are held.
+    turn.fire("SessionStart", turn.owner, transcriptPath=str(empty))
+    doc = turn.state_doc()
+    self.assertEqual((doc.get("dry_run"), doc.get("held_steps")), (True, True))
+    first.unlink()
+    turn.write_step(tx1, "USER_INPUT", "second request")
+    turn.fire(
+        "PreInvocation",
+        second,
+        transcriptPath=str(tx1),
+        invocationNum=0,
+        lastUserInput="second request",
+    )
+    turn.write_step(tx1, "PLANNER_RESPONSE", "second reply")
+    turn.stop(second, transcriptPath=str(tx1))
+    turn.write_step(tx1, "PLANNER_RESPONSE", f"{_CHILD_SECRET} second")
+    turn.set_policy(second, '{"dry_run": true}')
+    replay = json.loads(self._sweep_conversation(turn).read_text(encoding="utf-8"))
+    shutil.rmtree(second)
+    turn.fire("SessionStart", turn.owner)
+    turn.take_calls()
+    turn.fire("SessionStart", turn.owner, transcriptPath=str(tx1))
+    self._assert_turn_sent(turn.take_calls(), (True, meta))
+    self.assertIn(state.path_hash(str(tx1)), replay.get("held_transcript_hashes") or [])
 
   @unittest.skipIf(state.fcntl is None, "files cannot be locked here")
   def test_the_held_marker_lock_is_never_taken_through_a_link(self) -> None:

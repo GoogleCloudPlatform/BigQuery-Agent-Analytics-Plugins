@@ -373,8 +373,12 @@ tighten-only**:
   found within those limits (or by an event that names an unrelated workspace),
   sends them as metadata only and in `dry_run`, as does the last one a
   conversation saved before child workspaces were listed names by its path, once
-  that path is a link or runs through one. Past 32 children, the oldest is
-  dropped and the steps left go out as metadata only and in `dry_run`. That
+  that path is a link or runs through one. So does one it names by a `~` that
+  cannot be expanded. Saved without the hash of its path, that path runs through
+  a link when one below the parent workspace leads it elsewhere, even back to
+  the parent workspace, but not when one above the parent workspace does. Past
+  32 children, the oldest is dropped and the steps left go out as metadata only
+  and in `dry_run`. That
   `dry_run` holds, as for an event that sent nothing, until each transcript the
   steps may be left in is read to its end: the one the event names, the one read
   last, and each the conversation left before reading it to its end (up to 16,
@@ -382,7 +386,10 @@ tighten-only**:
   conversation for later does the same, finding the parent workspace from a
   project rule or as a directory above another workspace it found, and a
   `dry_run` it sets holds the same way, also for a child kept by its path that
-  is now a link or reached through one, even once the link is gone. Without the
+  is now a link or reached through one, even once the link is gone, while held
+  steps already keep the conversation in `dry_run`, and when none of its
+  transcript was read yet. It fails closed the same way for a last one named by
+  a `~` that cannot be expanded, in any conversation. Without the
   parent workspace nothing about a child can be told, so the sweep keeps none of
   what it would fail closed to: the child stays listed, for a later event to
   check. In a conversation saved before child workspaces were listed, the same

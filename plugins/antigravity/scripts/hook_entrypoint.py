@@ -2182,6 +2182,39 @@ def _expand_workspace_home(
   return cleaned
 
 
+def _saved_root_real(
+    raw: str,
+    saved_hash: str,
+    *,
+    state_mod: Any,
+    env: Mapping[str, str] | None = None,
+    config_mod: Any = None,
+) -> str:
+  """What a saved owner workspace resolves to, taken as the sweep takes it.
+
+  "" when it is empty, its ~ cannot be expanded, it cannot be taken as a
+  path, it or what it resolves to is a link, or it resolves elsewhere than
+  to the path its saved hash was taken of.
+  """
+  expanded = _expand_workspace_home(raw, env=env, config_mod=config_mod)
+  if not expanded or _has_unexpanded_tilde(expanded):
+    return ""
+  try:
+    raw_abs = os.path.normpath(os.path.abspath(expanded))
+    real = os.path.normpath(os.path.realpath(raw_abs))
+    if os.path.islink(raw_abs) or os.path.islink(real):
+      return ""
+  except (OSError, ValueError):
+    return ""
+  if (
+      real != raw_abs
+      and saved_hash
+      and state_mod.path_hash(real) != saved_hash
+  ):
+    return ""
+  return real
+
+
 def _canonical_workspace_path(
     raw: str, env: Mapping[str, str] | None = None
 ) -> str:
@@ -3131,12 +3164,29 @@ def handle_hook(
           saved_eff_abs = raw_eff_abs
           if not os.path.islink(raw_eff_abs):
             canon_eff = os.path.normpath(os.path.realpath(raw_eff_abs))
+            # One saved without the hash of its path is taken only where it
+            # resolves to as it lies below the saved owner: a link swapped in
+            # on the way down could lead anywhere (see _same_below_owner).
             if (
                 canon_eff
                 and not os.path.islink(canon_eff)
                 and (
-                    not saved_eff_root_hash
-                    or state_mod.path_hash(canon_eff) == saved_eff_root_hash
+                    state_mod.path_hash(canon_eff) == saved_eff_root_hash
+                    if saved_eff_root_hash
+                    else (
+                        canon_eff == raw_eff_abs
+                        or state_mod._same_below_owner(
+                            _saved_root_real(
+                                saved_root,
+                                saved_root_hash.strip(),
+                                state_mod=state_mod,
+                                env=env_map,
+                                config_mod=config_mod,
+                            ),
+                            raw_eff_abs,
+                            canon_eff,
+                        )
+                    )
                 )
             ):
               canon_saved_eff_root = canon_eff
@@ -3504,6 +3554,19 @@ def handle_hook(
             "b": False,
             "p": False,
         })
+    # One named by a ~ that cannot be expanded, or by what cannot be taken as
+    # a path, can neither be listed nor checked. Steps run in it may wait to
+    # be sent, so the conversation fails closed (see _recheck_child_roots).
+    legacy_eff_unchecked = bool(
+        legacy_child_roots
+        and saved_eff_root.strip()
+        and not saved_eff_abs
+        and saved_eff_root.strip() != saved_root.strip()
+        and not (
+            state_mod._is_hex_hash(saved_eff_root_hash)
+            and saved_eff_root_hash == match_root_hash
+        )
+    )
     # The limits a child that can no longer be checked fails closed to.
     child_fail_closed: set[str] = set()
 
@@ -3593,6 +3656,8 @@ def handle_hook(
       # run under any policy.
       while len(child_roots) > state_mod._MAX_CHILD_ROOTS:
         del child_roots[0]
+        _fail_closed(True)
+      if legacy_eff_unchecked:
         _fail_closed(True)
       kept: list[dict[str, Any]] = []
       for entry in child_roots:
@@ -4064,9 +4129,11 @@ def handle_hook(
         prev_off = int(st.get("transcript_offset") or 0)
         prev_ino = int(st.get("transcript_inode") or 0)
         prev_dig = str(st.get("transcript_prefix_digest") or "")
+        # One that lost track of a transcript drops what a digest is kept for.
         skip_digest = (
             cfg.privacy_mode == "metadata_only"
             or st.get("privacy_mode") == "metadata_only"
+            or held_lost
         )
         if not _skip_unverified_transcript_prefix(
             st, transcript_path, state_mod=state_mod, skip_digest=skip_digest
