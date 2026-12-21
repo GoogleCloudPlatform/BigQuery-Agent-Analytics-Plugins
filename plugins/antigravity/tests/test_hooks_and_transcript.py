@@ -21317,10 +21317,12 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(loaded["child_workspace_roots"], kept)
     # Readable when last checked and gone since: forgotten, as in the hook.
     self.assertEqual(state._resolve_state_current_policy(raw, env=env), ("full", False))
-    # Reached through a link: not checked again either.
+    # Reached through a link: not checked again either, so it fails closed
+    # whether or not its policy could be read when last checked.
     shutil.rmtree(child.parent)
     elsewhere = base / "elsewhere"
     (elsewhere / "child").mkdir(parents=True)
+    linked = False
     try:
       os.symlink(elsewhere, child.parent, target_is_directory=True)
     except (OSError, NotImplementedError):
@@ -21328,9 +21330,11 @@ class TestParityAndTranscript(unittest.TestCase):
       if os.name != "nt":
         raise
     else:
-      self.assertEqual(
-          state._resolve_state_current_policy(blocked, env=env), ("metadata_only", True)
-      )
+      linked = True
+      for doc in (blocked, raw):
+        self.assertEqual(
+            state._resolve_state_current_policy(doc, env=env), ("metadata_only", True)
+        )
     # A child kept only by hashes is found from a project rule for it.
     ruled = owner / "ruled"
     ruled.mkdir()
@@ -21349,13 +21353,15 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(
         state._resolve_state_current_policy(hashed, env=env), ("full", True)
     )
-    # With the global config unreadable, such a child keeps the sweep in dry-run.
+    # With the global config unreadable, such a child keeps the sweep in dry-run,
+    # as does one reached through a link; one gone that could be read when last
+    # checked counts only as metadata_only.
     gpath.write_text('{"defaults": {', encoding="utf-8")
     self.assertEqual(
         state._resolve_state_current_policy(blocked, env=env), ("metadata_only", True)
     )
     self.assertEqual(
-        state._resolve_state_current_policy(raw, env=env), ("metadata_only", False)
+        state._resolve_state_current_policy(raw, env=env), ("metadata_only", linked)
     )
 
   def test_the_sweep_keeps_a_local_dry_run_while_the_global_config_is_unreadable(
@@ -21609,7 +21615,10 @@ class TestParityAndTranscript(unittest.TestCase):
         marker = st_dir / f"held-{state._conv_digest(turn.conv_id)}.json"
         self.assertEqual(sorted(st_dir.iterdir()), [marker])
         held = state.path_hash(str(turn.transcript))
-        self.assertEqual(marker.read_text(encoding="utf-8"), f'{{"version":1,"t":["{held}"]}}\n')
+        self.assertRegex(
+            marker.read_text(encoding="utf-8"),
+            rf'\A\{{"version":1,"t":\["{held}"\],"n":"[0-9a-f]{{32}}"\}}\n\Z',
+        )
         if os.name == "posix":
           self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
         env["HOME"] = home
@@ -21925,10 +21934,13 @@ class TestParityAndTranscript(unittest.TestCase):
 
     It lists the hash of the path of each transcript a held event names, the
     last so many, and records for good that it lost track of one past that.
-    Reading or removing it creates nothing, and a link or directory in its
-    place is never read or followed. One that cannot be read or makes no
-    sense lists nothing and counts as having lost track of one. Removed with
-    what was read of it before, it is kept while it lists more. The sweep
+    Each write gives it a new random tag, which tells whether it was written
+    since it was read. Reading or removing it creates nothing, and a link or
+    directory in its place is never read or followed. One that cannot be read
+    or makes no sense lists nothing, has no tag, and counts as having lost
+    track of one. Removed with what was read of it before, it is kept while
+    it was written since: while its tag is not the one read, when one was;
+    else while it lists more, or, read with its tag, has one now. The sweep
     removes a marker of a conversation that has had nothing else for as long
     as a replay checkpoint is kept.
     """
@@ -21944,15 +21956,19 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertFalse(base.exists())
     state.mark_transcript_held(st_dir, conv, txs[0])
     self.assertEqual(sorted(st_dir.iterdir()), [marker])
-    self.assertEqual(
-        marker.read_text(encoding="utf-8"), f'{{"version":1,"t":["{hashes[0]}"]}}\n'
+    text = marker.read_text(encoding="utf-8")
+    self.assertRegex(
+        text, rf'\A\{{"version":1,"t":\["{hashes[0]}"\],"n":"[0-9a-f]{{32}}"\}}\n\Z'
     )
+    tag = json.loads(text)["n"]
     if os.name == "posix":
       self.assertEqual(stat.S_IMODE(st_dir.stat().st_mode), 0o700)
       self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
     self.assertEqual(state.read_held_marker(st_dir, conv), ([hashes[0]], False))
     self.assertEqual(state.read_held_marker(str(st_dir), conv), ([hashes[0]], False))
+    self.assertEqual(state.read_held_marker_with_tag(st_dir, conv), ([hashes[0]], False, tag))
     self.assertIsNone(state.read_held_marker(st_dir, "conv-other"))
+    self.assertIsNone(state.read_held_marker_with_tag(st_dir, "conv-other"))
     # Marking it again keeps it fresh for the sweep, its transcript listed last.
     old = time.time() - 3600
     os.utime(marker, (old, old))
@@ -21960,14 +21976,39 @@ class TestParityAndTranscript(unittest.TestCase):
     state.mark_transcript_held(st_dir, conv, txs[0])
     self.assertGreater(marker.stat().st_mtime, old + 1800)
     self.assertEqual(state.read_held_marker(st_dir, conv), ([hashes[1], hashes[0]], False))
-    # An event that names no transcript adds none.
+    retagged = state.read_held_marker_with_tag(st_dir, conv)[2]
+    self.assertRegex(retagged, r"\A[0-9a-f]{32}\Z")
+    self.assertNotEqual(retagged, tag)
+    # An event that names no transcript adds none, but writes it again.
     state.mark_transcript_held(st_dir, conv)
     self.assertEqual(state.read_held_marker(st_dir, conv), ([hashes[1], hashes[0]], False))
+    self.assertNotEqual(state.read_held_marker_with_tag(st_dir, conv)[2], retagged)
     # Read before it listed one more, it is kept.
     state.unlink_held_marker(st_dir, conv, seen=([hashes[1]], False))
     self.assertTrue(marker.is_file())
     state.unlink_held_marker(str(st_dir), conv, seen=([hashes[0], hashes[1]], False))
     self.assertEqual(list(st_dir.iterdir()), [])
+    # Read with its tag, it is kept once written again, even for the same
+    # transcript, and removed while it is not.
+    state.mark_transcript_held(st_dir, conv, txs[0])
+    tagged = state.read_held_marker_with_tag(st_dir, conv)
+    state.mark_transcript_held(st_dir, conv, txs[0])
+    state.unlink_held_marker(st_dir, conv, seen=tagged)
+    self.assertTrue(marker.is_file())
+    state.unlink_held_marker(st_dir, conv, seen=state.read_held_marker_with_tag(st_dir, conv))
+    self.assertFalse(marker.exists())
+    # Read with no tag, it is kept once written with one, and removed while it
+    # still has none.
+    untagged = json.dumps({"version": 1, "t": [hashes[0]]})
+    marker.write_text(untagged, encoding="utf-8")
+    seen_untagged = state.read_held_marker_with_tag(st_dir, conv)
+    self.assertEqual(seen_untagged, ([hashes[0]], False, ""))
+    state.mark_transcript_held(st_dir, conv, txs[0])
+    state.unlink_held_marker(st_dir, conv, seen=seen_untagged)
+    self.assertTrue(marker.is_file())
+    marker.write_text(untagged, encoding="utf-8")
+    state.unlink_held_marker(st_dir, conv, seen=seen_untagged)
+    self.assertFalse(marker.exists())
     # Past the most kept, the oldest is dropped and the loss kept for good.
     for tx in txs:
       state.mark_transcript_held(st_dir, conv, tx)
@@ -21994,6 +22035,7 @@ class TestParityAndTranscript(unittest.TestCase):
       with self.subTest(marker=text[:24]):
         marker.write_text(text, encoding="utf-8")
         self.assertEqual(state.read_held_marker(st_dir, conv), ([], True))
+        self.assertEqual(state.read_held_marker_with_tag(st_dir, conv), ([], True, ""))
         # It is kept while what was read of it lost track of none.
         state.unlink_held_marker(st_dir, conv, seen=([hashes[0]], False))
         self.assertTrue(marker.is_file())
@@ -22004,6 +22046,15 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(state.read_held_marker(st_dir, conv), ([hashes[0]], True))
     marker.write_text(json.dumps({"version": 1, "t": [hashes[0]], "x": False}), encoding="utf-8")
     self.assertEqual(state.read_held_marker(st_dir, conv), ([hashes[0]], False))
+    # A tag that is not 32 lowercase hex digits counts as none.
+    for bad_tag in (7, True, None, "", "A" * 32, "0" * 31, "0" * 33, "g" * 32, ["0" * 32]):
+      with self.subTest(tag=bad_tag):
+        marker.write_text(
+            json.dumps({"version": 1, "t": [hashes[0]], "n": bad_tag}), encoding="utf-8"
+        )
+        self.assertEqual(
+            state.read_held_marker_with_tag(st_dir, conv), ([hashes[0]], False, "")
+        )
     marker.unlink()
     target = base / "elsewhere.json"
     kept = json.dumps({"version": 1, "t": [hashes[0]]})
@@ -22016,6 +22067,7 @@ class TestParityAndTranscript(unittest.TestCase):
         raise
     else:
       self.assertIsNone(state.read_held_marker(st_dir, conv))
+      self.assertIsNone(state.read_held_marker_with_tag(st_dir, conv))
       state.unlink_held_marker(st_dir, conv)
       self.assertTrue(marker.is_symlink())
       # Marking replaces the link itself, not what it points at.
@@ -23437,10 +23489,15 @@ class TestParityAndTranscript(unittest.TestCase):
     is forgotten, unless its policy could not be read. One whose owner cannot
     be found counts with nothing it would fail closed to, so none is kept
     once the owner is found again; a global config that cannot be read still
-    counts as metadata_only. The last workspace the conversation ran in is
-    searched for only
-    when nothing else keeps it: not when it is a listed child, the owner, or
-    kept as a path.
+    counts as metadata_only. A child reached through a link, or by a path with
+    a ``~`` that cannot be expanded, cannot be checked, so it counts as
+    dry-run metadata_only: one listed with its path, or the last workspace a
+    state saved before children were listed ran in. The owner reached so, or a
+    last workspace a list stands for, counts as metadata_only only. The last
+    workspace the conversation ran in is searched for only by a state saved
+    before children were listed, and only when nothing else keeps it: not
+    when it is a listed child, the owner, or kept as a path. Once children are
+    listed, one the list no longer holds was forgotten.
     """
     base = Path(os.path.realpath(self.root)) / "sweep_children"
     owner = base / "owner"
@@ -23496,16 +23553,57 @@ class TestParityAndTranscript(unittest.TestCase):
             {"workspace_root": "", "effective_workspace_root_hash": owner_hash},
             (meta, False),
         ),
+        (
+            "last_is_a_forgotten_child",
+            {"effective_workspace_root_hash": gone_hash},
+            ("full", False),
+        ),
+        (
+            "legacy_last_is_a_gone_child",
+            {"effective_workspace_root_hash": gone_hash},
+            (meta, dry),
+        ),
+        (
+            "legacy_last_is_the_owner",
+            {"effective_workspace_root_hash": owner_hash},
+            ("full", False),
+        ),
+        (
+            "legacy_last_kept_with_a_tilde",
+            {
+                "effective_workspace_root": "~bqaa-no-such-user/child",
+                "effective_workspace_root_hash": child_hash,
+            },
+            (meta, dry),
+        ),
     ]
     if link is not None:
-      cases.append((
-          "last_kept_as_a_link",
-          {
-              "effective_workspace_root": str(link),
-              "effective_workspace_root_hash": state.path_hash(str(link)),
-          },
-          (meta, False),
-      ))
+      link_hash = state.path_hash(str(link))
+      last_as_link = {
+          "effective_workspace_root": str(link),
+          "effective_workspace_root_hash": link_hash,
+      }
+      linked_dir = base / "linked"
+      os.symlink(owner, linked_dir, target_is_directory=True)
+      via_link = str(linked_dir / "child")
+      cases += [
+          (
+              "owner_kept_as_a_link",
+              {
+                  "workspace_root": str(linked_dir),
+                  "workspace_root_hash": state.path_hash(str(linked_dir)),
+              },
+              (meta, False),
+          ),
+          ("last_kept_as_a_link", last_as_link, (meta, False)),
+          ("legacy_last_kept_as_a_link", last_as_link, (meta, dry)),
+          ("listed_as_a_link", listed(link_hash, r=str(link)), (meta, dry)),
+          (
+              "listed_through_a_linked_directory",
+              listed(state.path_hash(via_link), r=via_link, c=[child_hash]),
+              (meta, dry),
+          ),
+      ]
     for case, fields, want in cases:
       with self.subTest(case=case):
         gpath.write_text(
@@ -23519,6 +23617,9 @@ class TestParityAndTranscript(unittest.TestCase):
             "privacy_mode": "full",
             **fields,
         }
+        if case.startswith("legacy_"):
+          # As a state saved before children were listed keeps it.
+          raw.pop("child_workspace_roots")
         self.assertEqual(state._resolve_state_current_policy(raw, env=env), want)
 
   def test_a_held_transcript_stays_skipped_once_read_from_its_start(self) -> None:
@@ -23681,6 +23782,530 @@ class TestParityAndTranscript(unittest.TestCase):
       os.close(fd)
     state.unlink_held_marker(st_dir, conv, env=env, seen=(hashes, False))
     self.assertEqual(os.listdir(st_dir), [])
+
+  def test_a_held_marker_written_again_after_a_turn_start_skips_again(self) -> None:
+    """A held marker written again after a turn start skips again at the next.
+
+    A turn start that skips what a held turn left keeps the marker when it was
+    written again before it could be removed: marked again for the same
+    transcript or for another, or garbled. The held turn may have written
+    more steps after the skip, so none is read from where the cursor was
+    left: the events left of the turn send nothing, and the next turn start
+    skips what each transcript holds by then before it removes the marker. A
+    marker that lost track of a transcript keeps the conversation dry-run
+    metadata_only for good.
+    """
+    for case, later_want in (
+        ("same", (False, "full")),
+        ("other", (False, "full")),
+        ("lost", (True, "metadata_only")),
+    ):
+      with self.subTest(case=case):
+        tag = f"held_written_again_{case}"
+        env = self._hook_env(tag)
+        turn = _ChildTurn(self.root, env, tag)
+        child = turn.child("child", '{"enabled": false}')
+        turn.start(child)
+        turn.reply(child)
+        self.assertEqual(turn.take_calls(), [])
+        st_dir = Path(env["BQAA_STATE_DIR"])
+        marker = st_dir / f"held-{state._conv_digest(turn.conv_id)}.json"
+        self.assertTrue(marker.is_file())
+        other = turn.transcript.with_name("other.jsonl")
+        real_unlink = state.unlink_held_marker
+
+        def written_again(*args: object, **kwargs: object) -> None:
+          # The held turn writes one more step, then the marker is written.
+          turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} late")
+          if case == "lost":
+            marker.write_text("{", encoding="utf-8")
+          else:
+            again = turn.transcript if case == "same" else other
+            state.mark_transcript_held(st_dir, turn.conv_id, str(again), env=env)
+          real_unlink(*args, **kwargs)
+
+        with mock.patch.object(state, "unlink_held_marker", side_effect=written_again):
+          turn.start(turn.owner)
+        self.assertTrue(marker.is_file())
+        self.assertNotIn(_CHILD_SECRET, json.dumps(turn.take_calls()))
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", "second reply")
+        turn.fire("PostInvocation", turn.owner, invocationNum=0, modelOutput="second reply")
+        turn.stop(turn.owner)
+        self.assertEqual(turn.take_calls(), [])
+        self.assertTrue(marker.is_file())
+        later = turn.owner_turn("later reply")
+        self.assertFalse(marker.exists())
+        self._assert_turn_sent(later, later_want)
+        self.assertNotIn(_CHILD_SECRET, json.dumps(later))
+        self.assertNotIn("second reply", json.dumps(later))
+        replies = [
+            row
+            for _event, _dry, _mode, rows in later
+            for row in rows
+            if row.get("event_type") == "LLM_RESPONSE"
+        ]
+        self.assertEqual(len(replies), 1)
+
+  def test_a_transcript_a_held_marker_lists_is_not_read_from_where_it_was_left(
+      self,
+  ) -> None:
+    """A transcript the held marker lists is not read from where it was left.
+
+    A conversation keeps where it left each transcript it moved away from. A
+    held turn may have written to one since, so the turn start that skips
+    what a held turn left forgets where each transcript the marker lists was
+    left: read again, it is read from its start, which skips it to its end.
+    """
+    tag = "held_left_transcript"
+    env = self._hook_env(tag)
+    turn = _ChildTurn(self.root, env, tag)
+    self._assert_turn_sent(turn.owner_turn("first reply"), (False, "full"))
+    moved = turn.transcript.with_name("moved.jsonl")
+    tx_hash = state.path_hash(str(turn.transcript))
+
+    def moved_turn(
+        request: str, reply: str
+    ) -> list[tuple[str, bool, str, list[dict[str, object]]]]:
+      turn.write_step(moved, "USER_INPUT", request)
+      turn.fire(
+          "PreInvocation",
+          turn.owner,
+          transcriptPath=str(moved),
+          invocationNum=0,
+          lastUserInput=request,
+      )
+      turn.write_step(moved, "PLANNER_RESPONSE", reply)
+      turn.stop(turn.owner, transcriptPath=str(moved))
+      return turn.take_calls()
+
+    self._assert_turn_sent(moved_turn("moved request", "moved reply"), (False, "full"))
+    self.assertIn(tx_hash, turn.state_doc().get("prior_transcript_offsets") or {})
+    # A held turn writes to the transcript left, as one a hook that found no
+    # state for the conversation held.
+    turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} held")
+    state.mark_transcript_held(
+        env["BQAA_STATE_DIR"], turn.conv_id, str(turn.transcript), env=env
+    )
+    self._assert_turn_sent(moved_turn("next request", "next reply"), (False, "full"))
+    self.assertNotIn(tx_hash, turn.state_doc().get("prior_transcript_offsets") or {})
+    turn.fire("SessionStart", turn.owner)
+    self.assertNotIn(_CHILD_SECRET, json.dumps(turn.take_calls()))
+    later = turn.owner_turn("later reply")
+    self._assert_turn_sent(later, (False, "full"))
+    self.assertNotIn(_CHILD_SECRET, json.dumps(later))
+
+  def test_a_turn_start_in_another_transcript_keeps_where_the_last_was_left(
+      self,
+  ) -> None:
+    """A held turn start elsewhere keeps where the last transcript was left.
+
+    The turn start that skips what a held turn left, in a transcript other
+    than the one read last, moves the conversation there; where it left the
+    one read last is kept, as when it moves to another transcript otherwise,
+    so that one is read again from there.
+    """
+    tag = "held_start_elsewhere"
+    env = self._hook_env(tag)
+    turn = _ChildTurn(self.root, env, tag)
+    self._assert_turn_sent(turn.owner_turn("first reply"), (False, "full"))
+    tx_hash = state.path_hash(str(turn.transcript))
+    moved = turn.transcript.with_name("moved.jsonl")
+    held = turn.transcript.with_name("held.jsonl")
+    # A hook that found no state for the conversation held a turn in another
+    # transcript.
+    turn.write_step(held, "PLANNER_RESPONSE", f"{_CHILD_SECRET} held")
+    state.mark_transcript_held(env["BQAA_STATE_DIR"], turn.conv_id, str(held), env=env)
+    turn.write_step(moved, "USER_INPUT", "moved request")
+    turn.fire(
+        "PreInvocation",
+        turn.owner,
+        transcriptPath=str(moved),
+        invocationNum=0,
+        lastUserInput="moved request",
+    )
+    self.assertIn(tx_hash, turn.state_doc().get("prior_transcript_offsets") or {})
+    turn.write_step(moved, "PLANNER_RESPONSE", "moved reply")
+    turn.stop(turn.owner, transcriptPath=str(moved))
+    self._assert_turn_sent(turn.take_calls(), (False, "full"))
+    back = turn.owner_turn("back reply")
+    self._assert_turn_sent(back, (False, "full"))
+    self.assertNotIn("first reply", json.dumps(back))
+    self.assertNotIn(_CHILD_SECRET, json.dumps(back))
+
+  @unittest.skipIf(state.fcntl is None, "files cannot be locked here")
+  def test_an_empty_transcript_at_a_turn_start_keeps_its_turn(self) -> None:
+    """A turn that starts in an empty transcript sends, though the marker stays.
+
+    A turn start that skips what a held turn left, in a transcript still
+    empty then, keeps the steps its turn writes there to send. When the held
+    marker cannot be removed then, as when its lock cannot be taken in time,
+    the events of that turn still send, as the marker was not written since,
+    also once the conversation is swept meanwhile; the next turn start
+    removes it, and sends only its own turn.
+    """
+    for case in ("owner_transcript", "same_transcript", "swept_meanwhile"):
+      with self.subTest(case=case):
+        tag = f"held_empty_start_{case}"
+        env = self._hook_env(tag)
+        turn = _ChildTurn(self.root, env, tag)
+        child = turn.child("child", '{"enabled": false}')
+        if case == "owner_transcript":
+          held_tx = turn.transcript.with_name("held.jsonl")
+          turn.write_step(held_tx, "USER_INPUT", "held request")
+          turn.fire(
+              "PreInvocation",
+              child,
+              transcriptPath=str(held_tx),
+              invocationNum=0,
+              lastUserInput="held request",
+          )
+          turn.write_step(held_tx, "PLANNER_RESPONSE", f"{_CHILD_SECRET} body")
+          turn.stop(child, transcriptPath=str(held_tx))
+        else:
+          # The held turn starts before its request reaches the transcript.
+          turn.fire("PreInvocation", child, invocationNum=0, lastUserInput="held request")
+        self.assertEqual(turn.take_calls(), [])
+        st_dir = Path(env["BQAA_STATE_DIR"])
+        marker = st_dir / f"held-{state._conv_digest(turn.conv_id)}.json"
+        self.assertTrue(marker.is_file())
+        fd = os.open(st_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+          state.fcntl.flock(fd, state.fcntl.LOCK_EX)
+          with mock.patch.object(state, "DEFAULT_LOCK_TIMEOUT_S", 0.02):
+            turn.fire(
+                "PreInvocation", turn.owner, invocationNum=0, lastUserInput="second request"
+            )
+        finally:
+          os.close(fd)
+        self.assertTrue(marker.is_file())
+        if case == "swept_meanwhile":
+          self._sweep_conversation(turn)
+          self.assertTrue(marker.is_file())
+        turn.write_step(turn.transcript, "USER_INPUT", "second request")
+        # Only the transcript carries this step, so it is sent only if read there.
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", "second thought")
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", "second reply")
+        turn.fire("PostInvocation", turn.owner, invocationNum=0, modelOutput="second reply")
+        turn.stop(turn.owner)
+        second = turn.take_calls()
+        self._assert_turn_sent(second, (False, "full"))
+        self.assertIn("second thought", json.dumps(second))
+        self.assertIn("second reply", json.dumps(second))
+        self.assertNotIn(_CHILD_SECRET, json.dumps(second))
+        third = turn.owner_turn("third reply")
+        self.assertFalse(marker.exists())
+        self._assert_turn_sent(third, (False, "full"))
+        self.assertIn("third reply", json.dumps(third))
+        self.assertNotIn("second reply", json.dumps(third))
+        self.assertNotIn(_CHILD_SECRET, json.dumps(third))
+
+  def test_a_turn_start_that_cannot_spool_keeps_the_held_marker(self) -> None:
+    """A turn start whose rows cannot be spooled keeps the held marker.
+
+    Its skip of what the held turn left is then not kept, so the marker stays
+    for the next turn start, which skips that again before it removes it.
+    """
+    import spool as spool_mod  # noqa: PLC0415
+
+    tag = "held_spool_fails"
+    env = self._hook_env(tag)
+    turn = _ChildTurn(self.root, env, tag)
+    child = turn.child("child", '{"enabled": false}')
+    turn.start(child)
+    turn.reply(child)
+    self.assertEqual(turn.take_calls(), [])
+    marker = Path(env["BQAA_STATE_DIR"]) / f"held-{state._conv_digest(turn.conv_id)}.json"
+    self.assertTrue(marker.is_file())
+    turn.write_step(turn.transcript, "USER_INPUT", "second request")
+    with mock.patch.object(
+        spool_mod, "enqueue_rows", side_effect=OSError("simulated disk full")
+    ):
+      hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {
+              "conversationId": turn.conv_id,
+              "workspacePaths": [str(turn.owner)],
+              "transcriptPath": str(turn.transcript),
+              "invocationNum": 0,
+              "lastUserInput": "second request",
+          },
+          env=env,
+          drainer_fn=lambda _c: False,
+      )
+    self.assertTrue(marker.is_file())
+    later = turn.owner_turn("later reply")
+    self.assertFalse(marker.exists())
+    self._assert_turn_sent(later, (False, "full"))
+    self.assertNotIn(_CHILD_SECRET, json.dumps(later))
+
+  def test_a_child_replaced_by_a_link_keeps_its_steps_dry_run(self) -> None:
+    """Steps run in a child whose path is now a link go out dry-run.
+
+    A child kept by its path, whose path is now a link, cannot be checked, so
+    the steps it may have left unread go out dry-run metadata_only: when the
+    sweep finds it so, even once the link is gone again, and in a
+    conversation saved before children were listed, which keeps the child
+    only as the last workspace it ran in.
+    """
+    rule = {"enabled": True, "gcp_project": "gcp-demo", "dataset": "agent_analytics"}
+    for case in ("swept", "legacy_live"):
+      with self.subTest(case=case):
+        tag = f"child_link_{case}"
+        env = self._hook_env(tag)
+        turn = _ChildTurn(Path(os.path.realpath(self.root)), env, tag)
+        if case == "swept":
+          gpath = config.default_global_config_path(env)
+          gpath.parent.mkdir(parents=True)
+          gpath.write_text(
+              json.dumps({"defaults": rule, "projects": {str(turn.owner): {}}}),
+              encoding="utf-8",
+          )
+        child = turn.child("child", "{}")
+        elsewhere = turn.owner.parent / "elsewhere"
+        elsewhere.mkdir()
+        turn.fire("SessionStart", turn.owner)
+        turn.start(child)
+        turn.reply(child)
+        turn.stop(child)
+        self._assert_turn_sent(turn.take_calls(), (False, "full"))
+        if case == "legacy_live":
+          # As a conversation saved before child workspaces were listed keeps it.
+          st_file = Path(env["BQAA_STATE_DIR"]) / f"{state._state_prefix(turn.conv_id)}.json"
+          doc = json.loads(st_file.read_text(encoding="utf-8"))
+          doc.pop("child_workspace_roots", None)
+          st_file.write_text(json.dumps(doc), encoding="utf-8")
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} late")
+        shutil.rmtree(child)
+        try:
+          os.symlink(elsewhere, child, target_is_directory=True)
+        except (OSError, NotImplementedError):
+          # Only Windows may lack symlink support; elsewhere a failure is a bug.
+          if os.name != "nt":
+            raise
+          self.skipTest("symlinks are not supported here")
+        if case == "swept":
+          replay = json.loads(self._sweep_conversation(turn).read_text(encoding="utf-8"))
+          self.assertEqual((replay.get("dry_run"), replay.get("held_steps")), (True, True))
+          child.unlink()
+          turn.fire("SessionStart", turn.owner)
+        else:
+          turn.stop(turn.owner)
+        self._assert_turn_sent(turn.take_calls(), (True, "metadata_only"))
+
+  def test_the_sweep_does_not_bring_back_a_forgotten_child(self) -> None:
+    """A sweep does not bring back a child the conversation forgot.
+
+    Once children are listed, one the list no longer holds was forgotten: one
+    removed, once an event in its owner finds it gone, or one that could not
+    be checked, once its dry-run is lifted. The last workspace the
+    conversation ran in may still name it, but only for a state saved before
+    children were listed does the sweep search for that, so the conversation
+    resumes as it was, whether or not the global config lists its owner.
+    """
+    rule = {"enabled": True, "gcp_project": "gcp-demo", "dataset": "agent_analytics"}
+    limits = {"privacy_mode": "metadata_only"}
+    meta = "metadata_only"
+    for case in ("owner_in_projects", "owner_not_in_projects", "lifted_after_lost"):
+      with self.subTest(case=case):
+        tag = f"sweep_forgotten_{case}"
+        env = self._hook_env(tag)
+        gpath = config.default_global_config_path(env)
+        gpath.parent.mkdir(parents=True)
+        turn = _ChildTurn(Path(os.path.realpath(self.root)), env, tag)
+        turn.set_policy(turn.owner, json.dumps(limits))
+        projects = {} if case == "owner_not_in_projects" else {str(turn.owner): limits}
+        gpath.write_text(
+            json.dumps({"defaults": rule, "projects": projects}), encoding="utf-8"
+        )
+        child = turn.child("child", "{}")
+        turn.fire("SessionStart", turn.owner)
+        turn.start(child)
+        turn.reply(child)
+        turn.stop(child)
+        self._assert_turn_sent(turn.take_calls(), (False, meta))
+        if case == "lifted_after_lost":
+          elsewhere = turn.owner.parent / "elsewhere"
+          elsewhere.mkdir()
+          shutil.rmtree(child)
+          try:
+            os.symlink(elsewhere, child, target_is_directory=True)
+          except (OSError, NotImplementedError):
+            # Only Windows may lack symlink support; elsewhere a failure is a bug.
+            if os.name != "nt":
+              raise
+            self.skipTest("symlinks are not supported here")
+          self._assert_turn_sent(turn.owner_turn("lost reply"), (True, meta))
+          turn.fire("SessionStart", turn.owner)
+          turn.take_calls()
+        else:
+          shutil.rmtree(child)
+        self._assert_turn_sent(turn.owner_turn("owner reply"), (False, meta))
+        doc = turn.state_doc()
+        self.assertEqual(doc.get("child_workspace_roots"), [])
+        self.assertEqual(doc.get("effective_workspace_root_hash"), state.path_hash(str(child)))
+        replay = json.loads(self._sweep_conversation(turn).read_text(encoding="utf-8"))
+        self.assertIsNot(replay.get("dry_run"), True)
+        self.assertNotIn("held_steps", replay)
+        self.assertEqual(replay.get("child_workspace_roots"), [])
+        turn.fire("SessionStart", turn.owner)
+        self._assert_turn_sent(turn.owner_turn("resumed reply"), (False, meta))
+
+  def test_held_steps_wait_for_every_transcript_left_unread(self) -> None:
+    """Steps held dry-run wait for each transcript they may be left unread in.
+
+    A child that can no longer be checked, a blocked event, or a sweep that
+    finds a child turned dry-run keeps the steps left unread dry-run until
+    each transcript they may be in is read to its end: the one the event
+    names, the one read last, and each the conversation left before reading
+    it to its end. Moving to another transcript and reading that one to its
+    end does not lift it.
+    """
+    rule = {"enabled": True, "gcp_project": "gcp-demo", "dataset": "agent_analytics"}
+    limits = {"privacy_mode": "metadata_only"}
+    for case in (
+        "lost_on_rotation",
+        "lost_after_rotation",
+        "blocked_on_rotation",
+        "swept_after_rotation",
+    ):
+      with self.subTest(case=case):
+        tag = f"held_unread_{case}"
+        env = self._hook_env(tag)
+        turn = _ChildTurn(Path(os.path.realpath(self.root)), env, tag)
+        turn.set_policy(turn.owner, json.dumps(limits))
+        if case == "swept_after_rotation":
+          gpath = config.default_global_config_path(env)
+          gpath.parent.mkdir(parents=True)
+          gpath.write_text(
+              json.dumps({"defaults": rule, "projects": {str(turn.owner): limits}}),
+              encoding="utf-8",
+          )
+        child = turn.child(
+            "child", '{"dry_run": true}' if case == "blocked_on_rotation" else "{}"
+        )
+        tx1 = turn.transcript.with_name("tx1.jsonl")
+        tx1.write_text("", encoding="utf-8")
+        elsewhere = turn.owner.parent / "elsewhere"
+        elsewhere.mkdir()
+
+        def link_child() -> None:
+          shutil.rmtree(child)
+          try:
+            os.symlink(elsewhere, child, target_is_directory=True)
+          except (OSError, NotImplementedError):
+            # Only Windows may lack symlink support; elsewhere a failure is a bug.
+            if os.name != "nt":
+              raise
+            self.skipTest("symlinks are not supported here")
+
+        turn.fire("SessionStart", turn.owner)
+        turn.start(child)
+        turn.reply(child)
+        turn.stop(child)
+        self.assertTrue(turn.take_calls())
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} late")
+        if case == "lost_on_rotation":
+          link_child()
+          turn.fire("SessionStart", turn.owner, transcriptPath=str(tx1))
+        elif case == "lost_after_rotation":
+          turn.fire("SessionStart", turn.owner, transcriptPath=str(tx1))
+          link_child()
+          turn.fire("SessionStart", turn.owner, transcriptPath=str(tx1))
+        elif case == "blocked_on_rotation":
+          turn.set_policy(child, '{"enabled": false}')
+          turn.fire(
+              "PreInvocation",
+              child,
+              transcriptPath=str(tx1),
+              invocationNum=0,
+              lastUserInput="blocked request",
+          )
+          turn.set_policy(child, "{}")
+          turn.fire("SessionStart", turn.owner, transcriptPath=str(tx1))
+        else:
+          turn.fire("SessionStart", turn.owner, transcriptPath=str(tx1))
+          turn.set_policy(child, '{"dry_run": true}')
+          self._sweep_conversation(turn)
+          child.rename(child.with_name("moved"))
+          turn.fire("SessionStart", turn.owner, transcriptPath=str(tx1))
+        turn.take_calls()
+        turn.fire("SessionStart", turn.owner)
+        self._assert_turn_sent(turn.take_calls(), (True, "metadata_only"))
+
+  @unittest.skipIf(state.fcntl is None, "files cannot be locked here")
+  def test_the_held_marker_lock_is_never_taken_through_a_link(self) -> None:
+    """The held marker lock is taken on the state directory, never a link to it."""
+    real = self.root / "held_lock_real"
+    real.mkdir()
+    link = self.root / "held_lock_link"
+    try:
+      os.symlink(real, link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+      # Only Windows may lack symlink support; elsewhere a failure is a bug.
+      if os.name != "nt":
+        raise
+      self.skipTest("symlinks are not supported here")
+    with state._held_marker_lock(real, 0.05) as held:
+      self.assertTrue(held)
+    with state._held_marker_lock(link, 0.05) as held:
+      self.assertFalse(held)
+    self.assertTrue(link.is_symlink())
+    self.assertEqual(list(real.iterdir()), [])
+
+  @unittest.skipIf(state.fcntl is None, "files cannot be locked here")
+  def test_the_sweep_removes_a_held_marker_only_under_its_lock(self) -> None:
+    """The sweep removes a held marker only under the lock it is written under.
+
+    One whose lock cannot be taken in time is kept for a later sweep, as is
+    one marked again, or given a state, before the lock is taken.
+    """
+    base = self.root / "held_sweep_lock"
+    st_dir = base / "state"
+    conv = "conv-held-sweep-lock"
+    digest = state._conv_digest(conv)
+    marker = st_dir / f"held-{digest}.json"
+    tx = str(base / "tx.jsonl")
+
+    def mark_aged() -> None:
+      state.mark_transcript_held(st_dir, conv, tx)
+      stamp = time.time() - 3600
+      os.utime(marker, (stamp, stamp))
+
+    def sweep() -> int:
+      return state.cleanup_stale_states(st_dir, ttl_s=60, replay_ttl_s=120)
+
+    mark_aged()
+    fd = os.open(st_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+      state.fcntl.flock(fd, state.fcntl.LOCK_EX)
+      with mock.patch.object(state, "DEFAULT_LOCK_TIMEOUT_S", 0.02):
+        self.assertEqual(sweep(), 0)
+    finally:
+      os.close(fd)
+    self.assertTrue(marker.is_file())
+    real_lock = state._held_marker_lock
+    for meanwhile in ("marked", f"conv-{digest}.json"):
+      with self.subTest(meanwhile=meanwhile):
+        mark_aged()
+
+        @contextlib.contextmanager
+        def changed_first(directory: Path, timeout_s: float) -> object:
+          if meanwhile == "marked":
+            # As a mark meanwhile leaves it.
+            os.utime(marker)
+          else:
+            (st_dir / meanwhile).write_text("{}", encoding="utf-8")
+          with real_lock(directory, timeout_s) as held:
+            yield held
+
+        with mock.patch.object(state, "_held_marker_lock", changed_first):
+          self.assertEqual(sweep(), 0)
+        self.assertTrue(marker.is_file())
+        if meanwhile != "marked":
+          (st_dir / meanwhile).unlink()
+    mark_aged()
+    self.assertEqual(sweep(), 1)
+    self.assertEqual(list(st_dir.iterdir()), [])
 
   def test_a_dry_run_the_sweep_sets_holds_until_the_steps_are_read(self) -> None:
     """A dry-run the sweep sets for a child holds until the steps left are read.

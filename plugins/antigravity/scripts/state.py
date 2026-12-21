@@ -627,6 +627,15 @@ _MAX_HELD_TRANSCRIPTS = 16
 _MAX_HELD_MARKER_BYTES = 4096
 
 
+def _is_held_marker_tag(value: Any) -> bool:
+  """Whether ``value`` is a tag a held marker is written with: 32 hex digits."""
+  return (
+      isinstance(value, str)
+      and len(value) == 32
+      and all(c in "0123456789abcdef" for c in value)
+  )
+
+
 def _sanitize_transcript_hashes(raw: Any) -> tuple[list[str], bool]:
   """The valid transcript path hashes ``raw`` holds, and whether one is lost.
 
@@ -660,7 +669,9 @@ def _put_held_transcripts(
   ``skip_transcript_hashes`` lists transcripts a held turn ran in before the
   conversation had state; each is read only from where it ends when first
   read. ``held_transcript_hashes_overflowed`` records that one was lost track
-  of, so the conversation stays restricted for good.
+  of, so the conversation stays restricted for good. ``held_marker_tag`` is
+  the tag of the held marker the last turn start skipped such a turn for
+  (see read_held_marker_with_tag).
   """
   held, held_over = _sanitize_transcript_hashes(
       source.get("held_transcript_hashes")
@@ -673,10 +684,12 @@ def _put_held_transcripts(
       or held_over
       or skip_over
   )
+  tag = source.get("held_marker_tag")
   for key, value in (
       ("held_transcript_hashes", held),
       ("held_transcript_hashes_overflowed", overflowed),
       ("skip_transcript_hashes", skip),
+      ("held_marker_tag", tag if _is_held_marker_tag(tag) else ""),
   ):
     if value:
       target[key] = value
@@ -2672,9 +2685,10 @@ def replay_checkpoint_exists(
 def _held_marker_lock(directory: Path, timeout_s: float) -> Iterator[bool]:
   """Keeps held markers in ``directory`` from changing meanwhile; best effort.
 
-  The lock is taken on the directory itself, so it leaves no file. Yields
-  whether it is held: not when it cannot be taken within ``timeout_s``.
-  Where files cannot be locked there is nothing to wait for.
+  The lock is taken on the directory itself, never through a link, so it
+  leaves no file. Yields whether it is held: not when it cannot be taken
+  within ``timeout_s``. Where files cannot be locked there is nothing to wait
+  for.
   """
   if fcntl is None:
     yield True
@@ -2686,6 +2700,7 @@ def _held_marker_lock(directory: Path, timeout_s: float) -> Iterator[bool]:
         directory,
         os.O_RDONLY
         | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0),
     )
     held = _acquire_flock_bounded(fd, timeout_s=timeout_s)
@@ -2706,8 +2721,8 @@ def _held_marker_lock(directory: Path, timeout_s: float) -> Iterator[bool]:
         pass
 
 
-def _held_marker_doc(path: Path | None) -> tuple[list[str], bool] | None:
-  """Reads the held marker at ``path`` (see read_held_marker)."""
+def _held_marker_doc(path: Path | None) -> tuple[list[str], bool, str] | None:
+  """Reads the held marker at ``path`` (see read_held_marker_with_tag)."""
   if path is None:
     return None
   try:
@@ -2716,14 +2731,14 @@ def _held_marker_doc(path: Path | None) -> tuple[list[str], bool] | None:
   except FileNotFoundError:
     return None
   except (OSError, ValueError):
-    return [], True
+    return [], True, ""
   try:
     doc = _read_json_nofollow(path, max_bytes=_MAX_HELD_MARKER_BYTES)
   except (OSError, ValueError):
     # It went away, or something else took its place, while it was read.
     return None
   if doc is None:
-    return [], True
+    return [], True, ""
   version = doc.get("version")
   raw = doc.get("t")
   if (
@@ -2732,9 +2747,14 @@ def _held_marker_doc(path: Path | None) -> tuple[list[str], bool] | None:
       or version != 1
       or not isinstance(raw, list)
   ):
-    return [], True
+    return [], True, ""
   hashes, over = _sanitize_transcript_hashes(raw)
-  return hashes, over or doc.get("x", False) is not False
+  tag = doc.get("n")
+  return (
+      hashes,
+      over or doc.get("x", False) is not False,
+      tag if _is_held_marker_tag(tag) else "",
+  )
 
 
 def mark_transcript_held(
@@ -2757,10 +2777,12 @@ def mark_transcript_held(
   it would be read from its start. The marker lists the hash of each
   transcript such an event names, the last _MAX_HELD_TRANSCRIPTS of them;
   past that it records that one was lost track of (see read_held_marker).
-  Rewriting it keeps it fresh for the sweep. It is rewritten under a
-  lock that unlink_held_marker takes too, so a transcript marked meanwhile
-  is not lost; one that cannot be taken within ``lock_timeout_s`` is not
-  waited for. Best effort: nothing is raised.
+  Rewriting it keeps it fresh for the sweep, and gives it a new random tag,
+  so what was read of it before tells whether it was written since (see
+  read_held_marker_with_tag). It is rewritten under a lock that
+  unlink_held_marker takes too, so a transcript marked meanwhile is not lost;
+  one that cannot be taken within ``lock_timeout_s`` is not waited for. Best
+  effort: nothing is raised.
   """
   try:
     directory = ensure_private_dir(state_dir, env=env)
@@ -2768,7 +2790,7 @@ def mark_transcript_held(
     path = directory / f"held-{digest}.json"
     with _held_marker_lock(directory, lock_timeout_s):
       seen = _held_marker_doc(path)
-      hashes, over = seen if seen is not None else ([], False)
+      hashes, over, _ = seen if seen is not None else ([], False, "")
       held = path_hash(transcript_path)
       if held:
         if held in hashes:
@@ -2780,6 +2802,7 @@ def mark_transcript_held(
       doc: dict[str, Any] = {"version": 1, "t": hashes}
       if over:
         doc["x"] = True
+      doc["n"] = os.urandom(16).hex()
       _write_json_atomic(path, doc)
   except (OSError, RuntimeError, ValueError):
     pass
@@ -2797,6 +2820,22 @@ def read_held_marker(
   file in its place. A marker that cannot be read or makes no sense lists no
   transcript and counts as having lost track of one. Creates nothing.
   """
+  seen = read_held_marker_with_tag(state_dir, conversation_id, env=env)
+  return None if seen is None else (seen[0], seen[1])
+
+
+def read_held_marker_with_tag(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[list[str], bool, str] | None:
+  """What read_held_marker returns, and the tag the marker was written with.
+
+  Each write gives the marker a new random tag, so two reads that return the
+  same tag read the same write. A marker with no such tag, as one that cannot
+  be read, returns an empty one.
+  """
   return _held_marker_doc(
       _existing_state_path(state_dir, "held", conversation_id, env=env)
   )
@@ -2807,16 +2846,20 @@ def unlink_held_marker(
     conversation_id: str,
     *,
     env: Mapping[str, str] | None = None,
-    seen: tuple[Sequence[str], bool] | None = None,
+    seen: (
+        tuple[Sequence[str], bool] | tuple[Sequence[str], bool, str] | None
+    ) = None,
     lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
 ) -> None:
   """Removes ``held-<digest>.json`` when it is a regular file; best effort.
 
-  With ``seen``, what read_held_marker returned earlier, it is removed only
-  while it lists nothing more than that, so a transcript marked held since
-  then is not forgotten. That is checked under the lock mark_transcript_held
-  rewrites it under; one that cannot be taken within ``lock_timeout_s``
-  leaves the marker.
+  With ``seen``, what read_held_marker or read_held_marker_with_tag returned
+  earlier, it is removed only while it was not written since, so a
+  transcript marked held since then is not forgotten: while it has the tag
+  that was read, when one was; else while it lists nothing more than was
+  read, and, when that was read with its tag, has none. That is checked
+  under the lock mark_transcript_held rewrites it under; one that cannot be
+  taken within ``lock_timeout_s`` leaves the marker.
   """
   path = _existing_state_path(state_dir, "held", conversation_id, env=env)
   if path is None:
@@ -2827,9 +2870,17 @@ def unlink_held_marker(
         return
       if seen is not None:
         now = _held_marker_doc(path)
-        if now is None or not set(now[0]) <= set(seen[0]):
+        if now is None:
           return
-        if now[1] and not seen[1]:
+        seen_tag = seen[2] if len(seen) > 2 else None
+        if seen_tag:
+          if now[2] != seen_tag:
+            return
+        elif (
+            (seen_tag is not None and now[2])
+            or not set(now[0]) <= set(seen[0])
+            or (now[1] and not seen[1])
+        ):
           return
       os.unlink(path)
   except (OSError, ValueError):
@@ -4648,11 +4699,26 @@ def _resolve_state_current_policy(
       if not checkable:
         blocked_child_unchecked = True
   stored_dry_run = bool(raw_state.get("dry_run") is True)
+  # A state saved before children were listed keeps only the last workspace
+  # the conversation ran in. Unless that is the owner, it is a child whose
+  # steps may not be sent yet, as is each child listed with its path; one of
+  # them reached through a link cannot be checked, so the conversation fails
+  # closed. The owner reached so, or a last workspace the list stands for,
+  # only counts as metadata_only.
+  legacy_list = "child_workspace_roots" not in raw_state
+  eff_is_child = bool(
+      legacy_list
+      and isinstance(child_root, str)
+      and child_root.strip()
+      and child_root.strip()
+      != (owner_root.strip() if isinstance(owner_root, str) else "")
+      and not (_is_hex_hash(raw_eff_hash) and raw_eff_hash == raw_owner_hash)
+  )
   covered_hashes: set[str] = set()
-  for raw_r, saved_h in (
-      (owner_root, raw_owner_hash),
-      (child_root, raw_eff_hash),
-      *((e["r"], e["h"]) for e in child_entries if e["r"]),
+  for raw_r, saved_h, is_child in (
+      (owner_root, raw_owner_hash, False),
+      (child_root, raw_eff_hash, eff_is_child),
+      *((e["r"], e["h"], True) for e in child_entries if e["r"]),
   ):
     if isinstance(raw_r, str) and raw_r.strip():
       cleaned = raw_r.strip()
@@ -4663,15 +4729,18 @@ def _resolve_state_current_policy(
       )
       if _has_unexpanded_tilde(exp_cleaned):
         has_symlink_root = True
+        blocked_child_unchecked = blocked_child_unchecked or is_child
         continue
       abs_cleaned = os.path.normpath(os.path.abspath(exp_cleaned))
       real_cleaned = os.path.normpath(os.path.realpath(abs_cleaned))
       if os.path.islink(abs_cleaned) or os.path.islink(real_cleaned):
         has_symlink_root = True
+        blocked_child_unchecked = blocked_child_unchecked or is_child
       elif real_cleaned != abs_cleaned:
         saved_h_str = saved_h.strip() if isinstance(saved_h, str) else ""
         if saved_h_str and path_hash(real_cleaned) != saved_h_str:
           has_symlink_root = True
+          blocked_child_unchecked = blocked_child_unchecked or is_child
         else:
           covered_hashes.add(path_hash(abs_cleaned))
           if real_cleaned not in roots:
@@ -4753,13 +4822,16 @@ def _resolve_state_current_policy(
   # A child kept only by the hashes of its path, as under metadata_only, is
   # found again below the owner, itself found as a workspace found above or
   # its own directory, so its policy is checked. A child kept only as the last
-  # one the conversation ran in is searched for below the owner. Steps run in
-  # one that cannot be found may still wait to be sent, so the conversation
-  # fails closed; one known to be gone is forgotten, unless its policy could
-  # not be read when last checked. While the owner cannot be found, as when
-  # the global config cannot be read, nothing about a child is told, so none
-  # of what it fails closed to is kept: the child stays listed, and a later
-  # event checks it (see handle_hook).
+  # one the conversation ran in, by a state saved before children were
+  # listed, is searched for below the owner; once they are listed, the list
+  # holds each child that may still matter, and one it no longer lists was
+  # forgotten. Steps run in one that cannot be found may still wait to be
+  # sent, so the conversation fails closed; one known to be gone is
+  # forgotten, unless its policy could not be read when last checked. While
+  # the owner cannot be found, as when the global config cannot be read,
+  # nothing about a child is told, so none of what it fails closed to is
+  # kept: the child stays listed, and a later event checks it (see
+  # handle_hook).
   found_hashes = covered_hashes | {path_hash(r) for r in roots}
   owner_hash = (
       str(raw_owner_hash)
@@ -4788,7 +4860,8 @@ def _resolve_state_current_policy(
       live_dry_run = True
   eff_hash = str(raw_eff_hash) if _is_hex_hash(raw_eff_hash) else ""
   if (
-      eff_hash
+      legacy_list
+      and eff_hash
       and eff_hash != owner_hash
       and eff_hash not in found_hashes
       and eff_hash not in {e["h"] for e in child_entries}
@@ -5354,16 +5427,18 @@ def _build_replay_checkpoint(
     ckpt["dry_run"] = True
     if raw_state.get("dry_run") is not True:
       # A dry_run set here holds, as one a blocked event sets does, until the
-      # steps left in the transcript read last are read: an idle SessionStart
-      # must not lift it before then.
+      # steps left unread are read: those in the transcript read last, and in
+      # each the conversation left before it was read to its end. An idle
+      # SessionStart must not lift it before then.
       held_steps = True
-      if tpath_hash:
-        held = list(held_keys.get("held_transcript_hashes") or [])
-        if tpath_hash not in held:
-          held.append(tpath_hash)
-        if len(held) > _MAX_HELD_TRANSCRIPTS:
-          del held[: len(held) - _MAX_HELD_TRANSCRIPTS]
-          held_keys["held_transcript_hashes_overflowed"] = True
+      held = list(held_keys.get("held_transcript_hashes") or [])
+      for unread in (*prior_tx_offsets, tpath_hash):
+        if unread and unread not in held:
+          held.append(unread)
+      if len(held) > _MAX_HELD_TRANSCRIPTS:
+        del held[: len(held) - _MAX_HELD_TRANSCRIPTS]
+        held_keys["held_transcript_hashes_overflowed"] = True
+      if held:
         held_keys["held_transcript_hashes"] = held
   if held_steps:
     ckpt["held_steps"] = True
@@ -5651,24 +5726,42 @@ def cleanup_stale_states(
         continue
 
     # A held marker (see mark_transcript_held) of a conversation that has had
-    # no state for as long as a replay checkpoint is kept is not needed.
-    for digest, hpath, hst in held_files:
-      if hst.st_mtime >= replay_cutoff or any(
-          os.path.lexists(directory / name)
-          for name in (
-              f"conv-{digest}.json",
-              f"conv-{digest}.lock",
-              f"replay-{digest}.json",
-          )
-      ):
-        continue
+    # no state for as long as a replay checkpoint is kept is not needed. It is
+    # removed under the lock it is rewritten under, and only while that still
+    # holds then, so one marked again meanwhile is kept.
+    def _held_marker_unneeded(digest: str, hpath: Path) -> bool:
       try:
         cur_st = os.lstat(hpath)
-        if stat.S_ISREG(cur_st.st_mode) and cur_st.st_mtime < replay_cutoff:
-          os.unlink(hpath)
-          removed += 1
       except OSError:
-        continue
+        return False
+      return (
+          stat.S_ISREG(cur_st.st_mode)
+          and cur_st.st_mtime < replay_cutoff
+          and not any(
+              os.path.lexists(directory / name)
+              for name in (
+                  f"conv-{digest}.json",
+                  f"conv-{digest}.lock",
+                  f"replay-{digest}.json",
+              )
+          )
+      )
+
+    unneeded_held = [
+        (digest, hpath)
+        for digest, hpath, hst in held_files
+        if hst.st_mtime < replay_cutoff and _held_marker_unneeded(digest, hpath)
+    ]
+    if unneeded_held:
+      with _held_marker_lock(directory, DEFAULT_LOCK_TIMEOUT_S) as locked:
+        for digest, hpath in unneeded_held if locked else ():
+          if not _held_marker_unneeded(digest, hpath):
+            continue
+          try:
+            os.unlink(hpath)
+            removed += 1
+          except OSError:
+            continue
 
     for entry in os.listdir(directory):
       if (
