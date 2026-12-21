@@ -97,6 +97,12 @@ jobs:
     name: BigQuery SQL dry-run (Antigravity)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # Optional hardening: bind this job to a protected GitHub Environment
+    # (for example `environment: bqaa-sql-dry-run` with required reviewers and
+    # a `main`-only deployment branch policy) and scope BQAA_SQL_WIF_PROVIDER
+    # and BQAA_SQL_SERVICE_ACCOUNT to that environment. Keep the authoritative
+    # branch/repo restriction in the WIF provider `attribute_condition` or
+    # GitHub Environment policy rather than a branch-editable `if:` guard.
     permissions:
       contents: read
       id-token: write

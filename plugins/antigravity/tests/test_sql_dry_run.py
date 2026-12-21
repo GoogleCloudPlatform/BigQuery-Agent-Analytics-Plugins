@@ -423,7 +423,7 @@ class TestDiscoveryAndLexing(unittest.TestCase):
             self.assertTrue(dedup_stmt.sql.startswith("CREATE OR REPLACE VIEW"))
 
             # View templates MUST reject `{IDENT}` even inside string literals (OPTIONS/SELECT)
-            # to stay aligned with bigquery_rest.render_canonical_views.
+            # and SQL comments BEFORE comment stripping to match bigquery_rest.render_canonical_views.
             (sql_dir / "views" / "v_bad.sql").write_text(
                 "CREATE OR REPLACE VIEW `{PROJECT}.{DATASET}.v_bad`\n"
                 "OPTIONS(description='Uses {TYPO_VAR}')\n"
@@ -443,6 +443,67 @@ class TestDiscoveryAndLexing(unittest.TestCase):
                     bootstrap_ephemeral=False,
                 )
             self.assertIn("{TYPO_VAR}", str(ctx.exception))
+
+            # Unresolved `{IDENT}` inside a view SQL comment must also be rejected before
+            # split_sql_statements strips comments (matching bigquery_rest.render_canonical_views).
+            for comment_view in (
+                "CREATE OR REPLACE VIEW `{PROJECT}.{DATASET}.v_bad` AS\n"
+                "-- body comment mentioning {COMMENT_TYPO}\n"
+                "SELECT 1;\n",
+                "CREATE OR REPLACE VIEW `{PROJECT}.{DATASET}.v_bad` AS\n"
+                "/* block comment {COMMENT_TYPO} */\n"
+                "SELECT 1;\n",
+            ):
+                with self.subTest(comment_view=comment_view):
+                    (sql_dir / "views" / "v_bad.sql").write_text(comment_view, encoding="utf-8")
+                    with self.assertRaises(ValueError) as comment_ctx:
+                        sql_dry_run.load_and_render_plan(
+                            sql_dir,
+                            project="my-proj",
+                            raw_dataset="raw_ds",
+                            dataset="rep_ds",
+                            table="agent_events",
+                            start_ts="2026-11-20T00:00:00Z",
+                            end_ts="2026-12-18T00:00:00Z",
+                            trace_id="t1",
+                            bootstrap_ephemeral=False,
+                        )
+                    self.assertIn("{COMMENT_TYPO}", str(comment_ctx.exception))
+
+            # Non-view SQL files still allow `{IDENT}` inside SQL comments.
+            (sql_dir / "views" / "v_bad.sql").unlink()
+            (sql_dir / "sample_queries.sql").write_text(
+                "-- Non-view doc comment mentioning {DOC_EXAMPLE}\n"
+                "SELECT 1 FROM `{PROJECT}.{DATASET}.{TABLE}`;\n",
+                encoding="utf-8",
+            )
+            _, ok_plan = sql_dry_run.load_and_render_plan(
+                sql_dir,
+                project="my-proj",
+                raw_dataset="raw_ds",
+                dataset="rep_ds",
+                table="agent_events",
+                start_ts="2026-11-20T00:00:00Z",
+                end_ts="2026-12-18T00:00:00Z",
+                trace_id="t1",
+                bootstrap_ephemeral=False,
+            )
+            self.assertEqual(len(ok_plan), 9)
+
+    def test_strip_comments_backtick_stops_at_cr_and_lf(self) -> None:
+        # Unterminated backticks must stop at LF and CR across all three lexers so
+        # subsequent comments and string literals on the next line are still stripped.
+        for eol in ("\n", "\r", "\r\n"):
+            with self.subTest(eol=eol):
+                sql = (
+                    f"SELECT `unterminated_bt{eol}"
+                    f"-- comment with {{IGNORED_COMMENT}}{eol}"
+                    f"SELECT '{{IGNORED_STR}}' FROM `proj.ds.{{REAL_TYPO}}`"
+                )
+                stripped = sql_dry_run._strip_comments_and_quotes_keep_backticks(sql)
+                self.assertNotIn("{IGNORED_COMMENT}", stripped)
+                self.assertNotIn("{IGNORED_STR}", stripped)
+                self.assertIn("`proj.ds.{REAL_TYPO}`", stripped)
 
     def test_render_statement_split_datasets_and_backtick_placeholder_guard(self) -> None:
         raw_stmt = sql_dry_run.render_sql_statement(
@@ -746,7 +807,7 @@ class TestCompactErrorAndSummary(unittest.TestCase):
         for line in md.splitlines():
             self.assertNotIn("\r", line)
         self.assertEqual(sql_dry_run._md_inline_code("   \n\r "), "(empty)")
-        self.assertEqual(sql_dry_run._md_inline_code("a|b", escape_pipes=True), "`a\\|b`")
+        self.assertEqual(sql_dry_run._md_inline_code("a|b"), "`a|b`")
 
 
 class TestOfflineAndCli(unittest.TestCase):
@@ -788,6 +849,8 @@ class TestOfflineAndCli(unittest.TestCase):
             self.assertGreaterEqual(payload["statements_checked"], 23)
             self.assertEqual(payload["statements_failed"], 0)
             self.assertEqual(payload["statements_total"], payload["statements_checked"])
+            self.assertIsNone(payload["total_bytes_processed"])
+            self.assertEqual(payload["bytes_processed_unknown_count"], 0)
 
             summary = summary_path.read_text(encoding="utf-8")
             self.assertIn("Antigravity SQL Dry-Run Validation — PASS", summary)
@@ -847,6 +910,7 @@ class TestOfflineAndCli(unittest.TestCase):
     def test_cli_rejects_conflicting_or_invalid_arguments(self) -> None:
         bad_invocations = [
             ["--project", "demo-proj", "--offline", "--bootstrap-ephemeral"],
+            ["--project", "demo-proj", "--offline", "--queries-only"],
             ["--project", "demo-proj", "--queries-only", "--bootstrap-ephemeral"],
             ["--project", "demo-proj", "--split-datasets"],
             ["--project", "demo-proj", "--offline", "--timeout", "0"],
@@ -874,6 +938,28 @@ class TestOfflineAndCli(unittest.TestCase):
                 )
                 self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
                 self.assertNotIn("Traceback", proc.stderr)
+
+        # Direct run_validation() enforces the same mutually exclusive mode flags.
+        for mode_kwargs in (
+            {"offline": True, "bootstrap_ephemeral": True, "split_datasets": False, "queries_only": False},
+            {"offline": True, "bootstrap_ephemeral": False, "split_datasets": False, "queries_only": True},
+            {"offline": False, "bootstrap_ephemeral": True, "split_datasets": False, "queries_only": True},
+            {"offline": False, "bootstrap_ephemeral": False, "split_datasets": True, "queries_only": False},
+        ):
+            with self.subTest(mode_kwargs=mode_kwargs):
+                with self.assertRaises(ValueError):
+                    sql_dry_run.run_validation(
+                        sql_dir=_SQL_DIR,
+                        project="demo-proj",
+                        raw_dataset="raw_ds",
+                        dataset="rep_ds",
+                        table="agent_events",
+                        location="US",
+                        start_ts="2026-11-20T00:00:00Z",
+                        end_ts="2026-12-18T00:00:00Z",
+                        trace_id="t1",
+                        **mode_kwargs,
+                    )
 
 
 class TestLiveBqExecution(unittest.TestCase):
@@ -918,12 +1004,15 @@ class TestLiveBqExecution(unittest.TestCase):
         self.assertEqual(report["ephemeral_datasets_created"], [])
         self.assertEqual(len(calls), report["statements_total"])
         self.assertEqual(report["total_bytes_processed"], 1024 * len(calls))
+        self.assertEqual(report["bytes_processed_unknown_count"], 0)
 
         for cmd, sql_in in calls:
             self.assertEqual(cmd[0], "/fake/bq")
             self.assertIn("--project_id=my-gcp-project", cmd)
             self.assertIn("--location=US", cmd)
+            self.assertIn("--synchronous_mode=true", cmd)
             self.assertIn("query", cmd)
+            self.assertLess(cmd.index("--synchronous_mode=true"), cmd.index("query"))
             self.assertIn("--use_legacy_sql=false", cmd)
             self.assertIn("--nouse_cache", cmd)
             self.assertIn("--dry_run", cmd)
@@ -1195,6 +1284,144 @@ class TestLiveBqExecution(unittest.TestCase):
                 runner=viewer_only_bq_runner,
             )
 
+    def test_queries_only_allowlists_select_with_and_skips_unexpected_dml(self) -> None:
+        seen_sqls: list[str] = []
+
+        def fake_runner(
+            cmd: Sequence[str], *, input_text: str | None = None, timeout: float = 120.0
+        ) -> subprocess.CompletedProcess[str]:
+            seen_sqls.append(input_text or "")
+            return _completed(
+                cmd,
+                returncode=0,
+                stdout='{"statistics":{"totalBytesProcessed":"128","query":{"statementType":"SELECT"}}}',
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sql_dir = Path(tmp) / "sql"
+            _seed_minimal_canonical_sql(sql_dir)
+            (sql_dir / "z_extra_mixed.sql").write_text(
+                "INSERT INTO `{PROJECT}.{DATASET}.{TABLE}` (x) VALUES (1);\n"
+                "UPDATE `{PROJECT}.{DATASET}.{TABLE}` SET x = 2 WHERE TRUE;\n"
+                "DELETE FROM `{PROJECT}.{DATASET}.{TABLE}` WHERE TRUE;\n"
+                "DROP TABLE `{PROJECT}.{DATASET}.{TABLE}`;\n"
+                "(SELECT 1) UNION ALL (SELECT 2);\n"
+                "WITH cte AS (SELECT 1 AS n) SELECT n FROM cte;\n",
+                encoding="utf-8",
+            )
+            report = sql_dry_run.run_validation(
+                sql_dir=sql_dir,
+                project="my-gcp-project",
+                raw_dataset="raw_ds",
+                dataset="rep_ds",
+                table="agent_events",
+                location="US",
+                start_ts="2026-11-20T00:00:00Z",
+                end_ts="2026-12-18T00:00:00Z",
+                trace_id="t1",
+                offline=False,
+                bootstrap_ephemeral=False,
+                split_datasets=False,
+                queries_only=True,
+                bq_bin="/fake/bq",
+                runner=fake_runner,
+            )
+
+        self.assertTrue(report["ok"])
+        # 2 canonical queries + 2 allowlisted extra SELECT/WITH queries = 4 live dry-runs.
+        self.assertEqual(report["statements_checked"], 4)
+        self.assertEqual(report["statements_passed"], 4)
+        # 7 canonical DDL/view/pricing + 4 unexpected DML/DROP statements = 11 skipped.
+        self.assertEqual(report["statements_skipped"], 11)
+        self.assertEqual(len(seen_sqls), 4)
+        for sql in seen_sqls:
+            self.assertNotRegex(
+                sql,
+                r"^\s*(?:INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|MERGE)\b",
+            )
+        extra_dml_rows = [
+            r for r in report["results"]
+            if r["rel_path"] == "z_extra_mixed.sql" and r["skipped"]
+        ]
+        self.assertEqual(len(extra_dml_rows), 4)
+        self.assertTrue(
+            all("non-SELECT/WITH" in (r["skip_reason"] or "") for r in extra_dml_rows)
+        )
+        md = sql_dry_run.format_markdown_summary(report)
+        self.assertIn("non-SELECT/DDL/view/pricing skipped", md)
+
+    def test_unknown_bytes_processed_preserved_as_none_and_reported(self) -> None:
+        # 1. Partial missing totalBytesProcessed -> total_bytes_processed is None (never coerced to 0).
+        call_idx = [0]
+
+        def missing_one_bytes_runner(
+            cmd: Sequence[str], *, input_text: str | None = None, timeout: float = 120.0
+        ) -> subprocess.CompletedProcess[str]:
+            call_idx[0] += 1
+            if call_idx[0] == 2:
+                return _completed(cmd, returncode=0, stdout="{}")
+            return _completed(
+                cmd,
+                returncode=0,
+                stdout='{"statistics":{"totalBytesProcessed":"256"}}',
+            )
+
+        report = sql_dry_run.run_validation(
+            sql_dir=_SQL_DIR,
+            project="my-gcp-project",
+            raw_dataset="raw_ds",
+            dataset="rep_ds",
+            table="agent_events",
+            location="US",
+            start_ts="2026-11-20T00:00:00Z",
+            end_ts="2026-12-18T00:00:00Z",
+            trace_id="t1",
+            offline=False,
+            bootstrap_ephemeral=False,
+            split_datasets=False,
+            bq_bin="/fake/bq",
+            runner=missing_one_bytes_runner,
+        )
+        self.assertTrue(report["ok"])
+        self.assertIsNone(report["total_bytes_processed"])
+        self.assertEqual(report["bytes_processed_unknown_count"], 1)
+        md = sql_dry_run.format_markdown_summary(report)
+        self.assertIn("**Total bytes (dry-run):** unknown (`1` passed statement(s)", md)
+        self.assertIn("| unknown |", md)
+
+        # 2. Genuine zero-byte dry-runs preserve exact int 0 (distinct from None).
+        def zero_bytes_runner(
+            cmd: Sequence[str], *, input_text: str | None = None, timeout: float = 120.0
+        ) -> subprocess.CompletedProcess[str]:
+            return _completed(
+                cmd,
+                returncode=0,
+                stdout='{"statistics":{"totalBytesProcessed":"0"}}',
+            )
+
+        zero_report = sql_dry_run.run_validation(
+            sql_dir=_SQL_DIR,
+            project="my-gcp-project",
+            raw_dataset="raw_ds",
+            dataset="rep_ds",
+            table="agent_events",
+            location="US",
+            start_ts="2026-11-20T00:00:00Z",
+            end_ts="2026-12-18T00:00:00Z",
+            trace_id="t1",
+            offline=False,
+            bootstrap_ephemeral=False,
+            split_datasets=False,
+            bq_bin="/fake/bq",
+            runner=zero_bytes_runner,
+        )
+        self.assertTrue(zero_report["ok"])
+        self.assertEqual(zero_report["total_bytes_processed"], 0)
+        self.assertEqual(zero_report["bytes_processed_unknown_count"], 0)
+        zero_md = sql_dry_run.format_markdown_summary(zero_report)
+        self.assertIn("- **Total bytes (dry-run):** `0`", zero_md)
+        self.assertNotIn("| unknown |", zero_md)
+
     def test_main_unexpected_exception_emits_valid_json_and_exits_one(self) -> None:
         out_buf, err_buf = io.StringIO(), io.StringIO()
         with mock.patch.object(
@@ -1279,8 +1506,12 @@ class TestLiveBqExecution(unittest.TestCase):
         live_exec = [(c, sql_in) for c, sql_in, _ in calls if "query" in c and "--dry_run" not in c]
         self.assertEqual(len(live_exec), 10)
         for c in dry_cmds:
+            self.assertIn("--synchronous_mode=true", c)
+            self.assertLess(c.index("--synchronous_mode=true"), c.index("query"))
             self.assertFalse(any(a.startswith("--maximum_bytes_billed=") for a in c))
         for c, sql_in in live_exec:
+            self.assertIn("--synchronous_mode=true", c)
+            self.assertLess(c.index("--synchronous_mode=true"), c.index("query"))
             self.assertIn(
                 f"--maximum_bytes_billed={sql_dry_run._DEFAULT_BOOTSTRAP_MAX_BYTES_BILLED}",
                 c,
@@ -1349,6 +1580,8 @@ class TestLiveBqExecution(unittest.TestCase):
             runner=mk_fail_not_found_runner,
         )
         self.assertFalse(fail_report["ok"])
+        self.assertIsNone(fail_report["total_bytes_processed"])
+        self.assertEqual(fail_report["bytes_processed_unknown_count"], 0)
         self.assertIn("Failed to create ephemeral dataset", fail_report["bootstrap_error"])
         self.assertEqual(fail_report["ephemeral_datasets_created"], [])
         self.assertEqual(fail_report["ephemeral_datasets_deleted"], [])
