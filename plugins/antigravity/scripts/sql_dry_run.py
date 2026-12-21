@@ -27,7 +27,8 @@ Modes:
     checks all ``@param`` bindings.
   - ``--queries-only``: Reader-compatible live dry-run mode for existing
     datasets. Offline-validates all 9 SQL files, runs ``bq query --dry_run``
-    ONLY on analytical ``SELECT`` queries (requiring only
+    ONLY on analytical ``SELECT``/``WITH`` queries (cross-checking BigQuery's
+    returned ``statementType`` when present; requiring only
     ``roles/bigquery.jobUser`` + ``roles/bigquery.dataViewer`` on both
     ``raw_dataset`` and ``dataset``), and explicitly reports skipped
     DDL/view/pricing checks that require ``--bootstrap-ephemeral`` (or dataset
@@ -117,10 +118,16 @@ _FORBIDDEN_BOOTSTRAP_SQL_RE = re.compile(
     r"\bEXECUTE\s+IMMEDIATE\b",
     re.IGNORECASE | re.ASCII,
 )
+# Strictly read-only analytical query headers allowlisted in --queries-only mode
+# (checked after stripping comments and quoted string literals).
+_READONLY_QUERY_HEADER_RE = re.compile(
+    r"^\s*(?:\(\s*)*(?:SELECT|WITH)\b",
+    re.IGNORECASE | re.ASCII,
+)
 
 _MAX_SQL_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB per SQL template safety cap
 _DEFAULT_TIMEOUT_S = 120.0
-_DEFAULT_MAX_DURATION_S = 600.0  # 10 min budget leaving generous teardown headroom in 15 min CI jobs
+_DEFAULT_MAX_DURATION_S = 600.0  # 10 min budget leaving generous teardown headroom in 20 min CI jobs
 _MAX_TEARDOWN_TIMEOUT_S = 60.0  # Bounded per-command cleanup timeout
 _EPHEMERAL_TABLE_EXPIRATION_S = 3600
 _DEFAULT_BOOTSTRAP_MAX_BYTES_BILLED = 10_485_760  # 10 MiB minimum BigQuery billing cap
@@ -144,6 +151,9 @@ CANONICAL_SQL_ORDER: tuple[tuple[str, str, bool], ...] = (
 )
 
 _BOOTSTRAP_PHASES: frozenset[str] = frozenset({"ddl", "view", "pricing"})
+_CANONICAL_QUERY_FILES: frozenset[str] = frozenset(
+    rel for rel, phase, _ in CANONICAL_SQL_ORDER if phase == "query"
+)
 
 
 class _ValidationInterrupted(BaseException):
@@ -188,6 +198,7 @@ class StatementResult:
     ok: bool
     bytes_processed: int | None = None
     statement_type: str | None = None
+    dry_run_ok: bool = False
     bootstrapped: bool = False
     skipped: bool = False
     skip_reason: str | None = None
@@ -443,6 +454,8 @@ def _strip_comments_and_quotes_keep_backticks(sql: str) -> str:
                     out.append(sql[i : i + 2])
                     i += 2
                     continue
+                if sql[i] in ("\n", "\r"):
+                    break
                 out.append(sql[i])
                 if sql[i] == "`":
                     i += 1
@@ -788,21 +801,42 @@ def load_and_render_plan(
             )
         # Strip leading UTF-8 BOM to match bigquery_rest.render_canonical_views.
         text = raw_bytes.decode("utf-8-sig")
+        if asset.phase == "view":
+            # Check view placeholders across the entire raw template file BEFORE
+            # split_sql_statements strips comments (including leading preamble
+            # and trailing comments — intentionally stricter than
+            # bigquery_rest.render_canonical_views, which discards comments
+            # outside OPTIONS(description=...) and the AS <query> body).
+            try:
+                render_sql_statement(
+                    text,
+                    project=project,
+                    raw_dataset=raw_dataset,
+                    dataset=dataset,
+                    table=table,
+                    uses_raw_as_dataset=asset.uses_raw_as_dataset,
+                    strict_all_placeholders=True,
+                )
+            except ValueError as exc:
+                raise ValueError(f"{asset.rel_path}: {exc}") from exc
         stmts = split_sql_statements(text)
         if not stmts:
             raise ValueError(f"SQL file {asset.rel_path} contains no statements")
         assigned_dataset = raw_dataset if asset.uses_raw_as_dataset else dataset
         will_bootstrap = bootstrap_ephemeral and asset.phase in _BOOTSTRAP_PHASES
         for idx, stmt in enumerate(stmts, start=1):
-            rendered = render_sql_statement(
-                stmt,
-                project=project,
-                raw_dataset=raw_dataset,
-                dataset=dataset,
-                table=table,
-                uses_raw_as_dataset=asset.uses_raw_as_dataset,
-                strict_all_placeholders=(asset.phase == "view"),
-            )
+            try:
+                rendered = render_sql_statement(
+                    stmt,
+                    project=project,
+                    raw_dataset=raw_dataset,
+                    dataset=dataset,
+                    table=table,
+                    uses_raw_as_dataset=asset.uses_raw_as_dataset,
+                    strict_all_placeholders=(asset.phase == "view"),
+                )
+            except ValueError as exc:
+                raise ValueError(f"{asset.rel_path}#{idx}: {exc}") from exc
             if will_bootstrap:
                 validate_bootstrap_statement_target(
                     rendered,
@@ -874,7 +908,13 @@ def build_bq_query_cmd(
     cmd = [bq_bin, f"--project_id={project}"]
     if location:
         cmd.append(f"--location={location}")
-    cmd.extend(["--headless", "--quiet", "--format=json", "query"])
+    cmd.extend([
+        "--headless",
+        "--quiet",
+        "--synchronous_mode=true",
+        "--format=json",
+        "query",
+    ])
     cmd.extend(["--use_legacy_sql=false", "--nouse_cache"])
     if dry_run:
         cmd.append("--dry_run")
@@ -1076,8 +1116,14 @@ def run_validation(
     # Late-bind default runner so callers/tests patching `_default_runner` take effect.
     active_runner = _default_runner if runner is None else runner
 
+    if offline and bootstrap_ephemeral:
+        raise ValueError("offline and bootstrap_ephemeral cannot be combined")
+    if offline and queries_only:
+        raise ValueError("offline and queries_only cannot be combined")
     if queries_only and bootstrap_ephemeral:
         raise ValueError("queries_only and bootstrap_ephemeral cannot be combined")
+    if split_datasets and not bootstrap_ephemeral:
+        raise ValueError("split_datasets requires bootstrap_ephemeral")
     validate_project_id(project)
     validate_table_id(table)
     if location is not None:
@@ -1153,7 +1199,8 @@ def run_validation(
             "statements_passed": len(results),
             "statements_failed": 0,
             "statements_skipped": 0,
-            "total_bytes_processed": 0,
+            "total_bytes_processed": None,
+            "bytes_processed_unknown_count": 0,
             "ephemeral_datasets_created": [],
             "ephemeral_datasets_deleted": [],
             "teardown_errors": [],
@@ -1265,28 +1312,54 @@ def run_validation(
 
             if bootstrap_error is None and budget_error is None:
                 for item in plan:
-                    if queries_only and (
-                        item.phase in _BOOTSTRAP_PHASES
-                        or _BOOTSTRAP_HEADER_RE.match(
-                            _strip_comments_and_quotes_keep_backticks(item.sql)
+                    if queries_only:
+                        stripped_sql = _strip_comments_and_quotes_keep_backticks(item.sql)
+                        is_readonly_query = (
+                            item.phase not in _BOOTSTRAP_PHASES
+                            and _READONLY_QUERY_HEADER_RE.match(stripped_sql) is not None
                         )
-                        is not None
-                    ):
-                        results.append(
-                            StatementResult(
-                                rel_path=item.rel_path,
-                                statement_index=item.statement_index,
-                                phase=item.phase,
-                                parameters=list(item.parameters),
-                                ok=True,
-                                skipped=True,
-                                skip_reason=(
-                                    "Requires --bootstrap-ephemeral (or dataset editor IAM) "
-                                    "for DDL/view/pricing dry-run"
-                                ),
+                        if not is_readonly_query:
+                            if item.rel_path in _CANONICAL_QUERY_FILES:
+                                results.append(
+                                    StatementResult(
+                                        rel_path=item.rel_path,
+                                        statement_index=item.statement_index,
+                                        phase=item.phase,
+                                        parameters=list(item.parameters),
+                                        ok=False,
+                                        error=(
+                                            f"Refusing non-SELECT/WITH statement in canonical "
+                                            f"query file {item.rel_path}#{item.statement_index} "
+                                            f"in --queries-only mode"
+                                        ),
+                                    )
+                                )
+                                continue
+                            is_bootstrap_stmt = (
+                                item.phase in _BOOTSTRAP_PHASES
+                                or _BOOTSTRAP_HEADER_RE.match(stripped_sql) is not None
                             )
-                        )
-                        continue
+                            skip_reason = (
+                                "Requires --bootstrap-ephemeral (or dataset editor IAM) "
+                                "for DDL/view/pricing dry-run"
+                                if is_bootstrap_stmt
+                                else (
+                                    "Skipped non-SELECT/WITH statement in --queries-only mode "
+                                    "(reader mode allowlists SELECT/WITH queries only)"
+                                )
+                            )
+                            results.append(
+                                StatementResult(
+                                    rel_path=item.rel_path,
+                                    statement_index=item.statement_index,
+                                    phase=item.phase,
+                                    parameters=list(item.parameters),
+                                    ok=True,
+                                    skipped=True,
+                                    skip_reason=skip_reason,
+                                )
+                            )
+                            continue
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         budget_error = (
@@ -1359,6 +1432,25 @@ def run_validation(
                     bytes_val, stmt_type = _parse_bq_dry_run_output(dry_proc.stdout)
                     bootstrapped = False
 
+                    if queries_only and stmt_type is not None and stmt_type.upper() != "SELECT":
+                        results.append(
+                            StatementResult(
+                                rel_path=item.rel_path,
+                                statement_index=item.statement_index,
+                                phase=item.phase,
+                                parameters=list(item.parameters),
+                                ok=False,
+                                bytes_processed=bytes_val,
+                                statement_type=stmt_type,
+                                dry_run_ok=True,
+                                error=(
+                                    f"Unexpected non-SELECT statementType {stmt_type!r} "
+                                    f"returned in --queries-only mode"
+                                ),
+                            )
+                        )
+                        continue
+
                     if item.bootstrap_execute:
                         # Defense in depth: re-verify ephemeral destination immediately before execution.
                         validate_bootstrap_statement_target(
@@ -1373,6 +1465,19 @@ def run_validation(
                             budget_error = (
                                 f"Wall-clock budget ({max_duration_s:.0f}s) exhausted before "
                                 f"bootstrapping {item.rel_path}#{item.statement_index}"
+                            )
+                            results.append(
+                                StatementResult(
+                                    rel_path=item.rel_path,
+                                    statement_index=item.statement_index,
+                                    phase=item.phase,
+                                    parameters=list(item.parameters),
+                                    ok=False,
+                                    bytes_processed=bytes_val,
+                                    statement_type=stmt_type,
+                                    dry_run_ok=True,
+                                    error=budget_error,
+                                )
                             )
                             break
                         exec_timeout = min(timeout_s, exec_remaining)
@@ -1398,6 +1503,7 @@ def run_validation(
                                     ok=False,
                                     bytes_processed=bytes_val,
                                     statement_type=stmt_type,
+                                    dry_run_ok=True,
                                     error=f"Bootstrap execution timed out after {exec_timeout:.1f}s: {exc}",
                                 )
                             )
@@ -1412,10 +1518,27 @@ def run_validation(
                                     ok=False,
                                     bytes_processed=bytes_val,
                                     statement_type=stmt_type,
+                                    dry_run_ok=True,
                                     error=f"Failed to execute bq bootstrap statement: {exc}",
                                 )
                             )
                             break
+                        except (_ValidationInterrupted, KeyboardInterrupt, SystemExit) as exc:
+                            sig_num = _record_interruption(exc)
+                            results.append(
+                                StatementResult(
+                                    rel_path=item.rel_path,
+                                    statement_index=item.statement_index,
+                                    phase=item.phase,
+                                    parameters=list(item.parameters),
+                                    ok=False,
+                                    bytes_processed=bytes_val,
+                                    statement_type=stmt_type,
+                                    dry_run_ok=True,
+                                    error=f"Interrupted by signal {sig_num} during bootstrap execution",
+                                )
+                            )
+                            raise
                         if exec_proc.returncode != 0:
                             results.append(
                                 StatementResult(
@@ -1426,6 +1549,7 @@ def run_validation(
                                     ok=False,
                                     bytes_processed=bytes_val,
                                     statement_type=stmt_type,
+                                    dry_run_ok=True,
                                     error=f"Bootstrap execution failed: {_compact_error(exec_proc)}",
                                 )
                             )
@@ -1441,6 +1565,7 @@ def run_validation(
                             ok=True,
                             bytes_processed=bytes_val,
                             statement_type=stmt_type,
+                            dry_run_ok=True,
                             bootstrapped=bootstrapped,
                         )
                     )
@@ -1516,7 +1641,15 @@ def run_validation(
     checked = len(results) - skipped
     passed = sum(1 for r in results if r.ok and not r.skipped)
     failed = sum(1 for r in results if not r.ok)
-    total_bytes = sum(r.bytes_processed or 0 for r in results)
+    dry_rows = [r for r in results if r.dry_run_ok]
+    unknown_bytes = sum(1 for r in dry_rows if r.bytes_processed is None)
+    total_bytes: int | None
+    if not dry_rows or unknown_bytes > 0:
+        total_bytes = None
+    else:
+        total_bytes = sum(
+            r.bytes_processed for r in dry_rows if r.bytes_processed is not None
+        )
     all_accounted = len(results) == len(plan)
     effective_signal = interrupted_signal if interrupted_signal is not None else deferred_signal
     ok = (
@@ -1553,6 +1686,7 @@ def run_validation(
         "statements_failed": failed,
         "statements_skipped": skipped,
         "total_bytes_processed": total_bytes,
+        "bytes_processed_unknown_count": unknown_bytes,
         "ephemeral_datasets_created": created_ephemeral,
         "ephemeral_datasets_deleted": deleted_ephemeral,
         "teardown_errors": teardown_errors,
@@ -1571,15 +1705,13 @@ def run_validation(
     return report
 
 
-def _md_inline_code(value: str, *, escape_pipes: bool = False) -> str:
+def _md_inline_code(value: str) -> str:
     """Formats ``value`` safely as a Markdown inline code span without breaking backticks."""
     cleaned = " ".join(
         value.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").split()
     )
     if not cleaned:
         return "(empty)"
-    if escape_pipes:
-        cleaned = cleaned.replace("|", "\\|")
     longest = max((len(m.group(0)) for m in re.finditer(r"`+", cleaned)), default=0)
     fence = "`" * (longest + 1)
     if cleaned.startswith("`") or cleaned.endswith("`"):
@@ -1590,16 +1722,31 @@ def _md_inline_code(value: str, *, escape_pipes: bool = False) -> str:
 def format_markdown_summary(report: Mapping[str, Any]) -> str:
     """Formats a Markdown table suitable for ``$GITHUB_STEP_SUMMARY``."""
     status_badge = "PASS" if report.get("ok") else "FAIL"
+    is_offline = report.get("mode") == "offline"
     passed = report.get("statements_passed", 0)
     checked = report.get("statements_checked", 0)
     skipped = report.get("statements_skipped", 0)
     total = report.get("statements_total", checked + skipped)
     files_checked = report.get("files_checked", 0)
+    skipped_rows = [r for r in report.get("results", []) if r.get("skipped")]
+    has_non_bootstrap_skip = any(
+        "DDL/view/pricing" not in str(r.get("skip_reason") or "")
+        for r in skipped_rows
+    )
+    skip_label = (
+        "non-SELECT/DDL/view/pricing" if has_non_bootstrap_skip else "DDL/view/pricing"
+    )
     if skipped:
-        stmt_summary = (
-            f"`{passed}/{checked}` live passed (`{skipped}` DDL/view/pricing skipped — "
-            f"require `--bootstrap-ephemeral`; `{total}` total across `{files_checked}` SQL files)"
-        )
+        if has_non_bootstrap_skip:
+            stmt_summary = (
+                f"`{passed}/{checked}` live passed (`{skipped}` {skip_label} skipped "
+                f"in `--queries-only` mode; `{total}` total across `{files_checked}` SQL files)"
+            )
+        else:
+            stmt_summary = (
+                f"`{passed}/{checked}` live passed (`{skipped}` {skip_label} skipped — "
+                f"require `--bootstrap-ephemeral`; `{total}` total across `{files_checked}` SQL files)"
+            )
     else:
         stmt_summary = (
             f"`{passed}/{total}` passed (`{checked}` checked across `{files_checked}` SQL files)"
@@ -1611,17 +1758,37 @@ def format_markdown_summary(report: Mapping[str, Any]) -> str:
         f"- **Project:** `{report.get('project')}`",
         f"- **Raw dataset:** `{report.get('raw_dataset')}` | **Reporting dataset:** `{report.get('dataset')}` | **Table:** `{report.get('table')}`",
         f"- **Statements:** {stmt_summary}",
+    ]
+    total_bytes = report.get("total_bytes_processed")
+    unknown_bytes = int(report.get("bytes_processed_unknown_count") or 0)
+    if not is_offline:
+        if total_bytes is not None:
+            lines.append(f"- **Total bytes (dry-run):** `{total_bytes}`")
+        elif unknown_bytes > 0:
+            lines.append(
+                f"- **Total bytes (dry-run):** unknown "
+                f"(`{unknown_bytes}` dry-run(s) missing `totalBytesProcessed`)"
+            )
+    lines.extend([
         "",
         "| SQL File | Stmt | Phase | Status | Bytes (Dry-Run) | Notes |",
         "| --- | ---: | --- | --- | ---: | --- |",
-    ]
+    ])
     for row in report.get("results", []):
         if row.get("skipped"):
             st = "SKIP"
         else:
             st = "PASS" if row.get("ok") else "FAIL"
         bval = row.get("bytes_processed")
-        bstr = "-" if bval is None else str(bval)
+        dry_ok = row.get("dry_run_ok")
+        if bval is not None:
+            bstr = str(bval)
+        elif not is_offline and not row.get("skipped") and (
+            dry_ok is True or (dry_ok is None and row.get("ok"))
+        ):
+            bstr = "unknown"
+        else:
+            bstr = "-"
         note = ""
         if row.get("error"):
             note = (
@@ -1650,9 +1817,10 @@ def format_markdown_summary(report: Mapping[str, Any]) -> str:
     if skipped:
         lines.extend([
             "",
-            f"> **Note:** `{skipped}` DDL/view/pricing statements were offline-validated "
-            f"and skipped from live BigQuery dry-run because BigQuery enforces "
-            f"`bigquery.tables.create`/`update` IAM on DDL dry-runs. Re-run with "
+            f"> **Note:** `{skipped}` {skip_label} statements were offline-validated "
+            f"and skipped from live BigQuery dry-run because `--queries-only` allowlists "
+            f"read-only `SELECT`/`WITH` queries (BigQuery enforces "
+            f"`bigquery.tables.create`/`update` IAM on DDL dry-runs). Re-run with "
             f"`bootstrap_ephemeral=true` (or dataset editor permissions) to dry-run all `{total}` statements.",
         ])
     if report.get("bootstrap_error"):
@@ -1738,7 +1906,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Reader-compatible live mode for existing datasets: offline-validates all "
-            "SQL files, dry-runs only analytical SELECT queries (requiring only "
+            "SQL files, dry-runs only analytical SELECT/WITH queries (cross-checking "
+            "BigQuery's returned statementType when present; requiring only "
             "bigquery.jobUser + bigquery.dataViewer), and reports skipped DDL/view/pricing "
             "checks that require --bootstrap-ephemeral or dataset editor IAM."
         ),
@@ -1812,6 +1981,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.offline and args.bootstrap_ephemeral:
         parser.error("--offline and --bootstrap-ephemeral cannot be combined")
+    if args.offline and args.queries_only:
+        parser.error("--offline and --queries-only cannot be combined")
     if args.queries_only and args.bootstrap_ephemeral:
         parser.error("--queries-only and --bootstrap-ephemeral cannot be combined")
     if args.split_datasets and not args.bootstrap_ephemeral:
@@ -1864,12 +2035,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         status = "OK" if report["ok"] else "FAILED"
         skipped = report.get("statements_skipped", 0)
         if skipped:
-            print(
-                f"Antigravity SQL dry-run [{report['mode']}]: {status} "
-                f"({report['statements_passed']}/{report['statements_checked']} live passed, "
-                f"{skipped} DDL/view/pricing skipped [require --bootstrap-ephemeral], "
-                f"{report['statements_total']} total across {report['files_checked']} files)"
+            skipped_rows = [r for r in report.get("results", []) if r.get("skipped")]
+            has_non_bootstrap_skip = any(
+                "DDL/view/pricing" not in str(r.get("skip_reason") or "")
+                for r in skipped_rows
             )
+            skip_label = (
+                "non-SELECT/DDL/view/pricing"
+                if has_non_bootstrap_skip
+                else "DDL/view/pricing"
+            )
+            if has_non_bootstrap_skip:
+                print(
+                    f"Antigravity SQL dry-run [{report['mode']}]: {status} "
+                    f"({report['statements_passed']}/{report['statements_checked']} live passed, "
+                    f"{skipped} {skip_label} skipped [in --queries-only mode], "
+                    f"{report['statements_total']} total across {report['files_checked']} files)"
+                )
+            else:
+                print(
+                    f"Antigravity SQL dry-run [{report['mode']}]: {status} "
+                    f"({report['statements_passed']}/{report['statements_checked']} live passed, "
+                    f"{skipped} {skip_label} skipped [require --bootstrap-ephemeral], "
+                    f"{report['statements_total']} total across {report['files_checked']} files)"
+                )
         else:
             print(
                 f"Antigravity SQL dry-run [{report['mode']}]: {status} "
