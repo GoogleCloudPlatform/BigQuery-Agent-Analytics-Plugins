@@ -369,16 +369,23 @@ tighten-only**:
   longer be checked fails closed, and one more than 32 levels below the parent
   workspace does so at once. One that was removed is forgotten, but if its
   config could not be read when last checked, the steps left go out as metadata
-  only and in `dry_run`. One replaced by a link, or reached through one, or not
-  found within those limits (or by an event that names an unrelated workspace),
-  sends them as metadata only and in `dry_run`, as does the last one a
-  conversation saved before child workspaces were listed names by its path, once
-  that path is a link or runs through one. So does one it names by a `~` that
-  cannot be expanded. Saved without the hash of its path, that path runs through
-  a link when one below the parent workspace leads it elsewhere, even back to
-  the parent workspace, but not when one above the parent workspace does. Past
-  32 children, the oldest is dropped and the steps left go out as metadata only
-  and in `dry_run`. That
+  only and in `dry_run`. A child counts as removed only when it is missing below
+  directories that are what they seem. One replaced by a link, or reached
+  through one (even one above it that leads where it is not), below a directory
+  that cannot be searched, or not found within those limits (or by an event that
+  names an unrelated workspace), sends them as metadata only and in `dry_run`,
+  as does the last one a conversation saved before child workspaces were listed
+  names by its path, once that path is a link or runs through one. So does a
+  last one any conversation names by a `~` that cannot be expanded, also once
+  `metadata_only` dropped that name, so a `HOME` lost for a while fails closed
+  too. Saved without the hash of its path, that path runs through a link when
+  one below the parent workspace leads it elsewhere, even back to the parent
+  workspace, but not when one above the parent workspace does, and no config is
+  read where it leads: the conversation counts as `metadata_only`. An event
+  that the parent workspace's own config blocks keeps the children it found, to
+  be checked again, and the limits of one it could not check. Past 32 children,
+  the oldest is dropped and the steps left go out as metadata only and in
+  `dry_run`. That
   `dry_run` holds, as for an event that sent nothing, until each transcript the
   steps may be left in is read to its end: the one the event names, the one read
   last, and each the conversation left before reading it to its end (up to 16,
@@ -387,9 +394,14 @@ tighten-only**:
   project rule or as a directory above another workspace it found, and a
   `dry_run` it sets holds the same way, also for a child kept by its path that
   is now a link or reached through one, even once the link is gone, while held
-  steps already keep the conversation in `dry_run`, and when none of its
-  transcript was read yet. It fails closed the same way for a last one named by
-  a `~` that cannot be expanded, in any conversation. Without the
+  steps or a config already keep the conversation in `dry_run` (an idle
+  `SessionStart` lifts the latter once the config drops it), and when none of
+  its transcript was read yet. A sweep before any of the transcript was read
+  also keeps the conversation's `dry_run` and `metadata_only`, and the last
+  child a conversation saved before child workspaces were listed names, as
+  starting over would read the transcript from its start without them. It
+  fails closed the same way for a last one named by a `~` that cannot be
+  expanded, in any conversation. Without the
   parent workspace nothing about a child can be told, so the sweep keeps none of
   what it would fail closed to: the child stays listed, for a later event to
   check. In a conversation saved before child workspaces were listed, the same

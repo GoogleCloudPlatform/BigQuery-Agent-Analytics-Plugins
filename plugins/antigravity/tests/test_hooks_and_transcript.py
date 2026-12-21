@@ -21825,7 +21825,8 @@ class TestParityAndTranscript(unittest.TestCase):
     that workspace, and lists it as a child whose policy is checked again
     later, with the hashes of its path to find it by under metadata_only.
     With no room left to list it, the checkpoint fails closed to dry-run
-    metadata_only. Asked without a set to report it in, the policy counts it
+    metadata_only, and holds the steps left even when the conversation was
+    dry-run already. Asked without a set to report it in, the policy counts it
     as dry-run metadata_only too. The owner workspace itself is never listed
     as a child.
     """
@@ -21889,14 +21890,27 @@ class TestParityAndTranscript(unittest.TestCase):
           self.assertEqual(
               state._resolve_state_current_policy(raw_state, env=env), ("metadata_only", True)
           )
+    # Children no longer there below the owner, so none of them fails closed.
     gone = [
-        {"h": f"{idx:024x}", "r": "", "c": [], "o": "", "b": False, "p": False}
+        {
+            "h": f"{idx:024x}",
+            "r": "",
+            "c": [f"{idx:024x}"],
+            "o": owner_hash,
+            "b": False,
+            "p": False,
+        }
         for idx in range(state._MAX_CHILD_ROOTS)
     ]
     gpath.write_text("{}", encoding="utf-8")
     ckpt = state._build_replay_checkpoint({**raw, "child_workspace_roots": gone}, env=env)
     self.assertEqual((ckpt.get("privacy_mode"), ckpt.get("dry_run")), ("metadata_only", True))
     self.assertNotIn(child_hash, [e["h"] for e in ckpt["child_workspace_roots"]])
+    # Kept dry-run already, the conversation still holds the steps left then.
+    ckpt = state._build_replay_checkpoint(
+        {**raw, "child_workspace_roots": gone, "dry_run": True}, env=env
+    )
+    self.assertEqual((ckpt.get("dry_run"), ckpt.get("held_steps")), (True, True))
     (owner / ".agents").mkdir()
     (owner / ".agents" / "bqaa.json").write_text('{"privacy_mode": "fu', encoding="utf-8")
     own = {
@@ -24202,9 +24216,11 @@ class TestParityAndTranscript(unittest.TestCase):
     The steps it may have left unread go out dry-run metadata_only once the
     conversation is swept: whether or not the transcript was read before, and
     whether or not an event ran first in a state saved before children were
-    listed. In such a state that event fails closed, so the next sends them
-    so even with no sweep. So they go out when the state lists children but
-    not that one, as an older version saved it.
+    listed. That event fails closed, so the next sends them so even with no
+    sweep, also when the state lists children but not that one, as an older
+    version saved it, and when it keeps metadata_only, which drops that path
+    once the state is read. One kept by the hash of the owner is the owner:
+    the event that drops its path sends nothing, and the next sends the steps.
     """
     cases = (
         "read_then_event",
@@ -24212,6 +24228,8 @@ class TestParityAndTranscript(unittest.TestCase):
         "unread_then_events",
         "unread_swept",
         "listed_swept",
+        "listed_then_events",
+        "listed_metadata_only_then_events",
     )
     for case in cases:
       with self.subTest(case=case):
@@ -24225,11 +24243,13 @@ class TestParityAndTranscript(unittest.TestCase):
         turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} late")
         st_file = Path(env["BQAA_STATE_DIR"]) / f"{state._state_prefix(turn.conv_id)}.json"
         doc = json.loads(st_file.read_text(encoding="utf-8"))
-        if case == "listed_swept":
+        if case.startswith("listed"):
           doc["child_workspace_roots"] = []
         else:
           # As a state saved before children were listed keeps it.
           doc.pop("child_workspace_roots", None)
+        if case == "listed_metadata_only_then_events":
+          doc["privacy_mode"] = "metadata_only"
         doc["effective_workspace_root"] = "~bqaa-no-such-user/child"
         doc["effective_workspace_root_hash"] = ""
         st_file.write_text(json.dumps(doc), encoding="utf-8")
@@ -24244,6 +24264,26 @@ class TestParityAndTranscript(unittest.TestCase):
         turn.fire("SessionStart", turn.owner)
         self._assert_turn_sent(turn.take_calls(), (True, "metadata_only"))
         self.assertEqual((replay.get("dry_run"), replay.get("held_steps")), (True, True))
+    tag = "tilde_last_owner_by_hash"
+    env = self._hook_env(tag)
+    turn = _ChildTurn(Path(os.path.realpath(self.root)), env, tag)
+    turn.fire("SessionStart", turn.owner)
+    turn.take_calls()
+    turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} late")
+    st_file = Path(env["BQAA_STATE_DIR"]) / f"{state._state_prefix(turn.conv_id)}.json"
+    doc = json.loads(st_file.read_text(encoding="utf-8"))
+    self.assertTrue(doc.get("workspace_root_hash"))
+    doc.update({
+        "child_workspace_roots": [],
+        "privacy_mode": "metadata_only",
+        "effective_workspace_root": "~bqaa-no-such-user/child",
+        "effective_workspace_root_hash": doc["workspace_root_hash"],
+    })
+    st_file.write_text(json.dumps(doc), encoding="utf-8")
+    turn.stop(turn.owner)
+    self.assertEqual(turn.take_calls(), [])
+    turn.stop(turn.owner)
+    self._assert_turn_sent(turn.take_calls(), (False, "metadata_only"))
 
   def test_a_last_workspace_kept_without_its_hash_is_not_followed_through_a_link(
       self,
@@ -24252,13 +24292,21 @@ class TestParityAndTranscript(unittest.TestCase):
 
     A state saved before the hash of the last workspace was kept names it only
     by its path. Once a directory between the owner and that workspace is a
-    link, even one back to the owner, the path leads elsewhere, so the child
-    cannot be checked: the steps it may have left go out dry-run
-    metadata_only, at once and once the conversation is swept. A link above
-    the owner, which the path to the owner follows too, leads nowhere else.
+    link, even one back to the owner, the path leads elsewhere, whether or not
+    anything is there, so the child cannot be checked: the steps it may have
+    left go out dry-run metadata_only, at once and once the conversation is
+    swept. A link above the owner, which the path to the owner follows too,
+    leads nowhere else.
     """
     real_root = Path(os.path.realpath(self.root))
-    for case in ("live", "swept", "link_back_to_the_owner", "link_above_the_owner"):
+    cases = (
+        "live",
+        "swept",
+        "link_back_to_the_owner",
+        "link_back_without_the_child",
+        "link_above_the_owner",
+    )
+    for case in cases:
       with self.subTest(case=case):
         tag = f"unhashed_last_{case}"
         env = self._hook_env(tag)
@@ -24277,10 +24325,9 @@ class TestParityAndTranscript(unittest.TestCase):
             os.symlink(turn.owner.parent, saved_owner.parent, target_is_directory=True)
           else:
             shutil.rmtree(turn.owner / "sub")
-            target = elsewhere
+            target = turn.owner if case.startswith("link_back") else elsewhere
             if case == "link_back_to_the_owner":
               # So that the path leads to a directory there.
-              target = turn.owner
               (turn.owner / "child").mkdir()
             os.symlink(target, turn.owner / "sub", target_is_directory=True)
         except (OSError, NotImplementedError):
@@ -24570,6 +24617,359 @@ class TestParityAndTranscript(unittest.TestCase):
     turn.fire("SessionStart", turn.owner, transcriptPath=str(tx1))
     self._assert_turn_sent(turn.take_calls(), (True, meta))
     self.assertIn(state.path_hash(str(tx1)), replay.get("held_transcript_hashes") or [])
+
+  def test_a_sweep_before_any_transcript_read_keeps_the_limits(self) -> None:
+    """A sweep before any of the transcript was read keeps the limits.
+
+    Starting over with no state reads the transcript from its start under no
+    limits. So a conversation swept before it read any of its transcript keeps
+    a checkpoint while it keeps metadata_only or dry_run, or names a last
+    workspace other than the owner in a state saved before children were
+    listed. It keeps metadata_only whether its state kept it, even with no
+    workspace named, or the owner's policy sets it when swept. The steps left
+    unread then go out under those limits, or wait for that child, even once
+    the owner lifts them or the child opts out later.
+    """
+    cases = {
+        "sticky_metadata_only": (False, "metadata_only"),
+        "metadata_only_when_swept": (False, "metadata_only"),
+        "dry_run_lifted": (True, "full"),
+        "opted_out_legacy_child": None,
+        "legacy_child_opts_out_later": None,
+    }
+    for case, want in cases.items():
+      with self.subTest(case=case):
+        tag = f"swept_unread_{case}"
+        env = self._hook_env(tag)
+        turn = _ChildTurn(Path(os.path.realpath(self.root)), env, tag)
+        legacy = want is None
+        opted_out = case == "opted_out_legacy_child"
+        child = turn.child("child", '{"enabled": false}' if opted_out else "{}")
+        if case == "sticky_metadata_only":
+          turn.set_policy(turn.owner, '{"privacy_mode": "metadata_only"}')
+        elif case == "dry_run_lifted":
+          turn.set_policy(turn.owner, '{"dry_run": true}')
+        turn.fire("SessionStart", turn.owner)
+        turn.take_calls()
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} late")
+        st_file = Path(env["BQAA_STATE_DIR"]) / f"{state._state_prefix(turn.conv_id)}.json"
+        doc = json.loads(st_file.read_text(encoding="utf-8"))
+        self.assertFalse(doc.get("transcript_offset"))
+        if legacy:
+          # As a state saved before children were listed names its last one.
+          doc.pop("child_workspace_roots", None)
+          doc["effective_workspace_root"] = str(child)
+          doc["effective_workspace_root_hash"] = state.path_hash(str(child))
+          st_file.write_text(json.dumps(doc), encoding="utf-8")
+        elif case == "metadata_only_when_swept":
+          turn.set_policy(turn.owner, '{"privacy_mode": "metadata_only"}')
+        else:
+          turn.set_policy(turn.owner, "{}")
+        self._sweep_conversation(turn)
+        if case == "legacy_child_opts_out_later":
+          turn.set_policy(child, '{"enabled": false}')
+        elif case == "metadata_only_when_swept":
+          turn.set_policy(turn.owner, "{}")
+        turn.stop(turn.owner)
+        if legacy:
+          self.assertEqual(turn.take_calls(), [])
+        else:
+          self._assert_turn_sent(turn.take_calls(), want)
+    raw = {**state._default_state("conv-swept-unread"), "privacy_mode": "metadata_only"}
+    ckpt = state._build_replay_checkpoint(raw, env=self._hook_env("swept_unread_nowhere"))
+    self.assertEqual((ckpt or {}).get("privacy_mode"), "metadata_only")
+
+  def test_a_child_that_forces_dry_run_holds_its_steps_after_dry_run_was_kept(
+      self,
+  ) -> None:
+    """A child that forces dry_run in a sweep holds its steps, even then.
+
+    The owner may keep the conversation dry-run already. An idle SessionStart
+    lifts a dry_run kept so once the owner drops it, so a child replaced by a
+    link, turned dry-run, not found again, or whose policy cannot be read under
+    a project rule that sets dry_run, when the conversation is swept still
+    holds the steps it may have left unread until they are read: even once the
+    link is gone, the child is, or it is found and read again. Under
+    metadata_only, a project rule names the owner, so the sweep can find it.
+    """
+    rule = {"enabled": True, "gcp_project": "gcp-demo", "dataset": "agent_analytics"}
+    cases = {
+        "linked": (True, "metadata_only"),
+        "turned_dry_run": (True, "full"),
+        "linked_metadata_only": (True, "metadata_only"),
+        "moved_legacy_metadata_only": (True, "metadata_only"),
+        "unreadable_under_a_dry_run_rule": (True, "full"),
+    }
+    for case, want in cases.items():
+      with self.subTest(case=case):
+        tag = f"child_dry_kept_{case}"
+        env = self._hook_env(tag)
+        turn = _ChildTurn(Path(os.path.realpath(self.root)), env, tag)
+        meta = case.endswith("metadata_only")
+        owner_policy: dict[str, object] = {"dry_run": True}
+        if meta:
+          owner_policy["privacy_mode"] = "metadata_only"
+        turn.set_policy(turn.owner, json.dumps(owner_policy))
+        child = turn.child("child", "{}")
+        moved = child.with_name("moved")
+        gpath = config.default_global_config_path(env)
+        unreadable = case.startswith("unreadable")
+        projects: dict[str, object] = {}
+        if meta:
+          # So that the sweep finds the owner, of which no path is kept.
+          projects[str(turn.owner)] = {"privacy_mode": "metadata_only"}
+        if unreadable:
+          projects[str(child)] = {"dry_run": True}
+        if projects:
+          gpath.parent.mkdir(parents=True)
+          gpath.write_text(
+              json.dumps({"defaults": rule, "projects": projects}), encoding="utf-8"
+          )
+        turn.fire("SessionStart", turn.owner)
+        turn.take_calls()
+        turn.start(child)
+        turn.reply(child)
+        turn.stop(child)
+        self._assert_turn_sent(turn.take_calls(), (True, "metadata_only" if meta else "full"))
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} late")
+        if case.startswith("linked"):
+          elsewhere = turn.owner.parent / "elsewhere"
+          elsewhere.mkdir()
+          shutil.rmtree(child)
+          try:
+            os.symlink(elsewhere, child, target_is_directory=True)
+          except (OSError, NotImplementedError):
+            # Only Windows may lack symlink support; elsewhere a failure is a bug.
+            if os.name != "nt":
+              raise
+            self.skipTest("symlinks are not supported here")
+        elif case == "turned_dry_run":
+          turn.set_policy(child, '{"dry_run": true}')
+        elif unreadable:
+          turn.set_policy(child, '{"privacy_mode": "fu')
+        else:
+          st_file = Path(env["BQAA_STATE_DIR"]) / f"{state._state_prefix(turn.conv_id)}.json"
+          doc = json.loads(st_file.read_text(encoding="utf-8"))
+          # As a state saved before children were listed names its last one.
+          doc.pop("child_workspace_roots", None)
+          st_file.write_text(json.dumps(doc), encoding="utf-8")
+          child.rename(moved)
+        replay = json.loads(self._sweep_conversation(turn).read_text(encoding="utf-8"))
+        self.assertEqual((replay.get("dry_run"), replay.get("held_steps")), (True, True))
+        if case.startswith("linked"):
+          child.unlink()
+        elif case == "turned_dry_run":
+          shutil.rmtree(child)
+        elif unreadable:
+          turn.set_policy(child, "{}")
+          gpath.write_text(json.dumps({"defaults": rule, "projects": {}}), encoding="utf-8")
+        else:
+          moved.rename(child)
+        owner_policy.pop("dry_run")
+        turn.set_policy(turn.owner, json.dumps(owner_policy))
+        turn.fire("SessionStart", turn.owner)
+        self._assert_turn_sent(turn.take_calls(), want)
+
+  def test_the_sweep_without_its_config_module_holds_a_child_it_cannot_check(
+      self,
+  ) -> None:
+    """Without its config module, the sweep holds the steps a child left.
+
+    It cannot check a child kept only by the hashes of its path then, so the
+    dry_run it keeps for that child holds until the steps left are read, even
+    while the conversation is dry-run already.
+    """
+    tag = "sweep_without_config_module"
+    env = self._hook_env(tag)
+    turn = _ChildTurn(Path(os.path.realpath(self.root)), env, tag)
+    turn.set_policy(turn.owner, '{"dry_run": true, "privacy_mode": "metadata_only"}')
+    child = turn.child("child", "{}")
+    turn.fire("SessionStart", turn.owner)
+    turn.take_calls()
+    turn.start(child)
+    turn.reply(child)
+    turn.stop(child)
+    self._assert_turn_sent(turn.take_calls(), (True, "metadata_only"))
+    turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} late")
+    doc = turn.state_doc()
+    self.assertTrue(doc.get("child_workspace_roots"))
+    real_import = state.importlib.import_module
+
+    def without_config(name: str, *args: object, **kwargs: object) -> object:
+      if name == "config" or name.endswith(".config"):
+        raise ImportError("no config module")
+      return real_import(name, *args, **kwargs)
+
+    with mock.patch.object(state.importlib, "import_module", without_config):
+      ckpt = state._build_replay_checkpoint(dict(doc), env=env)
+    self.assertIsNotNone(ckpt)
+    self.assertEqual((ckpt.get("dry_run"), ckpt.get("held_steps")), (True, True))
+
+  def test_a_listed_child_below_a_link_or_a_closed_directory_is_lost(self) -> None:
+    """A listed child below a link, or below a directory closed to it, is lost.
+
+    A child is gone only when it is missing below directories that are what
+    they seem. Once a directory above it is a link that leads where it is not,
+    or one that cannot be searched, the child cannot be checked, so the steps
+    it may have left unread go out dry-run and metadata_only.
+    """
+    real_root = Path(os.path.realpath(self.root))
+    for case in ("parent_linked_to_nothing", "parent_closed"):
+      with self.subTest(case=case):
+        closed = case == "parent_closed"
+        if closed and (os.name != "posix" or os.geteuid() == 0):
+          self.skipTest("needs a directory that cannot be searched")
+        tag = f"listed_below_{case}"
+        env = self._hook_env(tag)
+        turn = _ChildTurn(real_root, env, tag)
+        child = turn.child("sub/child", "{}")
+        wheres = [child]
+        if closed:
+          # The child stays listed once another is the last workspace, as long
+          # as no Stop read every step it left.
+          wheres.append(turn.child("other", "{}"))
+        turn.fire("SessionStart", turn.owner)
+        turn.take_calls()
+        for where in wheres:
+          turn.start(where)
+          turn.reply(where)
+          if not closed:
+            turn.stop(where)
+          self._assert_turn_sent(turn.take_calls(), (False, "full"))
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} late")
+        sub = turn.owner / "sub"
+        if closed:
+          sub.chmod(0)
+          try:
+            turn.stop(turn.owner)
+          finally:
+            sub.chmod(0o700)
+        else:
+          elsewhere = turn.owner.parent / "elsewhere"
+          elsewhere.mkdir()
+          shutil.rmtree(sub)
+          try:
+            os.symlink(elsewhere, sub, target_is_directory=True)
+          except (OSError, NotImplementedError):
+            # Only Windows may lack symlink support; elsewhere a failure is a bug.
+            if os.name != "nt":
+              raise
+            self.skipTest("symlinks are not supported here")
+          turn.stop(turn.owner)
+        self._assert_turn_sent(turn.take_calls(), (True, "metadata_only"))
+
+  def test_a_last_workspace_kept_without_its_hash_is_not_read_through_a_link(
+      self,
+  ) -> None:
+    """A last workspace kept without its hash is not read through a link.
+
+    A path kept without its hash that resolves elsewhere than where it lies
+    below the owner is reached through a link, so no policy is read where it
+    leads: the conversation counts as metadata_only. In a state saved before
+    children were listed, the steps that child may have left unread go out
+    dry-run metadata_only, whatever the policy where the link leads.
+    """
+    real_root = Path(os.path.realpath(self.root))
+    cases = {
+        "listed": ("{}", (False, "metadata_only")),
+        "legacy_opted_out": ('{"enabled": false}', (True, "metadata_only")),
+        "legacy_malformed": ('{"privacy_mode": "fu', (True, "metadata_only")),
+    }
+    for case, (policy, want) in cases.items():
+      with self.subTest(case=case):
+        tag = f"unhashed_read_{case}"
+        env = self._hook_env(tag)
+        turn = _ChildTurn(real_root, env, tag)
+        elsewhere = turn.owner.parent / "elsewhere"
+        (elsewhere / "child").mkdir(parents=True)
+        turn.set_policy(elsewhere / "child", policy)
+        turn.fire("SessionStart", turn.owner)
+        turn.take_calls()
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} late")
+        try:
+          os.symlink(elsewhere, turn.owner / "swapped", target_is_directory=True)
+        except (OSError, NotImplementedError):
+          # Only Windows may lack symlink support; elsewhere a failure is a bug.
+          if os.name != "nt":
+            raise
+          self.skipTest("symlinks are not supported here")
+        st_file = Path(env["BQAA_STATE_DIR"]) / f"{state._state_prefix(turn.conv_id)}.json"
+        doc = json.loads(st_file.read_text(encoding="utf-8"))
+        if case == "listed":
+          doc["child_workspace_roots"] = []
+        else:
+          # As a state saved before children were listed names its last one.
+          doc.pop("child_workspace_roots", None)
+        doc["effective_workspace_root"] = str(turn.owner / "swapped" / "child")
+        doc["effective_workspace_root_hash"] = ""
+        st_file.write_text(json.dumps(doc), encoding="utf-8")
+        turn.stop(turn.owner)
+        self._assert_turn_sent(turn.take_calls(), want)
+
+  def test_a_blocked_owner_event_keeps_the_children_it_found(self) -> None:
+    """An owner event blocked by its own policy keeps the children it found.
+
+    A state saved before children were listed names its last child nowhere
+    but where the blocked event would restore it from, so the event keeps the
+    children it found, each to be checked again, and the limits of one it
+    could not check. Once the owner's policy is fixed, an opted-out child still
+    keeps its steps from being sent, and those of one replaced by a link still
+    go out dry-run metadata_only, even once the link is gone.
+    """
+    rule = {"enabled": True, "gcp_project": "gcp-demo", "dataset": "agent_analytics"}
+    meta_cfg = json.dumps({
+        "defaults": {**rule, "privacy_mode": "metadata_only"},
+        "projects": {},
+    })
+    for case in ("legacy_opted_out_child", "listed_child_linked"):
+      with self.subTest(case=case):
+        tag = f"blocked_owner_keeps_{case}"
+        env = self._hook_env(tag)
+        gpath = config.default_global_config_path(env)
+        gpath.parent.mkdir(parents=True)
+        legacy = case == "legacy_opted_out_child"
+        if legacy:
+          gpath.write_text(meta_cfg, encoding="utf-8")
+        turn = _ChildTurn(Path(os.path.realpath(self.root)), env, tag)
+        child = turn.child("child", "{}")
+        turn.fire("SessionStart", turn.owner)
+        turn.take_calls()
+        turn.start(child)
+        turn.reply(child)
+        turn.stop(child)
+        first_mode = "metadata_only" if legacy else "full"
+        self._assert_turn_sent(turn.take_calls(), (False, first_mode))
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} late")
+        if legacy:
+          st_file = Path(env["BQAA_STATE_DIR"]) / f"{state._state_prefix(turn.conv_id)}.json"
+          doc = json.loads(st_file.read_text(encoding="utf-8"))
+          # As a state saved before children were listed names its last one.
+          doc.pop("child_workspace_roots", None)
+          st_file.write_text(json.dumps(doc), encoding="utf-8")
+          turn.set_policy(child, '{"enabled": false}')
+        else:
+          elsewhere = turn.owner.parent / "elsewhere"
+          elsewhere.mkdir()
+          shutil.rmtree(child)
+          try:
+            os.symlink(elsewhere, child, target_is_directory=True)
+          except (OSError, NotImplementedError):
+            # Only Windows may lack symlink support; elsewhere a failure is a bug.
+            if os.name != "nt":
+              raise
+            self.skipTest("symlinks are not supported here")
+          gpath.write_text(meta_cfg, encoding="utf-8")
+        turn.set_policy(turn.owner, '{"privacy_mode": "fu')
+        turn.stop(turn.owner)
+        self.assertEqual(turn.take_calls(), [])
+        if not legacy:
+          child.unlink()
+        turn.set_policy(turn.owner, "{}")
+        turn.stop(turn.owner)
+        if legacy:
+          self.assertEqual(turn.take_calls(), [])
+        else:
+          self._assert_turn_sent(turn.take_calls(), (True, "metadata_only"))
 
   @unittest.skipIf(state.fcntl is None, "files cannot be locked here")
   def test_the_held_marker_lock_is_never_taken_through_a_link(self) -> None:
@@ -49431,7 +49831,7 @@ class TestParityAndTranscript(unittest.TestCase):
   ) -> None:
     """Verifies intermediate-symlink swap preserves effective_workspace_root_hash,
     metadata_only load hashes canonical expanded tilde paths, and transient unset
-    HOME fails closed without wiping saved tilde effective_workspace_root."""
+    HOME fails closed to dry-run metadata_only on a tilde effective root."""
     # 1. Intermediate-symlink swap on saved_eff_root must NOT overwrite
     #    effective_workspace_root_hash with decoy target's hash or bypass opt-out.
     if hasattr(os, "symlink"):
@@ -49601,10 +50001,12 @@ class TestParityAndTranscript(unittest.TestCase):
     )
     self.assertEqual(emitted_meta, [])
 
-    # 3. Transient unset HOME with tilde effective_workspace_root fails closed
-    #    on emission (0 rows) without wiping effective_workspace_root or
-    #    ratcheting privacy_mode, so child .agents/bqaa.json opt-out still
-    #    holds once HOME recovers.
+    # 3. Transient unset HOME with tilde effective_workspace_root fails closed:
+    #    the owner event sends nothing, and as the child the ~ names cannot be
+    #    checked, the conversation keeps dry_run and metadata_only, which drops
+    #    the path it cannot expand. So the child's opt-out is no longer seen
+    #    once HOME recovers, and each later event sends only dry-run
+    #    metadata_only rows.
     rec_home = self.root / "rec_home"
     rec_owner = rec_home / "ws"
     rec_child = rec_owner / "child"
@@ -49652,8 +50054,8 @@ class TestParityAndTranscript(unittest.TestCase):
         "BQAA_SPOOL_DIR": str(rec_sp),
         "TMPDIR": str(self.root),
     }
-    emitted_r1: list[dict[str, object]] = []
-    emitted_r1b: list[dict[str, object]] = []
+    emitted_r1: list[tuple[bool, str]] = []
+    emitted_r1b: list[tuple[bool, str]] = []
     with mock.patch.object(
         Path,
         "home",
@@ -49668,9 +50070,12 @@ class TestParityAndTranscript(unittest.TestCase):
               "lastUserInput": "No-home owner turn",
           },
           env=rec_env_nohome,
-          enqueue_fn=lambda _c, r: emitted_r1.extend(r),
+          enqueue_fn=lambda c, r: emitted_r1.extend(
+              [(bool(c.dry_run), c.privacy_mode)] * len(r)
+          ),
           drainer_fn=lambda _c: False,
       )
+      after_r1 = json.loads(st_rec_file.read_text(encoding="utf-8"))
       hook_entrypoint.handle_hook(
           "PreInvocation",
           {
@@ -49680,31 +50085,38 @@ class TestParityAndTranscript(unittest.TestCase):
               "lastUserInput": "No-home unrelated turn",
           },
           env=rec_env_nohome,
-          enqueue_fn=lambda _c, r: emitted_r1b.extend(r),
+          enqueue_fn=lambda c, r: emitted_r1b.extend(
+              [(bool(c.dry_run), c.privacy_mode)] * len(r)
+          ),
           drainer_fn=lambda _c: False,
       )
     self.assertEqual(emitted_r1, [])
-    self.assertEqual(emitted_r1b, [])
-    after_r1 = json.loads(st_rec_file.read_text(encoding="utf-8"))
-    self.assertEqual(after_r1["effective_workspace_root"], "~/ws/child")
-    self.assertEqual(after_r1["effective_workspace_root_hash"], "")
-    self.assertEqual(after_r1["privacy_mode"], "full")
+    self.assertEqual(after_r1["effective_workspace_root"], "")
+    self.assertEqual(after_r1["privacy_mode"], "metadata_only")
+    self.assertIs(after_r1["dry_run"], True)
+    self.assertIs(after_r1["held_steps"], True)
+    self.assertTrue(emitted_r1b)
+    self.assertEqual(set(emitted_r1b), {(True, "metadata_only")})
 
     rec_env_ok = dict(rec_env_nohome, HOME=str(rec_home), USERPROFILE=str(rec_home))
-    emitted_r2: list[dict[str, object]] = []
+    emitted_r2: list[tuple[bool, str]] = []
+    # The unrelated turn started, so the next one starts at its first call.
     hook_entrypoint.handle_hook(
         "PreInvocation",
         {
             "conversationId": cid_rec,
             "workspacePaths": [rec_owner_canon],
-            "invocationNum": 2,
+            "invocationNum": 0,
             "lastUserInput": "Recovered HOME turn",
         },
         env=rec_env_ok,
-        enqueue_fn=lambda _c, r: emitted_r2.extend(r),
+        enqueue_fn=lambda c, r: emitted_r2.extend(
+            [(bool(c.dry_run), c.privacy_mode)] * len(r)
+        ),
         drainer_fn=lambda _c: False,
     )
-    self.assertEqual(emitted_r2, [])
+    self.assertTrue(emitted_r2)
+    self.assertEqual(set(emitted_r2), {(True, "metadata_only")})
 
   def test_metadata_only_unexpanded_tilde_root_and_projects_fail_closed(
       self,
@@ -50177,9 +50589,14 @@ class TestParityAndTranscript(unittest.TestCase):
     finally:
       os.chdir(orig_cwd)
 
-  def test_intermediate_ancestor_turn_preserves_unresolvable_tilde_effective_root(
+  def test_intermediate_ancestor_turn_fails_closed_on_unresolvable_tilde_effective_root(
       self,
   ) -> None:
+    """A turn in a directory between the owner and the last workspace, named
+    by a ~ that cannot be expanded, sends nothing; as that child cannot be
+    checked, the conversation keeps dry_run and metadata_only, which drops the
+    path. Once HOME recovers, each later event sends only dry-run
+    metadata_only rows."""
     home_dir = Path(os.path.realpath(self.root)) / "mid_tilde_home"
     ws_owner = home_dir / "ws"
     ws_mid = ws_owner / "mid"
@@ -50261,12 +50678,16 @@ class TestParityAndTranscript(unittest.TestCase):
       self.assertEqual(rows_1, [])
       self.assertEqual(emitted_1, [])
       after_1 = json.loads(sf.read_text(encoding="utf-8"))
-      self.assertEqual(after_1["effective_workspace_root"], "~/ws/mid/child")
-      self.assertEqual(after_1["effective_workspace_root_hash"], init_hash)
+      self.assertEqual(after_1["effective_workspace_root"], "")
+      if init_hash:
+        self.assertEqual(after_1["effective_workspace_root_hash"], init_hash)
+      self.assertEqual(after_1["privacy_mode"], "metadata_only")
+      self.assertIs(after_1["dry_run"], True)
+      self.assertIs(after_1["held_steps"], True)
 
-      # Once HOME recovers, child workspace .bqaa.json opt-out is enforced.
+      # Once HOME recovers, the limits the turn failed closed to still hold.
       env_ok = dict(env_nohome, HOME=str(home_dir), USERPROFILE=str(home_dir))
-      emitted_2: list[dict[str, object]] = []
+      emitted_2: list[tuple[bool, str]] = []
       with mock.patch.dict(os.environ, env_ok, clear=True):
         _, rows_2 = hook_entrypoint.handle_hook(
             "PreInvocation",
@@ -50278,11 +50699,14 @@ class TestParityAndTranscript(unittest.TestCase):
             },
             config_path=str(gcfg),
             env=env_ok,
-            enqueue_fn=lambda _c, r: emitted_2.extend(r),
+            enqueue_fn=lambda c, r: emitted_2.extend(
+                [(bool(c.dry_run), c.privacy_mode)] * len(r)
+            ),
             drainer_fn=lambda _c: False,
         )
-      self.assertEqual(rows_2, [])
-      self.assertEqual(emitted_2, [])
+      self.assertTrue(rows_2)
+      self.assertEqual(len(emitted_2), len(rows_2))
+      self.assertEqual(set(emitted_2), {(True, "metadata_only")})
 
   def test_outbox_matches_cfg_destination_rejects_unresolvable_tilde_cfg_spool(
       self,

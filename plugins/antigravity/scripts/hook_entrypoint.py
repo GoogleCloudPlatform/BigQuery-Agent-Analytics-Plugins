@@ -3147,6 +3147,11 @@ def handle_hook(
     scrubbed_unexpanded_root = bool(
         st.pop("_unexpanded_tilde_root_scrubbed", False)
     )
+    # Set when loading under metadata_only dropped the path of a last
+    # workspace other than the owner, named by a ~ that cannot be expanded.
+    scrubbed_unexpanded_child = bool(
+        st.pop("_unexpanded_tilde_child_scrubbed", False)
+    )
     legacy_child_roots = bool(st.pop("_legacy_child_roots", False))
     saved_root = str(st.get("workspace_root") or "")
     saved_root_hash = str(st.get("workspace_root_hash") or "")
@@ -3277,6 +3282,25 @@ def handle_hook(
     # Set when a saved owner or child root has a workspace-local config that cannot
     # be read safely, so its resolution failed closed (see below).
     refusal_hits: list[bool] = []
+    owner_real_seen: list[str] = []
+
+    def _unhashed_root_ok(rpath: str, abs_r: str, real_r: str) -> bool:
+      # A workspace other than the owner saved without the hash of its path is
+      # taken only where it resolves to as it lies below the saved owner, as
+      # the last one is above (see _same_below_owner).
+      if real_r == abs_r or rpath == saved_root:
+        return True
+      if not owner_real_seen:
+        owner_real_seen.append(
+            _saved_root_real(
+                saved_root,
+                saved_root_hash.strip(),
+                state_mod=state_mod,
+                env=env_map,
+                config_mod=config_mod,
+            )
+        )
+      return state_mod._same_below_owner(owner_real_seen[0], abs_r, real_r)
 
     def _apply_saved_roots_policy(
         cur_cfg: Any,
@@ -3330,7 +3354,12 @@ def handle_hook(
           abs_r = os.path.normpath(os.path.abspath(exp_r))
           real_r = os.path.normpath(os.path.realpath(abs_r))
           if not os.path.islink(abs_r) and not os.path.islink(real_r) and (
-              real_r == abs_r or not exp_h or state_mod.path_hash(real_r) == exp_h
+              real_r == abs_r
+              or (
+                  state_mod.path_hash(real_r) == exp_h
+                  if exp_h
+                  else _unhashed_root_ok(rpath, abs_r, real_r)
+              )
           ):
             covered_hashes.add(state_mod.path_hash(rpath))
             covered_hashes.add(state_mod.path_hash(abs_r))
@@ -3404,8 +3433,11 @@ def handle_hook(
             or os.path.islink(real_r)
             or (
                 real_r != abs_r
-                and exp_h
-                and state_mod.path_hash(real_r) != exp_h
+                and (
+                    state_mod.path_hash(real_r) != exp_h
+                    if exp_h
+                    else not _unhashed_root_ok(rpath, abs_r, real_r)
+                )
             )
         ):
           all_roots_verified = False
@@ -3554,12 +3586,13 @@ def handle_hook(
             "b": False,
             "p": False,
         })
-    # One named by a ~ that cannot be expanded, or by what cannot be taken as
-    # a path, can neither be listed nor checked. Steps run in it may wait to
-    # be sent, so the conversation fails closed (see _recheck_child_roots).
-    legacy_eff_unchecked = bool(
-        legacy_child_roots
-        and saved_eff_root.strip()
+    # A last workspace other than the owner named by a ~ that cannot be
+    # expanded, or by what cannot be taken as a path, can neither be listed
+    # nor checked, in any conversation; nor can one whose path loading under
+    # metadata_only dropped so. Steps run in it may wait to be sent, so the
+    # conversation fails closed (see _recheck_child_roots).
+    last_eff_unchecked = scrubbed_unexpanded_child or bool(
+        saved_eff_root.strip()
         and not saved_eff_abs
         and saved_eff_root.strip() != saved_root.strip()
         and not (
@@ -3598,15 +3631,24 @@ def handle_hook(
     ) -> tuple[str, str]:
       root = entry["r"]
       if root:
+        # One reached through a link, even one above it that leads where it
+        # is not, or one that cannot be looked at, is lost. Only one missing
+        # below directories that are what they seem is gone.
         try:
-          if not os.path.lexists(root):
-            return "gone", ""
-          if config_mod._is_symlink_or_junction(Path(root))[0]:
-            return "lost", ""
           real = os.path.normpath(os.path.realpath(root))
-          if real != root or state_mod.path_hash(real) != entry["h"]:
+          if real != root:
             return "lost", ""
-          if not os.path.isdir(real):
+          try:
+            mode = os.lstat(root).st_mode
+          except (FileNotFoundError, NotADirectoryError):
+            return "gone", ""
+          if (
+              stat.S_ISLNK(mode)
+              or config_mod._is_symlink_or_junction(Path(root))[0]
+              or state_mod.path_hash(real) != entry["h"]
+          ):
+            return "lost", ""
+          if not stat.S_ISDIR(mode):
             return "gone", ""
         except (OSError, ValueError, UnicodeError):
           return "lost", ""
@@ -3657,7 +3699,7 @@ def handle_hook(
       while len(child_roots) > state_mod._MAX_CHILD_ROOTS:
         del child_roots[0]
         _fail_closed(True)
-      if legacy_eff_unchecked:
+      if last_eff_unchecked:
         _fail_closed(True)
       kept: list[dict[str, Any]] = []
       for entry in child_roots:
@@ -4012,9 +4054,11 @@ def handle_hook(
       # marked to wait for a later event to check its policy again, with the
       # restrictions of the policies that could be read, and those of a child
       # that can no longer be checked. An event in the owner workspace whose
-      # own policy cannot be read keeps only what the layers of it that could
-      # be read set. What a policy that cannot be read fails closed to is not a
-      # policy and is never kept: it would hold after the file is fixed. An
+      # own policy cannot be read keeps, of the policies it read, only what
+      # the layers of its own that could be read set; it keeps the children
+      # it found as well, as a state saved before they were listed names them
+      # nowhere else. What a policy that cannot be read fails closed to is not
+      # a policy and is never kept: it would hold after the file is fixed. An
       # opt-out is kept as metadata_only; a global config that cannot be read
       # is not an opt-out. While the conversation is restricted, held_steps
       # keeps dry_run on until a later event has read these steps.
@@ -4034,7 +4078,7 @@ def handle_hook(
       if skip_own_policy and not child_event:
         if not (owner_event and _policy_unreadable(own_cfg)):
           return response, []
-        limits = _readable_limits_of(own_cfg)
+        limits = _readable_limits_of(own_cfg) | child_fail_closed
       else:
         if child_event and blocked_eff_root != (
             st.get("effective_workspace_root"),
@@ -4043,10 +4087,10 @@ def handle_hook(
           st["effective_workspace_root"] = blocked_eff_root[0]
           st["effective_workspace_root_hash"] = blocked_eff_root[1]
           keep_changes = True
-        if blocked_children != (st.get("child_workspace_roots") or []):
-          st["child_workspace_roots"] = blocked_children
-          keep_changes = True
         limits = readable_limits | child_fail_closed
+      if blocked_children != (st.get("child_workspace_roots") or []):
+        st["child_workspace_roots"] = blocked_children
+        keep_changes = True
       if stored_pm != "metadata_only" and (
           "metadata_only" in limits or "opted_out" in limits
       ):
@@ -4078,6 +4122,7 @@ def handle_hook(
       st["held_steps"] = True
       _hold_unread_transcripts(st, transcript_path, state_mod=state_mod)
     state_mod._drop_text_for_privacy_mode(st, cfg.privacy_mode, env=env_map)
+    st.pop("_unexpanded_tilde_child_scrubbed", None)
     if st.pop("_unexpanded_tilde_root_scrubbed", False):
       scrubbed_unexpanded_root = True
     if scrubbed_unexpanded_root and cfg.enabled:

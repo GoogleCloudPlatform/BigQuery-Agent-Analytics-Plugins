@@ -2337,6 +2337,8 @@ def _drop_text_for_privacy_mode(
   if privacy_mode == "metadata_only":
     state["last_assistant_text"] = ""
     state["last_assistant_text_truncated"] = False
+    raw_owner = state.get("workspace_root")
+    owner_named = raw_owner.strip() if isinstance(raw_owner, str) else ""
     for path_key, hash_key in (
         ("workspace_root", "workspace_root_hash"),
         ("effective_workspace_root", "effective_workspace_root_hash"),
@@ -2354,6 +2356,19 @@ def _drop_text_for_privacy_mode(
           )
           if _has_unexpanded_tilde(exp_val):
             state["_unexpanded_tilde_root_scrubbed"] = True
+            saved_h = state.get(hash_key)
+            if (
+                path_key == "effective_workspace_root"
+                and cleaned_val != owner_named
+                and not (
+                    _is_hex_hash(saved_h)
+                    and saved_h == state.get("workspace_root_hash")
+                )
+            ):
+              # A last workspace other than the owner whose ~ cannot be
+              # expanded is a child no path of which is known, so the hook
+              # fails closed on it (see handle_hook). The mark is never saved.
+              state["_unexpanded_tilde_child_scrubbed"] = True
           if not _is_hex_hash(state.get(hash_key)):
             canon_h = _canonical_root_hash(cleaned_val, env=env)
             if canon_h:
@@ -2537,6 +2552,7 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
 
   state.pop("_active_cursor_reset", None)
   state.pop("_unexpanded_tilde_root_scrubbed", None)
+  state.pop("_unexpanded_tilde_child_scrubbed", None)
   state.pop("_legacy_child_roots", None)
   save_privacy_mode = _sanitize_privacy_mode(state.get("privacy_mode"))
   if save_privacy_mode == "metadata_only":
@@ -2995,6 +3011,7 @@ def _sanitize_rollback_bytes(
     for transient_key in (
         "_active_cursor_reset",
         "_unexpanded_tilde_root_scrubbed",
+        "_unexpanded_tilde_child_scrubbed",
     ):
       parsed.pop(transient_key, None)
     return (
@@ -4662,6 +4679,7 @@ def _resolve_state_current_policy(
     resolved_out: dict[str, str] | None = None,
     scanned_out: dict[str, str] | None = None,
     pending_out: set[str] | None = None,
+    child_dry_run_out: list[bool] | None = None,
 ) -> tuple[str | None, bool]:
   """Re-resolves current disk privacy_mode & dry_run for a paused conversation.
 
@@ -4676,6 +4694,8 @@ def _resolve_state_current_policy(
   ``pending_out``, such a child that cannot be searched for, as the owner
   cannot be found, adds that hash there instead of failing closed, so the
   caller can list it to be checked by a later event that finds the owner.
+  With ``child_dry_run_out``, True is added there when a workspace other than
+  the owner forces dry_run, or a child fails closed to it.
   """
   owner_root = raw_state.get("workspace_root")
   child_root = raw_state.get("effective_workspace_root")
@@ -4790,14 +4810,20 @@ def _resolve_state_current_policy(
       covered_hashes.add(path_hash(abs_cleaned))
       if real_cleaned not in roots:
         roots.append(real_cleaned)
+  child_dry_run = False
+
+  def note_child_dry_run() -> None:
+    nonlocal child_dry_run
+    child_dry_run = True
+    if child_dry_run_out is not None and not child_dry_run_out:
+      child_dry_run_out.append(True)
+
   try:
     config_mod = importlib.import_module(f"{_pkg}.config" if _pkg else "config")
   except Exception:
-    return "metadata_only", bool(
-        stored_dry_run
-        or blocked_child_unchecked
-        or any(not e["r"] for e in child_entries)
-    )
+    if blocked_child_unchecked or any(not e["r"] for e in child_entries):
+      note_child_dry_run()
+    return "metadata_only", bool(stored_dry_run or child_dry_run)
   live_pm: str | None = "metadata_only" if has_symlink_root else None
   live_dry_run = False
   gpath = (
@@ -4899,6 +4925,7 @@ def _resolve_state_current_policy(
     elif where == "lost" or (where == "gone" and entry["b"]):
       live_pm = "metadata_only"
       live_dry_run = True
+      note_child_dry_run()
   eff_hash = str(raw_eff_hash) if _is_hex_hash(raw_eff_hash) else ""
   if (
       legacy_list
@@ -4923,6 +4950,7 @@ def _resolve_state_current_policy(
     else:
       live_pm = "metadata_only"
       live_dry_run = True
+      note_child_dry_run()
   if resolved_out is not None:
     for r in roots:
       resolved_out.setdefault(path_hash(r), r)
@@ -4934,6 +4962,13 @@ def _resolve_state_current_policy(
   if not global_explicitly_disabled:
     probe_env["BQAA_TRACE_ENABLED"] = "true"
   probe_env.setdefault("BQAA_PROJECT_ID", "probe-project")
+  owner_roots = {r for r in (owner_real, owner_path) if r}
+
+  def is_owner_root(path: str) -> bool:
+    return path in owner_roots or bool(
+        owner_hash and path_hash(path) == owner_hash
+    )
+
   resolve_targets: list[list[str] | None] = [[r] for r in roots] if roots else [None]
   for ws_arg in resolve_targets:
     try:
@@ -4955,6 +4990,8 @@ def _resolve_state_current_policy(
         live_pm = _sanitize_privacy_mode(readable_pm)
       if getattr(rcfg, "readable_dry_run", True):
         live_dry_run = True
+        if not is_owner_root(ws_arg[0]):
+          note_child_dry_run()
       continue
     if rcfg.privacy_mode == "metadata_only" or not rcfg.enabled:
       live_pm = "metadata_only"
@@ -4968,6 +5005,8 @@ def _resolve_state_current_policy(
         else getattr(rcfg, "readable_dry_run", rcfg.dry_run)
     ):
       live_dry_run = True
+      if ws_arg is not None and not is_owner_root(ws_arg[0]):
+        note_child_dry_run()
   if not roots:
     # Legacy owner-less state has no verifiable owner workspace on disk; fail
     # closed to metadata_only so an upgraded tightened workspace never leaks.
@@ -4975,6 +5014,7 @@ def _resolve_state_current_policy(
   if blocked_child_unchecked:
     live_pm = "metadata_only"
     live_dry_run = True
+    note_child_dry_run()
   return live_pm, live_dry_run
 
 
@@ -5102,6 +5142,7 @@ def _build_replay_checkpoint(
   resolved_roots: dict[str, str] = {}
   scanned_roots: dict[str, str] = {}
   pending_roots: set[str] = set()
+  child_dry_flag: list[bool] = []
   live_pm, live_dry_run = _resolve_state_current_policy(
       raw_state,
       env=env,
@@ -5110,6 +5151,7 @@ def _build_replay_checkpoint(
       resolved_out=resolved_roots,
       scanned_out=scanned_roots,
       pending_out=pending_roots,
+      child_dry_run_out=child_dry_flag,
   )
   # A workspace whose own config cannot be read now is listed as a child whose
   # policy waits to be checked again, as a blocked event lists it, instead of
@@ -5137,6 +5179,8 @@ def _build_replay_checkpoint(
     add_eff_root = False
     live_pm = "metadata_only"
     live_dry_run = True
+    child_dry_flag.append(True)
+  child_dry_run = bool(child_dry_flag)
   if owner_privacy_mode == "metadata_only":
     effective_privacy_mode: str | None = "metadata_only"
   elif live_pm == "metadata_only":
@@ -5357,15 +5401,19 @@ def _build_replay_checkpoint(
           privacy_mode=effective_privacy_mode,
       )
   )
-  if live_dry_run and (raw_state.get("dry_run") is not True or held_steps):
+  if live_dry_run and (
+      raw_state.get("dry_run") is not True or held_steps or child_dry_run
+  ):
     # A dry_run set here holds, as one a blocked event sets does, until the
     # steps left unread are read: those in the transcript read last, and in
     # each the conversation left before it was read to its end. An idle
     # SessionStart must not lift it before then, nor may the conversation
     # start over with no state, which reads its transcript from the start
-    # under no such limit. One the conversation keeps only until held steps
-    # are read binds these too, as they may hold steps run where it is set
-    # now; one it keeps for good needs no list.
+    # under no such limit. One already kept until held steps are read binds
+    # these too, as they may hold steps run where it is set now. An idle
+    # SessionStart lifts one kept otherwise, so one a child forces is held
+    # even then; one only the owner's own policy sets is checked again by
+    # each event.
     held_steps = True
     held = list(held_keys.get("held_transcript_hashes") or [])
     for unread in (*prior_tx_offsets, tpath_hash):
@@ -5376,6 +5424,29 @@ def _build_replay_checkpoint(
       held_keys["held_transcript_hashes_overflowed"] = True
     if held:
       held_keys["held_transcript_hashes"] = held
+  # Starting over reads the transcript from its start under no limits. So a
+  # conversation that keeps dry_run or metadata_only, or names a last
+  # workspace other than the owner in a state saved before children were
+  # listed, keeps a checkpoint even before any of its transcript was read.
+  eff_named = raw_eff_root.strip() if isinstance(raw_eff_root, str) else ""
+  owner_named = (
+      raw_owner_root.strip() if isinstance(raw_owner_root, str) else ""
+  )
+  legacy_child = bool(
+      "child_workspace_roots" not in raw_state
+      and (eff_named or saved_eff_hash)
+      and not (saved_eff_hash and saved_eff_hash == saved_owner_hash)
+      and not (eff_named and eff_named == owner_named)
+  )
+  keeps_limits = bool(
+      effective_dry_run
+      or owner_privacy_mode == "metadata_only"
+      or (
+          effective_privacy_mode == "metadata_only"
+          and (saved_owner_hash or saved_eff_hash)
+      )
+      or legacy_child
+  )
   if (
       offset == 0
       and inv_num == 0
@@ -5417,6 +5488,7 @@ def _build_replay_checkpoint(
       and not child_roots
       and not held_steps
       and not held_keys
+      and not keeps_limits
   ):
     return None
   ckpt: dict[str, Any] = {
