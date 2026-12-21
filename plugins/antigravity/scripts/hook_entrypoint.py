@@ -5154,11 +5154,21 @@ def handle_hook(
         )
 
       # With `skip_open`, the records of failed calls' partial replies whose
-      # messages came already are left out.
+      # messages came already are left out. So they are for a step whose tool
+      # ran, as a failed call's partial reply runs none.
+      step_idx_b = step.get("step_index")
+      skip_open_b = skip_open or (
+          isinstance(step_idx_b, int)
+          and not isinstance(step_idx_b, bool)
+          and step_idx_b
+          in _tracked_tool_step_indices(
+              step_tool_meta, st.get("open_tool_spans", {})
+          )
+      )
       all_idxs = [
           i
           for i in range(len(llm_fallback_latencies))
-          if not (skip_open and llm_fallback_latencies[i].get("r") is True)
+          if not (skip_open_b and llm_fallback_latencies[i].get("r") is True)
       ]
       prior_idxs = [
           i for i in all_idxs if llm_fallback_latencies[i].get("i") != norm_cur_inv
@@ -5231,19 +5241,25 @@ def handle_hook(
             matched_idxs = out_idxs
         if target_call is not None and not is_prior_b and missing_calls:
           # A record without a call number that is still open, that of a
-          # failed call's partial reply whose message came, is of an earlier
-          # call while one has no step yet: the step of this call takes
-          # another record that it matches first.
-          kept_idxs = [
+          # failed call's partial reply whose message came, may be that of
+          # each earlier call that has no step yet: the step of this call
+          # takes one only past as many open records ahead of it, as it takes
+          # the sole such record below.
+          open_ahead = [
+              idx
+              for idx in bucket_idxs
+              if llm_fallback_latencies[idx].get("c") == -1
+              and llm_fallback_latencies[idx].get("r") is True
+          ]
+          matched_idxs = [
               idx
               for idx in matched_idxs
               if not (
                   llm_fallback_latencies[idx].get("c") == -1
                   and llm_fallback_latencies[idx].get("r") is True
+                  and missing_calls > sum(1 for u in open_ahead if u < idx)
               )
           ]
-          if kept_idxs:
-            matched_idxs = kept_idxs
         unidx_in_bucket = [
             idx for idx in bucket_idxs if llm_fallback_latencies[idx].get("c") == -1
         ]
@@ -6352,15 +6368,19 @@ def handle_hook(
     ) -> tuple[dict[str, int | None], bool]:
       effective: dict[str, int | None] = {}
 
-      def _note_earlier_reply(step_obj: Mapping[str, Any], took: bool) -> None:
+      def _note_earlier_reply(
+          step_obj: Mapping[str, Any], took: bool, *, other_call: bool = False
+      ) -> None:
         # A step that took the record of an earlier call at the report of a
-        # new call without a call number is that earlier call's reply.
+        # new call without a call number is that earlier call's reply. So it
+        # is with `other_call`, at a report of another call that the hook
+        # does not name as a new one.
         s_idx = step_obj.get("step_index")
         if (
             took
             and earlier_reply_steps_out is not None
             and is_post_invocation
-            and was_new_call
+            and (was_new_call or other_call)
             and explicit_call_num is None
             and isinstance(s_idx, int)
             and not isinstance(s_idx, bool)
@@ -6785,6 +6805,29 @@ def handle_hook(
                 settled_calls_out.add(drop_c)
               if isinstance(base_latencies, dict):
                 base_latencies.pop(str(drop_c), None)
+          else:
+            # The message of an earlier turn takes its call's records but that
+            # of its partial reply, whose step can still come in this batch:
+            # that one is marked so, and the next turn's PreInvocation drops
+            # it once no step took it.
+            drop_c_p = drop_note.get("c")
+            if (
+                isinstance(drop_c_p, int)
+                and not isinstance(drop_c_p, bool)
+                and drop_c_p >= 0
+            ):
+              prior_left_fbs: list[dict[str, Any]] = []
+              for fb in llm_fallback_latencies:
+                if (
+                    fb.get("i") == drop_note.get("i")
+                    and fb.get("i") != norm_cur_inv_id
+                    and fb.get("c") == drop_c_p
+                ):
+                  if fb.get("p") is not True:
+                    continue
+                  fb["r"] = True
+                prior_left_fbs.append(fb)
+              llm_fallback_latencies[:] = prior_left_fbs
           # A later call of the message's turn that failed alike may have
           # left this message just as well. Its note stays, as its own
           # message can still come, but is marked: a Stop that ends the turn,
@@ -7309,7 +7352,8 @@ def handle_hook(
               )
               effective[pos_key] = _extract_valid_fb_lat(matched_contr_fb)
               _set_fb_eid(pos_key, _extract_valid_fb_eid(matched_contr_fb))
-              _note_earlier_reply(st_obj, True)
+              # A step that contradicts the report is another call's reply.
+              _note_earlier_reply(st_obj, True, other_call=True)
             else:
               effective[pos_key] = None
             continue
@@ -7371,7 +7415,7 @@ def handle_hook(
             matched_cu_fb = llm_fallback_latencies.pop(matched_cu_idxs[0])
             effective[pos_key] = _extract_valid_fb_lat(matched_cu_fb)
             _set_fb_eid(pos_key, _extract_valid_fb_eid(matched_cu_fb))
-            _note_earlier_reply(st_obj, True)
+            _note_earlier_reply(st_obj, True, other_call=True)
           else:
             effective[pos_key] = None
           continue
@@ -7674,7 +7718,13 @@ def handle_hook(
           ]
           # An open record, that of a failed call's partial reply whose
           # message came, is not that of the reply that this report gives,
-          # nor of a step that the other records it matches account for.
+          # nor of a step that the other records it matches account for,
+          # beside the steps ahead with call indices that they may be of.
+          rem_idx_sig = sum(
+              cnt
+              for (_, sk), cnt in remaining_count_for_call_sig.items()
+              if sk == sig_key_cur
+          )
           skip_open_u = bool(
               open_idxs_u
               and (
@@ -7687,7 +7737,8 @@ def handle_hook(
                       and has_post_text
                       and not step_is_empty
                   )
-                  or len(matched_idxs_u) - len(open_idxs_u) == unidx_exp_fb
+                  or len(matched_idxs_u) - len(open_idxs_u)
+                  == unidx_exp_fb + rem_idx_sig
               )
           )
           if skip_open_u:
@@ -7738,9 +7789,21 @@ def handle_hook(
               has_valid_unidx = False
           continue
 
+        # An open record waits only for a step that fits it, as above.
+        open_fits_u = (
+            set()
+            if is_post_invocation and applies_to_cur_post
+            else set(
+                _matching_same_turn_fallback_indices(
+                    st_obj, cur_inv_id=cur_inv_id
+                )
+            )
+        )
         has_prior_unidx_text_fb = any(
-            fb.get("c") == -1 and fb.get("i") == norm_cur_inv_id
-            for fb in llm_fallback_latencies
+            fb.get("c") == -1
+            and fb.get("i") == norm_cur_inv_id
+            and (fb.get("r") is not True or fb_i in open_fits_u)
+            for fb_i, fb in enumerate(llm_fallback_latencies)
         )
         is_error_step_u = (
             str(st_obj.get("status") or "").strip().upper()
@@ -14456,7 +14519,8 @@ def handle_hook(
 
         # A report with text after a tool, its PreInvocation missed, is of a
         # new call without a call number: the steps emitted before the tool
-        # are of earlier calls, so none of them is its reply.
+        # are of earlier calls, so none of them is its reply, while a step
+        # emitted past the tool's step is the new call's.
         post_after_tool_unidx_call = (
             eff_call_idx is None
             and was_tool_since_last_post
@@ -14464,8 +14528,27 @@ def handle_hook(
             and not post_of_other_attempt
             and has_post_txt_p
         )
-        prev_emitted_ge_baseline = not post_after_tool_unidx_call and any(
-            idx >= baseline for idx in prev_emitted_planner_steps
+        prev_emitted_floor = baseline
+        if post_after_tool_unidx_call:
+          prev_emitted_floor = max(
+              baseline,
+              max(
+                  _tracked_tool_step_indices(
+                      step_tool_meta, st.get("open_tool_spans", {})
+                  ),
+                  default=-1,
+              )
+              + 1,
+          )
+        if eff_call_idx is None and not post_was_new_call:
+          # So it is past a step of the batch that took an earlier call's
+          # record at this report, and is that call's reply: the report is of
+          # another call, and the steps emitted before are earlier still.
+          prev_emitted_floor = max(
+              [prev_emitted_floor, *(s + 1 for s in post_earlier_reply_steps)]
+          )
+        prev_emitted_ge_baseline = any(
+            idx >= prev_emitted_floor for idx in prev_emitted_planner_steps
         )
         if (
             post_of_other_attempt
