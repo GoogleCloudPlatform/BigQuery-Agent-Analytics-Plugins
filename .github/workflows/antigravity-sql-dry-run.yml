@@ -38,9 +38,11 @@
 # Security & cleanup notes: target a dedicated sandbox GCP project and keep a
 # repository-scoped WIF provider `attribute_condition` requiring this repository
 # plus `refs/heads/main` or a protected GitHub `environment` OIDC claim
-# (optionally complemented by binding this job to that protected GitHub
-# `environment:` with required reviewers and branch policies), because
-# `bootstrap_ephemeral=true` uses `bigquery.datasets.delete`. Ephemeral datasets carry labels
+# (binding `environment:` on this job is REQUIRED when `attribute_condition`
+# matches the `environment` claim, and changes the OIDC `sub` claim from
+# `repo:<owner>/<repo>:ref:refs/heads/main` to
+# `repo:<owner>/<repo>:environment:<name>`), because `bootstrap_ephemeral=true`
+# requires `bigquery.datasets.delete`. Ephemeral datasets carry labels
 # `managed_by:bqaa_sql_dry_run` and a per-run `bqaa_run_id:<id>` plus a 1-hour
 # default expiration for tables/views (BigQuery datasets themselves do not
 # auto-expire). Because GitHub Actions sends SIGKILL ~10s after cancellation if
@@ -99,14 +101,18 @@ jobs:
     name: BigQuery SQL dry-run (Antigravity)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    # Optional defense-in-depth: bind this job to a protected GitHub Environment
+    # Defense-in-depth: bind this job to a protected GitHub Environment
     # (for example `environment: bqaa-sql-dry-run` with required reviewers and a
     # `main`-only deployment branch policy) and scope BQAA_SQL_WIF_PROVIDER and
     # BQAA_SQL_SERVICE_ACCOUNT to it. A GitHub Environment complements rather
     # than replaces a repository-scoped WIF provider `attribute_condition`
     # requiring this repository plus `refs/heads/main` or the protected
-    # environment claim, especially because `bootstrap_ephemeral=true` requires
-    # `bigquery.datasets.delete` in the target sandbox project.
+    # environment claim; binding `environment:` is required if the WIF
+    # `attribute_condition` checks the `environment` claim, and changes the OIDC
+    # `sub` claim from `repo:<owner>/<repo>:ref:refs/heads/main` to
+    # `repo:<owner>/<repo>:environment:<name>`. Especially important because
+    # `bootstrap_ephemeral=true` requires `bigquery.datasets.delete` in the
+    # target sandbox project.
     permissions:
       contents: read
       id-token: write

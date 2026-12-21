@@ -151,6 +151,9 @@ CANONICAL_SQL_ORDER: tuple[tuple[str, str, bool], ...] = (
 )
 
 _BOOTSTRAP_PHASES: frozenset[str] = frozenset({"ddl", "view", "pricing"})
+_CANONICAL_QUERY_FILES: frozenset[str] = frozenset(
+    rel for rel, phase, _ in CANONICAL_SQL_ORDER if phase == "query"
+)
 
 
 class _ValidationInterrupted(BaseException):
@@ -804,30 +807,36 @@ def load_and_render_plan(
             # and trailing comments — intentionally stricter than
             # bigquery_rest.render_canonical_views, which discards comments
             # outside OPTIONS(description=...) and the AS <query> body).
-            render_sql_statement(
-                text,
-                project=project,
-                raw_dataset=raw_dataset,
-                dataset=dataset,
-                table=table,
-                uses_raw_as_dataset=asset.uses_raw_as_dataset,
-                strict_all_placeholders=True,
-            )
+            try:
+                render_sql_statement(
+                    text,
+                    project=project,
+                    raw_dataset=raw_dataset,
+                    dataset=dataset,
+                    table=table,
+                    uses_raw_as_dataset=asset.uses_raw_as_dataset,
+                    strict_all_placeholders=True,
+                )
+            except ValueError as exc:
+                raise ValueError(f"{asset.rel_path}: {exc}") from exc
         stmts = split_sql_statements(text)
         if not stmts:
             raise ValueError(f"SQL file {asset.rel_path} contains no statements")
         assigned_dataset = raw_dataset if asset.uses_raw_as_dataset else dataset
         will_bootstrap = bootstrap_ephemeral and asset.phase in _BOOTSTRAP_PHASES
         for idx, stmt in enumerate(stmts, start=1):
-            rendered = render_sql_statement(
-                stmt,
-                project=project,
-                raw_dataset=raw_dataset,
-                dataset=dataset,
-                table=table,
-                uses_raw_as_dataset=asset.uses_raw_as_dataset,
-                strict_all_placeholders=(asset.phase == "view"),
-            )
+            try:
+                rendered = render_sql_statement(
+                    stmt,
+                    project=project,
+                    raw_dataset=raw_dataset,
+                    dataset=dataset,
+                    table=table,
+                    uses_raw_as_dataset=asset.uses_raw_as_dataset,
+                    strict_all_placeholders=(asset.phase == "view"),
+                )
+            except ValueError as exc:
+                raise ValueError(f"{asset.rel_path}#{idx}: {exc}") from exc
             if will_bootstrap:
                 validate_bootstrap_statement_target(
                     rendered,
@@ -1209,7 +1218,6 @@ def run_validation(
     deleted_ephemeral: list[str] = []
     teardown_errors: list[str] = []
     results: list[StatementResult] = []
-    dry_run_estimates: list[int | None] = []
     bootstrap_error: str | None = None
     budget_error: str | None = None
     interrupted_signal: int | None = None
@@ -1311,6 +1319,22 @@ def run_validation(
                             and _READONLY_QUERY_HEADER_RE.match(stripped_sql) is not None
                         )
                         if not is_readonly_query:
+                            if item.rel_path in _CANONICAL_QUERY_FILES:
+                                results.append(
+                                    StatementResult(
+                                        rel_path=item.rel_path,
+                                        statement_index=item.statement_index,
+                                        phase=item.phase,
+                                        parameters=list(item.parameters),
+                                        ok=False,
+                                        error=(
+                                            f"Refusing non-SELECT/WITH statement in canonical "
+                                            f"query file {item.rel_path}#{item.statement_index} "
+                                            f"in --queries-only mode"
+                                        ),
+                                    )
+                                )
+                                continue
                             is_bootstrap_stmt = (
                                 item.phase in _BOOTSTRAP_PHASES
                                 or _BOOTSTRAP_HEADER_RE.match(stripped_sql) is not None
@@ -1406,7 +1430,6 @@ def run_validation(
                         continue
 
                     bytes_val, stmt_type = _parse_bq_dry_run_output(dry_proc.stdout)
-                    dry_run_estimates.append(bytes_val)
                     bootstrapped = False
 
                     if queries_only and stmt_type is not None and stmt_type.upper() != "SELECT":
@@ -1500,6 +1523,22 @@ def run_validation(
                                 )
                             )
                             break
+                        except (_ValidationInterrupted, KeyboardInterrupt, SystemExit) as exc:
+                            sig_num = _record_interruption(exc)
+                            results.append(
+                                StatementResult(
+                                    rel_path=item.rel_path,
+                                    statement_index=item.statement_index,
+                                    phase=item.phase,
+                                    parameters=list(item.parameters),
+                                    ok=False,
+                                    bytes_processed=bytes_val,
+                                    statement_type=stmt_type,
+                                    dry_run_ok=True,
+                                    error=f"Interrupted by signal {sig_num} during bootstrap execution",
+                                )
+                            )
+                            raise
                         if exec_proc.returncode != 0:
                             results.append(
                                 StatementResult(
@@ -1602,12 +1641,15 @@ def run_validation(
     checked = len(results) - skipped
     passed = sum(1 for r in results if r.ok and not r.skipped)
     failed = sum(1 for r in results if not r.ok)
-    unknown_bytes = sum(1 for b in dry_run_estimates if b is None)
+    dry_rows = [r for r in results if r.dry_run_ok]
+    unknown_bytes = sum(1 for r in dry_rows if r.bytes_processed is None)
     total_bytes: int | None
-    if not dry_run_estimates or unknown_bytes > 0:
+    if not dry_rows or unknown_bytes > 0:
         total_bytes = None
     else:
-        total_bytes = sum(b for b in dry_run_estimates if b is not None)
+        total_bytes = sum(
+            r.bytes_processed for r in dry_rows if r.bytes_processed is not None
+        )
     all_accounted = len(results) == len(plan)
     effective_signal = interrupted_signal if interrupted_signal is not None else deferred_signal
     ok = (

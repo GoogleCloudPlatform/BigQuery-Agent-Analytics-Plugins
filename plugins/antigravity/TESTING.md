@@ -282,11 +282,15 @@ green on pull requests. To run live BigQuery validation in GitHub Actions:
    `BQAA_SQL_SERVICE_ACCOUNT`.
 2. Configure a repository-scoped WIF provider `attribute_condition` requiring
    your repository plus either `refs/heads/main` or a protected GitHub
-   `environment` claim, and optionally bind the workflow job to that protected
-   GitHub `environment:` (with required reviewers and a `main`-only deployment
-   branch policy) as a complementary gate—especially when using
-   `bootstrap_ephemeral=true`, which requires `bigquery.datasets.delete` in the
-   target sandbox project.
+   `environment` claim, and bind the workflow job to that protected GitHub
+   `environment:` (with required reviewers and a `main`-only deployment branch
+   policy) as a complementary gate—note that binding `environment:` on the job
+   is **required** when `attribute_condition` matches the `environment` claim,
+   and changes the GitHub OIDC `sub` claim from
+   `repo:<owner>/<repo>:ref:refs/heads/main` to
+   `repo:<owner>/<repo>:environment:<name>`. This is especially important when
+   using `bootstrap_ephemeral=true`, which requires `bigquery.datasets.delete`
+   in the target sandbox project.
 3. Trigger **Actions -> Antigravity SQL Dry-Run -> Run workflow** with
    `bootstrap_ephemeral=true` (full DDL/view/pricing/query validation in
    temporary dataset(s)) or `bootstrap_ephemeral=false` (`--queries-only`
