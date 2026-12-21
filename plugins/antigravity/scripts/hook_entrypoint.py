@@ -3918,6 +3918,7 @@ def handle_hook(
       emitted_planner_steps.clear()
       step_tool_meta.clear()
       pending_planner_tool_names.clear()
+      st["tool_planner_floor"] = 0
       emitted_planner_step_calls.clear()
       emitted_planner_step_records.clear()
       for rec in last_turn_completed_calls:
@@ -4791,6 +4792,7 @@ def handle_hook(
       st["pending_unindexed_empty_calls"] = 0
       st["unindexed_post_latched"] = False
       st["tool_since_last_post"] = False
+      st["tool_planner_floor"] = 0
       st["turn_seen_user_input"] = False
       st["turn_post_undrained"] = False
       st["prior_turn_clean_drain"] = False
@@ -6439,6 +6441,7 @@ def handle_hook(
         error_owners_out: dict[int, set[int]] | None = None,
         pending_calls: list[int] | None = None,
         earlier_reply_steps_out: set[int] | None = None,
+        earlier_reply_fbs_out: list[dict[str, Any]] | None = None,
         post_error_like: bool = False,
         post_error_sig: str = "",
         post_after_tool: bool = False,
@@ -6521,12 +6524,17 @@ def handle_hook(
         )
 
       def _note_earlier_reply(
-          step_obj: Mapping[str, Any], took: bool, *, other_call: bool = False
+          step_obj: Mapping[str, Any],
+          took: bool,
+          *,
+          other_call: bool = False,
+          fbs: Iterable[dict[str, Any]] = (),
       ) -> None:
         # A step that took the record of an earlier call at the report of a
         # new call without a call number is that earlier call's reply. So it
         # is with `other_call`, at a report of another call that the hook
-        # does not name as a new one.
+        # does not name as a new one. The records `fbs` that it took are
+        # that call's then.
         s_idx = step_obj.get("step_index")
         if (
             took
@@ -6538,6 +6546,8 @@ def handle_hook(
             and not isinstance(s_idx, bool)
         ):
           earlier_reply_steps_out.add(s_idx)
+          if earlier_reply_fbs_out is not None:
+            earlier_reply_fbs_out.extend(fbs)
 
       # Before the pass pops the records that it links.
       # A call without a model maps to "", so its steps get no model.
@@ -7492,7 +7502,9 @@ def handle_hook(
               effective[pos_key] = _extract_valid_fb_lat(matched_contr_fb)
               _set_fb_eid(pos_key, _extract_valid_fb_eid(matched_contr_fb))
               # A step that contradicts the report is another call's reply.
-              _note_earlier_reply(st_obj, True, other_call=True)
+              _note_earlier_reply(
+                  st_obj, True, other_call=True, fbs=(matched_contr_fb,)
+              )
             else:
               effective[pos_key] = None
             continue
@@ -7578,7 +7590,9 @@ def handle_hook(
             matched_cu_fb = llm_fallback_latencies.pop(matched_cu_idxs[0])
             effective[pos_key] = _extract_valid_fb_lat(matched_cu_fb)
             _set_fb_eid(pos_key, _extract_valid_fb_eid(matched_cu_fb))
-            _note_earlier_reply(st_obj, True, other_call=True)
+            _note_earlier_reply(
+                st_obj, True, other_call=True, fbs=(matched_cu_fb,)
+            )
           else:
             effective[pos_key] = None
           continue
@@ -7697,7 +7711,7 @@ def handle_hook(
               effective[pos_key] = fb_lat_r
               _set_fb_eid(pos_key, fb_eid_r)
               if _took_failed_record(taken_r, step_pos):
-                _note_earlier_reply(st_obj, True, other_call=True)
+                _note_earlier_reply(st_obj, True, other_call=True, fbs=taken_r)
               elif fb_lat_r is not None:
                 matched_current_post = True
                 if isinstance(base_latencies, dict):
@@ -7954,6 +7968,7 @@ def handle_hook(
               st_obj,
               len(llm_fallback_latencies) < n_fb_u,
               other_call=took_failed_u,
+              fbs=taken_u,
           )
           if is_post_invocation:
             if not was_new_call and fb_lat_u is not None and not took_failed_u:
@@ -8181,6 +8196,7 @@ def handle_hook(
         emitted_planner_steps.clear()
         step_tool_meta.clear()
         pending_planner_tool_names.clear()
+        st["tool_planner_floor"] = 0
         st["turn_emitted_tx_count"] = 0
       if transcript_rotated and not new_steps and not preserve_live_turn:
         _snapshot_prior_turn_identity()
@@ -9279,6 +9295,7 @@ def handle_hook(
           st["pending_unindexed_empty_calls"] = 0
           st["unindexed_post_latched"] = False
           st["tool_since_last_post"] = False
+          st["tool_planner_floor"] = 0
           st["turn_seen_user_input"] = False
           pre_reconciled_meta = _reconcile_active_cursor_reset_steps(
               new_steps,
@@ -9561,6 +9578,7 @@ def handle_hook(
           llm_call_latencies.clear()
           st["unindexed_post_latched"] = False
           st["tool_since_last_post"] = False
+          st["tool_planner_floor"] = 0
           st["turn_post_undrained"] = False
           st["prior_turn_clean_drain"] = False
           prior_turn_pending_calls.clear()
@@ -9669,6 +9687,7 @@ def handle_hook(
           st["pending_unindexed_empty_calls"] = 0
           st["unindexed_post_latched"] = False
           st["tool_since_last_post"] = False
+          st["tool_planner_floor"] = 0
           st["turn_post_undrained"] = False
           st["prior_turn_clean_drain"] = False
           emitted_steps.clear()
@@ -10121,8 +10140,9 @@ def handle_hook(
       # end below the floor, so that the next report without a call number
       # takes none of them as its reply, even when no hook names the tool's
       # step. A step emitted since, which can be that reply, stays past it.
+      # The floor drops only when the turn or its file ends.
       st["tool_planner_floor"] = max(
-          _tool_planner_floor(),
+          state_mod._sanitize_tool_planner_floor(st.get("tool_planner_floor")),
           max(emitted_planner_steps, default=-1) + 1
           if st.get("tool_since_last_post") is not True
           else 0,
@@ -10203,6 +10223,7 @@ def handle_hook(
         st["pending_unindexed_empty_calls"] = 0
         st["unindexed_post_latched"] = False
         st["tool_since_last_post"] = False
+        st["tool_planner_floor"] = 0
         st["turn_seen_user_input"] = False
         pt_reconciled_meta = _reconcile_active_cursor_reset_steps(
             new_steps, inv_id
@@ -10258,7 +10279,7 @@ def handle_hook(
       # the next call's reply, stays past it, as does one emitted since an
       # earlier tool.
       pt_tool_floor = max(
-          _tool_planner_floor(),
+          state_mod._sanitize_tool_planner_floor(st.get("tool_planner_floor")),
           max(emitted_planner_steps, default=-1) + 1
           if st.get("tool_since_last_post") is not True
           else 0,
@@ -13811,6 +13832,7 @@ def handle_hook(
             st["pending_unindexed_empty_calls"] = 0
           st["unindexed_post_latched"] = False
           st["tool_since_last_post"] = False
+          st["tool_planner_floor"] = 0
           st["turn_seen_user_input"] = False
           st["turn_post_undrained"] = False
           st["prior_turn_clean_drain"] = False
@@ -13893,9 +13915,9 @@ def handle_hook(
 
         def _matching_same_turn_fallback_latency(
             target_c_val: int,
-        ) -> tuple[bool, int | None, str | None]:
+        ) -> tuple[bool, int | None, str | None, dict[str, Any] | None]:
           if not has_post_txt_p:
-            return False, None, None
+            return False, None, None, None
           pf_sig, po_sig = _content_sigs(
               model_output,
               model_thinking,
@@ -13925,10 +13947,17 @@ def handle_hook(
                     require_prior_turn=False,
                 )
             ):
-              return True, _extract_valid_fb_lat(fb), _extract_valid_fb_eid(fb)
-          return False, None, None
+              return (
+                  True,
+                  _extract_valid_fb_lat(fb),
+                  _extract_valid_fb_eid(fb),
+                  fb,
+              )
+          return False, None, None, None
 
         matched_unidx_retry_eid: str | None = None
+        # The record that this report matched before the batch, if any.
+        matched_unidx_retry_fb: dict[str, Any] | None = None
         post_model_tag = state_mod.normalize_model_tag(payload.get("modelName"))
         # Whether this PostInvocation left the pending start of its call to
         # another attempt.
@@ -13960,10 +13989,10 @@ def handle_hook(
           )
           post_of_other_attempt = other_attempt or left_after_report
           post_left_after_report = left_after_report
-          rep_ok, rep_lat, _ = (
+          rep_ok, rep_lat, _, _ = (
               _matching_same_turn_fallback_latency(eff_call_idx)
               if post_of_other_attempt
-              else (False, None, None)
+              else (False, None, None, None)
           )
           call_start_ms = (
               None
@@ -13995,7 +14024,9 @@ def handle_hook(
           elif was_tool_since_last_post or has_same_turn_other_fb:
             llm_call_latencies.pop(call_lat_key, None)
           elif has_post_txt_p:
-            fb_ok_p, fb_lat_p, _ = _matching_same_turn_fallback_latency(eff_call_idx)
+            fb_ok_p, fb_lat_p, _, _ = _matching_same_turn_fallback_latency(
+                eff_call_idx
+            )
             if fb_ok_p:
               post_call_latency_ms = fb_lat_p
             else:
@@ -14054,10 +14085,13 @@ def handle_hook(
           elif not was_unidx_post_latched or was_tool_since_last_post:
             llm_call_latencies.pop("_", None)
           elif has_post_txt_p:
-            fb_ok_u, fb_lat_u, fb_eid_u = _matching_same_turn_fallback_latency(-1)
+            fb_ok_u, fb_lat_u, fb_eid_u, fb_rec_u = (
+                _matching_same_turn_fallback_latency(-1)
+            )
             if fb_ok_u:
               post_call_latency_ms = fb_lat_u
               matched_unidx_retry_eid = fb_eid_u
+              matched_unidx_retry_fb = fb_rec_u
             else:
               llm_call_latencies.pop("_", None)
           else:
@@ -14150,6 +14184,7 @@ def handle_hook(
           st["pending_unindexed_empty_calls"] = 0
           st["unindexed_post_latched"] = False
           st["tool_since_last_post"] = False
+          st["tool_planner_floor"] = 0
           st["turn_seen_user_input"] = False
         elif (
             is_stopped_state
@@ -14252,8 +14287,10 @@ def handle_hook(
         emitted_rows: list[dict[str, Any]] = []
         post_planner_meta: list[dict[str, int | None]] = []
         matched_current_post_in_tail = False
-        # The steps of the batch that took the records of earlier calls.
+        # The steps of the batch that took the records of earlier calls, and
+        # those records.
         post_earlier_reply_steps: set[int] = set()
+        post_earlier_reply_fbs: list[dict[str, Any]] = []
         post_lat_diag: dict[str, bool] = {}
         post_err_txt = str(payload.get("error") or "").strip()
         post_err_rec: dict[str, Any] | None = None
@@ -14424,6 +14461,7 @@ def handle_hook(
                   settled_calls_out=post_settled_calls,
                   error_owners_out=post_em_owners,
                   earlier_reply_steps_out=post_earlier_reply_steps,
+                  earlier_reply_fbs_out=post_earlier_reply_fbs,
                   post_error_like=post_is_error_like,
                   post_error_sig=post_err_sig,
                   post_after_tool=post_after_tool_unidx_call,
@@ -14431,14 +14469,14 @@ def handle_hook(
           )
           # The record that this report matched before the batch, when a step
           # of the batch took it as an earlier call's reply, is that call's:
-          # its latency and hook link are none of this report's.
-          if matched_unidx_retry_eid and any(
-              post_fb_eids.get(f"pos:{p_i}") == matched_unidx_retry_eid
-              for p_i, p_step in enumerate(new_steps)
-              if p_step.get("step_index") in post_earlier_reply_steps
+          # its latency and hook link are none of this report's, whether or
+          # not that record has an event id.
+          if matched_unidx_retry_fb is not None and any(
+              fb is matched_unidx_retry_fb for fb in post_earlier_reply_fbs
           ):
             post_call_latency_ms = None
             matched_unidx_retry_eid = None
+            matched_unidx_retry_fb = None
           emitted_rows = transcript_mod.steps_to_rows(
               new_steps,
               cfg,
@@ -14853,9 +14891,13 @@ def handle_hook(
               and fb.get("r") is True
           ]
           # A step emitted up to the tools that ran before this report is an
-          # earlier call's, even once a report since cleared the tool floor.
+          # earlier call's, even once a report since cleared the tool floor,
+          # and whether or not the tools' hooks named their steps.
           beside_floor = max(
               prev_emitted_floor,
+              state_mod._sanitize_tool_planner_floor(
+                  st.get("tool_planner_floor")
+              ),
               max(
                   _tracked_tool_step_indices(
                       step_tool_meta, st.get("open_tool_spans", {})
@@ -14907,6 +14949,13 @@ def handle_hook(
                   for fb in open_fbs
               )
           )
+        if post_beside_open and matched_unidx_retry_fb is not None:
+          # A report of a new call beside an open record repeats none: the
+          # record that it matched before the batch is an earlier call's, so
+          # its latency and hook link are none of this report's.
+          post_call_latency_ms = None
+          matched_unidx_retry_eid = None
+          matched_unidx_retry_fb = None
         if eff_call_idx is not None:
           # The message of a call whose partial reply is still to come is not
           # that reply: the call's first report stands for it until its step
@@ -15159,7 +15208,7 @@ def handle_hook(
         elif (
             post_call_latency_ms is None
             and not post_of_other_attempt
-            and not matched_unidx_retry_eid
+            and matched_unidx_retry_fb is None
             and (
                 (not already_emitted_for_call and not saw_planner)
                 or unidx_missed_pre_new_text_call
@@ -15584,6 +15633,7 @@ def handle_hook(
           emitted_planner_steps.clear()
           step_tool_meta.clear()
           pending_planner_tool_names.clear()
+          st["tool_planner_floor"] = 0
           st["turn_emitted_tx_count"] = 0
           stop_reconciled_meta = _reconcile_active_cursor_reset_steps(
               new_steps, inv_id
@@ -16018,6 +16068,7 @@ def handle_hook(
         st["pending_unindexed_empty_calls"] = 0
         st["unindexed_post_latched"] = False
         st["tool_since_last_post"] = False
+        st["tool_planner_floor"] = 0
         st["turn_seen_user_input"] = False
         st["turn_post_undrained"] = False
         st["prior_turn_clean_drain"] = False
