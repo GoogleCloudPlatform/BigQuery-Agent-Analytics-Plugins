@@ -444,6 +444,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "pending_unindexed_empty_calls": 0,
       "unindexed_post_latched": False,
       "tool_since_last_post": False,
+      "tool_planner_floor": 0,
       "emitted_planner_call_indices": [],
       "emitted_planner_step_calls": {},
       "emitted_planner_step_records": {},
@@ -1836,6 +1837,13 @@ def _read_replay_file(
   merged["tool_since_last_post"] = bool(
       parsed.get("tool_since_last_post") is True
   )
+  tool_floor = parsed.get("tool_planner_floor")
+  if (
+      isinstance(tool_floor, int)
+      and not isinstance(tool_floor, bool)
+      and tool_floor >= 0
+  ):
+    merged["tool_planner_floor"] = tool_floor
   merged["turn_seen_user_input"] = bool(
       parsed.get("turn_seen_user_input") is True
   )
@@ -4955,6 +4963,14 @@ def _build_replay_checkpoint(
   )
   unindexed_post_latched = bool(raw_state.get("unindexed_post_latched") is True)
   tool_since_last_post = bool(raw_state.get("tool_since_last_post") is True)
+  raw_tool_floor = raw_state.get("tool_planner_floor")
+  tool_planner_floor = (
+      int(raw_tool_floor)
+      if isinstance(raw_tool_floor, int)
+      and not isinstance(raw_tool_floor, bool)
+      and raw_tool_floor >= 0
+      else 0
+  )
   turn_seen_user_input = bool(raw_state.get("turn_seen_user_input") is True)
   turn_post_undrained = bool(raw_state.get("turn_post_undrained") is True)
   prior_turn_clean_drain = bool(raw_state.get("prior_turn_clean_drain") is True)
@@ -5181,6 +5197,7 @@ def _build_replay_checkpoint(
       "pending_unindexed_empty_calls": pending_unindexed_empty_calls,
       "unindexed_post_latched": unindexed_post_latched,
       "tool_since_last_post": tool_since_last_post,
+      "tool_planner_floor": tool_planner_floor,
       "emitted_planner_call_indices": emitted_planner_calls,
       "emitted_planner_step_calls": emitted_planner_step_calls,
       "emitted_planner_step_records": emitted_planner_step_records,
