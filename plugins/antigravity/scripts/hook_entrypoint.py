@@ -6451,7 +6451,9 @@ def handle_hook(
         # Whether more later messages of the batch without a call index fail
         # with the report's error than the notes and records of this turn,
         # `taken_fb` among them, whose messages are still to come can take:
-        # one of them is the error of the report's own call then.
+        # one of them is the error of the report's own call then. Each call
+        # counts once: one with a call index by its note, one without by its
+        # failed record.
         n_later = 0
         later_sigs: set[str] = set()
         for ep in error_message_positions:
@@ -6488,15 +6490,10 @@ def handle_hook(
         ]:
           if (
               fb.get("i") == norm_cur_inv_id
+              and fb.get("c") == -1
+              and fb.get("e") is True
               and fb.get("r") is not True
-              and (
-                  fb.get("f") in later_sigs
-                  or (
-                      fb.get("c") == -1
-                      and fb.get("e") is True
-                      and (not fb.get("es") or fb.get("es") in later_sigs)
-                  )
-              )
+              and (not fb.get("es") or fb.get("es") in later_sigs)
           ):
             n_takers += 1
         return n_later > n_takers
@@ -6837,17 +6834,17 @@ def handle_hook(
                 and popped_em_c >= 0
             ):
               base_latencies.pop(str(popped_em_c), None)
-        elif not em_is_prior:
+        else:
           # It takes the record of the first call without a call number that
-          # failed with its error, as far as the record keeps it: it is the
-          # step of one call. That of a failed call's partial reply stays for
-          # that reply's step, which alone can still take it: it is marked
-          # so, as when such a message took the call's note. One so marked is
-          # of a call whose message came already, so this message is none of
-          # its call's.
+          # failed with its error in its turn, as far as the record keeps it:
+          # it is the step of one call. That of a failed call's partial reply
+          # stays for that reply's step, which alone can still take it: it is
+          # marked so, as when such a message took the call's note. One so
+          # marked is of a call whose message came already, so this message
+          # is none of its call's.
           for n_u, fb_u in enumerate(llm_fallback_latencies):
             if (
-                fb_u.get("i") == norm_cur_inv_id
+                (fb_u.get("i") == norm_cur_inv_id) != em_is_prior
                 and fb_u.get("c") == -1
                 and fb_u.get("e") is True
                 and fb_u.get("r") is not True
@@ -6859,21 +6856,6 @@ def handle_hook(
               else:
                 del llm_fallback_latencies[n_u]
               break
-        else:
-          # So it does of an earlier turn's, but that of a partial reply,
-          # whose step can still come in this batch: that one is marked so.
-          prior_kept_u: list[dict[str, Any]] = []
-          for fb in llm_fallback_latencies:
-            if (
-                fb.get("i") != norm_cur_inv_id
-                and fb.get("c") == -1
-                and fb.get("e") is True
-            ):
-              if fb.get("p") is not True:
-                continue
-              fb["r"] = True
-            prior_kept_u.append(fb)
-          llm_fallback_latencies[:] = prior_kept_u
         # It also takes the note, in its turn, of the one call it is the step
         # of, and that call drains without its latency: a pending call's
         # first. Else, when it took no record, it is the error of a call
@@ -14870,6 +14852,18 @@ def handle_hook(
               and fb.get("e") is True
               and fb.get("r") is True
           ]
+          # A step emitted up to the tools that ran before this report is an
+          # earlier call's, even once a report since cleared the tool floor.
+          beside_floor = max(
+              prev_emitted_floor,
+              max(
+                  _tracked_tool_step_indices(
+                      step_tool_meta, st.get("open_tool_spans", {})
+                  ),
+                  default=-1,
+              )
+              + 1,
+          )
           reply_flushed = any(
               not m.get("is_error")
               and m.get("step_index") not in post_earlier_reply_steps
@@ -14885,7 +14879,7 @@ def handle_hook(
           ) or any(
               isinstance(comp.get("p"), int)
               and not isinstance(comp.get("p"), bool)
-              and int(comp.get("p") or 0) >= prev_emitted_floor
+              and int(comp.get("p") or 0) >= beside_floor
               and comp.get("p") in prev_emitted_planner_steps
               for comp in last_turn_completed_calls
           )
@@ -15165,12 +15159,15 @@ def handle_hook(
         elif (
             post_call_latency_ms is None
             and not post_of_other_attempt
+            and not matched_unidx_retry_eid
             and (
                 (not already_emitted_for_call and not saw_planner)
                 or unidx_missed_pre_new_text_call
             )
             and has_post_txt_p
         ):
+          # A report that repeats the record it matched before the batch adds
+          # none, even once the batch's message of its call marked that one.
           recorded_fb_rec = _record_fallback_latency(
               inv_id_val=inv_id,
               call_idx=eff_call_idx,
