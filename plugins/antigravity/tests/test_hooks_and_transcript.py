@@ -55158,14 +55158,17 @@ class TestLlmResponseLatency(unittest.TestCase):
     """An ERROR_MESSAGE that takes the record of a call without a number takes no alike note of a failed call whose step came, so that note is kept.
 
     The turn's first call, without a call number, replies "Error: boom" or
-    "Error: kaboom" in 300ms. Call 1 fails after a partial reply in 450ms,
-    and its partial reply step flushes at call 2's PreInvocation. An
-    ERROR_MESSAGE without a call index flushes at call 2's PostInvocation,
-    which reports a reply in 500ms. The message is the first call's, by
-    its record, so it takes no note of call 1: call 1's note is kept, and
-    call 2 keeps its hook row. Call 1's step keeps call 1, its 450ms and
-    hook link, and call 2's step keeps call 2, its 500ms and hook link. No
-    note or call is left after Turn 1's idle stop.
+    "Error: kaboom" in 300ms. Call 1 fails with the error "boom" after a
+    partial reply in 450ms, and its partial reply step flushes at call 2's
+    PreInvocation. An ERROR_MESSAGE "boom" without a call index flushes at
+    call 2's PostInvocation, which reports a reply in 500ms. After the
+    reply "Error: boom", the message is the first call's, by its record, so
+    it takes no note of call 1: call 1's note is kept. After the reply
+    "Error: kaboom", the first call's record keeps that other error, so the
+    message is call 1's own and takes its note. Either way call 2 keeps its
+    hook row, call 1's step keeps call 1, its 450ms and hook link, and call
+    2's step keeps call 2, its 500ms and hook link. No note or call is left
+    after Turn 1's idle stop.
     """
     for reply in ("Error: boom", "Error: kaboom"):
       with self.subTest(first_reply=reply):
@@ -55182,7 +55185,8 @@ class TestLlmResponseLatency(unittest.TestCase):
         rows += self._t1_hook("PreInvocation", cid, tx, 2_000, 2)
         self._append_step(tx, self._error_step(2, "boom", None))
         post2 = self._t1_hook("PostInvocation", cid, tx, 2_500, 2, modelOutput="Final2")
-        self.assertEqual((self._call_notes(cid), self._hook_calls(post2)), ([("inv-1", 1)], [(2, 500)]))
+        notes_kept = [("inv-1", 1)] if reply == "Error: boom" else []
+        self.assertEqual((self._call_notes(cid), self._hook_calls(post2)), (notes_kept, [(2, 500)]))
         self._add_planner(tx, 3, "Final2")
         rows += post2 + self._t1_idle_stop(cid, tx, 2_600)
         lats, calls = self._named_lats(rows, post1=post1, post2=post2), self._planner_calls(rows)
@@ -59331,6 +59335,262 @@ class TestLlmResponseLatency(unittest.TestCase):
           self.assertEqual(out[0].get("es"), es)
         else:
           self.assertNotIn("es", out[0])
+
+  def test_failed_calls_report_alike_counts_apart_when_two_messages_follow_the_earlier_calls_partial_reply_in_one_batch(self) -> None:
+    """A failed call's report that fails alike counts apart when two messages follow the earlier failed call's partial reply in one batch, under either privacy mode.
+
+    Call 0 starts without a call number and fails at 411ms with the error
+    "stream reset" after the partial reply "Alpha". Its partial reply's
+    step, with call index 0 or without a call index, is written before its
+    ERROR_MESSAGE without a call index, and both flush at the next report.
+    That report, whose PreInvocation is missed, fails alike after "Alpha".
+    When a second ERROR_MESSAGE of that error follows in the batch, the
+    report is of a new call, as no other call can take that message: it
+    takes no latency, event id or row of call 0, and adds its own hook row,
+    without a latency as its start is lost, which its step links when it
+    flushes at Stop. Without that message, the report repeats call 0's and
+    adds nothing. Call 0's step takes call 0's 411ms and hook link, and
+    each reply counts once.
+    """
+    pro = "gemini-2.5-pro"
+    cases = [
+        (privacy, ci0, msgs, step4)
+        for privacy in ("full", "metadata_only")
+        for ci0 in (False, True)
+        for msgs, step4 in ((2, "never"), (2, "stop"), (1, "never"))
+    ]
+    for privacy, ci0, msgs, step4 in cases:
+      with self.subTest(privacy=privacy, ci0=ci0, msgs=msgs, step4=step4):
+        tag = f"{privacy}-{ci0}-{msgs}-{step4}".lower().replace("_", "-")
+        tx = self.root / f"failed-report-alike-two-messages-{tag}.jsonl"
+        cid = f"conv-lat-failed-report-alike-two-messages-{tag}"
+        env = {**self.env, "BQAA_PRIVACY_MODE": privacy}
+        step0_kw = {"call_index": 0} if ci0 else {}
+        self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+        rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, None, env=env, lastUserInput="Q1")
+        post0 = self._hook_attempt("PostInvocation", cid, tx, 1_411, None, env=env, error="stream reset", modelOutput="Alpha")
+        rows += post0
+        self._add_planner(tx, 1, "Alpha", **step0_kw)
+        for em_idx in range(2, 2 + msgs):
+          self._append_step(tx, self._error_step(em_idx, "stream reset", None))
+        again = self._hook_attempt("PostInvocation", cid, tx, 2_400, None, env=env, error="stream reset", modelOutput="Alpha")
+        rows += again
+        if step4 == "stop":
+          self._add_planner(tx, 4, "Alpha")
+        rows += self._fire("Stop", cid, tx, now_ms=2_500, env=env, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        want_lats: dict[object, tuple[object, object]] = {1: (411, "post0")}
+        if msgs == 1:
+          self.assertEqual(self._hook_calls(again), [])
+          self.assertEqual(self._named_lats(rows, post0=post0, again=again), want_lats)
+          self.assertEqual(self._view_replies(rows), [(pro, 411)])
+          continue
+        self.assertEqual(self._hook_calls(again), [(None, None)])
+        if step4 == "stop":
+          want_lats[4] = (None, "again")
+        self.assertEqual(self._named_lats(rows, post0=post0, again=again), want_lats)
+        self.assertEqual(self._view_replies(rows), [(pro, 411), (pro, None)])
+        if step4 == "stop":
+          self.assertEqual(self._calls_left(cid), ([], [], [], {}))
+
+  def test_error_message_without_a_call_index_takes_only_a_failed_calls_record_of_its_own_error(self) -> None:
+    """An ERROR_MESSAGE without a call index takes only a failed call's record of its own error, under either privacy mode.
+
+    Call 0 starts without a call number and fails at 411ms with the error
+    "stream reset" after the partial reply "Alpha". The next call, whose
+    PreInvocation is missed, fails at 2400ms with the error "deadline
+    exceeded", replying with that error or after the partial reply "Bravo".
+    Call 0's ERROR_MESSAGE without a call index flushes at Stop, or at a
+    repeated report of the next call. That message takes call 0's record
+    only, as the next call failed with another error: it neither drops the
+    next call's record nor leaves it as one whose message came. So the
+    repeated report repeats the next call's report, with its event id, and
+    the steps of both calls, with call indices or without, flush at Stop
+    and keep their own latency and hook link. Each reply counts once, and
+    no note, record, latency or pending call is left. The error reply is
+    checked under full only: under metadata_only, a reply step takes no
+    failed call's record known by its size alone unless it is of a partial
+    reply.
+    """
+    pro = "gemini-2.5-pro"
+    for privacy in ("full", "metadata_only"):
+      for kind in ("error-reply", "repeated-report"):
+        if privacy == "metadata_only" and kind == "error-reply":
+          continue
+        for ci in (True, False):
+          with self.subTest(privacy=privacy, kind=kind, ci=ci):
+            tag = f"{privacy}-{kind}-{ci}".lower().replace("_", "-")
+            tx = self.root / f"error-message-own-error-{tag}.jsonl"
+            cid = f"conv-lat-error-message-own-error-{tag}"
+            env = {**self.env, "BQAA_PRIVACY_MODE": privacy}
+            err1 = "deadline exceeded"
+            out1 = "Error: deadline exceeded" if kind == "error-reply" else "Bravo"
+            self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+            rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, None, env=env, lastUserInput="Q1")
+            post0 = self._hook_attempt("PostInvocation", cid, tx, 1_411, None, env=env, error="stream reset", modelOutput="Alpha")
+            rows += post0
+            again = self._hook_attempt("PostInvocation", cid, tx, 2_400, None, env=env, error=err1, modelOutput=out1)
+            rows += again
+            self._append_step(tx, self._error_step(1, "stream reset", None))
+            dup: list[dict[str, object]] = []
+            if kind == "repeated-report":
+              dup = self._hook_attempt("PostInvocation", cid, tx, 2_450, None, env=env, error=err1, modelOutput=out1)
+              rows += dup
+            self._add_planner(tx, 2, "Alpha", **({"call_index": 0} if ci else {}))
+            self._add_planner(tx, 3, out1, **({"call_index": 1} if ci else {}))
+            rows += self._fire("Stop", cid, tx, now_ms=2_500, env=env, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+            self.assertEqual(self._hook_calls(again), [(None, None)])
+            self.assertEqual(self._hook_calls(dup), [(None, None)] if kind == "repeated-report" else [])
+            self.assertEqual(len({str(r["event_id"]) for r in again + dup if r["event_type"] == "LLM_RESPONSE"}), 1)
+            self.assertEqual(self._named_lats(rows, post0=post0, again=again), {2: (411, "post0"), 3: (None, "again")})
+            self.assertEqual(self._view_replies(rows), [(pro, 411), (pro, None)])
+            self.assertEqual(self._calls_left(cid), ([], [], [], {}))
+
+  def test_failed_calls_report_with_its_error_in_its_output_only_keeps_that_error(self) -> None:
+    """A failed call's report that gives its error in its output only keeps that error, so a report of another error counts apart and one of the same error repeats it, under either privacy mode.
+
+    Call 0 starts without a call number and fails at 411ms with no error
+    field and the output "Error: stream reset". The next call, whose
+    PreInvocation is missed, fails at 2400ms with the error "deadline
+    exceeded" and an output of the same size or text as call 0's, or with
+    the error "stream reset" and call 0's output, or repeats call 0's
+    report. The ERROR_MESSAGEs of the calls without call indices flush at
+    Stop or never. A report of another error repeats no report of call 0:
+    it takes no latency, event id or row of call 0, and adds its own hook
+    row, without a latency as its start is lost. A report of the same
+    error, in its error field or in its output only, repeats call 0's: it
+    takes call 0's latency and event id again, so the reply counts once.
+    """
+    pro = "gemini-2.5-pro"
+    for privacy in ("full", "metadata_only"):
+      for kind in ("other-error", "same-error", "repeat"):
+        for flush in ("stop", "never"):
+          with self.subTest(privacy=privacy, kind=kind, flush=flush):
+            tag = f"{privacy}-{kind}-{flush}".lower().replace("_", "-")
+            tx = self.root / f"failed-report-output-error-{tag}.jsonl"
+            cid = f"conv-lat-failed-report-output-error-{tag}"
+            env = {**self.env, "BQAA_PRIVACY_MODE": privacy}
+            if kind == "other-error":
+              err1 = "deadline exceeded"
+              out1 = "Error: stream reset" if privacy == "full" else "Error: stream broke"
+            elif kind == "same-error":
+              err1, out1 = "stream reset", "Error: stream reset"
+            else:
+              err1, out1 = "", "Error: stream reset"
+            self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+            rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, None, env=env, lastUserInput="Q1")
+            post0 = self._hook_attempt("PostInvocation", cid, tx, 1_411, None, env=env, error="", modelOutput="Error: stream reset")
+            rows += post0
+            again = self._hook_attempt("PostInvocation", cid, tx, 2_400, None, env=env, error=err1, modelOutput=out1)
+            rows += again
+            if flush == "stop":
+              self._append_step(tx, self._error_step(1, "stream reset", None))
+              if kind == "other-error":
+                self._append_step(tx, self._error_step(2, err1, None))
+            rows += self._fire("Stop", cid, tx, now_ms=2_500, env=env, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+            if kind == "other-error":
+              self.assertEqual(self._hook_calls(again), [(None, None)])
+              self.assertEqual(self._view_replies(rows), [(pro, 411), (pro, None)])
+            else:
+              self.assertEqual(self._hook_calls(again), [(None, 411)])
+              self.assertEqual({str(r["event_id"]) for r in again if r["event_type"] == "LLM_RESPONSE"}, {str(r["event_id"]) for r in post0 if r["event_type"] == "LLM_RESPONSE"})
+              self.assertEqual(self._view_replies(rows), [(pro, 411)])
+
+  def test_next_calls_report_with_a_reply_adds_its_row_beside_an_earlier_failed_calls_partial_reply_still_to_come(self) -> None:
+    """The next call's report with a reply adds its own row beside an earlier failed call's partial reply that is still to come, under either privacy mode.
+
+    Call 0 starts without a call number and fails at 411ms with the error
+    "stream reset" after the partial reply "Alpha". Its ERROR_MESSAGE
+    without a call index flushes at its report or at Stop. The next call,
+    whose PreInvocation is missed, replies "Alpha" at 2400ms, or fails
+    after the partial reply "Alpha" with another error or alike while its
+    own ERROR_MESSAGE without a call index flushes at its report. The
+    partial reply of call 0 and the reply of the next call flush at Stop
+    or never. A report that does not fail repeats no failed call's report,
+    and a message of call 0 is no reply of the next call: its report takes
+    no latency, event id or record of call 0, and adds its own hook row,
+    without a latency as its start is lost, which its step links when it
+    flushes. Call 0's step takes call 0's 411ms and hook link, and each
+    reply counts once. No note, record, latency or pending call is left
+    once the steps flush, nor when both calls failed, as Stop drops the
+    records that wait for those calls' steps.
+    """
+    pro = "gemini-2.5-pro"
+    kinds = (("later", ""), ("post0", ""), ("post0", "deadline exceeded"), ("post0", "stream reset"))
+    for privacy in ("full", "metadata_only"):
+      for em_at, err1 in kinds:
+        for next_at in ("stop", "never"):
+          with self.subTest(privacy=privacy, em_at=em_at, err1=err1, next_at=next_at):
+            tag = f"{privacy}-{em_at}-{len(err1)}-{next_at}".lower().replace("_", "-")
+            tx = self.root / f"next-report-reply-beside-open-{tag}.jsonl"
+            cid = f"conv-lat-next-report-reply-beside-open-{tag}"
+            env = {**self.env, "BQAA_PRIVACY_MODE": privacy}
+            self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+            rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, None, env=env, lastUserInput="Q1")
+            nxt = 1
+            if em_at == "post0":
+              self._append_step(tx, self._error_step(nxt, "stream reset", None))
+              nxt += 1
+            post0 = self._hook_attempt("PostInvocation", cid, tx, 1_411, None, env=env, error="stream reset", modelOutput="Alpha")
+            rows += post0
+            post1_kw: dict[str, object] = {"modelOutput": "Alpha"}
+            if err1:
+              self._append_step(tx, self._error_step(nxt, err1, None))
+              nxt += 1
+              post1_kw["error"] = err1
+            post1 = self._hook_attempt("PostInvocation", cid, tx, 2_400, None, env=env, **post1_kw)
+            rows += post1
+            if next_at == "stop":
+              if em_at == "later":
+                self._append_step(tx, self._error_step(nxt, "stream reset", None))
+                nxt += 1
+              self._add_planner(tx, nxt, "Alpha")
+              self._add_planner(tx, nxt + 1, "Alpha")
+            rows += self._fire("Stop", cid, tx, now_ms=2_500, env=env, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+            self.assertEqual(self._hook_calls(post1), [(None, None)])
+            lats = self._named_lats(rows, post0=post0, post1=post1)
+            if next_at == "stop":
+              self.assertEqual(lats, {nxt: (411, "post0"), nxt + 1: (None, "post1")})
+            else:
+              self.assertEqual(lats, {})
+            self.assertEqual(self._view_replies(rows), [(pro, 411), (pro, None)])
+            if next_at == "stop" or err1:
+              self.assertEqual(self._calls_left(cid), ([], [], [], {}))
+
+  def test_failed_calls_report_with_a_blank_error_counts_apart_from_reports_of_the_same_output(self) -> None:
+    """A failed call's report with a blank error keeps no error, so a report with the same output counts apart from it if it keeps an error or does not fail, under either privacy mode.
+
+    Call 0 starts without a call number and fails at 411ms after the
+    partial reply "Alpha". The next call, whose PreInvocation is missed,
+    fails at 2400ms after the same partial reply, or replies "Alpha". Of
+    two failed reports, one gives a blank error and the other the error
+    "stream reset"; or call 0's report gives a blank error and the next
+    call's report gives none, as that call did not fail. Neither can be
+    told to repeat call 0's report, so the next call's report takes no
+    latency or event id of call 0, and adds its own hook row, without a
+    latency as its start is lost. Each call counts once.
+    """
+    pro = "gemini-2.5-pro"
+    cases = {"blank-first": ("  ", "stream reset"), "blank-next": ("stream reset", "  "), "no-error-next": ("  ", None)}
+    for privacy in ("full", "metadata_only"):
+      for case, (err0, err1) in cases.items():
+        with self.subTest(privacy=privacy, case=case):
+          tag = f"{privacy}-{case}".lower().replace("_", "-")
+          tx = self.root / f"failed-report-blank-error-{tag}.jsonl"
+          cid = f"conv-lat-failed-report-blank-error-{tag}"
+          env = {**self.env, "BQAA_PRIVACY_MODE": privacy}
+          post1_kw: dict[str, object] = {"modelOutput": "Alpha"} if err1 is None else {"modelOutput": "Alpha", "error": err1}
+          self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"})
+          rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, None, env=env, lastUserInput="Q1")
+          post0 = self._hook_attempt("PostInvocation", cid, tx, 1_411, None, env=env, error=err0, modelOutput="Alpha")
+          rows += post0
+          again = self._hook_attempt("PostInvocation", cid, tx, 2_400, None, env=env, **post1_kw)
+          rows += again
+          rows += self._fire("Stop", cid, tx, now_ms=2_500, env=env, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+          self.assertEqual(self._hook_calls(post0), [(None, 411)])
+          self.assertEqual(self._hook_calls(again), [(None, None)])
+          eids = [str(r["event_id"]) for r in post0 + again if r["event_type"] == "LLM_RESPONSE"]
+          self.assertEqual(len(set(eids)), 2)
+          self.assertEqual(self._view_replies(rows), [(pro, 411), (pro, None)])
 
 
 if __name__ == "__main__":
