@@ -12040,7 +12040,8 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     The transcript row names the hook row by its event ID, or both name call
     0. A reply of call 0, as of a retry, leaves the failed call's row in
     place. Either way only the reply has a response time, and the failure
-    counts as one error, in the dedup view and in Sample Queries 5 and 7.
+    counts as one error in the dedup view, and also in Sample Queries 5 and 7
+    when the transcript row names the hook row.
     """
     pro = "gemini-2.5-pro"
     call = {"call_index": 0, "model": pro}
@@ -12066,6 +12067,85 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
           # These queries read the raw rows, where only a link ties the two.
           for start, end in (("-- 5. Per-turn", "-- 6. Single-turn"), ("-- 7. Daily plugin health", None)):
             self.assertEqual([r["error_rows"] for r in _eval_sample_query(rows, start, end)], [1])
+
+  def test_same_time_copies_of_a_step_give_the_latency_and_the_time_to_first_token_to_one_model(self) -> None:
+    """The dedup view and Sample Query 3 name the same model for a step whose live and imported copies differ in what they know.
+
+    A live copy and an import of one step share an event ID and a timestamp.
+    Either one, or both, name the model and the total time, and only the
+    import has a time to first token. In both orders of the rows the step
+    counts once, with the live copy's total when it has one, and with the
+    model of the copy that is timed or, when that one names none, the other
+    copy's. The time to first token is kept beside a total of the live copy.
+    """
+    pro, flash = "gemini-2.5-pro", "gemini-2.5-flash"
+    step = {"source": "MODEL", "step_type": "PLANNER_RESPONSE", "step_index": 1, "call_index": 0}
+    for live_model, live_ms, import_model, import_ms, want in (
+        (None, 300, pro, None, (pro, 300)),
+        (None, 300, pro, 210, (pro, 300)),
+        (pro, 300, None, 210, (pro, 300)),
+        (pro, 300, flash, 210, (pro, 300)),
+        (pro, None, flash, 210, (flash, 210)),
+        (pro, None, None, 210, (pro, 210)),
+        (None, None, pro, None, (pro, None)),
+    ):
+      live = self._reply_row("b", {**step, **({"model": live_model} if live_model else {})}, live_ms, 2, writer_mode="hook+transcript")
+      lat = {"time_to_first_token_ms": 60, **({} if import_ms is None else {"total_ms": import_ms})}
+      again = self._reply_row("b", {**step, **({"model": import_model} if import_model else {})}, None, 2, writer_mode="import", latency_ms=lat)
+      for order in ((live, again), (again, live)):
+        with self.subTest(live=(live_model, live_ms), imported=(import_model, import_ms), import_first=order[0] is again):
+          (row,) = [r for r in _eval_views_in_sqlite(list(order))["dedup"] if r["event_type"] == "LLM_RESPONSE"]
+          self.assertEqual((row["model"], row["total_latency_ms"]), want)
+          self.assertEqual(json.loads(str(row["latency_ms"]))["time_to_first_token_ms"], 60)
+          self.assertEqual(_eval_sample_query3_rows(list(order)), [want])
+          original = _transpile_bq_query_to_sqlite
+          with mock.patch.object(
+              sys.modules[__name__],
+              "_transpile_bq_query_to_sqlite",
+              side_effect=lambda q: original(q.replace("SELECT model_name, elapsed_ms FROM", "SELECT model_name, ttft_ms FROM")),
+          ):
+            self.assertEqual(_eval_sample_query3_rows(list(order)), [(want[0], 60)])
+
+  def test_step_that_only_the_live_copy_tells_to_have_failed_counts_as_that_error(self) -> None:
+    """A failed call's step that the live hooks wrote as an LLM_ERROR stays one when its import, an LLM_RESPONSE with the same event ID and timestamp, comes too.
+
+    In both orders of the rows, and whether or not the import has a time of
+    its own, the dedup view and Sample Queries 5 and 7 count one error, and
+    neither the view nor Sample Query 3 counts a response.
+    """
+    step = {"source": "MODEL", "step_type": "PLANNER_RESPONSE", "step_index": 1, "call_index": 0, "model": "gemini-2.5-pro"}
+    error = {"event_type": "LLM_ERROR", "status": "ERROR", "error_message": "Error: boom"}
+    live = self._reply_row("b", step, 300, 2, writer_mode="hook+transcript", **error)
+    for import_ms in (None, 210):
+      again = self._reply_row("b", step, import_ms, 2, writer_mode="import")
+      for order in ((live, again), (again, live)):
+        with self.subTest(import_ms=import_ms, import_first=order[0] is again):
+          rows = list(order)
+          view = [(r["event_type"], r["total_latency_ms"]) for r in _eval_views_in_sqlite(rows)["dedup"]]
+          self.assertEqual(view, [("LLM_ERROR", 300)])
+          self.assertEqual(_eval_sample_query3_rows(rows), [])
+          for start, end in (("-- 5. Per-turn", "-- 6. Single-turn"), ("-- 7. Daily plugin health", None)):
+            self.assertEqual([r["error_rows"] for r in _eval_sample_query(rows, start, end)], [1])
+
+  def test_import_without_the_hook_link_of_a_live_error_counts_the_failure_once(self) -> None:
+    """An import of a failed call's message, without the live copy's link to the hook row, counts no second error in Sample Queries 5 and 7.
+
+    The hook's row, the live ERROR_MESSAGE row that names it and the
+    message's import, which has the live row's event ID and timestamp, come
+    in every order. The dedup view and both queries count one error.
+    """
+    call = {"call_index": 0, "model": "gemini-2.5-pro"}
+    step = {"source": "MODEL", "step_type": "ERROR_MESSAGE", "step_index": 1, **call}
+    error = {"event_type": "LLM_ERROR", "status": "ERROR", "error_message": "boom", "content": {"error": "boom"}}
+    hook = self._reply_row("a", {"source": "hook", "transcript_pending": True, **call}, 300, 2, **error)
+    live = self._reply_row("b", {**step, "fallback_event_id": "a" * 32}, 300, 2, writer_mode="hook+transcript", **error)
+    again = self._reply_row("b", step, None, 2, writer_mode="import", **error)
+    for order in itertools.permutations((("hook", hook), ("live", live), ("import", again))):
+      with self.subTest(order=[name for name, _ in order]):
+        rows = [r for _, r in order]
+        self.assertEqual(sum(r["event_type"] == "LLM_ERROR" for r in _eval_views_in_sqlite(rows)["dedup"]), 1)
+        for start, end in (("-- 5. Per-turn", "-- 6. Single-turn"), ("-- 7. Daily plugin health", None)):
+          self.assertEqual([r["error_rows"] for r in _eval_sample_query(rows, start, end)], [1])
 
 
 if __name__ == "__main__":

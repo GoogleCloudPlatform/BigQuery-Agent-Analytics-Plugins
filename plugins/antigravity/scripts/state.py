@@ -446,12 +446,14 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "llm_fallback_latencies": [],
       "llm_call_errors": [],
       "llm_error_replies": [],
+      "held_report": None,
       "pending_unindexed_empty_calls": 0,
       "textless_report_bounds": None,
       "textless_report": None,
       "unindexed_post_latched": False,
       "tool_since_last_post": False,
       "tool_planner_floor": 0,
+      "unplaced_tool_runs": 0,
       "emitted_planner_call_indices": [],
       "emitted_planner_step_calls": {},
       "emitted_planner_step_records": {},
@@ -1046,7 +1048,8 @@ def _sanitize_llm_error_replies(
   "f": the signature of the error, "o": that of the reply, "eid": the row's
   event ID, "lat": the call's latency, absent if untimed}, in the order of the
   reports. The call's ERROR_MESSAGE takes it and links to that row, which is
-  no reply of its own then.
+  no reply of its own then. With "s" it marks a call whose planner step came
+  and has its time, so that its message takes no row or time of another call.
   """
   if not isinstance(raw, list):
     return []
@@ -1096,6 +1099,8 @@ def _sanitize_llm_error_replies(
     # Marks the row of an earlier attempt whose call another attempt runs.
     if item.get("a") is True:
       entry["a"] = True
+    if item.get("s") is True:
+      entry["s"] = True
     out.append(entry)
   return out[-_MAX_LLM_FALLBACK_LATENCIES:]
 
@@ -1111,7 +1116,8 @@ def _sanitize_llm_call_attempts(
 
   - with "f", the signature of its report's reply ("" without one), and "e",
     that of its error: an attempt that reported. Only a report that repeats
-    that one is of it. "p" marks one of an earlier turn.
+    that one is of it. "p" marks one of an earlier turn, and "o" one without
+    an execution whose reply came from the model that its call started with.
   - with "w": the attempt of an earlier turn, whose start another call took
     over. A report is of it only while that call's start is pending.
   - with neither: an attempt that a retry under another execution number
@@ -1146,6 +1152,8 @@ def _sanitize_llm_call_attempts(
       entry.update(sigs)
       if item.get("p") is True:
         entry["p"] = True
+      if item.get("o") is True and "m" in entry:
+        entry["o"] = True
     elif item.get("w") is True:
       entry["w"] = True
     if entry in out:
@@ -1198,6 +1206,9 @@ def _sanitize_llm_call_identity(
       # Marks a start that a tool ran after (see `_start_before_tool`).
       if item.get("s") is True:
         entry["s"] = True
+      # Marks a start that a report came for which may be another attempt's.
+      if item.get("k") is True:
+        entry["k"] = True
       # Marks a start without a call number that no reply of its turn came
       # before: that of the turn's call 0.
       if key == "_" and item.get("z") is True:
@@ -1244,6 +1255,8 @@ MIN_TEXT_PREFIX = 16
 TEXT_PREFIX_HASH_LEN = 12
 _MAX_TEXT_PREFIXES = 64
 _MAX_TEXT_MARKS = 32_768
+# The marks of all pending records together: the newest ones keep theirs.
+_MAX_ALL_TEXT_MARKS = 131_072
 _TEXT_MARK_CHARS = string.ascii_letters + string.digits + "-_"
 
 
@@ -1268,7 +1281,8 @@ def _text_prefix_marks(text: str) -> str:
   A text can be cut at any length, one between the hashed prefixes too.
   Without the text, these tell two texts apart that differ past the last of
   those, as every mark from there on depends on the difference. The text can
-  be worked out from them, so they are kept only where it may be kept.
+  be worked out from them, so they are kept only where it may be kept, and
+  only while its turn runs (see `strip_text_extents`).
   """
   marks: list[str] = []
   check = 0
@@ -1286,8 +1300,8 @@ def text_extent(text: str, *, is_cut: bool, hashed: bool) -> list[Any] | None:
   truncation marker: whether the text is a cut copy itself, the hashes of its
   prefixes at growing lengths, the last at its whole length, and the marks
   of each prefix (see `_text_prefix_marks`). Without `hashed`, as under
-  metadata_only, there are no hashes or marks. None for a short text, which
-  no cut copy is told by.
+  metadata_only or once the turn ended, there are no hashes or marks. None for
+  a short text, which no cut copy is told by.
   """
   if len(text) < MIN_TEXT_PREFIX:
     return None
@@ -1335,6 +1349,77 @@ def text_has_extent(
   )
 
 
+def strip_text_extents(records: Any) -> None:
+  """Leaves only the lengths in the extents of `records`, in place.
+
+  A text can be worked out from its marks, and guessed piece by piece from the
+  hashes of its prefixes. So both go once the turn ended, and none of them is
+  in a replay checkpoint.
+  """
+  if not isinstance(records, list):
+    return
+  for rec in records:
+    exts = rec.get("x") if isinstance(rec, dict) else None
+    if not isinstance(exts, dict):
+      continue
+    for key, ext in list(exts.items()):
+      if isinstance(ext, (list, tuple)) and len(ext) >= 2:
+        exts[key] = [ext[0], ext[1], []]
+      else:
+        del exts[key]
+
+
+def _sanitize_held_report(
+    raw: Any, *, privacy_mode: str | None = None
+) -> dict[str, Any] | None:
+  """Keeps the row of a reply that waits for the running attempt's report.
+
+  It is {"k": the key of that attempt's start, "row": the row, "rec": its
+  entry for `llm_fallback_latencies`}. The row holds the reply as redacted
+  for the table, so it is kept only while the turn runs, never in a replay
+  checkpoint, and not under another privacy mode than its own.
+  """
+  if not isinstance(raw, dict):
+    return None
+  key, row = raw.get("k"), raw.get("row")
+  recs = _sanitize_llm_fallback_latencies(
+      [raw.get("rec")], privacy_mode=privacy_mode
+  )
+  if (
+      not (key == "_" or _is_call_number_key(key))
+      or len(recs) != 1
+      or not isinstance(row, dict)
+      or set(row) != set(schema_mod.AGENT_EVENTS_COLUMNS)
+      or row["event_type"] != "LLM_RESPONSE"
+      or not _is_valid_event_id(row["event_id"])
+      or recs[0].get("eid") != row["event_id"]
+  ):
+    return None
+  try:
+    attrs = json.loads(str(row["attributes"]))
+  except ValueError:
+    return None
+  if not isinstance(attrs, dict) or (
+      privacy_mode == "metadata_only"
+      and attrs.get("privacy_mode") != "metadata_only"
+  ):
+    return None
+  return {"k": key, "row": row, "rec": recs[0]}
+
+
+def _turn_runs(state: Mapping[str, Any]) -> bool:
+  """True from a turn's first hook to its Stop.
+
+  A report that no PreInvocation came before counts as such a hook too, but
+  a late one after the Stop does not.
+  """
+  return bool(
+      state.get("turn_active") is True
+      or state.get("turn_preseeded") is True
+      or (state.get("turn_had_post_inv") is True and not state.get("last_stopped_turn"))
+  )
+
+
 def _sanitize_text_extents(raw: Any, *, meta_only: bool) -> dict[str, list[Any]]:
   """Keeps a reply's valid extents (see `text_extent`), by field."""
   out: dict[str, list[Any]] = {}
@@ -1361,9 +1446,7 @@ def _sanitize_text_extents(raw: Any, *, meta_only: bool) -> dict[str, list[Any]]
         )
     ):
       continue
-    if not hashes and not meta_only:
-      continue
-    marks = ext[3] if len(ext) > 3 and not meta_only else ""
+    marks = ext[3] if len(ext) > 3 and hashes else ""
     if marks and (
         not isinstance(marks, str)
         or len(marks) != 2 * min(ext[0], _MAX_TEXT_MARKS)
@@ -1444,6 +1527,13 @@ def _sanitize_llm_fallback_latencies(
           and (not meta_only or raw_es.startswith("bytes:"))
       ):
         clean["es"] = raw_es
+    # Marks the record of a report whose row is an LLM_ERROR: the call failed
+    # without a reply, and so did a step that repeats that report.
+    if item.get("er") is True:
+      clean["er"] = True
+    if item.get("z") is True:
+      # The reply of the last report of its turn, so far.
+      clean["z"] = True
     # Marks the record of a call whose ERROR_MESSAGE came: only the step of
     # its partial reply can still take it.
     if item.get("r") is True:
@@ -1452,6 +1542,13 @@ def _sanitize_llm_fallback_latencies(
     if _is_valid_event_id(raw_eid):
       clean["eid"] = raw_eid
     out.append(clean)
+  marks_left = _MAX_ALL_TEXT_MARKS
+  for clean in reversed(out):
+    for ext in clean.get("x", {}).values():
+      if len(ext) > 3:
+        marks_left -= len(ext[3]) // 2
+        if marks_left < 0:
+          del ext[3]
   return out
 
 
@@ -1524,8 +1621,9 @@ def _sanitize_textless_report(
   """Keeps what is known of the last report that waits for its reply's step.
 
   It is {"t": the time of the report, "m": its model, "e": True when it gave
-  an empty reply rather than left its text fields out}. None without the
-  bounds of that reply (see `_sanitize_textless_report_bounds`).
+  an empty reply rather than left its text fields out, "u": the number of
+  tools that began before it and whose steps are still unknown}. None without
+  the bounds of that reply (see `_sanitize_textless_report_bounds`).
   """
   if bounds is None or not isinstance(raw, dict):
     return None
@@ -1538,12 +1636,22 @@ def _sanitize_textless_report(
     out["m"] = model
   if raw.get("e") is True:
     out["e"] = True
+  unplaced = _sanitize_unplaced_tool_runs(raw.get("u"))
+  if unplaced:
+    out["u"] = unplaced
   return out or None
 
 
 def _sanitize_tool_planner_floor(raw: Any) -> int:
   if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
     return raw
+  return 0
+
+
+def _sanitize_unplaced_tool_runs(raw: Any) -> int:
+  """Keeps the number of the turn's tools whose step no hook or batch told."""
+  if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+    return min(raw, _MAX_OPEN_TOOL_SPANS)
   return 0
 
 
@@ -1644,6 +1752,10 @@ def _sanitize_recent_fallbacks(raw: Any) -> list[dict[str, Any]]:
       raw_x = item.get("x")
       if _is_hex_hash(raw_x):
         clean_fb["x"] = str(raw_x)
+      # The hash of the error that a failed report gave.
+      raw_es = item.get("es")
+      if _is_hex_hash(raw_es):
+        clean_fb["es"] = str(raw_es)
       raw_uh = item.get("uh")
       if _is_hex_hash(raw_uh):
         clean_fb["uh"] = str(raw_uh)
@@ -2192,6 +2304,9 @@ def _read_replay_file(
       and tool_floor >= 0
   ):
     merged["tool_planner_floor"] = tool_floor
+  merged["unplaced_tool_runs"] = _sanitize_unplaced_tool_runs(
+      parsed.get("unplaced_tool_runs")
+  )
   merged["turn_seen_user_input"] = bool(
       parsed.get("turn_seen_user_input") is True
   )
@@ -2665,6 +2780,9 @@ def _read_state_file(
   merged["tool_planner_floor"] = _sanitize_tool_planner_floor(
       merged.get("tool_planner_floor")
   )
+  merged["unplaced_tool_runs"] = _sanitize_unplaced_tool_runs(
+      merged.get("unplaced_tool_runs")
+  )
   merged["turn_seen_user_input"] = bool(
       merged.get("turn_seen_user_input") is True
   )
@@ -2699,6 +2817,9 @@ def _read_state_file(
   )
   merged["llm_error_replies"] = _sanitize_llm_error_replies(
       merged.get("llm_error_replies"), privacy_mode=eff_pm_load
+  )
+  merged["held_report"] = _sanitize_held_report(
+      merged.get("held_report"), privacy_mode=eff_pm_load
   )
   merged["emitted_planner_step_records"] = _sanitize_planner_step_records(
       merged.get("emitted_planner_step_records"),
@@ -2861,6 +2982,34 @@ def remember_reply_text(
   _store_redacted_reply_text(state, text)
 
 
+def row_reply(row: Mapping[str, Any]) -> tuple[Any, Any] | None:
+  """Returns the text, None without one, and size of a reply row's output."""
+  try:
+    content = json.loads(str(row.get("content") or ""))
+  except ValueError:
+    return None
+  if not isinstance(content, dict):
+    return None
+  return content.get("content"), content.get("content_bytes")
+
+
+def remember_row_reply(
+    state: dict[str, Any], row: Mapping[str, Any], privacy_mode: str | None
+) -> None:
+  """Keeps the reply of a held row as `remember_reply_text` does."""
+  text, size = row_reply(row) or (None, None)
+  if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+    return
+  if isinstance(text, str):
+    remember_reply_text(state, text, privacy_mode)
+    if row.get("is_truncated") is True and privacy_mode != "metadata_only":
+      state["last_assistant_text_truncated"] = True
+  else:
+    state["last_assistant_text"] = ""
+    state["last_assistant_text_truncated"] = False
+  state["last_assistant_text_bytes"] = size
+
+
 def _drop_text_for_privacy_mode(
     state: dict[str, Any],
     privacy_mode: str | None,
@@ -2922,6 +3071,9 @@ def _drop_text_for_privacy_mode(
       state["llm_error_replies"] = _sanitize_llm_error_replies(
           error_replies_drop, privacy_mode="metadata_only"
       )
+    state["held_report"] = _sanitize_held_report(
+        state.get("held_report"), privacy_mode="metadata_only"
+    )
     attempts_drop = state.get("llm_call_attempts")
     if isinstance(attempts_drop, list):
       state["llm_call_attempts"] = _sanitize_llm_call_attempts(
@@ -3067,6 +3219,8 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   state["llm_fallback_latencies"] = _sanitize_llm_fallback_latencies(
       state.get("llm_fallback_latencies"), privacy_mode=save_pm_records
   )
+  if not _turn_runs(state):
+    strip_text_extents(state["llm_fallback_latencies"])
   state["llm_call_errors"] = _sanitize_llm_call_errors(
       state.get("llm_call_errors"), privacy_mode=save_pm_records
   )
@@ -3075,6 +3229,13 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   )
   state["llm_error_replies"] = _sanitize_llm_error_replies(
       state.get("llm_error_replies"), privacy_mode=save_pm_records
+  )
+  state["held_report"] = (
+      _sanitize_held_report(
+          state.get("held_report"), privacy_mode=save_pm_records
+      )
+      if _turn_runs(state)
+      else None
   )
   state["pending_unindexed_empty_calls"] = (
       _sanitize_pending_unindexed_empty_calls(
@@ -3096,6 +3257,9 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   )
   state["tool_planner_floor"] = _sanitize_tool_planner_floor(
       state.get("tool_planner_floor")
+  )
+  state["unplaced_tool_runs"] = _sanitize_unplaced_tool_runs(
+      state.get("unplaced_tool_runs")
   )
   state["turn_seen_user_input"] = bool(
       state.get("turn_seen_user_input") is True
@@ -5363,6 +5527,7 @@ def _build_replay_checkpoint(
           privacy_mode=effective_privacy_mode,
       )
   ]
+  strip_text_extents(llm_fallback_latencies)
   llm_call_errors = [
       _scrub_inv_field_for_checkpoint(ce, key="i")
       for ce in _sanitize_llm_call_errors(
@@ -5629,6 +5794,9 @@ def _build_replay_checkpoint(
       "unindexed_post_latched": unindexed_post_latched,
       "tool_since_last_post": tool_since_last_post,
       "tool_planner_floor": tool_planner_floor,
+      "unplaced_tool_runs": _sanitize_unplaced_tool_runs(
+          raw_state.get("unplaced_tool_runs")
+      ),
       "emitted_planner_call_indices": emitted_planner_calls,
       "emitted_planner_step_calls": emitted_planner_step_calls,
       "emitted_planner_step_records": emitted_planner_step_records,

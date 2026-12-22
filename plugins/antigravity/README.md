@@ -81,9 +81,20 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   is after its end (the clock was set back), or a tool ran since that start.
   A retry under another model or execution is the exception: the tool can be
   the earlier attempt's, so the retry keeps its time, which can then span a
-  tool if the hooks around that tool were lost. A call that fails and gives
-  only its error as its reply writes an `LLM_ERROR` row, with its time, so it
-  counts as no response.
+  tool if the hooks around that tool were lost. A report that leaves out its
+  model or execution, and so names none but the retry's, counts as the
+  retry's, under the model that the retry started with; one that may be
+  another attempt's keeps its reply without a time. A report that looks like
+  an earlier attempt's or turn's while a call runs writes its row only if that
+  call has reported nothing else by the time the turn goes on or stops, or if
+  another reply came that only the same earlier attempt can have sent. A call
+  that fails and gives only its error, or only thinking, writes an `LLM_ERROR`
+  row, with its time, so it counts as no response. The transcript's message of
+  that failure links to that row by the call index or the error's text, and a
+  planner step of the failed call that comes with or after that message is an
+  `LLM_RESPONSE` without a time. The failure is counted twice when the message
+  has neither the call index nor the text in common with the hook, or comes at
+  a later hook than that step.
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication
@@ -372,11 +383,14 @@ being written to spool or BigQuery:
 - **Local hook state & spool directory safety**: the per-conversation state
   file under `state_dir` keeps the agent's latest reply only for the `Stop`-time
   `AGENT_RESPONSE` fallback: redacted and capped like row content, or just its
-  byte count under `metadata_only`. A reply that waits for its transcript step
-  is kept as check codes of its redacted text, to tell a truncated copy of it
-  by; treat them like that text. `metadata_only` keeps just its byte count and
-  length. Prompts are kept only as short hashes for
-  deduplication. Spool and per-UID temp base directories are created `0700`;
+  byte count under `metadata_only`. While its turn runs, a reply that waits for
+  its transcript step is also kept as check codes of its redacted text, to tell
+  a truncated copy of it by, and a reply that may be an earlier attempt's as
+  the redacted row that it would write; treat both like that text. They go when
+  the turn stops, and no replay checkpoint has them: a waiting reply is then
+  kept as its length and one hash of its whole redacted text, or as its byte
+  count and length under `metadata_only`. Prompts are kept only as short hashes
+  for deduplication. Spool and per-UID temp base directories are created `0700`;
   user-owned legacy `0755`/`0775` directories are automatically self-healed to
   `0700`, while symlinks, foreign-owned directories, and world-writable
   (`0777`) spool or base directories are refused with a `chmod 700` recovery

@@ -50081,7 +50081,7 @@ class TestLlmResponseLatency(unittest.TestCase):
     """Maps each PLANNER_RESPONSE row's step_index to (total_ms, fallback_event_id)."""
     out: dict[object, tuple[object, object]] = {}
     for r in rows:
-      if r["event_type"] != "LLM_RESPONSE":
+      if r["event_type"] not in ("LLM_RESPONSE", "LLM_ERROR"):
         continue
       attrs = json.loads(str(r["attributes"]))
       if attrs.get("step_type") == "PLANNER_RESPONSE":
@@ -50115,7 +50115,7 @@ class TestLlmResponseLatency(unittest.TestCase):
     """Maps each PLANNER_RESPONSE row's step_index to (call_index, call_index_inferred)."""
     out: dict[object, tuple[object, object]] = {}
     for r in rows:
-      if r["event_type"] != "LLM_RESPONSE":
+      if r["event_type"] not in ("LLM_RESPONSE", "LLM_ERROR"):
         continue
       attrs = json.loads(str(r["attributes"]))
       if attrs.get("step_type") == "PLANNER_RESPONSE":
@@ -53816,8 +53816,10 @@ class TestLlmResponseLatency(unittest.TestCase):
     PostInvocation. The message settles call 0's note, but the partial
     reply's step has not flushed yet, so call 0 stays pending with its
     record, the PostInvocation's row stands for the reply, and the step
-    flushes at Stop with call 0, its 450ms and the link to that row. So it
-    is when the partial reply is only thinking. When the PreInvocation is
+    flushes at Stop with call 0, its 450ms and the link to that row. When
+    the call gave only thinking, the row is its error, which the message
+    stands for: the message has the 450ms and the link, and the step has call
+    0 and the link without the 450ms. When the PreInvocation is
     missed, the step keeps call 0 and the link with no latency. When the
     calls and the message have no numbers, the record has no call, and the
     step keeps the 450ms and the link with no call. When the reply text is
@@ -53853,7 +53855,12 @@ class TestLlmResponseLatency(unittest.TestCase):
         )
         rows += post0
         partial = way != "numbered" or (bool(out0) and not out0.startswith("Error"))
-        lat = None if way == "no-pre" else 450
+        lat = None if way in ("no-pre", "thinking") else 450
+        if way == "thinking":
+          (message,) = [r for r in post0 if json.loads(str(r["attributes"])).get("step_type") == "ERROR_MESSAGE"]
+          (thought,) = [r for r in post0 if json.loads(str(r["attributes"])).get("source") == "hook"]
+          self.assertEqual(json.loads(str(message["latency_ms"])), {"total_ms": 450})
+          self.assertEqual(json.loads(str(message["attributes"]))["fallback_event_id"], thought["event_id"])
         doc = self._state_doc(cid)
         self.assertEqual(
             (self._call_notes(cid), doc.get("pending_llm_call_indices"), self._prior_turn_state(cid)[2]),
@@ -59440,7 +59447,8 @@ class TestLlmResponseLatency(unittest.TestCase):
             self.assertEqual(self._hook_calls(dup), [(None, None)] if kind == "repeated-report" else [])
             self.assertEqual(len({str(r["event_id"]) for r in again + dup if self._is_hook_llm_row(r)}), 1)
             self.assertEqual(self._named_lats(rows, post0=post0, again=again), {2: (411, "post0"), 3: (None, "again")})
-            self.assertEqual(self._view_replies(rows), [(pro, 411), (pro, None)])
+            # The next call's reply counts unless it is its error alone.
+            self.assertEqual(self._view_replies(rows), [(pro, 411)] if kind == "error-reply" else [(pro, 411), (pro, None)])
             self.assertEqual(self._calls_left(cid), ([], [], [], {}))
 
   def test_failed_calls_report_with_its_error_in_its_output_only_keeps_that_error(self) -> None:
@@ -59690,7 +59698,8 @@ class TestLlmResponseLatency(unittest.TestCase):
         rows += self._fire("Stop", cid, tx, now_ms=5_400, env=env, executionNum=2, terminationReason="COMPLETED", fullyIdle=True)
         self.assertEqual(self._hook_calls(again), [(None, None)])
         self.assertEqual(self._named_lats(rows, post0=post0, again=again, t2=t2), {2: (411, "post0"), 3: (None, "again"), 5: (350, None)})
-        self.assertEqual(self._view_replies(rows), [(pro, 350), (pro, 411), (pro, None)])
+        # The next call failed and gave its error alone, which is no reply.
+        self.assertEqual(self._view_replies(rows), [(pro, 350), (pro, 411)])
         self.assertEqual(self._calls_left(cid), ([], [], [], {}))
 
   def test_repeated_report_of_a_failed_call_adds_no_record_when_its_message_flushes_at_it(self) -> None:
@@ -60717,16 +60726,19 @@ class TestLlmResponseLatency(unittest.TestCase):
     restored = state._read_replay_file(path, cid)
     self.assertEqual([(a["c"], a.get("x"), a.get("w")) for a in restored["llm_call_attempts"]], [(0, "exec-1", None), (-1, "exec-2", True)])
     self.assertEqual([(e["c"], e["f"], e["eid"], e.get("d")) for e in restored["llm_error_replies"]], [(0, sig, eid, True)])
-    self.assertEqual(restored["llm_fallback_latencies"][0]["x"], {"o": [20, False, hashes]})
+    # The checkpoint holds no hash of a part of a reply, as that can be guessed.
+    self.assertEqual(restored["llm_fallback_latencies"][0]["x"], {"o": [20, False, []]})
     self.assertEqual(restored["textless_report_bounds"], [2, 5])
 
     self.assertIsNone(state._sanitize_textless_report_bounds([2, 5], 0))
     for bad in (None, [2], [2, 5, 6], [True, 5], ["2", 5], [-2, 5], {"a": 1}):
       with self.subTest(bounds=bad):
         self.assertIsNone(state._sanitize_textless_report_bounds(bad, 1))
-    for bad_ext in ([15, False, hashes], [20, 1, hashes], [20, False, hashes[:1]], [20, False, ["c" * 11] * 2], [20, False, []], [20, False], "x"):
+    for bad_ext in ([15, False, hashes], [20, 1, hashes], [20, False, hashes[:1]], [20, False, ["c" * 11] * 2], [20, False], "x"):
       with self.subTest(extent=bad_ext):
         self.assertEqual(state._sanitize_text_extents({"o": bad_ext, "zz": [20, False, hashes]}, meta_only=False), {})
+    # What is left of an extent once its turn ended.
+    self.assertEqual(state._sanitize_text_extents({"o": [20, False, []]}, meta_only=False), {"o": [20, False, []]})
     # No hash of a text is kept under metadata_only.
     self.assertEqual(state._sanitize_text_extents({"o": [20, False, hashes]}, meta_only=True), {"o": [20, False, []]})
     for bad_list in (None, "x", [None, 3, {}], [{"i": inv, "c": True, "f": sig, "o": sig, "eid": eid}]):
@@ -60830,25 +60842,28 @@ class TestLlmResponseLatency(unittest.TestCase):
         self.assertNotIn((pro, 200), self._view_replies(rows))
 
   def test_report_that_fits_a_left_attempt_and_the_start_keeps_the_start_for_the_next_report(self) -> None:
-    """A report that can be a superseded attempt's or the running one's counts untimed and leaves the start pending.
+    """A report that names what only a superseded attempt is known by counts untimed and leaves the start pending.
 
-    Call 0 starts on pro in exec-1 and is retried on flash. A report that
-    names neither its model nor its execution can be of either attempt, so
-    its reply is kept without a latency. The next report names the retry's
-    model and has the retry's 500ms.
+    Call 0 starts on pro in exec-1 and is retried on flash without an
+    execution ID. A report without a model names exec-1, which can be either
+    attempt's execution, so its reply is kept without a latency and the next
+    report, from flash, has the retry's 500ms. A report that names neither a
+    model nor an execution tells nothing of the first attempt: it is the
+    retry's, with 200ms, and one that still comes from flash is untimed.
     """
     flash = "gemini-2.5-flash"
     for call in (0, None):
-      with self.subTest(call=call):
-        tx, cid, env = self._new_turn(f"either-attempt-{call}")
-        rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, call, env=env, lastUserInput="Q1")
-        rows += self._hook_attempt("PreInvocation", cid, tx, 2_500, call, model=flash, env=env, lastUserInput="Q1")
-        either = self._hook_attempt("PostInvocation", cid, tx, 2_700, call, model="", execution=None, env=env, modelOutput="Early")
-        self.assertEqual(self._hook_calls(either), [(call, None)])
-        fresh = self._hook_attempt("PostInvocation", cid, tx, 3_000, call, model=flash, env=env, modelOutput="Fresh")
-        self.assertEqual(self._hook_calls(fresh), [(call, 500)])
-        rows += either + fresh + self._stop(cid, tx, 3_300, env)
-        self.assertEqual(sorted((lat for _, lat in self._view_replies(rows)), key=repr), [500, None])
+      for execution, want_first, want_next in (("exec-1", None, 500), (None, 200, None)):
+        with self.subTest(call=call, execution=execution):
+          tx, cid, env = self._new_turn(f"either-attempt-{call}-{execution}")
+          rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, call, env=env, lastUserInput="Q1")
+          rows += self._hook_attempt("PreInvocation", cid, tx, 2_500, call, model=flash, execution=None, env=env, lastUserInput="Q1")
+          either = self._hook_attempt("PostInvocation", cid, tx, 2_700, call, model="", execution=execution, env=env, modelOutput="Early")
+          self.assertEqual(self._hook_calls(either), [(call, want_first)])
+          fresh = self._hook_attempt("PostInvocation", cid, tx, 3_000, call, model=flash, execution=None, env=env, modelOutput="Fresh")
+          self.assertEqual(self._hook_calls(fresh), [(call, want_next)])
+          rows += either + fresh + self._stop(cid, tx, 3_300, env)
+          self.assertEqual(sorted((lat for _, lat in self._view_replies(rows)), key=repr), sorted([want_first, want_next], key=repr))
 
   def test_report_without_an_execution_id_after_the_retry_reported_keeps_its_reply(self) -> None:
     """Once a retry without a call number reported, a report from the left attempt's model is that attempt's only when it names its execution.
@@ -60904,9 +60919,9 @@ class TestLlmResponseLatency(unittest.TestCase):
     """Call 0's only report that comes once the next call runs keeps its reply untimed, and the next call keeps its 550ms.
 
     Call 0 starts with a call number or without one, and a tool runs before
-    it reports. Or its retry on flash runs, a report that can be of either
-    attempt came, and the next call started. The next call has no call
-    number, so call 0's late report must not take its start.
+    it reports. Or its retry on flash runs, a report without an identity came
+    200ms after that one's start, and the next call started. The next call has
+    no call number, so call 0's late report must not take its start.
     """
     pro, flash = "gemini-2.5-pro", "gemini-2.5-flash"
     for lead in ("numbered", "unnumbered", "retried"):
@@ -60928,7 +60943,7 @@ class TestLlmResponseLatency(unittest.TestCase):
         self._add_planner(tx, 3, "All done", model=model)
         rows += late + second + self._stop(cid, tx, 3_000, env)
         self.assertEqual(self._named_lats(rows, second=second), {3: (550, "second")})
-        self.assertEqual([lat for _, lat in self._view_replies(rows) if lat is not None], [550])
+        self.assertEqual([lat for _, lat in self._view_replies(rows) if lat is not None], [200, 550] if lead == "retried" else [550])
 
   def test_textless_reports_latency_stays_behind_a_tool_that_only_its_end_names(self) -> None:
     """A report without text gives its latency to no step past a tool whose PreToolUse left its step index out.
@@ -61233,7 +61248,7 @@ class TestLlmResponseLatency(unittest.TestCase):
         "textless_report_bounds": [2, 5],
         "textless_report": {"t": 1_300, "m": "gemini-2.5-pro", "e": True},
     }
-    raw_st = {**state._default_state(cid), "privacy_mode": "full", "workspace_root": str(self.root), **json.loads(json.dumps(good))}
+    raw_st = {**state._default_state(cid), "turn_active": True, "privacy_mode": "full", "workspace_root": str(self.root), **json.loads(json.dumps(good))}
     ckpt = state._build_replay_checkpoint(raw_st, privacy_mode="full", env=self.env)
     assert ckpt is not None
     path = self.root / "replay-report-state.json"
@@ -61246,7 +61261,8 @@ class TestLlmResponseLatency(unittest.TestCase):
         self.assertEqual({k: (v.get("z"), v.get("b")) for k, v in kept["llm_call_identity"].items()}, {"_": (True, 3), "1": (None, None)})
         self.assertEqual([a.get("p") for a in kept["llm_call_attempts"]], [True])
         self.assertEqual([(e.get("lat"), e.get("a")) for e in kept["llm_error_replies"]], [(300, True)])
-        self.assertEqual(kept["llm_fallback_latencies"][0]["x"], {"o": ext})
+        # What a reply's text can be worked out from stays in the state file while the turn runs.
+        self.assertEqual(kept["llm_fallback_latencies"][0]["x"], {"o": ext if name == "state" else [ext[0], False, []]})
         self.assertEqual(kept["textless_report"], good["textless_report"])
 
     self.assertIsNone(state._sanitize_textless_report(good["textless_report"], None))
@@ -61262,6 +61278,859 @@ class TestLlmResponseLatency(unittest.TestCase):
         self.assertEqual(state._sanitize_text_extents({"o": [*ext[:3], bad_marks]}, meta_only=False), {})
     # No check of a text is kept under metadata_only.
     self.assertEqual(state._sanitize_text_extents({"o": ext}, meta_only=True), {"o": [ext[0], False, []]})
+
+  def _end_turn(self, cid: str, tx: Path, now_ms: int, env: dict[str, str], num: int = 1, error: str = "") -> list[dict[str, object]]:
+    """Stops the turn of execution `num`, idle, with `error` if any."""
+    how: dict[str, object] = {"terminationReason": "ERROR", "error": error} if error else {"terminationReason": "COMPLETED"}
+    return self._fire("Stop", cid, tx, now_ms=now_ms, env=env, executionNum=num, fullyIdle=True, **how)
+
+  def _reply_events(self, rows: list[dict[str, object]]) -> list[str]:
+    return [str(r["event_type"]) for r in rows if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR", "AGENT_RESPONSE")]
+
+  def test_step_that_echoes_a_failed_call_which_gave_no_text_is_that_calls_error(self) -> None:
+    """A planner step that repeats the error of a failed call whose report gave no text counts as that error, not as a response.
+
+    Call 0 fails in 300ms and its report carries only the error. Its
+    planner step, with the error's text, also behind "Error: " or
+    "API Error: ", comes before the Stop, in full or metadata_only mode.
+    With no ERROR_MESSAGE, the step is the call's one LLM_ERROR with its
+    300ms. When the call's ERROR_MESSAGE comes too, that message has the
+    300ms, and the step is no timed response. A step with a partial
+    reply of its own stays an LLM_RESPONSE with the 300ms.
+    """
+    pro = "gemini-2.5-pro"
+    for privacy in ("full",):
+      for step in ("stream reset", "Error: stream reset", "API Error: stream reset", "Partial answer before the reset"):
+        for message in (False, True):
+          for at_post in (False, True):
+            with self.subTest(privacy=privacy, step=step, message=message, at_post=at_post):
+              tx, cid, env = self._new_turn(f"textless-echo-{privacy}-{step}-{message}-{at_post}".replace(" ", "-").replace(":", ""), privacy)
+              rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, 0, env=env, lastUserInput="Q1")
+              if at_post:
+                self._add_planner(tx, 1, step, call_index=0)
+              rows += self._hook_attempt("PostInvocation", cid, tx, 1_300, 0, env=env, error="stream reset")
+              if not at_post:
+                self._add_planner(tx, 1, step, call_index=0)
+              if message:
+                self._append_step(tx, self._error_step(2, "stream reset", 0))
+              rows += self._end_turn(cid, tx, 1_500, env, error="stream reset")
+              import test_sql_views_and_pricing as sql_tests  # noqa: PLC0415
+
+              view = sql_tests._eval_views_in_sqlite(rows)["dedup"]
+              errors = sorted((r["total_latency_ms"] for r in view if r["event_type"] == "LLM_ERROR"), key=repr)
+              if step.startswith("Partial"):
+                self.assertEqual(self._view_replies(rows), [(pro, 300)])
+              elif message:
+                # The step may have been written before the message came.
+                self.assertNotIn(300, [lat for _, lat in self._view_replies(rows)])
+                self.assertIn(300, errors)
+              else:
+                self.assertEqual(self._view_replies(rows), [])
+                self.assertEqual(errors, [300])
+
+  def test_nothing_of_a_replys_text_is_left_once_the_turn_stopped_or_in_a_replay_checkpoint(self) -> None:
+    """Neither the state file after an idle Stop nor a replay checkpoint, taken then or while the turn runs, tells a reply's or its thinking's text.
+
+    Two conversations differ only in the text of a reply and of its
+    thinking, whose step never came, so its record waits. What the record
+    keeps of the texts is their sizes and the signature of each whole text;
+    nothing tells a part of one, as the checks of its prefixes do that match
+    a cut step while the turn runs.
+    """
+    texts = (
+        ("A synthetic private reply for an internal product draft.", "Consider a private plan before answering the user."),
+        ("B another wholly unrelated text of the very same length!", "Take some other steps that nobody should ever rea."),
+    )
+    self.assertEqual(*([len(text) for text in pair] for pair in texts))
+    for privacy in ("full", "metadata_only"):
+      docs: dict[str, list[dict[str, object]]] = {}
+      for n, (out, think) in enumerate(texts):
+        tx, cid, env = self._new_turn(f"text-left-{n}", privacy)
+        self._hook_attempt("PreInvocation", cid, tx, 1_000, 0, env=env, lastUserInput="Q1")
+        self._hook_attempt("PostInvocation", cid, tx, 1_300, 0, env=env, modelOutput=out, modelThinking=think)
+        running = self._state_doc(cid)
+        self._end_turn(cid, tx, 1_500, env)
+        stopped = self._state_doc(cid)
+        for name, doc in (
+            ("stopped", stopped),
+            ("stopped-replay", state._build_replay_checkpoint(stopped, privacy_mode=privacy, env=env)),
+            ("running-replay", state._build_replay_checkpoint(running, privacy_mode=privacy, env=env)),
+        ):
+          assert doc is not None
+          docs.setdefault(name, []).append(doc)
+          with self.subTest(privacy=privacy, doc=name, text=n):
+            (rec,) = doc["llm_fallback_latencies"]
+            self.assertEqual(rec["lat"], 300)
+            # A length, whether the text was cut, and no check of a prefix.
+            self.assertEqual({k: v[1:] for k, v in rec["x"].items()}, {"o": [False, []], "k": [False, []]})
+            if name != "running-replay":
+              dump = json.dumps(doc)
+              for text in (out, think):
+                for i in range(len(text) - 7):
+                  self.assertNotIn(text[i : i + 8], dump)
+      for name, pair in docs.items():
+        with self.subTest(privacy=privacy, doc=name, compared=True):
+          recs = [doc["llm_fallback_latencies"][0] for doc in pair]
+          differing = {k for k in recs[0] if recs[0][k] != recs[1][k] and k not in ("i", "eid", "x")}
+          self.assertEqual(differing, {"f", "o"} if privacy == "full" else set())
+
+  def test_checks_of_the_texts_of_all_waiting_replies_together_stay_small(self) -> None:
+    """The state keeps the prefix checks of the newest waiting replies only, within one budget, and all their latencies.
+
+    The most replies that a state can hold wait for their steps, each with an
+    output and thinking of the longest length that is checked. The last one
+    keeps its checks, the first one its lengths alone.
+    """
+    n = state._MAX_LLM_FALLBACK_LATENCIES
+    recs = [
+        {
+            "i": "conv:inv-1",
+            "c": c,
+            "f": f"{c:048x}",
+            "lat": 100 + c,
+            "x": {k: state.text_extent(f"{k}{c} " * 40_000, is_cut=False, hashed=True) for k in ("o", "k")},
+        }
+        for c in range(n)
+    ]
+    kept = state._sanitize_llm_fallback_latencies(json.loads(json.dumps(recs)), privacy_mode="full")
+    self.assertEqual([fb["lat"] for fb in kept], [100 + c for c in range(n)])
+    self.assertEqual(kept[-1]["x"], recs[-1]["x"])
+    self.assertEqual(kept[0]["x"]["o"][:2], recs[0]["x"]["o"][:2])
+    self.assertLess(len(json.dumps(kept)), 320 * 1024)
+
+  def test_cut_step_after_the_stop_takes_the_latency_of_its_turns_last_reply_or_of_the_call_that_it_names(self) -> None:
+    """A cut copy of a reply that comes after the turn stopped has the call's latency when it is known to be that call's step.
+
+    Nothing that could tell the reply's start is left after the Stop. The
+    step is the reply's when it names the call, or when it ends its turn, the
+    turn's hooks told of nothing past that reply, and it is no longer than
+    the reply. After a tool, told of by a hook or by the transcript alone, it
+    can be of a later call whose hooks were lost, so it is untimed then.
+    """
+    reply = "The quick brown fox jumps over the lazy dog and then it runs far away."
+    cut = reply[:40] + "...[TRUNCATED]"
+    for privacy in ("full", "metadata_only"):
+      for name, call, content, want in (
+          ("names its call", 0, cut, 300),
+          ("ends its turn", None, cut, 300),
+          ("longer than the reply", None, "Another reply that is " * 9 + "...[TRUNCATED]", None),
+          ("tool of a hook", None, cut, None),
+          ("tool of a step", None, cut, None),
+          ("ahead of another reply", None, cut, None),
+      ):
+        with self.subTest(privacy=privacy, case=name):
+          tx, cid, env = self._new_turn(f"late-cut-step-{name.replace(' ', '-')}", privacy)
+          rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, 0, env=env, lastUserInput="Q1")
+          rows += self._hook_attempt("PostInvocation", cid, tx, 1_300, 0, env=env, modelOutput=reply)
+          if name == "tool of a hook":
+            rows += self._run_tool(cid, tx, 1, 1_350, 1_400, env)
+          rows += self._end_turn(cid, tx, 1_500, env)
+          if name == "tool of a step":
+            self._append_step(tx, {"step_index": 1, "type": "RUN_COMMAND", "status": "DONE", "content": "ok"})
+          self._add_planner(tx, 2, content, **({} if call is None else {"call_index": call}))
+          if name == "ahead of another reply":
+            self._add_planner(tx, 3, "Another reply that no hook told of")
+          self._append_step(tx, {"step_index": 4, "type": "USER_INPUT", "status": "DONE", "content": "Q2"})
+          rows += self._hook_attempt("PreInvocation", cid, tx, 2_000, 0, env=env, lastUserInput="Q2")
+          self.assertEqual(self._planner_lats(rows)[2][0], want)
+
+  def test_cut_step_takes_the_record_of_a_state_that_kept_no_marks_of_its_text(self) -> None:
+    """A cut copy of a reply whose record an earlier version wrote, with hashes of its prefixes alone, still has the call's latency and counts once."""
+    reply = "The quick brown fox jumps over the lazy dog and then it runs far away."
+    tx, cid, env = self._new_turn("record-without-marks")
+    rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, 0, env=env, lastUserInput="Q1")
+    rows += self._hook_attempt("PostInvocation", cid, tx, 1_300, 0, env=env, modelOutput=reply)
+    doc = self._state_doc(cid)
+    exts = doc["llm_fallback_latencies"][0]["x"]
+    self.assertEqual(len(exts["o"]), 4)
+    exts["o"] = exts["o"][:3]
+    self._state_path(cid).write_text(json.dumps(doc), encoding="utf-8")
+    self._add_planner(tx, 1, reply[:40] + "...[TRUNCATED]", call_index=0)
+    rows += self._end_turn(cid, tx, 1_500, env)
+    self.assertEqual(self._planner_lats(rows)[1][0], 300)
+    self.assertEqual(self._view_replies(rows), [("gemini-2.5-pro", 300)])
+
+  def test_retry_whose_report_names_no_model_or_execution_has_its_own_latency(self) -> None:
+    """A retry's report without a model and an execution ID is timed from the retry's start, and so is each later call from its own.
+
+    The first call starts on pro and never reports. Its retry on flash
+    reports in 500ms, naming neither. Three more calls follow a tool each and
+    take 700ms, or the next one's PreInvocation is lost: its reply then has
+    no latency instead of one that spans the tool and two calls.
+    """
+    pro, flash = "gemini-2.5-pro", "gemini-2.5-flash"
+    for call in (0, None):
+      for next_lost in (False, True):
+        with self.subTest(call=call, next_lost=next_lost):
+          tx, cid, env = self._new_turn(f"bare-report-{call}-{next_lost}")
+          num = lambda k: None if call is None else k  # noqa: E731
+          rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, call, model=pro, execution=None, env=env, lastUserInput="Q1")
+          rows += self._hook_attempt("PreInvocation", cid, tx, 2_500, call, model=flash, execution=None, env=env, lastUserInput="Q1")
+          first = self._hook_attempt("PostInvocation", cid, tx, 3_000, call, model="", execution=None, env=env, modelOutput="Reply 0")
+          self.assertEqual(self._hook_calls(first), [(call, 500)])
+          rows += first
+          for k in range(1, 4):
+            at = 3_000 + k * 1_000
+            rows += self._run_tool(cid, tx, 2 * k, at - 900, at - 800, env)
+            if k > 1 or not next_lost:
+              rows += self._hook_attempt("PreInvocation", cid, tx, at - 700, num(k), model=flash, execution=None, env=env)
+            rows += self._hook_attempt("PostInvocation", cid, tx, at, num(k), model=flash, execution=None, env=env, modelOutput=f"Reply {k}")
+          rows += self._end_turn(cid, tx, 7_000, env)
+          self.assertEqual([lat for _, lat in self._hook_calls(rows)], [500, None if next_lost else 700, 700, 700])
+          self.assertEqual(len(self._view_replies(rows)), 4)
+
+  def test_report_that_only_its_execution_number_tells_from_a_left_attempts_is_the_retrys(self) -> None:
+    """A retry's report without an execution ID keeps its reply when its execution number is not that of the attempt it retries.
+
+    The first attempt starts on pro as execution 1 and never reports. The
+    retry starts as execution 2, on flash or on pro, and reports from pro as
+    execution 2, so it is no late report of the first attempt. It has the
+    retry's 500ms when the model is also the retry's. A report of execution 1
+    is the first attempt's and leaves the start to the retry.
+    """
+    pro, flash = "gemini-2.5-pro", "gemini-2.5-flash"
+    for call in (0, None, 1):
+      for retry_model, want in ((flash, None), (pro, 500)):
+        for number in (2, 1):
+          with self.subTest(call=call, retry_model=retry_model, number=number):
+            tx, cid, env = self._new_turn(f"exec-number-{call}-{retry_model}-{number}")
+            prompt: dict[str, object] = {"lastUserInput": "Q1"}
+            if call == 1:
+              self._hook_attempt("PreInvocation", cid, tx, 300, 0, env=env, executionNum=1, **prompt)
+              self._add_planner(tx, 1, "Look", tools=True, call_index=0)
+              self._hook_attempt("PostInvocation", cid, tx, 500, 0, env=env, executionNum=1, modelOutput="Look")
+              prompt = {}
+            self._hook_attempt("PreInvocation", cid, tx, 1_000, call, model=pro, env=env, executionNum=1, **prompt)
+            self._hook_attempt("PreInvocation", cid, tx, 2_500, call, model=retry_model, execution="exec-2", env=env, executionNum=2, **prompt)
+            post = self._hook_attempt("PostInvocation", cid, tx, 3_000, call, model=pro, execution=None, env=env, executionNum=number, modelOutput="Final answer")
+            key = "_" if call is None else str(call)
+            if number == 1:
+              self.assertEqual(self._hook_calls(post), [])
+              self.assertEqual(self._state_doc(cid)["llm_call_start_ms"], {key: 2_500})
+              continue
+            self.assertEqual(self._hook_calls(post), [(call, want)])
+            stop = self._end_turn(cid, tx, 3_500, env, 2)
+            self.assertEqual(self._reply_events(stop), ["AGENT_RESPONSE"])
+
+  def test_reply_of_an_earlier_turn_that_comes_again_leaves_the_running_call_its_latency(self) -> None:
+    """A report of the last turn that is delivered again while a call of another model runs adds no reply and takes no latency.
+
+    Turn 1 replies on flash in 300ms and stops. Turn 2 runs on pro, Turn 1's
+    report comes again, and then pro reports in 550ms. No hook names an
+    execution. The repeat is held until pro reports, and then dropped.
+    """
+    pro, flash = "gemini-2.5-pro", "gemini-2.5-flash"
+    for privacy in ("full", "metadata_only"):
+      for call in (0, None):
+        for named in (False, True):
+          with self.subTest(privacy=privacy, call=call, named=named):
+            tx, cid, env = self._new_turn(f"redelivered-{call}-{named}", privacy)
+            report: dict[str, object] = {"modelOutput": "Done.", **({"lastUserInput": "Q1", "initialNumSteps": 1} if named else {})}
+            rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, call, model=flash, execution=None, env=env, lastUserInput="Q1", initialNumSteps=1)
+            self._add_planner(tx, 1, "Done.", model=flash, call_index=0)
+            rows += self._hook_attempt("PostInvocation", cid, tx, 1_300, call, model=flash, execution=None, env=env, **report)
+            rows += self._end_turn(cid, tx, 1_400, env)
+            self._append_step(tx, {"step_index": 2, "type": "USER_INPUT", "status": "DONE", "content": "Q2"})
+            rows += self._hook_attempt("PreInvocation", cid, tx, 2_000, call, model=pro, execution=None, env=env, lastUserInput="Q2", initialNumSteps=3)
+            again = self._hook_attempt("PostInvocation", cid, tx, 2_200, call, model=flash, execution=None, env=env, **report)
+            self.assertEqual(self._reply_events(again), [])
+            self.assertIsNotNone(self._state_doc(cid)["held_report"])
+            rows += again + self._hook_attempt("PostInvocation", cid, tx, 2_550, call, model=pro, execution=None, env=env, modelOutput="Here it is.")
+            self.assertIsNone(self._state_doc(cid)["held_report"])
+            rows += self._end_turn(cid, tx, 3_000, env, 2)
+            self.assertEqual(self._view_replies(rows), [(flash, 300), (pro, 550)])
+
+  def test_reply_that_looks_like_an_earlier_turns_is_kept_when_its_call_reports_nothing_else(self) -> None:
+    """A later turn's reply that repeats the last turn's word for word is written once, untimed, by the time its turn goes on or stops.
+
+    Turn 1 replies "Done." on flash. Turn 2 starts on pro, falls back to
+    flash and replies "Done." too. That report looks like Turn 1's, so its
+    row waits. Its step never comes, or comes with that report, with a tool,
+    at the Stop or after it, or the next call of the turn starts. In each
+    case both turns' replies count, and only Turn 1's has a latency.
+    """
+    pro, flash = "gemini-2.5-pro", "gemini-2.5-flash"
+    for privacy in ("full", "metadata_only"):
+      for call in (0, None):
+        for when in ("never", "post", "tool", "stop", "late", "next-call"):
+          with self.subTest(privacy=privacy, call=call, when=when):
+            tx, cid, env = self._new_turn(f"alike-{call}-{when}", privacy)
+            rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, call, model=flash, execution=None, env=env, lastUserInput="Q1")
+            self._add_planner(tx, 1, "Done.", model=flash, call_index=0)
+            rows += self._hook_attempt("PostInvocation", cid, tx, 1_300, call, model=flash, execution=None, env=env, modelOutput="Done.")
+            rows += self._end_turn(cid, tx, 1_400, env)
+            self._append_step(tx, {"step_index": 2, "type": "USER_INPUT", "status": "DONE", "content": "Q2"})
+            rows += self._hook_attempt("PreInvocation", cid, tx, 2_000, call, model=pro, execution=None, env=env, lastUserInput="Q2", initialNumSteps=3)
+            step = lambda: self._add_planner(tx, 3, "Done.", model=flash, call_index=0)  # noqa: E731
+            if when == "post":
+              step()
+            rows += self._hook_attempt("PostInvocation", cid, tx, 2_200, call, model=flash, execution=None, env=env, modelOutput="Done.")
+            want = [(flash, 300), (flash, None)]
+            if when == "tool":
+              step()
+            if when in ("tool", "next-call"):
+              rows += self._run_tool(cid, tx, 4, 2_300, 2_400, env)
+            if when == "next-call":
+              rows += self._hook_attempt("PreInvocation", cid, tx, 2_500, None if call is None else 1, model=pro, execution=None, env=env)
+              rows += self._hook_attempt("PostInvocation", cid, tx, 2_900, None if call is None else 1, model=pro, execution=None, env=env, modelOutput="More")
+              want.append((pro, 400))
+            if when == "stop":
+              step()
+            stop = self._end_turn(cid, tx, 3_000, env, 2)
+            self.assertEqual(self._reply_events(stop).count("AGENT_RESPONSE"), 1)
+            if privacy == "full":
+              (text,) = [json.loads(str(r["content"]))["response"] for r in stop if r["event_type"] == "AGENT_RESPONSE"]
+              self.assertEqual(text, "More" if when == "next-call" else "Done.")
+            self.assertIsNone(self._state_doc(cid)["held_report"])
+            rows += stop
+            if when == "late":
+              step()
+              self._append_step(tx, {"step_index": 4, "type": "USER_INPUT", "status": "DONE", "content": "Q3"})
+              rows += self._hook_attempt("PreInvocation", cid, tx, 4_000, call, model=pro, execution=None, env=env, lastUserInput="Q3", initialNumSteps=5)
+              self.assertIn(3, self._planner_lats(rows))
+            self.assertEqual(self._view_replies(rows), sorted(want, key=repr))
+
+  def test_only_reply_of_a_call_is_kept_when_the_retry_that_ran_never_reports(self) -> None:
+    """The reply of an attempt that a retry left is written at the Stop, untimed, when the retry reported none.
+
+    With the retry's own report, only that one counts.
+    """
+    pro, flash = "gemini-2.5-pro", "gemini-2.5-flash"
+    for call in (0, None):
+      for reported in (False, True):
+        with self.subTest(call=call, reported=reported):
+          tx, cid, env = self._new_turn(f"left-only-{call}-{reported}")
+          rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, call, model=pro, env=env, lastUserInput="Q1")
+          rows += self._hook_attempt("PreInvocation", cid, tx, 2_500, call, model=flash, env=env, lastUserInput="Q1")
+          late = self._hook_attempt("PostInvocation", cid, tx, 2_700, call, model=pro, env=env, modelOutput="From the first")
+          self.assertEqual(self._reply_events(late), [])
+          if reported:
+            rows += self._hook_attempt("PostInvocation", cid, tx, 3_000, call, model=flash, env=env, modelOutput="From the retry")
+          stop = self._end_turn(cid, tx, 3_300, env)
+          self.assertEqual(self._reply_events(stop), ["AGENT_RESPONSE"] if reported else ["LLM_RESPONSE", "AGENT_RESPONSE"])
+          self.assertEqual(self._view_replies(rows + stop), [(flash, 500)] if reported else [(pro, None)])
+
+  def test_two_replies_that_one_left_attempt_cannot_both_have_sent_are_both_kept(self) -> None:
+    """Of two different replies that both look like the attempt's that a retry left, one is the retry's: both are written, untimed.
+
+    The retry runs from another model and falls back to the first one's. Its
+    report and the late one of the first attempt come in either order. A
+    report that only comes again adds no reply.
+    """
+    pro, flash = "gemini-2.5-pro", "gemini-2.5-flash"
+    for privacy in ("full", "metadata_only"):
+      for call in (0, None):
+        for texts in (("From the first", "From the retry itself"), ("From the retry itself", "From the first"), ("From the first",) * 2):
+          with self.subTest(privacy=privacy, call=call, texts=texts):
+            tx, cid, env = self._new_turn(f"one-left-two-replies-{call}-{'-'.join(texts)}".replace(" ", "-"), privacy)
+            rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, call, model=flash, execution=None, env=env, lastUserInput="Q1")
+            rows += self._hook_attempt("PreInvocation", cid, tx, 2_500, call, model=pro, execution=None, env=env, lastUserInput="Q1")
+            for at, text in zip((2_900, 3_000), texts):
+              rows += self._hook_attempt("PostInvocation", cid, tx, at, call, model=flash, execution=None, env=env, modelOutput=text)
+            rows += self._end_turn(cid, tx, 3_300, env)
+            self.assertEqual(self._view_replies(rows), [(flash, None)] * len(set(texts)))
+            self.assertEqual(self._reply_events(rows).count("AGENT_RESPONSE"), 1)
+
+  def test_equal_replies_of_two_calls_that_both_fell_back_to_another_model_both_count(self) -> None:
+    """A call without a call number keeps its reply although the call before it, which also changed its model, replied the same."""
+    pro, flash = "gemini-2.5-pro", "gemini-2.5-flash"
+    tx, cid, env = self._new_turn("fallback-twice")
+    rows: list[dict[str, object]] = []
+    for k, at in enumerate((1_000, 2_000)):
+      rows += self._hook_attempt("PreInvocation", cid, tx, at, None, model=pro, execution=None, env=env, **({"lastUserInput": "Q1"} if k == 0 else {}))
+      rows += self._hook_attempt("PostInvocation", cid, tx, at + 300, None, model=flash, execution=None, env=env, modelOutput="OK")
+      if k == 0:
+        rows += self._run_tool(cid, tx, 2, 1_400, 1_500, env)
+    rows += self._end_turn(cid, tx, 3_000, env)
+    self.assertEqual(self._view_replies(rows), [(flash, None)] * 2)
+
+  def test_held_report_state_is_valid_or_dropped_and_no_checkpoint_has_it(self) -> None:
+    """The state keeps a held reply's row only whole, while its turn runs and under its own privacy mode; a replay checkpoint never has one."""
+    pro, flash = "gemini-2.5-pro", "gemini-2.5-flash"
+    docs = {}
+    for privacy in ("full", "metadata_only"):
+      tx, cid, env = self._new_turn("held-state", privacy)
+      self._hook_attempt("PreInvocation", cid, tx, 1_000, 0, model=pro, env=env, lastUserInput="Q1", executionNum=1)
+      self._hook_attempt("PreInvocation", cid, tx, 2_500, 0, model=flash, env=env, lastUserInput="Q1", executionNum=1)
+      self._hook_attempt("PostInvocation", cid, tx, 2_700, 0, model=pro, env=env, modelOutput="A reply that waits for the other one")
+      docs[privacy] = self._state_doc(cid)
+      ckpt = state._build_replay_checkpoint(docs[privacy], privacy_mode=privacy, env=env)
+      assert ckpt is not None
+      self.assertNotIn("held_report", ckpt)
+      self.assertNotIn("waits for", json.dumps(ckpt))
+      self.assertNotIn("waits for", json.dumps(docs[privacy]) if privacy == "metadata_only" else "")
+    held = docs["full"]["held_report"]
+    self.assertEqual((held["k"], held["rec"]["eid"]), ("0", held["row"]["event_id"]))
+    self.assertEqual(state._sanitize_held_report(held, privacy_mode="full"), held)
+    self.assertEqual(state._sanitize_held_report(docs["metadata_only"]["held_report"], privacy_mode="metadata_only"), docs["metadata_only"]["held_report"])
+    self.assertIsNone(state._sanitize_held_report(held, privacy_mode="metadata_only"))
+    row, rec = held["row"], held["rec"]
+    for bad in (
+        None,
+        [],
+        {},
+        {**held, "k": "a"},
+        {**held, "k": 0},
+        {**held, "rec": None},
+        {**held, "rec": {**rec, "eid": "0" * 32}},
+        {**held, "row": None},
+        {**held, "row": {**row, "event_type": "TOOL_COMPLETED"}},
+        {**held, "row": {**row, "event_id": 3}},
+        {**held, "row": {**row, "attributes": "{"}},
+        {**held, "row": {**row, "attributes": None}},
+        {**held, "row": {**row, "other": 1}},
+        {**held, "row": {k: v for k, v in row.items() if k != "status"}},
+    ):
+      with self.subTest(bad=str(bad)[:60]):
+        self.assertIsNone(state._sanitize_held_report(bad, privacy_mode="full"))
+    path = self.root / "held-stopped.json"
+    for running in (True, False):
+      state._write_state_atomic(path, {**json.loads(json.dumps(docs["full"])), "turn_active": running, "last_stopped_turn": None if running else {"i": "x"}})
+      self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["held_report"], held if running else None)
+
+  def test_report_of_a_cancelled_turns_execution_keeps_its_reply_while_the_running_calls_execution_is_unknown(self) -> None:
+    """A reply is written at once when only the running call's unknown execution could tell that it is a cancelled turn's.
+
+    Turn 1 starts on flash in exec-1 and is cancelled. Turn 2 starts on pro
+    without an execution ID, and a report from flash names exec-1. Turn 2 can
+    run in that execution too, so its reply counts, untimed, and is the
+    turn's answer, and the start is left to pro's own report. When Turn 2 is
+    known to run in exec-2, the report is Turn 1's late one.
+    """
+    pro, flash = "gemini-2.5-pro", "gemini-2.5-flash"
+    for call in (0, None):
+      for own in (False, True):
+        for execution in (None, "exec-2"):
+          with self.subTest(call=call, own=own, execution=execution):
+            tx, cid, env = self._new_turn(f"cancelled-exec-{call}-{own}-{execution}")
+            rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, call, model=flash, env=env, lastUserInput="Q1")
+            rows += self._fire("Stop", cid, tx, now_ms=1_400, env=env, executionNum=1, terminationReason="CANCELLED", fullyIdle=True)
+            self._append_step(tx, {"step_index": 1, "type": "USER_INPUT", "status": "DONE", "content": "Q2"})
+            rows += self._hook_attempt("PreInvocation", cid, tx, 2_000, call, model=pro, execution=execution, env=env, lastUserInput="Q2", initialNumSteps=2)
+            post = self._hook_attempt("PostInvocation", cid, tx, 2_300, call, model=flash, env=env, modelOutput="Final answer")
+            self.assertEqual(self._hook_calls(post), [(call, None)] if execution is None else [])
+            self.assertEqual(self._state_doc(cid)["llm_call_start_ms"], {"_" if call is None else "0": 2_000})
+            rows += post
+            if own:
+              rows += self._hook_attempt("PostInvocation", cid, tx, 2_550, call, model=pro, execution=execution, env=env, modelOutput="Here it is.")
+            stop = self._end_turn(cid, tx, 3_000, env, 2)
+            self.assertEqual(self._reply_events(stop), ["AGENT_RESPONSE"] if own or execution is None else [])
+            want = ([(flash, None)] if execution is None else []) + ([(pro, 550)] if own else [])
+            self.assertEqual(self._view_replies(rows + stop), want)
+
+  def test_report_without_a_model_is_of_the_model_that_its_call_started_with(self) -> None:
+    """A report that names no model counts its latency to its call's model, although a step of another model came since the start.
+
+    The step is that of the call before, or of an earlier attempt of the
+    same call, and flushes at the call's PreInvocation. The call's own step
+    then links to the report's row, so its reply counts once.
+    """
+    pro, flash = "gemini-2.5-pro", "gemini-2.5-flash"
+    for numbered in (True, False):
+      for retried in (False, True):
+        # A numbered call that has a step gets no hook row of its own.
+        for flushed in (True,) if numbered and retried else (False, True):
+          with self.subTest(numbered=numbered, retried=retried, flushed=flushed):
+            call = 0 if retried else 1
+            num, named = (call, {"call_index": call}) if numbered else (None, {})
+            tx, cid, env = self._new_turn(f"no-model-{numbered}-{retried}-{flushed}")
+            rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, 0 if numbered else None, model=pro, env=env, lastUserInput="Q1")
+            if not retried:
+              rows += self._hook_attempt("PostInvocation", cid, tx, 1_300, 0 if numbered else None, model=pro, env=env, modelOutput="Look at this first.")
+            self._add_planner(tx, 1, "Look at this first.", model=pro, **({"call_index": 0} if numbered else {}))
+            rows += self._hook_attempt("PreInvocation", cid, tx, 1_700, num, model=flash, env=env, **({"lastUserInput": "Q1"} if retried else {}))
+            rows += self._hook_attempt("PostInvocation", cid, tx, 2_200, num, model="", env=env, modelOutput="The answer.")
+            if flushed:
+              self._add_planner(tx, 2, "The answer.", model=flash, **named)
+            rows += self._end_turn(cid, tx, 2_500, env)
+            self.assertEqual(self._view_replies(rows), [(flash, 500), (pro, None if retried else 300)])
+
+  def test_undecided_report_leaves_a_start_that_a_tool_ends(self) -> None:
+    """A start that a report of either attempt left pending times no reply that comes after a tool.
+
+    Call 0 starts on pro in exec-1 and is retried on flash. A report names
+    exec-1 and no model, so it is untimed. A tool runs, the next call's
+    PreInvocation is lost, and its reply gets no latency that spans both.
+    """
+    flash = "gemini-2.5-flash"
+    tx, cid, env = self._new_turn("undecided-then-tool")
+    rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, None, env=env, lastUserInput="Q1")
+    rows += self._hook_attempt("PreInvocation", cid, tx, 2_500, None, model=flash, execution=None, env=env, lastUserInput="Q1")
+    rows += self._hook_attempt("PostInvocation", cid, tx, 2_700, None, model="", env=env, modelOutput="First")
+    rows += self._run_tool(cid, tx, 2, 2_800, 2_900, env)
+    rows += self._hook_attempt("PostInvocation", cid, tx, 5_000, None, model=flash, execution=None, env=env, modelOutput="Second")
+    self.assertEqual(self._hook_calls(rows), [(None, None), (None, None)])
+
+  def test_prompt_that_only_the_next_calls_start_names_opens_no_new_first_call(self) -> None:
+    """Call 0's report that comes again takes nothing of the next call when only that one's start names the prompt.
+
+    Call 0 starts without the prompt and replies in 300ms, and a tool runs.
+    The next call starts without a call number, with the prompt, and call 0's
+    report comes again before that call's own at 550ms. When the prompt's
+    step is new past that tool, it is another turn's: its call 0 reports with
+    a number and is timed.
+    """
+    pro = "gemini-2.5-pro"
+    for first in (0, None):
+      for flushed in (False, True):
+        with self.subTest(first=first, flushed=flushed):
+          tx, cid, env = self._new_turn(f"prompt-late-{first}-{flushed}")
+          if not flushed:
+            tx.write_text("", encoding="utf-8")
+          rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, first, env=env)
+          rows += self._hook_attempt("PostInvocation", cid, tx, 1_300, 0, env=env, modelOutput="Run tests", stepIdx=1)
+          rows += self._run_tool(cid, tx, 2, 1_500, 1_900, env)
+          rows += self._hook_attempt("PreInvocation", cid, tx, 2_000, None, env=env, lastUserInput="Q1")
+          again = self._hook_attempt("PostInvocation", cid, tx, 2_050, 0, env=env, modelOutput="Run tests", stepIdx=1)
+          self.assertEqual([lat for _, lat in self._hook_calls(again)], [300])
+          self.assertEqual(self._state_doc(cid)["llm_call_start_ms"], {"_": 2_000})
+          rows += again + self._hook_attempt("PostInvocation", cid, tx, 2_550, None, env=env, modelOutput="All done")
+          rows += self._end_turn(cid, tx, 3_000, env)
+          self.assertEqual(self._view_replies(rows), [(pro, 300), (pro, 550)])
+
+    with self.subTest(new_prompt_step=True):
+      tx, cid, env = self._new_turn("prompt-new-step")
+      rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, 0, env=env)
+      rows += self._hook_attempt("PostInvocation", cid, tx, 1_300, 0, env=env, modelOutput="Run tests", stepIdx=1)
+      rows += self._run_tool(cid, tx, 2, 1_500, 1_900, env)
+      self._append_step(tx, {"step_index": 3, "type": "USER_INPUT", "status": "DONE", "content": "Q2"})
+      rows += self._hook_attempt("PreInvocation", cid, tx, 2_000, None, env=env, lastUserInput="Q2")
+      rows += self._hook_attempt("PostInvocation", cid, tx, 2_550, 0, env=env, modelOutput="All done")
+      self.assertEqual([lat for _, lat in self._hook_calls(rows)], [300, 550])
+
+  def test_retry_without_a_call_number_of_a_failed_call_0_has_its_latency(self) -> None:
+    """Call 0's retry that starts without a call number and reports with one has its 500ms, also when the failure's report comes again."""
+    pro = "gemini-2.5-pro"
+    for repeated in (False, True):
+      for fields in ({"error": "boom"}, {"error": "boom", "modelOutput": "Error: boom"}):
+        with self.subTest(repeated=repeated, fields=sorted(fields)):
+          tx, cid, env = self._new_turn(f"failed-0-retry-{repeated}-{len(fields)}")
+          rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, None, env=env, lastUserInput="Q1")
+          failed = self._hook_attempt("PostInvocation", cid, tx, 1_300, 0, env=env, **fields)
+          rows += failed + self._hook_attempt("PreInvocation", cid, tx, 1_700, None, env=env, lastUserInput="Q1")
+          if repeated:
+            again = self._hook_attempt("PostInvocation", cid, tx, 1_750, 0, env=env, **fields)
+            self.assertEqual({str(r["event_id"]) for r in again if self._is_hook_llm_row(r)}, {str(r["event_id"]) for r in failed if self._is_hook_llm_row(r)})
+            rows += again
+          rows += self._hook_attempt("PostInvocation", cid, tx, 2_200, 0, env=env, modelOutput="Success")
+          rows += self._end_turn(cid, tx, 2_500, env)
+          self.assertEqual(self._view_replies(rows), [(pro, 500)])
+
+  def test_waiting_reports_latency_stays_ahead_of_a_tool_step_of_its_reply_steps_batch(self) -> None:
+    """A tool's step bounds a report that waits for its step also when the later reply flushes in the same batch.
+
+    A report without text comes at 300ms. A tool runs whose PreToolUse gives
+    no step index, and its step 2 and the next call's step 3 flush together:
+    at the PostToolUse, which names step 2, or at the Stop, where no hook
+    named it. Step 3 is past the tool, so the 300ms are not its.
+    """
+    tool: dict[str, object] = {"toolCall": {"name": "bash", "id": "tc-2", "args": {}}}
+    for named, at_stop in ((True, False), (True, True), (False, True)):
+      with self.subTest(named=named, at_stop=at_stop):
+        tx, cid, env = self._new_turn(f"tool-batch-{named}-{at_stop}")
+        rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, None, env=env, lastUserInput="Q1")
+        rows += self._hook_attempt("PostInvocation", cid, tx, 1_300, None, env=env)
+        rows += self._fire("PreToolUse", cid, tx, now_ms=1_500, env=env, **tool)
+        steps = lambda: (  # noqa: E731
+            self._append_step(tx, {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE", "content": "ok"}),
+            self._add_planner(tx, 3, "Done"),
+        )
+        if not at_stop:
+          steps()
+        rows += self._fire("PostToolUse", cid, tx, now_ms=1_900, env=env, **tool, **({"stepIdx": 2} if named else {}))
+        if at_stop:
+          steps()
+        rows += self._end_turn(cid, tx, 3_000, env)
+        self.assertEqual({k: lat for k, (lat, _) in self._planner_lats(rows).items()}, {3: None})
+
+  def test_tools_whose_step_no_hook_named_are_counted_in_the_state(self) -> None:
+    """The count of such tools lasts while the turn runs and through a replay checkpoint, and only a valid one is kept."""
+    tx, cid, env = self._new_turn("unplaced-tools")
+    self._hook_attempt("PreInvocation", cid, tx, 1_000, None, env=env, lastUserInput="Q1")
+    self._hook_attempt("PostInvocation", cid, tx, 1_300, None, env=env)
+    for n in (1, 2):
+      tool: dict[str, object] = {"toolCall": {"name": "bash", "id": f"tc-{n}", "args": {}}}
+      self._fire("PreToolUse", cid, tx, now_ms=1_000 + 500 * n, env=env, **tool)
+      self._fire("PostToolUse", cid, tx, now_ms=1_100 + 500 * n, env=env, **tool)
+      self.assertEqual(self._state_doc(cid)["unplaced_tool_runs"], n)
+    ckpt = state._build_replay_checkpoint(self._state_doc(cid), privacy_mode="full", env=env)
+    assert ckpt is not None
+    self.assertEqual(ckpt["unplaced_tool_runs"], 2)
+    for bad in (None, True, -1, "2", 1.5, [2]):
+      with self.subTest(bad=bad):
+        self.assertEqual(state._sanitize_unplaced_tool_runs(bad), 0)
+
+  def test_failed_call_whose_report_gives_its_error_behind_a_label_or_with_thinking_is_no_response(self) -> None:
+    """A call that failed with its error alone, however its output labels it, or with thinking and no output, counts as no response.
+
+    Its row is an LLM_ERROR with the 300ms, also when a planner step that
+    repeats the error comes. A failed call whose output is a reply of its own
+    stays an LLM_RESPONSE.
+    """
+    pro = "gemini-2.5-pro"
+    for fields, step, want in (
+        ({"modelThinking": "Check the answer."}, None, None),
+        ({"modelOutput": "API Error: stream reset"}, None, None),
+        ({"modelOutput": "Error: stream reset"}, "Error: stream reset", None),
+        ({"modelOutput": "API Error: stream reset"}, "API Error: stream reset", None),
+        ({"modelOutput": "The stream reset, so here is half."}, None, 300),
+    ):
+      for call in (0, None):
+        with self.subTest(fields=fields, step=step, call=call):
+          tx, cid, env = self._new_turn(f"error-alone-{len(str(fields))}-{bool(step)}-{call}")
+          rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, call, env=env, lastUserInput="Q1")
+          rows += self._hook_attempt("PostInvocation", cid, tx, 1_300, call, env=env, error="stream reset", **fields)
+          if step:
+            self._add_planner(tx, 1, step, **({} if call is None else {"call_index": call}))
+          rows += self._end_turn(cid, tx, 1_500, env, error="stream reset")
+          self.assertEqual(self._view_replies(rows), [] if want is None else [(pro, want)])
+          errors = [
+              json.loads(str(r["latency_ms"]))["total_ms"]
+              for r in rows
+              if r["event_type"] == "LLM_ERROR" and r["latency_ms"]
+          ]
+          self.assertEqual(set(errors), {300} if want is None else set())
+          if step:
+            # An import of the step has the same event ID, so it adds no row.
+            steps = [json.loads(line) for line in tx.read_text(encoding="utf-8").splitlines() if '"PLANNER_RESPONSE"' in line]
+            cfg = config.ResolvedConfig(enabled=True, agy_project="lat-proj", gcp_project="gcp-lat", dataset="agent_analytics", user_id="dev")
+            (again,) = transcript.steps_to_rows(steps, cfg, cid, writer_mode="import")
+            self.assertIn(again["event_id"], [r["event_id"] for r in rows if r["event_type"] == "LLM_ERROR"])
+
+  def test_failed_call_its_message_and_its_step_count_as_one_error(self) -> None:
+    """A failed call counts as one error with its 300ms, and as no timed response, whenever its ERROR_MESSAGE and its planner step come.
+
+    The call gives its thinking, its error or both. Its message is there at
+    its report or comes later, alone, or with the planner step of what the
+    call gave, in either order.
+    """
+    thinking = {"modelThinking": "Check the requested files."}
+    error = {"modelOutput": "API Error: stream reset"}
+    orders = (
+        ("message", "report"),
+        ("report", "message"),
+        ("step", "message", "report"),
+        ("report", "step", "message"),
+        ("report", "message", "step"),
+        ("message", "report", "step"),
+    )
+    for privacy in ("full", "metadata_only"):
+      for call in (0, None):
+        for name, fields in (("thinking", thinking), ("error", error), ("both", {**thinking, **error})):
+          for order in orders:
+            with self.subTest(privacy=privacy, call=call, gives=name, order=order):
+              tx, cid, env = self._new_turn(f"one-error-{privacy}-{call}-{name}-{'-'.join(order)}", privacy)
+              named = {} if call is None else {"call_index": call}
+              rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, call, env=env, lastUserInput="Q1")
+              for idx, part in enumerate(order, start=1):
+                if part == "message":
+                  self._append_step(tx, self._error_step(idx, "stream reset", call))
+                elif part == "step":
+                  self._add_planner(tx, idx, fields.get("modelOutput", ""), thinking=fields.get("modelThinking", ""), **named)
+                else:
+                  rows += self._hook_attempt("PostInvocation", cid, tx, 1_300, call, env=env, error="stream reset", **fields)
+              rows += self._end_turn(cid, tx, 1_500, env, error="stream reset")
+              self.assertEqual({lat for _, lat in self._view_replies(rows)} - {None}, set())
+              import test_sql_views_and_pricing as sql_tests  # noqa: PLC0415
+
+              view = sql_tests._eval_views_in_sqlite(rows)["dedup"]
+              self.assertEqual([r["total_latency_ms"] for r in view if r["event_type"] == "LLM_ERROR"], [300])
+
+  def test_step_whose_index_is_a_list_or_an_object_loses_no_reply_or_error(self) -> None:
+    """A transcript step with a malformed step_index raises in no hook: both calls keep their row and latency.
+
+    Call 0 replies in 300ms, or fails, and call 1 replies in 500ms. The
+    malformed step is a tool's, a reply's or an error message's, and is there
+    at call 0's report or at the Stop.
+    """
+    steps = {
+        "tool": {"type": "RUN_COMMAND", "status": "DONE", "content": "ls"},
+        "reply": {"type": "PLANNER_RESPONSE", "status": "DONE", "content": "R1", "call_index": 0},
+        "message": {"type": "ERROR_MESSAGE", "status": "ERROR", "error": "boom", "call_index": 0},
+    }
+    for bad in ([], {}, [1]):
+      for kind, step in steps.items():
+        for flush in ("at-report", "at-stop"):
+          with self.subTest(bad=bad, kind=kind, flush=flush):
+            tx, cid, env = self._new_turn(f"bad-index-{json.dumps(bad)}-{kind}-{flush}".translate({ord(c): "x" for c in "[]{}"}))
+            fields = {"error": "boom", "modelOutput": "Error: boom"} if kind == "message" else {"modelOutput": "R1"}
+            rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, 0, env=env, lastUserInput="Q1")
+            if flush == "at-report":
+              self._append_step(tx, {**step, "step_index": bad})
+            rows += self._hook_attempt("PostInvocation", cid, tx, 1_300, 0, env=env, **fields)
+            rows += self._hook_attempt("PreInvocation", cid, tx, 1_700, 1, env=env)
+            rows += self._hook_attempt("PostInvocation", cid, tx, 2_200, 1, env=env, modelOutput="R2")
+            if flush == "at-stop":
+              self._append_step(tx, {**step, "step_index": bad})
+            rows += self._end_turn(cid, tx, 2_500, env)
+            replies = sorted(lat for _, lat in self._view_replies(rows))
+            self.assertEqual(replies, [500] if kind == "message" else [300, 500])
+
+  def test_failed_attempt_and_its_retry_in_one_execution_have_rows_of_their_own(self) -> None:
+    """A failed attempt's error and its retry's reply have different event IDs, so both count when no planner step comes.
+
+    Call 1 fails in 300ms and its retry in the same execution replies in
+    500ms. The failure's ERROR_MESSAGE never comes, is there at its report,
+    where it has the 300ms, or flushes at the Stop.
+    """
+    pro = "gemini-2.5-pro"
+    for flush in ("never", "at-report", "at-stop"):
+      with self.subTest(flush=flush):
+        tx, cid, env = self._new_turn(f"failed-then-retry-{flush}")
+        rows = self._hook_attempt("PreInvocation", cid, tx, 300, 0, env=env, lastUserInput="Q1")
+        self._add_planner(tx, 1, "Look", tools=True, call_index=0)
+        rows += self._hook_attempt("PostInvocation", cid, tx, 500, 0, env=env, modelOutput="Look")
+        rows += self._run_tool(cid, tx, 2, 600, 700, env)
+        rows += self._hook_attempt("PreInvocation", cid, tx, 1_000, 1, env=env)
+        if flush == "at-report":
+          self._append_step(tx, self._error_step(3, "boom", 1))
+        failed = self._hook_attempt("PostInvocation", cid, tx, 1_300, 1, env=env, error="boom", modelOutput="Error: boom")
+        rows += failed + self._hook_attempt("PreInvocation", cid, tx, 1_700, 1, env=env)
+        retry = self._hook_attempt("PostInvocation", cid, tx, 2_200, 1, env=env, modelOutput="Success")
+        if flush == "at-stop":
+          self._append_step(tx, self._error_step(3, "boom", 1))
+        rows += retry + self._end_turn(cid, tx, 2_500, env)
+        ids = [{str(r["event_id"]) for r in part if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR")} for part in (failed, retry)]
+        self.assertEqual((len(ids[1]), ids[0] & ids[1]), (1, set()))
+        self.assertEqual(self._view_replies(rows), [(pro, 200), (pro, 500)])
+        self.assertEqual({json.loads(str(r["latency_ms"]))["total_ms"] for r in rows if r["event_type"] == "LLM_ERROR" and r["latency_ms"]}, {300})
+
+  def test_message_of_a_failed_call_whose_step_came_takes_nothing_of_the_next_call_that_failed_alike(self) -> None:
+    """The ERROR_MESSAGE of a call whose planner step gave its error never has the time of the next call with the same error.
+
+    The first call fails in 300ms and the second in 500ms. The first one's
+    step is there at its report, comes at the next PreInvocation, or comes at
+    the Stop with its message. Its message comes after the second report. The
+    300ms are once on that step or message, and the 500ms on the second
+    call's message.
+    """
+    for privacy in ("full", "metadata_only"):
+      for numbered in (True, False):
+        for step_at in ("report", "next-start", "stop"):
+          with self.subTest(privacy=privacy, numbered=numbered, step_at=step_at):
+            calls = (0, 1) if numbered else (None, None)
+            tx, cid, env = self._new_turn(f"step-then-alike-{privacy}-{numbered}-{step_at}", privacy)
+            echo = {"modelOutput": "Error: boom"}
+            named = {"call_index": 0} if numbered else {}
+            rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, calls[0], env=env, lastUserInput="Q1")
+            if step_at == "report":
+              self._add_planner(tx, 1, "Error: boom", **named)
+            rows += self._hook_attempt("PostInvocation", cid, tx, 1_300, calls[0], env=env, error="boom", **echo)
+            if step_at == "next-start":
+              self._add_planner(tx, 1, "Error: boom", **named)
+            rows += self._hook_attempt("PreInvocation", cid, tx, 1_700, calls[1], env=env)
+            rows += self._hook_attempt("PostInvocation", cid, tx, 2_200, calls[1], env=env, error="boom", **echo)
+            if step_at == "stop":
+              self._add_planner(tx, 1, "Error: boom", **named)
+            self._append_step(tx, self._error_step(2, "boom", calls[0]))
+            self._append_step(tx, self._error_step(3, "boom", calls[1]))
+            rows += self._end_turn(cid, tx, 2_500, env, error="boom")
+            times: dict[object, object] = {}
+            for r in rows:
+              step = json.loads(str(r["attributes"])).get("step_index")
+              if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR") and step is not None:
+                times[step] = json.loads(str(r["latency_ms"]))["total_ms"] if r["latency_ms"] else None
+            self.assertEqual({times[1], times[2]}, {None, 300})
+            self.assertEqual(times[3], 500)
+
+  def test_message_that_can_be_of_either_of_two_turns_has_no_time_of_the_report_beside_it(self) -> None:
+    """One ERROR_MESSAGE that is there when a retry turn fails like the turn before has neither turn's time.
+
+    The retry has no new USER_INPUT, so nothing tells whose message it is.
+    """
+    for output in ("Error: boom", "API Error: boom"):
+      for call in (0, None):
+        with self.subTest(output=output, call=call):
+          tx, cid, env = self._new_turn(f"either-turns-message-{len(output)}-{call}")
+          failed = {"error": "boom", "modelOutput": output}
+          rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, call, env=env, lastUserInput="Q1")
+          rows += self._hook_attempt("PostInvocation", cid, tx, 1_300, call, env=env, **failed)
+          rows += self._end_turn(cid, tx, 1_400, env, error="boom")
+          rows += self._hook_attempt("PreInvocation", cid, tx, 1_700, call, env=env)
+          self._append_step(tx, self._error_step(1, "boom", call))
+          rows += self._hook_attempt("PostInvocation", cid, tx, 2_200, call, env=env, **failed)
+          rows += self._end_turn(cid, tx, 2_500, env, num=2, error="boom")
+          messages = [r for r in rows if json.loads(str(r["attributes"])).get("step_type") == "ERROR_MESSAGE"]
+          self.assertEqual([r["latency_ms"] for r in messages], [None])
+          self.assertNotIn("fallback_event_id", json.loads(str(messages[0]["attributes"])))
+
+  def test_late_step_and_messages_of_a_turn_take_nothing_of_the_retry_turn_that_failed_too(self) -> None:
+    """What the turn before flushes late never has the time of a retry turn whose report gives an error.
+
+    The first turn's call 0 fails or replies in 300ms, and call 0 of the
+    retry, with no new USER_INPUT, fails in 500ms, without text or with its
+    error as text. The first turn's step or message, which has the same call
+    index, comes before the retry's report or at the next PreInvocation. A
+    message has the time of a call whose step comes with it.
+    """
+    reply = {"modelOutput": "Here is the first half."}
+    alone = {"error": "boom", "modelOutput": "Error: boom"}
+    for privacy in ("full", "metadata_only"):
+      for name, first, flushed, second, want in (
+          ("reply", reply, ("step",), {"error": "quota used up"}, {1: 300}),
+          ("failed step", alone, ("step",), {"error": "quota used up"}, {1: 300}),
+          ("failed step, both messages", alone, ("step", "message", "message"), {"error": "boom"}, {1: None, 2: 300, 3: None}),
+          ("other message", {"error": "boom"}, ("message",), {"error": "quota used up", "modelOutput": "Error: quota used up"}, {1: None}),
+          ("both messages", {"error": "boom"}, ("message", "message"), alone, {1: None, 2: 500}),
+      ):
+        for at_report in (True, False):
+          with self.subTest(privacy=privacy, first=name, at_report=at_report):
+            tx, cid, env = self._new_turn(f"late-{name.replace(' ', '-')}-{at_report}-{privacy}", privacy)
+            rows = self._hook_attempt("PreInvocation", cid, tx, 1_000, 0, env=env, lastUserInput="Q1")
+            rows += self._hook_attempt("PostInvocation", cid, tx, 1_300, 0, env=env, **first)
+            rows += self._hook_attempt("PreInvocation", cid, tx, 1_700, 0, env=env)
+            if not at_report:
+              rows += self._hook_attempt("PostInvocation", cid, tx, 2_200, 0, env=env, **second)
+            for idx, part in enumerate(flushed, start=1):
+              if part == "step":
+                self._add_planner(tx, idx, first["modelOutput"], call_index=0)
+              else:
+                self._append_step(tx, self._error_step(idx, "boom", 0))
+            if at_report:
+              rows += self._hook_attempt("PostInvocation", cid, tx, 2_200, 0, env=env, **second)
+            rows += self._hook_attempt("PreInvocation", cid, tx, 2_600, 1, env=env)
+            times: dict[object, object] = {}
+            for r in rows:
+              step = json.loads(str(r["attributes"])).get("step_index")
+              if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR") and step is not None:
+                times[step] = json.loads(str(r["latency_ms"]))["total_ms"] if r["latency_ms"] else None
+            self.assertEqual(times, want)
+
+  def test_messages_of_two_turns_that_failed_alike_keep_their_own_link_and_latency(self) -> None:
+    """The error replies of a turn and its retry with the same error are never swapped when no USER_INPUT tells their messages apart.
+
+    Turn 1 fails with "quota" in 300ms and its retry turn in 700ms, both
+    without a message. With a message for each in one batch, the first is
+    Turn 1's and the second the retry's. When they come one by one, or only
+    one comes, none is known to be either turn's, and none is linked.
+    """
+    for privacy in ("full", "metadata_only"):
+      for call in (0, None):
+        for messages, together in ((2, True), (2, False), (1, True)):
+          with self.subTest(privacy=privacy, call=call, messages=messages, together=together):
+            tx, cid, env = self._new_turn(f"alike-errors-{call}-{messages}-{together}", privacy)
+            posts = []
+            rows: list[dict[str, object]] = []
+            for turn, (start, end) in enumerate(((1_000, 1_300), (2_000, 2_700)), 1):
+              execution = f"exec-{turn}"
+              rows += self._hook_attempt("PreInvocation", cid, tx, start, 0, execution=execution, env=env, lastUserInput="Q1")
+              posts.append(self._hook_attempt("PostInvocation", cid, tx, end, 0, execution=execution, env=env, error="quota", modelOutput="Error: quota"))
+              rows += posts[-1]
+              if turn == 1:
+                rows += self._end_turn(cid, tx, 1_400, env, error="quota")
+            for n in range(messages):
+              self._append_step(tx, self._error_step(2 + n, "quota", call))
+              if not together:
+                rows += self._hook_attempt("PreInvocation", cid, tx, 2_800 + 100 * n, 1 + n, execution="exec-2", env=env)
+            rows += self._end_turn(cid, tx, 3_500, env, 2, error="quota")
+            names = {self._hook_llm_eid(post): f"turn {turn}" for turn, post in enumerate(posts, 1)}
+            got = []
+            for r in rows:
+              attrs = json.loads(str(r["attributes"]))
+              if attrs.get("step_type") == "ERROR_MESSAGE":
+                link = attrs.get("fallback_event_id")
+                got.append((attrs["step_index"], json.loads(str(r["latency_ms"]))["total_ms"] if r["latency_ms"] else None, names.get(str(link), link)))
+            self.assertEqual(got, [(2, 300, "turn 1"), (3, 700, "turn 2")] if messages == 2 and together else [(2 + n, None, None) for n in range(messages)])
 
 
 if __name__ == "__main__":

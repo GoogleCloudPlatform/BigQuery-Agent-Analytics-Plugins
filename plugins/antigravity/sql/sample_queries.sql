@@ -96,9 +96,10 @@ ORDER BY sum_total_tokens DESC;
 -- row without a `model` reports the model of the hook row that it is linked to, or of
 -- its legacy pair when every candidate hook row agrees. Same-timestamp `event_id`
 -- duplicates prefer a populated `latency_ms.total_ms` and `fallback_event_id`, and the
--- kept copy takes the `fallback_event_id` of such a duplicate when it has none, and
--- their best measured `latency_ms`, first the live hooks' own, as in the view (deploy
--- `v_antigravity_events_dedup` for full token/model deterministic tie-breaking).
+-- kept copy takes the `fallback_event_id` of such a duplicate when it has none,
+-- their best measured `latency_ms`, first the live hooks' own, and the `model` of the
+-- copy with that latency, or of another copy when that one names none, as in the view
+-- (deploy `v_antigravity_events_dedup` for full token deterministic tie-breaking).
 WITH llm_latency_event_id_deduped_cte AS (
   SELECT
     event_id,
@@ -108,7 +109,30 @@ WITH llm_latency_event_id_deduped_cte AS (
     timestamp AS event_ts,
     agent AS project_name,
     JSON_VALUE(attributes, '$.model') AS model_name,
-    NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') AS model_key,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL,
+      FIRST_VALUE(
+        NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)')
+      ) OVER (
+        PARTITION BY event_id
+        ORDER BY
+          IF(
+            NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') IS NOT NULL,
+            0,
+            1
+          ) ASC,
+          timestamp ASC,
+          IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 0, 1) ASC,
+          IF(latency_ms IS NOT NULL, 0, 1) ASC,
+          IF(COALESCE(JSON_VALUE(attributes, '$.writer.mode'), '') = 'hook+transcript', 0, 1) ASC,
+          IF(NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') IS NOT NULL, 0, 1) ASC,
+          COALESCE(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64), -1) DESC,
+          COALESCE(TO_JSON_STRING(latency_ms), '') DESC,
+          COALESCE(SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') AS INT64), -1) DESC,
+          NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') ASC
+      ),
+      NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)')
+    ) AS model_key,
     NULLIF(JSON_VALUE(attributes, '$.execution_id'), '') AS execution_key,
     JSON_VALUE(attributes, '$.source') AS event_source,
     JSON_VALUE(attributes, '$.transcript_pending') AS transcript_pending,
@@ -150,14 +174,31 @@ WITH llm_latency_event_id_deduped_cte AS (
         PARTITION BY event_id, timestamp
         ORDER BY
           IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 0, 1) ASC,
+          IF(latency_ms IS NOT NULL, 0, 1) ASC,
           IF(COALESCE(JSON_VALUE(attributes, '$.writer.mode'), '') = 'hook+transcript', 0, 1) ASC,
           IF(NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') IS NOT NULL, 0, 1) ASC,
-          IF(latency_ms IS NOT NULL, 0, 1) ASC,
           COALESCE(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64), -1) DESC,
           COALESCE(TO_JSON_STRING(latency_ms), '') DESC
       ),
       latency_ms
-    ) AS measured_latency_ms
+    ) AS measured_latency_ms,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL,
+      FIRST_VALUE(
+        SAFE_CAST(JSON_VALUE(latency_ms, '$.time_to_first_token_ms') AS INT64)
+      ) OVER (
+        PARTITION BY event_id, timestamp
+        ORDER BY
+          IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.time_to_first_token_ms') AS INT64) IS NOT NULL, 0, 1) ASC,
+          IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 0, 1) ASC,
+          IF(latency_ms IS NOT NULL, 0, 1) ASC,
+          IF(COALESCE(JSON_VALUE(attributes, '$.writer.mode'), '') = 'hook+transcript', 0, 1) ASC,
+          IF(NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') IS NOT NULL, 0, 1) ASC,
+          COALESCE(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64), -1) DESC,
+          COALESCE(TO_JSON_STRING(latency_ms), '') DESC
+      ),
+      SAFE_CAST(JSON_VALUE(latency_ms, '$.time_to_first_token_ms') AS INT64)
+    ) AS ttft_ms
   FROM `{PROJECT}.{DATASET}.{TABLE}`
   WHERE event_type IN ('LLM_RESPONSE', 'LLM_ERROR')
     AND timestamp BETWEEN @start AND @end
@@ -167,6 +208,7 @@ WITH llm_latency_event_id_deduped_cte AS (
       PARTITION BY event_id
       ORDER BY
         timestamp ASC,
+        CASE WHEN event_type = 'LLM_ERROR' THEN 0 ELSE 1 END ASC,
         CASE WHEN SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL THEN 0 ELSE 1 END ASC,
         CASE WHEN NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') IS NOT NULL THEN 0 ELSE 1 END ASC
     ) = 1
@@ -175,7 +217,6 @@ llm_latency_rows_cte AS (
   SELECT
     e.*,
     SAFE_CAST(JSON_VALUE(e.measured_latency_ms, '$.total_ms') AS INT64) AS elapsed_ms,
-    SAFE_CAST(JSON_VALUE(e.measured_latency_ms, '$.time_to_first_token_ms') AS INT64) AS ttft_ms,
     (
       COALESCE(e.transcript_pending, '') = 'true'
       OR (COALESCE(e.event_source, '') = 'hook' AND e.step_type IS NULL)
@@ -616,13 +657,28 @@ WITH turn_event_id_deduped_cte AS (
     content,
     attributes,
     latency_ms,
-    status
+    status,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL,
+      FIRST_VALUE(
+        NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '')
+      ) OVER (
+        PARTITION BY event_id, timestamp
+        ORDER BY
+          IF(NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') IS NOT NULL, 0, 1) ASC,
+          NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') ASC
+      ),
+      NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '')
+    ) AS fallback_event_id
   FROM `{PROJECT}.{DATASET}.{TABLE}`
   WHERE timestamp BETWEEN @start AND @end
     AND invocation_id IS NOT NULL
     AND JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
   QUALIFY event_id IS NULL
-    OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1
+    OR ROW_NUMBER() OVER (
+      PARTITION BY event_id
+      ORDER BY timestamp ASC, CASE WHEN event_type = 'LLM_ERROR' THEN 0 ELSE 1 END ASC
+    ) = 1
 ),
 turn_events_cte AS (
   SELECT
@@ -638,9 +694,9 @@ turn_events_cte AS (
     status AS event_status,
     COALESCE(
       event_id IN (
-        SELECT JSON_VALUE(attributes, '$.fallback_event_id')
+        SELECT fallback_event_id
         FROM turn_event_id_deduped_cte
-        WHERE JSON_VALUE(attributes, '$.fallback_event_id') IS NOT NULL
+        WHERE fallback_event_id IS NOT NULL
       ),
       FALSE
     ) AS is_linked_hook_row
@@ -762,12 +818,27 @@ WITH daily_event_id_deduped_cte AS (
     event_type,
     attributes,
     is_truncated,
-    status
+    status,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL,
+      FIRST_VALUE(
+        NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '')
+      ) OVER (
+        PARTITION BY event_id, timestamp
+        ORDER BY
+          IF(NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') IS NOT NULL, 0, 1) ASC,
+          NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') ASC
+      ),
+      NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '')
+    ) AS fallback_event_id
   FROM `{PROJECT}.{DATASET}.{TABLE}`
   WHERE timestamp BETWEEN @start AND @end
     AND JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
   QUALIFY event_id IS NULL
-    OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1
+    OR ROW_NUMBER() OVER (
+      PARTITION BY event_id
+      ORDER BY timestamp ASC, CASE WHEN event_type = 'LLM_ERROR' THEN 0 ELSE 1 END ASC
+    ) = 1
 ),
 daily_health_cte AS (
   SELECT
@@ -780,9 +851,9 @@ daily_health_cte AS (
     status AS event_status,
     COALESCE(
       event_id IN (
-        SELECT JSON_VALUE(attributes, '$.fallback_event_id')
+        SELECT fallback_event_id
         FROM daily_event_id_deduped_cte
-        WHERE JSON_VALUE(attributes, '$.fallback_event_id') IS NOT NULL
+        WHERE fallback_event_id IS NOT NULL
       ),
       FALSE
     ) AS is_linked_hook_row

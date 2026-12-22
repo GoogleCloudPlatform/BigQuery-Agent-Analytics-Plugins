@@ -25,7 +25,7 @@ import os
 from pathlib import Path
 import re
 import stat
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 _pkg = __package__ or ""
 schema_mod = importlib.import_module(f"{_pkg}.schema" if _pkg else "schema")
@@ -440,6 +440,7 @@ def steps_to_rows(
     planner_call_latencies: Mapping[str | int, int | None] | None = None,
     planner_fallback_event_ids: Mapping[str, str] | None = None,
     planner_fallback_models: Mapping[str, str] | None = None,
+    planner_failed_positions: Iterable[int] | None = None,
     emitted_planner_meta: list[dict[str, int | None]] | None = None,
     hook_context: Mapping[str, Any] | None = None,
     writer_mode: str = "hook+transcript",
@@ -609,10 +610,6 @@ def steps_to_rows(
         ):
           call_index_val = raw_ctx_call
 
-      err_str = str(step.get("error") or "")
-      is_err = sstatus in ("ERROR", "INVALID") or bool(err_str)
-      event_type = "LLM_ERROR" if is_err else "LLM_RESPONSE"
-
       in_tok = step.get("input_tokens")
       cache_tok = step.get("cache_read_tokens")
       cache_write_tok = step.get("cache_write_tokens")
@@ -681,6 +678,15 @@ def steps_to_rows(
           fb_eid = planner_fallback_event_ids.get(f"step:{step_idx}")
       if not _is_valid_event_id(fb_eid):
         fb_eid = None
+      err_str = str(step.get("error") or "")
+      is_err = sstatus in ("ERROR", "INVALID") or bool(err_str)
+      # The event ID is that of the step alone, as an import of it has it.
+      id_event_type = "LLM_ERROR" if is_err else "LLM_RESPONSE"
+      if not is_err and step_pos in (planner_failed_positions or ()):
+        # The step repeats the report of a call that failed without a reply.
+        is_err = True
+        err_str = raw_content.strip()
+      event_type = "LLM_ERROR" if is_err else "LLM_RESPONSE"
       # A step without its own model gets the one of the hook call that it
       # is linked to, none if that call had none, not the one of the hook
       # that reads it.
@@ -787,7 +793,7 @@ def steps_to_rows(
           status="ERROR" if is_err else "OK",
           error_message=err_str or None,
           event_id=schema_mod.deterministic_event_id(
-              conversation_id, event_type, skey, "planner"
+              conversation_id, id_event_type, skey, "planner"
           ),
           timestamp=created_at,
           writer_mode=writer_mode,
@@ -832,20 +838,21 @@ def steps_to_rows(
       if step.get("error_code"):
         attrs["error_code"] = step["error_code"]
       err_latency_ms: dict[str, int] | None = None
-      if not denied and isinstance(planner_fallback_event_ids, Mapping):
-        # The hook row that gave this error as the failed call's reply, with
-        # the latency that the hooks measured for that call.
-        err_fb_eid = planner_fallback_event_ids.get(f"pos:{step_pos}")
-        if _is_valid_event_id(err_fb_eid):
-          attrs["fallback_event_id"] = err_fb_eid
-          if isinstance(planner_call_latencies, Mapping):
-            raw_err_lat = planner_call_latencies.get(f"pos:{step_pos}")
-            if (
-                isinstance(raw_err_lat, int)
-                and not isinstance(raw_err_lat, bool)
-                and 0 <= raw_err_lat <= _MAX_INT64
-            ):
-              err_latency_ms = {"total_ms": raw_err_lat}
+      if not denied:
+        # The hook row that gave this error as the failed call's reply, if
+        # any, and the latency that the hooks measured for that call.
+        if isinstance(planner_fallback_event_ids, Mapping):
+          err_fb_eid = planner_fallback_event_ids.get(f"pos:{step_pos}")
+          if _is_valid_event_id(err_fb_eid):
+            attrs["fallback_event_id"] = err_fb_eid
+        if isinstance(planner_call_latencies, Mapping):
+          raw_err_lat = planner_call_latencies.get(f"pos:{step_pos}")
+          if (
+              isinstance(raw_err_lat, int)
+              and not isinstance(raw_err_lat, bool)
+              and 0 <= raw_err_lat <= _MAX_INT64
+          ):
+            err_latency_ms = {"total_ms": raw_err_lat}
 
       content_obj = {"error": err_str}
       if denied and step.get("tool_calls"):

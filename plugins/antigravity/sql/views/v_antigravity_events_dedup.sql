@@ -23,7 +23,8 @@
 -- Deduplication order:
 --   1. Deduplicate retried or re-imported rows by `event_id` (earliest
 --      timestamp, deterministically tie-breaking same-timestamp re-imports in
---      favor of richer legacy-normalized token totals, cached input, output,
+--      favor of an `LLM_ERROR`, as the hooks can tell that a step's call
+--      failed, richer legacy-normalized token totals, cached input, output,
 --      and prompt tokens, then explicit uncached field presence, populated
 --      model, integer `total_ms`, latency, non-empty attributed user_id,
 --      attributes length, content, deterministic non-null/ascending
@@ -32,8 +33,11 @@
 --      has none, and a kept `LLM_RESPONSE` or `LLM_ERROR` row takes the best
 --      measured `latency_ms` of those copies, whichever has the richer usage:
 --      one with `total_ms`, first the live hooks' measurement
---      (`attributes.writer.mode = 'hook+transcript'`). A row at another time
---      can be another step's: a rotated transcript numbers its steps anew.
+--      (`attributes.writer.mode = 'hook+transcript'`), and the
+--      `time_to_first_token_ms` of another such copy when that one has none.
+--      Its `model` is that of the copy whose latency it takes, or of another
+--      copy when that one names none. A row at another time can be another
+--      step's: a rotated transcript numbers its steps anew.
 --   2. For `TOOL_COMPLETED` rows with a non-null `attributes.step_index`,
 --      collapse provisional `transcript_pending = true` rows against the
 --      authoritative transcript row per `(session_id, event_type, step_index)`
@@ -239,9 +243,14 @@ event_id_carried_cte AS (
             1
           ) ASC,
           timestamp ASC,
-          IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,
-          _norm_total_token_count DESC NULLS LAST,
-          COALESCE(TO_JSON_STRING(attributes), '') DESC
+          IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 0, 1) ASC,
+          IF(latency_ms IS NOT NULL, 0, 1) ASC,
+          IF(COALESCE(JSON_VALUE(attributes, '$.writer.mode'), '') = 'hook+transcript', 0, 1) ASC,
+          IF(NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') IS NOT NULL, 0, 1) ASC,
+          COALESCE(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64), -1) DESC,
+          COALESCE(TO_JSON_STRING(latency_ms), '') DESC,
+          COALESCE(SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') AS INT64), -1) DESC,
+          NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') ASC
       ),
       NULL
     ) AS _carried_model,
@@ -412,14 +421,32 @@ event_id_carried_cte AS (
         PARTITION BY event_id, timestamp
         ORDER BY
           IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 0, 1) ASC,
+          IF(latency_ms IS NOT NULL, 0, 1) ASC,
           IF(COALESCE(JSON_VALUE(attributes, '$.writer.mode'), '') = 'hook+transcript', 0, 1) ASC,
           IF(NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') IS NOT NULL, 0, 1) ASC,
-          IF(latency_ms IS NOT NULL, 0, 1) ASC,
           COALESCE(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64), -1) DESC,
           COALESCE(TO_JSON_STRING(latency_ms), '') DESC
       ),
       latency_ms
-    ) AS _carried_latency_ms
+    ) AS _carried_latency_ms,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL
+      AND event_type IN ('LLM_RESPONSE', 'LLM_ERROR'),
+      FIRST_VALUE(
+        SAFE_CAST(JSON_VALUE(latency_ms, '$.time_to_first_token_ms') AS INT64)
+      ) OVER (
+        PARTITION BY event_id, timestamp
+        ORDER BY
+          IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.time_to_first_token_ms') AS INT64) IS NOT NULL, 0, 1) ASC,
+          IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 0, 1) ASC,
+          IF(latency_ms IS NOT NULL, 0, 1) ASC,
+          IF(COALESCE(JSON_VALUE(attributes, '$.writer.mode'), '') = 'hook+transcript', 0, 1) ASC,
+          IF(NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') IS NOT NULL, 0, 1) ASC,
+          COALESCE(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64), -1) DESC,
+          COALESCE(TO_JSON_STRING(latency_ms), '') DESC
+      ),
+      NULL
+    ) AS _carried_ttft_ms
   FROM normalized_usage_cte
 ),
 event_id_deduped_cte AS (
@@ -448,7 +475,12 @@ event_id_deduped_cte AS (
     content,
     content_parts,
     attributes,
-    _carried_latency_ms AS latency_ms,
+    IF(
+      _carried_ttft_ms IS NOT NULL
+      AND SAFE_CAST(JSON_VALUE(_carried_latency_ms, '$.time_to_first_token_ms') AS INT64) IS NULL,
+      JSON_SET(_carried_latency_ms, '$.time_to_first_token_ms', _carried_ttft_ms),
+      _carried_latency_ms
+    ) AS latency_ms,
     status,
     error_message,
     is_truncated,
@@ -473,6 +505,7 @@ event_id_deduped_cte AS (
          PARTITION BY event_id
          ORDER BY
            timestamp ASC,
+           IF(event_type = 'LLM_ERROR', 0, 1) ASC,
            IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,
            _norm_total_token_count DESC NULLS LAST,
            IF(raw_cached_content_token_count IS NOT NULL, 0, 1) ASC,
@@ -624,8 +657,8 @@ indexed_events_cte AS (
       FALSE
     ) AS _is_transcript_pending,
     COALESCE(
-      NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)'),
-      _carried_model
+      _carried_model,
+      NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)')
     ) AS _model,
     COALESCE(
       NULLIF(JSON_VALUE(attributes, '$.execution_id'), ''),
@@ -660,8 +693,8 @@ indexed_events_cte AS (
       _carried_step_index
     ) AS _step_index,
     COALESCE(
-      NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), ''),
-      _carried_fallback_event_id
+      _carried_fallback_event_id,
+      NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '')
     ) AS _fallback_event_id,
     (
       COALESCE(
@@ -1219,8 +1252,8 @@ SELECT
     'antigravity'
   ) AS agy_project,
   COALESCE(
-    NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)'),
     _carried_model,
+    NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)'),
     _matched_hook_model,
     JSON_VALUE(attributes, '$.model')
   ) AS model,
