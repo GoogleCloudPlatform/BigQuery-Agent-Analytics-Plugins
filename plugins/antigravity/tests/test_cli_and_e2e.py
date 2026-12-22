@@ -2328,6 +2328,183 @@ class CliAndE2ETests(unittest.TestCase):
                         self.assertNotIn("\x07", shown)
                         self.assertNotIn("\\u0007", shown)
 
+    def test_a_dry_run_child_reply_never_reaches_the_live_spool(self) -> None:
+        """A parent's Stop sends nothing live of a child workspace's dry-run reply.
+
+        The child directory has two tied rules, one of them with its own state_dir.
+        The child's local dry_run must not move its events to that directory, where
+        the parent's Stop would not find that the reply was already kept in dry-run.
+        """
+        import hook_entrypoint  # noqa: PLC0415
+
+        parent = self.root / "work" / "tied-parent"
+        child = parent / "child"
+        child.mkdir(parents=True)
+        (child / ".bqaa.json").write_text('{"dry_run": true}', encoding="utf-8")
+        self._seed_project_rules({
+            str(parent): {"enabled": True},
+            str(child) + os.sep: {"enabled": True, "dry_run": True},
+            str(child): {
+                "enabled": True,
+                "privacy_mode": "metadata_only",
+                "state_dir": str(self.root / "other-state"),
+            },
+        })
+        reply = "child private reply"
+        tfile = self.root / "tied-child.jsonl"
+        env = {
+            "HOME": str(self.home),
+            "TMPDIR": str(self.root),
+            "PLUGIN_DATA": str(self.root / "tied-data"),
+            "BQAA_CONFIG_PATH": str(self.config_path),
+            "BQAA_PROJECT_ID": "demo-gcp",
+            "BQAA_NO_SPAWN_DRAINER": "1",
+        }
+
+        def _step(index: int, kind: str, source: str, text: str) -> None:
+            step = {
+                "step_index": index, "type": kind, "source": source, "status": "DONE",
+                "content": text,
+            }
+            with tfile.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(step) + "\n")
+
+        def _event(name: str, workspace: Path, **fields: Any) -> None:
+            payload = {
+                "conversationId": "tied-child",
+                "workspacePaths": [str(workspace)],
+                "transcriptPath": str(tfile),
+                **fields,
+            }
+            hook_entrypoint.handle_hook(name, payload, env=env)
+
+        _step(0, "USER_INPUT", "USER_EXPLICIT", "start")
+        _event("PreInvocation", parent, invocationNum=0, lastUserInput="start")
+        _step(1, "PLANNER_RESPONSE", "MODEL", reply)
+        _event("PostInvocation", child, invocationNum=0, modelOutput=reply)
+        _event("Stop", parent, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        texts: dict[bool, str] = {True: "", False: ""}
+        for path in (self.root / "tied-data" / "spool").rglob("*.json"):
+            envelope = json.loads(path.read_text(encoding="utf-8"))
+            if "rows" in envelope:
+                texts[envelope.get("dry_run") is True] += json.dumps(envelope["rows"])
+        self.assertIn(reply, texts[True])
+        self.assertNotIn(reply, texts[False])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permission bits")
+    def test_local_config_edits_keep_the_permissions_of_the_file(self) -> None:
+        """`--local` never opens an existing workspace-local config to more users.
+
+        A new file still gets the default permissions.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        self._seed_project_rules({})
+        self.addCleanup(os.umask, os.umask(0o022))
+        n = 0
+        for rel in (".agents/bqaa.json", "_agents/bqaa.json", ".bqaa.json"):
+            for bits in (0o600, 0o640, 0o400, 0o644, 0o664, None):
+                for confined in (True, False):
+                    for command in ("enable", "disable"):
+                        if bits is None and rel != ".agents/bqaa.json":
+                            continue
+                        n += 1
+                        ws = self.root / "work" / f"local-bits-{n}"
+                        path = ws / rel
+                        path.parent.mkdir(parents=True)
+                        if bits is not None:
+                            path.write_text('{"tags": {"customer": "acme"}}', encoding="utf-8")
+                            path.chmod(bits)
+                        argv = [command, "--local", "--workspace", str(ws)]
+                        argv += ["--privacy-mode", "metadata_only"] if command == "enable" else []
+                        confine = confined and bqaa_agy._CAN_CONFINE_TO_DIR_FD
+                        with self.subTest(file=rel, bits=bits, confined=confined, command=command):
+                            with mock.patch.object(bqaa_agy, "_CAN_CONFINE_TO_DIR_FD", confine):
+                                rc, out, err = self._main_in_process(
+                                    [*argv, "--config", str(self.config_path), "--json"]
+                                )
+                            self.assertEqual(rc, 0, out + err)
+                            mode = stat.S_IMODE(path.stat().st_mode)
+                            self.assertEqual(oct(mode), oct(0o644 if bits is None else bits))
+                            path.chmod(0o600)
+                            saved = json.loads(path.read_text(encoding="utf-8"))
+                            if bits is not None:
+                                self.assertEqual(saved["tags"], {"customer": "acme"})
+                            self.assertEqual([p.name for p in path.parent.iterdir()], [path.name])
+
+    @unittest.skipUnless(hasattr(os, "fchown"), "needs os.fchown")
+    def test_a_rewritten_local_config_never_opens_to_another_group(self) -> None:
+        """A file whose group cannot be kept gives the new group only what everyone has."""
+        import bqaa_agy  # noqa: PLC0415
+
+        path = self.root / "group-bits.json"
+        for bits, want in ((0o640, 0o600), (0o660, 0o600), (0o644, 0o644), (0o664, 0o644)):
+            for kept in (False, True):
+                with self.subTest(bits=oct(bits), group_kept=kept):
+                    path.write_text("{}", encoding="utf-8")
+                    path.chmod(bits)
+                    info = path.stat()
+                    old = mock.Mock(st_mode=info.st_mode, st_gid=info.st_gid + 1)
+                    chown = mock.Mock(side_effect=None if kept else PermissionError(errno.EPERM, "no"))
+                    fd = os.open(self.root / "group-bits.new", os.O_WRONLY | os.O_CREAT, 0o600)
+                    try:
+                        with mock.patch.object(os, "fchown", chown):
+                            bqaa_agy._copy_permissions(fd, old)
+                        mode = stat.S_IMODE(os.fstat(fd).st_mode)
+                    finally:
+                        os.close(fd)
+                    chown.assert_called_once_with(fd, -1, info.st_gid + 1)
+                    self.assertEqual(oct(mode), oct(bits if kept else want))
+
+    def test_config_warnings_hide_a_secret_split_by_a_hidden_character(self) -> None:
+        """Every command that lists the config warnings redacts them as it does errors.
+
+        A warning can quote a key of a workspace-local config, and a character that
+        shows as nothing must not split a secret in it past redaction, in JSON or in
+        text, also when the warnings come with the error of a later check.
+        """
+        tail = "_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        tfile = self._write_transcript(
+            "conv-warnings", self._sample_transcript_lines(), trailing_newline=True
+        )
+        ws = self.root / "work" / "hidden-in-warning"
+        ws.mkdir(parents=True)
+        commands: tuple[tuple[str, list[str], bool], ...] = (
+            ("preview", ["import", str(tfile), "--dry-run"], True),
+            ("import", ["import", str(tfile)], True),
+            ("init_views", ["init-views", "--dry-run"], True),
+            ("status", ["status"], True),
+            # No project is set, so these fail a check after the config was read.
+            ("import_error", ["import", str(tfile)], False),
+            ("init_views_error", ["init-views", "--dry-run"], False),
+        )
+        gaps = ("", "\u200b", "\u00ad", "\u202e", "\ufeff", "\U000e0041", "\u2028", "\x01", "\x1b[0m")
+        prefix = "Ignored disallowed workspace-local key: "
+        for gap in gaps:
+            local = {"ghp" + gap + tail: "x", "plain_key": "x"}
+            (ws / ".bqaa.json").write_text(json.dumps(local), encoding="utf-8")
+            for label, args, has_project in commands:
+                defaults = {"enabled": True, "dataset": "ds", "dry_run": label == "import"}
+                if has_project:
+                    defaults["gcp_project"] = "demo-gcp"
+                self.config_path.parent.mkdir(parents=True, exist_ok=True)
+                self.config_path.write_text(json.dumps({"defaults": defaults}), encoding="utf-8")
+                argv = [*args, "--workspace", str(ws), "--config", str(self.config_path)]
+                with self.subTest(gap=repr(gap), command=label):
+                    rc, out, err = self._main_in_process([*argv, "--json"])
+                    self.assertEqual(rc, 0 if has_project else 1, out + err)
+                    warnings = json.loads(out)["warnings"]
+                    self.assertIn(prefix + "plain_key", warnings)
+                    (hidden,) = [w for w in warnings if w.startswith(prefix) and "plain" not in w]
+                    self.assertIn("[REDACTED", hidden)
+                    rc, text_out, text_err = self._main_in_process(argv)
+                    self.assertEqual(rc, 0 if has_project else 1, text_out + text_err)
+                    shown = text_out if has_project else text_err
+                    self.assertIn(prefix + "plain_key", shown)
+                    self.assertIn(hidden, shown)
+                    for part in (json.dumps(warnings, ensure_ascii=False), text_out + text_err):
+                        self.assertNotIn(tail, part)
+
     def test_suggested_commands_are_shown_whole_however_long(self) -> None:
         """A suggested command keeps every space and its --config past the line cap."""
         gap = "_" if os.name == "nt" else "  "

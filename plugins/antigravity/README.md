@@ -209,12 +209,11 @@ precedence (highest priority first):
    top-level or `"defaults"` one) lets it. A rule that sets a blank
    `"gcp_project": ""` clears the inherited project, for routing as well as for
    this ranking, so only the workspace-local `gcp_project`, when the override
-   lets it, can then supply one. A workspace-local `dry_run: true` (or an
-   unrecognized `dry_run` value, which fails closed to `true`) puts every rule
-   in dry-run, so between rules that rank the same on `enabled`,
-   `privacy_mode` decides. Only the first workspace-local file present counts,
-   and one that is refused or cannot be read supplies no project and no
-   `dry_run`. A key whose `~user` cannot be expanded (an unknown account, or on
+   lets it, can then supply one. The workspace-local `enabled`, `dry_run`, and
+   `privacy_mode` tighten the rule that wins and take no part in the ranking
+   (see [Known Limitations](#known-limitations)). Only the first workspace-local
+   file present counts, and one that is refused or cannot be read supplies no
+   project. A key whose `~user` cannot be expanded (an unknown account, or on
    Windows any account other than `USERNAME` or `USER`) matches nothing, and
    `bqaa_agy.py projects` lists it under `warnings`.
    Which of several keys for the same directory applies never depends on their
@@ -326,13 +325,7 @@ tighten-only**:
 - **Unreadable workspace-local files fail closed**: A workspace-local file that
   is present but refused or unreadable (for example a symlink, invalid JSON,
   merge conflict markers, or a UTF-8 byte order mark) turns tracing off for that
-  workspace, and `bqaa_agy.py status` lists it under `warnings`. Known
-  limitation: when the file of the workspace a conversation began in cannot be
-  read, and an event meanwhile comes from a child directory or names no
-  workspace, the conversation keeps the `dry_run` and `metadata_only` that file
-  fails closed to. Its later events then stay in the local dry-run spool,
-  without their text, even once the file is fixed. A new conversation is not
-  affected.
+  workspace, and `bqaa_agy.py status` lists it under `warnings`.
 - **An unreadable user-global config is ignored**: While the user-global config
   exists but is refused or cannot be read (not a regular file, larger than
   1 MiB, unreadable, empty, not valid JSON, or not a JSON object), its path runs
@@ -343,6 +336,34 @@ tighten-only**:
   go on under the settings that can be read. `bqaa_agy.py status` and `projects`
   list the file under `warnings`, and `import` refuses until it can be read. Set
   `BQAA_TRACE_ENABLED=false` to stop tracing meanwhile.
+
+### Known Limitations
+
+The first two are in how the hooks follow a conversation and are tracked in
+[#251](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/issues/251).
+The last is the open part of item 3 of
+[#243](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/issues/243).
+
+- **Turns that ran while tracing was off can be uploaded later**: The hooks skip
+  the events of a workspace that is opted out, under the kill switch, or whose
+  workspace-local file cannot be read, but they do not remember which turns they
+  skipped. If the same conversation goes on once tracing is back on, they read
+  its transcript from where they stopped and also upload the prompts and replies
+  of the skipped turns. To keep those local, start a new conversation when you
+  turn tracing back on.
+- **A short-lived read failure can keep a conversation in dry-run**: When the
+  file of the workspace a conversation began in cannot be read, and an event
+  meanwhile comes from a child directory or names no workspace, the conversation
+  keeps the `dry_run` and `metadata_only` that file fails closed to. Its later
+  events then stay in the local dry-run spool, without their text, even once the
+  file is fixed. A new conversation is not affected.
+- **A workspace-local `dry_run` does not count when project rules tie**: Of two
+  equally specific rules that are both enabled, one that sets `dry_run` and
+  records full text wins over one that sets only `metadata_only`, even when the
+  workspace-local `"dry_run": true` puts both in dry-run. Nothing is uploaded,
+  but the local dry-run spool then holds the text. To keep it out, set
+  `"privacy_mode": "metadata_only"` in both rules or in the workspace-local
+  config.
 
 ## Privacy, Secret Redaction, and `privacy_mode`
 
@@ -471,8 +492,9 @@ resolver reads: the first of `.agents/bqaa.json`, `_agents/bqaa.json`, and
 `.bqaa.json` that exists, else a new `.agents/bqaa.json`. So `enable --local`
 clears an opt-out where it is kept and keeps the file's other settings, such
 as `dry_run` or `metadata_only`, and it never writes a file that hides
-another. A file in effect that is a symlink or cannot be read is refused
-(exit `1`, nothing changed).
+another. An existing file also keeps its permissions, so one that only you can
+read stays that way. A file in effect that is a symlink or cannot be read is
+refused (exit `1`, nothing changed).
 
 Config files larger than 1 MiB are not read (the global one is ignored and a
 workspace-local one turns tracing off for its workspace), so `enable` and
@@ -490,9 +512,9 @@ line of its own, shown whole with its exact spacing however long, with any
 secret in it redacted and terminal control characters taken out; characters that
 show as nothing, such as zero-width and bidi ones, are deleted before redaction,
 so none can split a secret past it. An `import` refusal or dry-run note, what
-`enable` and `disable` print, notices included, and the warnings `projects`
-prints can name the workspace or a project key, so they are redacted as
-errors are; JSON fields that hold a path, such as `workspace` and
+`enable` and `disable` print, notices included, the warnings `projects` prints,
+and the config warnings can name the workspace or a config key, so they are
+redacted as errors are; JSON fields that hold a path, such as `workspace` and
 `config_file`, keep it as given. Suggested commands are quoted
 for the shell: with POSIX quoting, or on Windows with double quotes around an
 argument that holds whitespace or a `cmd.exe` special character such as `&`,

@@ -802,14 +802,39 @@ def _refuse_replacing_non_regular(path: Path) -> None:
         )
 
 
+def _copy_permissions(fd: int, old: os.stat_result) -> None:
+    """Gives the new file `fd` the group and permission bits of the file it replaces.
+
+    When the group cannot be kept, the new file's group gets no more than every
+    user has. A failure leaves `fd` as it was created: for its owner alone.
+    """
+    if not hasattr(os, "fchmod"):  # Windows: files inherit the directory's ACL.
+        return
+    bits = stat.S_IMODE(old.st_mode) & 0o777
+    try:
+        if os.fstat(fd).st_gid != old.st_gid:
+            try:
+                os.fchown(fd, -1, old.st_gid)
+            except OSError:
+                bits &= ~0o070 | (bits & 0o007) << 3
+        os.fchmod(fd, bits)
+    except OSError:
+        pass
+
+
 def _write_json_atomic(
     path: Path,
     data: Mapping[str, Any],
     *,
     mode: int = 0o600,
+    keep_permissions: bool = False,
     dir_fd: int | None = None,
 ) -> None:
     """Writes JSON to `path` through a temp file in the same directory and a rename.
+
+    The file gets `mode`, less the umask. With `keep_permissions`, a regular file
+    already at `path` passes its own permission bits on instead (see
+    `_copy_permissions`), and anything else there counts as private.
 
     The size is checked first (see `_encode_config_file`), so a refused write
     creates nothing. With `dir_fd` (an open descriptor for the directory that
@@ -832,6 +857,14 @@ def _write_json_atomic(
         final = path.name
         at = {"dir_fd": dir_fd}
         rename_at = {"src_dir_fd": dir_fd, "dst_dir_fd": dir_fd}
+    replaced: os.stat_result | None = None
+    if keep_permissions:
+        try:
+            replaced = os.stat(final, follow_symlinks=False, **at)
+        except FileNotFoundError:
+            pass
+        else:
+            mode = 0o600
     flags = (
         os.O_WRONLY
         | getattr(os, "O_BINARY", 0)
@@ -841,6 +874,9 @@ def _write_json_atomic(
     )
     fd = os.open(tmp, flags, mode, **at)
     try:
+        # Before the content is written, so it is never open to more than it was.
+        if replaced is not None and stat.S_ISREG(replaced.st_mode):
+            _copy_permissions(fd, replaced)
         with os.fdopen(fd, "wb") as fh:
             fd = -1
             fh.write(payload)
@@ -877,7 +913,7 @@ _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 # os.replace uses the same renameat support that is reported for os.rename.
 _CAN_CONFINE_TO_DIR_FD = bool(_O_NOFOLLOW and _O_DIRECTORY) and all(
     fn in getattr(os, "supports_dir_fd", ())
-    for fn in (os.open, os.mkdir, os.rename, os.unlink)
+    for fn in (os.open, os.mkdir, os.rename, os.stat, os.unlink)
 )
 
 
@@ -1132,7 +1168,11 @@ def _read_workspace_local_config(workspace: Path, rel_path: Path) -> dict[str, A
 def _write_workspace_local_config(
     workspace: Path, rel_path: Path, data: Mapping[str, Any]
 ) -> None:
-    """Atomically writes `workspace / rel_path` (mode 0o644) without leaving the workspace."""
+    """Atomically writes `workspace / rel_path` without leaving the workspace.
+
+    An existing file keeps its permission bits, so settings kept private stay so;
+    a new one gets mode 0o644, less the umask.
+    """
     if _has_unexpanded_tilde(workspace):
         raise ValueError(
             f"Refusing workspace-local config for unresolved home directory: {workspace}"
@@ -1140,7 +1180,7 @@ def _write_workspace_local_config(
     _refuse_workspace_symlinks(workspace, rel_path)
     target = workspace / rel_path
     if not _CAN_CONFINE_TO_DIR_FD:
-        _write_json_atomic(target, data, mode=0o644)
+        _write_json_atomic(target, data, mode=0o644, keep_permissions=True)
         return
     # Checked before the directory is created, so a refused write leaves nothing.
     _encode_config_file(target, data)
@@ -1149,7 +1189,9 @@ def _write_workspace_local_config(
     try:
         # The rename inside this directory replaces a link planted at the file
         # name; it never writes through one.
-        _write_json_atomic(target, data, mode=0o644, dir_fd=dir_fd)
+        _write_json_atomic(
+            target, data, mode=0o644, keep_permissions=True, dir_fd=dir_fd
+        )
     finally:
         os.close(dir_fd)
 
@@ -1399,7 +1441,6 @@ def _rule_restrictiveness(
     trace_enabled: bool = False,
     base_workspace_override: bool = False,
     workspace_gcp_project: str = "",
-    workspace_dry_run: bool = False,
 ) -> tuple[int, int, int]:
     """Returns the fail-closed rank used for tied or disjoint-space rule conflicts.
 
@@ -1413,12 +1454,9 @@ def _rule_restrictiveness(
     ``base_gcp_project``, else ``workspace_gcp_project``, the project of a
     readable workspace-local config, when the rule's own valid
     allow_workspace_destination_override, else ``base_workspace_override``, lets
-    the workspace config set it. A readable workspace-local config that turns on
-    dry_run (``workspace_dry_run``; an unrecognized value fails closed to
-    dry_run=true) puts every rule in dry-run, so privacy_mode then decides. A
-    workspace config that fails closed supplies no project and no dry_run. The
-    workspace-local opt-out and privacy_mode and the kill switch only tighten
-    whichever rule wins, so they do not change the rank.
+    the workspace config set it. A workspace config that fails closed supplies no
+    project. The workspace-local opt-out, dry_run, and privacy_mode and the kill
+    switch only tighten whichever rule wins, so they do not change the rank.
     """
     en = _parse_bool(entry.get("enabled"))
     if en is None:
@@ -1434,7 +1472,6 @@ def _rule_restrictiveness(
         enabled_rank = 0 if en else 2
     dr_val, dr_mal = _parse_dry_run(entry.get("dry_run"))
     dry_run = bool(base_dry_run) if dr_val is None and not dr_mal else dr_val is True
-    dry_run = dry_run or bool(workspace_dry_run)
     pm = _parse_privacy_mode(entry.get("privacy_mode"))
     if pm is None:
         pm = base_privacy_mode
@@ -1456,7 +1493,6 @@ def _select_project_rule(
     trace_enabled: bool = False,
     base_workspace_override: bool = False,
     workspace_gcp_project: str = "",
-    workspace_dry_run: bool = False,
 ) -> tuple[str, str, dict[str, Any]] | None:
     """Selects the winning project rule using same-space comparison + fail-closed disjoint tiebreak."""
     if best_real is None and best_lex is None:
@@ -1481,7 +1517,6 @@ def _select_project_rule(
             trace_enabled=trace_enabled,
             base_workspace_override=base_workspace_override,
             workspace_gcp_project=workspace_gcp_project,
-            workspace_dry_run=workspace_dry_run,
         )
 
     if rank(best_lex[2]) > rank(best_real[2]):
@@ -1840,14 +1875,10 @@ def _resolve_config(
         ws_found = (rel_cand, parsed if isinstance(parsed, dict) else None)
         break
     ws_project = ""
-    # A readable workspace dry_run (an unrecognized value fails closed to true)
-    # puts every rule in dry-run, so it takes part in the rank as in config.py.
-    ws_dry_run = False
     if ws_found is not None and ws_found[1] is not None:
         ws_project_raw = ws_found[1].get("gcp_project")
         if isinstance(ws_project_raw, str):
             ws_project = ws_project_raw.strip()
-        ws_dry_run = _parse_dry_run(ws_found[1].get("dry_run"))[0] is True
     ws_norm = ws_real = ""
     if not ws_unresolved:
         ws_norm = os.path.normpath(os.path.abspath(str(ws_path)))
@@ -1885,7 +1916,6 @@ def _resolve_config(
             trace_enabled=trace_env is True,
             base_workspace_override=cfg.allow_workspace_destination_override,
             workspace_gcp_project=ws_project,
-            workspace_dry_run=ws_dry_run,
         )
         normalized_spelling = int(raw_prefix == prefix_norm)
         if matched_real:
@@ -1924,7 +1954,6 @@ def _resolve_config(
         trace_enabled=trace_env is True,
         base_workspace_override=cfg.allow_workspace_destination_override,
         workspace_gcp_project=ws_project,
-        workspace_dry_run=ws_dry_run,
     )
     best_prefix = winner[1] if winner is not None else ""
     best_rule: Mapping[str, Any] | None = winner[2] if winner is not None else None
@@ -3210,10 +3239,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
             "last_drain_status": None,
             "error": spool_error,
         }
-    warnings = [
-        _sanitize_terminal_text(_bq_rest.redact_diagnostic(str(w), max_chars=500))
-        for w in (getattr(cfg, "warnings", []) or [])
-    ]
+    warnings = _config_warnings(cfg)
     has_token_env = bool(os.environ.get("BQAA_ACCESS_TOKEN", "").strip())
     raw_token_cmd = getattr(cfg, "access_token_command", [])
     _, token_cmd_malformed = _split_command_parts(raw_token_cmd)
@@ -4106,9 +4132,14 @@ def _require_import_destination(
 
 
 def _config_warnings(cfg: Any) -> list[str]:
-    """The resolved config's warnings, redacted for the terminal as `status` shows them."""
+    """The resolved config's warnings, each on one line, redacted as an error is.
+
+    A warning may quote a key or a value from a config file, so every command that
+    lists the config warnings, in text or in JSON, takes them from here (see
+    _redact_message_lines).
+    """
     return [
-        _sanitize_terminal_text(_bq_rest.redact_diagnostic(str(w), max_chars=500))
+        _sanitize_terminal_text(" ".join(_redact_message_lines(str(w), label="config warning")))
         for w in (getattr(cfg, "warnings", []) or [])
     ]
 

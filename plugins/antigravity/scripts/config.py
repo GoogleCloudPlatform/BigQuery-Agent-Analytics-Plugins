@@ -1223,7 +1223,6 @@ def _rule_restrictiveness(
     trace_enabled: bool = False,
     base_workspace_override: bool = False,
     workspace_gcp_project: str = "",
-    workspace_dry_run: bool = False,
 ) -> tuple[int, int, int]:
   """Returns the fail-closed rank used for tied or disjoint-space rule conflicts.
 
@@ -1237,12 +1236,9 @@ def _rule_restrictiveness(
   ``base_gcp_project``, else ``workspace_gcp_project``, the project of a
   readable workspace-local config, when the rule's own valid
   allow_workspace_destination_override, else ``base_workspace_override``, lets
-  the workspace config set it. A readable workspace-local config that turns on
-  dry_run (``workspace_dry_run``; an unrecognized value fails closed to
-  dry_run=true) puts every rule in dry-run, so privacy_mode then decides. A
-  workspace config that fails closed supplies no project and no dry_run. The
-  workspace-local opt-out and privacy_mode and the kill switch only tighten
-  whichever rule wins, so they do not change the rank.
+  the workspace config set it. A workspace config that fails closed supplies no
+  project. The workspace-local opt-out, dry_run, and privacy_mode and the kill
+  switch only tighten whichever rule wins, so they do not change the rank.
   """
   en = _parse_bool(entry.get("enabled"))
   if en is None:
@@ -1258,7 +1254,6 @@ def _rule_restrictiveness(
     enabled_rank = 0 if en else 2
   dr_val, dr_mal = _parse_dry_run(entry.get("dry_run"))
   dry_run = bool(base_dry_run) if dr_val is None and not dr_mal else dr_val is True
-  dry_run = dry_run or bool(workspace_dry_run)
   pm = _parse_privacy_mode(entry.get("privacy_mode"))
   if pm is None:
     pm = base_privacy_mode
@@ -1280,7 +1275,6 @@ def _select_project_rule(
     trace_enabled: bool = False,
     base_workspace_override: bool = False,
     workspace_gcp_project: str = "",
-    workspace_dry_run: bool = False,
 ) -> tuple[str, str, dict[str, Any]] | None:
   """Selects the winning project rule using same-space comparison + fail-closed disjoint tiebreak."""
   if best_real is None and best_lex is None:
@@ -1308,7 +1302,6 @@ def _select_project_rule(
         trace_enabled=trace_enabled,
         base_workspace_override=base_workspace_override,
         workspace_gcp_project=workspace_gcp_project,
-        workspace_dry_run=workspace_dry_run,
     )
 
   if rank(best_lex[2]) > rank(best_real[2]):
@@ -1327,7 +1320,6 @@ def _match_project_rule(
     base_gcp_project: str = "",
     base_workspace_override: bool = False,
     workspace_gcp_project: str = "",
-    workspace_dry_run: bool = False,
 ) -> tuple[str, dict[str, Any]] | None:
   """Returns the (key, rule) of the most specific matching project rule.
 
@@ -1342,9 +1334,8 @@ def _match_project_rule(
   is the resolved allow_workspace_destination_override). BQAA_TRACE_ENABLED=true
   in ``env`` enables a rule that leaves enabled out once the rule, its base, or
   the workspace-local config names a project; ``workspace_gcp_project`` is the
-  project a readable workspace-local config would supply, and
-  ``workspace_dry_run`` is True when that config turns on dry_run, which puts
-  every rule in dry-run (see ``_rule_restrictiveness``).
+  project a readable workspace-local config would supply (see
+  ``_rule_restrictiveness``).
   Remaining ties prefer a rule that matched in both spaces (then, in canonical
   space, the deeper lexical spelling), then the normalized spelling, then the
   first key in sorted order, so the result never depends on dict insertion order.
@@ -1390,7 +1381,6 @@ def _match_project_rule(
         trace_enabled=trace_enabled,
         base_workspace_override=base_workspace_override,
         workspace_gcp_project=workspace_gcp_project,
-        workspace_dry_run=workspace_dry_run,
     )
     normalized_spelling = int(raw_prefix == prefix_norm)
     if matched_real:
@@ -1429,7 +1419,6 @@ def _match_project_rule(
       trace_enabled=trace_enabled,
       base_workspace_override=base_workspace_override,
       workspace_gcp_project=workspace_gcp_project,
-      workspace_dry_run=workspace_dry_run,
   )
   if winner is not None:
     return winner[0], winner[2]
@@ -1719,17 +1708,6 @@ def _workspace_gcp_project(ws_cfg: Mapping[str, Any] | None) -> str:
   return value.strip() if isinstance(value, str) else ""
 
 
-def _workspace_dry_run(ws_cfg: Mapping[str, Any] | None) -> bool:
-  """Returns True when a readable workspace-local config turns on dry_run.
-
-  An unrecognized dry_run value counts, since the workspace layer fails closed
-  with dry_run=true for it. A config that cannot be read (None) sets nothing.
-  """
-  if not isinstance(ws_cfg, Mapping):
-    return False
-  return _parse_dry_run(ws_cfg.get("dry_run"))[0] is True
-
-
 def resolve_config(
     workspace_paths: list[str] | None = None,
     cwd: str | None = None,
@@ -1993,7 +1971,6 @@ def resolve_config(
       if primary_workspace and not ws_unresolved
       else None
   )
-  ws_layer = workspace_found[1] if workspace_found is not None else None
 
   # Layer 3: Global config "projects" longest matching prefix. Rules that tie are
   # ranked by what they resolve to on top of the layers applied so far.
@@ -2008,8 +1985,9 @@ def resolve_config(
         base_privacy_mode=cfg.privacy_mode,
         base_gcp_project=cfg.gcp_project,
         base_workspace_override=cfg.allow_workspace_destination_override,
-        workspace_gcp_project=_workspace_gcp_project(ws_layer),
-        workspace_dry_run=_workspace_dry_run(ws_layer),
+        workspace_gcp_project=_workspace_gcp_project(
+            workspace_found[1] if workspace_found is not None else None
+        ),
     )
     if matched is not None:
       matched_prefix, proj_cfg = matched
