@@ -45634,6 +45634,614 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertNotIn("SecA111", out)
         self.assertNotIn("SecZ999", out)
 
+  def test_indented_diag_line_that_repeats_a_masked_value_is_masked(
+      self,
+  ) -> None:
+    """Locks an indented diagnostic line that repeats a masked value, below a
+    cookie header line and an indented sensitive header line (`Cookie:
+    sid=...`, `  X-Api-Key: ...`, `  status=403; error="denied ..."`): the
+    masked header value takes it in on every entry point, whichever cookie
+    the value is from (also one in a header block above), and also for a
+    short value and for one with too many words to compare one by one. So it
+    does with a line that has a field that may be a cookie pair (`;
+    user_id=...`). The same line with neither stays readable."""
+    hdr = "\n  X-Api-Key: SecK222\n  "
+    kept = "\n  X-Api-Key: [REDACTED]"
+    msg = 'status=403; error="Permission denied'
+    many = " ".join(f"w{i}x{i}yz" for i in range(30))
+    leaked = ("SecA111", "SecB222", "SecK222", "w25x25yz", "q7")
+    cases = [
+        (
+            "own_cookie",
+            f'Cookie: sid=SecA111{hdr}{msg} SecA111"',
+            f"Cookie: sid=[REDACTED]{kept}",
+        ),
+        (
+            "set_cookie",
+            f'Set-Cookie: sid=SecA111; Path=/{hdr}{msg} SecA111"',
+            f"Set-Cookie: sid=[REDACTED]; Path=/{kept}",
+        ),
+        (
+            "second_pair",
+            f'Cookie: sid=SecA111; theme=SecB222{hdr}error="no SecB222"',
+            f"Cookie: sid=[REDACTED]; theme=[REDACTED]{kept}",
+        ),
+        (
+            "second_line",
+            f'Cookie: sid=SecA111{hdr}{msg}"\n  error="no SecA111"',
+            f"Cookie: sid=[REDACTED]{kept}",
+        ),
+        (
+            "block_above",
+            f'Set-Cookie: sid=SecA111\n\nCookie: a=demo{hdr}{msg} SecA111"',
+            f"Set-Cookie: sid=[REDACTED]\n\nCookie: a=[REDACTED]{kept}",
+        ),
+        (
+            "short_value",
+            f'Cookie: sid=q7{hdr}{msg} q7"',
+            f"Cookie: sid=[REDACTED]{kept}",
+        ),
+        (
+            "value_of_many_words",
+            f'Cookie: sid="{many}"{hdr}{msg} w25x25yz"',
+            f"Cookie: sid=[REDACTED]{kept}",
+        ),
+        (
+            "ambiguous_field",
+            f"Cookie: sid=SecA111{hdr}status=403; user_id=123456",
+            f"Cookie: sid=[REDACTED]{kept}",
+        ),
+        (
+            "nothing_repeated",
+            f'Cookie: sid=SecA111{hdr}{msg}"',
+            f'Cookie: sid=[REDACTED]{kept}\n  {msg}"',
+        ),
+    ]
+    for (old, new), name in (
+        (("\n", "\r\n"), "crlf"),
+        (("\n  ", "\n\t"), "tab"),
+    ):
+      cases += [
+          (f"{label}_{name}", raw.replace(old, new), rt.replace(old, new))
+          for label, raw, rt in cases[:9]
+      ]
+    full = tuple(
+        (label, raw, rt, " ".join(rt.split()), leaked)
+        for label, raw, rt in cases
+    )
+    self._assert_wrapped_cookie_error_surface_cases(full)
+    self._assert_hidden_and_stable_on_second_pass(full)
+
+  def test_diagnostic_drops_line_that_repeats_a_masked_value(self) -> None:
+    """Locks the diagnostic lines after a cookie header line and a sensitive
+    header line in `redact_diagnostic` and `bigquery_rest.format_api_error`,
+    which runs it twice. A second pass reads the joined lines but no longer
+    knows the masked values, so the first one drops the lines that repeat
+    one, also after a blank line, after a second header line, or with no `;`
+    in them. Only those lines go: others keep their fields."""
+    hdr = "\nX-Api-Key: SecK222"
+    kept = " X-Api-Key: [REDACTED]"
+    msg = 'status=403; error="Permission denied'
+    leaked = ("SecA111", "SecB222", "SecK222")
+    for label, raw, expect in (
+        (
+            "next_line",
+            f'Cookie: sid=SecA111{hdr}\n{msg} SecA111"',
+            f"Cookie: sid=[REDACTED]{kept}",
+        ),
+        (
+            "no_semicolon",
+            f'Cookie: sid=SecA111{hdr}\nstatus=403 error="no SecA111"',
+            f"Cookie: sid=[REDACTED]{kept}",
+        ),
+        (
+            "blank_line",
+            f'Cookie: sid=SecA111{hdr}\n\n{msg} SecA111"',
+            f"Cookie: sid=[REDACTED]{kept}",
+        ),
+        (
+            "blank_line_inline_header",
+            f'Set-Cookie: sid=SecA111; X-Api-Key: SecK222\n \n{msg} SecA111"',
+            f"Set-Cookie: sid=[REDACTED];{kept}",
+        ),
+        (
+            "second_header",
+            f"Cookie: sid=SecA111\nAuthorization: Bearer SecB222{hdr}\n"
+            f'{msg} SecA111"',
+            f"Cookie: sid=[REDACTED] Authorization: Bearer [REDACTED]{kept}",
+        ),
+        (
+            "other_lines_stay",
+            f'Cookie: sid=SecA111{hdr}\n\n{msg} SecA111"\n'
+            f'Cookie: b=SecB222{hdr}\n{msg}"',
+            f"Cookie: sid=[REDACTED]{kept} Cookie: b=[REDACTED]{kept} "
+            f'{msg}"',
+        ),
+        (
+            "header_on_the_line",
+            f"Cookie: sid=SecA111{hdr}\n\nstatus=403, code=7 "
+            'X-Api-Key: SecB222 error="no SecB222"',
+            f"Cookie: sid=[REDACTED]{kept}{kept}",
+        ),
+        (
+            "nothing_repeated",
+            f'Cookie: sid=SecA111{hdr}\n\n{msg}"',
+            f'Cookie: sid=[REDACTED]{kept} {msg}"',
+        ),
+    ):
+      for brk_label, brk in (("lf", "\n"), ("crlf", "\r\n")):
+        with self.subTest(case=label, line_break=brk_label):
+          text = raw.replace("\n", brk)
+          once = sanitize.redact_diagnostic(text, max_chars=2000)
+          self.assertEqual(once, expect)
+          self.assertEqual(sanitize.redact_diagnostic(once), once)
+          body = json.dumps({"error": {"code": 403, "message": text}})
+          for src in (text, body):
+            api = bigquery_rest.format_api_error(403, src)
+            self.assertEqual(api, f"HTTP 403: {expect}")
+          for sec in leaked:
+            self.assertNotIn(sec, once)
+
+  def test_cookie_list_past_line_separator_after_status_line(self) -> None:
+    """Locks a cookie list line after an HTTP status line, below a cookie
+    header line that ends with `;` and a flag line, when more of the list
+    comes after a line or paragraph separator (`; otp=...`, U+2028, `;
+    theme=...`) or after an indented sensitive header line. The cookie value
+    then takes in the status line and the rest of the list, so that no pair
+    after the separator or that header line shows. After a stop line
+    (`status=403`), the mask of the list goes on past the separator, up to a
+    sensitive header, which keeps its own mask."""
+    leaked = ("SecA111", "SecB222", "SecC333", "SecK777")
+    red = "[REDACTED]"
+    cases = []
+    for label, tail, red_tail in (
+        (
+            "pair",
+            "200 OK\n; otp=SecB222\u2028; theme=SecC333",
+            f"{red}; otp={red}; theme={red}",
+        ),
+        (
+            "word",
+            "200 OK\n; otp=SecB222\u2028 SecC333",
+            f"{red}; otp={red}",
+        ),
+        (
+            "flag_before_separator",
+            "200 OK\n; Secure\u2028; theme=SecC333",
+            f"{red}; {red}; theme={red}",
+        ),
+        (
+            "flag_before_separator_and_pair",
+            "200 OK\n; Secure\u2028 x=SecC333",
+            f"{red}; {red}",
+        ),
+        (
+            "second_line_with_separator",
+            "200 OK\n; otp=SecB222\n; Secure\u2028 x=SecC333",
+            f"{red}; otp={red}; {red}",
+        ),
+        (
+            "protocol",
+            "HTTP/1.1 401 Unauthorized\n; otp=SecB222\u2028; theme=SecC333",
+            f"{red}; otp={red}; theme={red}",
+        ),
+        (
+            "header_line_in_list",
+            "200 OK\n; otp=SecB222\n  X-Api-Key: SecK777\n; theme=SecC333",
+            f"{red}; otp={red}\n  X-Api-Key: {red}",
+        ),
+        (
+            "header_line_before_list",
+            "HTTP/1.1 200 OK\n  X-Api-Key: SecK777\n; theme=SecC333",
+            f"{red}\n  X-Api-Key: {red}",
+        ),
+        (
+            "header_line_and_no_list",
+            "HTTP/1.1 200 OK\n  X-Api-Key: SecK777",
+            None,
+        ),
+        (
+            "after_stop_line",
+            "200 OK\nstatus=403\n; otp=SecB222\u2028; theme=SecC333\n"
+            "; b=SecB222",
+            None,
+        ),
+        (
+            "after_stop_line_then_text",
+            "200 OK\nstatus=403\n; otp=SecB222\u2028; theme=SecC333\nAb12cd3",
+            None,
+        ),
+        (
+            "after_stop_line_then_header",
+            "200 OK\nstatus=403\n; otp=SecB222\u2028; X-Api-Key: SecK777",
+            None,
+        ),
+    ):
+      if red_tail is None:
+        red_tail = tail.replace("SecK777", red).replace("SecC333", red)
+        red_tail = "HttpOnly\n" + red_tail.replace("SecB222", red)
+        if "X-Api-Key" not in tail:
+          red_tail = red_tail.replace("\u2028", "")
+      for name in ("Set-Cookie", "Cookie"):
+        for sep_label, sep in (("ls", "\u2028"), ("ps", "\u2029")):
+          for brk_label, brk in (("lf", "\n"), ("crlf", "\r\n")):
+            raw = f"{name}: sid=SecA111;\nHttpOnly\n{tail}"
+            rt = f"{name}: sid={red};\n{red_tail}"
+            cases.append((
+                f"{label}_{name}_{sep_label}_{brk_label}",
+                raw.replace("\u2028", sep).replace("\n", brk),
+                rt.replace("\u2028", sep).replace("\n", brk),
+                leaked,
+            ))
+    # A `,` does not end a request cookie pair, so that value goes on.
+    cases.append((
+        "comma_flag_line_in_request_cookie",
+        "Cookie: sid=SecA111;\nHttpOnly\n200 OK\n, Path=/\ncode=7, Path=/\n"
+        "; theme=SecC333",
+        f"Cookie: sid={red};\n{red}; theme={red}",
+        leaked,
+    ))
+    self._assert_row_text_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(
+        tuple((label, text, rt, "", sec) for label, text, rt, sec in cases)
+    )
+
+  def test_ambiguous_field_after_masked_header_in_cookie_list_is_masked(
+      self,
+  ) -> None:
+    """Locks which diagnostic text stays after a masked sensitive header that
+    ended a masked cookie value on one line (`Cookie: sid=[REDACTED];
+    X-Api-Key: [REDACTED] status=403; ...`). A field led by `;` whose value
+    is a plain number, name or hex string may be a pair of that cookie list
+    (`; user_id=123456`), so the header's mask takes in all of the text. A
+    line of only fields whose values have a shape of their own (a status
+    code, a quoted message, a request ID, a method, a route) stays, also
+    before another masked header. In a request cookie list that goes on
+    after a `;`, `; path=...` is a pair as well."""
+    route = "method=GET; path=/api/v1/query"
+    red = "X-Api-Key: [REDACTED]"
+    cases = [
+        (label, f"{head} {red} {route}", f"{head} {out}")
+        for label, head, out in (
+            ("route", "Cookie: sid=[REDACTED]", f"{red} {route}"),
+            ("route_set", "Set-Cookie: sid=[REDACTED];", f"{red} {route}"),
+            (
+                "route_as_pair",
+                "Cookie: sid=[REDACTED];",
+                "[REDACTED]; path=[REDACTED]",
+            ),
+        )
+    ]
+    for name in ("Cookie", "Set-Cookie"):
+      for lead in (";", ""):
+        head = f"{name}: sid=[REDACTED]{lead} X-Api-Key: [REDACTED]"
+        cases += [
+            (f"{label}_{name}_{lead}", f"{head} {tail}", head)
+            for label, tail in (
+                ("user_id", "status=403; user_id=123456"),
+                ("retry", "status=403; retry=123456"),
+                ("trace_id", f"status=403; trace_id={'4bf92f35' * 4}"),
+                (
+                    "user_id_after_error",
+                    'status=403; error="Permission denied"; user_id=123456',
+                ),
+            )
+        ]
+        cases += [
+            (f"{label}_{name}_{lead}", f"{head} {tail}", f"{head} {tail}")
+            for label, tail in (
+                ("error", 'status=403; error="Permission denied"'),
+                ("ids", "status=403; request_id=req-1234; code=7"),
+                (
+                    "header_after",
+                    'status=403; error="x y" Authorization: [REDACTED]',
+                ),
+                (
+                    "cookie_after",
+                    'status=403; error="x y" Set-Cookie: a=[REDACTED]; '
+                    "Path=/; Secure",
+                ),
+            )
+        ]
+    self._assert_wrapped_cookie_error_surface_cases(
+        tuple((label, raw, out, out, ("123456",)) for label, raw, out in cases)
+    )
+
+  def test_diagnostic_fields_after_cookie_lines_are_stable(self) -> None:
+    """Locks that `redact_diagnostic` drops the diagnostic lines after a
+    cookie header and a sensitive header line on the first pass when a
+    second pass, which reads the joined lines as one, drops them: a field
+    that may be a pair of the cookie list (`status=403; user_id=123456`),
+    also after a blank line, and `; path=...` after a request cookie line
+    that ends with `;`. Both passes keep the same text otherwise, and
+    `bigquery_rest.format_api_error` returns it as well."""
+    route = "method=GET; path=/api/v1/query"
+    user = "status=403; user_id=123456"
+    for label, raw, expect_tail in (
+        ("route_indented", f"\n  X-Api-Key: sample\n  {route}", f" {route}"),
+        ("route", f"\nX-Api-Key: sample\n{route}", f" {route}"),
+        ("route_semi", f";\n  X-Api-Key: sample\n  {route}", ""),
+        ("user", f"\nX-Api-Key: sample\n{user}", ""),
+        ("user_indented", f"\n  X-Api-Key: sample\n  {user}", ""),
+        ("user_inline", f"; X-Api-Key: sample\n{user}", ""),
+        ("user_blank_line", f"\nX-Api-Key: sample\n\n{user}", ""),
+    ):
+      for name in ("Cookie", "Set-Cookie"):
+        for brk_label, brk in (("lf", "\n"), ("crlf", "\r\n")):
+          with self.subTest(case=label, header=name, line_break=brk_label):
+            text = f"{name}: sid=demo{raw}".replace("\n", brk)
+            semi = ";" if raw.startswith(";") else ""
+            expect = f"{name}: sid=[REDACTED]{semi} X-Api-Key: [REDACTED]"
+            if (label, name) == ("route_semi", "Set-Cookie"):
+              expect += f" {route}"
+            expect += expect_tail
+            once = sanitize.redact_diagnostic(text, max_chars=2000)
+            self.assertEqual(once, expect)
+            self.assertEqual(sanitize.redact_diagnostic(once), once)
+            api = bigquery_rest.format_api_error(403, text)
+            self.assertEqual(api, f"HTTP 403: {expect}")
+    # A sensitive header above the cookie header would take in a mask that
+    # hides the whole line on the second pass, so the cookie list masks it.
+    once = sanitize.redact_diagnostic(
+        "X-Api-Key: sample\n\nCookie: sid=demo; X-Api-Key: sample\n"
+        "status=403; user_id=123456"
+    )
+    self.assertEqual(
+        once,
+        "X-Api-Key: [REDACTED] Cookie: sid=[REDACTED]; [REDACTED]; "
+        "user_id=[REDACTED]",
+    )
+    self.assertEqual(sanitize.redact_diagnostic(once), once)
+
+  def test_status_line_after_inline_header_and_flag_line_is_stable(
+      self,
+  ) -> None:
+    """Locks an HTTP status line after a flag line, below a cookie header
+    line with a sensitive header in it that ends with `;` (`Cookie: sid=...;
+    X-Api-Key: ...;`, `HttpOnly`, `HTTP/1.1 401 Unauthorized`): the row entry
+    points mask that header as an item of the cookie list and keep the `;`,
+    so that a second pass keeps the flag line and the status line too."""
+    leaked = ("SecA111", "SecK777")
+    cases = []
+    for name in ("Cookie", "Set-Cookie"):
+      for label, inline in (
+          ("key", "X-Api-Key: SecK777"),
+          ("masked_key", "X-Api-Key: [REDACTED]"),
+          ("auth_token", "X-Auth-Token: SecK777"),
+      ):
+        for status in (
+            "HTTP/1.1 401 Unauthorized",
+            "401 Unauthorized\nstatus=403",
+        ):
+          for brk_label, brk in (("lf", "\n"), ("crlf", "\r\n")):
+            cases.append((
+                f"{name}_{label}_{status[:4]}_{brk_label}",
+                f"{name}: sid=SecA111; {inline};\nHttpOnly\n{status}".replace(
+                    "\n", brk
+                ),
+                f"{name}: sid=[REDACTED]; [REDACTED];\nHttpOnly\n"
+                f"{status}".replace("\n", brk),
+                leaked,
+            ))
+    self._assert_row_text_cases(tuple(cases))
+    self._assert_hidden_and_stable_on_second_pass(
+        tuple((label, text, rt, "", sec) for label, text, rt, sec in cases)
+    )
+
+  def test_http_status_line_after_cookie_flag_line_guards(self) -> None:
+    """Pins guards on the status line after a cookie header line that ends
+    with `;` and a flag line. A bare code with no reason phrase (`401`) and
+    a word that no standard phrase has (`401 Secret`) may be parts of the
+    cookie value, so they are masked. So is a status line before a list line
+    that holds a sensitive header, also when that name ends the line, as the
+    cookie value then masks that header as an item of its list."""
+    red = "[REDACTED]"
+    leaked = ("SecA111", "SecB222", "SecK777")
+    self._assert_row_text_cases(
+        tuple(
+            (
+                label,
+                f"Set-Cookie: sid=SecA111;\nHttpOnly\n{tail}",
+                f"Set-Cookie: sid={red};\n{masked}",
+                leaked,
+            )
+            for label, tail, masked in (
+                ("bare_code", "401", red),
+                ("bare_code_pair", "401\n; otp=SecB222", f"{red}; otp={red}"),
+                ("odd_word", "401 Secret", red),
+                ("odd_word_protocol", "HTTP/1.1 401 Secret", red),
+                (
+                    "header_name_ends_list",
+                    "200 OK\n; otp=SecB222; X-Api-Key:",
+                    f"{red}; otp={red}; {red}",
+                ),
+                (
+                    "header_in_list",
+                    "HTTP/1.1 403 Forbidden\n; Path=/; X-Api-Key: SecK777",
+                    f"{red}; Path=/; {red}",
+                ),
+            )
+        )
+    )
+
+  def test_checks_of_diag_lines_after_cookie_lines_scale_linearly(
+      self,
+  ) -> None:
+    """Checks that the work grows linearly with the number of cookie and
+    header blocks whose diagnostic lines are compared with all masked values
+    of the text, of status lines before a cookie list with separators, and
+    of diagnostic lines after one header."""
+    block = "Cookie: sid=demo{0}x\n{1}X-Api-Key: k{0}y\n{1}status=403; "
+    for label, make in (
+        (
+            "indented_blocks",
+            lambda n: "\n\n".join(
+                block.format(i, "  ") + f'error="no {i}"' for i in range(n)
+            ),
+        ),
+        (
+            "blocks",
+            lambda n: "\n\n".join(
+                block.format(i, "") + f'error="no {i}"' for i in range(n)
+            ),
+        ),
+        (
+            "user_id_blocks",
+            lambda n: "\n".join(
+                block.format(i, "") + f"user_id={i}" for i in range(n)
+            ),
+        ),
+        (
+            "status_line_blocks",
+            lambda n: (
+                "Set-Cookie: sid=demo;\nHttpOnly\n200 OK\n; otp=a\u2028; b=c\n"
+                * n
+            ),
+        ),
+        (
+            "list_lines_after_stop_line",
+            lambda n: "Set-Cookie: sid=demo;\nHttpOnly\n200 OK\nstatus=403\n"
+            + "; otp=a\u2028; b=c\n" * n,
+        ),
+        (
+            "indented_lines_after_status_line",
+            lambda n: "Set-Cookie: sid=demo;\nHttpOnly\nHTTP/1.1 200 OK\n"
+            + "  abc\n" * n
+            + "; b=c\n",
+        ),
+        (
+            "diag_lines",
+            lambda n: "Cookie: sid=demo\nX-Api-Key: sample\n"
+            + 'status=403; error="x y"\n' * n,
+        ),
+    ):
+      self._assert_calls_scale_linearly(label, make)
+
+  def test_folded_header_masks_value_after_header_name_ending_cookie_list(
+      self,
+  ) -> None:
+    """A header line folded under a cookie header takes in a line of the cookie
+    list, and with a header name at the end of that line also the value of
+    that header on the next line (`; otp=...; X-Api-Key:`, then the value)."""
+    for hdr in ("Cookie", "Set-Cookie"):
+      for lines in ("", "HttpOnly\nHTTP/1.1 401 Unauthorized\n"):
+        for name in ("X-Api-Key", "Authorization", "Proxy-Authorization"):
+          for value in ("SecD444", "SecD444 abc", "SecD444; a=SecD555"):
+            for nl, indent in (("\n", ""), ("\r\n", ""), ("\n", "  ")):
+              text = (
+                  f"{hdr}: sid=SecA111;\n{lines}  X-Api-Key: SecK222\n"
+                  f"{indent}; otp=SecB333; {name}:\n{value}"
+              ).replace("\n", nl)
+              with self.subTest(text=text):
+                once = sanitize.redact_text(text)
+                self.assertNotIn("Sec", once)
+                self.assertIn("  X-Api-Key: [REDACTED]", once)
+                self.assertEqual(sanitize.redact_text(once), once)
+                self.assertNotIn("Sec", sanitize.redact_diagnostic(text))
+      for line in ("status=403", "2026-12-21 10:00:00 INFO started"):
+        # Those lines are no value of that header.
+        text = (
+            f"{hdr}: sid=SecA111;\n  X-Api-Key: SecK222\n"
+            f"; otp=SecB333; X-Api-Key:\n{line}"
+        )
+        with self.subTest(text=text):
+          once = sanitize.redact_text(text)
+          self.assertNotIn("Sec", once)
+          self.assertTrue(once.endswith("\n" + line), once)
+          self.assertEqual(sanitize.redact_text(once), once)
+
+  def test_masked_comma_list_line_after_status_line_is_stable(self) -> None:
+    """A `,`-led line of a cookie list after a status line keeps that status
+    line on a second pass, too, which reads the masks of the first pass."""
+    for hdr in ("Cookie", "Set-Cookie"):
+      for flag in ("HttpOnly", "Path=/"):
+        for item in ("HttpOnly; b=SecB222", "[REDACTED]; b=[REDACTED]"):
+          text = f"{hdr}: sid=SecA111;\n{flag}\n200 OK\n, {item}"
+          with self.subTest(text=text):
+            once = sanitize.redact_text(text)
+            self.assertEqual(
+                once,
+                f"{hdr}: sid=[REDACTED];\n{flag}\n200 OK\n"
+                ", [REDACTED]; b=[REDACTED]",
+            )
+            self.assertEqual(sanitize.redact_text(once), once)
+
+  def test_stop_line_after_status_line_and_cookie_list_masks_values(
+      self,
+  ) -> None:
+    """A diagnostic line after a cookie list that comes after an HTTP status
+    line does not repeat a value that is masked above it: the cookie value then
+    takes in the status line, the list and that line. One that repeats none
+    keeps the status line readable."""
+    for hdr in ("Cookie", "Set-Cookie"):
+      for status in ("200 OK", "404 Not Found", "HTTP/1.1 401 Unauthorized"):
+        for item in ("; otp=SecB222", ", otp=SecB222"):
+          for diag in (
+              'method=GET, msg="bad SecB222" path=/x',
+              'status=403, msg="bad SecB222"',
+          ):
+            for nl in ("\n", "\r\n"):
+              text = (
+                  f"{hdr}: sid=SecA111;\nHttpOnly\n{status}\n{item}\n{diag}"
+              ).replace("\n", nl)
+              with self.subTest(text=text):
+                once = sanitize.redact_text(text)
+                self.assertNotIn("Sec", once)
+                self.assertEqual(sanitize.redact_text(once), once)
+          text = (
+              f"{hdr}: sid=SecA111;\nHttpOnly\n{status}\n{item}\n"
+              'status=403, msg="access denied"'
+          )
+          with self.subTest(text=text):
+            once = sanitize.redact_text(text)
+            self.assertEqual(
+                once,
+                f"{hdr}: sid=[REDACTED];\nHttpOnly\n{status}\n"
+                f"{item[0]} otp=[REDACTED]\n"
+                'status=403, msg="access denied"',
+            )
+            self.assertEqual(sanitize.redact_text(once), once)
+
+  def test_stop_line_between_folded_header_and_cookie_list_masks_values(
+      self,
+  ) -> None:
+    """A diagnostic line after a header line folded under a cookie header, and
+    before more of the cookie list, does not repeat a value masked above it:
+    the header's value then takes in that line and the list. One that repeats
+    none stays readable."""
+    for hdr in ("Cookie", "Set-Cookie"):
+      for lines in ("", "HttpOnly\nHTTP/1.1 401 Unauthorized\n"):
+        for folded in ("X-Api-Key: SecK222", "X-Api-Key:"):
+          for item in ("; otp=SecB333", ", Secure", "; Secure"):
+            red_item = item.replace("SecB333", "[REDACTED]")
+            for diag in (
+                'error="denied SecA111"',
+                'status=403; error="denied SecA111"',
+                'status=403\ncode=7; error="denied SecA111"',
+            ):
+              if folded == "X-Api-Key:" and "\n" in diag:
+                continue
+              text = (
+                  f"{hdr}: sid=SecA111;\n{lines}  {folded}\n{diag}\n{item}"
+              )
+              with self.subTest(text=text):
+                once = sanitize.redact_text(text)
+                self.assertNotIn("Sec", once.replace("Secure", ""))
+                self.assertEqual(sanitize.redact_text(once), once)
+            text = (
+                f"{hdr}: sid=SecA111;\n  {folded}\n"
+                f'status=403; error="access denied"\n{item}'
+            )
+            with self.subTest(text=text):
+              once = sanitize.redact_text(text)
+              self.assertEqual(
+                  once,
+                  f"{hdr}: sid=[REDACTED];\n  "
+                  + folded.replace("SecK222", "[REDACTED]")
+                  + f'\nstatus=403; error="access denied"\n{red_item}',
+              )
+              self.assertEqual(sanitize.redact_text(once), once)
+
   def test_cookie_list_run_after_stop_lines_guards(self) -> None:
     """Pins two guards on the lines that go on with a cookie list after stop
     lines, below a cookie value that an inline header cuts. An attribute

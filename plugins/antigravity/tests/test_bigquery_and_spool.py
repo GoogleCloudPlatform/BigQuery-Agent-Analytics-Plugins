@@ -3382,6 +3382,46 @@ class RedactDiagnosticTests(unittest.TestCase):
                         for sec in ("demo", "sample", "CookieCanary123"):
                             self.assertNotIn(sec, msg)
 
+    def test_format_api_error_masks_repeated_and_ambiguous_cookie_values(
+        self,
+    ) -> None:
+        """Locks the diagnostic line after a cookie header line and a sibling
+        sensitive header line when it repeats the cookie value
+        (`error="denied ..."`) or holds a field that may be a pair of the
+        cookie list (`; user_id=123456`): `format_api_error` returns only the
+        masked headers, with the line indented like the header or not, after
+        a blank line, and for text that is already on one line."""
+        repeated = 'status=403; error="Permission denied CookieCanary123"'
+        user = "status=403; user_id=123456"
+        for name in ("Cookie", "Set-Cookie"):
+            hdr = f"{name}: sid=CookieCanary123"
+            red = f"{name}: sid=[REDACTED]"
+            for label, raw in (
+                ("repeated", f"{hdr}\nX-Api-Key: sample\n{repeated}"),
+                (
+                    "repeated_indented",
+                    f"{hdr}\n  X-Api-Key: sample\n  {repeated}",
+                ),
+                (
+                    "repeated_blank_line",
+                    f"{hdr}\nX-Api-Key: sample\n\n{repeated}",
+                ),
+                ("user_id", f"{hdr}\nX-Api-Key: sample\n{user}"),
+                ("user_id_indented", f"{hdr}\n  X-Api-Key: sample\n  {user}"),
+                ("user_id_joined", f"{red} X-Api-Key: [REDACTED] {user}"),
+            ):
+                for brk_label, brk in (("lf", "\n"), ("crlf", "\r\n")):
+                    text = raw.replace("\n", brk)
+                    body = json.dumps({"error": {"code": 403, "message": text}})
+                    for src in (text, body):
+                        with self.subTest(
+                            header=name, case=label, line_break=brk_label
+                        ):
+                            self.assertEqual(
+                                bigquery_rest.format_api_error(403, src),
+                                f"HTTP 403: {red} X-Api-Key: [REDACTED]",
+                            )
+
     def test_format_api_error_keeps_diagnostic_tail_after_masked_headers(
         self,
     ) -> None:
