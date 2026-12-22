@@ -22,6 +22,7 @@ sys.dont_write_bytecode = True
 
 import contextlib
 import errno
+import getpass
 import http.server
 import inspect
 import io
@@ -32,6 +33,7 @@ import shlex
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import tempfile
 import threading
@@ -2093,8 +2095,8 @@ class CliAndE2ETests(unittest.TestCase):
         """A secret in the workspace path never reaches an import or enable message.
 
         An import refusal, a dry-run note, and what enable and disable print, their
-        notices included, are redacted as errors are; a suggested command keeps its
-        spacing. JSON fields that hold a path keep it as given.
+        notices included, are redacted as errors are, and no command is suggested
+        that would name another path. JSON fields that hold a path keep it as given.
         """
         secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
         gap = "_" if os.name == "nt" else "  "
@@ -2152,10 +2154,8 @@ class CliAndE2ETests(unittest.TestCase):
                 self.assertEqual(len(payload["notices"]), 2, payload["notices"])
                 for notice in payload["notices"]:
                     self.assertNotIn(secret, notice)
-                    self.assertRegex(notice, r"bqaa_agy\.py enable --workspace \S*\[REDACTED")
-                    if os.name != "nt":
-                        # The suggested workspace keeps the two spaces in its name.
-                        self.assertRegex(notice, r"\[REDACTED[^\]]*\]  dir'")
+                    self.assertNotIn("bqaa_agy.py", notice)
+                    self.assertIn("No command to copy is given", notice)
             shutil.rmtree(ws / ".agents")
             with self.subTest(fallback=fallback, command="disable --local"):
                 with self._resolver(fallback):
@@ -2505,6 +2505,421 @@ class CliAndE2ETests(unittest.TestCase):
                     for part in (json.dumps(warnings, ensure_ascii=False), text_out + text_err):
                         self.assertNotIn(tail, part)
 
+    def test_a_secret_glued_to_a_word_by_a_hidden_character_is_never_shown(self) -> None:
+        """Taking out a hidden character never hides where a secret starts.
+
+        A word, a character that shows as nothing, and a token read as one longer
+        word without that character, which redaction does not know as a token. A
+        warning, an error, and a line of output mask it all the same, whether or
+        not another one splits the token, and keep the harmless text around it.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        head, tail = "gh", "p_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        gaps = ("\u200b", "\u200d", "\u00ad", "\u202e", "\ufeff", "\ufe0f", "\U000e0041", "\x1b[0m")
+        for gap in gaps:
+            for split in ("", *gaps):
+                key = f"X{gap}{head}{split}{tail}"
+                cfg = mock.Mock(warnings=[f"Ignored key: {key} here"])
+                with self.subTest(gap=repr(gap), split=repr(split)):
+                    for shown in (
+                        *bqaa_agy._config_warnings(cfg),
+                        *bqaa_agy._redact_error_lines(ValueError(f"Ignored key: {key} here")),
+                        bqaa_agy._redact_display_line(f"Ignored key: {key} here"),
+                    ):
+                        self.assertNotIn(tail, shown)
+                        self.assertRegex(shown, r"^Ignored key: \S*\[REDACTED\S* here$")
+        harmless = "in /w/work-\U0001f469\u200d\U0001f4bb/x a\u200bb \x1b[31mred\x1b[0mtext"
+        self.assertEqual(
+            bqaa_agy._redact_error_lines(ValueError(harmless)),
+            ["in /w/work-\U0001f469\U0001f4bb/x ab redtext"],
+        )
+        # The commands that list the warnings, in JSON and in text.
+        tfile = self._write_transcript(
+            "conv-glued", self._sample_transcript_lines(), trailing_newline=True
+        )
+        ws = self.root / "work" / "glued-in-warning"
+        ws.mkdir(parents=True)
+        (ws / ".bqaa.json").write_text(
+            json.dumps({f"X\u200b{head}{tail}": 1}), encoding="utf-8"
+        )
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({"defaults": {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"}}),
+            encoding="utf-8",
+        )
+        for args in (["status"], ["import", str(tfile), "--dry-run"], ["init-views", "--dry-run"]):
+            for flags in ([], ["--json"]):
+                with self.subTest(command=args[0], flags=flags):
+                    rc, out, err = self._main_in_process(
+                        [*args, "--workspace", str(ws), "--config", str(self.config_path), *flags]
+                    )
+                    self.assertEqual(rc, 0, out + err)
+                    self.assertNotIn(tail, out + err)
+                    self.assertIn("workspace-local key: [REDACTED", out)
+
+    def test_enable_local_never_prints_the_private_settings_of_the_file(self) -> None:
+        """`enable --local` keeps what the file holds, and prints none of its secrets.
+
+        For `.bqaa.json` and `_agents/bqaa.json` only what the command set is
+        printed. The other settings of `.agents/bqaa.json` are, with credentials
+        masked, in a tag, in an ignored key, and in a label alike.
+        """
+        token = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        kept = {
+            "api_key": "synthetic-api-key",
+            "private_note": "synthetic-note",
+            "agy_project": f"team-{token}",
+            "tags": {"token": "synthetic-tag", "customer": "synthetic-customer", "ref": token},
+        }
+        self._seed_project_rules({})
+        for n, rel in enumerate((".agents/bqaa.json", "_agents/bqaa.json", ".bqaa.json")):
+            for flags in ([], ["--json"]):
+                ws = self.root / "work" / f"private-{n}{len(flags)}"
+                path = ws / rel
+                path.parent.mkdir(parents=True)
+                path.write_text(json.dumps({"enabled": False, **kept}), encoding="utf-8")
+                argv = ["enable", "--local", "--workspace", str(ws), "--privacy-mode", "metadata_only"]
+                argv += ["--tag", "team=core", "--config", str(self.config_path)]
+                with self.subTest(file=rel, flags=flags):
+                    rc, out, err = self._main_in_process([*argv, *flags])
+                    self.assertEqual(rc, 0, out + err)
+                    saved = json.loads(path.read_text(encoding="utf-8"))
+                    tags = {**kept["tags"], "team": "core"}
+                    self.assertEqual(
+                        saved, {**kept, "tags": tags, "privacy_mode": "metadata_only"}
+                    )
+                    for private in (token, "synthetic-api-key", "synthetic-tag"):
+                        self.assertNotIn(private, out + err)
+                    if not flags:
+                        self.assertNotIn("synthetic", out + err)
+                        continue
+                    entry = json.loads(out)["entry"]
+                    self.assertEqual(entry["privacy_mode"], "metadata_only")
+                    self.assertIn("[REDACTED", entry["agy_project"])
+                    if rel == ".agents/bqaa.json":
+                        self.assertEqual(set(entry), set(saved))
+                        self.assertEqual(entry["api_key"], "[REDACTED]")
+                        self.assertEqual(entry["tags"]["token"], "[REDACTED]")
+                        self.assertEqual(entry["tags"]["customer"], "synthetic-customer")
+                        self.assertEqual(entry["tags"]["team"], "core")
+                    else:
+                        self.assertNotIn("synthetic", out + err)
+                        self.assertEqual(set(entry), {"agy_project", "privacy_mode", "tags"})
+                        self.assertEqual(entry["tags"], {"team": "core"})
+
+    def _local_edits(self, label: str) -> list[tuple[str, Path, Any]]:
+        """(case, path, edit) for each local config file, command, and way to write.
+
+        `edit()` runs `enable --local` or `disable --local` on a workspace whose
+        file `path` is, and returns its exit code and output.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        def editor(argv: list[str], confine: bool) -> Any:
+            def edit() -> tuple[int, str]:
+                with mock.patch.object(bqaa_agy, "_CAN_CONFINE_TO_DIR_FD", confine):
+                    rc, out, err = self._main_in_process(argv)
+                return rc, out + err
+
+            return edit
+
+        self._seed_project_rules({})
+        cases: list[tuple[str, Path, Any]] = []
+        for rel in (".agents/bqaa.json", "_agents/bqaa.json", ".bqaa.json"):
+            for command in ("enable", "disable"):
+                for confine in sorted({bqaa_agy._CAN_CONFINE_TO_DIR_FD, False}):
+                    ws = self.root / "work" / f"{label}-{len(cases)}"
+                    path = ws / rel
+                    path.parent.mkdir(parents=True)
+                    path.write_text('{"tags": {"customer": "acme"}}', encoding="utf-8")
+                    argv = [command, "--local", "--workspace", str(ws)]
+                    argv += ["--config", str(self.config_path), "--json"]
+                    argv += ["--dry-run"] if command == "enable" else []
+                    cases.append((f"{command} {rel} {confine}", path, editor(argv, confine)))
+        return cases
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS access control lists")
+    def test_local_config_edits_keep_a_macos_access_list(self) -> None:
+        """`--local` keeps the entries `chmod +a` added, and adds none.
+
+        A save that an entry forbids, or that cannot read the list, is refused and
+        leaves neither a change nor a temp file.
+        """
+        user = f"user:{getpass.getuser()}"
+
+        def entries(path: Path) -> list[str]:
+            proc = subprocess.run(
+                ["/bin/ls", "-led", str(path)],
+                capture_output=True, text=True, timeout=30, check=True,
+            )
+            return proc.stdout.splitlines()[1:]
+
+        def chmod(*args: str) -> None:
+            subprocess.run(["/bin/chmod", *args], capture_output=True, timeout=30, check=True)
+
+        for case, path, edit in self._local_edits("mac-list"):
+            with self.subTest(case=case):
+                before = path.read_bytes()
+                path.chmod(0o600)
+                # What a new file in the directory would inherit.
+                chmod("+a", "everyone allow read,write,file_inherit", str(path.parent))
+                rc, out = edit()
+                self.assertEqual((rc, entries(path)), (0, []), out)
+                self.assertNotEqual(path.read_bytes(), before)
+                chmod("+a", f"{user} deny write", str(path))
+                chmod("+a", "group:everyone allow readattr", str(path))
+                want = entries(path)
+                self.assertEqual(len(want), 2, want)
+                rc, out = edit()
+                self.assertEqual((rc, entries(path)), (0, want), out)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                self.assertEqual(
+                    json.loads(path.read_text(encoding="utf-8"))["tags"], {"customer": "acme"}
+                )
+                for denied in ("delete", "readsecurity"):
+                    chmod("-N", str(path))
+                    saved = path.read_bytes()
+                    chmod("+a", f"{user} deny {denied}", str(path))
+                    rc, out = edit()
+                    self.assertEqual((rc, path.read_bytes()), (1, saved), out)
+                    self.assertIn("error", out)
+                    self.assertEqual([p.name for p in path.parent.iterdir()], [path.name])
+                chmod("-N", str(path))
+                chmod("-N", str(path.parent))
+
+    @unittest.skipUnless(hasattr(os, "setxattr"), "Linux extended attributes")
+    def test_local_config_edits_keep_a_linux_access_list(self) -> None:
+        """`--local` keeps the entries `setfacl` added, and adds none."""
+        name = "system.posix_acl_access"
+
+        def access_list(*entries: tuple[int, int, int]) -> bytes:
+            return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in entries)
+
+        none = 0xFFFFFFFF
+        # user::rw-, user:12345:---, group::r--, mask::r--, other::r--
+        denies = access_list(
+            (0x01, 6, none), (0x02, 0, 12345), (0x04, 4, none), (0x10, 4, none), (0x20, 4, none)
+        )
+        # user::rwx, user:12345:rwx, group::---, mask::rwx, other::---
+        inherited = access_list(
+            (0x01, 7, none), (0x02, 7, 12345), (0x04, 0, none), (0x10, 7, none), (0x20, 0, none)
+        )
+        for case, path, edit in self._local_edits("linux-list"):
+            with self.subTest(case=case):
+                path.chmod(0o600)
+                try:
+                    os.setxattr(path.parent, "system.posix_acl_default", inherited)
+                except OSError as exc:
+                    self.skipTest(f"no access control lists here: {exc}")
+                rc, out = edit()
+                self.assertEqual(rc, 0, out)
+                self.assertNotIn(name, os.listxattr(path))
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                os.setxattr(path, name, denies)
+                rc, out = edit()
+                self.assertEqual((rc, os.getxattr(path, name)), (0, denies), out)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+
+    @unittest.skipUnless(os.name == "nt", "Windows access control lists")
+    def test_local_config_edits_keep_a_windows_access_list(self) -> None:
+        """`--local` keeps the entries `icacls` added."""
+
+        def icacls(path: Path, *args: str) -> str:
+            proc = subprocess.run(
+                ["icacls", str(path), *args],
+                capture_output=True, text=True, timeout=60, check=True,
+            )
+            return proc.stdout
+
+        for case, path, edit in self._local_edits("windows-list"):
+            with self.subTest(case=case):
+                # *S-1-5-7 is the anonymous logon.
+                icacls(path, "/deny", "*S-1-5-7:(W)")
+                want = icacls(path)
+                self.assertIn("(DENY)", want)
+                rc, out = edit()
+                self.assertEqual((rc, icacls(path)), (0, want), out)
+
+    def test_a_local_config_whose_access_list_cannot_be_kept_is_not_replaced(self) -> None:
+        """`--local` refuses to replace a file whose access control list it cannot keep."""
+        import bqaa_agy  # noqa: PLC0415
+
+        copy_list = "_copy_windows_access_list" if os.name == "nt" else "_copy_access_list"
+        for error in (PermissionError(errno.EPERM, "no"), ImportError("no ctypes")):
+            for case, path, edit in self._local_edits(f"kept-{type(error).__name__}"):
+                with self.subTest(case=case):
+                    before = path.read_bytes()
+                    with mock.patch.object(bqaa_agy, copy_list, side_effect=error):
+                        rc, out = edit()
+                    self.assertEqual((rc, path.read_bytes()), (1, before), out)
+                    self.assertIn("its access control list cannot be kept", out)
+                    self.assertEqual([p.name for p in path.parent.iterdir()], [path.name])
+
+    def test_linux_access_lists_are_copied_or_taken_off(self) -> None:
+        """Every list Linux keeps is copied, and one only the new file has is removed."""
+        import bqaa_agy  # noqa: PLC0415
+
+        posix, nfs = bqaa_agy._ACCESS_LIST_XATTRS
+        lists: dict[int, dict[str, bytes]] = {}
+
+        def getxattr(fd: int, name: str) -> bytes:
+            if name not in lists[fd]:
+                raise OSError(errno.ENODATA if name == posix else errno.ENOTSUP, "none")
+            return lists[fd][name]
+
+        patches = {
+            "getxattr": getxattr,
+            "setxattr": lambda fd, name, value: lists[fd].update({name: value}),
+            "removexattr": lambda fd, name: lists[fd].pop(name),
+        }
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(sys, "platform", "linux"))
+            for attr, fake in patches.items():
+                stack.enter_context(mock.patch.object(os, attr, fake, create=True))
+            for old in ({}, {posix: b"a"}, {nfs: b"b"}, {posix: b"a", nfs: b"b"}):
+                for new in ({}, {posix: b"c"}, {posix: b"a", nfs: b"c"}):
+                    with self.subTest(old=old, new=new):
+                        lists.update({3: dict(old), 4: dict(new)})
+                        bqaa_agy._copy_access_list(3, 4)
+                        self.assertEqual(lists, {3: old, 4: old})
+            with mock.patch.object(os, "getxattr", side_effect=OSError(errno.EIO, "io")):
+                with self.assertRaises(OSError):
+                    bqaa_agy._copy_access_list(3, 4)
+
+    def _messages_that_suggest_commands(self, ws: Path, cfg_file: Path) -> dict[str, str]:
+        """Each message that suggests a command for `ws`, from commands given `cfg_file`."""
+        import bqaa_agy  # noqa: PLC0415
+
+        tfile = self.root / "suggest.jsonl"
+        tfile.write_text("", encoding="utf-8")
+        common = ["--workspace", str(ws), "--config", str(cfg_file)]
+        no_writes = mock.patch.object(
+            bqaa_agy, "_write_json_atomic", side_effect=PermissionError(errno.EACCES, "no")
+        )
+        off, bad = {"defaults": {"dataset": "ds"}}, "{"
+        on = {"defaults": {"enabled": True, "dataset": "ds"}}
+        messages = {}
+        for label, doc, argv, patch in (
+            ("disable", bad, ["disable"], contextlib.nullcontext()),
+            ("disable --local", off, ["disable", "--local"], no_writes),
+            ("import refusal", off, ["import", str(tfile)], contextlib.nullcontext()),
+            ("import destination", on, ["import", str(tfile)], contextlib.nullcontext()),
+            (
+                "enable --local", off, ["enable", "--local", "--gcp-project", "demo-gcp"],
+                contextlib.nullcontext(),
+            ),
+        ):
+            cfg_file.write_text(doc if doc == bad else json.dumps(doc), encoding="utf-8")
+            for flags in ([], ["--json"]):
+                with patch:
+                    rc, out, err = self._main_in_process([*argv, *common, *flags])
+                self.assertEqual(rc, 0 if label == "enable --local" else 1, out + err)
+                if flags:
+                    payload = json.loads(out)
+                    text = payload.get("error") or "\n".join(payload["notices"])
+                else:
+                    text = out + err
+                messages[" ".join([label, *flags])] = text
+            shutil.rmtree(ws / ".agents", ignore_errors=True)
+        return messages
+
+    def test_suggested_commands_name_a_path_exactly_or_are_not_given(self) -> None:
+        """No suggested command names another workspace or config file.
+
+        A path with a character that is not shown, or may not be copied, or with a
+        secret, is not put in a command: a changed one would act on another
+        directory and still exit 0.
+        """
+        if os.name == "nt":
+            self.skipTest("POSIX shell quoting, and names Windows does not allow")
+        exact = (
+            "plain", "two  spaces", "it's", 'a"b', "$HOME `id` $(id)", "a\\b", "x;y&z|w",
+            "*?[a]", "#x !y", "caf\u00e9", "\u65e5\u672c", "\U0001f600", "~x", "-x", "100%",
+        )
+        changed = (
+            "work-\U0001f469\u200d\U0001f4bb", "a\u200bb", "a\u202eb", "\u2764\ufe0f", "a\u00adb",
+            "a\ufeffb", "a\u034fb", "a\u3164b", "bell\x07", "line\nbreak", "tab\tx", "a\x1b[0mb",
+            "a\u2028b", "a\u0085b", "a\u00a0b", "a\u3000b", "a\ue000b",
+            "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
+        )
+        # Shown exactly in a command of its own, but not in every message.
+        either = ("Cookie: ", "Authorization: Bearer x", "password= y")
+        plain_cfg = self.root / "plain-cfg" / "bqaa.json"
+        plain_cfg.parent.mkdir()
+        plain_ws = self.root / "work" / "plain-ws"
+        for name in (*exact, *changed, *either):
+            for where in ("workspace", "config"):
+                odd = self.root / "work" / where / name
+                ws, cfg_file = (odd, plain_cfg) if where == "workspace" else (plain_ws, odd / "g.json")
+                ws.mkdir(parents=True, exist_ok=True)
+                cfg_file.parent.mkdir(parents=True, exist_ok=True)
+                for label, text in self._messages_that_suggest_commands(ws, cfg_file).items():
+                    with self.subTest(name=ascii(name), where=where, message=label):
+                        commands = re.findall(r"bqaa_agy\.py (.*)", text)
+                        if name in changed:
+                            self.assertEqual(commands, [])
+                            self.assertIn("No command to copy is given", text)
+                            continue
+                        if name in exact:
+                            self.assertEqual(
+                                len(commands),
+                                2 if label.startswith(("import r", "enable")) else 1,
+                                text,
+                            )
+                        for command in commands:
+                            words = shlex.split(
+                                command.replace("<project>", "p").replace("<dataset>", "d")
+                            )
+                            for flag, path in (("--workspace", ws), ("--config", cfg_file)):
+                                self.assertEqual(words[words.index(flag) + 1], str(path))
+
+    def test_the_fallback_disable_suggests_turns_off_the_same_workspace(self) -> None:
+        """What `disable` suggests for a linked global config never misses the workspace."""
+        if os.name == "nt":
+            self.skipTest("POSIX shell quoting")
+        real = self.root / "real-global.json"
+        link = self.root / "linked-global.json"
+        self._symlink_or_skip(real, link)
+        for name in ("it's  here \U0001f600", "work-\U0001f469\u200d\U0001f4bb"):
+            ws = self.root / "work" / name
+            ws.mkdir(parents=True)
+            real.write_text(
+                json.dumps({"projects": {str(ws): {"enabled": True, "gcp_project": "demo-gcp"}}}),
+                encoding="utf-8",
+            )
+            around = sorted(p.name for p in ws.parent.iterdir())
+            argv = ["disable", "--workspace", str(ws), "--config", str(link)]
+            with self.subTest(name=ascii(name)):
+                rc, out, err = self._main_in_process(argv)
+                self.assertEqual(rc, 1, out + err)
+                commands = [ln for ln in err.splitlines() if ln.startswith("  bqaa_agy.py ")]
+                self.assertEqual(len(commands), 0 if "\u200d" in name else 1, err)
+                for command in commands:
+                    rc, out, err = self._main_in_process(shlex.split(command)[1:])
+                    self.assertEqual(rc, 0, out + err)
+                    saved = json.loads((ws / ".agents" / "bqaa.json").read_text(encoding="utf-8"))
+                    self.assertIs(saved["enabled"], False)
+                self.assertEqual(sorted(p.name for p in ws.parent.iterdir()), around)
+
+    def test_no_command_is_suggested_for_a_path_the_output_or_shell_changes(self) -> None:
+        """A path the terminal cannot print, or cmd.exe or PowerShell expands, gets none."""
+        import bqaa_agy  # noqa: PLC0415
+
+        cfg = Path("/c/bqaa.json")
+        with mock.patch.object(sys, "stderr", mock.Mock(encoding="ascii")):
+            self.assertIsNone(bqaa_agy._command_target(Path("/w/caf\u00e9"), None, cfg))
+            self.assertIsNotNone(bqaa_agy._command_target(Path("/w/cafe"), None, cfg))
+        self.assertIsNone(bqaa_agy._command_target(Path("/w/a\udcffb"), None, cfg))
+        with mock.patch.object(bqaa_agy, "_IS_WINDOWS", True):
+            for name in ("%USERNAME%", "$HOME", "a`b", "a\u201db"):
+                with self.subTest(name=ascii(name)):
+                    self.assertIsNone(bqaa_agy._command_target(Path("/w") / name, None, cfg))
+                    self.assertIsNone(
+                        bqaa_agy._command_target(Path("/w"), "given", Path("/c") / name)
+                    )
+            self.assertIsNotNone(bqaa_agy._command_target(Path("/w/a & b"), "given", cfg))
+
     def test_suggested_commands_are_shown_whole_however_long(self) -> None:
         """A suggested command keeps every space and its --config past the line cap."""
         gap = "_" if os.name == "nt" else "  "
@@ -2693,31 +3108,27 @@ class CliAndE2ETests(unittest.TestCase):
                     self.assertTrue(lines[19].startswith("z z z"), lines[19:])
                     self.assertTrue(shown.endswith("..."), shown[-40:])
 
-    def test_error_with_a_control_character_in_a_path_keeps_the_command(self) -> None:
-        """A suggested command naming a path with a control character is not hidden.
+    def test_error_with_a_control_character_in_a_path_suggests_no_command(self) -> None:
+        """A path that holds a control character is shown, but not in a command.
 
-        The character is shown as a space, in the JSON error as on stderr, and the
-        rest of the command is kept as it was.
+        The character is shown as a space, in the JSON error as on stderr, so a
+        copied command would name another workspace.
         """
         if os.name == "nt":
             self.skipTest("Windows file names cannot hold control characters")
         ws = self.root / "work" / "bell\x07ws"
         ws.mkdir(parents=True)
-        bad = self.root / "garbled global.json"
+        bad = self.root / "bell\x07global.json"
         bad.write_text('{"projects": {', encoding="utf-8")
         argv = ["disable", "--workspace", str(ws), "--config", str(bad)]
-        want = (
-            "  bqaa_agy.py disable --local --workspace "
-            + shlex.quote(str(ws)).replace("\x07", " ")
-            + " --config "
-            + shlex.quote(str(bad))
-        )
         for flags in (["--json"], []):
             with self.subTest(flags=flags):
                 rc, out, err = self._main_in_process([*argv, *flags])
                 self.assertEqual(rc, 1, out + err)
                 text = json.loads(out)["error"] if flags else err
-                self.assertIn(want, text.splitlines())
+                self.assertIn(str(bad).replace("\x07", " "), text)
+                self.assertNotIn("bqaa_agy.py", text)
+                self.assertIn("BQAA_TRACE_ENABLED=false", text)
                 self.assertNotIn("[REDACTED", text)
                 self.assertNotIn("\x07", text)
         self.assertEqual(bad.read_text(encoding="utf-8"), '{"projects": {')

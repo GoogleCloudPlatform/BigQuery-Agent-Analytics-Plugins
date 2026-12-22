@@ -682,7 +682,7 @@ def _load_global_config_for_update(
             f"Refusing to update global config {config_path}: {reason}. Nothing was "
             "changed; fix or move the file, then retry."
         )
-        return ValueError(f"{message}\n{hint}" if hint else message)
+        return ValueError(_with_exact_commands(f"{message}\n{hint}") if hint else message)
 
     try:
         st = os.lstat(config_path)
@@ -807,8 +807,9 @@ def _copy_permissions(fd: int, old: os.stat_result) -> None:
 
     When the group cannot be kept, the new file's group gets no more than every
     user has. A failure leaves `fd` as it was created: for its owner alone.
+    Entries the bits do not show are kept apart (see `_copy_access_list`).
     """
-    if not hasattr(os, "fchmod"):  # Windows: files inherit the directory's ACL.
+    if not hasattr(os, "fchmod"):  # Windows has no such bits.
         return
     bits = stat.S_IMODE(old.st_mode) & 0o777
     try:
@@ -822,6 +823,131 @@ def _copy_permissions(fd: int, old: os.stat_result) -> None:
         pass
 
 
+# Where Linux keeps the access control list of a file, POSIX or NFSv4.
+_ACCESS_LIST_XATTRS = ("system.posix_acl_access", "system.nfs4_acl")
+
+
+def _copy_access_list(src: int | None, dst: int) -> None:
+    """Gives the open file `dst` the access control list of `src`, or none.
+
+    The list holds the entries `chmod +a` or `setfacl` add, which may deny what
+    the permission bits allow. A new file has none of the old one's and may
+    inherit others from its directory. With `src` None, or without a list of its
+    own, `dst` is left with none. Raises OSError when the list cannot be kept.
+    """
+    if sys.platform == "darwin":
+        _copy_macos_access_list(src, dst)
+    elif hasattr(os, "getxattr"):
+        for name in _ACCESS_LIST_XATTRS:
+            old = None if src is None else _read_access_xattr(src, name)
+            if old == _read_access_xattr(dst, name):
+                continue
+            if old is None:
+                os.removexattr(dst, name)
+            else:
+                os.setxattr(dst, name, old)
+
+
+def _read_access_xattr(fd: int, name: str) -> bytes | None:
+    """The access control list Linux keeps under `name`, or None without one."""
+    try:
+        return os.getxattr(fd, name)
+    except OSError as exc:
+        if exc.errno in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
+            return None
+        raise
+
+
+def _copy_macos_access_list(src: int | None, dst: int) -> None:
+    """`_copy_access_list` on macOS, whose lists only the C library reads."""
+    import ctypes  # noqa: PLC0415
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    extended = 0x100  # ACL_TYPE_EXTENDED
+    libc.acl_get_fd_np.argtypes = [ctypes.c_int, ctypes.c_int]
+    libc.acl_get_fd_np.restype = ctypes.c_void_p
+    libc.acl_set_fd_np.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+    libc.acl_init.argtypes = [ctypes.c_int]
+    libc.acl_init.restype = ctypes.c_void_p
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+
+    def failure() -> OSError:
+        code = ctypes.get_errno()
+        return OSError(code, os.strerror(code))
+
+    def read(fd: int) -> int | None:
+        ctypes.set_errno(0)
+        acl = libc.acl_get_fd_np(fd, extended)
+        if not acl and ctypes.get_errno() not in (
+            0, errno.ENOENT, errno.ENOTSUP, errno.EOPNOTSUPP
+        ):
+            raise failure()
+        return acl
+
+    acl = None if src is None else read(src)
+    if not acl:
+        inherited = read(dst)
+        if not inherited:
+            return
+        libc.acl_free(inherited)
+        acl = libc.acl_init(1)
+        if not acl:
+            raise failure()
+    try:
+        if libc.acl_set_fd_np(dst, acl, extended) != 0:
+            raise failure()
+    finally:
+        libc.acl_free(acl)
+
+
+def _copy_windows_access_list(src: str, dst: str) -> None:
+    """Gives the file `dst` the access control list of the file `src` on Windows."""
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    api = ctypes.WinDLL("advapi32", use_last_error=True)
+    dacl = 0x4  # DACL_SECURITY_INFORMATION
+    api.GetFileSecurityW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    api.GetFileSecurityW.restype = wintypes.BOOL
+    api.SetFileSecurityW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
+    api.SetFileSecurityW.restype = wintypes.BOOL
+    size = wintypes.DWORD(0)
+    api.GetFileSecurityW(src, dacl, None, 0, ctypes.byref(size))  # Asks for the size.
+    descriptor = ctypes.create_string_buffer(max(size.value, 1))
+    if not api.GetFileSecurityW(src, dacl, descriptor, size, ctypes.byref(size)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not api.SetFileSecurityW(dst, dacl, descriptor):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _keep_access_list(
+    path: Path, final: str, tmp: str, fd: int, at: Mapping[str, int]
+) -> None:
+    """Gives the temp file `tmp`, open as `fd`, the access control list of `final`.
+
+    Raises OSError, for a save that then changes nothing, when it cannot:
+    replacing the file would drop entries that keep others, or this user, out.
+    """
+    try:
+        if os.name == "nt":
+            _copy_windows_access_list(final, tmp)
+            return
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+        src = os.open(final, flags | getattr(os, "O_NOFOLLOW", 0), **at)
+        try:
+            _copy_access_list(src, fd)
+        finally:
+            os.close(src)
+    except (OSError, ImportError, AttributeError) as exc:
+        raise OSError(
+            f"Refusing to replace {path}: its access control list cannot be kept "
+            f"({exc}). Nothing was changed."
+        ) from exc
+
+
 def _write_json_atomic(
     path: Path,
     data: Mapping[str, Any],
@@ -833,8 +959,9 @@ def _write_json_atomic(
     """Writes JSON to `path` through a temp file in the same directory and a rename.
 
     The file gets `mode`, less the umask. With `keep_permissions`, a regular file
-    already at `path` passes its own permission bits on instead (see
-    `_copy_permissions`), and anything else there counts as private.
+    already at `path` passes its own permission bits and access control list on
+    instead (see `_copy_permissions` and `_keep_access_list`), and anything else
+    there counts as private.
 
     The size is checked first (see `_encode_config_file`), so a refused write
     creates nothing. With `dir_fd` (an open descriptor for the directory that
@@ -873,10 +1000,14 @@ def _write_json_atomic(
         | getattr(os, "O_NOFOLLOW", 0)
     )
     fd = os.open(tmp, flags, mode, **at)
+    listed = -1
     try:
         # Before the content is written, so it is never open to more than it was.
         if replaced is not None and stat.S_ISREG(replaced.st_mode):
             _copy_permissions(fd, replaced)
+            if os.name != "nt":  # Windows cannot rename a file that is open.
+                listed = os.dup(fd)
+            _keep_access_list(path, final, tmp, fd, at)
         with os.fdopen(fd, "wb") as fh:
             fd = -1
             fh.write(payload)
@@ -891,11 +1022,20 @@ def _write_json_atomic(
     except BaseException:
         if fd >= 0:
             os.close(fd)
+        if listed >= 0:
+            # An entry that denies deleting the file would keep the temp file too.
+            try:
+                _copy_access_list(None, listed)
+            except (OSError, ImportError, AttributeError):
+                pass
         try:
             os.unlink(tmp, **at)
         except OSError:
             pass
         raise
+    finally:
+        if listed >= 0:
+            os.close(listed)
 
 
 # `enable --local` and `disable --local` read and rewrite a config file inside a
@@ -1170,8 +1310,8 @@ def _write_workspace_local_config(
 ) -> None:
     """Atomically writes `workspace / rel_path` without leaving the workspace.
 
-    An existing file keeps its permission bits, so settings kept private stay so;
-    a new one gets mode 0o644, less the umask.
+    An existing file keeps its permission bits and access control list, so
+    settings kept private stay so; a new one gets mode 0o644, less the umask.
     """
     if _has_unexpanded_tilde(workspace):
         raise ValueError(
@@ -2291,6 +2431,7 @@ def _shell_arg(value: str) -> str:
 # A command that an error suggests sits on a line of its own that starts with
 # this prefix. Such a line is shown whole and with its exact spacing (see
 # _redact_error_lines), as a cut or respaced command would run something else.
+# A path that would not be shown exactly is not put in one (see _command_target).
 _COMMAND_LINE_PREFIX = "  bqaa_agy.py "
 
 
@@ -2303,22 +2444,110 @@ def _is_command_line(line: str) -> bool:
     return line.startswith(_COMMAND_LINE_PREFIX)
 
 
-def _config_hint(config_arg: str | None, cfg_path: Path) -> str:
-    """` --config <file>` for a suggested command when --config was passed, else "".
+# Kept by _windows_shell_arg's double quotes, but still expanded inside them, or
+# read as a quote, by cmd.exe or PowerShell.
+_WINDOWS_EXPANDED = frozenset("%$`\u2018\u2019\u201a\u201b\u201c\u201d\u201e")
 
-    The suggested command must edit the same config file as the command that
-    suggests it.
+
+def _shown_exactly(path: str, args: str) -> bool:
+    """Whether a copied command would still name `path`, quoted in `args`.
+
+    Not when the path holds a character that is not shown, that a terminal or a
+    copy may lose, or that the shell expands even in quotes, or a secret, which
+    is redacted.
     """
-    if config_arg is None:
-        return ""
-    return f" --config {_shell_arg(str(cfg_path))}"
+    if not path.isprintable() or _INVISIBLE_CHARS_RE.search(path):
+        return False
+    if _windows_rules() and any(ch in _WINDOWS_EXPANDED for ch in path):
+        return False
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            path.encode(getattr(stream, "encoding", None) or "utf-8")
+        except (LookupError, UnicodeEncodeError):
+            return False
+    line = _suggested_command(f"disable --local{args}")
+    return _redact_message_lines(line, label="command") == [line]
+
+
+def _command_target(
+    workspace: Path, config_arg: str | None, cfg_path: Path
+) -> str | None:
+    """The arguments a suggested command names its files with, or None for no command.
+
+    The command must act on the same workspace, and on the same config file when
+    --config was passed, as the command that suggests it. When either path would
+    not be shown exactly, a copied command could change another workspace and
+    still succeed, so none is suggested (see _NO_COMMAND_NOTE).
+    """
+    config = "" if config_arg is None else f" --config {_shell_arg(str(cfg_path))}"
+    args = f" --workspace {_shell_arg(str(workspace))}{config}"
+    paths = [str(workspace)] if config_arg is None else [str(workspace), str(cfg_path)]
+    return args if all(_shown_exactly(path, args) for path in paths) else None
+
+
+# Said instead of a command that _command_target rules out.
+_NO_COMMAND_NOTE = (
+    "(No command to copy is given, as a path in it holds a secret or a character "
+    "that may not be shown or copied exactly.)"
+)
+
+
+def _with_exact_commands(message: str) -> str:
+    """`message`, without its suggested commands if one would not be shown exactly.
+
+    Each was checked on its own (see _command_target), but the text around it,
+    such as an unusual path, can still make redaction mask a part of it.
+    """
+    lines = message.split("\n")
+    shown = _redact_message_lines(message, label="message")
+    if all(line in shown for line in lines if _is_command_line(line)):
+        return message
+    return "\n".join(
+        [*(line for line in lines if not _is_command_line(line)), _NO_COMMAND_NOTE]
+    )
+
+
+def _enable_notice(text: str, target_args: str | None, options: str = "") -> str:
+    """`text`, then the project-scope `enable` command if it is shown exactly."""
+    if target_args is not None:
+        command = f"bqaa_agy.py enable{target_args}{options}"
+        if _redact_display_line(f"{text} {command}").endswith(f" {command}"):
+            return f"{text} {command}"
+    return f"{text} enable without the workspace-local scope. {_NO_COMMAND_NOTE}"
+
+
+def _names_a_credential(key: str) -> bool:
+    """Whether a setting's name says its value is secret.
+
+    Without sanitize.py, any name but those of the workspace-local settings does.
+    """
+    if _sanitize is None:
+        return key not in _WORKSPACE_ALLOWED_KEYS
+    return bool(_sanitize.is_sensitive_key(key))
+
+
+def _scrub_settings(value: Any) -> Any:
+    """Config settings made safe to print: credentials in them are masked.
+
+    A value under a key that names a credential is masked whole, and any other
+    text, keys included, is redacted as an error is.
+    """
+    if isinstance(value, Mapping):
+        return {
+            _redact_display_line(str(key)): (
+                "[REDACTED]" if _names_a_credential(str(key)) else _scrub_settings(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_scrub_settings(item) for item in value]
+    return _redact_display_line(value) if isinstance(value, str) else value
 
 
 def _cmd_enable(args: argparse.Namespace) -> int:
     workspace = _require_resolved_workspace(args.workspace)
     cfg_path = _require_resolved_config_path(args.config)
-    ws_arg = _shell_arg(str(workspace))
-    config_hint = _config_hint(args.config, cfg_path)
+    target_args = _command_target(workspace, args.config, cfg_path)
     tags = _parse_tags(args.tag)
     project_key: str | None = None
     aliases_updated: list[str] = []
@@ -2368,15 +2597,22 @@ def _cmd_enable(args: argparse.Namespace) -> int:
         _write_workspace_local_config(workspace, local_rel, existing)
         scope = "local"
         written_path = str(target)
-        entry = existing
+        if local_rel == _WORKSPACE_LOCAL_CANDIDATES[0]:
+            entry = existing
+        else:
+            # A `_agents/bqaa.json` or `.bqaa.json` may hold settings that are not
+            # this command's to repeat, so only what it set is printed.
+            entry = {k: existing[k] for k in (*local_updates, "agy_project")}
+            if tags:
+                entry["tags"] = dict(tags)
         if any((args.gcp_project, args.dataset, args.table, args.location)):
-            notices.append(
+            notices.append(_enable_notice(
                 "Workspace-local destination overrides (gcp_project/dataset/table/location) "
                 "require \"allow_workspace_destination_override\": true in "
-                f"{cfg_path}. For per-project routing, prefer: "
-                f"bqaa_agy.py enable --workspace {ws_arg}{config_hint} --gcp-project ... "
-                "--dataset ..."
-            )
+                f"{cfg_path}. For per-project routing, prefer:",
+                target_args,
+                " --gcp-project ... --dataset ...",
+            ))
     else:
         # Fails closed: a global config that cannot be read is never overwritten.
         data = _load_global_config_for_update(
@@ -2419,11 +2655,11 @@ def _cmd_enable(args: argparse.Namespace) -> int:
 
     resolved = _resolve_config(workspace, config_path=cfg_path)
     if args.local and not bool(getattr(resolved, "enabled", False)):
-        notices.append(
+        notices.append(_enable_notice(
             "Workspace-local config cannot enable tracing on its own; enable this "
-            "workspace in global config with: bqaa_agy.py enable --workspace "
-            f"{ws_arg}{config_hint}"
-        )
+            "workspace in global config with:",
+            target_args,
+        ))
     # Notices and text name paths, which may hold a secret, so they are redacted
     # as errors are. JSON fields that hold a path keep it as given, as in `status`.
     notices = [_redact_display_line(notice) for notice in notices]
@@ -2431,6 +2667,19 @@ def _cmd_enable(args: argparse.Namespace) -> int:
     entry_out = dict(entry)
     if "access_token_command" in entry_out:
         entry_out["access_token_command"] = _redacted_command(entry_out["access_token_command"])
+    effective = {
+        "enabled": bool(getattr(resolved, "enabled", False)),
+        "dry_run": bool(getattr(resolved, "dry_run", False)),
+        "agy_project": getattr(resolved, "agy_project", ""),
+        "gcp_project": getattr(resolved, "gcp_project", ""),
+        "dataset": getattr(resolved, "dataset", ""),
+        "table": getattr(resolved, "table", ""),
+        "privacy_mode": getattr(resolved, "privacy_mode", "full"),
+    }
+    if args.local:
+        # A file in the workspace may hold a credential, in a tag or an ignored key.
+        entry_out = _scrub_settings(entry_out)
+        effective = _scrub_settings(effective)
     out = {
         "action": "enable",
         "scope": scope,
@@ -2440,15 +2689,7 @@ def _cmd_enable(args: argparse.Namespace) -> int:
         "project_key": project_key,
         "aliases_updated": aliases_updated,
         "notices": notices,
-        "effective": {
-            "enabled": bool(getattr(resolved, "enabled", False)),
-            "dry_run": bool(getattr(resolved, "dry_run", False)),
-            "agy_project": getattr(resolved, "agy_project", ""),
-            "gcp_project": getattr(resolved, "gcp_project", ""),
-            "dataset": getattr(resolved, "dataset", ""),
-            "table": getattr(resolved, "table", ""),
-            "privacy_mode": getattr(resolved, "privacy_mode", "full"),
-        },
+        "effective": effective,
     }
     text_lines = [
         _redact_display_line(line)
@@ -2470,11 +2711,30 @@ def _cmd_enable(args: argparse.Namespace) -> int:
     return 0
 
 
+def _disable_hint(target_args: str | None, *, local: bool) -> str:
+    """How to stop tracing a workspace when `disable` cannot save its config.
+
+    The other config file can still turn it off: the workspace-local one with
+    `local`, else the global one.
+    """
+    if target_args is None:
+        scope = "with" if local else "without"
+        return (
+            "To stop tracing this workspace meanwhile, set BQAA_TRACE_ENABLED=false, or "
+            f"go to its directory and run disable there {scope} the workspace-local "
+            f"scope.\n{_NO_COMMAND_NOTE}"
+        )
+    command = "disable --local" if local else "disable"
+    return (
+        "To stop tracing this workspace meanwhile, run this command (or set "
+        f"BQAA_TRACE_ENABLED=false):\n{_suggested_command(command + target_args)}"
+    )
+
+
 def _cmd_disable(args: argparse.Namespace) -> int:
     workspace = _require_resolved_workspace(args.workspace)
     cfg_path = _require_resolved_config_path(args.config)
-    ws_arg = _shell_arg(str(workspace))
-    config_hint = _config_hint(args.config, cfg_path)
+    target_args = _command_target(workspace, args.config, cfg_path)
     project_key: str | None = None
     aliases_updated: list[str] = []
     notices: list[str] = []
@@ -2482,28 +2742,20 @@ def _cmd_disable(args: argparse.Namespace) -> int:
     if args.local:
         local_rel = _active_workspace_local_rel(workspace)
         target = workspace / local_rel
-        hint = (
-            "To stop tracing this workspace meanwhile, run this command (or set "
-            "BQAA_TRACE_ENABLED=false):\n"
-            + _suggested_command(f"disable --workspace {ws_arg}{config_hint}")
-        )
+        hint = _disable_hint(target_args, local=False)
         try:
             existing = _read_workspace_local_config(workspace, local_rel)
             existing["enabled"] = False
             _write_workspace_local_config(workspace, local_rel, existing)
         except (OSError, ValueError) as exc:
-            raise ValueError(f"{exc}\n{hint}") from exc
+            raise ValueError(_with_exact_commands(f"{exc}\n{hint}")) from exc
         scope = "local"
         written_path = str(target)
     else:
         if args.is_global:
             hint = "To stop tracing meanwhile, set BQAA_TRACE_ENABLED=false."
         else:
-            hint = (
-                "To stop tracing this workspace meanwhile, run this command (or set "
-                "BQAA_TRACE_ENABLED=false):\n"
-                + _suggested_command(f"disable --local --workspace {ws_arg}{config_hint}")
-            )
+            hint = _disable_hint(target_args, local=True)
         # Fails closed: a global config that cannot be read is never overwritten.
         data = _load_global_config_for_update(
             cfg_path, "defaults" if args.is_global else "projects", hint=hint
@@ -2525,7 +2777,7 @@ def _cmd_disable(args: argparse.Namespace) -> int:
         try:
             _save_global_config(cfg_path, data)
         except (OSError, ValueError) as exc:
-            raise ValueError(f"{exc}\n{hint}") from exc
+            raise ValueError(_with_exact_commands(f"{exc}\n{hint}")) from exc
         written_path = str(cfg_path)
 
     # Redacted as enable's are (see _cmd_enable).
@@ -2654,13 +2906,16 @@ _ANSI_ESCAPE_RE = re.compile(
 )
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _MULTILINE_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]+")
-# Characters that show as nothing: the soft hyphen, zero-width and bidi format
-# characters, the byte order mark, and tag characters. A message has them
-# deleted before it is redacted (see _redact_message_lines), so none can split
-# a secret into pieces that each look harmless, or reorder what is shown.
+# Characters that show as nothing: those Unicode calls default-ignorable (the
+# soft hyphen, zero-width and bidi format characters, variation selectors, the
+# byte order mark, tag characters, and a few fillers) and the interlinear
+# annotation marks. A message is shown without them, and is redacted both with
+# and without them (see _redact_message_lines), so none can split a secret into
+# pieces that each look harmless, hide where one starts, or reorder what is shown.
 _INVISIBLE_CHARS_RE = re.compile(
-    "[\xad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff"
-    "\ufff9-\ufffb\U0001d173-\U0001d17a\U000e0000-\U000e007f]+"
+    "[\xad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f"
+    "\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb"
+    "\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]+"
 )
 # Deleted or marked, with the above and ANSI escapes deleted, in the joined
 # views of a message (see _joined_message_text): every control character but
@@ -4099,7 +4354,7 @@ def _steps_to_rows(
 
 
 def _require_import_destination(
-    cfg: Any, workspace: Path, *, config_hint: str = ""
+    cfg: Any, workspace: Path, *, target_args: str | None = None
 ) -> None:
     """Raises ValueError when `import` would enqueue rows that no drain can deliver.
 
@@ -4119,16 +4374,24 @@ def _require_import_destination(
             missing.append(key)
     if not missing:
         return
-    raise ValueError(
-        "import cannot enqueue rows: no BigQuery destination is configured for "
-        f"workspace {workspace} (missing: {', '.join(missing)}).\n"
-        "Configure one with this command (or set BQAA_PROJECT_ID and BQAA_DATASET), "
-        "or pass --dry-run to preview the rows without enqueuing them:\n"
-        + _suggested_command(
-            f"enable --workspace {_shell_arg(str(workspace))}{config_hint} "
-            "--gcp-project <project> --dataset <dataset>"
+    if target_args is None:
+        remedy = (
+            "Set BQAA_PROJECT_ID and BQAA_DATASET, or go to the workspace directory and "
+            "run enable there with --gcp-project and --dataset, or pass --dry-run to "
+            f"preview the rows without enqueuing them.\n{_NO_COMMAND_NOTE}"
         )
-    )
+    else:
+        remedy = (
+            "Configure one with this command (or set BQAA_PROJECT_ID and BQAA_DATASET), "
+            "or pass --dry-run to preview the rows without enqueuing them:\n"
+            + _suggested_command(
+                f"enable{target_args} --gcp-project <project> --dataset <dataset>"
+            )
+        )
+    raise ValueError(_with_exact_commands(
+        "import cannot enqueue rows: no BigQuery destination is configured for "
+        f"workspace {workspace} (missing: {', '.join(missing)}).\n{remedy}"
+    ))
 
 
 def _config_warnings(cfg: Any) -> list[str]:
@@ -4145,7 +4408,7 @@ def _config_warnings(cfg: Any) -> list[str]:
 
 
 def _import_refusal(
-    cfg: Any, workspace: Path, *, config_hint: str = ""
+    cfg: Any, workspace: Path, *, target_args: str | None = None
 ) -> tuple[str, str] | None:
     """Returns ``(reason, remedy)`` when ``workspace`` gets no rows, else None.
 
@@ -4179,18 +4442,26 @@ def _import_refusal(
             "tracing is turned off by the BQAA_TRACE_ENABLED kill switch",
             f"Unset BQAA_TRACE_ENABLED to import, {preview}.",
         )
-    ws_arg = _shell_arg(str(workspace))
+    if target_args is None:
+        remedy = (
+            "Go to the workspace directory and run enable there, once with --gcp-project "
+            "and --dataset to enable it and once with the workspace-local scope to clear "
+            f"an opt-out kept there, {preview}.\n{_NO_COMMAND_NOTE}"
+        )
+    else:
+        remedy = (
+            "Enable it with the first command below, clear a workspace-local opt-out "
+            f"with the second, {preview}:\n"
+            + _suggested_command(
+                f"enable{target_args} --gcp-project <project> --dataset <dataset>"
+            )
+            + "\n"
+            + _suggested_command(f"enable --local{target_args}")
+        )
     return (
         f"BigQuery Agent Analytics is disabled for workspace {workspace} (it was "
         "never enabled, or it opted out)",
-        "Enable it with the first command below, clear a workspace-local opt-out "
-        f"with the second, {preview}:\n"
-        + _suggested_command(
-            f"enable --workspace {ws_arg}{config_hint} --gcp-project <project> "
-            "--dataset <dataset>"
-        )
-        + "\n"
-        + _suggested_command(f"enable --local --workspace {ws_arg}{config_hint}"),
+        remedy,
     )
 
 
@@ -4215,17 +4486,19 @@ def _cmd_import(args: argparse.Namespace) -> int:
     warnings = _config_warnings(cfg)
     # Listed with the error too if a later check fails (see main()).
     args._config_warnings = warnings
-    config_hint = _config_hint(args.config, cfg_path)
+    target_args = _command_target(workspace, args.config, cfg_path)
     notes: list[str] = []
     # Checked before the destination and before any transcript is read or row
     # written, so a workspace whose tracing is off never gets rows, even dry-run ones.
-    refusal = _import_refusal(cfg, workspace, config_hint=config_hint)
+    refusal = _import_refusal(cfg, workspace, target_args=target_args)
     if refusal is not None:
         reason, remedy = refusal
         if not preview:
             # Redacted as an error is: the workspace path may hold a secret.
             message = "\n".join(_redact_message_lines(
-                f"import refused: {reason}. No rows were enqueued. {remedy}",
+                _with_exact_commands(
+                    f"import refused: {reason}. No rows were enqueued. {remedy}"
+                ),
                 label="import refused",
             ))
             if bool(args.json):
@@ -4251,7 +4524,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
             f"import would not enqueue these rows: {reason}", label="note"
         )))
     if not preview:
-        _require_import_destination(cfg, workspace, config_hint=config_hint)
+        _require_import_destination(cfg, workspace, target_args=target_args)
         spool_root = _spool._spool_root(cfg)
         if _has_unexpanded_tilde(spool_root):
             raise ValueError(
@@ -5297,16 +5570,61 @@ _JOINED_MARK = "\x01"
 def _joined_message_text(text: str, *, mark: str = "") -> str:
     """`text` with what could split a secret deleted, or marked.
 
-    Invisible characters and ANSI escapes are deleted, and each run of the
-    characters in _JOINED_DELETED_RE is replaced by `mark`. With no mark, only
-    tabs and newlines are left, so a secret that one of the others splits reads
-    whole here and redaction finds it. Deleting a run also glues what follows
-    it to the word before it, which hides the start of a secret from
-    redaction; with _JOINED_MARK, the secret keeps its start, and sanitize.py
-    still joins its parts.
+    Each run of invisible characters, ANSI escape, and run of the characters in
+    _JOINED_DELETED_RE is replaced by `mark`. With no mark, only tabs and
+    newlines are left, so a secret that one of the others splits reads whole
+    here and redaction finds it. Deleting a run also glues what follows it to
+    the word before it, which hides the start of a secret from redaction; with
+    _JOINED_MARK, the secret keeps its start, and sanitize.py still joins its
+    parts.
     """
-    cleaned = _ANSI_ESCAPE_RE.sub("", _INVISIBLE_CHARS_RE.sub("", text))
+    cleaned = _ANSI_ESCAPE_RE.sub(mark, _INVISIBLE_CHARS_RE.sub(mark, text))
     return _JOINED_DELETED_RE.sub(mark, cleaned)
+
+
+def _views_as_given(text: str, redact: Callable[..., str]) -> tuple[str, ...]:
+    """What redaction keeps of `text` with its invisible characters and escapes.
+
+    A message is shown without them, which can glue a secret to the word before
+    it and hide where it starts. So it is also redacted as it was given, with
+    each of them marked (see _joined_message_text), and with a space for each.
+    What is kept is returned without them and without whitespace, for
+    _mask_unless_given to look words up in. Empty when `text` holds none.
+    """
+    if not (_INVISIBLE_CHARS_RE.search(text) or _ANSI_ESCAPE_RE.search(text)):
+        return ()
+    spaced = _ANSI_ESCAPE_RE.sub(" ", _INVISIBLE_CHARS_RE.sub(" ", text))
+    return tuple(
+        "".join(
+            _joined_message_text(redact(view, max_chars=_ERROR_SCAN_MAX_CHARS)).split()
+        )
+        for view in (text, _joined_message_text(text, mark=_JOINED_MARK), spaced)
+    )
+
+
+_REDACTED_MARKER_RE = re.compile(r"\[REDACTED[^\]\s]*\]")
+
+
+def _mask_unless_given(line: str, views: Sequence[str]) -> str:
+    """`line` with each word masked that one of `views` does not keep.
+
+    See _views_as_given. The parts of a word around what is masked already are
+    looked up one by one, as a view may mask more or less there.
+    """
+    if not views:
+        return line
+    return "".join(
+        part
+        if part.isspace()
+        or all(
+            _shown_in(piece, view)
+            for piece in _REDACTED_MARKER_RE.split(part)
+            for view in views
+        )
+        else "[REDACTED]"
+        for part in re.split(r"(\s+)", line)
+        if part
+    )
 
 
 def _ends_a_word(ch: str) -> bool:
@@ -5340,7 +5658,9 @@ def _redact_message_lines(
 ) -> list[str]:
     """Redacts a message for display while keeping its first lines apart.
 
-    Invisible characters (see _INVISIBLE_CHARS_RE) are deleted first. Some
+    Invisible characters (see _INVISIBLE_CHARS_RE) are deleted first. As that
+    can glue a secret to the word before it, a word is masked as well when
+    redacting the message as it was given hides it (see _views_as_given). Some
     secrets span lines (a PEM or PGP private-key block, or a credential wrapped
     onto the next line), so the message is then redacted as a whole before it
     is split. Each line is cleaned (see _clean_message_line), then redacted and
@@ -5363,6 +5683,7 @@ def _redact_message_lines(
     else:
         return [f"{label} (details withheld: redaction is unavailable)"]
     try:
+        given = text
         text = _INVISIBLE_CHARS_RE.sub("", text)
         if _sanitize is not None:
             stats = _sanitize.SanitizeStats()
@@ -5393,22 +5714,27 @@ def _redact_message_lines(
             redact(_joined_message_text(text), max_chars=0),
             redact(_joined_message_text(text, mark=_JOINED_MARK), max_chars=0),
         )
+        given_views = _views_as_given(given, redact)
         out: list[str] = []
         for index, (raw, line, keep) in enumerate(zip(raw_lines, lines, spaced)):
             if keep:
                 if index == cut_index and _is_command_line(raw):
                     out.append("  (a suggested command was cut off here)")
                 else:
-                    out.append(
-                        _redact_command_line(line, whole, redact, joined_views=joined_views)
-                    )
+                    out.append(_mask_unless_given(
+                        _redact_command_line(line, whole, redact, joined_views=joined_views),
+                        given_views,
+                    ))
                 continue
             words = redact(line, max_chars=_ERROR_MAX_LINE_CHARS).split()
-            out.append(" ".join(
-                word
-                if _shown_in(word, whole) and all(_shown_in(word, v) for v in joined_views)
-                else "[REDACTED]"
-                for word in words
+            out.append(_mask_unless_given(
+                " ".join(
+                    word
+                    if _shown_in(word, whole) and all(_shown_in(word, v) for v in joined_views)
+                    else "[REDACTED]"
+                    for word in words
+                ),
+                given_views,
             ))
         return out
     except Exception:

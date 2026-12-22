@@ -492,9 +492,13 @@ resolver reads: the first of `.agents/bqaa.json`, `_agents/bqaa.json`, and
 `.bqaa.json` that exists, else a new `.agents/bqaa.json`. So `enable --local`
 clears an opt-out where it is kept and keeps the file's other settings, such
 as `dry_run` or `metadata_only`, and it never writes a file that hides
-another. An existing file also keeps its permissions, so one that only you can
-read stays that way. A file in effect that is a symlink or cannot be read is
-refused (exit `1`, nothing changed).
+another. An existing file also keeps its permissions and its access control list
+(the entries `chmod +a`, `setfacl`, or `icacls` add), so one that only you can
+read stays that way. A file in effect that is a symlink, that cannot be read, or
+whose access control list cannot be kept is refused (exit `1`, nothing changed).
+With `--json`, the `entry` that `enable --local` prints holds only what the
+command set when the file is `_agents/bqaa.json` or `.bqaa.json`, and all
+settings when it is `.agents/bqaa.json`, with secrets redacted.
 
 Config files larger than 1 MiB are not read (the global one is ignored and a
 workspace-local one turns tracing off for its workspace), so `enable` and
@@ -508,19 +512,24 @@ cannot read or save a config file, it says how to stop tracing meanwhile: set
 `BQAA_TRACE_ENABLED=false`, or, for one workspace, use the other file
 (`disable --local` when the global config fails, `disable` without `--local`
 when the workspace-local one does). A command that an error suggests is on a
-line of its own, shown whole with its exact spacing however long, with any
-secret in it redacted and terminal control characters taken out; characters that
-show as nothing, such as zero-width and bidi ones, are deleted before redaction,
-so none can split a secret past it. An `import` refusal or dry-run note, what
-`enable` and `disable` print, notices included, the warnings `projects` prints,
-and the config warnings can name the workspace or a config key, so they are
-redacted as errors are; JSON fields that hold a path, such as `workspace` and
-`config_file`, keep it as given. Suggested commands are quoted
+line of its own, shown whole with its exact spacing however long. It names the
+workspace, and the `--config` file whenever `--config` was given, exactly, so a
+copy of it changes the same config. When a path holds a secret, a character that
+is not shown or that a copy may lose (a control, zero-width, bidi, or joining
+character, as in some emoji), or on Windows a `%`, `$`, backquote, or curly
+quote, the message says what to do instead of giving a command. Paths are quoted
 for the shell: with POSIX quoting, or on Windows with double quotes around an
-argument that holds whitespace or a `cmd.exe` special character such as `&`,
-`^`, or `%`. They pass the same `--config` file whenever `--config` was given,
-so they change the same config. When `import` or `init-views` stops on a failed
-check, the error is followed by the config warnings (in `warnings` with
+argument that holds whitespace or a `cmd.exe` special character such as `&` or
+`^`.
+
+Messages are redacted both with and without the characters that show as nothing,
+so none can split a secret or hide where it starts, and are shown without them
+and without terminal control characters. An `import` refusal or dry-run note,
+what `enable` and `disable` print, notices included, the warnings `projects`
+prints, and the config warnings can name the workspace or a config key, so they
+are redacted as errors are; JSON fields that hold a path, such as `workspace`
+and `config_file`, keep it as given. When `import` or `init-views` stops on a
+failed check, the error is followed by the config warnings (in `warnings` with
 `--json`), which often say why, for example a workspace-local `gcp_project` that
 was ignored.
 
