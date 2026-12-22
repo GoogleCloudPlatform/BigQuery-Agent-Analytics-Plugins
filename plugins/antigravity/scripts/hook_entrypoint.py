@@ -682,11 +682,20 @@ def _prefix_ends_with_request(
 
 
 def _hold_until_request(
-    state: dict[str, Any], path_hash_val: str, until: str, *, state_mod: Any
+    state: dict[str, Any],
+    path_hash_val: str,
+    until: str,
+    *,
+    state_mod: Any,
+    was_empty: bool = False,
+    begun_line: int | None = None,
 ) -> bool:
   """Drops the steps of a transcript up to a request (see _tail_transcript_into_state).
 
-  ``until`` is the hash of that request, or empty for any. Past the most
+  ``until`` is the hash of that request, or empty for any. A transcript that
+  ``was_empty`` when the turn started is read from its start for it, also when
+  it is listed to be skipped then. ``begun_line`` is where a line starts that
+  a held turn had begun to write, so it is not that request. Past the most
   kept, those whose request was read are forgotten first; returns whether
   one still waited for was.
   """
@@ -700,9 +709,48 @@ def _hold_until_request(
   lost = len(waiting) > keep
   for key in list(waiting)[: max(0, len(waiting) - keep)]:
     del waiting[key]
-  waiting[path_hash_val] = {"h": until}
+  item: dict[str, Any] = {"h": until}
+  if was_empty:
+    item["a"] = True
+  if begun_line is not None:
+    item["p"] = begun_line
+  waiting[path_hash_val] = item
   state["held_until_request"] = waiting
   return lost
+
+
+def _waiting_item(
+    state: Mapping[str, Any], path_hash_val: str
+) -> Mapping[str, Any]:
+  """What a transcript waits for (see _hold_until_request); empty for nothing."""
+  waiting = state.get("held_until_request")
+  item = waiting.get(path_hash_val) if isinstance(waiting, dict) else None
+  return item if isinstance(item, dict) else {}
+
+
+def _next_line_start(tpath: Path, offset: int) -> int | None:
+  """Where the line after the one at ``offset`` starts; None while that is unended."""
+  try:
+    fd, _info = _open_transcript_nofollow(tpath)
+  except (OSError, ValueError):
+    return None
+  try:
+    os.lseek(fd, offset, os.SEEK_SET)
+    while True:
+      chunk = os.read(fd, _PREFIX_DIGEST_CHUNK_SIZE)
+      if not chunk:
+        return None
+      newline = chunk.find(b"\n")
+      if newline >= 0:
+        return offset + newline + 1
+      offset += len(chunk)
+  except OSError:
+    return None
+  finally:
+    try:
+      os.close(fd)
+    except OSError:
+      pass
 
 
 def _skip_unverified_transcript_prefix(
@@ -714,6 +762,7 @@ def _skip_unverified_transcript_prefix(
     skip_digest: bool,
     request_hash: str | None = None,
     held_size: int = 0,
+    may_be_missing: bool = False,
 ) -> bool:
   """Moves the transcript cursor past every complete line the file holds now.
 
@@ -726,18 +775,24 @@ def _skip_unverified_transcript_prefix(
   ``request_hash`` is the hash of (see _prefix_ends_with_request for
   ``held_size``). It is any request when that is empty, or None, as for an
   event that starts no turn; no last line may be left to be written then, as
-  it may be a request of the held turn. Returns False, leaving ``state`` as
-  it was, when the transcript is not a regular file that can be read, or
-  holds data but no complete line yet.
+  it may be a request of the held turn. A transcript that is empty when a turn
+  starts, or, with ``may_be_missing``, not there yet, is read from its start
+  for that request once something is written to it. Returns False, leaving
+  ``state`` as it was, when the transcript is not a regular file that can be
+  read, or holds data but no complete line yet.
   """
+  fd = -1
+  inode = size = end = 0
   try:
     fd, info = _open_transcript_nofollow(transcript_path)
+    inode = int(info.st_ino)
+    size = int(info.st_size)
+  except FileNotFoundError:
+    if not may_be_missing or request_hash is None:
+      return False
   except (OSError, ValueError):
     return False
   try:
-    inode = int(info.st_ino)
-    size = int(info.st_size)
-    end = 0
     pos = size
     while pos > 0:
       start = max(0, pos - _PREFIX_DIGEST_CHUNK_SIZE)
@@ -757,18 +812,23 @@ def _skip_unverified_transcript_prefix(
     )
     if end > 0 and not skip_digest and not digest:
       return False
-    request_read = request_hash is not None and _prefix_ends_with_request(
-        fd, end, request_hash, held_size, transcript_mod=transcript_mod
+    request_read = bool(
+        request_hash is not None
+        and end > 0
+        and _prefix_ends_with_request(
+            fd, end, request_hash, held_size, transcript_mod=transcript_mod
+        )
     )
     if not request_read and not request_hash and size > end:
       return False
   except OSError:
     return False
   finally:
-    try:
-      os.close(fd)
-    except OSError:
-      pass
+    if fd >= 0:
+      try:
+        os.close(fd)
+      except OSError:
+        pass
   cur_hash = state_mod.path_hash(transcript_path)
   state["transcript_path"] = transcript_path
   state["transcript_path_hash"] = cur_hash
@@ -780,7 +840,12 @@ def _skip_unverified_transcript_prefix(
     if isinstance(waiting, dict):
       waiting.pop(cur_hash, None)
   elif _hold_until_request(
-      state, cur_hash, request_hash or "", state_mod=state_mod
+      state,
+      cur_hash,
+      request_hash or "",
+      state_mod=state_mod,
+      was_empty=size == 0 and request_hash is not None,
+      begun_line=end if end < size and end < held_size else None,
   ):
     _skip_held_transcripts(state, (), True, state_mod=state_mod)
   return True
@@ -829,7 +894,7 @@ def _drop_steps_before_request(
       None,
   )
   rest = {key: value for key, value in waiting.items() if key != path_hash_val}
-  if found == 0:
+  if found == 0 and "a" not in item and "p" not in item:
     # No step of the held turn is left to read before it.
     state["held_until_request"] = rest
     return steps
@@ -841,6 +906,8 @@ def _drop_steps_before_request(
         if _is_request_step(steps[found], until, transcript_mod=transcript_mod)
     )
     updated["e"] = max(read_to, int(item.get("e") or 0))
+    # Another file may take its place from now on.
+    updated.pop("a", None)
   else:
     updated["h"] = wanted[-1]
   state["held_until_request"] = {**rest, path_hash_val: updated}
@@ -1001,13 +1068,15 @@ def _skip_held_transcripts(
     lost: bool,
     *,
     state_mod: Any,
+    sizes: Mapping[str, int] | None = None,
 ) -> bool:
   """Lists transcripts a held turn ran in, to be read only from where they end.
 
   Each of ``hashes``, from a held marker (see state.mark_transcript_held), is
   from then on read only from where it ends whenever it would be read from
-  its start (see _tail_transcript_into_state). When the marker lost track of
-  one, or more are listed than kept, the conversation stays dry-run
+  its start (see _tail_transcript_into_state). ``sizes`` holds how large each
+  was when that turn last named it, where that is known. When the marker lost
+  track of one, or more are listed than kept, the conversation stays dry-run
   metadata_only for good. Returns whether it does.
   """
   raw = state.get("skip_transcript_hashes")
@@ -1020,12 +1089,102 @@ def _skip_held_transcripts(
   lost = bool(lost or len(skip) > keep)
   if skip:
     state["skip_transcript_hashes"] = skip[-keep:]
+  if sizes:
+    known = state.get("skip_transcript_sizes")
+    state["skip_transcript_sizes"] = {
+        **(known if isinstance(known, dict) else {}),
+        **{h: sizes[h] for h in hashes if h in sizes},
+    }
   if lost:
     state["held_steps"] = True
     state["held_transcript_hashes_overflowed"] = True
     state["dry_run"] = True
     state["privacy_mode"] = "metadata_only"
   return lost
+
+
+def _skip_held_turn(
+    state: dict[str, Any],
+    transcript_path: str,
+    hashes: Sequence[str],
+    lost: bool,
+    sizes: Mapping[str, int],
+    request_hash: str,
+    *,
+    skip_digest: bool,
+    state_mod: Any,
+    transcript_mod: Any,
+) -> bool | None:
+  """Skips, as the next turn starts, what a turn that may not be sent left.
+
+  ``hashes`` lists the transcripts that turn named, ``lost`` tells whether one
+  was lost track of, and ``sizes`` holds how large each was then. Everything
+  the transcript the new turn names holds by then is skipped, and what is
+  still written to it before the request ``request_hash`` is the hash of. Each
+  listed is from then on read only from where it ends whenever it is read from
+  its start, and where one was left is forgotten. One that is not there yet
+  holds nothing, unless that turn was seen to write to it. A new turn that
+  names none starts only when no transcript is known either: then the one read
+  last, and the next one named, are skipped once read (``held_unnamed``).
+
+  Returns None, leaving ``state`` as it was, when the transcript cannot be
+  read yet; else whether the conversation stays restricted for good (see
+  _skip_held_transcripts).
+  """
+  prev_path = str(state.get("transcript_path") or "")
+  prev_hash = str(state.get("transcript_path_hash") or "") or (
+      state_mod.path_hash(prev_path) if prev_path else ""
+  )
+  prev_off = int(state.get("transcript_offset") or 0)
+  prev_ino = int(state.get("transcript_inode") or 0)
+  prev_dig = str(state.get("transcript_prefix_digest") or "")
+  listed = list(hashes)
+  if transcript_path:
+    cur_hash = state_mod.path_hash(transcript_path)
+    if not _skip_unverified_transcript_prefix(
+        state,
+        transcript_path,
+        state_mod=state_mod,
+        transcript_mod=transcript_mod,
+        skip_digest=skip_digest,
+        request_hash=request_hash,
+        held_size=sizes.get(cur_hash, 0),
+        may_be_missing=cur_hash not in sizes,
+    ):
+      return None
+    state.pop("held_unnamed", None)
+    if prev_hash and prev_hash != cur_hash and prev_off > 0 and prev_hash not in listed:
+      # Where the transcript read last was left is kept, as when the
+      # conversation moves to another (see _tail_transcript_into_state).
+      if not skip_digest and not prev_dig and prev_path:
+        prev_dig = _compute_transcript_prefix_digest(
+            Path(prev_path), prev_off, expected_inode=prev_ino
+        )
+      _save_prior_transcript_offset(
+          state,
+          prev_hash,
+          prev_off,
+          inode=prev_ino,
+          digest="" if skip_digest else prev_dig,
+          state_mod=state_mod,
+      )
+  else:
+    if listed or lost:
+      return None
+    cur_hash = prev_hash
+    if prev_hash:
+      listed = [prev_hash]
+    state["transcript_offset"] = 0
+    state["transcript_inode"] = 0
+    state["transcript_prefix_digest"] = ""
+    state["held_unnamed"] = True
+  prior = state.get("prior_transcript_offsets")
+  if isinstance(prior, dict):
+    for forgotten in (*listed, cur_hash):
+      prior.pop(forgotten, None)
+  return _skip_held_transcripts(
+      state, listed, lost, state_mod=state_mod, sizes=sizes
+  )
 
 
 def _tail_transcript_into_state(
@@ -1130,15 +1289,20 @@ def _tail_transcript_into_state(
       elif cur_inode <= 0 and validated_ino > 0:
         cur_inode = validated_ino
 
-  skip_listed = state.get("skip_transcript_hashes")
+  if cur_offset <= 0 and state.get("held_unnamed") is True:
+    # A held turn may have run in this transcript, though it named none.
+    _skip_held_transcripts(state, (cur_path_hash,), False, state_mod=state_mod)
+  skip_listed = cur_path_hash in (state.get("skip_transcript_hashes") or ())
   if (
       cur_offset <= 0
-      and isinstance(skip_listed, list)
-      and cur_path_hash in skip_listed
+      and skip_listed
+      and not _waiting_item(state, cur_path_hash).get("a")
   ):
     # A held turn ran in this transcript (see _skip_held_transcripts), so
     # whatever it holds when read from its start is skipped. It stays listed,
-    # so it is never read from its start.
+    # so it is never read from its start, but for the request of a turn that
+    # started while it was empty (see _hold_until_request).
+    held_size = int((state.get("skip_transcript_sizes") or {}).get(cur_path_hash, 0))
     if not _skip_unverified_transcript_prefix(
         state,
         transcript_path,
@@ -1146,6 +1310,12 @@ def _tail_transcript_into_state(
         transcript_mod=transcript_mod,
         skip_digest=True,
         request_hash=request_hash,
+        # One that is smaller now is no longer the file that turn wrote to.
+        held_size=(
+            held_size
+            if held_size <= state_mod.transcript_size(transcript_path)
+            else 0
+        ),
     ):
       if drained_out is not None:
         drained_out.append(False)
@@ -1161,9 +1331,16 @@ def _tail_transcript_into_state(
     cur_inode = int(state["transcript_inode"])
     cur_digest = ""
 
+  max_iters = _STOP_DRAIN_MAX_CHUNKS if drain_all else 1
+  if _waiting_item(state, cur_path_hash).get("p") == cur_offset:
+    # The held turn began this line, so it is no request of a later one.
+    past_line = _next_line_start(tpath, cur_offset)
+    if past_line is None:
+      max_iters = 0
+    else:
+      cur_offset = past_line
   read_from = cur_offset
   collected: list[dict[str, Any]] = []
-  max_iters = _STOP_DRAIN_MAX_CHUNKS if drain_all else 1
   deadline = time.monotonic() + _STOP_DRAIN_MAX_SECONDS
   for _ in range(max_iters):
     try:
@@ -1177,6 +1354,28 @@ def _tail_transcript_into_state(
           env=env,
       )
       break
+    if skip_listed and cur_offset > 0 and cur_inode > 0 and new_inode != cur_inode:
+      # Another file took its place since it was checked, and was read from its
+      # start, so what a held turn left there is skipped again.
+      state["transcript_path"] = transcript_path
+      state["transcript_path_hash"] = cur_path_hash
+      state["transcript_offset"] = 0
+      state["transcript_inode"] = 0
+      state["transcript_prefix_digest"] = ""
+      reread = _tail_transcript_into_state(
+          state,
+          transcript_path,
+          state_dir,
+          state_mod=state_mod,
+          transcript_mod=transcript_mod,
+          drain_all=drain_all,
+          privacy_mode=privacy_mode,
+          env=env,
+          drained_out=drained_out,
+          request_hash=request_hash,
+      )
+      state["_active_cursor_reset"] = True
+      return reread
     collected.extend(steps)
     progressed = (new_offset != cur_offset) or (new_inode != cur_inode)
     cur_offset = new_offset
@@ -3257,6 +3456,88 @@ def handle_hook(
         return held_dir, seen
     return "", None
 
+  def _read_skip_record() -> tuple[str, Any]:
+    for held_dir in _held_marker_dirs():
+      seen = state_mod.read_skip_record(held_dir, conversation_id, env=env_map)
+      if seen is not None:
+        return held_dir, seen
+    return "", None
+
+  def _add_to_skip_record(marker: Any, seen: Any) -> bool:
+    return any(
+        state_mod.add_to_skip_record(
+            held_dir,
+            conversation_id,
+            marker,
+            seen,
+            env=env_map,
+            lock_timeout_s=lock_timeout_s,
+        )
+        for held_dir in _held_marker_dirs()
+    )
+
+  def _record_blocked_transcript(state: dict[str, Any] | None) -> bool:
+    # The state read here keeps the limits of the steps a blocked event
+    # leaves, but one of the conversation in another directory does not. So
+    # that one skips them (see state.read_skip_record), as does this one when
+    # ``state`` is None. Returns whether what the state holds changed.
+    if not transcript_path or _read_held_marker()[0]:
+      # A held marker holds back every state already.
+      return False
+    _skip_dir, seen = _read_skip_record()
+    tag = state_mod.new_held_marker_tag()
+    tx_hash = state_mod.path_hash(transcript_path)
+    size = state_mod.transcript_size(transcript_path)
+    if not _add_to_skip_record(
+        ([tx_hash], False, tag, {tx_hash: size} if size else {}), seen
+    ):
+      return False
+    if state is None:
+      return True
+    if seen is not None and not (
+        seen[2] and seen[2] == state.get("held_marker_tag")
+    ):
+      # It has still to skip what the record held before.
+      return False
+    state["held_marker_tag"] = tag
+    return True
+
+  def _limit_blocked_turn(
+      state: dict[str, Any], dry_run: bool, without_text: bool
+  ) -> bool:
+    # One that names no transcript left its steps in the one read last. With
+    # neither, no step is left to read.
+    tx_hash = (
+        state_mod.path_hash(transcript_path)
+        if transcript_path
+        else str(state.get("transcript_path_hash") or "")
+    )
+    if not tx_hash or not (dry_run or without_text or state.get("limited_turn")):
+      return False
+    state_mod.limit_turn(
+        state,
+        tx_hash,
+        0
+        if event_name == "SessionStart"
+        else state_mod.transcript_size(transcript_path),
+        dry_run=dry_run,
+        without_text=without_text,
+    )
+    return True
+
+  def _remove_skipped_marker(tag: str) -> None:
+    # What it lists is recorded first, for a state of the conversation kept
+    # in another directory (see state.read_skip_record).
+    hashes, lost, _tag, sizes = held_marker_seen
+    if _add_to_skip_record((hashes, lost, tag, sizes), skip_record):
+      state_mod.unlink_held_marker(
+          held_marker_dir,
+          conversation_id,
+          env=env_map,
+          seen=held_marker_seen,
+          lock_timeout_s=lock_timeout_s,
+      )
+
   def _hold_traced_turn() -> None:
     # A SessionStart or Stop runs no step, so it holds no turn, only adds the
     # transcript it names to one held already: steps left by events that kept
@@ -3264,6 +3545,51 @@ def handle_hook(
     if event_name in ("SessionStart", "Stop") and not _read_held_marker()[0]:
       return
     _mark_held()
+
+  def _owner_still_traced() -> bool:
+    # Whether a policy still traces the owner workspace of the conversation,
+    # as a project rule does while the defaults are off.
+    with state_mod.locked_conversation_state(
+        cfg.state_dir,
+        conversation_id,
+        lock_timeout_s=lock_timeout_s,
+        privacy_mode=None,
+        write_back=False,
+        env=env_map,
+    ) as saved:
+      owner = str(saved.get("workspace_root") or "")
+      owner_hash = str(saved.get("workspace_root_hash") or "")
+      saved_config = config_path or str(saved.get("config_path") or "") or None
+    owner = _saved_root_real(
+        owner,
+        owner_hash,
+        state_mod=state_mod,
+        env=env_map,
+        config_mod=config_mod,
+    )
+    if not owner and owner_hash:
+      # Under metadata_only only the hash is kept, so a project rule names it.
+      try:
+        found, _linked = state_mod._matching_global_project_roots(
+            {owner_hash},
+            global_cfg=config_mod.load_global_config(saved_config, env_map),
+            env=env_map,
+            config_mod=config_mod,
+        )
+      except (OSError, RuntimeError, ValueError):
+        return False
+      owner = next(iter(found), "")
+    return bool(
+        owner
+        and config_mod.resolve_config(
+            workspace_paths=[owner], env=env_map, config_path=saved_config
+        ).enabled
+    )
+
+  # The held marker this event read, and where.
+  held_marker_dir = ""
+  held_marker_seen: Any = None
+  skip_record: Any = None
 
   skip_own_policy = False
   if not cfg.enabled:
@@ -3288,6 +3614,16 @@ def handle_hook(
     )
     if not (applies and traced):
       if traced:
+        if (
+            not (unresolved or held_by_refusal)
+            and not (has_explicit_ws_paths or cwd_clean)
+            and not _read_held_marker()[0]
+            and _owner_still_traced()
+        ):
+          # It names no workspace, so only the defaults turn it off. The turn
+          # is traced where the conversation runs, so its events there send
+          # the steps this one ran.
+          return response, []
         _hold_traced_turn()
       elif (
           payload.get("transcriptPath")
@@ -3333,8 +3669,8 @@ def handle_hook(
   sweeper_workspace_hash = ""
   disabled_by_owner = False
   held_marker_consumed = False
-  held_marker_dir = ""
-  held_seen: Any = None
+  # The privacy mode of the conversation, while only its turn sends no text.
+  conversation_privacy_mode = ""
   # The request of the turn this event starts; None when it starts none.
   turn_request_hash: str | None = None
   raw_start_num = payload.get("invocationNum")
@@ -4376,6 +4712,28 @@ def handle_hook(
         # Each transcript steps may be left in unread keeps the limits until
         # it is read to its end.
         keep_changes = True
+      # The steps of this turn keep them for good, also those it writes late
+      # and those read again; one a policy that cannot be read blocked sends
+      # no text (see state.limit_turn).
+      limit_dry_run = bool(st.get("held_steps") is True and st.get("dry_run") is True)
+      limit_text = event_name not in ("SessionStart", "Stop") and bool(
+          refusal_hits or _policy_unreadable(own_cfg)
+      )
+      if (
+          owner_event
+          and limit_text
+          and getattr(own_cfg, "global_refused", False)
+          and not (keep_changes or limit_dry_run or st.get("limited_turn"))
+          and st.get("privacy_mode") != "metadata_only"
+          and (_read_held_marker()[0] or _record_blocked_transcript(None))
+      ):
+        # An unreadable global config changes no state outside a child, so the
+        # turn is dropped instead, as one in any other workspace is.
+        return response, []
+      if _limit_blocked_turn(st, limit_dry_run, limit_text):
+        keep_changes = True
+      if _record_blocked_transcript(st):
+        keep_changes = True
       if keep_changes:
         state_mod.commit_locked_state(
             cfg.state_dir, conversation_id, st, unlink_replay=False, env=env_map
@@ -4387,6 +4745,8 @@ def handle_hook(
       # in unread is read.
       st["held_steps"] = True
       _hold_unread_transcripts(st, transcript_path, state_mod=state_mod)
+      _limit_blocked_turn(st, True, False)
+      _record_blocked_transcript(st)
     state_mod._drop_text_for_privacy_mode(st, cfg.privacy_mode, env=env_map)
     st.pop("_unexpanded_tilde_child_scrubbed", None)
     if st.pop("_unexpanded_tilde_root_scrubbed", False):
@@ -4398,106 +4758,143 @@ def handle_hook(
       # Its steps wait for a later event, as those of a blocked one do.
       for entry in st.get("child_workspace_roots") or []:
         entry["p"] = True
-    held_marker_dir, held_seen = _read_held_marker()
+      _record_blocked_transcript(st)
+    held_marker_dir, held_marker_seen = _read_held_marker()
+    skip_record_dir, skip_record = _read_skip_record()
     if disabled_by_owner:
-      if held_seen is not None:
+      if held_marker_seen is not None:
         _mark_held()
-        held_seen = None
-    elif held_seen is None:
-      st.pop("held_marker_tag", None)
-    if held_seen is not None:
+        held_marker_seen = None
+        held_marker_dir = ""
+    else:
       # The conversation ran steps no policy allowed, and nothing kept their
       # limits (see the start of this function). The events left of that turn
       # may carry its output inline, so none sends anything until the next
       # turn starts; a transcript one names is listed as well. That start
       # skips what its transcript holds by then, and what is still written to
       # it before the request of its turn; the request it carries still goes
-      # out. Each transcript the marker lists, but that one when
-      # it was empty, is then read only from where it ends whenever it is
-      # read from its start, and where one was left is forgotten. One whose
-      # transcript cannot be read yet leaves the marker for the next. The
-      # start keeps the tag of the marker it skipped for, so the events of its
-      # own turn send while that marker is kept, as when the lock it is
-      # removed under could not be taken. A marker written again since, as
-      # when a held event marked a transcript meanwhile, or one with no tag,
-      # as one that cannot be read, waits for the next turn start, which skips
-      # its transcript again. A marker that lost track of a transcript keeps
-      # the conversation dry-run metadata_only for good.
-      held_hashes, held_lost, held_tag, held_sizes = held_seen
-      if held_tag and held_tag == st.get("held_marker_tag"):
-        carried: list[str] = []
-      elif turn_request_hash is None or not transcript_path:
-        if transcript_path:
-          _mark_held()
-        return response, []
-      else:
-        prev_path = str(st.get("transcript_path") or "")
-        prev_hash = str(st.get("transcript_path_hash") or "") or (
-            state_mod.path_hash(prev_path) if prev_path else ""
-        )
-        prev_off = int(st.get("transcript_offset") or 0)
-        prev_ino = int(st.get("transcript_inode") or 0)
-        prev_dig = str(st.get("transcript_prefix_digest") or "")
-        # One that lost track of a transcript drops what a digest is kept for.
-        skip_digest = (
-            cfg.privacy_mode == "metadata_only"
-            or st.get("privacy_mode") == "metadata_only"
-            or held_lost
-        )
-        if not _skip_unverified_transcript_prefix(
-            st,
-            transcript_path,
-            state_mod=state_mod,
-            transcript_mod=transcript_mod,
-            skip_digest=skip_digest,
-            request_hash=turn_request_hash,
-            held_size=held_sizes.get(state_mod.path_hash(transcript_path), 0),
-        ):
-          _mark_held()
-          return response, []
-        cur_hash = str(st.get("transcript_path_hash") or "")
-        if (
-            prev_hash
-            and prev_hash != cur_hash
-            and prev_off > 0
-            and prev_hash not in held_hashes
-        ):
-          # Where the transcript read last was left is kept, as when the
-          # conversation moves to another (see _tail_transcript_into_state).
-          if not skip_digest and not prev_dig and prev_path:
-            prev_dig = _compute_transcript_prefix_digest(
-                Path(prev_path), prev_off, expected_inode=prev_ino
-            )
-          _save_prior_transcript_offset(
-              st,
-              prev_hash,
-              prev_off,
-              inode=prev_ino,
-              digest="" if skip_digest else prev_dig,
-              state_mod=state_mod,
+      # out (see _skip_held_turn). One whose transcript cannot be read yet
+      # leaves the marker for the next. The start keeps the tag of the marker
+      # it skipped for, so the events of its own turn send while that marker is
+      # kept, as when the lock it is removed under could not be taken. A marker
+      # written again since, as when a held event marked a transcript
+      # meanwhile, or one with no tag, as one that cannot be read, waits for
+      # the next turn start, which skips its transcript again. A marker that
+      # lost track of a transcript keeps the conversation dry-run metadata_only
+      # for good. A state of the conversation in another directory skipped
+      # nothing, so the skip record a removed marker leaves holds it back the
+      # same way until a turn starts there.
+      state_tag = st.get("held_marker_tag")
+      waiting_for = [
+          seen
+          for seen in (skip_record, held_marker_seen)
+          if seen is not None and not (seen[2] and seen[2] == state_tag)
+      ]
+      if held_marker_seen is not None and held_marker_seen not in waiting_for:
+        # Skipped already, with what the record holds, but not removed yet.
+        waiting_for = []
+        held_marker_consumed = True
+      elif skip_record is None and held_marker_seen is None:
+        st.pop("held_marker_tag", None)
+      # The turn before ran steps under limits of its own (see
+      # state.limit_turn). They hold until the next turn starts, unless the
+      # conversation is under as strict ones itself.
+      limited = st.get("limited_turn")
+      limited = limited if isinstance(limited, dict) else {}
+      if (
+          turn_request_hash is not None
+          and not limited.get("d")
+          and not cfg.dry_run
+          and cfg.privacy_mode == "metadata_only"
+      ):
+        # No text of that turn goes out under metadata_only either.
+        st.pop("limited_turn", None)
+        limited = {}
+      ends_limited = bool(
+          limited and turn_request_hash is not None and not cfg.dry_run
+      )
+      restricted: bool | None = False
+      if waiting_for or ends_limited:
+        restricted = None
+        if turn_request_hash is not None:
+          known: dict[str, Any] = dict.fromkeys(limited.get("t") or ())
+          known_sizes: dict[str, int] = dict(limited.get("z") or {})
+          for seen_hashes, _seen_lost, _seen_tag, seen_sizes in waiting_for:
+            known.update(dict.fromkeys(seen_hashes))
+            known_sizes.update(seen_sizes)
+          lost = any(seen[1] for seen in waiting_for) or (
+              ends_limited and st.get("held_transcript_hashes_overflowed") is True
           )
-        prior = st.get("prior_transcript_offsets")
-        if isinstance(prior, dict):
-          for listed in (*held_hashes, cur_hash):
-            prior.pop(listed, None)
-        # A transcript that was empty at the turn start held none of the turn.
-        carried = [
-            h
-            for h in held_hashes
-            if h != cur_hash or int(st.get("transcript_offset") or 0) > 0
-        ]
-        if held_tag:
-          st["held_marker_tag"] = held_tag
-        else:
-          st.pop("held_marker_tag", None)
-      held_marker_consumed = True
-      if _skip_held_transcripts(st, carried, held_lost, state_mod=state_mod):
-        cfg = dataclasses.replace(
-            cfg, dry_run=True, privacy_mode="metadata_only"
-        )
-        state_mod._drop_text_for_privacy_mode(
-            st, "metadata_only", env=env_map
-        )
+          restricted = _skip_held_turn(
+              st,
+              transcript_path,
+              list(known),
+              lost,
+              known_sizes,
+              turn_request_hash,
+              # One that lost track of a transcript drops what a digest is
+              # kept for.
+              skip_digest=(
+                  cfg.privacy_mode == "metadata_only"
+                  or st.get("privacy_mode") == "metadata_only"
+                  or lost
+              ),
+              state_mod=state_mod,
+              transcript_mod=transcript_mod,
+          )
+      if waiting_for and restricted is None:
+        if transcript_path and held_marker_seen in waiting_for:
+          _mark_held()
+        elif transcript_path and skip_record is not None:
+          # Its turn is over elsewhere, so this holds back no more than the
+          # states that did not skip it.
+          state_mod.add_to_skip_record(
+              skip_record_dir,
+              conversation_id,
+              (
+                  [state_mod.path_hash(transcript_path)],
+                  False,
+                  "",
+                  {},
+              ),
+              skip_record,
+              env=env_map,
+              lock_timeout_s=lock_timeout_s,
+          )
+        return response, []
+      if waiting_for:
+        # The skip record takes the tag this state keeps.
+        held_tag = waiting_for[-1][2] or state_mod.new_held_marker_tag()
+        st["held_marker_tag"] = held_tag
+        held_marker_consumed = held_marker_seen is not None
+      if restricted is not None and (waiting_for or ends_limited):
+        st.pop("limited_turn", None)
+        limited = {}
+        if restricted:
+          cfg = dataclasses.replace(
+              cfg, dry_run=True, privacy_mode="metadata_only"
+          )
+          state_mod._drop_text_for_privacy_mode(
+              st, "metadata_only", env=env_map
+          )
+      if limited:
+        if transcript_path:
+          state_mod.limit_turn(
+              st,
+              state_mod.path_hash(transcript_path),
+              # The request of the next turn may be written by then.
+              0
+              if event_name == "SessionStart"
+              else state_mod.transcript_size(transcript_path),
+          )
+        if limited.get("d"):
+          cfg = dataclasses.replace(cfg, dry_run=True)
+        elif not cfg.dry_run and cfg.privacy_mode != "metadata_only":
+          # Only this turn goes out without its text, so the conversation
+          # keeps its own mode (see below).
+          conversation_privacy_mode = cfg.privacy_mode
+          cfg = dataclasses.replace(cfg, privacy_mode="metadata_only")
+          state_mod._drop_reply_text(st)
     emitted_steps: set[int] = {
         int(x) for x in st.get("emitted_steps", []) if isinstance(x, int)
     }
@@ -11516,6 +11913,10 @@ def handle_hook(
     st["stop_retry_replies"] = stop_retry_replies
     st["stop_retry_destinations"] = stop_retry_destinations
 
+    if conversation_privacy_mode:
+      # The rows hold no text by now; what is saved and where they go follow
+      # the conversation.
+      cfg = dataclasses.replace(cfg, privacy_mode=conversation_privacy_mode)
     if not disabled_by_owner:
       needs_enqueue = bool(rows) and (
           bool(cfg.dry_run) or bool(cfg.gcp_project and cfg.dataset)
@@ -11551,14 +11952,9 @@ def handle_hook(
       raise
     # With rows to send, the state may still be rolled back (see below), and
     # the skip must then hold for the next event.
+    skipped_tag = str(st.get("held_marker_tag") or "")
     if held_marker_consumed and not needs_enqueue:
-      state_mod.unlink_held_marker(
-          held_marker_dir,
-          conversation_id,
-          env=env_map,
-          seen=held_seen,
-          lock_timeout_s=lock_timeout_s,
-      )
+      _remove_skipped_marker(skipped_tag)
 
   if disabled_by_owner:
     return response, []
@@ -11685,13 +12081,7 @@ def handle_hook(
             cfg.state_dir, conversation_id, env=env_map
         )
         if held_marker_consumed:
-          state_mod.unlink_held_marker(
-              held_marker_dir,
-              conversation_id,
-              env=env_map,
-              seen=held_seen,
-              lock_timeout_s=lock_timeout_s,
-          )
+          _remove_skipped_marker(skipped_tag)
       else:
         rolled_back = False
         if committed_bytes is not None:
