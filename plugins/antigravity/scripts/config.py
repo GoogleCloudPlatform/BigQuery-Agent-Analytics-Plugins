@@ -1110,6 +1110,28 @@ def load_global_config(
   return data if data is not None else {}
 
 
+def project_state_dirs(
+    config_path: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+  """The state directories the project rules of the global config name."""
+  env_map = _get_env_map(env)
+  projects = load_global_config(config_path, env_map).get("projects")
+  rules = projects.values() if isinstance(projects, Mapping) else ()
+  raw_dirs = [
+      rule["state_dir"].strip()
+      for rule in rules
+      if isinstance(rule, Mapping) and isinstance(rule.get("state_dir"), str)
+  ]
+  return list(
+      dict.fromkeys(
+          _stored_path_text(raw, _expand_path(raw, env_map))
+          for raw in raw_dirs
+          if raw
+      )
+  )
+
+
 def _encode_config_file(data: Mapping[str, Any], path: Path) -> bytes:
   """Serializes a config file, refusing output that readers would not load.
 

@@ -20,6 +20,7 @@ import contextlib
 from datetime import datetime, timedelta, timezone
 import errno
 import io
+import itertools
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -31,6 +32,7 @@ import sys
 import tempfile
 import threading
 import time
+from typing import Iterator
 import unittest
 from unittest import mock
 
@@ -25973,14 +25975,15 @@ class TestParityAndTranscript(unittest.TestCase):
         # The turn that skipped it goes on, and the next in the other sends.
         turn.write_step(turn.transcript, "PLANNER_RESPONSE", "a public reply")
         turn.stop(first)
-        self.assertIn("a public reply", self._live(turn.take_calls()))
+        first_reply = turn.take_calls()
+        self.assertIn("a public reply", self._live(first_reply))
         turn.transcript = held_in
         turn.start(second)
         turn.write_step(held_in, "PLANNER_RESPONSE", "another public reply")
         turn.stop(second)
         later = turn.take_calls()
         self.assertIn("another public reply", self._live(later))
-        self.assertNotIn(_CHILD_SECRET, json.dumps([sent, later]))
+        self.assertNotIn(_CHILD_SECRET, json.dumps([sent, first_reply, later]))
 
   def test_a_blocked_turn_is_not_read_through_another_state_directory(self) -> None:
     """The limits a state keeps of a blocked turn hold in every state directory.
@@ -26289,11 +26292,24 @@ class TestParityAndTranscript(unittest.TestCase):
     """An event that names no workspace leaves a turn its owner still traces.
 
     Only a project rule turns tracing on, so the event itself is off. The
-    turn is held only when that rule, or the owner's own config, no longer
-    traces it either.
+    turn is held when that rule, or the config of the owner or of a child it
+    ran in, no longer traces it either, cannot be read, or sets a limit the
+    conversation does not keep yet, though all is as before by the next event.
     """
+    policies = {
+        "traced": "{}",
+        "off": '{"enabled": false}',
+        "refused": '{"enabled":',
+        "dry_run": '{"dry_run": true}',
+        "meta": '{"privacy_mode": "metadata_only"}',
+    }
     for mode in ("full", "metadata_only"):
-      for case in ("traced", "rule_off", "owner_off", "owner_refused"):
+      for case in (
+          "traced",
+          "rule_off",
+          *(f"owner_{name}" for name in policies if name != "traced"),
+          *(f"child_{name}" for name in policies),
+      ):
         with self.subTest(mode=mode, case=case):
           tag = f"rule_only_{mode}_{case}"
           env = self._hook_env(tag)
@@ -26304,30 +26320,311 @@ class TestParityAndTranscript(unittest.TestCase):
           rule = {**_TRACED, "privacy_mode": mode}
           good = json.dumps({"projects": {str(turn.owner): rule}})
           gpath.write_text(good, encoding="utf-8")
-          turn.start(turn.owner)
+          child = turn.child("child", "{}")
+          turn.fire("SessionStart", turn.owner)
+          turn.start(child if case.startswith("child") else turn.owner)
           self.assertTrue(turn.take_calls())
           if case == "rule_off":
             gpath.write_text(
                 json.dumps({"projects": {str(turn.owner): {**rule, "enabled": False}}}),
                 encoding="utf-8",
             )
-          elif case == "owner_off":
-            turn.set_policy(turn.owner, '{"enabled": false}')
-          elif case == "owner_refused":
-            turn.set_policy(turn.owner, '{"enabled":')
+          elif case != "traced":
+            where, policy = case.split("_", 1)
+            turn.set_policy(child if where == "child" else turn.owner, policies[policy])
           turn.reply(None)
           self.assertEqual(turn.take_calls(), [])
           gpath.write_text(good, encoding="utf-8")
           turn.set_policy(turn.owner, "{}")
+          turn.set_policy(child, "{}")
           turn.stop(turn.owner)
           sent = turn.take_calls()
-          if case == "traced":
+          # Its state keeps metadata_only already.
+          kept = mode == "metadata_only" and case.endswith("_meta")
+          if kept or case.endswith("traced"):
             self.assertTrue(sent)
             rows = [row for call in sent for row in call[3]]
             self.assertIn("LLM_RESPONSE", {row["event_type"] for row in rows})
             self.assertEqual(_CHILD_SECRET in json.dumps(rows), mode == "full")
           else:
             self.assertEqual(sent, [])
+          later = turn.owner_turn("later reply")
+          self._assert_turn_sent(later, (False, mode))
+          self.assertEqual("later reply" in self._live(later), mode == "full")
+          self.assertNotIn(_CHILD_SECRET, json.dumps(later))
+
+  def test_an_event_with_no_workspace_is_checked_where_the_state_is(self) -> None:
+    """A project rule may name the directory the state of its workspace is in.
+
+    An event that names no workspace knows of none, so it looks for the state
+    in each a rule names. With state in two, neither knows every workspace of
+    the turn, so it is held.
+    """
+    for case in ("traced", "child_off", "owner_off", "two_states"):
+      with self.subTest(case=case):
+        tag = f"rule_dir_{case}"
+        env = self._hook_env(tag)
+        env.pop("BQAA_TRACE_ENABLED")
+        gpath = config.default_global_config_path(env)
+        gpath.parent.mkdir(parents=True)
+        turn = _ChildTurn(self.root, env, tag)
+        beside = self.root / tag / "beside"
+        beside.mkdir()
+        custom = str(self.root / tag / "custom")
+        rules = {
+            str(turn.owner): {**_TRACED, "state_dir": custom},
+            str(beside): _TRACED,
+        }
+        gpath.write_text(json.dumps({"projects": rules}), encoding="utf-8")
+        child = turn.child("child", "{}")
+        if case == "two_states":
+          turn.fire("SessionStart", beside)
+        turn.fire("SessionStart", turn.owner)
+        turn.start(child)
+        self.assertTrue(turn.take_calls())
+        if case.endswith("off"):
+          turn.set_policy(child if case == "child_off" else turn.owner, '{"enabled": false}')
+        turn.reply(None)
+        turn.set_policy(child, "{}")
+        turn.set_policy(turn.owner, "{}")
+        turn.stop(turn.owner)
+        sent = turn.take_calls()
+        if case == "traced":
+          self.assertIn(_CHILD_SECRET, self._live(sent))
+        else:
+          self.assertEqual(sent, [])
+        self.assertIn("later reply", self._live(turn.owner_turn("later reply")))
+
+  def test_a_dry_run_an_event_with_no_workspace_ran_under_is_kept(self) -> None:
+    """Steps such an event leaves in a dry-run conversation stay dry-run.
+
+    An idle SessionStart ends the dry-run once no config sets it, but not for
+    steps not read yet.
+    """
+    env = self._hook_env("bare_in_dry_run")
+    env.pop("BQAA_TRACE_ENABLED")
+    gpath = config.default_global_config_path(env)
+    gpath.parent.mkdir(parents=True)
+    turn = _ChildTurn(self.root, env, "bare_in_dry_run")
+    gpath.write_text(json.dumps({"projects": {str(turn.owner): _TRACED}}), encoding="utf-8")
+    turn.set_policy(turn.owner, '{"dry_run": true}')
+    self.assertNotIn("first reply", self._live(turn.owner_turn("first reply")))
+    turn.start(None)
+    turn.reply(None)
+    turn.stop(None)
+    self.assertEqual(turn.take_calls(), [])
+    turn.set_policy(turn.owner, "{}")
+    turn.fire("SessionStart", turn.owner)
+    turn.stop(turn.owner)
+    self._assert_turn_sent(turn.take_calls(), (True, "full"))
+    turn.fire("SessionStart", turn.owner)
+    later = turn.owner_turn("later reply")
+    self.assertIn("later reply", self._live(later))
+    self.assertNotIn(_CHILD_SECRET, json.dumps(later))
+
+  def test_a_turn_whose_limits_cannot_be_saved_is_held(self) -> None:
+    """An event a policy leaves off holds its turn when the state is locked.
+
+    What limits its steps ran under could not be checked, or not be saved.
+    """
+    for case in ("no_workspace", "child_off"):
+      with self.subTest(case=case):
+        tag = f"state_locked_{case}"
+        env = self._hook_env(tag)
+        env.pop("BQAA_TRACE_ENABLED")
+        gpath = config.default_global_config_path(env)
+        gpath.parent.mkdir(parents=True)
+        turn = _ChildTurn(self.root, env, tag)
+        rule = json.dumps({"projects": {str(turn.owner): _TRACED}})
+        gpath.write_text(rule, encoding="utf-8")
+        child = turn.child("child", "{}")
+        turn.fire("SessionStart", turn.owner)
+        turn.start(turn.owner)
+        self.assertTrue(turn.take_calls())
+        turn.set_policy(child, '{"enabled": false}')
+        with mock.patch.object(
+            state, "locked_conversation_state", side_effect=TimeoutError("busy")
+        ):
+          with self.assertRaises(TimeoutError):
+            turn.reply(None if case == "no_workspace" else child)
+        turn.set_policy(child, "{}")
+        turn.stop(turn.owner)
+        self.assertEqual(turn.take_calls(), [])
+        self.assertIn("later reply", self._live(turn.owner_turn("later reply")))
+
+  def test_a_turn_where_nothing_turns_tracing_on_is_held(self) -> None:
+    """No workspace the global config traces sends a turn run in one it does not.
+
+    Nothing opts out there: no project rule is for that workspace and it has
+    no config of its own, the defaults are off, or the event names none.
+    """
+    for case in ("other_workspace", "defaults_off", "no_workspace"):
+      with self.subTest(case=case):
+        tag = f"not_traced_{case}"
+        env = self._hook_env(tag)
+        env.pop("BQAA_TRACE_ENABLED")
+        gpath = config.default_global_config_path(env)
+        gpath.parent.mkdir(parents=True)
+        turn = _ChildTurn(self.root, env, tag)
+        doc: dict[str, object] = {"projects": {str(turn.owner): _TRACED}}
+        if case == "defaults_off":
+          doc["defaults"] = {**_TRACED, "enabled": False}
+        gpath.write_text(json.dumps(doc), encoding="utf-8")
+        beside = self.root / tag / "beside"
+        beside.mkdir()
+        where = None if case == "no_workspace" else beside
+        turn.start(where)
+        turn.reply(where)
+        turn.stop(where)
+        marker = Path(env["BQAA_STATE_DIR"]) / f"held-{state._conv_digest(turn.conv_id)}.json"
+        self.assertTrue(marker.exists())
+        turn.fire("SessionStart", turn.owner)
+        turn.stop(turn.owner)
+        self.assertEqual(turn.take_calls(), [])
+        later = turn.owner_turn("later reply")
+        self._assert_turn_sent(later, (False, "full"))
+        self.assertIn("later reply", self._live(later))
+        self.assertNotIn(_CHILD_SECRET, json.dumps(later))
+        self.assertFalse(marker.exists())
+
+  def test_a_held_turn_is_not_read_for_the_request_another_waits_for(self) -> None:
+    """What a turn may read from the start is no longer read once it is held.
+
+    A turn that starts while its transcript is empty is read from the start of
+    it. When a policy then holds or limits that turn, the next one may start in
+    another transcript, and still nothing reads the first from its start.
+    """
+    other_text = "another request"
+    for case in ("global", "off", "refused", "limited", "no_text", "unnamed"):
+      for listed in (False, True):
+        with self.subTest(case=case, listed=listed):
+          tag = f"waits_{case}_{listed}"
+          env = self._hook_env(tag)
+          gpath = config.default_global_config_path(env)
+          gpath.parent.mkdir(parents=True)
+          good = json.dumps({"defaults": _TRACED})
+          gpath.write_text('{"projects": {', encoding="utf-8")
+          turn = _ChildTurn(self.root, env, tag)
+          child = turn.child("child", "{}")
+          held_in = turn.transcript
+          second = held_in.with_name("next.jsonl")
+          second.write_text("", encoding="utf-8")
+          # The transcript is listed as a held turn's, but holds nothing yet.
+          turn.fire("PreInvocation", turn.owner, invocationNum=0, lastUserInput="first")
+          turn.fire("PostInvocation", turn.owner, invocationNum=0)
+          if listed:
+            turn.stop(turn.owner)
+            gpath.write_text(good, encoding="utf-8")
+            turn.transcript = second
+            self.assertIn("between", self._live(turn.owner_turn("a turn between")))
+            turn.transcript = held_in
+          gpath.write_text(good, encoding="utf-8")
+          turn.fire(
+              "PreInvocation", turn.owner, invocationNum=0, lastUserInput=other_text
+          )
+          self.assertIn(other_text, self._live(turn.take_calls()))
+          turn.write_step(held_in, "USER_INPUT", other_text)
+          if case == "global":
+            gpath.write_text('{"projects": {', encoding="utf-8")
+          elif case in ("limited", "no_text"):
+            if case == "limited":
+              turn.set_policy(child, '{"dry_run": true}')
+            turn.set_policy(turn.owner, '{"enabled":')
+          else:
+            turn.set_policy(
+                turn.owner, '{"enabled":' if case == "refused" else '{"enabled": false}'
+            )
+          names = {"transcriptPath": ""} if case == "unnamed" else {}
+          in_child = case in ("limited", "no_text")
+          turn.reply(child if in_child else turn.owner, **names)
+          turn.stop(turn.owner, **names)
+          self.assertEqual(turn.take_calls(), [])
+          gpath.write_text(good, encoding="utf-8")
+          turn.set_policy(turn.owner, "{}")
+          turn.set_policy(child, "{}")
+          if case == "limited":
+            # An idle SessionStart ends the dry-run once the turn is read.
+            turn.stop(turn.owner, transcriptPath=str(second))
+            turn.fire("SessionStart", turn.owner, transcriptPath=str(second))
+          turn.transcript = second
+          sent = turn.owner_turn("a public reply")
+          if case != "limited":
+            self.assertIn("a public reply", self._live(sent))
+          turn.stop(turn.owner, transcriptPath=str(held_in))
+          turn.fire("SessionStart", turn.owner, transcriptPath=str(held_in))
+          turn.stop(turn.owner, transcriptPath=str(held_in))
+          sent += turn.take_calls()
+          self.assertNotIn(_CHILD_SECRET, self._live(sent))
+          # A turn that starts there again is sent.
+          turn.transcript = held_in
+          turn.fire("SessionStart", turn.owner)
+          later = turn.owner_turn("later reply")
+          self.assertIn("later reply", self._live(later))
+          self.assertNotIn(_CHILD_SECRET, self._live(later))
+
+  def test_a_turn_asked_the_same_as_a_held_one_not_written_yet_waits(self) -> None:
+    """The request of a turn tells its steps from a held one's only if it is new.
+
+    When the held turn has written nothing by the time the next one starts, it
+    may still write its request, which would read as that of the next.
+    """
+    request = "continue"
+    for case in (
+        "held",
+        "held_midway",
+        "after_a_turn",
+        "gap",
+        "limited",
+        "no_text",
+        "unknown",
+    ):
+      for missing in (False, True):
+        with self.subTest(case=case, missing=missing):
+          tag = f"asked_same_{case}_{missing}"
+          env = self._hook_env(tag)
+          gpath = config.default_global_config_path(env)
+          gpath.parent.mkdir(parents=True)
+          good = json.dumps({"defaults": _TRACED})
+          gpath.write_text(good, encoding="utf-8")
+          turn = _ChildTurn(self.root, env, tag)
+          child = turn.child("child", '{"dry_run": true}' if case == "limited" else "{}")
+          held_in = turn.transcript
+          if case == "after_a_turn":
+            self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+          elif missing:
+            held_in.unlink()
+          asked = {} if case == "unknown" else {"lastUserInput": request}
+          where = turn.owner
+          if case in ("limited", "no_text"):
+            where = child
+            turn.fire("SessionStart", turn.owner)
+            turn.set_policy(turn.owner, '{"enabled":')
+          elif case != "held_midway":
+            gpath.write_text('{"projects": {', encoding="utf-8")
+          turn.fire("PreInvocation", where, invocationNum=0, **asked)
+          gpath.write_text('{"projects": {', encoding="utf-8")
+          turn.fire("PostInvocation", where, invocationNum=0)
+          turn.stop(where)
+          gpath.write_text(good, encoding="utf-8")
+          turn.set_policy(turn.owner, "{}")
+          turn.set_policy(child, "{}")
+          turn.take_calls()
+          if case == "gap":
+            turn.transcript = held_in.with_name("next.jsonl")
+            self.assertIn("between", self._live(turn.owner_turn("a turn between")))
+            turn.transcript = held_in
+            held_in.touch()
+          turn.fire("PreInvocation", turn.owner, invocationNum=0, lastUserInput=request)
+          turn.write_step(held_in, "USER_INPUT", request)
+          turn.write_step(held_in, "PLANNER_RESPONSE", f"{_CHILD_SECRET} body")
+          turn.write_step(held_in, "USER_INPUT", request)
+          turn.write_step(held_in, "PLANNER_RESPONSE", "a public reply")
+          turn.stop(turn.owner)
+          turn.fire("SessionStart", turn.owner)
+          self.assertNotIn(_CHILD_SECRET, self._live(turn.take_calls()))
+          later = turn.owner_turn("later reply")
+          self.assertIn("later reply", self._live(later))
+          self.assertNotIn(_CHILD_SECRET, self._live(later))
 
   def test_a_line_a_held_turn_had_begun_is_no_later_request(self) -> None:
     """A line a held turn left unended is dropped, whatever it says once ended.
@@ -26391,6 +26688,141 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertIn("later reply", self._live(later))
     self.assertNotIn(_CHILD_SECRET, json.dumps(later))
 
+  def test_a_late_event_of_a_held_turn_leaves_the_next_turn_alone(self) -> None:
+    """An event that still names the transcript of a held turn reads nothing.
+
+    The next turn starts in another transcript. The held one may write even
+    its request only then, which is no request of a later turn, and its events
+    do not end the turn in progress. A turn that starts there later is sent.
+    """
+    for event in ("Stop", "SessionStart"):
+      for written in (False, True):
+        for traced in (False, True):
+          with self.subTest(event=event, written=written, traced=traced):
+            tag = f"late_event_{event}_{written}_{traced}"
+            env = self._hook_env(tag)
+            gpath = config.default_global_config_path(env)
+            gpath.parent.mkdir(parents=True)
+            good = json.dumps({"defaults": _TRACED})
+            gpath.write_text(good, encoding="utf-8")
+            turn = _ChildTurn(self.root, env, tag)
+            held_in = turn.transcript
+            number = itertools.count(1)
+
+            def fire(name: str, path: Path) -> None:
+              fields = {"executionNum": next(number), "fullyIdle": True}
+              turn.fire(
+                  name,
+                  turn.owner,
+                  transcriptPath=str(path),
+                  **(fields if name == "Stop" else {}),
+              )
+
+            if traced:
+              self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+            else:
+              turn.write_step(held_in, "SYSTEM_MESSAGE", "session")
+            gpath.write_text('{"projects": {', encoding="utf-8")
+            if written:
+              turn.write_step(held_in, "USER_INPUT", "held")
+            turn.fire("PreInvocation", turn.owner, invocationNum=0, lastUserInput="held")
+            turn.fire("PostInvocation", turn.owner, invocationNum=0)
+            fire("Stop", held_in)
+            gpath.write_text(good, encoding="utf-8")
+            turn.transcript = held_in.with_name("next.jsonl")
+            turn.write_step(turn.transcript, "USER_INPUT", "next")
+            turn.fire("PreInvocation", turn.owner, invocationNum=0, lastUserInput="next")
+            fire(event, held_in)
+            if not written:
+              turn.write_step(held_in, "USER_INPUT", "held")
+            turn.write_step(held_in, "PLANNER_RESPONSE", _CHILD_SECRET)
+            fire(event, held_in)
+            turn.write_step(turn.transcript, "PLANNER_RESPONSE", "a public reply")
+            fire("Stop", turn.transcript)
+            fire(event, held_in)
+            sent = turn.take_calls()
+            self.assertIn("a public reply", self._live(sent))
+            turn.transcript = held_in
+            later = turn.owner_turn("later reply")
+            self.assertIn("later reply", self._live(later))
+            self.assertNotIn(_CHILD_SECRET, json.dumps([sent, later]))
+
+  def test_what_was_read_before_a_transcript_is_replaced_is_sent(self) -> None:
+    """Steps read before another file takes a skipped transcript's place count.
+
+    A Stop reads the transcript until nothing is left. One replaced at a later
+    read, or at each, is skipped again, but not what was read of the file
+    before, except a step the held turn wrote late. The reads are bounded, as
+    are those of a turn start.
+    """
+    for case in ("once", "each_time", "held_step_first", "at_a_start"):
+      with self.subTest(case=case):
+        turn, gpath, _marker, good = self._held_first_turn(f"replaced_later_{case}")
+        turn.reply(turn.owner)
+        turn.stop(turn.owner)
+        gpath.write_text(good, encoding="utf-8")
+        request = "a new request"
+        turn.fire("PreInvocation", turn.owner, invocationNum=0, lastUserInput=request)
+        self.assertIn(request, self._live(turn.take_calls()))
+        if case == "held_step_first":
+          turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} late")
+        turn.write_step(turn.transcript, "USER_INPUT", request)
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", "a public reply")
+        read = transcript.iter_transcript_steps
+        reads: list[int] = []
+
+        def replace_later(path: object, *args: object, **kwargs: object) -> object:
+          reads.append(int(kwargs["offset"]))
+          at_each = case in ("each_time", "at_a_start")
+          if len(reads) == 2 or (at_each and len(reads) > 2):
+            swap = turn.transcript.with_name(f"swap{len(reads)}")
+            swap.write_bytes(turn.transcript.read_bytes())
+            os.replace(swap, turn.transcript)
+          return read(path, *args, **kwargs)
+
+        with mock.patch.object(transcript, "iter_transcript_steps", replace_later):
+          if case == "at_a_start":
+            turn.stop(turn.owner)
+            sent = turn.take_calls()
+            del reads[1:]
+            turn.fire(
+                "PreInvocation", turn.owner, invocationNum=0, lastUserInput="one more"
+            )
+          else:
+            turn.stop(turn.owner)
+            sent = turn.take_calls()
+        self.assertGreater(len(reads), 1)
+        self.assertLess(len(reads), 10)
+        sent += turn.take_calls()
+        self.assertIn("a public reply", self._live(sent))
+        self.assertNotIn(_CHILD_SECRET, json.dumps(sent))
+        turn.stop(turn.owner)
+        later = turn.take_calls() + turn.owner_turn("later reply")
+        self.assertIn("later reply", self._live(later))
+        self.assertNotIn(_CHILD_SECRET, json.dumps(later))
+
+  def test_what_is_known_of_a_skipped_transcript_goes_with_it(self) -> None:
+    """A transcript no longer listed to be skipped leaves nothing in the state."""
+    keep = state._MAX_HELD_TRANSCRIPTS
+    hashes = [state.path_hash(f"t{i}") for i in range(keep + 2)]
+    asked = state.path_hash("a request")
+    doc: dict[str, object] = {}
+    for name in hashes[:-1]:
+      hook_entrypoint._skip_held_transcripts(
+          doc, (name,), False, state_mod=state, sizes={name: 7}
+      )
+    hook_entrypoint._skip_held_transcripts(doc, hashes[-1:], False, state_mod=state)
+    self.assertEqual(doc["skip_transcript_hashes"], hashes[2:])
+    self.assertEqual(doc["skip_transcript_sizes"], dict.fromkeys(hashes[2:-1], 7))
+    doc = {}
+    hook_entrypoint._skip_held_transcripts(
+        doc, hashes[:2], False, state_mod=state, requests=dict.fromkeys(hashes[:2], asked)
+    )
+    hook_entrypoint._skip_held_transcripts(
+        doc, hashes[2 : keep + 1], False, state_mod=state
+    )
+    self.assertEqual(doc["skip_transcript_requests"], {hashes[1]: asked})
+
   def test_the_limits_of_a_turn_round_trip_cleaned(self) -> None:
     """What a state keeps of a blocked or held turn round-trips only cleaned.
 
@@ -26418,6 +26850,12 @@ class TestParityAndTranscript(unittest.TestCase):
             "limited_turn",
             {"t": [h0, h1], "w": True, "d": 1, "z": {h0: 5, h1: 0, "x": 3}, "q": 1},
             {"t": [h0, h1], "w": True, "z": {h0: 5}},
+            False,
+        ),
+        (
+            "limited_turn",
+            {"t": [h0, h1], "w": True, "r": {h0: h1, h1: "nope", "x": h0}},
+            {"t": [h0, h1], "w": True, "r": {h0: h1, h1: ""}},
             False,
         ),
         ("limited_turn", {"t": ["nope"], "w": True}, {"t": [], "w": True}, True),
@@ -26452,6 +26890,9 @@ class TestParityAndTranscript(unittest.TestCase):
     sizes = {"skip_transcript_hashes": [h0], "skip_transcript_sizes": {h0: 9, h1: 4}}
     built = state._build_replay_checkpoint({**raw, **sizes}, env=env)
     self.assertEqual(built.get("skip_transcript_sizes"), {h0: 9})
+    asked = {"skip_transcript_hashes": [h0], "skip_transcript_requests": {h0: h1, h1: h0}}
+    built = state._build_replay_checkpoint({**raw, **asked}, env=env)
+    self.assertEqual(built.get("skip_transcript_requests"), {h0: h1})
 
   def test_the_turn_limits_a_state_notes_are_kept_together(self) -> None:
     """Each event of a turn adds to its limits, and no transcript is forgotten."""
@@ -26513,6 +26954,77 @@ class TestParityAndTranscript(unittest.TestCase):
     saved.unlink()
     self.assertEqual(state.cleanup_held_markers(st_dir), 1)
     self.assertFalse(path.exists())
+
+  def test_a_skip_record_written_without_its_lock_takes_a_new_tag(self) -> None:
+    """A record whose lock is not free may be written meanwhile.
+
+    The tag read before is not put back then: a state that keeps it would
+    count as having skipped what the record holds now.
+    """
+    st_dir = self.root / "skip_record_unlocked"
+    conv = "conv-skip-record-unlocked"
+    h0, h1 = (state.path_hash(name) for name in ("a", "b"))
+    tag = state.new_held_marker_tag()
+    self.assertTrue(state.add_to_skip_record(st_dir, conv, ([h0], False, tag, {}), None))
+    seen = state.read_skip_record(st_dir, conv)
+
+    @contextlib.contextmanager
+    def not_free(_directory: Path, _timeout_s: float) -> Iterator[bool]:
+      yield False
+
+    with mock.patch.object(state, "_held_marker_lock", not_free):
+      self.assertTrue(state.add_to_skip_record(st_dir, conv, ([h1], False, "", {}), seen))
+    now = state.read_skip_record(st_dir, conv)
+    self.assertEqual(now[0], [h0, h1])
+    self.assertNotIn(now[2], ("", tag))
+
+  def test_a_request_not_written_yet_is_kept_with_the_marker(self) -> None:
+    """The marker, and the record of it, keep the request a held turn has to write.
+
+    Only a turn start tells it. A second one, or a turn in an empty transcript
+    whose start was not seen, leaves it unknown, and an event that runs no
+    step says nothing. Once the transcript has grown it is written.
+    """
+    st_dir = self.root / "asked"
+    conv = "conv-asked"
+    txs = [str(self.root / f"asked{i}.jsonl") for i in range(5)]
+    Path(txs[4]).write_text("{}\n", encoding="utf-8")
+    Path(txs[2]).write_text("{}\n", encoding="utf-8")
+    h0, h1, h2, h3, h4 = (state.path_hash(tx) for tx in txs)
+    ask, other = state.path_hash("a request"), state.path_hash("another")
+
+    def mark(tx: str, request: str | None, ran_steps: bool = True) -> None:
+      self.assertTrue(
+          state.mark_transcript_held(
+              st_dir, conv, tx, request_hash=request, ran_steps=ran_steps
+          )
+      )
+
+    self.assertEqual(state.read_held_requests(st_dir, conv), {})
+    self.assertFalse(st_dir.exists())
+    mark(txs[0], ask)
+    mark(txs[0], None)
+    mark(txs[1], None)
+    mark(txs[2], None)
+    mark(txs[3], None, False)
+    self.assertEqual(state.read_held_requests(st_dir, conv), {h0: ask, h1: ""})
+    mark(txs[3], ask)
+    mark(txs[3], other)
+    mark(txs[4], ask)
+    mark(txs[4], None)
+    want = {h0: ask, h1: "", h3: "", h4: ask}
+    self.assertEqual(state.read_held_requests(st_dir, conv), want)
+    with open(txs[4], "a", encoding="utf-8") as fh:
+      fh.write("{}\n")
+    mark(txs[4], None, False)
+    del want[h4]
+    self.assertEqual(state.read_held_requests(st_dir, conv), want)
+    marker = state.read_held_marker_with_tag(st_dir, conv)
+    self.assertEqual(marker[0], [h0, h1, h2, h3, h4])
+    self.assertTrue(state.add_to_skip_record(st_dir, conv, marker, None))
+    state.unlink_held_marker(st_dir, conv, seen=marker)
+    self.assertIsNone(state.read_held_marker(st_dir, conv))
+    self.assertEqual(state.read_held_requests(st_dir, conv), want)
 
   def test_a_dry_run_the_sweep_sets_holds_until_the_steps_are_read(self) -> None:
     """A dry-run the sweep sets for a child holds until the steps left are read.

@@ -431,25 +431,32 @@ tighten-only**:
   events read was in `dry_run`, even if the opt-out or `dry_run` is lifted
   before that event, and also when the parent workspace opted out as well.
 - **Held turns**: An event sends nothing when a config it needs cannot be read,
-  or its workspace cannot be found, and when its workspace opts out. In a
-  conversation with no saved state, one that names a transcript then leaves a
-  marker, whether or not anything turns tracing on by then, as a later event may
-  name another workspace, or the opt-out may be lifted. So does an event of a
-  traced conversation that saves none of the limits above (one that names no
-  workspace while the user-global config cannot be read, or that opts out
-  anywhere but in a child workspace), except a `SessionStart` or `Stop`, which
-  only adds to a marker that is there. An event that names no workspace leaves
-  none when only the defaults leave it off and a project rule still traces the
-  conversation's own workspace: the next event there sends its steps. The marker
-  lists the transcripts such
-  events named (up to 16) and how large each was, with a new random tag each
-  time it is written. It is kept in the state directory the environment gives
-  (`BQAA_STATE_DIR`, or the default one), whatever `state_dir` a config names,
-  so it is found once that config reads again and from any workspace; only when
-  that directory cannot be used is it kept in the conversation's own. The marker
-  is changed and removed under a lock so that none marked meanwhile is lost; if
-  the lock is not free after a short wait, a removal leaves the marker and a
-  mark writes it anyway.
+  or its workspace cannot be found, and when its workspace opts out or nothing
+  turns tracing on for it. In a conversation with no saved state, one that names
+  a transcript then leaves a marker, whether or not anything turns tracing on by
+  then, as a later event may name another workspace, or the opt-out may be
+  lifted. So does an event of a traced conversation that saves none of the
+  limits above (one that names no workspace while the user-global config cannot
+  be read, or that opts out anywhere but in a child workspace), except a
+  `SessionStart` or `Stop`, which only adds to a marker that is there. An event
+  that names no workspace is off when only a project rule turns tracing on. It
+  leaves no marker as long as the conversation's own workspace and every child
+  it ran in are found, can be read and are still traced, none under a stricter
+  `dry_run` or `metadata_only` than the conversation keeps already: the next
+  event there sends its steps, still dry-run when they ran so. It leaves one
+  otherwise, also when the conversation has state in more than one directory. An
+  event a policy turns off that cannot open the conversation's state, for
+  example as its lock is not free, leaves one as well.
+
+  The marker lists the transcripts such events named (up to 16) and how large
+  each was, with a hash of the request of the held turn until that is written
+  there, and with a new random tag each time it is written. It is kept in the
+  state directory the environment gives (`BQAA_STATE_DIR`, or the default one),
+  whatever `state_dir` a config names, so it is found once that config reads
+  again and from any workspace; only when that directory cannot be used is it
+  kept in the conversation's own. The marker is changed and removed under a lock
+  so that none marked meanwhile is lost; if the lock is not free after a short
+  wait, a removal leaves the marker and a mark writes it anyway.
 
   Once the conversation is traced, nothing goes out until its next turn starts,
   and a transcript an event names until then is listed too. That start skips
@@ -460,21 +467,28 @@ tighten-only**:
   counts as the held turn's, even with the same text, and so does one whose line
   was only begun then. A turn that carries no request takes the next one written
   as its own, and waits for a later turn to start while the transcript ends in
-  an unfinished line. Each transcript listed is from then on read only from
-  where it ends whenever it would be read from its start (for example once its
-  saved position is dropped or no longer matches it, or another file takes its
-  place while it is read), and where the conversation left it before is
-  forgotten. Only one that was empty when a turn started in it is read from its
-  start, until the request of that turn is found. One that is not there yet, or
-  cannot be found by the name an event gives, counts as empty unless a held
-  event found something in it. A transcript that is a link is never read, on
-  Windows either.
+  an unfinished line. Each transcript listed is from then on read only once a
+  turn starts in it, and from where it ends then, whenever it would be read from
+  its start (for example once its saved position is dropped or no longer matches
+  it, or another file takes its place while it is read), and where the
+  conversation left it before is forgotten. Until then an event that names it,
+  as a late one of the held turn, sends nothing it holds and does not end the
+  turn in progress. Only one that was empty when a turn started in it is read
+  from its start, until the request of that turn is found, and no longer once
+  that turn is held or blocked itself and the next one starts elsewhere. One
+  that is not there yet, or cannot be found by the name an event gives, counts
+  as empty unless a held event found something in it. While the held turn has
+  not written its request there, a turn that starts there and whose request may
+  be the same (the same text, or either is not known) is held too, as the steps
+  of the two could not be told apart. When another file takes a listed
+  transcript's place while it is read, what was read before still goes out. A
+  transcript that is a link is never read, on Windows either.
 
   A conversation may have state in more than one directory, when a project rule
   names a `state_dir` for one of its workspaces. Only the state a turn starts in
   skips the held turn, so once the marker is removed a skip record
-  (`skip-<digest>.json`, next to where the marker was) keeps what it listed.
-  A state that has not skipped what the record lists sends nothing until a turn
+  (`skip-<digest>.json`, next to where the marker was) keeps what it listed. A
+  state that has not skipped what the record lists sends nothing until a turn
   starts there, which skips it. An event blocked in a child workspace, or by the
   parent workspace's config, adds its transcript as well, as only the state it
   ran under holds its limits. The record is written under the same lock as the
@@ -492,7 +506,9 @@ tighten-only**:
   as a conversation saved for later is kept, under the same lock, and keeps one
   written meanwhile. The kill switch leaves no file, and neither does a
   conversation with no saved state where tracing was never set up: no config
-  opts out, and the user-global config is missing or empty.
+  opts out, and the user-global config is missing or empty. Once that config
+  holds anything, a turn in a workspace nothing turns tracing on for is held
+  like one that opted out, as a later event may name a workspace that is traced.
 
 ## Privacy, Secret Redaction, and `privacy_mode`
 

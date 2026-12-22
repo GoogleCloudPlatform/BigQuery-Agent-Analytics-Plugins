@@ -768,6 +768,56 @@ def _sanitize_sizes(raw: Any, hashes: Sequence[str]) -> dict[str, int]:
   }
 
 
+def _sanitize_requests(raw: Any, hashes: Sequence[str]) -> dict[str, str]:
+  """The request ``raw`` holds for each of ``hashes`` (see note_held_request)."""
+  if not isinstance(raw, dict):
+    return {}
+  return {
+      h: raw[h] if _is_hex_hash(raw[h]) else "" for h in hashes if h in raw
+  }
+
+
+def note_held_request(
+    requests: dict[str, str],
+    transcript_hash: str,
+    request_hash: str | None,
+    ran_steps: bool,
+    size: int,
+    known_size: int,
+) -> None:
+  """Notes in ``requests`` what a turn that may not be sent has yet to write.
+
+  By transcript, the hash of the request of that turn while the transcript
+  does not hold it, or empty when it is not known or there are several. Until
+  it is written, only another request can tell the next turn from that one.
+  ``request_hash`` is None for an event that starts no turn, or one whose
+  request is written; one that ``ran_steps`` in an empty transcript still
+  tells that a turn has. A ``size`` over ``known_size``, how large the
+  transcript was when last named, tells that the request was written since, as
+  it comes first.
+  """
+  if not transcript_hash:
+    return
+  if size > known_size:
+    requests.pop(transcript_hash, None)
+  known = requests.get(transcript_hash)
+  if request_hash is not None:
+    requests[transcript_hash] = (
+        request_hash if known in (None, request_hash) else ""
+    )
+  elif ran_steps and known is None and size == 0:
+    requests[transcript_hash] = ""
+
+
+def merge_held_requests(*noted: Mapping[str, str]) -> dict[str, str]:
+  """All that ``noted`` say (see note_held_request); empty where they differ."""
+  out: dict[str, str] = {}
+  for requests in noted:
+    for held_hash, request in requests.items():
+      out[held_hash] = request if out.get(held_hash, request) == request else ""
+  return out
+
+
 def _sanitize_limited_turn(raw: Any) -> tuple[dict[str, Any], bool]:
   """The valid ``limited_turn`` (see limit_turn), and whether part is lost."""
   if raw is None:
@@ -782,6 +832,9 @@ def _sanitize_limited_turn(raw: Any) -> tuple[dict[str, Any], bool]:
   sizes = _sanitize_sizes(raw.get("z"), hashes)
   if sizes:
     out["z"] = sizes
+  requests = _sanitize_requests(raw.get("r"), hashes)
+  if requests:
+    out["r"] = requests
   return out, lost
 
 
@@ -792,6 +845,8 @@ def limit_turn(
     *,
     dry_run: bool = False,
     without_text: bool = False,
+    request_hash: str | None = None,
+    ran_steps: bool = False,
 ) -> None:
   """Notes in ``state`` that the turn in progress ran steps under limits.
 
@@ -802,12 +857,14 @@ def limit_turn(
   handle_hook). With ``dry_run`` (``d``) its events are dry-run; else, with
   ``without_text`` (``w``), as for one a policy that could not be read blocked,
   they send no text. Those set before stay. ``t`` lists the transcripts its
-  events named, and ``z`` how large each was then, where that is known.
+  events named, ``z`` how large each was then, where that is known, and ``r``
+  the request the turn has yet to write (see note_held_request).
   """
   raw = state.get("limited_turn")
   limited = dict(raw) if isinstance(raw, dict) else {}
   hashes = [h for h in limited.get("t") or [] if h != transcript_hash]
   sizes = dict(limited.get("z") or {})
+  known_size = sizes.get(transcript_hash, 0)
   # A later event of the turn that is not blocked lists one only with room.
   if _is_hex_hash(transcript_hash) and (
       dry_run or without_text or len(hashes) < _MAX_HELD_TRANSCRIPTS
@@ -826,6 +883,13 @@ def limit_turn(
   sizes = _sanitize_sizes(sizes, hashes)
   if sizes:
     out["z"] = sizes
+  requests = dict(limited.get("r") or {})
+  note_held_request(
+      requests, transcript_hash, request_hash, ran_steps, size, known_size
+  )
+  requests = _sanitize_requests(requests, hashes)
+  if requests:
+    out["r"] = requests
   state["limited_turn"] = out
 
 
@@ -843,11 +907,12 @@ def _put_held_transcripts(
   the tag of the held marker the last turn start skipped such a turn for
   (see read_held_marker_with_tag). ``held_until_request`` lists transcripts
   such a turn may still write steps to, dropped up to the next turn's request
-  (see _sanitize_held_until), and ``skip_transcript_sizes`` how large each of
-  ``skip_transcript_hashes`` was when that turn last named it.
-  ``held_unnamed`` records that none was known when it was skipped, so the
-  next one named is skipped as well. ``limited_turn`` holds the limits of the
-  turn in progress (see limit_turn).
+  (see _sanitize_held_until), ``skip_transcript_sizes`` how large each of
+  ``skip_transcript_hashes`` was when that turn last named it, and
+  ``skip_transcript_requests`` the request it had yet to write (see
+  note_held_request). ``held_unnamed`` records that none was known when it was
+  skipped, so the next one named is skipped as well. ``limited_turn`` holds the
+  limits of the turn in progress (see limit_turn).
   """
   held, held_over = _sanitize_transcript_hashes(
       source.get("held_transcript_hashes")
@@ -872,6 +937,10 @@ def _put_held_transcripts(
       (
           "skip_transcript_sizes",
           _sanitize_sizes(source.get("skip_transcript_sizes"), skip),
+      ),
+      (
+          "skip_transcript_requests",
+          _sanitize_requests(source.get("skip_transcript_requests"), skip),
       ),
       ("held_unnamed", source.get("held_unnamed") is True),
       ("held_until_request", until),
@@ -2971,7 +3040,20 @@ def _held_marker_doc(path: Path | None) -> _HeldMarker | None:
   )
 
 
-def _write_held_marker(path: Path, marker: _HeldMarker) -> None:
+def _held_requests_doc(path: Path | None) -> dict[str, str]:
+  """What a held marker or skip record holds of note_held_request."""
+  try:
+    doc = path and _read_json_nofollow(path, max_bytes=_MAX_HELD_MARKER_BYTES)
+  except (OSError, ValueError):
+    return {}
+  raw = doc.get("r") if doc else None
+  hashes = [h for h in raw if _is_hex_hash(h)] if isinstance(raw, dict) else []
+  return _sanitize_requests(raw, hashes)
+
+
+def _write_held_marker(
+    path: Path, marker: _HeldMarker, requests: Mapping[str, str]
+) -> None:
   """Writes what _held_marker_doc reads back, the last transcripts it lists."""
   hashes, over, tag, sizes = marker
   over = over or len(hashes) > _MAX_HELD_TRANSCRIPTS
@@ -2982,6 +3064,9 @@ def _write_held_marker(path: Path, marker: _HeldMarker) -> None:
   kept_sizes = {h: sizes[h] for h in hashes if h in sizes}
   if kept_sizes:
     doc["z"] = kept_sizes
+  kept_requests = {h: requests[h] for h in hashes if h in requests}
+  if kept_requests:
+    doc["r"] = kept_requests
   doc["n"] = tag
   _write_json_atomic(path, doc)
 
@@ -3010,6 +3095,8 @@ def mark_transcript_held(
     env: Mapping[str, str] | None = None,
     lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
     note_size: bool = True,
+    request_hash: str | None = None,
+    ran_steps: bool = False,
 ) -> bool:
   """Records that a conversation ran steps no policy allowed.
 
@@ -3025,10 +3112,12 @@ def mark_transcript_held(
   _MAX_HELD_TRANSCRIPTS of them; past that it records that one was lost track
   of (see read_held_marker). With ``note_size`` it keeps how large the
   transcript is as well, as a request found before that is one of the held
-  turn. Rewriting it keeps it fresh for the sweep, and gives it a new random
-  tag, so what was read of it before tells whether it was written since (see
-  read_held_marker_with_tag). It is rewritten under a lock that
-  unlink_held_marker takes too, so a transcript marked meanwhile is not lost;
+  turn, and the request that turn has yet to write (see note_held_request for
+  ``request_hash`` and ``ran_steps``). Rewriting it keeps it fresh for the
+  sweep, and gives it a new random tag, so what was read of it before tells
+  whether it was written since (see read_held_marker_with_tag). It is rewritten
+  under a lock that unlink_held_marker takes too, so a transcript marked
+  meanwhile is not lost;
   one that cannot be taken within ``lock_timeout_s`` is not waited for. Best
   effort: nothing is raised. Returns whether it was written.
   """
@@ -3040,14 +3129,20 @@ def mark_transcript_held(
     with _held_marker_lock(directory, lock_timeout_s):
       seen = _held_marker_doc(path)
       hashes, over, _, sizes = seen if seen is not None else ([], False, "", {})
+      requests = _held_requests_doc(path)
       held = path_hash(transcript_path)
       if held:
         if held in hashes:
           hashes.remove(held)
         hashes.append(held)
+        note_held_request(
+            requests, held, request_hash, ran_steps, size, sizes.get(held, 0)
+        )
         if size > 0:
           sizes[held] = size
-      _write_held_marker(path, (hashes, over, new_held_marker_tag(), sizes))
+      _write_held_marker(
+          path, (hashes, over, new_held_marker_tag(), sizes), requests
+      )
       return True
   except (OSError, RuntimeError, ValueError):
     return False
@@ -3107,6 +3202,23 @@ def read_skip_record(
   )
 
 
+def read_held_requests(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+  """What the held marker and skip record there hold of note_held_request."""
+  return merge_held_requests(
+      *(
+          _held_requests_doc(
+              _existing_state_path(state_dir, kind, conversation_id, env=env)
+          )
+          for kind in ("held", "skip")
+      )
+  )
+
+
 def add_to_skip_record(
     state_dir: str | os.PathLike[str],
     conversation_id: str,
@@ -3115,32 +3227,54 @@ def add_to_skip_record(
     *,
     env: Mapping[str, str] | None = None,
     lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+    request_hash: str | None = None,
+    ran_steps: bool = False,
 ) -> bool:
   """Adds what ``marker`` lists to the skip record (see read_skip_record).
 
   ``seen`` is the record as the caller read it. The record takes the tag of
   ``marker``, or a new one when it was written since, as the state that keeps
   that tag did not skip what was added; with no tag it keeps its own, so a
-  state that skipped it before still counts as having done so. Best effort,
-  as mark_transcript_held is; returns whether it was written.
+  state that skipped it before still counts as having done so. It takes a new
+  one then as well when the lock could not be taken: the record may be written
+  meanwhile, and the tag it was read with put back would count what was added
+  as skipped. The requests a held marker there says are not written yet are
+  kept too, and that of the event (see note_held_request for ``request_hash``
+  and ``ran_steps``). Best effort, as mark_transcript_held is; returns whether
+  it was written.
   """
   try:
     directory = ensure_private_dir(state_dir, env=env)
     digest = _conv_digest(conversation_id or "default")
     path = directory / f"skip-{digest}.json"
-    with _held_marker_lock(directory, lock_timeout_s):
+    with _held_marker_lock(directory, lock_timeout_s) as locked:
       cur = _held_marker_doc(path)
       hashes, over, tag, sizes = cur if cur is not None else ([], False, "", {})
       if marker[2]:
         tag = marker[2] if cur == seen else ""
+      elif not locked:
+        tag = ""
       merged = (
           [*(h for h in hashes if h not in marker[0]), *marker[0]],
           bool(over or marker[1]),
           tag or new_held_marker_tag(),
           {**sizes, **marker[3]},
       )
-      if merged != cur:
-        _write_held_marker(path, merged)
+      noted = _held_requests_doc(path)
+      requests = merge_held_requests(
+          noted, _held_requests_doc(directory / f"held-{digest}.json")
+      )
+      for added in marker[0]:
+        note_held_request(
+            requests,
+            added,
+            request_hash,
+            ran_steps,
+            marker[3].get(added, 0),
+            sizes.get(added, 0),
+        )
+      if merged != cur or requests != noted:
+        _write_held_marker(path, merged, requests)
       return True
   except (OSError, RuntimeError, ValueError):
     return False
