@@ -73,8 +73,12 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   transcript step latency or timestamps during static `import`). A repeated
   `PreInvocation` for the same call within 15 s that reports no different
   model or execution counts as a duplicate delivery and keeps the earliest
-  start; any other repeat, such as a retry after a lost `PostInvocation`, is
-  timed from its own start.
+  start. For a turn's first call (`invocationNum` 0), which could also be a
+  new turn's, both must also report the same non-empty execution ID. Any
+  other repeat, such as a retry after a lost `PostInvocation`, is timed from
+  its own start. The row stays without `latency_ms.total_ms` when the time
+  is not known to be the call's: its start was lost, is more than 1 h old or
+  is after its end (the clock was set back), or a tool ran since that start.
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication

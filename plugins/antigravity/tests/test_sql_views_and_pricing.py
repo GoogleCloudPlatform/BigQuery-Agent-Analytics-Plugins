@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import functools
+import itertools
 import json
 import os
 from pathlib import Path
@@ -10452,6 +10453,60 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
           dedup = _eval_views_in_sqlite(rows)["dedup"]
           self.assertEqual([json.loads(str(r["latency_ms"])) for r in dedup], [{"total_ms": 250}])
 
+  def test_timed_copy_keeps_the_hook_link_of_an_untimed_live_copy(self) -> None:
+    """A copy of an event that replaces the live one keeps its hook link, so the hook row stays dropped.
+
+    A session is imported while its live rows are in the table. The live copy
+    of a reply links its hook row but has no latency, and the import's copy,
+    of the same event ID and timestamp, has a latency and no link. In every
+    order one reply is left. A copy with another timestamp is another reply
+    after a transcript rotation: its link is not carried over, and the hook
+    row stays.
+    """
+    cfg_cp = config.ResolvedConfig(
+        enabled=True,
+        agy_project="sql-copy-proj",
+        gcp_project="gcp-sql",
+        dataset="agent_analytics",
+        user_id="dev",
+    )
+    hook_eid = "2" * 32
+
+    def _reply(event_id: str, attrs: dict[str, object], total_ms: int | None, second: int = 0) -> dict[str, object]:
+      return schema.make_row(
+          event_type="LLM_RESPONSE",
+          span_id=event_id[:16],
+          timestamp=f"2026-12-03T10:20:{second:02d}Z",
+          content={"content": "One reply"},
+          attributes={"model": "gemini-2.5-pro", **attrs},
+          latency_ms=None if total_ms is None else {"total_ms": total_ms},
+          status="OK",
+          event_id=event_id,
+          session_id="conv-copy",
+          invocation_id="conv-copy:inv-1",
+          trace_id="0" * 32,
+          parent_span_id="0" * 16,
+          cfg=cfg_cp,
+      )
+
+    step = {"source": "transcript", "step_type": "PLANNER_RESPONSE", "step_index": 1}
+    linked = _reply("f" * 32, {**step, "fallback_event_id": hook_eid}, None)
+    imported = _reply("f" * 32, step, 250)
+    hook = _reply(hook_eid, {"source": "hook"}, 250, second=1)
+    for rows in itertools.permutations((linked, imported, hook)):
+      with self.subTest(order=[r["event_id"][:1] + ("t" if r["latency_ms"] else "u") for r in rows]):
+        self.assertEqual(self._eval_verbatim_query3(list(rows)), [250])
+        dedup = _eval_views_in_sqlite(list(rows))["dedup"]
+        self.assertEqual([(r["event_id"], json.loads(str(r["latency_ms"]))) for r in dedup], [("f" * 32, {"total_ms": 250})])
+
+    later = _reply("f" * 32, {**step, "fallback_event_id": hook_eid}, None, second=9)
+    other_hook = _reply(hook_eid, {"source": "hook"}, 300, second=8)
+    for rows in itertools.permutations((imported, later, other_hook)):
+      with self.subTest(rotated=[r["event_id"][:1] + ("t" if r["latency_ms"] else "u") for r in rows]):
+        self.assertEqual(sorted(self._eval_verbatim_query3(list(rows))), [250, 300])
+        dedup = _eval_views_in_sqlite(list(rows))["dedup"]
+        self.assertEqual({r["event_id"] for r in dedup}, {"f" * 32, hook_eid})
+
   def test_sample_query_3_safe_cast_int64_matches_bigquery(self) -> None:
     """Query 3 and the views share one BigQuery SAFE_CAST(... AS INT64) emulator.
 
@@ -10816,9 +10871,29 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         self.assertEqual(_eval_q3(rows_qd), [])
 
         # 3b. ERROR_MESSAGE explicit-call_index parity (4 indexed scenarios, both modes):
-        #     ERROR_MESSAGE omits call_index_inferred, so both v_antigravity_events_dedup
-        #     and Sample Query 3 require LOWER(call_index_inferred) = 'false' on the
-        #     legacy call-index edge and agree on the kept provisional rows.
+        #     the ERROR_MESSAGE of a call whose hook row gave its error as the reply
+        #     links that row, so no reply is counted for the failed call. Without the
+        #     link, as in rows of older writers, ERROR_MESSAGE omits
+        #     call_index_inferred, so both v_antigravity_events_dedup and Sample Query 3
+        #     require LOWER(call_index_inferred) = 'false' on the legacy call-index edge
+        #     and agree on the kept provisional rows.
+        def _reply_lats(rows: list[dict[str, object]]) -> list[object]:
+          lats = sorted(
+              r["total_latency_ms"]
+              for r in _eval_views_in_sqlite(rows)["dedup"]
+              if r["event_type"] == "LLM_RESPONSE"
+          )
+          self.assertEqual(_eval_q3(rows), lats)
+          return lats
+
+        def _unlinked(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+          out = []
+          for row in rows:
+            attrs = json.loads(str(row["attributes"]))
+            attrs.pop("fallback_event_id", None)
+            out.append({**row, "attributes": json.dumps(attrs)})
+          return out
+
         def _em_after_planner(append, fire) -> None:
           append({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Run"})
           fire("PreInvocation", 1_000, invocationNum=0, lastUserInput="Run", modelName="gemini-2.5-pro")
@@ -10830,13 +10905,8 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
           fire("Stop", 2_500, executionNum=1, terminationReason="ERROR", fullyIdle=True)
 
         rows_em_after = _run_case(mode, "em_after_planner", _em_after_planner)
-        dedup_em_after = sorted(
-            r["total_latency_ms"]
-            for r in _eval_views_in_sqlite(rows_em_after)["dedup"]
-            if r["event_type"] == "LLM_RESPONSE"
-        )
-        self.assertEqual(dedup_em_after, [300, 450])
-        self.assertEqual(_eval_q3(rows_em_after), dedup_em_after)
+        self.assertEqual(_reply_lats(rows_em_after), [300])
+        self.assertEqual(_reply_lats(_unlinked(rows_em_after)), [300, 450])
 
         def _em_same_batch_err_first(append, fire) -> None:
           append({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Run"})
@@ -10849,13 +10919,8 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
           fire("Stop", 2_700, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
 
         rows_em_sb1 = _run_case(mode, "em_same_batch_err_first", _em_same_batch_err_first)
-        dedup_em_sb1 = sorted(
-            r["total_latency_ms"]
-            for r in _eval_views_in_sqlite(rows_em_sb1)["dedup"]
-            if r["event_type"] == "LLM_RESPONSE"
-        )
-        self.assertEqual(dedup_em_sb1, [300, 600])
-        self.assertEqual(_eval_q3(rows_em_sb1), dedup_em_sb1)
+        self.assertEqual(_reply_lats(rows_em_sb1), [600])
+        self.assertEqual(_reply_lats(_unlinked(rows_em_sb1)), [300, 600])
 
         def _em_same_batch_planner_first(append, fire) -> None:
           append({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Run"})
@@ -10868,13 +10933,8 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
           fire("Stop", 2_400, executionNum=1, terminationReason="ERROR", fullyIdle=True)
 
         rows_em_sb2 = _run_case(mode, "em_same_batch_planner_first", _em_same_batch_planner_first)
-        dedup_em_sb2 = sorted(
-            r["total_latency_ms"]
-            for r in _eval_views_in_sqlite(rows_em_sb2)["dedup"]
-            if r["event_type"] == "LLM_RESPONSE"
-        )
-        self.assertEqual(dedup_em_sb2, [300, 600])
-        self.assertEqual(_eval_q3(rows_em_sb2), dedup_em_sb2)
+        self.assertEqual(_reply_lats(rows_em_sb2), [600])
+        self.assertEqual(_reply_lats(_unlinked(rows_em_sb2)), [300, 600])
 
         def _em_explicit_call_index(append, fire) -> None:
           append({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Run"})
@@ -10884,13 +10944,8 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
           fire("Stop", 1_400, executionNum=1, terminationReason="ERROR", fullyIdle=True)
 
         rows_em_ci = _run_case(mode, "em_explicit_ci", _em_explicit_call_index)
-        dedup_em_ci = sorted(
-            r["total_latency_ms"]
-            for r in _eval_views_in_sqlite(rows_em_ci)["dedup"]
-            if r["event_type"] == "LLM_RESPONSE"
-        )
-        self.assertEqual(dedup_em_ci, [300])
-        self.assertEqual(_eval_q3(rows_em_ci), dedup_em_ci)
+        self.assertEqual(_reply_lats(rows_em_ci), [])
+        self.assertEqual(_reply_lats(_unlinked(rows_em_ci)), [300])
 
         # 3c. Partial prior-turn drain: Turn 1 stops with calls 0 and 1
         #     undrained and only call 0's step flushes before Turn 2 starts.

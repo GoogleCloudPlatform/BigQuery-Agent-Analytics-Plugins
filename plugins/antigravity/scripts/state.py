@@ -46,6 +46,7 @@ _MAX_OPEN_TOOL_SPANS = 256
 _MAX_COMPLETED_TOOL_SPANS = 256
 _MAX_PENDING_LLM_CALLS = 64
 _MAX_LEFT_CALL_ATTEMPTS = 4
+_MAX_EARLIER_CALL_ATTEMPTS = 4
 _MAX_LLM_FALLBACK_LATENCIES = 32
 _MAX_INT64 = (1 << 63) - 1
 _MAX_PLANNER_STEPS = 64
@@ -438,10 +439,13 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "llm_call_bounds": {},
       "llm_call_start_ms": {},
       "llm_call_identity": {},
+      "llm_call_attempts": [],
       "llm_call_latencies": {},
       "llm_fallback_latencies": [],
       "llm_call_errors": [],
+      "llm_error_replies": [],
       "pending_unindexed_empty_calls": 0,
+      "textless_report_bounds": None,
       "unindexed_post_latched": False,
       "tool_since_last_post": False,
       "tool_planner_floor": 0,
@@ -1016,6 +1020,123 @@ def _sanitize_left_call_attempts(raw: Any) -> list[dict[str, str]]:
   return out[-_MAX_LEFT_CALL_ATTEMPTS:]
 
 
+def _sanitize_llm_error_replies(
+    raw: Any, *, privacy_mode: str | None = None
+) -> list[dict[str, Any]]:
+  """Keeps the hook rows whose reply is a failed call's error alone.
+
+  Each is {"i": invocation_id, "c": call number or -1 without one,
+  "f": the signature of the error, "o": that of the reply, "eid": the row's
+  event ID}, in the order of the reports. The call's ERROR_MESSAGE takes it
+  and links to that row, which is no reply of its own then.
+  """
+  if not isinstance(raw, list):
+    return []
+  meta_only = privacy_mode == "metadata_only"
+
+  def _is_sig(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 48
+        and (not meta_only or value.startswith("bytes:"))
+    )
+
+  out: list[dict[str, Any]] = []
+  for item in raw:
+    if not isinstance(item, dict):
+      continue
+    norm_inv = normalize_inv_id(item.get("i"))
+    call_num = item.get("c")
+    if (
+        not norm_inv
+        or not isinstance(call_num, int)
+        or isinstance(call_num, bool)
+        or not -1 <= call_num <= _MAX_INT64
+        or not _is_sig(item.get("f"))
+        or not _is_sig(item.get("o"))
+        or not _is_valid_event_id(item.get("eid"))
+    ):
+      continue
+    entry: dict[str, Any] = {
+        "i": norm_inv,
+        "c": call_num,
+        "f": item["f"],
+        "o": item["o"],
+        "eid": item["eid"],
+    }
+    # Marks a row that a message took by its text alone: a Stop drops the
+    # call then.
+    if item.get("d") is True:
+      entry["d"] = True
+    out.append(entry)
+  return out[-_MAX_LLM_FALLBACK_LATENCIES:]
+
+
+def _sanitize_llm_call_attempts(
+    raw: Any, *, privacy_mode: str | None = None
+) -> list[dict[str, Any]]:
+  """Keeps the earlier attempts that a report can still be of.
+
+  Each is {"c": call number or -1 without one, "m": model,
+  "x": execution_id, "n": execution_num}, with absent fields unknown, beside
+  those that the call's identity holds under "l":
+
+  - with "f", the signature of its report's reply ("" without one), and "e",
+    that of its error: an attempt that reported. Only a report that repeats
+    that one is of it.
+  - with "w": the attempt of an earlier turn, whose start another call took
+    over. A report is of it only while that call's start is pending.
+  - with neither: an attempt that a retry under another execution number
+    left.
+  """
+  if not isinstance(raw, list):
+    return []
+  meta_only = privacy_mode == "metadata_only"
+  out: list[dict[str, Any]] = []
+  for item in raw:
+    if not isinstance(item, dict):
+      continue
+    call_num = item.get("c")
+    if (
+        not isinstance(call_num, int)
+        or isinstance(call_num, bool)
+        or not -1 <= call_num <= _MAX_INT64
+    ):
+      continue
+    entry: dict[str, Any] = {"c": call_num}
+    model = normalize_model_tag(item.get("m"))
+    if model:
+      entry["m"] = model
+    exec_id = item.get("x")
+    if isinstance(exec_id, str) and exec_id:
+      entry["x"] = exec_id[:128]
+    exec_num = item.get("n")
+    if (
+        isinstance(exec_num, int)
+        and not isinstance(exec_num, bool)
+        and 0 <= exec_num <= _MAX_INT64
+    ):
+      entry["n"] = exec_num
+    if len(entry) == 1:
+      continue
+    if "f" in item or "e" in item:
+      sigs = {k: item.get(k, "") for k in ("f", "e")}
+      if any(
+          not isinstance(v, str)
+          or len(v) > 48
+          or (meta_only and v and not v.startswith("bytes:"))
+          for v in sigs.values()
+      ):
+        continue
+      entry.update(sigs)
+    elif item.get("w") is True:
+      entry["w"] = True
+    if entry in out:
+      out.remove(entry)
+    out.append(entry)
+  return out[-_MAX_EARLIER_CALL_ATTEMPTS:]
+
+
 def _is_call_number_key(key: Any) -> bool:
   """True for the key of a call with a call number, such as "3"."""
   return (
@@ -1033,7 +1154,8 @@ def _sanitize_llm_call_identity(
   """Keeps the identity of each pending LLM call start in `starts`.
 
   An entry is {"t": start_ms, "m": model, "x": execution_id,
-  "n": execution_num}, with absent fields unknown. It is kept only while "t"
+  "n": execution_num, "s": True once a tool ran since}, with absent fields
+  unknown. It is kept only while "t"
   equals the start it describes, so an older state file without identities,
   or an entry left behind by a changed start, reads as unknown.
 
@@ -1067,6 +1189,9 @@ def _sanitize_llm_call_identity(
           and 0 <= exec_num <= _MAX_INT64
       ):
         entry["n"] = exec_num
+      # Marks a start that a tool ran after (see `_start_before_tool`).
+      if item.get("s") is True:
+        entry["s"] = True
       if len(entry) == 1:
         entry = {}
     left = (
@@ -1095,6 +1220,94 @@ def _sanitize_llm_call_identity(
 
 def _sanitize_llm_call_latencies(raw: Any) -> dict[str, int]:
   return _sanitize_llm_call_int_map(raw, min_value=0)
+
+
+MIN_TEXT_PREFIX = 16
+TEXT_PREFIX_HASH_LEN = 12
+_MAX_TEXT_PREFIXES = 64
+
+
+def text_prefix_lengths(length: int) -> list[int]:
+  """Returns the prefix lengths kept of a text of `length`, up to its own.
+
+  They grow by half each, so that of a cut copy at least two thirds count.
+  """
+  out: list[int] = []
+  end = MIN_TEXT_PREFIX
+  while end <= length and len(out) < _MAX_TEXT_PREFIXES - 1:
+    out.append(end)
+    end += end // 2
+  return out
+
+
+def text_extent(text: str, *, is_cut: bool, hashed: bool) -> list[Any] | None:
+  """Returns what tells whether a cut copy is one of `text`, without its text.
+
+  That is [length, is_cut, hashes] of the redacted text, without a truncation
+  marker: whether the text is a cut copy itself, and the hashes of its
+  prefixes at growing lengths, the last at its whole length. Without `hashed`,
+  as under metadata_only, there are no hashes. None for a short text, which
+  no cut copy is told by.
+  """
+  if len(text) < MIN_TEXT_PREFIX:
+    return None
+  hashes: list[str] = []
+  if hashed:
+    digest, done = hashlib.sha256(), 0
+    for end in (*text_prefix_lengths(len(text)), len(text)):
+      digest.update(text[done:end].encode("utf-8", errors="replace"))
+      done = end
+      hashes.append(digest.hexdigest()[:TEXT_PREFIX_HASH_LEN])
+  return [len(text), is_cut, hashes]
+
+
+def text_extents_agree(ext_a: list[Any], ext_b: list[Any]) -> bool:
+  """True when one of two texts can be the other, or a cut copy of it.
+
+  The hashes, when both have them, compare the longest common prefix that
+  both keep one of.
+  """
+  short, long = sorted((ext_a, ext_b), key=lambda ext: ext[0])
+  if short[0] != long[0] and not short[1]:
+    return False
+  if not short[2] or not long[2]:
+    return True
+  if short[0] == long[0]:
+    return short[2][-1] == long[2][-1]
+  n_kept = len(text_prefix_lengths(short[0]))
+  return n_kept > 0 and short[2][n_kept - 1] == long[2][n_kept - 1]
+
+
+def _sanitize_text_extents(raw: Any, *, meta_only: bool) -> dict[str, list[Any]]:
+  """Keeps a reply's valid extents (see `text_extent`), by field."""
+  out: dict[str, list[Any]] = {}
+  if not isinstance(raw, Mapping):
+    return out
+  for key in ("o", "k"):
+    ext = raw.get(key)
+    if (
+        not isinstance(ext, (list, tuple))
+        or len(ext) != 3
+        or not isinstance(ext[0], int)
+        or isinstance(ext[0], bool)
+        or not MIN_TEXT_PREFIX <= ext[0] <= _MAX_INT64
+        or not isinstance(ext[1], bool)
+        or not isinstance(ext[2], (list, tuple))
+    ):
+      continue
+    hashes = [] if meta_only else list(ext[2])
+    if hashes and (
+        len(hashes) != len(text_prefix_lengths(ext[0])) + 1
+        or not all(
+            isinstance(h, str) and len(h) == TEXT_PREFIX_HASH_LEN
+            for h in hashes
+        )
+    ):
+      continue
+    if not hashes and not meta_only:
+      continue
+    out[key] = [ext[0], ext[1], hashes]
+  return out
 
 
 def _sanitize_llm_fallback_latencies(
@@ -1144,6 +1357,11 @@ def _sanitize_llm_fallback_latencies(
         and (not meta_only or raw_o.startswith("bytes:"))
     ):
       clean["o"] = raw_o
+    extents = _sanitize_text_extents(
+        item.get("x"), meta_only=meta_only or full_sig.startswith("bytes:")
+    )
+    if extents:
+      clean["x"] = extents
     raw_m = item.get("m")
     if isinstance(raw_m, str) and raw_m.strip():
       clean["m"] = normalize_model_tag(raw_m)
@@ -1213,6 +1431,27 @@ def _sanitize_pending_unindexed_empty_calls(raw: Any) -> int:
   if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
     return min(raw, _MAX_LLM_FALLBACK_LATENCIES)
   return 0
+
+
+def _sanitize_textless_report_bounds(
+    raw: Any, n_waiting: int
+) -> list[int] | None:
+  """Keeps the tool steps around the reply of a report without text fields.
+
+  They are the last one before the report and the first one since, each -1
+  when there is none. None unless a report waits for its step.
+  """
+  if (
+      n_waiting <= 0
+      or not isinstance(raw, (list, tuple))
+      or len(raw) != 2
+      or not all(
+          isinstance(x, int) and not isinstance(x, bool) and -1 <= x <= _MAX_INT64
+          for x in raw
+      )
+  ):
+    return None
+  return list(raw)
 
 
 def _sanitize_tool_planner_floor(raw: Any) -> int:
@@ -1846,6 +2085,10 @@ def _read_replay_file(
           parsed.get("pending_unindexed_empty_calls")
       )
   )
+  merged["textless_report_bounds"] = _sanitize_textless_report_bounds(
+      parsed.get("textless_report_bounds"),
+      merged["pending_unindexed_empty_calls"],
+  )
   merged["unindexed_post_latched"] = bool(
       parsed.get("unindexed_post_latched") is True
   )
@@ -1924,6 +2167,25 @@ def _read_replay_file(
     )
   else:
     merged["llm_call_errors"] = []
+  merged["llm_call_attempts"] = _sanitize_llm_call_attempts(
+      parsed.get("llm_call_attempts"), privacy_mode=eff_pm_early
+  )
+  raw_error_replies = parsed.get("llm_error_replies")
+  merged["llm_error_replies"] = _sanitize_llm_error_replies(
+      [
+          {**item, "i": normalize_inv_id(f"{conversation_id}:inv-{item['inv_n']}")}
+          if isinstance(item, Mapping)
+          and not item.get("i")
+          and isinstance(item.get("inv_n"), int)
+          and not isinstance(item.get("inv_n"), bool)
+          and 0 < item["inv_n"] <= _MAX_INT64
+          else item
+          for item in raw_error_replies
+      ]
+      if isinstance(raw_error_replies, list)
+      else [],
+      privacy_mode=eff_pm_early,
+  )
   merged["emitted_planner_step_records"] = _sanitize_planner_step_records(
       parsed.get("emitted_planner_step_records"),
       privacy_mode=eff_pm_early,
@@ -2297,6 +2559,10 @@ def _read_state_file(
           merged.get("pending_unindexed_empty_calls")
       )
   )
+  merged["textless_report_bounds"] = _sanitize_textless_report_bounds(
+      merged.get("textless_report_bounds"),
+      merged["pending_unindexed_empty_calls"],
+  )
   merged["unindexed_post_latched"] = bool(
       merged.get("unindexed_post_latched") is True
   )
@@ -2334,6 +2600,12 @@ def _read_state_file(
   )
   merged["llm_call_errors"] = _sanitize_llm_call_errors(
       merged.get("llm_call_errors"), privacy_mode=eff_pm_load
+  )
+  merged["llm_call_attempts"] = _sanitize_llm_call_attempts(
+      merged.get("llm_call_attempts"), privacy_mode=eff_pm_load
+  )
+  merged["llm_error_replies"] = _sanitize_llm_error_replies(
+      merged.get("llm_error_replies"), privacy_mode=eff_pm_load
   )
   merged["emitted_planner_step_records"] = _sanitize_planner_step_records(
       merged.get("emitted_planner_step_records"),
@@ -2552,6 +2824,16 @@ def _drop_text_for_privacy_mode(
       state["llm_fallback_latencies"] = _sanitize_llm_fallback_latencies(
           fb_lats_drop, privacy_mode="metadata_only"
       )
+    error_replies_drop = state.get("llm_error_replies")
+    if isinstance(error_replies_drop, list):
+      state["llm_error_replies"] = _sanitize_llm_error_replies(
+          error_replies_drop, privacy_mode="metadata_only"
+      )
+    attempts_drop = state.get("llm_call_attempts")
+    if isinstance(attempts_drop, list):
+      state["llm_call_attempts"] = _sanitize_llm_call_attempts(
+          attempts_drop, privacy_mode="metadata_only"
+      )
     call_errs_drop = state.get("llm_call_errors")
     if isinstance(call_errs_drop, list):
       state["llm_call_errors"] = _sanitize_llm_call_errors(
@@ -2695,10 +2977,20 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   state["llm_call_errors"] = _sanitize_llm_call_errors(
       state.get("llm_call_errors"), privacy_mode=save_pm_records
   )
+  state["llm_call_attempts"] = _sanitize_llm_call_attempts(
+      state.get("llm_call_attempts"), privacy_mode=save_pm_records
+  )
+  state["llm_error_replies"] = _sanitize_llm_error_replies(
+      state.get("llm_error_replies"), privacy_mode=save_pm_records
+  )
   state["pending_unindexed_empty_calls"] = (
       _sanitize_pending_unindexed_empty_calls(
           state.get("pending_unindexed_empty_calls")
       )
+  )
+  state["textless_report_bounds"] = _sanitize_textless_report_bounds(
+      state.get("textless_report_bounds"),
+      state["pending_unindexed_empty_calls"],
   )
   state["unindexed_post_latched"] = bool(
       state.get("unindexed_post_latched") is True
@@ -4962,6 +5254,9 @@ def _build_replay_checkpoint(
   llm_call_identity = _sanitize_llm_call_identity(
       raw_state.get("llm_call_identity"), llm_call_start_ms
   )
+  llm_call_attempts = _sanitize_llm_call_attempts(
+      raw_state.get("llm_call_attempts"), privacy_mode=effective_privacy_mode
+  )
   llm_call_latencies = _sanitize_llm_call_latencies(
       raw_state.get("llm_call_latencies")
   )
@@ -4979,8 +5274,18 @@ def _build_replay_checkpoint(
           privacy_mode=effective_privacy_mode,
       )
   ]
+  llm_error_replies = [
+      _scrub_inv_field_for_checkpoint(er, key="i")
+      for er in _sanitize_llm_error_replies(
+          raw_state.get("llm_error_replies"),
+          privacy_mode=effective_privacy_mode,
+      )
+  ]
   pending_unindexed_empty_calls = _sanitize_pending_unindexed_empty_calls(
       raw_state.get("pending_unindexed_empty_calls")
+  )
+  textless_report_bounds = _sanitize_textless_report_bounds(
+      raw_state.get("textless_report_bounds"), pending_unindexed_empty_calls
   )
   unindexed_post_latched = bool(raw_state.get("unindexed_post_latched") is True)
   tool_since_last_post = bool(raw_state.get("tool_since_last_post") is True)
@@ -5142,6 +5447,8 @@ def _build_replay_checkpoint(
       and not llm_call_latencies
       and not llm_fallback_latencies
       and not llm_call_errors
+      and not llm_call_attempts
+      and not llm_error_replies
       and pending_unindexed_empty_calls == 0
       and not unindexed_post_latched
       and not tool_since_last_post
@@ -5212,10 +5519,13 @@ def _build_replay_checkpoint(
       "llm_call_bounds": llm_call_bounds,
       "llm_call_start_ms": llm_call_start_ms,
       "llm_call_identity": llm_call_identity,
+      "llm_call_attempts": llm_call_attempts,
       "llm_call_latencies": llm_call_latencies,
       "llm_fallback_latencies": llm_fallback_latencies,
       "llm_call_errors": llm_call_errors,
+      "llm_error_replies": llm_error_replies,
       "pending_unindexed_empty_calls": pending_unindexed_empty_calls,
+      "textless_report_bounds": textless_report_bounds,
       "unindexed_post_latched": unindexed_post_latched,
       "tool_since_last_post": tool_since_last_post,
       "tool_planner_floor": tool_planner_floor,

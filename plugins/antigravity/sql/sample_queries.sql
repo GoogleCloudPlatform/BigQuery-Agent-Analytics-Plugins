@@ -94,7 +94,8 @@ ORDER BY sum_total_tokens DESC;
 -- A different model's attempt on the same call index keeps its own row. A transcript
 -- row without a `model` reports the model of the hook row that it is linked to, or of
 -- its legacy pair when every candidate hook row agrees. Same-timestamp `event_id`
--- duplicates prefer a populated `latency_ms.total_ms` and `fallback_event_id` (deploy
+-- duplicates prefer a populated `latency_ms.total_ms` and `fallback_event_id`, and the
+-- kept copy takes the `fallback_event_id` of such a duplicate when it has none (deploy
 -- `v_antigravity_events_dedup` for full token/model/latency deterministic tie-breaking).
 WITH llm_latency_event_id_deduped_cte AS (
   SELECT
@@ -111,7 +112,18 @@ WITH llm_latency_event_id_deduped_cte AS (
     JSON_VALUE(attributes, '$.transcript_pending') AS transcript_pending,
     JSON_VALUE(attributes, '$.step_type') AS step_type,
     JSON_VALUE(attributes, '$.call_index_inferred') AS call_index_inferred,
-    NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') AS fallback_event_id,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL,
+      FIRST_VALUE(
+        NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '')
+      ) OVER (
+        PARTITION BY event_id, timestamp
+        ORDER BY
+          IF(NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') IS NOT NULL, 0, 1) ASC,
+          NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') ASC
+      ),
+      NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '')
+    ) AS fallback_event_id,
     COALESCE(
       NULLIF(JSON_VALUE(attributes, '$.step_index'), ''),
       NULLIF(JSON_VALUE(attributes, '$._step_index'), '')

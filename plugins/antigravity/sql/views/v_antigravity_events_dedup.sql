@@ -27,7 +27,10 @@
 --      and prompt tokens, then explicit uncached field presence, populated
 --      model, integer `total_ms`, latency, non-empty attributed user_id,
 --      attributes length, content, deterministic non-null/ascending
---      `user_id`, and `total_ms` / serialized `latency_ms`).
+--      `user_id`, and `total_ms` / serialized `latency_ms`). The kept row
+--      takes the `fallback_event_id` of a copy with its timestamp when it
+--      has none. A row at another time can be another step's: a rotated
+--      transcript numbers its steps anew.
 --   2. For `TOOL_COMPLETED` rows with a non-null `attributes.step_index`,
 --      collapse provisional `transcript_pending = true` rows against the
 --      authoritative transcript row per `(session_id, event_type, step_index)`
@@ -384,7 +387,19 @@ event_id_carried_cte AS (
           COALESCE(TO_JSON_STRING(attributes), '') DESC
       ),
       NULL
-    ) AS _carried_confirmed_invocation_id
+    ) AS _carried_confirmed_invocation_id,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL,
+      FIRST_VALUE(
+        NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '')
+      ) OVER (
+        PARTITION BY event_id, timestamp
+        ORDER BY
+          IF(NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') IS NOT NULL, 0, 1) ASC,
+          NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') ASC
+      ),
+      NULL
+    ) AS _carried_fallback_event_id
   FROM normalized_usage_cte
 ),
 event_id_deduped_cte AS (
@@ -430,7 +445,8 @@ event_id_deduped_cte AS (
     _carried_call_index_confirmed,
     _carried_call_index,
     _carried_step_index,
-    _carried_execution_id
+    _carried_execution_id,
+    _carried_fallback_event_id
   FROM event_id_carried_cte
   QUALIFY NULLIF(event_id, '') IS NULL
     OR ROW_NUMBER() OVER (
@@ -498,7 +514,8 @@ tool_deduped_cte AS (
     _carried_call_index_confirmed,
     _carried_call_index,
     _carried_step_index,
-    _carried_execution_id
+    _carried_execution_id,
+    _carried_fallback_event_id
   FROM event_id_deduped_cte
   QUALIFY event_type IS NULL
     OR event_type != 'TOOL_COMPLETED'
@@ -619,7 +636,10 @@ indexed_events_cte AS (
       NULLIF(JSON_VALUE(attributes, '$._step_index'), ''),
       _carried_step_index
     ) AS _step_index,
-    NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') AS _fallback_event_id,
+    COALESCE(
+      NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), ''),
+      _carried_fallback_event_id
+    ) AS _fallback_event_id,
     (
       COALESCE(
         LOWER(JSON_VALUE(attributes, '$.call_index_inferred')) = 'false',

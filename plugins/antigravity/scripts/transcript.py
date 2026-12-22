@@ -831,6 +831,11 @@ def steps_to_rows(
         attrs["denied"] = True
       if step.get("error_code"):
         attrs["error_code"] = step["error_code"]
+      if not denied and isinstance(planner_fallback_event_ids, Mapping):
+        # The hook row that gave this error as the failed call's reply.
+        err_fb_eid = planner_fallback_event_ids.get(f"pos:{step_pos}")
+        if _is_valid_event_id(err_fb_eid):
+          attrs["fallback_event_id"] = err_fb_eid
 
       content_obj = {"error": err_str}
       if denied and step.get("tool_calls"):
