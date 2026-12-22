@@ -3911,48 +3911,14 @@ class TestConfigResolution(unittest.TestCase):
       self.assertIs(res.refused, False)
       self.assertFalse(res.enabled)
 
-  def test_the_base_state_dir_does_not_depend_on_any_config(self) -> None:
-    """The base state dir is the one an environment gives with no config.
+  def test_global_refused_only_reports_a_global_config_that_cannot_be_read(self) -> None:
+    """global_refused marks a global config that cannot be read, and changes nothing else.
 
-    So it is the same while the global config cannot be read, and in every
-    workspace, whatever state_dir the defaults or a project rule name.
-    """
-    ws = self.root / "base-state-ws"
-    ws.mkdir()
-    good = self.root / "base-state.json"
-    good.write_text(
-        json.dumps({
-            "defaults": {"state_dir": str(self.root / "from-defaults")},
-            "projects": {str(ws): {"state_dir": str(self.root / "from-rule")}},
-        }),
-        encoding="utf-8",
-    )
-    garbled = self.root / "base-state-garbled.json"
-    garbled.write_text("{", encoding="utf-8")
-    home = {"HOME": str(self.root / "home"), "TMPDIR": str(self.root / "tmp")}
-    envs = (
-        home,
-        {**home, "PLUGIN_DATA": str(self.root / "plugin-data")},
-        {**home, "PLUGIN_DATA": "~/plugin-data"},
-        {**home, "BQAA_STATE_DIR": str(self.root / "from-env")},
-        {**home, "BQAA_STATE_DIR": "~/from-env", "PLUGIN_DATA": str(self.root / "pd")},
-    )
-    for env in envs:
-      with self.subTest(env=env):
-        base = config.base_state_dir(env)
-        for path in (str(garbled), str(self.root / "no-such-config.json")):
-          cfg = config.resolve_config(workspace_paths=[str(ws)], env=env, config_path=path)
-          self.assertEqual(cfg.state_dir, base)
-        cfg = config.resolve_config(workspace_paths=[str(ws)], env=env, config_path=str(good))
-        self.assertEqual(cfg.state_dir, str(self.root / "from-rule"))
-        self.assertNotEqual(cfg.state_dir, base)
-
-  def test_a_global_config_that_cannot_be_read_turns_tracing_off(self) -> None:
-    """BQAA_TRACE_ENABLED=true never traces past a global config it cannot read.
-
-    Such a file may hold an opt-out or limits, so tracing is off, dry-run and
-    metadata_only, while what the readable layers set is kept apart. A missing
-    file is no refusal, and neither is a global config passed in.
+    `import` goes by it. The hooks go by the layers that could be read, so the
+    rest resolves as it does with no global config, in both resolvers: a hook that
+    sent nothing meanwhile would leave a child's steps for a later event in its
+    parent, which sends them without the child's dry_run or metadata_only. A
+    missing file is no refusal, and neither is a global config passed in.
     """
     env = {**self.base_env, "BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "env-proj"}
     plain = self.root / "refused-global-plain"
@@ -3965,7 +3931,6 @@ class TestConfigResolution(unittest.TestCase):
     opted_out = self.root / "refused-global-opted-out"
     (opted_out / ".agents").mkdir(parents=True)
     (opted_out / ".agents" / "bqaa.json").write_text('{"enabled": false}', encoding="utf-8")
-    # A workspace-local enabled=true is ignored; nothing turned tracing on.
     claims_on = self.root / "refused-global-claims-on"
     (claims_on / ".agents").mkdir(parents=True)
     (claims_on / ".agents" / "bqaa.json").write_text('{"enabled": true}', encoding="utf-8")
@@ -3980,7 +3945,7 @@ class TestConfigResolution(unittest.TestCase):
     no_home = {k: v for k, v in env.items() if k != "HOME"}
     unresolved = config.default_global_config_path(no_home)
     self.assertTrue(config.has_unexpanded_tilde(unresolved))
-    # (workspace, (privacy_mode, dry_run) its readable layers set, opted out there)
+    # (workspace, (privacy_mode, dry_run) the layers that can be read set, opted out)
     workspaces = (
         (plain, ("full", False), False),
         (limited, ("metadata_only", True), False),
@@ -4003,21 +3968,13 @@ class TestConfigResolution(unittest.TestCase):
     for label, cfg_path, run_env in broken:
       for ws, readable, ws_opt_out in workspaces:
         with self.subTest(global_config=label, workspace=ws.name):
-          c_res, b_res = self._resolve_with_both(ws, cfg_path, env=run_env)
-          for res in (c_res, b_res):
+          for res in self._resolve_with_both(ws, cfg_path, env=run_env):
             self.assertIs(res.global_refused, True)
             self.assertIs(res.refused, False)
-            self.assertEqual(
-                (res.enabled, res.privacy_mode, res.dry_run), (False, "metadata_only", True)
-            )
-            self.assertTrue(any("global config" in w for w in res.warnings), res.warnings)
+            self.assertEqual(res.enabled, not ws_opt_out)
+            self.assertEqual((res.privacy_mode, res.dry_run), readable)
             # Either resolver names the file it could not read.
             self.assertTrue(any(cfg_path.name in w for w in res.warnings), res.warnings)
-            self.assertNotIn("env:BQAA_TRACE_ENABLED", res.source_chain)
-            ignored_on = any("Ignored workspace-local enabled=true" in w for w in res.warnings)
-            self.assertIs(ignored_on, ws is claims_on, res.warnings)
-          self.assertEqual((c_res.readable_privacy_mode, c_res.readable_dry_run), readable)
-          self.assertIs(c_res.workspace_opt_out, ws_opt_out)
     with self.subTest(global_config="garbled", kill_switch=True):
       kill = {**env, "BQAA_TRACE_ENABLED": "false"}
       for res in self._resolve_with_both(plain, garbled, env=kill):
@@ -4040,71 +3997,15 @@ class TestConfigResolution(unittest.TestCase):
       self.assertIs(passed.global_refused, False)
       self.assertEqual((passed.enabled, passed.privacy_mode, passed.dry_run), (True, "full", False))
 
-  def test_a_local_config_that_cannot_be_read_keeps_what_the_layers_before_it_set(
-      self,
-  ) -> None:
-    """What the layers before a local config that cannot be read set is kept.
-
-    The workspace fails closed (tracing off, dry-run and metadata_only), while
-    readable_privacy_mode and readable_dry_run keep the limits the global
-    defaults, a project rule or the environment set for it, and none that the
-    broken file forces. Tracing those layers leave off is kept as
-    metadata_only, as an opt-out is; a global config that cannot be read is no
-    opt-out.
-    """
-    ws = self.root / "refused-local-layers"
-    (ws / ".agents").mkdir(parents=True)
-    (ws / ".agents" / "bqaa.json").write_text('{"privacy_mode": "fu', encoding="utf-8")
-    defaults = {"gcp_project": "demo-gcp", "dataset": "ds"}
-    limits = {"privacy_mode": "metadata_only", "dry_run": True}
-    on = {**self.base_env, "BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "env-proj"}
-    garbled = self.root / "refused-local-layers-garbled.json"
-    garbled.write_text('{"defaults": {', encoding="utf-8")
-    # (label, global config, or the path of one that cannot be read, env,
-    # (privacy_mode, dry_run) kept)
-    cases: tuple[tuple[str, Any, dict[str, str], tuple[str, bool]], ...] = (
-        ("no_limits", {"defaults": defaults}, on, ("full", False)),
-        ("defaults_dry_run", {"defaults": {**defaults, "dry_run": True}}, on, ("full", True)),
-        (
-            "rule_limits",
-            {"defaults": defaults, "projects": {str(ws): limits}},
-            on,
-            ("metadata_only", True),
-        ),
-        (
-            "rule_opt_out",
-            {"defaults": defaults, "projects": {str(ws): {"enabled": False}}},
-            on,
-            ("metadata_only", False),
-        ),
-        ("tracing_off", {"defaults": defaults}, self.base_env, ("metadata_only", False)),
-        ("env_dry_run", {"defaults": defaults}, {**on, "BQAA_DRY_RUN": "true"}, ("full", True)),
-        ("global_unreadable", garbled, {**on, "BQAA_DRY_RUN": "true"}, ("full", True)),
-    )
-    for label, doc, env, kept in cases:
-      with self.subTest(case=label):
-        if isinstance(doc, Path):
-          cfg_path = doc
-        else:
-          cfg_path = self.root / f"refused-local-layers-{label}.json"
-          cfg_path.write_text(json.dumps(doc), encoding="utf-8")
-        c_res, b_res = self._resolve_with_both(ws, cfg_path, env=env)
-        for res in (c_res, b_res):
-          self.assertIs(res.refused, True)
-          self.assertEqual(
-              (res.enabled, res.privacy_mode, res.dry_run), (False, "metadata_only", True)
-          )
-        self.assertIs(c_res.global_refused, label == "global_unreadable")
-        self.assertEqual((c_res.readable_privacy_mode, c_res.readable_dry_run), kept)
-
-  def test_a_link_to_a_missing_global_config_turns_tracing_off(self) -> None:
+  def test_global_refused_reports_a_link_to_a_missing_global_config(self) -> None:
     """A global config path that is a link to nothing is refused, not missing.
 
     The link, to the file or to its folder, stands for a config file that is
     not there now, for example on a drive that is not mounted, and that file
-    may hold an opt-out or limits. So BQAA_TRACE_ENABLED=true does not turn
-    tracing on meanwhile. A file that is simply missing from a folder reached
-    through a link that resolves is still no refusal.
+    may hold an opt-out or limits. As for any global config that cannot be
+    read, only global_refused and a warning tell (see the test above). A file
+    that is simply missing from a folder reached through a link that resolves
+    is still no refusal.
     """
     env = {**self.base_env, "BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "env-proj"}
     ws = self.root / "linked-global-ws"
@@ -4139,11 +4040,8 @@ class TestConfigResolution(unittest.TestCase):
         defaulted = config.resolve_config(workspace_paths=[str(ws)], env=run_env)
         for res in (*self._resolve_with_both(ws, cfg_path, env=run_env), defaulted):
           self.assertIs(res.global_refused, True)
-          self.assertEqual(
-              (res.enabled, res.privacy_mode, res.dry_run), (False, "metadata_only", True)
-          )
+          self.assertEqual((res.enabled, res.privacy_mode, res.dry_run), (True, "full", False))
           self.assertIn("Unable to read config file bqaa.json: broken symlink", res.warnings)
-          self.assertNotIn("env:BQAA_TRACE_ENABLED", res.source_chain)
     empty_target = self.root / "dotfiles-empty"
     empty_target.mkdir()
     missing_home = self.root / "home-missing-behind-link"

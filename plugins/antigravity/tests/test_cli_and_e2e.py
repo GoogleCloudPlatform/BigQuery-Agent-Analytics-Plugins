@@ -1686,8 +1686,8 @@ class CliAndE2ETests(unittest.TestCase):
     def test_import_refuses_while_the_global_config_cannot_be_read(self) -> None:
         """import enqueues nothing while the global config cannot be read safely.
 
-        That file may opt the workspace out or limit it, so BQAA_TRACE_ENABLED=true
-        does not turn tracing on meanwhile. The error names the global config, not
+        That file may opt the workspace out or limit it, so import goes by no
+        BQAA_TRACE_ENABLED=true meanwhile. The error names the global config, not
         the workspace, and a dry-run import only previews the rows.
         """
         tfile = self._write_transcript(
@@ -1732,9 +1732,11 @@ class CliAndE2ETests(unittest.TestCase):
                         self.assertNotIn("disabled for workspace", payload["error"])
                         self.assertIs(payload["enabled"], False)
                         self.assertIs(payload["refused"], False)
-                        self.assertIs(payload["dry_run"], True)
+                        self.assertIs(payload["dry_run"], False)
                         self.assertEqual(payload["rows_enqueued"], 0)
-                        self.assertTrue(payload["warnings"], payload)
+                        self.assertTrue(
+                            any(cfg_file.name in w for w in payload["warnings"]), payload
+                        )
                 with self.subTest(global_config=label, fallback=fallback, flags="--dry-run"):
                     with self._resolver(fallback):
                         rc, out, err = self._main_in_process(
@@ -5472,15 +5474,15 @@ class CliAndE2ETests(unittest.TestCase):
     def test_projects_names_a_global_config_that_cannot_be_read(self) -> None:
         """projects says that it lists nothing as the global config cannot be read.
 
-        It still exits 0, as status does, with the same two warnings, and with none
-        for a file that reads or is missing.
+        It still exits 0, as status does, with the same warning, and with none for
+        a file that reads (one holding NaN does, though enable refuses to edit it)
+        or is missing.
         """
-        disabled = "Disabled telemetry: the global config cannot be read safely"
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
         cases: tuple[tuple[str, str | None, str], ...] = (
             ("malformed", '{"projects": {', "Ignoring invalid JSON in config file: "),
             ("non_object", "[]", "Ignoring non-object JSON in config file: "),
-            ("not_a_number", '{"projects": {}, "x": NaN}', "Ignoring invalid JSON in config file: "),
+            ("not_a_number", '{"projects": {}, "x": NaN}', ""),
             ("oversized", "{}" + " " * 1_048_576, "Ignoring oversized config file: "),
             ("readable", '{"projects": {}}', ""),
             ("missing", None, ""),
@@ -5496,42 +5498,46 @@ class CliAndE2ETests(unittest.TestCase):
                     rc, out, err = self._main_in_process([*argv, "--json"])
                     self.assertEqual(rc, 0, out + err)
                     payload = json.loads(out)
-                    want = [reason + cfg_path.name, disabled] if reason else []
+                    want = [reason + cfg_path.name] if reason else []
                     self.assertEqual(payload["warnings"], want)
                     self.assertEqual(payload["projects"], [])
                     rc, out, err = self._main_in_process(argv)
                     self.assertEqual(rc, 0, out + err)
                     self.assertEqual(out.count("warning     : "), len(want))
 
-    def test_a_config_with_a_number_json_cannot_represent_fails_closed(self) -> None:
-        """Tracing is off where a config that applies holds NaN, an infinity, or 1e999.
+    def test_a_config_with_a_number_json_cannot_represent_still_applies(self) -> None:
+        """A config holding NaN, an infinity, or 1e999 is still read, opt-out included.
 
         enable and disable refuse to edit such a file (see
-        test_config_edits_refuse_numbers_json_cannot_represent), so what reads it for
-        the hooks, with or without config.py, takes it for one that cannot be read.
+        test_config_edits_refuse_numbers_json_cannot_represent). What reads it for
+        the hooks, with or without config.py, goes by its other settings.
         """
-        traced = '{"defaults": {"enabled": true, "gcp_project": "demo-gcp", "dataset": "ds"%s}}'
+        traced = '{"defaults": {"enabled": true, "gcp_project": "demo-gcp", "dataset": "ds"%s}%s}'
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        ws = self.root / "work" / "strict-numbers"
+        ws = self.root / "work" / "lenient-numbers"
         local = ws / ".agents" / "bqaa.json"
         local.parent.mkdir(parents=True)
+        off = f', "projects": {{{json.dumps(str(ws))}: {{"enabled": false}}}}'
+        argv = ["status", "--workspace", str(ws), "--config", str(self.config_path), "--json"]
         for number in ("NaN", "Infinity", "-Infinity", "1e999", "1.5"):
-            for where in ("global", "local"):
-                extra = f', "http_timeout_s": {number}' if where == "global" else ""
-                self.config_path.write_text(traced % extra, encoding="utf-8")
-                local.write_text(
-                    f'{{"tags": {{"n": {number}}}}}' if where == "local" else "{}",
-                    encoding="utf-8",
-                )
-                argv = ["status", "--workspace", str(ws), "--config", str(self.config_path)]
+            # (label, global config, workspace-local config, traced)
+            cases = (
+                ("global", traced % (f', "http_timeout_s": {number}', ""), "{}", True),
+                ("global_opt_out", traced % (f', "http_timeout_s": {number}', off), "{}", False),
+                ("local", traced % ("", ""), f'{{"x": {number}}}', True),
+                ("local_opt_out", traced % ("", ""), f'{{"enabled": false, "x": {number}}}', False),
+            )
+            for label, global_text, local_text, want in cases:
+                self.config_path.write_text(global_text, encoding="utf-8")
+                local.write_text(local_text, encoding="utf-8")
                 for fallback in (False, True):
-                    with self.subTest(number=number, where=where, fallback=fallback):
+                    with self.subTest(number=number, case=label, fallback=fallback):
                         with self._resolver(fallback):
-                            rc, out, err = self._main_in_process([*argv, "--json"])
+                            rc, out, err = self._main_in_process(argv)
                         self.assertEqual(rc, 0, out + err)
                         payload = json.loads(out)
-                        self.assertIs(payload["enabled"], number == "1.5")
-                        self.assertEqual(bool(payload["warnings"]), number != "1.5")
+                        self.assertIs(payload["enabled"], want)
+                        self.assertFalse(any("invalid JSON" in w for w in payload["warnings"]))
 
     def test_an_oversized_workspace_local_config_save_creates_no_directory(self) -> None:
         """A first --local save refused for its size leaves no .agents directory."""
