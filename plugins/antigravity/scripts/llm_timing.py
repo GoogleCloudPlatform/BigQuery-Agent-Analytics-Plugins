@@ -16,18 +16,23 @@
 
 This module only says how long a call took and which transcript step is that
 call's reply. It never decides whether a row is written, or what is in it. When
-the hooks leave any doubt about whose time it is, the answer is None and the
-row stays without a latency.
+the hooks or the transcript leave any doubt about whose time it is, the answer
+is None and the row stays without a latency.
 
 `timing` is the `llm_timing` dict of the conversation state:
 
-  start  the running call: its start time and what its PreInvocation named
-  open   calls whose report never came, so a later report may be theirs
-  seen   signatures of the newest reports, to know a report that is delivered
-         again
-  late   times of textless reports whose transcript step has not come yet, by
-         step index
-  last   turn and first step index of the newest start
+  start   the running call: its start time and what its PreInvocation named
+  open    calls whose report never came, so a later report may be theirs
+  seen    signatures of the newest reports, to know a report that is delivered
+          again
+  forgot  whether an entry of `open` or `seen` was dropped or lost. From then
+          on only `initialNumSteps` can tell a report from an older one
+  top     highest first step index of all starts, or None if that is not known
+  wait    timed calls of this turn whose transcript step has not come yet
+  doubt   whether the call before the next report failed, or was not seen to
+          start or end, so that its reply can still be written
+  blind   for how many more turns the transcript can have a reply that the
+          hooks do not account for
 
 It holds numbers, IDs, model names and the same kind of short signatures as
 `recent_fallbacks`, never text.
@@ -36,14 +41,41 @@ It holds numbers, IDs, model names and the same kind of short signatures as
 from __future__ import annotations
 
 import hashlib
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, NamedTuple
 
 _MAX_OPEN = 8
-_MAX_SEEN = 16
-_MAX_LATE = 16
+_MAX_SEEN = 64
+_MAX_WAIT = 16
 _MAX_CALL_MS = 3_600_000
 _TRUNCATION_MARKER = "...[TRUNCATED]"
-_IDENTITY_KEYS = ("c", "n", "x", "m", "u")
+_IDENTITY_KEYS = ("c", "n", "x", "e", "m", "u")
+_NUMBERS = (("c", "invocationNum"), ("n", "initialNumSteps"), ("e", "executionNum"))
+_OUTPUT_FIELDS = ("content", "response", "text")
+_QUIET_STEPS = ("SYSTEM_MESSAGE", "CHECKPOINT", "EPHEMERAL_MESSAGE")
+
+
+class Reply(NamedTuple):
+  """The text that a report gives, and whether it is cut short."""
+
+  output: str = ""
+  thinking: str = ""
+  output_cut: bool = False
+  thinking_cut: bool = False
+
+
+def as_reply(
+    output: str, thinking: str, *, output_cut: bool, thinking_cut: bool
+) -> Reply:
+  """Returns a reply without the marks that a cut leaves in its text."""
+
+  def _uncut(text: str, cut: bool) -> tuple[str, bool]:
+    text = text.strip()
+    if text.endswith(_TRUNCATION_MARKER):
+      return text[: -len(_TRUNCATION_MARKER)].rstrip(), True
+    return (text[:-3].rstrip() if cut and text.endswith("...") else text), cut
+
+  (out, out_cut), (think, think_cut) = _uncut(output, output_cut), _uncut(thinking, thinking_cut)
+  return Reply(out, think, out_cut, think_cut)
 
 
 def _nonneg_int(value: Any) -> int | None:
@@ -61,7 +93,7 @@ def identity(
 ) -> dict[str, Any]:
   """Returns what a hook names of its call; a missing field names nothing."""
   out: dict[str, Any] = {}
-  for key, field in (("c", "invocationNum"), ("n", "initialNumSteps")):
+  for key, field in _NUMBERS:
     num = _nonneg_int(payload.get(field))
     if num is not None:
       out[key] = num
@@ -78,80 +110,103 @@ def _conflict(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
   return any(k in a and k in b and a[k] != b[k] for k in _IDENTITY_KEYS)
 
 
-def _clean_call(raw: Any) -> dict[str, Any] | None:
-  if not isinstance(raw, Mapping) or not isinstance(raw.get("i"), str):
-    return None
-  started = _nonneg_int(raw.get("t"))
-  if started is None:
-    return None
-  out: dict[str, Any] = {"t": started, "i": raw["i"][:512]}
-  for key in ("c", "n", "s"):
-    num = _nonneg_int(raw.get(key))
-    if num is not None:
-      out[key] = num
-  for key in ("x", "m", "u"):
+def _clean(
+    raw: Any, numbers: Iterable[str], texts: Iterable[str], flags: Iterable[str]
+) -> dict[str, Any]:
+  """Returns the well-formed ones of the named fields of a saved entry."""
+  if not isinstance(raw, Mapping):
+    return {}
+  out: dict[str, Any] = {}
+  for key in numbers:
+    if _nonneg_int(raw.get(key)) is not None:
+      out[key] = raw[key]
+  for key in texts:
     if isinstance(raw.get(key), str) and raw[key]:
-      out[key] = raw[key][:128]
-  for key in ("spans", "maybe"):
+      out[key] = raw[key][:512 if key == "i" else 128]
+  for key in flags:
     if raw.get(key) is True:
       out[key] = True
   return out
 
 
-def sanitize(raw: Any, privacy_mode: str) -> dict[str, Any]:
+def _clean_call(raw: Any) -> dict[str, Any] | None:
+  out = _clean(raw, ("t", "c", "n", "e"), ("i", "x", "m", "u"), ("spans", "top"))
+  return out if "t" in out and "i" in out else None
+
+
+def _clean_wait(raw: Any) -> dict[str, Any] | None:
+  out = _clean(
+      raw, ("ms", "c", "n", "p", "end", "pre", "post"), ("i", "k", "g", "o", "m"), ("sure", "new", "hook")
+  )
+  return out if "ms" in out else None
+
+
+def _clean_seen(raw: Any) -> dict[str, Any] | None:
+  out = _clean(raw, (), ("k", "o"), ())
+  return out if "k" in out else None
+
+
+def sanitize(raw: Any, privacy_mode: str, *, had_calls: bool) -> dict[str, Any]:
   """Returns a well-formed `llm_timing` dict from saved state.
 
   Signatures are made for one privacy mode, so another mode starts afresh.
+
+  Args:
+    raw: The saved dict.
+    privacy_mode: The privacy mode of this hook.
+    had_calls: Whether the conversation had turns before. Without their saved
+      dict, nothing is known of their calls.
   """
   src = raw if isinstance(raw, Mapping) else {}
-  if src.get("privacy_mode") != privacy_mode:
+  known = src.get("privacy_mode") == privacy_mode
+  if not known:
     src = {}
-  open_raw = src.get("open") if isinstance(src.get("open"), list) else []
-  seen_raw = src.get("seen") if isinstance(src.get("seen"), list) else []
-  late_raw = src.get("late") if isinstance(src.get("late"), Mapping) else {}
-  last_raw = src.get("last") if isinstance(src.get("last"), Mapping) else {}
-  seen = [
-      {k: item[k][:128] for k in ("k", "o") if isinstance(item.get(k), str)}
-      for item in seen_raw[-_MAX_SEEN:]
-      if isinstance(item, Mapping) and isinstance(item.get("k"), str)
-  ]
-  late: dict[str, dict[str, Any]] = {}
-  for key, item in list(late_raw.items())[-_MAX_LATE:]:
-    if not (isinstance(key, str) and key.isascii() and key.isdigit()):
-      continue
-    if not isinstance(item, Mapping) or _nonneg_int(item.get("ms")) is None:
-      continue
-    late[key] = {"ms": item["ms"]}
-    if _nonneg_int(item.get("c")) is not None:
-      late[key]["c"] = item["c"]
-    if isinstance(item.get("m"), str) and item["m"]:
-      late[key]["m"] = item["m"][:128]
-  last: dict[str, Any] = {}
-  if isinstance(last_raw.get("i"), str):
-    last["i"] = last_raw["i"][:512]
-  if _nonneg_int(last_raw.get("n")) is not None:
-    last["n"] = last_raw["n"]
-  return {
-      "privacy_mode": privacy_mode,
-      "start": _clean_call(src.get("start")),
-      "open": [c for c in map(_clean_call, open_raw[-_MAX_OPEN:]) if c],
-      "seen": seen,
-      "late": late,
-      "last": last,
-  }
+  out: dict[str, Any] = {"privacy_mode": privacy_mode, "start": _clean_call(src.get("start"))}
+  forgot = src.get("forgot") is not False if known else had_calls
+  for key, clean, most in (
+      ("open", _clean_call, _MAX_OPEN),
+      ("seen", _clean_seen, _MAX_SEEN),
+      ("wait", _clean_wait, _MAX_WAIT),
+  ):
+    items = src.get(key)
+    kept = [c for c in map(clean, items) if c] if isinstance(items, list) else []
+    if known and (not isinstance(items, list) or len(kept) != len(items) or len(kept) > most):
+      forgot = True
+      kept = [] if key == "wait" else kept
+    out[key] = kept[-most:]
+  out["forgot"] = forgot
+  out["top"] = _nonneg_int(src.get("top"))
+  if out["top"] is None and not forgot:
+    out["top"] = -1
+  out["doubt"] = forgot if not known else src.get("doubt") is not False
+  blind = _nonneg_int(src.get("blind"))
+  out["blind"] = (2 if forgot else 0) if not known else 2 if blind is None else min(blind, 2)
+  return out
+
+
+def _irregular(timing: dict[str, Any]) -> None:
+  """A call failed, or was not seen to start or to end."""
+  timing["doubt"] = True
+  timing["blind"] = 2
 
 
 def _leave_open(timing: dict[str, Any], call: Mapping[str, Any]) -> None:
+  if len(timing["open"]) >= _MAX_OPEN:
+    timing["forgot"] = True
   timing["open"] = [*timing["open"], dict(call)][-_MAX_OPEN:]
+  _irregular(timing)
 
 
-def _stop_waiting(timing: dict[str, Any], first_step: int | None) -> None:
-  """Another call writes from `first_step` on, so those steps can be its own."""
-  timing["late"] = {
-      k: v
-      for k, v in timing["late"].items()
-      if first_step is not None and int(k) < first_step
-  }
+def stop_waiting(timing: dict[str, Any], first_step: int | None = None) -> None:
+  """Stops waiting for any step, or for those that can be from `first_step` on."""
+  kept = []
+  if first_step is not None:
+    kept = [w for w in timing["wait"] if w.get("n", first_step) < first_step]
+    for w in kept:
+      w["end"] = min(first_step, w.get("end", first_step))
+  if len(kept) != len(timing["wait"]):
+    timing["blind"] = 2
+  timing["wait"] = kept
 
 
 def call_started(
@@ -161,23 +216,29 @@ def call_started(
   if timing["start"] is not None:
     # Its report was lost, or this is a retry or the same hook again.
     _leave_open(timing, timing["start"])
+  if any(w.get("i") != inv_id for w in timing["wait"]):
+    stop_waiting(timing)
   start = {"t": now_ms, "i": inv_id, **named}
   first_step = named.get("n")
-  _stop_waiting(timing, first_step)
-  if first_step is not None and first_step > timing["last"].get("n", -1):
-    # The call's reply is the first step written after its start. A retry can
-    # name the same step as the attempt before it, and then it tells nothing.
-    start["s"] = first_step
-  timing["start"] = start
-  timing["last"] = {"i": inv_id}
   if first_step is not None:
-    timing["last"]["n"] = first_step
+    # The steps from there on can be this call's now.
+    stop_waiting(timing, first_step)
+    # A retry can name the same index as the attempt before it, and then the
+    # steps can still be that attempt's.
+    if timing["top"] is not None and first_step > timing["top"]:
+      start["top"] = True
+    timing["top"] = max(first_step, -1 if timing["top"] is None else timing["top"])
+  timing["start"] = start
 
 
-def tool_ran(timing: dict[str, Any]) -> None:
-  """PreToolUse or PostToolUse: a running call's time now spans a tool."""
+def tool_ran(timing: dict[str, Any], *, ended: bool) -> None:
+  """PreToolUse, or PostToolUse if `ended`."""
   if timing["start"] is not None:
+    # The running call's time now spans a tool.
     timing["start"]["spans"] = True
+  elif timing["wait"]:
+    key = "post" if ended else "pre"
+    timing["wait"][-1][key] = timing["wait"][-1].get(key, 0) + 1
 
 
 def session_started(timing: dict[str, Any]) -> None:
@@ -185,21 +246,13 @@ def session_started(timing: dict[str, Any]) -> None:
   if timing["start"] is not None:
     _leave_open(timing, timing["start"])
     timing["start"] = None
+  stop_waiting(timing)
 
 
 def turn_stopped(timing: dict[str, Any]) -> None:
-  """Stop: a call still running gets no time, and its report can still come.
-
-  A report that is still missing when a later turn stops is not waited for, nor
-  is the step of a textless report after its own turn.
-  """
-  timing["open"] = [
-      o
-      for o in timing["open"]
-      if not o.get("maybe") and o["i"] == timing["last"].get("i")
-  ]
+  """Stop: a call still running gets no time, and its report can still come."""
   session_started(timing)
-  timing["late"] = {}
+  timing["blind"] = max(0, timing["blind"] - 1)
 
 
 def call_reported(
@@ -208,7 +261,7 @@ def call_reported(
     inv_id: str,
     now_ms: int,
     *,
-    content_sig: str,
+    sigs: tuple[str, str],
     step_index: int | None,
     failed: bool,
 ) -> dict[str, Any] | None:
@@ -219,34 +272,46 @@ def call_reported(
     named: `identity` of the hook.
     inv_id: The turn that the report's rows go to.
     now_ms: The hook's time.
-    content_sig: Signature of the reported text, or "" when it has none.
+    sigs: Signatures of the reported text with its thinking, and of the output
+      alone (of both, if there is only thinking). Empty when it has no text.
     step_index: The report's own `stepIdx`, if any.
     failed: Whether the report gives an error.
   """
+  full_sig, text_sig = sigs
   key = ""
-  if content_sig or step_index is not None or "n" in named or "x" in named:
+  if full_sig or failed or step_index is not None or "n" in named or "x" in named:
     parts = [named.get(k, "") for k in _IDENTITY_KEYS]
-    key = _digest(repr([*parts, step_index, content_sig]))
-  repeated = bool(key) and any(s.get("k") == key for s in timing["seen"])
-  earlier_texts = {s["o"] for s in timing["seen"] if s.get("o")}
+    key = _digest(repr([*parts, step_index, full_sig, failed]))
+  repeated = bool(key) and any(s["k"] == key for s in timing["seen"])
+  text_is_new = bool(text_sig) and not timing["forgot"]
+  text_is_new = text_is_new and all(s.get("o") != text_sig for s in timing["seen"])
   if key and not repeated:
     note = {"k": key}
-    if content_sig:
+    if text_sig:
       # Removed again once the report's transcript step is known.
-      note["o"] = content_sig
+      note["o"] = text_sig
+    if len(timing["seen"]) >= _MAX_SEEN:
+      timing["forgot"] = True
     timing["seen"] = [*timing["seen"], note][-_MAX_SEEN:]
-  _stop_waiting(timing, named.get("n"))
+  if "n" in named:
+    # The reported call can have written the steps from there on.
+    stop_waiting(timing, named["n"])
 
   start = timing["start"]
   others = [o for o in timing["open"] if not _conflict(o, named)]
+  # `initialNumSteps` grows, so a report that names the highest one so far, like
+  # its start, is no older call's.
+  is_newest = start is not None and "n" in named and bool(start.get("top"))
+  is_known = bool(key) and (is_newest or not timing["forgot"])
   if (
       start is None
       or start["i"] != inv_id
       or _conflict(start, named)
       # Only one of the two hooks names its execution, which can be another one.
-      or ("x" in start) != ("x" in named)
+      or any((k in start) != (k in named) for k in ("x", "e"))
   ):
-    if len(others) == 1:
+    _irregular(timing)
+    if len(others) == 1 and key and not repeated and not timing["forgot"]:
       timing["open"].remove(others[0])
     elif not others and not repeated and start is not None:
       # A call whose start never came ran while this one did.
@@ -254,129 +319,226 @@ def call_reported(
     return None
   if repeated:
     # Most likely an earlier report again, so the running call's is to come.
+    _irregular(timing)
+    if not full_sig:
+      # But two attempts that give no text can report alike.
+      start["spans"] = True
     return None
   timing["start"] = None
-  if others:
-    # One of these calls reported, and nothing tells which one.
-    _leave_open(timing, {**start, "maybe": True})
+  if others or not is_known:
+    # It can be another call's report, so this one's can still come.
+    _leave_open(timing, start)
+    return None
+  if failed:
+    _irregular(timing)
     return None
   elapsed = now_ms - start["t"]
-  if failed or start.get("spans") or not 0 <= elapsed <= _MAX_CALL_MS:
+  sure, timing["doubt"] = not timing["doubt"], False
+  if start.get("spans") or not 0 <= elapsed <= _MAX_CALL_MS:
+    timing["blind"] = 2
     return None
-  call = {**start, **named, "ms": elapsed}
+  call = {k: v for k, v in {**start, **named}.items() if k in ("i", "c", "n", "m")}
+  call.update({"ms": elapsed, "k": key})
+  if full_sig:
+    call.update({"g": full_sig, "o": text_sig})
   if step_index is not None:
-    call["s"] = step_index
-  call["key"] = key
-  call["text_is_new"] = bool(content_sig) and content_sig not in earlier_texts
+    call["p"] = step_index
+  if text_is_new:
+    call["new"] = True
+  if sure and (step_index is not None or is_newest):
+    call["sure"] = True
   return call
 
 
-def _step_text(step: Mapping[str, Any]) -> str:
-  for key in ("content", "response", "text"):
-    if step.get(key):
-      return str(step[key]).strip()
-  return ""
-
-
-def _is_reply_step(
-    step: Mapping[str, Any], call: Mapping[str, Any], emitted_steps: Iterable[int]
-) -> bool:
-  """Whether a step is a new reply that `call` can have written."""
-  if str(step.get("type") or "").upper() != "PLANNER_RESPONSE":
-    return False
-  if str(step.get("status") or "").upper() in ("ERROR", "INVALID") or step.get("error"):
-    return False
-  index = _nonneg_int(step.get("step_index"))
-  if index is None or index in emitted_steps or index < call.get("n", 0):
-    return False
-  step_call = _nonneg_int(step.get("call_index"))
-  if step_call is not None and "c" in call and step_call != call["c"]:
-    return False
-  step_model = str(step.get("model") or "").strip()[:128]
-  return not (step_model and "m" in call and step_model != call["m"])
-
-
-def reply_step(
-    timing: dict[str, Any],
-    call: Mapping[str, Any],
-    steps: Iterable[Mapping[str, Any]],
-    emitted_steps: Iterable[int],
-    *,
-    output: str,
-    thinking: str,
-    truncated: bool,
-) -> int | None:
-  """Returns the index of the step among `steps` that is `call`'s reply.
-
-  The step is the one at the index that the hooks named, unless its text says
-  otherwise, or else the only one with exactly the reported text while no other
-  call can have written it.
-  """
-  output, thinking = output.strip(), thinking.strip()
-  steps = [s for s in steps if isinstance(s, Mapping)]
-  replies = [s for s in steps if _is_reply_step(s, call, emitted_steps)]
-
-  def _same_text(step: Mapping[str, Any]) -> bool:
-    step_thinking = str(step.get("thinking") or "").strip()
-    return _step_text(step) == output and (
-        thinking == step_thinking or (bool(output) and not (thinking and step_thinking))
-    )
-
-  def _cut(step: Mapping[str, Any]) -> bool:
-    return (
-        truncated
-        or bool(step.get("truncated_fields"))
-        or _step_text(step).endswith(_TRUNCATION_MARKER)
-    )
-
-  found: int | None = None
-  at_index = [s for s in replies if s["step_index"] == call.get("s")]
-  if len(at_index) == 1 and (
-      not (output or thinking) or _same_text(at_index[0]) or _cut(at_index[0])
-  ):
-    found = at_index[0]["step_index"]
-  elif (output or thinking) and call.get("text_is_new") and not timing["open"]:
-    same = [s for s in replies if _same_text(s)]
-    if len(same) == 1:
-      found = same[0]["step_index"]
-  if found is not None and sum(s.get("step_index") == found for s in steps) != 1:
-    return None
-  if found is not None:
-    for note in timing["seen"]:
-      if note.get("k") == call["key"]:
-        note.pop("o", None)
-  return found
-
-
-def expect_step(
-    timing: dict[str, Any], call: Mapping[str, Any], emitted_steps: Iterable[int]
+def wait_for_step(
+    timing: dict[str, Any], call: Mapping[str, Any], *, on_hook_row: bool
 ) -> None:
-  """Keeps the time of a textless report until its transcript step comes."""
-  index = call.get("s")
-  if index is None or index in emitted_steps:
-    return
-  late = {**timing["late"], str(index): {k: call[k] for k in ("ms", "c", "m") if k in call}}
-  timing["late"] = dict(list(late.items())[-_MAX_LATE:])
+  """Keeps the time of a call whose transcript step has not come yet."""
+  if len(timing["wait"]) >= _MAX_WAIT:
+    stop_waiting(timing)
+  timing["wait"].append({**call, **({"hook": True} if on_hook_row else {})})
 
 
-def late_steps(
+def _kind(step: Mapping[str, Any]) -> str:
+  kind = str(step.get("type") or "").upper()
+  if kind == "PLANNER_RESPONSE":
+    failed = str(step.get("status") or "").upper() in ("ERROR", "INVALID")
+    return "error" if failed or step.get("error") else "reply"
+  if kind in ("", "ERROR_MESSAGE"):
+    return "error"
+  if kind == "USER_INPUT":
+    return "user"
+  return "quiet" if kind in _QUIET_STEPS else "tool"
+
+
+def _step_reply(step: Mapping[str, Any]) -> Reply:
+  output = next((str(step[k]) for k in _OUTPUT_FIELDS if step.get(k)), "")
+  raw = step.get("truncated_fields")
+  if isinstance(raw, Mapping):
+    raw = [k for k, v in raw.items() if v]
+  named = {str(f).strip().lower() for f in raw} if isinstance(raw, (list, tuple, set)) else set()
+  # Marks that name no known field can mean any of them.
+  unclear = bool(raw) and not named & {*_OUTPUT_FIELDS, "thinking"}
+  return as_reply(
+      output,
+      str(step.get("thinking") or ""),
+      output_cut=unclear or bool(named & set(_OUTPUT_FIELDS)),
+      thinking_cut=unclear or "thinking" in named,
+  )
+
+
+def _same(a: str, a_cut: bool, b: str, b_cut: bool) -> bool:
+  """Whether two texts agree, as far as the one that is cut short goes."""
+  if a_cut and b_cut:
+    return a.startswith(b) or b.startswith(a)
+  if a_cut:
+    return b.startswith(a)
+  return a.startswith(b) if b_cut else a == b
+
+
+def _evidence(
+    call: Mapping[str, Any],
+    step: Mapping[str, Any],
+    reply: Reply | None,
+    signatures: Callable[[str, str], tuple[str, str]],
+    by_size: bool,
+) -> str:
+  """Tells how a step's content fits a call: "text", "weak", or "" if it does not.
+
+  Args:
+    call: The timed call.
+    step: A transcript step.
+    reply: The reported text. None if only its signatures were kept.
+    signatures: Returns the `sigs` of a text and its thinking.
+    by_size: Whether signatures only tell the size of a text.
+  """
+  if _kind(step) != "reply":
+    return ""
+  if "c" in call and step.get("call_index") is not None and step["call_index"] != call["c"]:
+    return ""
+  model = str(step.get("model") or "").strip()[:128]
+  if model and "m" in call and model != call["m"]:
+    return ""
+  if "g" not in call:
+    return "weak"
+  own = _step_reply(step)
+  cut = own.output_cut or own.thinking_cut
+  if reply is None:
+    full_sig, text_sig = signatures(own.output, own.thinking)
+    if text_sig != call["o"]:
+      return ""
+    # One of the two can leave the thinking out.
+    if full_sig != call["g"] and own.thinking and call["g"] != call["o"]:
+      return ""
+    return "weak" if by_size else "text"
+  if not _same(own.output, own.output_cut, reply.output, reply.output_cut):
+    return ""
+  if (own.thinking or own.thinking_cut) and (reply.thinking or reply.thinking_cut):
+    if not _same(own.thinking, own.thinking_cut, reply.thinking, reply.thinking_cut):
+      return ""
+  elif not (own.output and reply.output):
+    return "weak" if cut else ""
+  if cut or reply.output_cut or reply.thinking_cut:
+    return "weak"
+  return "text"
+
+
+def match_steps(
     timing: dict[str, Any],
     steps: Iterable[Mapping[str, Any]],
-    emitted_steps: Iterable[int],
-) -> dict[int, int]:
-  """Returns, by step index, the times of `steps` that were waited for."""
-  found: dict[int, int] = {}
-  steps = [s for s in steps if isinstance(s, Mapping)]
-  for step in steps:
-    index = _nonneg_int(step.get("step_index"))
-    call = timing["late"].get(str(index)) if index is not None else None
-    if call is None:
+    signatures: Callable[[str, str], tuple[str, str]],
+    *,
+    by_size: bool,
+    renumbered: bool,
+    call: dict[str, Any] | None = None,
+    reply: Reply = Reply(),
+) -> tuple[dict[int, dict[str, int]], bool]:
+  """Finds the replies of the timed calls among new transcript steps.
+
+  The transcript has to tell the same story as the hooks. From a call's first
+  step on, its reply comes first, then no more tools than hooks were seen after
+  its report, and then the next call's steps. A call that does not fit has no
+  latency. Nor has a reply that is known by its index or its size alone, if an
+  attempt before it can still have written it.
+
+  Args:
+    timing: The conversation's `llm_timing`.
+    steps: The transcript steps that are written now, in their order.
+    signatures: Returns the `sigs` of a text and its thinking.
+    by_size: Whether signatures only tell the size of a text.
+    renumbered: Whether the transcript is not the file that the hooks named
+      their step indexes in.
+    call: The call that is being reported now, if it is timed.
+    reply: The text of that report.
+
+  Returns:
+    The `latency_ms` of the replies by step index, and whether the step of
+    `call` is still to come.
+  """
+  calls = [*timing["wait"], *([] if call is None else [call])]
+  timing["wait"] = []
+  batch = list(steps)
+  kinds = [_kind(s) for s in batch]
+  index = [_nonneg_int(s.get("step_index")) for s in batch]
+  in_order = None not in index and all(a < b for a, b in zip(index, index[1:]))
+  if renumbered or not in_order:
+    timing["blind"] = 2
+    return {}, False
+
+  found: dict[int, dict[str, int]] = {}
+  to_come = False
+  pos = 0
+  for k, timed in enumerate(calls):
+    is_now = timed is call
+    has_later = k + 1 < len(calls) or timing["start"] is not None
+    first, named = timed.get("n"), timed.get("p")
+    end = timed.get("end")
+
+    def _is_there(i: int) -> bool:
+      return i < len(batch) and (end is None or index[i] < end)
+
+    if first is not None:
+      pos = next((i for i, n in enumerate(index) if n >= first), len(batch))
+    lead = {"quiet"} if first is not None or {*kinds[:pos]} - {"quiet", "user"} else {"quiet", "user"}
+    notes = 0
+    while pos < len(batch) and kinds[pos] in lead:
+      pos += 1
+      notes += 1
+    if pos == len(batch):
+      if is_now:
+        to_come = True
+      else:
+        timing["wait"].append(timed)
       continue
-    if (
-        _is_reply_step(step, call, emitted_steps)
-        and sum(s.get("step_index") == index for s in steps) == 1
-    ):
-      found[index] = call["ms"]
-  for index in found:
-    del timing["late"][str(index)]
-  return found
+
+    fits = ""
+    if _is_there(pos):
+      fits = _evidence(timed, batch[pos], reply if is_now else None, signatures, by_size)
+    if named is not None:
+      bound = index[pos] == named
+    elif first is not None:
+      # No step may be missing before the reply.
+      bound = index[pos] == first + notes
+    else:
+      bound = bool(timed.get("new")) and not timing["open"]
+    if fits == "weak" and (named is not None or first is not None):
+      bound = bound and bool(timed.get("sure"))
+    elif fits == "weak":
+      bound = bound and not is_now and not timing["blind"]
+    at = index[pos]
+    tools = 0
+    if fits and bound:
+      pos += 1
+      while _is_there(pos) and kinds[pos] in ("tool", "quiet"):
+        tools += kinds[pos] == "tool"
+        pos += 1
+      # The rest has to be a later call's, or the next turn's.
+      bound = not _is_there(pos) or kinds[pos] == "user" or (end is None and has_later)
+    if not (fits and bound) or tools > max(timed.get("pre", 0), timed.get("post", 0)):
+      timing["blind"] = 2
+      continue
+    found[at] = {"hook_row_total_ms" if timed.get("hook") else "total_ms": timed["ms"]}
+    for note in timing["seen"]:
+      if note["k"] == timed.get("k"):
+        note.pop("o", None)
+  return found, to_come

@@ -75,13 +75,13 @@
 --      keeping the transcript's identity and tokens); older rows that omit
 --      correlation IDs stay visible, with model-less fallbacks filtered from
 --      `v_antigravity_daily_usage_by_model` via `is_hook_fallback`.
---      The writer puts the time of a model call on one row only. When that is
---      the collapsed hook row, the transcript `LLM_RESPONSE` row takes its
---      `latency_ms`, provided that neither row could pair with another one and
---      both have the same text (`content.content`, if logged) and size
---      (`content.content_bytes`). Unless both give the same `step_index`, no
---      other transcript reply of the turn without a latency may have that size.
---      Otherwise the transcript row stays without a latency.
+--      The writer puts the `latency_ms.total_ms` of a model call on one row
+--      only. When that is the hook row, and the writer then finds the step that
+--      is this call's reply, that step's row says so with the same number in
+--      `latency_ms.hook_row_total_ms`. Only then does the transcript row take
+--      the collapsed hook row's `latency_ms`. This view never works out by
+--      itself, from text, size or order, which step a time belongs to; a
+--      transcript row without that number stays without a latency.
 --
 -- Legacy token normalization:
 --   Current writer rows populate `usage_metadata.uncached_input_token_count`
@@ -1051,22 +1051,6 @@ matched_transcript_models_cte AS (
     )
   GROUP BY m.session_id, m.invocation_id, m.transcript_row_seq
 ),
-untimed_transcript_replies_cte AS (
-  SELECT
-    session_id,
-    invocation_id,
-    _row_seq,
-    _step_index,
-    COALESCE(JSON_VALUE(content, '$.content'), '') AS _content_text,
-    JSON_VALUE(content, '$.content_bytes') AS _content_bytes,
-    COUNT(*) OVER (
-      PARTITION BY session_id, invocation_id, JSON_VALUE(content, '$.content_bytes')
-    ) AS _same_size_count
-  FROM indexed_events_cte
-  WHERE _is_transcript_llm
-    AND event_type = 'LLM_RESPONSE'
-    AND SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NULL
-),
 matched_transcript_latencies_cte AS (
   SELECT
     m.session_id,
@@ -1074,25 +1058,17 @@ matched_transcript_latencies_cte AS (
     m.transcript_row_seq,
     h_lat.latency_ms AS matched_hook_latency_ms
   FROM matched_hook_fallbacks_cte AS m
-  JOIN hook_fallback_edges_cte AS e_lat
-    ON m.session_id = e_lat.session_id
-    AND m.invocation_id = e_lat.invocation_id
-    AND m.hook_row_seq = e_lat.hook_row_seq
-    AND m.transcript_row_seq = e_lat.transcript_row_seq
   JOIN indexed_events_cte AS h_lat
     ON m.session_id = h_lat.session_id
     AND m.invocation_id = h_lat.invocation_id
     AND m.hook_row_seq = h_lat._row_seq
-  JOIN untimed_transcript_replies_cte AS t_lat
+  JOIN indexed_events_cte AS t_lat
     ON m.session_id = t_lat.session_id
     AND m.invocation_id = t_lat.invocation_id
     AND m.transcript_row_seq = t_lat._row_seq
-  WHERE e_lat.h_deg = 1
-    AND e_lat.t_deg = 1
-    AND COALESCE(JSON_VALUE(h_lat.content, '$.content'), '') = t_lat._content_text
-    AND JSON_VALUE(h_lat.content, '$.content_bytes') = t_lat._content_bytes
-    AND (t_lat._same_size_count = 1 OR t_lat._step_index = h_lat._step_index)
-    AND SAFE_CAST(JSON_VALUE(h_lat.latency_ms, '$.total_ms') AS INT64) IS NOT NULL
+  WHERE t_lat.event_type = 'LLM_RESPONSE'
+    AND SAFE_CAST(JSON_VALUE(t_lat.latency_ms, '$.hook_row_total_ms') AS INT64)
+      = SAFE_CAST(JSON_VALUE(h_lat.latency_ms, '$.total_ms') AS INT64)
 ),
 canonical_events_cte AS (
   SELECT

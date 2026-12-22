@@ -72,23 +72,49 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
 - **Model call latency (live hooks only)**: `latency_ms.total_ms` of an
   `LLM_RESPONSE` row is the wall time from the call's `PreInvocation` hook to
   its `PostInvocation` hook. One row per call has it: the transcript row, or
-  the provisional hook row when the transcript step comes later.
-  `v_antigravity_events_dedup` hands the time over when it merges the two. A
-  row is written either way; it stays without a latency when the hooks do not
-  show whose time it is:
+  the provisional hook row when the transcript step comes later. Once the
+  plugin has matched that later step to the call, the step's row repeats the
+  number as `latency_ms.hook_row_total_ms`, and only then does
+  `v_antigravity_events_dedup` give it the hook row's `total_ms` when it merges
+  the two. The view never works out by itself which step a time belongs to.
+
+  A row is written either way, and nothing else in it depends on the latency.
+  It stays without one when it is not certain whose time it is:
   - the call's start or its report was lost or came twice, or the report may be
-    another attempt's or an earlier turn's;
+    another attempt's or an earlier turn's. That includes a report whose
+    `executionNum` or `executionId` differs from the start's, or that only one
+    of the two hooks gives;
+  - an older report may be forgotten. The state keeps the newest 64 reports and
+    8 calls without a report. After one is dropped, or the state is lost or
+    `privacy_mode` changes, only calls that both hooks give a new highest
+    `initialNumSteps` are timed for the rest of the conversation;
   - a tool ran before the report. Antigravity can send a call's
     `PostInvocation` after the call's tools, so calls that run tools are often
     not timed;
+  - the transcript shows a tool, an error, or another reply that the hooks do
+    not account for, between the call's first step and its reply or right after
+    the reply. Without `initialNumSteps` that is any such step that was not yet
+    written when the call was reported, also one of the call before;
   - the call failed, or its time is negative or over 1 h;
-  - the reply's transcript step cannot be told: the hooks give neither the
-    reply's text nor a step index (`initialNumSteps` or `stepIdx`), two replies
-    are alike, or without the text the step comes after the turn's `Stop`.
+  - the reply's transcript step is not certain: the hooks give neither the
+    reply's text nor a step index (`initialNumSteps` or `stepIdx`), the step
+    that they name is missing or has another text, two replies are alike, the
+    text of a later step is cut short, the transcript was rewritten in this
+    turn, or the step comes after its turn has ended. The provisional hook row,
+    if there is one, can still have the time;
+  - an attempt before the call failed, gave no text, or was not seen to end, so
+    the step can be that attempt's, and only an index, a size, or the start of
+    a text says otherwise;
+  - the row has no room for it under `max_row_bytes`.
 
-  If several hooks around a retry are lost, the remaining two can look like one
-  call, and its time then includes the lost attempt. Rows from `import` have no
-  model call latency.
+  This is only as good as the hooks and steps that arrive. If the hooks of a
+  tool or of a retry are lost and no step shows it yet when the row is written,
+  the time includes that tool or attempt. If a call's start is lost and its
+  report comes after the next call's start, it can get the time since that
+  start. A hook row that is already written is not corrected when a later step
+  shows the mistake: the merged row of the view then has no latency, but a
+  query on the raw table, like Sample Query 3, still counts the hook row's.
+  Rows from `import` have no model call latency.
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication

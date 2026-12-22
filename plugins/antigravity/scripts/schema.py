@@ -398,3 +398,17 @@ def make_row(
       "is_truncated": bool(is_truncated or stats.truncated),
   }
   return sanitize_mod.fit_row_bytes(row, eff_max_row_bytes)
+
+
+def add_latency(
+    row: dict[str, Any], latency_ms: Mapping[str, int], max_row_bytes: int
+) -> bool:
+  """Sets `latency_ms` of a finished row, unless that takes it over its limit.
+
+  A row without room for it stays as it is: nothing else is cut for a latency.
+  """
+  timed = {**row, "latency_ms": _serialize_json_col(dict(latency_ms))}
+  if sanitize_mod.fit_row_bytes(timed, max_row_bytes) != timed:
+    return False
+  row.update(timed)
+  return True
