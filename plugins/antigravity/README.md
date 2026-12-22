@@ -339,10 +339,10 @@ tighten-only**:
 
 ### Known Limitations
 
-The first two are in how the hooks follow a conversation and are tracked in
-[#251](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/issues/251).
-The last is the open part of item 3 of
-[#243](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/issues/243).
+The first two are in how the hooks follow a conversation and are tracked in the
+[held-turn follow-up issue](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/issues/251).
+The last is the open part of item 3 in the
+[earlier follow-up issue](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/issues/243).
 
 - **Turns that ran while tracing was off can be uploaded later**: The hooks skip
   the events of a workspace that is opted out, under the kill switch, or whose
