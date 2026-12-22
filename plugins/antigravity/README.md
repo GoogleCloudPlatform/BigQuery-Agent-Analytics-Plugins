@@ -68,33 +68,27 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   `total_token_count = input_tokens + cache_read_tokens + cache_write_tokens + output_tokens`—along
   with `model`, `content`, `thinking`, `tool_calls`, and tool/command
   `exit_code` (including generic tool steps and `"Command exited with code <N>."`
-  diagnostics). Live `LLM_RESPONSE` rows record hook-observed wall time from
-  `PreInvocation` to `PostInvocation` in `latency_ms.total_ms` (falling back to
-  transcript step latency or timestamps during static `import`). A repeated
-  `PreInvocation` for the same call within 15 s that reports no different
-  model or execution counts as a duplicate delivery and keeps the earliest
-  start. For a turn's first call (`invocationNum` 0), which could also be a
-  new turn's, both must also report the same non-empty execution ID. Any
-  other repeat, such as a retry after a lost `PostInvocation`, is timed from
-  its own start. The row stays without `latency_ms.total_ms` when the time
-  is not known to be the call's: its start was lost, is more than 1 h old or
-  is after its end (the clock was set back), or a tool ran since that start.
-  A retry under another model or execution is the exception: the tool can be
-  the earlier attempt's, so the retry keeps its time, which can then span a
-  tool if the hooks around that tool were lost. A report that leaves out its
-  model or execution, and so names none but the retry's, counts as the
-  retry's, under the model that the retry started with; one that may be
-  another attempt's keeps its reply without a time. A report that looks like
-  an earlier attempt's or turn's while a call runs writes its row only if that
-  call has reported nothing else by the time the turn goes on or stops, or if
-  another reply came that only the same earlier attempt can have sent. A call
-  that fails and gives only its error, or only thinking, writes an `LLM_ERROR`
-  row, with its time, so it counts as no response. The transcript's message of
-  that failure links to that row by the call index or the error's text, and a
-  planner step of the failed call that comes with or after that message is an
-  `LLM_RESPONSE` without a time. The failure is counted twice when the message
-  has neither the call index nor the text in common with the hook, or comes at
-  a later hook than that step.
+  diagnostics).
+- **Model call latency (live hooks only)**: `latency_ms.total_ms` of an
+  `LLM_RESPONSE` row is the wall time from the call's `PreInvocation` hook to
+  its `PostInvocation` hook. One row per call has it: the transcript row, or
+  the provisional hook row when the transcript step comes later.
+  `v_antigravity_events_dedup` hands the time over when it merges the two. A
+  row is written either way; it stays without a latency when the hooks do not
+  show whose time it is:
+  - the call's start or its report was lost or came twice, or the report may be
+    another attempt's or an earlier turn's;
+  - a tool ran before the report. Antigravity can send a call's
+    `PostInvocation` after the call's tools, so calls that run tools are often
+    not timed;
+  - the call failed, or its time is negative or over 1 h;
+  - the reply's transcript step cannot be told: the hooks give neither the
+    reply's text nor a step index (`initialNumSteps` or `stepIdx`), two replies
+    are alike, or without the text the step comes after the turn's `Stop`.
+
+  If several hooks around a retry are lost, the remaining two can look like one
+  call, and its time then includes the lost attempt. Rows from `import` have no
+  model call latency.
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication
@@ -383,14 +377,11 @@ being written to spool or BigQuery:
 - **Local hook state & spool directory safety**: the per-conversation state
   file under `state_dir` keeps the agent's latest reply only for the `Stop`-time
   `AGENT_RESPONSE` fallback: redacted and capped like row content, or just its
-  byte count under `metadata_only`. While its turn runs, a reply that waits for
-  its transcript step is also kept as check codes of its redacted text, to tell
-  a truncated copy of it by, and a reply that may be an earlier attempt's as
-  the redacted row that it would write; treat both like that text. They go when
-  the turn stops, and no replay checkpoint has them: a waiting reply is then
-  kept as its length and one hash of its whole redacted text, or as its byte
-  count and length under `metadata_only`. Prompts are kept only as short hashes
-  for deduplication. Spool and per-UID temp base directories are created `0700`;
+  byte count under `metadata_only`. Prompts are kept only as short hashes for
+  deduplication. To time model calls, the state also keeps the start times,
+  IDs, and model names of recent calls and a short hash of each recent reply
+  (its byte count under `metadata_only`), but no text. Spool and per-UID temp
+  base directories are created `0700`;
   user-owned legacy `0755`/`0775` directories are automatically self-healed to
   `0700`, while symlinks, foreign-owned directories, and world-writable
   (`0777`) spool or base directories are refused with a `chmod 700` recovery
@@ -574,9 +565,9 @@ the rows rebuilt from its `transcript_full.jsonl` (found through the hook
 state), else its pending rows. Once a session has gone live, its older dry-run
 rows stay hidden even when no live rows are left to show; a warning then says so
 (`--source dry-run` still shows them). Rows rebuilt for a live session come with
-a warning that their trace, span, and invocation ids, and their `latency_ms`
-(from the transcript, not hook timing), can differ from the rows the plugin
-sends to BigQuery. Choose with `--source dry-run|spool|state`,
+a warning that their trace, span, and invocation ids can differ from the rows
+the plugin sends to BigQuery, and that model calls have no `latency_ms`. Choose
+with `--source dry-run|spool|state`,
 `--session <id>`, or `--transcript <file>` (a transcript or one spool envelope
 `.json`). Each event shows its `event_type`, `trace_id`, token and cache counts,
 tool, exit code, latency, and a preview of its payload. The preview masks the
