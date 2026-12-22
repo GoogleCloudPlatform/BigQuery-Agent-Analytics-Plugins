@@ -3260,7 +3260,9 @@ class RedactDiagnosticTests(unittest.TestCase):
         with mock.patch.object(sanitize_mod, "redact_diagnostic", None):
             row_only = bigquery_rest.redact_diagnostic(raw)
         self.assertNotIn("CookieCanary123", row_only)
-        self.assertTrue(row_only.startswith("Cookie: sid=[REDACTED]"))
+        self.assertTrue(
+            row_only.startswith("Cookie: sid=[REDACTED]"), row_only
+        )
 
     def test_redact_diagnostic_row_sanitizer_tuple_needs_text_first(
         self,

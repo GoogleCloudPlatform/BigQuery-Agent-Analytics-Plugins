@@ -45644,7 +45644,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     the value is from (also one in a header block above), and also for a
     short value and for one with too many words to compare one by one. So it
     does with a line that has a field that may be a cookie pair (`;
-    user_id=...`). The same line with neither stays readable."""
+    user_id=...`), and also the value of an `Authorization` or
+    `Proxy-Authorization` header, with any scheme or none. The same line with
+    neither stays readable."""
     hdr = "\n  X-Api-Key: SecK222\n  "
     kept = "\n  X-Api-Key: [REDACTED]"
     msg = 'status=403; error="Permission denied'
@@ -45705,6 +45707,22 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           (f"{label}_{name}", raw.replace(old, new), rt.replace(old, new))
           for label, raw, rt in cases[:9]
       ]
+    for cookie, nl in (("Cookie", "\n"), ("Set-Cookie", "\r\n")):
+      for name in ("Authorization", "Proxy-Authorization"):
+        for scheme, shown in (
+            ("Bearer ", "Bearer "),
+            ("Basic ", "Basic "),
+            ("Digest ", ""),
+            ("", ""),
+        ):
+          for delim in ("", ";"):
+            cases.append((
+                f"{cookie}{delim}_{name}_{scheme.strip() or 'no_scheme'}",
+                f"{cookie}: sid=SecA111{delim}{nl}  {name}: {scheme}SecK222"
+                f'{nl}  {msg} SecA111"',
+                f"{cookie}: sid=[REDACTED]{delim}{nl}"
+                f"  {name}: {shown}[REDACTED]",
+            ))
     full = tuple(
         (label, raw, rt, " ".join(rt.split()), leaked)
         for label, raw, rt in cases
@@ -46220,6 +46238,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
                 'status=403\ncode=7; error="denied SecA111"',
             ):
               if folded == "X-Api-Key:" and "\n" in diag:
+                # The first diagnostic line is the value of that empty header
+                # then, so none is left between it and the cookie list.
                 continue
               text = (
                   f"{hdr}: sid=SecA111;\n{lines}  {folded}\n{diag}\n{item}"
@@ -46229,18 +46249,419 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
                 self.assertNotIn("Sec", once.replace("Secure", ""))
                 self.assertEqual(sanitize.redact_text(once), once)
             text = (
-                f"{hdr}: sid=SecA111;\n  {folded}\n"
+                f"{hdr}: sid=SecA111;\n{lines}  {folded}\n"
                 f'status=403; error="access denied"\n{item}'
             )
             with self.subTest(text=text):
               once = sanitize.redact_text(text)
               self.assertEqual(
                   once,
-                  f"{hdr}: sid=[REDACTED];\n  "
+                  # The cookie value takes in the lines before a header that
+                  # folds under it.
+                  f"{hdr}: sid=[REDACTED];\n"
+                  + ("[REDACTED]\n  " if lines else "  ")
                   + folded.replace("SecK222", "[REDACTED]")
                   + f'\nstatus=403; error="access denied"\n{red_item}',
               )
               self.assertEqual(sanitize.redact_text(once), once)
+
+  def _assert_line_break_cases(
+      self,
+      cases: tuple[tuple[str, str, str, str, tuple[str, ...]], ...],
+  ) -> None:
+    """Runs `_assert_wrapped_cookie_error_surface_cases` on the cases with LF
+    and with CRLF line breaks."""
+    self._assert_wrapped_cookie_error_surface_cases(
+        cases
+        + tuple(
+            (
+                f"{label}_crlf",
+                raw.replace("\n", "\r\n"),
+                expect_rt.replace("\n", "\r\n"),
+                expect_rd,
+                leaked,
+            )
+            for label, raw, expect_rt, expect_rd, leaked in cases
+        )
+    )
+
+  def test_repeated_masked_value_masks_only_its_own_diag_line(self) -> None:
+    """A diagnostic line that repeats a masked value (`error="denied ..."`)
+    is masked with the header value before it, and nothing else changes: the
+    lines of the cookie list after it stay masked, and so do the header names
+    and the diagnostic lines of other cookie blocks stay readable."""
+    leaked = ("SecA111", "SecB333", "SecE000", "SecK222", "SecK444")
+    masked = "Cookie: a=[REDACTED]\n  X-Api-Key: [REDACTED]"
+    self._assert_line_break_cases((
+        (
+            "cookie_list_after_it",
+            "Cookie: sid=SecA111; X-Api-Key: SecK222\nstatus=403\n"
+            'error="denied SecA111"\n; otp=SecB333; X-Api-Key: SecK444\n'
+            "; theme=SecE000",
+            "Cookie: sid=[REDACTED]; [REDACTED]; otp=[REDACTED]; [REDACTED]\n"
+            "; theme=[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            leaked,
+        ),
+        (
+            "block_after_it",
+            'Cookie: a=SecA111\n  X-Api-Key: SecK222\n  error="no SecA111"\n\n'
+            "Cookie: a=SecB333\n  X-Api-Key: SecK444\n  status=200",
+            f"{masked}\n\n{masked}\n  status=200",
+            "Cookie: a=[REDACTED] X-Api-Key: [REDACTED] "
+            "Cookie: a=[REDACTED] X-Api-Key: [REDACTED] status=200",
+            leaked,
+        ),
+        (
+            "block_before_it",
+            "Cookie: a=SecA111\n  X-Api-Key: SecK222\n  status=200\n\n"
+            'Cookie: a=SecB333\n  X-Api-Key: SecK444\n  error="no SecB333"',
+            f"{masked}\n  status=200\n\n{masked}",
+            "Cookie: a=[REDACTED] X-Api-Key: [REDACTED] status=200 "
+            "Cookie: a=[REDACTED] X-Api-Key: [REDACTED]",
+            leaked,
+        ),
+        (
+            "after_masked_inline_header",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n"
+            'error="denied SecA111"',
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            leaked,
+        ),
+        (
+            "after_masked_inline_header_and_separator",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\u2029\n"
+            'error="denied SecA111"',
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            leaked,
+        ),
+    ))
+
+  def test_line_separator_after_cookie_flag_keeps_list_masked(self) -> None:
+    """A line or paragraph separator (U+2028, U+2029) at the end of a line of
+    cookie flags does not end the cookie list: a pair on the next line is
+    masked, as with no separator, and so it is after a line that starts with
+    an attribute. A diagnostic line there stays readable."""
+    leaked = ("SecA111", "SecE000")
+    for sep in ("\u2028", "\u2029"):
+      self._assert_line_break_cases((
+          (
+              "flags_line",
+              f"Cookie: sid=SecA111\nSecure; HttpOnly;\n; Secure{sep}\n"
+              "; session=SecE000",
+              f"Cookie: sid=[REDACTED]; HttpOnly;\n; Secure{sep}\n"
+              "; session=[REDACTED]",
+              "Cookie: sid=[REDACTED]; HttpOnly; ; Secure "
+              "; session=[REDACTED]",
+              leaked,
+          ),
+          (
+              "flags_line_set_cookie",
+              f"Set-Cookie: sid=SecA111\n; HttpOnly{sep}\n; session=SecE000",
+              f"Set-Cookie: sid=[REDACTED]; HttpOnly{sep}\n"
+              "; session=[REDACTED]",
+              "Set-Cookie: sid=[REDACTED]; HttpOnly ; session=[REDACTED]",
+              leaked,
+          ),
+      ))
+      raw = (
+          "Cookie: sid=SecA111\nstatus=403\n"
+          f"; SameSite=Lax; Secure{sep}\n; session=SecE000"
+      )
+      expect = (
+          "Cookie: sid=[REDACTED]; SameSite=Lax; [REDACTED]; "
+          "session=[REDACTED]"
+      )
+      with self.subTest(case="attribute_line", sep=sep):
+        self.assertEqual(sanitize.redact_text(raw), expect)
+        self.assertEqual(sanitize.redact_text(expect), expect)
+      # A second separator, between pairs of the next line.
+      raw = (
+          f"Cookie: sid=SecA111\n; Secure,\nHttpOnly;{sep}\n"
+          f", theme=SecB222{sep}; session=SecE000"
+      )
+      with self.subTest(case="separator_in_next_line", sep=sep):
+        once = sanitize.redact_text(raw)
+        self.assertNotIn("Sec", once.replace("Secure", ""))
+        self.assertEqual(sanitize.redact_text(once), once)
+      raw = f"Cookie: sid=SecA111\nSecure{sep}\nstatus=403"
+      expect = f"Cookie: sid=[REDACTED]\nSecure{sep}\nstatus=403"
+      self._assert_row_text_cases((("diag_line", raw, expect, leaked),))
+
+  def test_cookie_list_mask_ends_before_header_name_after_separator(
+      self,
+  ) -> None:
+    """The mask of a cookie list line ends before a sensitive header name
+    that a line or paragraph separator (U+2028, U+2029) comes before, so the
+    value of that header is masked, too. A header line folded under a cookie
+    header that takes in such a line takes in that value, also on the next
+    line."""
+    leaked = ("SecA111", "SecB333", "SecK222", "SecK444")
+    for sep in ("\u2028", "\u2029"):
+      self._assert_line_break_cases((
+          (
+              "comma_api_key",
+              f"Set-Cookie: sid=SecA111\n, otp=SecB333{sep}X-Api-Key: SecK444",
+              f"Set-Cookie: sid=[REDACTED], otp=[REDACTED]{sep}"
+              "X-Api-Key: [REDACTED]",
+              "Set-Cookie: sid=[REDACTED], otp=[REDACTED] "
+              "X-Api-Key: [REDACTED]",
+              leaked,
+          ),
+          (
+              "semicolon_authorization",
+              f"Cookie: sid=SecA111\n; otp=SecB333{sep}"
+              "Authorization: Bearer SecK444",
+              f"Cookie: sid=[REDACTED]; otp=[REDACTED]{sep}"
+              "Authorization: Bearer [REDACTED]",
+              "Cookie: sid=[REDACTED]; otp=[REDACTED] "
+              "Authorization: Bearer [REDACTED]",
+              leaked,
+          ),
+          (
+              "folded_header_takes_in_next_line",
+              "Cookie: sid=SecA111;\n  X-Goog-Api-Key: SecK222\n"
+              f"; otp=SecB333{sep}X-Api-Key:\nSecK444",
+              "Cookie: sid=[REDACTED];\n  X-Goog-Api-Key: [REDACTED]",
+              "Cookie: sid=[REDACTED]; X-Goog-Api-Key: [REDACTED] "
+              "X-Api-Key: [REDACTED]",
+              leaked,
+          ),
+      ))
+
+  def test_cookie_pair_after_list_led_header_is_masked(self) -> None:
+    """A pair on the line after a sensitive header that goes on with a cookie
+    list on its own line (`; X-Api-Key: ...`, then `; theme=...`) is masked in
+    one pass, whether the value of that header is on its line or wraps. A
+    diagnostic line there stays readable."""
+    leaked = ("SecA111", "SecE000", "SecK222")
+    self._assert_line_break_cases((
+        (
+            "wrapped_value",
+            "Cookie: sid=SecA111\n; X-Api-Key:\n  SecK222\n; theme=SecE000",
+            "Cookie: sid=[REDACTED]\n; X-Api-Key:\n  [REDACTED]",
+            "Cookie: sid=[REDACTED] ; X-Api-Key: [REDACTED]",
+            leaked,
+        ),
+        (
+            "value_on_its_line",
+            "Set-Cookie: sid=SecA111\n, X-Api-Key: SecK222\n; theme=SecE000",
+            "Set-Cookie: sid=[REDACTED]\n, X-Api-Key: [REDACTED]",
+            "Set-Cookie: sid=[REDACTED], [REDACTED]; theme=[REDACTED]",
+            leaked,
+        ),
+        (
+            "diag_line",
+            "Cookie: sid=SecA111\n; X-Api-Key: SecK222\nstatus=403",
+            "Cookie: sid=[REDACTED]\n; X-Api-Key: [REDACTED]\nstatus=403",
+            "Cookie: sid=[REDACTED]; [REDACTED] status=403",
+            leaked,
+        ),
+    ))
+
+  def test_diagnostic_tail_after_later_cookie_header_is_stable(self) -> None:
+    """With a sensitive header above the `Cookie` header, too, the first
+    `redact_diagnostic` pass drops a diagnostic tail with a field that may be
+    a cookie pair (`; user_id=...`), as the second one does, and keeps one
+    with none. The row keeps both."""
+    leaked = ("SecA111", "SecK222", "SecK444")
+    for first, shown in (
+        ("X-Api-Key: SecK222", "X-Api-Key: [REDACTED]"),
+        ("Authorization: Bearer SecK222", "Authorization: Bearer [REDACTED]"),
+    ):
+      for cookie in ("Cookie", "Set-Cookie"):
+        raw = f"{first}\n{cookie}: sid=SecA111\nX-Api-Key: SecK444\n"
+        row = f"{shown}\n{cookie}: sid=[REDACTED]\nX-Api-Key: [REDACTED]\n"
+        diag = " ".join(row.split())
+        self._assert_line_break_cases(tuple(
+            (
+                tail,
+                raw + tail,
+                row + tail,
+                f"{diag} {tail}" if kept else diag,
+                leaked,
+            )
+            for tail, kept in (
+                ("status=403; user_id=123456", False),
+                ("status=403; retry=3", False),
+                ('status=403; error="Permission denied"', True),
+            )
+        ))
+
+  def test_whitespace_parted_diag_fields_after_folded_header_stay(
+      self,
+  ) -> None:
+    """Diagnostic fields that only whitespace parts (`status=403
+    latency=12ms`) start no cookie pair, so such a line below a header that is
+    folded under a cookie header stays readable. A field after a `;` that may
+    be a pair, or a cookie flag, is masked with that header's value."""
+    leaked = ("SecA111", "SecK222")
+    cases = []
+    for cookie in ("Cookie", "Set-Cookie"):
+      raw = f"{cookie}: sid=SecA111\n  X-Api-Key: SecK222"
+      masked = f"{cookie}: sid=[REDACTED]\n  X-Api-Key: [REDACTED]"
+      for tail, kept in (
+          ("status=403 latency=12ms", True),
+          ("status=403 latency=12ms retry=3; code=7", True),
+          ("status=403 latency=12ms; user_id=123456", False),
+          ("status=403 Secure", False),
+      ):
+        expect = f"{masked}\n  {tail}" if kept else masked
+        cases.append((
+            f"{cookie}_{tail}",
+            f"{raw}\n  {tail}",
+            expect,
+            " ".join(expect.split()),
+            leaked,
+        ))
+    self._assert_line_break_cases(tuple(cases))
+
+  def test_inline_cookie_headers_read_their_line_once(self) -> None:
+    """Many cookie headers on one line do not each read that line to its end:
+    the characters that `_line_stop` scans grow linearly with their number,
+    and stay near the length of the text."""
+    orig_line_stop = sanitize._line_stop
+    scanned = 0
+
+    def counting_line_stop(text: str, pos: int) -> int:
+      nonlocal scanned
+      stop = orig_line_stop(text, pos)
+      scanned += stop - pos
+      return stop
+
+    for unit in (
+        "Cookie: x=abc ",
+        "Set-Cookie: x=abc; ",
+        "Cookie: x=abc X-Api-Key: abc status=403 ",
+    ):
+      for name, fn in (
+          ("redact_text", sanitize.redact_text),
+          (
+              "redact_diagnostic",
+              lambda raw: sanitize.redact_diagnostic(raw, max_chars=0),
+          ),
+      ):
+        with self.subTest(unit=unit, entry=name):
+          work = {}
+          with mock.patch.object(sanitize, "_line_stop", counting_line_stop):
+            for n in (64, 128, 256):
+              scanned = 0
+              self.assertNotIn("abc", fn(unit * n))
+              work[n] = scanned
+          for small, large in ((64, 128), (128, 256)):
+            self.assertLessEqual(work[large], 2.2 * work[small] + 64, work)
+          self.assertLessEqual(work[256], 4 * 256 * len(unit), work)
+
+  def test_cookie_list_after_stop_line_is_masked_up_to_inline_header(
+      self,
+  ) -> None:
+    """A cookie list after a status line and a stop line is masked up to a
+    sensitive header name on its last line, also past line and paragraph
+    separators (U+2028, U+2029) between its pairs, and the lines before it
+    stay readable."""
+    leaked = ("SecA111", "SecB222", "SecC333", "SecK777")
+    for cookie in ("Cookie", "Set-Cookie"):
+      for status in ("200 OK", "HTTP/1.1 401 Unauthorized"):
+        lines = f";\nHttpOnly\n{status}\nstatus=403\n"
+        raw = f"{cookie}: sid=SecA111{lines}"
+        row = f"{cookie}: sid=[REDACTED]{lines}"
+        diag = f"{cookie}: sid=[REDACTED]; [REDACTED]; otp=[REDACTED]"
+        cases = [(
+            "no_separator",
+            f"{raw}; otp=SecB222; X-Api-Key: SecK777",
+            f"{row}; otp=[REDACTED]; X-Api-Key: [REDACTED]",
+            f"{diag}; [REDACTED]",
+            leaked,
+        )]
+        for sep in ("\u2028", "\u2029"):
+          cases.append((
+              "separators",
+              f"{raw}; otp=SecB222{sep}; foo=SecC333{sep}; X-Api-Key: SecK777",
+              f"{row}; otp=[REDACTED]; foo=[REDACTED]{sep}; "
+              "X-Api-Key: [REDACTED]",
+              f"{diag}; foo=[REDACTED]; [REDACTED]",
+              leaked,
+          ))
+        self._assert_line_break_cases(tuple(cases))
+
+  def test_pair_after_masked_or_separated_list_line_is_masked(self) -> None:
+    """A line of a cookie list that is masked already (`; HttpOnly;
+    a=[REDACTED];`) does not end the list before a line with a pair that is
+    not, and a stop line with such a pair after a line separator (`status=403`,
+    U+2028, `; otp=...`) does not end it either. With no such pair the lines
+    stay as they are."""
+    leaked = ("SecA111", "SecB222")
+    masked_line = "; HttpOnly; a=[REDACTED];"
+    self._assert_line_break_cases((
+        (
+            "masked_line_then_pair",
+            f"Cookie: sid=SecA111\n{masked_line}\n; otp=SecB222",
+            f"Cookie: sid=[REDACTED]{masked_line}\n; otp=[REDACTED]",
+            f"Cookie: sid=[REDACTED]{masked_line} ; otp=[REDACTED]",
+            leaked,
+        ),
+        (
+            "masked_line_then_diag",
+            f"Cookie: sid=SecA111\n{masked_line}\nstatus=403",
+            f"Cookie: sid=[REDACTED]\n{masked_line}\nstatus=403",
+            f"Cookie: sid=[REDACTED]{masked_line} status=[REDACTED]",
+            leaked,
+        ),
+        (
+            "stop_line_with_pair",
+            "Cookie: sid=SecA111\n; Secure;\nstatus=403\u2028; otp=SecB222",
+            "Cookie: sid=[REDACTED]; Secure;\nstatus=[REDACTED]; "
+            "otp=[REDACTED]",
+            "Cookie: sid=[REDACTED]; Secure; status=[REDACTED]; "
+            "otp=[REDACTED]",
+            leaked,
+        ),
+        (
+            "stop_line_with_masked_pair",
+            "Cookie: sid=SecA111\n; Secure;\nstatus=403\u2028; "
+            "otp=[REDACTED]",
+            "Cookie: sid=[REDACTED]\n; Secure;\nstatus=403\u2028; "
+            "otp=[REDACTED]",
+            "Cookie: sid=[REDACTED]; Secure; status=[REDACTED]; "
+            "otp=[REDACTED]",
+            leaked,
+        ),
+    ))
+
+  def test_joined_stop_lines_end_after_the_one_over_the_limit(self) -> None:
+    """The stop lines that `redact_diagnostic` would join are read up to and
+    with the one that takes them over `_MAX_JOINED_TAIL` characters, counting
+    one space between two lines: lines of exactly that length together do not
+    end them."""
+    limit = sanitize._MAX_JOINED_TAIL
+    for first_len, lines in ((limit - 1, 2), (limit, 2), (limit + 1, 1)):
+      first = "status=" + "4" * (first_len - len("status="))
+      text = f"{first}\ncode=7\nmethod=GET"
+      with self.subTest(first_len=first_len):
+        bounds = sanitize._joined_stop_line_bounds(
+            text, 0, len(text), "", sanitize._LineEnds(text)
+        )
+        self.assertEqual(len(bounds), lines)
+        self.assertEqual(text[slice(*bounds[0])], first)
+
+  def test_diag_tail_on_masked_cookie_line_repeats_no_value(self) -> None:
+    """A diagnostic tail on a line that an earlier pass masked does not repeat
+    a cookie value that this pass masks on another line."""
+    masked = "Cookie: a=[REDACTED]; X-Api-Key: [REDACTED]"
+    tail = ' status=403; error="denied SecA111"'
+    for raw, expect in (
+        (
+            f"Cookie: sid=SecA111\n\n{masked}{tail}",
+            f"Cookie: sid=[REDACTED]\n\n{masked}",
+        ),
+        (
+            f"{masked}{tail}\nCookie: sid=SecA111",
+            f"{masked}\nCookie: sid=[REDACTED]",
+        ),
+    ):
+      self._assert_row_text_cases((("masked_line", raw, expect, ("SecA111",)),))
 
   def test_cookie_list_run_after_stop_lines_guards(self) -> None:
     """Pins two guards on the lines that go on with a cookie list after stop
