@@ -532,6 +532,23 @@ def _default_base_data_dir(env: Mapping[str, str]) -> Path:
   return temp_dir / f"bqaa-antigravity-{_default_uid_suffix(env)}"
 
 
+def base_state_dir(env: Mapping[str, str] | None = None) -> str:
+  """The state directory of an environment, whatever any config file says.
+
+  ``state_dir`` in a config file or project rule can put state elsewhere, but
+  not once that file cannot be read. What a later event must find even then,
+  or in a workspace another rule is for, is kept here.
+  """
+  env_map = os.environ if env is None else env
+  env_state = (env_map.get("BQAA_STATE_DIR") or "").strip()
+  if env_state:
+    return _stored_path_text(env_state, _expand_path(env_state, env_map))
+  plugin_data = (env_map.get("PLUGIN_DATA") or "").strip()
+  return _stored_path_text(
+      plugin_data, _default_base_data_dir(env_map), "state"
+  )
+
+
 def _sanitize_agy_project(raw: str) -> str:
   cleaned = _AGY_PROJECT_BAD_RE.sub("-", raw.strip()).strip("-")
   if not cleaned:
@@ -969,6 +986,19 @@ def _crosses_broken_link(path: Path) -> bool:
   return False
 
 
+def _reject_json_constant(name: str) -> Any:
+  """Refuses NaN, Infinity, and -Infinity, which are not JSON values."""
+  raise ValueError(f"{name} is not a JSON value")
+
+
+def _finite_json_float(text: str) -> float:
+  """Parses a JSON number, refusing one too large for a float (1e999)."""
+  value = float(text)
+  if not math.isfinite(value):
+    raise ValueError(f"the number {text} is out of range")
+  return value
+
+
 def _read_json_dict(
     path: Path,
     *,
@@ -1052,7 +1082,10 @@ def _read_json_dict(
         pass
 
   try:
-    parsed = json.loads(raw)
+    # A number JSON cannot represent is refused, as where config is edited.
+    parsed = json.loads(
+        raw, parse_constant=_reject_json_constant, parse_float=_finite_json_float
+    )
   except (ValueError, RecursionError):
     return None, f"{action_prefix} invalid JSON in config file: {path.name}"
   if not isinstance(parsed, dict):
@@ -2102,6 +2135,6 @@ def resolve_config(
       cfg.spool_dir = _stored_path_text(plugin_data, base_data, "spool")
       cfg.spool_dir_source = "plugin_data" if plugin_data else "tmpdir"
     if not cfg.state_dir:
-      cfg.state_dir = _stored_path_text(plugin_data, base_data, "state")
+      cfg.state_dir = base_state_dir(env_map)
 
   return cfg

@@ -3911,6 +3911,42 @@ class TestConfigResolution(unittest.TestCase):
       self.assertIs(res.refused, False)
       self.assertFalse(res.enabled)
 
+  def test_the_base_state_dir_does_not_depend_on_any_config(self) -> None:
+    """The base state dir is the one an environment gives with no config.
+
+    So it is the same while the global config cannot be read, and in every
+    workspace, whatever state_dir the defaults or a project rule name.
+    """
+    ws = self.root / "base-state-ws"
+    ws.mkdir()
+    good = self.root / "base-state.json"
+    good.write_text(
+        json.dumps({
+            "defaults": {"state_dir": str(self.root / "from-defaults")},
+            "projects": {str(ws): {"state_dir": str(self.root / "from-rule")}},
+        }),
+        encoding="utf-8",
+    )
+    garbled = self.root / "base-state-garbled.json"
+    garbled.write_text("{", encoding="utf-8")
+    home = {"HOME": str(self.root / "home"), "TMPDIR": str(self.root / "tmp")}
+    envs = (
+        home,
+        {**home, "PLUGIN_DATA": str(self.root / "plugin-data")},
+        {**home, "PLUGIN_DATA": "~/plugin-data"},
+        {**home, "BQAA_STATE_DIR": str(self.root / "from-env")},
+        {**home, "BQAA_STATE_DIR": "~/from-env", "PLUGIN_DATA": str(self.root / "pd")},
+    )
+    for env in envs:
+      with self.subTest(env=env):
+        base = config.base_state_dir(env)
+        for path in (str(garbled), str(self.root / "no-such-config.json")):
+          cfg = config.resolve_config(workspace_paths=[str(ws)], env=env, config_path=path)
+          self.assertEqual(cfg.state_dir, base)
+        cfg = config.resolve_config(workspace_paths=[str(ws)], env=env, config_path=str(good))
+        self.assertEqual(cfg.state_dir, str(self.root / "from-rule"))
+        self.assertNotEqual(cfg.state_dir, base)
+
   def test_a_global_config_that_cannot_be_read_turns_tracing_off(self) -> None:
     """BQAA_TRACE_ENABLED=true never traces past a global config it cannot read.
 

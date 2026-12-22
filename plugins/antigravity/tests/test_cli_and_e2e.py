@@ -2990,6 +2990,8 @@ class CliAndE2ETests(unittest.TestCase):
             return mock.patch.object(bqaa_agy.os, "lstat", side_effect=fake_lstat)
 
         with self.subTest(swapped_in="fifo"):
+            if not hasattr(os, "mkfifo"):
+                self.skipTest("mkfifo unavailable on this platform")
             fifo = self.root / "fifo" / "bqaa.json"
             fifo.parent.mkdir()
             os.mkfifo(fifo)
@@ -3005,7 +3007,10 @@ class CliAndE2ETests(unittest.TestCase):
             with _looks_regular(link):
                 message = _refusal(link)
             self.assertIn(": it is a symlink or junction,", message)
-            self.assertEqual(os.readlink(link), str(target))
+            # The link is left as it was. Windows reads one back with a \\?\ prefix.
+            self.assertTrue(os.path.islink(link))
+            self.assertTrue(os.path.samefile(link, target))
+            self.assertEqual(target.read_bytes(), b'{"projects": {}}')
         # (label, file bytes, the size the opened file reports)
         sizes: tuple[tuple[str, bytes, int], ...] = (
             ("shrunk", b'{"projects": {}}', 1_048_577),
@@ -5463,6 +5468,88 @@ class CliAndE2ETests(unittest.TestCase):
         payload_ok = json.loads(out_ok)
         self.assertEqual(payload_ok["active_workspace_local_config"], str(ok_path))
         self.assertEqual(payload_ok["warnings"], [])
+
+    def test_projects_names_a_global_config_that_cannot_be_read(self) -> None:
+        """projects says that it lists nothing as the global config cannot be read.
+
+        It still exits 0, as status does, with the same two warnings, and with none
+        for a file that reads or is missing.
+        """
+        disabled = "Disabled telemetry: the global config cannot be read safely"
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        cases: tuple[tuple[str, str | None, str], ...] = (
+            ("malformed", '{"projects": {', "Ignoring invalid JSON in config file: "),
+            ("non_object", "[]", "Ignoring non-object JSON in config file: "),
+            ("not_a_number", '{"projects": {}, "x": NaN}', "Ignoring invalid JSON in config file: "),
+            ("oversized", "{}" + " " * 1_048_576, "Ignoring oversized config file: "),
+            ("readable", '{"projects": {}}', ""),
+            ("missing", None, ""),
+        )
+        for label, content, reason in cases:
+            cfg_path = self.config_path.parent / f"{label}.json"
+            if content is not None:
+                cfg_path.write_text(content, encoding="utf-8")
+            for fallback in (False, True):
+                with self.subTest(case=label, fallback=fallback), self._resolver(fallback):
+                    argv = ["projects", "--workspace", str(self.workspace)]
+                    argv += ["--config", str(cfg_path)]
+                    rc, out, err = self._main_in_process([*argv, "--json"])
+                    self.assertEqual(rc, 0, out + err)
+                    payload = json.loads(out)
+                    want = [reason + cfg_path.name, disabled] if reason else []
+                    self.assertEqual(payload["warnings"], want)
+                    self.assertEqual(payload["projects"], [])
+                    rc, out, err = self._main_in_process(argv)
+                    self.assertEqual(rc, 0, out + err)
+                    self.assertEqual(out.count("warning     : "), len(want))
+
+    def test_a_config_with_a_number_json_cannot_represent_fails_closed(self) -> None:
+        """Tracing is off where a config that applies holds NaN, an infinity, or 1e999.
+
+        enable and disable refuse to edit such a file (see
+        test_config_edits_refuse_numbers_json_cannot_represent), so what reads it for
+        the hooks, with or without config.py, takes it for one that cannot be read.
+        """
+        traced = '{"defaults": {"enabled": true, "gcp_project": "demo-gcp", "dataset": "ds"%s}}'
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        ws = self.root / "work" / "strict-numbers"
+        local = ws / ".agents" / "bqaa.json"
+        local.parent.mkdir(parents=True)
+        for number in ("NaN", "Infinity", "-Infinity", "1e999", "1.5"):
+            for where in ("global", "local"):
+                extra = f', "http_timeout_s": {number}' if where == "global" else ""
+                self.config_path.write_text(traced % extra, encoding="utf-8")
+                local.write_text(
+                    f'{{"tags": {{"n": {number}}}}}' if where == "local" else "{}",
+                    encoding="utf-8",
+                )
+                argv = ["status", "--workspace", str(ws), "--config", str(self.config_path)]
+                for fallback in (False, True):
+                    with self.subTest(number=number, where=where, fallback=fallback):
+                        with self._resolver(fallback):
+                            rc, out, err = self._main_in_process([*argv, "--json"])
+                        self.assertEqual(rc, 0, out + err)
+                        payload = json.loads(out)
+                        self.assertIs(payload["enabled"], number == "1.5")
+                        self.assertEqual(bool(payload["warnings"]), number != "1.5")
+
+    def test_an_oversized_workspace_local_config_save_creates_no_directory(self) -> None:
+        """A first --local save refused for its size leaves no .agents directory."""
+        import bqaa_agy  # noqa: PLC0415
+
+        rel_path = Path(".agents") / "bqaa.json"
+        for confined in (False, True):
+            if confined and not bqaa_agy._CAN_CONFINE_TO_DIR_FD:
+                continue
+            with self.subTest(confined=confined):
+                ws = self.root / "work" / f"oversized-local-{confined}"
+                with mock.patch.object(bqaa_agy, "_CAN_CONFINE_TO_DIR_FD", confined):
+                    with self.assertRaises(ValueError) as ctx:
+                        bqaa_agy._write_workspace_local_config(
+                            ws, rel_path, {"pad": "x" * 1_048_576}
+                        )
+                self.assertIn("Refusing to write config file ", str(ctx.exception))
+                self.assertFalse(ws.exists())
 
     def test_status_strips_terminal_escape_sequences_in_warnings(self) -> None:
         esc_ws = self.root / "work" / "esc-repo"

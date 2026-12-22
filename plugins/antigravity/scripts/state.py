@@ -341,6 +341,26 @@ def ensure_private_dir(
   return directory
 
 
+def may_be_private_dir(
+    path: str | os.PathLike[str], *, env: Mapping[str, str] | None = None
+) -> bool:
+  """Whether ensure_private_dir may ever have accepted ``path``; changes nothing.
+
+  Not one that is there but is no directory of this user, so that no file in
+  it is one of this module's. A missing one may be created later.
+  """
+  try:
+    directory = _expand_home_path(os.fspath(path), env=env)
+    if _has_unexpanded_tilde(directory):
+      return False
+    _check_private_dir_stat(os.lstat(directory), directory)
+  except FileNotFoundError:
+    return True
+  except (OSError, RuntimeError, ValueError):
+    return False
+  return True
+
+
 def _conv_digest(conversation_id: str) -> str:
   return hashlib.sha256(conversation_id.encode("utf-8")).hexdigest()[:24]
 
@@ -495,6 +515,23 @@ def _child_dir_hashes(
 _MAX_CHILD_SCAN = 4096
 
 
+def _missing_below_directories(path: str) -> bool:
+  """Whether the nearest thing that exists above a missing ``path`` is a directory.
+
+  Only then was ``path`` removed. Below anything else, such as a file put in
+  the place of a directory above it, what became of it cannot be told. Windows
+  reports both the same way, so the directories above are looked at.
+  """
+  for above in Path(path).parents:
+    try:
+      return stat.S_ISDIR(os.lstat(above).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+      continue
+    except (OSError, ValueError):
+      return False
+  return False
+
+
 def _find_child_dir(
     owner: str,
     hashes: Sequence[str],
@@ -506,12 +543,13 @@ def _find_child_dir(
   """Finds the directory below ``owner`` whose path hashes to ``hashes``.
 
   Returns ("found", path); ("gone", "") when no such directory is there; or
-  ("lost", "") when that cannot be told: a link or junction on the way, a
-  directory that cannot be listed, or more than ``scan_cap`` entries read.
+  ("lost", "") when that cannot be told: a link or junction on the way, or
+  anything else that is no directory above the last one, a directory that
+  cannot be listed, or more than ``scan_cap`` entries read.
   """
   cur = owner
   scanned = 0
-  for want in hashes:
+  for depth, want in enumerate(hashes, start=1):
     match = ""
     try:
       with os.scandir(cur) as entries:
@@ -525,8 +563,8 @@ def _find_child_dir(
               break
           except UnicodeError:
             continue
-    except (FileNotFoundError, NotADirectoryError):
-      return "gone", ""
+    except FileNotFoundError:
+      return ("gone" if _missing_below_directories(cur) else "lost"), ""
     except OSError:
       return "lost", ""
     if not match:
@@ -535,7 +573,7 @@ def _find_child_dir(
       if is_link(match):
         return "lost", ""
       if not stat.S_ISDIR(os.lstat(match).st_mode):
-        return "gone", ""
+        return ("gone" if depth == len(hashes) else "lost"), ""
     except FileNotFoundError:
       return "gone", ""
     except OSError:
@@ -684,6 +722,34 @@ def _sanitize_transcript_hashes(raw: Any) -> tuple[list[str], bool]:
   return out, over
 
 
+def _sanitize_held_until(raw: Any) -> tuple[dict[str, dict[str, Any]], bool]:
+  """The valid ``held_until_request`` entries, and whether one is lost.
+
+  Each names, by the hash of its path, a transcript whose steps are dropped up
+  to a request: the one ``h`` is the hash of, or any when that is empty. Once
+  a read found it, ``e`` is where that read ended, so one that starts there or
+  later drops nothing. An entry that makes no sense, or more of them than are
+  kept, counts as lost.
+  """
+  if raw is None:
+    return {}, False
+  if not isinstance(raw, dict):
+    return {}, True
+  lost = len(raw) > _MAX_HELD_TRANSCRIPTS
+  out: dict[str, dict[str, Any]] = {}
+  for key, item in list(raw.items())[-_MAX_HELD_TRANSCRIPTS:]:
+    until = item.get("h") if isinstance(item, dict) else None
+    if not _is_hex_hash(key) or not (until == "" or _is_hex_hash(until)):
+      lost = True
+      continue
+    entry: dict[str, Any] = {"h": until}
+    end = item.get("e")
+    if isinstance(end, int) and not isinstance(end, bool) and end >= 0:
+      entry["e"] = end
+    out[key] = entry
+  return out, lost
+
+
 def _put_held_transcripts(
     target: dict[str, Any], source: Mapping[str, Any]
 ) -> None:
@@ -696,7 +762,9 @@ def _put_held_transcripts(
   read. ``held_transcript_hashes_overflowed`` records that one was lost track
   of, so the conversation stays restricted for good. ``held_marker_tag`` is
   the tag of the held marker the last turn start skipped such a turn for
-  (see read_held_marker_with_tag).
+  (see read_held_marker_with_tag). ``held_until_request`` lists transcripts
+  such a turn may still write steps to, dropped up to the next turn's request
+  (see _sanitize_held_until).
   """
   held, held_over = _sanitize_transcript_hashes(
       source.get("held_transcript_hashes")
@@ -704,16 +772,19 @@ def _put_held_transcripts(
   skip, skip_over = _sanitize_transcript_hashes(
       source.get("skip_transcript_hashes")
   )
+  until, until_over = _sanitize_held_until(source.get("held_until_request"))
   overflowed = (
       source.get("held_transcript_hashes_overflowed") is True
       or held_over
       or skip_over
+      or until_over
   )
   tag = source.get("held_marker_tag")
   for key, value in (
       ("held_transcript_hashes", held),
       ("held_transcript_hashes_overflowed", overflowed),
       ("skip_transcript_hashes", skip),
+      ("held_until_request", until),
       ("held_marker_tag", tag if _is_held_marker_tag(tag) else ""),
   ):
     if value:
@@ -2762,7 +2833,12 @@ def _held_marker_lock(directory: Path, timeout_s: float) -> Iterator[bool]:
         pass
 
 
-def _held_marker_doc(path: Path | None) -> tuple[list[str], bool, str] | None:
+# What a held marker holds (see read_held_marker_with_tag): the transcripts it
+# lists, whether it lost track of one, its tag, and the size of each listed.
+_HeldMarker = tuple[list[str], bool, str, dict[str, int]]
+
+
+def _held_marker_doc(path: Path | None) -> _HeldMarker | None:
   """Reads the held marker at ``path`` (see read_held_marker_with_tag)."""
   if path is None:
     return None
@@ -2772,14 +2848,14 @@ def _held_marker_doc(path: Path | None) -> tuple[list[str], bool, str] | None:
   except FileNotFoundError:
     return None
   except (OSError, ValueError):
-    return [], True, ""
+    return [], True, "", {}
   try:
     doc = _read_json_nofollow(path, max_bytes=_MAX_HELD_MARKER_BYTES)
   except (OSError, ValueError):
     # It went away, or something else took its place, while it was read.
     return None
   if doc is None:
-    return [], True, ""
+    return [], True, "", {}
   version = doc.get("version")
   raw = doc.get("t")
   if (
@@ -2788,13 +2864,22 @@ def _held_marker_doc(path: Path | None) -> tuple[list[str], bool, str] | None:
       or version != 1
       or not isinstance(raw, list)
   ):
-    return [], True, ""
+    return [], True, "", {}
   hashes, over = _sanitize_transcript_hashes(raw)
   tag = doc.get("n")
+  raw_sizes = doc.get("z")
+  sizes = raw_sizes if isinstance(raw_sizes, dict) else {}
   return (
       hashes,
       over or doc.get("x", False) is not False,
       tag if _is_held_marker_tag(tag) else "",
+      {
+          h: sizes[h]
+          for h in hashes
+          if isinstance(sizes.get(h), int)
+          and not isinstance(sizes[h], bool)
+          and sizes[h] > 0
+      },
   )
 
 
@@ -2805,48 +2890,64 @@ def mark_transcript_held(
     *,
     env: Mapping[str, str] | None = None,
     lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
-) -> None:
-  """Records that a conversation with no state ran steps no policy allowed.
+    note_size: bool = True,
+) -> bool:
+  """Records that a conversation ran steps no policy allowed.
 
   An event that sends nothing because a policy it needs cannot be read, or
-  because its workspace opted out while tracing may be on elsewhere, leaves
-  its steps in its transcript, and a conversation with no state would read
-  that transcript from its start once an event is traced. With this marker
-  the events left of that turn send nothing, and the next turn's start skips
-  what its transcript holds by then. Each transcript the marker lists, but
-  that one when it was empty, is then read only from where it ends whenever
-  it would be read from its start. The marker lists the hash of each
-  transcript such an event names, the last _MAX_HELD_TRANSCRIPTS of them;
-  past that it records that one was lost track of (see read_held_marker).
-  Rewriting it keeps it fresh for the sweep, and gives it a new random tag,
-  so what was read of it before tells whether it was written since (see
+  because its workspace opted out, leaves its steps in its transcript, and a
+  later event that is traced would read them there: from its start in a
+  conversation with no state. With this marker the events left of that turn
+  send nothing, and the next turn's start skips what its transcript holds by
+  then, and what is still written to it before its request. Each transcript
+  the marker lists, but that one when it was empty, is then read only from
+  where it ends whenever it would be read from its start. The marker lists
+  the hash of each transcript such an event names, the last
+  _MAX_HELD_TRANSCRIPTS of them; past that it records that one was lost track
+  of (see read_held_marker). With ``note_size`` it keeps how large the
+  transcript is as well, as a request found before that is one of the held
+  turn. Rewriting it keeps it fresh for the sweep, and gives it a new random
+  tag, so what was read of it before tells whether it was written since (see
   read_held_marker_with_tag). It is rewritten under a lock that
   unlink_held_marker takes too, so a transcript marked meanwhile is not lost;
   one that cannot be taken within ``lock_timeout_s`` is not waited for. Best
-  effort: nothing is raised.
+  effort: nothing is raised. Returns whether it was written.
   """
+  size = 0
+  if note_size and transcript_path:
+    try:
+      info = os.lstat(transcript_path)
+      size = int(info.st_size) if stat.S_ISREG(info.st_mode) else 0
+    except (OSError, ValueError):
+      pass
   try:
     directory = ensure_private_dir(state_dir, env=env)
     digest = _conv_digest(conversation_id or "default")
     path = directory / f"held-{digest}.json"
     with _held_marker_lock(directory, lock_timeout_s):
       seen = _held_marker_doc(path)
-      hashes, over, _ = seen if seen is not None else ([], False, "")
+      hashes, over, _, sizes = seen if seen is not None else ([], False, "", {})
       held = path_hash(transcript_path)
       if held:
         if held in hashes:
           hashes.remove(held)
         hashes.append(held)
+        if size > 0:
+          sizes[held] = size
         if len(hashes) > _MAX_HELD_TRANSCRIPTS:
           del hashes[: len(hashes) - _MAX_HELD_TRANSCRIPTS]
           over = True
       doc: dict[str, Any] = {"version": 1, "t": hashes}
       if over:
         doc["x"] = True
+      kept_sizes = {h: sizes[h] for h in hashes if h in sizes}
+      if kept_sizes:
+        doc["z"] = kept_sizes
       doc["n"] = os.urandom(16).hex()
       _write_json_atomic(path, doc)
+      return True
   except (OSError, RuntimeError, ValueError):
-    pass
+    return False
 
 
 def read_held_marker(
@@ -2870,12 +2971,13 @@ def read_held_marker_with_tag(
     conversation_id: str,
     *,
     env: Mapping[str, str] | None = None,
-) -> tuple[list[str], bool, str] | None:
-  """What read_held_marker returns, and the tag the marker was written with.
+) -> _HeldMarker | None:
+  """What read_held_marker returns, the marker's tag, and transcript sizes.
 
   Each write gives the marker a new random tag, so two reads that return the
   same tag read the same write. A marker with no such tag, as one that cannot
-  be read, returns an empty one.
+  be read, returns an empty one. The sizes are, by transcript, how large each
+  was when the last event of the held turn named it, where that is known.
   """
   return _held_marker_doc(
       _existing_state_path(state_dir, "held", conversation_id, env=env)
@@ -2887,9 +2989,7 @@ def unlink_held_marker(
     conversation_id: str,
     *,
     env: Mapping[str, str] | None = None,
-    seen: (
-        tuple[Sequence[str], bool] | tuple[Sequence[str], bool, str] | None
-    ) = None,
+    seen: tuple[Sequence[str], bool] | _HeldMarker | None = None,
     lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
 ) -> None:
   """Removes ``held-<digest>.json`` when it is a regular file; best effort.
@@ -5637,6 +5737,91 @@ def _unlink_lock_if_same_inode(
   return False
 
 
+def _remove_unneeded_held_markers(
+    directory: Path,
+    held_files: Sequence[tuple[str, Path]],
+    cutoff: float,
+    state_dirs: Sequence[Path],
+) -> int:
+  """Removes the held markers among ``held_files`` that are not needed.
+
+  That is one (see mark_transcript_held) not written since ``cutoff`` of a
+  conversation that has nothing saved in ``state_dirs``. It is removed under
+  the lock it is rewritten under, and only while that still holds then, so
+  one marked again meanwhile is kept. Returns how many were removed.
+  """
+
+  def _unneeded(digest: str, hpath: Path) -> bool:
+    try:
+      cur_st = os.lstat(hpath)
+    except OSError:
+      return False
+    return (
+        stat.S_ISREG(cur_st.st_mode)
+        and cur_st.st_mtime < cutoff
+        and not any(
+            os.path.lexists(state_dir / name)
+            for state_dir in state_dirs
+            for name in (
+                f"conv-{digest}.json",
+                f"conv-{digest}.lock",
+                f"replay-{digest}.json",
+            )
+        )
+    )
+
+  unneeded = [held for held in held_files if _unneeded(*held)]
+  if not unneeded:
+    return 0
+  removed = 0
+  with _held_marker_lock(directory, DEFAULT_LOCK_TIMEOUT_S) as locked:
+    for digest, hpath in unneeded if locked else ():
+      if not _unneeded(digest, hpath):
+        continue
+      try:
+        os.unlink(hpath)
+        removed += 1
+      except OSError:
+        continue
+  return removed
+
+
+def cleanup_held_markers(
+    held_dir: str | os.PathLike[str],
+    state_dir: str | os.PathLike[str] = "",
+    *,
+    ttl_s: int = _DEFAULT_REPLAY_TTL_S,
+    env: Mapping[str, str] | None = None,
+) -> int:
+  """Removes held markers in ``held_dir`` past ``ttl_s`` that are not needed.
+
+  For a directory cleanup_stale_states does not sweep: held markers are kept
+  apart from the state in ``state_dir`` when a config names that, and an
+  event that sends nothing sweeps no state (see mark_transcript_held).
+  Creates nothing; returns how many were removed.
+  """
+  try:
+    directory = _expand_home_path(os.fspath(held_dir), env=env)
+    if _has_unexpanded_tilde(directory) or not stat.S_ISDIR(
+        os.lstat(directory).st_mode
+    ):
+      return 0
+    state_dirs = [directory]
+    if state_dir:
+      state_dirs.append(_expand_home_path(os.fspath(state_dir), env=env))
+    held_files = [
+        (hm.group(1), directory / entry)
+        for entry in os.listdir(directory)
+        for hm in (_HELD_FILE_RE.match(entry),)
+        if hm is not None
+    ]
+    return _remove_unneeded_held_markers(
+        directory, held_files, time.time() - ttl_s, state_dirs
+    )
+  except (OSError, RuntimeError, ValueError):
+    return 0
+
+
 def cleanup_stale_states(
     state_dir: str | os.PathLike[str],
     ttl_s: int = 7 * 86_400,
@@ -5659,9 +5844,13 @@ def cleanup_stale_states(
     replay_cutoff = now - max(ttl_s, replay_ttl_s)
     groups: dict[str, dict[str, tuple[Path, os.stat_result]]] = {}
     replay_files: list[tuple[str, Path, os.stat_result]] = []
-    held_files: list[tuple[str, Path, os.stat_result]] = []
+    held_files: list[tuple[str, Path]] = []
     for entry in os.listdir(directory):
-      rm = _REPLAY_STATE_FILE_RE.match(entry) or _HELD_FILE_RE.match(entry)
+      rm = _REPLAY_STATE_FILE_RE.match(entry)
+      hm = _HELD_FILE_RE.match(entry)
+      if hm is not None:
+        held_files.append((hm.group(1), directory / entry))
+        continue
       if rm is not None:
         full = directory / entry
         try:
@@ -5669,8 +5858,7 @@ def cleanup_stale_states(
         except OSError:
           continue
         if stat.S_ISREG(st.st_mode):
-          found = replay_files if entry.startswith("replay-") else held_files
-          found.append((rm.group(1), full, st))
+          replay_files.append((rm.group(1), full, st))
         continue
       cm = _CONV_STATE_FILE_RE.match(entry)
       if cm is None:
@@ -5842,43 +6030,9 @@ def cleanup_stale_states(
       except OSError:
         continue
 
-    # A held marker (see mark_transcript_held) of a conversation that has had
-    # no state for as long as a replay checkpoint is kept is not needed. It is
-    # removed under the lock it is rewritten under, and only while that still
-    # holds then, so one marked again meanwhile is kept.
-    def _held_marker_unneeded(digest: str, hpath: Path) -> bool:
-      try:
-        cur_st = os.lstat(hpath)
-      except OSError:
-        return False
-      return (
-          stat.S_ISREG(cur_st.st_mode)
-          and cur_st.st_mtime < replay_cutoff
-          and not any(
-              os.path.lexists(directory / name)
-              for name in (
-                  f"conv-{digest}.json",
-                  f"conv-{digest}.lock",
-                  f"replay-{digest}.json",
-              )
-          )
-      )
-
-    unneeded_held = [
-        (digest, hpath)
-        for digest, hpath, hst in held_files
-        if hst.st_mtime < replay_cutoff and _held_marker_unneeded(digest, hpath)
-    ]
-    if unneeded_held:
-      with _held_marker_lock(directory, DEFAULT_LOCK_TIMEOUT_S) as locked:
-        for digest, hpath in unneeded_held if locked else ():
-          if not _held_marker_unneeded(digest, hpath):
-            continue
-          try:
-            os.unlink(hpath)
-            removed += 1
-          except OSError:
-            continue
+    removed += _remove_unneeded_held_markers(
+        directory, held_files, replay_cutoff, (directory,)
+    )
 
     for entry in os.listdir(directory):
       if (

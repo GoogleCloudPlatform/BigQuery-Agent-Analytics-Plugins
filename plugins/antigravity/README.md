@@ -337,20 +337,23 @@ tighten-only**:
   until each transcript such events may have left steps in unread is read to its
   end: the one an event names, the one read last, and each the conversation left
   before reading it to its end (up to 16, and past 16 for the rest of the
-  conversation). The same holds while the user-global config cannot be read, as
-  a project rule in it may opt the child out. The values an unreadable file
-  fails closed to are never kept, so once the file is fixed the conversation
-  follows it again instead of staying in `dry_run` and `metadata_only`.
+  conversation). One it left at its end counts as read while it is still the
+  same file and has not grown. The same holds while the user-global config
+  cannot be read, as a project rule in it may opt the child out. The values an
+  unreadable file fails closed to are never kept, so once the file is fixed the
+  conversation follows it again instead of staying in `dry_run` and
+  `metadata_only`.
 - **An unreadable user-global config fails closed too**: A user-global config
   that exists but is refused or cannot be read (anything but a regular file,
-  larger than 1 MiB, unreadable, empty or not valid JSON, or not a JSON object),
+  larger than 1 MiB, unreadable, empty or not valid JSON, `NaN`, infinities, and
+  numbers too large for a float included, or not a JSON object),
   whose path runs through a symlink to nothing (for example into a dotfiles
   folder that is not mounted), or whose path's `~` cannot be expanded (for
   example with `HOME` unset), may hold an opt-out or limits for any workspace.
   Until it can be read, tracing is off for every workspace, in `dry_run` and
   `metadata_only`, even with `BQAA_TRACE_ENABLED=true`, and `import` refuses;
-  `bqaa_agy.py status` lists the file under `warnings`. A missing file is no
-  refusal.
+  `bqaa_agy.py status` and `projects` list the file under `warnings`. A missing
+  file is no refusal.
 - **Child workspaces checked again**: Under `metadata_only` the conversation
   keeps no path of a child workspace, only hashes of each directory from the
   parent workspace down to it (up to 32 levels), and an event in the parent
@@ -372,7 +375,8 @@ tighten-only**:
   only and in `dry_run`. A child counts as removed only when it is missing below
   directories that are what they seem. One replaced by a link, or reached
   through one (even one above it that leads where it is not), below a directory
-  that cannot be searched, or not found within those limits (or by an event that
+  that cannot be searched, or something that is no directory, such as a file put
+  in its place, or not found within those limits (or by an event that
   names an unrelated workspace), sends them as metadata only and in `dry_run`,
   as does the last one a conversation saved before child workspaces were listed
   names by its path, once that path is a link or runs through one. So does a
@@ -383,64 +387,85 @@ tighten-only**:
   workspace, but not when one above the parent workspace does, and no config is
   read where it leads: the conversation counts as `metadata_only`. An event
   that the parent workspace's own config blocks keeps the children it found, to
-  be checked again, and the limits of one it could not check. Past 32 children,
-  the oldest is dropped and the steps left go out as metadata only and in
-  `dry_run`. That
-  `dry_run` holds, as for an event that sent nothing, until each transcript the
-  steps may be left in is read to its end: the one the event names, the one read
-  last, and each the conversation left before reading it to its end (up to 16,
-  and past 16 for the rest of the conversation). The sweep that saves an idle
-  conversation for later does the same, finding the parent workspace from a
-  project rule or as a directory above another workspace it found, and a
-  `dry_run` it sets holds the same way, also for a child kept by its path that
-  is now a link or reached through one, even once the link is gone, while held
-  steps or a config already keep the conversation in `dry_run` (an idle
-  `SessionStart` lifts the latter once the config drops it), and when none of
-  its transcript was read yet. A sweep before any of the transcript was read
-  also keeps the conversation's `dry_run` and `metadata_only`, and the last
-  child a conversation saved before child workspaces were listed names, as
-  starting over would read the transcript from its start without them. It
-  fails closed the same way for a last one named by a `~` that cannot be
-  expanded, in any conversation. Without the
-  parent workspace nothing about a child can be told, so the sweep keeps none of
-  what it would fail closed to: the child stays listed, for a later event to
-  check. In a conversation saved before child workspaces were listed, the same
-  goes for the last one it ran in, kept by the hash of its path, and one that a
-  search below the parent workspace does not find keeps the conversation in
-  `dry_run` and `metadata_only`. Once child workspaces are listed, one no longer
-  listed was forgotten, so the sweep does not look for it, even when the
-  conversation last ran there. Once a `Stop` reads every step the conversation
-  left, only the child workspace it is in stays listed.
+  be checked again, with the limits it read of them and those of one it could
+  not check. Past 32 children, the oldest is dropped and the steps left go out
+  as metadata only and in `dry_run`. That `dry_run` holds, as for an event that
+  sent nothing, until each transcript the steps may be left in is read to its
+  end: the one the event names, the one read last, and each the conversation
+  left before reading it to its end (up to 16, and past 16 for the rest of the
+  conversation). The sweep that saves an idle conversation for later does the
+  same, finding the parent workspace from a project rule or as a directory above
+  another workspace it found, and a `dry_run` it sets holds the same way, also
+  for a child kept by its path that is now a link or reached through one, even
+  once the link is gone, while held steps or a config already keep the
+  conversation in `dry_run` (an idle `SessionStart` lifts the latter once the
+  config drops it), and when none of its transcript was read yet. A sweep before
+  any of the transcript was read also keeps the conversation's `dry_run` and
+  `metadata_only`, and the last child a conversation saved before child
+  workspaces were listed names, as starting over would read the transcript from
+  its start without them. It fails closed the same way for a last one named by a
+  `~` that cannot be expanded, in any conversation. Without the parent workspace
+  nothing about a child can be told, so the sweep keeps none of what it would
+  fail closed to: the child stays listed, for a later event to check. In a
+  conversation saved before child workspaces were listed, the same goes for the
+  last one it ran in, kept by the hash of its path, and one that a search below
+  the parent workspace does not find keeps the conversation in `dry_run` and
+  `metadata_only`. Once child workspaces are listed, one no longer listed was
+  forgotten, so the sweep does not look for it, even when the conversation last
+  ran there. Once a `Stop` reads every step the conversation left, only the
+  child workspace it is in stays listed.
 - **Child workspaces that opt out**: When a conversation traced in a parent
   workspace runs steps in a child workspace that opts out, the child's events
   send nothing, and the steps they leave for a later event are sent as
   metadata only, never with their text, and in `dry_run` when a config those
   events read was in `dry_run`, even if the opt-out or `dry_run` is lifted
   before that event, and also when the parent workspace opted out as well.
-- **Conversations held before they are traced**: An event of a conversation with
-  no saved state sends nothing when a config it needs cannot be read, or when
-  its workspace opts out while tracing may be on elsewhere: by the defaults or
-  the environment, in another workspace the event names, or in a directory above
-  one of them. It leaves a marker in the state directory that lists the
-  transcripts such events named (up to 16), with a new random tag each time it
-  is written. The marker is changed and removed under a lock so that none marked
-  meanwhile is lost; if the lock is not free after a short wait, a removal
-  leaves the marker and a mark writes it anyway. Once the conversation is
-  traced, nothing goes out until its next turn starts, which skips what its
-  transcript holds by then. Each transcript listed, but that one if it was empty
-  then, is from then on read only from where it ends whenever it would be read
-  from its start (for example once its saved position is dropped or no longer
-  matches it), and where the conversation left it before is forgotten. The other
-  events of that turn send while the marker keeps the tag that turn start read,
-  for example when its lock was not free in time to remove it. A marker written
-  again since, or one that can no longer be read, holds everything back again
-  until the next turn starts, which skips again what its transcript holds by
-  then, so the steps of the turn in between are not sent. With more than 16, or
-  a marker that cannot be read, the conversation stays in `dry_run` and
-  `metadata_only` for good. Once nothing else of its conversation is saved, the
-  sweep removes a marker not written for as long as a conversation saved for
-  later is kept, under the same lock, and keeps one written meanwhile. An event
-  that opts out while tracing is on nowhere else leaves no file.
+- **Held turns**: An event sends nothing when a config it needs cannot be read,
+  or its workspace cannot be found, and when its workspace opts out. In a
+  conversation with no saved state, one that names a transcript then leaves a
+  marker, whether or not anything turns tracing on by then, as a later event may
+  name another workspace, or the opt-out may be lifted. So does an event of a
+  traced conversation that saves none of the limits above (one that names no
+  workspace while the user-global config cannot be read, or that opts out
+  anywhere but in a child workspace), except a `SessionStart` or `Stop`, which
+  only adds to a marker that is there. The marker lists the transcripts such
+  events named (up to 16) and how large each was, with a new random tag each
+  time it is written. It is kept in the state directory the environment gives
+  (`BQAA_STATE_DIR`, or the default one), whatever `state_dir` a config names,
+  so it is found once that config reads again and from any workspace; only when
+  that directory cannot be used is it kept in the conversation's own. The marker
+  is changed and removed under a lock so that none marked meanwhile is lost; if
+  the lock is not free after a short wait, a removal leaves the marker and a
+  mark writes it anyway.
+
+  Once the conversation is traced, nothing goes out until its next turn starts,
+  and a transcript an event names until then is listed too. That start skips
+  what its transcript holds by then. The held turn may still write its last
+  steps, or the rest of a line, after that, so everything before the new turn's
+  own request is dropped as well, unless the transcript already ended with that
+  request. A request written by the last time a held event named the transcript
+  counts as the held turn's, even with the same text. A turn that carries no
+  request takes the next one written as its own, and waits for a later turn to
+  start while the transcript ends in an unfinished line. Each transcript listed,
+  but the one the turn starts in if it was empty then, is from then on read only
+  from where it ends whenever it would be read from its start (for example once
+  its saved position is dropped or no longer matches it), and where the
+  conversation left it before is forgotten. A transcript that is a link is never
+  read, on Windows either.
+
+  The other events of that turn send while the marker keeps the tag that turn
+  start read, for example when its lock was not free in time to remove it. A
+  marker written again since, or one that can no longer be read, holds
+  everything back again until the next turn starts, which skips again what its
+  transcript holds by then, so the steps of the turn in between are not sent.
+  With more than 16, or a marker that cannot be read, the conversation stays in
+  `dry_run` and `metadata_only` for good. Once nothing else of its conversation
+  is saved, the sweep, which a `Stop` that sends nothing for an opted-out
+  workspace runs for markers as well, removes a marker not written for as long
+  as a conversation saved for later is kept, under the same lock, and keeps one
+  written meanwhile. The kill switch leaves no file, and neither does a
+  conversation with no saved state where tracing was never set up: no config
+  opts out, and the user-global config is missing or empty.
 
 ## Privacy, Secret Redaction, and `privacy_mode`
 

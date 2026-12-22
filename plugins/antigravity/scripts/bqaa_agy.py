@@ -607,7 +607,7 @@ def _read_global_config_file(
             except OSError:
                 pass
     try:
-        parsed = json.loads(text)
+        parsed = _loads_strict_json(text)
     except (ValueError, RecursionError):
         return None, f"Ignoring invalid JSON in config file: {name}"
     if not isinstance(parsed, dict):
@@ -1142,6 +1142,8 @@ def _write_workspace_local_config(
     if not _CAN_CONFINE_TO_DIR_FD:
         _write_json_atomic(target, data, mode=0o644)
         return
+    # Checked before the directory is created, so a refused write leaves nothing.
+    _encode_config_file(target, data)
     workspace.mkdir(parents=True, exist_ok=True)
     dir_fd = _open_workspace_config_dir(workspace, rel_path, create=True)
     try:
@@ -1832,7 +1834,7 @@ def _resolve_config(
             _refuse_workspace_symlinks(ws_path, rel_cand)
             raw = _read_workspace_local_bytes(ws_path, rel_cand)
             if raw is not None:
-                parsed = json.loads(raw.decode("utf-8"))
+                parsed = _loads_strict_json(raw.decode("utf-8"))
         except (OSError, ValueError, RecursionError):
             pass
         ws_found = (rel_cand, parsed if isinstance(parsed, dict) else None)
@@ -2543,6 +2545,14 @@ def _cmd_projects(args: argparse.Namespace) -> int:
 
     rows: list[dict[str, Any]] = []
     warnings: list[str] = []
+    # Nothing is listed from a global config that cannot be read, so say why, as
+    # status does.
+    _, global_warning = _read_global_config_file(cfg_path)
+    if global_warning:
+        warnings += [
+            global_warning,
+            "Disabled telemetry: the global config cannot be read safely",
+        ]
     for path_key in sorted(projects_map.keys()):
         rule = projects_map[path_key]
         if not isinstance(rule, dict):
@@ -2580,7 +2590,7 @@ def _cmd_projects(args: argparse.Namespace) -> int:
                 _refuse_workspace_symlinks(workspace, rel_cand)
                 raw_local = _read_workspace_local_bytes(workspace, rel_cand)
                 if raw_local is not None:
-                    parsed_local = json.loads(raw_local.decode("utf-8"))
+                    parsed_local = _loads_strict_json(raw_local.decode("utf-8"))
             except (OSError, ValueError, RecursionError):
                 pass
             if isinstance(parsed_local, dict):
