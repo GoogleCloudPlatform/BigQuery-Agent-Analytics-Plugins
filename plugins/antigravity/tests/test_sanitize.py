@@ -21841,6 +21841,388 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         for sec in forbidden:
           self.assertNotIn(sec, formatted)
 
+  def test_wrapped_cookie_lines_after_flags_markers_and_headers_stay_redacted(
+      self,
+  ) -> None:
+    """Locks the wrapped cookie shapes where one more masked or preserved line
+    must not expose the line after it: a flag, attribute or marker line with a
+    trailing delimiter, a non-ASCII `Max-Age`, a comma-led or spaced pair, and
+    a request `Cookie:` header after a wrapped `Set-Cookie:`. Every case holds
+    on each entry point that its expected text names, for LF and CRLF, and on
+    a second pass."""
+    red = "[REDACTED]"
+    # (label, text, row result, diagnostic result, hidden values). A `None`
+    # result means that the entry points of that kind are not covered here.
+    cases = (
+        (
+            "marker_line_then_pair",
+            "Cookie: sid=SecA111\n; HttpOnly; a=[REDACTED];\notp=SecB333",
+            f"Cookie: sid={red}; HttpOnly; a={red};\notp={red}",
+            f"Cookie: sid={red}; HttpOnly; a={red}; otp={red}",
+            ("SecA111", "SecB333"),
+        ),
+        (
+            "marker_line_then_semicolon_pair",
+            "Cookie: sid=SecA111\n; HttpOnly; a=[REDACTED];\n; theme=SecE000",
+            f"Cookie: sid={red}; HttpOnly; a={red};\n; theme={red}",
+            f"Cookie: sid={red}; HttpOnly; a={red}; ; theme={red}",
+            ("SecA111", "SecE000"),
+        ),
+        (
+            "marker_line_then_session",
+            "Cookie: sid=SecA111\n; HttpOnly; a=[REDACTED];\nsession=SecD555",
+            f"Cookie: sid={red}; HttpOnly; a={red};\nsession={red}",
+            f"Cookie: sid={red}; HttpOnly; a={red}; session={red}",
+            ("SecA111", "SecD555"),
+        ),
+        (
+            "marker_line_then_quoted_echo",
+            "Cookie: sid=SecA111\n; HttpOnly; a=[REDACTED];\n"
+            'error="denied SecA111"',
+            f"Cookie: sid={red}; HttpOnly; a={red};\nerror={red}",
+            f"Cookie: sid={red}; HttpOnly; a={red}; error={red}",
+            ("SecA111",),
+        ),
+        (
+            "marker_line_then_path",
+            "Cookie: sid=SecA111\n; HttpOnly; a=[REDACTED];\n"
+            "Path=/billing/123456",
+            f"Cookie: sid={red}; HttpOnly; a={red};\nPath={red}",
+            f"Cookie: sid={red}; HttpOnly; a={red}; Path={red}",
+            ("SecA111", "123456"),
+        ),
+        (
+            "flag_lines_then_unicode_break_and_pair",
+            "Cookie: sid=SecA111\nSecure; HttpOnly;\n; Secure\u2028 x=SecE000",
+            f"Cookie: sid={red}; HttpOnly;\n; {red}",
+            f"Cookie: sid={red}; HttpOnly; ; {red}",
+            ("SecA111", "SecE000"),
+        ),
+        (
+            "open_path_then_flag_line",
+            "Set-Cookie: sid=SecA111; Path=/\nPath=/billing/123456\n"
+            "Secure; HttpOnly;",
+            f"Set-Cookie: sid={red}; Path={red}; HttpOnly;",
+            f"Set-Cookie: sid={red}; Path={red}; HttpOnly;",
+            ("SecA111", "123456"),
+        ),
+        (
+            "path_and_same_site_line_then_flag_line",
+            "Set-Cookie: sid=SecA111\nPath=/billing/123456; SameSite=Lax\n"
+            "Secure; HttpOnly;",
+            f"Set-Cookie: sid={red}; SameSite={red}; HttpOnly;",
+            f"Set-Cookie: sid={red}; SameSite={red}; HttpOnly;",
+            ("SecA111", "123456"),
+        ),
+        (
+            "comma_max_age_line_with_trailing_delims",
+            "Set-Cookie: sid=SecA111\n, Max-Age=123456;;",
+            f"Set-Cookie: sid={red}, Max-Age={red};;",
+            f"Set-Cookie: sid={red}, Max-Age={red};;",
+            ("SecA111", "123456"),
+        ),
+        (
+            "expires_line_then_token",
+            "Cookie: sid=SecA111\n; n=SecB222;\n"
+            "Expires=Wed, 21 Oct 2026 07:28:00 GMT;\nSecC333",
+            f"Cookie: sid={red}; n={red};\n"
+            f"Expires=Wed, 21 Oct 2026 07:28:00 GMT;\n{red}",
+            f"Cookie: sid={red}; n={red}; "
+            f"Expires=Wed, 21 Oct 2026 07:28:00 GMT; {red}",
+            ("SecA111", "SecB222", "SecC333"),
+        ),
+        (
+            "arabic_indic_max_age_line_then_token",
+            "Cookie: sid=SecA111\n; Max-Age=\u0662\nSecB333",
+            f"Cookie: sid={red}; Max-Age={red}\n{red}",
+            f"Cookie: sid={red}; Max-Age={red}",
+            ("SecA111", "\u0662", "SecB333"),
+        ),
+        (
+            "spaced_pair_then_token_segment",
+            "Set-Cookie: SecA111\ns=;\nd= SecB222;SecC333",
+            f"Set-Cookie: {red};\nd={red};{red}",
+            f"Set-Cookie: {red}; d={red};{red}",
+            ("SecA111", "SecB222", "SecC333"),
+        ),
+        (
+            "spaced_pair_then_wrapped_header_value",
+            "Cookie: sid=SecA111\n; e= X-Api-Key:\nSecB333",
+            f"Cookie: sid={red}\n; e= X-Api-Key:\n{red}",
+            f"Cookie: sid={red} ; e= X-Api-Key: {red}",
+            ("SecA111", "SecB333"),
+        ),
+        (
+            "comma_pair_then_wrapped_header_value",
+            "Set-Cookie: sid=SecA111\n, d=x; Authorization:\nSecB333",
+            f"Set-Cookie: sid={red}\n, d=x; Authorization:\n{red}",
+            None,
+            ("SecA111", "SecB333"),
+        ),
+        (
+            "quoted_line_then_arabic_indic_max_age_line",
+            'Cookie: SecA111\n1"\nMax-Age=\u0666\nSecB222',
+            f"Cookie: {red}\n{red}\n{red}",
+            f"Cookie: {red} {red} {red}",
+            ("SecA111", "\u0666", "SecB222"),
+        ),
+        (
+            "escape_led_header_line_then_fullwidth_max_age_line",
+            "Cookie: sid=SecA111\n\x1b, X-Api-Key:;\n;Max-Age=\uff13\n"
+            "a=SecB222",
+            f"Cookie: {red}\n;Max-Age={red}\n{red}",
+            None,
+            ("SecA111", "\uff13", "SecB222"),
+        ),
+        (
+            "comma_pair_then_nested_label",
+            "Cookie: sid=SecA111\n, d=x\n;x=token= SecB222",
+            f"Cookie: sid={red}\n, d=x\n;x=token= {red}",
+            None,
+            ("SecA111", "SecB222"),
+        ),
+        (
+            # The markers of the first pass make the joined line look like a
+            # full 72-column line, so a second pass could mask one line more.
+            "long_spaced_pair_then_pair",
+            "Set-Cookie: region=SecA111\n;otp=SecB222, "
+            "lang= Zqgftgftgftgftgftgftgf136\nsession=SecC333",
+            f"Set-Cookie: region={red};otp={red}, lang={red}",
+            f"Set-Cookie: region={red};otp={red}, lang={red}",
+            ("SecA111", "SecB222", "Zqgft", "SecC333"),
+        ),
+        (
+            "set_cookie_then_folded_request_cookie",
+            "Set-Cookie: sid=SecA111; Path=/\n; HttpOnly; a=[REDACTED];\n"
+            "Cookie: sid=SecA111\u2028\n  theme=SecE000",
+            None,
+            f"Set-Cookie: sid={red}; Path=/ ; HttpOnly; a={red}; "
+            f"Cookie: sid={red}",
+            ("SecA111", "SecE000"),
+        ),
+        (
+            "set_cookie_then_request_cookie_with_label",
+            "Set-Cookie: sid=SecA111; Path=/\nstatus=403\n"
+            "Cookie: sid=SecA111; X-Api-Key:\notp=SecB333",
+            None,
+            f"Set-Cookie: sid={red}; Path={red} Cookie: sid={red}; {red}",
+            ("SecA111", "SecB333"),
+        ),
+        (
+            "set_cookie_then_empty_request_cookie",
+            "Set-Cookie: sid=SecA111\nCookie:\n\nSecB333",
+            None,
+            f"Set-Cookie: sid={red}",
+            ("SecA111", "SecB333"),
+        ),
+        (
+            "set_cookie_open_path_then_request_cookie",
+            "Set-Cookie: sid=SecA111=>,\n; Path=/billing/123456\n"
+            "Cookie: sid=SecB222",
+            None,
+            f"Set-Cookie: sid={red}; Path={red} Cookie: sid={red}",
+            ("SecA111", "123456", "SecB222"),
+        ),
+        (
+            "set_cookie_spaced_path_then_request_cookie",
+            "Set-Cookie: sid=SecA111\n; HttpOnly; a=[REDACTED];\n"
+            "Path = /billing/123456\nCookie: sid=SecB222\nstatus=403",
+            None,
+            f"Set-Cookie: sid={red}; HttpOnly; a={red}; Path ={red} "
+            f"Cookie: sid={red} status=403",
+            ("SecA111", "123456", "SecB222"),
+        ),
+        (
+            "set_cookie_then_request_cookie_then_user_id",
+            "Set-Cookie: sid=SecA111\nstatus=403\nCookie: sid=SecB222\n"
+            "Secure; HttpOnly;,\nuser_id=123456",
+            None,
+            f"Set-Cookie: sid={red} Cookie: sid={red}; HttpOnly;{red}",
+            ("SecA111", "SecB222", "123456"),
+        ),
+        (
+            "set_cookie_open_path_then_spaced_path_line",
+            "Set-Cookie: sid=SecA111; Path=/billing/123456\nPartitioned\n"
+            "; Path =/;,",
+            f"Set-Cookie: sid={red}; Path={red}; Path =/;,",
+            None,
+            ("SecA111", "123456"),
+        ),
+        (
+            "set_cookie_open_path_then_max_age_and_flag_lines",
+            "Set-Cookie: sid=SecA111; Path=/billing/123456\nMax-Age=60 ;\n"
+            ", Partitioned; ,",
+            f"Set-Cookie: sid={red}; Path={red};\n, {red}; ,",
+            None,
+            ("SecA111", "123456"),
+        ),
+        (
+            "arrow_value_then_path_on_the_same_line",
+            "Set-Cookie:\nsid=SecA111;\n, d=SecB222;\n[ERROR] reason=SecC333\n"
+            "; , Path=/ token=716058=>,; Path=/billing/123456",
+            None,
+            None,
+            ("SecA111", "SecB222", "SecC333", "716058", "123456"),
+        ),
+        (
+            "fullwidth_max_age_after_split_header_name",
+            "Cooki\x7fe: sid=SecA111\n; Max-Age=\uff13\npath=/billing/123456",
+            f"Cooki\x7fe: sid={red}; Max-Age={red}\n{red}",
+            None,
+            ("SecA111", "\uff13", "123456"),
+        ),
+        (
+            "fullwidth_max_age_then_wrapped_label",
+            "X-Api-Key: SecA111,\nMax-Age=\uff11; x-> TOKEN:\nsecret3Path=/",
+            None,
+            f"X-Api-Key: {red} {red}; {red} {red} {red}",
+            ("SecA111", "\uff11", "secret3"),
+        ),
+        (
+            "indented_user_id_then_spaced_path_line",
+            " Cookie: SecA111\nPriority=High\n user_id=123456\nPath =/;;",
+            f" Cookie: {red};;",
+            None,
+            ("SecA111", "123456"),
+        ),
+        (
+            "quoted_header_with_label_before_closing_quote",
+            '"Set-Cookie: SecA111\n, d=SecB222\ny token="]SecC333',
+            None,
+            f'"Set-Cookie: {red}, d={red} y token={red}',
+            ("SecA111", "SecB222", "SecC333"),
+        ),
+        (
+            "backtick_header_with_label_before_closing_backtick",
+            "`Cookie: SecA111\n, token=SecB222`\nSecC333",
+            None,
+            None,
+            ("SecA111", "SecB222", "SecC333"),
+        ),
+        (
+            "comma_pair_then_path",
+            "Cookie: SecA111\n,n=SecB222\npath=/billing/123456",
+            None,
+            f"Cookie: {red}",
+            ("SecA111", "SecB222", "123456"),
+        ),
+        (
+            # `Max-Age` holds a non-ASCII digit, so everything after the first
+            # header except masked and status fields fails closed.
+            "fullwidth_max_age_after_other_cookie_header",
+            "Set-Cookie: sid=SecA111; Path=/billing/123456\n"
+            "Cookie: sid=SecB222; Max-Age=\uff13\nstatus=403",
+            None,
+            f"Set-Cookie: sid={red}; {red} Cookie: sid={red}; "
+            f"Max-Age={red} status=403",
+            ("SecA111", "123456", "SecB222", "\uff13"),
+        ),
+        (
+            "superscript_max_age_after_other_header",
+            "X-Api-Key: SecA111\nPath=/billing/123456\n"
+            "Cookie: sid=SecB222; Max-Age=\u00b2",
+            None,
+            f"X-Api-Key: {red} {red} Cookie: sid={red}; Max-Age={red}",
+            ("SecA111", "123456", "SecB222", "\u00b2"),
+        ),
+    )
+
+    def _row_cells(value: str) -> tuple[str, ...]:
+      row = schema.make_row(
+          event_type="USER_MESSAGE_RECEIVED",
+          content={"text": value},
+          attributes={"note": value},
+          error_message=value,
+      )
+      return (
+          json.loads(row["content"])["text"],
+          json.loads(row["attributes"])["note"],
+          row["error_message"],
+      )
+
+    def _rd(value: str) -> str:
+      return sanitize.redact_diagnostic(value, max_chars=0)
+
+    def _rest_rd(value: str) -> str:
+      return bigquery_rest.redact_diagnostic(value, max_chars=0)
+
+    row_fns = (
+        ("redact_text", lambda v: (sanitize.redact_text(v),)),
+        ("sanitize_string", lambda v: (sanitize.sanitize_string(v),)),
+        ("sanitize_value", lambda v: (sanitize.sanitize_value(v),)),
+        ("make_row", _row_cells),
+    )
+    for label, text, row_expect, rd_expect, hidden in cases:
+      for brk_label, brk in (("lf", "\n"), ("crlf", "\r\n")):
+        src = text.replace("\n", brk)
+        if row_expect is not None:
+          want = row_expect.replace("\n", brk)
+          for fn_name, fn in row_fns:
+            with self.subTest(case=label, line_break=brk_label, fn=fn_name):
+              for once in fn(src):
+                self.assertEqual(once, want)
+                for out in fn(once):
+                  for sec in hidden:
+                    self.assertNotIn(sec, out)
+        if rd_expect is not None:
+          for fn_name, fn in (
+              ("redact_diagnostic", _rd),
+              ("rest_redact_diagnostic", _rest_rd),
+          ):
+            with self.subTest(case=label, line_break=brk_label, fn=fn_name):
+              once = fn(src)
+              self.assertEqual(once, rd_expect)
+              twice = fn(once)
+              for sec in hidden:
+                self.assertNotIn(sec, twice)
+        with self.subTest(case=label, line_break=brk_label, fn="api_error"):
+          body = json.dumps({"error": {"code": 401, "message": src}})
+          for raw in (src, body):
+            msg = bigquery_rest.format_api_error(401, raw)
+            self.assertTrue(msg.startswith("HTTP 401: "), msg)
+            for sec in hidden:
+              self.assertNotIn(sec, msg)
+
+  def test_wrapped_cookie_lookahead_checks_each_line_a_bounded_number_of_times(
+      self,
+  ) -> None:
+    """The checks that look at the lines after a wrapped cookie line (secret
+    labels, and status lines up to the end of the text) read each line a fixed
+    number of times, so long runs of such lines stay linear."""
+
+    def _rd(value: str) -> str:
+      return sanitize.redact_diagnostic(value, max_chars=0)
+
+    head = "Cookie: sid=SecA111\n"
+    n = 300
+    for label, src in (
+        ("comma_pairs", head + ", a=b\n" * n),
+        ("spaced_pairs", head + "; a= bcd\n" * n),
+        ("flag_lines", head + "Secure; HttpOnly;\n" * n + "otp=SecB333"),
+        ("status_lines", head + "; a= bcd\n" + "status=200\n" * n + "x"),
+        ("pairs_and_status", head + ", a=b\nstatus=200\n" * n + "x"),
+        ("cookie_headers", head + "Set-Cookie: a=b;\nCookie: c=d\n" * n),
+        ("folded_cookie_headers", head + "  Cookie: c=d\n" * n),
+    ):
+      lines = src.count("\n") + 1
+      for fn_name, fn in (("row", sanitize.redact_text), ("diagnostic", _rd)):
+        with self.subTest(chain=label, fn=fn_name):
+          with mock.patch.object(
+              sanitize,
+              "_line_ends_in_label",
+              wraps=sanitize._line_ends_in_label,
+          ) as label_check, mock.patch.object(
+              sanitize,
+              "_FIXED_DIAG_OR_BLANK_LINE_RE",
+              wraps=sanitize._FIXED_DIAG_OR_BLANK_LINE_RE,
+          ) as status_re:
+            out = fn(src)
+          self.assertNotIn("SecA111", out)
+          self.assertNotIn("SecB333", out)
+          self.assertGreater(label_check.call_count, 0)
+          self.assertLessEqual(label_check.call_count, 2 * lines + 8)
+          self.assertLessEqual(status_re.fullmatch.call_count, 2 * lines + 8)
+
   def test_wrapped_cookie_alternating_short_long_continuations_scale_linearly(
       self,
   ) -> None:
