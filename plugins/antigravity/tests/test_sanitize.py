@@ -46490,6 +46490,41 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             )
         ))
 
+  def test_diag_line_after_other_line_repeats_no_masked_value(self) -> None:
+    """`redact_diagnostic` checks each diagnostic line after a cookie value,
+    not only those up to the first other line (`; Secure`): one that repeats a
+    masked value is masked and the others stay, on one pass and on two."""
+    echo = 'error="denied SecA111"'
+    cases = []
+    for head in (
+        "Cookie: sid=SecA111",
+        "Cookie: sid=SecA111;",
+        "Set-Cookie: sid=SecA111,",
+        "X-Api-Key: SecK222\nCookie: sid=SecA111",
+    ):
+      for before in (f"{echo}\n", "status=403\n", ""):
+        for other in ("; Secure", "Secure", "; Secure; HttpOnly;"):
+          cases.append(f"{head}\n\n{before}{other}\n{echo}")
+          cases.append(f"{head}\n\n{before}{other}\n{echo}\nretry=3")
+    for raw in cases:
+      for text in (raw, raw.replace("\n", "\r\n")):
+        with self.subTest(text=text):
+          once = sanitize.redact_diagnostic(text)
+          twice = bigquery_rest.format_api_error(403, text)
+          for out in (once, twice):
+            self.assertNotIn("SecA111", out)
+            self.assertNotIn("SecK222", out)
+          self.assertIn("sid=[REDACTED]", once)
+          if "retry=3" in text:
+            self.assertIn("retry=3", once)
+    self.assertEqual(
+        sanitize.redact_diagnostic(
+            f'Cookie: sid=SecA111\n\n{echo}\n; Secure\n{echo}\nstatus=403\n'
+            'done\nerror="no route"'
+        ),
+        "Cookie: sid=[REDACTED] ; Secure status=403 done error=\"no route\"",
+    )
+
   def test_whitespace_parted_diag_fields_after_folded_header_stay(
       self,
   ) -> None:

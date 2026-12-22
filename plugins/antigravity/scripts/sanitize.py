@@ -9134,6 +9134,33 @@ def _joined_stop_line_bounds(
   return bounds
 
 
+def _diag_stop_lines(
+    text: str, pos: int, line_ends: _LineEnds
+) -> list[tuple[int, int]]:
+  """Returns the start and end of each diagnostic line below the line that
+  holds `pos`: one that starts, after horizontal whitespace, with a stop field
+  (`status=403`). Leaves out the whitespace around it and what comes from a NUL
+  or a sensitive header name in it on. Runs in O(len(text)) time."""
+  bounds: list[tuple[int, int]] = []
+  p = line_ends.end_of(pos)
+  while p < len(text):
+    if _is_horiz_ws(text[p]) or text[p] in "\r\n":
+      p += 1
+      continue
+    line_end = line_ends.end_of(p)
+    if _match_diag_kv_prefix(text, p, line_end) in _DIAG_STOP_KEYS:
+      nul = text.find("\x00", p, line_end)
+      e = line_end if nul == -1 else nul
+      hm = _INLINE_SENSITIVE_HDR_RE.search(text, p, e)
+      if hm is not None:
+        e = hm.start()
+      while e > p and _is_horiz_ws(text[e - 1]):
+        e -= 1
+      bounds.append((p, e))
+    p = line_end
+  return bounds
+
+
 def _joined_tail_is_kept(
     set_cookie: bool, delim: str, header: str, tail: str
 ) -> bool:
@@ -13958,7 +13985,8 @@ def _collect_sensitive_header_spans(
   to check, as the text there may repeat a value that is masked (see
   `_tails_with_masked_text`). `line_tails` gets the start and end of the
   diagnostic lines after each value of or after a cookie header in
-  `redact_diagnostic`, for the same check.
+  `redact_diagnostic`, and of each diagnostic line below the first cookie
+  value there, for the same check.
   """
   if kept_tails is None:
     kept_tails = []
@@ -14113,6 +14141,7 @@ def _collect_sensitive_header_spans(
   # the check after each value).
   cookie_hdr_seen = False
   other_hdr_seen = False
+  first_cookie_end = -1
   tail_spans: list[tuple[int, int, str, int, int]] = []
   # Where the lines after a safe diagnostic stop line that ended the value
   # of a header at a cookie cut, and that go on with that cookie list,
@@ -23991,6 +24020,8 @@ def _collect_sensitive_header_spans(
     pos = end
     ctx.advance_past_value(end)
     if header in ("cookie", "set-cookie"):
+      if not cookie_hdr_seen:
+        first_cookie_end = end
       cookie_hdr_seen = True
     else:
       other_hdr_seen = True
@@ -24140,6 +24171,13 @@ def _collect_sensitive_header_spans(
         spans.append((name_val_at, name_val_end, REDACTED, 1, 2))
         ctx.skip_encloser_span(text, name_val_at, name_val_end)
   spans.extend(tail_spans)
+  if first_cookie_end != -1 and (
+      line_tails is not None and allow_wrapped_value and not strict_row_wrap
+  ):
+    # The check after each value stops at the first other line (`; Secure`).
+    # Without the lines that it drops, a second pass may keep a diagnostic
+    # line after that one, so each of those is checked on its own.
+    line_tails.extend(_diag_stop_lines(text, first_cookie_end, line_ends))
   return spans
 
 
