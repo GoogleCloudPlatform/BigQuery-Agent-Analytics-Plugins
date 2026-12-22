@@ -326,198 +326,23 @@ tighten-only**:
 - **Unreadable workspace-local files fail closed**: A workspace-local file that
   is present but refused or unreadable (for example a symlink, invalid JSON,
   merge conflict markers, or a UTF-8 byte order mark) turns tracing off for that
-  workspace, and `bqaa_agy.py status` lists it under `warnings`. When the file
-  belongs to a workspace the conversation already saved (for example the
-  workspace of a child directory an event comes from), that event sends no rows.
-  The steps it ran are sent by a later event (for example `Stop` in the parent
-  workspace), so the conversation keeps the child workspaces its events ran in
-  (up to 32), whose policies that later event checks again, and the restrictions
-  of the configs that could be read (a child's `dry_run` or `metadata_only`),
-  which still hold if that config changes before the later event. They hold
-  until each transcript such events may have left steps in unread is read to its
-  end: the one an event names, the one read last, and each the conversation left
-  before reading it to its end (up to 16, and past 16 for the rest of the
-  conversation). One it left at its end counts as read while it is still the
-  same file and has not grown. The same holds while the user-global config
-  cannot be read, as a project rule in it may opt the child out. The values an
-  unreadable file fails closed to are never kept, so once the file is fixed the
-  conversation follows it again instead of staying in `dry_run` and
-  `metadata_only`.
-
-  The turn itself keeps its limits until the next one starts, whatever the
-  conversation is under by then: a turn left in `dry_run` stays in it, and one
-  an unreadable config blocked goes out without its text, as `metadata_only`
-  would send it, even when no config that could be read limited it. That covers
-  the steps it writes late, those read again once its transcript is replaced,
-  and what its later events carry. The next turn starts as one does after a held
-  turn (see below), so it sends nothing the turn before left.
-- **An unreadable user-global config fails closed too**: A user-global config
-  that exists but is refused or cannot be read (anything but a regular file,
-  larger than 1 MiB, unreadable, empty or not valid JSON, `NaN`, infinities, and
-  numbers too large for a float included, or not a JSON object),
-  whose path runs through a symlink to nothing (for example into a dotfiles
-  folder that is not mounted), or whose path's `~` cannot be expanded (for
-  example with `HOME` unset), may hold an opt-out or limits for any workspace.
-  Until it can be read, tracing is off for every workspace, in `dry_run` and
-  `metadata_only`, even with `BQAA_TRACE_ENABLED=true`, and `import` refuses;
-  `bqaa_agy.py status` and `projects` list the file under `warnings`. A missing
-  file is no refusal. A turn that runs in the parent workspace meanwhile is
-  never sent, unless the conversation, or a config that can be read, is in
-  `dry_run` or `metadata_only`: then it goes out later under those limits.
-- **Child workspaces checked again**: Under `metadata_only` the conversation
-  keeps no path of a child workspace, only hashes of each directory from the
-  parent workspace down to it (up to 32 levels), and an event in the parent
-  workspace finds the child again by reading at most 4096 directory entries. A
-  conversation saved before child workspaces were listed names only the last
-  one, by the hash of its path; the steps run in it wait for an event that finds
-  it by a search below the parent workspace within the same limits. An event
-  that names no workspace, or whose working directory is outside the parent
-  workspace, finds the child too if a project rule in the user-global config
-  names the parent workspace. Without one it cannot check the child's config,
-  which may have changed, so it sends nothing, and the steps wait for an event
-  that finds the child. It sends again once a `Stop` has read every step left,
-  or at once in a conversation with no transcript, unless an event ran in the
-  child since that `Stop`, an event sent nothing since the child was last found,
-  or the child's config could not be read when last checked. A child that can no
-  longer be checked fails closed, and one more than 32 levels below the parent
-  workspace does so at once. One that was removed is forgotten, but if its
-  config could not be read when last checked, the steps left go out as metadata
-  only and in `dry_run`. A child counts as removed only when it is missing below
-  directories that are what they seem. One replaced by a link, or reached
-  through one (even one above it that leads where it is not), below a directory
-  that cannot be searched, or something that is no directory, such as a file put
-  in its place, or not found within those limits (or by an event that
-  names an unrelated workspace), sends them as metadata only and in `dry_run`,
-  as does the last one a conversation saved before child workspaces were listed
-  names by its path, once that path is a link or runs through one. So does a
-  last one any conversation names by a `~` that cannot be expanded, also once
-  `metadata_only` dropped that name, so a `HOME` lost for a while fails closed
-  too. Saved without the hash of its path, that path runs through a link when
-  one below the parent workspace leads it elsewhere, even back to the parent
-  workspace, but not when one above the parent workspace does, and no config is
-  read where it leads: the conversation counts as `metadata_only`. An event
-  that the parent workspace's own config blocks keeps the children it found, to
-  be checked again, with the limits it read of them and those of one it could
-  not check. Past 32 children, the oldest is dropped and the steps left go out
-  as metadata only and in `dry_run`. That `dry_run` holds, as for an event that
-  sent nothing, until each transcript the steps may be left in is read to its
-  end: the one the event names, the one read last, and each the conversation
-  left before reading it to its end (up to 16, and past 16 for the rest of the
-  conversation). The sweep that saves an idle conversation for later does the
-  same, finding the parent workspace from a project rule or as a directory above
-  another workspace it found, and a `dry_run` it sets holds the same way, also
-  for a child kept by its path that is now a link or reached through one, even
-  once the link is gone, while held steps or a config already keep the
-  conversation in `dry_run` (an idle `SessionStart` lifts the latter once the
-  config drops it), and when none of its transcript was read yet. A sweep before
-  any of the transcript was read also keeps the conversation's `dry_run` and
-  `metadata_only`, and the last child a conversation saved before child
-  workspaces were listed names, as starting over would read the transcript from
-  its start without them. It fails closed the same way for a last one named by a
-  `~` that cannot be expanded, in any conversation. Without the parent workspace
-  nothing about a child can be told, so the sweep keeps none of what it would
-  fail closed to: the child stays listed, for a later event to check. In a
-  conversation saved before child workspaces were listed, the same goes for the
-  last one it ran in, kept by the hash of its path, and one that a search below
-  the parent workspace does not find keeps the conversation in `dry_run` and
-  `metadata_only`. Once child workspaces are listed, one no longer listed was
-  forgotten, so the sweep does not look for it, even when the conversation last
-  ran there. Once a `Stop` reads every step the conversation left, only the
-  child workspace it is in stays listed.
-- **Child workspaces that opt out**: When a conversation traced in a parent
-  workspace runs steps in a child workspace that opts out, the child's events
-  send nothing, and the steps they leave for a later event are sent as
-  metadata only, never with their text, and in `dry_run` when a config those
-  events read was in `dry_run`, even if the opt-out or `dry_run` is lifted
-  before that event, and also when the parent workspace opted out as well.
-- **Held turns**: An event sends nothing when a config it needs cannot be read,
-  or its workspace cannot be found, and when its workspace opts out or nothing
-  turns tracing on for it. In a conversation with no saved state, one that names
-  a transcript then leaves a marker, whether or not anything turns tracing on by
-  then, as a later event may name another workspace, or the opt-out may be
-  lifted. So does an event of a traced conversation that saves none of the
-  limits above (one that names no workspace while the user-global config cannot
-  be read, or that opts out anywhere but in a child workspace), except a
-  `SessionStart` or `Stop`, which only adds to a marker that is there. An event
-  that names no workspace is off when only a project rule turns tracing on. It
-  leaves no marker as long as the conversation's own workspace and every child
-  it ran in are found, can be read and are still traced, none under a stricter
-  `dry_run` or `metadata_only` than the conversation keeps already: the next
-  event there sends its steps, still dry-run when they ran so. It leaves one
-  otherwise, also when the conversation has state in more than one directory. An
-  event a policy turns off that cannot open the conversation's state, for
-  example as its lock is not free, leaves one as well.
-
-  The marker lists the transcripts such events named (up to 16) and how large
-  each was, with a hash of the request of the held turn until that is written
-  there, and with a new random tag each time it is written. It is kept in the
-  state directory the environment gives (`BQAA_STATE_DIR`, or the default one),
-  whatever `state_dir` a config names, so it is found once that config reads
-  again and from any workspace; only when that directory cannot be used is it
-  kept in the conversation's own. The marker is changed and removed under a lock
-  so that none marked meanwhile is lost; if the lock is not free after a short
-  wait, a removal leaves the marker and a mark writes it anyway.
-
-  Once the conversation is traced, nothing goes out until its next turn starts,
-  and a transcript an event names until then is listed too. The workspaces such
-  an event names, and the `dry_run` or `metadata_only` it finds there, are saved
-  all the same, so a turn that starts in a child workspace still goes out under
-  the limits of its parent. An opt-out it finds is not kept as `metadata_only`
-  when every step the conversation left is one of a held turn. The start of the
-  next turn skips what its transcript holds by then. The held turn may still
-  write its last steps, or the rest of a line, after that, so everything before
-  the new turn's own request is dropped as well, unless the transcript already
-  ended with that request. A request written by the last time a held event named
-  the transcript counts as the held turn's, even with the same text, and so does
-  one whose line was only begun then. A turn that carries no request takes the
-  next one written as its own, and waits for a later turn to start while the
-  transcript ends in an unfinished line. Each transcript listed is from then on
-  read only once a turn starts in it, and from where it ends then, whenever it
-  would be read from its start (for example once its saved position is dropped
-  or no longer matches it, or another file takes its place while it is read),
-  and where the conversation left it before is forgotten. Until then an event
-  that names it, as a late one of the held turn, sends nothing it holds and does
-  not end the turn in progress. Only one that was empty when a turn started in
-  it is read from its start, until the request of that turn is found, and no
-  longer once that turn is held or blocked itself and the next one starts
-  elsewhere. One that is not there yet, or cannot be found by the name an event
-  gives, counts as empty unless a held event found something in it. While the
-  held turn has not written its request there, a turn that starts there and
-  whose request may be the same (the same text, or either is not known) is held
-  too, as the steps of the two could not be told apart. When another file takes
-  a listed transcript's place while it is read, what was read before still goes
-  out. A transcript that is a link is never read, on Windows either.
-
-  A conversation may have state in more than one directory, when a project rule
-  names a `state_dir` for one of its workspaces. Only the state a turn starts in
-  skips the held turn, so once the marker is removed a skip record
-  (`skip-<digest>.json`, next to where the marker was) keeps what it listed. A
-  state that has not skipped what the record lists sends nothing until a turn
-  starts there, which skips it. An event blocked in a child workspace, or by the
-  parent workspace's config, adds its transcript as well, as only the state it
-  ran under holds its limits. The record also keeps the largest size each was
-  seen with and the request a held turn has yet to write there, so a turn that
-  may ask the same is held in every state. A marker or record that had to be
-  kept in the conversation's own directory is added to the record in the usual
-  one by the next event that names the workspace and finds that directory usable
-  again. The record is written under the same lock as the marker and swept like
-  it.
-
-  The other events of that turn send while the marker keeps the tag that turn
-  start read, for example when its lock was not free in time to remove it. A
-  marker written again since, or one that can no longer be read, holds
-  everything back again until the next turn starts, which skips again what its
-  transcript holds by then, so the steps of the turn in between are not sent.
-  With more than 16, or a marker that cannot be read, the conversation stays in
-  `dry_run` and `metadata_only` for good. Once nothing else of its conversation
-  is saved, the sweep, which a `Stop` that sends nothing for an opted-out
-  workspace runs for markers as well, removes a marker not written for as long
-  as a conversation saved for later is kept, under the same lock, and keeps one
-  written meanwhile. The kill switch leaves no file, and neither does a
-  conversation with no saved state where tracing was never set up: no config
-  opts out, and the user-global config is missing or empty. Once that config
-  holds anything, a turn in a workspace nothing turns tracing on for is held
-  like one that opted out, as a later event may name a workspace that is traced.
+  workspace, and `bqaa_agy.py status` lists it under `warnings`. Known
+  limitation: when the file of the workspace a conversation began in cannot be
+  read, and an event meanwhile comes from a child directory or names no
+  workspace, the conversation keeps the `dry_run` and `metadata_only` that file
+  fails closed to. Its later events then stay in the local dry-run spool,
+  without their text, even once the file is fixed. A new conversation is not
+  affected.
+- **An unreadable user-global config is ignored**: While the user-global config
+  exists but is refused or cannot be read (not a regular file, larger than
+  1 MiB, unreadable, empty, not valid JSON, or not a JSON object), its path runs
+  through a symlink to nothing (for example into a dotfiles folder that is not
+  mounted), or its path's `~` cannot be expanded, none of its settings or
+  project rules apply, opt-outs included. Tracing is then off by default, but
+  with `BQAA_TRACE_ENABLED=true` and a destination in the environment the hooks
+  go on under the settings that can be read. `bqaa_agy.py status` and `projects`
+  list the file under `warnings`, and `import` refuses until it can be read. Set
+  `BQAA_TRACE_ENABLED=false` to stop tracing meanwhile.
 
 ## Privacy, Secret Redaction, and `privacy_mode`
 
@@ -649,14 +474,15 @@ as `dry_run` or `metadata_only`, and it never writes a file that hides
 another. A file in effect that is a symlink or cannot be read is refused
 (exit `1`, nothing changed).
 
-Config files larger than 1 MiB are not read (the global one turns tracing off
-for every workspace, as any global config that cannot be read does, and a
-workspace-local one for its workspace), so `enable` and `disable`, with or
-without `--local`, also refuse a change that would make the file larger than
-that. Without `--local`, they do not replace a global config that became a
-symlink, junction, or anything but a regular file after they read it. Each
-refusal exits `1`, names the reason, and changes nothing. When `disable` cannot
-read or save a config file, it says how to stop tracing meanwhile: set
+Config files larger than 1 MiB are not read (the global one is ignored and a
+workspace-local one turns tracing off for its workspace), so `enable` and
+`disable`, with or without `--local`, also refuse a change that would make the
+file larger than that. They refuse as well a file that holds `NaN`, an infinity,
+or a number too large for a float, which other JSON readers reject, though the
+hooks still read it. Without `--local`, they do not replace a global config that
+became a symlink, junction, or anything but a regular file after they read it.
+Each refusal exits `1`, names the reason, and changes nothing. When `disable`
+cannot read or save a config file, it says how to stop tracing meanwhile: set
 `BQAA_TRACE_ENABLED=false`, or, for one workspace, use the other file
 (`disable --local` when the global config fails, `disable` without `--local`
 when the workspace-local one does). A command that an error suggests is on a
@@ -767,17 +593,18 @@ one budget shared by every lock wait and drain, across all destinations with
 
 `bqaa_agy.py import` writes rows only for a workspace whose tracing is on, as
 the hooks do. For a workspace that was never enabled or opted out, one whose
-workspace-local config is refused or cannot be read, any workspace while the
-user-global config cannot be read (even with `BQAA_TRACE_ENABLED=true`), or
-under the `BQAA_TRACE_ENABLED` kill switch, it exits `1`, names the reason, and
-enqueues nothing, before it reads any transcript or checks the destination.
-`--dry-run` still previews the rows, writing nothing, with a note that they
-would not be enqueued. When the config turns on `dry_run` (for example
-`BQAA_DRY_RUN=true` or a workspace-local `"dry_run": true`), the rows go to the
-local dry-run spool and are never uploaded: the output reports `dry_run: true`
-and says so, `--flush` is skipped with a note, and no BigQuery destination is
-needed. Like `status`, `import` and `init-views` also print the warnings found
-while loading the config (`warnings` in `--json` output).
+workspace-local config is refused or cannot be read, or under the
+`BQAA_TRACE_ENABLED` kill switch, it exits `1`, names the reason, and enqueues
+nothing, before it reads any transcript or checks the destination. It is
+stricter than the hooks while the user-global config cannot be read: that file
+may opt the workspace out, so `import` refuses every workspace, even with
+`BQAA_TRACE_ENABLED=true`. `--dry-run` still previews the rows, writing nothing,
+with a note that they would not be enqueued. When the config turns on `dry_run`
+(for example `BQAA_DRY_RUN=true` or a workspace-local `"dry_run": true`), the
+rows go to the local dry-run spool and are never uploaded: the output reports
+`dry_run: true` and says so, `--flush` is skipped with a note, and no BigQuery
+destination is needed. Like `status`, `import` and `init-views` also print the
+warnings found while loading the config (`warnings` in `--json` output).
 
 `bqaa_agy.py status` also reports `outbox` counts (`pending_files` and
 `quarantined_files`). Outbox files whose stored `spool_dir` permanently fails
@@ -932,7 +759,7 @@ wakeup/Windows spawn, and CI schema validation live in
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| Zero rows in BigQuery | Plugin is off by default (`enabled: false`), `BQAA_TRACE_ENABLED=false`, or a global config that cannot be read, which keeps tracing off even with `BQAA_TRACE_ENABLED=true` | Run `bqaa_agy.py status --json` to inspect `enabled`, `source_chain`, and `warnings`, and fix a config file the warnings name; enable in global config with `bqaa_agy.py enable --workspace <dir> --gcp-project ... --dataset ...` (or `BQAA_TRACE_ENABLED=true`). Workspace `.agents/bqaa.json` is tighten-only and cannot turn tracing ON alone. |
+| Zero rows in BigQuery | Plugin is off by default (`enabled: false`), `BQAA_TRACE_ENABLED=false`, or a config file that cannot be read | Run `bqaa_agy.py status --json` to inspect `enabled`, `source_chain`, and `warnings`, and fix a config file the warnings name; enable in global config with `bqaa_agy.py enable --workspace <dir> --gcp-project ... --dataset ...` (or `BQAA_TRACE_ENABLED=true`). Workspace `.agents/bqaa.json` is tighten-only and cannot turn tracing ON alone. |
 | `credentials_detected` fails in `doctor`, or auth errors in `status` | No usable credential source, an expired token, or an `access_token_command` whose executable cannot be found | Run `gcloud auth application-default login`, set `BQAA_ACCESS_TOKEN`, or fix `access_token_command` (an explicit command replaces the built-in chain, so remove it to fall back to ADC/`gcloud`). |
 | Rows moved to `dead-letter/` on `403` | Caller lacks `bigquery.tables.updateData` (permanent permission error) | Grant dataset/table write IAM, then run `bqaa_agy.py backfill`. Rate-limit `403`s (`rateLimitExceeded`/`quotaExceeded`) retry automatically without dead-lettering. |
 | `404` dataset not found | BigQuery dataset does not exist yet | Create the dataset (`bq mk --dataset ...`) and run `bqaa_agy.py backfill`. Missing `agent_events` tables inside an existing dataset are auto-created by default. |
