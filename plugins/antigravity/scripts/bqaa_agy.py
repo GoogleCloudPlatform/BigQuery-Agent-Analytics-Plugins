@@ -607,7 +607,7 @@ def _read_global_config_file(
             except OSError:
                 pass
     try:
-        parsed = json.loads(text)
+        parsed = _loads_strict_json(text)
     except (ValueError, RecursionError):
         return None, f"Ignoring invalid JSON in config file: {name}"
     if not isinstance(parsed, dict):
@@ -1218,8 +1218,8 @@ class _FallbackResolvedConfig:
     # this resolution failed closed. The values it forced are not a saved policy.
     refused: bool = False
     # True when the global config exists but cannot be read safely, or its `~`
-    # cannot be expanded, so none of it applied. It changes no other field;
-    # `import` refuses, as the file may opt a workspace out.
+    # cannot be expanded: it may hold an opt-out or limits, so tracing is off,
+    # metadata_only and dry-run, whatever BQAA_TRACE_ENABLED says.
     global_refused: bool = False
 
 
@@ -1834,7 +1834,7 @@ def _resolve_config(
             _refuse_workspace_symlinks(ws_path, rel_cand)
             raw = _read_workspace_local_bytes(ws_path, rel_cand)
             if raw is not None:
-                parsed = json.loads(raw.decode("utf-8"))
+                parsed = _loads_strict_json(raw.decode("utf-8"))
         except (OSError, ValueError, RecursionError):
             pass
         ws_found = (rel_cand, parsed if isinstance(parsed, dict) else None)
@@ -1935,9 +1935,11 @@ def _resolve_config(
         _apply_layer(best_rule, f"global:project:{best_prefix}")
 
     # Apply BQAA_TRACE_ENABLED=true before workspace-local narrowing so a
-    # workspace refusal, opt-out, or global project rule cannot be overridden.
+    # workspace refusal, opt-out, or global project rule cannot be overridden,
+    # but never past a global config that cannot be read: it may opt out.
+    env_may_enable = trace_env is True and not cfg.global_refused
     if (
-        trace_env is True
+        env_may_enable
         and not enabled_overridden_by_project
         and cfg.gcp_project
         and cfg.dataset
@@ -1964,7 +1966,7 @@ def _resolve_config(
                 ws_layer,
                 f"workspace:{cand}",
                 workspace_local=True,
-                env_trace_true=(trace_env is True),
+                env_trace_true=env_may_enable,
                 enabled_overridden_by_project=enabled_overridden_by_project,
             )
         else:
@@ -1977,6 +1979,16 @@ def _resolve_config(
                 f"{rel_cand}"
             )
             cfg.source_chain.append(f"workspace:{cand}:disabled")
+
+    # A global config that cannot be read may opt this workspace out or limit
+    # it, so tracing stays off, metadata_only and dry-run until it can be read.
+    if cfg.global_refused:
+        cfg.enabled = False
+        cfg.privacy_mode = "metadata_only"
+        cfg.dry_run = True
+        cfg.warnings.append(
+            "Disabled telemetry: the global config cannot be read safely"
+        )
 
     # Trace emergency kill switch
     if trace_env is False:
@@ -2537,7 +2549,10 @@ def _cmd_projects(args: argparse.Namespace) -> int:
     # status does.
     _, global_warning = _read_global_config_file(cfg_path)
     if global_warning:
-        warnings.append(global_warning)
+        warnings += [
+            global_warning,
+            "Disabled telemetry: the global config cannot be read safely",
+        ]
     for path_key in sorted(projects_map.keys()):
         rule = projects_map[path_key]
         if not isinstance(rule, dict):
@@ -2575,7 +2590,7 @@ def _cmd_projects(args: argparse.Namespace) -> int:
                 _refuse_workspace_symlinks(workspace, rel_cand)
                 raw_local = _read_workspace_local_bytes(workspace, rel_cand)
                 if raw_local is not None:
-                    parsed_local = json.loads(raw_local.decode("utf-8"))
+                    parsed_local = _loads_strict_json(raw_local.decode("utf-8"))
             except (OSError, ValueError, RecursionError):
                 pass
             if isinstance(parsed_local, dict):
@@ -4116,18 +4131,17 @@ def _config_warnings(cfg: Any) -> list[str]:
 def _import_refusal(
     cfg: Any, workspace: Path, *, config_hint: str = ""
 ) -> tuple[str, str] | None:
-    """Returns ``(reason, remedy)`` when ``workspace`` gets no rows, else None.
+    """Returns ``(reason, remedy)`` when tracing is off for ``workspace``, else None.
 
     `import` follows the switch the hooks follow: no rows for a workspace that was
     never enabled or opted out, one whose workspace-local config cannot be read
-    safely (the resolver failed closed), or one under the BQAA_TRACE_ENABLED kill
-    switch. It is stricter than the hooks while the global config cannot be read
-    safely or its `~` cannot be expanded: that file may opt the workspace out, so
-    no workspace gets rows, even with BQAA_TRACE_ENABLED=true. A dry-run config
-    does not turn tracing off; its rows go to the local dry-run spool.
+    safely (the resolver failed closed), any workspace while the global config
+    cannot be read safely or its `~` cannot be expanded (it may opt the workspace
+    out, so BQAA_TRACE_ENABLED=true does not count), or one under the
+    BQAA_TRACE_ENABLED kill switch. A dry-run config does not turn tracing off;
+    its rows go to the local dry-run spool.
     """
-    global_refused = getattr(cfg, "global_refused", False) is True
-    if getattr(cfg, "enabled", False) is True and not global_refused:
+    if getattr(cfg, "enabled", False) is True:
         return None
     preview = "or pass --dry-run to preview the rows"
     if getattr(cfg, "refused", False) is True:
@@ -4136,10 +4150,9 @@ def _import_refusal(
             "tracing is off for this workspace",
             f"Fix the file named in the warnings, then retry, {preview}.",
         )
-    if global_refused:
+    if getattr(cfg, "global_refused", False) is True:
         return (
-            "the global config could not be read safely, and it may turn tracing "
-            "off for this workspace",
+            "the global config could not be read safely, so tracing is off",
             "Fix the file named in the warnings, or set HOME if its ~ cannot be "
             f"expanded, then retry, {preview}.",
         )
@@ -4175,11 +4188,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
     preview = bool(args.dry_run)
     # A dry-run config keeps the rows in the local dry-run spool, never uploaded.
     dry_run = preview or bool(getattr(cfg, "dry_run", False))
-    # Off as well while the global config cannot be read (see _import_refusal).
-    enabled = (
-        getattr(cfg, "enabled", False) is True
-        and getattr(cfg, "global_refused", False) is not True
-    )
+    enabled = getattr(cfg, "enabled", False) is True
     refused = getattr(cfg, "refused", False) is True
     warnings = _config_warnings(cfg)
     # Listed with the error too if a later check fails (see main()).
