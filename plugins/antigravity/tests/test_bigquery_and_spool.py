@@ -3382,6 +3382,86 @@ class RedactDiagnosticTests(unittest.TestCase):
                         for sec in ("demo", "sample", "CookieCanary123"):
                             self.assertNotIn(sec, msg)
 
+    def test_format_api_error_keeps_diagnostic_tail_after_masked_headers(
+        self,
+    ) -> None:
+        """Locks the diagnostic fields on the line after a cookie header line
+        and a sibling sensitive header line: `error`, `request_id`, and
+        `method` with `path`, parted by `;`, `,` or a line break. The first
+        `redact_diagnostic` pass joins them after the masked values, and the
+        second one, which `format_api_error` runs, keeps every field. A
+        cookie pair or flag among those fields still masks all of them."""
+        kept = (
+            ("error", 'status=403; error="Permission denied"'),
+            ("request_id", "status=403; request_id=req-1234"),
+            (
+                "error_request_id",
+                'status=403; error="Permission denied"; request_id=req-1234',
+            ),
+            ("method_path", "status=403; method=GET; path=/api/v1/query"),
+            ("method_path_semicolon", "method=GET; path=/api/v1/query"),
+            ("method_path_comma", "method=GET, path=/api/v1/query"),
+            ("method_path_lines", "method=GET\npath=/api/v1/query"),
+        )
+        masked = (
+            ("pair", "status=403; sid=CookieCanary123"),
+            ("flag", "status=403; Secure"),
+            ("numeric_pair", "status=403; otp=123456"),
+            (
+                "pair_after_error",
+                'status=403; error="Permission denied"; sid=CookieCanary123',
+            ),
+            (
+                "pair_in_error",
+                'status=403; error="Permission denied; sid=CookieCanary123"',
+            ),
+            ("flag_after_id", "status=403; request_id=req-1234; Secure"),
+            ("otp_after_id", "status=403; request_id=req-1234; otp=123456"),
+            (
+                "comma_pair_after_id",
+                "status=403; request_id=req-1234, sid=CookieCanary123",
+            ),
+            (
+                "pair_after_path",
+                "method=GET; path=/api/v1/query; theme=CookieCanary123",
+            ),
+        )
+        for name in ("Cookie", "Set-Cookie"):
+            head = f"{name}: sid=[REDACTED] X-Api-Key: [REDACTED]"
+            cases = [
+                (label, tail, f"{head} " + tail.replace("\n", " "))
+                for label, tail in kept
+            ]
+            cases += [(label, tail, head) for label, tail in masked]
+            for label, tail, expect in cases:
+                for brk_label, brk in (("lf", "\n"), ("crlf", "\r\n")):
+                    raw = f"{name}: sid=demo\nX-Api-Key: sample\n{tail}"
+                    raw = raw.replace("\n", brk)
+                    body = json.dumps({"error": {"code": 403, "message": raw}})
+                    with self.subTest(
+                        header=name, case=label, line_break=brk_label
+                    ):
+                        once = bigquery_rest.redact_diagnostic(
+                            raw, max_chars=900
+                        )
+                        self.assertEqual(once, expect)
+                        self.assertEqual(
+                            bigquery_rest.redact_diagnostic(
+                                once, max_chars=900
+                            ),
+                            once,
+                        )
+                        for src in (raw, body):
+                            msg = bigquery_rest.format_api_error(403, src)
+                            self.assertEqual(msg, "HTTP 403: " + expect)
+                            for sec in (
+                                "demo",
+                                "sample",
+                                "CookieCanary123",
+                                "123456",
+                            ):
+                                self.assertNotIn(sec, msg)
+
 
 class SpoolSecurityAndLockTests(unittest.TestCase):
     def setUp(self) -> None:
