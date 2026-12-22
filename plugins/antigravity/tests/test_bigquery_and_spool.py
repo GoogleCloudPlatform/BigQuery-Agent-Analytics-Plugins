@@ -5267,11 +5267,8 @@ class SqlArtifactsTests(unittest.TestCase):
         for idx, stmt in enumerate(statements, 1):
             # Every query deduplicates by event_id first.
             self.assertIn("PARTITION BY event_id", stmt, f"Query {idx} missing event_id dedup")
-            # Queries restricted strictly to LLM_RESPONSE / LLM_ERROR do not touch TOOL_COMPLETED.
-            if (
-                "WHERE event_type = 'LLM_RESPONSE'" in stmt
-                or "WHERE event_type IN ('LLM_RESPONSE', 'LLM_ERROR')" in stmt
-            ):
+            # Queries restricted strictly to LLM_RESPONSE do not touch TOOL_COMPLETED.
+            if "WHERE event_type = 'LLM_RESPONSE'" in stmt:
                 continue
             tool_touching_checked += 1
             self.assertIn(
