@@ -3634,6 +3634,21 @@ def handle_hook(
         return held_dir, seen
     return "", None
 
+  def _share_own_records() -> Any:
+    # Only an event whose config names the directory a held turn was kept in,
+    # as the usual one could not be used, can tell the other states of it.
+    # Returns the marker there once the skip record holds what it lists.
+    held_dirs = _held_marker_dirs()
+    if len(held_dirs) < 2:
+      return None
+    return state_mod.share_held_records(
+        held_dirs[1],
+        held_dirs[0],
+        conversation_id,
+        env=env_map,
+        lock_timeout_s=lock_timeout_s,
+    )
+
   def _add_to_skip_record(marker: Any, seen: Any, **noted: Any) -> bool:
     return any(
         state_mod.add_to_skip_record(
@@ -3707,13 +3722,18 @@ def handle_hook(
     # in another directory (see state.read_skip_record).
     hashes, lost, _tag, sizes = held_marker_seen
     if _add_to_skip_record((hashes, lost, tag, sizes), skip_record):
-      state_mod.unlink_held_marker(
-          held_marker_dir,
-          conversation_id,
-          env=env_map,
-          seen=held_marker_seen,
-          lock_timeout_s=lock_timeout_s,
-      )
+      markers = {held_marker_dir: held_marker_seen}
+      if own_marker_shared is not None:
+        # The record that was skipped as well holds what this one lists.
+        markers.setdefault(str(cfg.state_dir), own_marker_shared)
+      for held_dir, seen in markers.items():
+        state_mod.unlink_held_marker(
+            held_dir,
+            conversation_id,
+            env=env_map,
+            seen=seen,
+            lock_timeout_s=lock_timeout_s,
+        )
 
   def _hold_traced_turn() -> None:
     # A SessionStart or Stop runs no step, so it holds no turn, only adds the
@@ -3734,9 +3754,11 @@ def handle_hook(
         _hold_traced_turn()
       raise
 
-  # The held marker this event read, and where.
+  # The held marker this event read, and where. Its own state directory may
+  # hold another, which the skip record then holds as well.
   held_marker_dir = ""
   held_marker_seen: Any = None
+  own_marker_shared: Any = None
   skip_record: Any = None
 
   skip_own_policy = False
@@ -3792,6 +3814,8 @@ def handle_hook(
     if unnamed_ws_event:
       cfg = dataclasses.replace(cfg, state_dir=kept_in[0])
     elif not (applies and traced):
+      if not kill_switch:
+        _share_own_records()
       if traced:
         _hold_traced_turn()
       elif (
@@ -3892,6 +3916,7 @@ def handle_hook(
     pre_raw_bytes = state_mod.snapshot_raw_state_file(
         cfg.state_dir, conversation_id, env=env_map
     )
+    own_marker_shared = _share_own_records()
     prev_inv_id_at_start = str(st.get("invocation_id") or "")
     scrubbed_unexpanded_root = bool(
         st.pop("_unexpanded_tilde_root_scrubbed", False)
@@ -4413,17 +4438,53 @@ def handle_hook(
           is_link=lambda p: config_mod._is_symlink_or_junction(Path(p))[0],
       )
 
-    # A conversation that names and keeps no transcript has no step left in
-    # one to wait for the policy of a child.
-    no_transcript = not (
-        transcript_path
-        or st.get("transcript_path")
+    # Whether no event has read a transcript of the conversation yet.
+    none_read = not (
+        st.get("transcript_path")
         or st.get("transcript_path_hash")
         or st.get("prior_transcript_path_hashes")
         or st.get("prior_transcript_offsets")
         or st.get("held_transcript_hashes")
         or st.get("skip_transcript_hashes")
     )
+    # A conversation that names and keeps no transcript has no step left in
+    # one to wait for the policy of a child.
+    no_transcript = none_read and not transcript_path
+
+    def _join_held_turn() -> bool:
+      # A turn held already ran in the transcript this event names as well, so
+      # that is marked held too. Returns whether every step the conversation
+      # left is then one of a held turn, which is never sent: an opt-out they
+      # ran under limits nothing that is sent later.
+      if not _read_held_marker()[0]:
+        return False
+      _mark_held()
+      seen = _read_held_marker()[1]
+      return bool(
+          none_read
+          and transcript_path
+          and seen is not None
+          and state_mod.path_hash(transcript_path) in seen[0]
+      )
+
+    def _keep_policy_while_held(limited_before: Any) -> None:
+      # An event that sends nothing until the next turn starts still tells
+      # where the conversation runs. Were the owner it names forgotten, a later
+      # event in a child would take the child for the owner, and never read the
+      # limits of the real one. So the state keeps the workspaces and limits
+      # this event found, as if it had sent, but nothing of what is skipped,
+      # which only that turn start tells.
+      if limited_before:
+        st["limited_turn"] = limited_before
+      if stored_dry_run and not none_read:
+        # Steps left from before the held turn may still be read under it.
+        st["dry_run"] = True
+      if "dry_run" in child_fail_closed or any(
+          st.get(key, _UNSET) != value for key, value in policy_before.items()
+      ):
+        state_mod.commit_locked_state(
+            cfg.state_dir, conversation_id, st, unlink_replay=False, env=env_map
+        )
 
     def _recheck_child_roots(
         cur_cfg: Any,
@@ -4877,10 +4938,9 @@ def handle_hook(
         st["effective_workspace_root"] = blocked_eff_root[0]
         st["effective_workspace_root_hash"] = blocked_eff_root[1]
         keep_changes = True
-      if _read_held_marker()[0]:
-        # A turn held already ran in the transcript this event names as well.
-        _mark_held()
       limits = readable_limits | child_fail_closed
+      if _join_held_turn():
+        limits.discard("opted_out")
       if blocked_children != (st.get("child_workspace_roots") or []):
         st["child_workspace_roots"] = blocked_children
         keep_changes = True
@@ -4938,6 +4998,15 @@ def handle_hook(
       _hold_unread_transcripts(st, transcript_path, state_mod=state_mod)
       _limit_blocked_turn(st, True, False)
       _record_blocked_transcript(st)
+    if not cfg.enabled and none_read and _join_held_turn():
+      # The conversation opts out where another of its workspaces says so. That
+      # is kept as metadata_only only for the steps left to send.
+      if "metadata_only" not in readable_limits | child_fail_closed:
+        st["privacy_mode"] = stored_pm or ""
+      for entry in st["child_workspace_roots"]:
+        entry["p"] = True
+      _keep_policy_while_held(None)
+      return response, []
     state_mod._drop_text_for_privacy_mode(st, cfg.privacy_mode, env=env_map)
     st.pop("_unexpanded_tilde_child_scrubbed", None)
     if st.pop("_unexpanded_tilde_root_scrubbed", False):
@@ -4960,21 +5029,22 @@ def handle_hook(
     else:
       # The conversation ran steps no policy allowed, and nothing kept their
       # limits (see the start of this function). The events left of that turn
-      # may carry its output inline, so none sends anything until the next
-      # turn starts; a transcript one names is listed as well. That start
-      # skips what its transcript holds by then, and what is still written to
-      # it before the request of its turn; the request it carries still goes
-      # out (see _skip_held_turn). One whose transcript cannot be read yet
-      # leaves the marker for the next. The start keeps the tag of the marker
-      # it skipped for, so the events of its own turn send while that marker is
+      # may carry its output inline, so none sends anything until the next turn
+      # starts; a transcript one names is listed as well, and the workspaces and
+      # limits it finds are kept (see _keep_policy_while_held). That start skips
+      # what its transcript holds by then, and what is still written to it
+      # before the request of its turn; the request it carries still goes out
+      # (see _skip_held_turn). One whose transcript cannot be read yet leaves
+      # the marker for the next. The start keeps the tag of the marker it
+      # skipped for, so the events of its own turn send while that marker is
       # kept, as when the lock it is removed under could not be taken. A marker
-      # written again since, as when a held event marked a transcript
-      # meanwhile, or one with no tag, as one that cannot be read, waits for
-      # the next turn start, which skips its transcript again. A marker that
-      # lost track of a transcript keeps the conversation dry-run metadata_only
-      # for good. A state of the conversation in another directory skipped
-      # nothing, so the skip record a removed marker leaves holds it back the
-      # same way until a turn starts there.
+      # written again since, as when a held event marked a transcript meanwhile,
+      # or one with no tag, as one that cannot be read, waits for the next turn
+      # start, which skips its transcript again. A marker that lost track of a
+      # transcript keeps the conversation dry-run metadata_only for good. A
+      # state of the conversation in another directory skipped nothing, so the
+      # skip record a removed marker leaves holds it back the same way until a
+      # turn starts there.
       state_tag = st.get("held_marker_tag")
       waiting_for = [
           seen
@@ -4983,7 +5053,9 @@ def handle_hook(
       ]
       if held_marker_seen is not None and held_marker_seen not in waiting_for:
         # Skipped already, with what the record holds, but not removed yet.
-        waiting_for = []
+        # Another marker, in the own directory, may be of a later turn.
+        if own_marker_shared in (None, held_marker_seen):
+          waiting_for = []
         held_marker_consumed = True
       elif skip_record is None and held_marker_seen is None:
         st.pop("held_marker_tag", None)
@@ -4992,6 +5064,7 @@ def handle_hook(
       # conversation is under as strict ones itself.
       limited = st.get("limited_turn")
       limited = limited if isinstance(limited, dict) else {}
+      limited_before = limited
       if (
           turn_request_hash is not None
           and not limited.get("d")
@@ -5009,10 +5082,11 @@ def handle_hook(
         restricted = None
         if turn_request_hash is not None:
           known: dict[str, Any] = dict.fromkeys(limited.get("t") or ())
-          known_sizes: dict[str, int] = dict(limited.get("z") or {})
-          for seen_hashes, _seen_lost, _seen_tag, seen_sizes in waiting_for:
-            known.update(dict.fromkeys(seen_hashes))
-            known_sizes.update(seen_sizes)
+          for seen in waiting_for:
+            known.update(dict.fromkeys(seen[0]))
+          known_sizes = state_mod.merge_held_sizes(
+              limited.get("z") or {}, *(seen[3] for seen in waiting_for)
+          )
           asked = state_mod.merge_held_requests(
               limited.get("r") or {},
               *(
@@ -5063,6 +5137,7 @@ def handle_hook(
               env=env_map,
               lock_timeout_s=lock_timeout_s,
           )
+        _keep_policy_while_held(limited_before)
         return response, []
       if waiting_for:
         # The skip record takes the tag this state keeps.

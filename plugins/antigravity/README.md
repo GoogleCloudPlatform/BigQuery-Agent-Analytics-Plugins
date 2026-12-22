@@ -459,30 +459,34 @@ tighten-only**:
   wait, a removal leaves the marker and a mark writes it anyway.
 
   Once the conversation is traced, nothing goes out until its next turn starts,
-  and a transcript an event names until then is listed too. That start skips
-  what its transcript holds by then. The held turn may still write its last
-  steps, or the rest of a line, after that, so everything before the new turn's
-  own request is dropped as well, unless the transcript already ended with that
-  request. A request written by the last time a held event named the transcript
-  counts as the held turn's, even with the same text, and so does one whose line
-  was only begun then. A turn that carries no request takes the next one written
-  as its own, and waits for a later turn to start while the transcript ends in
-  an unfinished line. Each transcript listed is from then on read only once a
-  turn starts in it, and from where it ends then, whenever it would be read from
-  its start (for example once its saved position is dropped or no longer matches
-  it, or another file takes its place while it is read), and where the
-  conversation left it before is forgotten. Until then an event that names it,
-  as a late one of the held turn, sends nothing it holds and does not end the
-  turn in progress. Only one that was empty when a turn started in it is read
-  from its start, until the request of that turn is found, and no longer once
-  that turn is held or blocked itself and the next one starts elsewhere. One
-  that is not there yet, or cannot be found by the name an event gives, counts
-  as empty unless a held event found something in it. While the held turn has
-  not written its request there, a turn that starts there and whose request may
-  be the same (the same text, or either is not known) is held too, as the steps
-  of the two could not be told apart. When another file takes a listed
-  transcript's place while it is read, what was read before still goes out. A
-  transcript that is a link is never read, on Windows either.
+  and a transcript an event names until then is listed too. The workspaces such
+  an event names, and the `dry_run` or `metadata_only` it finds there, are saved
+  all the same, so a turn that starts in a child workspace still goes out under
+  the limits of its parent. An opt-out it finds is not kept as `metadata_only`
+  when every step the conversation left is one of a held turn. The start of the
+  next turn skips what its transcript holds by then. The held turn may still
+  write its last steps, or the rest of a line, after that, so everything before
+  the new turn's own request is dropped as well, unless the transcript already
+  ended with that request. A request written by the last time a held event named
+  the transcript counts as the held turn's, even with the same text, and so does
+  one whose line was only begun then. A turn that carries no request takes the
+  next one written as its own, and waits for a later turn to start while the
+  transcript ends in an unfinished line. Each transcript listed is from then on
+  read only once a turn starts in it, and from where it ends then, whenever it
+  would be read from its start (for example once its saved position is dropped
+  or no longer matches it, or another file takes its place while it is read),
+  and where the conversation left it before is forgotten. Until then an event
+  that names it, as a late one of the held turn, sends nothing it holds and does
+  not end the turn in progress. Only one that was empty when a turn started in
+  it is read from its start, until the request of that turn is found, and no
+  longer once that turn is held or blocked itself and the next one starts
+  elsewhere. One that is not there yet, or cannot be found by the name an event
+  gives, counts as empty unless a held event found something in it. While the
+  held turn has not written its request there, a turn that starts there and
+  whose request may be the same (the same text, or either is not known) is held
+  too, as the steps of the two could not be told apart. When another file takes
+  a listed transcript's place while it is read, what was read before still goes
+  out. A transcript that is a link is never read, on Windows either.
 
   A conversation may have state in more than one directory, when a project rule
   names a `state_dir` for one of its workspaces. Only the state a turn starts in
@@ -491,8 +495,13 @@ tighten-only**:
   state that has not skipped what the record lists sends nothing until a turn
   starts there, which skips it. An event blocked in a child workspace, or by the
   parent workspace's config, adds its transcript as well, as only the state it
-  ran under holds its limits. The record is written under the same lock as the
-  marker and swept like it.
+  ran under holds its limits. The record also keeps the largest size each was
+  seen with and the request a held turn has yet to write there, so a turn that
+  may ask the same is held in every state. A marker or record that had to be
+  kept in the conversation's own directory is added to the record in the usual
+  one by the next event that names the workspace and finds that directory usable
+  again. The record is written under the same lock as the marker and swept like
+  it.
 
   The other events of that turn send while the marker keeps the tag that turn
   start read, for example when its lock was not free in time to remove it. A
