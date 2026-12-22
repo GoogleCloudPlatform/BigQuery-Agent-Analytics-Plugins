@@ -868,9 +868,12 @@ ORDER BY agy_project, tool_calls DESC;
 ## Testing
 
 See [`TESTING.md`](TESTING.md) for offline unit test commands, manifest/hook
-validation, loopback HTTP tests, and live BigQuery verification steps. Targeted
-regression tests for transcript exit-code/queue handling, spool directory
-hardening, drainer wakeup/Windows spawn, and CI schema validation live in
+validation, loopback HTTP tests, SQL dry-run validation
+([`scripts/sql_dry_run.py`](scripts/sql_dry_run.py) and the manual
+[`.github/workflows/antigravity-sql-dry-run.yml`](../../.github/workflows/antigravity-sql-dry-run.yml)
+workflow), and live BigQuery verification steps. Targeted regression tests for
+transcript exit-code/queue handling, spool directory hardening, drainer
+wakeup/Windows spawn, and CI schema validation live in
 [`tests/test_wave1b_fixes.py`](tests/test_wave1b_fixes.py).
 
 ## Troubleshooting

@@ -28,6 +28,7 @@ What each test module verifies:
 | [`tests/test_wave1b_fixes.py`](tests/test_wave1b_fixes.py) | Targeted regression tests for planner tool FIFO clearing and command `exit_code` gating, structural `<USER_REQUEST>` extraction, per-UID `0700` spool/base directory hardening, Windows detached drainer spawn and idle-exit wake-up race handling, and CI manifest/hooks schema validation. |
 | [`tests/test_inspect.py`](tests/test_inspect.py) | Read-only `bqaa_agy.py inspect` and `tail`: text timeline and `--json` schema for dry-run spool, live spool, hook state, `--transcript` (BOM, CRLF, unterminated last line), and spool envelope sources (BOM included); dry-run rows losing to newer live rows or a later live hook turn, and staying hidden with a warning after those live rows drain (also without a transcript path); warnings for rows rebuilt for a live session and for config problems; `--privacy-mode full` vs `metadata_only` (including rows stored as `metadata_only`, also after `fit_row_bytes` shrank them, and the config default); masked values of credential-like keys in previews; event ids matching `import --dry-run`; session, event type, and limit filters; escape, control, bidi, and invisible-character removal from text and JSON in linear time, done before secret redaction, so padding cannot push a secret past the redaction window, with spacing kept in JSON `source.paths`; refusal of symlinks, simulated junctions (also as `dest-*` spool directories), links swapped in while opening (also when `st_ino` is `0`), parent directories swapped for links and files replaced while opening, symlinked parent directories (including the shared temp base and `..` after a link), and spool or state files and directories owned by another user, while links that hold the home or temp directory and root-owned links are followed; the Windows local app data folder and the `Temp` folders the default spool may fall back to counted as temp directories; `~` expansion through `HOME`/`USERPROFILE`; `tail` backlog, follow, sessions that start or resume while following (with `--limit 0` and `--count`), rows from before the start never reported as new, transcripts rotated, truncated, emptied and written again, or rewritten in place (also when `st_ino` is `0`, while another session is followed, before `tail` first reads them, and past the 8 MiB fully hashed prefix) with all their rows reported as new even when their ids repeat, switching back to a followed transcript reporting only its new steps, spool envelopes rewritten while followed, incomplete at the start (no session taken from the folder name and no false `--session` warning), or briefly missing, `--transcript` files and hook-state transcripts that cannot be read for a poll (the last copy and the epoch kept, `tail` going on and reporting only new rows as new, and a transcript replaced by live rows dropped from memory), rows built before a cursor's first poll built again with its baseline, a cursor seeded after a release reading only new bytes, rows built step by step matching a full rebuild (turns and planner tool names carried across polls, and a full rebuild after a step fails to convert), the notice after an empty start, partial lines, `--count`, fake-clock `--max-wait`, Ctrl-C exit `130`, broken pipes, argument validation, and the transcript digest refusing a negative length; no writes, locks, or network calls, also in a fresh process with `TMPDIR`, `TEMP`, and `TMP` unset (no temp-directory probe file). |
 | [`tests/test_client_attribution.py`](tests/test_client_attribution.py) | `User-Agent` / `X-Goog-Api-Client` client attribution (`bigquery-agent-analytics-antigravity/<version>`) on every BigQuery REST v2 request (`tabledata.insertAll`, `tables.insert`, `datasets.get`, `tables.get`, `tables.patch`) and never on OAuth token requests; the same value for every destination, which a caller's own headers cannot replace or double in any letter case (the same holds for `Authorization`, `Accept`, and a request body's `Content-Type`), while a caller's `Connection` header is sent once in place of the default `close`; `plugin.json`, `schema.PLUGIN_VERSION`, and the transport's token kept equal; sending a request never loads `schema.py` or `sanitize.py`. |
+| [`tests/test_sql_dry_run.py`](tests/test_sql_dry_run.py) | [`scripts/sql_dry_run.py`](scripts/sql_dry_run.py) SQL discovery and dependency ordering across all canonical DDL, view, pricing, and query templates, comment/quote-aware statement splitting, whole-file view placeholder validation (covering preamble/body/trailing comments and string literals, strictly enclosing `bigquery_rest.render_canonical_views`), Recipe C split-dataset mapping, `@start`/`@end`/`@trace_id` parameter binding, bootstrap target confinement, `--queries-only` `SELECT`/`WITH` allowlisting and `statementType` cross-checks, `--synchronous_mode=true`, dry-run `totalBytesProcessed` accounting (including unknown `None` preservation and failed bootstrap executions), bounded wall-clock/teardown and signal-deferred ephemeral dataset cleanup, and static/preflight security checks for [`.github/workflows/antigravity-sql-dry-run.yml`](../../.github/workflows/antigravity-sql-dry-run.yml). |
 
 ## 2. Repository Hygiene Checks
 
@@ -236,3 +237,70 @@ verify that an edit does not accidentally rely on optional hook stdin fields:
    > `JSON_VALUE(attributes, '$.step_index')`, collapse per `(session_id,
    > step_index)` preferring rows where `transcript_pending` is not `'true'`
    > (matching [`sql/sample_queries.sql`](sql/sample_queries.sql)).
+
+## 7. SQL Dry-Run Validation (Local CLI and Manual GitHub Workflow)
+
+[`scripts/sql_dry_run.py`](scripts/sql_dry_run.py) validates all canonical
+templates under [`sql/`](sql/) (`agent_events_ddl.sql`, `views/*.sql`,
+`model_pricing.sql`, `sample_queries.sql`, and `value_queries.sql`) in
+dependency order—both offline (no GCP credentials) and live against BigQuery
+`bq query --dry_run`. For `sql/views/*.sql`, placeholder checks scan the entire
+raw file before comment stripping (including leading preamble and trailing
+comments), which is intentionally stricter than
+`bigquery_rest.render_canonical_views` (which ignores comments outside the
+`OPTIONS(description=...)` string and `AS <query>` body).
+
+### Local CLI Usage
+
+```bash
+# 1. Offline validation (no credentials or `bq` binary required)
+python3 -B plugins/antigravity/scripts/sql_dry_run.py \
+  --project demo-project --dataset agent_analytics --offline --json
+
+# Optional Recipe C split-dataset offline check
+python3 -B plugins/antigravity/scripts/sql_dry_run.py \
+  --project demo-project --raw-dataset agent_analytics_raw \
+  --dataset agent_analytics_reporting --offline --json
+
+# 2. Live reader-only dry-run against an existing dataset
+#    (requires roles/bigquery.jobUser + roles/bigquery.dataViewer on raw + reporting datasets;
+#    allowlists SELECT/WITH queries and reports skipped DDL/view/pricing checks)
+python3 -B plugins/antigravity/scripts/sql_dry_run.py \
+  --project "${BQAA_PROJECT_ID}" --dataset "${BQAA_DATASET}" \
+  --location US --queries-only --json
+
+# 3. Live full ephemeral validation (DDL + views + pricing + analytical queries)
+#    Creates labeled temporary dataset(s), validates all statements, and deletes on exit
+python3 -B plugins/antigravity/scripts/sql_dry_run.py \
+  --project "${BQAA_PROJECT_ID}" --location US --bootstrap-ephemeral --json
+
+# Add --split-datasets to validate Recipe C Authorized Views across _raw and _reporting
+python3 -B plugins/antigravity/scripts/sql_dry_run.py \
+  --project "${BQAA_PROJECT_ID}" --location US \
+  --bootstrap-ephemeral --split-datasets --json
+```
+
+### Manual GitHub Actions Workflow
+
+[`.github/workflows/antigravity-sql-dry-run.yml`](../../.github/workflows/antigravity-sql-dry-run.yml)
+is a manual-only (`workflow_dispatch`) workflow so uncredentialed forks stay
+green on pull requests. To run live BigQuery validation in GitHub Actions:
+
+1. Target a dedicated sandbox GCP project and configure Workload Identity
+   Federation (WIF) secrets `BQAA_SQL_WIF_PROVIDER` and
+   `BQAA_SQL_SERVICE_ACCOUNT`.
+2. Configure a repository-scoped WIF provider `attribute_condition` requiring
+   your repository plus either `refs/heads/main` or a protected GitHub
+   `environment` claim, and bind the workflow job to that protected GitHub
+   `environment:` (with required reviewers and a `main`-only deployment branch
+   policy) as a complementary gate—note that binding `environment:` on the job
+   is **required** when `attribute_condition` matches the `environment` claim,
+   and changes the GitHub OIDC `sub` claim from
+   `repo:<owner>/<repo>:ref:refs/heads/main` to
+   `repo:<owner>/<repo>:environment:<name>`. This is especially important when
+   using `bootstrap_ephemeral=true`, which requires `bigquery.datasets.delete`
+   in the target sandbox project.
+3. Trigger **Actions -> Antigravity SQL Dry-Run -> Run workflow** with
+   `bootstrap_ephemeral=true` (full DDL/view/pricing/query validation in
+   temporary dataset(s)) or `bootstrap_ephemeral=false` (`--queries-only`
+   reader mode against existing dataset(s)).
