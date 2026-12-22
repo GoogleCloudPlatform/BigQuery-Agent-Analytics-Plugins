@@ -79,6 +79,11 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   its own start. The row stays without `latency_ms.total_ms` when the time
   is not known to be the call's: its start was lost, is more than 1 h old or
   is after its end (the clock was set back), or a tool ran since that start.
+  A retry under another model or execution is the exception: the tool can be
+  the earlier attempt's, so the retry keeps its time, which can then span a
+  tool if the hooks around that tool were lost. A call that fails and gives
+  only its error as its reply writes an `LLM_ERROR` row, with its time, so it
+  counts as no response.
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication
@@ -367,7 +372,10 @@ being written to spool or BigQuery:
 - **Local hook state & spool directory safety**: the per-conversation state
   file under `state_dir` keeps the agent's latest reply only for the `Stop`-time
   `AGENT_RESPONSE` fallback: redacted and capped like row content, or just its
-  byte count under `metadata_only`. Prompts are kept only as short hashes for
+  byte count under `metadata_only`. A reply that waits for its transcript step
+  is kept as check codes of its redacted text, to tell a truncated copy of it
+  by; treat them like that text. `metadata_only` keeps just its byte count and
+  length. Prompts are kept only as short hashes for
   deduplication. Spool and per-UID temp base directories are created `0700`;
   user-owned legacy `0755`/`0775` directories are automatically self-healed to
   `0700`, while symlinks, foreign-owned directories, and world-writable

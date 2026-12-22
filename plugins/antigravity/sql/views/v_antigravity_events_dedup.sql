@@ -29,13 +29,17 @@
 --      attributes length, content, deterministic non-null/ascending
 --      `user_id`, and `total_ms` / serialized `latency_ms`). The kept row
 --      takes the `fallback_event_id` of a copy with its timestamp when it
---      has none. A row at another time can be another step's: a rotated
---      transcript numbers its steps anew.
+--      has none, and a kept `LLM_RESPONSE` or `LLM_ERROR` row takes the best
+--      measured `latency_ms` of those copies, whichever has the richer usage:
+--      one with `total_ms`, first the live hooks' measurement
+--      (`attributes.writer.mode = 'hook+transcript'`). A row at another time
+--      can be another step's: a rotated transcript numbers its steps anew.
 --   2. For `TOOL_COMPLETED` rows with a non-null `attributes.step_index`,
 --      collapse provisional `transcript_pending = true` rows against the
 --      authoritative transcript row per `(session_id, event_type, step_index)`
 --      with deterministic usage, latency, and `event_id` tie-breakers.
---   3. For `PostInvocation` hook-only fallback `LLM_RESPONSE` rows
+--   3. For `PostInvocation` hook-only fallback `LLM_RESPONSE` rows, and the
+--      `LLM_ERROR` rows of calls that gave their error alone
 --      (`attributes.source = 'hook'`, `attributes.step_type IS NULL`, and no
 --      `usage_metadata`), first collapse each one into the transcript
 --      `LLM_RESPONSE` or `LLM_ERROR` row of the same `session_id` whose
@@ -59,7 +63,8 @@
 --      `(session_id, invocation_id)` against an authoritative transcript
 --      `LLM_RESPONSE` or `LLM_ERROR` row ONLY when both share an explicit
 --      per-call correlation ID (`call_index`/`_call_index` or
---      `step_index`/`_step_index`) and compatible model and execution_id: Pass 1 locks mutual-best degree-1
+--      `step_index`/`_step_index`) and compatible model and execution_id, and
+--      an `LLM_ERROR` hook row only against an `LLM_ERROR` row: Pass 1 locks mutual-best degree-1
 --      leaves and exact-affinity pairs (`h_deg = 1 OR t_deg = 1 OR step_rank = 0
 --      OR exec_rank = 0 OR model_rank = 0`, ordered by leaf priority first, then
 --      `step_rank ASC, exec_rank ASC, model_rank ASC, time_diff_us ASC`), and
@@ -399,7 +404,22 @@ event_id_carried_cte AS (
           NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') ASC
       ),
       NULL
-    ) AS _carried_fallback_event_id
+    ) AS _carried_fallback_event_id,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL
+      AND event_type IN ('LLM_RESPONSE', 'LLM_ERROR'),
+      FIRST_VALUE(latency_ms) OVER (
+        PARTITION BY event_id, timestamp
+        ORDER BY
+          IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 0, 1) ASC,
+          IF(COALESCE(JSON_VALUE(attributes, '$.writer.mode'), '') = 'hook+transcript', 0, 1) ASC,
+          IF(NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') IS NOT NULL, 0, 1) ASC,
+          IF(latency_ms IS NOT NULL, 0, 1) ASC,
+          COALESCE(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64), -1) DESC,
+          COALESCE(TO_JSON_STRING(latency_ms), '') DESC
+      ),
+      latency_ms
+    ) AS _carried_latency_ms
   FROM normalized_usage_cte
 ),
 event_id_deduped_cte AS (
@@ -428,7 +448,7 @@ event_id_deduped_cte AS (
     content,
     content_parts,
     attributes,
-    latency_ms,
+    _carried_latency_ms AS latency_ms,
     status,
     error_message,
     is_truncated,
@@ -577,7 +597,10 @@ indexed_events_cte AS (
         COALESCE(TO_JSON_STRING(content), '') ASC
     ) AS _row_seq,
     COALESCE(
-      event_type = 'LLM_RESPONSE'
+      (
+        event_type = 'LLM_RESPONSE'
+        OR event_type = 'LLM_ERROR'
+      )
       AND COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'
       AND JSON_VALUE(attributes, '$.step_type') IS NULL
       AND JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count') IS NULL
@@ -862,6 +885,7 @@ hook_fallback_edges_cte AS (
     AND t._is_transcript_llm
     AND NOT h._has_explicit_fallback_match
     AND t._fallback_event_id IS NULL
+    AND (h.event_type = 'LLM_RESPONSE' OR t.event_type = 'LLM_ERROR')
     AND NULLIF(h.session_id, '') IS NOT NULL
     AND NULLIF(h.invocation_id, '') IS NOT NULL
     AND h.session_id = t.session_id

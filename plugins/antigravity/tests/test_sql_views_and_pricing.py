@@ -823,6 +823,22 @@ def _eval_sample_query3(rows: list[dict[str, object]]) -> list[object]:
   return [elapsed for _model, elapsed in _eval_sample_query3_rows(rows)]
 
 
+def _eval_sample_query(rows: list[dict[str, object]], start: str, end: str | None) -> list[dict[str, object]]:
+  """Runs the shipped sample query between the comments `start` and `end` on raw rows, without its time filter."""
+  sample_sql = (_PLUGIN_ROOT / "sql" / "sample_queries.sql").read_text(encoding="utf-8")
+  q_sql = _strip_sql_comments_preserving_strings(sample_sql[sample_sql.index(start) : None if end is None else sample_sql.index(end)])
+  q_sql, n_filters = re.subn(r"timestamp\s+BETWEEN\s+@start\s+AND\s+@end", "TRUE", q_sql)
+  if n_filters != 1:
+    raise AssertionError(f"Expected one time filter after {start!r}, found {n_filters}")
+  conn = _open_sqlite_with_agent_events(rows)
+  try:
+    # A turn has one trace ID, so any aggregate gives it.
+    cur = conn.execute(_transpile_bq_query_to_sqlite(q_sql.replace("ANY_VALUE(", "MIN(")))
+    return [dict(zip([col[0] for col in cur.description], row)) for row in cur.fetchall()]
+  finally:
+    conn.close()
+
+
 def _find_over_windows(sql_code: str) -> list[str]:
   """Extracts parenthesized window specs after OVER (...) in comment/string-stripped SQL."""
   windows: list[str] = []
@@ -11972,6 +11988,84 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         )
         self.assertEqual(view, want)
         self.assertEqual(sorted(_eval_sample_query3_rows(rows), key=repr), want)
+
+  def _reply_row(self, letter: str, attrs: dict[str, object], total_ms: int | None, second: int, **extra: object) -> dict[str, object]:
+    """Returns an LLM row of one call in one turn, whose event ID is `letter` repeated."""
+    kw: dict[str, object] = {
+        "event_type": "LLM_RESPONSE",
+        "status": "OK",
+        "content": {"content": "x"},
+        "latency_ms": None if total_ms is None else {"total_ms": total_ms},
+        **extra,
+    }
+    return schema.make_row(
+        attributes=attrs,
+        event_id=letter * 32,
+        timestamp=f"2026-12-03T10:10:0{second}Z",
+        session_id="conv-reply-rows",
+        invocation_id="conv-reply-rows:inv-1",
+        trace_id="0" * 32,
+        span_id="0" * 15 + "1",
+        parent_span_id="0" * 16,
+        cfg=config.ResolvedConfig(enabled=True, agy_project="sql-lat-proj", gcp_project="gcp-sql", dataset="agent_analytics", user_id="dev"),
+        **kw,
+    )
+
+  def test_same_time_copies_of_a_step_keep_the_live_measurement_beside_the_richer_usage(self) -> None:
+    """The dedup view and Sample Query 3 both report the live measurement of a step whose import has the richer usage.
+
+    A live step links its hook row with a latency of 300ms, or has none. The
+    same step comes again from an import, with the same event ID and
+    timestamp, with token counts and a latency of its own or without. In every
+    order of the rows, the step counts once, with the live latency when there
+    is one and else with the import's, and with the import's token counts.
+    """
+    pro = "gemini-2.5-pro"
+    step = {"source": "MODEL", "step_type": "PLANNER_RESPONSE", "step_index": 1, "model": pro}
+    usage = {"uncached_input_token_count": 12, "prompt_token_count": 12, "candidates_token_count": 3, "total_token_count": 15}
+    hook = self._reply_row("a", {"source": "hook", "transcript_pending": True, "model": pro}, 300, 1)
+    for live_ms, import_ms, want in ((300, None, 300), (300, 210, 300), (300, 900, 300), (0, 900, 0), (None, 210, 210), (None, None, None)):
+      for rich in (True, False):
+        live = self._reply_row("b", {**step, "fallback_event_id": "a" * 32}, live_ms, 2, writer_mode="hook+transcript")
+        again = self._reply_row("b", {**step, **({"usage_metadata": usage} if rich else {})}, import_ms, 2, writer_mode="import")
+        for order in itertools.permutations((hook, live, again)):
+          with self.subTest(live_ms=live_ms, import_ms=import_ms, rich=rich, order=[json.loads(str(r["attributes"]))["writer"]["mode"] for r in order]):
+            view = [r for r in _eval_views_in_sqlite(list(order))["dedup"] if r["event_type"] == "LLM_RESPONSE"]
+            self.assertEqual([(r["model"], r["total_latency_ms"], r["total_token_count"]) for r in view], [(pro, want, 15 if rich else None)])
+            self.assertEqual(_eval_sample_query3_rows(list(order)), [(pro, want)])
+
+  def test_hook_row_of_a_failed_call_pairs_with_its_error_alone(self) -> None:
+    """The hook's LLM_ERROR row of a failed call gives way to the transcript's LLM_ERROR row of that call and to no reply.
+
+    The transcript row names the hook row by its event ID, or both name call
+    0. A reply of call 0, as of a retry, leaves the failed call's row in
+    place. Either way only the reply has a response time, and the failure
+    counts as one error, in the dedup view and in Sample Queries 5 and 7.
+    """
+    pro = "gemini-2.5-pro"
+    call = {"call_index": 0, "model": pro}
+    step = {"source": "MODEL", "step_index": 1, "call_index_inferred": False, **call}
+    error = {"event_type": "LLM_ERROR", "status": "ERROR", "error_message": "boom", "content": {"error": "boom"}}
+    hook = self._reply_row("a", {"source": "hook", "transcript_pending": True, **call}, 500, 1, **error)
+    linked = self._reply_row("b", {**step, "step_type": "ERROR_MESSAGE", "fallback_event_id": "a" * 32}, 500, 2, **error)
+    unlinked = self._reply_row("b", {**step, "step_type": "ERROR_MESSAGE"}, None, 0, **error)
+    reply = self._reply_row("c", {**step, "step_type": "PLANNER_RESPONSE", "step_index": 2}, 700, 0)
+    for name, rows, errors, replies in (
+        ("alone", [hook], ["a"], []),
+        ("linked", [hook, linked], ["b"], []),
+        ("same_call", [hook, unlinked], ["b"], []),
+        ("retry_reply", [hook, reply], ["a"], [(pro, 700)]),
+        ("linked_and_retry_reply", [hook, linked, reply], ["b"], [(pro, 700)]),
+    ):
+      with self.subTest(case=name):
+        view = _eval_views_in_sqlite(rows)["dedup"]
+        self.assertEqual([str(r["event_id"])[0] for r in view if r["event_type"] == "LLM_ERROR"], errors)
+        self.assertEqual([(r["model"], r["total_latency_ms"]) for r in view if r["event_type"] == "LLM_RESPONSE"], replies)
+        self.assertEqual(_eval_sample_query3_rows(rows), replies)
+        if name != "same_call":
+          # These queries read the raw rows, where only a link ties the two.
+          for start, end in (("-- 5. Per-turn", "-- 6. Single-turn"), ("-- 7. Daily plugin health", None)):
+            self.assertEqual([r["error_rows"] for r in _eval_sample_query(rows, start, end)], [1])
 
 
 if __name__ == "__main__":

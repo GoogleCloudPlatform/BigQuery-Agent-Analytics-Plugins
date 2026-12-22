@@ -26,10 +26,12 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import stat
+import string
 import time
 import types
 from typing import Any, Callable, Collection, Iterator, Mapping, Sequence
 import uuid
+import zlib
 
 try:
   import fcntl
@@ -446,6 +448,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "llm_error_replies": [],
       "pending_unindexed_empty_calls": 0,
       "textless_report_bounds": None,
+      "textless_report": None,
       "unindexed_post_latched": False,
       "tool_since_last_post": False,
       "tool_planner_floor": 0,
@@ -993,6 +996,25 @@ def _sanitize_llm_call_start_ms(raw: Any) -> dict[str, int]:
   return _sanitize_llm_call_int_map(raw, min_value=1)
 
 
+def _sanitize_attempt_identity(item: dict[str, Any]) -> dict[str, Any]:
+  """Keeps what is known of an attempt's model and execution ID and number."""
+  entry: dict[str, Any] = {}
+  model = normalize_model_tag(item.get("m"))
+  if model:
+    entry["m"] = model
+  exec_id = item.get("x")
+  if isinstance(exec_id, str) and exec_id:
+    entry["x"] = exec_id[:128]
+  exec_num = item.get("n")
+  if (
+      isinstance(exec_num, int)
+      and not isinstance(exec_num, bool)
+      and 0 <= exec_num <= _MAX_INT64
+  ):
+    entry["n"] = exec_num
+  return entry
+
+
 def _sanitize_left_call_attempts(raw: Any) -> list[dict[str, str]]:
   """Keeps the earlier attempts that a call's retry left, as {"m", "x"}.
 
@@ -1006,13 +1028,8 @@ def _sanitize_left_call_attempts(raw: Any) -> list[dict[str, str]]:
   for item in raw:
     if not isinstance(item, dict):
       continue
-    entry: dict[str, str] = {}
-    model = normalize_model_tag(item.get("m"))
-    if model:
-      entry["m"] = model
-    exec_id = item.get("x")
-    if isinstance(exec_id, str) and exec_id:
-      entry["x"] = exec_id[:128]
+    entry = _sanitize_attempt_identity(item)
+    entry.pop("n", None)
     if entry:
       if entry in out:
         out.remove(entry)
@@ -1027,8 +1044,9 @@ def _sanitize_llm_error_replies(
 
   Each is {"i": invocation_id, "c": call number or -1 without one,
   "f": the signature of the error, "o": that of the reply, "eid": the row's
-  event ID}, in the order of the reports. The call's ERROR_MESSAGE takes it
-  and links to that row, which is no reply of its own then.
+  event ID, "lat": the call's latency, absent if untimed}, in the order of the
+  reports. The call's ERROR_MESSAGE takes it and links to that row, which is
+  no reply of its own then.
   """
   if not isinstance(raw, list):
     return []
@@ -1064,10 +1082,20 @@ def _sanitize_llm_error_replies(
         "o": item["o"],
         "eid": item["eid"],
     }
+    lat = item.get("lat")
+    if (
+        isinstance(lat, int)
+        and not isinstance(lat, bool)
+        and 0 <= lat <= _MAX_INT64
+    ):
+      entry["lat"] = lat
     # Marks a row that a message took by its text alone: a Stop drops the
     # call then.
     if item.get("d") is True:
       entry["d"] = True
+    # Marks the row of an earlier attempt whose call another attempt runs.
+    if item.get("a") is True:
+      entry["a"] = True
     out.append(entry)
   return out[-_MAX_LLM_FALLBACK_LATENCIES:]
 
@@ -1083,7 +1111,7 @@ def _sanitize_llm_call_attempts(
 
   - with "f", the signature of its report's reply ("" without one), and "e",
     that of its error: an attempt that reported. Only a report that repeats
-    that one is of it.
+    that one is of it. "p" marks one of an earlier turn.
   - with "w": the attempt of an earlier turn, whose start another call took
     over. A report is of it only while that call's start is pending.
   - with neither: an attempt that a retry under another execution number
@@ -1103,20 +1131,7 @@ def _sanitize_llm_call_attempts(
         or not -1 <= call_num <= _MAX_INT64
     ):
       continue
-    entry: dict[str, Any] = {"c": call_num}
-    model = normalize_model_tag(item.get("m"))
-    if model:
-      entry["m"] = model
-    exec_id = item.get("x")
-    if isinstance(exec_id, str) and exec_id:
-      entry["x"] = exec_id[:128]
-    exec_num = item.get("n")
-    if (
-        isinstance(exec_num, int)
-        and not isinstance(exec_num, bool)
-        and 0 <= exec_num <= _MAX_INT64
-    ):
-      entry["n"] = exec_num
+    entry: dict[str, Any] = {"c": call_num, **_sanitize_attempt_identity(item)}
     if len(entry) == 1:
       continue
     if "f" in item or "e" in item:
@@ -1129,6 +1144,8 @@ def _sanitize_llm_call_attempts(
       ):
         continue
       entry.update(sigs)
+      if item.get("p") is True:
+        entry["p"] = True
     elif item.get("w") is True:
       entry["w"] = True
     if entry in out:
@@ -1154,10 +1171,12 @@ def _sanitize_llm_call_identity(
   """Keeps the identity of each pending LLM call start in `starts`.
 
   An entry is {"t": start_ms, "m": model, "x": execution_id,
-  "n": execution_num, "s": True once a tool ran since}, with absent fields
-  unknown. It is kept only while "t"
-  equals the start it describes, so an older state file without identities,
-  or an entry left behind by a changed start, reads as unknown.
+  "n": execution_num, "s": True once a tool ran since, "z": True for the
+  start under "_" of the turn's first call, "b": the number of steps that
+  the call under "_" started with}, with absent fields unknown. It
+  is kept only while "t" equals the start it describes, so an older state
+  file without identities, or an entry left behind by a changed start, reads
+  as unknown.
 
   The entry of a call, with a call number or under "_" without one, can
   also hold "l", the earlier attempts of the call that a retry left (see
@@ -1175,23 +1194,22 @@ def _sanitize_llm_call_identity(
     entry: dict[str, Any] = {}
     t = item.get("t")
     if isinstance(t, int) and not isinstance(t, bool) and t == start:
-      entry["t"] = start
-      model = normalize_model_tag(item.get("m"))
-      if model:
-        entry["m"] = model
-      exec_id = item.get("x")
-      if isinstance(exec_id, str) and exec_id:
-        entry["x"] = exec_id[:128]
-      exec_num = item.get("n")
-      if (
-          isinstance(exec_num, int)
-          and not isinstance(exec_num, bool)
-          and 0 <= exec_num <= _MAX_INT64
-      ):
-        entry["n"] = exec_num
+      entry = {"t": start, **_sanitize_attempt_identity(item)}
       # Marks a start that a tool ran after (see `_start_before_tool`).
       if item.get("s") is True:
         entry["s"] = True
+      # Marks a start without a call number that no reply of its turn came
+      # before: that of the turn's call 0.
+      if key == "_" and item.get("z") is True:
+        entry["z"] = True
+      n_steps = item.get("b")
+      if (
+          key == "_"
+          and isinstance(n_steps, int)
+          and not isinstance(n_steps, bool)
+          and 0 <= n_steps <= _MAX_INT64
+      ):
+        entry["b"] = n_steps
       if len(entry) == 1:
         entry = {}
     left = (
@@ -1225,13 +1243,12 @@ def _sanitize_llm_call_latencies(raw: Any) -> dict[str, int]:
 MIN_TEXT_PREFIX = 16
 TEXT_PREFIX_HASH_LEN = 12
 _MAX_TEXT_PREFIXES = 64
+_MAX_TEXT_MARKS = 32_768
+_TEXT_MARK_CHARS = string.ascii_letters + string.digits + "-_"
 
 
 def text_prefix_lengths(length: int) -> list[int]:
-  """Returns the prefix lengths kept of a text of `length`, up to its own.
-
-  They grow by half each, so that of a cut copy at least two thirds count.
-  """
+  """Returns the lengths of the prefixes hashed of a text of `length`."""
   out: list[int] = []
   end = MIN_TEXT_PREFIX
   while end <= length and len(out) < _MAX_TEXT_PREFIXES - 1:
@@ -1240,42 +1257,82 @@ def text_prefix_lengths(length: int) -> list[int]:
   return out
 
 
+def _hash_text_prefix(text: str) -> str:
+  digest = hashlib.sha256(text.encode("utf-8", errors="replace"))
+  return digest.hexdigest()[:TEXT_PREFIX_HASH_LEN]
+
+
+def _text_prefix_marks(text: str) -> str:
+  """Returns two characters for each prefix of `text`, a check of its bytes.
+
+  A text can be cut at any length, one between the hashed prefixes too.
+  Without the text, these tell two texts apart that differ past the last of
+  those, as every mark from there on depends on the difference. The text can
+  be worked out from them, so they are kept only where it may be kept.
+  """
+  marks: list[str] = []
+  check = 0
+  for char in text[:_MAX_TEXT_MARKS]:
+    check = zlib.crc32(char.encode("utf-8", errors="replace"), check)
+    marks.append(_TEXT_MARK_CHARS[check >> 6 & 63])
+    marks.append(_TEXT_MARK_CHARS[check & 63])
+  return "".join(marks)
+
+
 def text_extent(text: str, *, is_cut: bool, hashed: bool) -> list[Any] | None:
   """Returns what tells whether a cut copy is one of `text`, without its text.
 
-  That is [length, is_cut, hashes] of the redacted text, without a truncation
-  marker: whether the text is a cut copy itself, and the hashes of its
-  prefixes at growing lengths, the last at its whole length. Without `hashed`,
-  as under metadata_only, there are no hashes. None for a short text, which
+  That is [length, is_cut, hashes, marks] of the redacted text, without a
+  truncation marker: whether the text is a cut copy itself, the hashes of its
+  prefixes at growing lengths, the last at its whole length, and the marks
+  of each prefix (see `_text_prefix_marks`). Without `hashed`, as under
+  metadata_only, there are no hashes or marks. None for a short text, which
   no cut copy is told by.
   """
   if len(text) < MIN_TEXT_PREFIX:
     return None
-  hashes: list[str] = []
-  if hashed:
-    digest, done = hashlib.sha256(), 0
-    for end in (*text_prefix_lengths(len(text)), len(text)):
-      digest.update(text[done:end].encode("utf-8", errors="replace"))
-      done = end
-      hashes.append(digest.hexdigest()[:TEXT_PREFIX_HASH_LEN])
-  return [len(text), is_cut, hashes]
+  if not hashed:
+    return [len(text), is_cut, []]
+  return [
+      len(text),
+      is_cut,
+      [
+          _hash_text_prefix(text[:end])
+          for end in (*text_prefix_lengths(len(text)), len(text))
+      ],
+      _text_prefix_marks(text),
+  ]
 
 
-def text_extents_agree(ext_a: list[Any], ext_b: list[Any]) -> bool:
-  """True when one of two texts can be the other, or a cut copy of it.
+def text_has_extent(
+    text: str, ext: list[Any], *, is_cut: bool, hashed: bool
+) -> bool:
+  """True when `text` and the one that `ext` tells of differ by a cut alone.
 
-  The hashes, when both have them, compare the longest common prefix that
-  both keep one of.
+  One of them is the other, or a cut copy of it: the whole of the shorter one
+  is a prefix of the longer one. Without `hashed`, only the lengths tell.
   """
-  short, long = sorted((ext_a, ext_b), key=lambda ext: ext[0])
-  if short[0] != long[0] and not short[1]:
+  length, ext_cut, hashes = ext[:3]
+  if len(text) < MIN_TEXT_PREFIX or (
+      len(text) != length and not (is_cut if len(text) < length else ext_cut)
+  ):
     return False
-  if not short[2] or not long[2]:
+  if not hashed:
     return True
-  if short[0] == long[0]:
-    return short[2][-1] == long[2][-1]
-  n_kept = len(text_prefix_lengths(short[0]))
-  return n_kept > 0 and short[2][n_kept - 1] == long[2][n_kept - 1]
+  if not hashes:
+    return False
+  if len(text) >= length:
+    return _hash_text_prefix(text[:length]) == hashes[-1]
+  kept = text_prefix_lengths(len(text))
+  if _hash_text_prefix(text[: kept[-1]]) != hashes[len(kept) - 1]:
+    return False
+  if kept[-1] == len(text):
+    return True
+  marks = ext[3] if len(ext) > 3 else ""
+  # A text cut past the last mark that is kept cannot be told.
+  return len(text) * 2 <= len(marks) and marks.startswith(
+      _text_prefix_marks(text)
+  )
 
 
 def _sanitize_text_extents(raw: Any, *, meta_only: bool) -> dict[str, list[Any]]:
@@ -1287,7 +1344,7 @@ def _sanitize_text_extents(raw: Any, *, meta_only: bool) -> dict[str, list[Any]]
     ext = raw.get(key)
     if (
         not isinstance(ext, (list, tuple))
-        or len(ext) != 3
+        or len(ext) not in (3, 4)
         or not isinstance(ext[0], int)
         or isinstance(ext[0], bool)
         or not MIN_TEXT_PREFIX <= ext[0] <= _MAX_INT64
@@ -1306,7 +1363,14 @@ def _sanitize_text_extents(raw: Any, *, meta_only: bool) -> dict[str, list[Any]]
       continue
     if not hashes and not meta_only:
       continue
-    out[key] = [ext[0], ext[1], hashes]
+    marks = ext[3] if len(ext) > 3 and not meta_only else ""
+    if marks and (
+        not isinstance(marks, str)
+        or len(marks) != 2 * min(ext[0], _MAX_TEXT_MARKS)
+        or not set(marks) <= set(_TEXT_MARK_CHARS)
+    ):
+      continue
+    out[key] = [ext[0], ext[1], hashes, *([marks] if marks else [])]
   return out
 
 
@@ -1452,6 +1516,29 @@ def _sanitize_textless_report_bounds(
   ):
     return None
   return list(raw)
+
+
+def _sanitize_textless_report(
+    raw: Any, bounds: list[int] | None
+) -> dict[str, Any] | None:
+  """Keeps what is known of the last report that waits for its reply's step.
+
+  It is {"t": the time of the report, "m": its model, "e": True when it gave
+  an empty reply rather than left its text fields out}. None without the
+  bounds of that reply (see `_sanitize_textless_report_bounds`).
+  """
+  if bounds is None or not isinstance(raw, dict):
+    return None
+  out: dict[str, Any] = {}
+  t = raw.get("t")
+  if isinstance(t, int) and not isinstance(t, bool) and 0 < t <= _MAX_INT64:
+    out["t"] = t
+  model = normalize_model_tag(raw.get("m"))
+  if model:
+    out["m"] = model
+  if raw.get("e") is True:
+    out["e"] = True
+  return out or None
 
 
 def _sanitize_tool_planner_floor(raw: Any) -> int:
@@ -2089,6 +2176,9 @@ def _read_replay_file(
       parsed.get("textless_report_bounds"),
       merged["pending_unindexed_empty_calls"],
   )
+  merged["textless_report"] = _sanitize_textless_report(
+      parsed.get("textless_report"), merged["textless_report_bounds"]
+  )
   merged["unindexed_post_latched"] = bool(
       parsed.get("unindexed_post_latched") is True
   )
@@ -2563,6 +2653,9 @@ def _read_state_file(
       merged.get("textless_report_bounds"),
       merged["pending_unindexed_empty_calls"],
   )
+  merged["textless_report"] = _sanitize_textless_report(
+      merged.get("textless_report"), merged["textless_report_bounds"]
+  )
   merged["unindexed_post_latched"] = bool(
       merged.get("unindexed_post_latched") is True
   )
@@ -2991,6 +3084,9 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   state["textless_report_bounds"] = _sanitize_textless_report_bounds(
       state.get("textless_report_bounds"),
       state["pending_unindexed_empty_calls"],
+  )
+  state["textless_report"] = _sanitize_textless_report(
+      state.get("textless_report"), state["textless_report_bounds"]
   )
   state["unindexed_post_latched"] = bool(
       state.get("unindexed_post_latched") is True
@@ -5287,6 +5383,9 @@ def _build_replay_checkpoint(
   textless_report_bounds = _sanitize_textless_report_bounds(
       raw_state.get("textless_report_bounds"), pending_unindexed_empty_calls
   )
+  textless_report = _sanitize_textless_report(
+      raw_state.get("textless_report"), textless_report_bounds
+  )
   unindexed_post_latched = bool(raw_state.get("unindexed_post_latched") is True)
   tool_since_last_post = bool(raw_state.get("tool_since_last_post") is True)
   raw_tool_floor = raw_state.get("tool_planner_floor")
@@ -5526,6 +5625,7 @@ def _build_replay_checkpoint(
       "llm_error_replies": llm_error_replies,
       "pending_unindexed_empty_calls": pending_unindexed_empty_calls,
       "textless_report_bounds": textless_report_bounds,
+      "textless_report": textless_report,
       "unindexed_post_latched": unindexed_post_latched,
       "tool_since_last_post": tool_since_last_post,
       "tool_planner_floor": tool_planner_floor,

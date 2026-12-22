@@ -831,11 +831,21 @@ def steps_to_rows(
         attrs["denied"] = True
       if step.get("error_code"):
         attrs["error_code"] = step["error_code"]
+      err_latency_ms: dict[str, int] | None = None
       if not denied and isinstance(planner_fallback_event_ids, Mapping):
-        # The hook row that gave this error as the failed call's reply.
+        # The hook row that gave this error as the failed call's reply, with
+        # the latency that the hooks measured for that call.
         err_fb_eid = planner_fallback_event_ids.get(f"pos:{step_pos}")
         if _is_valid_event_id(err_fb_eid):
           attrs["fallback_event_id"] = err_fb_eid
+          if isinstance(planner_call_latencies, Mapping):
+            raw_err_lat = planner_call_latencies.get(f"pos:{step_pos}")
+            if (
+                isinstance(raw_err_lat, int)
+                and not isinstance(raw_err_lat, bool)
+                and 0 <= raw_err_lat <= _MAX_INT64
+            ):
+              err_latency_ms = {"total_ms": raw_err_lat}
 
       content_obj = {"error": err_str}
       if denied and step.get("tool_calls"):
@@ -850,6 +860,7 @@ def steps_to_rows(
           parent_span_id=p_span,
           content=content_obj,
           attributes=attrs,
+          latency_ms=err_latency_ms,
           status="ERROR",
           error_message=err_str,
           event_id=schema_mod.deterministic_event_id(

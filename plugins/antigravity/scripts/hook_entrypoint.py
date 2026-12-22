@@ -2783,6 +2783,9 @@ def _record_completed_exec_calls(
   if not inv_id or not execution_id or not emitted_meta:
     return
   for meta in emitted_meta:
+    # An error completes no call: a retry can run it again.
+    if meta.get("is_error"):
+      continue
     c_idx = meta.get("call_index")
     if isinstance(c_idx, int) and not isinstance(c_idx, bool) and c_idx >= 0:
       key = f"{inv_id}|{execution_id}:{c_idx}"
@@ -4864,11 +4867,16 @@ def handle_hook(
         exec_id: str = "",
         exec_num: int | None = None,
         retried: Mapping[str, Any] | None = None,
+        opens_turn: bool = False,
+        initial_steps: int | None = None,
     ) -> None:
       """Records the start of a call, with its model and execution.
 
       `retried` is the identity of the pending start of a first call, or of a
       call without a call number, that this call retries in its turn.
+      `opens_turn` tells that no call of the turn replied before this one,
+      which is then its call 0, also without a call number. `initial_steps`
+      is the number of steps that the call started with.
       """
       st["unindexed_post_latched"] = False
       st["tool_since_last_post"] = False
@@ -4882,6 +4890,22 @@ def handle_hook(
           for k, v in (("m", model), ("x", exec_id), ("n", exec_num))
           if v is not None and v != ""
       }
+      if call_num is None:
+        if opens_turn:
+          cur_id["z"] = True
+        if initial_steps is not None:
+          cur_id["b"] = initial_steps
+      else:
+        # What an attempt that failed before this one left is not of this one,
+        # and nor is its message, if it is still to come. The note of an
+        # earlier turn's call is told by its turn alone.
+        norm_inv = _norm_fb_inv(inv_id)
+        for left in (
+            *(ce for ce in llm_call_errors if ce["i"] == norm_inv),
+            *llm_error_replies,
+        ):
+          if left["c"] == call_num:
+            left["a"] = True
       start = llm_call_start_ms.get(key)
       old_id = llm_call_identity.get(key) or {}
       # Only a duplicate delivery of this PreInvocation keeps the earliest
@@ -4980,6 +5004,7 @@ def handle_hook(
       st["pending_unindexed_empty_calls"] = count
       if count == 0:
         st["textless_report_bounds"] = None
+        st["textless_report"] = None
 
     def _mark_starts_before_tool(
         tool_started_ms: int | None, new_tool_step: int | None
@@ -4988,12 +5013,22 @@ def handle_hook(
 
       The tool's start is None when unknown: the tool can then be one that
       began after them too. `new_tool_step` is the step index of a tool that
-      no hook told of before: the reply of a waiting report comes ahead of it.
+      no hook told of before: the reply of a waiting report comes ahead of
+      it, or past it when the tool began before that report.
       """
       bounds = st.get("textless_report_bounds")
       if bounds and new_tool_step is not None and new_tool_step > bounds[0]:
-        before = new_tool_step if bounds[1] < 0 else min(bounds[1], new_tool_step)
-        st["textless_report_bounds"] = [bounds[0], before]
+        after, before = bounds
+        reported_ms = (st.get("textless_report") or {}).get("t")
+        if (
+            tool_started_ms is not None
+            and reported_ms is not None
+            and tool_started_ms < reported_ms
+        ):
+          after = new_tool_step
+        else:
+          before = new_tool_step if before < 0 else min(before, new_tool_step)
+        st["textless_report_bounds"] = [after, before]
       for key, start in llm_call_start_ms.items():
         if tool_started_ms is None or tool_started_ms >= start:
           llm_call_identity[key] = {
@@ -5020,36 +5055,70 @@ def handle_hook(
           )
       )
 
-    def _keep_unreported_attempt(
-        call_num: int, identity: Mapping[str, Any]
+    def _end_turn_attempts(
+        unreported: Iterable[tuple[int, Mapping[str, Any]]]
     ) -> None:
-      # The attempt of a turn that ended before it reported: its report, if
-      # it still comes, is not of the next turn's call.
-      known = {k: identity[k] for k in ("m", "x", "n") if k in identity}
-      if known:
-        _keep_call_attempt({"c": call_num, **known, "w": True})
+      """Keeps the ended turn's attempts that a report can still name.
+
+      `unreported` holds the call number, or -1, and the identity of each
+      attempt that the turn's end cut before it reported. The next turn's
+      calls run under the same numbers and models, so only the execution
+      tells a late report of such an attempt from one of theirs: an attempt
+      whose execution is unknown is dropped.
+      """
+      llm_call_attempts[:] = [
+          {**a, "p": True} if "f" in a else a
+          for a in llm_call_attempts
+          if ("f" in a or "w" in a) and ("x" in a or "n" in a)
+      ]
+      for call_num, identity in unreported:
+        if "x" in identity or "n" in identity:
+          _keep_call_attempt({
+              "c": call_num,
+              **{k: identity[k] for k in ("m", "x", "n") if k in identity},
+              "w": True,
+          })
 
     def _is_left_attempt(
-        left: Any, model: str, exec_id: str, exec_num: int | None
+        left: Any,
+        model: str,
+        exec_id: str,
+        exec_num: int | None,
+        *,
+        lenient: bool,
     ) -> bool:
       """True when a report of this identity can be of the attempt `left`.
 
       `left` is an attempt of {"m": model, "x": execution_id,
-      "n": execution_num}. The model and execution ID that it knows must
-      equal the report's, the execution number must not differ, and one of
-      them must be known to both.
+      "n": execution_num}. Nothing that both know may differ, and one of
+      them must be known to both. Unless `lenient`, the report must also
+      name the model and the execution ID that the attempt knows.
       """
-      if not isinstance(left, dict):
+      if not isinstance(left, dict) or _identities_differ(
+          left, model, exec_id, exec_num
+      ):
         return False
       l_m = str(left.get("m") or "")
       l_x = str(left.get("x") or "")
-      l_n = left.get("n")
+      if not lenient and ((l_m and not model) or (l_x and not exec_id)):
+        return False
       return bool(
-          (l_m or l_x or (l_n is not None and l_n == exec_num))
-          and (not l_m or (model and l_m == model))
-          and (not l_x or (exec_id and l_x == exec_id[:128]))
-          and not _executions_differ(left, "", exec_num)
+          (l_m and model)
+          or (l_x and exec_id)
+          or (left.get("n") is not None and exec_num is not None)
       )
+
+    def _left_attempts(key: str) -> list[dict[str, Any]]:
+      # The attempts of the call under `key` that its retries left.
+      call_num = int(key) if key != "_" else -1
+      return [
+          *((llm_call_identity.get(key) or {}).get("l") or ()),
+          *(
+              a
+              for a in llm_call_attempts
+              if a["c"] == call_num and "f" not in a and "w" not in a
+          ),
+      ]
 
     def _report_of_left_attempt(
         key: str, model: str, exec_id: str, exec_num: int | None
@@ -5059,19 +5128,46 @@ def handle_hook(
       That is an earlier attempt of the call under `key` that a retry under
       another model or execution left. Its report, even one that comes after
       the retry's own report, reports no call: the retry ran the call.
+
+      A report can lack a part of its attempt's identity. While the retry's
+      start is pending, or for a call with a call number, what it does tell
+      is enough. Without either, it can be the report of a later call whose
+      PreInvocation was missed, so it must name all of the attempt.
       """
-      call_num = int(key) if key != "_" else -1
+      lenient = key != "_" or key in llm_call_start_ms
       return any(
-          _is_left_attempt(left, model, exec_id, exec_num)
-          for left in (
-              *((llm_call_identity.get(key) or {}).get("l") or ()),
-              *(
-                  a
-                  for a in llm_call_attempts
-                  if a["c"] == call_num and "f" not in a and "w" not in a
-              ),
-          )
+          _is_left_attempt(left, model, exec_id, exec_num, lenient=lenient)
+          for left in _left_attempts(key)
       )
+
+    def _may_be_left_attempt(
+        key: str, model: str, exec_id: str, exec_num: int | None
+    ) -> bool:
+      """True when a report that fits the pending start fits a left attempt too.
+
+      The report lacks the model or the execution that tells the two apart,
+      so the time since the start may not be its attempt's.
+      """
+      start_id = llm_call_identity.get(key) or {}
+      return key in llm_call_start_ms and any(
+          _identities_differ(
+              left,
+              str(start_id.get("m") or ""),
+              str(start_id.get("x") or ""),
+              start_id.get("n"),
+          )
+          and not _identities_differ(left, model, exec_id, exec_num)
+          for left in _left_attempts(key)
+      )
+
+    def _names_execution(
+        attempt: Mapping[str, Any], exec_id: str, exec_num: int | None
+    ) -> bool:
+      """True when `attempt` is known to run in this execution."""
+      return bool(
+          (attempt.get("x") and exec_id)
+          or (attempt.get("n") is not None and exec_num is not None)
+      ) and not _executions_differ(attempt, exec_id, exec_num)
 
     def _report_of_ended_attempt(
         key: str,
@@ -5086,11 +5182,14 @@ def handle_hook(
 
       That is while the start of the call under `key` is pending: a report
       of the call's last attempt that repeats that one's, or the late report
-      of an earlier turn's attempt or execution.
+      of an earlier turn's attempt or execution. An earlier turn's attempt
+      can be known by its execution alone, one that the start does not run
+      in: any other report is of the start's turn, and keeps its reply.
       """
       call_num = int(key) if key != "_" else -1
+      start_id = llm_call_identity.get(key) or {}
       if (
-          _executions_differ(llm_call_identity.get(key) or {}, exec_id, None)
+          _executions_differ(start_id, exec_id, None)
           and hashlib.sha256(exec_id.encode("utf-8", errors="replace")).hexdigest()[:12]
           in prior_tx_exec_fps
       ):
@@ -5101,7 +5200,15 @@ def handle_hook(
               a.get("w") is True
               or ("f" in a and (a["f"], a["e"]) == (reply_sig, err_sig))
           )
-          and _is_left_attempt(a, model, exec_id, exec_num)
+          and (
+              _names_execution(a, exec_id, exec_num)
+              and not _names_execution(start_id, exec_id, exec_num)
+              and not _identities_differ(a, model, "", None)
+              if a.get("w") is True or a.get("p") is True
+              else _is_left_attempt(
+                  a, model, exec_id, exec_num, lenient=False
+              )
+          )
           for a in llm_call_attempts
       )
 
@@ -5164,11 +5271,12 @@ def handle_hook(
         think_text: str,
         err_text: str,
         event_id: Any,
+        lat_ms: int | None,
     ) -> None:
       """Keeps the hook row of a failed call that gives its error as its reply.
 
-      Its ERROR_MESSAGE takes it (see `_error_reply_of`), so that the row
-      counts as that error and not as a reply.
+      Its ERROR_MESSAGE takes it with its latency (see `_error_reply_of`), so
+      that the row counts as that error and not as a reply.
       """
       norm_inv = _norm_fb_inv(inv_id_val)
       err_sig = _error_sig(err_text, out_text)
@@ -5195,6 +5303,7 @@ def handle_hook(
           "f": err_sig,
           "o": reply_sig,
           "eid": event_id,
+          **({"lat": lat_ms} if lat_ms is not None else {}),
       })
 
     def _error_reply_of(
@@ -5295,12 +5404,17 @@ def handle_hook(
       if o_sig:
         rec["o"] = o_sig
       # A late step can hold a cut copy of the reply, or the hook did.
-      extents = _reply_extents(
-          out_text,
-          think_text,
-          out_truncated=out_truncated,
-          think_truncated=think_truncated,
-      )
+      extents = {
+          key: state_mod.text_extent(
+              stem, is_cut=is_cut, hashed=cfg.privacy_mode != "metadata_only"
+          )
+          for key, (stem, is_cut) in _reply_stems(
+              out_text,
+              think_text,
+              out_truncated=out_truncated,
+              think_truncated=think_truncated,
+          ).items()
+      }
       if extents:
         rec["x"] = extents
       m_clean = _norm_fb_model(model_val)
@@ -5353,40 +5467,42 @@ def handle_hook(
         return eid_val
       return None
 
-    def _reply_extents(
+    def _reply_stems(
         out_text: str,
         think_text: str,
         *,
         out_truncated: bool,
         think_truncated: bool,
-    ) -> dict[str, list[Any]]:
-      # The extents of a reply's output ("o") and thinking ("k").
-      extents: dict[str, list[Any]] = {}
-      for key, text, truncated in (
-          ("o", out_text, out_truncated),
-          ("k", think_text, think_truncated),
-      ):
-        stem, is_cut = _planner_strip_trunc_marker(
-            _normalize_redacted_text(text.strip(), state_mod.sanitize_mod),
-            field_truncated=truncated,
-        )
-        extent = state_mod.text_extent(
-            stem, is_cut=is_cut, hashed=cfg.privacy_mode != "metadata_only"
-        )
-        if extent is not None:
-          extents[key] = extent
-      return extents
+    ) -> dict[str, tuple[str, bool]]:
+      # A reply's redacted output ("o") and thinking ("k"), without a
+      # truncation marker, and whether each was cut. A text too short to tell
+      # a cut copy by is left out.
+      stems = {
+          key: _planner_strip_trunc_marker(
+              _normalize_redacted_text(text.strip(), state_mod.sanitize_mod),
+              field_truncated=truncated,
+          )
+          for key, text, truncated in (
+              ("o", out_text, out_truncated),
+              ("k", think_text, think_truncated),
+          )
+      }
+      return {
+          key: stem
+          for key, stem in stems.items()
+          if len(stem[0]) >= state_mod.MIN_TEXT_PREFIX
+      }
 
     def _fallback_matches_cut_copy(
         fb: Mapping[str, Any], step: Mapping[str, Any]
     ) -> bool:
       """True when `step` and the reply of `fb` differ by a truncation alone.
 
-      The transcript can cut the step's text short, or the hook its own. The
-      one that is cut must be a prefix of the other: by its hashes, or by its
-      length alone when the text is not to be kept, which tells only a step
-      that names its own call. Thinking that one of them lacks is no
-      difference, as for a whole copy.
+      The transcript can cut the step's text short, or the hook its own. All
+      of the one that is cut must be a prefix of the other: by its content,
+      or by its length alone when the text is not to be kept, which tells
+      only a step that names its own call. Thinking that one of them lacks is
+      no difference, as for a whole copy.
       """
       rec_ext = fb.get("x")
       if not isinstance(rec_ext, Mapping):
@@ -5394,7 +5510,7 @@ def handle_hook(
       raw_trunc = step.get("truncated_fields")
       step_out = _planner_step_text_field(step)
       step_think = str(step.get("thinking") or "")
-      step_ext = _reply_extents(
+      step_stems = _reply_stems(
           step_out,
           step_think,
           out_truncated=_planner_field_is_truncated(
@@ -5402,18 +5518,23 @@ def handle_hook(
           ),
           think_truncated=_planner_field_is_truncated(raw_trunc, ("thinking",)),
       )
-      if not any(ext[1] for ext in (*rec_ext.values(), *step_ext.values())):
+      if not any(
+          cut_v[1] for cut_v in (*rec_ext.values(), *step_stems.values())
+      ):
         return False
-      if ("o" in rec_ext) != ("o" in step_ext) or (
+      if ("o" in rec_ext) != ("o" in step_stems) or (
           "o" not in rec_ext and step_out.strip()
       ):
         return False
-      shared = [
-          (step_ext[key], rec_ext[key]) for key in ("o", "k")
-          if key in step_ext and key in rec_ext
-      ]
+      shared = [key for key in ("o", "k") if key in step_stems and key in rec_ext]
       return bool(shared) and all(
-          state_mod.text_extents_agree(a, b) for a, b in shared
+          state_mod.text_has_extent(
+              step_stems[key][0],
+              rec_ext[key],
+              is_cut=step_stems[key][1],
+              hashed=cfg.privacy_mode != "metadata_only",
+          )
+          for key in shared
       )
 
     def _fallback_can_be_of(
@@ -5955,8 +6076,10 @@ def handle_hook(
           await_cur_turn_user
           and cur_inv_id
           and int(st.get("invocation_num") or 0) > 1
-          and turn_uh
-          and (is_pre_inv_before_append or turn_uh in pending_hook_user_hashes)
+          and (
+              is_pre_inv_before_append
+              or (turn_uh and turn_uh in pending_hook_user_hashes)
+          )
           and out.cur_turn_user_pos is None
           and not was_turn_seen_user_input
           and not bool(st.get("prior_turn_clean_drain", False))
@@ -6847,7 +6970,7 @@ def handle_hook(
         post_error_like: bool = False,
         post_error_sig: str = "",
         post_after_tool: bool = False,
-        post_textless: bool = False,
+        textless_bounds: list[int] | None = None,
     ) -> tuple[dict[str, int | None], bool]:
       effective: dict[str, int | None] = {}
 
@@ -7085,30 +7208,51 @@ def handle_hook(
           if isinstance(em_s, int) and not isinstance(em_s, bool) and em_s >= 0:
             emitted_planner_step_calls.setdefault(str(em_s), em_c)
 
+      def _find_error_reply(
+          ep: int, em_sigs: set[str], **which: Any
+      ) -> Mapping[str, Any] | None:
+        # The hook row that gave the error of the message at `ep` as the
+        # call's reply.
+        if transcript_mod._is_denied_tool_error(steps[ep]):
+          return None
+        em_is_late = ep in prior_positions
+        own_replies: list[Mapping[str, Any]] = []
+        other_replies: list[Mapping[str, Any]] = []
+        for er in llm_error_replies:
+          if er.get("d") is not True:
+            is_own = (er["i"] == norm_cur_inv_id) != em_is_late
+            (own_replies if is_own else other_replies).append(er)
+        reply = _error_reply_of(own_replies, em_sigs, **which)
+        if (
+            reply is None
+            and not em_is_late
+            and st.get("turn_seen_user_input") is not True
+        ):
+          # Without a USER_INPUT of this turn, as when it retries the last
+          # one, the message can be a late one of the turn before.
+          reply = _error_reply_of(
+              other_replies, em_sigs, call=which.get("call")
+          )
+        return reply
+
+      def _link_error_reply(ep: int, reply: Mapping[str, Any]) -> None:
+        # Links the message at `ep` to that row, with its latency. Its
+        # record, if left, has no step to come.
+        _set_fb_eid(f"pos:{ep}", reply["eid"])
+        if reply.get("lat") is not None:
+          effective[f"pos:{ep}"] = reply["lat"]
+        llm_fallback_latencies[:] = [
+            fb
+            for fb in llm_fallback_latencies
+            if fb.get("eid") != reply["eid"] or not _is_error_only_rec(fb)
+        ]
+
       def _take_error_reply(
           ep: int, em_sigs: set[str], **which: Any
       ) -> Mapping[str, Any] | None:
-        # Links the message at `ep` to the hook row that gave its error as
-        # the call's reply, whose record, if left, has no step to come.
-        if transcript_mod._is_denied_tool_error(steps[ep]):
-          return None
-        reply = _error_reply_of(
-            [
-                er
-                for er in llm_error_replies
-                if (er["i"] == norm_cur_inv_id) != (ep in prior_positions)
-                and er.get("d") is not True
-            ],
-            em_sigs,
-            **which,
-        )
+        reply = _find_error_reply(ep, em_sigs, **which)
         if reply is not None:
-          _set_fb_eid(f"pos:{ep}", reply["eid"])
-          llm_fallback_latencies[:] = [
-              fb
-              for fb in llm_fallback_latencies
-              if fb.get("eid") != reply["eid"] or not _is_error_only_rec(fb)
-          ]
+          _link_error_reply(ep, reply)
         return reply
 
       def _is_partial_size_rec(fb: Mapping[str, Any]) -> bool:
@@ -7145,7 +7289,14 @@ def handle_hook(
             llm_call_errors[:] = [
                 ce for ce in llm_call_errors if ce is not left_note
             ]
+            _take_error_reply(ep, em_sigs, call=raw_em_call)
             return
+          if not em_is_prior and not em_call_notes:
+            # So does one of an attempt that only gave its error as its reply.
+            left_reply = _find_error_reply(ep, em_sigs, call=raw_em_call)
+            if left_reply is not None and left_reply.get("a") is True:
+              _link_error_reply(ep, left_reply)
+              return
           n_open = len(llm_fallback_latencies) + len(llm_call_errors)
           if not em_is_prior:
             # A record of the call that the message's error does not match is
@@ -7292,8 +7443,16 @@ def handle_hook(
         took_unknown = False
         took_partial = False
         if em_idxs:
+          left_eids = {
+              er["eid"]
+              for er in llm_error_replies
+              if er.get("a") is True and not em_is_prior
+          }
           for d_idx in sorted(em_idxs, reverse=True):
             popped_em_fb = llm_fallback_latencies.pop(d_idx)
+            if popped_em_fb.get("eid") in left_eids:
+              # That of an earlier attempt, whose call another now runs.
+              continue
             popped_em_c = popped_em_fb.get("c")
             popped_calls.add(popped_em_c)
             if (
@@ -7382,32 +7541,37 @@ def handle_hook(
             llm_call_errors[:] = [
                 ce for ce in llm_call_errors if ce is not attempt_note
             ]
-        em_reply = (
-            _take_error_reply(
-                ep,
-                em_sigs,
-                call=drop_note.get("c") if drop_note is not None else None,
-                taken=ahead,
-                floor=(
-                    floor
-                    if em_is_prior
-                    else max(floor, _last_step_call(cur_inv_id))
-                ),
-            )
-            if attempt_note is None and not took_partial
-            else None
-        )
+        em_reply: Mapping[str, Any] | None = None
+        if attempt_note is not None:
+          # That attempt's row is the message's too, if it gave its error.
+          left_reply = _find_error_reply(ep, em_sigs, call=attempt_note["c"])
+          if left_reply is not None and left_reply.get("a") is True:
+            _link_error_reply(ep, left_reply)
+        elif not took_partial:
+          em_reply = _take_error_reply(
+              ep,
+              em_sigs,
+              call=drop_note.get("c") if drop_note is not None else None,
+              taken=ahead,
+              floor=(
+                  floor
+                  if em_is_prior
+                  else max(floor, _last_step_call(cur_inv_id))
+              ),
+          )
         if (
             drop_note is None
             and em_reply is not None
             and em_reply["c"] >= 0
+            and em_reply.get("a") is not True
             and not em_is_prior
         ):
           # A call whose hook gave its error as its reply only left no note.
           # The message matches that reply by its text alone, so it settles
           # no call while the turn goes on. But it came, so the call shows
           # no step once the turn stops: the row is kept, marked so, for the
-          # Stop to drop the call.
+          # Stop to drop the call. One that another attempt now runs is left
+          # to that attempt.
           llm_error_replies.append({**em_reply, "d": True})
           if isinstance(base_latencies, dict):
             base_latencies.pop(str(em_reply["c"]), None)
@@ -7603,9 +7767,31 @@ def handle_hook(
       wait_bounds = (
           st.get("textless_report_bounds") if rem_unidx_empty > 0 else None
       )
-      own_textless = is_post_invocation and post_textless
-      by_place = own_textless or wait_bounds is not None
+      wait_report = st.get("textless_report") or {}
+      own_textless = is_post_invocation and textless_bounds is not None
+      by_place = own_textless or (
+          wait_bounds is not None and wait_report.get("e") is not True
+      )
       unclaimed_steps: list[tuple[int, dict[str, Any]]] = []
+      if wait_bounds is not None and not by_place and wait_bounds[1] >= 0:
+        # A report that gave an empty reply waits for an empty step, one no
+        # later than the first tool since. Once the steps passed that tool,
+        # it comes no more: a later empty step is another call's.
+        planner_idxs = [
+            (p_obj.get("step_index"), _step_fallback_sig_spec(p_obj)[2])
+            for _, p_obj in split.unemitted_planners
+            if isinstance(p_obj.get("step_index"), int)
+            and not isinstance(p_obj.get("step_index"), bool)
+        ]
+        if any(i > wait_bounds[1] for i, _ in planner_idxs) and not any(
+            wait_bounds[0] < i <= wait_bounds[1] and not sig
+            for i, sig in planner_idxs
+        ):
+          rem_unidx_empty = 0
+          if not (is_post_invocation and was_new_call):
+            has_valid_unidx = False
+            if isinstance(base_latencies, dict):
+              base_latencies.pop("_", None)
 
       def _settle_textless_reports() -> None:
         """Gives a report without text fields the one step it can be of.
@@ -7618,6 +7804,10 @@ def handle_hook(
         past that tool is a later call's. The report's step comes no more
         then, nor is it told when more steps fit, so its latency is dropped
         rather than left to a later step.
+
+        A report that names its step, which leaves that step alone between
+        the bounds, takes no other one, and the step of another model is not
+        that of a report that names its model.
         """
         nonlocal rem_unidx_empty, matched_current_post, saw_unmatched_empty
 
@@ -7635,6 +7825,10 @@ def handle_hook(
               out.append(item)
           return out
 
+        def _of_model(item: tuple[int, dict[str, Any]], model: str) -> bool:
+          s_model = _norm_fb_model(_step_fallback_sig_spec(item[1])[4])
+          return not (s_model and model) or s_model == model
+
         def _take(item: tuple[int, dict[str, Any]]) -> None:
           effective[f"pos:{item[0]}"] = base_unidx
           if isinstance(base_latencies, dict):
@@ -7650,12 +7844,25 @@ def handle_hook(
         n_waiting = rem_unidx_empty
         if n_waiting:
           after, before = wait_bounds or (-1, -1)
+          wait_model = _norm_fb_model(str(wait_report.get("m") or ""))
           left = _between(left, after)
+          is_named = 0 <= before == after + 1
+          if is_named:
+            # The replies of the other reports came ahead of this step.
+            n_waiting = 1
+          elif n_waiting == 1:
+            left = [
+                item
+                for item in left
+                if _of_model(item, wait_model)
+                or not _between([item], after, before)
+            ]
           fits = _between(left, after, before)
           if (
               can_take
               and len(fits) == n_waiting
               and fits[-1][0] not in error_message_positions
+              and (is_named or _of_model(fits[-1], wait_model))
               and (not is_post_invocation or post_after_tool)
           ):
             _take(fits[-1])
@@ -7672,7 +7879,12 @@ def handle_hook(
         if own_textless:
           # A message ahead of the one reply is an earlier call's. After it,
           # it can be that reply's, which then came before this report's.
-          own = _between(left, _last_tool_step())
+          after, before = textless_bounds
+          own = _between(left, after, before)
+          if not 0 <= before == after + 1:
+            own = [
+                item for item in own if _of_model(item, _norm_fb_model(model_name))
+            ]
           n_replies = sum(p not in error_message_positions for p, _ in own)
           if (
               n_replies == 1
@@ -10139,6 +10351,11 @@ def handle_hook(
         # attempt it retries, or of a call of a turn whose Stop was lost.
         prior_start_identity: dict[str, Any] = {}
         call_num_key = -1 if model_call_num is None else model_call_num
+        # Whether the active turn has a reply, as far as the hooks tell.
+        had_reply_pre = bool(
+            st.get("turn_had_post_inv", False)
+            or st.get("turn_had_tx_planner", False)
+        )
         if is_adopt_preseeded or is_adopt_backlog_continuation:
           prior_completed_for_backlog: list[dict[str, Any]] = []
           prior_llm_call_latencies: dict[str, int] = {}
@@ -10608,16 +10825,25 @@ def handle_hook(
             and not retiring_reply_steps
         )
         if not is_turn_retry:
-          llm_call_attempts[:] = [
-              a for a in llm_call_attempts if "f" in a or "w" in a
-          ]
-          _keep_unreported_attempt(call_num_key, prior_start_identity)
+          _end_turn_attempts([(call_num_key, prior_start_identity)])
         _record_llm_call_start(
             model_call_num,
             model=state_mod.normalize_model_tag(payload.get("modelName")),
             exec_id=cur_pre_exec_id,
             exec_num=cur_pre_exec_num,
             retried=prior_start_identity if is_turn_retry else None,
+            initial_steps=explicit_initial_num_steps,
+            opens_turn=not is_adopt_backlog_continuation
+            and (
+                not is_same_active_unindexed_turn
+                or has_new_turn_user_in_pre
+                or (
+                    prior_start_identity.get("z") is True
+                    and prior_start_identity.get("s") is not True
+                    and not had_reply_pre
+                    and not bool(st.get("turn_had_tx_planner", False))
+                )
+            ),
         )
 
         if last_user and not is_adopt_backlog_continuation:
@@ -10944,6 +11170,17 @@ def handle_hook(
         ):
           pt_tool_floor = max(pt_tool_floor, s_idx_t + 1)
       st["tool_planner_floor"] = pt_tool_floor
+      # The tool's step, when no hook names it: the last one of the batch.
+      pt_tool_step = max(
+          (
+              s["step_index"]
+              for s in new_steps
+              if isinstance(s.get("step_index"), int)
+              and not isinstance(s.get("step_index"), bool)
+              and transcript_mod.step_is_tool_step(s)
+          ),
+          default=None,
+      )
       prev_emitted_before_pt = set(emitted_steps)
       pt_planner_meta: list[dict[str, int | None]] = []
       if other_steps:
@@ -11165,9 +11402,12 @@ def handle_hook(
           int(span_entry.get("started_ms") or now_ms)
           if isinstance(span_entry, Mapping)
           else None,
-          step_idx
-          if has_step_idx and not isinstance(span_entry, Mapping)
-          else None,
+          None
+          if isinstance(span_entry, Mapping)
+          and isinstance(span_entry.get("step_idx"), int)
+          else step_idx
+          if has_step_idx
+          else pt_tool_step,
       )
 
     elif event_name == "PostInvocation":
@@ -11199,6 +11439,13 @@ def handle_hook(
           and eff_call_idx_raw >= 0
           else None
       )
+      # A report of the turn's call 0 while a later call, one without a call
+      # number, runs. It comes late or again, and is not of that call.
+      is_late_call0_report = (
+          model_call_num == 0
+          and "_" in llm_call_start_ms
+          and (llm_call_identity.get("_") or {}).get("z") is not True
+      )
       model_output = str(payload.get("modelOutput") or "")
       model_thinking = str(payload.get("modelThinking") or "")
       # Not a reply known to be empty: the hook left its text fields out.
@@ -11208,6 +11455,19 @@ def handle_hook(
               payload.get(field) is not None
               for field in ("modelOutput", "modelThinking")
           )
+      )
+      # The row of a report whose call failed without a reply is no response:
+      # it gives the call's error, like the ERROR_MESSAGE that can still come.
+      post_error = str(payload.get("error") or "")
+      post_row_kind: dict[str, Any] = (
+          {
+              "event_type": "LLM_ERROR",
+              "status": "ERROR",
+              "error_message": post_error,
+          }
+          if post_error.strip()
+          and not _is_partial_reply(model_output, model_thinking, post_error)
+          else {"event_type": "LLM_RESPONSE", "status": "OK"}
       )
       fb_step_idx = payload.get("stepIdx")
       has_fb_step_idx = (
@@ -11320,6 +11580,7 @@ def handle_hook(
               and not (
                   bool(exec_id_str)
                   and exec_id_str == str(st.get("turn_execution_id") or "")
+                  and not is_late_call0_report
               )
               and (
                   entry.get("f") == fb_fp
@@ -13934,7 +14195,7 @@ def handle_hook(
           )
           rows.append(
               schema_mod.make_row(
-                  event_type="LLM_RESPONSE",
+                  **post_row_kind,
                   session_id=conversation_id,
                   invocation_id=str(matched_prior_turn_fb["i"]),
                   trace_id=str(matched_prior_turn_fb["t"]),
@@ -13943,7 +14204,6 @@ def handle_hook(
                   content=content_obj,
                   attributes=attrs,
                   latency_ms=prior_lat_ms,
-                  status="OK",
                   event_id=str(matched_prior_turn_fb["e"]),
                   cfg=cfg,
               )
@@ -13988,7 +14248,7 @@ def handle_hook(
           )
           rows.append(
               schema_mod.make_row(
-                  event_type="LLM_RESPONSE",
+                  **post_row_kind,
                   session_id=conversation_id,
                   invocation_id=inv_id,
                   trace_id=trace_id,
@@ -13997,7 +14257,6 @@ def handle_hook(
                   content=content_obj,
                   attributes=attrs,
                   latency_ms=retry_lat_ms,
-                  status="OK",
                   event_id=str(matched_same_turn_fb["e"]),
                   cfg=cfg,
               )
@@ -14375,12 +14634,13 @@ def handle_hook(
                     eff_call_idx,
                     model_output,
                     model_thinking,
-                    str(payload.get("error") or ""),
+                    post_error,
                     attach_event_id,
+                    attach_lat_val,
                 )
             rows.append(
                 schema_mod.make_row(
-                    event_type="LLM_RESPONSE",
+                    **post_row_kind,
                     session_id=conversation_id,
                     invocation_id=inv_id,
                     trace_id=trace_id,
@@ -14393,7 +14653,6 @@ def handle_hook(
                         if attach_lat_val is not None
                         else None
                     ),
-                    status="OK",
                     event_id=attach_event_id,
                     cfg=cfg,
                 )
@@ -14712,11 +14971,13 @@ def handle_hook(
         # call runs then.
         post_left_after_report = False
         # The execution of the start that this PostInvocation ended, if its
-        # PreInvocation named one.
+        # PreInvocation named one, and the steps that its call started with.
         post_start_exec = ""
+        post_start_steps: int | None = None
         if (
             model_call_num == 0
             and set(llm_call_start_ms) == {"_"}
+            and not is_late_call0_report
             and not _start_of_other_attempt("_", *post_identity)
             and not _report_of_left_attempt("_", *post_identity)
             and not _report_of_ended_attempt(
@@ -14724,7 +14985,8 @@ def handle_hook(
             )
         ):
           # The turn's first call started without a call number and reports
-          # with one: the only pending start is that call's.
+          # with one: the only pending start is that call's. A start past a
+          # reply of the turn is of a later call, and this report a late one.
           llm_call_start_ms["0"] = llm_call_start_ms.pop("_")
           if "_" in llm_call_identity:
             llm_call_identity["0"] = llm_call_identity.pop("_")
@@ -14769,11 +15031,17 @@ def handle_hook(
           # the call's own: the model can change while the call runs. One of
           # another execution is of an attempt whose PreInvocation was
           # missed. Either keeps its reply, without a latency, as the start
-          # cannot be told to be its own.
-          post_keeps_start = other_start and _executions_differ(
-              llm_call_identity.get(call_lat_key) or {},
-              exec_id_str,
-              post_exec_num,
+          # cannot be told to be its own. So does a report that does not
+          # tell the retry from an attempt that it left, which leaves the
+          # start to the other one's report.
+          post_keeps_start = (
+              _executions_differ(
+                  llm_call_identity.get(call_lat_key) or {},
+                  exec_id_str,
+                  post_exec_num,
+              )
+              if other_start
+              else _may_be_left_attempt(call_lat_key, *post_identity)
           )
           call_start_ms, ended_id = (
               (None, {})
@@ -14844,16 +15112,22 @@ def handle_hook(
           post_left_after_report = unidx_left_after_report
           if not post_of_other_attempt:
             st["unindexed_post_latched"] = True
-          # As with a call number, a report without a sign of another attempt
-          # keeps its reply, without a latency.
-          post_keeps_start = unidx_other_start and _executions_differ(
-              llm_call_identity.get("_") or {}, exec_id_str, post_exec_num
+          # As with a call number, a report without a sign of another attempt,
+          # or one that does not tell the two apart, keeps its reply, without
+          # a latency.
+          post_keeps_start = (
+              _executions_differ(
+                  llm_call_identity.get("_") or {}, exec_id_str, post_exec_num
+              )
+              if unidx_other_start
+              else _may_be_left_attempt("_", *post_identity)
           )
-          call_start_ms = (
-              None
+          call_start_ms, ended_id = (
+              (None, {})
               if post_of_other_attempt or post_keeps_start
-              else _end_call_start("_")[0]
+              else _end_call_start("_")
           )
+          post_start_steps = ended_id.get("b")
           post_was_new_call = call_start_ms is not None
           if (
               _is_valid_call_start(call_start_ms)
@@ -14902,6 +15176,7 @@ def handle_hook(
             model_call_num is not None
             and not is_post_stop_attach_stopped_exec
             and not post_of_other_attempt
+            and not is_late_call0_report
         ):
           st["current_call_index"] = model_call_num
         raw_post_init = payload.get("initialNumSteps")
@@ -14913,6 +15188,25 @@ def handle_hook(
                 and raw_post_init >= 0
             )
             else None
+        )
+        # The steps around the reply of a report without a call number: past
+        # the last tool and the steps that its call started with, or the one
+        # that the report names.
+        post_reply_bounds = (
+            [fb_step_idx - 1, fb_step_idx]
+            if has_fb_step_idx
+            else [
+                max(
+                    _last_tool_step(),
+                    *(
+                        n - 1
+                        for n in (post_init_steps, post_start_steps)
+                        if n is not None
+                    ),
+                    -1,
+                ),
+                -1,
+            ]
         )
         had_prev_call_bounds = bool(llm_call_bounds)
         bounds_call_idx = None if post_of_other_attempt else eff_call_idx
@@ -15143,8 +15437,11 @@ def handle_hook(
                   sanitize_mod=state_mod.sanitize_mod,
               )[0],
           }
+          # One note stands for each attempt of the call that failed alike.
           llm_call_errors[:] = [
-              ce for ce in llm_call_errors if ce != post_err_rec
+              ce
+              for ce in llm_call_errors
+              if ce not in (post_err_rec, {**post_err_rec, "a": True})
           ]
           llm_call_errors.append(post_err_rec)
           del llm_call_errors[: -state_mod._MAX_PENDING_LLM_CALLS]
@@ -15261,8 +15558,12 @@ def handle_hook(
                   post_error_like=post_is_error_like,
                   post_error_sig=post_err_sig,
                   post_after_tool=post_after_tool_unidx_call,
-                  post_textless=(
-                      post_textless and post_owns_batch and eff_call_idx is None
+                  textless_bounds=(
+                      post_reply_bounds
+                      if post_textless
+                      and post_owns_batch
+                      and eff_call_idx is None
+                      else None
                   ),
               )
           )
@@ -15886,7 +16187,9 @@ def handle_hook(
             and exec_call_key
             and exec_call_key not in completed_exec_calls
             and not post_left_running_call
+            and not post_call_settled
         ):
+          # Not a failed call whose message came: a retry can run it again.
           completed_exec_calls.append(exec_call_key)
 
         unidx_missed_pre_new_text_call = False
@@ -16068,12 +16371,17 @@ def handle_hook(
             )
         ):
           n_waiting_reports = int(st.get("pending_unindexed_empty_calls") or 0)
-          st["textless_report_bounds"] = (
-              [_last_tool_step(), -1]
-              if post_textless
-              or (n_waiting_reports > 0 and st.get("textless_report_bounds"))
-              else None
+          waits_by_place = post_textless or bool(
+              n_waiting_reports > 0
+              and st.get("textless_report_bounds")
+              and (st.get("textless_report") or {}).get("e") is not True
           )
+          st["textless_report_bounds"] = post_reply_bounds
+          st["textless_report"] = {
+              "t": now_ms,
+              **({"m": post_model_tag} if post_model_tag else {}),
+              **({} if waits_by_place else {"e": True}),
+          }
           st["pending_unindexed_empty_calls"] = min(
               n_waiting_reports + 1,
               state_mod._MAX_LLM_FALLBACK_LATENCIES,
@@ -16234,6 +16542,7 @@ def handle_hook(
                 model_thinking,
                 post_err_txt,
                 fallback_event_id,
+                post_call_latency_ms,
             )
           if exec_fp:
             fb_full_sig, fb_comp_out_sig = _content_sigs(
@@ -16260,7 +16569,7 @@ def handle_hook(
               last_turn_completed_calls.append(fb_comp)
           rows.append(
               schema_mod.make_row(
-                  event_type="LLM_RESPONSE",
+                  **post_row_kind,
                   session_id=conversation_id,
                   invocation_id=inv_id,
                   trace_id=trace_id,
@@ -16273,7 +16582,6 @@ def handle_hook(
                       if post_call_latency_ms is not None
                       else None
                   ),
-                  status="OK",
                   event_id=fallback_event_id,
                   cfg=cfg,
               )
@@ -16915,15 +17223,11 @@ def handle_hook(
         # when none remain.
         # A call that the stop cut can still report once the next turn's
         # first call runs.
-        llm_call_attempts[:] = [
-            a for a in llm_call_attempts if "f" in a or "w" in a
-        ]
-        for start_key in ("0", "_"):
-          if start_key in llm_call_start_ms:
-            _keep_unreported_attempt(
-                0 if start_key == "0" else -1,
-                llm_call_identity.get(start_key) or {},
-            )
+        _end_turn_attempts([
+            (call_num_v, llm_call_identity.get(start_key) or {})
+            for start_key, call_num_v in (("0", 0), ("_", -1))
+            if start_key in llm_call_start_ms
+        ])
         llm_call_start_ms.clear()
         llm_call_identity.clear()
         st["pending_unindexed_empty_calls"] = 0

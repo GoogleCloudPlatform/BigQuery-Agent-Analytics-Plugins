@@ -85,7 +85,8 @@ ORDER BY sum_total_tokens DESC;
 -- on static imports. Suppresses provisional `PostInvocation` hook-fallback rows
 -- (`transcript_pending = true`) when a corresponding authoritative transcript row
 -- (`LLM_RESPONSE` or `LLM_ERROR`) exists, so late flushes and failed calls are not
--- double-weighted. A transcript row first claims the hook row named by its exact
+-- double-weighted. The hook row of a call that gave its error alone is an `LLM_ERROR`
+-- row, which counts no response time. A transcript row first claims the hook row named by its exact
 -- `fallback_event_id` (across unindexed calls and invocation boundaries). Legacy rows
 -- without `fallback_event_id` pair one to one inside the same invocation, as in
 -- `v_antigravity_events_dedup`: the pair shares a `step_index` or a confirmed
@@ -95,8 +96,9 @@ ORDER BY sum_total_tokens DESC;
 -- row without a `model` reports the model of the hook row that it is linked to, or of
 -- its legacy pair when every candidate hook row agrees. Same-timestamp `event_id`
 -- duplicates prefer a populated `latency_ms.total_ms` and `fallback_event_id`, and the
--- kept copy takes the `fallback_event_id` of such a duplicate when it has none (deploy
--- `v_antigravity_events_dedup` for full token/model/latency deterministic tie-breaking).
+-- kept copy takes the `fallback_event_id` of such a duplicate when it has none, and
+-- their best measured `latency_ms`, first the live hooks' own, as in the view (deploy
+-- `v_antigravity_events_dedup` for full token/model deterministic tie-breaking).
 WITH llm_latency_event_id_deduped_cte AS (
   SELECT
     event_id,
@@ -142,8 +144,20 @@ WITH llm_latency_event_id_deduped_cte AS (
         COALESCE(span_id, '') ASC,
         COALESCE(TO_JSON_STRING(attributes), '') ASC
     ) AS row_seq,
-    SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS elapsed_ms,
-    SAFE_CAST(JSON_VALUE(latency_ms, '$.time_to_first_token_ms') AS INT64) AS ttft_ms
+    IF(
+      NULLIF(event_id, '') IS NOT NULL,
+      FIRST_VALUE(latency_ms) OVER (
+        PARTITION BY event_id, timestamp
+        ORDER BY
+          IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 0, 1) ASC,
+          IF(COALESCE(JSON_VALUE(attributes, '$.writer.mode'), '') = 'hook+transcript', 0, 1) ASC,
+          IF(NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') IS NOT NULL, 0, 1) ASC,
+          IF(latency_ms IS NOT NULL, 0, 1) ASC,
+          COALESCE(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64), -1) DESC,
+          COALESCE(TO_JSON_STRING(latency_ms), '') DESC
+      ),
+      latency_ms
+    ) AS measured_latency_ms
   FROM `{PROJECT}.{DATASET}.{TABLE}`
   WHERE event_type IN ('LLM_RESPONSE', 'LLM_ERROR')
     AND timestamp BETWEEN @start AND @end
@@ -160,8 +174,9 @@ WITH llm_latency_event_id_deduped_cte AS (
 llm_latency_rows_cte AS (
   SELECT
     e.*,
-    e.event_type = 'LLM_RESPONSE'
-    AND (
+    SAFE_CAST(JSON_VALUE(e.measured_latency_ms, '$.total_ms') AS INT64) AS elapsed_ms,
+    SAFE_CAST(JSON_VALUE(e.measured_latency_ms, '$.time_to_first_token_ms') AS INT64) AS ttft_ms,
+    (
       COALESCE(e.transcript_pending, '') = 'true'
       OR (COALESCE(e.event_source, '') = 'hook' AND e.step_type IS NULL)
     ) AS is_hook_row,
@@ -245,6 +260,7 @@ llm_latency_edges_cte AS (
     AND t.is_transcript_row
     AND NOT h.has_link
     AND t.fallback_event_id IS NULL
+    AND (h.event_type = 'LLM_RESPONSE' OR t.event_type = 'LLM_ERROR')
     AND NULLIF(h.session_id, '') IS NOT NULL
     AND NULLIF(h.invocation_id, '') IS NOT NULL
     AND h.session_id = t.session_id
@@ -587,8 +603,10 @@ GROUP BY agy_project, tool_name
 ORDER BY failures DESC, calls DESC;
 
 -- 5. Per-turn (invocation) overview with trace_id, counts, tokens, and errors.
+-- `error_rows` leaves out a failed call's hook row that its transcript row links.
 WITH turn_event_id_deduped_cte AS (
   SELECT
+    event_id,
     agent,
     session_id,
     invocation_id,
@@ -617,7 +635,15 @@ turn_events_cte AS (
     content,
     attributes,
     latency_ms,
-    status AS event_status
+    status AS event_status,
+    COALESCE(
+      event_id IN (
+        SELECT JSON_VALUE(attributes, '$.fallback_event_id')
+        FROM turn_event_id_deduped_cte
+        WHERE JSON_VALUE(attributes, '$.fallback_event_id') IS NOT NULL
+      ),
+      FALSE
+    ) AS is_linked_hook_row
   FROM turn_event_id_deduped_cte
   QUALIFY event_type != 'TOOL_COMPLETED'
     OR JSON_VALUE(attributes, '$.step_index') IS NULL
@@ -643,7 +669,7 @@ SELECT
   MAX(IF(event_type IN ('INVOCATION_COMPLETED', 'INVOCATION_ERROR'),
     COALESCE(JSON_VALUE(attributes, '$.termination_reason'), JSON_VALUE(attributes, '$.finish_reason')),
     NULL)) AS termination_reason,
-  COUNTIF(event_status = 'ERROR') AS error_rows
+  COUNTIF(event_status = 'ERROR' AND NOT is_linked_hook_row) AS error_rows
 FROM turn_events_cte
 GROUP BY agy_project, session_id, invocation_id
 ORDER BY started_at DESC;
@@ -726,8 +752,10 @@ LEFT JOIN parent_spans_cte AS parent_row
 ORDER BY child_row.event_ts;
 
 -- 7. Daily plugin health: volume, truncation rate, privacy mode, and errors by project.
+-- `error_rows` leaves out a failed call's hook row that its transcript row links.
 WITH daily_event_id_deduped_cte AS (
   SELECT
+    event_id,
     timestamp,
     agent,
     session_id,
@@ -749,7 +777,15 @@ daily_health_cte AS (
     JSON_VALUE(attributes, '$.privacy_mode') AS privacy_mode,
     session_id,
     is_truncated,
-    status AS event_status
+    status AS event_status,
+    COALESCE(
+      event_id IN (
+        SELECT JSON_VALUE(attributes, '$.fallback_event_id')
+        FROM daily_event_id_deduped_cte
+        WHERE JSON_VALUE(attributes, '$.fallback_event_id') IS NOT NULL
+      ),
+      FALSE
+    ) AS is_linked_hook_row
   FROM daily_event_id_deduped_cte
   QUALIFY event_type != 'TOOL_COMPLETED'
     OR JSON_VALUE(attributes, '$.step_index') IS NULL
@@ -768,7 +804,7 @@ SELECT
   COUNT(DISTINCT session_id) AS sessions,
   COUNT(*) AS rows_written,
   COUNTIF(is_truncated) AS truncated_rows,
-  COUNTIF(event_status = 'ERROR') AS error_rows
+  COUNTIF(event_status = 'ERROR' AND NOT is_linked_hook_row) AS error_rows
 FROM daily_health_cte
 GROUP BY event_day, agy_project, plugin_version, privacy_mode
 ORDER BY event_day DESC, rows_written DESC;
