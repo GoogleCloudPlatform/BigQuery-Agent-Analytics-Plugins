@@ -1605,8 +1605,9 @@ class _SourceReader:
                 if live_group is not None or info.dry_run is False:
                     warnings.append(
                         f"Rows for session {_disp(session)} were rebuilt from its transcript; "
-                        "their trace, span, and invocation ids can differ from the rows the "
-                        "plugin sends to BigQuery, and model calls have no latency_ms."
+                        "their trace, span, and invocation ids, and their latency_ms (from "
+                        "the transcript, not hook timing), can differ from the rows the "
+                        "plugin sends to BigQuery."
                     )
                 paths = [str(info.transcript), str(info.state_file)]
                 return _Selection(
