@@ -19,6 +19,7 @@ Looker Studio blueprint, and configuration examples.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import functools
 import json
 import os
 from pathlib import Path
@@ -473,6 +474,7 @@ def _rewrite_qualify_in_cte(cte_body: str) -> str:
   )
 
 
+@functools.lru_cache(maxsize=128)
 def _transpile_bq_query_to_sqlite(cleaned_query: str) -> str:
   """Mechanically translates a comment-stripped BigQuery SELECT/WITH query to SQLite."""
   query = cleaned_query.strip().rstrip(";").strip()
@@ -537,6 +539,7 @@ def _transpile_bq_query_to_sqlite(cleaned_query: str) -> str:
   return query
 
 
+@functools.lru_cache(maxsize=128)
 def _transpile_bq_view_to_sqlite(view_sql: str) -> str:
   """Mechanically translates a checked-in BigQuery view SQL file to SQLite."""
   cleaned = _strip_sql_comments_preserving_strings(view_sql)
@@ -765,6 +768,39 @@ def _eval_views_in_sqlite(
     }
   finally:
     conn.close()
+
+
+def _eval_sample_query3_rows(rows: list[dict[str, object]]) -> list[tuple[object, object]]:
+  """Runs the shipped Sample Query 3 on raw rows and returns its per-row output.
+
+  The query keeps every CTE as shipped. Only its time filter is dropped, and
+  the final percentile rollup is swapped for the `(model_name, elapsed_ms)`
+  rows of `llm_latency_cte`, sorted by elapsed_ms (NULL first), then model.
+  """
+  sample_sql = (_PLUGIN_ROOT / "sql" / "sample_queries.sql").read_text(encoding="utf-8")
+  q3_start = sample_sql.index("-- 3. Model response latency percentiles")
+  q4_start = sample_sql.index("-- 4. Tool usage")
+  q3_sql = _strip_sql_comments_preserving_strings(sample_sql[q3_start:q4_start])
+  q3_sql, n_filters = re.subn(r"AND\s+timestamp\s+BETWEEN\s+@start\s+AND\s+@end", "", q3_sql)
+  if n_filters != 1:
+    raise AssertionError(f"Expected one Query 3 time filter, found {n_filters}")
+  final_sel_idx = q3_sql.rindex("\nSELECT\n")
+  q3_sql = (
+      q3_sql[:final_sel_idx]
+      + "\nSELECT model_name, elapsed_ms FROM llm_latency_cte"
+      + " ORDER BY elapsed_ms ASC, model_name ASC"
+  )
+  conn = _open_sqlite_with_agent_events(rows)
+  try:
+    out = conn.execute(_transpile_bq_query_to_sqlite(q3_sql)).fetchall()
+  finally:
+    conn.close()
+  return [(r[0], r[1]) for r in out]
+
+
+def _eval_sample_query3(rows: list[dict[str, object]]) -> list[object]:
+  """Returns the elapsed_ms of each Sample Query 3 latency row (NULL first)."""
+  return [elapsed for _model, elapsed in _eval_sample_query3_rows(rows)]
 
 
 def _find_over_windows(sql_code: str) -> list[str]:

@@ -80,18 +80,67 @@ GROUP BY agy_project, model
 ORDER BY sum_total_tokens DESC;
 
 -- 3. Model response latency percentiles (p50 / p95) by Antigravity project and model.
+-- `latency_ms.total_ms` is the time from a call's `PreInvocation` hook to its
+-- `PostInvocation` hook. Only the row of a reply's transcript step has it, so the
+-- percentiles, which skip rows without a time, weigh each timed call once. `requests`
+-- counts rows: a reply whose transcript step came after its hook has a hook row and a
+-- transcript row (use `v_antigravity_events_dedup` to collapse them). Only replies
+-- that ask for no tools, typically a turn's last, can have a time, while `requests`
+-- counts all `LLM_RESPONSE` rows. A time is left out when copies of its row name
+-- different models, or the timed one names none while another does. A row without
+-- a model takes one only from a copy with its `event_id`, while
+-- `v_antigravity_events_dedup` also gives a step the model of its hook row.
 WITH llm_latency_cte AS (
   SELECT
     agent AS project_name,
-    JSON_VALUE(attributes, '$.model') AS model_name,
-    SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS elapsed_ms,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL
+      AND NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') IS NULL,
+      COALESCE(
+        FIRST_VALUE(
+          NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)')
+        ) OVER (
+          PARTITION BY event_id
+          ORDER BY
+            IF(
+              NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') IS NOT NULL,
+              0,
+              1
+            ) ASC,
+            timestamp ASC
+        ),
+        JSON_VALUE(attributes, '$.model')
+      ),
+      JSON_VALUE(attributes, '$.model')
+    ) AS model_name,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL
+      AND MIN(
+        COALESCE(
+          NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)'),
+          IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, '', NULL)
+        )
+      ) OVER (PARTITION BY event_id) != MAX(
+        COALESCE(
+          NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)'),
+          IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, '', NULL)
+        )
+      ) OVER (PARTITION BY event_id),
+      NULL,
+      SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64)
+    ) AS elapsed_ms,
     SAFE_CAST(JSON_VALUE(latency_ms, '$.time_to_first_token_ms') AS INT64) AS ttft_ms
   FROM `{PROJECT}.{DATASET}.{TABLE}`
   WHERE event_type = 'LLM_RESPONSE'
     AND timestamp BETWEEN @start AND @end
     AND JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
-  QUALIFY event_id IS NULL
-    OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1
+  QUALIFY NULLIF(event_id, '') IS NULL
+    OR ROW_NUMBER() OVER (
+      PARTITION BY event_id
+      ORDER BY
+        timestamp ASC,
+        IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 0, 1) ASC
+    ) = 1
 )
 SELECT
   project_name AS agy_project,

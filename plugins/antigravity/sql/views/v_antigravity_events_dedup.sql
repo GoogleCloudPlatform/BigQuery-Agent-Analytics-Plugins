@@ -27,7 +27,12 @@
 --      and prompt tokens, then explicit uncached field presence, populated
 --      model, latency, non-empty attributed user_id, attributes length,
 --      content, deterministic non-null/ascending `user_id`, and `total_ms` /
---      serialized `latency_ms`).
+--      serialized `latency_ms`). A kept `LLM_RESPONSE` row without a
+--      `latency_ms.total_ms` takes the `latency_ms` of a copy with the same
+--      `event_id` and `timestamp` that has one: a re-import of a transcript has
+--      no times of model calls. If the copies name different models, or a
+--      timed copy names none while another names one, the row has no
+--      `latency_ms`: the time can be of another model than the one shown.
 --   2. For `TOOL_COMPLETED` rows with a non-null `attributes.step_index`,
 --      collapse provisional `transcript_pending = true` rows against the
 --      authoritative transcript row per `(session_id, event_type, step_index)`
@@ -372,7 +377,34 @@ event_id_carried_cte AS (
           COALESCE(TO_JSON_STRING(attributes), '') DESC
       ),
       NULL
-    ) AS _carried_confirmed_invocation_id
+    ) AS _carried_confirmed_invocation_id,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL
+      AND event_type = 'LLM_RESPONSE'
+      AND SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NULL,
+      FIRST_VALUE(latency_ms) OVER (
+        PARTITION BY event_id, timestamp
+        ORDER BY
+          IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 0, 1) ASC,
+          IF(latency_ms IS NOT NULL, 0, 1) ASC,
+          COALESCE(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64), -1) DESC,
+          COALESCE(TO_JSON_STRING(latency_ms), '') DESC
+      ),
+      latency_ms
+    ) AS _carried_latency_ms,
+    NULLIF(event_id, '') IS NOT NULL
+    AND event_type = 'LLM_RESPONSE'
+    AND MIN(
+      COALESCE(
+        NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)'),
+        IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, '', NULL)
+      )
+    ) OVER (PARTITION BY event_id) != MAX(
+      COALESCE(
+        NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)'),
+        IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, '', NULL)
+      )
+    ) OVER (PARTITION BY event_id) AS _latency_models_differ
   FROM normalized_usage_cte
 ),
 event_id_deduped_cte AS (
@@ -401,7 +433,7 @@ event_id_deduped_cte AS (
     content,
     content_parts,
     attributes,
-    latency_ms,
+    IF(_latency_models_differ, NULL, _carried_latency_ms) AS latency_ms,
     status,
     error_message,
     is_truncated,
