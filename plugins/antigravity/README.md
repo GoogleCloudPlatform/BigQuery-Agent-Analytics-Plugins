@@ -206,8 +206,13 @@ precedence (highest priority first):
    leaves `enabled` out ranks as enabled once it has a `gcp_project`: its own,
    an inherited one, or the one the workspace-local config sets when
    `allow_workspace_destination_override` (the rule's own valid value, else the
-   top-level or `"defaults"` one) lets it. Only the first workspace-local file
-   present counts, and one that is refused or cannot be read supplies no
+   top-level or `"defaults"` one) lets it. A rule that sets a blank
+   `"gcp_project": ""` clears the inherited project, for routing as well as for
+   this ranking, so only the workspace-local `gcp_project`, when the override
+   lets it, can then supply one. The workspace-local `enabled`, `dry_run`, and
+   `privacy_mode` tighten the rule that wins and take no part in the ranking
+   (see [Known Limitations](#known-limitations)). Only the first workspace-local
+   file present counts, and one that is refused or cannot be read supplies no
    project. A key whose `~user` cannot be expanded (an unknown account, or on
    Windows any account other than `USERNAME` or `USER`) matches nothing, and
    `bqaa_agy.py projects` lists it under `warnings`.
@@ -317,6 +322,64 @@ tighten-only**:
 - **Forbidden in workspace-local files**: `access_token_command`, `spool_dir`,
   `state_dir`, `user_id`, `record_hostname`, and `http_endpoint` are always
   ignored with a local warning.
+- **Unreadable workspace-local files fail closed**: A workspace-local file that
+  is present but refused or unreadable (for example a symlink, invalid JSON,
+  merge conflict markers, or a UTF-8 byte order mark) turns tracing off for that
+  workspace, and `bqaa_agy.py status` lists it under `warnings`.
+- **An unreadable user-global config is ignored**: While the user-global config
+  exists but is refused or cannot be read (not a regular file, larger than
+  1 MiB, unreadable, empty, not valid JSON, or not a JSON object), its path runs
+  through a symlink to nothing (for example into a dotfiles folder that is not
+  mounted), or its path's `~` cannot be expanded, none of its settings or
+  project rules apply, opt-outs included. Tracing is then off by default, but
+  with `BQAA_TRACE_ENABLED=true` and a destination in the environment the hooks
+  go on under the settings that can be read. `bqaa_agy.py status` lists the file
+  under `warnings`, and `import` refuses until it can be read. Set
+  `BQAA_TRACE_ENABLED=false` to stop tracing meanwhile.
+
+### Known Limitations
+
+The first two are in how the hooks follow a conversation and are tracked in the
+[held-turn follow-up issue](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/issues/251).
+The third is the open part of item 3 in the
+[earlier follow-up issue](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/issues/243).
+
+- **Turns that ran while tracing was off can be uploaded later**: The hooks skip
+  the events of a workspace that is opted out, under the kill switch, or whose
+  workspace-local file cannot be read, but they do not remember which turns they
+  skipped. If the same conversation goes on once tracing is back on, they read
+  its transcript from where they stopped and also upload the prompts and replies
+  of the skipped turns. To keep those local, start a new conversation when you
+  turn tracing back on.
+- **A short-lived read failure can keep a conversation in dry-run**: When the
+  file of the workspace a conversation began in cannot be read, and an event
+  meanwhile comes from a child directory or names no workspace, the conversation
+  keeps the `dry_run` and `metadata_only` that file fails closed to. Its later
+  events then stay in the local dry-run spool, without their text, even once the
+  file is fixed. A new conversation is not affected.
+- **A workspace-local `dry_run` does not count when project rules tie**: Of two
+  equally specific rules that are both enabled, one that sets `dry_run` and
+  records full text wins over one that sets only `metadata_only`, even when the
+  workspace-local `"dry_run": true` puts both in dry-run. Nothing is uploaded,
+  but the local dry-run spool then holds the text. To keep it out, set
+  `"privacy_mode": "metadata_only"` in both rules or in the workspace-local
+  config.
+- **`enable --local` hides another workspace-local file**: It always writes
+  `.agents/bqaa.json`, which is read before `_agents/bqaa.json` and
+  `.bqaa.json`. The settings of those files then no longer apply, an opt-out,
+  `dry_run`, or `metadata_only` included. To keep them, edit such a file by hand
+  instead, or repeat its limits with `--dry-run` and
+  `--privacy-mode metadata_only`.
+- **`--local` writes the whole file anew**: `enable --local` and `disable
+  --local` keep the settings of the file they edit but not its layout, its
+  permissions (the new file gets `0644` less the umask), its access control
+  list, or digits that a float cannot hold. Edit by hand a file that only you
+  may read.
+- **Labels are not checked for credentials**: `agy_project` and `tags` go into
+  every row, also under `metadata_only`. The punctuation in a label is replaced
+  before redaction, which may then not recognize a credential in it. Keep
+  secrets out of labels and tags, and out of the name of the workspace folder,
+  which is the label when none is set.
 
 ## Privacy, Secret Redaction, and `privacy_mode`
 
@@ -444,6 +507,61 @@ command exits `1`.
 In any path setting, a leading `./~` (`.\~` on Windows), as in `./~build`,
 is never expanded: it names `~build` in the current directory.
 
+`bqaa_agy.py enable` and `disable` without `--local` rewrite the global config
+file. A missing file starts a new config, and so does one that cannot be read
+(the [security boundary](#workspace-security-boundary-safe-by-default-tighten-only)
+section lists the reasons), so what it held is lost. To keep it, look at the
+`warnings` of `bqaa_agy.py status --json` first and fix the file they name. The
+new file replaces a symlink at that path; the file it pointed to stays as it was.
+A `"defaults"` (with `--global`) or `"projects"` value that is not a JSON object
+is replaced too: the hooks ignore it.
+
+`enable --local` writes `.agents/bqaa.json`, and `disable --local` the
+workspace-local config the resolver reads: the first of `.agents/bqaa.json`,
+`_agents/bqaa.json`, and `.bqaa.json` that exists, else a new
+`.agents/bqaa.json` (see [Known Limitations](#known-limitations)). They refuse a
+file that is a symlink, cannot be read, or is not a JSON object, and text that
+UTF-8 cannot encode (a lone surrogate such as `"\ud800"`), before they write
+anything. With `--json`, the `entry` that `enable --local` prints holds all
+settings of the file, with secrets redacted.
+
+Config files larger than 1 MiB are not read. A change that takes a file over that
+size is saved all the same, and a note says so. Files are saved indented, and the
+global one with non-ASCII text as `\u` escapes, so a compact file can grow past
+the limit with any change. A workspace-local config that large turns tracing off
+for its workspace. A global one is ignored as a whole, opt-outs, `dry_run`, and
+`privacy_mode` included: tracing is then off, except where
+`BQAA_TRACE_ENABLED=true` turns it on. Remove entries you no longer need to make
+the file smaller, or set `BQAA_TRACE_ENABLED=false` to keep tracing off.
+
+When `disable` cannot save the global config, or cannot read or save a
+workspace-local one, it exits `1` and says how to stop tracing meanwhile: set
+`BQAA_TRACE_ENABLED=false`, or, for one workspace, use the other file
+(`disable --local` when the global config fails, `disable` without `--local`
+when the workspace-local one does). A command that an error suggests is on a
+line of its own, shown whole with its exact spacing however long. It has a
+`--config` whenever `--config` was given, so that it changes the same config. A
+path may be private, so the placeholders `<workspace>` and `<config>` stand for
+the files; only a message that names the workspace anyway (a missing destination
+in `import`, and the notes of `enable --local`) has its path in the command.
+When that path holds a secret, a character that is not shown or that a copy may
+lose (a control, zero-width, bidi, or joining character, as in some emoji), or
+on Windows a `%`, `$`, backquote, or curly quote, the message says what to do
+instead of giving a command. The path is quoted for the shell: with POSIX
+quoting, or on Windows with double quotes if it holds whitespace or a `cmd.exe`
+special character such as `&` or `^`.
+
+Messages are redacted both with and without control characters and characters
+that show as nothing, so none can split a secret or hide where it starts, and
+are shown without them. What `enable` and `disable` print, notices included, the
+warnings `projects` prints, and the config warnings can name the workspace or a
+config key, so they are redacted as errors are; JSON fields that hold a path,
+such as `workspace` and `config_file`, keep it as given. When `import` or `init-views` stops on a failed check, the
+error is followed by the config warnings (in `warnings` with `--json`), which
+often say why, for example a workspace-local `gcp_project` that was ignored.
+They name an ignored key only when it is a setting of this plugin, and a config
+file only when it is called `bqaa.json`; `status` names every ignored key.
+
 Notes on `bqaa_agy.py init`:
 
 - `init` saves the config before it runs the live doctor and the smoke event,
@@ -532,6 +650,25 @@ one budget shared by every lock wait and drain, across all destinations with
   50 ms, and an insert already in flight can finish shortly after the deadline.
   Where `fcntl.flock` is unavailable (for example, on Windows) there is no lock
   to wait for, so `--wait` never blocks on one.
+
+`bqaa_agy.py import` writes rows only for a workspace whose tracing is on, as
+the hooks do. For a workspace that was never enabled or opted out, one whose
+workspace-local config is refused or cannot be read, or under the
+`BQAA_TRACE_ENABLED` kill switch, it exits `1`, names the reason, and enqueues
+nothing, before it reads any transcript or checks the destination. The message
+says how to turn tracing on without dropping a limit: when only the
+workspace-local config opts out, it says to remove that opt-out by hand, and when
+the rule of a parent folder applies, to repeat the limits of that rule in the new
+one, as a project rule replaces the one of a parent folder. It is
+stricter than the hooks while the user-global config cannot be read: that file
+may opt the workspace out, so `import` refuses every workspace, even with
+`BQAA_TRACE_ENABLED=true`. `--dry-run` still previews the rows, writing nothing,
+with a note that they would not be enqueued. When the config turns on `dry_run`
+(for example `BQAA_DRY_RUN=true` or a workspace-local `"dry_run": true`), the
+rows go to the local dry-run spool and are never uploaded: the output reports
+`dry_run: true` and says so, `--flush` is skipped with a note, and no BigQuery
+destination is needed. Like `status`, `import` and `init-views` also print the
+warnings found while loading the config (`warnings` in `--json` output).
 
 `bqaa_agy.py status` also reports `outbox` counts (`pending_files` and
 `quarantined_files`). Outbox files whose stored `spool_dir` permanently fails
@@ -686,8 +823,10 @@ wakeup/Windows spawn, and CI schema validation live in
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| Zero rows in BigQuery | Plugin is off by default (`enabled: false`), or `BQAA_TRACE_ENABLED=false` | Run `bqaa_agy.py status --json` to inspect `enabled` and `source_chain`; enable in global config with `bqaa_agy.py enable --workspace <dir> --gcp-project ... --dataset ...` (or `BQAA_TRACE_ENABLED=true`). Workspace `.agents/bqaa.json` is tighten-only and cannot turn tracing ON alone. |
+| Zero rows in BigQuery | Plugin is off by default (`enabled: false`), `BQAA_TRACE_ENABLED=false`, or a config file that cannot be read | Run `bqaa_agy.py status --json` to inspect `enabled`, `source_chain`, and `warnings`, and fix a config file the warnings name; enable in global config with `bqaa_agy.py enable --workspace <dir> --gcp-project ... --dataset ...` (or `BQAA_TRACE_ENABLED=true`). Workspace `.agents/bqaa.json` is tighten-only and cannot turn tracing ON alone. |
 | `credentials_detected` fails in `doctor`, or auth errors in `status` | No usable credential source, an expired token, or an `access_token_command` whose executable cannot be found | Run `gcloud auth application-default login`, set `BQAA_ACCESS_TOKEN`, or fix `access_token_command` (an explicit command replaces the built-in chain, so remove it to fall back to ADC/`gcloud`). |
 | Rows moved to `dead-letter/` on `403` | Caller lacks `bigquery.tables.updateData` (permanent permission error) | Grant dataset/table write IAM, then run `bqaa_agy.py backfill`. Rate-limit `403`s (`rateLimitExceeded`/`quotaExceeded`) retry automatically without dead-lettering. |
 | `404` dataset not found | BigQuery dataset does not exist yet | Create the dataset (`bq mk --dataset ...`) and run `bqaa_agy.py backfill`. Missing `agent_events` tables inside an existing dataset are auto-created by default. |
+| `import` exits `1` with `import refused` | Tracing is off for the workspace: never enabled, opted out (in the global config or with a workspace-local `"enabled": false`), a workspace-local config that cannot be read, a global config that cannot be read (even with `BQAA_TRACE_ENABLED=true`), or `BQAA_TRACE_ENABLED=false` | Run `bqaa_agy.py status --json` to inspect `enabled`, `source_chain`, and `warnings`; enable the workspace or fix the file named in the warnings (or set `HOME` when the global config path's `~` cannot be expanded), or pass `--dry-run` to preview the rows. |
+| `enable` or `disable` notes that the file `is now over the 1048576-byte limit` | The change was saved, but a config file larger than 1 MiB is not read: the global one is ignored as a whole, and a workspace-local one turns tracing off for its workspace | Remove project rules, tags, or other entries you no longer need from the file. While the global one is that large, use `BQAA_TRACE_ENABLED=false` to keep tracing off where the environment turns it on. |
 | Need immediate disable / rollback | Emergency pause or uninstall | Export `BQAA_TRACE_ENABLED=false`, run `bqaa_agy.py disable --global`, or run `agy plugin disable bigquery-agent-analytics-antigravity`. |

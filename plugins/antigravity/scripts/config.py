@@ -121,6 +121,19 @@ class ResolvedConfig:
   config_path: str = ""
   warnings: list[str] = field(default_factory=list)
   spool_dir_source: str = "default"
+  # True only when a workspace-local config exists but cannot be read safely, so
+  # this resolution failed closed. The values it forced are not a saved policy.
+  refused: bool = False
+  # True when the user-global config exists but cannot be read, or its home
+  # relative path cannot be resolved, so none of its settings or project rules
+  # applied. `bqaa_agy.py import` then refuses, as the file may opt a workspace
+  # out. It changes no other field: were tracing turned off here, a later event in
+  # another workspace would send the steps left with that workspace's limits, not
+  # with the dry_run or metadata_only of the one they ran in.
+  global_refused: bool = False
+  # True when tracing is off only because the workspace-local config opts out, so
+  # that removing its `enabled` is enough to turn it on again.
+  workspace_opt_out: bool = False
 
 
 def _get_env_map(env: Mapping[str, str] | None) -> Mapping[str, str]:
@@ -936,6 +949,20 @@ def _open_nofollow_within(
     return None, f"{unreadable_prefix} {path.name}: {exc.strerror or exc}"
 
 
+def _crosses_broken_link(path: Path) -> bool:
+  """Whether `path` is missing because it, or a folder above it, links to nothing.
+
+  A link whose target is gone, such as one into a dotfiles folder that is not
+  mounted, stands for a file that cannot be read now, not for no file.
+  """
+  for cur in (path, *path.parents):
+    if os.path.exists(cur):
+      return False
+    if os.path.lexists(cur):
+      return True
+  return False
+
+
 def _read_json_dict(
     path: Path,
     *,
@@ -943,7 +970,12 @@ def _read_json_dict(
     workspace_root: Path | None = None,
     disable_on_error: bool = False,
 ) -> tuple[dict[str, Any] | None, str | None]:
-  """Reads a JSON object from disk, optionally refusing symlinks."""
+  """Reads a JSON object from disk, optionally refusing symlinks.
+
+  Returns (None, None) when the file does not exist. When symlinks are
+  allowed, a path that is missing because it, or a folder above it, is a
+  link to nothing is unreadable instead (see _crosses_broken_link).
+  """
   action_prefix = (
       "Disabling telemetry due to" if disable_on_error else "Ignoring"
   )
@@ -976,6 +1008,11 @@ def _read_json_dict(
     try:
       fd = os.open(path, flags)
     except FileNotFoundError:
+      if _crosses_broken_link(path):
+        # The hooks log this warning, and a file name set by the user may be
+        # private, so only the standard one is named.
+        name = path.name if path.name == "bqaa.json" else "(custom path)"
+        return None, f"{unreadable_prefix} {name}: broken symlink"
       return None, None
     except OSError as exc:
       if isinstance(exc, PermissionError) or exc.errno in (
@@ -1548,6 +1585,7 @@ def _apply_workspace_layer(
   if "enabled" in layer:
     b = _parse_bool(layer["enabled"])
     if b is False:
+      cfg.workspace_opt_out = cfg.enabled
       cfg.enabled = False
       enabled_opted_out = True
     elif b is True and not cfg.enabled:
@@ -1701,6 +1739,7 @@ def resolve_config(
     global_cfg = dict(global_config)
   elif has_unexpanded_tilde(gpath):
     global_cfg = {}
+    cfg.global_refused = True
     cfg.warnings.append(
         f"Ignored unresolved home-relative global config path: {gpath}"
     )
@@ -1709,6 +1748,7 @@ def resolve_config(
     if global_warn:
       cfg.warnings.append(global_warn)
     if global_cfg is None:
+      cfg.global_refused = bool(global_warn)
       global_cfg = {}
 
   enabled_overridden_by_project = False
@@ -1936,6 +1976,7 @@ def resolve_config(
       cfg.enabled = False
       cfg.privacy_mode = "metadata_only"
       cfg.dry_run = True
+      cfg.refused = True
       cfg.warnings.append(
           "Disabled telemetry for workspace: unreadable or refused workspace"
           f" config {rel_candidate}"

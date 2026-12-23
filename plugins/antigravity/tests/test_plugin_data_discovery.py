@@ -363,6 +363,39 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         self.assertEqual(json.loads(proc.stdout)["rows_sent"], pending_b)
         self.assertEqual(self._status(extra_env={"PLUGIN_DATA": str(a)})["spool"]["pending_rows"], pending_a)
 
+    def test_ambiguity_error_lists_the_warnings_of_a_global_config_it_cannot_read(
+        self,
+    ) -> None:
+        """The ambiguity error lists the warnings of the config the command read.
+
+        A global config that cannot be read is a likely reason no spool is set,
+        so the error names it, in JSON and in text mode, as other failures do.
+        """
+        self._host_dir("app-a")
+        self._host_dir("app-b")
+        global_config = self._global_config()
+        global_config.parent.mkdir(parents=True, exist_ok=True)
+        global_config.write_text('{"defaults": {', encoding="utf-8")
+        transcript = self._transcript()
+
+        proc = self._cli("import", str(transcript), "--json")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        failure = json.loads(proc.stdout)
+        self.assertIs(failure["ok"], False)
+        self.assertIn("will not guess", failure["error"])
+        self.assertTrue(
+            any(global_config.name in w for w in failure.get("warnings", [])), failure
+        )
+
+        proc = self._cli("import", str(transcript))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("will not guess", proc.stderr)
+        warnings = [
+            line for line in proc.stderr.splitlines() if line.startswith("  warning: ")
+        ]
+        self.assertTrue(any(global_config.name in w for w in warnings), proc.stderr)
+
     def test_equal_activity_ties_break_deterministically_by_path(self) -> None:
         z = self._host_dir("z-app")
         a = self._host_dir("a-app")
