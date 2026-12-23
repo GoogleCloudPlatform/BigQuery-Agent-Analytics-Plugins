@@ -3970,8 +3970,14 @@ class TestConfigResolution(unittest.TestCase):
             self.assertIs(res.refused, False)
             self.assertEqual(res.enabled, not ws_opt_out)
             self.assertEqual((res.privacy_mode, res.dry_run), readable)
-            # Either resolver names the file it could not read.
-            self.assertTrue(any(cfg_path.name in w for w in res.warnings), res.warnings)
+            # Either resolver names the file it could not read. The standalone one
+            # keeps that out of `warnings`, which `inspect` and `tail` print.
+            named = any(cfg_path.name in w for w in res.warnings)
+            if isinstance(res, config.ResolvedConfig) or label == "unresolved_home":
+              self.assertTrue(named, res.warnings)
+            else:
+              self.assertFalse(named, res.warnings)
+              self.assertIn(cfg_path.name, res.global_warning)
     with self.subTest(global_config="garbled", kill_switch=True):
       kill = {**env, "BQAA_TRACE_ENABLED": "false"}
       for res in self._resolve_with_both(plain, garbled, env=kill):
@@ -4000,7 +4006,7 @@ class TestConfigResolution(unittest.TestCase):
     The link, to the file or to its folder, stands for a config file that is
     not there now, for example on a drive that is not mounted, and that file
     may hold an opt-out or limits. As for any global config that cannot be
-    read, only global_refused and a warning tell (see the test above). A file
+    read, only global_refused and the reason tell (see the test above). A file
     that is simply missing from a folder reached through a link that resolves
     is still no refusal.
     """
@@ -4038,7 +4044,10 @@ class TestConfigResolution(unittest.TestCase):
         for res in (*self._resolve_with_both(ws, cfg_path, env=run_env), defaulted):
           self.assertIs(res.global_refused, True)
           self.assertEqual((res.enabled, res.privacy_mode, res.dry_run), (True, "full", False))
-          self.assertIn("Unable to read config file bqaa.json: broken symlink", res.warnings)
+          reasons = (
+              res.warnings if isinstance(res, config.ResolvedConfig) else [res.global_warning]
+          )
+          self.assertIn("Unable to read config file bqaa.json: broken symlink", reasons)
     empty_target = self.root / "dotfiles-empty"
     empty_target.mkdir()
     missing_home = self.root / "home-missing-behind-link"

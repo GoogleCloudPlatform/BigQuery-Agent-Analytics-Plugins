@@ -2865,6 +2865,27 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertIn("warning: Ignoring invalid JSON in config file: (custom path)", err)
         self.assertNotIn(path.name, out + err)
 
+    def test_inspect_and_tail_without_config_py_do_not_name_an_unreadable_global_config(
+        self,
+    ) -> None:
+        """They print no warning about the file, whose name may be private."""
+        path = self.config_path.parent / "private-name.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        where = ["--workspace", str(self.workspace), "--config", str(path)]
+        env = {"PLUGIN_DATA": str(self.root / "inspect-data")}
+        for content in ('{"defaults": {},}', '{"defaults": invalid}', "[]", ""):
+            path.write_text(content, encoding="utf-8")
+            for command in (["inspect"], ["tail", "--once"]):
+                for flags in ([], ["--json"]):
+                    with self.subTest(config=content, command=command, flags=flags):
+                        with self._resolver(True):
+                            rc, out, err = self._main_in_process(
+                                [*command, *where, *flags], extra_env=env
+                            )
+                        self.assertEqual(rc, 0, out + err)
+                        self.assertNotIn(path.name, out + err)
+                        self.assertNotIn("config file", out + err)
+
     def test_disable_local_stops_the_next_hook_whatever_the_file_holds(self) -> None:
         """`disable --local` takes effect for every local config that the hooks read.
 
@@ -6622,38 +6643,23 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual(payload_ok["active_workspace_local_config"], str(ok_path))
         self.assertEqual(payload_ok["warnings"], [])
 
-    def test_projects_names_a_global_config_that_cannot_be_read(self) -> None:
-        """projects says that it lists nothing as the global config cannot be read.
-
-        It still exits 0, as status does, with the same warning, and with none for
-        a file that reads (one holding NaN does) or is missing.
-        """
-        self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        cases: tuple[tuple[str, str | None, str], ...] = (
-            ("malformed", '{"projects": {', "Ignoring invalid JSON in config file: "),
-            ("non_object", "[]", "Ignoring non-object JSON in config file: "),
-            ("not_a_number", '{"projects": {}, "x": NaN}', ""),
-            ("oversized", "{}" + " " * 1_048_576, "Ignoring oversized config file: "),
-            ("readable", '{"projects": {}}', ""),
-            ("missing", None, ""),
-        )
-        for label, content, reason in cases:
-            cfg_path = self.config_path.parent / f"{label}.json"
-            if content is not None:
-                cfg_path.write_text(content, encoding="utf-8")
+    def test_projects_gives_no_warning_about_an_unreadable_global_config(self) -> None:
+        """projects lists nothing from such a file and names it only as the config used."""
+        cfg_path = self.config_path.parent / "private-name.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        argv = ["projects", "--workspace", str(self.workspace), "--config", str(cfg_path)]
+        for content in ('{"projects": {', "[]", "", "{}" + " " * 1_048_576):
+            cfg_path.write_text(content, encoding="utf-8")
             for fallback in (False, True):
-                with self.subTest(case=label, fallback=fallback), self._resolver(fallback):
-                    argv = ["projects", "--workspace", str(self.workspace)]
-                    argv += ["--config", str(cfg_path)]
+                with self.subTest(config=content[:14], fallback=fallback), self._resolver(fallback):
                     rc, out, err = self._main_in_process([*argv, "--json"])
-                    self.assertEqual(rc, 0, out + err)
+                    self.assertEqual((rc, err), (0, ""), out)
                     payload = json.loads(out)
-                    want = [reason + cfg_path.name] if reason else []
-                    self.assertEqual(payload["warnings"], want)
-                    self.assertEqual(payload["projects"], [])
+                    self.assertEqual((payload["projects"], payload["warnings"]), ([], []))
                     rc, out, err = self._main_in_process(argv)
-                    self.assertEqual(rc, 0, out + err)
-                    self.assertEqual(out.count("warning     : "), len(want))
+                    self.assertEqual((rc, err), (0, ""), out)
+                    self.assertNotIn("warning", out)
+                    self.assertEqual(out.count(cfg_path.name), 1)
 
     def test_a_config_with_a_number_json_cannot_represent_still_applies(self) -> None:
         """A config holding NaN, an infinity, or 1e999 is still read, opt-out included.

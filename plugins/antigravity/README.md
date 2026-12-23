@@ -333,8 +333,8 @@ tighten-only**:
   mounted), or its path's `~` cannot be expanded, none of its settings or
   project rules apply, opt-outs included. Tracing is then off by default, but
   with `BQAA_TRACE_ENABLED=true` and a destination in the environment the hooks
-  go on under the settings that can be read. `bqaa_agy.py status` and `projects`
-  list the file under `warnings`, and `import` refuses until it can be read. Set
+  go on under the settings that can be read. `bqaa_agy.py status` lists the file
+  under `warnings`, and `import` refuses until it can be read. Set
   `BQAA_TRACE_ENABLED=false` to stop tracing meanwhile.
 
 ### Known Limitations

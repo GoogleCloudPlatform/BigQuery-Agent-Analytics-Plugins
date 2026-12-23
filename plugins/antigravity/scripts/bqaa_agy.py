@@ -1099,7 +1099,8 @@ class _FallbackResolvedConfig:
     # cannot be expanded, so none of it applied. It changes no other field;
     # `import` refuses, as the file may opt a workspace out.
     global_refused: bool = False
-    # The one of `warnings` that says so, which `status` leaves out.
+    # Why, for `import` and `init-views` only. It names the file, so it is not in
+    # `warnings`, which other commands print.
     global_warning: str | None = None
     # True when tracing is off only because the workspace-local config opts out.
     workspace_opt_out: bool = False
@@ -1426,7 +1427,6 @@ def _resolve_config(
     else:
         read_data, read_warning = _read_global_config_file(config_path)
         if read_warning:
-            cfg.warnings.append(read_warning)
             cfg.global_warning = read_warning
             cfg.global_refused = True
         global_data = read_data if read_data is not None else {}
@@ -2534,11 +2534,6 @@ def _cmd_projects(args: argparse.Namespace) -> int:
 
     rows: list[dict[str, Any]] = []
     warnings: list[str] = []
-    # Nothing is listed from a global config that cannot be read, so say why, as
-    # status does.
-    _, global_warning = _read_global_config_file(cfg_path)
-    if global_warning:
-        warnings.append(global_warning)
     for path_key in sorted(projects_map.keys()):
         rule = projects_map[path_key]
         if not isinstance(rule, dict):
@@ -4145,15 +4140,16 @@ def _config_warnings(cfg: Any, *, config_name: str | None = None) -> list[str]:
     lists the config warnings, in text or in JSON, takes them from here (see
     _redact_message_lines).
 
-    `status` shows the names as they are, so a mistyped key can be found, and
-    without config.py says nothing of a global config that cannot be read. Other
+    `status` shows the names as they are, so a mistyped key can be found. Other
     commands list the warnings only to say what went wrong. They pass the name of
     the global config file, and then only a key that is a setting and a file with
     the standard name are named, as redaction does not know every secret.
     """
-    left_out = getattr(cfg, "global_warning", None) if config_name is None else None
-    warnings = [str(w) for w in (getattr(cfg, "warnings", []) or []) if w != left_out]
+    warnings = [str(w) for w in (getattr(cfg, "warnings", []) or [])]
     if config_name is not None:
+        global_warning = getattr(cfg, "global_warning", None)
+        if global_warning:
+            warnings.insert(0, global_warning)
         file_name = re.compile(rf"(config file:? ){re.escape(config_name)}")
         for i, warning in enumerate(warnings):
             key = _KEY_WARNING_RE.fullmatch(warning)
