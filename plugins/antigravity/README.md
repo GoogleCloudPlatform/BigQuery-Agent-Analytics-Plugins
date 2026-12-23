@@ -76,55 +76,69 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   way, and nothing else in it depends on the latency. An error in the timing
   code leaves latencies empty and is noted in `errors.log`.
 
-  Only step indexes tell whose a reply is. `initialNumSteps` is the index of the
-  first step that a call can write, so the steps from one call's index up to the
-  next call's are its part of the transcript. A reply has a time only if all of
-  this holds; otherwise `latency_ms` is empty:
-  - both hooks of the call give the same `initialNumSteps`, `invocationNum`,
-    `executionNum` and `executionId`, and no different model or prompt. The
-    index is higher than any that a hook gave before and than that of any step
-    read before;
-  - no other hook comes between the two, the report has no error, all tools
-    before the call have ended, and the time is not negative and at most 1 h;
-  - every step up to there was read, in order, and no line was left out;
-  - the call's part of the transcript, as far as it was read, begins with this
-    reply. After it come only tools whose own `PreToolUse` hooks gave their
-    `stepIdx`, after the call's report. System messages do not matter, nor does
-    a prompt behind the reply. If the next call has started, the part was read
-    to its end;
-  - the part of the call before it was read to its end, too, and has one reply
-    and then only tools that the hooks showed;
-  - the reply's step is read before the turn's `Stop` and before the next turn's
-    first call;
-  - nothing in the step contradicts the hooks: its index, text, thinking, model,
-    `call_index`, or a `created_at` outside the call. A text that is cut short
-    contradicts a reported one;
-  - after the first part that was not like this, each later reply of the
-    conversation also has a `created_at`;
-  - the row has room for it under `max_row_bytes`.
+  A written row is not corrected, so a time is only given when everything known
+  by then speaks for it. In practice these calls have one: **the last call of a
+  turn, whose reply asks for no tools**, in both privacy modes. For the first
+  call of a conversation, the plugin must also have seen its `SessionStart`. All
+  other calls have an empty `latency_ms`.
 
-  A call whose tools run before its report therefore has no time. Antigravity
-  documents that order (`PostInvocation` runs after tool calls finish), so
-  usually only calls without tools are timed, such as the last one of a turn.
+  A reply has a time only if all of this holds:
+  - **It is read in time**: by the call's own `PostInvocation`, or by the `Stop`
+    right after it. Any other hook in between ends the wait, and so does a `Stop`
+    with an error or a cancellation.
+  - **It asks for no tools.** A tool can run within the call, and its hooks and
+    its step can be missing or come later.
+  - **Step indexes prove whose it is.** `initialNumSteps` is the index of the
+    first step that a call can write, so the steps from one call's index up to
+    the next call's are its part of the transcript. Both hooks give the same
+    index, higher than any before it. The reply is the only thing in its part so
+    far, apart from system messages and a prompt behind it. Every step up to
+    there was read, in order, and no line was left out.
+  - **The call before it was ordinary**, too: it has one report and one reply,
+    which do not contradict each other, and then only tools that the hooks
+    showed. Each tool that the reply asked for has its step and has ended, and
+    none is dated before the report if its hooks came after it. The last of
+    these steps may come late, but not in pieces.
+  - **The call's start is known.** The hook before it left its state, or it was a
+    `SessionStart` that named the transcript and found no step in it yet.
+    Without that, a first call looks the same as one whose earlier state was
+    deleted.
+  - **The two hooks agree** on `invocationNum`, `executionNum`, `executionId` and
+    model, and give no different prompt. A model that only one of them gives is a
+    difference. No tool hook comes between them, the report has no error, and the
+    time is not negative and at most 1 h.
+  - **The step and its finished row agree with the hooks**: the step's index,
+    text, thinking and `created_at`, and the row's model and `call_index`. After
+    the first part of a conversation that was not ordinary, each later reply also
+    needs a `created_at`.
+  - **The row has room** for it under `max_row_bytes`.
+
+  Under `metadata_only`, nothing about a reported text is saved, and an equal
+  byte count proves nothing. So a reply that only the `Stop` reads has no time
+  there if the report had a text.
 
   These have no time either, for example: calls whose hooks give no
   `initialNumSteps`; a failed call, its retry, and often the call after them; a
-  call after a tool that has no hooks; replies whose step comes after the turn's
-  `Stop`; and calls whose step never comes. After a lost or damaged state file,
-  a changed `privacy_mode`, or a replaced transcript, the first call is not
-  timed.
+  call after a tool that has no hooks; and calls whose step comes after the
+  turn's `Stop` or never. After a lost or damaged state file, a changed
+  `privacy_mode`, or a replaced transcript, the first call is not timed.
 
-  This is only as good as the hooks and steps that have arrived when a row is
-  written, and a written row is not corrected:
-  - a time includes a tool or a failed attempt whose hooks were lost, or never
-    sent, if nothing that was read by then shows it;
+  A time includes the delays of the two hooks. It can still be wrong if nothing
+  that was read by then shows the problem:
   - if the report of one attempt and the start of its retry are both lost and
     both name the same `initialNumSteps`, the retry gets the time since the
-    first start. The same goes for a start that comes again after the whole
-    state directory was deleted;
+    first start;
+  - if the state directory is deleted during a conversation's first call, and
+    both `SessionStart` and the call's start come again before any step is
+    written, the call gets the time since that later start;
+  - if a call is cut off and tried again without hooks, its first, incomplete
+    reply can get the time before the error or the second reply is written;
+  - a tool that runs within a call without hooks counts, if the reply does not
+    list it and its step is not written yet;
   - a reply of another call that stands exactly where the call's own reply
     belongs is taken for it, unless its text, model, `call_index` or
-    `created_at` says otherwise. `created_at` often has only whole seconds.
+    `created_at` says otherwise. `created_at` often has only whole seconds, and
+    not every report has a text.
 
   Rows from `import` have no model call latency.
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived

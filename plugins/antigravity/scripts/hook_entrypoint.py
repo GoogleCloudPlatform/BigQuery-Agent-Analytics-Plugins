@@ -4140,23 +4140,26 @@ def handle_hook(
         lambda t: t.identity(payload, transcript_mod.extract_user_request_text), {}
     )
 
-    def _reply_sig(output: str, thinking: str) -> str:
+    def _reply_hash(output: str, thinking: str) -> str:
+      # Also under metadata_only, where it must not leave this process.
       return _content_sigs(
-          output,
-          thinking,
-          privacy_mode=cfg.privacy_mode,
-          sanitize_mod=state_mod.sanitize_mod,
+          output, thinking, privacy_mode="full", sanitize_mod=state_mod.sanitize_mod
       )[0]
 
-    def _step_latencies(
-        steps: list[dict[str, Any]], *, renumbered: bool = False
-    ) -> dict[int, dict[str, int]]:
+    def _follow_steps(
+        steps: list[dict[str, Any]],
+        *,
+        reported: Mapping[str, str] | None = None,
+        renumbered: bool = False,
+    ) -> dict[int, dict[str, Any]]:
+      """Returns the timed calls by the index of their reply's step."""
       return _timed(
           lambda t: t.read_steps(
               llm_timing,
               steps,
-              _reply_sig,
+              _reply_hash,
               schema_mod.parse_iso_timestamp,
+              reported=reported,
               renumbered=renumbered
               or bool(st.get("turn_transcript_rotated"))
               or bool(st.get("_active_cursor_reset")),
@@ -4164,10 +4167,21 @@ def handle_hook(
           {},
       )
 
+    def _add_latencies(
+        new_rows: list[dict[str, Any]], timed_calls: Mapping[int, Mapping[str, Any]]
+    ) -> None:
+      """Fills `latency_ms` of finished rows whose own labels fit the timed call."""
+      for row in new_rows if timed_calls else ():
+        if row.get("event_type") == "LLM_RESPONSE":
+          latency = _timed(
+              lambda t: t.row_latency(timed_calls, json.loads(row["attributes"]))
+          )
+          if latency:
+            schema_mod.add_latency(row, latency, cfg.max_row_bytes)
+
     if disabled_by_owner:
       pass
     elif event_name == "SessionStart":
-      _timed(lambda t: t.turn_ended(llm_timing))
       prev_tx_inode = int(st.get("transcript_inode") or 0)
       prev_tx_path_hash = str(st.get("transcript_path_hash") or "")
       prev_tx_offset = int(st.get("transcript_offset") or 0)
@@ -4193,7 +4207,8 @@ def handle_hook(
           )
           or (prev_tx_offset > 0 and int(st.get("transcript_offset") or 0) < prev_tx_offset)
       )
-      _step_latencies(new_steps, renumbered=transcript_rotated)
+      _follow_steps(new_steps, renumbered=transcript_rotated)
+      _timed(lambda t: t.session_started(llm_timing, bool(transcript_path)))
       has_existing_ids = bool(
           st.get("trace_id")
           and st.get("invocation_id")
@@ -5215,7 +5230,7 @@ def handle_hook(
             st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
         )
         pre_planner_meta: list[dict[str, int | None]] = []
-        pre_latencies = _step_latencies(new_steps)
+        _follow_steps(new_steps)
         if new_steps:
           prev_emitted_before_pre = set(emitted_steps)
           pre_call_inferred: list[bool] = []
@@ -5242,7 +5257,6 @@ def handle_hook(
               pending_planner_tool_names=pending_planner_tool_names,
               planner_call_indices=pre_call_indices,
               planner_call_inferred=pre_call_inferred,
-              planner_latencies=pre_latencies,
               emitted_planner_meta=pre_planner_meta,
               hook_context=payload,
           )
@@ -5413,8 +5427,7 @@ def handle_hook(
             )
             or (pre_prev_offset > 0 and int(st.get("transcript_offset") or 0) < pre_prev_offset)
         )
-        # These steps came too late for a time, but the next ones build on them.
-        _step_latencies(new_steps, renumbered=pre_rotated)
+        _follow_steps(new_steps, renumbered=pre_rotated)
         if pre_rotated:
           recent_fallbacks.clear()
           emitted_steps.clear()
@@ -5786,7 +5799,7 @@ def handle_hook(
       )
 
       # The tool's own step counts too, so this takes all of the new steps.
-      pt_latencies = _step_latencies(new_steps)
+      _follow_steps(new_steps)
       matched_step: dict[str, Any] | None = None
       other_steps: list[dict[str, Any]] = []
       for s in new_steps:
@@ -5828,7 +5841,6 @@ def handle_hook(
             pending_planner_tool_names=pending_planner_tool_names,
             planner_call_indices=pt_call_indices,
             planner_call_inferred=pt_call_inferred,
-            planner_latencies=pt_latencies,
             emitted_planner_meta=pt_planner_meta,
             hook_context=payload,
         )
@@ -9207,18 +9219,17 @@ def handle_hook(
           st["turn_had_post_inv"] = True
         if model_call_num is not None and not is_post_stop_attach_stopped_exec:
           st["current_call_index"] = model_call_num
+        reported = _timed(
+            lambda t: t.text_hashes(
+                model_output,
+                model_thinking,
+                model_output_truncated or model_thinking_truncated,
+                _reply_hash,
+            )
+        )
         _timed(
             lambda t: t.call_reported(
-                llm_timing,
-                llm_named,
-                now_ms,
-                texts=t.text_hashes(
-                    model_output,
-                    model_thinking,
-                    model_output_truncated or model_thinking_truncated,
-                    _reply_sig,
-                ),
-                failed=bool(payload.get("error")),
+                llm_timing, llm_named, now_ms, reported, failed=bool(payload.get("error"))
             )
         )
         raw_post_init = payload.get("initialNumSteps")
@@ -9352,7 +9363,7 @@ def handle_hook(
         emitted_rows: list[dict[str, Any]] = []
         post_planner_meta: list[dict[str, int | None]] = []
         # This takes all steps that were read, also those of an earlier turn.
-        post_latencies = _step_latencies(read_post_steps)
+        post_timed_calls = _follow_steps(read_post_steps, reported=reported)
         if new_steps:
           prev_emitted_before_post = set(emitted_steps)
           post_call_inferred: list[bool] = []
@@ -9387,10 +9398,10 @@ def handle_hook(
               pending_planner_tool_names=pending_planner_tool_names,
               planner_call_indices=post_call_indices,
               planner_call_inferred=post_call_inferred,
-              planner_latencies=post_latencies,
               emitted_planner_meta=post_planner_meta,
               hook_context=payload,
           )
+          _add_latencies(emitted_rows, post_timed_calls)
           _record_emitted_planner_calls(
               emitted_rows,
               emitted_planner_call_indices,
@@ -9967,7 +9978,12 @@ def handle_hook(
             st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
         )
         stop_planner_meta = []
-        stop_latencies = _step_latencies(new_steps)
+        if payload.get("error") or str(
+            payload.get("terminationReason") or ""
+        ).upper() in ("ERROR", "USER_CANCELED"):
+          # A reply that comes only now can be one that was cut off.
+          _timed(lambda t: t.turn_ended(llm_timing))
+        stop_timed_calls = _follow_steps(new_steps)
         if new_steps:
           stop_call_inferred: list[bool] = []
           stop_call_indices = _planner_call_indices_for_steps(
@@ -9994,10 +10010,10 @@ def handle_hook(
               pending_planner_tool_names=pending_planner_tool_names,
               planner_call_indices=stop_call_indices,
               planner_call_inferred=stop_call_inferred,
-              planner_latencies=stop_latencies,
               emitted_planner_meta=stop_planner_meta,
               hook_context=payload,
           )
+          _add_latencies(stop_tx_rows, stop_timed_calls)
           _record_emitted_planner_calls(
               stop_tx_rows,
               emitted_planner_call_indices,

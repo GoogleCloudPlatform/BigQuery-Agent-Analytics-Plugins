@@ -377,16 +377,11 @@ def steps_to_rows(
     pending_planner_tool_names: list[str] | None = None,
     planner_call_indices: list[int | None] | None = None,
     planner_call_inferred: list[bool] | None = None,
-    planner_latencies: Mapping[int, Mapping[str, int]] | None = None,
     emitted_planner_meta: list[dict[str, int | None]] | None = None,
     hook_context: Mapping[str, Any] | None = None,
     writer_mode: str = "hook+transcript",
 ) -> list[dict[str, Any]]:
-  """Converts parsed transcript steps into normalized 17-column BQAA rows.
-
-  `planner_latencies` gives, by step index, the `latency_ms` of replies whose
-  model call the hooks timed. It changes nothing else in a row.
-  """
+  """Converts parsed transcript steps into normalized 17-column BQAA rows."""
   rows: list[dict[str, Any]] = []
   extra_1p = _extract_correlation_attrs(hook_context)
   fallback_model = (
@@ -622,8 +617,6 @@ def steps_to_rows(
           is_truncated=bool(step.get("truncated_fields")),
           cfg=cfg,
       )
-      if planner_latencies and has_int_idx and step_idx in planner_latencies:
-        schema_mod.add_latency(row, planner_latencies[step_idx], cfg.max_row_bytes)
       if has_int_idx and emitted_steps is not None:
         emitted_steps.add(step_idx)
       if has_int_idx and emitted_planner_steps is not None:
