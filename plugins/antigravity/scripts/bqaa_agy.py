@@ -2198,10 +2198,11 @@ def _command_target(workspace: Path, config_arg: str | None) -> str | None:
     return args if _shown_exactly(str(workspace), args) else None
 
 
-# Said instead of a command that _command_target rules out.
+# Said instead of a command that _command_target or _local_destination_refusal
+# rules out.
 _NO_COMMAND_NOTE = (
-    "(No command to copy is given, as a path in it holds a secret or a character "
-    "that may not be shown or copied exactly.)"
+    "(No command to copy is given, as a path or value in it holds a secret or a "
+    "character that may not be shown or copied exactly.)"
 )
 
 
@@ -2220,13 +2221,73 @@ def _with_exact_commands(message: str) -> str:
     )
 
 
-def _enable_notice(text: str, target_args: str | None, options: str = "") -> str:
+def _enable_notice(text: str, target_args: str | None) -> str:
     """`text`, then the project-scope `enable` command if it is shown exactly."""
     if target_args is not None:
-        command = f"bqaa_agy.py enable{target_args}{options}"
+        command = f"bqaa_agy.py enable{target_args}"
         if _redact_display_line(f"{text} {command}").endswith(f" {command}"):
             return f"{text} {command}"
     return f"{text} enable without the workspace-local scope. {_NO_COMMAND_NOTE}"
+
+
+def _local_destination_refusal(
+    args: argparse.Namespace, workspace: Path, target_args: str | None
+) -> str | None:
+    """Why `enable --local` refuses its destination flags, or None without them.
+
+    A workspace-local config ignores the destination unless the global config
+    sets allow_workspace_destination_override, so it is not written there. The
+    error suggests the same command without --local, which sets it in the
+    workspace's project rule, when that command would be shown exactly: it
+    repeats each value given, which is checked as a path is (see _command_target).
+    """
+    destination = [
+        (flag, value)
+        for flag, value in (
+            ("--gcp-project", args.gcp_project),
+            ("--dataset", args.dataset),
+            ("--table", args.table),
+            ("--location", args.location),
+        )
+        if value
+    ]
+    if not destination:
+        return None
+    options = [
+        *destination,
+        *(
+            (flag, value)
+            for flag, value in (
+                ("--agy-project", args.agy_project),
+                ("--privacy-mode", args.privacy_mode),
+            )
+            if value
+        ),
+        *(("--tag", tag) for tag in args.tag or ()),
+    ]
+    switches = [
+        flag
+        for flag, on in (
+            ("--no-auto-create-table", args.no_auto_create_table),
+            ("--dry-run", args.dry_run),
+        )
+        if on
+    ]
+    text = (
+        "Refusing enable --local with destination flag(s) "
+        f"({', '.join(flag for flag, _ in destination)}) for workspace {workspace}: "
+        "workspace-local configs ignore destination keys unless "
+        "\"allow_workspace_destination_override\": true is set in the global config. "
+        "Nothing was changed. To route this workspace to a BigQuery destination, "
+        "run the same command without --local"
+    )
+    args_shown = [f" {flag} {_shell_arg(value)}" for flag, value in options]
+    if target_args is None or not all(
+        _shown_exactly(value, shown) for (_, value), shown in zip(options, args_shown)
+    ):
+        return f"{text}.\n{_NO_COMMAND_NOTE}"
+    command = "".join(["enable", target_args, *args_shown, *(f" {s}" for s in switches)])
+    return _with_exact_commands(f"{text}:\n{_suggested_command(command)}")
 
 
 def _names_a_credential(key: str) -> bool:
@@ -2295,6 +2356,9 @@ def _cmd_enable(args: argparse.Namespace) -> int:
     notices: list[str] = []
 
     if args.local:
+        refusal = _local_destination_refusal(args, workspace, target_args)
+        if refusal is not None:
+            raise ValueError(refusal)
         local_rel = _WORKSPACE_LOCAL_CANDIDATES[0]
         target = workspace / local_rel
         existing = _read_workspace_local_config(workspace, local_rel)
@@ -2319,14 +2383,6 @@ def _cmd_enable(args: argparse.Namespace) -> int:
         scope = "local"
         written_path = str(target)
         entry = existing
-        if any((args.gcp_project, args.dataset, args.table, args.location)):
-            notices.append(_enable_notice(
-                "Workspace-local destination overrides (gcp_project/dataset/table/location) "
-                "require \"allow_workspace_destination_override\": true in the global "
-                "config. For per-project routing, prefer:",
-                target_args,
-                " --gcp-project ... --dataset ...",
-            ))
     else:
         data = _load_global_config(cfg_path)
         if args.is_global:

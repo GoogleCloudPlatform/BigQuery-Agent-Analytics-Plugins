@@ -1941,6 +1941,104 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertEqual(out, expected)
         self.assertEqual(sanitize.redact_text(out), out)
 
+  def test_google_api_key_glued_to_the_text_before_it_is_redacted(self) -> None:
+    """A Google API key needs no word boundary before it, on every surface.
+
+    It has a fixed length, so a key glued to a word, a digit, or `_`, split by
+    a color code, or starting inside another key is masked, and no part of two
+    overlapping keys is left. A shorter run is not a key.
+    """
+    body = "B" * 35
+    key = "AIza" + body
+    surfaces = {
+        "redact_text": sanitize.redact_text,
+        "sanitize_string": sanitize.sanitize_string,
+        "sanitize_value": lambda t: sanitize.sanitize_value({"msg": t})["msg"],
+        "redact_diagnostic": lambda t: sanitize.redact_diagnostic(t, max_chars=0),
+        "bigquery_rest": lambda t: bigquery_rest.redact_diagnostic(t, max_chars=0),
+    }
+    probes = [
+        ("glued_word", f"key foo{key} end", "key foo[REDACTED:google-api-key] end"),
+        ("glued_underscore", f"x_{key}", "x_[REDACTED:google-api-key]"),
+        ("glued_digit", f"1{key}", "1[REDACTED:google-api-key]"),
+        (
+            "glued_in_json_value",
+            '{"k": "foo' + key + '"}',
+            '{"k": "foo[REDACTED:google-api-key]"}',
+        ),
+        ("split_by_color_code", f"fooAI\x1b[31mza{body}", "foo[REDACTED:google-api-key]"),
+        ("starts_inside_another", f"AIza1234{key}", "[REDACTED]"),
+        ("starts_inside_another_colored", f"AIza1234\x1b[0mAIza\x1b[31m{body}", "[REDACTED]"),
+        ("short_run", f"fooAIza{'B' * 34}", f"fooAIza{'B' * 34}"),
+    ]
+    for label, raw, expected in probes:
+      for name, surface in surfaces.items():
+        with self.subTest(probe=label, surface=name):
+          out = surface(raw)
+          self.assertEqual(out, expected)
+          self.assertEqual(surface(out), out)
+
+    # Without sanitize.py, bigquery_rest applies its own patterns, which do not
+    # read color codes.
+    with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+      for label, raw, expected in (
+          ("glued_word", f"key foo{key} end", "key foo[REDACTED] end"),
+          ("glued_underscore", f"x_{key}", "x_[REDACTED]"),
+          ("glued_digit", f"1{key}", "1[REDACTED]"),
+          ("starts_inside_another", f"AIza1234{key}", "[REDACTED]"),
+          ("adjacent_keys", key + key, "[REDACTED][REDACTED]"),
+          ("short_run", f"fooAIza{'B' * 34}", f"fooAIza{'B' * 34}"),
+      ):
+        with self.subTest(fallback=label):
+          out = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+          self.assertEqual(out, expected)
+          self.assertEqual(bigquery_rest.redact_diagnostic(out, max_chars=0), out)
+
+  def test_google_api_key_tried_at_every_prefix_scales_linearly(self) -> None:
+    """Trying a key at each `AIza` keeps the plain and fallback scans linear."""
+    google = next(
+        i
+        for i, spec in enumerate(sanitize._TOKEN_PATTERN_SPECS)
+        if spec[3] == "[REDACTED:google-api-key]"
+    )
+
+    def sanitize_work(payload: str) -> tuple[int, str]:
+      pat_b, pat_no_b, prefix_re, repl, end_b = sanitize._TOKEN_PATTERN_SPECS[google]
+      c_key, c_prefix = _CountingRegex(pat_no_b), _CountingRegex(prefix_re)
+      specs = list(sanitize._TOKEN_PATTERN_SPECS)
+      specs[google] = (pat_b, c_key, c_prefix, repl, end_b)
+      with mock.patch.object(sanitize, "_TOKEN_PATTERN_SPECS", tuple(specs)):
+        out = sanitize.redact_text(payload)
+      work = c_key.calls + c_key.matched_chars + c_prefix.calls + c_prefix.matched_chars
+      return work, out
+
+    def fallback_work(payload: str) -> tuple[int, str]:
+      patterns = list(bigquery_rest._DIAG_SECRET_PATTERNS)
+      c_key = _CountingRegex(patterns[2])
+      patterns[2] = c_key
+      with mock.patch.object(
+          bigquery_rest, "_DIAG_SECRET_PATTERNS", tuple(patterns)
+      ), mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+        out = bigquery_rest.redact_diagnostic(payload, max_chars=0)
+      return c_key.calls + c_key.matched_chars, out
+
+    for label, builder in (
+        ("keys_inside_keys", lambda n: ("AIza1234" * n) + "B" * 35),
+        ("prefixes_without_keys", lambda n: "xAIza1234 " * n),
+    ):
+      for scan, measure in (("sanitize", sanitize_work), ("fallback", fallback_work)):
+        with self.subTest(payload=label, scan=scan):
+          w_small, out_small = measure(builder(500))
+          w_large, out_large = measure(builder(2_000))
+          self.assertNotIn("B" * 8, out_small)
+          self.assertNotIn("B" * 8, out_large)
+          self.assertGreater(w_small, 0, f"{label}: vacuous small work=0")
+          self.assertLessEqual(
+              w_large / w_small,
+              5.5,
+              f"{label}: non-linear {scan} work small={w_small} large={w_large}",
+          )
+
   def test_nested_json_trailing_backslash_headers_and_escaped_leads(
       self,
   ) -> None:

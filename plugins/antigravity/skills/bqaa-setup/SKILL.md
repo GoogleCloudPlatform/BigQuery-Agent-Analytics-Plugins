@@ -72,7 +72,7 @@ Run commands using the plugin's operator CLI (`scripts/bqaa_agy.py` inside the i
      --agy-project "<YOUR_PROJECT_LABEL>"
    ```
    Add `--privacy-mode metadata_only` to omit prompt text, model responses, tool arguments/results, and absolute paths while keeping token counts, latency, tool names, and status codes.
-   `enable --workspace "$PWD" --gcp-project ... --dataset ...` registers and enables tracing in user-global `~/.gemini/config/bqaa.json`. Adding `--local` writes only tighten-only workspace metadata/overrides (such as `agy_project`, `privacy_mode: "metadata_only"`, `dry_run: true`, or `tags`) to `.agents/bqaa.json` and does **not** enable tracing on its own.
+   `enable --workspace "$PWD" --gcp-project ... --dataset ...` registers and enables tracing in user-global `~/.gemini/config/bqaa.json`. `enable --local` writes only tighten-only workspace metadata/overrides (such as `agy_project`, `privacy_mode: "metadata_only"`, `dry_run: true`, or `tags`) to `.agents/bqaa.json` and does **not** enable tracing on its own. It refuses `--gcp-project`, `--dataset`, `--table`, and `--location` (exit `1`, nothing changed) and says to run the same command without `--local` instead.
    If the global config exists but cannot be read (for example invalid JSON or a UTF-8 byte order mark), `enable` and `disable` replace it with a new one, and what it held is lost. To keep it, fix the file that `status --json` lists under `warnings` first.
 
 4. **Verify plugin health and BigQuery connectivity**:

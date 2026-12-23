@@ -1092,6 +1092,87 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
             )
         self.assertEqual(d_nan.http_timeout_s, 15.0)
 
+    def test_project_rule_http_endpoint_beats_bqaa_http_endpoint(self) -> None:
+        """BQAA_HTTP_ENDPOINT does not override a project rule's http_endpoint.
+
+        The config resolves http_endpoint from a project rule before the
+        variable, and the client keeps that order. BQAA_BIGQUERY_API_BASE and
+        an explicit api_base still win, and the variable applies when the
+        config has no endpoint.
+        """
+        root = Path(self.tmp.name)
+        ws = root / "routed_ws"
+        ws.mkdir()
+        cfg_path = root / "bqaa_endpoint_rule.json"
+        cfg_path.write_text(
+            json.dumps({
+                "defaults": {"http_endpoint": "https://defaults.example.test"},
+                "projects": {str(ws): {"http_endpoint": "https://proj.example.test/"}},
+            }),
+            encoding="utf-8",
+        )
+        env = {
+            "HOME": str(root),
+            "TMPDIR": str(root),
+            "BQAA_HTTP_ENDPOINT": "https://env.example.test",
+        }
+        cfg = config.resolve_config(
+            workspace_paths=[str(ws)], config_path=str(cfg_path), env=env
+        )
+        self.assertEqual(cfg.http_endpoint, "https://proj.example.test")
+        self.assertEqual(
+            bigquery_rest.BigQueryRestClient.from_config(cfg, env=env).api_base,
+            "https://proj.example.test/bigquery/v2",
+        )
+        # Without a project rule, the variable is above "defaults" in the config.
+        unrouted = config.resolve_config(
+            workspace_paths=[str(root / "unrouted_ws")], config_path=str(cfg_path), env=env
+        )
+        self.assertEqual(
+            bigquery_rest.BigQueryRestClient.from_config(unrouted, env=env).api_base,
+            "https://env.example.test/bigquery/v2",
+        )
+        with_base = {**env, "BQAA_BIGQUERY_API_BASE": "https://base.example.test"}
+        self.assertEqual(
+            bigquery_rest.BigQueryRestClient.from_config(cfg, env=with_base).api_base,
+            "https://base.example.test/bigquery/v2",
+        )
+
+        resolve = bigquery_rest.resolve_api_base
+        project = types.SimpleNamespace(http_endpoint="https://proj.example.test")
+        env_only = {"BQAA_HTTP_ENDPOINT": "https://env.example.test"}
+        self.assertEqual(
+            resolve(project, env=env_only), "https://proj.example.test/bigquery/v2"
+        )
+        self.assertEqual(
+            resolve(
+                types.SimpleNamespace(http_endpoint="https://bigquery.googleapis.com"),
+                env={**env_only, "BQAA_BIGQUERY_API_BASE": "https://base.example.test"},
+            ),
+            "https://base.example.test/bigquery/v2",
+        )
+        self.assertEqual(
+            resolve(project, api_base="https://explicit.example.test", env=with_base),
+            "https://explicit.example.test/bigquery/v2",
+        )
+        blank_env = {"BQAA_HTTP_ENDPOINT": " /// ", "BQAA_BIGQUERY_API_BASE": "///"}
+        for no_endpoint in (
+            None,
+            types.SimpleNamespace(),
+            types.SimpleNamespace(http_endpoint=None),
+            types.SimpleNamespace(http_endpoint=""),
+            types.SimpleNamespace(http_endpoint="///"),
+        ):
+            with self.subTest(cfg=no_endpoint):
+                self.assertEqual(
+                    resolve(no_endpoint, env=env_only), "https://env.example.test/bigquery/v2"
+                )
+                self.assertEqual(
+                    resolve(no_endpoint, api_base=" / ", env=blank_env),
+                    bigquery_rest.DEFAULT_API_BASE,
+                )
+                self.assertEqual(resolve(no_endpoint, env={}), bigquery_rest.DEFAULT_API_BASE)
+
     def test_ensure_drainer_fails_closed_on_malformed_access_token_command(
         self,
     ) -> None:

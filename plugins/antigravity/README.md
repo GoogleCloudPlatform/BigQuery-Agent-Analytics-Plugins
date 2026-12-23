@@ -333,12 +333,42 @@ precedence (highest priority first):
    `GOOGLE_CLOUD_PROJECT`), `BQAA_DATASET` (`BQ_DATASET`), `BQAA_TABLE`
    (`BQ_TABLE`), `BQAA_AGY_PROJECT`, `BQAA_PRIVACY_MODE`, `BQAA_DRY_RUN`,
    `BQAA_AUTO_CREATE_TABLE`, `BQAA_PARTITION_EXPIRATION_DAYS`, `BQAA_USER_ID`,
-   `BQAA_ACCESS_TOKEN`, `BQAA_ACCESS_TOKEN_COMMAND`, `BQAA_SPOOL_DIR`.
+   `BQAA_ACCESS_TOKEN`, `BQAA_ACCESS_TOKEN_COMMAND`, `BQAA_SPOOL_DIR`,
+   `BQAA_STATE_DIR`, `BQAA_HTTP_ENDPOINT`. `PLUGIN_DATA` is not one of them: it
+   only moves the spool and state directories that no setting names (see
+   [Local Data Directories](#local-data-directories)).
 5. **Global `"defaults"`** in `~/.gemini/config/bqaa.json`.
 6. **Built-in defaults**: `enabled: false`, `dataset: "agent_analytics"`,
    `table: "agent_events"`, `location: "US"`, `privacy_mode: "full"`,
    `auto_create_table: true`, `access_token_command: []` (the built-in
    credential chain above).
+
+### Local Data Directories
+
+The hooks queue rows in a spool directory until they are uploaded, and keep each
+conversation's progress, such as how far its transcript has been read, in a
+state directory. Each directory is the first of these that is set:
+
+1. `spool_dir` or `state_dir` in the project rule for the workspace in
+   `~/.gemini/config/bqaa.json`.
+2. `BQAA_SPOOL_DIR` or `BQAA_STATE_DIR`.
+3. `spool_dir` or `state_dir` in the global `"defaults"`.
+4. `<PLUGIN_DATA>/spool` or `<PLUGIN_DATA>/state`. Antigravity sets
+   `PLUGIN_DATA` for the hooks; `bqaa_agy.py` takes it from `--plugin-data`,
+   then `PLUGIN_DATA`, then looks for the hooks' directory under `~/.gemini`
+   (see [TESTING.md](TESTING.md#6-live-bigquery-end-to-end-verification)).
+5. `<temp>/bqaa-antigravity-<uid>/spool` or `.../state`. `<temp>` is the first
+   of `TMPDIR`, `TEMP`, and `TMP` that is set, else the system temp directory
+   (such as `/tmp`, or on Windows the user's temp folder), and `<uid>` is your
+   numeric user ID (on Windows, your user name).
+
+The directories are created owner-only (`0700`). A temp directory can be emptied
+on reboot, which loses the rows still queued, including uploads that are retried
+for up to `max_retry_age_s` (24 hours by default), and each conversation's
+progress. To keep them, set `spool_dir` and `state_dir` in the global config, or
+`BQAA_SPOOL_DIR` and `BQAA_STATE_DIR`, to a directory that persists.
+Workspace-local configs cannot set either (see the
+[security boundary](#workspace-security-boundary-safe-by-default-tighten-only)).
 
 ### Example Global Config (`~/.gemini/config/bqaa.json`)
 
@@ -418,6 +448,11 @@ tighten-only**:
   (`"dry_run": true`), plus set `agy_project`, `tags`, and `auto_create_table`.
   They **cannot** turn tracing ON when trusted config/env layers have it OFF,
   weaken `metadata_only` back to `full`, or disable `dry_run` once enabled.
+  `auto_create_table` is not tighten-only: a workspace-local `true` applies even
+  when the global config or `BQAA_AUTO_CREATE_TABLE` sets `false`. To keep
+  writers from creating the table, leave `bigquery.tables.create` out of their
+  BigQuery IAM role
+  ([Recipe A](examples/README.md#recipe-a-strict-write-only-ingestion-pre-created-table-recommended-for-teams)).
 - **Forbidden in workspace-local files**: `access_token_command`, `spool_dir`,
   `state_dir`, `user_id`, `record_hostname`, and `http_endpoint` are always
   ignored with a local warning.
@@ -629,6 +664,13 @@ UTF-8 cannot encode (a lone surrogate such as `"\ud800"`), before they write
 anything. With `--json`, the `entry` that `enable --local` prints holds all
 settings of the file, with secrets redacted.
 
+`enable --local` refuses `--gcp-project` (or `--project`), `--dataset`,
+`--table`, and `--location`, as a workspace-local config sets no destination
+unless the global config sets `"allow_workspace_destination_override": true`.
+It exits `1`, changes no file, and gives the same command without `--local`,
+which saves the destination and the other settings given in the workspace's
+project rule.
+
 Config files larger than 1 MiB are not read. A change that takes a file over that
 size is saved all the same, and a note says so. Files are saved indented, and the
 global one with non-ASCII text as `\u` escapes, so a compact file can grow past
@@ -647,13 +689,14 @@ line of its own, shown whole with its exact spacing however long. It has a
 `--config` whenever `--config` was given, so that it changes the same config. A
 path may be private, so the placeholders `<workspace>` and `<config>` stand for
 the files; only a message that names the workspace anyway (a missing destination
-in `import`, and the notes of `enable --local`) has its path in the command.
-When that path holds a secret, a character that is not shown or that a copy may
-lose (a control, zero-width, bidi, or joining character, as in some emoji), or
-on Windows a `%`, `$`, backquote, or curly quote, the message says what to do
-instead of giving a command. The path is quoted for the shell: with POSIX
-quoting, or on Windows with double quotes if it holds whitespace or a `cmd.exe`
-special character such as `&` or `^`.
+in `import`, and the notes and the destination refusal of `enable --local`) has
+its path in the command. When that path, or a value the command repeats, holds a
+secret, a character that is not shown or that a copy may lose (a control,
+zero-width, bidi, or joining character, as in some emoji), or on Windows a `%`,
+`$`, backquote, or curly quote, the message says what to do instead of giving a
+command. Paths and values are quoted for the shell: with POSIX quoting, or on
+Windows with double quotes if they hold whitespace or a `cmd.exe` special
+character such as `&` or `^`.
 
 Messages are redacted both with and without control characters and characters
 that show as nothing, so none can split a secret or hide where it starts, and
