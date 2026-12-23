@@ -361,6 +361,33 @@ def may_be_private_dir(
   return True
 
 
+def may_be_writable_dir(
+    path: str | os.PathLike[str], *, env: Mapping[str, str] | None = None
+) -> bool:
+  """Whether a file may be written in ``path`` now; changes nothing.
+
+  As may_be_private_dir, and this user may write there: in it, or where it
+  would be created while it is not there. Not one that is read-only, or on a
+  file system mounted read-only. A full disk is not told.
+  """
+  try:
+    directory = _expand_home_path(os.fspath(path), env=env)
+    if _has_unexpanded_tilde(directory):
+      return False
+    found = directory
+    while not os.path.lexists(found):
+      if found.parent == found:
+        return False
+      found = found.parent
+    if found == directory:
+      _check_private_dir_stat(os.lstat(directory), directory)
+    elif not os.path.isdir(found):
+      return False
+    return os.access(found, os.W_OK | os.X_OK)
+  except (OSError, RuntimeError, ValueError):
+    return False
+
+
 def _conv_digest(conversation_id: str) -> str:
   return hashlib.sha256(conversation_id.encode("utf-8")).hexdigest()[:24]
 
@@ -688,6 +715,12 @@ def _owner_root_of(roots: Sequence[str], owner_hash: str) -> str:
 _MAX_HELD_TRANSCRIPTS = 16
 # The largest held marker read (see read_held_marker).
 _MAX_HELD_MARKER_BYTES = 4096
+# The most executions a held marker, skip record, limited turn, or state holds
+# back (see execution_hash).
+_MAX_HELD_EXECUTIONS = 8
+# The most writes of other held markers and skip records a skip record keeps
+# the tags of, as taken in whole (see share_held_records).
+_MAX_ABSORBED_TAGS = 8
 
 
 def _is_held_marker_tag(value: Any) -> bool:
@@ -777,6 +810,64 @@ def _sanitize_requests(raw: Any, hashes: Sequence[str]) -> dict[str, str]:
   }
 
 
+def execution_hash(execution_id: str) -> str:
+  """What is kept of the executionId of an event a policy held or blocked.
+
+  Events of that execution may still come once a later turn has started, and
+  carry its text inline (see handle_hook). Only a hash is kept, of as much of
+  the id as a state keeps; empty for none.
+  """
+  text = str(execution_id or "")[:128]
+  if not text:
+    return ""
+  return hashlib.sha256(
+      text.encode("utf-8", errors="surrogatepass")
+  ).hexdigest()[:24]
+
+
+def _merge_tags(*known: Any) -> list[str]:
+  """The held marker tags the lists in ``known`` hold, the last kept.
+
+  Each is kept once, at its last place; past _MAX_ABSORBED_TAGS the oldest
+  are dropped. What is no list, or no tag, is left out.
+  """
+  out: list[str] = []
+  for tags in known:
+    if not isinstance(tags, (list, tuple)):
+      continue
+    for tag in tags:
+      if _is_held_marker_tag(tag):
+        if tag in out:
+          out.remove(tag)
+        out.append(tag)
+  return out[-_MAX_ABSORBED_TAGS:]
+
+
+def merge_execution_hashes(*known: Any) -> list[str]:
+  """The execution hashes the lists in ``known`` hold, the last kept.
+
+  Each is kept once, at its last place; past _MAX_HELD_EXECUTIONS the oldest
+  are dropped. What is no list, or no hash, is left out.
+  """
+  out: list[str] = []
+  for hashes in known:
+    if not isinstance(hashes, (list, tuple)):
+      continue
+    for held in hashes:
+      if _is_hex_hash(held):
+        if held in out:
+          out.remove(held)
+        out.append(held)
+  return out[-_MAX_HELD_EXECUTIONS:]
+
+
+# Whether a transcript, by the hash of its path, holds a request a held turn
+# was noted to have yet to write (see note_held_request): the one the hash
+# given is of, or any when that is empty, in a line that starts from the first
+# size given on, and ends before the second.
+RequestWritten = Callable[[str, str, int, int], bool]
+
+
 def note_held_request(
     requests: dict[str, str],
     transcript_hash: str,
@@ -784,6 +875,7 @@ def note_held_request(
     ran_steps: bool,
     size: int,
     known_size: int,
+    written: RequestWritten | None = None,
 ) -> None:
   """Notes in ``requests`` what a turn that may not be sent has yet to write.
 
@@ -794,11 +886,21 @@ def note_held_request(
   request is written; one that ``ran_steps`` in an empty transcript still
   tells that a turn has. A ``size`` over ``known_size``, how large the
   transcript was when last named, tells that the request was written since, as
-  it comes first.
+  it comes first. With ``written``, only once that finds it there: what else
+  may be written first, as a system message or a late reply of the turn
+  before, tells nothing.
   """
   if not transcript_hash:
     return
-  if size > known_size:
+  noted = requests.get(transcript_hash)
+  if (
+      size > known_size
+      and noted is not None
+      and (
+          written is None
+          or written(transcript_hash, noted, known_size, size)
+      )
+  ):
     requests.pop(transcript_hash, None)
   known = requests.get(transcript_hash)
   if request_hash is not None:
@@ -849,6 +951,9 @@ def _sanitize_limited_turn(raw: Any) -> tuple[dict[str, Any], bool]:
   requests = _sanitize_requests(raw.get("r"), hashes)
   if requests:
     out["r"] = requests
+  executions = merge_execution_hashes(raw.get("e"))
+  if executions:
+    out["e"] = executions
   return out, lost
 
 
@@ -861,6 +966,8 @@ def limit_turn(
     without_text: bool = False,
     request_hash: str | None = None,
     ran_steps: bool = False,
+    execution: str = "",
+    request_written: RequestWritten | None = None,
 ) -> None:
   """Notes in ``state`` that the turn in progress ran steps under limits.
 
@@ -871,8 +978,10 @@ def limit_turn(
   handle_hook). With ``dry_run`` (``d``) its events are dry-run; else, with
   ``without_text`` (``w``), as for one a policy that could not be read blocked,
   they send no text. Those set before stay. ``t`` lists the transcripts its
-  events named, ``z`` how large each was then, where that is known, and ``r``
-  the request the turn has yet to write (see note_held_request).
+  events named, ``z`` how large each was then, where that is known, ``r`` the
+  request the turn has yet to write (see note_held_request for
+  ``request_written``), and ``e`` the executions its events ran in, by the
+  hash ``execution`` is of the one of this event (see execution_hash).
   """
   raw = state.get("limited_turn")
   limited = dict(raw) if isinstance(raw, dict) else {}
@@ -899,11 +1008,22 @@ def limit_turn(
     out["z"] = sizes
   requests = dict(limited.get("r") or {})
   note_held_request(
-      requests, transcript_hash, request_hash, ran_steps, size, known_size
+      requests,
+      transcript_hash,
+      request_hash,
+      ran_steps,
+      size,
+      known_size,
+      request_written,
   )
   requests = _sanitize_requests(requests, hashes)
   if requests:
     out["r"] = requests
+  executions = merge_execution_hashes(
+      limited.get("e"), [execution] if execution else []
+  )
+  if executions:
+    out["e"] = executions
   state["limited_turn"] = out
 
 
@@ -927,6 +1047,8 @@ def _put_held_transcripts(
   note_held_request). ``held_unnamed`` records that none was known when it was
   skipped, so the next one named is skipped as well. ``limited_turn`` holds the
   limits of the turn in progress (see limit_turn).
+  ``blocked_execution_hashes`` lists the executions of turns that ended held or
+  blocked, whose late events send nothing (see execution_hash).
   """
   held, held_over = _sanitize_transcript_hashes(
       source.get("held_transcript_hashes")
@@ -960,6 +1082,10 @@ def _put_held_transcripts(
       ("held_until_request", until),
       ("limited_turn", limited),
       ("held_marker_tag", tag if _is_held_marker_tag(tag) else ""),
+      (
+          "blocked_execution_hashes",
+          merge_execution_hashes(source.get("blocked_execution_hashes")),
+      ),
   ):
     if value:
       target[key] = value
@@ -3017,24 +3143,42 @@ def _held_marker_lock(directory: Path, timeout_s: float) -> Iterator[bool]:
 _HeldMarker = tuple[list[str], bool, str, dict[str, int]]
 
 
-def _held_marker_doc(path: Path | None) -> _HeldMarker | None:
-  """Reads the held marker at ``path`` (see read_held_marker_with_tag)."""
+def _held_doc(
+    path: Path | None,
+) -> tuple[_HeldMarker | None, dict[str, str], list[str], list[str]]:
+  """What the held marker or skip record at ``path`` holds, read at once.
+
+  Its marker (see read_held_marker_with_tag), the requests it notes (see
+  note_held_request), the executions it holds back (see execution_hash), and
+  the tags of the writes it holds all of (see share_held_records), none for
+  one that makes no sense. Two reads could each see another write of it.
+  """
+  lost: _HeldMarker = ([], True, "", {})
   if path is None:
-    return None
+    return None, {}, [], []
   try:
     if not stat.S_ISREG(os.lstat(path).st_mode):
-      return None
+      return None, {}, [], []
   except FileNotFoundError:
-    return None
+    return None, {}, [], []
   except (OSError, ValueError):
-    return [], True, "", {}
+    return lost, {}, [], []
   try:
     doc = _read_json_nofollow(path, max_bytes=_MAX_HELD_MARKER_BYTES)
   except (OSError, ValueError):
     # It went away, or something else took its place, while it was read.
-    return None
+    return None, {}, [], []
   if doc is None:
-    return [], True, "", {}
+    return lost, {}, [], []
+  raw_requests = doc.get("r")
+  requests = (
+      _sanitize_requests(
+          raw_requests, [h for h in raw_requests if _is_hex_hash(h)]
+      )
+      if isinstance(raw_requests, dict)
+      else {}
+  )
+  executions = merge_execution_hashes(doc.get("e"))
   version = doc.get("version")
   raw = doc.get("t")
   if (
@@ -3043,32 +3187,36 @@ def _held_marker_doc(path: Path | None) -> _HeldMarker | None:
       or version != 1
       or not isinstance(raw, list)
   ):
-    return [], True, "", {}
+    return lost, requests, executions, []
   hashes, over = _sanitize_transcript_hashes(raw)
   tag = doc.get("n")
-  return (
+  marker: _HeldMarker = (
       hashes,
       over or doc.get("x", False) is not False,
       tag if _is_held_marker_tag(tag) else "",
       _sanitize_sizes(doc.get("z"), hashes),
   )
+  return marker, requests, executions, _merge_tags(doc.get("a"))
+
+
+def _held_marker_doc(path: Path | None) -> _HeldMarker | None:
+  """Reads the held marker at ``path`` (see read_held_marker_with_tag)."""
+  return _held_doc(path)[0]
 
 
 def _held_requests_doc(path: Path | None) -> dict[str, str]:
   """What a held marker or skip record holds of note_held_request."""
-  try:
-    doc = path and _read_json_nofollow(path, max_bytes=_MAX_HELD_MARKER_BYTES)
-  except (OSError, ValueError):
-    return {}
-  raw = doc.get("r") if doc else None
-  hashes = [h for h in raw if _is_hex_hash(h)] if isinstance(raw, dict) else []
-  return _sanitize_requests(raw, hashes)
+  return _held_doc(path)[1]
 
 
 def _write_held_marker(
-    path: Path, marker: _HeldMarker, requests: Mapping[str, str]
+    path: Path,
+    marker: _HeldMarker,
+    requests: Mapping[str, str],
+    executions: Sequence[str] = (),
+    absorbed: Sequence[str] = (),
 ) -> None:
-  """Writes what _held_marker_doc reads back, the last transcripts it lists."""
+  """Writes what _held_doc reads back, the last transcripts it lists."""
   hashes, over, tag, sizes = marker
   over = over or len(hashes) > _MAX_HELD_TRANSCRIPTS
   hashes = hashes[-_MAX_HELD_TRANSCRIPTS:]
@@ -3081,6 +3229,12 @@ def _write_held_marker(
   kept_requests = {h: requests[h] for h in hashes if h in requests}
   if kept_requests:
     doc["r"] = kept_requests
+  kept_executions = merge_execution_hashes(list(executions))
+  if kept_executions:
+    doc["e"] = kept_executions
+  kept_absorbed = _merge_tags([t for t in absorbed if t != tag])
+  if kept_absorbed:
+    doc["a"] = kept_absorbed
   doc["n"] = tag
   _write_json_atomic(path, doc)
 
@@ -3111,6 +3265,8 @@ def mark_transcript_held(
     note_size: bool = True,
     request_hash: str | None = None,
     ran_steps: bool = False,
+    execution: str = "",
+    request_written: RequestWritten | None = None,
 ) -> bool:
   """Records that a conversation ran steps no policy allowed.
 
@@ -3127,7 +3283,9 @@ def mark_transcript_held(
   of (see read_held_marker). With ``note_size`` it keeps how large the
   transcript is as well, as a request found before that is one of the held
   turn, and the request that turn has yet to write (see note_held_request for
-  ``request_hash`` and ``ran_steps``). Rewriting it keeps it fresh for the
+  ``request_hash``, ``ran_steps`` and ``request_written``). It keeps the hash
+  ``execution`` is of the execution of the event too, as later events of that
+  one send nothing (see execution_hash). Rewriting it keeps it fresh for the
   sweep, and gives it a new random tag, so what was read of it before tells
   whether it was written since (see read_held_marker_with_tag). It is rewritten
   under a lock that unlink_held_marker takes too, so a transcript marked
@@ -3141,21 +3299,29 @@ def mark_transcript_held(
     digest = _conv_digest(conversation_id or "default")
     path = directory / f"held-{digest}.json"
     with _held_marker_lock(directory, lock_timeout_s):
-      seen = _held_marker_doc(path)
+      seen, requests, executions, _absorbed = _held_doc(path)
       hashes, over, _, sizes = seen if seen is not None else ([], False, "", {})
-      requests = _held_requests_doc(path)
       held = path_hash(transcript_path)
       if held:
         if held in hashes:
           hashes.remove(held)
         hashes.append(held)
         note_held_request(
-            requests, held, request_hash, ran_steps, size, sizes.get(held, 0)
+            requests,
+            held,
+            request_hash,
+            ran_steps,
+            size,
+            sizes.get(held, 0),
+            request_written,
         )
         if size > 0:
           sizes[held] = size
       _write_held_marker(
-          path, (hashes, over, new_held_marker_tag(), sizes), requests
+          path,
+          (hashes, over, new_held_marker_tag(), sizes),
+          requests,
+          merge_execution_hashes(executions, [execution] if execution else []),
       )
       return True
   except (OSError, RuntimeError, ValueError):
@@ -3216,22 +3382,55 @@ def read_skip_record(
   )
 
 
+def read_skip_record_with_absorbed(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[_HeldMarker | None, list[str]]:
+  """What read_skip_record returns, and the tags of the writes it holds all of.
+
+  A held marker or record written with one of those holds nothing the record
+  does not (see share_held_records), so a state that skipped the record
+  skipped that too. Both are of one read.
+  """
+  doc = _held_doc(_existing_state_path(state_dir, "skip", conversation_id, env=env))
+  return doc[0], doc[3]
+
+
 def read_held_requests(
     state_dir: str | os.PathLike[str],
     conversation_id: str,
     *,
     env: Mapping[str, str] | None = None,
+    request_written: RequestWritten | None = None,
 ) -> dict[str, str]:
   """What the held marker and skip record there hold of note_held_request."""
   # The marker first: once it is removed, the record holds what it did.
   held, skip = (
-      (_held_marker_doc(path), _held_requests_doc(path))
-      for path in (
-          _existing_state_path(state_dir, kind, conversation_id, env=env)
-          for kind in ("held", "skip")
+      _held_doc(_existing_state_path(state_dir, kind, conversation_id, env=env))
+      for kind in ("held", "skip")
+  )
+  return _add_held_requests(
+      skip[0], skip[1], held[0], held[1], request_written
+  )
+
+
+def read_held_executions(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+  """The executions the skip record and held marker there hold back."""
+  return merge_execution_hashes(
+      *(
+          _held_doc(
+              _existing_state_path(state_dir, kind, conversation_id, env=env)
+          )[2]
+          for kind in ("skip", "held")
       )
   )
-  return _add_held_requests(*skip, *held)
 
 
 def _add_held_requests(
@@ -3239,11 +3438,13 @@ def _add_held_requests(
     noted: Mapping[str, str],
     marker: _HeldMarker | None,
     requests: Mapping[str, str],
+    written: RequestWritten | None = None,
 ) -> dict[str, str]:
   """What a skip record ``noted``, with the ``requests`` of a held marker.
 
-  Those are as new as the sizes of the marker. One of the record was written
-  since where the marker saw more of the transcript than the record did.
+  Those are as new as the sizes of the marker. One of the record may be
+  written since where the marker saw more of the transcript than the record
+  did (see note_held_request for ``written``).
   """
   kept = dict(noted)
   if marker is not None and record is not None:
@@ -3255,6 +3456,7 @@ def _add_held_requests(
           False,
           marker[3].get(held, 0),
           record[3].get(held, 0),
+          written,
       )
   return merge_held_requests(kept, requests)
 
@@ -3269,6 +3471,9 @@ def add_to_skip_record(
     lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
     request_hash: str | None = None,
     ran_steps: bool = False,
+    executions: Sequence[str] = (),
+    request_written: RequestWritten | None = None,
+    absorbed: Sequence[str] = (),
 ) -> bool:
   """Adds what ``marker`` lists to the skip record (see read_skip_record).
 
@@ -3279,17 +3484,22 @@ def add_to_skip_record(
   one then as well when the lock could not be taken: the record may be written
   meanwhile, and the tag it was read with put back would count what was added
   as skipped. The requests a held marker there says are not written yet are
-  kept too, and that of the event (see note_held_request for ``request_hash``
-  and ``ran_steps``). Those of the marker are as new as its sizes, so only one
-  the record noted before may be written by now. Best effort, as
-  mark_transcript_held is; returns whether it was written.
+  kept too, and that of the event (see note_held_request for ``request_hash``,
+  ``ran_steps`` and ``request_written``). Those of the marker are as new as its
+  sizes, so only one the record noted before may be written by now. So are the
+  ``executions`` that marker holds back, and those of a held marker there (see
+  execution_hash). The record notes the tag it had when it takes another, as
+  it still holds all that was written with that (see share_held_records), and
+  each of ``absorbed`` a held marker there is still written with: the tag of
+  one ``marker`` holds all of, as what a turn start skipped of it. Best effort,
+  as mark_transcript_held is; returns whether it was written.
   """
   try:
     directory = ensure_private_dir(state_dir, env=env)
     digest = _conv_digest(conversation_id or "default")
     path = directory / f"skip-{digest}.json"
     with _held_marker_lock(directory, lock_timeout_s) as locked:
-      cur = _held_marker_doc(path)
+      cur, noted, kept, had = _held_doc(path)
       hashes, over, tag, sizes = cur if cur is not None else ([], False, "", {})
       if marker[2]:
         tag = marker[2] if cur == seen else ""
@@ -3301,7 +3511,6 @@ def add_to_skip_record(
           tag or new_held_marker_tag(),
           merge_held_sizes(sizes, marker[3]),
       )
-      noted = _held_requests_doc(path)
       requests = dict(noted)
       for added in marker[0]:
         note_held_request(
@@ -3311,12 +3520,31 @@ def add_to_skip_record(
             ran_steps,
             marker[3].get(added, 0),
             sizes.get(added, 0),
+            request_written,
         )
-      requests = merge_held_requests(
-          requests, _held_requests_doc(directory / f"held-{digest}.json")
+      held, held_requests, held_executions, _absorbed = _held_doc(
+          directory / f"held-{digest}.json"
       )
-      if merged != cur or requests != noted:
-        _write_held_marker(path, merged, requests)
+      requests = merge_held_requests(requests, held_requests)
+      all_executions = merge_execution_hashes(
+          kept, list(executions), held_executions
+      )
+      taken = [
+          t
+          for t in _merge_tags(
+              had,
+              [cur[2]] if cur is not None else [],
+              [t for t in absorbed if held is not None and t == held[2]],
+          )
+          if t != merged[2]
+      ]
+      if (
+          merged != cur
+          or requests != noted
+          or all_executions != kept
+          or set(taken) != set(had)
+      ):
+        _write_held_marker(path, merged, requests, all_executions, taken)
       return True
   except (OSError, RuntimeError, ValueError):
     return False
@@ -3329,34 +3557,73 @@ def share_held_records(
     *,
     env: Mapping[str, str] | None = None,
     lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+    request_written: RequestWritten | None = None,
+    remove: bool = True,
+    unshared: list[str] | None = None,
 ) -> _HeldMarker | None:
   """Adds what is held in ``from_dir`` to the skip record in ``to_dir``.
 
-  A conversation's own directory holds a marker or record only when ``to_dir``,
-  where its states in every other one look, could not be used. Once it can be,
-  the record there tells them (see read_skip_record), with the requests noted
-  (see note_held_request) and the larger size of each transcript. It takes a
-  new tag when anything is added, as no state that keeps its tag skipped that,
-  and the tag of what is added when there was none. The marker in ``from_dir``
-  stays for the state there; the record is removed, if not written since.
-  Returns that marker when the record in ``to_dir`` holds all of it. Best
-  effort: what cannot be written there stays where it is.
+  The states of a conversation look in more than one directory, and keep what
+  a held turn left in the first of them they can write to, ``to_dir``. What
+  another one holds, as kept there while that could not be written, is added
+  to the record there, which tells them (see read_skip_record), with the
+  requests noted (see note_held_request) and the larger size of each
+  transcript. The record takes a new tag when a held marker or record it did
+  not take yet is added, even when that adds nothing it does not hold: a state
+  that keeps its tag did not skip a turn held since. With none, it takes the
+  tag of what is added. It notes the tags of the writes it holds all of, its
+  own before too (see read_skip_record_with_absorbed). The requests of one it
+  took already are not added again: a turn start may have found them written
+  since. The executions either holds back are added too (see execution_hash),
+  and ``request_written`` tells which request noted is written by then. The
+  marker in ``from_dir`` stays for the state there; the record is removed if
+  not written since, but only with ``remove``: as once ``to_dir`` is the one
+  directory every state reads. Returns that marker when the record in
+  ``to_dir`` holds all of it. Best effort: what cannot be written there stays
+  where it is, and its kind is added to ``unshared``. So does all of it while
+  the lock of ``to_dir`` is not free, as the record may be written meanwhile.
+  Nothing is done when both name the same directory. Only a file is added:
+  where ``from_dir`` cannot be looked in, as when a file took its place, the
+  states that read it hold back what it may hold meanwhile (see _held_doc),
+  which the record would else keep for good.
   """
   shared: _HeldMarker | None = None
   for kind in ("held", "skip"):
     path = _existing_state_path(from_dir, kind, conversation_id, env=env)
-    marker = _held_marker_doc(path)
-    held_requests = _held_requests_doc(path)
-    if path is None or marker is None:
+    try:
+      if path is None or not stat.S_ISREG(os.lstat(path).st_mode):
+        continue
+    except (OSError, ValueError):
       continue
+    seen = _held_doc(path)
+    marker, held_requests, held_executions, held_absorbed = seen
+    if marker is None:
+      continue
+    # Whether the record in to_dir holds all of it by now.
+    complete = False
     try:
       directory = ensure_private_dir(to_dir, env=env)
+      if same_directory(path.parent, directory):
+        # Another name of it: the record would be removed as shared.
+        break
       to_path = directory / f"skip-{_conv_digest(conversation_id or 'default')}.json"
-      with _held_marker_lock(directory, lock_timeout_s) as locked:
-        cur = _held_marker_doc(to_path)
-        noted = _held_requests_doc(to_path)
-        requests = _add_held_requests(cur, noted, marker, held_requests)
+      with _held_marker_lock(directory, lock_timeout_s) as to_locked:
+        cur, noted, kept, had = _held_doc(to_path)
+        taken = bool(
+            marker[2]
+            and cur is not None
+            and (marker[2] == cur[2] or marker[2] in had)
+        )
+        requests = _add_held_requests(
+            cur,
+            noted,
+            marker,
+            {} if taken else held_requests,
+            request_written,
+        )
+        executions = merge_execution_hashes(kept, held_executions)
         merged = marker
+        absorbed: list[str] = []
         if cur is not None:
           merged = (
               [*(h for h in cur[0] if h not in marker[0]), *marker[0]],
@@ -3364,24 +3631,60 @@ def share_held_records(
               "",
               merge_held_sizes(cur[3], marker[3]),
           )
+          absorbed = [*had, cur[2]]
         if (
             cur is None
+            or (marker[2] and not taken)
             or set(merged[0]) != set(cur[0])
-            or (merged[1], merged[3], requests) != (cur[1], cur[3], noted)
+            or (merged[1], merged[3], requests, executions)
+            != (cur[1], cur[3], noted, kept)
         ):
-          tag = (merged[2] if locked else "") or new_held_marker_tag()
+          tag = (merged[2] if to_locked else "") or new_held_marker_tag()
+          if to_locked:
+            absorbed += [*(held_absorbed if kind == "skip" else ()), marker[2]]
           _write_held_marker(
-              to_path, (merged[0], merged[1], tag, merged[3]), requests
+              to_path,
+              (merged[0], merged[1], tag, merged[3]),
+              requests,
+              executions,
+              absorbed,
           )
+          complete = to_locked
+        else:
+          complete = True
+      if not complete and unshared is not None:
+        unshared.append(kind)
+      if not to_locked:
+        continue
       if kind == "held":
         shared = marker
         continue
-      with _held_marker_lock(path.parent, lock_timeout_s) as locked:
-        if locked and _held_marker_doc(path) == marker:
+      if not remove:
+        continue
+      with _held_marker_lock(path.parent, lock_timeout_s) as from_locked:
+        if from_locked and _held_doc(path) == seen:
           os.unlink(path)
     except (OSError, RuntimeError, ValueError):
-      pass
+      if not complete and unshared is not None:
+        unshared.append(kind)
   return shared
+
+
+def same_directory(
+    first: str | os.PathLike[str], second: str | os.PathLike[str]
+) -> bool:
+  """Whether two paths name one directory, as through ``..`` or a link.
+
+  Where either is not there, whether both lead to the same place.
+  """
+  try:
+    return os.path.samefile(first, second)
+  except (OSError, ValueError):
+    pass
+  try:
+    return os.path.realpath(first) == os.path.realpath(second)
+  except (OSError, ValueError):
+    return False
 
 
 def unlink_held_marker(

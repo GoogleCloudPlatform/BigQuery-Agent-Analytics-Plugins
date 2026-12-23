@@ -3944,6 +3944,41 @@ class TestConfigResolution(unittest.TestCase):
         self.assertEqual(cfg.state_dir, str(self.root / "from-rule"))
         self.assertNotEqual(cfg.state_dir, base)
 
+  def test_every_state_dir_the_global_config_names_is_listed_once(self) -> None:
+    """configured_state_dirs lists the state_dir of the defaults, then of rules.
+
+    Each is listed once. What is no text, or blank, names none, nor does a
+    rule, or defaults, that is no mapping. Nothing is listed while the file
+    cannot be read, and project_state_dirs lists those of the rules alone.
+    """
+    one, two, three = (str(self.root / name) for name in ("one", "two", "three"))
+    path = self.root / "named-state-dirs.json"
+    rules = {
+        "a": {"state_dir": one},
+        "b": {"state_dir": two},
+        "c": {"state_dir": 7},
+        "d": {"state_dir": "   "},
+        "e": {},
+        "f": ["not", "a", "rule"],
+        "g": {"state_dir": three},
+        "h": {"state_dir": one},
+    }
+    projects = {str(self.root / name): rule for name, rule in rules.items()}
+    path.write_text(
+        json.dumps({"defaults": {"state_dir": f"  {two}  "}, "projects": projects}),
+        encoding="utf-8",
+    )
+    self.assertEqual(config.configured_state_dirs(path, self.base_env), [two, one, three])
+    self.assertEqual(config.project_state_dirs(path, self.base_env), [one, two, three])
+    path.write_text(json.dumps({"defaults": [two], "projects": projects}), encoding="utf-8")
+    self.assertEqual(config.configured_state_dirs(path, self.base_env), [one, two, three])
+    for text in ("{", ""):
+      with self.subTest(text=text):
+        path.write_text(text, encoding="utf-8")
+        self.assertEqual(config.configured_state_dirs(path, self.base_env), [])
+    missing = self.root / "no-such-config.json"
+    self.assertEqual(config.configured_state_dirs(missing, self.base_env), [])
+
   def test_a_global_config_that_cannot_be_read_turns_tracing_off(self) -> None:
     """BQAA_TRACE_ENABLED=true never traces past a global config it cannot read.
 

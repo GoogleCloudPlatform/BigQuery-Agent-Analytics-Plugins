@@ -28,7 +28,7 @@ import re
 import shlex
 import stat
 import tempfile
-from typing import Any, Literal, Mapping
+from typing import Any, Iterable, Literal, Mapping
 import uuid
 
 DEFAULT_DATASET = "agent_analytics"
@@ -1098,18 +1098,15 @@ def load_global_config(
   return data if data is not None else {}
 
 
-def project_state_dirs(
-    config_path: str | os.PathLike[str] | None = None,
-    env: Mapping[str, str] | None = None,
+def _named_state_dirs(
+    layers: Iterable[Any], env_map: Mapping[str, str]
 ) -> list[str]:
-  """The state directories the project rules of the global config name."""
-  env_map = _get_env_map(env)
-  projects = load_global_config(config_path, env_map).get("projects")
-  rules = projects.values() if isinstance(projects, Mapping) else ()
+  """The state directories ``layers`` of a global config name, each once."""
   raw_dirs = [
-      rule["state_dir"].strip()
-      for rule in rules
-      if isinstance(rule, Mapping) and isinstance(rule.get("state_dir"), str)
+      layer["state_dir"].strip()
+      for layer in layers
+      if isinstance(layer, Mapping)
+      and isinstance(layer.get("state_dir"), str)
   ]
   return list(
       dict.fromkeys(
@@ -1118,6 +1115,34 @@ def project_state_dirs(
           if raw
       )
   )
+
+
+def project_state_dirs(
+    config_path: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+  """The state directories the project rules of the global config name."""
+  env_map = _get_env_map(env)
+  projects = load_global_config(config_path, env_map).get("projects")
+  rules = projects.values() if isinstance(projects, Mapping) else ()
+  return _named_state_dirs(rules, env_map)
+
+
+def configured_state_dirs(
+    config_path: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+  """Every state directory the global config names: defaults, then rules.
+
+  An event finds what a turn left in one of them while it reads another
+  one, as when the usual directory could not be used. Empty while the file
+  cannot be read.
+  """
+  env_map = _get_env_map(env)
+  data = load_global_config(config_path, env_map)
+  projects = data.get("projects")
+  rules = projects.values() if isinstance(projects, Mapping) else ()
+  return _named_state_dirs([data.get("defaults"), *rules], env_map)
 
 
 def save_global_config(

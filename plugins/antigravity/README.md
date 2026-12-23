@@ -348,8 +348,11 @@ tighten-only**:
   an unreadable config blocked goes out without its text, as `metadata_only`
   would send it, even when no config that could be read limited it. That covers
   the steps it writes late, those read again once its transcript is replaced,
-  and what its later events carry. The next turn starts as one does after a held
-  turn (see below), so it sends nothing the turn before left.
+  and what its later events carry, also when the event it was blocked at names
+  no transcript and none was read before: the limits then hold for the one a
+  later event names. The next turn starts as one does after a held turn (see
+  below), so it sends nothing the turn before left, nor does a late event of
+  that turn.
 - **An unreadable user-global config fails closed too**: A user-global config
   that exists but is refused or cannot be read (anything but a regular file,
   larger than 1 MiB, unreadable, empty, not valid JSON, or not a JSON object),
@@ -431,8 +434,9 @@ tighten-only**:
 - **Held turns**: An event sends nothing when a config it needs cannot be read,
   or its workspace cannot be found, and when its workspace opts out or nothing
   turns tracing on for it. In a conversation with no saved state, one that names
-  a transcript then leaves a marker, whether or not anything turns tracing on by
-  then, as a later event may name another workspace, or the opt-out may be
+  a transcript, or that runs steps (any but a `SessionStart` or `Stop`) though
+  it names none, then leaves a marker, whether or not anything turns tracing on
+  by then, as a later event may name another workspace, or the opt-out may be
   lifted. So does an event of a traced conversation that saves none of the
   limits above (one that names no workspace while the user-global config cannot
   be read, or that opts out anywhere but in a child workspace), except a
@@ -442,70 +446,116 @@ tighten-only**:
   it ran in are found, can be read and are still traced, none under a stricter
   `dry_run` or `metadata_only` than the conversation keeps already: the next
   event there sends its steps, still dry-run when they ran so. It leaves one
-  otherwise, also when the conversation has state in more than one directory. An
-  event a policy turns off that cannot open the conversation's state, for
-  example as its lock is not free, leaves one as well.
+  otherwise, also when the conversation has state in more than one directory,
+  as no state then knows every workspace of the turn. As such a turn is held
+  even where each workspace is traced, `<state_dir>/errors.log` then gets a
+  line that starts `held a turn:` and says in how many directories. An event a
+  policy turns off that cannot open the conversation's state, for example as
+  its lock is not free, leaves one as well.
 
   The marker lists the transcripts such events named (up to 16) and how large
-  each was, with a hash of the request of the held turn until that is written
-  there, and with a new random tag each time it is written. It is kept in the
-  state directory the environment gives (`BQAA_STATE_DIR`, or the default one),
+  each was, with a hash of the request of the held turn until an event that
+  names the transcript finds it in a line written there since (what else is
+  written first, such as a system message or a late reply of the turn before,
+  does not count, and the hash stays when more than 16 MiB were written since),
+  the executions its events ran in (the last 8, by a hash of their
+  `executionId`), and a new random tag each time it is written. One that lists
+  no transcript still holds back those executions, and each transcript a later
+  event of the turn names (see below). It is kept in the state directory the
+  environment gives (`BQAA_STATE_DIR`, or the default one), the usual one,
   whatever `state_dir` a config names, so it is found once that config reads
-  again and from any workspace; only when that directory cannot be used is it
-  kept in the conversation's own. The marker is changed and removed under a lock
-  so that none marked meanwhile is lost; if the lock is not free after a short
-  wait, a removal leaves the marker and a mark writes it anyway.
+  again and from any workspace. When the usual one cannot be used, as this user
+  cannot write there (for example as it is read-only) or it is no directory of
+  this user (such as a file, or one others may write in), the marker is kept in
+  the first `state_dir` the user-global config names that can be written (the
+  one in its defaults first, then those of its project rules in order), so that
+  the events of every workspace keep it in one place, and else in the
+  conversation's own. Events look in each of these, but not in one that is no
+  directory of this user. When no state directory can be written, for example
+  on a full disk, `<state_dir>/errors.log` gets a line that starts
+  `could not keep a held turn:` (see [Known Limitations](#known-limitations)).
+  The marker is changed and removed under a lock so that none marked meanwhile
+  is lost; if the lock is not free after a short wait, a removal leaves the
+  marker and a mark writes it anyway.
 
   Once the conversation is traced, nothing goes out until its next turn starts,
   and a transcript an event names until then is listed too. The workspaces such
   an event names, and the `dry_run` or `metadata_only` it finds there, are saved
   all the same, so a turn that starts in a child workspace still goes out under
   the limits of its parent. An opt-out it finds is not kept as `metadata_only`
-  when every step the conversation left is one of a held turn. The start of the
-  next turn skips what its transcript holds by then. The held turn may still
-  write its last steps, or the rest of a line, after that, so everything before
-  the new turn's own request is dropped as well, unless the transcript already
-  ended with that request. A request written by the last time a held event named
-  the transcript counts as the held turn's, even with the same text, and so does
-  one whose line was only begun then. A turn that carries no request takes the
-  next one written as its own, and waits for a later turn to start while the
-  transcript ends in an unfinished line. Each transcript listed is from then on
-  read only once a turn starts in it, and from where it ends then, whenever it
-  would be read from its start (for example once its saved position is dropped
-  or no longer matches it, or another file takes its place while it is read),
-  and where the conversation left it before is forgotten. Until then an event
-  that names it, as a late one of the held turn, sends nothing it holds and does
-  not end the turn in progress. Only one that was empty when a turn started in
-  it is read from its start, until the request of that turn is found, and no
-  longer once that turn is held or blocked itself and the next one starts
-  elsewhere. One that is not there yet, or cannot be found by the name an event
-  gives, counts as empty unless a held event found something in it. While the
-  held turn has not written its request there, a turn that starts there and
-  whose request may be the same (the same text, or either is not known) is held
-  too, as the steps of the two could not be told apart. When another file takes
-  a listed transcript's place while it is read, what was read before still goes
-  out. A transcript that is a link is never read, on Windows either.
+  when every step the conversation left is one of a held turn. A turn starts at
+  a `PreInvocation` whose `invocationNum` is `0`, or that has none while its
+  request is the last thing its transcript holds, as a late one of the held turn
+  would else pass for a turn start. None starts in an execution the held turn
+  ran in, as that is a late call or a retry of that turn, and one that has no
+  `invocationNum` starts none while its request was written by the last time a
+  held event named the transcript, or may be the one the held turn has yet to
+  write there. The start of the next turn skips what its transcript holds by
+  then. The held turn may still write its last steps, or the rest of a line,
+  after that, so everything before the new turn's own request is dropped as
+  well, unless the transcript already ended with that request. A
+  request written by the last time a held event named the transcript counts as
+  the held turn's, even with the same text, and so does one whose line was only
+  begun then. A turn that carries no request takes the next one written as its
+  own, and waits for a later turn to start while the transcript ends in an
+  unfinished line. Each transcript listed is from then on read only once a turn
+  starts in it, and from where it ends then, whenever it would be read from its
+  start (for example once its saved position is dropped or no longer matches
+  it, or another file takes its place while it is read), and where the
+  conversation left it before is forgotten. Until then an event that names it,
+  as a late one of the held turn, sends nothing it holds and does not end the
+  turn in progress. Only one that was empty when a turn started in it is read
+  from its start, until the request of that turn is found, and no longer once
+  that turn is held or blocked itself and the next one starts elsewhere. One
+  that is not there yet, or cannot be found by the name an event gives, counts
+  as empty unless a held event found something in it. While the held turn has
+  not written its request there, a turn that starts there and whose request may
+  be the same (the same text, or either is not known) is held too, as the steps
+  of the two could not be told apart. When another file takes a listed
+  transcript's place while it is read, what was read before still goes out. A
+  transcript that is a link is never read, on Windows either.
+
+  Once the next turn has started, a late event of a held turn, or of one an
+  unreadable config blocked or left in `dry_run`, sends nothing at all, as it
+  may carry the text of that turn itself. It is told by the `executionId` of an
+  execution that turn ran in (the last 8 are kept); one that carries none cannot
+  be told apart (see [Known Limitations](#known-limitations)).
 
   A conversation may have state in more than one directory, when a project rule
-  names a `state_dir` for one of its workspaces. Only the state a turn starts in
-  skips the held turn, so once the marker is removed a skip record
-  (`skip-<digest>.json`, next to where the marker was) keeps what it listed. A
+  names a `state_dir` for one of its workspaces. Two names of one directory, for
+  example through `..` or a link above it, count as one. Only the state a turn
+  starts in skips the held turn, so once the marker is removed a skip record
+  (`skip-<digest>.json`, kept where a marker would be) keeps what it listed. A
   state that has not skipped what the record lists sends nothing until a turn
   starts there, which skips it. An event blocked in a child workspace, or by the
-  parent workspace's config, adds its transcript as well, as only the state it
-  ran under holds its limits. The record also keeps the largest size each was
-  seen with and the request a held turn has yet to write there, so a turn that
-  may ask the same is held in every state. A marker or record that had to be
-  kept in the conversation's own directory is added to the record in the usual
-  one by the next event that names the workspace and finds that directory usable
-  again. The record is written under the same lock as the marker and swept like
-  it.
+  parent workspace's config, adds its transcript as well, or the one read last
+  when it names none, and its execution, as only the state it ran under holds
+  its limits; with no transcript known, the record still holds back that
+  execution, and every state that did not skip it. The record also keeps the
+  largest size each was seen with, the request a held turn has yet to write
+  there, so a turn that may ask the same is held in every state, and the
+  executions of the turns it holds. What a held turn left in another of the
+  directories events look in, as the first one could not be written then, is
+  added by the next event to the record in the first one that can be written
+  now. Only a regular file is added. A record added is removed from where it
+  was only if nothing was written to it since it was read, and only when it
+  went to the usual directory, the one every state reads. While what is there
+  cannot be added, for example as the lock of the record it goes to is not
+  free, the event sends nothing, as it cannot tell whether it is of that turn;
+  a later one adds it. The record is written under the same lock as the marker
+  and swept like it.
 
   The other events of that turn send while the marker keeps the tag that turn
-  start read, for example when its lock was not free in time to remove it. A
-  marker written again since, or one that can no longer be read, holds
+  start read, for example when its lock was not free in time to remove it, as
+  long as a skip record read with it had the same tag, if any. A marker or
+  record written again since, or one that can no longer be read, holds
   everything back again until the next turn starts, which skips again what its
   transcript holds by then, so the steps of the turn in between are not sent.
+  The record takes a new tag whenever a marker or record it has not taken yet
+  is added to it, even when that adds nothing new, so a state that skipped it
+  skips again at its next turn start. It keeps the tags of the last 8 writes
+  it took in whole, so a marker it took, as one that could not be removed,
+  counts as skipped for a state that skipped the record.
   With more than 16, or a marker that cannot be read, the conversation stays in
   `dry_run` and `metadata_only` for good. Once nothing else of its conversation
   is saved, the sweep, which a `Stop` that sends nothing for an opted-out
@@ -519,8 +569,8 @@ tighten-only**:
 
 ### Known Limitations
 
-The first is in how the hooks follow a conversation. The second is the open
-part of item 3 in the
+The first seven are in how the hooks follow a conversation. The eighth is the
+open part of item 3 in the
 [earlier follow-up issue](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/issues/243).
 
 - **Turns that ran under the kill switch can be uploaded later**: With
@@ -532,6 +582,47 @@ part of item 3 in the
   turns. To keep those local, start a new conversation when you turn tracing
   back on, or opt the workspace out instead of using the kill switch: the turns
   an opt-out holds back are never sent.
+- **A held turn that no state directory can keep can be uploaded later**: When
+  no state directory can be written, for example on a full disk, the hooks
+  cannot remember a held turn (see **Held turns** above). They say so in
+  `<state_dir>/errors.log` if they can, and if the same conversation goes on
+  once tracing is on, they may upload the prompts and replies of that turn. To
+  keep those local, start a new conversation.
+- **A late event that carries no `executionId` is not told apart**: Once the
+  next turn has started, the hooks tell an event of a held or blocked turn by
+  the `executionId` it carries. One that carries none passes for an event of
+  the turn in progress and sends what it carries itself, such as the reply,
+  the result of a tool, or the request of that turn. A late first call of a
+  held turn (`invocationNum` `0`) that carries none may also pass for the
+  start of the next turn.
+- **A `state_dir` that cannot be read holds back every conversation**: A
+  `state_dir` the user-global config names that is a directory of this user
+  but cannot be read (for example as nobody may list it, or on a network
+  mount that went away) may hold a held turn of any conversation. Every
+  conversation that runs meanwhile then stays in `dry_run` and
+  `metadata_only` for good, as when the usual state directory cannot be
+  read. Fix its permissions, or remove it from the config.
+- **A held turn in a `state_dir` the config no longer names is not found**:
+  A held turn kept in a `state_dir` of the user-global config, as the usual
+  state directory could not be used, is not looked for once the config no
+  longer names that directory. If the same conversation goes on, the hooks
+  may then upload the prompts and replies of that turn. Keep the directory
+  in the config while such a conversation goes on, or start a new one.
+- **A held turn whose events name no transcript notes no request**: Such a
+  turn cannot note the request it has yet to write (see **Held turns**
+  above). When it writes that request only after the next turn started, a
+  next turn that asks the same may take it for its own, and send the steps
+  of the held turn that follow it.
+- **A full state directory holds back a conversation**: The hooks check that
+  this user may write in a state directory before they keep a held turn
+  there, but not that its disk has room, or what a Windows access control
+  list allows. While the first one they may write in cannot be written and
+  another keeps part of a held turn, the events of that conversation send
+  nothing; once it can be written, a later event sends the steps they left.
+  When a directory turns read-only while it keeps a held turn, the skip
+  record counts that turn as skipped for its last 8 writes only: past those,
+  the next turn start skips again, and the steps of the turns in between are
+  not sent.
 - **A workspace-local `dry_run` does not count when project rules tie**: Of two
   equally specific rules that are both enabled, one that sets `dry_run` and
   records full text wins over one that sets only `metadata_only`, even when the
