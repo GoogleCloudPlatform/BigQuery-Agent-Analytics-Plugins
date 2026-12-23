@@ -2807,6 +2807,10 @@ def _is_spaced_cookie_pair_at(text: str, pos: int, limit: int) -> bool:
   )
 
 
+# A spaced pair with nothing but delimiters after its value.
+_SPACED_PAIR_ONLY_RE = re.compile(
+    r"[^\s=]+=[ \t]+(?:\"[^\"]*\"|[^\s;,\"]+)[\s;,]*"
+)
 # A label inside a cookie value with its secret after a space (`x=token= abc`).
 _NESTED_SPACED_LABEL_RE = re.compile(r"=[^\s;,=]{1,64}=[ \t]+[^\s;,]")
 # A value that runs into an arrow with more text after it (`x=abc=>,; Path=/`).
@@ -2914,40 +2918,6 @@ def _open_attr_outside_request_bounds(text: str, start: int, end: int) -> int:
         return m_attr.end()
     seg_s = ln_e + 1
   return -1
-
-
-def _spaced_cookie_pair_end(
-    text: str, pos: int, limit: int, closer: str = ""
-) -> int:
-  """Returns the end of the text that a spaced pair keeps in the cookie value,
-  for a pair that `_is_spaced_cookie_pair_at(text, pos, limit)` accepted.
-
-  The value and everything after it on the line (more words, `"..."` quoted
-  runs, `;`-separated segments) stay in the cookie value, up to a following
-  diagnostic stop field such as `status=200` that no `;` or `,` leads, so a
-  later pass sees the same `name=[REDACTED]` boundary. Runs in O(len) time.
-  """
-  end = text.index("=", pos, limit) + 1
-  first = True
-  while True:
-    w = end
-    while w < limit and _is_horiz_ws(text[w]):
-      w += 1
-    if w >= limit:
-      return end
-    if (
-        not first
-        and text[end - 1] not in ";,"
-        and _match_diag_kv_prefix(text, w, limit, closer) in _DIAG_STOP_KEYS
-    ):
-      return end
-    first = False
-    end = w
-    if text[end] == '"':
-      q_end = text.find('"', end + 1, limit)
-      end = limit if q_end == -1 else q_end + 1
-    while end < limit and not _is_horiz_ws(text[end]):
-      end += 1
 
 
 _BOUNDED_LINE_PREFIX_LOOKAHEAD = 272
@@ -9233,6 +9203,7 @@ def _collect_sensitive_header_spans(
     allow_wrapped_value: bool = False,
     strict_row_wrap: bool = False,
     allow_safe_kv_clamp: bool = True,
+    extend_cookies: bool = True,
 ) -> list[tuple[int, int, str, int, int]]:
   """Collects O(n) sensitive HTTP header value spans on ``text``."""
   spans: list[tuple[int, int, str, int, int]] = []
@@ -9727,6 +9698,9 @@ def _collect_sensitive_header_spans(
       if curl_hdr_at != -1:
         end = curl_hdr_at
     rejected_scheme_wrap = False
+    # Start of the first line that only the `extend_cookie_wrap` rules keep in
+    # the cookie value in `redact_diagnostic`.
+    extended_from = -1
     if allow_wrapped_value and not clamped_by_nul and end == hdr_stop:
       cont_delims = (
           ";"
@@ -9747,7 +9721,8 @@ def _collect_sensitive_header_spans(
       # an earlier sensitive header: the text is joined into one line, and a
       # second pass masks the earlier tail only while the later one is unsafe.
       extend_cookie_wrap = bool(
-          is_cookie_hdr
+          extend_cookies
+          and is_cookie_hdr
           and (strict_row_wrap or not has_earlier_sens_hdr)
           and not _later_line_labels_other_secret(start)
       )
@@ -9807,6 +9782,7 @@ def _collect_sensitive_header_spans(
       rd_force_rest = False
       # End of the last spaced pair kept in this cookie value.
       spaced_pair_end = -1
+      spaced_pair_has_tail = False
       saw_secret_label_wrap = bool(
           wrapped_empty_header
           and (
@@ -10422,8 +10398,8 @@ def _collect_sensitive_header_spans(
 
       def _is_extended_wrap_line(line_s: int, line_e: int) -> bool:
         """True when only the `extend_cookie_wrap` rules may have kept the
-        line in the cookie value: a comma-led pair, a spaced pair after a
-        delimiter, or a request attribute outside its bounds."""
+        line in the cookie value: a comma-led pair, a spaced pair, or a
+        request attribute outside its bounds."""
         while line_s < line_e and _is_horiz_ws(text[line_s]):
           line_s += 1
         p_s = line_s
@@ -10433,7 +10409,7 @@ def _collect_sensitive_header_spans(
           return False
         return (
             _is_comma_led_cookie_pair_line(text, line_s, line_e, closer)
-            or (p_s > line_s and _is_spaced_cookie_pair_at(text, p_s, line_e))
+            or _is_spaced_cookie_pair_at(text, p_s, line_e)
             or _is_unsafe_request_cookie_attr_lead_line(line_s, line_e)
             or (
                 line_e - p_s > 1024
@@ -11453,14 +11429,17 @@ def _collect_sensitive_header_spans(
 
       while cur_line_end == cur_hdr_stop and cur_line_end < next_nul:
         if is_cookie_hdr and not strict_row_wrap:
+          if extended_from == -1 and _is_extended_wrap_line(
+              cur_line_start, cur_line_end
+          ):
+            extended_from = cur_line_start
           if match_start == forced_wrap_hdr_start:
             # The wrap of an earlier `Set-Cookie:` header goes on in this
             # header, so only status fields after it stay readable.
             if not _only_fixed_diag_lines_after(cur_hdr_stop, next_nul):
               absorb_next_line_rd = True
           elif (
-              rd_force_rest
-              or _is_extended_wrap_line(cur_line_start, cur_line_end)
+              rd_force_rest or extended_from == cur_line_start
           ) and not (
               _only_fixed_diag_lines_after(cur_hdr_stop, next_nul)
               or _next_line_starts_sensitive_header(cur_hdr_stop)
@@ -15084,14 +15063,26 @@ def _collect_sensitive_header_spans(
                         and _is_spaced_cookie_pair_at(text, scan, next_end)
                     ):
                       # A delimited `name= value` pair keeps its spaced value
-                      # inside the cookie span instead of ending it at `name=`.
-                      scan = _spaced_cookie_pair_end(
-                          text, scan, next_end, closer
-                      )
+                      # and the rest of its line inside the cookie span
+                      # instead of ending it at `name=`.
+                      pair_s = scan
+                      scan = next_end
+                      while _is_horiz_ws(text[scan - 1]):
+                        scan -= 1
                       last_tok_end = scan
                       expires_date_tokens = 0
                       ends_with_spaced_pair = scan == next_end
                       spaced_pair_end = scan
+                      if strict_row_wrap:
+                        # `name= value` with more text after it on the line.
+                        spaced_pair_has_tail = spaced_pair_has_tail or (
+                            _SPACED_PAIR_ONLY_RE.fullmatch(
+                                text, pair_s, next_end
+                            )
+                            is None
+                        )
+                      elif extended_from == -1:
+                        extended_from = content_start
                       if (
                           not strict_row_wrap
                           and scan == next_hdr_stop
@@ -15100,6 +15091,7 @@ def _collect_sensitive_header_spans(
                           )
                       ):
                         absorb_next_line_rd = True
+                        rd_force_rest = True
                       continue
                     flag_end = scan
                     while (
@@ -15842,6 +15834,74 @@ def _collect_sensitive_header_spans(
             ):
               absorb_next_line_rd = True
               break
+
+      def _mask_rest(pos: int) -> None:
+        """Masks the text from `pos` to the end of the wrapped block, except
+        for trailing status fields. Text that only the extended rules mask no
+        longer makes a second pass mask what follows it."""
+        rest_e = ln_s = pos
+        while True:
+          ln_e = min(_line_stop(text, ln_s), next_nul)
+          if (
+              _FIXED_DIAG_OR_BLANK_LINE_RE.fullmatch(text, ln_s, ln_e) is None
+          ):
+            rest_e = ln_e
+          ln_s = ln_e + (2 if text.startswith("\r\n", ln_e) else 1)
+          if (
+              ln_s >= next_nul
+              or text[ln_s] in "\r\n"
+              or _next_line_starts_sensitive_header(ln_e)
+              or strict_row_wrap
+              and (
+                  _LOG_PREFIX_LINE_RE.match(text, ln_s, next_nul) is not None
+                  or _is_sibling_http_header_line(
+                      text, ln_s, next_nul, 0, base_indent, header_re
+                  )
+              )
+          ):
+            break
+        while pos < rest_e and (text[pos] in "\r\n" or _is_horiz_ws(text[pos])):
+          pos += 1
+        if closer:
+          q = text.find(closer, pos, rest_e)
+          if q != -1:
+            rest_e = q
+            while rest_e > pos and (
+                text[rest_e - 1] in ";," or _is_horiz_ws(text[rest_e - 1])
+            ):
+              rest_e -= 1
+        if pos < rest_e:
+          spans.append((pos, rest_e, REDACTED, 1, 2))
+
+      if spaced_pair_has_tail:
+        _mask_rest(end)
+      if is_cookie_hdr and not strict_row_wrap and end > hdr_stop:
+        lst_e = min(_line_stop(text, end), next_nul)
+        lst_s = 1 + max(
+            text.rfind("\n", hdr_stop, end), text.rfind("\r", hdr_stop, end)
+        )
+        if end < lst_e and _is_extended_wrap_line(lst_s, lst_e):
+          # The value ends inside a line that only the extended rules keep.
+          if extended_from == -1:
+            extended_from = lst_s
+          _mask_rest(end)
+      if extended_from != -1:
+        # From such a line on, an attribute stays readable only within the
+        # request bounds.
+        ext_e = min(_line_stop(text, end), next_nul)
+        attr_m = _COOKIE_ATTR_FIELD_RE.search(text, extended_from, ext_e)
+        while attr_m is not None:
+          fld_e = text.find(";", attr_m.end(), ext_e)
+          fld_e = ext_e if fld_e == -1 else fld_e
+          val_e = fld_e
+          while text[val_e - 1] == "," or _is_horiz_ws(text[val_e - 1]):
+            val_e -= 1
+          if not _is_safe_cookie_attr_only_line(
+              text, attr_m.start(), val_e, set_cookie=False
+          ):
+            _mask_rest(attr_m.end())
+            break
+          attr_m = _COOKIE_ATTR_FIELD_RE.search(text, fld_e, ext_e)
     if (
         allow_wrapped_value
         and allow_safe_kv_clamp
@@ -17298,7 +17358,7 @@ def _clamp_token_end_to_nul(
   return end
 
 
-def _collect_redaction_spans(
+def _collect_spans_once(
     text: str,
     *,
     priority_offset: int = 0,
@@ -17308,6 +17368,7 @@ def _collect_redaction_spans(
     allow_wrapped_header_value: bool = False,
     strict_row_wrap: bool = False,
     allow_safe_kv_clamp: bool = True,
+    extend_cookies: bool = True,
 ) -> tuple[list[tuple[int, int, str, int, int]], bool, int]:
   """Collects all O(n) redaction spans on ``text`` for single-pass splicing."""
   nul_bounds_set = frozenset(nul_bounds) if nul_bounds else frozenset()
@@ -17763,6 +17824,7 @@ def _collect_redaction_spans(
             allow_wrapped_value=allow_wrapped_header_value,
             strict_row_wrap=strict_row_wrap,
             allow_safe_kv_clamp=allow_safe_kv_clamp,
+            extend_cookies=extend_cookies,
         )
     )
     spans.extend(
@@ -17904,6 +17966,33 @@ def _collect_redaction_spans(
         (s, e, r, c, p + priority_offset) for s, e, r, c, p in spans
     ]
   return spans, truncated, dropped
+
+
+_WRAPPED_COOKIE_RE = re.compile(r"(?i)cookie[\\\"']{0,4}[ \t]*:[^\r\n]*[\r\n]")
+
+
+def _collect_redaction_spans(
+    text: str, *, allow_wrapped_header_value: bool = False, **kwargs: Any
+) -> tuple[list[tuple[int, int, str, int, int]], bool, int]:
+  """Collects all O(n) redaction spans on ``text`` for single-pass splicing.
+
+  With a wrapped cookie, the spans are collected with and without the rules
+  that extend a cookie value over more lines, and both sets are masked. A line
+  that those rules take into the cookie value can so never expose text that the
+  shared wrap rules mask."""
+  res = _collect_spans_once(
+      text, allow_wrapped_header_value=allow_wrapped_header_value, **kwargs
+  )
+  if allow_wrapped_header_value and _WRAPPED_COOKIE_RE.search(text):
+    res[0].extend(
+        _collect_spans_once(
+            text,
+            allow_wrapped_header_value=True,
+            extend_cookies=False,
+            **kwargs,
+        )[0]
+    )
+  return res
 
 
 def _redact_text_core(

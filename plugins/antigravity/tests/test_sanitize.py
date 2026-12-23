@@ -21946,6 +21946,22 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             ("SecA111", "SecB222", "SecC333"),
         ),
         (
+            "spaced_pair_then_user_id_on_the_same_line",
+            '"Cookie: sid=SecA111\n;session= SecB222 user_id=123456 \n'
+            '  Path = /654321,a=[REDACTED];",Host: example.com',
+            f'"Cookie: sid={red};session={red};",Host: example.com',
+            None,
+            ("SecA111", "SecB222", "123456", "654321"),
+        ),
+        (
+            "inner_spaced_pair_then_two_lines",
+            "Set-Cookie: \n, a=[REDACTED];HttpOnly\nSecA111; session= SecB222,"
+            "\notp=SecC333\nuser_id=123456",
+            None,
+            f"Set-Cookie: , a={red};{red}; session={red}, otp={red}",
+            ("SecA111", "SecB222", "SecC333", "123456"),
+        ),
+        (
             "spaced_pair_then_wrapped_header_value",
             "Cookie: sid=SecA111\n; e= X-Api-Key:\nSecB333",
             f"Cookie: sid={red}\n; e= X-Api-Key:\n{red}",
