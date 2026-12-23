@@ -20828,14 +20828,16 @@ class TestParityAndTranscript(unittest.TestCase):
           "refused": False,
           "global_refused": True,
           "enabled": True,
-          "workspace_opt_out": False,
+          "workspace_enabled_false": False,
       }
       return types.SimpleNamespace(**{**base, **fields})
 
     unreadable = hook_entrypoint._policy_unreadable
     self.assertIs(unreadable(policy()), True)
     self.assertIs(unreadable(policy(enabled=False)), True)
-    self.assertIs(unreadable(policy(enabled=False, workspace_opt_out=True)), False)
+    self.assertIs(
+        unreadable(policy(enabled=False, workspace_enabled_false=True)), False
+    )
     self.assertIs(unreadable(policy(global_refused=False)), False)
     self.assertIs(unreadable(policy(global_refused=False, enabled=False, refused=True)), True)
 

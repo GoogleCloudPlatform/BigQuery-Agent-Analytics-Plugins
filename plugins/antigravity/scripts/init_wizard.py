@@ -33,7 +33,6 @@ import dataclasses
 import errno
 import importlib
 import json
-import math
 import os
 import re
 import secrets
@@ -733,30 +732,12 @@ def _assert_json_max_depth(
                     stack.append((item, next_depth))
 
 
-def _reject_json_constant(name: str) -> Any:
-    """Refuses NaN, Infinity, and -Infinity, which are not JSON values."""
-    raise ValueError(f"{name} is not a JSON value")
-
-
-def _finite_json_float(text: str) -> float:
-    """Parses a JSON number, refusing one too large for a float (1e999)."""
-    value = float(text)
-    if not math.isfinite(value):
-        raise ValueError(f"the number {text} is out of range")
-    return value
-
-
 def _parse_existing_config_bytes(raw: bytes, path: Path) -> dict[str, Any]:
     if not raw.strip():
         return {"version": 1, "defaults": {}, "projects": {}}
     try:
         text = raw.removeprefix(b"\xef\xbb\xbf").decode("utf-8")
-        # Refuses what other JSON readers reject, as a save would write it.
-        parsed = json.loads(
-            text,
-            parse_constant=_reject_json_constant,
-            parse_float=_finite_json_float,
-        )
+        parsed = json.loads(text)
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise ValueError(
             f"Existing config {path} contains invalid JSON: {_redact(str(exc), max_chars=200)}"
@@ -850,18 +831,11 @@ def _serialize_config_payload(data: Mapping[str, Any], path: Path) -> bytes:
     reorders the file. Which project rule applies never depends on key order:
     ``config._match_project_rule`` ranks equally specific rules by what they
     resolve to and then by spelling. The same cap applies when reading, so a
-    write must never produce a file that the next read would refuse; nor one
-    holding a number JSON cannot represent (NaN or an infinity).
+    write must never produce a file that the next read would refuse.
     """
-    try:
-        text = json.dumps(
-            data, indent=2, sort_keys=False, ensure_ascii=False, allow_nan=False
-        )
-    except ValueError as exc:
-        raise ValueError(
-            f"Refusing to write config file {path}: {exc}. Nothing was changed."
-        ) from exc
-    payload = (text + "\n").encode("utf-8")
+    payload = (
+        json.dumps(data, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
+    ).encode("utf-8")
     if len(payload) > _MAX_CONFIG_BYTES:
         raise ValueError(
             f"Refusing to write config larger than 1 MiB ({len(payload)} bytes): {path}"
@@ -978,8 +952,6 @@ class _ProjectRuleFloor:
     ``workspace_override`` is the inherited allow_workspace_destination_override
     and ``workspace_gcp_project`` the project the workspace-local config would
     supply; together they decide whether that config can enable a rule.
-    ``workspace_dry_run`` is True when the workspace-local config turns on
-    dry_run, which puts every rule in dry-run.
     """
 
     enabled: bool = False
@@ -988,7 +960,6 @@ class _ProjectRuleFloor:
     gcp_project: str = ""
     workspace_override: bool = False
     workspace_gcp_project: str = ""
-    workspace_dry_run: bool = False
 
 
 def _project_rule_floor(
@@ -1002,14 +973,13 @@ def _project_rule_floor(
     environment, so a rule that leaves ``enabled``, ``dry_run``, or
     ``privacy_mode`` out is ranked by the inherited value. Under
     ``BQAA_TRACE_ENABLED=true`` a project from the workspace-local config can
-    enable such a rule, and a dry_run it turns on puts every rule in dry-run, so
-    the floor also carries that project and dry_run, read as the resolver reads
-    them. Matching with the same floor keeps ``init`` on the rule the hooks apply.
-    Every top-level key of ``data`` but ``projects`` is passed to the resolver as
-    it is, so a ``defaults`` value that is not a dict is ignored here as the
-    resolvers ignore it. ``BQAA_TRACE_ENABLED`` is left out: the resolver applies
-    it only after choosing a rule, and ``_match_project_rule`` reads it from the
-    environment it is given.
+    enable such a rule, so the floor also carries that project, read as the
+    resolver reads it. Matching with the same floor keeps ``init`` on the rule the
+    hooks apply. ``data`` is passed to the resolver as it is, so a ``defaults``
+    value that is not a dict is ignored here as the resolvers ignore it.
+    ``BQAA_TRACE_ENABLED`` is left out: the resolver applies it only after
+    choosing a rule, and ``_match_project_rule`` reads it from the environment it
+    is given.
     """
     config_mod = _import_sibling("config")
     resolve = getattr(config_mod, "resolve_config", None) if config_mod is not None else None
@@ -1022,20 +992,19 @@ def _project_rule_floor(
         cwd=None,
         env={key: value for key, value in env.items() if key != "BQAA_TRACE_ENABLED"},
         config_path=os.devnull,
-        global_config={key: value for key, value in data.items() if key != "projects"},
+        global_config={
+            key: data[key]
+            for key in ("allow_workspace_destination_override", "defaults")
+            if key in data
+        },
     )
     workspace_project = ""
-    workspace_dry_run = False
     read_workspace = getattr(config_mod, "_read_workspace_config", None)
     project_of = getattr(config_mod, "_workspace_gcp_project", None)
-    dry_run_of = getattr(config_mod, "_workspace_dry_run", None)
-    if callable(read_workspace) and (callable(project_of) or callable(dry_run_of)):
+    if callable(read_workspace) and callable(project_of):
         found = read_workspace(str(workspace), env)
         if found is not None:
-            if callable(project_of):
-                workspace_project = str(project_of(found[1]) or "")
-            if callable(dry_run_of):
-                workspace_dry_run = bool(dry_run_of(found[1]))
+            workspace_project = str(project_of(found[1]) or "")
     return _ProjectRuleFloor(
         enabled=bool(getattr(base, "enabled", False)),
         dry_run=bool(getattr(base, "dry_run", False)),
@@ -1043,7 +1012,6 @@ def _project_rule_floor(
         gcp_project=str(getattr(base, "gcp_project", "") or ""),
         workspace_override=bool(getattr(base, "allow_workspace_destination_override", False)),
         workspace_gcp_project=workspace_project,
-        workspace_dry_run=workspace_dry_run,
     )
 
 
@@ -1058,7 +1026,6 @@ def _resolve_project_target(
     base_gcp_project: str = "",
     base_workspace_override: bool = False,
     workspace_gcp_project: str = "",
-    workspace_dry_run: bool = False,
 ) -> tuple[str, str, str | None, dict[str, Any] | None]:
     """Find the project rule that ``init`` should update for ``workspace``.
 
@@ -1066,8 +1033,8 @@ def _resolve_project_target(
     is ``"exact"`` (a rule keyed by this path), ``"alias"`` (a rule naming the
     same directory differently, e.g. ``~/work/svc``; it is updated in place),
     ``"parent"`` (a broader prefix rule; a new entry is added), or ``"new"``.
-    The ``base_*``, ``workspace_gcp_project`` and ``workspace_dry_run`` values
-    come from ``_project_rule_floor``.
+    The ``base_*`` and ``workspace_gcp_project`` values come from
+    ``_project_rule_floor``.
     """
     ws_key = str(workspace)
     config_mod = _import_sibling("config")
@@ -1091,7 +1058,6 @@ def _resolve_project_target(
         base_gcp_project=base_gcp_project,
         base_workspace_override=base_workspace_override,
         workspace_gcp_project=workspace_gcp_project,
-        workspace_dry_run=workspace_dry_run,
     )
     if matched is None:
         return ws_key, "new", None, None
@@ -1115,12 +1081,11 @@ def _assert_project_entry_effective(
     base_gcp_project: str = "",
     base_workspace_override: bool = False,
     workspace_gcp_project: str = "",
-    workspace_dry_run: bool = False,
 ) -> None:
     """Refuse a project entry that another rule would shadow once saved.
 
-    The ``base_*``, ``workspace_gcp_project`` and ``workspace_dry_run`` values
-    come from ``_project_rule_floor``.
+    The ``base_*`` and ``workspace_gcp_project`` values come from
+    ``_project_rule_floor``.
     """
     config_mod = _import_sibling("config")
     matcher = (
@@ -1140,7 +1105,6 @@ def _assert_project_entry_effective(
         base_gcp_project=base_gcp_project,
         base_workspace_override=base_workspace_override,
         workspace_gcp_project=workspace_gcp_project,
-        workspace_dry_run=workspace_dry_run,
     )
     if matched is not None and matched[0] == write_key:
         return
@@ -1334,7 +1298,6 @@ def _merge_config_entry(
         base_gcp_project=floor.gcp_project,
         base_workspace_override=floor.workspace_override,
         workspace_gcp_project=floor.workspace_gcp_project,
-        workspace_dry_run=floor.workspace_dry_run,
     )
     if relation in ("exact", "alias") and isinstance(matched_entry, Mapping):
         section = dict(matched_entry)
@@ -1365,7 +1328,6 @@ def _merge_config_entry(
         base_gcp_project=floor.gcp_project,
         base_workspace_override=floor.workspace_override,
         workspace_gcp_project=floor.workspace_gcp_project,
-        workspace_dry_run=floor.workspace_dry_run,
     )
     data["projects"] = projects
     return "project", write_key, section
@@ -2251,7 +2213,6 @@ def _extract_persisted_retention(
         base_gcp_project=floor.gcp_project,
         base_workspace_override=floor.workspace_override,
         workspace_gcp_project=floor.workspace_gcp_project,
-        workspace_dry_run=floor.workspace_dry_run,
     )
     has_value = (
         isinstance(matched_entry, Mapping)
@@ -2701,7 +2662,6 @@ def run_init_wizard(
             base_gcp_project=floor.gcp_project,
             base_workspace_override=floor.workspace_override,
             workspace_gcp_project=floor.workspace_gcp_project,
-            workspace_dry_run=floor.workspace_dry_run,
         )
     stored = _stored_init_defaults(
         existing_global_data, is_global=is_global, matched_entry=matched_entry

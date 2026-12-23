@@ -3762,8 +3762,13 @@ class TestConfigResolution(unittest.TestCase):
             got = (res.enabled, res.dry_run, res.gcp_project, res.agy_project)
             self.assertEqual(got, expected)
 
-  def test_a_workspace_dry_run_ranks_equally_specific_rules_by_privacy(self) -> None:
-    """A workspace-local dry_run puts every rule in dry-run, so privacy_mode breaks a tie."""
+  def test_a_workspace_dry_run_does_not_rank_equally_specific_rules(self) -> None:
+    """A workspace-local dry_run never changes which of two tied rules applies.
+
+    The rules are ranked by what they set or inherit. A rule another workspace of
+    the conversation would not get may name another state_dir, whose events do not
+    know of the steps this workspace ran in dry-run.
+    """
     proj = self.home / "proj"
     proj.mkdir()
     dry_rule = {
@@ -3777,23 +3782,20 @@ class TestConfigResolution(unittest.TestCase):
         "privacy_mode": "metadata_only",
         "agy_project": "private-rule",
     }
-    private_wins = (True, True, "metadata_only", "private-rule")
-    dry_wins = (True, True, "full", "dry-rule")
-    # (workspace .bqaa.json, the rule that leaves dry_run to the base, expected)
-    cases: tuple[tuple[dict[str, Any], dict[str, Any], tuple[Any, ...]], ...] = (
-        ({"dry_run": True}, private_rule, private_wins),
-        ({"dry_run": "yes"}, private_rule, private_wins),
-        # An unrecognized value fails closed with dry_run=true, so it is a floor too.
-        ({"dry_run": "flase"}, private_rule, private_wins),
-        # The workspace keeps a rule's own dry_run=false in dry-run as well.
-        ({"dry_run": True}, {**private_rule, "dry_run": False}, private_wins),
-        ({}, private_rule, dry_wins),
-        ({"dry_run": False}, private_rule, dry_wins),
-        ({"dry_run": " "}, private_rule, dry_wins),
+    want = (True, True, "full", "dry-rule")
+    # (workspace .bqaa.json, the rule that leaves dry_run to the base)
+    cases: tuple[tuple[dict[str, Any], dict[str, Any]], ...] = (
+        ({}, private_rule),
+        ({"dry_run": True}, private_rule),
+        ({"dry_run": "yes"}, private_rule),
+        ({"dry_run": "flase"}, private_rule),
+        ({"dry_run": True}, {**private_rule, "dry_run": False}),
+        ({"dry_run": False}, private_rule),
+        ({"dry_run": " "}, private_rule),
     )
     keys = ("~/proj", str(proj))
-    cfg_path = self.root / "workspace_dry_run_floor.json"
-    for ws_cfg, other, want in cases:
+    cfg_path = self.root / "workspace_dry_run_tie.json"
+    for ws_cfg, other in cases:
       (proj / ".bqaa.json").write_text(json.dumps(ws_cfg), encoding="utf-8")
       for dry_key, other_key in (keys, keys[::-1]):
         rules = [(dry_key, dry_rule), (other_key, other)]
@@ -3810,46 +3812,41 @@ class TestConfigResolution(unittest.TestCase):
               got = (res.enabled, res.dry_run, res.privacy_mode, res.agy_project)
               self.assertEqual(got, want)
 
-  def test_a_workspace_dry_run_decides_a_disjoint_space_tiebreak_by_privacy(self) -> None:
-    """A canonical-only dry-run rule loses to a stricter lexical one under a workspace dry_run."""
-    base = self.root / "disjoint-workspace-dry"
-    (base / "elsewhere" / "w").mkdir(parents=True)
-    deep = base / "p" / "l"
-    deep.mkdir(parents=True)
-    hop = deep / "s"
-    self._symlink_dir_or_skip(base / "elsewhere", hop)
-    canonical_rule = {
-        "enabled": True,
-        "dry_run": True,
-        "privacy_mode": "full",
-        "agy_project": "canonical-rule",
-    }
-    lexical_rule = {
-        "enabled": True,
-        "privacy_mode": "metadata_only",
-        "agy_project": "lexical-rule",
-    }
-    ws_file = base / "elsewhere" / "w" / ".bqaa.json"
-    cfg_path = self.root / "disjoint_workspace_dry.json"
-    rules = [(str(deep), lexical_rule), (str(base / "elsewhere"), canonical_rule)]
-    for ws_cfg, want in (
-        ({"dry_run": True}, (True, True, "metadata_only", "lexical-rule")),
-        ({"dry_run": "flase"}, (True, True, "metadata_only", "lexical-rule")),
-        ({}, (True, True, "full", "canonical-rule")),
-    ):
-      ws_file.write_text(json.dumps(ws_cfg), encoding="utf-8")
-      for order, ordered in (("lexical_first", rules), ("canonical_first", rules[::-1])):
-        cfg_path.write_text(
-            json.dumps({
-                "defaults": {"gcp_project": "demo-gcp", "dataset": "ds"},
-                "projects": dict(ordered),
-            }),
-            encoding="utf-8",
-        )
-        with self.subTest(workspace=ws_cfg, order=order):
-          for res in self._resolve_with_both(hop / "w", cfg_path):
-            got = (res.enabled, res.dry_run, res.privacy_mode, res.agy_project)
-            self.assertEqual(got, want)
+  def test_a_workspace_dry_run_keeps_an_opt_out_reached_through_links(self) -> None:
+    """A workspace-local dry_run never replaces a project opt-out or metadata_only.
+
+    The workspace is reached through links, so a rule for the directory it really
+    is in competes with one for the path it was named by. Whether tracing is on
+    and what is recorded stay the same whatever dry_run the workspace sets.
+    """
+    repo = self.root / "linked-opt-out"
+    (repo / "target" / "w").mkdir(parents=True)
+    (repo / "pkg").mkdir()
+    alias = self.root / "linked-opt-out-alias"
+    self._symlink_dir_or_skip(repo, alias)
+    self._symlink_dir_or_skip(repo / "target", repo / "pkg" / "link")
+    ws = repo / "pkg" / "link" / "w"
+    cfg_path = self.root / "linked_opt_out.json"
+    for enabled in (False, True):
+      shared = {"enabled": enabled, "privacy_mode": "metadata_only"}
+      cfg_path.write_text(
+          json.dumps({
+              "defaults": {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"},
+              "projects": {
+                  str(repo): shared,
+                  str(alias): {**shared, "dry_run": True},
+                  str(repo / "pkg"): {"enabled": True, "privacy_mode": "full"},
+              },
+          }),
+          encoding="utf-8",
+      )
+      for ws_cfg in ({}, {"dry_run": False}, {"dry_run": True}, {"dry_run": "flase"}):
+        (ws / ".bqaa.json").write_text(json.dumps(ws_cfg), encoding="utf-8")
+        with self.subTest(project_enabled=enabled, workspace=ws_cfg):
+          for res in self._resolve_with_both(ws, cfg_path):
+            self.assertEqual(
+                (res.enabled, res.dry_run, res.privacy_mode), (enabled, True, "metadata_only")
+            )
 
   def test_refused_marks_only_a_workspace_config_that_fails_closed(self) -> None:
     """Only a workspace config that cannot be read safely sets refused; opt-outs never do."""
@@ -3974,7 +3971,7 @@ class TestConfigResolution(unittest.TestCase):
     non_object = self.root / "refused-global-list.json"
     non_object.write_text("[]", encoding="utf-8")
     oversized = self.root / "refused-global-oversized.json"
-    oversized.write_bytes(b" " * config._MAX_CONFIG_FILE_BYTES + b"{}")
+    oversized.write_bytes(b" " * 1_048_576 + b"{}")
     directory = self.root / "refused-global-dir.json"
     directory.mkdir()
     no_home = {k: v for k, v in env.items() if k != "HOME"}
@@ -4010,14 +4007,24 @@ class TestConfigResolution(unittest.TestCase):
             self.assertEqual(
                 (res.enabled, res.privacy_mode, res.dry_run), (False, "metadata_only", True)
             )
-            self.assertTrue(any("global config" in w for w in res.warnings), res.warnings)
-            # Either resolver names the file it could not read.
-            self.assertTrue(any(cfg_path.name in w for w in res.warnings), res.warnings)
+            # Either resolver names the file it could not read, and config.py says
+            # why tracing is off. The standalone one keeps both out of `warnings`,
+            # which `status`, `inspect` and `tail` print.
+            generic = "Disabled telemetry: the global config cannot be read safely"
+            self.assertIs(
+                generic in res.warnings, isinstance(res, config.ResolvedConfig), res.warnings
+            )
+            named = any(cfg_path.name in w for w in res.warnings)
+            if isinstance(res, config.ResolvedConfig) or label == "unresolved_home":
+              self.assertTrue(named, res.warnings)
+            else:
+              self.assertFalse(named, res.warnings)
+              self.assertIn(cfg_path.name, res.global_warning)
             self.assertNotIn("env:BQAA_TRACE_ENABLED", res.source_chain)
             ignored_on = any("Ignored workspace-local enabled=true" in w for w in res.warnings)
             self.assertIs(ignored_on, ws is claims_on, res.warnings)
           self.assertEqual((c_res.readable_privacy_mode, c_res.readable_dry_run), readable)
-          self.assertIs(c_res.workspace_opt_out, ws_opt_out)
+          self.assertIs(c_res.workspace_enabled_false, ws_opt_out)
     with self.subTest(global_config="garbled", kill_switch=True):
       kill = {**env, "BQAA_TRACE_ENABLED": "false"}
       for res in self._resolve_with_both(plain, garbled, env=kill):
@@ -4142,7 +4149,10 @@ class TestConfigResolution(unittest.TestCase):
           self.assertEqual(
               (res.enabled, res.privacy_mode, res.dry_run), (False, "metadata_only", True)
           )
-          self.assertIn("Unable to read config file bqaa.json: broken symlink", res.warnings)
+          reasons = (
+              res.warnings if isinstance(res, config.ResolvedConfig) else [res.global_warning]
+          )
+          self.assertIn("Unable to read config file bqaa.json: broken symlink", reasons)
           self.assertNotIn("env:BQAA_TRACE_ENABLED", res.source_chain)
     empty_target = self.root / "dotfiles-empty"
     empty_target.mkdir()

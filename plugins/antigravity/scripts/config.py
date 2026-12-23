@@ -85,9 +85,6 @@ _FALSY = frozenset({"false", "0", "no", "off"})
 _AGY_PROJECT_BAD_RE = re.compile(r"[^A-Za-z0-9._-]+")
 # Module flag (not os.name directly) so tests can exercise the Windows rules.
 _IS_WINDOWS = os.name == "nt"
-# Config files larger than this are not read (the global one is ignored and a
-# workspace-local one fails closed), so writers refuse to produce one.
-_MAX_CONFIG_FILE_BYTES = 1_048_576
 
 
 @dataclass
@@ -131,8 +128,12 @@ class ResolvedConfig:
   # relative path cannot be resolved, so none of its settings or project rules
   # applied and tracing is off, metadata_only and dry-run.
   global_refused: bool = False
-  # True when a workspace-local config turned tracing off (enabled: false).
+  # True when tracing is off only because the workspace-local config opts out, so
+  # that removing its `enabled` is enough to turn it on again.
   workspace_opt_out: bool = False
+  # True when a readable workspace-local config turns tracing off (enabled:
+  # false), whatever the layers before it set. The hooks keep it as an opt-out.
+  workspace_enabled_false: bool = False
   # privacy_mode and dry_run as the layers that could be read set them, before
   # a config that cannot be read forced metadata_only and dry-run; otherwise
   # the same as privacy_mode and dry_run. When a workspace-local config cannot
@@ -986,19 +987,6 @@ def _crosses_broken_link(path: Path) -> bool:
   return False
 
 
-def _reject_json_constant(name: str) -> Any:
-  """Refuses NaN, Infinity, and -Infinity, which are not JSON values."""
-  raise ValueError(f"{name} is not a JSON value")
-
-
-def _finite_json_float(text: str) -> float:
-  """Parses a JSON number, refusing one too large for a float (1e999)."""
-  value = float(text)
-  if not math.isfinite(value):
-    raise ValueError(f"the number {text} is out of range")
-  return value
-
-
 def _read_json_dict(
     path: Path,
     *,
@@ -1045,7 +1033,10 @@ def _read_json_dict(
       fd = os.open(path, flags)
     except FileNotFoundError:
       if _crosses_broken_link(path):
-        return None, f"{unreadable_prefix} {path.name}: broken symlink"
+        # The hooks log this warning, and a file name set by the user may be
+        # private, so only the standard one is named.
+        name = path.name if path.name == "bqaa.json" else "(custom path)"
+        return None, f"{unreadable_prefix} {name}: broken symlink"
       return None, None
     except OSError as exc:
       if isinstance(exc, PermissionError) or exc.errno in (
@@ -1066,7 +1057,7 @@ def _read_json_dict(
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode):
       return None, f"{non_reg_prefix} config file: {path.name}"
-    if info.st_size > _MAX_CONFIG_FILE_BYTES:
+    if info.st_size > 1_048_576:
       return None, f"{action_prefix} oversized config file: {path.name}"
     handle = os.fdopen(fd, "r", encoding="utf-8")
     fd = None
@@ -1082,10 +1073,7 @@ def _read_json_dict(
         pass
 
   try:
-    # A number JSON cannot represent is refused, as where config is edited.
-    parsed = json.loads(
-        raw, parse_constant=_reject_json_constant, parse_float=_finite_json_float
-    )
+    parsed = json.loads(raw)
   except (ValueError, RecursionError):
     return None, f"{action_prefix} invalid JSON in config file: {path.name}"
   if not isinstance(parsed, dict):
@@ -1132,69 +1120,12 @@ def project_state_dirs(
   )
 
 
-def _encode_config_file(data: Mapping[str, Any], path: Path) -> bytes:
-  """Serializes a config file, refusing output that readers would not load.
-
-  A file over _MAX_CONFIG_FILE_BYTES is not read, so saving one would drop
-  every setting in it, opt-outs included. A number JSON cannot represent (NaN
-  or an infinity) is refused as well: other JSON readers reject the file. Text
-  stays UTF-8; a lone surrogate, which UTF-8 cannot encode (an undecodable
-  path byte as the OS hands it over), is written as its JSON escape and reads
-  back unchanged.
-  """
-  try:
-    text = json.dumps(
-        dict(data), indent=2, sort_keys=False, ensure_ascii=False, allow_nan=False
-    )
-  except ValueError as exc:
-    raise ValueError(
-        f"Refusing to write config file {path}: {exc}. Nothing was changed."
-    ) from exc
-  payload = (text + "\n").encode("utf-8", "backslashreplace")
-  if len(payload) > _MAX_CONFIG_FILE_BYTES:
-    raise ValueError(
-        f"Refusing to write config file {path}: it would be {len(payload)}"
-        f" bytes, over the {_MAX_CONFIG_FILE_BYTES}-byte limit above which"
-        " config files are not read. Nothing was changed; remove entries it"
-        " no longer needs, then retry."
-    )
-  return payload
-
-
-def _refuse_replacing_non_regular(path: Path) -> None:
-  """Raises OSError unless `path` is missing or a regular file.
-
-  Writers call this just before renaming their temp file over `path`: the
-  rename would replace a symlink or junction put there after the file was
-  read, or turn a special file into a regular one.
-  """
-  try:
-    st = os.lstat(path)
-  except FileNotFoundError:
-    return
-  mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
-  junction = getattr(st, "st_reparse_tag", 0) == mount_tag
-  if junction or not stat.S_ISREG(st.st_mode):
-    raise OSError(
-        f"Refusing to replace {path}: it is a symlink, junction, or not a"
-        " regular file. Nothing was changed."
-    )
-
-
 def save_global_config(
     data: Mapping[str, Any],
     config_path: str | os.PathLike[str] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> Path:
-  """Atomically saves the user-global config file with 0600 permissions.
-
-  Raises, before anything is created, RuntimeError when the path keeps a `~`
-  whose home directory cannot be found and ValueError when the file would be
-  larger than readers accept or hold a number JSON cannot represent. Raises
-  OSError, leaving the file as it was, when the path has become a symlink,
-  junction, or other non-regular file by the time the new file would be
-  renamed over it.
-  """
+  """Atomically saves the user-global config file with 0600 permissions."""
   env_map = _get_env_map(env)
   path = (
       _expand_path(str(config_path), env_map)
@@ -1205,8 +1136,8 @@ def save_global_config(
     raise RuntimeError(
         f"Cannot resolve home directory for global config path: {path}"
     )
-  payload = _encode_config_file(data, path)
   path.parent.mkdir(parents=True, exist_ok=True)
+  payload = json.dumps(dict(data), indent=2, sort_keys=False) + "\n"
 
   tmp_name = f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
   tmp_path = path.parent / tmp_name
@@ -1220,7 +1151,7 @@ def save_global_config(
   )
   fd: int | None = os.open(tmp_path, flags, 0o600)
   try:
-    handle = os.fdopen(fd, "wb")
+    handle = os.fdopen(fd, "w", encoding="utf-8")
     fd = None
     with handle:
       handle.write(payload)
@@ -1228,7 +1159,6 @@ def save_global_config(
       os.fsync(handle.fileno())
       if hasattr(os, "fchmod"):
         os.fchmod(handle.fileno(), 0o600)
-    _refuse_replacing_non_regular(path)
     os.replace(tmp_path, path)
     if os.name == "posix":
       try:
@@ -1284,7 +1214,6 @@ def _rule_restrictiveness(
     trace_enabled: bool = False,
     base_workspace_override: bool = False,
     workspace_gcp_project: str = "",
-    workspace_dry_run: bool = False,
 ) -> tuple[int, int, int]:
   """Returns the fail-closed rank used for tied or disjoint-space rule conflicts.
 
@@ -1298,12 +1227,9 @@ def _rule_restrictiveness(
   ``base_gcp_project``, else ``workspace_gcp_project``, the project of a
   readable workspace-local config, when the rule's own valid
   allow_workspace_destination_override, else ``base_workspace_override``, lets
-  the workspace config set it. A readable workspace-local config that turns on
-  dry_run (``workspace_dry_run``; an unrecognized value fails closed to
-  dry_run=true) puts every rule in dry-run, so privacy_mode then decides. A
-  workspace config that fails closed supplies no project and no dry_run. The
-  workspace-local opt-out and privacy_mode and the kill switch only tighten
-  whichever rule wins, so they do not change the rank.
+  the workspace config set it. A workspace config that fails closed supplies no
+  project. The workspace-local opt-out, dry_run, and privacy_mode and the kill
+  switch only tighten whichever rule wins, so they do not change the rank.
   """
   en = _parse_bool(entry.get("enabled"))
   if en is None:
@@ -1319,7 +1245,6 @@ def _rule_restrictiveness(
     enabled_rank = 0 if en else 2
   dr_val, dr_mal = _parse_dry_run(entry.get("dry_run"))
   dry_run = bool(base_dry_run) if dr_val is None and not dr_mal else dr_val is True
-  dry_run = dry_run or bool(workspace_dry_run)
   pm = _parse_privacy_mode(entry.get("privacy_mode"))
   if pm is None:
     pm = base_privacy_mode
@@ -1341,7 +1266,6 @@ def _select_project_rule(
     trace_enabled: bool = False,
     base_workspace_override: bool = False,
     workspace_gcp_project: str = "",
-    workspace_dry_run: bool = False,
 ) -> tuple[str, str, dict[str, Any]] | None:
   """Selects the winning project rule using same-space comparison + fail-closed disjoint tiebreak."""
   if best_real is None and best_lex is None:
@@ -1369,7 +1293,6 @@ def _select_project_rule(
         trace_enabled=trace_enabled,
         base_workspace_override=base_workspace_override,
         workspace_gcp_project=workspace_gcp_project,
-        workspace_dry_run=workspace_dry_run,
     )
 
   if rank(best_lex[2]) > rank(best_real[2]):
@@ -1388,7 +1311,6 @@ def _match_project_rule(
     base_gcp_project: str = "",
     base_workspace_override: bool = False,
     workspace_gcp_project: str = "",
-    workspace_dry_run: bool = False,
 ) -> tuple[str, dict[str, Any]] | None:
   """Returns the (key, rule) of the most specific matching project rule.
 
@@ -1403,9 +1325,8 @@ def _match_project_rule(
   is the resolved allow_workspace_destination_override). BQAA_TRACE_ENABLED=true
   in ``env`` enables a rule that leaves enabled out once the rule, its base, or
   the workspace-local config names a project; ``workspace_gcp_project`` is the
-  project a readable workspace-local config would supply, and
-  ``workspace_dry_run`` is True when that config turns on dry_run, which puts
-  every rule in dry-run (see ``_rule_restrictiveness``).
+  project a readable workspace-local config would supply (see
+  ``_rule_restrictiveness``).
   Remaining ties prefer a rule that matched in both spaces (then, in canonical
   space, the deeper lexical spelling), then the normalized spelling, then the
   first key in sorted order, so the result never depends on dict insertion order.
@@ -1451,7 +1372,6 @@ def _match_project_rule(
         trace_enabled=trace_enabled,
         base_workspace_override=base_workspace_override,
         workspace_gcp_project=workspace_gcp_project,
-        workspace_dry_run=workspace_dry_run,
     )
     normalized_spelling = int(raw_prefix == prefix_norm)
     if matched_real:
@@ -1490,7 +1410,6 @@ def _match_project_rule(
       trace_enabled=trace_enabled,
       base_workspace_override=base_workspace_override,
       workspace_gcp_project=workspace_gcp_project,
-      workspace_dry_run=workspace_dry_run,
   )
   if winner is not None:
     return winner[0], winner[2]
@@ -1712,6 +1631,7 @@ def _apply_workspace_layer(
   if "enabled" in layer:
     b = _parse_bool(layer["enabled"])
     if b is False:
+      cfg.workspace_opt_out = cfg.enabled
       cfg.enabled = False
       enabled_opted_out = True
     elif b is True and not cfg.enabled:
@@ -1778,17 +1698,6 @@ def _workspace_gcp_project(ws_cfg: Mapping[str, Any] | None) -> str:
     return ""
   value = ws_cfg.get("gcp_project")
   return value.strip() if isinstance(value, str) else ""
-
-
-def _workspace_dry_run(ws_cfg: Mapping[str, Any] | None) -> bool:
-  """Returns True when a readable workspace-local config turns on dry_run.
-
-  An unrecognized dry_run value counts, since the workspace layer fails closed
-  with dry_run=true for it. A config that cannot be read (None) sets nothing.
-  """
-  if not isinstance(ws_cfg, Mapping):
-    return False
-  return _parse_dry_run(ws_cfg.get("dry_run"))[0] is True
 
 
 def resolve_config(
@@ -2054,7 +1963,6 @@ def resolve_config(
       if primary_workspace and not ws_unresolved
       else None
   )
-  ws_layer = workspace_found[1] if workspace_found is not None else None
 
   # Layer 3: Global config "projects" longest matching prefix. Rules that tie are
   # ranked by what they resolve to on top of the layers applied so far.
@@ -2069,8 +1977,9 @@ def resolve_config(
         base_privacy_mode=cfg.privacy_mode,
         base_gcp_project=cfg.gcp_project,
         base_workspace_override=cfg.allow_workspace_destination_override,
-        workspace_gcp_project=_workspace_gcp_project(ws_layer),
-        workspace_dry_run=_workspace_dry_run(ws_layer),
+        workspace_gcp_project=_workspace_gcp_project(
+            workspace_found[1] if workspace_found is not None else None
+        ),
     )
     if matched is not None:
       matched_prefix, proj_cfg = matched
@@ -2103,7 +2012,7 @@ def resolve_config(
     if ws_warn:
       cfg.warnings.append(ws_warn)
     if ws_cfg is not None:
-      cfg.workspace_opt_out = _apply_workspace_layer(
+      cfg.workspace_enabled_false = _apply_workspace_layer(
           cfg,
           ws_cfg,
           env_trace_true=env_may_enable,

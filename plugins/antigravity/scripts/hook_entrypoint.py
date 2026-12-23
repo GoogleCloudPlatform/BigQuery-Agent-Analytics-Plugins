@@ -3436,7 +3436,7 @@ def _policy_unreadable(rc: Any) -> bool:
     return True
   return bool(
       getattr(rc, "global_refused", False)
-      and not getattr(rc, "workspace_opt_out", False)
+      and not getattr(rc, "workspace_enabled_false", False)
   )
 
 
@@ -3489,7 +3489,7 @@ def _may_be_traced_elsewhere(
   is missing or empty, and the workspace config that applies does not turn
   tracing off itself. True as well when that cannot be checked.
   """
-  if getattr(rc, "workspace_opt_out", False):
+  if getattr(rc, "workspace_enabled_false", False):
     return True
   try:
     return bool(config_mod.load_global_config(config_path, env))
