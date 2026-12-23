@@ -2049,7 +2049,7 @@ class CliAndE2ETests(unittest.TestCase):
                 )
                 self.assertEqual(rc, 1, message)
                 (cmd,) = suggested(message)
-                self.assertEqual(cmd, ["disable", "--workspace", str(ws), *config_hint])
+                self.assertEqual(cmd, ["disable", "--workspace", "<workspace>", *config_hint])
                 rc, message = run(filled(cmd, ws))
                 self.assertEqual(rc, 0, message)
                 rules = json.loads(cfg_file.read_text(encoding="utf-8"))["projects"]
@@ -2065,8 +2065,10 @@ class CliAndE2ETests(unittest.TestCase):
                     rc, message = run(["disable", "--workspace", str(ws), *config_args])
                 self.assertEqual(rc, 1, message)
                 (cmd,) = suggested(message)
-                self.assertEqual(cmd, ["disable", "--local", "--workspace", str(ws), *config_args])
-                rc, message = run(cmd)
+                self.assertEqual(
+                    cmd, ["disable", "--local", "--workspace", "<workspace>", *config_hint]
+                )
+                rc, message = run(filled(cmd, ws))
                 self.assertEqual(rc, 0, message)
                 local_file = ws / ".agents" / "bqaa.json"
                 self.assertIs(json.loads(local_file.read_text(encoding="utf-8"))["enabled"], False)
@@ -2974,6 +2976,7 @@ class CliAndE2ETests(unittest.TestCase):
         Its name may be private, and redaction does not know every secret.
         """
         import bqaa_agy  # noqa: PLC0415
+        import config  # noqa: PLC0415
 
         cfg = self.root / "pw=swordfish.json"
         ws = self.root / "work" / "pw=hunter"
@@ -2985,6 +2988,9 @@ class CliAndE2ETests(unittest.TestCase):
         no_writes = mock.patch.object(
             bqaa_agy, "_write_json_atomic", side_effect=PermissionError(errno.EACCES, "no")
         )
+        no_save = mock.patch.object(
+            config, "save_global_config", autospec=True, side_effect=OSError("disk full")
+        )
         local_off = {"enabled": False}
         # (label, global config, local config, command, patch, the workspace may be named)
         cases = (
@@ -2993,7 +2999,8 @@ class CliAndE2ETests(unittest.TestCase):
             ("destination", {"defaults": {"enabled": True}}, None, ["import", str(tfile)], None, True),
             ("preview", off, None, ["import", str(tfile), "--dry-run"], None, False),
             ("notices", off, None, ["enable", "--local", "--dataset", "d"], None, True),
-            ("failed save", off, None, ["disable", "--local"], no_writes, True),
+            ("failed local save", off, None, ["disable", "--local"], no_writes, False),
+            ("failed save", off, None, ["disable"], no_save, False),
         )
         for label, doc, local, command, patch, names_workspace in cases:
             for flags in ([], ["--json"]):
@@ -3481,12 +3488,10 @@ class CliAndE2ETests(unittest.TestCase):
             "a\u2028b", "a\u0085b", "a\u00a0b", "a\u3000b", "a\ue000b",
             "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
         )
-        # What a message may name, as the command's own output does. The text output
-        # of `disable` names the config file, and its JSON the workspace too.
+        # What each message names in its command.
         named = {
-            "disable": ("config",),
-            "disable --json": ("workspace", "config"),
-            "disable --local": ("workspace",),
+            "disable": (),
+            "disable --local": (),
             "import refusal": (),
             "import destination": ("workspace",),
             "enable --local": ("workspace",),
@@ -3504,7 +3509,7 @@ class CliAndE2ETests(unittest.TestCase):
                 cfg_file.parent.mkdir(parents=True, exist_ok=True)
                 for label, text in self._messages_that_suggest_commands(ws, cfg_file).items():
                     with self.subTest(name=ascii(name), where=where, message=label):
-                        shows = named.get(label) or named[label.replace(" --json", "")]
+                        shows = named[label.replace(" --json", "")]
                         commands = re.findall(r"bqaa_agy\.py (.*)", text)
                         if where not in shows:
                             self.assertNotIn(str(odd), text)
@@ -3541,7 +3546,7 @@ class CliAndE2ETests(unittest.TestCase):
                 encoding="utf-8",
             )
             around = sorted(p.name for p in ws.parent.iterdir())
-            argv = ["disable", "--workspace", str(ws), "--config", str(link), "--json"]
+            argv = ["disable", "--workspace", str(ws), "--config", str(link)]
             with self.subTest(name=ascii(name)):
                 with mock.patch.object(
                     config, "save_global_config", autospec=True, side_effect=OSError("disk full")
@@ -3549,38 +3554,41 @@ class CliAndE2ETests(unittest.TestCase):
                     rc, out, err = self._main_in_process(argv)
                 self.assertEqual(rc, 1, out + err)
                 self.assertTrue(link.is_symlink())
-                message = json.loads(out)["error"]
-                commands = [ln for ln in message.splitlines() if ln.startswith("  bqaa_agy.py ")]
-                self.assertEqual(len(commands), 0 if "\u200d" in name else 1, message)
-                for command in commands:
-                    rc, out, err = self._main_in_process(shlex.split(command)[1:])
-                    self.assertEqual(rc, 0, out + err)
-                    saved = json.loads((ws / ".agents" / "bqaa.json").read_text(encoding="utf-8"))
-                    self.assertIs(saved["enabled"], False)
+                # It has placeholders, so it cannot name another one by mistake.
+                (command,) = [ln for ln in err.splitlines() if ln.startswith("  bqaa_agy.py ")]
+                self.assertEqual(
+                    command,
+                    "  bqaa_agy.py disable --local --workspace <workspace> --config <config>",
+                )
+                command = command.replace("<workspace>", shlex.quote(str(ws)))
+                command = command.replace("<config>", shlex.quote(str(link)))
+                rc, out, err = self._main_in_process(shlex.split(command)[1:])
+                self.assertEqual(rc, 0, out + err)
+                saved = json.loads((ws / ".agents" / "bqaa.json").read_text(encoding="utf-8"))
+                self.assertIs(saved["enabled"], False)
                 self.assertEqual(sorted(p.name for p in ws.parent.iterdir()), around)
 
     def test_no_command_is_suggested_for_a_path_the_output_or_shell_changes(self) -> None:
         """A path the terminal cannot print, or cmd.exe or PowerShell expands, gets none."""
         import bqaa_agy  # noqa: PLC0415
 
-        cfg = Path("/c/bqaa.json")
         with mock.patch.object(sys, "stderr", mock.Mock(encoding="ascii")):
-            self.assertIsNone(bqaa_agy._command_target(Path("/w/caf\u00e9"), None, cfg))
-            self.assertIsNotNone(bqaa_agy._command_target(Path("/w/cafe"), None, cfg))
-        self.assertIsNone(bqaa_agy._command_target(Path("/w/a\udcffb"), None, cfg))
+            self.assertIsNone(bqaa_agy._command_target(Path("/w/caf\u00e9"), None))
+            self.assertIsNotNone(bqaa_agy._command_target(Path("/w/cafe"), None))
+        self.assertIsNone(bqaa_agy._command_target(Path("/w/a\udcffb"), None))
         with mock.patch.object(bqaa_agy, "_IS_WINDOWS", True):
             for name in ("%USERNAME%", "$HOME", "a`b", "a\u201db"):
                 with self.subTest(name=ascii(name)):
-                    self.assertIsNone(bqaa_agy._command_target(Path("/w") / name, None, cfg))
-                    self.assertIsNone(
-                        bqaa_agy._command_target(Path("/w"), "given", Path("/c") / name)
+                    self.assertIsNone(bqaa_agy._command_target(Path("/w") / name, None))
+                    # The config file is never named, so its name does not matter.
+                    self.assertEqual(
+                        bqaa_agy._command_target(Path("/w"), f"/c/{name}").split(" --config ")[1],
+                        "<config>",
                     )
-            self.assertIsNotNone(bqaa_agy._command_target(Path("/w/a & b"), "given", cfg))
+            self.assertIsNotNone(bqaa_agy._command_target(Path("/w/a & b"), "given"))
 
     def test_suggested_commands_are_shown_whole_however_long(self) -> None:
         """A suggested command keeps every space and its --config past the line cap."""
-        import config  # noqa: PLC0415
-
         gap = "_" if os.name == "nt" else "  "
         custom = self.root / f"long{gap}cfg" / "bqaa.json"
         custom.parent.mkdir(parents=True)
@@ -3595,37 +3603,23 @@ class CliAndE2ETests(unittest.TestCase):
         def quoted(path: Path) -> str:
             return str(path) if os.name == "nt" else shlex.quote(str(path))
 
-        # The import error names the workspace only, and `disable --json` both files.
-        destination = (
-            f"enable --workspace {quoted(ws)} --config <config> "
+        want = (
+            f"  bqaa_agy.py enable --workspace {quoted(ws)} --config <config> "
             "--gcp-project <project> --dataset <dataset>"
         )
-        opt_out = f"disable --local --workspace {quoted(ws)} --config {quoted(custom)}"
-        common = ["--workspace", str(ws), "--config", str(custom)]
+        if os.name != "nt":
+            self.assertGreater(len(want), 500)
         custom.write_text(
             json.dumps({"defaults": {"enabled": True, "dataset": "ds"}}), encoding="utf-8"
         )
-        # (case, command, output modes, the command its error suggests)
-        cases = (
-            ("destination", ["import", str(tfile), *common], (["--json"], []), destination),
-            ("failed save", ["disable", *common], (["--json"],), opt_out),
-        )
-        for case, argv, modes, command in cases:
-            want = [f"  bqaa_agy.py {command}"]
-            if os.name != "nt":
-                self.assertGreater(min(map(len, want)), 500)
-            for flags in modes:
-                with self.subTest(case=case, flags=flags):
-                    with mock.patch.object(
-                        config, "save_global_config", autospec=True, side_effect=OSError("full")
-                    ):
-                        rc, out, err = self._main_in_process([*argv, *flags])
-                    self.assertEqual(rc, 1, out + err)
-                    text = json.loads(out)["error"] if flags else err
-                    shown = [
-                        line for line in text.splitlines() if line.startswith("  bqaa_agy.py ")
-                    ]
-                    self.assertEqual(shown, want)
+        argv = ["import", str(tfile), "--workspace", str(ws), "--config", str(custom)]
+        for flags in (["--json"], []):
+            with self.subTest(flags=flags):
+                rc, out, err = self._main_in_process([*argv, *flags])
+                self.assertEqual(rc, 1, out + err)
+                text = json.loads(out)["error"] if flags else err
+                shown = [ln for ln in text.splitlines() if ln.startswith("  bqaa_agy.py ")]
+                self.assertEqual(shown, [want])
         self.assertEqual(self._spool_files(self.spool_dir), [])
 
     def test_suggested_command_lines_are_redacted_but_never_cut(self) -> None:
@@ -3772,11 +3766,11 @@ class CliAndE2ETests(unittest.TestCase):
                     self.assertTrue(lines[19].startswith("z z z"), lines[19:])
                     self.assertTrue(shown.endswith("..."), shown[-40:])
 
-    def test_error_with_a_control_character_in_a_path_suggests_no_command(self) -> None:
+    def test_error_with_a_control_character_in_a_path_suggests_a_placeholder(self) -> None:
         """A path that holds a control character is shown, but not in a command.
 
         The character is shown as a space, in the JSON error as on stderr, so a
-        copied command would name another workspace.
+        command with the path in it, once copied, would name another file.
         """
         if os.name == "nt":
             self.skipTest("Windows file names cannot hold control characters")
@@ -3791,7 +3785,11 @@ class CliAndE2ETests(unittest.TestCase):
                 self.assertEqual(rc, 1, out + err)
                 text = json.loads(out)["error"] if flags else err
                 self.assertIn(str(bad).replace("\x07", " "), text)
-                self.assertNotIn("bqaa_agy.py", text)
+                commands = [ln for ln in text.splitlines() if "bqaa_agy.py" in ln]
+                self.assertEqual(
+                    commands,
+                    ["  bqaa_agy.py disable --local --workspace <workspace> --config <config>"],
+                )
                 self.assertIn("BQAA_TRACE_ENABLED=false", text)
                 self.assertNotIn("[REDACTED", text)
                 self.assertNotIn("\x07", text)
@@ -3985,7 +3983,9 @@ class CliAndE2ETests(unittest.TestCase):
             self.assertIn(f": {reasons[variant]}", message)
             self.assertIn("Nothing was changed", message)
             if name == "disable_project":
-                self.assertIn(f"disable --local --workspace {ws}", message)
+                self.assertIn(
+                    "bqaa_agy.py disable --local --workspace <workspace> --config <config>", message
+                )
             if name.startswith("disable"):
                 self.assertIn("BQAA_TRACE_ENABLED=false", message)
 
@@ -4559,7 +4559,7 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual(rc, 1, out + err)
         message = json.loads(out)["error"]
         self.assertIn(f"Refusing to overwrite malformed workspace-local config {target}", message)
-        self.assertIn(f"bqaa_agy.py disable --workspace {ws}", message)
+        self.assertIn("bqaa_agy.py disable --workspace <workspace> --config <config>", message)
         self.assertIn("BQAA_TRACE_ENABLED=false", message)
         self.assertEqual(target.read_bytes(), b'{"enabled": true,}')
         # So does one whose write fails with an OSError, here a full disk.
@@ -4575,7 +4575,7 @@ class CliAndE2ETests(unittest.TestCase):
         writer.assert_called_once()
         message = json.loads(out)["error"]
         self.assertIn("No space left on device", message)
-        self.assertIn(f"bqaa_agy.py disable --workspace {ws}", message)
+        self.assertIn("bqaa_agy.py disable --workspace <workspace> --config <config>", message)
         self.assertIn("BQAA_TRACE_ENABLED=false", message)
         self.assertEqual(target.read_bytes(), b'{"enabled": true}')
 
@@ -4619,7 +4619,9 @@ class CliAndE2ETests(unittest.TestCase):
                     if name.startswith("disable"):
                         self.assertIn("BQAA_TRACE_ENABLED=false", message)
                     if name == "disable_project":
-                        self.assertIn(f"disable --local --workspace {ws}", message)
+                        self.assertIn(
+                            "disable --local --workspace <workspace> --config <config>", message
+                        )
                     save.assert_called_once()
                     standalone_writer.assert_not_called()
                     self.assertEqual(self.config_path.read_bytes(), content)

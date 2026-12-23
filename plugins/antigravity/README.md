@@ -540,15 +540,15 @@ use the other file (`disable --local` when the global config fails, `disable`
 without `--local` when the workspace-local one does). A command that an error
 suggests is on a line of its own, shown whole with its exact spacing however
 long. It has a `--config` whenever `--config` was given, so that it changes the
-same config. A path is given only where the output of the command that failed
-names it anyway; another may be private, so the placeholder `<workspace>` or
-`<config>` stands for it. When a path given holds a secret, a character that
-is not shown or that a copy may lose (a control, zero-width, bidi, or joining
-character, as in some emoji), or on Windows a `%`, `$`, backquote, or curly
-quote, the message says what to do instead of giving a command. Paths are quoted
-for the shell: with POSIX quoting, or on Windows with double quotes around an
-argument that holds whitespace or a `cmd.exe` special character such as `&` or
-`^`.
+same config. A path may be private, so the placeholders `<workspace>` and
+`<config>` stand for the files; only a message that names the workspace anyway
+(a missing destination in `import`, and the notes of `enable --local`) has its
+path in the command. When that path holds a secret, a character that is not shown
+or that a copy may lose (a control, zero-width, bidi, or joining character, as in
+some emoji), or on Windows a `%`, `$`, backquote, or curly quote, the message
+says what to do instead of giving a command. The path is quoted for the shell:
+with POSIX quoting, or on Windows with double quotes if it holds whitespace or a
+`cmd.exe` special character such as `&` or `^`.
 
 Messages are redacted both with and without control characters and characters
 that show as nothing, so none can split a secret or hide where it starts, and

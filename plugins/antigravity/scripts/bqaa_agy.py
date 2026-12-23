@@ -2395,30 +2395,20 @@ def _shown_exactly(path: str, args: str) -> bool:
     return _redact_message_lines(line, label="command") == [line]
 
 
-def _command_target(
-    workspace: Path,
-    config_arg: str | None,
-    cfg_path: Path,
-    *,
-    name_workspace: bool = True,
-    name_config: bool = True,
-) -> str | None:
+def _command_target(workspace: Path, config_arg: str | None) -> str | None:
     """The arguments a suggested command names its files with, or None for no command.
 
     The command must act on the same workspace, and on the same config file when
-    --config was passed, as the command that suggests it. A path may be private,
-    so a message only names one that the command's own output names; for another,
-    pass a false `name_workspace` or `name_config` to get a placeholder. When a
-    path named would not be shown exactly, a copied command could change another
-    workspace and still succeed, so none is suggested (see _NO_COMMAND_NOTE).
+    --config was passed, as the command that suggests it. Only for a message that
+    names the workspace anyway: a path may be private, so the config file, which no
+    such message names, is a placeholder. When the workspace would not be shown
+    exactly, a copied command could change another one and still succeed, so none
+    is suggested (see _NO_COMMAND_NOTE).
     """
-    args = f" --workspace {_shell_arg(str(workspace)) if name_workspace else '<workspace>'}"
+    args = f" --workspace {_shell_arg(str(workspace))}"
     if config_arg is not None:
-        args += f" --config {_shell_arg(str(cfg_path)) if name_config else '<config>'}"
-    paths = [str(workspace)] if name_workspace else []
-    if name_config and config_arg is not None:
-        paths.append(str(cfg_path))
-    return args if all(_shown_exactly(path, args) for path in paths) else None
+        args += " --config <config>"
+    return args if _shown_exactly(str(workspace), args) else None
 
 
 # Said instead of a command that _command_target rules out.
@@ -2492,8 +2482,7 @@ def _scrub_settings(value: Any, depth: int = 0) -> Any:
 def _cmd_enable(args: argparse.Namespace) -> int:
     workspace = _require_resolved_workspace(args.workspace)
     cfg_path = _require_resolved_config_path(args.config)
-    # Only suggested by --local, whose own output does not name the global config.
-    target_args = _command_target(workspace, args.config, cfg_path, name_config=False)
+    target_args = _command_target(workspace, args.config)
     tags = _parse_tags(args.tag)
     project_key: str | None = None
     aliases_updated: list[str] = []
@@ -2671,23 +2660,19 @@ def _cmd_enable(args: argparse.Namespace) -> int:
     return 0
 
 
-def _disable_hint(target_args: str | None, *, local: bool) -> str:
+def _disable_hint(config_arg: str | None, *, local: bool) -> str:
     """How to stop tracing a workspace when `disable` cannot save its config.
 
     The other config file can still turn it off: the workspace-local one with
-    `local`, else the global one.
+    `local`, else the global one. The error may not name the workspace or the
+    --config file, and a path may be private, so the command has placeholders.
     """
-    if target_args is None:
-        scope = "with" if local else "without"
-        return (
-            "To stop tracing this workspace meanwhile, set BQAA_TRACE_ENABLED=false, or "
-            f"go to its directory and run disable there {scope} the workspace-local "
-            f"scope.\n{_NO_COMMAND_NOTE}"
-        )
     command = "disable --local" if local else "disable"
+    config = "" if config_arg is None else " --config <config>"
     return (
         "To stop tracing this workspace meanwhile, run this command (or set "
-        f"BQAA_TRACE_ENABLED=false):\n{_suggested_command(command + target_args)}"
+        "BQAA_TRACE_ENABLED=false):\n"
+        + _suggested_command(f"{command} --workspace <workspace>{config}")
     )
 
 
@@ -2701,9 +2686,7 @@ def _cmd_disable(args: argparse.Namespace) -> int:
     if args.local:
         local_rel = _active_workspace_local_rel(workspace)
         target = workspace / local_rel
-        hint = _disable_hint(
-            _command_target(workspace, args.config, cfg_path, name_config=False), local=False
-        )
+        hint = _disable_hint(args.config, local=False)
         try:
             existing = _read_workspace_local_config(workspace, local_rel)
             existing["enabled"] = False
@@ -2717,13 +2700,7 @@ def _cmd_disable(args: argparse.Namespace) -> int:
         if args.is_global:
             hint = "To stop tracing meanwhile, set BQAA_TRACE_ENABLED=false."
         else:
-            # The text output of a disable names the config, not the workspace.
-            hint = _disable_hint(
-                _command_target(
-                    workspace, args.config, cfg_path, name_workspace=bool(args.json)
-                ),
-                local=True,
-            )
+            hint = _disable_hint(args.config, local=True)
 
         def edit(data: dict[str, Any]) -> tuple[str | None, list[str], list[str]]:
             if args.is_global:
@@ -4565,7 +4542,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
         _require_import_destination(
             cfg,
             workspace,
-            target_args=_command_target(workspace, args.config, cfg_path, name_config=False),
+            target_args=_command_target(workspace, args.config),
         )
         spool_root = _spool._spool_root(cfg)
         if _has_unexpanded_tilde(spool_root):
