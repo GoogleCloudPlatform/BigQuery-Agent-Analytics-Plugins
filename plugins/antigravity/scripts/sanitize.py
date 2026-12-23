@@ -594,6 +594,110 @@ def is_sensitive_key(name: str) -> bool:
   return res
 
 
+# Head nouns of free-text mapping keys (JSON/YAML/dict reprs) whose values are
+# secrets. Matching only the last one or two name parts keeps metadata keys
+# such as password_policy, api_key_env, secret_name, or token_type readable.
+_MAPPING_SECRET_ENDINGS: frozenset[str] = frozenset({
+    "password", "passwords", "passwd", "passphrase", "passphrases", "pwd",
+    "api_key", "apikey", "api_keys", "apikeys",
+    "client_secret", "client_secrets", "app_secret", "webhook_secret",
+    "jwt_secret", "signing_secret", "shared_secret", "secret_key",
+    "secret_keys", "secretkey", "secretkeys", "secret", "secrets",
+    "private_key", "private_keys", "privatekey", "privatekeys", "signing_key",
+    "signing_keys", "signingkey", "encryption_key", "master_key",
+    "access_key", "accesskey",
+    "access_token", "access_tokens", "refresh_token", "refresh_tokens",
+    "id_token", "id_tokens", "auth_token", "auth_tokens", "bearer_token",
+    "session_token", "csrf_token", "xsrf_token", "api_token", "oauth_token",
+    "token",
+    "credential", "credentials", "authorization", "cookie", "cookies", "jwt",
+    "bearer",
+})
+# Trailing name parts that only say the key holds the value itself
+# (secret_value, api_key_raw).
+_MAPPING_VALUE_SUFFIXES: frozenset[str] = frozenset(
+    {"value", "val", "data", "raw", "plaintext", "str", "string"}
+)
+# Leading name parts of flags and counters (has_secret, require_password,
+# count_tokens).
+_MAPPING_NON_SECRET_PREFIXES: frozenset[str] = frozenset({
+    "has", "is", "use", "uses", "enable", "enabled", "require", "requires",
+    "required", "allow", "allows", "allowed", "skip", "num", "max", "min",
+    "count",
+})
+_MAPPING_SECRET_KEY_CACHE: dict[str, bool] = {}
+
+
+def _classify_mapping_secret_key(name: str) -> bool:
+  low = name.strip().lower()
+  if not low:
+    return False
+  if low.startswith("temp:"):
+    return True
+  parts = _name_parts(name)
+  if not parts or "_".join(parts) in SAFE_TELEMETRY_KEYS:
+    return False
+  if len(parts) >= 2 and parts[0] in _MAPPING_NON_SECRET_PREFIXES:
+    return False
+  last = parts[-1]
+  if len(parts) >= 2 and _is_ascii_digits(last):
+    parts = parts[:-1]
+  elif "0" <= last[-1] <= "9":
+    bare = last.rstrip("0123456789")
+    if bare:
+      parts = parts[:-1] + [bare]
+  if len(parts) >= 2 and parts[-1] in _MAPPING_VALUE_SUFFIXES:
+    parts = parts[:-1]
+  if "_".join(parts) in SAFE_TELEMETRY_KEYS:
+    return False
+  return parts[-1] in _MAPPING_SECRET_ENDINGS or (
+      len(parts) >= 2 and f"{parts[-2]}_{parts[-1]}" in _MAPPING_SECRET_ENDINGS
+  )
+
+
+def _is_mapping_secret_key(name: str) -> bool:
+  """Returns True if a free-text mapping key names a secret value.
+
+  Stricter than is_sensitive_key: only the head noun of the key counts, after
+  dropping a trailing index (api_key_1, password2) or value suffix
+  (secret_value), so metadata keys such as password_policy, api_key_env,
+  secret_name, token_type, has_secret, or input_tokens keep their values.
+  """
+  cached = _MAPPING_SECRET_KEY_CACHE.get(name)
+  if cached is not None:
+    return cached
+  res = _classify_mapping_secret_key(name)
+  if len(name) <= 128:
+    if len(_MAPPING_SECRET_KEY_CACHE) >= 4096:
+      _MAPPING_SECRET_KEY_CACHE.clear()
+    _MAPPING_SECRET_KEY_CACHE[name] = res
+  return res
+
+
+_NON_SECRET_YAML_SCALARS: frozenset[str] = frozenset({
+    "null", "none", "~", "true", "false", "yes", "no", "on", "off", "nan",
+    "infinity", "+infinity", "-infinity",
+})
+# Type names in code annotations (`password: str`, `token: string;`).
+_NON_SECRET_TYPE_SCALARS: frozenset[str] = frozenset({
+    "str", "string", "int", "integer", "float", "number", "bool", "boolean",
+    "bytes", "any", "unknown", "object",
+})
+_ASCII_NUMBER_RE = re.compile(
+    r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+)
+
+
+def _is_non_secret_yaml_scalar(val: str) -> bool:
+  """True for null/boolean/numeric YAML scalars and bare type names."""
+  low = val.lower()
+  return (
+      low in _NON_SECRET_YAML_SCALARS
+      or low in _NON_SECRET_TYPE_SCALARS
+      or _ASCII_NUMBER_RE.fullmatch(val) is not None
+  )
+
+
 def _line_stop(text: str, pos: int) -> int:
   """Returns the index of the first CR or LF at or after pos, else len(text)."""
   m = _LINE_BREAK_RE.search(text, pos)
@@ -16627,6 +16731,555 @@ def _collect_mapping_header_spans(
   return spans
 
 
+# Lower-cased header names that _collect_mapping_header_spans and the
+# sensitive-header pass already redact (keeping cookie names readable).
+_MAPPING_HEADER_NAME_SET: frozenset[str] = frozenset(
+    name.lower() for name in _MAPPING_HEADER_NAMES.split("|")
+)
+# An unquoted mapping scalar ends at whitespace, a quote, or a delimiter. `#`
+# is not listed: a YAML comment needs whitespace before it, so `abc#def` stays
+# one scalar.
+_MAPPING_SCALAR_STOP_CHARS = frozenset(" \t\r\n\"'`,;)}]")
+_MAPPING_SCALAR_BAD_FIRST = frozenset("{[(|>\"'`&*!#%@,")
+_MAPPING_SCALAR_END_CHARS = frozenset("#,}];")
+_MAPPING_SCALAR_CLOSERS = {"(": ")", "[": "]", "{": "}"}
+_MAPPING_ESCAPE_STOPS = frozenset("rnt\"'")
+
+
+def _is_mapping_escape_stop(text: str, i: int, stop: int) -> bool:
+  """True when a backslash at ``i`` starts an escaped break, tab, or quote.
+
+  Accepts one (``\\n``) or two (``\\\\n``, JSON-in-JSON) backslashes.
+  """
+  if i + 1 >= stop:
+    return False
+  nxt = text[i + 1]
+  if nxt in _MAPPING_ESCAPE_STOPS:
+    return True
+  return (
+      nxt == "\\" and i + 2 < stop and text[i + 2] in _MAPPING_ESCAPE_STOPS
+  )
+
+
+def _has_mapping_key_anchor(text: str, key_start: int, floor: int) -> bool:
+  """True when a mapping key starts a line, a flow entry, or a list item.
+
+  Walks back from ``key_start`` (never past ``floor``) over horizontal
+  whitespace and one optional YAML ``- `` marker, then needs the text start,
+  a CR/LF (raw or escaped), ``{``, or ``,``. Prose such as "enter your
+  password: x" has no such anchor.
+  """
+  j = key_start
+  while j > floor and _is_horiz_ws(text[j - 1]):
+    j -= 1
+  if j < key_start and j > floor and text[j - 1] == "-":
+    j -= 1
+    while j > floor and _is_horiz_ws(text[j - 1]):
+      j -= 1
+  if j == 0:
+    return True
+  ch = text[j - 1]
+  if ch in "\r\n{,":
+    return True
+  return ch in "rn" and j >= 2 and text[j - 2] == "\\"
+
+
+def _mapping_key_opens_string(
+    text: str,
+    key_open: int,
+    floor: int,
+    stack: list[str],
+    open_positions: list[int],
+) -> bool:
+  """True when a mapping key is the first word of its enclosing string.
+
+  YAML text inside a JSON string (``"password: x\\nhost: y"``) starts right
+  after the string's opening quote, the top frame of ``stack``.
+  """
+  if not stack or len(open_positions) != len(stack):
+    return False
+  j = key_open
+  while j > floor and _is_horiz_ws(text[j - 1]):
+    j -= 1
+  return open_positions[-1] + len(stack[-1]) == j
+
+
+def _scan_mapping_plain_scalar(text: str, start: int, stop: int) -> int:
+  """Returns the end of a one-word unquoted scalar at ``start``, else -1.
+
+  The scalar ends at whitespace, a quote, ``,``, ``;``, an unmatched closing
+  bracket, or an escaped break, tab, or quote. Brackets opened inside it must
+  close inside it, so code such as ``Optional[str]`` is never cut in half.
+  """
+  closers: list[str] = []
+  i = start
+  while i < stop:
+    ch = text[i]
+    if ch in _MAPPING_SCALAR_STOP_CHARS:
+      if closers and ch == closers[-1]:
+        closers.pop()
+        i += 1
+        continue
+      break
+    if ch == "\\" and _is_mapping_escape_stop(text, i, stop):
+      break
+    closer = _MAPPING_SCALAR_CLOSERS.get(ch)
+    if closer is not None:
+      closers.append(closer)
+    i += 1
+  return -1 if closers or i == start else i
+
+
+def _mapping_scalar_ends(
+    text: str, end: int, stop: int, enclosing: str
+) -> bool:
+  """True when only whitespace sits between ``end`` and the scalar's end.
+
+  The scalar may end the line (raw or escaped break), the NUL-bounded
+  record, a flow entry (``,`` ``}`` ``]`` ``;``), start a comment (``#``),
+  or close the string that encloses the mapping (``enclosing`` is the top
+  quote frame there). Multi-word prose ("Password: please reset") fails.
+  """
+  i = end
+  while i < stop:
+    ch = text[i]
+    if _is_horiz_ws(ch):
+      i += 1
+    elif ch == "\\" and i + 1 < stop and text[i + 1] == "t":
+      i += 2
+    elif ch == "\\" and text.startswith("\\\\t", i, stop):
+      i += 3
+    else:
+      break
+  if i >= stop:
+    return True
+  ch = text[i]
+  if ch in _MAPPING_SCALAR_END_CHARS:
+    return True
+  if ch == "\\":
+    if i + 1 < stop and text[i + 1] in "rn":
+      return True
+    if text.startswith("\\\\r", i, stop) or text.startswith("\\\\n", i, stop):
+      return True
+  if not enclosing:
+    return False
+  if enclosing in ('"', "'", "`"):
+    return ch == enclosing
+  if enclosing.endswith('\\"'):
+    closer = enclosing
+    return text.startswith(closer, i, stop) and (
+        i + len(closer) >= stop or text[i + len(closer)] != '"'
+    )
+  return False
+
+
+def _mapping_outer_quote(
+    text: str,
+    stack: list[str],
+    open_positions: list[int],
+    escaped_bs: int,
+    inner_quote: str,
+    opener_cache: dict[int, bool],
+) -> tuple[str, bool]:
+  """Returns ``(outer_quote, raw_outer)`` of the string enclosing an entry.
+
+  Mirrors the enclosing-string rules of _collect_mapping_header_spans.
+  """
+  if not stack:
+    return "", False
+  top = stack[-1]
+  if top in ('"', "'", "`"):
+    if escaped_bs == 1:
+      return top, False
+    if top != inner_quote and open_positions:
+      open_idx = open_positions[-1]
+      is_opener = opener_cache.get(open_idx)
+      if is_opener is None:
+        is_opener = _is_mapping_outer_opener(text, open_idx)
+        opener_cache[open_idx] = is_opener
+      if is_opener:
+        return top, _is_raw_py_string_open(text, open_idx)
+    return "", False
+  if top.endswith('\\"') and escaped_bs == 1:
+    return '"', False
+  return "", False
+
+
+def _is_mapping_status_word(val: str) -> bool:
+  """True for a one-word status predicate (`TOKEN: OK`, `token: expired`).
+
+  Uses the words and letter-case rule of all-caps secret label lines, so
+  bare nouns such as `API_KEY: vault` or `password: Hunter` stay secrets.
+  Sentence punctuation after the word (`Token: expired.`) is ignored.
+  """
+  val = val.rstrip(".!?")
+  if not val:
+    return False
+  if not (
+      val.islower()
+      or val.isupper()
+      or (val[:1].isupper() and (len(val) == 1 or val[1:].islower()))
+  ):
+    return False
+  low = val.lower()
+  return low in _ROW_COLON_LABEL_STATUS_WORDS or low in _ROW_PROSE_HYPHEN_WORDS
+
+
+def _emit_mapping_secret_value(
+    text: str,
+    val_start: int,
+    val_end: int,
+    out_spans: list[tuple[int, int, str, int, int]],
+) -> None:
+  """Emits one span for a non-empty value that is not already redacted."""
+  if val_start >= val_end:
+    return
+  val = _strip_horiz_ws(text[val_start:val_end])
+  if not val or _is_already_redacted_val(val):
+    return
+  out_spans.append((val_start, val_end, REDACTED, 1, 2))
+
+
+def _collect_mapping_secret_spans(
+    text: str,
+    prior_intervals: list[tuple[int, int]] | None = None,
+    nul_bounds: tuple[int, ...] = (),
+    boundaries: frozenset[int] = frozenset(),
+    *,
+    allow_wrapped_colon: bool = False,
+) -> list[tuple[int, int, str, int, int]]:
+  """Collects O(n) spans for secret values of free-text mapping entries.
+
+  Handles quoted keys (JSON, Python dict reprs, escaped JSON-in-JSON) with
+  quoted, list/tuple, or one-word values, and unquoted YAML or flow keys
+  (``api_key: "..."``, ``client_secret: raw``). Keys must pass
+  _is_mapping_secret_key, so metadata keys keep their values; unquoted
+  values also need a line-start/``{``/``,`` anchor before the key and must
+  end the entry, so prose such as "Password: please reset" stays readable.
+  Colons inside ``prior_intervals`` (spans redacted by earlier passes, such
+  as HTTP headers) are skipped. Forward scans never overlap, and each
+  backward walk stops at the previous colon or after 64 characters.
+  """
+  if ":" not in text:
+    return []
+  spans: list[tuple[int, int, str, int, int]] = []
+  intervals = prior_intervals or []
+  n_intervals = len(intervals)
+  p_idx = 0
+  n_nul = len(nul_bounds)
+  nul_idx = 0
+  quote_pos = 0
+  quote_stack: list[str] = []
+  quote_open_pos: list[int] = []
+  outer_opener_cache: dict[int, bool] = {}
+  q_int_idx = 0
+  cached_line_stop = -1
+  n = len(text)
+  floor = 0
+  pos = 0
+  while pos < n:
+    colon = text.find(":", pos)
+    if colon == -1:
+      break
+    lo = floor
+    floor = colon + 1
+    pos = colon + 1
+    while p_idx < n_intervals and intervals[p_idx][1] <= colon:
+      p_idx += 1
+    if p_idx < n_intervals and intervals[p_idx][0] <= colon:
+      floor = pos = max(pos, intervals[p_idx][1])
+      continue
+    if p_idx > 0 and intervals[p_idx - 1][1] > lo:
+      lo = intervals[p_idx - 1][1]
+
+    key_close = colon
+    while key_close > lo and _is_horiz_ws(text[key_close - 1]):
+      key_close -= 1
+    if allow_wrapped_colon and key_close > lo and text[key_close - 1] in "\r\n":
+      k = key_close - 1
+      if text[k] == "\n" and k > lo and text[k - 1] == "\r":
+        k -= 1
+      while k > lo and _is_horiz_ws(text[k - 1]):
+        k -= 1
+      if k > lo and text[k - 1] in ('"', "'"):
+        key_close = k
+    if key_close <= lo:
+      continue
+    last = text[key_close - 1]
+    if last in ('"', "'"):
+      # Quoted key: "name", 'name', or escaped \"name\".
+      close_q = key_close - 1
+      escaped_bs = 0
+      while (
+          escaped_bs < 2
+          and close_q - escaped_bs > lo
+          and text[close_q - escaped_bs - 1] == "\\"
+      ):
+        escaped_bs += 1
+      if escaped_bs > 1:
+        continue
+      body_end = close_q - escaped_bs
+      k = body_end
+      k_floor = max(lo, body_end - 64)
+      while k > k_floor and text[k - 1] in _ENV_KEY_CHARS:
+        k -= 1
+      key_open = k - 1 - escaped_bs
+      if (
+          body_end - k < 2
+          or key_open < lo
+          or text[k] not in _ENV_KEY_START_CHARS
+          or text[k - 1] != last
+          or (escaped_bs and text[k - 2] != "\\")
+      ):
+        continue
+      b = k - 1
+      while b > lo and text[b - 1] == "\\":
+        b -= 1
+      if ((k - 1 - b) & 1) != escaped_bs:
+        continue
+      key = text[k:body_end]
+      key_quote = last
+    elif last in _ENV_KEY_CHARS:
+      # Unquoted YAML/flow key: name: value.
+      k = key_close
+      k_floor = max(lo, key_close - 64)
+      while k > k_floor and text[k - 1] in _ENV_KEY_CHARS:
+        k -= 1
+      if (k > 0 and text[k - 1] in _ENV_KEY_CHARS) or (
+          text[k] not in _ENV_KEY_START_CHARS
+      ):
+        continue
+      key = text[k:key_close]
+      key_open = k
+      key_quote = ""
+      escaped_bs = 0
+    else:
+      continue
+    if (
+        not _is_mapping_secret_key(key)
+        or key.lower() in _MAPPING_HEADER_NAME_SET
+    ):
+      continue
+
+    # Bring the enclosing-quote state up to the key (same rules as the
+    # quoted-header pass), skipping spans that earlier passes redacted.
+    if key_open > cached_line_stop and not intervals:
+      prev_bound = max(quote_pos, max(0, cached_line_stop))
+      brk = max(
+          text.rfind("\n", prev_bound, key_open),
+          text.rfind("\r", prev_bound, key_open),
+      )
+      if brk != -1:
+        quote_pos = brk + 1
+        quote_stack.clear()
+        quote_open_pos.clear()
+    while quote_pos < key_open:
+      while q_int_idx < n_intervals and intervals[q_int_idx][1] <= quote_pos:
+        q_int_idx += 1
+      if q_int_idx < n_intervals and intervals[q_int_idx][0] < key_open:
+        iv_s, iv_e = intervals[q_int_idx]
+        if quote_pos < iv_s:
+          quote_pos, _ = _advance_quote_state(
+              text, quote_pos, iv_s, quote_stack, boundaries, quote_open_pos
+          )
+        quote_pos = min(key_open, iv_e)
+        continue
+      quote_pos, _ = _advance_quote_state(
+          text, quote_pos, key_open, quote_stack, boundaries, quote_open_pos
+      )
+
+    ws_limit = n
+    if n_nul:
+      while nul_idx < n_nul and nul_bounds[nul_idx] <= colon:
+        nul_idx += 1
+      if nul_idx < n_nul:
+        ws_limit = nul_bounds[nul_idx]
+    val_open = colon + 1
+    crossed_break = False
+    if key_quote:
+      # Like the quoted-header pass, a quoted key's value may follow raw or
+      # escaped whitespace and line breaks (pretty-printed JSON).
+      while val_open < ws_limit:
+        ch = text[val_open]
+        if ch in "\r\n":
+          crossed_break = True
+          val_open += 1
+        elif _is_horiz_ws(ch):
+          val_open += 1
+        elif ch == "\\":
+          if val_open + 1 < ws_limit and text[val_open + 1] in "rnt":
+            crossed_break = crossed_break or text[val_open + 1] != "t"
+            val_open += 2
+          elif (
+              val_open + 2 < ws_limit
+              and text[val_open + 1] == "\\"
+              and text[val_open + 2] in "rnt"
+          ):
+            crossed_break = crossed_break or text[val_open + 2] != "t"
+            val_open += 3
+          else:
+            break
+        else:
+          break
+    else:
+      while val_open < ws_limit and _is_horiz_ws(text[val_open]):
+        val_open += 1
+    if val_open >= n:
+      break
+    if val_open >= cached_line_stop:
+      cached_line_stop = _line_stop(text, val_open)
+    hdr_stop = min(cached_line_stop, ws_limit)
+    if val_open >= hdr_stop:
+      pos = max(pos, val_open)
+      continue
+
+    val_bs = escaped_bs
+    inner_quote = key_quote
+    if not key_quote:
+      ch = text[val_open]
+      if ch in ('"', "'"):
+        inner_quote = ch
+      elif ch == "\\" and quote_stack:
+        val_bs = 1
+    outer_quote, raw_outer = _mapping_outer_quote(
+        text, quote_stack, quote_open_pos, val_bs, inner_quote,
+        outer_opener_cache,
+    )
+    if (
+        outer_quote
+        and text[val_open] == outer_quote
+        and _is_mapping_outer_closer(text, val_open, hdr_stop, outer_quote)
+    ):
+      pos = max(pos, val_open + 1)
+      continue
+
+    opener = _match_mapping_val_opener(
+        text, val_open, hdr_stop, val_bs, key_quote
+    )
+    if opener is not None:
+      quote_char, q_bs, quote_open = opener
+      val_start, val_end, next_pos, closed = _scan_mapping_quoted_value(
+          text,
+          quote_open,
+          hdr_stop,
+          quote_char,
+          q_bs,
+          outer_quote,
+          raw_outer=raw_outer,
+      )
+      while (
+          closed
+          and quote_char == "'"
+          and not q_bs
+          and outer_quote != "'"
+          and next_pos < hdr_stop
+          and text[next_pos] == "'"
+      ):
+        # YAML writes a quote inside a single-quoted scalar as ''.
+        _, val_end, next_pos, closed = _scan_mapping_quoted_value(
+            text,
+            next_pos,
+            hdr_stop,
+            quote_char,
+            0,
+            outer_quote,
+            raw_outer=raw_outer,
+        )
+      _emit_mapping_secret_value(text, val_start, val_end, spans)
+      pos = max(pos, next_pos)
+      continue
+
+    if text[val_open] in ("[", "("):
+      # A list or tuple of quoted strings ({"api_keys": ["k1", "k2"]}).
+      close_delim = "]" if text[val_open] == "[" else ")"
+      cur = val_open + 1
+      list_limit = nul_bounds[nul_idx] if nul_idx < n_nul else n
+      while cur < list_limit:
+        cur = _skip_mapping_ws(text, cur, list_limit)
+        if cur >= list_limit:
+          break
+        if text[cur] == close_delim:
+          cur += 1
+          break
+        if cur >= cached_line_stop:
+          cached_line_stop = _line_stop(text, cur)
+        elem_stop = min(cached_line_stop, list_limit)
+        if (
+            outer_quote
+            and text[cur] == outer_quote
+            and _is_mapping_outer_closer(text, cur, elem_stop, outer_quote)
+        ):
+          cur += 1
+          break
+        elem_opener = _match_mapping_val_opener(
+            text, cur, elem_stop, val_bs, key_quote
+        )
+        if elem_opener is not None:
+          quote_char, q_bs, quote_open = elem_opener
+          val_start, val_end, next_pos, closed = _scan_mapping_quoted_value(
+              text,
+              quote_open,
+              elem_stop,
+              quote_char,
+              q_bs,
+              outer_quote,
+              raw_outer=raw_outer,
+              in_list=True,
+              close_delim=close_delim,
+          )
+          _emit_mapping_secret_value(text, val_start, val_end, spans)
+          cur = next_pos
+          if not closed:
+            break
+        else:
+          scalar_end = _scan_mapping_list_scalar(
+              text, cur, elem_stop, close_delim
+          )
+          if scalar_end == -1:
+            break
+          cur = scalar_end
+        cur = _skip_mapping_ws(text, cur, list_limit)
+        if cur < list_limit and text[cur] == ",":
+          cur += 1
+          continue
+        if cur < list_limit and text[cur] == close_delim:
+          cur += 1
+        break
+      pos = max(pos, cur)
+      continue
+
+    # One-word unquoted value on the key's line: "api_key": raw_val or
+    # client_secret: raw_val. An unquoted key also needs whitespace after
+    # the colon (urn:token:x, host:port).
+    if crossed_break or (not key_quote and val_open == colon + 1):
+      continue
+    if text[val_open] in _MAPPING_SCALAR_BAD_FIRST:
+      continue
+    if not (
+        _has_mapping_key_anchor(text, key_open, lo)
+        or _mapping_key_opens_string(
+            text, key_open, lo, quote_stack, quote_open_pos
+        )
+    ):
+      continue
+    val_end = _scan_mapping_plain_scalar(text, val_open, hdr_stop)
+    if val_end == -1:
+      continue
+    enclosing = quote_stack[-1] if quote_stack else ""
+    if not _mapping_scalar_ends(text, val_end, hdr_stop, enclosing):
+      continue
+    val = text[val_open:val_end]
+    if (
+        _is_non_secret_yaml_scalar(val)
+        or _is_already_redacted_val(val)
+        or _is_mapping_status_word(val)
+    ):
+      continue
+    spans.append((val_open, val_end, REDACTED, 1, 2))
+    pos = max(pos, val_end)
+  return spans
+
+
 def _collect_boundary_token_spans(
     text: str,
     pat_no_b: re.Pattern[str],
@@ -17831,6 +18484,18 @@ def _collect_spans_once(
         _collect_mapping_header_spans(
             text,
             earlier_intervals,
+            nul_bounds,
+            all_bounds,
+            allow_wrapped_colon=allow_wrapped_header_value,
+        )
+    )
+    # Secret keys of free-text JSON/YAML mappings, after every pass whose
+    # spans they must not split (headers, cookies, tokens, CLI flags) and
+    # before the `=` pass, so {"password": "a=b"} stays one value.
+    spans.extend(
+        _collect_mapping_secret_spans(
+            text,
+            _merge_intervals(spans),
             nul_bounds,
             all_bounds,
             allow_wrapped_colon=allow_wrapped_header_value,

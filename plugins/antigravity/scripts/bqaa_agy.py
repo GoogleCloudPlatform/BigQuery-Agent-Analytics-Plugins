@@ -3955,21 +3955,39 @@ def _read_all_transcript_steps(transcript_mod: Any, path: Path) -> list[dict[str
         # An import reads a finished file, so its last line is a whole step even
         # without a trailing newline (a live tail leaves such a line pending).
         accepts_unterminated_eof = "include_unterminated_eof" in fn_params
+        accepts_skipped_out = "skipped_out" in fn_params
         all_steps: list[dict[str, Any]] = []
         offset = 0
         prev_inode: int | None = None
+        # Lines skipped as too long: only counts and sizes are kept.
+        skipped_count = 0
+        skipped_max_bytes = 0
+        skipped_limit = 0
         while True:
             kwargs: dict[str, Any] = {"offset": offset, "max_bytes": 1024 * 1024}
             if accepts_prev_inode and prev_inode is not None:
                 kwargs["prev_inode"] = prev_inode
             if accepts_unterminated_eof:
                 kwargs["include_unterminated_eof"] = True
+            skipped: list[dict[str, int]] = []
+            if accepts_skipped_out:
+                kwargs["skipped_out"] = skipped
             steps, new_offset, inode = fn(path, **kwargs)
             all_steps.extend(steps)
+            for record in skipped:
+                skipped_count += 1
+                skipped_max_bytes = max(skipped_max_bytes, int(record.get("bytes") or 0))
+                skipped_limit = int(record.get("limit") or 0) or skipped_limit
             if new_offset <= offset:
                 break
             offset = new_offset
             prev_inode = inode
+        if skipped_count:
+            print(
+                f"warning: skipped {skipped_count} oversized transcript line(s) over "
+                f"{skipped_limit} bytes (largest {skipped_max_bytes} bytes)",
+                file=sys.stderr,
+            )
         return all_steps
 
     # Fallback regular-file JSONL reader when transcript.py is unavailable.

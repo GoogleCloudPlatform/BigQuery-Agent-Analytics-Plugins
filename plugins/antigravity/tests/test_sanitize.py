@@ -22274,6 +22274,299 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f"200={dt_s:.4f}s, 800={dt_l:.4f}s",
         )
 
+  def test_mapping_secret_key_classifier_keeps_metadata_keys(self) -> None:
+    """Only the head noun of a free-text mapping key makes it a secret, so
+    keys that only mention one (password_policy, api_key_env, secret_name,
+    has_secret) keep their values, and the name cache stays bounded."""
+    secret_keys = (
+        "password", "passwd", "dbPassword", "db_password", "api_key",
+        "apiKey", "API_KEY", "api_keys", "client_secret", "clientSecret",
+        "access_token", "refresh_token", "id_token", "auth_token", "secret",
+        "secrets", "secret_value", "api_key_1", "password2", "api_key_raw",
+        "private_key", "signing_key", "jwt", "authorization", "cookie",
+        "credentials", "temp:foo", "token",
+    )
+    metadata_keys = (
+        "password_policy", "password_reset_url", "password_min_length",
+        "api_key_env", "api_key_header", "api_key_id", "secret_name",
+        "secret_path", "secret_version", "token_type", "token_ttl",
+        "input_tokens", "output_tokens", "total_tokens", "tokens",
+        "token_count", "max_tokens", "auth_mode", "has_secret",
+        "require_password", "use_token", "count_tokens", "authorizer",
+        "is_secret", "secret_manager",
+    )
+    for name in secret_keys:
+      with self.subTest(key=name):
+        self.assertTrue(sanitize._is_mapping_secret_key(name))
+    for name in metadata_keys:
+      with self.subTest(key=name):
+        self.assertFalse(sanitize._is_mapping_secret_key(name))
+    with mock.patch.dict(sanitize._MAPPING_SECRET_KEY_CACHE, clear=True):
+      for i in range(5000):
+        self.assertTrue(sanitize._is_mapping_secret_key(f"f{i}_password"))
+      self.assertLessEqual(len(sanitize._MAPPING_SECRET_KEY_CACHE), 4096)
+      long_name = "x" * 190 + "_password"
+      self.assertTrue(sanitize._is_mapping_secret_key(long_name))
+      self.assertNotIn(long_name, sanitize._MAPPING_SECRET_KEY_CACHE)
+
+  def _mapping_row_outputs(self, raw: str) -> dict[str, str]:
+    row = schema.make_row(
+        event_type="USER_MESSAGE_RECEIVED",
+        content={"text": raw},
+        error_message=raw,
+    )
+    return {
+        "redact_text": sanitize.redact_text(raw),
+        "sanitize_string": sanitize.sanitize_string(raw),
+        "sanitize_value": sanitize.sanitize_value({"m": raw})["m"],
+        "make_row_content": json.loads(row["content"])["text"],
+        "make_row_error": row["error_message"],
+    }
+
+  def _mapping_diag_outputs(self, raw: str) -> dict[str, str]:
+    body = json.dumps({"error": {"code": 403, "message": raw}})
+    return {
+        "redact_diagnostic": sanitize.redact_diagnostic(raw, max_chars=0),
+        "rest_redact_diagnostic": bigquery_rest.redact_diagnostic(
+            raw, max_chars=0
+        ),
+        "api_error": bigquery_rest.format_api_error(401, raw),
+        "api_error_json": bigquery_rest.format_api_error(403, body),
+    }
+
+  def test_free_text_mapping_secrets_redacted_on_every_surface(self) -> None:
+    """Secret values of free-text JSON, Python dict reprs, escaped
+    JSON-in-JSON, and YAML are masked inside their quotes on every row
+    surface, and a second pass changes nothing. The diagnostic surfaces
+    hide them too, without leaving a dangling quote behind."""
+    red = "[REDACTED]"
+    ghp = "ghp_" + "a" * 36
+    cases = (
+        (
+            '{"password": "super_secret_pw_123"}',
+            f'{{"password": "{red}"}}',
+            ("super_secret_pw_123",),
+        ),
+        (
+            '{"api_key": "my_custom_key_val_999"}',
+            f'{{"api_key": "{red}"}}',
+            ("my_custom_key_val_999",),
+        ),
+        (
+            '{"client_secret": "cs_val_abc123456"}',
+            f'{{"client_secret": "{red}"}}',
+            ("cs_val_abc123456",),
+        ),
+        (
+            '{"access_token": "tok_val_xyz987654"}',
+            f'{{"access_token": "{red}"}}',
+            ("tok_val_xyz987654",),
+        ),
+        ('{"dbPassword": "pw"}', f'{{"dbPassword": "{red}"}}', ()),
+        ('{"api_key_1": "k1"}', f'{{"api_key_1": "{red}"}}', ()),
+        ('{"secret_value": "sv"}', f'{{"secret_value": "{red}"}}', ()),
+        (
+            "{'api_key': 'my_custom_key_val_999', 'password': 'p'}",
+            f"{{'api_key': '{red}', 'password': '{red}'}}",
+            ("my_custom_key_val_999",),
+        ),
+        (
+            '{\\"password\\": \\"escaped_secret_123\\"}',
+            f'{{\\"password\\": \\"{red}\\"}}',
+            ("escaped_secret_123",),
+        ),
+        (
+            '"{\\"api_key\\": \\"nested_val\\"}"',
+            f'"{{\\"api_key\\": \\"{red}\\"}}"',
+            ("nested_val",),
+        ),
+        (
+            '{\n  "password":\n    "multiline_pw_123"\n}',
+            f'{{\n  "password":\n    "{red}"\n}}',
+            ("multiline_pw_123",),
+        ),
+        (
+            '{"api_keys": ["k1_secret_aaa", "k2_secret_bbb"]}',
+            f'{{"api_keys": ["{red}", "{red}"]}}',
+            ("k1_secret_aaa", "k2_secret_bbb"),
+        ),
+        (
+            '{"api_keys": ["k1", null, 123, ""]}',
+            f'{{"api_keys": ["{red}", null, 123, ""]}}',
+            (),
+        ),
+        ('"api_key": raw_val_123', f'"api_key": {red}', ("raw_val_123",)),
+        ('api_key: "yaml_secret_123"', f'api_key: "{red}"', ("yaml_secret_123",)),
+        ("api_key: 'yaml_secret_123'", f"api_key: '{red}'", ("yaml_secret_123",)),
+        (
+            "client_secret: raw_yaml_secret_456",
+            f"client_secret: {red}",
+            ("raw_yaml_secret_456",),
+        ),
+        (
+            "client_secret: raw_yaml_secret_456  # prod",
+            f"client_secret: {red}  # prod",
+            ("raw_yaml_secret_456",),
+        ),
+        (
+            'config:\n  db_password: "nested_pw_123"\n  host: localhost',
+            f'config:\n  db_password: "{red}"\n  host: localhost',
+            ("nested_pw_123",),
+        ),
+        ("- password: list_item_pw", f"- password: {red}", ("list_item_pw",)),
+        (
+            "{client_secret: flow_val, host: ok}",
+            f"{{client_secret: {red}, host: ok}}",
+            ("flow_val",),
+        ),
+        (
+            '"pass\x1b[31mword": "sec\x1b[0mret"',
+            f'"pass\x1b[31mword": "{red}"',
+            ("sec\x1b[0mret",),
+        ),
+        (
+            f'{{"api_key": "{ghp}"}}',
+            '{"api_key": "[REDACTED:github-token]"}',
+            (ghp,),
+        ),
+        (f'{{"api_key": "prefix {ghp}"}}', f'{{"api_key": "{red}"}}', (ghp,)),
+        ('{"password": "a=b"}', f'{{"password": "{red}"}}', ()),
+        (
+            '{"cfg": "password: hunter2xyz\\nhost: x"}',
+            f'{{"cfg": "password: {red}\\nhost: x"}}',
+            ("hunter2xyz",),
+        ),
+        ("password: 'it''s'", f"password: '{red}'", ("it''s",)),
+        ("password: abc#def", f"password: {red}", ("abc#def",)),
+        (
+            'db:\n  password: pw_one_111\n  api_key: "key_two_222"\n'
+            "  user: admin",
+            f'db:\n  password: {red}\n  api_key: "{red}"\n  user: admin',
+            ("pw_one_111", "key_two_222"),
+        ),
+    )
+    for raw, want, hidden in cases:
+      for surface, once in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, want)
+          self.assertEqual(self._mapping_row_outputs(once)[surface], once)
+      for surface, once in self._mapping_diag_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertIn("[REDACTED", once)
+          self.assertNotIn('=[REDACTED]"', once)
+          self.assertNotIn("=[REDACTED]'", once)
+          for sec in hidden:
+            self.assertNotIn(sec, once)
+      with self.subTest(case=raw, surface="redact_diagnostic_twice"):
+        once = sanitize.redact_diagnostic(raw, max_chars=0)
+        self.assertEqual(sanitize.redact_diagnostic(once, max_chars=0), once)
+
+  def test_free_text_mapping_keeps_metadata_prose_and_plain_scalars(
+      self,
+  ) -> None:
+    """Metadata keys, empty or already redacted values, YAML null, boolean
+    and number scalars, block headers, type names, and English prose with
+    a colon stay verbatim on every row surface. The cases the diagnostic
+    patterns do not mask stay verbatim there too, apart from whitespace."""
+    everywhere = (
+        json.dumps({
+            "password_policy": "strict",
+            "password_reset_url": "https://example.com/reset",
+            "password_min_length": "12",
+            "api_key_env": "MY_ENV",
+            "api_key_header": "X-Key",
+            "api_key_id": "id123",
+            "secret_name": "projects/p/secrets/s",
+            "secret_path": "/a/b",
+            "secret_version": "latest",
+            "token_type": "Bearer",
+            "token_ttl": "3600",
+            "input_tokens": "12",
+            "token_count": "5",
+            "tokens": "77",
+            "auth_mode": "oauth",
+            "has_secret": "yes_it_does",
+        }),
+        '{"password": ""}',
+        '{"password": "   "}',
+        '{"password": "[REDACTED]"}',
+        '{"api_key": "[REDACTED:api-key]"}',
+        "client_secret: [REDACTED]",
+        'api_key: "[REDACTED]"',
+        '{"password": null, "api_key": false, "token": 12345}',
+        "api_key: 0",
+        "secret: ~",
+        "secrets:\n  enabled: true",
+        "Please enter your password: see docs for details",
+        "Missing field 'password': required",
+        "password: str",
+        "urn:token:foo",
+    )
+    rows_only = (
+        "client_secret: true",
+        "password: null",
+        "Invalid token: expected '}'",
+        "Password: please reset your credentials via SSO",
+        "Password: must be at least 12 characters",
+        "token: refresh failed for this account",
+        "Please rotate the password: today",
+        "Updated the client_secret: yesterday",
+        "Token: expired.",
+        "TOKEN: OK",
+        "def f(password: Optional[str]):",
+        "token: string;",
+        "password:localhost",
+    )
+    for raw in everywhere + rows_only:
+      for surface, out in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(out, raw)
+    for raw in everywhere:
+      flat = " ".join(raw.split())
+      for surface, out in self._mapping_diag_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          if surface == "api_error":
+            self.assertEqual(out, "HTTP 401: " + flat)
+          elif surface == "api_error_json":
+            self.assertEqual(out, "HTTP 403: " + flat)
+          else:
+            self.assertEqual(out, flat)
+
+  def test_free_text_mapping_scan_scales_linearly(self) -> None:
+    """Runs of quoted keys, colons, blanks, and list markers keep the mapping
+    pass linear (ratio-based `time.process_time()` check)."""
+    payloads = (
+        ("quoted_keys", lambda n: ('"password"' * n) + " x"),
+        ("quoted_key_colons", lambda n: '"password": ' * n),
+        ("blanks_colon", lambda n: " " * n + ":"),
+        ("list_markers", lambda n: "   - " * n + "password: x"),
+    )
+    fns = (
+        ("redact_text", sanitize.redact_text),
+        ("mapping_pass", sanitize._collect_mapping_secret_spans),
+    )
+    for label, make in payloads:
+      small, large = make(2000), make(8000)
+      for fn_name, fn in fns:
+        with self.subTest(payload=label, fn=fn_name):
+          t_s_list = []
+          t_l_list = []
+          for _ in range(3):
+            t0 = time.process_time()
+            fn(small)
+            t_s_list.append(time.process_time() - t0)
+            t0 = time.process_time()
+            fn(large)
+            t_l_list.append(time.process_time() - t0)
+          dt_s = min(t_s_list)
+          dt_l = min(t_l_list)
+          self.assertLessEqual(
+              dt_l,
+              max(dt_s * 8.0, dt_s + 0.05),
+              f"{label} {fn_name} scaled super-linearly: "
+              f"2000={dt_s:.4f}s, 8000={dt_l:.4f}s",
+          )
+
 
 if __name__ == "__main__":
   unittest.main()

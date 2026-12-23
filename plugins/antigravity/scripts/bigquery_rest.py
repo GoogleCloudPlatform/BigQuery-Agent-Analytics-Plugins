@@ -239,8 +239,14 @@ _DIAG_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:ghp|gho|ghs|ghu|github_pat|glpat)_[A-Za-z0-9_-]{12,}"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}"),
     re.compile(r"(https?://)([^/\s:@]{1,128}):([^/\s@]{1,256})@"),
+    # The lookahead keeps a value that is already exactly a redaction marker
+    # (api_key: "[REDACTED]") instead of rewriting it with a dangling quote.
+    # Text glued to the marker (`[REDACTED]tail`) is still masked.
     re.compile(
-        r"(?i)\b(access_token|refresh_token|id_token|client_secret|api_key|apikey|password|passwd|token)\s*[:=]\s*['\"]?[^\s'\",;}]{4,}"
+        r"(?i)\b(access_token|refresh_token|id_token|client_secret|api_key"
+        r"|apikey|password|passwd|token)\s*[:=]\s*"
+        r"(?!['\"]?\[REDACTED(?::[a-z0-9-]+)?\](?![^\s'\",;}\\]))"
+        r"['\"]?[^\s'\",;}]{4,}"
     ),
 )
 # Status prefix kept when sanitize.py is present but fails on an input.

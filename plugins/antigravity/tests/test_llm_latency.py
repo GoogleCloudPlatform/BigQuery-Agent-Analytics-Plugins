@@ -4355,5 +4355,331 @@ class TestLlmResponseLatencyAttribution(unittest.TestCase):
           self.assertNotIn("fallback_event_id", json.loads(str(messages[0]["attributes"])))
 
 
+class TestStopRowBudget(_LatencyTestCase):
+  """A Stop writes at most a byte budget of rows; the rest of its steps wait on disk.
+
+  The cursor goes back to the end of the last line written, and the next hook
+  reads the steps after it again and writes them, once, with the stopped turn's
+  IDs. A later Stop of the same turn gives them their model calls, too.
+  """
+
+  # Columns that do not depend on random IDs, timestamps or latencies.
+  _SAME = ("event_id", "event_type", "session_id", "invocation_id", "span_id", "content", "status")
+
+  @staticmethod
+  def _attrs(row: dict[str, object]) -> dict[str, object]:
+    return json.loads(str(row["attributes"])) if row["attributes"] else {}
+
+  def _by_step(self, c: _Conversation) -> dict[object, dict[str, object]]:
+    """Returns the rows of transcript steps by step index. None may come twice."""
+    out: dict[object, dict[str, object]] = {}
+    for row in c.rows:
+      attrs = self._attrs(row)
+      if "step_type" in attrs:
+        self.assertNotIn(attrs["step_index"], out, "a step was written twice")
+        out[attrs["step_index"]] = row
+    return out
+
+  def _calls(self, steps: dict[object, dict[str, object]]) -> list[object]:
+    return [self._attrs(steps[i]).get("call_index") for i in sorted(steps)]
+
+  @staticmethod
+  def _budget(size: int):
+    return mock.patch.object(hook_entrypoint, "_STOP_ROWS_MAX_BYTES", size)
+
+  @staticmethod
+  def _deferrals(c: _Conversation) -> list[str]:
+    log = c.root / "state" / "errors.log"
+    text = log.read_text(encoding="utf-8") if log.exists() else ""
+    return [line for line in text.splitlines() if "Stop hook deferred" in line]
+
+  @staticmethod
+  def _line_end(c: _Conversation, index: int) -> int:
+    """Returns the offset just past the newline that ends step `index`'s line."""
+    data = c.tx.read_bytes()
+    return data.index(b"\n", data.index(b'"step_index": %d,' % index)) + 1
+
+  @staticmethod
+  def _start(c: _Conversation, calls: int) -> None:
+    """Runs the first turn's model calls. Their replies are written later."""
+    c.user(0, "Q1")
+    for call in range(calls):
+      c.pre(1_000 * (call + 1), call, n=call + 1)
+      c.post(1_000 * (call + 1) + 500, call, n=call + 1)
+
+  @staticmethod
+  def _line(c: _Conversation, *replies: tuple[int, str]) -> None:
+    """Writes replies on one line, split by bare carriage returns."""
+    parts = [
+        json.dumps(
+            {"step_index": i, "type": "PLANNER_RESPONSE", "status": "DONE", "content": text}
+        ).encode()
+        for i, text in replies
+    ]
+    with c.tx.open("ab") as fh:
+      fh.write(b"\r".join(parts) + b"\n")
+
+  def _sizes(self, c: _Conversation) -> dict[object, int]:
+    return {i: transcript._row_json_bytes(r) for i, r in self._by_step(c).items()}
+
+  def _assert_cursor_at(self, c: _Conversation, offset: int) -> None:
+    """The saved cursor is at `offset`, and the next hook takes it as it is."""
+    st = c.state()
+    digest = str(st["transcript_prefix_digest"])
+    self.assertEqual(st["transcript_offset"], offset)
+    self.assertEqual(digest.startswith("v2:"), c.privacy == "full")
+    self.assertEqual(
+        hook_entrypoint._validate_saved_transcript_offset(
+            c.tx, offset, st["transcript_inode"], digest
+        ),
+        st["transcript_inode"],
+    )
+
+  def test_steps_past_the_budget_are_written_by_the_next_turn_with_their_own(self) -> None:
+    texts = ("A" * 3_000, "B" * 3_000, "C" * 3_000)
+    for privacy in ("full", "metadata_only"):
+      with self.subTest(privacy=privacy):
+        ref, c = self.conv(privacy), self.conv(privacy)
+        for x in (ref, c):
+          self._start(x, 3)
+          for i, text in enumerate(texts):
+            x.reply(i + 1, text)
+        ref.stop(9_000)
+        sizes = self._sizes(ref)
+        budget = sizes[1] + sizes[2] // 2
+        with self._budget(budget):
+          c.stop(9_000)
+        written = self._by_step(c)
+        self.assertEqual(sorted(written), [0, 1])
+        off = self._line_end(c, 1)
+        self._assert_cursor_at(c, off)
+        st = c.state()
+        self.assertIs(st["last_stopped_turn"].get("df"), True)
+        self.assertNotIn("df", ref.state()["last_stopped_turn"])
+        self.assertEqual(st["pending_llm_call_indices"], [1, 2])
+        lines = self._deferrals(c)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(
+            lines[0].endswith(
+                f"Stop hook deferred 2 transcript step(s) at {budget}-byte budget (emitted_rows=1, "
+                f"bytes={transcript._row_json_bytes(written[1])}, offset={off})"
+            ),
+            lines[0],
+        )
+
+        for x in (ref, c):
+          x.user(4, "Q2")
+          x.pre(10_000, 0, user="Q2", n=5)
+        got, want = self._by_step(c), self._by_step(ref)
+        self.assertEqual((sorted(got), sorted(want)), ([0, 1, 2, 3, 4], [0, 1, 2, 3, 4]))
+        for i in got:
+          self.assertEqual([got[i][k] for k in self._SAME], [want[i][k] for k in self._SAME], i)
+        turn_2 = c.state()["trace_id"]
+        self.assertNotEqual(got[1]["trace_id"], turn_2)
+        self.assertEqual(got[4]["trace_id"], turn_2)
+        for i in (2, 3):
+          self.assertEqual(
+              (got[i]["trace_id"], got[i]["parent_span_id"]),
+              (got[1]["trace_id"], got[1]["parent_span_id"]),
+          )
+          self.assertIn(_total_ms(got[i]), (None, _total_ms(want[i])))
+        for i in (0, 1):
+          self.assertEqual(_total_ms(got[i]), _total_ms(want[i]))
+        self.assertEqual(len(self._deferrals(c)), 1)
+
+  def test_steps_past_the_budget_get_their_model_calls_from_a_later_stop(self) -> None:
+    texts = ("A" * 3_000, "B" * 3_000, "C" * 3_000)
+    for privacy in ("full", "metadata_only"):
+      with self.subTest(privacy=privacy):
+        ref, c = self.conv(privacy), self.conv(privacy)
+        for x in (ref, c):
+          self._start(x, 3)
+          for i, text in enumerate(texts):
+            x.reply(i + 1, text)
+        ref.stop(9_000)
+        with self._budget(1):
+          c.stop(9_000)
+        self.assertEqual(sorted(self._by_step(c)), [0, 1])
+        self.assertEqual(c.state()["pending_llm_call_indices"], [1, 2])
+        for x in (ref, c):
+          x.stop(9_500, num=2)
+        got, want = self._by_step(c), self._by_step(ref)
+        self.assertEqual(sorted(got), [0, 1, 2, 3])
+        self.assertEqual(self._calls(got), [None, 0, 1, 2])
+        for i in (1, 2, 3):
+          self.assertEqual(self._attrs(got[i]), self._attrs(want[i]))
+          self.assertEqual(
+              (got[i]["invocation_id"], got[i]["trace_id"]),
+              (got[1]["invocation_id"], got[1]["trace_id"]),
+          )
+        self.assertNotIn("df", c.state()["last_stopped_turn"])
+        self.assertEqual(len(self._deferrals(c)), 1)
+
+  def test_tool_step_past_the_budget_stays_with_its_turn(self) -> None:
+    """Without a model reply among them, the steps left out are still the stopped turn's."""
+    for privacy in ("full", "metadata_only"):
+      with self.subTest(privacy=privacy):
+        c = self.conv(privacy)
+        self._start(c, 1)
+        c.reply(1, "Running it.", tool_calls=_RUN)
+        c.step(2, "RUN_COMMAND", content="R" * 20_000)
+        with self._budget(1):
+          c.stop(3_000)
+        self.assertEqual(sorted(self._by_step(c)), [0, 1])
+        self.assertIs(c.state()["last_stopped_turn"].get("df"), True)
+        c.user(3, "Q2")
+        c.pre(10_000, 0, user="Q2", n=4)
+        got = self._by_step(c)
+        self.assertEqual(sorted(got), [0, 1, 2, 3])
+        self.assertEqual(self._attrs(got[2])["step_type"], "RUN_COMMAND")
+        for k in ("invocation_id", "trace_id", "parent_span_id"):
+          self.assertEqual(got[2][k], got[1][k], k)
+        self.assertEqual(got[3]["trace_id"], c.state()["trace_id"])
+        self.assertNotEqual(got[3]["trace_id"], got[1]["trace_id"])
+
+  def test_stop_that_reads_its_byte_cap_leaves_the_rest_for_later(self) -> None:
+    for privacy in ("full", "metadata_only"):
+      with self.subTest(privacy=privacy):
+        c = self.conv(privacy)
+        self._start(c, 2)
+        c.reply(1, "A" * 200_000)
+        c.reply(2, "B" * 200_000)
+        with mock.patch.object(hook_entrypoint, "_STOP_DRAIN_MAX_BYTES", 1):
+          c.stop(3_000)
+          self.assertEqual(sorted(self._by_step(c)), [0, 1])
+          self._assert_cursor_at(c, self._line_end(c, 1))
+          st = c.state()
+          self.assertIs(st["last_stopped_turn"].get("df"), True)
+          self.assertEqual(st["pending_llm_call_indices"], [1])
+          c.stop(3_500, num=2)
+        got = self._by_step(c)
+        self.assertEqual(sorted(got), [0, 1, 2])
+        self.assertEqual(self._calls(got), [None, 0, 1])
+        self.assertEqual(got[2]["trace_id"], got[1]["trace_id"])
+        self.assertNotIn("df", c.state()["last_stopped_turn"])
+        self.assertEqual(self._deferrals(c), [])
+
+  def test_error_step_past_the_budget_is_written_once_with_its_turn(self) -> None:
+    for privacy in ("full", "metadata_only"):
+      with self.subTest(privacy=privacy):
+        c = self.conv(privacy)
+        self._start(c, 2)
+        c.reply(1, "A" * 3_000)
+        c.error(2, "Model call failed: " + "E" * 6_000, call=1)
+        with self._budget(1):
+          c.stop(3_000)
+        self.assertEqual(sorted(self._by_step(c)), [0, 1])
+        c.user(3, "Q2")
+        c.pre(10_000, 0, user="Q2", n=4)
+        got = self._by_step(c)
+        self.assertEqual(sorted(got), [0, 1, 2, 3])
+        self.assertEqual(
+            (got[2]["event_type"], self._attrs(got[2])["call_index"]), ("LLM_ERROR", 1)
+        )
+        for k in ("invocation_id", "trace_id", "parent_span_id"):
+          self.assertEqual(got[2][k], got[1][k], k)
+        c.reply(4, "Fine.")
+        c.post(10_500, 0, n=5)
+        c.stop(11_000, num=2)
+        self.assertEqual(sorted(self._by_step(c)), [0, 1, 2, 3, 4])
+
+  def test_budget_after_a_rewritten_transcript_writes_what_no_budget_does(self) -> None:
+    runs = []
+    for budgeted in (False, True):
+      c = self.conv()
+      c.user(0, "Q1")
+      c.pre(1_000, 0, n=1)
+      c.reply(1, "A" * 3_000)
+      c.post(1_500, 0, n=1)
+      for call in (1, 2):
+        c.pre(1_000 * (call + 1), call, n=call + 1)
+        c.post(1_000 * (call + 1) + 500, call, n=call + 1)
+      c.reply(2, "B" * 3_000)
+      c.reply(3, "C" * 3_000)
+      fresh = c.root / "fresh.jsonl"
+      fresh.write_bytes(c.tx.read_bytes())
+      fresh.replace(c.tx)
+      if budgeted:
+        with self._budget(budget):
+          c.stop(9_000)
+        self.assertEqual(len(self._deferrals(c)), 1)
+      else:
+        stop_rows = [r for r in c.stop(9_000) if "step_type" in self._attrs(r)]
+        self.assertGreaterEqual(len(stop_rows), 2)
+        budget = sum(transcript._row_json_bytes(r) for r in stop_rows[:-1])
+      c.stop(9_500, num=2)
+      runs.append(c)
+    ref, c = runs
+
+    def tx_rows(x: _Conversation) -> tuple[list[object], list[tuple[object, ...]]]:
+      rows = [r for r in x.rows if "step_type" in self._attrs(r)]
+      llm = [
+          (
+              self._attrs(r)["step_index"],
+              self._attrs(r).get("call_index"),
+              r["content"],
+              r["invocation_id"],
+          )
+          for r in rows
+          if r["event_type"] == "LLM_RESPONSE"
+      ]
+      return sorted(str(r["event_id"]) for r in rows), sorted(llm, key=str)
+
+    self.assertEqual(tx_rows(c), tx_rows(ref))
+    self.assertEqual([i for i, *_ in tx_rows(c)[1]], [1, 2, 3])
+
+  def test_steps_that_share_a_line_are_cut_only_at_its_ends(self) -> None:
+    """A cut among the steps of one line (split by bare carriage returns) moves to an end of it."""
+    with self.subTest(case="back to the line's start"):
+      ref, c = self.conv(), self.conv()
+      for x in (ref, c):
+        self._start(x, 4)
+        x.reply(1, "A" * 3_000)
+        self._line(x, (2, "B" * 3_000), (3, "C" * 3_000))
+        x.reply(4, "D" * 3_000)
+      ref.stop(9_000)
+      sizes = self._sizes(ref)
+      with self._budget(sizes[1] + sizes[2] + sizes[3] // 2):
+        c.stop(9_000)
+      written = self._by_step(c)
+      self.assertEqual(sorted(written), [0, 1])
+      self._assert_cursor_at(c, self._line_end(c, 1))
+      lines = self._deferrals(c)
+      self.assertEqual(len(lines), 1, lines)
+      self.assertIn(
+          f"deferred 3 transcript step(s) at {sizes[1] + sizes[2] + sizes[3] // 2}-byte budget "
+          f"(emitted_rows=1, bytes={transcript._row_json_bytes(written[1])}, ",
+          lines[0],
+      )
+      for x in (ref, c):
+        x.stop(9_500, num=2)
+      got, want = self._by_step(c), self._by_step(ref)
+      self.assertEqual(self._calls(got), [None, 0, 1, 2, 3])
+      for i in (1, 2, 3, 4):
+        self.assertEqual(self._attrs(got[i]), self._attrs(want[i]))
+
+    with self.subTest(case="on to the line's end"):
+      ref, c = self.conv(), self.conv()
+      for x in (ref, c):
+        self._start(x, 3)
+        self._line(x, (1, "A" * 3_000), (2, "B" * 3_000))
+        x.reply(3, "C" * 3_000)
+      ref.stop(9_000)
+      with self._budget(1):
+        c.stop(9_000)
+      self.assertEqual(sorted(self._by_step(c)), [0, 1, 2])
+      self._assert_cursor_at(c, self._line_end(c, 2))
+      self.assertEqual(self._line_end(c, 1), self._line_end(c, 2))
+      lines = self._deferrals(c)
+      self.assertEqual(len(lines), 1, lines)
+      self.assertIn("deferred 1 transcript step(s) at 1-byte budget (emitted_rows=2, ", lines[0])
+      for x in (ref, c):
+        x.stop(9_500, num=2)
+      got, want = self._by_step(c), self._by_step(ref)
+      self.assertEqual(self._calls(got), [None, 0, 1, 2])
+      for i in (1, 2, 3):
+        self.assertEqual(self._attrs(got[i]), self._attrs(want[i]))
+
+
 if __name__ == "__main__":
   unittest.main()

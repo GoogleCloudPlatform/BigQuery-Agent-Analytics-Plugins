@@ -22,6 +22,7 @@ import errno
 import hashlib
 import importlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
@@ -55,6 +56,8 @@ _MAX_COMPLETED_TURN_CALLS = 16
 _MAX_PRIOR_TRANSCRIPT_PATH_HASHES = 8
 _MAX_PRIOR_TRANSCRIPT_OFFSETS = 16
 _MAX_PRIOR_TX_META = 32
+# Counters kept in state stop here instead of growing without bound.
+_MAX_INT64 = (1 << 63) - 1
 _CALL_TRACKING_SCHEMA_KEYS = (
     "pending_llm_call_indices",
     "llm_call_bounds",
@@ -439,6 +442,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "transcript_prefix_digest": "",
       "transcript_path": "",
       "transcript_path_hash": "",
+      "oversized_line_warn": {},
       "prior_transcript_path_hashes": [],
       "prior_transcript_offsets": {},
       "prior_tx_user_hashes": [],
@@ -618,6 +622,8 @@ def _sanitize_last_stopped_turn(
   }
   if raw.get("dr") is True:
     clean_lst["dr"] = True
+  if raw.get("df") is True:
+    clean_lst["df"] = True
   if "du" in raw and isinstance(raw.get("du"), bool):
     clean_lst["du"] = bool(raw.get("du"))
   raw_uh = raw.get("uh")
@@ -642,6 +648,30 @@ def _sanitize_last_stopped_turn(
   if isinstance(raw_et, int) and not isinstance(raw_et, bool) and raw_et > 0:
     clean_lst["et"] = raw_et
   return clean_lst
+
+
+def _sanitize_oversized_line_warn(raw: Any) -> dict[str, Any]:
+  """Keeps the last oversized-line warning record only if it is well formed.
+
+  It holds the inode (`i`) and offset (`o`) of the last line reported, when
+  that line went to errors.log (`t`), and how many were held back since (`n`).
+  """
+  if not isinstance(raw, Mapping):
+    return {}
+  ino, off, cnt, when = raw.get("i"), raw.get("o"), raw.get("n"), raw.get("t")
+  if not all(
+      isinstance(v, int) and not isinstance(v, bool) and v >= 0
+      for v in (ino, off, cnt)
+  ):
+    return {}
+  if (
+      not isinstance(when, (int, float))
+      or isinstance(when, bool)
+      or not math.isfinite(when)
+      or when < 0
+  ):
+    return {}
+  return {"i": ino, "o": off, "t": float(when), "n": min(cnt, _MAX_INT64)}
 
 
 def _sanitize_open_tool_spans(raw: Any) -> dict[str, dict[str, Any]]:
@@ -1739,6 +1769,9 @@ def _read_state_file(
       merged.get("last_stopped_turn"),
       privacy_mode=merged.get("privacy_mode") or None,
   )
+  merged["oversized_line_warn"] = _sanitize_oversized_line_warn(
+      merged.get("oversized_line_warn")
+  )
   if not isinstance(merged.get("open_tool_spans"), dict):
     merged["open_tool_spans"] = {}
   if not isinstance(merged.get("completed_tool_spans"), dict):
@@ -2201,6 +2234,11 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
     state["pending_planner_tool_names"] = planner_tools[
         -_MAX_PLANNER_TOOL_NAMES:
     ]
+
+  if "oversized_line_warn" in state:
+    state["oversized_line_warn"] = _sanitize_oversized_line_warn(
+        state.get("oversized_line_warn")
+    )
 
   state["updated_at"] = time.time()
   return _write_json_atomic(path, state)

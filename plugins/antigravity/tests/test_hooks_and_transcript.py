@@ -45497,5 +45497,661 @@ class TestParityAndTranscript(unittest.TestCase):
       os.chdir(old_cwd)
 
 
+class TestTranscriptLineLimits(unittest.TestCase):
+  """Oversized transcript lines, where each step's line ends, and row budgets."""
+
+  def setUp(self) -> None:
+    tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp.cleanup)
+    self.root = Path(tmp.name)
+    self.ws = self.root / "ws"
+    self.ws.mkdir()
+
+  @staticmethod
+  def _line(index: int, text: str = "", kind: str = "USER_INPUT") -> bytes:
+    step = {
+        "step_index": index,
+        "type": kind,
+        "status": "DONE",
+        "content": text or f"step {index}",
+    }
+    return json.dumps(step).encode("utf-8")
+
+  def test_skipped_oversized_line_is_recorded_with_numbers_only(self) -> None:
+    secret = "ya29." + "S" * 40
+    huge = self._line(0, secret + "X" * 3000)
+    good = self._line(1, "after")
+    tpath = self.root / "oversized.jsonl"
+    tpath.write_bytes(huge + b"\n" + good + b"\n")
+    with mock.patch.object(transcript, "_MAX_SINGLE_LINE_BYTES", 1024):
+      skipped: list[dict[str, int]] = []
+      steps, off, ino = transcript.iter_transcript_steps(
+          tpath, offset=0, max_bytes=256, skipped_out=skipped
+      )
+      self.assertEqual((steps, off), ([], len(huge) + 1))
+      self.assertEqual(
+          skipped,
+          [{"inode": ino, "offset": 0, "bytes": len(huge) + 1, "limit": 1024}],
+      )
+      self.assertTrue(all(type(v) is int for v in skipped[0].values()))
+
+      # The line after it is read next, and nothing more is recorded.
+      skipped = []
+      steps, _, _ = transcript.iter_transcript_steps(
+          tpath, offset=off, max_bytes=256, prev_inode=ino, skipped_out=skipped
+      )
+      self.assertEqual([s["step_index"] for s in steps], [1])
+      self.assertEqual(skipped, [])
+
+      # A read longer than the cap is the limit itself.
+      skipped = []
+      transcript.iter_transcript_steps(
+          tpath, offset=0, max_bytes=2048, skipped_out=skipped
+      )
+      self.assertEqual([r["limit"] for r in skipped], [2048])
+
+      # A line still unfinished at the end of the file is not skipped yet.
+      tail = self.root / "unfinished.jsonl"
+      tail.write_bytes(good + b"\n" + huge)
+      for whole_eof in (False, True):
+        with self.subTest(include_unterminated_eof=whole_eof):
+          skipped = []
+          offsets = []
+          cur = 0
+          for _ in range(3):
+            _, cur, _ = transcript.iter_transcript_steps(
+                tail,
+                offset=cur,
+                max_bytes=256,
+                include_unterminated_eof=whole_eof,
+                skipped_out=skipped,
+            )
+            offsets.append(cur)
+          self.assertEqual(skipped, [])
+          self.assertEqual(offsets, [len(good) + 1] * 3)
+
+  def test_step_end_offsets_are_the_ends_of_their_lines(self) -> None:
+    bom = b"\xef\xbb\xbf"
+    first = bom + self._line(0) + b"\r\n"
+    shared = self._line(1) + b"\r" + self._line(2) + b"\n"
+    last = b"\n" + self._line(3, "d" * 300) + b"\n"
+    data = first + shared + last
+    tpath = self.root / "ends.jsonl"
+    tpath.write_bytes(data)
+    want = [len(first), len(first + shared), len(first + shared), len(data)]
+
+    ends: list[int] = []
+    steps, off, ino = transcript.iter_transcript_steps(
+        tpath, offset=0, step_end_offsets_out=ends
+    )
+    self.assertEqual([s["step_index"] for s in steps], [0, 1, 2, 3])
+    self.assertEqual((ends, off), (want, len(data)))
+    for end in ends:
+      self.assertEqual(data[end - 1 : end], b"\n")
+      self.assertEqual(
+          hook_entrypoint._validate_saved_transcript_offset(
+              tpath, end, saved_inode=ino
+          ),
+          ino,
+      )
+
+    # Reads of a few bytes at a time give the same ends.
+    chunked: list[int] = []
+    got: list[int] = []
+    cur = 0
+    for _ in range(50):
+      part, nxt, _ = transcript.iter_transcript_steps(
+          tpath, offset=cur, max_bytes=16, step_end_offsets_out=chunked
+      )
+      got += [s["step_index"] for s in part]
+      if nxt == cur:
+        break
+      cur = nxt
+    self.assertEqual((got, chunked), ([0, 1, 2, 3], want))
+
+    # A last line without its newline ends at the end of the file when it is
+    # read whole, and a live read leaves it, and its end, for later.
+    tail = self.root / "ends_eof.jsonl"
+    tail.write_bytes(self._line(0) + b"\n" + self._line(1))
+    size = tail.stat().st_size
+    for whole_eof, want_ends in (
+        (True, [len(self._line(0)) + 1, size]),
+        (False, [len(self._line(0)) + 1]),
+    ):
+      with self.subTest(include_unterminated_eof=whole_eof):
+        ends = []
+        steps, _, _ = transcript.iter_transcript_steps(
+            tail,
+            offset=0,
+            include_unterminated_eof=whole_eof,
+            step_end_offsets_out=ends,
+        )
+        self.assertEqual(len(steps), len(want_ends))
+        self.assertEqual(ends, want_ends)
+
+  def _cfg(self) -> config.ResolvedConfig:
+    return config.ResolvedConfig(
+        enabled=True, agy_project="demo", gcp_project="p1", dataset="ds"
+    )
+
+  @staticmethod
+  def _budget_steps() -> list[dict]:
+    run = [{"name": "run_command", "args": {}}]
+    steps = [
+        {"step_index": 0, "type": "USER_INPUT", "status": "DONE",
+         "content": "first prompt"},
+        {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+         "content": "A" * 500, "tool_calls": run},
+        {"step_index": 2, "type": "RUN_COMMAND", "status": "DONE",
+         "content": "B" * 700},
+        {"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE",
+         "content": "C" * 600},
+        {"step_index": 4, "type": "ERROR_MESSAGE", "status": "DONE",
+         "error": "D" * 300, "call_index": 2},
+        {"step_index": 5, "type": "USER_INPUT", "status": "DONE",
+         "content": "second prompt"},
+        {"step_index": 6, "type": "PLANNER_RESPONSE", "status": "DONE",
+         "content": "E" * 400},
+    ]
+    # Fixed times make the rows of two runs comparable.
+    for step in steps:
+      step["created_at"] = f"2026-01-02T03:04:{step['step_index']:02d}Z"
+    return steps
+
+  @staticmethod
+  def _budget_state() -> dict:
+    return {
+        "emitted_steps": set(),
+        "emitted_planner_steps": set(),
+        "emitted_user_input_hashes": set(),
+        "pending_user_input_hashes": [transcript.user_input_hash("second prompt")],
+        "turn_emitted_user_hashes": set(),
+        "transcript_emitted_user_hashes": [],
+        "pending_planner_tool_names": [],
+        "planner_call_indices": [0, 1, 3],
+        "planner_call_inferred": [False, True, False],
+        "emitted_planner_meta": [],
+    }
+
+  def _budget_rows(self, steps: list[dict], colls: dict, **kw) -> list[dict]:
+    return transcript.steps_to_rows(
+        steps,
+        self._cfg(),
+        "conv-budget",
+        invocation_id="conv-budget:inv-1",
+        trace_id="a" * 32,
+        parent_span_id="b" * 16,
+        **colls,
+        **kw,
+    )
+
+  def test_row_budget_keeps_whole_rows_and_leaves_the_rest_untouched(self) -> None:
+    steps = self._budget_steps()
+    ref_colls = self._budget_state()
+    ref = self._budget_rows(steps, ref_colls)
+    self.assertEqual(len(ref), 6)
+    sizes = [transcript._row_json_bytes(r) for r in ref]
+    self.assertTrue(all(s > 0 for s in sizes))
+    for budget, kept in (
+        (sum(sizes[:4]) - 1, 3),
+        (sum(sizes[:3]), 3),
+        (1, 1),
+    ):
+      with self.subTest(budget=budget):
+        colls = self._budget_state()
+        out: dict[str, int] = {}
+        rows = self._budget_rows(
+            steps, colls, max_total_bytes=budget, budget_stopped_out=out
+        )
+        self.assertEqual(rows, ref[:kept])
+        self.assertEqual(
+            out,
+            {
+                "processed_steps": kept,
+                "total_steps": len(steps),
+                "emitted_rows": kept,
+                "emitted_bytes": sum(sizes[:kept]),
+                "budget_bytes": budget,
+            },
+        )
+        # The steps left out changed nothing: it is as if only the steps
+        # before them were given.
+        prefix = self._budget_state()
+        self.assertEqual(self._budget_rows(steps[:kept], prefix), ref[:kept])
+        self.assertEqual(colls, prefix)
+        # Given again later, they carry on as if both were one call.
+        rest = self._budget_rows(steps[kept:], colls)
+        self.assertEqual(rows + rest, ref)
+        self.assertEqual(colls, ref_colls)
+
+    # No budget, or one that cannot be met, changes nothing.
+    for budget in (None, 0, -5, True, 10**9):
+      with self.subTest(budget=budget):
+        colls = self._budget_state()
+        out = {}
+        rows = self._budget_rows(
+            steps, colls, max_total_bytes=budget, budget_stopped_out=out
+        )
+        self.assertEqual((rows, out, colls), (ref, {}, ref_colls))
+
+    # A step without a row before the first row still moves on.
+    colls = self._budget_state()
+    out = {}
+    rows = self._budget_rows(
+        [steps[5], steps[6], steps[3]],
+        colls,
+        max_total_bytes=1,
+        budget_stopped_out=out,
+    )
+    self.assertEqual([r["event_type"] for r in rows], ["LLM_RESPONSE"])
+    self.assertEqual(out["processed_steps"], 2)
+    self.assertEqual(colls["emitted_steps"], {5, 6})
+    self.assertEqual(colls["pending_user_input_hashes"], [])
+
+    # Once the budget is used up no step is taken, not even one without a row.
+    colls = self._budget_state()
+    out = {}
+    rows = self._budget_rows(
+        [steps[6], steps[5]], colls, max_total_bytes=1, budget_stopped_out=out
+    )
+    self.assertEqual((len(rows), out["processed_steps"]), (1, 1))
+    self.assertEqual(colls["emitted_steps"], {6})
+    self.assertEqual(
+        colls["pending_user_input_hashes"],
+        [transcript.user_input_hash("second prompt")],
+    )
+
+  def test_row_budget_keeps_what_a_failed_step_changed(self) -> None:
+    steps = [
+        {"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE",
+         "content": "bad", "input_tokens": "not-an-integer",
+         "created_at": "2026-01-02T03:04:00Z"},
+        {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+         "content": "valid step survives",
+         "created_at": "2026-01-02T03:04:01Z"},
+    ]
+    results = []
+    for kw in ({}, {"max_total_bytes": 10**9}, {"max_total_bytes": 1}):
+      colls = self._budget_state()
+      rows = self._budget_rows(steps, colls, **kw)
+      results.append((rows, colls))
+    self.assertEqual(len(results[0][0]), 1)
+    self.assertIn("valid step survives", results[0][0][0]["content"])
+    self.assertEqual(results[1], results[0])
+    self.assertEqual(results[2], results[0])
+
+  def test_drain_byte_cap_reports_the_cut_and_line_ends(self) -> None:
+    tpath = self.root / "drain.jsonl"
+    lines = [self._line(i, "x" * 2000) + b"\n" for i in range(300)]
+    tpath.write_bytes(b"".join(lines))
+    line_ends = []
+    total = 0
+    for raw in lines:
+      total += len(raw)
+      line_ends.append(total)
+    state_dir = str(self.root / "st_drain")
+
+    def drain(
+        st: dict, mod=transcript, path=None, **kw
+    ) -> tuple[list, list, list]:
+      ends: list[int] = []
+      cut: list[bool] = []
+      got = hook_entrypoint._tail_transcript_into_state(
+          st,
+          str(path or tpath),
+          state_dir,
+          state_mod=state,
+          transcript_mod=mod,
+          step_end_offsets_out=ends,
+          drain_incomplete_out=cut,
+          **kw,
+      )
+      return got, ends, cut
+
+    st = state._default_state("conv-drain")
+    seen: list[int] = []
+    all_ends: list[int] = []
+    cuts = []
+    for _ in range(3):
+      got, ends, cut = drain(st, drain_all=True, max_drain_bytes=300_000)
+      self.assertEqual(len(ends), len(got))
+      if got:
+        self.assertEqual(st["transcript_offset"], ends[-1])
+      seen += [s["step_index"] for s in got]
+      all_ends += ends
+      cuts.append(cut)
+    self.assertEqual(cuts, [[True], [], []])
+    self.assertEqual((seen, all_ends), (list(range(300)), line_ends))
+
+    # Without a byte cap one drain reads it all.
+    got, ends, cut = drain(state._default_state("conv-drain"), drain_all=True)
+    self.assertEqual((len(got), ends, cut), (300, line_ends, []))
+
+    # A skipped oversized line does not count toward the cap: the lines after
+    # it are read by the same drain.
+    big = self.root / "drain_big.jsonl"
+    big.write_bytes(
+        self._line(0, "z" * 300_000)
+        + b"\n"
+        + b"".join(self._line(i) + b"\n" for i in (1, 2, 3))
+    )
+    with mock.patch.object(transcript, "_MAX_SINGLE_LINE_BYTES", 1024):
+      got, ends, cut = drain(
+          state._default_state("conv-drain"),
+          path=big,
+          drain_all=True,
+          max_drain_bytes=1000,
+      )
+    self.assertEqual([s["step_index"] for s in got], [1, 2, 3])
+    self.assertEqual((ends[-1:], cut), ([big.stat().st_size], []))
+
+    # A drain that runs out of reads is cut too; a single read never is.
+    with mock.patch.object(hook_entrypoint, "_STOP_DRAIN_MAX_CHUNKS", 1):
+      got, ends, cut = drain(state._default_state("conv-drain"), drain_all=True)
+    self.assertEqual((cut, ends), ([True], line_ends[: len(got)]))
+    got, ends, cut = drain(state._default_state("conv-drain"))
+    self.assertEqual((cut, ends), ([], line_ends[: len(got)]))
+    self.assertLess(len(got), 300)
+
+    class _Swapped:
+      """Says the file was swapped after its first read."""
+
+      def __init__(self) -> None:
+        self.reads = 0
+
+      def iter_transcript_steps(self, path, **kw):
+        self.reads += 1
+        steps, off, ino = transcript.iter_transcript_steps(path, **kw)
+        return steps, off, ino + (1 if self.reads > 1 else 0)
+
+    class _NoEnds:
+      """Gives no line ends."""
+
+      def iter_transcript_steps(self, path, **kw):
+        kw.pop("step_end_offsets_out", None)
+        return transcript.iter_transcript_steps(path, **kw)
+
+    for mod in (_Swapped(), _NoEnds()):
+      with self.subTest(mod=type(mod).__name__):
+        got, ends, _ = drain(
+            state._default_state("conv-drain"),
+            mod=mod,
+            drain_all=True,
+            max_drain_bytes=300_000,
+        )
+        self.assertGreater(len(got), 0)
+        self.assertEqual(ends, [])
+
+  def _env(self, tag: str, **extra: str) -> dict[str, str]:
+    env = {
+        "HOME": str(self.root / f"h_{tag}"),
+        "TMPDIR": str(self.root / f"t_{tag}"),
+        "USER": "dev",
+        "BQAA_TRACE_ENABLED": "true",
+        "BQAA_PROJECT_ID": "gcp-demo",
+        "BQAA_STATE_DIR": str(self.root / f"st_{tag}"),
+        "BQAA_SPOOL_DIR": str(self.root / f"sp_{tag}"),
+        "BQAA_NO_SPAWN_DRAINER": "1",
+        **extra,
+    }
+    Path(env["HOME"]).mkdir(parents=True)
+    Path(env["TMPDIR"]).mkdir(parents=True)
+    return env
+
+  @staticmethod
+  def _fire(env, tfile, ws, event, rows, **fields) -> None:
+    hook_entrypoint.handle_hook(
+        event,
+        {
+            "conversationId": "conv-oversized",
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tfile),
+            **fields,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+
+  def test_oversized_lines_get_one_rate_limited_errors_log_line(self) -> None:
+    secret = "ya29." + "Q" * 40
+
+    def huge(index: int) -> bytes:
+      return self._line(index, secret + "Z" * 300_000, "PLANNER_RESPONSE") + b"\n"
+
+    def reply(index: int) -> bytes:
+      return self._line(index, f"reply {index}", "PLANNER_RESPONSE") + b"\n"
+
+    for privacy in ("full", "metadata_only"):
+      with self.subTest(privacy=privacy), mock.patch.object(
+          transcript, "_MAX_SINGLE_LINE_BYTES", 1024
+      ):
+        env = self._env(f"warn_{privacy}", BQAA_PRIVACY_MODE=privacy)
+        tfile = self.root / f"warn_{privacy}.jsonl"
+        log = Path(env["BQAA_STATE_DIR"]) / "errors.log"
+        rows: list[dict] = []
+        stops = [0]
+
+        def fire(event: str, **fields) -> None:
+          self._fire(env, tfile, self.ws, event, rows, **fields)
+
+        def stop() -> None:
+          stops[0] += 1
+          fire(
+              "Stop",
+              executionNum=stops[0],
+              terminationReason="COMPLETED",
+              fullyIdle=True,
+          )
+
+        def state_doc() -> tuple[Path, dict]:
+          files = sorted(Path(env["BQAA_STATE_DIR"]).glob("conv-*.json"))
+          self.assertEqual(len(files), 1)
+          return files[0], json.loads(files[0].read_text(encoding="utf-8"))
+
+        def log_lines() -> list[str]:
+          return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+        tfile.write_bytes(self._line(0, "Q1") + b"\n")
+        fire("PreInvocation", invocationNum=0, lastUserInput="Q1")
+        with open(tfile, "ab") as fh:
+          fh.write(huge(1) + reply(2) + huge(3) + huge(4) + reply(5))
+        off4 = tfile.stat().st_size - len(reply(5)) - len(huge(4))
+        stop()
+        lines = log_lines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("Skipped 3 oversized transcript line(s) (> 262144 bytes", lines[0])
+        self.assertIn(f"first_offset={len(self._line(0, 'Q1')) + 1}", lines[0])
+        self.assertIn(f"max_line_bytes={len(huge(1))}", lines[0])
+        self.assertNotIn("suppressed", lines[0])
+        text = log.read_text(encoding="utf-8")
+        for leak in (secret, "QQQQ", "ZZZZ", str(tfile), tfile.name, str(self.root)):
+          self.assertNotIn(leak, text)
+        path, doc = state_doc()
+        warn = doc["oversized_line_warn"]
+        self.assertEqual(
+            (warn["i"], warn["o"], warn["n"]), (tfile.stat().st_ino, off4, 0)
+        )
+        llm = [
+            json.loads(r["attributes"])["step_index"]
+            for r in rows
+            if r["event_type"] == "LLM_RESPONSE"
+        ]
+        self.assertEqual(llm, [2, 5])
+
+        # The same lines read again are not reported again.
+        doc["transcript_offset"] = 0
+        doc["transcript_prefix_digest"] = ""
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        stop()
+        self.assertEqual(len(log_lines()), 1)
+
+        # A new one within the cooldown is only counted.
+        with open(tfile, "ab") as fh:
+          fh.write(huge(6) + reply(7))
+        stop()
+        self.assertEqual(len(log_lines()), 1)
+        path, doc = state_doc()
+        self.assertEqual(doc["oversized_line_warn"]["n"], 1)
+        self.assertEqual(doc["oversized_line_warn"]["t"], warn["t"])
+
+        # After the cooldown the next one is logged with the count held back.
+        doc["oversized_line_warn"]["t"] = time.time() - 120
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        with open(tfile, "ab") as fh:
+          fh.write(huge(8) + reply(9))
+        stop()
+        lines = log_lines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn("Skipped 1 oversized transcript line(s)", lines[1])
+        self.assertIn("suppressed=1)", lines[1])
+        self.assertEqual(state_doc()[1]["oversized_line_warn"]["n"], 0)
+
+  def test_oversized_lines_are_logged_only_by_an_enabled_hook(self) -> None:
+    opted_out = self.root / "ws_opted_out"
+    (opted_out / ".agents").mkdir(parents=True)
+    (opted_out / ".agents" / "bqaa.json").write_text(
+        json.dumps({"enabled": False}), encoding="utf-8"
+    )
+    for label, extra, ws in (
+        ("enabled", {}, self.ws),
+        ("disabled", {"BQAA_TRACE_ENABLED": "false"}, self.ws),
+        ("opted_out", {}, opted_out),
+    ):
+      with self.subTest(case=label), mock.patch.object(
+          transcript, "_MAX_SINGLE_LINE_BYTES", 1024
+      ):
+        env = self._env(f"quiet_{label}", **extra)
+        state_dir = Path(env["BQAA_STATE_DIR"])
+        tfile = self.root / f"quiet_{label}.jsonl"
+        tfile.write_bytes(
+            self._line(0, "Q1")
+            + b"\n"
+            + self._line(1, "Z" * 300_000, "PLANNER_RESPONSE")
+            + b"\n"
+            + self._line(2, "done", "PLANNER_RESPONSE")
+            + b"\n"
+        )
+        rows: list[dict] = []
+        self._fire(
+            env, tfile, ws, "PreInvocation", rows, invocationNum=0,
+            lastUserInput="Q1",
+        )
+        self._fire(
+            env, tfile, ws, "Stop", rows, executionNum=1,
+            terminationReason="COMPLETED", fullyIdle=True,
+        )
+        if label == "enabled":
+          # The same hooks, enabled, log the line and write the other steps.
+          lines = (state_dir / "errors.log").read_text(encoding="utf-8")
+          self.assertEqual(lines.count("oversized transcript line"), 1, lines)
+          self.assertIn("LLM_RESPONSE", [r["event_type"] for r in rows])
+        else:
+          self.assertEqual(rows, [])
+          self.assertFalse(state_dir.exists())
+
+  def test_oversized_warning_dedup_and_cooldown_rules(self) -> None:
+    logged: list[str] = []
+
+    class _StateMod:
+      _MAX_INT64 = state._MAX_INT64
+
+      @staticmethod
+      def append_error_log(_state_dir, message, *, env=None) -> None:
+        del env
+        logged.append(message)
+
+    def rec(ino: int, off: int, size: int = 5000) -> dict[str, int]:
+      return {"inode": ino, "offset": off, "bytes": size, "limit": 1024}
+
+    st: dict = {}
+
+    def warn(now: float, *records: dict[str, int]) -> None:
+      with mock.patch.object(hook_entrypoint.time, "time", return_value=now):
+        hook_entrypoint._warn_oversized_lines(
+            st, list(records), "ab" * 32, "/unused", state_mod=_StateMod
+        )
+
+    warn(1000.0, rec(7, 0), rec(7, 9000, 7000))
+    self.assertEqual(
+        logged,
+        [
+            "Skipped 2 oversized transcript line(s) (> 1024 bytes; "
+            "tx=abababababab, inode=7, first_offset=0, max_line_bytes=7000)"
+        ],
+    )
+    self.assertEqual(st["oversized_line_warn"], {"i": 7, "o": 9000, "t": 1000.0, "n": 0})
+    # Lines already reported count for nothing.
+    warn(5000.0, rec(7, 0), rec(7, 9000))
+    self.assertEqual(len(logged), 1)
+    self.assertEqual(st["oversized_line_warn"], {"i": 7, "o": 9000, "t": 1000.0, "n": 0})
+    # Within the cooldown new ones are counted, for this file or another one.
+    warn(1010.0, rec(7, 0), rec(7, 20000))
+    self.assertEqual(st["oversized_line_warn"], {"i": 7, "o": 20000, "t": 1000.0, "n": 1})
+    warn(1020.0, rec(8, 100))
+    self.assertEqual(st["oversized_line_warn"], {"i": 8, "o": 100, "t": 1000.0, "n": 2})
+    self.assertEqual(len(logged), 1)
+    # A clock that went back cannot hold a line back.
+    warn(900.0, rec(8, 200))
+    self.assertEqual(len(logged), 2)
+    self.assertTrue(logged[1].endswith("max_line_bytes=5000, suppressed=2)"))
+    self.assertEqual(st["oversized_line_warn"], {"i": 8, "o": 200, "t": 900.0, "n": 0})
+    # Nor can a broken record.
+    st["oversized_line_warn"] = {"i": "8", "o": -1, "t": True, "n": None}
+    warn(901.0, rec(8, 0))
+    self.assertEqual(len(logged), 3)
+    self.assertNotIn("suppressed", logged[2])
+    # The count stops at the largest int64.
+    st["oversized_line_warn"] = {"i": 8, "o": 0, "t": 950.0, "n": state._MAX_INT64}
+    warn(960.0, rec(8, 50))
+    self.assertEqual(st["oversized_line_warn"]["n"], state._MAX_INT64)
+
+  def test_oversized_warning_state_is_kept_only_when_well_formed(self) -> None:
+    clean = state._sanitize_oversized_line_warn
+    self.assertEqual(
+        clean({"i": 3, "o": 40, "t": 5, "n": 2, "x": "dropped"}),
+        {"i": 3, "o": 40, "t": 5.0, "n": 2},
+    )
+    self.assertEqual(
+        clean({"i": 3, "o": 40, "t": 5.5, "n": 1 << 70})["n"], state._MAX_INT64
+    )
+    good = {"i": 1, "o": 0, "t": 1.0, "n": 0}
+    for bad in (
+        None,
+        [],
+        "text",
+        {},
+        {**good, "i": True},
+        {**good, "i": -1},
+        {**good, "o": 0.5},
+        {**good, "n": None},
+        {**good, "t": float("nan")},
+        {**good, "t": float("inf")},
+        {**good, "t": -1},
+        {**good, "t": False},
+        {**good, "t": "1"},
+    ):
+      with self.subTest(bad=bad):
+        self.assertEqual(clean(bad), {})
+
+    path = self.root / "conv-warn.json"
+    doc = state._default_state("conv-warn")
+    self.assertEqual(doc["oversized_line_warn"], {})
+    doc["oversized_line_warn"] = {"i": 1, "o": 2, "t": float("nan"), "n": 3}
+    state._write_state_atomic(path, doc)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    self.assertEqual(raw["oversized_line_warn"], {})
+    for record, want in (
+        ({"i": 1, "o": 2, "t": 3.0, "n": -4}, {}),
+        ({"i": 1, "o": 2, "t": 3.0, "n": 4}, {"i": 1, "o": 2, "t": 3.0, "n": 4}),
+    ):
+      with self.subTest(record=record):
+        raw["oversized_line_warn"] = record
+        state._write_json_atomic(path, raw)
+        self.assertEqual(
+            state._read_state_file(path, "conv-warn")["oversized_line_warn"], want
+        )
+
+
 if __name__ == "__main__":
   unittest.main()

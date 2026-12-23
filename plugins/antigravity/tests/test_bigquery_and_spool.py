@@ -3492,6 +3492,62 @@ class RedactDiagnosticTests(unittest.TestCase):
                             ):
                                 self.assertNotIn(sec, msg)
 
+    def test_redact_diagnostic_keeps_secret_values_already_redacted(
+        self,
+    ) -> None:
+        """A secret key whose value is already a redaction marker keeps it,
+        quotes and all, with or without sanitize.py: the diagnostic pattern
+        pass leaves no dangling quote and a second pass changes nothing.
+        Text glued to a marker is still masked."""
+        kept = (
+            'api_key: "[REDACTED]"',
+            "api_key: '[REDACTED]'",
+            "client_secret: [REDACTED]",
+            "token=[REDACTED:github-token]",
+            'password: "[REDACTED]", token: [REDACTED]',
+            '\\"password: [REDACTED]\\"',
+            '{"cfg": "password: [REDACTED]\\nhost: x"}',
+        )
+
+        def _check(mode: str) -> None:
+            for raw in kept:
+                body = json.dumps({"error": {"code": 403, "message": raw}})
+                with self.subTest(mode=mode, case=raw):
+                    self.assertEqual(
+                        bigquery_rest.redact_diagnostic(raw, max_chars=0), raw
+                    )
+                    self.assertEqual(
+                        bigquery_rest.format_api_error(401, raw),
+                        "HTTP 401: " + raw,
+                    )
+                    self.assertEqual(
+                        bigquery_rest.format_api_error(403, body),
+                        "HTTP 403: " + raw,
+                    )
+            with self.subTest(mode=mode, case="glued"):
+                self.assertEqual(
+                    bigquery_rest.redact_diagnostic(
+                        "password: [REDACTED]tail_secret", max_chars=0
+                    ),
+                    "password=[REDACTED]",
+                )
+
+        _check("sanitize")
+        with mock.patch.object(
+            bigquery_rest, "_import_sibling", return_value=None
+        ):
+            _check("fallback")
+        # With sanitize.py a YAML secret value is masked inside its quotes.
+        for quote in ('"', "'"):
+            raw = f"api_key: {quote}yaml_secret_123{quote}"
+            body = json.dumps({"error": {"code": 401, "message": raw}})
+            for label, src in (("raw", raw), ("json", body)):
+                with self.subTest(quote=quote, body=label):
+                    self.assertEqual(
+                        bigquery_rest.format_api_error(401, src),
+                        f"HTTP 401: api_key: {quote}[REDACTED]{quote}",
+                    )
+
 
 class SpoolSecurityAndLockTests(unittest.TestCase):
     def setUp(self) -> None:
