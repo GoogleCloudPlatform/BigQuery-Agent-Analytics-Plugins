@@ -2205,6 +2205,13 @@ _NO_COMMAND_NOTE = (
     "character that may not be shown or copied exactly.)"
 )
 
+# Said by _local_destination_refusal instead of its command when a destination
+# flag was given a blank value: run without --local, that command would not set
+# that part of the destination to a usable value.
+_BLANK_DESTINATION_NOTE = (
+    "(No command to copy is given, as a destination value in it is blank.)"
+)
+
 
 def _with_exact_commands(message: str) -> str:
     """`message`, without its suggested commands if one would not be shown exactly.
@@ -2230,16 +2237,29 @@ def _enable_notice(text: str, target_args: str | None) -> str:
     return f"{text} enable without the workspace-local scope. {_NO_COMMAND_NOTE}"
 
 
+def _option_arg(flag: str, value: str) -> str:
+    """` flag value` for a suggested command, with `value` quoted for the shell.
+
+    A value that starts with "-" is joined to its flag with "=", as argparse
+    would take it for another option otherwise.
+    """
+    if value.startswith("-"):
+        return f" {flag}={_shell_arg(value)}"
+    return f" {flag} {_shell_arg(value)}"
+
+
 def _local_destination_refusal(
     args: argparse.Namespace, workspace: Path, target_args: str | None
 ) -> str | None:
     """Why `enable --local` refuses its destination flags, or None without them.
 
     A workspace-local config ignores the destination unless the global config
-    sets allow_workspace_destination_override, so it is not written there. The
-    error suggests the same command without --local, which sets it in the
-    workspace's project rule, when that command would be shown exactly: it
-    repeats each value given, which is checked as a path is (see _command_target).
+    sets allow_workspace_destination_override, so it is not written there, even
+    when a flag's value is blank. The error suggests the same command without
+    --local, which sets it in the workspace's project rule, when that command
+    would be shown exactly: it repeats each value given, which is checked as a
+    path is (see _command_target). A blank destination value gets no command
+    (see _BLANK_DESTINATION_NOTE).
     """
     destination = [
         (flag, value)
@@ -2249,7 +2269,7 @@ def _local_destination_refusal(
             ("--table", args.table),
             ("--location", args.location),
         )
-        if value
+        if value is not None
     ]
     if not destination:
         return None
@@ -2261,7 +2281,7 @@ def _local_destination_refusal(
                 ("--agy-project", args.agy_project),
                 ("--privacy-mode", args.privacy_mode),
             )
-            if value
+            if value is not None
         ),
         *(("--tag", tag) for tag in args.tag or ()),
     ]
@@ -2281,13 +2301,18 @@ def _local_destination_refusal(
         "Nothing was changed. To route this workspace to a BigQuery destination, "
         "run the same command without --local"
     )
-    args_shown = [f" {flag} {_shell_arg(value)}" for flag, value in options]
+    if any(not value.strip() for _, value in destination):
+        return f"{text}.\n{_BLANK_DESTINATION_NOTE}"
+    args_shown = [_option_arg(flag, value) for flag, value in options]
     if target_args is None or not all(
         _shown_exactly(value, shown) for (_, value), shown in zip(options, args_shown)
     ):
         return f"{text}.\n{_NO_COMMAND_NOTE}"
     command = "".join(["enable", target_args, *args_shown, *(f" {s}" for s in switches)])
-    return _with_exact_commands(f"{text}:\n{_suggested_command(command)}")
+    message = f"{text}:\n{_suggested_command(command)}"
+    if _with_exact_commands(message) != message:
+        return f"{text}.\n{_NO_COMMAND_NOTE}"
+    return message
 
 
 def _names_a_credential(key: str) -> bool:

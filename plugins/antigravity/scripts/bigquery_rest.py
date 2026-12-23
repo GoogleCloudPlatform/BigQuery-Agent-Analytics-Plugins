@@ -1378,6 +1378,11 @@ def _normalize_api_base(raw: str) -> str:
     return f"{cleaned}/bigquery/v2"
 
 
+def _endpoint_text(value: Any) -> str:
+    """`value` without surrounding whitespace and trailing slashes, or "" if not a str."""
+    return value.strip().rstrip("/") if isinstance(value, str) else ""
+
+
 def resolve_api_base(
     cfg: Any = None,
     *,
@@ -1389,18 +1394,19 @@ def resolve_api_base(
     `api_base` wins, then BQAA_BIGQUERY_API_BASE, then the config's
     http_endpoint, then BQAA_HTTP_ENDPOINT. The config resolves http_endpoint
     from a project rule before BQAA_HTTP_ENDPOINT, so the variable must not
-    override it here; it only applies to a caller without that setting.
+    override it here; it only applies to a caller without that setting. A blank
+    value, or one that is not a string, is skipped.
     """
-    if api_base and api_base.strip().rstrip("/"):
+    if _endpoint_text(api_base):
         return _normalize_api_base(api_base)
     active_env = env if env is not None else os.environ
-    env_api_base = active_env.get("BQAA_BIGQUERY_API_BASE", "").strip().rstrip("/")
+    env_api_base = _endpoint_text(active_env.get("BQAA_BIGQUERY_API_BASE"))
     if env_api_base:
         return _normalize_api_base(env_api_base)
     cfg_ep = getattr(cfg, "http_endpoint", None) if cfg is not None else None
-    if isinstance(cfg_ep, str) and cfg_ep.strip().rstrip("/"):
+    if _endpoint_text(cfg_ep):
         return _normalize_api_base(cfg_ep)
-    env_ep = active_env.get("BQAA_HTTP_ENDPOINT", "").strip().rstrip("/")
+    env_ep = _endpoint_text(active_env.get("BQAA_HTTP_ENDPOINT"))
     if env_ep:
         return _normalize_api_base(env_ep)
     return DEFAULT_API_BASE

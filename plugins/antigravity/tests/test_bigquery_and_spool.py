@@ -1053,7 +1053,15 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         )
         self.assertEqual(d_types.http_timeout_s, 15.0)
         self.assertEqual(d_types.max_retry_age_s, 86_400)
-        self.assertEqual(d_types.http_endpoint, "https://bq-base.example.test")
+        # As in config.py, BQAA_BIGQUERY_API_BASE sets no endpoint: the client puts
+        # it above the endpoint.
+        self.assertEqual(d_types.http_endpoint, "")
+        self.assertEqual(
+            bigquery_rest.BigQueryRestClient.from_config(
+                d_types, env={"BQAA_BIGQUERY_API_BASE": "https://bq-base.example.test///"}
+            ).api_base,
+            "https://bq-base.example.test/bigquery/v2",
+        )
 
         # bigquery_rest.resolve_api_base ignores slash-only env vars and falls through to cfg.
         cfg_ep_obj = types.SimpleNamespace(http_endpoint="https://cfg.example.test///")
@@ -1172,6 +1180,116 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
                     bigquery_rest.DEFAULT_API_BASE,
                 )
                 self.assertEqual(resolve(no_endpoint, env={}), bigquery_rest.DEFAULT_API_BASE)
+
+    def test_resolve_api_base_skips_values_that_are_not_strings(self) -> None:
+        """An api_base or variable that is not a string is skipped, as a blank one is."""
+        resolve = bigquery_rest.resolve_api_base
+        cfg = types.SimpleNamespace(http_endpoint="https://cfg.example.test")
+        env_only = {"BQAA_HTTP_ENDPOINT": "https://env.example.test"}
+        for bad in (None, 123, True, b"https://bytes.example.test", ["https://list.example.test"]):
+            with self.subTest(bad=bad):
+                try:
+                    via_api_base = resolve(cfg, api_base=bad, env={})
+                    via_base_variable = resolve(cfg, env={"BQAA_BIGQUERY_API_BASE": bad})
+                    via_endpoint_variable = resolve(None, env={"BQAA_HTTP_ENDPOINT": bad})
+                    client = bigquery_rest.BigQueryRestClient(api_base=bad, env=env_only)
+                except (AttributeError, TypeError) as exc:
+                    self.fail(f"{bad!r} raised {exc!r}")
+                self.assertEqual(via_api_base, "https://cfg.example.test/bigquery/v2")
+                self.assertEqual(via_base_variable, "https://cfg.example.test/bigquery/v2")
+                self.assertEqual(via_endpoint_variable, bigquery_rest.DEFAULT_API_BASE)
+                self.assertEqual(client.api_base, "https://env.example.test/bigquery/v2")
+
+    def test_detached_drainer_resolves_the_api_base_its_caller_does(self) -> None:
+        """The drainer that ensure_drainer starts sends rows where its caller would.
+
+        It resolves config without a workspace, so a project rule's http_endpoint
+        reaches it only through what ensure_drainer passes on. There too,
+        BQAA_BIGQUERY_API_BASE must beat that endpoint, and the endpoint must beat
+        BQAA_HTTP_ENDPOINT, as in the caller's client, with or without config.py.
+        """
+        root = Path(self.tmp.name)
+        ws = root / "parity_ws"
+        ws.mkdir()
+        orig_import = drainer._import_sibling
+        ambient_envs = (
+            {},
+            {"BQAA_HTTP_ENDPOINT": "https://ambient-env.example.test"},
+            {"BQAA_BIGQUERY_API_BASE": "https://api-base.example.test"},
+            {
+                "BQAA_HTTP_ENDPOINT": "https://ambient-env.example.test",
+                "BQAA_BIGQUERY_API_BASE": "https://api-base.example.test",
+            },
+        )
+
+        def check(label: str, caller_cfg: Any, env: dict[str, str]) -> None:
+            with self.subTest(label):
+                with mock.patch.dict(os.environ, env, clear=True):
+                    expected = bigquery_rest.BigQueryRestClient.from_config(caller_cfg).api_base
+                captured: dict[str, Any] = {}
+
+                def _fake_popen(cmd: list[str], **kwargs: Any) -> mock.MagicMock:
+                    captured["argv"] = list(cmd[2:])
+                    captured["env"] = dict(kwargs.get("env") or {})
+                    return mock.MagicMock()
+
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                    drainer.subprocess, "Popen", side_effect=_fake_popen
+                ):
+                    self.assertTrue(drainer.ensure_drainer(caller_cfg))
+                child_env = captured["env"]
+                self.assertEqual(
+                    child_env.get("BQAA_BIGQUERY_API_BASE"), env.get("BQAA_BIGQUERY_API_BASE")
+                )
+                for without_config in (False, True):
+                    seen: dict[str, str] = {}
+
+                    def _import(name: str, without_config: bool = without_config) -> Any:
+                        return None if without_config and name == "config" else orig_import(name)
+
+                    def _fake_drain(dest_dir: Any, cfg: Any, **kwargs: Any) -> dict[str, Any]:
+                        # As drain_destination builds its client.
+                        seen["api_base"] = bigquery_rest.BigQueryRestClient.from_config(
+                            cfg
+                        ).api_base
+                        return {"outcome": "ok"}
+
+                    with mock.patch.dict(os.environ, child_env, clear=True), mock.patch.object(
+                        drainer, "_import_sibling", side_effect=_import
+                    ), mock.patch.object(drainer, "drain_destination", side_effect=_fake_drain):
+                        self.assertEqual(drainer.main(captured["argv"]), 0)
+                    self.assertEqual(seen["api_base"], expected, f"without config.py: {without_config}")
+
+        # The project rule names the default endpoint, another one, or none.
+        for index, rule_ep in enumerate(
+            ("https://bigquery.googleapis.com", "https://proj.example.test/", None)
+        ):
+            cfg_path = root / f"bqaa_parity_{index}.json"
+            rule = {} if rule_ep is None else {"http_endpoint": rule_ep}
+            cfg_path.write_text(
+                json.dumps({
+                    "defaults": {
+                        "enabled": True,
+                        "gcp_project": "demo-gcp",
+                        "dataset": "agent_analytics",
+                        "spool_dir": str(self.spool_root),
+                        "http_endpoint": "https://defaults.example.test",
+                    },
+                    "projects": {str(ws): rule},
+                }),
+                encoding="utf-8",
+            )
+            for ambient in ambient_envs:
+                env = {"HOME": str(root), "TMPDIR": str(root), **ambient}
+                caller_cfg = config.resolve_config(
+                    workspace_paths=[str(ws)], config_path=str(cfg_path), env=env
+                )
+                check(f"rule={rule_ep!r} env={sorted(ambient)}", caller_cfg, env)
+        # An endpoint of only slashes is none, so the variables pass on unchanged.
+        for ambient in ambient_envs:
+            env = {"HOME": str(root), "TMPDIR": str(root), **ambient}
+            slashes = FakeConfig(spool_dir=str(self.spool_root), http_endpoint="///")
+            check(f"http_endpoint='///' env={sorted(ambient)}", slashes, env)
 
     def test_ensure_drainer_fails_closed_on_malformed_access_token_command(
         self,

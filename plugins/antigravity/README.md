@@ -665,11 +665,12 @@ anything. With `--json`, the `entry` that `enable --local` prints holds all
 settings of the file, with secrets redacted.
 
 `enable --local` refuses `--gcp-project` (or `--project`), `--dataset`,
-`--table`, and `--location`, as a workspace-local config sets no destination
-unless the global config sets `"allow_workspace_destination_override": true`.
-It exits `1`, changes no file, and gives the same command without `--local`,
-which saves the destination and the other settings given in the workspace's
-project rule.
+`--table`, and `--location`, even with a blank value, as a workspace-local
+config sets no destination unless the global config sets
+`"allow_workspace_destination_override": true`. It exits `1`, changes no file,
+and gives the same command without `--local`, which saves the destination and
+the other settings given in the workspace's project rule. It gives no command
+when a destination value is blank.
 
 Config files larger than 1 MiB are not read. A change that takes a file over that
 size is saved all the same, and a note says so. Files are saved indented, and the
@@ -696,7 +697,8 @@ zero-width, bidi, or joining character, as in some emoji), or on Windows a `%`,
 `$`, backquote, or curly quote, the message says what to do instead of giving a
 command. Paths and values are quoted for the shell: with POSIX quoting, or on
 Windows with double quotes if they hold whitespace or a `cmd.exe` special
-character such as `&` or `^`.
+character such as `&` or `^`. A value that starts with `-` follows its option
+after `=` (as in `--tag=-k=v`), so it is not read as another option.
 
 Messages are redacted both with and without control characters and characters
 that show as nothing, so none can split a secret or hide where it starts, and

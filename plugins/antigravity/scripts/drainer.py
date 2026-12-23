@@ -867,17 +867,15 @@ def ensure_drainer(cfg: Any) -> bool:
         env.pop("BQAA_ACCESS_TOKEN_COMMAND", None)
     elif cleaned_cmd:
         env["BQAA_ACCESS_TOKEN_COMMAND"] = shlex.join(cleaned_cmd)
+    # The detached drainer resolves config without a workspace, so it gets this
+    # caller's endpoint, which a project rule may set, only as BQAA_HTTP_ENDPOINT
+    # (which the config reads above "defaults"). BQAA_BIGQUERY_API_BASE is left
+    # as it is: the drainer's client puts it above that endpoint, as this
+    # caller's does (see bigquery_rest.resolve_api_base).
     cfg_ep = getattr(cfg, "http_endpoint", None)
-    if isinstance(cfg_ep, str) and cfg_ep.strip():
-        cleaned_ep = cfg_ep.strip()
-        if cleaned_ep.rstrip("/") not in (
-            "https://bigquery.googleapis.com",
-            "https://bigquery.googleapis.com/bigquery/v2",
-        ):
-            env["BQAA_HTTP_ENDPOINT"] = cleaned_ep
-            env["BQAA_BIGQUERY_API_BASE"] = cleaned_ep
-        else:
-            env.setdefault("BQAA_HTTP_ENDPOINT", cleaned_ep)
+    cleaned_ep = cfg_ep.strip().rstrip("/") if isinstance(cfg_ep, str) else ""
+    if cleaned_ep:
+        env["BQAA_HTTP_ENDPOINT"] = cleaned_ep
 
     cfg_exp = getattr(cfg, "partition_expiration_days", None)
     valid_exp: int | None = None
@@ -2070,10 +2068,9 @@ def _load_drainer_config(
             elif norm_cmd is not None:
                 cfg.access_token_command = norm_cmd
                 cfg.access_token_command_malformed = False
-        ep_env = (
-            os.environ.get("BQAA_HTTP_ENDPOINT", "").strip().rstrip("/")
-            or os.environ.get("BQAA_BIGQUERY_API_BASE", "").strip().rstrip("/")
-        )
+        # As in config.py, only BQAA_HTTP_ENDPOINT sets the endpoint; the client
+        # applies BQAA_BIGQUERY_API_BASE above it.
+        ep_env = os.environ.get("BQAA_HTTP_ENDPOINT", "").strip().rstrip("/")
         if ep_env:
             cfg.http_endpoint = ep_env
 

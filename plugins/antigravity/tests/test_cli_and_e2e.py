@@ -271,6 +271,18 @@ class CliAndE2ETests(unittest.TestCase):
         return rc, out.getvalue(), err.getvalue()
 
     @staticmethod
+    def _command_words(command: str) -> list[str]:
+        """The arguments a shell passes for a suggested command line.
+
+        Windows hints are split at spaces (see
+        test_suggested_commands_keep_the_config_file_passed), and the double quotes
+        they put around a value are dropped: no value here holds a space or a quote.
+        """
+        if os.name == "nt":
+            return [word.replace('"', "") for word in command.split()]
+        return shlex.split(command)
+
+    @staticmethod
     @contextlib.contextmanager
     def _no_global_save() -> Any:
         """Makes both writers of the global config fail."""
@@ -4943,14 +4955,14 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual(rc, 1, out + err)
         self.assertFalse((ws / ".agents").exists())
         (command,) = [ln for ln in err.splitlines() if ln.startswith("  bqaa_agy.py ")]
+        arg = bqaa_agy._shell_arg  # On Windows, a value with "=" is double-quoted.
         self.assertEqual(
             command,
-            f"  bqaa_agy.py enable --workspace {bqaa_agy._shell_arg(str(ws))} --config <config>"
+            f"  bqaa_agy.py enable --workspace {arg(str(ws))} --config <config>"
             " --gcp-project p --dataset d --agy-project svc --privacy-mode metadata_only"
-            " --tag env=dev --tag team=a --no-auto-create-table --dry-run",
+            f" --tag {arg('env=dev')} --tag {arg('team=a')} --no-auto-create-table --dry-run",
         )
-        # Windows hints are not split here (see test_suggested_commands_keep_the_config_file_passed).
-        words = command.split() if os.name == "nt" else shlex.split(command)
+        words = self._command_words(command)
         rc, out, err = self._main_in_process(
             [str(cfg) if word == "<config>" else word for word in words[1:]]
         )
@@ -5017,6 +5029,142 @@ class CliAndE2ETests(unittest.TestCase):
                     )
                     if os.name != "nt":
                         self.assertEqual(shlex.split(command)[-2:], ["--dataset", value])
+
+    def test_enable_local_refuses_blank_destination_values_without_a_command(self) -> None:
+        """A destination flag given a blank value is refused too, with no command.
+
+        `--gcp-project "$PROJECT"` with PROJECT unset still names a destination
+        flag, so nothing is written. Run without --local, the same command would
+        save no usable value, so the error says why it gives none.
+        """
+        ws = self.root / "work" / "blank-ws"
+        ws.mkdir(parents=True)
+        cfg = self.root / "blank-cfg" / "bqaa.json"
+        cfg.parent.mkdir()
+        cfg_bytes = json.dumps({"defaults": {"dataset": "ds"}}).encode("utf-8")
+        cfg.write_bytes(cfg_bytes)
+        local = ws / ".agents" / "bqaa.json"
+        local_bytes = json.dumps({"agy_project": "kept"}).encode("utf-8")
+        # (flags given, flags the error names)
+        cases = (
+            (["--gcp-project", ""], "--gcp-project"),
+            (["--project", "   "], "--gcp-project"),
+            (["--gcp-project", "p", "--dataset", ""], "--gcp-project, --dataset"),
+            (["--table", "t", "--location", " "], "--table, --location"),
+        )
+        for given, named in cases:
+            for existing in (False, True):
+                for flags in ([], ["--json"]):
+                    with self.subTest(given=given, existing=existing, flags=flags):
+                        shutil.rmtree(ws / ".agents", ignore_errors=True)
+                        if existing:
+                            local.parent.mkdir()
+                            local.write_bytes(local_bytes)
+                        rc, out, err = self._main_in_process([
+                            "enable", "--local", "--workspace", str(ws), "--config", str(cfg),
+                            *given, *flags,
+                        ])
+                        self.assertEqual(rc, 1, out + err)
+                        message = json.loads(out)["error"] if flags else err
+                        self.assertIn(f"destination flag(s) ({named}) for workspace ", message)
+                        self.assertIn("Nothing was changed.", message)
+                        self.assertIn(
+                            "run the same command without --local.\n(No command to copy is "
+                            "given, as a destination value in it is blank.)",
+                            message,
+                        )
+                        self.assertNotIn("bqaa_agy.py enable", message)
+                        self.assertEqual(cfg.read_bytes(), cfg_bytes)
+                        if existing:
+                            self.assertEqual(os.listdir(local.parent), ["bqaa.json"])
+                            self.assertEqual(local.read_bytes(), local_bytes)
+                        else:
+                            self.assertFalse((ws / ".agents").exists())
+        self.assertEqual(self._spool_files(self.spool_dir), [])
+
+    def test_enable_local_refusal_command_parses_values_starting_with_a_dash(self) -> None:
+        """The suggested command joins a value that starts with "-" to its option.
+
+        As `--agy-project -svc`, argparse would take -svc for an option and the
+        copied command would fail. A blank label is repeated as given: `enable`
+        skips it with --local or without.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        ws = self.root / "work" / "dash-ws"
+        ws.mkdir(parents=True)
+        cfg = self.root / "dash-cfg" / "bqaa.json"
+        cfg.parent.mkdir()
+        arg = bqaa_agy._shell_arg
+        label = bqaa_agy._sanitize_project_name(ws.name)
+        # (flags given, what the command repeats, the project rule it saves)
+        cases = (
+            (
+                ["--gcp-project", "p", "--dataset=-d", "--agy-project=-svc", "--tag=-k=v"],
+                f" --gcp-project p --dataset=-d --agy-project=-svc --tag={arg('-k=v')}",
+                {
+                    "enabled": True,
+                    "gcp_project": "p",
+                    "dataset": "-d",
+                    "agy_project": "-svc",
+                    "tags": {"-k": "v"},
+                },
+            ),
+            (
+                ["--table=--json", "--agy-project", ""],
+                f" --table=--json --agy-project {arg('')}",
+                {"enabled": True, "table": "--json", "agy_project": label},
+            ),
+        )
+        for given, repeated, rule in cases:
+            with self.subTest(given=given):
+                cfg.write_text(json.dumps({"defaults": {"dataset": "ds"}}), encoding="utf-8")
+                rc, out, err = self._main_in_process([
+                    "enable", "--local", "--workspace", str(ws), "--config", str(cfg), *given,
+                ])
+                self.assertEqual(rc, 1, out + err)
+                (command,) = [ln for ln in err.splitlines() if ln.startswith("  bqaa_agy.py ")]
+                self.assertEqual(
+                    command,
+                    f"  bqaa_agy.py enable --workspace {arg(str(ws))} --config <config>{repeated}",
+                )
+                words = self._command_words(command)
+                rc, out, err = self._main_in_process(
+                    [str(cfg) if word == "<config>" else word for word in words[1:]]
+                )
+                self.assertEqual(rc, 0, out + err)
+                (saved,) = json.loads(cfg.read_text(encoding="utf-8"))["projects"].values()
+                self.assertEqual(saved, rule)
+                self.assertFalse((ws / ".agents").exists())
+
+    def test_enable_local_refusal_drops_its_colon_with_a_command_redacted_whole(self) -> None:
+        """Values that only hold a secret together leave no colon before the note.
+
+        Each one is shown exactly on its own, but the command that repeats them
+        both would be redacted, so it is left out, and the text ends as it does
+        whenever no command is given.
+        """
+        ws = self.root / "work" / "joint-ws"
+        ws.mkdir(parents=True)
+        cfg = self.root / "joint-cfg" / "bqaa.json"
+        cfg.parent.mkdir()
+        cfg.write_text(json.dumps({"defaults": {"dataset": "ds"}}), encoding="utf-8")
+        for flags in ([], ["--json"]):
+            with self.subTest(flags=flags):
+                rc, out, err = self._main_in_process([
+                    "enable", "--local", "--workspace", str(ws), "--config", str(cfg),
+                    "--dataset", "Cookie:", "--table", "sid=123456", *flags,
+                ])
+                self.assertEqual(rc, 1, out + err)
+                message = json.loads(out)["error"] if flags else err
+                self.assertNotIn("123456", out + err)
+                self.assertNotIn("bqaa_agy.py enable", message)
+                self.assertIn(
+                    "run the same command without --local.\n(No command to copy is given, "
+                    "as a path or value in it holds a secret",
+                    message,
+                )
+                self.assertFalse((ws / ".agents").exists())
 
     def test_enable_local_without_destination_flags_still_writes_local_settings(self) -> None:
         """Tighten-only settings, the label, and tags still go to .agents/bqaa.json."""
