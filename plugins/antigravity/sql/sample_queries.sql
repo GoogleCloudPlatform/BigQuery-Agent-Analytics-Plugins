@@ -81,12 +81,10 @@ ORDER BY sum_total_tokens DESC;
 
 -- 3. Model response latency percentiles (p50 / p95) by Antigravity project and model.
 -- `latency_ms.total_ms` is the time from a call's `PreInvocation` hook to its
--- `PostInvocation` hook. It is on at most one row per call, so the percentiles, which
--- skip rows without a time, weigh each timed call once. `requests` counts rows: a reply
--- whose transcript step came after its hook has a hook row and a transcript row (use
--- `v_antigravity_events_dedup` to collapse them). This reads the raw table, so it also
--- counts the time of a provisional hook row that the later transcript step does not
--- confirm, which the view leaves out.
+-- `PostInvocation` hook. Only the row of a reply's transcript step has it, so the
+-- percentiles, which skip rows without a time, weigh each timed call once. `requests`
+-- counts rows: a reply whose transcript step came after its hook has a hook row and a
+-- transcript row (use `v_antigravity_events_dedup` to collapse them).
 WITH llm_latency_cte AS (
   SELECT
     agent AS project_name,

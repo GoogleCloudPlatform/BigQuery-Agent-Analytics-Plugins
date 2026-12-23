@@ -75,13 +75,6 @@
 --      keeping the transcript's identity and tokens); older rows that omit
 --      correlation IDs stay visible, with model-less fallbacks filtered from
 --      `v_antigravity_daily_usage_by_model` via `is_hook_fallback`.
---      The writer puts the `latency_ms.total_ms` of a model call on one row
---      only. When that is the hook row, and the writer then finds the step that
---      is this call's reply, that step's row says so with the same number in
---      `latency_ms.hook_row_total_ms`. Only then does the transcript row take
---      the collapsed hook row's `latency_ms`. This view never works out by
---      itself, from text, size or order, which step a time belongs to; a
---      transcript row without that number stays without a latency.
 --
 -- Legacy token normalization:
 --   Current writer rows populate `usage_metadata.uncached_input_token_count`
@@ -1051,25 +1044,6 @@ matched_transcript_models_cte AS (
     )
   GROUP BY m.session_id, m.invocation_id, m.transcript_row_seq
 ),
-matched_transcript_latencies_cte AS (
-  SELECT
-    m.session_id,
-    m.invocation_id,
-    m.transcript_row_seq,
-    h_lat.latency_ms AS matched_hook_latency_ms
-  FROM matched_hook_fallbacks_cte AS m
-  JOIN indexed_events_cte AS h_lat
-    ON m.session_id = h_lat.session_id
-    AND m.invocation_id = h_lat.invocation_id
-    AND m.hook_row_seq = h_lat._row_seq
-  JOIN indexed_events_cte AS t_lat
-    ON m.session_id = t_lat.session_id
-    AND m.invocation_id = t_lat.invocation_id
-    AND m.transcript_row_seq = t_lat._row_seq
-  WHERE t_lat.event_type = 'LLM_RESPONSE'
-    AND SAFE_CAST(JSON_VALUE(t_lat.latency_ms, '$.hook_row_total_ms') AS INT64)
-      = SAFE_CAST(JSON_VALUE(h_lat.latency_ms, '$.total_ms') AS INT64)
-),
 canonical_events_cte AS (
   SELECT
     e.timestamp,
@@ -1085,7 +1059,7 @@ canonical_events_cte AS (
     e.content,
     e.content_parts,
     e.attributes,
-    COALESCE(tl.matched_hook_latency_ms, e.latency_ms) AS latency_ms,
+    e.latency_ms,
     e.status,
     e.error_message,
     e.is_truncated,
@@ -1111,10 +1085,6 @@ canonical_events_cte AS (
     ON e.session_id = tm.session_id
     AND e.invocation_id = tm.invocation_id
     AND e._row_seq = tm.transcript_row_seq
-  LEFT JOIN matched_transcript_latencies_cte AS tl
-    ON e.session_id = tl.session_id
-    AND e.invocation_id = tl.invocation_id
-    AND e._row_seq = tl.transcript_row_seq
   WHERE m.hook_row_seq IS NULL
 )
 SELECT
