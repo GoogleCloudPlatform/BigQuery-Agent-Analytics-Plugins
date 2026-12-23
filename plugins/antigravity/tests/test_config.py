@@ -24,6 +24,7 @@ import ntpath
 import os
 from pathlib import Path, PureWindowsPath
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -4051,6 +4052,34 @@ class TestConfigResolution(unittest.TestCase):
         self.assertIs(res.global_refused, False)
         self.assertEqual((res.enabled, res.privacy_mode, res.dry_run), (True, "full", False))
         self.assertFalse(any("broken symlink" in w for w in res.warnings), res.warnings)
+
+  def test_the_credential_check_works_when_config_py_is_loaded_alone(self) -> None:
+    """Without its folder on sys.path, config.py still tells labels from credentials."""
+    ws = self.home / "alone"
+    ws.mkdir()
+    script = (
+        "import importlib.util, json, sys\n"
+        "spec = importlib.util.spec_from_file_location('alone', sys.argv[1])\n"
+        "mod = importlib.util.module_from_spec(spec); sys.modules['alone'] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "res = mod.resolve_config(workspace_paths=[sys.argv[2]], env={'HOME': sys.argv[3]})\n"
+        "print(json.dumps([res.agy_project, res.tags, res.warnings]))\n"
+    )
+    for label, doc, want in (
+        ("ordinary", {"agy_project": "Pay Team", "tags": {"a": "b"}, "x": 1},
+         ["Pay-Team", {"a": "b"}, ["Ignored disallowed workspace-local key: x"]]),
+        ("credential", {"agy_project": "api_key=abc1234", "tags": {"a": "pwd=x"}},
+         ["alone", {"a": "[REDACTED]"}, [config.IGNORED_WORKSPACE_LABEL]]),
+    ):
+      with self.subTest(label=label):
+        (ws / ".bqaa.json").write_text(json.dumps(doc), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", script, config.__file__, str(ws),
+             str(self.home)],
+            capture_output=True, text=True, timeout=60, cwd=str(self.home),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), want)
 
   def test_a_rule_the_workspace_destination_enables_never_outranks_a_stricter_one(
       self,

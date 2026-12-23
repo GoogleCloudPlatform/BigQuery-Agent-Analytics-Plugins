@@ -569,7 +569,7 @@ def _read_global_config_file(
     open with O_NONBLOCK, checked with fstat, so a FIFO never blocks and nothing
     is stat-ed before the open.
     """
-    name = config_path.name
+    name = _shown_name(config_path.name)
     flags = (
         os.O_RDONLY
         | getattr(os, "O_BINARY", 0)
@@ -582,6 +582,8 @@ def _read_global_config_file(
             fd = os.open(str(config_path), flags)
         except FileNotFoundError:
             if _crosses_broken_link(config_path):
+                # As in config.py, only the standard file name is given.
+                name = name if name == "bqaa.json" else "(custom path)"
                 return None, f"Unable to read config file {name}: broken symlink"
             return None, None
         except OSError as exc:
@@ -752,8 +754,10 @@ def _load_global_config_for_update(
     return parsed
 
 
-def _encode_config_file(path: Path, data: Mapping[str, Any]) -> bytes:
+def _encode_config_file(path: Path, data: Mapping[str, Any] | str) -> bytes:
     """Serializes a config file for `_write_json_atomic`, refusing one over the cap.
+
+    JSON text (see `_LocalConfigEdit`) is only encoded.
 
     A config file over _MAX_CONFIG_FILE_BYTES is not read (the global one is
     ignored and a workspace-local one fails closed), so saving one would drop
@@ -763,15 +767,18 @@ def _encode_config_file(path: Path, data: Mapping[str, Any]) -> bytes:
     undecodable path byte as the OS hands it over), is written as its JSON
     escape and reads back unchanged.
     """
-    try:
-        text = json.dumps(
-            data, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False
-        )
-    except ValueError as exc:
-        raise ValueError(
-            f"Refusing to write config file {path}: {exc}. Nothing was changed."
-        ) from exc
-    payload = (text + "\n").encode("utf-8", "backslashreplace")
+    if isinstance(data, str):
+        text = data
+    else:
+        try:
+            text = json.dumps(
+                data, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False
+            ) + "\n"
+        except ValueError as exc:
+            raise ValueError(
+                f"Refusing to write config file {path}: {exc}. Nothing was changed."
+            ) from exc
+    payload = text.encode("utf-8", "backslashreplace")
     if len(payload) > _MAX_CONFIG_FILE_BYTES:
         raise ValueError(
             f"Refusing to write config file {path}: it would be {len(payload)} bytes, "
@@ -806,21 +813,37 @@ def _copy_permissions(fd: int, old: os.stat_result) -> None:
     """Gives the new file `fd` the group and permission bits of the file it replaces.
 
     When the group cannot be kept, the new file's group gets no more than every
-    user has. A failure leaves `fd` as it was created: for its owner alone.
-    Entries the bits do not show are kept apart (see `_copy_access_list`).
+    user has. Raises OSError when the bits cannot be set, unless `fd` has them
+    already, as on a file system that gives every file the same ones. Entries the
+    bits do not show are kept apart (see `_copy_access_list`).
     """
     if not hasattr(os, "fchmod"):  # Windows has no such bits.
         return
     bits = stat.S_IMODE(old.st_mode) & 0o777
+    if os.fstat(fd).st_gid != old.st_gid:
+        try:
+            os.fchown(fd, -1, old.st_gid)
+        except OSError:
+            bits &= ~0o070 | (bits & 0o007) << 3
     try:
-        if os.fstat(fd).st_gid != old.st_gid:
-            try:
-                os.fchown(fd, -1, old.st_gid)
-            except OSError:
-                bits &= ~0o070 | (bits & 0o007) << 3
         os.fchmod(fd, bits)
     except OSError:
-        pass
+        if stat.S_IMODE(os.fstat(fd).st_mode) & 0o777 != bits:
+            raise
+
+
+def _copy_owner(fd: int, old: os.stat_result) -> None:
+    """Gives the new file `fd` the owner of the file it replaces, which root can.
+
+    Raises OSError when it cannot and the old owner may then not read the file.
+    """
+    if not hasattr(os, "fchown") or os.fstat(fd).st_uid == old.st_uid:
+        return
+    try:
+        os.fchown(fd, old.st_uid, -1)
+    except OSError:
+        if not old.st_mode & stat.S_IROTH:
+            raise
 
 
 # Where Linux keeps the access control list of a file, POSIX or NFSv4.
@@ -923,53 +946,121 @@ def _copy_windows_access_list(src: str, dst: str) -> None:
         raise ctypes.WinError(ctypes.get_last_error())
 
 
-def _keep_access_list(
-    path: Path, final: str, tmp: str, fd: int, at: Mapping[str, int]
+def _keep_access(
+    path: Path, old: tuple[int, os.stat_result], final: str, tmp: str, fd: int
 ) -> None:
-    """Gives the temp file `tmp`, open as `fd`, the access control list of `final`.
+    """Gives the temp file `tmp`, open as `fd`, the access that the file `old` gives.
 
-    Raises OSError, for a save that then changes nothing, when it cannot:
-    replacing the file would drop entries that keep others, or this user, out.
+    `old` is the file at `final`, open, and its status. Raises OSError, for a save
+    that then changes nothing, when its owner, permissions, or access control list
+    cannot be kept: replacing it would let others in, or keep its owner out.
     """
+    what = "owner"
     try:
+        _copy_owner(fd, old[1])
+        what = "permissions"
+        _copy_permissions(fd, old[1])
+        what = "access control list"
         if os.name == "nt":
             _copy_windows_access_list(final, tmp)
-            return
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
-        src = os.open(final, flags | getattr(os, "O_NOFOLLOW", 0), **at)
-        try:
-            _copy_access_list(src, fd)
-        finally:
-            os.close(src)
+        else:
+            _copy_access_list(old[0], fd)
     except (OSError, ImportError, AttributeError) as exc:
         raise OSError(
-            f"Refusing to replace {path}: its access control list cannot be kept "
-            f"({exc}). Nothing was changed."
+            f"Refusing to replace {path}: its {what} cannot be kept ({exc}). "
+            "Nothing was changed."
         ) from exc
+
+
+def _changed_since_read(path: Path) -> OSError:
+    return OSError(
+        f"Refusing to replace {path}: it was changed, moved, or replaced while it "
+        "was being edited. Nothing was changed; run the command again."
+    )
+
+
+def _status_now(final: str, at: Mapping[str, int]) -> os.stat_result | None:
+    """The status of the entry `final` itself, not followed, or None without one."""
+    try:
+        return os.stat(final, follow_symlinks=False, **at)
+    except FileNotFoundError:
+        return None
+
+
+def _same_status(old: os.stat_result | None, new: os.stat_result | None) -> bool:
+    """Whether both are of one file, with neither its content nor access changed."""
+    if old is None or new is None:
+        return old is new
+    return all(
+        getattr(old, name) == getattr(new, name)
+        for name in (
+            "st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_size",
+            "st_mtime_ns", "st_ctime_ns",
+        )
+    )
+
+
+def _open_as_read(
+    path: Path, final: str, before: bytes | None, at: Mapping[str, int]
+) -> tuple[int, os.stat_result] | None:
+    """Opens the file about to be replaced, or returns None when there was none.
+
+    Raises OSError unless it still holds `before`, what was read of it (None for
+    no file). So a private file that was moved aside is not written again with the
+    access of a new one, and a file another program saved is not overwritten.
+    """
+    status = _status_now(final, at)
+    if status is None and before is None:
+        return None
+    if status is None or before is None or not stat.S_ISREG(status.st_mode):
+        raise _changed_since_read(path)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        fd = os.open(final, flags, **at)
+    except OSError as exc:
+        raise _changed_since_read(path) from exc
+    try:
+        with os.fdopen(os.dup(fd), "rb") as fh:
+            now = fh.read(len(before) + 1)
+        # Windows gives an open file other numbers than its path in some versions.
+        same = os.name == "nt" or os.path.samestat(os.fstat(fd), status)
+        if now != before or not same:
+            raise _changed_since_read(path)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, status
 
 
 def _write_json_atomic(
     path: Path,
-    data: Mapping[str, Any],
+    data: Mapping[str, Any] | str,
     *,
     mode: int = 0o600,
-    keep_permissions: bool = False,
+    edits: "_LocalConfigEdit | None" = None,
     dir_fd: int | None = None,
 ) -> None:
     """Writes JSON to `path` through a temp file in the same directory and a rename.
 
-    The file gets `mode`, less the umask. With `keep_permissions`, a regular file
-    already at `path` passes its own permission bits and access control list on
-    instead (see `_copy_permissions` and `_keep_access_list`), and anything else
-    there counts as private.
+    A new file gets `mode`, less the umask. With `edits`, `data` is the outcome of
+    an edit of the file at `path`: the new file keeps the old one's access (see
+    `_keep_access`), and OSError is raised, with nothing changed, when that cannot
+    be done or when the file is not the one that was read (see `_open_as_read`).
+    That is checked again right before the rename, which no check can be part of.
 
     The size is checked first (see `_encode_config_file`), so a refused write
     creates nothing. With `dir_fd` (an open descriptor for the directory that
     holds `path`), the temp file, the rename, and cleanup all resolve relative
     to that descriptor, so swapping a parent directory for a symlink cannot move
-    the write elsewhere, and the rename replaces a link planted at the file name
-    without following it. Without `dir_fd`, the rename is refused when `path`
-    has become a symlink, junction, or other non-regular file.
+    the write elsewhere, and a link planted at the file name is never followed.
+    Without `dir_fd`, the rename is refused when `path` has become a symlink,
+    junction, or other non-regular file.
     """
     payload = _encode_config_file(path, data)
     tmp_name = f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
@@ -984,14 +1075,6 @@ def _write_json_atomic(
         final = path.name
         at = {"dir_fd": dir_fd}
         rename_at = {"src_dir_fd": dir_fd, "dst_dir_fd": dir_fd}
-    replaced: os.stat_result | None = None
-    if keep_permissions:
-        try:
-            replaced = os.stat(final, follow_symlinks=False, **at)
-        except FileNotFoundError:
-            pass
-        else:
-            mode = 0o600
     flags = (
         os.O_WRONLY
         | getattr(os, "O_BINARY", 0)
@@ -999,43 +1082,52 @@ def _write_json_atomic(
         | os.O_EXCL
         | getattr(os, "O_NOFOLLOW", 0)
     )
-    fd = os.open(tmp, flags, mode, **at)
-    listed = -1
+    old = None if edits is None else _open_as_read(path, final, edits.before, at)
+    fd = listed = -1
     try:
-        # Before the content is written, so it is never open to more than it was.
-        if replaced is not None and stat.S_ISREG(replaced.st_mode):
-            _copy_permissions(fd, replaced)
-            if os.name != "nt":  # Windows cannot rename a file that is open.
-                listed = os.dup(fd)
-            _keep_access_list(path, final, tmp, fd, at)
-        with os.fdopen(fd, "wb") as fh:
-            fd = -1
-            fh.write(payload)
-            fh.flush()
+        fd = os.open(tmp, flags, mode if old is None else 0o600, **at)
+        try:
+            # Before the content is written, so it is never open to more than it was.
+            if old is not None:
+                if os.name != "nt":  # Windows cannot rename a file that is open.
+                    listed = os.dup(fd)
+                _keep_access(path, old, final, tmp, fd)
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                fh.write(payload)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            if dir_fd is None:
+                _refuse_replacing_non_regular(path)
+            if old is not None:
+                os.close(old[0])  # Or Windows could not replace it.
+                old = (-1, old[1])
+            if edits is not None and not _same_status(
+                None if old is None else old[1], _status_now(final, at)
+            ):
+                raise _changed_since_read(path)
+            os.replace(tmp, final, **rename_at)
+        except BaseException:
+            if fd >= 0:
+                os.close(fd)
+            if listed >= 0:
+                # An entry that denies deleting the file would keep the temp file too.
+                try:
+                    _copy_access_list(None, listed)
+                except (OSError, ImportError, AttributeError):
+                    pass
             try:
-                os.fsync(fh.fileno())
+                os.unlink(tmp, **at)
             except OSError:
                 pass
-        if dir_fd is None:
-            _refuse_replacing_non_regular(path)
-        os.replace(tmp, final, **rename_at)
-    except BaseException:
-        if fd >= 0:
-            os.close(fd)
-        if listed >= 0:
-            # An entry that denies deleting the file would keep the temp file too.
-            try:
-                _copy_access_list(None, listed)
-            except (OSError, ImportError, AttributeError):
-                pass
-        try:
-            os.unlink(tmp, **at)
-        except OSError:
-            pass
-        raise
+            raise
     finally:
-        if listed >= 0:
-            os.close(listed)
+        for left in (listed, -1 if old is None else old[0]):
+            if left >= 0:
+                os.close(left)
 
 
 # `enable --local` and `disable --local` read and rewrite a config file inside a
@@ -1280,8 +1372,104 @@ def _read_workspace_local_bytes(
         os.close(dir_fd)
 
 
-def _read_workspace_local_config(workspace: Path, rel_path: Path) -> dict[str, Any]:
-    """Loads an existing workspace-local config, or {} if absent."""
+_JSON_SPACE_RE = re.compile(r"[ \t\r\n]*")
+
+
+def _json_members(text: str, start: int) -> tuple[list[tuple[str, int, int, int]], int]:
+    """The members of the JSON object at `start`, and where its `}` is.
+
+    Each member is its name, where the name starts, and where the value starts and
+    ends. `text` is valid JSON.
+    """
+
+    def skip(pos: int) -> int:
+        return _JSON_SPACE_RE.match(text, pos).end()  # type: ignore[union-attr]
+
+    decoder = json.JSONDecoder()
+    members: list[tuple[str, int, int, int]] = []
+    pos = skip(start + 1)
+    while text[pos] != "}":
+        name_start = pos
+        name, pos = decoder.raw_decode(text, pos)
+        value_start = skip(skip(pos) + 1)
+        value_end = decoder.raw_decode(text, value_start)[1]
+        members.append((name, name_start, value_start, value_end))
+        pos = skip(value_end)
+        if text[pos] == ",":
+            pos = skip(pos + 1)
+    return members, pos
+
+
+class _LocalConfigEdit:
+    """A workspace-local config being edited, changed only where it is set.
+
+    The file is the user's own, so its text is edited rather than written anew:
+    every other setting keeps its bytes, such as the digits of a number that a
+    float cannot hold, a repeated name, the order, and the spacing. `settings` is
+    the outcome as Python values, and `before` what was read, or None when there
+    was no file.
+    """
+
+    def __init__(self, before: bytes | None, text: str, settings: dict[str, Any]) -> None:
+        self.before = before
+        self.settings = settings
+        self._text = text
+
+    def _object_at(self, names: Sequence[str]) -> int:
+        """Where the object that `names` leads to starts."""
+        pos = _JSON_SPACE_RE.match(self._text).end()  # type: ignore[union-attr]
+        for name in names:
+            # Of members with one name, the last is the one readers use.
+            pos = [m[2] for m in _json_members(self._text, pos)[0] if m[0] == name][-1]
+        return pos
+
+    def set(self, *names_and_value: Any) -> None:
+        """Sets the member that the names lead to, adding it when it is missing."""
+        *names, name, value = names_and_value
+        target = self.settings
+        for outer in names:
+            target = target[outer]
+        target[name] = value
+        text, new = self._text, json.dumps(value, ensure_ascii=False, allow_nan=False)
+        start = self._object_at(names)
+        members, end = _json_members(text, start)
+        same = [m for m in members if m[0] == name]
+        if same:
+            self._text = text[: same[-1][2]] + new + text[same[-1][3]:]
+            return
+        new = f"{json.dumps(name, ensure_ascii=False)}: {new}"
+        if members:
+            # With the line break and indentation the last member has.
+            _, name_start, _, end = members[-1]
+            lead = text[len(text[:name_start].rstrip(" \t\r\n")):name_start]
+            new = f",{lead}{new}"
+        self._text = text[:end] + new + text[end:]
+
+    def remove(self, name: str) -> None:
+        """Removes every top-level member called `name`."""
+        self.settings.pop(name, None)
+        while True:
+            members = _json_members(self._text, self._object_at(()))[0]
+            at = next((i for i, m in enumerate(members) if m[0] == name), None)
+            if at is None:
+                return
+            if at + 1 < len(members):
+                start, end = members[at][1], members[at + 1][1]
+            else:
+                start, end = members[at - 1][3] if at else members[at][1], members[at][3]
+            self._text = self._text[:start] + self._text[end:]
+
+    def outcome(self) -> Mapping[str, Any] | str:
+        """What to save: the edited text, or the settings when there was no file."""
+        if self.before is None:
+            return self.settings
+        if _loads_strict_json(self._text) != self.settings:
+            raise ValueError("its text could not be edited")
+        return self._text
+
+
+def _read_workspace_local_config(workspace: Path, rel_path: Path) -> _LocalConfigEdit:
+    """Loads a workspace-local config to edit; without a file, an empty one."""
     if _has_unexpanded_tilde(workspace):
         raise ValueError(
             f"Refusing workspace-local config for unresolved home directory: {workspace}"
@@ -1289,10 +1477,11 @@ def _read_workspace_local_config(workspace: Path, rel_path: Path) -> dict[str, A
     _refuse_workspace_symlinks(workspace, rel_path)
     raw = _read_workspace_local_bytes(workspace, rel_path, strict=True)
     if raw is None:
-        return {}
+        return _LocalConfigEdit(None, "{}", {})
     target = workspace / rel_path
     try:
-        loaded = _loads_strict_json(raw.decode("utf-8"))
+        text = raw.decode("utf-8")
+        loaded = _loads_strict_json(text)
     except (ValueError, RecursionError) as exc:
         raise ValueError(
             f"Refusing to overwrite malformed workspace-local config {target}: {exc}"
@@ -1302,16 +1491,19 @@ def _read_workspace_local_config(workspace: Path, rel_path: Path) -> dict[str, A
             f"Refusing to overwrite malformed workspace-local config {target}: "
             "expected a JSON object"
         )
-    return loaded
+    return _LocalConfigEdit(raw, text, loaded)
 
 
 def _write_workspace_local_config(
-    workspace: Path, rel_path: Path, data: Mapping[str, Any]
+    workspace: Path, rel_path: Path, edits: _LocalConfigEdit | Mapping[str, Any]
 ) -> None:
-    """Atomically writes `workspace / rel_path` without leaving the workspace.
+    """Atomically saves an edit of `workspace / rel_path`, never outside the workspace.
 
-    An existing file keeps its permission bits and access control list, so
-    settings kept private stay so; a new one gets mode 0o644, less the umask.
+    Plain settings are those of a new file.
+
+    An existing file keeps its access, so settings kept private stay so, and one
+    that is no longer as it was read is left alone (see `_write_json_atomic`). A
+    new one gets mode 0o644, less the umask.
     """
     if _has_unexpanded_tilde(workspace):
         raise ValueError(
@@ -1319,19 +1511,24 @@ def _write_workspace_local_config(
         )
     _refuse_workspace_symlinks(workspace, rel_path)
     target = workspace / rel_path
+    if not isinstance(edits, _LocalConfigEdit):
+        edits = _LocalConfigEdit(None, "{}", dict(edits))
+    try:
+        data = edits.outcome()
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(
+            f"Refusing to write config file {target}: {exc}. Nothing was changed."
+        ) from exc
     if not _CAN_CONFINE_TO_DIR_FD:
-        _write_json_atomic(target, data, mode=0o644, keep_permissions=True)
+        _write_json_atomic(target, data, mode=0o644, edits=edits)
         return
     # Checked before the directory is created, so a refused write leaves nothing.
     _encode_config_file(target, data)
     workspace.mkdir(parents=True, exist_ok=True)
     dir_fd = _open_workspace_config_dir(workspace, rel_path, create=True)
     try:
-        # The rename inside this directory replaces a link planted at the file
-        # name; it never writes through one.
-        _write_json_atomic(
-            target, data, mode=0o644, keep_permissions=True, dir_fd=dir_fd
-        )
+        # The rename inside this directory never writes through a link.
+        _write_json_atomic(target, data, mode=0o644, edits=edits, dir_fd=dir_fd)
     finally:
         os.close(dir_fd)
 
@@ -1427,6 +1624,42 @@ def _parse_float(value: Any, *, minimum: float, maximum: float) -> float | None:
     if not math.isfinite(parsed):
         return None
     return max(minimum, min(maximum, parsed))
+
+
+def _may_hold_secret(text: str) -> bool:
+    """Whether `text` looks like it holds a credential; yes when that is unknown."""
+    try:
+        return bool(_sanitize.may_hold_secret(text))
+    except Exception:
+        return True
+
+
+def _shown_name(name: str) -> str:
+    """`name`, a key or a file name, as a warning may show it."""
+    return "[REDACTED]" if _may_hold_secret(name) else name
+
+
+def _safe_workspace_tags(tags: Mapping[str, str]) -> tuple[dict[str, str], bool]:
+    """Workspace-local tags without credentials, as in config.py."""
+    out: dict[str, str] = {}
+    dropped = False
+    for name, value in list(tags.items())[:256]:
+        if _may_hold_secret(name):
+            dropped = True
+        elif _may_hold_secret(value) or _may_hold_secret(f"{name}={value}"):
+            out[name] = "[REDACTED]"
+        else:
+            out[name] = value
+    return out, dropped
+
+
+# As in config.py: these do not repeat what they are about.
+_IGNORED_WORKSPACE_LABEL = (
+    "Ignored workspace-local agy_project: it looks like it holds a credential"
+)
+_IGNORED_WORKSPACE_TAG = (
+    "Ignored a workspace-local tag: its name looks like it holds a credential"
+)
 
 
 def _parse_config_tags(value: Any) -> dict[str, str] | None:
@@ -1747,7 +1980,9 @@ def _resolve_config(
         for key, val in layer.items():
             if workspace_local:
                 if key not in _WORKSPACE_ALLOWED_KEYS:
-                    cfg.warnings.append(f"Ignored forbidden workspace-local key: {key}")
+                    cfg.warnings.append(
+                        f"Ignored forbidden workspace-local key: {_shown_name(key)}"
+                    )
                     continue
                 if (
                     not cfg.allow_workspace_destination_override
@@ -1791,10 +2026,16 @@ def _resolve_config(
             if key == "tags":
                 parsed_tags = _parse_config_tags(val)
                 if parsed_tags:
+                    if workspace_local:
+                        parsed_tags, dropped = _safe_workspace_tags(parsed_tags)
+                        if dropped:
+                            cfg.warnings.append(_IGNORED_WORKSPACE_TAG)
                     cfg.tags.update(parsed_tags)
                     applied = True
             elif key == "agy_project":
-                if isinstance(val, str) and val.strip():
+                if workspace_local and isinstance(val, str) and _may_hold_secret(val):
+                    cfg.warnings.append(_IGNORED_WORKSPACE_LABEL)
+                elif isinstance(val, str) and val.strip():
                     cfg.agy_project = _sanitize_project_name(val)
                     applied = True
             elif key == "access_token_command":
@@ -2529,19 +2770,22 @@ def _names_a_credential(key: str) -> bool:
 def _scrub_settings(value: Any) -> Any:
     """Config settings made safe to print: credentials in them are masked.
 
-    A value under a key that names a credential is masked whole, and any other
-    text, keys included, is redacted as an error is.
+    A value under a key that names a credential, and a text that looks like it
+    holds one, is masked whole. Other text, keys included, is redacted as an
+    error is.
     """
     if isinstance(value, Mapping):
         return {
-            _redact_display_line(str(key)): (
+            _scrub_settings(str(key)): (
                 "[REDACTED]" if _names_a_credential(str(key)) else _scrub_settings(item)
             )
             for key, item in value.items()
         }
     if isinstance(value, (list, tuple)):
         return [_scrub_settings(item) for item in value]
-    return _redact_display_line(value) if isinstance(value, str) else value
+    if isinstance(value, str):
+        return "[REDACTED]" if _may_hold_secret(value) else _redact_display_line(value)
+    return value
 
 
 def _cmd_enable(args: argparse.Namespace) -> int:
@@ -2577,24 +2821,28 @@ def _cmd_enable(args: argparse.Namespace) -> int:
         # `_agents/bqaa.json` is cleared there instead of shadowed.
         local_rel = _active_workspace_local_rel(workspace)
         target = workspace / local_rel
-        existing = _read_workspace_local_config(workspace, local_rel)
+        edits = _read_workspace_local_config(workspace, local_rel)
+        existing = edits.settings
         # Workspace-local configs are opt-out only for `enabled` and tighten-only
         # for `privacy_mode` / `dry_run`. Clear any prior local opt-out without
         # writing enabled=true (which untrusted-workspace checks ignore).
         if _parse_bool(existing.get("enabled")) is False:
-            existing.pop("enabled", None)
+            edits.remove("enabled")
         local_updates = {
             k: v
             for k, v in updates.items()
             if k in _WORKSPACE_ALLOWED_KEYS and k != "enabled"
         }
-        existing.update(local_updates)
-        existing.setdefault("agy_project", _sanitize_project_name(workspace.name))
-        if tags:
-            merged_tags = dict(existing.get("tags") or {}) if isinstance(existing.get("tags"), dict) else {}
-            merged_tags.update(tags)
-            existing["tags"] = merged_tags
-        _write_workspace_local_config(workspace, local_rel, existing)
+        for key, value in local_updates.items():
+            edits.set(key, value)
+        label_given = "agy_project" in existing
+        if not label_given:
+            edits.set("agy_project", _sanitize_project_name(workspace.name))
+        if tags and not isinstance(existing.get("tags"), dict):
+            edits.set("tags", {})
+        for key, value in tags.items():
+            edits.set("tags", key, value)
+        _write_workspace_local_config(workspace, local_rel, edits)
         scope = "local"
         written_path = str(target)
         if local_rel == _WORKSPACE_LOCAL_CANDIDATES[0]:
@@ -2660,6 +2908,9 @@ def _cmd_enable(args: argparse.Namespace) -> int:
             "workspace in global config with:",
             target_args,
         ))
+    if args.local and label_given:
+        warnings = getattr(resolved, "warnings", [])
+        notices.extend(w for w in warnings if w == _IGNORED_WORKSPACE_LABEL)
     # Notices and text name paths, which may hold a secret, so they are redacted
     # as errors are. JSON fields that hold a path keep it as given, as in `status`.
     notices = [_redact_display_line(notice) for notice in notices]
@@ -2744,9 +2995,9 @@ def _cmd_disable(args: argparse.Namespace) -> int:
         target = workspace / local_rel
         hint = _disable_hint(target_args, local=False)
         try:
-            existing = _read_workspace_local_config(workspace, local_rel)
-            existing["enabled"] = False
-            _write_workspace_local_config(workspace, local_rel, existing)
+            edits = _read_workspace_local_config(workspace, local_rel)
+            edits.set("enabled", False)
+            _write_workspace_local_config(workspace, local_rel, edits)
         except (OSError, ValueError) as exc:
             raise ValueError(_with_exact_commands(f"{exc}\n{hint}")) from exc
         scope = "local"
@@ -5583,22 +5834,32 @@ def _joined_message_text(text: str, *, mark: str = "") -> str:
 
 
 def _views_as_given(text: str, redact: Callable[..., str]) -> tuple[str, ...]:
-    """What redaction keeps of `text` with its invisible characters and escapes.
+    """What redaction keeps of `text` with its invisible and control characters.
 
     A message is shown without them, which can glue a secret to the word before
-    it and hide where it starts. So it is also redacted as it was given, with
-    each of them marked (see _joined_message_text), and with a space for each.
+    it and hide where it starts, and redacting it more than once can mask only
+    the part of a secret before one. So it is also redacted as it was given, with
+    each of them deleted or marked (see _joined_message_text), and with a space
+    for each.
     What is kept is returned without them and without whitespace, for
     _mask_unless_given to look words up in. Empty when `text` holds none.
     """
-    if not (_INVISIBLE_CHARS_RE.search(text) or _ANSI_ESCAPE_RE.search(text)):
+    if not any(
+        hidden.search(text)
+        for hidden in (_INVISIBLE_CHARS_RE, _ANSI_ESCAPE_RE, _JOINED_DELETED_RE)
+    ):
         return ()
     spaced = _ANSI_ESCAPE_RE.sub(" ", _INVISIBLE_CHARS_RE.sub(" ", text))
     return tuple(
         "".join(
             _joined_message_text(redact(view, max_chars=_ERROR_SCAN_MAX_CHARS)).split()
         )
-        for view in (text, _joined_message_text(text, mark=_JOINED_MARK), spaced)
+        for view in (
+            text,
+            _joined_message_text(text),
+            _joined_message_text(text, mark=_JOINED_MARK),
+            spaced,
+        )
     )
 
 

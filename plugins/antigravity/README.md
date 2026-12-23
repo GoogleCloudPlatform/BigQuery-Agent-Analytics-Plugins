@@ -322,6 +322,12 @@ tighten-only**:
 - **Forbidden in workspace-local files**: `access_token_command`, `spool_dir`,
   `state_dir`, `user_id`, `record_hostname`, and `http_endpoint` are always
   ignored with a local warning.
+- **Credentials in labels and tags are not used**: `agy_project` and `tags` go
+  into every row, so a workspace-local `agy_project`, or tag name, that looks
+  like it holds a credential (`api_key=...`, a token, a URL with a password) is
+  ignored with a warning that does not repeat it, and such a tag value is
+  recorded as `[REDACTED]`. A credential with nothing to tell it by, such as a
+  bare password, is not recognized.
 - **Unreadable workspace-local files fail closed**: A workspace-local file that
   is present but refused or unreadable (for example a symlink, invalid JSON,
   merge conflict markers, or a UTF-8 byte order mark) turns tracing off for that
@@ -492,10 +498,14 @@ resolver reads: the first of `.agents/bqaa.json`, `_agents/bqaa.json`, and
 `.bqaa.json` that exists, else a new `.agents/bqaa.json`. So `enable --local`
 clears an opt-out where it is kept and keeps the file's other settings, such
 as `dry_run` or `metadata_only`, and it never writes a file that hides
-another. An existing file also keeps its permissions and its access control list
-(the entries `chmod +a`, `setfacl`, or `icacls` add), so one that only you can
-read stays that way. A file in effect that is a symlink, that cannot be read, or
-whose access control list cannot be kept is refused (exit `1`, nothing changed).
+another. The file is edited in place: the settings that the command does not set
+keep their exact text, such as the digits of a large number, a repeated name,
+the order, and the spacing. It also keeps its permissions and its access control
+list (the entries `chmod +a`, `setfacl`, or `icacls` add), so one that only you
+can read stays that way. The command refuses (exit `1`, nothing changed) when
+the file in effect is a symlink or cannot be read, when its permissions, its
+access control list, or an owner who could then no longer read it cannot be
+kept, and when it was changed, moved, or replaced while it was being edited.
 With `--json`, the `entry` that `enable --local` prints holds only what the
 command set when the file is `_agents/bqaa.json` or `.bqaa.json`, and all
 settings when it is `.agents/bqaa.json`, with secrets redacted.
@@ -522,16 +532,15 @@ for the shell: with POSIX quoting, or on Windows with double quotes around an
 argument that holds whitespace or a `cmd.exe` special character such as `&` or
 `^`.
 
-Messages are redacted both with and without the characters that show as nothing,
-so none can split a secret or hide where it starts, and are shown without them
-and without terminal control characters. An `import` refusal or dry-run note,
-what `enable` and `disable` print, notices included, the warnings `projects`
-prints, and the config warnings can name the workspace or a config key, so they
-are redacted as errors are; JSON fields that hold a path, such as `workspace`
-and `config_file`, keep it as given. When `import` or `init-views` stops on a
-failed check, the error is followed by the config warnings (in `warnings` with
-`--json`), which often say why, for example a workspace-local `gcp_project` that
-was ignored.
+Messages are redacted both with and without control characters and characters
+that show as nothing, so none can split a secret or hide where it starts, and
+are shown without them. An `import` refusal or dry-run note, what `enable` and
+`disable` print, notices included, the warnings `projects` prints, and the
+config warnings can name the workspace or a config key, so they are redacted as
+errors are; JSON fields that hold a path, such as `workspace` and `config_file`,
+keep it as given. When `import` or `init-views` stops on a failed check, the
+error is followed by the config warnings (in `warnings` with `--json`), which
+often say why, for example a workspace-local `gcp_project` that was ignored.
 
 Notes on `bqaa_agy.py init`:
 

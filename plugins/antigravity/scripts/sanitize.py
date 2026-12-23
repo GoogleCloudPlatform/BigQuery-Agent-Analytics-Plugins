@@ -17794,6 +17794,71 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
   return cleaned
 
 
+# Characters that show as nothing (as Unicode's default-ignorable ones do), and
+# control characters and line separators: any of them can split a credential.
+_HIDDEN_CHARS_RE = re.compile(
+    "[\x00-\x1f\x7f-\x9f\xad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f"
+    "\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0"
+    "\ufff0-\ufffb\U0001bca0-\U0001bca3\U0001d173-\U0001d17a"
+    "\U000e0000-\U000e0fff]+"
+)
+_NAMED_VALUE_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9_.-]{0,127})[\"']?(\s*[:=]+\s*|\s+)[\"']?([^\s\"']+)"
+)
+# "Basic" or "Bearer" before a plain word is prose, as in "Basic Monthly".
+_SCHEME_PROSE_RE = re.compile(r"(?i)\b(?:basic|bearer)\s+(?=[a-z]{1,15}(?![^\s,.;)]))")
+_GLUED_SCHEME_RE = re.compile(r"(?i)(?:basic|bearer)\s+(\S+)")
+_GLUED_SK_RE = re.compile(r"sk-[A-Za-z0-9_-]*?[A-Za-z0-9]{20,}")
+_GLUED_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
+_MAY_HOLD_SECRET_MAX_CHARS = 1024
+
+
+def _looks_random(text: str) -> bool:
+  return len(text) >= 16 or (len(text) >= 6 and any(c.isdigit() for c in text))
+
+
+def may_hold_secret(text: str) -> bool:
+  """Whether `text`, a label, tag, or name, looks like it holds a credential.
+
+  For short settings that are dropped or masked whole when it does. So it is
+  stricter than redaction, which must leave other text readable: it also finds a
+  credential that hidden characters or separators split, one glued to the word
+  before it, and any value after a name such as `password:`. A text over
+  _MAY_HOLD_SECRET_MAX_CHARS characters counts as holding one.
+  """
+  if len(text) > _MAY_HOLD_SECRET_MAX_CHARS:
+    return True
+  plain = _ANSI_ESCAPE_RE.sub("\x00", text)
+  joined = _HIDDEN_CHARS_RE.sub("", plain)
+  spaced = _HIDDEN_CHARS_RE.sub(" ", plain)
+  # As a label keeps it, with every run of other characters gone.
+  solid = re.sub(r"[^A-Za-z0-9._-]+", "", plain)
+  for view in dict.fromkeys((joined, spaced, solid)):
+    for _, unbounded, _, _, _ in _TOKEN_PATTERN_SPECS:
+      m = unbounded.search(view)
+      if m is not None and any(c.isdigit() for c in m.group(0)):
+        return True
+    if _GLUED_JWT_RE.search(view):
+      return True
+  for view in dict.fromkeys((text, joined, spaced)):
+    m = _GLUED_SK_RE.search(view)
+    if m is not None and any(c.isdigit() for c in m.group(0)):
+      return True
+    if any(_looks_random(m.group(1)) for m in _GLUED_SCHEME_RE.finditer(view)):
+      return True
+    pos = 0
+    while (m := _NAMED_VALUE_RE.search(view, pos)) is not None:
+      # A value may be the next name, as in "my password: x".
+      pos = m.start(3)
+      if is_sensitive_key(m.group(1)) and (
+          m.group(2).strip() or _looks_random(m.group(3))
+      ):
+        return True
+    if "[REDACTED" in redact_diagnostic(_SCHEME_PROSE_RE.sub("", view), max_chars=0):
+      return True
+  return False
+
+
 def sanitize_value(
     value: Any,
     *,

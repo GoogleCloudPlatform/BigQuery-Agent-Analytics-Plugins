@@ -21218,6 +21218,42 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         f"Cookie flag chain scaled super-linearly: 500={dt_s:.4f}s, 2000={dt_l:.4f}s",
     )
 
+  def test_may_hold_secret_knows_credentials_from_ordinary_settings(self) -> None:
+    """A label, tag, or name with a credential is found however it is written."""
+    body = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    heads = (
+        "api_key=", "password: ", "token = ", "Bearer ", "Authorization: Bearer ",
+        "--password ", "https://user:", "ghp_", "github_pat_", "sk-", "sk-proj-",
+        "sk-ant-", "AIza", "ya29.", "npm_", "glpat-", "xoxb-", "GOCSPX-",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhYmNkIn0.",
+    )
+    gaps = ("\0", "\x01", "\xad", "\u200b", "\u200c", "\u200d", "\ufeff", "\x1b[0m", "\n")
+    for head in heads:
+      tail = "@host.example" if head.startswith("https") else ""
+      forms = [f"{head}{body}{tail}", f"X{head}{body}{tail}", f"see {head}{body}{tail}"]
+      for gap in gaps:
+        forms.append(f"X{gap}{head}{body}{tail}")
+        forms.append(f"{head}{gap}{body}{tail}")
+        if gap != "\n" or not tail:
+          forms.append(f"{head}{body[:20]}{gap}{body[20:]}{tail}")
+      for form in forms:
+        with self.subTest(form=ascii(form)):
+          self.assertTrue(sanitize.may_hold_secret(form))
+    for short in ("password: swordfish", "pwd=x", "AKIAQ7R8S9T0U1V2W3X4", "secret hunter2x"):
+      with self.subTest(short=short):
+        self.assertTrue(sanitize.may_hold_secret(short))
+    for plain in (
+        "", "ws", "Payments Service", "Acme Basic Platform", "R&D / Bearer Team",
+        "Password Manager", "token-service", "secret santa", "Team Alpha (auth)",
+        "task-management-2024-q3-planning-final", "ASIAPACIFICREGIONALTEAM", "env=prod",
+        "customer:acme", "Project X: v2", "input_tokens=5", "\u5de5\u7a0b", "2024-12-22T10:00:00Z",
+        "https://example.com/x", "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678", "api_key",
+        "access_token_command", "work-\U0001f469\u200d\U0001f4bb",
+    ):
+      with self.subTest(plain=ascii(plain)):
+        self.assertFalse(sanitize.may_hold_secret(plain))
+    self.assertTrue(sanitize.may_hold_secret("x" * 2000))
+
 
 if __name__ == "__main__":
   unittest.main()

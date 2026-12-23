@@ -2639,6 +2639,364 @@ class CliAndE2ETests(unittest.TestCase):
                     cases.append((f"{command} {rel} {confine}", path, editor(argv, confine)))
         return cases
 
+    def _first_event(self, ws: Path, data: Path, **env: str) -> tuple[list[dict[str, Any]], str]:
+        """The rows that the first hook of a session in `ws` queues, and the hooks' log."""
+        import hook_entrypoint  # noqa: PLC0415
+
+        payload = {
+            "conversationId": "first", "workspacePaths": [str(ws)], "invocationNum": 0,
+            "lastUserInput": "hi",
+        }
+        env = {
+            "HOME": str(self.home),
+            "TMPDIR": str(self.root),
+            "PLUGIN_DATA": str(data),
+            "BQAA_CONFIG_PATH": str(self.config_path),
+            "BQAA_NO_SPAWN_DRAINER": "1",
+            **env,
+        }
+        hook_entrypoint.handle_hook("PreInvocation", payload, env=env)
+        rows: list[dict[str, Any]] = []
+        for path in (data / "spool").rglob("*.json"):
+            rows += json.loads(path.read_text(encoding="utf-8")).get("rows", [])
+        log = data / "state" / "errors.log"
+        return rows, log.read_text(encoding="utf-8") if log.exists() else ""
+
+    def test_a_credential_in_a_local_config_never_leaves_it(self) -> None:
+        """`enable --local` does not put a credential the file holds in rows or messages.
+
+        The file stays in effect, so its label and tags go into every row and its
+        ignored keys into the hooks' log. A label or tag name that looks like it
+        holds a credential is not used, and such a tag value is masked, however the
+        credential is written, split, or joined to a word. The file keeps it.
+        """
+        body = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        secrets_by_form = {
+            "assigned": f"api_key={body}",
+            "named": f"password: {body}",
+            "bearer": f"Bearer {body}",
+            "url": f"https://user:{body}@host.example/x",
+            "token": f"ghp_{body}",
+            "joined": f"Xghp_{body}",
+        }
+        for name, gap in (
+            ("nul", "\0"), ("zwsp", "\u200b"), ("zwnj", "\u200c"), ("zwj", "\u200d"),
+            ("bom", "\ufeff"),
+        ):
+            secrets_by_form[f"{name} in it"] = f"ghp_{body[:18]}{gap}{body[18:]}"
+            secrets_by_form[f"{name} before it"] = f"X{gap}ghp_{body}"
+        fields: dict[str, Any] = {
+            "label": lambda secret: {"agy_project": secret},
+            "tag value": lambda secret: {"tags": {"note": secret, "team": "core"}},
+            "named tag": lambda secret: {"tags": {"api_key": secret, "team": "core"}},
+            "tag name": lambda secret: {"tags": {secret: "x", "team": "core"}},
+            "ignored key": lambda secret: {secret: 1, "tags": {"team": "core"}},
+        }
+        self._seed_project_rules({}, defaults={
+            "enabled": True, "gcp_project": "demo-gcp", "dataset": "ds",
+            "privacy_mode": "metadata_only",
+        })
+        n = 0
+        for rel in (".bqaa.json", "_agents/bqaa.json", ".agents/bqaa.json"):
+            for form, secret in secrets_by_form.items():
+                for field, settings in fields.items():
+                    if rel != ".bqaa.json" and form not in ("assigned", "zwsp before it"):
+                        continue
+                    n += 1
+                    ws = self.root / "work" / f"held-{n}" / "ws"
+                    path = ws / rel
+                    path.parent.mkdir(parents=True)
+                    doc = {"enabled": False, **settings(secret)}
+                    path.write_text(json.dumps(doc), encoding="utf-8")
+                    common = ["--workspace", str(ws), "--config", str(self.config_path)]
+                    with self.subTest(file=rel, form=form, field=field):
+                        shown = []
+                        for argv in (["enable", "--local"], ["status"]):
+                            for flags in ([], ["--json"]):
+                                for fallback in (False, True):
+                                    with self._resolver(fallback):
+                                        rc, out, err = self._main_in_process(
+                                            [*argv, *common, *flags]
+                                        )
+                                    self.assertEqual(rc, 0, out + err)
+                                    shown.append(out + err)
+                        rows, log = self._first_event(ws, self.root / f"held-data-{n}")
+                        self.assertEqual(len(rows), 2)
+                        for text in (*shown, json.dumps(rows), log):
+                            self.assertNotIn(body[:12], text)
+                            self.assertNotIn(body[-12:], text)
+                        attributes = [json.loads(row["attributes"]) for row in rows]
+                        self.assertEqual({row["agent"] for row in rows}, {"ws"})
+                        self.assertEqual({a["agy_project"] for a in attributes}, {"ws"})
+                        if field != "label":
+                            self.assertEqual({a["tags"]["team"] for a in attributes}, {"core"})
+                        doc.pop("enabled")
+                        saved = json.loads(path.read_text(encoding="utf-8"))
+                        self.assertEqual(saved, {"agy_project": "ws", **doc})
+
+    @unittest.skipUnless(os.name == "posix", "needs unprivileged symlinks")
+    def test_a_broken_global_config_link_is_not_named_in_the_hooks_log(self) -> None:
+        """The log says the config is a broken link, not what the user called the file."""
+        body = "_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        ws = self.root / "work" / "broken-link"
+        ws.mkdir()
+        names = ["bqaa.json", "my-private-name.json", f"ghp{body}", f"Xghp{body}"]
+        names += [f"ghp{gap}{body}" for gap in ("\u200b", "\u200c", "\u200d", "\ufeff")]
+        tfile = self._write_transcript(
+            "conv-broken", self._sample_transcript_lines(), trailing_newline=True
+        )
+        for n, name in enumerate(names):
+            link = self.root / f"links-{n}" / name
+            link.parent.mkdir()
+            link.symlink_to(self.root / "gone")
+            with self.subTest(name=ascii(name)):
+                rows, log = self._first_event(
+                    ws, self.root / f"broken-data-{n}", BQAA_CONFIG_PATH=str(link),
+                    BQAA_TRACE_ENABLED="true", BQAA_PROJECT_ID="demo-gcp", BQAA_DATASET="ds",
+                )
+                self.assertEqual(len(rows), 2)
+                self.assertIn("broken symlink", log)
+                named = name == "bqaa.json"
+                self.assertEqual(name in log, named)
+                self.assertEqual("(custom path)" in log, not named)
+                self.assertNotIn(body, log)
+                for fallback in (False, True):
+                    with self._resolver(fallback):
+                        rc, out, err = self._main_in_process([
+                            "import", str(tfile), "--dry-run", "--workspace", str(ws),
+                            "--config", str(link), "--json",
+                        ])
+                    self.assertEqual(rc, 0, out + err)
+                    warnings = " ".join(json.loads(out)["warnings"])
+                    self.assertIn("broken symlink", warnings)
+                    self.assertEqual(name in warnings, named)
+                    self.assertNotIn(body, warnings)
+
+    def test_an_error_hides_what_follows_a_control_character_in_a_token(self) -> None:
+        """Masking the start of a token never hides from later checks what its rest is."""
+        import bqaa_agy  # noqa: PLC0415
+
+        rest = "Q7r8S9t0U1v2W3x4"
+        for prefix in ("ya29.", "sk-", "sk-ant-", "glpat-", "xoxb-", "ghp_"):
+            token = f"{prefix}A1b2C3d4E5f6G7h8I9j0K1l2"
+            for gap in ("\0", "\x01", "\x7f", "\x1f"):
+                with self.subTest(prefix=prefix, gap=repr(gap)):
+                    text = f"Ignored key: {token}{gap}{rest} in the file"
+                    for shown in (
+                        *bqaa_agy._redact_error_lines(ValueError(text)),
+                        *bqaa_agy._config_warnings(mock.Mock(warnings=[text])),
+                    ):
+                        self.assertNotIn(rest, shown)
+                        self.assertNotIn(token, shown)
+                        self.assertTrue(shown.startswith("Ignored key: "), shown)
+                        self.assertTrue(shown.endswith(" in the file"), shown)
+
+    def test_a_local_config_changed_while_it_is_edited_is_left_alone(self) -> None:
+        """A save never brings back a file that was moved, replaced, or saved meanwhile.
+
+        What was private in it would else be written again with the access of a new
+        file, and what another program saved would be lost.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        if os.name == "posix":
+            self.addCleanup(os.umask, os.umask(0o022))
+        private = '{"enabled": false, "private_note": "KEEP-PRIVATE"}'
+        other = '{"enabled": false, "dry_run": true}'
+
+        def move(path: Path) -> None:
+            os.replace(path, path.with_name("backup"))
+
+        def replace(path: Path) -> None:
+            move(path)
+            path.write_text(other, encoding="utf-8")
+
+        def save(path: Path) -> None:
+            path.write_text(other, encoding="utf-8")
+
+        def link(path: Path) -> None:
+            move(path)
+            path.symlink_to(path.with_name("backup"))
+
+        # Each change happens right after the file is read, or right before the rename.
+        steps = {"read": "_read_workspace_local_config", "rename": "_status_now"}
+        changes = [move, replace, save] + ([link] if os.name == "posix" else [])
+        n = 0
+        for step, helper in steps.items():
+            for change in changes:
+                for case, path, edit in self._local_edits(f"meanwhile-{n}"):
+                    n += 1
+                    path.write_text(private, encoding="utf-8")
+                    path.chmod(0o600)
+                    real, calls = getattr(bqaa_agy, helper), []
+
+                    def changed(*args: Any, **kwargs: Any) -> Any:
+                        calls.append(1)
+                        if step == "rename" and len(calls) == 2:
+                            change(path)
+                        result = real(*args, **kwargs)
+                        if step == "read":
+                            change(path)
+                        return result
+
+                    with self.subTest(case=case, change=change.__name__, before=step):
+                        with mock.patch.object(bqaa_agy, helper, side_effect=changed):
+                            rc, out = edit()
+                        self.assertEqual(rc, 1, out)
+                        self.assertIn("Refusing ", out)
+                        if step == "rename" or change is not link:
+                            self.assertIn("Nothing was changed", out)
+                        found = {p.name: p for p in path.parent.iterdir() if p.is_file()}
+                        want = {"save": {path.name}, "move": {"backup"}}.get(
+                            change.__name__, {"backup", path.name}
+                        )
+                        self.assertEqual(set(found), want)
+                        if change is not save:
+                            self.assertEqual(found["backup"].read_text(encoding="utf-8"), private)
+                        if change in (save, replace):
+                            self.assertEqual(path.read_text(encoding="utf-8"), other)
+                        for item in found.values():
+                            if os.name == "posix" and "KEEP" in item.read_text(encoding="utf-8"):
+                                self.assertEqual(stat.S_IMODE(item.stat().st_mode), 0o600)
+
+    def test_a_local_config_that_appears_while_it_is_edited_is_left_alone(self) -> None:
+        """A save that starts a new file does not replace one that came meanwhile."""
+        import bqaa_agy  # noqa: PLC0415
+
+        real = bqaa_agy._read_workspace_local_config
+        for case, path, edit in self._local_edits("appears"):
+            if ".agents" not in case:
+                continue
+            path.unlink()
+
+            def appears(*args: Any, **kwargs: Any) -> Any:
+                result = real(*args, **kwargs)
+                path.write_text('{"enabled": false}', encoding="utf-8")
+                return result
+
+            with self.subTest(case=case):
+                with mock.patch.object(
+                    bqaa_agy, "_read_workspace_local_config", side_effect=appears
+                ):
+                    rc, out = edit()
+                self.assertEqual(rc, 1, out)
+                self.assertIn("Nothing was changed", out)
+                self.assertEqual(path.read_text(encoding="utf-8"), '{"enabled": false}')
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permission bits and owners")
+    def test_a_local_config_whose_permissions_cannot_be_kept_is_not_replaced(self) -> None:
+        """`--local` changes nothing when the new file would not get the old one's access."""
+        denied = PermissionError(errno.EPERM, "Operation not permitted")
+        real_fstat = os.fstat
+        uid = os.getuid()
+
+        def as_new_owner(fd: int) -> os.stat_result:
+            """The new file, still empty, belongs to another user than the old one."""
+            info = real_fstat(fd)
+            if info.st_size:
+                return info
+            fields = {k: getattr(info, k) for k in dir(info) if k.startswith("st_")}
+            return mock.Mock(**{**fields, "st_uid": uid + 1})  # type: ignore[return-value]
+
+        for bits, patches, refused in (
+            (0o400, {"fchmod": mock.Mock(side_effect=denied)}, "permissions"),
+            (0o644, {"fchmod": mock.Mock(side_effect=denied)}, "permissions"),
+            # The new file has these bits before they are set.
+            (0o600, {"fchmod": mock.Mock(side_effect=denied)}, ""),
+            (0o600, {"fstat": as_new_owner, "fchown": mock.Mock(side_effect=denied)}, "owner"),
+            # Its owner still reads this one, as everyone does.
+            (0o644, {"fstat": as_new_owner, "fchown": mock.Mock(side_effect=denied)}, ""),
+            (0o600, {"fstat": as_new_owner, "fchown": mock.Mock()}, ""),
+        ):
+            what = f"{oct(bits)}-{'-'.join(patches)}-{refused or 'kept'}"
+            for case, path, edit in self._local_edits(f"access-{what}"):
+                with self.subTest(case=case, access=what):
+                    path.chmod(bits)
+                    before = path.read_bytes()
+                    with contextlib.ExitStack() as stack:
+                        for name, fake in patches.items():
+                            stack.enter_context(mock.patch.object(os, name, fake))
+                        rc, out = edit()
+                    self.assertEqual(rc, 1 if refused else 0, out)
+                    self.assertEqual(path.read_bytes() == before, bool(refused))
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), bits)
+                    self.assertEqual([p.name for p in path.parent.iterdir()], [path.name])
+                    if refused:
+                        self.assertIn(f"its {refused} cannot be kept", out)
+                        self.assertIn("Nothing was changed", out)
+            if "fchown" in patches and not refused:
+                patches["fchown"].assert_called_with(mock.ANY, uid, -1)
+
+    def test_local_config_edits_leave_every_other_byte_as_it_was(self) -> None:
+        """`--local` changes the settings it sets, and rewrites none of the others.
+
+        A number keeps the digits that a float cannot hold, and a repeated name,
+        the order, the escapes, the spacing, and the line ends stay as they were.
+        """
+        kept = [
+            '"run":9007199254740993.0', '"weight" : 1e-400',
+            '"big": 123456789012345678901234567890',
+            '"zero": -0', '"same": 1, "same": 2', '"escaped": "\\u00e9\\/\\ud83d\\ude00"',
+            '"plain": "\u00e9 \u5de5"', '"nested": {"z":[1.10, {"a":null}],"b":{}}',
+        ]
+        layouts = {
+            "one line": '{"zeta": 1.50, %s"tags":{%s}, "alpha": [ ]}',
+            "spread": (
+                '\r\n{\r\n\t"zeta": 1.50,\r\n\t%s"tags":\r\n{%s},'
+                '\r\n\t"alpha": [ ]\r\n}\r\n\r\n'
+            ),
+        }
+        for layout, text in layouts.items():
+            for held in ('"enabled": false, ', '"enabled":false,"enabled" : "off" ,', ""):
+                before = text % (held, " ,\n".join(kept))
+                for case, path, edit in self._local_edits(f"bytes-{layout[:3]}-{len(held)}"):
+                    path.write_bytes(before.encode("utf-8"))
+                    with self.subTest(case=case, layout=layout, held=held):
+                        rc, out = edit()
+                        self.assertEqual(rc, 0, out)
+                        after = path.read_bytes().decode("utf-8")
+                        saved = json.loads(after)
+                        lead = "\r\n\t" if layout == "spread" else " "
+                        if case.startswith("enable"):
+                            ws = path.parent if path.name == ".bqaa.json" else path.parent.parent
+                            start = text % ("", " ,\n".join(kept))
+                            added = f',{lead}"dry_run": true,{lead}"agy_project": "{ws.name}"'
+                            self.assertNotIn("enabled", saved)
+                        else:
+                            start = before.replace('"off"', "false")
+                            added = "" if held else f',{lead}"enabled": false'
+                            self.assertIs(saved["enabled"], False)
+                        end = start.index("[ ]") + 3
+                        self.assertEqual(after, start[:end] + added + start[end:])
+
+    def test_a_local_tag_is_added_beside_the_others(self) -> None:
+        """`enable --local --tag` sets that tag alone, whatever the file has."""
+        self._seed_project_rules({})
+        both = '"b": "new","c": "\u00e9"'
+        for n, (before, after) in enumerate((
+            (
+                '{"tags":{"a":1e-400,"b":"x"}}',
+                '{"tags":{"a":1e-400,"b":"new","c": "\u00e9"},"agy_project": "tag-0"}',
+            ),
+            ('{"tags": {}}', '{"tags": {' + both + '},"agy_project": "tag-1"}'),
+            (
+                '{"tags": null, "x": 1.0}',
+                '{"tags": {' + both + '}, "x": 1.0, "agy_project": "tag-2"}',
+            ),
+            ("{}", '{"agy_project": "tag-3","tags": {' + both + "}}"),
+        )):
+            ws = self.root / "work" / f"tag-{n}"
+            ws.mkdir()
+            path = ws / ".bqaa.json"
+            path.write_text(before, encoding="utf-8")
+            with self.subTest(before=before):
+                rc, out, err = self._main_in_process([
+                    "enable", "--local", "--tag", "b=new", "--tag", "c=\u00e9", "--workspace",
+                    str(ws), "--config", str(self.config_path),
+                ])
+                self.assertEqual(rc, 0, out + err)
+                self.assertEqual(path.read_text(encoding="utf-8"), after)
+
     @unittest.skipUnless(sys.platform == "darwin", "macOS access control lists")
     def test_local_config_edits_keep_a_macos_access_list(self) -> None:
         """`--local` keeps the entries `chmod +a` added, and adds none.
@@ -3757,9 +4115,13 @@ class CliAndE2ETests(unittest.TestCase):
             return (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
         near_cap = _indented(_doc(pad=cap - 8 - len(_indented(_doc()))))
-        compact = json.dumps(_doc(tags=54_000), separators=(",", ":")).encode("utf-8")
-        self.assertEqual(len(near_cap), cap - 8)
-        self.assertLess(len(compact), 800_000)
+
+        def _compact(pad: int) -> bytes:
+            return json.dumps(_doc(pad=pad, tags=54_000), separators=(",", ":")).encode("utf-8")
+
+        # An edit keeps the layout, so only a file that is full already is over the cap.
+        compact = _compact(cap - 8 - len(_compact(0)))
+        self.assertEqual((len(near_cap), len(compact)), (cap - 8, cap - 8))
         self.assertGreater(len(_indented(json.loads(compact))), cap)
         commands: dict[str, list[str]] = {
             "enable": ["enable", "--local", "--dry-run"],

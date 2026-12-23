@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 import errno
 import getpass
 import hashlib
+import importlib
+import importlib.util
 import json
 import math
 import os
@@ -27,6 +29,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shlex
 import stat
+import sys
 import tempfile
 from typing import Any, Literal, Mapping
 import uuid
@@ -526,6 +529,47 @@ def _default_base_data_dir(env: Mapping[str, str]) -> Path:
   return temp_dir / f"bqaa-antigravity-{_default_uid_suffix(env)}"
 
 
+def _sanitize_module() -> Any:
+  """The sanitize module beside this one, also when this one was loaded alone."""
+  pkg = __package__ or ""
+  try:
+    module = importlib.import_module(f"{pkg}.sanitize" if pkg else "sanitize")
+    if hasattr(module, "may_hold_secret"):
+      return module
+  except ImportError:
+    pass
+  name = "_bqaa_config_sanitize"
+  if name not in sys.modules:
+    spec = importlib.util.spec_from_file_location(
+        name, Path(__file__).with_name("sanitize.py")
+    )
+    module = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+    sys.modules[name] = module
+    try:
+      spec.loader.exec_module(module)  # type: ignore[union-attr]
+    except BaseException:
+      del sys.modules[name]
+      raise
+  return sys.modules[name]
+
+
+def _may_hold_secret(text: str) -> bool:
+  """Whether `text` looks like it holds a credential; yes when that is unknown."""
+  try:
+    return bool(_sanitize_module().may_hold_secret(text))
+  except Exception:
+    return True
+
+
+def _shown_name(name: str) -> str:
+  """`name`, a key or a file name, as a warning may show it.
+
+  The hooks write each warning to errors.log, and the redaction there misses a
+  credential that a hidden character splits or that follows a letter.
+  """
+  return "[REDACTED]" if _may_hold_secret(name) else name
+
+
 def _sanitize_agy_project(raw: str) -> str:
   cleaned = _AGY_PROJECT_BAD_RE.sub("-", raw.strip()).strip("-")
   if not cleaned:
@@ -612,6 +656,28 @@ def _parse_float(value: Any, *, minimum: float, maximum: float) -> float | None:
   if not math.isfinite(parsed):
     return None
   return max(minimum, min(maximum, parsed))
+
+
+# What rows keep of an object, so more workspace-local tags would not reach one.
+_MAX_WORKSPACE_TAGS = 256
+
+
+def _safe_workspace_tags(tags: Mapping[str, str]) -> tuple[dict[str, str], bool]:
+  """Workspace-local tags without credentials: (tags, whether a name held one).
+
+  Tags go into every row. A value that looks like it holds a credential is
+  masked, and a tag whose name does is left out.
+  """
+  out: dict[str, str] = {}
+  dropped = False
+  for name, value in list(tags.items())[:_MAX_WORKSPACE_TAGS]:
+    if _may_hold_secret(name):
+      dropped = True
+    elif _may_hold_secret(value) or _may_hold_secret(f"{name}={value}"):
+      out[name] = "[REDACTED]"
+    else:
+      out[name] = value
+  return out, dropped
 
 
 def _parse_tags(value: Any) -> dict[str, str] | None:
@@ -976,6 +1042,7 @@ def _read_json_dict(
   allowed, a path that is missing because it, or a folder above it, is a
   link to nothing is unreadable instead (see _crosses_broken_link).
   """
+  name = _shown_name(path.name)
   action_prefix = (
       "Disabling telemetry due to" if disable_on_error else "Ignoring"
   )
@@ -1009,7 +1076,11 @@ def _read_json_dict(
       fd = os.open(path, flags)
     except FileNotFoundError:
       if _crosses_broken_link(path):
-        return None, f"{unreadable_prefix} {path.name}: broken symlink"
+        # The hooks log this warning, and a file name set by the user may be
+        # private, so only the standard one is named.
+        if name != "bqaa.json":
+          name = "(custom path)"
+        return None, f"{unreadable_prefix} {name}: broken symlink"
       return None, None
     except OSError as exc:
       if isinstance(exc, PermissionError) or exc.errno in (
@@ -1021,23 +1092,23 @@ def _read_json_dict(
         except OSError:
           st = None
         if st is not None and not stat.S_ISREG(st.st_mode):
-          return None, f"{non_reg_prefix} config file: {path.name}"
+          return None, f"{non_reg_prefix} config file: {name}"
       return (
           None,
-          f"{unreadable_prefix} {path.name}: {exc.strerror or exc}",
+          f"{unreadable_prefix} {name}: {exc.strerror or exc}",
       )
   try:
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode):
-      return None, f"{non_reg_prefix} config file: {path.name}"
+      return None, f"{non_reg_prefix} config file: {name}"
     if info.st_size > _MAX_CONFIG_FILE_BYTES:
-      return None, f"{action_prefix} oversized config file: {path.name}"
+      return None, f"{action_prefix} oversized config file: {name}"
     handle = os.fdopen(fd, "r", encoding="utf-8")
     fd = None
     with handle:
       raw = handle.read()
   except Exception as exc:
-    return None, f"{unreadable_prefix} {path.name}: {type(exc).__name__}"
+    return None, f"{unreadable_prefix} {name}: {type(exc).__name__}"
   finally:
     if fd is not None:
       try:
@@ -1048,9 +1119,9 @@ def _read_json_dict(
   try:
     parsed = json.loads(raw)
   except (ValueError, RecursionError):
-    return None, f"{action_prefix} invalid JSON in config file: {path.name}"
+    return None, f"{action_prefix} invalid JSON in config file: {name}"
   if not isinstance(parsed, dict):
-    return None, f"{action_prefix} non-object JSON in config file: {path.name}"
+    return None, f"{action_prefix} non-object JSON in config file: {name}"
   return parsed, None
 
 
@@ -1559,6 +1630,15 @@ def _apply_trusted_layer(
   return enabled_set
 
 
+# Warnings that do not repeat what they are about, as the hooks log them.
+IGNORED_WORKSPACE_LABEL = (
+    "Ignored workspace-local agy_project: it looks like it holds a credential"
+)
+IGNORED_WORKSPACE_TAG = (
+    "Ignored a workspace-local tag: its name looks like it holds a credential"
+)
+
+
 def _apply_workspace_layer(
     cfg: ResolvedConfig,
     layer: Mapping[str, Any],
@@ -1568,11 +1648,15 @@ def _apply_workspace_layer(
 ) -> bool:
   """Applies a workspace-local config layer under safe-by-default tighten-only guards."""
   enabled_opted_out = False
+  unknown = 0
 
   # First pass: apply safe non-enabled keys (including destination keys only if opted in).
   for key, value in layer.items():
     if key in WORKSPACE_FORBIDDEN_KEYS or key not in WORKSPACE_ALLOWED_KEYS:
-      cfg.warnings.append(f"Ignored disallowed workspace-local key: {key}")
+      unknown += 1
+      # Only so many names are checked, to keep a file full of them quick to read.
+      shown = _shown_name(key) if unknown <= 256 else "(name not shown)"
+      cfg.warnings.append(f"Ignored disallowed workspace-local key: {shown}")
       continue
     if (
         key in WORKSPACE_DESTINATION_KEYS
@@ -1598,7 +1682,12 @@ def _apply_workspace_layer(
             "Ignored workspace-local dry_run=false: workspace config is tighten-only"
         )
     elif key == "agy_project" and isinstance(value, str) and value.strip():
-      cfg.agy_project = _sanitize_agy_project(value)
+      # Checked as written: once `api_key=x` is the label `api_key-x`, nothing
+      # shows that it holds a credential, and the label goes into every row.
+      if _may_hold_secret(value):
+        cfg.warnings.append(IGNORED_WORKSPACE_LABEL)
+      else:
+        cfg.agy_project = _sanitize_agy_project(value)
     elif key == "gcp_project" and isinstance(value, str):
       cfg.gcp_project = value.strip()
     elif key == "dataset" and isinstance(value, str) and value.strip():
@@ -1618,7 +1707,10 @@ def _apply_workspace_layer(
     elif key == "tags":
       parsed_tags = _parse_tags(value)
       if parsed_tags:
-        cfg.tags.update(parsed_tags)
+        safe_tags, dropped = _safe_workspace_tags(parsed_tags)
+        cfg.tags.update(safe_tags)
+        if dropped:
+          cfg.warnings.append(IGNORED_WORKSPACE_TAG)
     elif key == "auto_create_table":
       b = _parse_bool(value)
       if b is not None:
@@ -1795,7 +1887,8 @@ def resolve_config(
     global_cfg = {}
     cfg.global_refused = True
     cfg.warnings.append(
-        f"Ignored unresolved home-relative global config path: {gpath}"
+        "Ignored unresolved home-relative global config path:"
+        f" {_shown_name(str(gpath))}"
     )
   else:
     global_cfg, global_warn = _read_json_dict(gpath, reject_symlink=False)
