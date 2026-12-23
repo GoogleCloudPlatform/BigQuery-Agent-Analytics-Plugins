@@ -3761,6 +3761,52 @@ class TestInitWizard(unittest.TestCase):
             )
             self.assertEqual((resolved.dataset, resolved.dry_run), ("floor_ds", True), str(via))
 
+    def test_init_keeps_a_child_workspace_on_the_stricter_of_two_tied_rules(self) -> None:
+        """init refuses a clear that would hand child workspaces to a weaker rule.
+
+        The workspace's own dry_run: true does not reach its child workspaces, so
+        clearing the stricter rule's dry_run would leave them the other key's
+        privacy_mode "full".
+        """
+        ws = self.home / "work" / "tied-svc"
+        child = ws / "child"
+        child.mkdir(parents=True)
+        (ws / ".bqaa.json").write_text(json.dumps({"dry_run": True}), encoding="utf-8")
+        rule = {"enabled": True, "dry_run": True, "gcp_project": "demo-proj-1"}
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "projects": {
+                    str(ws): {**rule, "privacy_mode": "full"},
+                    "~/work/tied-svc": {**rule, "privacy_mode": "metadata_only"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        original = self.config_path.read_bytes()
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                with self.assertRaises(ValueError) as ctx:
+                    init_wizard.run_init_wizard(
+                        workspace=ws,
+                        config_path=self.config_path,
+                        plugin_root=_PLUGIN_ROOT,
+                        non_interactive=True,
+                        skip_doctor=True,
+                        skip_smoke=True,
+                        dry_run=dry_run,
+                        env=self.base_env,
+                    )
+                self.assertIn("would be shadowed", str(ctx.exception))
+                self.assertEqual(self.config_path.read_bytes(), original)
+                resolved = config.resolve_config(
+                    workspace_paths=[str(child)],
+                    env=self.base_env,
+                    config_path=str(self.config_path),
+                )
+                self.assertEqual((resolved.privacy_mode, resolved.dry_run), ("metadata_only", True))
+
     def test_init_ranks_a_rule_that_leaves_enabled_out_by_the_inherited_value(self) -> None:
         if os.name == "nt":
             self.skipTest("uses POSIX symlinks as project rule keys")
@@ -4071,6 +4117,53 @@ class TestInitWizard(unittest.TestCase):
                         data = {**base, "projects": {"~/proj": tilde_rule, str(ws): abs_rule}}
                         with self.subTest(
                             file=file_label, grant=grant_label, tilde=tilde_rule, abs=abs_rule
+                        ):
+                            self._assert_target_is_applied_rule(data, ws, env, floor)
+
+    def test_project_rule_target_matches_resolve_config_under_a_workspace_dry_run(self) -> None:
+        """init targets the rule the hooks apply, whatever dry_run the workspace config sets."""
+        ws = self.home / "proj"
+        ws.mkdir()
+        dest = {"enabled": True, "gcp_project": "defaults-proj-1", "dataset": "defaults_ds"}
+        # (label, defaults, extra env) for the inherited values a tie compares.
+        floors = (
+            ("defaults", dest, {}),
+            ("defaults_metadata_only", {**dest, "privacy_mode": "metadata_only"}, {}),
+            ("env_dry_run", dest, {"BQAA_DRY_RUN": "true"}),
+        )
+        rules = (
+            {},
+            {"enabled": False},
+            {"enabled": True, "dry_run": True, "privacy_mode": "full"},
+            {"enabled": True, "dry_run": False},
+            {"enabled": True, "privacy_mode": "metadata_only"},
+            {"enabled": True, "dry_run": False, "privacy_mode": "metadata_only"},
+        )
+        workspace_files = (
+            ("absent", None),
+            ("dry_run", json.dumps({"dry_run": True})),
+            ("dry_run_yes", json.dumps({"dry_run": "yes"})),
+            ("unrecognized", json.dumps({"dry_run": "flase"})),
+            ("not_dry_run", json.dumps({"dry_run": False})),
+            ("blank", json.dumps({"dry_run": " "})),
+            ("malformed", '{"dry_run": true'),
+        )
+        ws_file = ws / ".bqaa.json"
+        for file_label, content in workspace_files:
+            if content is None:
+                if ws_file.exists():
+                    ws_file.unlink()
+            else:
+                ws_file.write_text(content, encoding="utf-8")
+            for floor_label, defaults, extra_env in floors:
+                env = {**self.base_env, **extra_env}
+                base = {"defaults": defaults}
+                floor = init_wizard._project_rule_floor(base, env, workspace=ws)
+                for tilde_rule in rules:
+                    for abs_rule in rules:
+                        data = {**base, "projects": {"~/proj": tilde_rule, str(ws): abs_rule}}
+                        with self.subTest(
+                            file=file_label, floor=floor_label, tilde=tilde_rule, abs=abs_rule
                         ):
                             self._assert_target_is_applied_rule(data, ws, env, floor)
 
@@ -4733,6 +4826,43 @@ class TestInitWizard(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             init_wizard._serialize_config_payload({"blob": "x" * (cap - overhead + 1)}, near_cap)
+
+    def test_config_writes_keep_numbers_json_cannot_represent(self) -> None:
+        """init edits a config holding NaN, an infinity, or 1e999, as the hooks read it.
+
+        Refusing it would leave tracing on without the limit that
+        `init --privacy-mode metadata_only` asks for. The number is kept.
+        """
+        cfg_dir = self.root / "constants"
+        cfg_dir.mkdir()
+        path = cfg_dir / "bqaa.json"
+        for literal in ("NaN", "Infinity", "-Infinity", "1e999", "-1e999"):
+            with self.subTest(literal=literal):
+                path.write_text(
+                    '{"defaults": {"enabled": true, "gcp_project": "demo-gcp-proj", '
+                    '"dataset": "agent_analytics"}, '
+                    '"projects": {"/elsewhere": {"enabled": false, "http_timeout_s": %s}}}'
+                    % literal,
+                    encoding="utf-8",
+                )
+                rc, payload, _ = init_wizard.run_init_wizard(
+                    workspace=self.workspace,
+                    config_path=path,
+                    plugin_root=_PLUGIN_ROOT,
+                    gcp_project="demo-gcp-proj",
+                    privacy_mode="metadata_only",
+                    non_interactive=True,
+                    skip_doctor=True,
+                    skip_smoke=True,
+                    env=self.base_env,
+                )
+                self.assertEqual(rc, 0, payload)
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                kept = saved["projects"].pop("/elsewhere")
+                self.assertIs(kept["enabled"], False)
+                self.assertEqual(repr(kept["http_timeout_s"]), repr(float(literal)))
+                (rule,) = saved["projects"].values()
+                self.assertEqual(rule["privacy_mode"], "metadata_only")
 
     def test_smoke_table_created_reports_only_a_2xx_table_create(self) -> None:
         for skip_doctor in (False, True):
