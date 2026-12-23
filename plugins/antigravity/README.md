@@ -501,9 +501,7 @@ stays as it was.
 Rewriting a file that cannot be read would drop what it holds: one that is not
 a regular file, cannot be opened, is larger than 1 MiB, starts with a UTF-8 byte
 order mark, is not valid UTF-8, is empty, is not valid JSON, or is not a JSON
-object, or one whose `"defaults"` (with `--global`) or `"projects"` value is
-neither a JSON object nor `null` (a `null` one counts as missing). For such a
-file:
+object. For such a file:
 
 - `enable` exits `1`, names the reason, and changes nothing.
 - `disable` still turns tracing off. It renames the old file, which keeps its
@@ -513,6 +511,9 @@ file:
 - `enable` with `--dry-run` or `--privacy-mode metadata_only` does the same as
   `disable` while tracing is on for the workspace, as with
   `BQAA_TRACE_ENABLED=true`: refusing would leave it on without that limit.
+
+In a file that can be read, a `"defaults"` (with `--global`) or `"projects"` value
+that is not a JSON object is replaced: the hooks ignore it.
 
 Both refuse a directory, a junction, a file in a directory that cannot be
 searched, and a global config that was replaced by a symlink or anything but a

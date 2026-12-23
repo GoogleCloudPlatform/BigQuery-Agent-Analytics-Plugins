@@ -642,15 +642,11 @@ def _load_global_config(config_path: Path) -> dict[str, Any]:
 
 
 class _UnusableConfigError(ValueError):
-    """A global config that the hooks ignore, in full or in the section to edit.
+    """A global config that the hooks ignore; ``reason`` says why."""
 
-    ``reason`` says why, and ``usable`` holds what the hooks do read of the file.
-    """
-
-    def __init__(self, message: str, reason: str, usable: dict[str, Any] | None) -> None:
+    def __init__(self, message: str, reason: str) -> None:
         super().__init__(message)
         self.reason = reason
-        self.usable = usable
 
 
 def _empty_global_config() -> dict[str, Any]:
@@ -665,10 +661,10 @@ def _load_global_config_for_update(config_path: Path, section: str) -> dict[str,
     missing file, accepts what the hooks read (through a symlink too), and
     refuses the rest with ValueError: a file that is not a regular one,
     unreadable, larger than 1 MiB, not strict UTF-8 (a byte order mark included),
-    empty, not valid JSON, or not a JSON object, and one whose ``section``
-    (``defaults`` or ``projects``, the one the command changes) is not a JSON
-    object. A null ``section`` counts as missing, and other top-level values are
-    kept as they are. The error is an _UnusableConfigError when a new file can
+    empty, not valid JSON, or not a JSON object. A ``section`` (``defaults`` or
+    ``projects``, the one the command changes) that is not a JSON object is
+    replaced with an empty one, as the hooks ignore it, and other top-level values
+    are kept as they are. The error is an _UnusableConfigError when a new file can
     take the place of this one (see _edit_global_config).
     """
 
@@ -678,8 +674,8 @@ def _load_global_config_for_update(config_path: Path, section: str) -> dict[str,
             "changed; fix or move the file, then retry."
         )
 
-    def unusable(reason: str, usable: dict[str, Any] | None = None) -> _UnusableConfigError:
-        return _UnusableConfigError(message(reason), reason, usable)
+    def unusable(reason: str) -> _UnusableConfigError:
+        return _UnusableConfigError(message(reason), reason)
 
     try:
         st = os.lstat(config_path)
@@ -742,13 +738,13 @@ def _load_global_config_for_update(config_path: Path, section: str) -> dict[str,
         raise unusable(f"it is not valid JSON ({exc})") from exc
     if not isinstance(parsed, dict):
         raise unusable("it does not contain a JSON object")
-    current = parsed.get(section)
-    if current is None:
+    if not callable(getattr(_import_sibling("config"), "load_global_config", None)):
+        # As _load_global_config does without config.py.
+        parsed.setdefault("version", 1)
+        parsed.setdefault("defaults", {})
+        parsed.setdefault("projects", {})
+    if not isinstance(parsed.get(section), dict):
         parsed[section] = {}
-    elif not isinstance(current, dict):
-        raise unusable(
-            f"its {section!r} value is not a JSON object", {**parsed, section: {}}
-        )
     return parsed
 
 
@@ -781,7 +777,7 @@ def _edit_global_config(
     except _UnusableConfigError as exc:
         if not must_save():
             raise
-        unusable, data = exc, exc.usable or _empty_global_config()
+        unusable, data = exc, _empty_global_config()
     result = edit(data)
     if unusable is None:
         _save_global_config(config_path, data, replace_link=replace_link)
@@ -793,17 +789,9 @@ def _edit_global_config(
         if not os.path.lexists(config_path):
             os.rename(kept, config_path)
         raise
-    too_large = _too_large_notices(config_path)
-    carried_over = unusable.usable is not None and not too_large
     return result, [
         f"The config could not be edited in place: {unusable.reason}. It is kept as "
-        f"{kept.name}, "
-        + (
-            "and its other settings still apply."
-            if carried_over
-            else "and none of its settings apply until you copy them to the new file."
-        ),
-        *too_large,
+        f"{kept.name}, and none of its settings apply until you copy them to the new file."
     ]
 
 
@@ -1297,6 +1285,8 @@ class _FallbackResolvedConfig:
     # cannot be expanded, so none of it applied. It changes no other field;
     # `import` refuses, as the file may opt a workspace out.
     global_refused: bool = False
+    # The one of `warnings` that says so, which `status` leaves out.
+    global_warning: str | None = None
     # True when tracing is off only because the workspace-local config opts out.
     workspace_opt_out: bool = False
 
@@ -1623,6 +1613,7 @@ def _resolve_config(
         read_data, read_warning = _read_global_config_file(config_path)
         if read_warning:
             cfg.warnings.append(read_warning)
+            cfg.global_warning = read_warning
             cfg.global_refused = True
         global_data = read_data if read_data is not None else {}
     defaults = global_data.get("defaults") if isinstance(global_data.get("defaults"), dict) else {}
@@ -2493,12 +2484,13 @@ def _cmd_enable(args: argparse.Namespace) -> int:
         """Whether tracing is on and this edit asks for it to send less, or nothing.
 
         A refusal would then leave it on without the limit. The environment can
-        keep it on when the global config cannot be read.
+        keep it on when the global config cannot be read, also in other workspaces
+        when a workspace-local config turns it off in this one.
         """
         if not (args.dry_run or args.privacy_mode == "metadata_only"):
             return False
         now = _resolve_config(workspace, config_path=cfg_path)
-        return bool(now.enabled or now.workspace_opt_out)
+        return bool(now.enabled or now.workspace_opt_out or now.refused)
 
     if args.local:
         local_rel = _WORKSPACE_LOCAL_CANDIDATES[0]
@@ -4352,12 +4344,14 @@ def _config_warnings(cfg: Any, *, config_name: str | None = None) -> list[str]:
     lists the config warnings, in text or in JSON, takes them from here (see
     _redact_message_lines).
 
-    `status` shows the names as they are, so a mistyped key can be found. Other
+    `status` shows the names as they are, so a mistyped key can be found, and
+    without config.py says nothing of a global config that cannot be read. Other
     commands list the warnings only to say what went wrong. They pass the name of
     the global config file, and then only a key that is a setting and a file with
     the standard name are named, as redaction does not know every secret.
     """
-    warnings = [str(w) for w in (getattr(cfg, "warnings", []) or [])]
+    left_out = getattr(cfg, "global_warning", None) if config_name is None else None
+    warnings = [str(w) for w in (getattr(cfg, "warnings", []) or []) if w != left_out]
     if config_name is not None:
         file_name = re.compile(rf"(config file:? ){re.escape(config_name)}")
         for i, warning in enumerate(warnings):

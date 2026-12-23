@@ -2644,8 +2644,8 @@ class CliAndE2ETests(unittest.TestCase):
     def _global_config_shapes(self) -> dict[str, tuple[Any, dict[str, str]]]:
         """Global configs with which tracing is on: how to make each, and the environment.
 
-        The hooks read the first ones. They ignore the others, in full or in the
-        project rules, so the environment, or the defaults, keeps tracing on.
+        The hooks read the first ones, of one without its project rules. They
+        ignore the others, so the environment keeps tracing on.
         """
         traced = json.dumps(self._TRACED)
 
@@ -2699,11 +2699,12 @@ class CliAndE2ETests(unittest.TestCase):
         """A `disable` of a traced workspace always takes effect: nothing stops it.
 
         A config that the hooks read is edited. One that they ignore while the
-        environment or the defaults keep tracing on is kept next to a new one.
+        environment keeps tracing on is kept next to a new one.
         """
         ws = self.workspace
         edited = (
-            "nested", "nan", "out_of_range", "compact", "near_the_limit", "accents", "linked"
+            "nested", "nan", "out_of_range", "compact", "near_the_limit", "accents", "linked",
+            "rules_not_an_object",
         )
         for shape, (make, env) in self._global_config_shapes().items():
             for flags in ([], ["--json"]):
@@ -2733,7 +2734,8 @@ class CliAndE2ETests(unittest.TestCase):
     def test_disable_of_the_defaults_applies_to_every_config_the_hooks_read(self) -> None:
         """`disable --global` turns tracing off in the configs the hooks read."""
         for shape in (
-            "nested", "nan", "out_of_range", "compact", "near_the_limit", "accents", "linked"
+            "nested", "nan", "out_of_range", "compact", "near_the_limit", "accents", "linked",
+            "rules_not_an_object",
         ):
             make, env = self._global_config_shapes()[shape]
             with self.subTest(shape=shape):
@@ -2744,6 +2746,126 @@ class CliAndE2ETests(unittest.TestCase):
                 )
                 self.assertEqual((rc, err), (0, ""), (out + err)[:2000])
                 self.assertEqual(self._live_after(self.workspace, shape, **env), (0, False))
+
+    def test_a_global_limit_applies_wherever_the_command_runs(self) -> None:
+        """`enable --global` with a limit is not refused where tracing is off.
+
+        The next hook of another workspace would then go on without the limit.
+        `defaults` that are not an object are replaced. A config that cannot be
+        read is renamed, though the workspace-local config here cannot be read.
+        """
+        elsewhere = self.root / "work" / "elsewhere"
+        (elsewhere / ".agents").mkdir(parents=True)
+        (elsewhere / ".agents" / "bqaa.json").write_text("{broken", encoding="utf-8")
+        rules = {str(self.workspace): self._TRACED}
+        cases: tuple[tuple[str, str, dict[str, str]], ...] = (
+            ("list", json.dumps({"defaults": [], "projects": rules}), {}),
+            ("text", json.dumps({"defaults": "on", "projects": rules}), {}),
+            ("malformed", '{"defaults": {},}', self._TRACE_ENV),
+        )
+        for label, content, env in cases:
+            for limit in (["--dry-run"], ["--privacy-mode", "metadata_only"]):
+                for cwd in (self.root, elsewhere):
+                    name = f"{label}{len(limit)}{cwd.name}"
+                    with self.subTest(config=label, limit=limit, cwd=cwd.name):
+                        self._reset_config_dir()
+                        self.config_path.write_text(content, encoding="utf-8")
+                        rc, out, err = self._main_in_process(
+                            ["enable", "--global", "--workspace", str(cwd),
+                             "--config", str(self.config_path), *limit],
+                            extra_env=env,
+                        )
+                        self.assertEqual((rc, err), (0, ""), out + err)
+                        rows, prompt = self._live_after(self.workspace, name, **env)
+                        self.assertIs(prompt, False)
+                        self.assertEqual(rows > 0, len(limit) == 2)
+
+    def test_a_config_with_a_section_that_is_no_object_is_never_missing(self) -> None:
+        """A hook that runs just before the edited file is in place reads the old one.
+
+        Its limits, or its opt-out, apply although the environment turns tracing on.
+        """
+        ws = str(self.workspace)
+        limits = {"dry_run": True, "privacy_mode": "metadata_only"}
+        cases = {
+            "project": ({"defaults": limits, "projects": []}, ["--workspace", ws]),
+            "global": ({"defaults": [], "projects": {ws: {"enabled": False}}}, ["--global"]),
+        }
+        real_replace = os.replace
+        for label, (doc, flags) in cases.items():
+            for fallback in (False, True):
+                with self.subTest(section=label, standalone=fallback):
+                    self._reset_config_dir()
+                    self.config_path.write_text(json.dumps(doc), encoding="utf-8")
+                    seen: list[tuple[bool, tuple[int, bool]]] = []
+
+                    def replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+                        if os.fspath(dst) == str(self.config_path):
+                            name = f"{label}{fallback}{len(seen)}"
+                            live = self._live_after(self.workspace, name, **self._TRACE_ENV)
+                            seen.append((self.config_path.exists(), live))
+                        real_replace(src, dst, *args, **kwargs)
+
+                    with self._resolver(fallback), mock.patch.object(os, "replace", replace):
+                        rc, out, err = self._main_in_process(
+                            ["disable", *flags, "--config", str(self.config_path)]
+                        )
+                    self.assertEqual((rc, err), (0, ""), out + err)
+                    self.assertEqual(seen, [(True, (0, False))])
+                    after = self._live_after(self.workspace, f"{label}{fallback}", **self._TRACE_ENV)
+                    self.assertEqual(after, (0, False))
+
+    def test_an_edit_without_config_py_adds_the_missing_top_level_fields(self) -> None:
+        """They count towards the size over which the hooks ignore the saved file."""
+        cap = 1_048_576
+        rules = {str(self.workspace): self._TRACED}
+        doc: dict[str, Any] = {"defaults": {"enabled": False}, "other": "", "projects": rules}
+        doc["other"] = "x" * (cap - len(json.dumps(doc, indent=2) + "\n"))
+        self._reset_config_dir()
+        self.config_path.write_text(json.dumps({**doc, "defaults": {}}), encoding="utf-8")
+        self.assertGreater(self._live_after(self.workspace, "before")[0], 0)
+        with self._resolver(True):
+            rc, out, err = self._main_in_process(
+                ["disable", "--global", "--config", str(self.config_path)]
+            )
+        self.assertEqual((rc, err), (0, ""), (out + err)[:2000])
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertTrue(saved == {**doc, "version": 1}, sorted(saved))
+        self.assertGreater(self.config_path.stat().st_size, cap)
+        self.assertEqual(self._live_after(self.workspace, "after"), (0, False))
+        self.config_path.write_text("{}", encoding="utf-8")
+        with self._resolver(True):
+            rc, out, err = self._main_in_process(
+                ["disable", "--global", "--config", str(self.config_path)]
+            )
+        self.assertEqual((rc, err), (0, ""), out + err)
+        self.assertEqual(
+            json.loads(self.config_path.read_text(encoding="utf-8")),
+            {"version": 1, "defaults": {"enabled": False}, "projects": {}},
+        )
+
+    def test_status_without_config_py_does_not_name_an_unreadable_global_config(self) -> None:
+        """It prints no warning about the file, whose name may be private.
+
+        `import` still says why it refuses, without the name.
+        """
+        path = self.config_path.parent / "private-name.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"defaults": invalid}', encoding="utf-8")
+        where = ["--workspace", str(self.workspace), "--config", str(path)]
+        with self._resolver(True):
+            for flags in ([], ["--json"]):
+                rc, out, err = self._main_in_process(["status", *where, *flags])
+                self.assertEqual((rc, err), (0, ""), out + err)
+                self.assertNotIn("Ignoring invalid JSON", out)
+                if flags:
+                    self.assertEqual(json.loads(out)["warnings"], [])
+                else:
+                    self.assertNotIn(path.name, out)
+            rc, out, err = self._main_in_process(["import", "none", *where])
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("warning: Ignoring invalid JSON in config file: (custom path)", err)
+        self.assertNotIn(path.name, out + err)
 
     def test_disable_local_stops_the_next_hook_whatever_the_file_holds(self) -> None:
         """`disable --local` takes effect for every local config that the hooks read.
@@ -3937,7 +4059,6 @@ class CliAndE2ETests(unittest.TestCase):
             "disable_global": ["disable", "--global"],
         }
         project_scope = ("enable_project", "disable_project")
-        global_scope = ("enable_global", "disable_global")
         valid = json.dumps({"projects": {"/elsewhere": {"enabled": True}}}).encode("utf-8")
         # (label, file bytes, commands that cannot edit it)
         byte_variants: tuple[tuple[str, bytes, tuple[str, ...]], ...] = (
@@ -3949,8 +4070,6 @@ class CliAndE2ETests(unittest.TestCase):
             ("oversized", b'{"pad": "' + b"x" * 1_048_576 + b'"}', tuple(commands)),
             ("too_deep", b'{"pad": ' + b"[" * 200_000 + b"]" * 200_000 + b"}", tuple(commands)),
             ("non_object", b'[{"projects": {}}]', tuple(commands)),
-            ("projects_not_object", b'{"projects": ["/elsewhere"]}', project_scope),
-            ("defaults_not_object", b'{"defaults": "on"}', global_scope),
         )
         # The reason each variant is refused with.
         reasons = {
@@ -3962,8 +4081,6 @@ class CliAndE2ETests(unittest.TestCase):
             "oversized": "it is larger than 1048576 bytes",
             "too_deep": "it is not valid JSON (",
             "non_object": "it does not contain a JSON object",
-            "projects_not_object": "its 'projects' value is not a JSON object",
-            "defaults_not_object": "its 'defaults' value is not a JSON object",
             "dangling_symlink": "it is a symlink to nothing",
             "junction": "it is a symlink or junction",
             "directory": "it is not a regular file",
@@ -4138,8 +4255,8 @@ class CliAndE2ETests(unittest.TestCase):
                 self.config_path.unlink()
 
         # A missing file (and missing parent directories) still starts a new config,
-        # a malformed section neither command changes is kept as it was, and a null
-        # section counts as missing.
+        # a malformed section neither command changes is kept as it was, and one that
+        # the command changes is replaced in place, as the hooks ignore it.
         fresh = self.root / "fresh" / "config" / "bqaa.json"
         rc, out, err = self._main_in_process(
             [*commands["enable_project"], "--config", str(fresh), "--json"]
@@ -4166,15 +4283,25 @@ class CliAndE2ETests(unittest.TestCase):
                 else:
                     self.assertEqual(saved["defaults"]["enabled"], name.startswith("enable"))
         for name in commands:
-            section = "projects" if name in project_scope else "defaults"
-            with self.subTest(null_section=name):
-                self.config_path.write_text(json.dumps({section: None}), encoding="utf-8")
-                rc, out, err = self._main_in_process(
-                    [*commands[name], "--config", str(self.config_path), "--json"]
-                )
-                self.assertEqual(rc, 0, out + err)
-                saved = json.loads(self.config_path.read_text(encoding="utf-8"))
-                self.assertIsInstance(saved[section], dict)
+            section, other = "projects", "defaults"
+            if name not in project_scope:
+                section, other = other, section
+            for value in (None, ["/elsewhere"], "on", 7):
+                with self.subTest(replaced_section=name, value=value):
+                    kept_rules = {"/elsewhere": {"enabled": False}}
+                    self.config_path.write_text(
+                        json.dumps({section: value, other: kept_rules}), encoding="utf-8"
+                    )
+                    rc, out, err = self._main_in_process(
+                        [*commands[name], "--config", str(self.config_path), "--json"]
+                    )
+                    self.assertEqual((rc, err), (0, ""), out)
+                    self.assertEqual(json.loads(out)["notices"], [])
+                    saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+                    entry = saved[section][ws] if name in project_scope else saved[section]
+                    self.assertIs(entry["enabled"], name.startswith("enable"))
+                    self.assertEqual(saved[other], kept_rules)
+                    self.assertEqual(os.listdir(self.config_path.parent), ["bqaa.json"])
 
     def test_config_edits_keep_numbers_json_cannot_represent(self) -> None:
         """A config holding NaN, an infinity, or 1e999 can be edited, as the hooks read it.
@@ -4389,11 +4516,15 @@ class CliAndE2ETests(unittest.TestCase):
         for extra in (0, 1):
             for fallback in (False, True):
                 with self.subTest(boundary=extra, standalone=fallback):
-                    doc = {"defaults": self._TRACED, "other": "", "projects": {}}
+                    doc = {"version": 1, "defaults": self._TRACED, "other": "", "projects": {}}
                     doc["projects"] = {ws: {"enabled": False}}
-                    room = cap + extra - len(json.dumps(doc, indent=2) + "\n")
+                    text = json.dumps(doc, indent=2) + "\n"
+                    if not fallback:
+                        # config.py writes in text mode: "\r\n" on Windows.
+                        text = text.replace("\n", os.linesep)
+                    doc["other"] = "x" * (cap + extra - len(text))
                     self.config_path.write_text(
-                        json.dumps({**doc, "other": "x" * room, "projects": {}}), encoding="utf-8"
+                        json.dumps({**doc, "projects": {}}), encoding="utf-8"
                     )
                     with self._resolver(fallback):
                         rc, out, err = self._main_in_process(
@@ -4402,6 +4533,8 @@ class CliAndE2ETests(unittest.TestCase):
                     self.assertEqual(rc, 0, (out + err)[:2000])
                     self.assertEqual(self.config_path.stat().st_size, cap + extra)
                     self.assertEqual(len(json.loads(out)["notices"]), extra)
+                    saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+                    self.assertTrue(saved == doc, "the saved settings differ")
 
     def test_a_local_config_that_an_edit_takes_over_the_size_cap_is_saved(self) -> None:
         """`enable --local` and `disable --local` save a file over 1 MiB, indented.
