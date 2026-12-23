@@ -1077,29 +1077,6 @@ def load_global_config(
   return data if data is not None else {}
 
 
-def _encode_config_file(data: Mapping[str, Any], path: Path) -> bytes:
-  """Serializes a config file, refusing output that readers would not load.
-
-  A file over _MAX_CONFIG_FILE_BYTES is not read, so saving one would drop
-  every setting in it, opt-outs included. One that only its indentation takes
-  over the limit is written without it. Text stays UTF-8; a lone surrogate,
-  which UTF-8 cannot encode (an undecodable path byte as the OS hands it over),
-  is written as its JSON escape and reads back unchanged.
-  """
-  payload = b""
-  for layout in ({"indent": 2}, {"separators": (",", ":")}):
-    text = json.dumps(dict(data), sort_keys=False, ensure_ascii=False, **layout)
-    payload = (text + "\n").encode("utf-8", "backslashreplace")
-    if len(payload) <= _MAX_CONFIG_FILE_BYTES:
-      return payload
-  raise ValueError(
-      f"Refusing to write config file {path}: it would be {len(payload)}"
-      f" bytes, over the {_MAX_CONFIG_FILE_BYTES}-byte limit above which"
-      " config files are not read. Nothing was changed; remove entries it"
-      " no longer needs, then retry."
-  )
-
-
 def _refuse_replacing_non_regular(path: Path, *, link_ok: bool = False) -> None:
   """Raises OSError unless `path` is missing or a regular file.
 
@@ -1133,13 +1110,13 @@ def save_global_config(
 ) -> Path:
   """Atomically saves the user-global config file with 0600 permissions.
 
-  Raises, before anything is created, RuntimeError when the path keeps a `~`
-  whose home directory cannot be found and ValueError when the file would be
-  larger than readers accept. Raises OSError, leaving the file as it was, when
-  the path is a symlink (unless `replace_link`), a junction, or another
-  non-regular file by the time the new file would be renamed over it. Some file
-  systems do not support fsync or fchmod: without `require_sync`, an error from
-  either is ignored, as the file was created with 0600 permissions.
+  Raises RuntimeError when the path keeps a `~` whose home directory cannot be
+  found, and OSError, leaving the file as it was, when the path is a symlink
+  (unless `replace_link`), a junction, or another non-regular file by the time
+  the new file would be renamed over it. Some file systems do not support fsync
+  or fchmod: without `require_sync`, an error from either is ignored, as the file
+  was created with 0600 permissions. A file over _MAX_CONFIG_FILE_BYTES is saved,
+  though readers ignore it.
   """
   env_map = _get_env_map(env)
   path = (
@@ -1151,8 +1128,8 @@ def save_global_config(
     raise RuntimeError(
         f"Cannot resolve home directory for global config path: {path}"
     )
-  payload = _encode_config_file(data, path)
   path.parent.mkdir(parents=True, exist_ok=True)
+  payload = json.dumps(dict(data), indent=2, sort_keys=False) + "\n"
 
   tmp_name = f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
   tmp_path = path.parent / tmp_name
@@ -1166,7 +1143,7 @@ def save_global_config(
   )
   fd: int | None = os.open(tmp_path, flags, 0o600)
   try:
-    handle = os.fdopen(fd, "wb")
+    handle = os.fdopen(fd, "w", encoding="utf-8")
     fd = None
     with handle:
       handle.write(payload)

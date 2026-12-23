@@ -768,32 +768,24 @@ def _edit_global_config(
 ) -> tuple[Any, list[str]]:
     """Applies `edit` to the global config and saves it.
 
-    Returns what `edit` returned, and notices. A config that cannot be read, or
-    that the edit makes too large to be read again, is refused unless `must_save`
-    says that a refusal would leave tracing on against the user's wish. It is
-    then renamed, not overwritten, and a new config holds the edit.
+    Returns what `edit` returned, and notices. A config that cannot be read is
+    refused unless `must_save` says that a refusal would leave tracing on against
+    the user's wish. It is then renamed, not overwritten, and a new config holds
+    the edit. An edit is never refused for its size: tracing could then stay on
+    where a config too large to be read turns it off.
     """
     replace_link = os.path.islink(config_path)
-    reason = ""
+    unusable: _UnusableConfigError | None = None
     try:
         data = _load_global_config_for_update(config_path, section)
     except _UnusableConfigError as exc:
         if not must_save():
             raise
-        reason, data = exc.reason, exc.usable or _empty_global_config()
-        carried_over = exc.usable is not None
+        unusable, data = exc, exc.usable or _empty_global_config()
     result = edit(data)
-    try:
-        _encode_config_file(config_path, data)
-    except ValueError:
-        if not must_save():
-            raise
-        reason = f"it would be larger than {_MAX_CONFIG_FILE_BYTES} bytes with this change"
-        data, carried_over = _empty_global_config(), False
-        result = edit(data)
-    if not reason:
+    if unusable is None:
         _save_global_config(config_path, data, replace_link=replace_link)
-        return result, []
+        return result, _too_large_notices(config_path)
     kept = _set_aside(config_path)
     try:
         _save_global_config(config_path, data)
@@ -801,47 +793,52 @@ def _edit_global_config(
         if not os.path.lexists(config_path):
             os.rename(kept, config_path)
         raise
+    too_large = _too_large_notices(config_path)
+    carried_over = unusable.usable is not None and not too_large
     return result, [
-        f"The config could not be edited in place: {reason}. It is kept as {kept.name}, "
+        f"The config could not be edited in place: {unusable.reason}. It is kept as "
+        f"{kept.name}, "
         + (
             "and its other settings still apply."
             if carried_over
             else "and none of its settings apply until you copy them to the new file."
-        )
+        ),
+        *too_large,
     ]
 
 
-def _encode_config_file(
-    path: Path,
-    data: Mapping[str, Any],
-    *,
-    errors: str = "backslashreplace",
-    over_cap: bool = False,
-) -> bytes:
-    """Serializes a config file for `_write_json_atomic`, refusing one over the cap.
+def _too_large_notices(path: Path, *, local: bool = False) -> list[str]:
+    """A notice when the config file just saved is too large to be read.
 
-    A config file over _MAX_CONFIG_FILE_BYTES is not read (the global one is
-    ignored and a workspace-local one fails closed), so saving one would drop
-    every setting in it, opt-outs included. One that only its indentation takes
-    over the limit is written without it. Text stays UTF-8; a lone surrogate,
-    which UTF-8 cannot encode (an undecodable path byte as the OS hands it over),
-    is written as its JSON escape and reads back unchanged, or refused with
-    ``errors="strict"``. ``over_cap`` lets a file over the limit through.
+    The global one is then ignored, and a workspace-local one fails closed.
     """
-    payload = b""
-    for layout in ({"indent": 2}, {"separators": (",", ":")}):
-        text = json.dumps(data, sort_keys=True, ensure_ascii=False, **layout)
-        payload = (text + "\n").encode("utf-8", errors)
-        if len(payload) <= _MAX_CONFIG_FILE_BYTES:
-            return payload
-    if over_cap:
-        return payload
-    raise ValueError(
-        f"Refusing to write config file {path}: it would be {len(payload)} bytes, "
-        f"over the {_MAX_CONFIG_FILE_BYTES}-byte limit above which config files "
-        "are not read. Nothing was changed; remove entries it no longer needs, "
-        "then retry."
-    )
+    try:
+        size = os.stat(path).st_size
+    except OSError:
+        return []
+    if size <= _MAX_CONFIG_FILE_BYTES:
+        return []
+    over = f"The file is now over the {_MAX_CONFIG_FILE_BYTES}-byte limit"
+    if local:
+        return [
+            f"{over}, so it is not read, and tracing stays off for this workspace until "
+            "it is smaller"
+        ]
+    return [
+        f"{over}, so all of it is ignored, opt-outs included, until it is smaller. "
+        "Tracing is then on only where BQAA_TRACE_ENABLED=true turns it on"
+    ]
+
+
+def _encode_config_file(data: Mapping[str, Any], *, errors: str = "backslashreplace") -> bytes:
+    """Serializes a config file for `_write_json_atomic`.
+
+    Text stays UTF-8. A lone surrogate, which UTF-8 cannot encode (an undecodable
+    path byte as the OS hands it over), is written as its JSON escape and reads
+    back unchanged, or refused with ``errors="strict"``.
+    """
+    text = json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False)
+    return (text + "\n").encode("utf-8", errors)
 
 
 def _refuse_replacing_non_regular(path: Path, *, link_ok: bool = False) -> None:
@@ -875,20 +872,19 @@ def _write_json_atomic(
     dir_fd: int | None = None,
     replace_link: bool = False,
     errors: str = "backslashreplace",
-    over_cap: bool = False,
 ) -> None:
     """Writes JSON to `path` through a temp file in the same directory and a rename.
 
-    The text and size are checked first (see `_encode_config_file` for `errors`
-    and `over_cap`), so a refused write creates nothing. With `dir_fd` (an open
-    descriptor for the directory that holds `path`), the temp file, the rename,
-    and cleanup all resolve relative to that descriptor, so swapping a parent
-    directory for a symlink cannot move the write elsewhere, and the rename
-    replaces a link planted at the file name without following it. Without
-    `dir_fd`, the rename is refused when `path` is a symlink (unless
-    `replace_link`), a junction, or another non-regular file.
+    The text is encoded first (see `_encode_config_file` for `errors`), so a
+    refused write creates nothing. With `dir_fd` (an open descriptor for the
+    directory that holds `path`), the temp file, the rename, and cleanup all
+    resolve relative to that descriptor, so swapping a parent directory for a
+    symlink cannot move the write elsewhere, and the rename replaces a link planted
+    at the file name without following it. Without `dir_fd`, the rename is refused
+    when `path` is a symlink (unless `replace_link`), a junction, or another
+    non-regular file.
     """
-    payload = _encode_config_file(path, data, errors=errors, over_cap=over_cap)
+    payload = _encode_config_file(data, errors=errors)
     tmp_name = f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     at: dict[str, int] = {}
     rename_at: dict[str, int] = {}
@@ -1198,13 +1194,11 @@ def _read_workspace_local_config(workspace: Path, rel_path: Path) -> dict[str, A
     return loaded
 
 
-def _write_workspace_local_config(
-    workspace: Path, rel_path: Path, data: Mapping[str, Any], *, must_save: bool = False
-) -> None:
+def _write_workspace_local_config(workspace: Path, rel_path: Path, data: Mapping[str, Any]) -> None:
     """Atomically writes `workspace / rel_path` (mode 0o644) without leaving the workspace.
 
-    Text that UTF-8 cannot encode is refused, and so is a file over the size limit
-    unless `must_save`: a config that large fails closed, so tracing is then off.
+    Text that UTF-8 cannot encode is refused. A file over _MAX_CONFIG_FILE_BYTES is
+    saved: it fails closed when read, so tracing is then off.
     """
     if _has_unexpanded_tilde(workspace):
         raise ValueError(
@@ -1213,30 +1207,18 @@ def _write_workspace_local_config(
     _refuse_workspace_symlinks(workspace, rel_path)
     target = workspace / rel_path
     if not _CAN_CONFINE_TO_DIR_FD:
-        _write_json_atomic(target, data, mode=0o644, errors="strict", over_cap=must_save)
+        _write_json_atomic(target, data, mode=0o644, errors="strict")
         return
     # Checked before the directory is created, so a refused write leaves nothing.
-    _encode_config_file(target, data, errors="strict", over_cap=must_save)
+    _encode_config_file(data, errors="strict")
     workspace.mkdir(parents=True, exist_ok=True)
     dir_fd = _open_workspace_config_dir(workspace, rel_path, create=True)
     try:
         # The rename inside this directory replaces a link planted at the file
         # name; it never writes through one.
-        _write_json_atomic(
-            target, data, mode=0o644, dir_fd=dir_fd, errors="strict", over_cap=must_save
-        )
+        _write_json_atomic(target, data, mode=0o644, dir_fd=dir_fd, errors="strict")
     finally:
         os.close(dir_fd)
-
-
-def _unread_file_notices(target: Path) -> list[str]:
-    """A notice when the workspace-local file just saved is too large to be read."""
-    if os.stat(target).st_size <= _MAX_CONFIG_FILE_BYTES:
-        return []
-    return [
-        f"The file is over the {_MAX_CONFIG_FILE_BYTES}-byte limit, so it is not read, and "
-        "tracing stays off for this workspace until it is smaller"
-    ]
 
 
 def _save_global_config(
@@ -1246,7 +1228,7 @@ def _save_global_config(
 
     The built-in writer stands in only when config.py, or its save_global_config,
     is missing or has a signature that cannot be read or takes fewer than two
-    parameters. An error from the save itself (a refused size, a full disk)
+    parameters. An error from the save itself (such as a full disk)
     propagates, so the command fails instead of a second writer trying again. An
     error from fsync or fchmod is ignored, as the built-in writer does: a file
     system without them must not stop an opt-out. A symlink at the path is replaced
@@ -2538,13 +2520,8 @@ def _cmd_enable(args: argparse.Namespace) -> int:
             merged_tags = dict(existing.get("tags") or {}) if isinstance(existing.get("tags"), dict) else {}
             merged_tags.update(tags)
             existing["tags"] = merged_tags
-        try:
-            _write_workspace_local_config(workspace, local_rel, existing)
-        except ValueError:
-            if not limits_live_tracing():
-                raise
-            _write_workspace_local_config(workspace, local_rel, existing, must_save=True)
-        notices.extend(_unread_file_notices(target))
+        _write_workspace_local_config(workspace, local_rel, existing)
+        notices.extend(_too_large_notices(target, local=True))
         scope = "local"
         written_path = str(target)
         entry = existing
@@ -2690,8 +2667,8 @@ def _cmd_disable(args: argparse.Namespace) -> int:
         try:
             existing = _read_workspace_local_config(workspace, local_rel)
             existing["enabled"] = False
-            _write_workspace_local_config(workspace, local_rel, existing, must_save=True)
-            notices.extend(_unread_file_notices(target))
+            _write_workspace_local_config(workspace, local_rel, existing)
+            notices.extend(_too_large_notices(target, local=True))
         except (OSError, ValueError) as exc:
             raise ValueError(_with_exact_commands(f"{exc}\n{hint}")) from exc
         scope = "local"

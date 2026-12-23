@@ -2663,6 +2663,7 @@ class CliAndE2ETests(unittest.TestCase):
             path.chmod(0)
 
         nested = "[" * 65 + "]" * 65
+        # Over the limit once saved, so the hooks then ignore the file, as on main.
         tags = json.dumps({f"k{i:06d}": "v" for i in range(54_000)}, separators=(",", ":"))
         pad = "x" * (1_048_576 - 150)
         shapes: dict[str, tuple[Any, dict[str, str]]] = {
@@ -2671,6 +2672,7 @@ class CliAndE2ETests(unittest.TestCase):
             "out_of_range": (text(f'{{"defaults": {traced}, "other": 1e999}}'), {}),
             "compact": (text(f'{{"defaults":{traced},"other":{tags}}}'), {}),
             "near_the_limit": (text(f'{{"defaults":{traced},"other":"{pad}"}}'), {}),
+            "accents": (text(f'{{"defaults":{traced},"other":"{chr(0xe9) * 400_000}"}}'), {}),
             "linked": (link, {}),
             "rules_not_an_object": (text(f'{{"defaults": {traced}, "projects": ["/x"]}}'), {}),
             "malformed": (text(f'{{"defaults": {traced},}}'), self._TRACE_ENV),
@@ -2700,7 +2702,9 @@ class CliAndE2ETests(unittest.TestCase):
         environment or the defaults keep tracing on is kept next to a new one.
         """
         ws = self.workspace
-        edited = ("nested", "nan", "out_of_range", "compact", "linked")
+        edited = (
+            "nested", "nan", "out_of_range", "compact", "near_the_limit", "accents", "linked"
+        )
         for shape, (make, env) in self._global_config_shapes().items():
             for flags in ([], ["--json"]):
                 label = f"{shape}{len(flags)}"
@@ -2728,7 +2732,9 @@ class CliAndE2ETests(unittest.TestCase):
 
     def test_disable_of_the_defaults_applies_to_every_config_the_hooks_read(self) -> None:
         """`disable --global` turns tracing off in the configs the hooks read."""
-        for shape in ("nested", "nan", "out_of_range", "compact", "near_the_limit", "linked"):
+        for shape in (
+            "nested", "nan", "out_of_range", "compact", "near_the_limit", "accents", "linked"
+        ):
             make, env = self._global_config_shapes()[shape]
             with self.subTest(shape=shape):
                 self._reset_config_dir()
@@ -2792,7 +2798,9 @@ class CliAndE2ETests(unittest.TestCase):
                     self.assertEqual((rc, err), (0, ""), (out + err)[:2000])
                     rows, prompt = self._live_after(ws, f"{shape}{len(limit)}", **env)
                     self.assertIs(prompt, False)
-                    self.assertEqual(rows > 0, len(limit) == 2)
+                    # A config that is too large once saved turns tracing off.
+                    saved = self.config_path.stat().st_size <= 1_048_576
+                    self.assertEqual(rows > 0, len(limit) == 2 and saved)
             if not env:
                 continue
             with self.subTest(shape=shape, limit=None):
@@ -4319,13 +4327,13 @@ class CliAndE2ETests(unittest.TestCase):
                     message = _refusal(path)
                 self.assertIn(": it is larger than 1048576 bytes.", message)
 
-    def test_enable_and_disable_refuse_a_global_config_save_over_the_size_cap(self) -> None:
-        """No save leaves a global config over 1 MiB, with config.py or without it.
+    def test_a_global_config_that_an_edit_takes_over_the_size_cap_is_saved(self) -> None:
+        """An edit is saved indented, also over 1 MiB, and turns tracing off then.
 
-        Config files over 1 MiB are not read, so saving one would drop every setting in
-        it, opt-outs included. A file that only indentation takes past the limit is
-        saved without it. For one that is too large all the same, `enable` refuses,
-        and `disable` records the opt-out in a new file and keeps the old one.
+        The hooks ignore a config that large. Saving it in fewer bytes, or refusing the
+        edit, would leave the file readable and tracing on, so neither is done. A note
+        says that the file is ignored. With config.py, text that is not ASCII is saved
+        as escapes, which take more bytes.
         """
         cap = 1_048_576
         ws = str(self.workspace)
@@ -4334,219 +4342,132 @@ class CliAndE2ETests(unittest.TestCase):
                 "enable", "--workspace", ws, "--gcp-project", "demo-gcp", "--dataset", "ds"
             ],
             "enable_global": ["enable", "--global", "--gcp-project", "demo-gcp"],
+            "enable_metadata_only": [
+                "enable", "--workspace", ws, "--privacy-mode", "metadata_only"
+            ],
+            "enable_dry_run": ["enable", "--workspace", ws, "--dry-run"],
             "disable_project": ["disable", "--workspace", ws],
             "disable_global": ["disable", "--global"],
         }
-
-        def _doc(pad: int = 0, tags: int = 0) -> dict[str, Any]:
-            return {
-                "version": 1,
-                "defaults": {"gcp_project": "demo-gcp", "dataset": "ds"},
-                "projects": {
-                    str(self.root / "work" / "opted-out"): {
-                        "enabled": False,
-                        "privacy_mode": "metadata_only",
-                        "dry_run": True,
-                    },
-                    "/opt/out/bulk": {
-                        "enabled": False,
-                        "note": "x" * pad,
-                        "tags": {f"t{i:06d}": "v" for i in range(tags)},
-                    },
-                },
-            }
-
-        def _indented(doc: dict[str, Any]) -> bytes:
-            return (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-
-        def _compact(doc: dict[str, Any]) -> bytes:
-            return (json.dumps(doc, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
-
-        near_cap = _compact(_doc(pad=cap - 8 - len(_compact(_doc()))))
-        compact = _compact(_doc(tags=50_000))
-        self.assertEqual(len(near_cap), cap - 8)
-        # Well under the cap as written, over it once saved with indentation.
-        self.assertLess(len(compact), 750_000)
-        self.assertGreater(len(_indented(json.loads(compact))), cap)
-        self.config_path.parent.mkdir(parents=True, exist_ok=True)
-
-        def _run(name: str, as_json: bool, fallback: bool) -> tuple[int, str, str]:
-            argv = [*commands[name], "--config", str(self.config_path)]
-            with self._resolver(fallback):
-                return self._main_in_process([*argv, "--json"] if as_json else argv)
-
-        for name in commands:
-            for fallback in (False, True):
-                for as_json in (True, False):
-                    with self.subTest(
-                        layout="near_cap", standalone=fallback, command=name, json=as_json
-                    ):
-                        self.config_path.write_bytes(near_cap)
-                        rc, out, err = _run(name, as_json, fallback)
-                        if name.startswith("disable"):
-                            self.assertEqual(rc, 0, (out + err)[:2000])
-                            kept = self._kept_aside(self.config_path)
-                            self.assertEqual(kept.read_bytes(), near_cap)
-                            self.assertIn("would be larger than 1048576 bytes", out)
-                            self.assertIn(f"It is kept as {kept.name}, and none of its", out)
-                            kept.unlink()
-                            saved = json.loads(self.config_path.read_text(encoding="utf-8"))
-                            want: dict[str, Any] = {"version": 1, "defaults": {}, "projects": {}}
-                            entry = want["defaults"] if name == "disable_global" else (
-                                want["projects"].setdefault(ws, {})
-                            )
-                            entry["enabled"] = False
-                            self.assertEqual(saved, want)
-                            continue
-                        # The output can hold the whole oversized config; keep it short.
-                        self.assertEqual(rc, 1, (out + err)[:2000])
-                        if as_json:
-                            self.assertIs(json.loads(out)["ok"], False)
-                            message = json.loads(out)["error"]
-                        else:
-                            self.assertEqual(out, "")
-                            message = err
-                        self.assertIn(
-                            f"Refusing to write config file {self.config_path}: it would be ",
-                            message,
-                        )
-                        self.assertIn("bytes, over the 1048576-byte limit", message)
-                        self.assertIn("Nothing was changed", message)
-                        self.assertEqual(self.config_path.read_bytes(), near_cap)
+        rule = {"projects": {ws: self._TRACED}}
+        docs: dict[str, dict[str, Any]] = {}
+        for scope, base in (("defaults", {"defaults": self._TRACED}), ("rule", rule)):
+            compact = {**base, "other": {f"k{i:06d}": "v" for i in range(54_000)}}
+            docs[f"{scope} compact"] = compact
+            room = cap - 8 - len(json.dumps({**base, "other": ""}, separators=(",", ":")))
+            docs[f"{scope} near_cap"] = {**base, "other": "x" * room}
+            docs[f"{scope} accents"] = {**base, "other": "\u00e9" * 400_000}
+        for label, doc in docs.items():
+            content = json.dumps(doc, separators=(",", ":"), ensure_ascii=False)
+            self.assertLess(len(content.encode("utf-8")), cap)
+            for name, argv in commands.items():
+                # Both output modes for one layout, one for the slower ones.
+                for as_json in (True, False) if "near_cap" in label else (True,):
+                    with self.subTest(config=label, command=name, json=as_json):
+                        self._reset_config_dir()
+                        self.config_path.write_text(content, encoding="utf-8")
+                        full = [*argv, "--config", str(self.config_path)]
+                        rc, out, err = self._main_in_process([*full, "--json"] if as_json else full)
+                        # The output can hold the whole config; keep it short.
+                        self.assertEqual((rc, err), (0, ""), (out + err)[:2000])
                         self.assertEqual(os.listdir(self.config_path.parent), ["bqaa.json"])
-                with self.subTest(layout="compact", standalone=fallback, command=name):
-                    self.config_path.write_bytes(compact)
-                    rc, out, err = _run(name, True, fallback)
-                    self.assertEqual(rc, 0, (out + err)[:2000])
-                    self.assertLess(self.config_path.stat().st_size, 751_000)
-                    saved = json.loads(self.config_path.read_text(encoding="utf-8"))
-                    want = json.loads(compact)
-                    section, key = ("projects", ws) if "project" in name else ("defaults", None)
-                    edited = saved[section] if key is None else saved[section].pop(key)
-                    self.assertIs(edited["enabled"], name.startswith("enable"))
-                    if key is None:
-                        edited.pop("enabled")
-                    self.assertEqual(saved, want)
-                    self.assertEqual(os.listdir(self.config_path.parent), ["bqaa.json"])
-        # A save that ends exactly at the cap is written, indented if that fits;
-        # one byte more is refused.
-        self.config_path.write_bytes(_indented(_doc()))
-        rc, out, err = _run("enable_project", True, False)
-        self.assertEqual(rc, 0, out + err)
-        saved_doc = json.loads(self.config_path.read_text(encoding="utf-8"))
-        indented_room = cap - len(_indented(saved_doc))
-        compact_room = cap - len(_compact(saved_doc))
-        for pad, size in (
-            (indented_room, cap),
-            (indented_room + 1, cap - (compact_room - indented_room) + 1),
-            (compact_room, cap),
-            (compact_room + 1, None),
-        ):
-            for fallback in (False, True):
-                with self.subTest(pad=pad, size=size, standalone=fallback):
-                    content = _compact(_doc(pad=pad))
-                    self.config_path.write_bytes(content)
-                    rc, out, err = _run("enable_project", True, fallback)
-                    saved_bytes = self.config_path.read_bytes()
-                    if size is None:
-                        self.assertEqual(rc, 1, (out + err)[:2000])
-                        self.assertIn(
-                            f"it would be {cap + 1} bytes, over the 1048576-byte limit",
-                            json.loads(out)["error"],
+                        raw = self.config_path.read_text(encoding="utf-8")
+                        self.assertGreater(self.config_path.stat().st_size, cap)
+                        saved = json.loads(raw)
+                        self.assertEqual(raw, json.dumps(saved, indent=2) + "\n")
+                        edited = saved["defaults"] if name.endswith("global") else (
+                            saved["projects"][ws]
                         )
-                        self.assertEqual(saved_bytes, content)
-                    else:
-                        self.assertEqual(rc, 0, (out + err)[:2000])
-                        self.assertEqual(len(saved_bytes), size)
-                        want = _doc(pad=pad)
-                        want["projects"][ws] = saved_doc["projects"][ws]
-                        self.assertEqual(json.loads(saved_bytes), want)
-                    self.assertEqual(os.listdir(self.config_path.parent), ["bqaa.json"])
+                        self.assertIs(edited["enabled"], name.startswith("enable"))
+                        self.assertEqual(saved["other"], doc["other"])
+                        notice = "over the 1048576-byte limit, so all of it is ignored"
+                        self.assertIn(notice, out)
+                        label_id = f"{label}-{name}-{as_json}".replace(" ", "-")
+                        self.assertEqual(self._live_after(self.workspace, label_id), (0, False))
+        # Exactly at the limit, the file is still read, and there is no note.
+        self._reset_config_dir()
+        for extra in (0, 1):
+            for fallback in (False, True):
+                with self.subTest(boundary=extra, standalone=fallback):
+                    doc = {"defaults": self._TRACED, "other": "", "projects": {}}
+                    doc["projects"] = {ws: {"enabled": False}}
+                    room = cap + extra - len(json.dumps(doc, indent=2) + "\n")
+                    self.config_path.write_text(
+                        json.dumps({**doc, "other": "x" * room, "projects": {}}), encoding="utf-8"
+                    )
+                    with self._resolver(fallback):
+                        rc, out, err = self._main_in_process(
+                            [*commands["disable_project"], "--config", str(self.config_path), "--json"]
+                        )
+                    self.assertEqual(rc, 0, (out + err)[:2000])
+                    self.assertEqual(self.config_path.stat().st_size, cap + extra)
+                    self.assertEqual(len(json.loads(out)["notices"]), extra)
 
-    def test_local_enable_and_disable_refuse_a_save_over_the_size_cap(self) -> None:
-        """`enable --local` refuses to save a local config over 1 MiB; `disable` may.
+    def test_a_local_config_that_an_edit_takes_over_the_size_cap_is_saved(self) -> None:
+        """`enable --local` and `disable --local` save a file over 1 MiB, indented.
 
-        One that only indentation takes past the limit is saved without it, with and
-        without directory-relative writes and config.py. A larger one fails closed
-        when read: `enable` leaves the file as it was, and `disable` saves it, says
-        so, and tracing is off. A refused `disable --local`, as when it cannot read
-        the file, says how to stop tracing meanwhile.
+        The hooks treat a workspace-local config that large as an opt-out. Saving it in
+        fewer bytes, or refusing the edit, would leave tracing on, so neither is done,
+        with and without directory-relative writes and config.py. A note says so.
+        A refused `disable --local`, as when it cannot read the file, says how to stop
+        tracing meanwhile.
         """
         import bqaa_agy  # noqa: PLC0415
 
         cap = 1_048_576
-
-        def _doc(pad: int = 0, tags: int = 0) -> dict[str, Any]:
-            tag_map = {f"k{i:06d}": "v" for i in range(tags)}
-            tag_map["pad"] = "x" * pad
-            return {"agy_project": "local-app", "tags": tag_map}
-
-        def _indented(doc: dict[str, Any]) -> bytes:
-            return (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
-
-        def _compact(doc: dict[str, Any]) -> bytes:
-            return (json.dumps(doc, separators=(",", ":")) + "\n").encode("utf-8")
-
-        near_cap = _compact(_doc(pad=cap - 8 - len(_compact(_doc()))))
-        compact = _compact(_doc(tags=54_000))
-        self.assertEqual(len(near_cap), cap - 8)
-        self.assertLess(len(compact), 800_000)
-        self.assertGreater(len(_indented(json.loads(compact))), cap)
+        self._seed_project_rules({}, defaults=self._TRACED)
+        plain = {"agy_project": "local-app"}
+        room = cap - 8 - len(json.dumps({**plain, "other": ""}, separators=(",", ":")))
+        docs: dict[str, dict[str, Any]] = {
+            "near_cap": {**plain, "other": "x" * room},
+            "compact": {**plain, "other": {f"k{i:06d}": "v" for i in range(54_000)}},
+        }
+        docs["compact off"] = {"enabled": False, **docs["compact"]}
         commands: dict[str, list[str]] = {
-            "enable": ["enable", "--local", "--dry-run"],
+            "enable": ["enable", "--local"],
+            "enable_dry_run": ["enable", "--local", "--dry-run"],
+            "enable_metadata_only": ["enable", "--local", "--privacy-mode", "metadata_only"],
             "disable": ["disable", "--local"],
         }
-        unused_config = self.root / "unused" / "bqaa.json"
+        edits: dict[str, dict[str, Any]] = {
+            "enable": {}, "enable_dry_run": {"dry_run": True},
+            "enable_metadata_only": {"privacy_mode": "metadata_only"}, "disable": {"enabled": False},
+        }
         branches = (True, False) if bqaa_agy._CAN_CONFINE_TO_DIR_FD else (False,)
-        for layout, content in (("near_cap", near_cap), ("compact", compact)):
+        for layout, doc in docs.items():
+            content = json.dumps(doc, separators=(",", ":"))
+            self.assertLess(len(content), cap)
             for confine in branches:
                 for fallback in (False, True):
                     for name, argv in commands.items():
-                        with self.subTest(
-                            layout=layout, dir_fd=confine, standalone=fallback, command=name
-                        ):
-                            label = f"{layout}-{int(confine)}-{int(fallback)}-{name}"
-                            ws = self.root / "local" / label
-                            (ws / ".agents").mkdir(parents=True)
+                        case = f"{layout}-{int(confine)}-{int(fallback)}-{name}".replace(" ", "-")
+                        with self.subTest(case=case):
+                            ws = self.root / "local" / case
                             target = ws / ".agents" / "bqaa.json"
-                            target.write_bytes(content)
+                            target.parent.mkdir(parents=True)
+                            target.write_text(content, encoding="utf-8")
                             with self._resolver(fallback), mock.patch.object(
                                 bqaa_agy, "_CAN_CONFINE_TO_DIR_FD", confine
                             ):
                                 rc, out, err = self._main_in_process([
-                                    *argv,
-                                    "--workspace",
-                                    str(ws),
-                                    "--config",
-                                    str(unused_config),
-                                    # The JSON output redacts every tag, which is slow here.
+                                    *argv, "--workspace", str(ws),
+                                    "--config", str(self.config_path),
+                                    # The JSON output redacts every key, which is slow here.
                                     *(["--json"] if layout == "near_cap" else []),
                                 ])
+                            self.assertEqual((rc, err), (0, ""), (out + err)[:2000])
                             self.assertEqual(os.listdir(target.parent), ["bqaa.json"])
-                            if layout == "near_cap" and name == "enable":
-                                self.assertEqual(rc, 1, (out + err)[:2000])
-                                message = json.loads(out)["error"]
-                                self.assertIn(
-                                    f"Refusing to write config file {target}: it would be ", message
-                                )
-                                self.assertIn("bytes, over the 1048576-byte limit", message)
-                                self.assertIn("Nothing was changed", message)
-                                self.assertEqual(target.read_bytes(), content)
-                                continue
-                            self.assertEqual(rc, 0, (out + err)[:2000])
-                            edit = {"dry_run": True} if name == "enable" else {"enabled": False}
-                            self.assertEqual(
-                                json.loads(target.read_text(encoding="utf-8")),
-                                {**json.loads(content), **edit},
-                            )
-                            if layout == "near_cap":
-                                self.assertGreater(target.stat().st_size, cap)
-                                (notice,) = json.loads(out)["notices"]
-                                self.assertIn("tracing stays off for this workspace", notice)
-                            else:
-                                self.assertLess(target.stat().st_size, 800_100)
-                                self.assertNotIn("limit", out)
-        self.assertFalse(unused_config.parent.exists())
+                            raw = target.read_text(encoding="utf-8")
+                            self.assertGreater(len(raw), cap)
+                            saved = json.loads(raw)
+                            self.assertEqual(raw, json.dumps(saved, indent=2, sort_keys=True) + "\n")
+                            want = {**doc, **edits[name]}
+                            if name != "disable":
+                                want.pop("enabled", None)
+                            self.assertEqual(saved, want)
+                            self.assertIn("over the 1048576-byte limit, so it is not read", out)
+                            self.assertEqual(self._live_after(ws, case), (0, False))
+        unused_config = self.root / "unused" / "bqaa.json"
         # A `disable --local` that cannot read the file names the same ways out.
         ws = self.root / "local" / "malformed"
         (ws / ".agents").mkdir(parents=True)
@@ -4719,14 +4640,15 @@ class CliAndE2ETests(unittest.TestCase):
                         self.assertEqual(os.listdir(path.parent), ["bqaa.json"])
                         self.assertEqual(elsewhere.read_bytes(), b"{}")
 
-    def test_config_writers_keep_utf8_and_check_size_and_target_before_writing(self) -> None:
-        """Both global config writers keep text as UTF-8 and check before they write.
+    def test_config_writers_keep_any_text_and_check_the_target_before_writing(self) -> None:
+        """Both global config writers keep any text and size, and check the target.
 
-        A lone surrogate (an undecodable path byte as the OS hands it over) is written
-        as its JSON escape and reads back unchanged. Output over 1 MiB is refused before
-        any directory or temp file is created, and a symlink at the path is refused,
-        except by a write confined to a directory descriptor, which replaces a link
-        planted at the file name without following it.
+        config.py writes text that is not ASCII as JSON escapes, and the standalone
+        writer as UTF-8. A lone surrogate (an undecodable path byte as the OS hands it
+        over) is written as its JSON escape by both and reads back unchanged. Output
+        over 1 MiB is written too. A symlink at the path is refused, except by a write
+        confined to a directory descriptor, which replaces a link planted at the file
+        name without following it.
         """
         import bqaa_agy  # noqa: PLC0415
         import config as config_mod  # noqa: PLC0415
@@ -4744,26 +4666,24 @@ class CliAndE2ETests(unittest.TestCase):
                 path.parent.mkdir()
                 write(path, text_doc)
                 raw = path.read_bytes()
-                self.assertIn("/caf\u00e9/\u65e5\u672c".encode("utf-8"), raw)
-                self.assertNotIn(b"\\u", raw)
-                self.assertNotIn(b"\r", raw)
+                if name == "standalone":
+                    self.assertIn("/caf\u00e9/\u65e5\u672c".encode("utf-8"), raw)
+                    self.assertNotIn(b"\\u", raw)
+                    self.assertNotIn(b"\r", raw)
+                else:
+                    self.assertIn(b"/caf\\u00e9/\\u65e5\\u672c", raw)
                 self.assertEqual(json.loads(raw.decode("utf-8")), text_doc)
                 write(path, surrogate_doc)
                 raw = path.read_bytes()
-                self.assertIn(b'"/raw/\\udce9/caf\xc3\xa9"', raw)
+                accent = b"\xc3\xa9" if name == "standalone" else b"\\u00e9"
+                self.assertIn(b'"/raw/\\udce9/caf' + accent + b'"', raw)
                 self.assertEqual(json.loads(raw.decode("utf-8")), surrogate_doc)
                 missing = self.root / name / "missing" / "bqaa.json"
-                with self.assertRaises(ValueError) as ctx:
-                    write(missing, {"pad": "x" * cap})
-                self.assertIn(
-                    f"Refusing to write config file {missing}: it would be ", str(ctx.exception)
-                )
-                self.assertFalse(missing.parent.exists())
-                # The limit counts bytes: fewer characters than the limit can exceed it.
-                with self.assertRaises(ValueError):
-                    write(path, {"pad": "\u00e9" * (cap // 2)})
-                self.assertEqual(json.loads(path.read_bytes().decode("utf-8")), surrogate_doc)
-                self.assertEqual(os.listdir(path.parent), ["bqaa.json"])
+                for large_doc in ({"pad": "x" * cap}, {"pad": "\u00e9" * (cap // 2)}):
+                    write(missing, large_doc)
+                    self.assertGreater(missing.stat().st_size, cap)
+                    self.assertEqual(json.loads(missing.read_text(encoding="utf-8")), large_doc)
+                self.assertEqual(os.listdir(missing.parent), ["bqaa.json"])
                 # A symlink at the path is refused; neither it nor its target changes.
                 link = self.root / name / "link" / "bqaa.json"
                 link.parent.mkdir()
@@ -6872,23 +6792,21 @@ class CliAndE2ETests(unittest.TestCase):
                         self.assertIs(payload["enabled"], want)
                         self.assertFalse(any("invalid JSON" in w for w in payload["warnings"]))
 
-    def test_an_oversized_workspace_local_config_save_creates_no_directory(self) -> None:
-        """A first --local save refused for its size leaves no .agents directory."""
+    def test_a_first_workspace_local_config_over_the_size_cap_is_saved(self) -> None:
+        """A first --local save over 1 MiB is written, in a new .agents directory."""
         import bqaa_agy  # noqa: PLC0415
 
         rel_path = Path(".agents") / "bqaa.json"
+        doc = {"pad": "x" * 1_048_576}
         for confined in (False, True):
             if confined and not bqaa_agy._CAN_CONFINE_TO_DIR_FD:
                 continue
             with self.subTest(confined=confined):
                 ws = self.root / "work" / f"oversized-local-{confined}"
                 with mock.patch.object(bqaa_agy, "_CAN_CONFINE_TO_DIR_FD", confined):
-                    with self.assertRaises(ValueError) as ctx:
-                        bqaa_agy._write_workspace_local_config(
-                            ws, rel_path, {"pad": "x" * 1_048_576}
-                        )
-                self.assertIn("Refusing to write config file ", str(ctx.exception))
-                self.assertFalse(ws.exists())
+                    bqaa_agy._write_workspace_local_config(ws, rel_path, doc)
+                self.assertEqual(json.loads((ws / rel_path).read_text(encoding="utf-8")), doc)
+                self.assertEqual(os.listdir(ws / ".agents"), ["bqaa.json"])
 
     def test_status_strips_terminal_escape_sequences_in_warnings(self) -> None:
         esc_ws = self.root / "work" / "esc-repo"

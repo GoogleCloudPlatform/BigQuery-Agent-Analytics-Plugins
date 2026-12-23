@@ -503,7 +503,7 @@ a regular file, cannot be opened, is larger than 1 MiB, starts with a UTF-8 byte
 order mark, is not valid UTF-8, is empty, is not valid JSON, or is not a JSON
 object, or one whose `"defaults"` (with `--global`) or `"projects"` value is
 neither a JSON object nor `null` (a `null` one counts as missing). For such a
-file, and for a change that would make the file larger than 1 MiB:
+file:
 
 - `enable` exits `1`, names the reason, and changes nothing.
 - `disable` still turns tracing off. It renames the old file, which keeps its
@@ -527,12 +527,14 @@ UTF-8 cannot encode (a lone surrogate such as `"\ud800"`), before they write
 anything. With `--json`, the `entry` that `enable --local` prints holds all
 settings of the file, with secrets redacted.
 
-Config files larger than 1 MiB are not read (the global one is ignored and a
-workspace-local one turns tracing off for its workspace). A file that only its
-indentation would take over that size is saved without it. If it is still too
-large, `enable --local` refuses, while `disable --local` saves it all the same,
-as do `--dry-run` and `--privacy-mode metadata_only` while tracing is on: tracing
-then stays off for the workspace, and a note says so.
+Config files larger than 1 MiB are not read. A change that takes a file over that
+size is saved all the same, and a note says so. Files are saved indented, and the
+global one with non-ASCII text as `\u` escapes, so a compact file can grow past
+the limit with any change. A workspace-local config that large turns tracing off
+for its workspace. A global one is ignored as a whole, opt-outs, `dry_run`, and
+`privacy_mode` included: tracing is then off, except where
+`BQAA_TRACE_ENABLED=true` turns it on. Remove entries you no longer need to make
+the file smaller, or set `BQAA_TRACE_ENABLED=false` to keep tracing off.
 
 When `disable` cannot read or save a config file, it exits `1` and says how to
 stop tracing meanwhile: set `BQAA_TRACE_ENABLED=false`, or, for one workspace,
@@ -828,6 +830,6 @@ wakeup/Windows spawn, and CI schema validation live in
 | `404` dataset not found | BigQuery dataset does not exist yet | Create the dataset (`bq mk --dataset ...`) and run `bqaa_agy.py backfill`. Missing `agent_events` tables inside an existing dataset are auto-created by default. |
 | `import` exits `1` with `import refused` | Tracing is off for the workspace: never enabled, opted out (in the global config or with a workspace-local `"enabled": false`), a workspace-local config that cannot be read, a global config that cannot be read (even with `BQAA_TRACE_ENABLED=true`), or `BQAA_TRACE_ENABLED=false` | Run `bqaa_agy.py status --json` to inspect `enabled`, `source_chain`, and `warnings`; enable the workspace or fix the file named in the warnings (or set `HOME` when the global config path's `~` cannot be expanded), or pass `--dry-run` to preview the rows. |
 | `enable` exits `1` with `Refusing to update global config` | The global config (`~/.gemini/config/bqaa.json` or `--config`) cannot be read or is not a valid JSON object, and rewriting it would drop its other settings | Fix or move the file named in the error and retry. `disable` works meanwhile: it keeps the file under another name. |
-| `disable` notes that the config `could not be edited in place` | The global config could not be read, or would have become larger than 1 MiB, so the opt-out went into a new file | Copy the settings you still need from the file named in the note (`bqaa.json.kept-<random>`) to the new one, then delete the old one. |
-| `enable` exits `1` with `Refusing to write config file` | Saving the change would make the config file (the global one, or the workspace-local one with `--local`) larger than 1 MiB, and a file that large is not read, so every setting in it would be dropped | Remove project rules, tags, or other entries you no longer need from the file named in the error, then retry. `disable` works meanwhile. |
+| `disable` notes that the config `could not be edited in place` | The global config could not be read, so the opt-out went into a new file | Copy the settings you still need from the file named in the note (`bqaa.json.kept-<random>`) to the new one, then delete the old one. |
+| `enable` or `disable` notes that the file `is now over the 1048576-byte limit` | The change was saved, but a config file larger than 1 MiB is not read: the global one is ignored as a whole, and a workspace-local one turns tracing off for its workspace | Remove project rules, tags, or other entries you no longer need from the file. While the global one is that large, use `BQAA_TRACE_ENABLED=false` to keep tracing off where the environment turns it on. |
 | Need immediate disable / rollback | Emergency pause or uninstall | Export `BQAA_TRACE_ENABLED=false`, run `bqaa_agy.py disable --global`, or run `agy plugin disable bigquery-agent-analytics-antigravity`. |
