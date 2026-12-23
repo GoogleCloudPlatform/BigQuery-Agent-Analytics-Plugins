@@ -641,87 +641,85 @@ def _load_global_config(config_path: Path) -> dict[str, Any]:
     return parsed
 
 
-def _reject_json_constant(name: str) -> Any:
-    """Refuses NaN, Infinity, and -Infinity, which are not JSON values."""
-    raise ValueError(f"{name} is not a JSON value")
+class _UnusableConfigError(ValueError):
+    """A global config that the hooks ignore, in full or in the section to edit.
 
-
-def _finite_json_float(text: str) -> float:
-    """Parses a JSON number, refusing one too large for a float (1e999)."""
-    value = float(text)
-    if not math.isfinite(value):
-        raise ValueError(f"the number {text} is out of range")
-    return value
-
-
-def _loads_strict_json(text: str) -> Any:
-    """`json.loads` that refuses with ValueError what other JSON readers reject."""
-    return json.loads(
-        text, parse_constant=_reject_json_constant, parse_float=_finite_json_float
-    )
-
-
-def _load_global_config_for_update(
-    config_path: Path, section: str, *, hint: str = ""
-) -> dict[str, Any]:
-    """Reads the global config that `enable` or `disable` is about to rewrite.
-
-    Hooks and `status` read the global config leniently and ignore a file they
-    cannot use, but rewriting such a file would replace every setting in it, and
-    saving over a symlink would replace the link with a regular file. So this
-    reader fails closed: only a missing file starts a new config, and a file
-    that is a symlink or junction, not a regular file, unreadable, larger than
-    1 MiB, not strict UTF-8 (a byte order mark included), empty, not valid JSON
-    (NaN, an infinity, or a number too large for a float included), nested too
-    deeply, or not a JSON object is refused with ValueError, as is a
-    ``section`` (``defaults`` or ``projects``, the one the command changes) that
-    is not a JSON object. A null ``section`` counts as missing, and other
-    top-level values are kept as they are. ``hint`` is added to the refusal.
+    ``reason`` says why, and ``usable`` holds what the hooks do read of the file.
     """
 
-    def refuse(reason: str) -> ValueError:
-        message = (
+    def __init__(self, message: str, reason: str, usable: dict[str, Any] | None) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.usable = usable
+
+
+def _empty_global_config() -> dict[str, Any]:
+    return {"version": 1, "defaults": {}, "projects": {}}
+
+
+def _load_global_config_for_update(config_path: Path, section: str) -> dict[str, Any]:
+    """Reads the global config that `enable` or `disable` is about to rewrite.
+
+    Hooks and `status` ignore a file they cannot read, but rewriting such a file
+    would drop every setting in it. So this reader starts a new config only for a
+    missing file, accepts what the hooks read (through a symlink too), and
+    refuses the rest with ValueError: a file that is not a regular one,
+    unreadable, larger than 1 MiB, not strict UTF-8 (a byte order mark included),
+    empty, not valid JSON, or not a JSON object, and one whose ``section``
+    (``defaults`` or ``projects``, the one the command changes) is not a JSON
+    object. A null ``section`` counts as missing, and other top-level values are
+    kept as they are. The error is an _UnusableConfigError when a new file can
+    take the place of this one (see _edit_global_config).
+    """
+
+    def message(reason: str) -> str:
+        return (
             f"Refusing to update global config {config_path}: {reason}. Nothing was "
             "changed; fix or move the file, then retry."
         )
-        return ValueError(_with_exact_commands(f"{message}\n{hint}") if hint else message)
+
+    def unusable(reason: str, usable: dict[str, Any] | None = None) -> _UnusableConfigError:
+        return _UnusableConfigError(message(reason), reason, usable)
 
     try:
         st = os.lstat(config_path)
     except FileNotFoundError:
-        return {"version": 1, "defaults": {}, "projects": {}}
+        return _empty_global_config()
     except OSError as exc:
-        raise refuse(f"it cannot be inspected ({exc.strerror or exc})") from exc
-    link_refusal = (
-        "is a symlink or junction, and saving would replace the link with a regular "
-        "file; pass --config with the file it points to"
-    )
-    if stat.S_ISLNK(st.st_mode) or _is_symlink_or_junction(config_path)[0]:
-        raise refuse(f"it {link_refusal}")
-    if not stat.S_ISREG(st.st_mode):
-        raise refuse("it is not a regular file")
+        reason = f"it cannot be inspected ({exc.strerror or exc})"
+        raise ValueError(message(reason)) from exc
+    is_link = stat.S_ISLNK(st.st_mode)
+    if not is_link and _is_symlink_or_junction(config_path)[0]:
+        raise ValueError(message("it is a symlink or junction, but not to a file"))
+    if not is_link and not stat.S_ISREG(st.st_mode):
+        if stat.S_ISFIFO(st.st_mode) or stat.S_ISSOCK(st.st_mode):
+            raise unusable("it is not a regular file")
+        raise ValueError(message("it is not a regular file"))
     flags = (
         os.O_RDONLY
         | getattr(os, "O_BINARY", 0)
         | getattr(os, "O_CLOEXEC", 0)
         | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
+        | (0 if is_link else getattr(os, "O_NOFOLLOW", 0))
     )
     fd = -1
     try:
         fd = os.open(str(config_path), flags)
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
-            raise refuse("it is not a regular file")
+            raise unusable("it is not a regular file")
         if info.st_size > _MAX_CONFIG_FILE_BYTES:
-            raise refuse(f"it is larger than {_MAX_CONFIG_FILE_BYTES} bytes")
+            raise unusable(f"it is larger than {_MAX_CONFIG_FILE_BYTES} bytes")
         with os.fdopen(fd, "rb") as fh:
             fd = -1
             raw = fh.read(_MAX_CONFIG_FILE_BYTES + 1)
     except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.EMLINK):
-            raise refuse(f"it {link_refusal}") from exc
-        raise refuse(f"it cannot be read ({exc.strerror or exc})") from exc
+        if not is_link and exc.errno in (errno.ELOOP, errno.EMLINK):
+            reason = "it is a symlink or junction, put there while it was being read"
+            raise ValueError(message(reason)) from exc
+        if is_link and isinstance(exc, FileNotFoundError):
+            raise unusable("it is a symlink to nothing") from exc
+        raise unusable(f"it cannot be read ({exc.strerror or exc})") from exc
     finally:
         if fd >= 0:
             try:
@@ -729,67 +727,130 @@ def _load_global_config_for_update(
             except OSError:
                 pass
     if len(raw) > _MAX_CONFIG_FILE_BYTES:
-        raise refuse(f"it is larger than {_MAX_CONFIG_FILE_BYTES} bytes")
+        raise unusable(f"it is larger than {_MAX_CONFIG_FILE_BYTES} bytes")
     if raw.startswith(b"\xef\xbb\xbf"):
-        raise refuse("it starts with a UTF-8 byte order mark")
+        raise unusable("it starts with a UTF-8 byte order mark")
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise refuse(f"it is not valid UTF-8 (byte {exc.start})") from exc
+        raise unusable(f"it is not valid UTF-8 (byte {exc.start})") from exc
     if not text.strip():
-        raise refuse("it is empty")
+        raise unusable("it is empty")
     try:
-        parsed = _loads_strict_json(text)
+        parsed = json.loads(text)
     except (ValueError, RecursionError) as exc:
-        raise refuse(f"it is not valid JSON ({exc})") from exc
-    if _exceeds_json_depth(parsed, _MAX_EXPLICIT_CONFIG_DEPTH):
-        raise refuse(f"its JSON nests deeper than {_MAX_EXPLICIT_CONFIG_DEPTH} levels")
+        raise unusable(f"it is not valid JSON ({exc})") from exc
     if not isinstance(parsed, dict):
-        raise refuse("it does not contain a JSON object")
+        raise unusable("it does not contain a JSON object")
     current = parsed.get(section)
     if current is None:
         parsed[section] = {}
     elif not isinstance(current, dict):
-        raise refuse(f"its {section!r} value is not a JSON object")
+        raise unusable(
+            f"its {section!r} value is not a JSON object", {**parsed, section: {}}
+        )
     return parsed
 
 
-def _encode_config_file(path: Path, data: Mapping[str, Any]) -> bytes:
+def _set_aside(path: Path) -> Path:
+    """Renames the file at `path`, which keeps its permissions, and returns its new path."""
+    kept = path.with_name(f"{path.name}.kept-{secrets.token_hex(4)}")
+    os.rename(path, kept)
+    return kept
+
+
+def _edit_global_config(
+    config_path: Path,
+    section: str,
+    edit: Callable[[dict[str, Any]], Any],
+    *,
+    must_save: Callable[[], bool],
+) -> tuple[Any, list[str]]:
+    """Applies `edit` to the global config and saves it.
+
+    Returns what `edit` returned, and notices. A config that cannot be read, or
+    that the edit makes too large to be read again, is refused unless `must_save`
+    says that a refusal would leave tracing on against the user's wish. It is
+    then renamed, not overwritten, and a new config holds the edit.
+    """
+    replace_link = os.path.islink(config_path)
+    reason = ""
+    try:
+        data = _load_global_config_for_update(config_path, section)
+    except _UnusableConfigError as exc:
+        if not must_save():
+            raise
+        reason, data = exc.reason, exc.usable or _empty_global_config()
+        carried_over = exc.usable is not None
+    result = edit(data)
+    try:
+        _encode_config_file(config_path, data)
+    except ValueError:
+        if not must_save():
+            raise
+        reason = f"it would be larger than {_MAX_CONFIG_FILE_BYTES} bytes with this change"
+        data, carried_over = _empty_global_config(), False
+        result = edit(data)
+    if not reason:
+        _save_global_config(config_path, data, replace_link=replace_link)
+        return result, []
+    kept = _set_aside(config_path)
+    try:
+        _save_global_config(config_path, data)
+    except BaseException:
+        if not os.path.lexists(config_path):
+            os.rename(kept, config_path)
+        raise
+    return result, [
+        f"The config could not be edited in place: {reason}. It is kept as {kept.name}, "
+        + (
+            "and its other settings still apply."
+            if carried_over
+            else "and none of its settings apply until you copy them to the new file."
+        )
+    ]
+
+
+def _encode_config_file(
+    path: Path,
+    data: Mapping[str, Any],
+    *,
+    errors: str = "backslashreplace",
+    over_cap: bool = False,
+) -> bytes:
     """Serializes a config file for `_write_json_atomic`, refusing one over the cap.
 
     A config file over _MAX_CONFIG_FILE_BYTES is not read (the global one is
     ignored and a workspace-local one fails closed), so saving one would drop
-    every setting in it, opt-outs included. A number JSON cannot represent (NaN
-    or an infinity) is refused as well: other JSON readers reject the file.
-    Text stays UTF-8; a lone surrogate, which UTF-8 cannot encode (an
-    undecodable path byte as the OS hands it over), is written as its JSON
-    escape and reads back unchanged.
+    every setting in it, opt-outs included. One that only its indentation takes
+    over the limit is written without it. Text stays UTF-8; a lone surrogate,
+    which UTF-8 cannot encode (an undecodable path byte as the OS hands it over),
+    is written as its JSON escape and reads back unchanged, or refused with
+    ``errors="strict"``. ``over_cap`` lets a file over the limit through.
     """
-    try:
-        text = json.dumps(
-            data, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False
-        )
-    except ValueError as exc:
-        raise ValueError(
-            f"Refusing to write config file {path}: {exc}. Nothing was changed."
-        ) from exc
-    payload = (text + "\n").encode("utf-8", "backslashreplace")
-    if len(payload) > _MAX_CONFIG_FILE_BYTES:
-        raise ValueError(
-            f"Refusing to write config file {path}: it would be {len(payload)} bytes, "
-            f"over the {_MAX_CONFIG_FILE_BYTES}-byte limit above which config files "
-            "are not read. Nothing was changed; remove entries it no longer needs, "
-            "then retry."
-        )
-    return payload
+    payload = b""
+    for layout in ({"indent": 2}, {"separators": (",", ":")}):
+        text = json.dumps(data, sort_keys=True, ensure_ascii=False, **layout)
+        payload = (text + "\n").encode("utf-8", errors)
+        if len(payload) <= _MAX_CONFIG_FILE_BYTES:
+            return payload
+    if over_cap:
+        return payload
+    raise ValueError(
+        f"Refusing to write config file {path}: it would be {len(payload)} bytes, "
+        f"over the {_MAX_CONFIG_FILE_BYTES}-byte limit above which config files "
+        "are not read. Nothing was changed; remove entries it no longer needs, "
+        "then retry."
+    )
 
 
-def _refuse_replacing_non_regular(path: Path) -> None:
+def _refuse_replacing_non_regular(path: Path, *, link_ok: bool = False) -> None:
     """Raises OSError unless `path` is missing or a regular file.
 
     Called just before a temp file is renamed over `path`: the rename would
     replace a symlink or junction put there after the file was read, or turn a
-    special file into a regular one.
+    special file into a regular one. With `link_ok`, a symlink is replaced: it
+    was there before the file was read.
     """
     try:
         st = os.lstat(path)
@@ -797,6 +858,8 @@ def _refuse_replacing_non_regular(path: Path) -> None:
         return
     mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
     junction = getattr(st, "st_reparse_tag", 0) == mount_tag
+    if link_ok and stat.S_ISLNK(st.st_mode):
+        return
     if junction or not stat.S_ISREG(st.st_mode):
         raise OSError(
             f"Refusing to replace {path}: it is a symlink, junction, or not a regular "
@@ -810,18 +873,22 @@ def _write_json_atomic(
     *,
     mode: int = 0o600,
     dir_fd: int | None = None,
+    replace_link: bool = False,
+    errors: str = "backslashreplace",
+    over_cap: bool = False,
 ) -> None:
     """Writes JSON to `path` through a temp file in the same directory and a rename.
 
-    The size is checked first (see `_encode_config_file`), so a refused write
-    creates nothing. With `dir_fd` (an open descriptor for the directory that
-    holds `path`), the temp file, the rename, and cleanup all resolve relative
-    to that descriptor, so swapping a parent directory for a symlink cannot move
-    the write elsewhere, and the rename replaces a link planted at the file name
-    without following it. Without `dir_fd`, the rename is refused when `path`
-    has become a symlink, junction, or other non-regular file.
+    The text and size are checked first (see `_encode_config_file` for `errors`
+    and `over_cap`), so a refused write creates nothing. With `dir_fd` (an open
+    descriptor for the directory that holds `path`), the temp file, the rename,
+    and cleanup all resolve relative to that descriptor, so swapping a parent
+    directory for a symlink cannot move the write elsewhere, and the rename
+    replaces a link planted at the file name without following it. Without
+    `dir_fd`, the rename is refused when `path` is a symlink (unless
+    `replace_link`), a junction, or another non-regular file.
     """
-    payload = _encode_config_file(path, data)
+    payload = _encode_config_file(path, data, errors=errors, over_cap=over_cap)
     tmp_name = f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     at: dict[str, int] = {}
     rename_at: dict[str, int] = {}
@@ -852,7 +919,7 @@ def _write_json_atomic(
             except OSError:
                 pass
         if dir_fd is None:
-            _refuse_replacing_non_regular(path)
+            _refuse_replacing_non_regular(path, link_ok=replace_link)
         os.replace(tmp, final, **rename_at)
     except BaseException:
         if fd >= 0:
@@ -879,7 +946,7 @@ _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 # os.replace uses the same renameat support that is reported for os.rename.
 _CAN_CONFINE_TO_DIR_FD = bool(_O_NOFOLLOW and _O_DIRECTORY) and all(
     fn in getattr(os, "supports_dir_fd", ())
-    for fn in (os.open, os.mkdir, os.rename, os.stat, os.unlink)
+    for fn in (os.open, os.mkdir, os.rename, os.unlink)
 )
 
 
@@ -1118,7 +1185,7 @@ def _read_workspace_local_config(workspace: Path, rel_path: Path) -> dict[str, A
         return {}
     target = workspace / rel_path
     try:
-        loaded = _loads_strict_json(raw.decode("utf-8"))
+        loaded = json.loads(raw.decode("utf-8"))
     except (ValueError, RecursionError) as exc:
         raise ValueError(
             f"Refusing to overwrite malformed workspace-local config {target}: {exc}"
@@ -1132,9 +1199,13 @@ def _read_workspace_local_config(workspace: Path, rel_path: Path) -> dict[str, A
 
 
 def _write_workspace_local_config(
-    workspace: Path, rel_path: Path, data: Mapping[str, Any]
+    workspace: Path, rel_path: Path, data: Mapping[str, Any], *, must_save: bool = False
 ) -> None:
-    """Atomically writes `workspace / rel_path` (mode 0o644) without leaving the workspace."""
+    """Atomically writes `workspace / rel_path` (mode 0o644) without leaving the workspace.
+
+    Text that UTF-8 cannot encode is refused, and so is a file over the size limit
+    unless `must_save`: a config that large fails closed, so tracing is then off.
+    """
     if _has_unexpanded_tilde(workspace):
         raise ValueError(
             f"Refusing workspace-local config for unresolved home directory: {workspace}"
@@ -1142,27 +1213,44 @@ def _write_workspace_local_config(
     _refuse_workspace_symlinks(workspace, rel_path)
     target = workspace / rel_path
     if not _CAN_CONFINE_TO_DIR_FD:
-        _write_json_atomic(target, data, mode=0o644)
+        _write_json_atomic(target, data, mode=0o644, errors="strict", over_cap=must_save)
         return
     # Checked before the directory is created, so a refused write leaves nothing.
-    _encode_config_file(target, data)
+    _encode_config_file(target, data, errors="strict", over_cap=must_save)
     workspace.mkdir(parents=True, exist_ok=True)
     dir_fd = _open_workspace_config_dir(workspace, rel_path, create=True)
     try:
         # The rename inside this directory replaces a link planted at the file
         # name; it never writes through one.
-        _write_json_atomic(target, data, mode=0o644, dir_fd=dir_fd)
+        _write_json_atomic(
+            target, data, mode=0o644, dir_fd=dir_fd, errors="strict", over_cap=must_save
+        )
     finally:
         os.close(dir_fd)
 
 
-def _save_global_config(config_path: Path, data: dict[str, Any]) -> None:
+def _unread_file_notices(target: Path) -> list[str]:
+    """A notice when the workspace-local file just saved is too large to be read."""
+    if os.stat(target).st_size <= _MAX_CONFIG_FILE_BYTES:
+        return []
+    return [
+        f"The file is over the {_MAX_CONFIG_FILE_BYTES}-byte limit, so it is not read, and "
+        "tracing stays off for this workspace until it is smaller"
+    ]
+
+
+def _save_global_config(
+    config_path: Path, data: dict[str, Any], *, replace_link: bool = False
+) -> None:
     """Saves the global config with config.py, or without it when it is unusable.
 
     The built-in writer stands in only when config.py, or its save_global_config,
     is missing or has a signature that cannot be read or takes fewer than two
     parameters. An error from the save itself (a refused size, a full disk)
-    propagates, so the command fails instead of a second writer trying again.
+    propagates, so the command fails instead of a second writer trying again. An
+    error from fsync or fchmod is ignored, as the built-in writer does: a file
+    system without them must not stop an opt-out. A symlink at the path is replaced
+    with a file if `replace_link`, else refused.
     """
     if _has_unexpanded_tilde(config_path):
         raise ValueError(
@@ -1177,14 +1265,18 @@ def _save_global_config(config_path: Path, data: dict[str, Any]) -> None:
         except (TypeError, ValueError):
             params = []
     if len(params) < 2:
-        _write_json_atomic(config_path, data, mode=0o600)
+        _write_json_atomic(config_path, data, mode=0o600, replace_link=replace_link)
         return
+    # Only given if it is needed, or known, so a config.py without it still works.
+    extra = {"replace_link": True} if replace_link else {}
+    if any(param.name == "require_sync" for param in params):
+        extra["require_sync"] = False
     # Support both (data, path) and (path, data) conventions.
     first_name = params[0].name.lower()
     if "path" in first_name or "file" in first_name:
-        save(str(config_path), data)
+        save(str(config_path), data, **extra)
     else:
-        save(data, str(config_path))
+        save(data, str(config_path), **extra)
 
 
 @dataclasses.dataclass
@@ -1223,6 +1315,8 @@ class _FallbackResolvedConfig:
     # cannot be expanded, so none of it applied. It changes no other field;
     # `import` refuses, as the file may opt a workspace out.
     global_refused: bool = False
+    # True when tracing is off only because the workspace-local config opts out.
+    workspace_opt_out: bool = False
 
 
 def _parse_int(value: Any, *, minimum: int, maximum: int) -> int | None:
@@ -1730,6 +1824,7 @@ def _resolve_config(
             if "enabled" in layer:
                 b = _parse_bool(layer["enabled"])
                 if b is False:
+                    cfg.workspace_opt_out = cfg.enabled
                     cfg.enabled = False
                     applied = True
                 elif b is True and not cfg.enabled:
@@ -2018,11 +2113,22 @@ def _parse_tags(tag_args: Sequence[str] | None) -> dict[str, str]:
 
 
 def _emit(payload: Any, *, as_json: bool, text_lines: Sequence[str] | None = None) -> None:
+    """Prints a command's result.
+
+    A character that stdout cannot encode is printed as an escape: an error here
+    would report an edit that was already saved as failed.
+    """
     if as_json:
-        print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
+        try:
+            print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
+        except UnicodeEncodeError:
+            print(json.dumps(payload, indent=2, sort_keys=True))
     else:
         for line in text_lines or ():
-            print(line)
+            try:
+                print(line)
+            except UnicodeEncodeError:
+                print(line.encode("ascii", "backslashreplace").decode("ascii"))
 
 
 def _equivalent_project_keys(projects: Mapping[str, Any], workspace: Path) -> list[str]:
@@ -2290,18 +2396,28 @@ def _shown_exactly(path: str, args: str) -> bool:
 
 
 def _command_target(
-    workspace: Path, config_arg: str | None, cfg_path: Path
+    workspace: Path,
+    config_arg: str | None,
+    cfg_path: Path,
+    *,
+    name_workspace: bool = True,
+    name_config: bool = True,
 ) -> str | None:
     """The arguments a suggested command names its files with, or None for no command.
 
     The command must act on the same workspace, and on the same config file when
-    --config was passed, as the command that suggests it. When either path would
-    not be shown exactly, a copied command could change another workspace and
-    still succeed, so none is suggested (see _NO_COMMAND_NOTE).
+    --config was passed, as the command that suggests it. A path may be private,
+    so a message only names one that the command's own output names; for another,
+    pass a false `name_workspace` or `name_config` to get a placeholder. When a
+    path named would not be shown exactly, a copied command could change another
+    workspace and still succeed, so none is suggested (see _NO_COMMAND_NOTE).
     """
-    config = "" if config_arg is None else f" --config {_shell_arg(str(cfg_path))}"
-    args = f" --workspace {_shell_arg(str(workspace))}{config}"
-    paths = [str(workspace)] if config_arg is None else [str(workspace), str(cfg_path)]
+    args = f" --workspace {_shell_arg(str(workspace)) if name_workspace else '<workspace>'}"
+    if config_arg is not None:
+        args += f" --config {_shell_arg(str(cfg_path)) if name_config else '<config>'}"
+    paths = [str(workspace)] if name_workspace else []
+    if name_config and config_arg is not None:
+        paths.append(str(cfg_path))
     return args if all(_shown_exactly(path, args) for path in paths) else None
 
 
@@ -2346,28 +2462,38 @@ def _names_a_credential(key: str) -> bool:
     return bool(_sanitize.is_sensitive_key(key))
 
 
-def _scrub_settings(value: Any) -> Any:
+# Settings nested deeper than this are not printed.
+_MAX_SHOWN_DEPTH = 32
+
+
+def _scrub_settings(value: Any, depth: int = 0) -> Any:
     """Config settings made safe to print: credentials in them are masked.
 
-    A value under a key that names a credential is masked whole, and any other
-    text, keys included, is redacted as an error is.
+    A value under a key that names a credential is masked whole, as is one nested
+    too deeply to look through, and any other text, keys included, is redacted as
+    an error is.
     """
+    if depth > _MAX_SHOWN_DEPTH:
+        return "[REDACTED]"
     if isinstance(value, Mapping):
         return {
             _redact_display_line(str(key)): (
-                "[REDACTED]" if _names_a_credential(str(key)) else _scrub_settings(item)
+                "[REDACTED]"
+                if _names_a_credential(str(key))
+                else _scrub_settings(item, depth + 1)
             )
             for key, item in value.items()
         }
     if isinstance(value, (list, tuple)):
-        return [_scrub_settings(item) for item in value]
+        return [_scrub_settings(item, depth + 1) for item in value]
     return _redact_display_line(value) if isinstance(value, str) else value
 
 
 def _cmd_enable(args: argparse.Namespace) -> int:
     workspace = _require_resolved_workspace(args.workspace)
     cfg_path = _require_resolved_config_path(args.config)
-    target_args = _command_target(workspace, args.config, cfg_path)
+    # Only suggested by --local, whose own output does not name the global config.
+    target_args = _command_target(workspace, args.config, cfg_path, name_config=False)
     tags = _parse_tags(args.tag)
     project_key: str | None = None
     aliases_updated: list[str] = []
@@ -2392,6 +2518,17 @@ def _cmd_enable(args: argparse.Namespace) -> int:
 
     notices: list[str] = []
 
+    def limits_live_tracing() -> bool:
+        """Whether tracing is on and this edit asks for it to send less, or nothing.
+
+        A refusal would then leave it on without the limit. The environment can
+        keep it on when the global config cannot be read.
+        """
+        if not (args.dry_run or args.privacy_mode == "metadata_only"):
+            return False
+        now = _resolve_config(workspace, config_path=cfg_path)
+        return bool(now.enabled or now.workspace_opt_out)
+
     if args.local:
         local_rel = _WORKSPACE_LOCAL_CANDIDATES[0]
         target = workspace / local_rel
@@ -2412,40 +2549,43 @@ def _cmd_enable(args: argparse.Namespace) -> int:
             merged_tags = dict(existing.get("tags") or {}) if isinstance(existing.get("tags"), dict) else {}
             merged_tags.update(tags)
             existing["tags"] = merged_tags
-        _write_workspace_local_config(workspace, local_rel, existing)
+        try:
+            _write_workspace_local_config(workspace, local_rel, existing)
+        except ValueError:
+            if not limits_live_tracing():
+                raise
+            _write_workspace_local_config(workspace, local_rel, existing, must_save=True)
+        notices.extend(_unread_file_notices(target))
         scope = "local"
         written_path = str(target)
         entry = existing
         if any((args.gcp_project, args.dataset, args.table, args.location)):
             notices.append(_enable_notice(
                 "Workspace-local destination overrides (gcp_project/dataset/table/location) "
-                "require \"allow_workspace_destination_override\": true in "
-                f"{cfg_path}. For per-project routing, prefer:",
+                "require \"allow_workspace_destination_override\": true in the global "
+                "config. For per-project routing, prefer:",
                 target_args,
                 " --gcp-project ... --dataset ...",
             ))
     else:
-        # Fails closed: a global config that cannot be read is never overwritten.
-        data = _load_global_config_for_update(
-            cfg_path, "defaults" if args.is_global else "projects"
-        )
-        if args.is_global:
-            section = data["defaults"]
-            section.update(updates)
-            if tags:
-                merged_tags = dict(section.get("tags") or {}) if isinstance(section.get("tags"), dict) else {}
-                merged_tags.update(tags)
-                section["tags"] = merged_tags
-            scope = "global"
-            entry = section
-        else:
+
+        def edit(data: dict[str, Any]) -> tuple[dict[str, Any], str | None, list[str], list[str]]:
+            if args.is_global:
+                section = data["defaults"]
+                section.update(updates)
+                if tags:
+                    old_tags = section.get("tags")
+                    merged_tags = dict(old_tags) if isinstance(old_tags, dict) else {}
+                    merged_tags.update(tags)
+                    section["tags"] = merged_tags
+                return section, None, [], []
             projects = data["projects"]
             # Keys naming the same directory under another spelling (`~/proj`, a
             # trailing separator, a symlink) tie on specificity. Update them all in
             # place and keep their settings in step, so no spelling can mask the
             # update or resolve without the routing another one carries.
-            project_key, aliases_updated = _project_keys_for_write(projects, workspace)
-            target_keys = [project_key, *aliases_updated]
+            key, aliases = _project_keys_for_write(projects, workspace)
+            target_keys = [key, *aliases]
             for target_key in target_keys:
                 target = projects[target_key]
                 target.update(updates)
@@ -2454,14 +2594,22 @@ def _cmd_enable(args: argparse.Namespace) -> int:
                     merged_tags = dict(old_tags) if isinstance(old_tags, dict) else {}
                     merged_tags.update(tags)
                     target["tags"] = merged_tags
-            notices.extend(_reconcile_project_rules(projects, target_keys))
+            copied = _reconcile_project_rules(projects, target_keys)
             for target_key in target_keys:
                 projects[target_key].setdefault(
                     "agy_project", _sanitize_project_name(workspace.name)
                 )
-            scope = "project"
-            entry = projects[project_key]
-        _save_global_config(cfg_path, data)
+            return projects[key], key, aliases, copied
+
+        # Fails closed: a global config that cannot be read is never overwritten.
+        (entry, project_key, aliases_updated, copied_notices), save_notices = _edit_global_config(
+            cfg_path,
+            "defaults" if args.is_global else "projects",
+            edit,
+            must_save=limits_live_tracing,
+        )
+        notices.extend([*copied_notices, *save_notices])
+        scope = "global" if args.is_global else "project"
         written_path = str(cfg_path)
 
     resolved = _resolve_config(workspace, config_path=cfg_path)
@@ -2489,7 +2637,8 @@ def _cmd_enable(args: argparse.Namespace) -> int:
     }
     if args.local:
         # A file in the workspace may hold a credential, in a tag or an ignored key.
-        entry_out = _scrub_settings(entry_out)
+        # The text output does not print the entry.
+        entry_out = _scrub_settings(entry_out) if args.json else {}
         effective = _scrub_settings(effective)
     out = {
         "action": "enable",
@@ -2545,7 +2694,6 @@ def _disable_hint(target_args: str | None, *, local: bool) -> str:
 def _cmd_disable(args: argparse.Namespace) -> int:
     workspace = _require_resolved_workspace(args.workspace)
     cfg_path = _require_resolved_config_path(args.config)
-    target_args = _command_target(workspace, args.config, cfg_path)
     project_key: str | None = None
     aliases_updated: list[str] = []
     notices: list[str] = []
@@ -2553,11 +2701,14 @@ def _cmd_disable(args: argparse.Namespace) -> int:
     if args.local:
         local_rel = _active_workspace_local_rel(workspace)
         target = workspace / local_rel
-        hint = _disable_hint(target_args, local=False)
+        hint = _disable_hint(
+            _command_target(workspace, args.config, cfg_path, name_config=False), local=False
+        )
         try:
             existing = _read_workspace_local_config(workspace, local_rel)
             existing["enabled"] = False
-            _write_workspace_local_config(workspace, local_rel, existing)
+            _write_workspace_local_config(workspace, local_rel, existing, must_save=True)
+            notices.extend(_unread_file_notices(target))
         except (OSError, ValueError) as exc:
             raise ValueError(_with_exact_commands(f"{exc}\n{hint}")) from exc
         scope = "local"
@@ -2566,29 +2717,40 @@ def _cmd_disable(args: argparse.Namespace) -> int:
         if args.is_global:
             hint = "To stop tracing meanwhile, set BQAA_TRACE_ENABLED=false."
         else:
-            hint = _disable_hint(target_args, local=True)
-        # Fails closed: a global config that cannot be read is never overwritten.
-        data = _load_global_config_for_update(
-            cfg_path, "defaults" if args.is_global else "projects", hint=hint
-        )
-        if args.is_global:
-            data["defaults"]["enabled"] = False
-            scope = "global"
-        else:
+            # The text output of a disable names the config, not the workspace.
+            hint = _disable_hint(
+                _command_target(
+                    workspace, args.config, cfg_path, name_workspace=bool(args.json)
+                ),
+                local=True,
+            )
+
+        def edit(data: dict[str, Any]) -> tuple[str | None, list[str], list[str]]:
+            if args.is_global:
+                data["defaults"]["enabled"] = False
+                return None, [], []
             projects = data["projects"]
             # Opt out every key naming the same directory, in place, so an enabling
             # alias such as `~/proj` cannot survive the disable and a later enable
             # finds the alias's settings where they were.
-            project_key, aliases_updated = _project_keys_for_write(projects, workspace)
-            target_keys = [project_key, *aliases_updated]
+            key, aliases = _project_keys_for_write(projects, workspace)
+            target_keys = [key, *aliases]
             for target_key in target_keys:
                 projects[target_key]["enabled"] = False
-            notices.extend(_reconcile_project_rules(projects, target_keys))
-            scope = "project"
+            return key, aliases, _reconcile_project_rules(projects, target_keys)
+
         try:
-            _save_global_config(cfg_path, data)
+            # An opt-out is always saved if it can be, whatever the file holds.
+            (project_key, aliases_updated, copied_notices), save_notices = _edit_global_config(
+                cfg_path,
+                "defaults" if args.is_global else "projects",
+                edit,
+                must_save=lambda: True,
+            )
         except (OSError, ValueError) as exc:
             raise ValueError(_with_exact_commands(f"{exc}\n{hint}")) from exc
+        notices.extend([*copied_notices, *save_notices])
+        scope = "global" if args.is_global else "project"
         written_path = str(cfg_path)
 
     # Redacted as enable's are (see _cmd_enable).
@@ -4205,10 +4367,27 @@ def _require_import_destination(
     ))
 
 
-# How a setting, and a config file, is usually named. Any other name in a warning
-# may be private, such as a password that ended up in front of a colon.
-_SETTING_NAME_RE = re.compile(r"[a-z]+(?:_[a-z]+)*")
-_CONFIG_NAME_RE = re.compile(r"[a-z]+(?:[._-][a-z]+)*")
+# The settings a config file can hold. Another name in a warning may be private,
+# such as a password that ended up in front of a colon.
+_SETTING_NAMES = frozenset({
+    *_WORKSPACE_ALLOWED_KEYS,
+    "access_token_command",
+    "allow_workspace_destination_override",
+    "batch_size",
+    "defaults",
+    "http_endpoint",
+    "http_timeout_s",
+    "max_batch_bytes",
+    "max_retry_age_s",
+    "max_row_bytes",
+    "partition_expiration_days",
+    "projects",
+    "record_hostname",
+    "spool_dir",
+    "state_dir",
+    "user_id",
+    "version",
+})
 _KEY_WARNING_RE = re.compile(r"(Ignored \w+ workspace-local key: )(.*)", re.DOTALL)
 
 
@@ -4221,28 +4400,48 @@ def _config_warnings(cfg: Any, *, config_name: str | None = None) -> list[str]:
 
     `status` shows the names as they are, so a mistyped key can be found. Other
     commands list the warnings only to say what went wrong. They pass the name of
-    the global config file, and an ignored key or a config file with an unusual
-    name is then not named, as redaction does not know every secret.
+    the global config file, and then only a key that is a setting and a file with
+    the standard name are named, as redaction does not know every secret.
     """
     warnings = [str(w) for w in (getattr(cfg, "warnings", []) or [])]
     if config_name is not None:
+        file_name = re.compile(rf"(config file:? ){re.escape(config_name)}")
         for i, warning in enumerate(warnings):
             key = _KEY_WARNING_RE.fullmatch(warning)
             if key is not None:
-                name = key.group(2)
-                if len(name) > 64 or not _SETTING_NAME_RE.fullmatch(name):
+                if key.group(2) not in _SETTING_NAMES:
                     warnings[i] = f"{key.group(1)}[REDACTED] (see status)"
-            elif "config file" in warning and not _CONFIG_NAME_RE.fullmatch(config_name):
-                warnings[i] = warning.replace(config_name, "(custom path)")
+            elif config_name != "bqaa.json":
+                warnings[i] = file_name.sub(r"\1(custom path)", warning)
     return [
         _sanitize_terminal_text(" ".join(_redact_message_lines(w, label="config warning")))
         for w in warnings
     ]
 
 
-def _import_refusal(
-    cfg: Any, workspace: Path, *, target_args: str | None = None
-) -> tuple[str, str] | None:
+def _follows_a_parent_rule(cfg: Any, workspace: Path) -> bool:
+    """Whether the project rule that applies names a folder above ``workspace``."""
+    label = "global:project:"
+    for source in getattr(cfg, "source_chain", None) or []:
+        if source.startswith(label):
+            key = source[len(label):]
+            return key != str(workspace) and not _equivalent_project_keys({key: {}}, workspace)
+    return False
+
+
+def _local_opt_out_rel(workspace: Path) -> Path | None:
+    """The workspace-local config file that opts ``workspace`` out, if one does."""
+    rel_path = _active_workspace_local_rel(workspace)
+    try:
+        opted_out = _parse_bool(
+            _read_workspace_local_config(workspace, rel_path).get("enabled")
+        ) is False
+    except (OSError, ValueError):
+        return None
+    return rel_path if opted_out else None
+
+
+def _import_refusal(cfg: Any, workspace: Path, *, config_given: bool) -> tuple[str, str] | None:
     """Returns ``(reason, remedy)`` when ``workspace`` gets no rows, else None.
 
     `import` follows the switch the hooks follow: no rows for a workspace that was
@@ -4252,6 +4451,11 @@ def _import_refusal(
     safely or its `~` cannot be expanded: that file may opt the workspace out, so
     no workspace gets rows, even with BQAA_TRACE_ENABLED=true. A dry-run config
     does not turn tracing off; its rows go to the local dry-run spool.
+
+    Neither text names a path, as `import` prints none otherwise. The remedy keeps
+    the limits that apply. A new project rule replaces the one of a parent folder,
+    with its dry_run and privacy_mode, so `enable` is not suggested where a parent
+    folder's rule applies, or where removing a workspace-local opt-out is enough.
     """
     global_refused = getattr(cfg, "global_refused", False) is True
     if getattr(cfg, "enabled", False) is True and not global_refused:
@@ -4259,8 +4463,8 @@ def _import_refusal(
     preview = "or pass --dry-run to preview the rows"
     if getattr(cfg, "refused", False) is True:
         return (
-            f"the workspace config of {workspace} could not be read safely, so "
-            "tracing is off for this workspace",
+            "the workspace-local config could not be read safely, so tracing is off "
+            "for this workspace",
             f"Fix the file named in the warnings, then retry, {preview}.",
         )
     if global_refused:
@@ -4275,40 +4479,35 @@ def _import_refusal(
             "tracing is turned off by the BQAA_TRACE_ENABLED kill switch",
             f"Unset BQAA_TRACE_ENABLED to import, {preview}.",
         )
-    local_rel = _active_workspace_local_rel(workspace)
-    # `enable --local` would write another file, which hides this one with the
-    # dry_run or metadata_only it may set.
-    by_hand = local_rel != _WORKSPACE_LOCAL_CANDIDATES[0]
-    clear_opt_out = f'remove an "enabled": false from {local_rel.as_posix()}'
-    if target_args is None:
-        if not by_hand:
-            clear_opt_out = (
-                "run it once more with the workspace-local scope to clear an opt-out kept there"
-            )
-        remedy = (
-            "Go to the workspace directory and run enable there with --gcp-project and "
-            f"--dataset to enable it, {clear_opt_out}, {preview}.\n{_NO_COMMAND_NOTE}"
+    opt_out = _local_opt_out_rel(workspace)
+    clear_opt_out = (
+        f'remove an "enabled": false from {opt_out.as_posix()} in the workspace'
+        if opt_out is not None
+        else ""
+    )
+    if getattr(cfg, "workspace_opt_out", False) is True:
+        return (
+            "BigQuery Agent Analytics is disabled for this workspace (its "
+            "workspace-local config opted out)",
+            f"To import, {clear_opt_out}, {preview}.",
         )
-    elif by_hand:
+    also = f" Also {clear_opt_out}." if clear_opt_out else ""
+    if _follows_a_parent_rule(cfg, workspace):
         remedy = (
-            f"Enable it with the command below, {clear_opt_out}, {preview}:\n"
-            + _suggested_command(
-                f"enable{target_args} --gcp-project <project> --dataset <dataset>"
-            )
+            "The project rule of a parent folder in the global config applies to it. To "
+            "import, add a rule for this workspace there. It replaces the other rule, so "
+            f"repeat the limits that one sets, such as dry_run and privacy_mode.{also} Or "
+            "pass --dry-run to preview the rows."
         )
     else:
-        remedy = (
-            "Enable it with the first command below, clear a workspace-local opt-out "
-            f"with the second, {preview}:\n"
-            + _suggested_command(
-                f"enable{target_args} --gcp-project <project> --dataset <dataset>"
-            )
-            + "\n"
-            + _suggested_command(f"enable --local{target_args}")
+        config = " --config <config>" if config_given else ""
+        remedy = f"Enable it with this command, {preview}.{also}\n" + _suggested_command(
+            f"enable --workspace <workspace>{config} --gcp-project <project> "
+            "--dataset <dataset>"
         )
     return (
-        f"BigQuery Agent Analytics is disabled for workspace {workspace} (it was "
-        "never enabled, or it opted out)",
+        "BigQuery Agent Analytics is disabled for this workspace (it was never "
+        "enabled, or it opted out)",
         remedy,
     )
 
@@ -4334,21 +4533,14 @@ def _cmd_import(args: argparse.Namespace) -> int:
     warnings = _config_warnings(cfg, config_name=cfg_path.name)
     # Listed with the error too if a later check fails (see main()).
     args._config_warnings = warnings
-    target_args = _command_target(workspace, args.config, cfg_path)
     notes: list[str] = []
     # Checked before the destination and before any transcript is read or row
     # written, so a workspace whose tracing is off never gets rows, even dry-run ones.
-    refusal = _import_refusal(cfg, workspace, target_args=target_args)
+    refusal = _import_refusal(cfg, workspace, config_given=args.config is not None)
     if refusal is not None:
         reason, remedy = refusal
         if not preview:
-            # Redacted as an error is: the workspace path may hold a secret.
-            message = "\n".join(_redact_message_lines(
-                _with_exact_commands(
-                    f"import refused: {reason}. No rows were enqueued. {remedy}"
-                ),
-                label="import refused",
-            ))
+            message = f"import refused: {reason}. No rows were enqueued. {remedy}"
             if bool(args.json):
                 _emit(
                     {
@@ -4368,11 +4560,13 @@ def _cmd_import(args: argparse.Namespace) -> int:
                 for warning in warnings:
                     print(f"  warning: {warning}", file=sys.stderr)
             return 1
-        notes.append(" ".join(_redact_message_lines(
-            f"import would not enqueue these rows: {reason}", label="note"
-        )))
+        notes.append(f"import would not enqueue these rows: {reason}")
     if not preview:
-        _require_import_destination(cfg, workspace, target_args=target_args)
+        _require_import_destination(
+            cfg,
+            workspace,
+            target_args=_command_target(workspace, args.config, cfg_path, name_config=False),
+        )
         spool_root = _spool._spool_root(cfg)
         if _has_unexpanded_tilde(spool_root):
             raise ValueError(
@@ -5436,8 +5630,9 @@ def _views_as_given(text: str, redact: Callable[..., str]) -> tuple[str, ...]:
     A message is shown without them, which can glue a secret to the word before
     it and hide where it starts, and redacting it more than once can mask only
     the part of a secret before one. So it is also redacted as it was given, with
-    each of them deleted or marked (see _joined_message_text), and with a space
-    for each.
+    each of them deleted or marked (see _joined_message_text), with a space for
+    each, and with each deleted but those that end a line, as a secret may start
+    after one of these and be split by another.
     What is kept is returned without them and without whitespace, for
     _mask_unless_given to look words up in. Empty when `text` holds none.
     """
@@ -5456,6 +5651,7 @@ def _views_as_given(text: str, redact: Callable[..., str]) -> tuple[str, ...]:
             _joined_message_text(text),
             _joined_message_text(text, mark=_JOINED_MARK),
             spaced,
+            "\n".join(_joined_message_text(line) for line in text.splitlines()),
         )
     )
 

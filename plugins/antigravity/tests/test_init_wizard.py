@@ -4827,58 +4827,42 @@ class TestInitWizard(unittest.TestCase):
         with self.assertRaises(ValueError):
             init_wizard._serialize_config_payload({"blob": "x" * (cap - overhead + 1)}, near_cap)
 
-    def test_config_writes_refuse_numbers_json_cannot_represent(self) -> None:
-        """init refuses NaN, an infinity, or a number too large for a float.
+    def test_config_writes_keep_numbers_json_cannot_represent(self) -> None:
+        """init edits a config holding NaN, an infinity, or 1e999, as the hooks read it.
 
-        Other JSON readers reject a file that holds one: an existing config that
-        does is left as it was, before any request is made, and a config holding
-        one is never written.
+        Refusing it would leave tracing on without the limit that
+        `init --privacy-mode metadata_only` asks for. The number is kept.
         """
         cfg_dir = self.root / "constants"
         cfg_dir.mkdir()
         path = cfg_dir / "bqaa.json"
-        # (the number as the file spells it, the reason the refusal gives)
-        literals = (
-            ("NaN", "NaN is not a JSON value"),
-            ("Infinity", "Infinity is not a JSON value"),
-            ("-Infinity", "-Infinity is not a JSON value"),
-            ("1e999", "the number 1e999 is out of range"),
-            ("-1e999", "the number -1e999 is out of range"),
-        )
-        for literal, reason in literals:
+        for literal in ("NaN", "Infinity", "-Infinity", "1e999", "-1e999"):
             with self.subTest(literal=literal):
-                raw = (
-                    '{"version": 1, "defaults": {"http_timeout_s": %s}, "projects": {}}'
-                    % literal
-                ).encode("utf-8")
-                path.write_bytes(raw)
-                with self.assertRaises(ValueError) as parse_ctx:
-                    init_wizard._parse_existing_config_bytes(raw, path)
-                self.assertIn(
-                    f"Existing config {path} contains invalid JSON: {reason}",
-                    str(parse_ctx.exception),
+                path.write_text(
+                    '{"defaults": {"enabled": true, "gcp_project": "demo-gcp-proj", '
+                    '"dataset": "agent_analytics"}, '
+                    '"projects": {"/elsewhere": {"enabled": false, "http_timeout_s": %s}}}'
+                    % literal,
+                    encoding="utf-8",
                 )
-                with self.assertRaises(ValueError) as run_ctx:
-                    init_wizard.run_init_wizard(
-                        workspace=self.workspace,
-                        config_path=path,
-                        plugin_root=_PLUGIN_ROOT,
-                        gcp_project="demo-gcp-proj",
-                        non_interactive=True,
-                        env=self.base_env,
-                    )
-                self.assertIn("contains invalid JSON", str(run_ctx.exception))
-                self.assertEqual(path.read_bytes(), raw)
-                self.assertEqual(sorted(p.name for p in cfg_dir.iterdir()), ["bqaa.json"])
-        self.assertEqual(self.server.requests, [])
-        for value in (float("nan"), float("inf"), float("-inf")):
-            with self.subTest(value=repr(value)):
-                with self.assertRaises(ValueError) as ctx:
-                    init_wizard._serialize_config_payload(
-                        {"version": 1, "defaults": {"http_timeout_s": value}}, path
-                    )
-                self.assertIn(f"Refusing to write config file {path}: ", str(ctx.exception))
-                self.assertIn("Nothing was changed.", str(ctx.exception))
+                rc, payload, _ = init_wizard.run_init_wizard(
+                    workspace=self.workspace,
+                    config_path=path,
+                    plugin_root=_PLUGIN_ROOT,
+                    gcp_project="demo-gcp-proj",
+                    privacy_mode="metadata_only",
+                    non_interactive=True,
+                    skip_doctor=True,
+                    skip_smoke=True,
+                    env=self.base_env,
+                )
+                self.assertEqual(rc, 0, payload)
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                kept = saved["projects"].pop("/elsewhere")
+                self.assertIs(kept["enabled"], False)
+                self.assertEqual(repr(kept["http_timeout_s"]), repr(float(literal)))
+                (rule,) = saved["projects"].values()
+                self.assertEqual(rule["privacy_mode"], "metadata_only")
 
     def test_smoke_table_created_reports_only_a_2xx_table_create(self) -> None:
         for skip_doctor in (False, True):

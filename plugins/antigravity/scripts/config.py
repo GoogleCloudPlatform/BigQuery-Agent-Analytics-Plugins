@@ -134,6 +134,9 @@ class ResolvedConfig:
   # another workspace would send the steps left with that workspace's limits, not
   # with the dry_run or metadata_only of the one they ran in.
   global_refused: bool = False
+  # True when tracing is off only because the workspace-local config opts out, so
+  # that removing its `enabled` is enough to turn it on again.
+  workspace_opt_out: bool = False
 
 
 def _get_env_map(env: Mapping[str, str] | None) -> Mapping[str, str]:
@@ -1078,37 +1081,32 @@ def _encode_config_file(data: Mapping[str, Any], path: Path) -> bytes:
   """Serializes a config file, refusing output that readers would not load.
 
   A file over _MAX_CONFIG_FILE_BYTES is not read, so saving one would drop
-  every setting in it, opt-outs included. A number JSON cannot represent (NaN
-  or an infinity) is refused as well: other JSON readers reject the file. Text
-  stays UTF-8; a lone surrogate, which UTF-8 cannot encode (an undecodable
-  path byte as the OS hands it over), is written as its JSON escape and reads
-  back unchanged.
+  every setting in it, opt-outs included. One that only its indentation takes
+  over the limit is written without it. Text stays UTF-8; a lone surrogate,
+  which UTF-8 cannot encode (an undecodable path byte as the OS hands it over),
+  is written as its JSON escape and reads back unchanged.
   """
-  try:
-    text = json.dumps(
-        dict(data), indent=2, sort_keys=False, ensure_ascii=False, allow_nan=False
-    )
-  except ValueError as exc:
-    raise ValueError(
-        f"Refusing to write config file {path}: {exc}. Nothing was changed."
-    ) from exc
-  payload = (text + "\n").encode("utf-8", "backslashreplace")
-  if len(payload) > _MAX_CONFIG_FILE_BYTES:
-    raise ValueError(
-        f"Refusing to write config file {path}: it would be {len(payload)}"
-        f" bytes, over the {_MAX_CONFIG_FILE_BYTES}-byte limit above which"
-        " config files are not read. Nothing was changed; remove entries it"
-        " no longer needs, then retry."
-    )
-  return payload
+  payload = b""
+  for layout in ({"indent": 2}, {"separators": (",", ":")}):
+    text = json.dumps(dict(data), sort_keys=False, ensure_ascii=False, **layout)
+    payload = (text + "\n").encode("utf-8", "backslashreplace")
+    if len(payload) <= _MAX_CONFIG_FILE_BYTES:
+      return payload
+  raise ValueError(
+      f"Refusing to write config file {path}: it would be {len(payload)}"
+      f" bytes, over the {_MAX_CONFIG_FILE_BYTES}-byte limit above which"
+      " config files are not read. Nothing was changed; remove entries it"
+      " no longer needs, then retry."
+  )
 
 
-def _refuse_replacing_non_regular(path: Path) -> None:
+def _refuse_replacing_non_regular(path: Path, *, link_ok: bool = False) -> None:
   """Raises OSError unless `path` is missing or a regular file.
 
   Writers call this just before renaming their temp file over `path`: the
   rename would replace a symlink or junction put there after the file was
-  read, or turn a special file into a regular one.
+  read, or turn a special file into a regular one. With `link_ok`, a symlink is
+  replaced: it was there before the file was read.
   """
   try:
     st = os.lstat(path)
@@ -1116,6 +1114,8 @@ def _refuse_replacing_non_regular(path: Path) -> None:
     return
   mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
   junction = getattr(st, "st_reparse_tag", 0) == mount_tag
+  if link_ok and stat.S_ISLNK(st.st_mode):
+    return
   if junction or not stat.S_ISREG(st.st_mode):
     raise OSError(
         f"Refusing to replace {path}: it is a symlink, junction, or not a"
@@ -1127,15 +1127,19 @@ def save_global_config(
     data: Mapping[str, Any],
     config_path: str | os.PathLike[str] | None = None,
     env: Mapping[str, str] | None = None,
+    *,
+    replace_link: bool = False,
+    require_sync: bool = True,
 ) -> Path:
   """Atomically saves the user-global config file with 0600 permissions.
 
   Raises, before anything is created, RuntimeError when the path keeps a `~`
   whose home directory cannot be found and ValueError when the file would be
-  larger than readers accept or hold a number JSON cannot represent. Raises
-  OSError, leaving the file as it was, when the path has become a symlink,
-  junction, or other non-regular file by the time the new file would be
-  renamed over it.
+  larger than readers accept. Raises OSError, leaving the file as it was, when
+  the path is a symlink (unless `replace_link`), a junction, or another
+  non-regular file by the time the new file would be renamed over it. Some file
+  systems do not support fsync or fchmod: without `require_sync`, an error from
+  either is ignored, as the file was created with 0600 permissions.
   """
   env_map = _get_env_map(env)
   path = (
@@ -1167,10 +1171,14 @@ def save_global_config(
     with handle:
       handle.write(payload)
       handle.flush()
-      os.fsync(handle.fileno())
-      if hasattr(os, "fchmod"):
-        os.fchmod(handle.fileno(), 0o600)
-    _refuse_replacing_non_regular(path)
+      try:
+        os.fsync(handle.fileno())
+        if hasattr(os, "fchmod"):
+          os.fchmod(handle.fileno(), 0o600)
+      except OSError:
+        if require_sync:
+          raise
+    _refuse_replacing_non_regular(path, link_ok=replace_link)
     os.replace(tmp_path, path)
     if os.name == "posix":
       try:
@@ -1643,6 +1651,7 @@ def _apply_workspace_layer(
   if "enabled" in layer:
     b = _parse_bool(layer["enabled"])
     if b is False:
+      cfg.workspace_opt_out = cfg.enabled
       cfg.enabled = False
       enabled_opted_out = True
     elif b is True and not cfg.enabled:
