@@ -404,11 +404,25 @@ being written to spool or BigQuery:
   attributes (`Path`, `Domain`, `Expires`, `Max-Age`, `SameSite`, `Priority`,
   `Version`, `Secure`, `HttpOnly`, `Partitioned`), and tightly bounded
   canonical `Cookie` attributes (`Path=/`, `Max-Age` `0..86400`, safe
-  `Domain`, `Expires`, `SameSite`, `Priority`, `Version`, and flag
-  attributes) stay readable while unbounded request `Cookie` values redact.
+  `Domain`, `Expires`, `SameSite`, `Priority`, and flag attributes) stay
+  readable while unbounded request `Cookie` values (including `Version`)
+  redact. On wrapped cookie lines, a pair led by a comma or with a space
+  after `=` (`, session=abc`, `; session= abc`) stays in the redacted cookie
+  value. An attribute or flag line that ends in `;` or `,` ends the cookie
+  value only when the readable lines around it hold nothing but safe
+  attributes or status fields. The pair rule does not apply when a later line
+  of the same wrapped block (in diagnostics, any later line) holds another
+  sensitive header or a secret label such as `token=` at its end or right
+  before a quote, or, in diagnostics, when a sensitive header comes before the
+  cookie. A `Max-Age` with non-ASCII digits is not trusted: after the first
+  sensitive header, the rest of each header block with a cookie is masked,
+  except header names and status fields.
 - **Redact before truncate**: Redaction runs before field truncation and row
   byte capping (`512 KiB` default), ensuring secrets straddling a size limit
   never leak a prefix.
+- **BigQuery API errors**: REST error bodies are redacted with the same rules
+  before they are logged or raised; if redaction fails on a body, the message
+  becomes `HTTP <status>: [REDACTED]`.
 - **`privacy_mode = "metadata_only"`**: Strips prompts, model responses,
   reasoning traces, tool arguments, tool results, arbitrary error text
   (`content.error`, `content.message`, `content.reason`, and free-text
