@@ -34,7 +34,7 @@ WITH recent_event_id_deduped_cte AS (
   WHERE timestamp BETWEEN @start AND @end
     AND JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
   QUALIFY event_id IS NULL
-    OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1
+    OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC, IF(event_type = 'LLM_ERROR', 0, 1) ASC) = 1
 )
 SELECT *
 FROM recent_event_id_deduped_cte
@@ -49,21 +49,26 @@ QUALIFY event_type != 'TOOL_COMPLETED'
 ORDER BY timestamp DESC;
 
 -- 2. Token usage and prompt-cache hit rate per Antigravity project and model.
+-- Copies of a row are deduplicated across `LLM_RESPONSE` and `LLM_ERROR` before
+-- errors are left out, and an error wins a same-timestamp tie, so a call that one
+-- copy shows as failed is not counted. `v_antigravity_daily_usage_by_model` also
+-- counts the tokens of failed calls.
 WITH llm_responses_cte AS (
   SELECT
     agent AS project_name,
     session_id,
+    event_type,
     JSON_VALUE(attributes, '$.model') AS model_name,
     SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count') AS INT64) AS prompt_tokens,
     SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.cached_content_token_count') AS INT64) AS cached_tokens,
     SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') AS INT64) AS output_tokens,
     SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') AS INT64) AS total_tokens
   FROM `{PROJECT}.{DATASET}.{TABLE}`
-  WHERE event_type = 'LLM_RESPONSE'
+  WHERE event_type IN ('LLM_RESPONSE', 'LLM_ERROR')
     AND timestamp BETWEEN @start AND @end
     AND JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
   QUALIFY event_id IS NULL
-    OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1
+    OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC, IF(event_type = 'LLM_ERROR', 0, 1) ASC) = 1
 )
 SELECT
   project_name AS agy_project,
@@ -76,38 +81,144 @@ SELECT
   SUM(total_tokens) AS sum_total_tokens,
   ROUND(SAFE_DIVIDE(SUM(cached_tokens), SUM(prompt_tokens)), 3) AS cache_hit_share
 FROM llm_responses_cte
+WHERE event_type = 'LLM_RESPONSE'
 GROUP BY agy_project, model
 ORDER BY sum_total_tokens DESC;
 
 -- 3. Model response latency percentiles (p50 / p95) by Antigravity project and model.
 -- `latency_ms.total_ms` is the time from a call's `PreInvocation` hook to its
 -- `PostInvocation` hook. Only the row of a reply's transcript step has it, so the
--- percentiles, which skip rows without a time, weigh each timed call once. `requests`
--- counts rows: a reply whose transcript step came after its hook has a hook row and a
--- transcript row (use `v_antigravity_events_dedup` to collapse them). Only replies
--- that ask for no tools, typically a turn's last, can have a time, while `requests`
--- counts all `LLM_RESPONSE` rows. A time is left out when copies of its row name
--- different models, or the timed one names none while another does. A row without
--- a model takes one only from a copy with its `event_id`, while
--- `v_antigravity_events_dedup` also gives a step the model of its hook row.
-WITH llm_latency_cte AS (
+-- percentiles, which skip rows without a time, weigh each timed call once.
+-- `requests` counts `LLM_RESPONSE` rows and `timed_requests` the ones with a time.
+-- Only replies that ask for no tools, typically a turn's last, can have a time, and
+-- a reply that was cut short (`[TRUNCATED]` or `truncated_fields`) has none. Long
+-- replies are cut short more often, so the percentiles can lean toward shorter ones.
+-- Copies of a row are deduplicated across `LLM_RESPONSE` and `LLM_ERROR` first, and
+-- an error wins a same-timestamp tie. A hook row without a time is then left out
+-- when exactly one transcript row of its turn can replace it and it can replace no
+-- other: the two share a valid `step_index`, or the hook row has none and they share
+-- a confirmed `call_index`. Other pairs stay two rows (use
+-- `v_antigravity_events_dedup` to collapse them), and nothing is left out in a
+-- session where copies of a row disagree. Only rows between @start and @end are
+-- read, so for a session that crosses either bound, the hook rows left out here can
+-- differ from the view's. A time is left out when copies of its row name different
+-- models, or the timed one names none while another does. A row without a model
+-- takes one only from a copy with its `event_id`, while `v_antigravity_events_dedup`
+-- also gives a step the model of its hook row.
+WITH latency_llm_copies_cte AS (
   SELECT
     agent AS project_name,
+    event_id,
+    event_type,
+    session_id,
+    invocation_id,
+    timestamp,
+    attributes,
+    latency_ms,
+    COALESCE(
+      NULLIF(JSON_VALUE(attributes, '$.step_index'), ''),
+      NULLIF(JSON_VALUE(attributes, '$._step_index'), '')
+    ) AS step_ref,
+    COALESCE(
+      NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
+      NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
+    ) AS call_ref,
     IF(
-      NULLIF(event_id, '') IS NOT NULL
-      AND NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') IS NULL,
+      LOWER(JSON_VALUE(attributes, '$.call_index_inferred')) = 'false'
+      AND SAFE_CAST(
+        COALESCE(
+          NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
+          NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
+        ) AS INT64
+      ) >= 0,
+      1,
+      0
+    ) AS call_confirmed,
+    NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') AS model_ref,
+    NULLIF(JSON_VALUE(attributes, '$.execution_id'), '') AS execution_ref,
+    IF(
+      COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'
+      AND JSON_VALUE(attributes, '$.step_type') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.uncached_input_token_count') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.cached_content_token_count') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.cache_creation_input_token_count') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NULL,
+      1,
+      0
+    ) AS is_hook_row,
+    IF(
+      COALESCE(JSON_VALUE(attributes, '$.source'), '') != 'hook'
+      OR JSON_VALUE(attributes, '$.step_type') IS NOT NULL,
+      1,
+      0
+    ) AS is_step_row,
+    IF(JSON_VALUE(attributes, '$.transcript_pending') = 'true', 1, 0) AS is_pending,
+    IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 1, 0) AS is_timed
+  FROM `{PROJECT}.{DATASET}.{TABLE}`
+  WHERE event_type IN ('LLM_RESPONSE', 'LLM_ERROR')
+    AND timestamp BETWEEN @start AND @end
+    AND JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
+),
+latency_llm_windows_cte AS (
+  SELECT
+    project_name,
+    event_id,
+    event_type,
+    session_id,
+    invocation_id,
+    timestamp,
+    step_ref,
+    call_ref,
+    is_hook_row,
+    is_step_row,
+    is_pending,
+    is_timed,
+    IF(NULLIF(event_id, '') IS NULL, model_ref, MAX(model_ref) OVER (PARTITION BY event_id)) AS event_model,
+    IF(
+      NULLIF(event_id, '') IS NULL,
+      execution_ref,
+      MAX(execution_ref) OVER (PARTITION BY event_id)
+    ) AS event_execution,
+    IF(
+      NULLIF(event_id, '') IS NULL,
+      call_confirmed,
+      MAX(call_confirmed) OVER (PARTITION BY event_id)
+    ) AS event_call_confirmed,
+    IF(NULLIF(event_id, '') IS NULL, is_timed, MAX(is_timed) OVER (PARTITION BY event_id)) AS event_timed,
+    IF(
+      NULLIF(event_id, '') IS NULL
+      OR (
+        MIN(COALESCE(session_id, '')) OVER (PARTITION BY event_id)
+          = MAX(COALESCE(session_id, '')) OVER (PARTITION BY event_id)
+        AND MIN(COALESCE(invocation_id, '')) OVER (PARTITION BY event_id)
+          = MAX(COALESCE(invocation_id, '')) OVER (PARTITION BY event_id)
+        AND MIN(COALESCE(step_ref, '')) OVER (PARTITION BY event_id)
+          = MAX(COALESCE(step_ref, '')) OVER (PARTITION BY event_id)
+        AND MIN(COALESCE(call_ref, '')) OVER (PARTITION BY event_id)
+          = MAX(COALESCE(call_ref, '')) OVER (PARTITION BY event_id)
+        AND MIN(is_hook_row * 4 + is_step_row * 2 + is_pending) OVER (PARTITION BY event_id)
+          = MAX(is_hook_row * 4 + is_step_row * 2 + is_pending) OVER (PARTITION BY event_id)
+        AND COALESCE(
+          MIN(model_ref) OVER (PARTITION BY event_id) = MAX(model_ref) OVER (PARTITION BY event_id),
+          TRUE
+        )
+        AND COALESCE(
+          MIN(execution_ref) OVER (PARTITION BY event_id)
+            = MAX(execution_ref) OVER (PARTITION BY event_id),
+          TRUE
+        )
+      ),
+      1,
+      0
+    ) AS copies_agree,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL AND model_ref IS NULL,
       COALESCE(
-        FIRST_VALUE(
-          NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)')
-        ) OVER (
+        FIRST_VALUE(model_ref) OVER (
           PARTITION BY event_id
-          ORDER BY
-            IF(
-              NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') IS NOT NULL,
-              0,
-              1
-            ) ASC,
-            timestamp ASC
+          ORDER BY IF(model_ref IS NOT NULL, 0, 1) ASC, timestamp ASC
         ),
         JSON_VALUE(attributes, '$.model')
       ),
@@ -115,37 +226,191 @@ WITH llm_latency_cte AS (
     ) AS model_name,
     IF(
       NULLIF(event_id, '') IS NOT NULL
-      AND MIN(
-        COALESCE(
-          NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)'),
-          IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, '', NULL)
-        )
-      ) OVER (PARTITION BY event_id) != MAX(
-        COALESCE(
-          NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)'),
-          IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, '', NULL)
-        )
-      ) OVER (PARTITION BY event_id),
+      AND MIN(COALESCE(model_ref, IF(is_timed = 1, '', NULL))) OVER (PARTITION BY event_id)
+        != MAX(COALESCE(model_ref, IF(is_timed = 1, '', NULL))) OVER (PARTITION BY event_id),
       NULL,
       SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64)
     ) AS elapsed_ms,
     SAFE_CAST(JSON_VALUE(latency_ms, '$.time_to_first_token_ms') AS INT64) AS ttft_ms
-  FROM `{PROJECT}.{DATASET}.{TABLE}`
-  WHERE event_type = 'LLM_RESPONSE'
-    AND timestamp BETWEEN @start AND @end
-    AND JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
+  FROM latency_llm_copies_cte
+),
+latency_llm_deduped_cte AS (
+  SELECT
+    project_name,
+    event_id,
+    event_type,
+    session_id,
+    invocation_id,
+    timestamp,
+    step_ref,
+    call_ref,
+    is_hook_row,
+    is_step_row,
+    is_pending,
+    event_model,
+    event_execution,
+    event_call_confirmed,
+    event_timed,
+    model_name,
+    elapsed_ms,
+    ttft_ms,
+    MIN(copies_agree) OVER (PARTITION BY session_id) AS session_copies_agree
+  FROM latency_llm_windows_cte
   QUALIFY NULLIF(event_id, '') IS NULL
     OR ROW_NUMBER() OVER (
       PARTITION BY event_id
       ORDER BY
         timestamp ASC,
-        IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 0, 1) ASC
+        IF(event_type = 'LLM_ERROR', 0, 1) ASC,
+        IF(is_timed = 1, 0, 1) ASC
     ) = 1
+),
+latency_llm_degrees_cte AS (
+  SELECT
+    project_name,
+    event_id,
+    event_type,
+    session_id,
+    invocation_id,
+    timestamp,
+    step_ref,
+    call_ref,
+    is_hook_row,
+    is_step_row,
+    is_pending,
+    event_model,
+    event_execution,
+    event_call_confirmed,
+    event_timed,
+    model_name,
+    elapsed_ms,
+    ttft_ms,
+    session_copies_agree,
+    CASE
+      WHEN is_hook_row = 0 THEN 0
+      WHEN SAFE_CAST(step_ref AS INT64) >= 0
+        THEN SUM(is_step_row) OVER (PARTITION BY session_id, invocation_id, step_ref)
+          + IF(
+            SAFE_CAST(call_ref AS INT64) >= 0,
+            SUM(IF(is_step_row = 1 AND step_ref IS NULL AND event_call_confirmed = 1, 1, 0))
+              OVER (PARTITION BY session_id, invocation_id, call_ref),
+            0
+          )
+      WHEN step_ref IS NULL AND SAFE_CAST(call_ref AS INT64) >= 0
+        THEN SUM(IF(is_step_row = 1 AND event_call_confirmed = 1, 1, 0))
+          OVER (PARTITION BY session_id, invocation_id, call_ref)
+      ELSE 0
+    END AS step_candidates,
+    CASE
+      WHEN is_step_row = 0 THEN 0
+      WHEN SAFE_CAST(step_ref AS INT64) >= 0
+        THEN SUM(is_hook_row) OVER (PARTITION BY session_id, invocation_id, step_ref)
+          + IF(
+            event_call_confirmed = 1 AND SAFE_CAST(call_ref AS INT64) >= 0,
+            SUM(IF(is_hook_row = 1 AND step_ref IS NULL, 1, 0))
+              OVER (PARTITION BY session_id, invocation_id, call_ref),
+            0
+          )
+      WHEN step_ref IS NULL AND event_call_confirmed = 1 AND SAFE_CAST(call_ref AS INT64) >= 0
+        THEN SUM(is_hook_row) OVER (PARTITION BY session_id, invocation_id, call_ref)
+      ELSE 0
+    END AS hook_candidates,
+    SUM(
+      IF(
+        is_hook_row = 1
+        AND SAFE_CAST(call_ref AS INT64) >= 0
+        AND (step_ref IS NULL OR SAFE_CAST(step_ref AS INT64) >= 0),
+        1,
+        0
+      )
+    ) OVER (PARTITION BY session_id, invocation_id, call_ref) AS hook_call_rows,
+    SUM(
+      IF(
+        is_step_row = 1
+        AND event_call_confirmed = 1
+        AND SAFE_CAST(call_ref AS INT64) >= 0
+        AND (step_ref IS NULL OR SAFE_CAST(step_ref AS INT64) >= 0),
+        1,
+        0
+      )
+    ) OVER (PARTITION BY session_id, invocation_id, call_ref) AS step_call_rows
+  FROM latency_llm_deduped_cte
+),
+latency_superseded_hook_cte AS (
+  SELECT
+    hook_row.event_id AS superseded_event_id
+  FROM latency_llm_degrees_cte AS hook_row
+  JOIN latency_llm_degrees_cte AS step_row
+    ON hook_row.is_hook_row = 1
+    AND step_row.is_step_row = 1
+    AND NULLIF(hook_row.event_id, '') IS NOT NULL
+    AND hook_row.event_timed = 0
+    AND hook_row.session_copies_agree = 1
+    AND hook_row.step_candidates = 1
+    AND step_row.hook_candidates = 1
+    AND NULLIF(hook_row.session_id, '') IS NOT NULL
+    AND NULLIF(hook_row.invocation_id, '') IS NOT NULL
+    AND hook_row.session_id = step_row.session_id
+    AND hook_row.invocation_id = step_row.invocation_id
+    AND (
+      hook_row.event_model IS NULL
+      OR step_row.event_model IS NULL
+      OR hook_row.event_model = step_row.event_model
+    )
+    AND (
+      hook_row.event_execution IS NULL
+      OR step_row.event_execution IS NULL
+      OR hook_row.event_execution = step_row.event_execution
+    )
+    AND (hook_row.call_ref IS NULL OR SAFE_CAST(hook_row.call_ref AS INT64) >= 0)
+    AND (step_row.call_ref IS NULL OR SAFE_CAST(step_row.call_ref AS INT64) >= 0)
+    AND (step_row.step_ref IS NULL OR SAFE_CAST(step_row.step_ref AS INT64) >= 0)
+    AND (
+      (
+        SAFE_CAST(hook_row.step_ref AS INT64) >= 0
+        AND hook_row.step_ref = step_row.step_ref
+        AND (
+          step_row.event_call_confirmed = 0
+          OR hook_row.call_ref IS NULL
+          OR step_row.call_ref IS NULL
+          OR hook_row.call_ref = step_row.call_ref
+        )
+      )
+      OR (
+        hook_row.step_ref IS NULL
+        AND step_row.event_call_confirmed = 1
+        AND SAFE_CAST(hook_row.call_ref AS INT64) >= 0
+        AND hook_row.call_ref = step_row.call_ref
+        AND (
+          hook_row.timestamp IS NULL
+          OR step_row.timestamp IS NULL
+          OR TIMESTAMP_DIFF(hook_row.timestamp, step_row.timestamp, MICROSECOND) >= 0
+          OR (
+            hook_row.is_pending = 1
+            AND hook_row.hook_call_rows = 1
+            AND step_row.step_call_rows = 1
+          )
+        )
+      )
+    )
+),
+llm_latency_cte AS (
+  SELECT
+    project_name,
+    model_name,
+    elapsed_ms,
+    ttft_ms
+  FROM latency_llm_degrees_cte
+  LEFT JOIN latency_superseded_hook_cte
+    ON latency_llm_degrees_cte.event_id = latency_superseded_hook_cte.superseded_event_id
+  WHERE event_type = 'LLM_RESPONSE'
+    AND latency_superseded_hook_cte.superseded_event_id IS NULL
 )
 SELECT
   project_name AS agy_project,
   model_name AS model,
   COUNT(*) AS requests,
+  COUNT(elapsed_ms) AS timed_requests,
   APPROX_QUANTILES(elapsed_ms, 100)[OFFSET(50)] AS p50_total_ms,
   APPROX_QUANTILES(elapsed_ms, 100)[OFFSET(95)] AS p95_total_ms,
   APPROX_QUANTILES(ttft_ms, 100)[OFFSET(50)] AS p50_ttft_ms
@@ -169,7 +434,7 @@ WITH tool_event_id_deduped_cte AS (
     AND timestamp BETWEEN @start AND @end
     AND JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
   QUALIFY event_id IS NULL
-    OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1
+    OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC, IF(event_type = 'LLM_ERROR', 0, 1) ASC) = 1
 ),
 tool_completions_cte AS (
   SELECT
@@ -202,9 +467,12 @@ GROUP BY agy_project, tool_name
 ORDER BY failures DESC, calls DESC;
 
 -- 5. Per-turn (invocation) overview with trace_id, counts, tokens, and errors.
-WITH turn_event_id_deduped_cte AS (
+-- A hook row is left out when a transcript row replaces it, as in Query 3, so a
+-- call that has both rows counts once in `llm_calls` and `error_rows`.
+WITH turn_copies_cte AS (
   SELECT
     agent,
+    event_id,
     session_id,
     invocation_id,
     trace_id,
@@ -216,10 +484,285 @@ WITH turn_event_id_deduped_cte AS (
     status
   FROM `{PROJECT}.{DATASET}.{TABLE}`
   WHERE timestamp BETWEEN @start AND @end
-    AND invocation_id IS NOT NULL
     AND JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
+),
+turn_event_id_deduped_cte AS (
+  SELECT
+    agent,
+    event_id,
+    session_id,
+    invocation_id,
+    trace_id,
+    timestamp,
+    event_type,
+    content,
+    attributes,
+    latency_ms,
+    status
+  FROM turn_copies_cte
   QUALIFY event_id IS NULL
-    OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1
+    OR ROW_NUMBER() OVER (
+      PARTITION BY event_id
+      ORDER BY IF(invocation_id IS NOT NULL, 0, 1) ASC, timestamp ASC, IF(event_type = 'LLM_ERROR', 0, 1) ASC
+    ) = 1
+),
+turn_llm_copies_cte AS (
+  SELECT
+    event_id,
+    event_type,
+    session_id,
+    invocation_id,
+    timestamp,
+    attributes,
+    latency_ms,
+    COALESCE(
+      NULLIF(JSON_VALUE(attributes, '$.step_index'), ''),
+      NULLIF(JSON_VALUE(attributes, '$._step_index'), '')
+    ) AS step_ref,
+    COALESCE(
+      NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
+      NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
+    ) AS call_ref,
+    IF(
+      LOWER(JSON_VALUE(attributes, '$.call_index_inferred')) = 'false'
+      AND SAFE_CAST(
+        COALESCE(
+          NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
+          NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
+        ) AS INT64
+      ) >= 0,
+      1,
+      0
+    ) AS call_confirmed,
+    NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') AS model_ref,
+    NULLIF(JSON_VALUE(attributes, '$.execution_id'), '') AS execution_ref,
+    IF(
+      COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'
+      AND JSON_VALUE(attributes, '$.step_type') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.uncached_input_token_count') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.cached_content_token_count') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.cache_creation_input_token_count') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NULL,
+      1,
+      0
+    ) AS is_hook_row,
+    IF(
+      COALESCE(JSON_VALUE(attributes, '$.source'), '') != 'hook'
+      OR JSON_VALUE(attributes, '$.step_type') IS NOT NULL,
+      1,
+      0
+    ) AS is_step_row,
+    IF(JSON_VALUE(attributes, '$.transcript_pending') = 'true', 1, 0) AS is_pending,
+    IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 1, 0) AS is_timed
+  FROM turn_copies_cte
+  WHERE event_type IN ('LLM_RESPONSE', 'LLM_ERROR')
+),
+turn_llm_windows_cte AS (
+  SELECT
+    event_id,
+    event_type,
+    session_id,
+    invocation_id,
+    timestamp,
+    step_ref,
+    call_ref,
+    is_hook_row,
+    is_step_row,
+    is_pending,
+    is_timed,
+    IF(NULLIF(event_id, '') IS NULL, model_ref, MAX(model_ref) OVER (PARTITION BY event_id)) AS event_model,
+    IF(
+      NULLIF(event_id, '') IS NULL,
+      execution_ref,
+      MAX(execution_ref) OVER (PARTITION BY event_id)
+    ) AS event_execution,
+    IF(
+      NULLIF(event_id, '') IS NULL,
+      call_confirmed,
+      MAX(call_confirmed) OVER (PARTITION BY event_id)
+    ) AS event_call_confirmed,
+    IF(NULLIF(event_id, '') IS NULL, is_timed, MAX(is_timed) OVER (PARTITION BY event_id)) AS event_timed,
+    IF(
+      NULLIF(event_id, '') IS NULL
+      OR (
+        MIN(COALESCE(session_id, '')) OVER (PARTITION BY event_id)
+          = MAX(COALESCE(session_id, '')) OVER (PARTITION BY event_id)
+        AND MIN(COALESCE(invocation_id, '')) OVER (PARTITION BY event_id)
+          = MAX(COALESCE(invocation_id, '')) OVER (PARTITION BY event_id)
+        AND MIN(COALESCE(step_ref, '')) OVER (PARTITION BY event_id)
+          = MAX(COALESCE(step_ref, '')) OVER (PARTITION BY event_id)
+        AND MIN(COALESCE(call_ref, '')) OVER (PARTITION BY event_id)
+          = MAX(COALESCE(call_ref, '')) OVER (PARTITION BY event_id)
+        AND MIN(is_hook_row * 4 + is_step_row * 2 + is_pending) OVER (PARTITION BY event_id)
+          = MAX(is_hook_row * 4 + is_step_row * 2 + is_pending) OVER (PARTITION BY event_id)
+        AND COALESCE(
+          MIN(model_ref) OVER (PARTITION BY event_id) = MAX(model_ref) OVER (PARTITION BY event_id),
+          TRUE
+        )
+        AND COALESCE(
+          MIN(execution_ref) OVER (PARTITION BY event_id)
+            = MAX(execution_ref) OVER (PARTITION BY event_id),
+          TRUE
+        )
+      ),
+      1,
+      0
+    ) AS copies_agree
+  FROM turn_llm_copies_cte
+),
+turn_llm_deduped_cte AS (
+  SELECT
+    event_id,
+    event_type,
+    session_id,
+    invocation_id,
+    timestamp,
+    step_ref,
+    call_ref,
+    is_hook_row,
+    is_step_row,
+    is_pending,
+    event_model,
+    event_execution,
+    event_call_confirmed,
+    event_timed,
+    MIN(copies_agree) OVER (PARTITION BY session_id) AS session_copies_agree
+  FROM turn_llm_windows_cte
+  QUALIFY NULLIF(event_id, '') IS NULL
+    OR ROW_NUMBER() OVER (
+      PARTITION BY event_id
+      ORDER BY
+        timestamp ASC,
+        IF(event_type = 'LLM_ERROR', 0, 1) ASC,
+        IF(is_timed = 1, 0, 1) ASC
+    ) = 1
+),
+turn_llm_degrees_cte AS (
+  SELECT
+    event_id,
+    event_type,
+    session_id,
+    invocation_id,
+    timestamp,
+    step_ref,
+    call_ref,
+    is_hook_row,
+    is_step_row,
+    is_pending,
+    event_model,
+    event_execution,
+    event_call_confirmed,
+    event_timed,
+    session_copies_agree,
+    CASE
+      WHEN is_hook_row = 0 THEN 0
+      WHEN SAFE_CAST(step_ref AS INT64) >= 0
+        THEN SUM(is_step_row) OVER (PARTITION BY session_id, invocation_id, step_ref)
+          + IF(
+            SAFE_CAST(call_ref AS INT64) >= 0,
+            SUM(IF(is_step_row = 1 AND step_ref IS NULL AND event_call_confirmed = 1, 1, 0))
+              OVER (PARTITION BY session_id, invocation_id, call_ref),
+            0
+          )
+      WHEN step_ref IS NULL AND SAFE_CAST(call_ref AS INT64) >= 0
+        THEN SUM(IF(is_step_row = 1 AND event_call_confirmed = 1, 1, 0))
+          OVER (PARTITION BY session_id, invocation_id, call_ref)
+      ELSE 0
+    END AS step_candidates,
+    CASE
+      WHEN is_step_row = 0 THEN 0
+      WHEN SAFE_CAST(step_ref AS INT64) >= 0
+        THEN SUM(is_hook_row) OVER (PARTITION BY session_id, invocation_id, step_ref)
+          + IF(
+            event_call_confirmed = 1 AND SAFE_CAST(call_ref AS INT64) >= 0,
+            SUM(IF(is_hook_row = 1 AND step_ref IS NULL, 1, 0))
+              OVER (PARTITION BY session_id, invocation_id, call_ref),
+            0
+          )
+      WHEN step_ref IS NULL AND event_call_confirmed = 1 AND SAFE_CAST(call_ref AS INT64) >= 0
+        THEN SUM(is_hook_row) OVER (PARTITION BY session_id, invocation_id, call_ref)
+      ELSE 0
+    END AS hook_candidates,
+    SUM(
+      IF(
+        is_hook_row = 1
+        AND SAFE_CAST(call_ref AS INT64) >= 0
+        AND (step_ref IS NULL OR SAFE_CAST(step_ref AS INT64) >= 0),
+        1,
+        0
+      )
+    ) OVER (PARTITION BY session_id, invocation_id, call_ref) AS hook_call_rows,
+    SUM(
+      IF(
+        is_step_row = 1
+        AND event_call_confirmed = 1
+        AND SAFE_CAST(call_ref AS INT64) >= 0
+        AND (step_ref IS NULL OR SAFE_CAST(step_ref AS INT64) >= 0),
+        1,
+        0
+      )
+    ) OVER (PARTITION BY session_id, invocation_id, call_ref) AS step_call_rows
+  FROM turn_llm_deduped_cte
+),
+turn_superseded_hook_cte AS (
+  SELECT
+    hook_row.event_id AS superseded_event_id
+  FROM turn_llm_degrees_cte AS hook_row
+  JOIN turn_llm_degrees_cte AS step_row
+    ON hook_row.is_hook_row = 1
+    AND step_row.is_step_row = 1
+    AND NULLIF(hook_row.event_id, '') IS NOT NULL
+    AND hook_row.event_timed = 0
+    AND hook_row.session_copies_agree = 1
+    AND hook_row.step_candidates = 1
+    AND step_row.hook_candidates = 1
+    AND NULLIF(hook_row.session_id, '') IS NOT NULL
+    AND NULLIF(hook_row.invocation_id, '') IS NOT NULL
+    AND hook_row.session_id = step_row.session_id
+    AND hook_row.invocation_id = step_row.invocation_id
+    AND (
+      hook_row.event_model IS NULL
+      OR step_row.event_model IS NULL
+      OR hook_row.event_model = step_row.event_model
+    )
+    AND (
+      hook_row.event_execution IS NULL
+      OR step_row.event_execution IS NULL
+      OR hook_row.event_execution = step_row.event_execution
+    )
+    AND (hook_row.call_ref IS NULL OR SAFE_CAST(hook_row.call_ref AS INT64) >= 0)
+    AND (step_row.call_ref IS NULL OR SAFE_CAST(step_row.call_ref AS INT64) >= 0)
+    AND (step_row.step_ref IS NULL OR SAFE_CAST(step_row.step_ref AS INT64) >= 0)
+    AND (
+      (
+        SAFE_CAST(hook_row.step_ref AS INT64) >= 0
+        AND hook_row.step_ref = step_row.step_ref
+        AND (
+          step_row.event_call_confirmed = 0
+          OR hook_row.call_ref IS NULL
+          OR step_row.call_ref IS NULL
+          OR hook_row.call_ref = step_row.call_ref
+        )
+      )
+      OR (
+        hook_row.step_ref IS NULL
+        AND step_row.event_call_confirmed = 1
+        AND SAFE_CAST(hook_row.call_ref AS INT64) >= 0
+        AND hook_row.call_ref = step_row.call_ref
+        AND (
+          hook_row.timestamp IS NULL
+          OR step_row.timestamp IS NULL
+          OR TIMESTAMP_DIFF(hook_row.timestamp, step_row.timestamp, MICROSECOND) >= 0
+          OR (
+            hook_row.is_pending = 1
+            AND hook_row.hook_call_rows = 1
+            AND step_row.step_call_rows = 1
+          )
+        )
+      )
+    )
 ),
 turn_events_cte AS (
   SELECT
@@ -234,6 +777,10 @@ turn_events_cte AS (
     latency_ms,
     status AS event_status
   FROM turn_event_id_deduped_cte
+  LEFT JOIN turn_superseded_hook_cte
+    ON turn_event_id_deduped_cte.event_id = turn_superseded_hook_cte.superseded_event_id
+  WHERE invocation_id IS NOT NULL
+    AND turn_superseded_hook_cte.superseded_event_id IS NULL
   QUALIFY event_type != 'TOOL_COMPLETED'
     OR JSON_VALUE(attributes, '$.step_index') IS NULL
     OR ROW_NUMBER() OVER (
@@ -284,7 +831,7 @@ WITH trace_event_id_deduped_cte AS (
     AND trace_id = @trace_id
     AND JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
   QUALIFY event_id IS NULL
-    OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1
+    OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC, IF(event_type = 'LLM_ERROR', 0, 1) ASC) = 1
 ),
 trace_rows_cte AS (
   SELECT
@@ -341,20 +888,296 @@ LEFT JOIN parent_spans_cte AS parent_row
 ORDER BY child_row.event_ts;
 
 -- 7. Daily plugin health: volume, truncation rate, privacy mode, and errors by project.
-WITH daily_event_id_deduped_cte AS (
+-- A hook row is left out when a transcript row replaces it, as in Query 3.
+WITH daily_copies_cte AS (
   SELECT
     timestamp,
+    event_id,
     agent,
     session_id,
+    invocation_id,
     event_type,
     attributes,
+    latency_ms,
     is_truncated,
     status
   FROM `{PROJECT}.{DATASET}.{TABLE}`
   WHERE timestamp BETWEEN @start AND @end
     AND JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
+),
+daily_event_id_deduped_cte AS (
+  SELECT
+    timestamp,
+    event_id,
+    agent,
+    session_id,
+    invocation_id,
+    event_type,
+    attributes,
+    latency_ms,
+    is_truncated,
+    status
+  FROM daily_copies_cte
   QUALIFY event_id IS NULL
-    OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1
+    OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC, IF(event_type = 'LLM_ERROR', 0, 1) ASC) = 1
+),
+daily_llm_copies_cte AS (
+  SELECT
+    event_id,
+    event_type,
+    session_id,
+    invocation_id,
+    timestamp,
+    attributes,
+    latency_ms,
+    COALESCE(
+      NULLIF(JSON_VALUE(attributes, '$.step_index'), ''),
+      NULLIF(JSON_VALUE(attributes, '$._step_index'), '')
+    ) AS step_ref,
+    COALESCE(
+      NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
+      NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
+    ) AS call_ref,
+    IF(
+      LOWER(JSON_VALUE(attributes, '$.call_index_inferred')) = 'false'
+      AND SAFE_CAST(
+        COALESCE(
+          NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
+          NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
+        ) AS INT64
+      ) >= 0,
+      1,
+      0
+    ) AS call_confirmed,
+    NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') AS model_ref,
+    NULLIF(JSON_VALUE(attributes, '$.execution_id'), '') AS execution_ref,
+    IF(
+      COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'
+      AND JSON_VALUE(attributes, '$.step_type') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.uncached_input_token_count') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.cached_content_token_count') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.cache_creation_input_token_count') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NULL,
+      1,
+      0
+    ) AS is_hook_row,
+    IF(
+      COALESCE(JSON_VALUE(attributes, '$.source'), '') != 'hook'
+      OR JSON_VALUE(attributes, '$.step_type') IS NOT NULL,
+      1,
+      0
+    ) AS is_step_row,
+    IF(JSON_VALUE(attributes, '$.transcript_pending') = 'true', 1, 0) AS is_pending,
+    IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 1, 0) AS is_timed
+  FROM daily_copies_cte
+  WHERE event_type IN ('LLM_RESPONSE', 'LLM_ERROR')
+),
+daily_llm_windows_cte AS (
+  SELECT
+    event_id,
+    event_type,
+    session_id,
+    invocation_id,
+    timestamp,
+    step_ref,
+    call_ref,
+    is_hook_row,
+    is_step_row,
+    is_pending,
+    is_timed,
+    IF(NULLIF(event_id, '') IS NULL, model_ref, MAX(model_ref) OVER (PARTITION BY event_id)) AS event_model,
+    IF(
+      NULLIF(event_id, '') IS NULL,
+      execution_ref,
+      MAX(execution_ref) OVER (PARTITION BY event_id)
+    ) AS event_execution,
+    IF(
+      NULLIF(event_id, '') IS NULL,
+      call_confirmed,
+      MAX(call_confirmed) OVER (PARTITION BY event_id)
+    ) AS event_call_confirmed,
+    IF(NULLIF(event_id, '') IS NULL, is_timed, MAX(is_timed) OVER (PARTITION BY event_id)) AS event_timed,
+    IF(
+      NULLIF(event_id, '') IS NULL
+      OR (
+        MIN(COALESCE(session_id, '')) OVER (PARTITION BY event_id)
+          = MAX(COALESCE(session_id, '')) OVER (PARTITION BY event_id)
+        AND MIN(COALESCE(invocation_id, '')) OVER (PARTITION BY event_id)
+          = MAX(COALESCE(invocation_id, '')) OVER (PARTITION BY event_id)
+        AND MIN(COALESCE(step_ref, '')) OVER (PARTITION BY event_id)
+          = MAX(COALESCE(step_ref, '')) OVER (PARTITION BY event_id)
+        AND MIN(COALESCE(call_ref, '')) OVER (PARTITION BY event_id)
+          = MAX(COALESCE(call_ref, '')) OVER (PARTITION BY event_id)
+        AND MIN(is_hook_row * 4 + is_step_row * 2 + is_pending) OVER (PARTITION BY event_id)
+          = MAX(is_hook_row * 4 + is_step_row * 2 + is_pending) OVER (PARTITION BY event_id)
+        AND COALESCE(
+          MIN(model_ref) OVER (PARTITION BY event_id) = MAX(model_ref) OVER (PARTITION BY event_id),
+          TRUE
+        )
+        AND COALESCE(
+          MIN(execution_ref) OVER (PARTITION BY event_id)
+            = MAX(execution_ref) OVER (PARTITION BY event_id),
+          TRUE
+        )
+      ),
+      1,
+      0
+    ) AS copies_agree
+  FROM daily_llm_copies_cte
+),
+daily_llm_deduped_cte AS (
+  SELECT
+    event_id,
+    event_type,
+    session_id,
+    invocation_id,
+    timestamp,
+    step_ref,
+    call_ref,
+    is_hook_row,
+    is_step_row,
+    is_pending,
+    event_model,
+    event_execution,
+    event_call_confirmed,
+    event_timed,
+    MIN(copies_agree) OVER (PARTITION BY session_id) AS session_copies_agree
+  FROM daily_llm_windows_cte
+  QUALIFY NULLIF(event_id, '') IS NULL
+    OR ROW_NUMBER() OVER (
+      PARTITION BY event_id
+      ORDER BY
+        timestamp ASC,
+        IF(event_type = 'LLM_ERROR', 0, 1) ASC,
+        IF(is_timed = 1, 0, 1) ASC
+    ) = 1
+),
+daily_llm_degrees_cte AS (
+  SELECT
+    event_id,
+    event_type,
+    session_id,
+    invocation_id,
+    timestamp,
+    step_ref,
+    call_ref,
+    is_hook_row,
+    is_step_row,
+    is_pending,
+    event_model,
+    event_execution,
+    event_call_confirmed,
+    event_timed,
+    session_copies_agree,
+    CASE
+      WHEN is_hook_row = 0 THEN 0
+      WHEN SAFE_CAST(step_ref AS INT64) >= 0
+        THEN SUM(is_step_row) OVER (PARTITION BY session_id, invocation_id, step_ref)
+          + IF(
+            SAFE_CAST(call_ref AS INT64) >= 0,
+            SUM(IF(is_step_row = 1 AND step_ref IS NULL AND event_call_confirmed = 1, 1, 0))
+              OVER (PARTITION BY session_id, invocation_id, call_ref),
+            0
+          )
+      WHEN step_ref IS NULL AND SAFE_CAST(call_ref AS INT64) >= 0
+        THEN SUM(IF(is_step_row = 1 AND event_call_confirmed = 1, 1, 0))
+          OVER (PARTITION BY session_id, invocation_id, call_ref)
+      ELSE 0
+    END AS step_candidates,
+    CASE
+      WHEN is_step_row = 0 THEN 0
+      WHEN SAFE_CAST(step_ref AS INT64) >= 0
+        THEN SUM(is_hook_row) OVER (PARTITION BY session_id, invocation_id, step_ref)
+          + IF(
+            event_call_confirmed = 1 AND SAFE_CAST(call_ref AS INT64) >= 0,
+            SUM(IF(is_hook_row = 1 AND step_ref IS NULL, 1, 0))
+              OVER (PARTITION BY session_id, invocation_id, call_ref),
+            0
+          )
+      WHEN step_ref IS NULL AND event_call_confirmed = 1 AND SAFE_CAST(call_ref AS INT64) >= 0
+        THEN SUM(is_hook_row) OVER (PARTITION BY session_id, invocation_id, call_ref)
+      ELSE 0
+    END AS hook_candidates,
+    SUM(
+      IF(
+        is_hook_row = 1
+        AND SAFE_CAST(call_ref AS INT64) >= 0
+        AND (step_ref IS NULL OR SAFE_CAST(step_ref AS INT64) >= 0),
+        1,
+        0
+      )
+    ) OVER (PARTITION BY session_id, invocation_id, call_ref) AS hook_call_rows,
+    SUM(
+      IF(
+        is_step_row = 1
+        AND event_call_confirmed = 1
+        AND SAFE_CAST(call_ref AS INT64) >= 0
+        AND (step_ref IS NULL OR SAFE_CAST(step_ref AS INT64) >= 0),
+        1,
+        0
+      )
+    ) OVER (PARTITION BY session_id, invocation_id, call_ref) AS step_call_rows
+  FROM daily_llm_deduped_cte
+),
+daily_superseded_hook_cte AS (
+  SELECT
+    hook_row.event_id AS superseded_event_id
+  FROM daily_llm_degrees_cte AS hook_row
+  JOIN daily_llm_degrees_cte AS step_row
+    ON hook_row.is_hook_row = 1
+    AND step_row.is_step_row = 1
+    AND NULLIF(hook_row.event_id, '') IS NOT NULL
+    AND hook_row.event_timed = 0
+    AND hook_row.session_copies_agree = 1
+    AND hook_row.step_candidates = 1
+    AND step_row.hook_candidates = 1
+    AND NULLIF(hook_row.session_id, '') IS NOT NULL
+    AND NULLIF(hook_row.invocation_id, '') IS NOT NULL
+    AND hook_row.session_id = step_row.session_id
+    AND hook_row.invocation_id = step_row.invocation_id
+    AND (
+      hook_row.event_model IS NULL
+      OR step_row.event_model IS NULL
+      OR hook_row.event_model = step_row.event_model
+    )
+    AND (
+      hook_row.event_execution IS NULL
+      OR step_row.event_execution IS NULL
+      OR hook_row.event_execution = step_row.event_execution
+    )
+    AND (hook_row.call_ref IS NULL OR SAFE_CAST(hook_row.call_ref AS INT64) >= 0)
+    AND (step_row.call_ref IS NULL OR SAFE_CAST(step_row.call_ref AS INT64) >= 0)
+    AND (step_row.step_ref IS NULL OR SAFE_CAST(step_row.step_ref AS INT64) >= 0)
+    AND (
+      (
+        SAFE_CAST(hook_row.step_ref AS INT64) >= 0
+        AND hook_row.step_ref = step_row.step_ref
+        AND (
+          step_row.event_call_confirmed = 0
+          OR hook_row.call_ref IS NULL
+          OR step_row.call_ref IS NULL
+          OR hook_row.call_ref = step_row.call_ref
+        )
+      )
+      OR (
+        hook_row.step_ref IS NULL
+        AND step_row.event_call_confirmed = 1
+        AND SAFE_CAST(hook_row.call_ref AS INT64) >= 0
+        AND hook_row.call_ref = step_row.call_ref
+        AND (
+          hook_row.timestamp IS NULL
+          OR step_row.timestamp IS NULL
+          OR TIMESTAMP_DIFF(hook_row.timestamp, step_row.timestamp, MICROSECOND) >= 0
+          OR (
+            hook_row.is_pending = 1
+            AND hook_row.hook_call_rows = 1
+            AND step_row.step_call_rows = 1
+          )
+        )
+      )
+    )
 ),
 daily_health_cte AS (
   SELECT
@@ -366,6 +1189,9 @@ daily_health_cte AS (
     is_truncated,
     status AS event_status
   FROM daily_event_id_deduped_cte
+  LEFT JOIN daily_superseded_hook_cte
+    ON daily_event_id_deduped_cte.event_id = daily_superseded_hook_cte.superseded_event_id
+  WHERE daily_superseded_hook_cte.superseded_event_id IS NULL
   QUALIFY event_type != 'TOOL_COMPLETED'
     OR JSON_VALUE(attributes, '$.step_index') IS NULL
     OR ROW_NUMBER() OVER (

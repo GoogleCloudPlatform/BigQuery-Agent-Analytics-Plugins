@@ -496,7 +496,7 @@ def _transpile_bq_query_to_sqlite(cleaned_query: str) -> str:
       query = query.replace(body, rewritten, 1)
 
   query = re.sub(
-      r"\bAPPROX_QUANTILES\(([^,]+),\s*100\)\s*\[\s*SAFE_OFFSET\(\s*(\d+)\s*\)\s*\]",
+      r"\bAPPROX_QUANTILES\(([^,]+),\s*100\)\s*\[\s*(?:SAFE_)?OFFSET\(\s*(\d+)\s*\)\s*\]",
       r"bq_approx_quantile(\1, \2)",
       query,
       flags=re.IGNORECASE,
@@ -658,6 +658,20 @@ class _BqApproxQuantileAgg:
     return self.vals[idx]
 
 
+class _BqAnyValueAgg:
+  """SQLite aggregate for BigQuery ANY_VALUE(x), which skips NULL values."""
+
+  def __init__(self) -> None:
+    self.val: object = None
+
+  def step(self, val: object) -> None:
+    if self.val is None:
+      self.val = val
+
+  def finalize(self) -> object:
+    return self.val
+
+
 def _open_sqlite_with_agent_events(rows: list[dict[str, object]]) -> sqlite3.Connection:
   conn = sqlite3.connect(":memory:")
   conn.row_factory = sqlite3.Row
@@ -676,6 +690,7 @@ def _open_sqlite_with_agent_events(rows: list[dict[str, object]]) -> sqlite3.Con
       lambda a, b: None if (a is None or b is None) else max(a, b),
   )
   conn.create_aggregate("bq_approx_quantile", 2, _BqApproxQuantileAgg)
+  conn.create_aggregate("ANY_VALUE", 1, _BqAnyValueAgg)
 
   col_defs = ", ".join(
       f"{col} INTEGER" if col == "is_truncated" else f"{col} TEXT"
@@ -738,6 +753,8 @@ def _eval_views_in_sqlite(
             "SELECT * FROM v_antigravity_events_dedup ORDER BY timestamp ASC, COALESCE(event_id, '') ASC"
         ).fetchall()
     ]
+    if dedup_sql is None:
+      _assert_query_drops_are_view_drops(rows, dedup_rows)
     by_model_query = _transpile_bq_view_to_sqlite(by_model_src)
     by_model_rows = [dict(r) for r in conn.execute(by_model_query).fetchall()]
     by_user_query = _transpile_bq_view_to_sqlite(by_user_src)
@@ -801,6 +818,79 @@ def _eval_sample_query3_rows(rows: list[dict[str, object]]) -> list[tuple[object
 def _eval_sample_query3(rows: list[dict[str, object]]) -> list[object]:
   """Returns the elapsed_ms of each Sample Query 3 latency row (NULL first)."""
   return [elapsed for _model, elapsed in _eval_sample_query3_rows(rows)]
+
+
+def _eval_sample_query_rows(
+    number: int,
+    rows: list[dict[str, object]],
+    final_select: str | None = None,
+) -> list[dict[str, object]]:
+  """Runs shipped Sample Query `number` (1-based) on raw rows.
+
+  Its time filter always holds and `@trace_id` is `'tr-1'`. With
+  `final_select`, the query's final SELECT is swapped for that one.
+  """
+  sample_sql = (_PLUGIN_ROOT / "sql" / "sample_queries.sql").read_text(encoding="utf-8")
+  query = _split_sql_statements(sample_sql)[number - 1]
+  query, n_filters = re.subn(r"timestamp\s+BETWEEN\s+@start\s+AND\s+@end", "1 = 1", query)
+  if n_filters < 1:
+    raise AssertionError(f"Query {number} has no time filter")
+  query = query.replace("@trace_id", "'tr-1'")
+  if final_select is not None:
+    query = query[: query.rindex("\nSELECT\n")] + "\n" + final_select
+  conn = _open_sqlite_with_agent_events(rows)
+  try:
+    return [dict(r) for r in conn.execute(_transpile_bq_query_to_sqlite(query)).fetchall()]
+  finally:
+    conn.close()
+
+
+# The CTE of each sample query that lists the hook rows it leaves out.
+_SUPERSEDED_HOOK_CTES: tuple[tuple[int, str], ...] = (
+    (3, "latency_superseded_hook_cte"),
+    (5, "turn_superseded_hook_cte"),
+    (7, "daily_superseded_hook_cte"),
+)
+
+
+def _assert_query_drops_are_view_drops(
+    rows: list[dict[str, object]], dedup_rows: list[dict[str, object]]
+) -> None:
+  """Checks that Queries 3, 5 and 7 leave out the same hook rows, all dropped by the view."""
+  dropped: dict[int, list[object]] = {}
+  for number, cte_name in _SUPERSEDED_HOOK_CTES:
+    out = _eval_sample_query_rows(
+        number, rows, final_select=f"SELECT superseded_event_id FROM {cte_name}"
+    )
+    dropped[number] = sorted(str(r["superseded_event_id"]) for r in out)
+  if not dropped[3] == dropped[5] == dropped[7]:
+    raise AssertionError(f"Queries 3, 5 and 7 leave out different hook rows: {dropped}")
+  kept = {r.get("event_id") for r in dedup_rows}
+  leaked = sorted(set(dropped[3]) & kept)
+  if leaked:
+    raise AssertionError(f"Sample queries leave out hook rows that the view keeps: {leaked}")
+
+
+_ERROR_FIRST_KEY = "timestamp ASC, IF(event_type = 'LLM_ERROR', 0, 1) ASC"
+
+
+def _event_id_row_pick_orders(sql_code: str) -> list[str]:
+  """Returns the ORDER BY list of each `ROW_NUMBER() OVER (PARTITION BY event_id ...)`."""
+  orders: list[str] = []
+  for m in re.finditer(r"\bROW_NUMBER\(\)\s+OVER\s*\(", sql_code, re.IGNORECASE):
+    depth = 1
+    idx = m.end()
+    while idx < len(sql_code) and depth > 0:
+      if sql_code[idx] == "(":
+        depth += 1
+      elif sql_code[idx] == ")":
+        depth -= 1
+      idx += 1
+    window = " ".join(sql_code[m.end() : idx - 1].split())
+    pick = re.match(r"PARTITION BY event_id ORDER BY (.*)$", window)
+    if pick is not None:
+      orders.append(pick.group(1))
+  return orders
 
 
 def _find_over_windows(sql_code: str) -> list[str]:
@@ -1157,7 +1247,8 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     )
     self.assertIsNotNone(hook_fallback_match, "Missing _is_hook_fallback expression")
     hook_fallback_expr = hook_fallback_match.group(1)
-    self.assertIn("event_type = 'LLM_RESPONSE'", hook_fallback_expr)
+    # A failed call's hook row pairs with its step like a reply's does.
+    self.assertIn("event_type IN ('LLM_RESPONSE', 'LLM_ERROR')", hook_fallback_expr)
     self.assertIn("COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'", hook_fallback_expr)
     self.assertIn("JSON_VALUE(attributes, '$.step_type') IS NULL", hook_fallback_expr)
     for usage_tok in (
@@ -6975,7 +7066,10 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
 
     self.assertTrue(_non_fb_invariant_holds(non_fb_res))
     fb_mutants = [
-        ("drop_event_type", dedup_sql.replace("      event_type = 'LLM_RESPONSE'\n", "      TRUE\n", 1)),
+        (
+            "drop_event_type",
+            dedup_sql.replace("      event_type IN ('LLM_RESPONSE', 'LLM_ERROR')\n", "      TRUE\n", 1),
+        ),
         ("drop_source", dedup_sql.replace("      AND COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'\n", "", 1)),
         ("drop_step_type", dedup_sql.replace("      AND JSON_VALUE(attributes, '$.step_type') IS NULL\n", "", 1)),
         (
@@ -10172,6 +10266,251 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         [(r["step_index"], r["model"], r["total_token_count"]) for r in ev_null["dedup"] if r["event_type"] == "LLM_RESPONSE"]
     )
     self.assertEqual(null_llms, [(1, "gemini-2.5-pro", 10), (2, None, 20)])
+
+
+def _q_step_row(
+    event_id: str,
+    ts: str,
+    step: int,
+    *,
+    call: int | None = None,
+    timed_ms: int | None = None,
+    event_type: str = "LLM_RESPONSE",
+    invocation: str = "s-q:inv-1",
+    execution_id: str | None = None,
+    usage: bool = True,
+    writer_mode: str = "hook+transcript",
+) -> dict[str, object]:
+  """A transcript `LLM_RESPONSE` (`PLANNER_RESPONSE`) or `LLM_ERROR` row."""
+  attrs: dict[str, object] = {
+      "step_type": "PLANNER_RESPONSE" if event_type == "LLM_RESPONSE" else "ERROR_MESSAGE",
+      "source": "MODEL",
+      "step_index": step,
+      "model": "gemini-2.5-pro",
+  }
+  if usage:
+    attrs["usage_metadata"] = {"total_token_count": 30, "candidates_token_count": 10}
+  if call is not None:
+    attrs["call_index"] = call
+    attrs["call_index_inferred"] = False
+  if execution_id is not None:
+    attrs["execution_id"] = execution_id
+  failed = event_type == "LLM_ERROR"
+  return schema.make_row(
+      event_type=event_type,
+      session_id="s-q",
+      invocation_id=invocation,
+      trace_id="tr-1",
+      event_id=event_id,
+      timestamp=ts,
+      content={"content": "Done."},
+      attributes=attrs,
+      latency_ms={"total_ms": timed_ms} if timed_ms is not None else None,
+      status="ERROR" if failed else "OK",
+      error_message="Model call failed." if failed else None,
+      writer_mode=writer_mode,
+  )
+
+
+def _q_hook_row(
+    event_id: str,
+    ts: str,
+    *,
+    step: int | None = None,
+    call: int | None = None,
+    confirmed: bool = False,
+    pending: bool = False,
+    timed_ms: int | None = None,
+    event_type: str = "LLM_RESPONSE",
+    invocation: str = "s-q:inv-1",
+    execution_id: str | None = None,
+) -> dict[str, object]:
+  """A `PostInvocation` hook row (`source = 'hook'`, no step type, no usage)."""
+  attrs: dict[str, object] = {"source": "hook", "model": "gemini-2.5-pro"}
+  if step is not None:
+    attrs["step_index"] = step
+  if call is not None:
+    attrs["call_index"] = call
+    if confirmed:
+      attrs["call_index_inferred"] = False
+  if pending:
+    attrs["transcript_pending"] = True
+  if execution_id is not None:
+    attrs["execution_id"] = execution_id
+  failed = event_type == "LLM_ERROR"
+  return schema.make_row(
+      event_type=event_type,
+      session_id="s-q",
+      invocation_id=invocation,
+      trace_id="tr-1",
+      event_id=event_id,
+      timestamp=ts,
+      content={"content": "Done."},
+      attributes=attrs,
+      latency_ms={"total_ms": timed_ms} if timed_ms is not None else None,
+      status="ERROR" if failed else "OK",
+      error_message="Model call failed." if failed else None,
+  )
+
+
+_MODEL = "gemini-2.5-pro"
+
+
+class TestSampleQueryLlmRows(unittest.TestCase):
+  """Failed copies and replaced hook rows in the sample queries and the dedup view."""
+
+  def _view_llm_rows(self, rows: list[dict[str, object]]) -> list[tuple[object, ...]]:
+    """The view's LLM rows; evaluating the view also runs the subset check."""
+    dedup = _eval_views_in_sqlite(rows)["dedup"]
+    return sorted(
+        (r["event_id"], r["event_type"])
+        for r in dedup
+        if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR")
+    )
+
+  def _turn(self, rows: list[dict[str, object]]) -> tuple[object, object]:
+    (turn,) = _eval_sample_query_rows(5, rows)
+    return turn["llm_calls"], turn["error_rows"]
+
+  def _day(self, rows: list[dict[str, object]]) -> tuple[object, object]:
+    (day,) = _eval_sample_query_rows(7, rows)
+    return day["rows_written"], day["error_rows"]
+
+  def test_every_event_id_row_pick_puts_a_failed_copy_first(self) -> None:
+    sample_sql = (_PLUGIN_ROOT / "sql" / "sample_queries.sql").read_text(encoding="utf-8")
+    statements = _split_sql_statements(sample_sql)
+    self.assertEqual(len(statements), 7)
+    for number, statement in enumerate(statements, start=1):
+      orders = _event_id_row_pick_orders(statement)
+      self.assertTrue(orders, f"Query {number} has no event_id row pick")
+      for order in orders:
+        self.assertIn(_ERROR_FIRST_KEY, order, f"Query {number}")
+    view_code = _strip_sql_comments_preserving_strings(
+        (_VIEWS_DIR / "v_antigravity_events_dedup.sql").read_text(encoding="utf-8")
+    )
+    (view_order,) = _event_id_row_pick_orders(view_code)
+    self.assertTrue(view_order.startswith(_ERROR_FIRST_KEY), view_order)
+
+  def test_a_call_that_one_copy_shows_failed_counts_as_failed(self) -> None:
+    ts = "2026-12-03T10:00:05Z"
+    live = _q_step_row("e1", ts, 3, event_type="LLM_ERROR", usage=False)
+    imported = _q_step_row("e1", ts, 3, writer_mode="import")
+    for name, rows in (("live first", [live, imported]), ("import first", [imported, live])):
+      with self.subTest(name):
+        self.assertEqual(_eval_sample_query_rows(2, rows), [])
+        self.assertEqual(_eval_sample_query_rows(3, rows), [])
+        self.assertEqual(self._turn(rows), (0, 1))
+        (span,) = _eval_sample_query_rows(6, rows)
+        self.assertEqual((span["event_type"], span["status"]), ("LLM_ERROR", "ERROR"))
+        self.assertEqual(self._day(rows), (1, 1))
+        self.assertEqual(self._view_llm_rows(rows), [("e1", "LLM_ERROR")])
+
+  def test_view_pairs_a_failed_hook_row_with_its_error_step(self) -> None:
+    rows = [
+        _q_step_row("t1", "2026-12-03T10:00:05Z", 2, event_type="LLM_ERROR", usage=False),
+        _q_hook_row("h1", "2026-12-03T10:00:06Z", step=2, event_type="LLM_ERROR"),
+    ]
+    self.assertEqual(self._view_llm_rows(rows), [("t1", "LLM_ERROR")])
+    self.assertEqual(self._turn(rows), (0, 1))
+    self.assertEqual(self._day(rows), (1, 1))
+
+  def test_query3_leaves_out_a_hook_row_that_shares_its_step(self) -> None:
+    for name, hook_ts in (("hook after", "2026-12-03T10:00:07Z"), ("hook before", "2026-12-03T10:00:05Z")):
+      with self.subTest(name):
+        rows = [
+            _q_step_row("t1", "2026-12-03T10:00:06Z", 1, call=1, timed_ms=4500),
+            _q_hook_row("h1", hook_ts, step=1, call=1),
+        ]
+        self.assertEqual(_eval_sample_query3_rows(rows), [(_MODEL, 4500)])
+        (latency,) = _eval_sample_query_rows(3, rows)
+        self.assertEqual((latency["requests"], latency["timed_requests"]), (1, 1))
+        self.assertEqual(self._turn(rows), (1, 0))
+        self.assertEqual(self._day(rows), (1, 0))
+        self.assertEqual(self._view_llm_rows(rows), [("t1", "LLM_RESPONSE")])
+
+  def test_query3_leaves_out_a_stepless_hook_row_by_its_confirmed_call(self) -> None:
+    step = _q_step_row("t1", "2026-12-03T10:00:04Z", 4, call=2, timed_ms=700)
+    cases = {
+        "hook after its step": ([step, _q_hook_row("h1", "2026-12-03T10:00:05Z", call=2)], [(_MODEL, 700)]),
+        "pending hook, the only pair of its call": (
+            [_q_hook_row("h1", "2026-12-03T10:00:03Z", call=2, pending=True), step],
+            [(_MODEL, 700)],
+        ),
+        "hook before its step": (
+            [_q_hook_row("h1", "2026-12-03T10:00:03Z", call=2), step],
+            [(_MODEL, None), (_MODEL, 700)],
+        ),
+    }
+    for name, (rows, expected) in cases.items():
+      with self.subTest(name):
+        self.assertEqual(_eval_sample_query3_rows(rows), expected)
+        self.assertEqual(self._turn(rows)[0], len(expected))
+        self._view_llm_rows(rows)
+
+  def test_query3_keeps_a_timed_hook_row(self) -> None:
+    rows = [
+        _q_step_row("t1", "2026-12-03T10:00:06Z", 1, timed_ms=4500),
+        _q_hook_row("h1", "2026-12-03T10:00:07Z", step=1, timed_ms=10),
+    ]
+    self.assertEqual(_eval_sample_query3_rows(rows), [(_MODEL, 10), (_MODEL, 4500)])
+    self.assertEqual(self._turn(rows), (2, 0))
+    self._view_llm_rows(rows)
+
+  def test_query3_keeps_a_hook_row_that_another_row_could_pair_with(self) -> None:
+    error_step = [
+        _q_hook_row("h1", "2026-12-03T10:00:07Z", step=1),
+        _q_step_row("t1", "2026-12-03T10:00:05Z", 1, timed_ms=300),
+        _q_step_row("t2", "2026-12-03T10:00:06Z", 1, event_type="LLM_ERROR", usage=False),
+    ]
+    self.assertEqual(_eval_sample_query3_rows(error_step), [(_MODEL, None), (_MODEL, 300)])
+    self.assertEqual(self._turn(error_step), (2, 1))
+    self._view_llm_rows(error_step)
+
+    # The view pairs the step with the failed hook row of its execution, so the
+    # other hook row stays.
+    error_hook = [
+        _q_hook_row("h1", "2026-12-03T10:00:07Z", step=1),
+        _q_hook_row("h2", "2026-12-03T10:00:07Z", step=1, event_type="LLM_ERROR", execution_id="x1"),
+        _q_step_row("t1", "2026-12-03T10:00:05Z", 1, timed_ms=300, execution_id="x1"),
+    ]
+    self.assertEqual(
+        self._view_llm_rows(error_hook), [("h1", "LLM_RESPONSE"), ("t1", "LLM_RESPONSE")]
+    )
+    self.assertEqual(_eval_sample_query3_rows(error_hook), [(_MODEL, None), (_MODEL, 300)])
+    self.assertEqual(self._turn(error_hook), (2, 1))
+
+  def test_query3_keeps_hook_rows_of_a_session_whose_copies_disagree(self) -> None:
+    # The view moves the hook row to the turn its confirmed copy names.
+    rows = [
+        _q_hook_row("h1", "2026-12-03T10:00:07Z", step=1, call=1),
+        _q_hook_row("h1", "2026-12-03T10:00:08Z", step=1, call=1, confirmed=True, invocation="s-q:inv-2"),
+        _q_step_row("t1", "2026-12-03T10:00:05Z", 1, call=1, timed_ms=300),
+    ]
+    self.assertEqual(
+        self._view_llm_rows(rows), [("h1", "LLM_RESPONSE"), ("t1", "LLM_RESPONSE")]
+    )
+    self.assertEqual(_eval_sample_query3_rows(rows), [(_MODEL, None), (_MODEL, 300)])
+    self.assertEqual(self._turn(rows), (2, 0))
+
+  def test_subset_check_fails_on_a_hook_row_the_view_keeps(self) -> None:
+    rows = [
+        _q_step_row("t1", "2026-12-03T10:00:06Z", 1, timed_ms=4500),
+        _q_hook_row("h1", "2026-12-03T10:00:07Z", step=1),
+    ]
+    _assert_query_drops_are_view_drops(rows, [{"event_id": "t1"}])
+    with self.assertRaisesRegex(AssertionError, "the view keeps"):
+      _assert_query_drops_are_view_drops(rows, [{"event_id": "h1"}, {"event_id": "t1"}])
+
+  def test_query3_counts_timed_requests(self) -> None:
+    rows = [
+        _q_step_row("t1", "2026-12-03T10:00:05Z", 1, timed_ms=4500),
+        _q_step_row("t2", "2026-12-03T10:00:06Z", 2),
+    ]
+    (latency,) = _eval_sample_query_rows(3, rows)
+    self.assertEqual(
+        (latency["model"], latency["requests"], latency["timed_requests"], latency["p50_total_ms"]),
+        (_MODEL, 2, 1, 4500),
+    )
 
 
 if __name__ == "__main__":

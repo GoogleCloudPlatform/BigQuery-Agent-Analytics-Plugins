@@ -266,7 +266,8 @@ class TestLlmResponseLatency(_LatencyTestCase):
               self.assertEqual(c.llm(), [*hook, ("RESPONSE", "step", text, want)])
               # A step that comes after the Stop does not take the hook row's place.
               self.assertEqual(c.view(), [("RESPONSE", None)] * (1 + len(hook)) if at_next_turn else [("RESPONSE", want)])
-              self.assertEqual(c.query3(), [None, want] if reported else [want])
+              # Sample Query 3 leaves out the hook row where the view does.
+              self.assertEqual(c.query3(), [None, want] if reported and at_next_turn else [want])
 
   def test_report_without_text_times_the_step_that_its_call_starts_at(self) -> None:
     """External builds report no text; `initialNumSteps` then names the call's step.
@@ -1501,7 +1502,7 @@ class TestLatencyIsLeftOutInDoubt(_LatencyTestCase):
         c.step(2, "RUN_COMMAND", content="ok", duration_ms=4_000)
         c.stop(5_700)
         self.assertEqual(self._times(c), [("hook", None), (1, None)])
-        self.assertEqual((c.view(), c.query3()), ([("RESPONSE", None)], [None, None]))
+        self.assertEqual((c.view(), c.query3()), ([("RESPONSE", None)], [None]))
 
   def test_late_step_of_a_failed_attempt_takes_no_time_of_the_retry(self) -> None:
     """Its call number is the retry's, and so is its size, or it has no text but thinking."""
@@ -1719,7 +1720,7 @@ class TestLatencyNeedsTheWholeStory(_LatencyTestCase):
             c.reply(2, reply, 0)
             c.stop(3_000)
             self.assertEqual(self._ms(c), [("hook", None), ("step", None)])
-            self.assertEqual((c.view(), c.query3()), ([("RESPONSE", None)], [None, None]))
+            self.assertEqual((c.view(), c.query3()), ([("RESPONSE", None)], [None]))
 
   def test_step_that_the_hook_could_not_read_leaves_the_turn_without_latencies(self) -> None:
     """The call's time can span what was not read, and its reply can come late. The second turn after that is timed again."""
@@ -1878,13 +1879,17 @@ class TestLatencyNeedsAProvenOwner(_LatencyTestCase):
   """
 
   def _check(self, c: _Conversation, want: list[tuple[object, object]], view: list[object]) -> None:
-    """Compares the (writer or step index, ms) of all replies, and what the view and Sample Query 3 make of them."""
+    """Compares the (writer or step index, ms) of all replies, and what the view and Sample Query 3 make of them.
+
+    Sample Query 3 leaves out the same hook rows as the view: here each one it drops is replaced by its step.
+    """
     rows = [r for r in c.rows if r["event_type"] == "LLM_RESPONSE"]
     names = [json.loads(str(r["attributes"])) for r in rows]
     got = [("hook" if a.get("source") == "hook" else a.get("step_index"), _total_ms(r)) for a, r in zip(names, rows)]
     self.assertEqual(got, want)
-    self.assertCountEqual([ms for _, ms in c.view()], view)
-    self.assertCountEqual(c.query3(), [ms for _, ms in want])
+    kept = c.view()
+    self.assertCountEqual([ms for _, ms in kept], view)
+    self.assertCountEqual(c.query3(), [ms for kind, ms in kept if kind == "RESPONSE"])
 
   def test_call_without_a_first_step_index_can_span_a_tool_that_has_no_hooks(self) -> None:
     """The tool step is there before the call's report, and nothing says which call it belongs to."""

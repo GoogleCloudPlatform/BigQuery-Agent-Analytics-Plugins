@@ -22,7 +22,9 @@
 --
 -- Deduplication order:
 --   1. Deduplicate retried or re-imported rows by `event_id` (earliest
---      timestamp, deterministically tie-breaking same-timestamp re-imports in
+--      timestamp, then an `LLM_ERROR` copy before any other, so a call that
+--      one copy shows as failed counts as failed; then deterministically
+--      tie-breaking same-timestamp re-imports in
 --      favor of richer legacy-normalized token totals, cached input, output,
 --      and prompt tokens, then explicit uncached field presence, populated
 --      model, latency, non-empty attributed user_id, attributes length,
@@ -37,9 +39,9 @@
 --      collapse provisional `transcript_pending = true` rows against the
 --      authoritative transcript row per `(session_id, event_type, step_index)`
 --      with deterministic usage, latency, and `event_id` tie-breakers.
---   3. For `PostInvocation` hook-only fallback `LLM_RESPONSE` rows
---      (`attributes.source = 'hook'`, `attributes.step_type IS NULL`, and no
---      `usage_metadata`), pair them causally (`h.timestamp >= t.timestamp`, or
+--   3. For `PostInvocation` hook-only fallback `LLM_RESPONSE` and `LLM_ERROR`
+--      rows (`attributes.source = 'hook'`, `attributes.step_type IS NULL`, and
+--      no `usage_metadata`), pair them causally (`h.timestamp >= t.timestamp`, or
 --      regardless of flush timestamp when a unique 1-to-1 hook + transcript
 --      pair either shares a valid non-negative integer `step_index` with no
 --      invalid negative `call_index`, or has a `transcript_pending = true`
@@ -90,7 +92,7 @@
 
 CREATE OR REPLACE VIEW `{PROJECT}.{DATASET}.v_antigravity_events_dedup`
 OPTIONS (
-  description = 'Canonically deduplicated Antigravity plugin events (event_id + TOOL_COMPLETED transcript_pending + PostInvocation hook-fallback LLM_RESPONSE dedup) with all 17 base columns and typed convenience fields.'
+  description = 'Canonically deduplicated Antigravity plugin events (event_id + TOOL_COMPLETED transcript_pending + PostInvocation hook-fallback LLM_RESPONSE and LLM_ERROR dedup) with all 17 base columns and typed convenience fields.'
 )
 AS
 WITH raw_usage_cte AS (
@@ -457,6 +459,7 @@ event_id_deduped_cte AS (
          PARTITION BY event_id
          ORDER BY
            timestamp ASC,
+           IF(event_type = 'LLM_ERROR', 0, 1) ASC,
            IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,
            _norm_total_token_count DESC NULLS LAST,
            IF(raw_cached_content_token_count IS NOT NULL, 0, 1) ASC,
@@ -579,7 +582,7 @@ indexed_events_cte AS (
         COALESCE(TO_JSON_STRING(content), '') ASC
     ) AS _row_seq,
     COALESCE(
-      event_type = 'LLM_RESPONSE'
+      event_type IN ('LLM_RESPONSE', 'LLM_ERROR')
       AND COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'
       AND JSON_VALUE(attributes, '$.step_type') IS NULL
       AND JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count') IS NULL

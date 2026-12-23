@@ -168,13 +168,31 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   that names no model the one of its hook row. So a timed step without a model
   counts under a `NULL` model in Sample Query 3. Rows from `import` have no
   model call latency.
+
+  Sample Query 3 counts `LLM_RESPONSE` rows in `requests` and the ones with a
+  time in `timed_requests`. A reply that is cut short (`[TRUNCATED]` or
+  `truncated_fields`) has no time, and long replies are cut short more often,
+  so the percentiles can lean toward shorter replies. Sample Queries 3, 5 and 7
+  leave out a hook row without a time when exactly one transcript row of its
+  turn can replace it and it can replace no other: the two share a valid
+  `step_index`, or the hook row has none and they share a confirmed
+  `call_index`. `v_antigravity_events_dedup` collapses these pairs too, and
+  more. The queries leave out nothing in a session where copies of a row
+  disagree, and they read only rows between `@start` and `@end`, so for a
+  session that crosses either bound, the hook rows they leave out can differ
+  from the view's.
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication
   within a short window; for strict analytics accuracy, deduplicate at query
-  time with `QUALIFY ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1`
+  time with `QUALIFY ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC, IF(event_type = 'LLM_ERROR', 0, 1) ASC) = 1`
   (or `COUNT(DISTINCT event_id)`), and avoid running offline `import` on
-  conversations already captured live.
+  conversations already captured live. The second key lets a copy that shows
+  a call as failed (`LLM_ERROR`) win a same-timestamp tie, as in the sample
+  queries and `v_antigravity_events_dedup`. Sample Query 2 deduplicates
+  `LLM_RESPONSE` and `LLM_ERROR` rows together and keeps `LLM_RESPONSE` rows
+  only after that, so it leaves out the tokens of failed calls, which the
+  daily usage views count.
 - **Large-transcript prefix & retry cap (8 MiB)**: To keep hook latency bounded,
   full-prefix rewrite digests (`v2:`) and ephemeral in-memory consumed-step
   retry verification read at most **8 MiB** of the already-tailed transcript
@@ -891,7 +909,8 @@ WITH deduped_by_event_id AS (
   WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 24 HOUR)
     AND event_type = 'TOOL_COMPLETED'
     AND JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
-  QUALIFY event_id IS NULL OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1
+  QUALIFY event_id IS NULL
+    OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC, IF(event_type = 'LLM_ERROR', 0, 1) ASC) = 1
 ),
 canonical_tool_completions AS (
   SELECT *
