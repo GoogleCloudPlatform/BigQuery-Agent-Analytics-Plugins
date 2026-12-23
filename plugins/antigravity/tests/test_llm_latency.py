@@ -186,7 +186,7 @@ class _LatencyTestCase(unittest.TestCase):
     self._count = 0
 
   def conv(self, privacy: str = "full", *, start: bool = True) -> _Conversation:
-    """Returns a new conversation, begun by its SessionStart hook as live ones are."""
+    """Returns a new conversation, begun by its SessionStart hook. Live, that hook comes once the first prompt is written."""
     self._count += 1
     c = _Conversation(self.root / f"conv-{self._count}", privacy)
     if start:
@@ -269,7 +269,11 @@ class TestLlmResponseLatency(_LatencyTestCase):
               self.assertEqual(c.query3(), [None, want] if reported else [want])
 
   def test_report_without_text_times_the_step_that_its_call_starts_at(self) -> None:
-    """External builds report no text; `initialNumSteps` then names the call's step, also when the step comes later."""
+    """External builds report no text; `initialNumSteps` then names the call's step.
+
+    Until the Stop, the rest of the call's part can still come, so only a step
+    that the Stop reads is timed.
+    """
     for privacy in ("full", "metadata_only"):
       for late in (False, True):
         with self.subTest(privacy=privacy, late=late):
@@ -291,8 +295,9 @@ class TestLlmResponseLatency(_LatencyTestCase):
           if late:
             c.reply(3, "Passed")
           c.stop(2_700)
-          self.assertEqual([(kind, writer, ms) for kind, writer, _, ms in c.llm()], [("RESPONSE", "step", None), ("RESPONSE", "step", 500)])
-          self.assertEqual((c.view(), c.query3()), ([("RESPONSE", None), ("RESPONSE", 500)], [None, 500]))
+          want = 500 if late else None
+          self.assertEqual([(kind, writer, ms) for kind, writer, _, ms in c.llm()], [("RESPONSE", "step", None), ("RESPONSE", "step", want)])
+          self.assertEqual((c.view(), c.query3()), ([("RESPONSE", None), ("RESPONSE", want)], [None, want]))
 
   def test_step_index_of_the_report_can_only_rule_a_step_out(self) -> None:
     for n, named, want in ((1, 1, 300), (1, 2, None), (None, 1, None)):
@@ -587,52 +592,86 @@ class TestLatencyOfRetriedAndRepeatedCalls(_LatencyTestCase):
 
   def test_report_of_a_call_that_was_not_seen_to_start_leaves_the_running_call_untimed(self) -> None:
     for call in (0, None):
-      with self.subTest(call=call):
-        c = self.conv()
-        c.pre(1_000, call, executionId="e2")
-        c.post(1_200, call, "Other", executionId="e1")
-        c.post(1_500, call, "Mine", executionId="e2")
-        self.assertEqual(c.llm(), [("RESPONSE", "hook", "Other", None), ("RESPONSE", "hook", "Mine", None)])
+      for other in (False, True):
+        with self.subTest(call=call, other=other):
+          c = self.conv()
+          c.user(0, "Q1")
+          c.pre(1_000, call, n=1, executionId="e2")
+          c.reply(1, "Mine")
+          if other:
+            c.post(1_200, call, "Mine", n=1, executionId="e1")
+          c.post(1_500, call, "Mine", n=1, executionId="e2")
+          c.stop(1_600)
+          self.assertEqual(c.llm(), [("RESPONSE", "step", "Mine", None if other else 500)])
 
   def test_report_that_fits_two_attempts_times_neither(self) -> None:
-    c = self.conv()
-    c.pre(1_000, 0)
-    c.pre(2_500, 0, model=FLASH)
-    c.post(3_000, 0, "R0", model=None)
-    c.pre(4_000, 1, model=FLASH)
-    c.post(4_700, 1, "R1", model=FLASH)
-    self.assertEqual(c.llm(), [("RESPONSE", "hook", "R0", None), ("RESPONSE", "hook", "R1", None)])
+    for retried in (False, True):
+      with self.subTest(retried=retried):
+        c = self.conv()
+        c.user(0, "Q1")
+        c.pre(1_000, 0, n=1)
+        if retried:
+          c.pre(2_500, 0, n=1, model=FLASH)
+        c.reply(1, "R0")
+        c.post(3_000, 0, "R0", n=1, model=None if retried else PRO)
+        c.pre(4_000, 1, n=2, model=FLASH)
+        c.reply(2, "R1")
+        c.post(4_700, 1, "R1", n=2, model=FLASH)
+        c.stop(4_800)
+        want = [None, None] if retried else [2_000, 700]
+        self.assertEqual(c.llm(), [("RESPONSE", "step", "R0", want[0]), ("RESPONSE", "step", "R1", want[1])])
 
     # Also without call numbers, and in the next turn.
-    c = self.conv()
-    c.pre(1_000)
-    c.pre(2_500)
-    c.post(3_000, text="R0")
-    c.pre(4_000)
-    c.post(4_700, text="R1")
-    c.stop(4_800)
-    c.pre(6_000, user="Q2")
-    c.post(6_400, text="R2")
-    self.assertEqual([ms for *_, ms in c.llm()], [None, None, None])
+    for retried in (False, True):
+      with self.subTest(retried=retried, numbered=False):
+        c = self.conv()
+        c.user(0, "Q1")
+        c.pre(1_000, n=1)
+        if retried:
+          c.pre(2_500, n=1)
+        c.reply(1, "R0")
+        c.post(3_000, text="R0", n=1)
+        c.stop(3_100)
+        c.user(2, "Q2")
+        c.pre(6_000, user="Q2", n=3)
+        c.reply(3, "R2", at=6_100)
+        c.post(6_400, text="R2", n=3)
+        c.stop(6_500, 2)
+        self.assertEqual([ms for *_, ms in c.llm()], [None, None] if retried else [2_000, 400])
 
   def test_report_of_a_first_call_that_was_retried_twice_times_no_retry(self) -> None:
     """Each start of a turn's first call opens a turn, so its report can come two turns later."""
-    c = self.conv()
-    c.pre(1_000, 0, executionId="e1")
-    c.pre(3_000, 0, executionId="e2")
-    c.pre(4_500, 0, executionId="e1")
-    c.post(4_501, 0, "First", executionId="e1")
-    self.assertEqual(c.llm(), [("RESPONSE", "hook", "First", None)])
+    for retried in (False, True):
+      with self.subTest(retried=retried):
+        c = self.conv()
+        c.user(0, "Q1")
+        if retried:
+          c.pre(1_000, 0, n=1, executionId="e1")
+          c.pre(3_000, 0, n=1, executionId="e2")
+        c.pre(4_500, 0, n=1, executionId="e1")
+        c.reply(1, "First")
+        c.post(5_000, 0, "First", n=1, executionId="e1")
+        c.stop(5_100)
+        self.assertEqual(c.llm(), [("RESPONSE", "step", "First", None if retried else 500)])
 
   def test_report_of_a_cancelled_turn_takes_no_time_of_the_next_turn(self) -> None:
     for call in (0, None):
-      with self.subTest(call=call):
-        c = self.conv()
-        c.pre(1_000, call, model=FLASH, executionId="e1")
-        c.stop(1_400)
-        c.pre(2_000, call, user="Q2")
-        c.post(2_500, call, "Final answer", model=FLASH, executionId="e1")
-        self.assertEqual(c.llm(), [("RESPONSE", "hook", "Final answer", None)])
+      for cancelled in (False, True):
+        with self.subTest(call=call, cancelled=cancelled):
+          c = self.conv()
+          c.user(0, "Q1")
+          if cancelled:
+            c.pre(1_000, call, n=1, model=FLASH, executionId="e1")
+            c.stop(1_400)
+          c.user(1, "Q2")
+          c.pre(2_000, call, user="Q2", n=2)
+          c.reply(2, "Final answer")
+          if cancelled:
+            c.post(2_500, call, "Final answer", n=2, model=FLASH, executionId="e1")
+          else:
+            c.post(2_500, call, "Final answer", n=2)
+          c.stop(2_600, 2)
+          self.assertEqual(c.llm(), [("RESPONSE", "step", "Final answer", None if cancelled else 500)])
 
   def test_report_that_belongs_to_the_stopped_turn_takes_no_time_of_the_next_turn(self) -> None:
     """Its execution is the stopped turn's, while the running call names none."""
@@ -651,11 +690,17 @@ class TestLatencyOfRetriedAndRepeatedCalls(_LatencyTestCase):
         self.assertEqual(c.llm(), [("RESPONSE", "step", "First", 300 if first else None), ("RESPONSE", "step", "Late", None)])
 
   def test_session_start_ends_the_time_of_a_running_call(self) -> None:
-    c = self.conv()
-    c.pre(1_000, 0)
-    c.fire("start", 9_000)
-    c.post(9_500, 0, "Hi")
-    self.assertEqual(c.llm(), [("RESPONSE", "hook", "Hi", None)])
+    for again in (False, True):
+      with self.subTest(again=again):
+        c = self.conv()
+        c.user(0, "Q1")
+        c.pre(1_000, 0, n=1)
+        if again:
+          c.fire("start", 9_000)
+        c.reply(1, "Hi")
+        c.post(9_500, 0, "Hi", n=1)
+        c.stop(9_600)
+        self.assertEqual(c.llm(), [("RESPONSE", "step", "Hi", None if again else 8_500)])
 
 
 class TestLatencyOfTranscriptSteps(_LatencyTestCase):
@@ -795,16 +840,30 @@ class TestLatencyOfTranscriptSteps(_LatencyTestCase):
     c.stop(2_100)
     self.assertEqual(c.llm(), [("RESPONSE", "step", "Later", None)])
 
-  def test_cut_step_at_the_calls_first_index_has_its_latency_unless_the_report_has_a_text(self) -> None:
-    """A text that is cut short can no longer be told from another one. Live hooks give none."""
-    for text, want in ((None, 300), ("A long reply", None)):
-      with self.subTest(text=text):
+  def test_cut_step_at_the_calls_first_index_has_no_latency(self) -> None:
+    """A text that is cut short can no longer be told from another one. Live hooks give none.
+
+    A report without a text times no reply, so only the Stop can time the step, and only a whole one.
+    """
+    for text, late, cut, want in (
+        (None, True, False, 300),
+        (None, True, True, None),
+        (None, False, True, None),
+        ("A long reply", True, True, None),
+        ("A long reply", False, True, None),
+    ):
+      with self.subTest(text=text, late=late, cut=cut):
         c = self.conv()
         c.user(0, "Q1")
         c.pre(1_000, 0, n=1)
-        c.reply(1, "A long rep", truncated_fields=["content"])
+        step = {"truncated_fields": ["content"]} if cut else {}
+        if not late:
+          c.reply(1, "A long rep", **step)
         c.post(1_300, 0, text, n=1)
-        self.assertEqual([ms for *_, ms in c.llm()], [want])
+        if late:
+          c.reply(1, "A long rep", **step)
+        c.stop(1_400)
+        self.assertEqual([ms for _, writer, _, ms in c.llm() if writer == "step"], [want])
 
   def test_steps_of_a_rewritten_transcript_have_no_latency(self) -> None:
     """The step indexes that the hooks named are the old file's."""
@@ -868,8 +927,10 @@ class TestLatencyIsLeftOutInDoubt(_LatencyTestCase):
                 c.reply(3, "Passed")
               c.stop(2_700)
               hook_rows = [("hook", None)] * 2 if late and texts[0] else []
-              # Under metadata_only nothing is left of a reported text to compare a late step with.
-              want = [None, 500 if named and not (privacy == "metadata_only" and late and texts[1]) else None]
+              # A report without a text times no reply, but the Stop can. Under
+              # metadata_only nothing is left of a reported text to compare a late step with.
+              timed_late = not (privacy == "metadata_only" and texts[1])
+              want = [None, 500 if named and (timed_late if late else texts[1]) else None]
               self.assertCountEqual(self._times(c), [*hook_rows, *zip((1, 3), want)])
               timed = [ms for ms in want if ms is not None]
               self.assertEqual([ms for _, ms in c.view() if ms is not None], timed)
@@ -922,7 +983,8 @@ class TestLatencyIsLeftOutInDoubt(_LatencyTestCase):
           ("same start, cut without a marker", {"text": "A long reply"}, {"content": "A long rep...", "truncated_fields": ["content"]}, None),
           ("nothing cut", {"text": "A long reply", "modelThinking": "First this"}, {"content": "A long reply", "thinking": "First this"}, 300),
           ("other thinking", {"text": "Hi", "modelThinking": "First this"}, {"content": "Hi", "thinking": "Then that, too"}, None),
-          ("no text reported, step cut", {"text": None}, {"content": "A long rep...[TRUNCATED]"}, 300),
+          # A report without a text times no reply, and the Stop reads no new step.
+          ("no text reported, step cut", {"text": None}, {"content": "A long rep...[TRUNCATED]"}, None),
           ("other start", {"text": "A long reply"}, {"content": "Another...[TRUNCATED]"}, None),
           ("same text, thinking cut", {"text": "Hi", "modelThinking": "First this"}, {"content": "Hi", "thinking": "First...[TRUNCATED]"}, None),
           ("same text, other thinking", {"text": "Hi", "modelThinking": "First this"}, {"content": "Hi", "thinking": "Then...[TRUNCATED]"}, None),
@@ -1012,8 +1074,12 @@ class TestLatencyIsLeftOutInDoubt(_LatencyTestCase):
           c.user(0, "Q1")
           c.pre(1_000, 0, n=1)
           c.step(1, kind, content="note")
-          c.reply(2, "Hi")
+          if text:
+            c.reply(2, "Hi")
           c.post(1_300, 0, text, n=1)
+          if not text:
+            # A report without a text times no reply, but the Stop can.
+            c.reply(2, "Hi")
           c.stop(1_400)
           self.assertEqual(self._times(c), [(2, want)])
 
@@ -1056,7 +1122,7 @@ class TestLatencyIsLeftOutInDoubt(_LatencyTestCase):
         c.step(1, "EPHEMERAL_MESSAGE", content="note")
       c.reply(2, "Second")
       if not third:
-        c.post(1_900, 1, n=2)
+        c.post(1_900, 1, "Second", n=2)
       c.stop(2_100)
       with self.subTest(first=first, tool=tool, third=third):
         self.assertEqual(self._times(c), [*([(1, None)] if first else []), (2, want)])
@@ -1096,14 +1162,20 @@ class TestLatencyIsLeftOutInDoubt(_LatencyTestCase):
     self.assertEqual(self._times(c), [("hook", None), (1, None), (2, None)])
 
   def test_prompt_that_waits_behind_a_reply_does_not_cost_the_reply_its_latency(self) -> None:
-    for text, n, want in (("Hi", 1, 300), ("Hi", None, None), (None, 1, 300)):
-      with self.subTest(text=text, n=n):
+    # A report without a text times no reply, but the Stop can.
+    for text, n, late, want in (("Hi", 1, False, 300), ("Hi", None, False, None), (None, 1, True, 300), (None, 1, False, None)):
+      with self.subTest(text=text, n=n, late=late):
         c = self.conv()
         c.user(0, "Q1")
         c.pre(1_000, 0, n=n)
-        c.reply(1, "Hi")
-        c.user(2, "Q2")
+        if not late:
+          c.reply(1, "Hi")
+          c.user(2, "Q2")
         c.post(1_300, 0, text, n=n)
+        if late:
+          c.reply(1, "Hi")
+          c.user(2, "Q2")
+          c.stop(1_400)
         self.assertEqual(self._times(c), [(1, want)])
 
   def test_late_step_after_its_turn_ended_has_no_latency(self) -> None:
@@ -1192,13 +1264,14 @@ class TestLatencyIsLeftOutInDoubt(_LatencyTestCase):
 
   def test_size_alone_tells_no_step_after_a_failed_turn(self) -> None:
     """A step can still be the failed call's, however late, unless its index, its `created_at` and its text are the later call's."""
-    untimed = {2: [None, None], 3: [None], 4: [None, None]}
+    # Under metadata_only, a late reply of turn 2 would leave turn 3 in doubt too.
+    untimed = {2: [None], 3: [None], 4: [None, None]}
     for prompts, named, dated, want in (
         (False, False, False, untimed),
         (True, False, False, untimed),
         (True, False, True, untimed),
         (True, True, False, untimed),
-        (True, True, True, {2: [None, None], 3: [300], 4: [None, None]}),
+        (True, True, True, {2: [None], 3: [300], 4: [None, None]}),
     ):
       with self.subTest(prompts=prompts, named=named, dated=dated):
         c = self.conv("metadata_only")
@@ -1207,7 +1280,7 @@ class TestLatencyIsLeftOutInDoubt(_LatencyTestCase):
         c.stop(1_400)
         times: dict[int, list[object]] = {}
         index = -1 if named else 0
-        for turn, late in ((2, True), (3, False), (4, True)):
+        for turn, late in ((2, False), (3, False), (4, True)):
           at = turn * 10_000
           before = len(c.rows)
           if prompts:
@@ -1591,8 +1664,8 @@ class TestLatencyNeedsTheWholeStory(_LatencyTestCase):
         # After two attempts at one index, the retry's own step can still come in the next turn.
         self._ordinary_turn(c, index + 1, 9_000, 250)
         self._ordinary_turn(c, index + 3, 19_000, 350)
-        # The same goes for a reply that is not the reported one.
-        in_doubt = failed or (privacy == "full" and report != {"modelOutput": step["content"]})
+        # The same goes for a reply that is not the reported one, or cannot be compared with it.
+        in_doubt = failed or privacy == "metadata_only" or report != {"modelOutput": step["content"]}
         self.assertEqual(self._ms(c)[-2:], [("step", None if in_doubt else 250), ("step", 350)])
 
   def test_failure_that_only_the_transcript_shows_leaves_the_retry_without_a_step(self) -> None:
@@ -1887,7 +1960,7 @@ class TestLatencyNeedsAProvenOwner(_LatencyTestCase):
           c.user(3, "Q3", at=8_000)
           c.pre(8_050, 0, n=4, user="Q3")
           c.reply(4, "Alpha", at=at)
-          c.post(8_750, 0, n=4)
+          c.post(8_750, 0, "Alpha", n=4)
           c.stop(8_800, 3)
           self._check(c, [(2, None), (4, want)], [None, want])
 
@@ -1977,7 +2050,7 @@ class TestLatencyNeedsAProvenOwner(_LatencyTestCase):
   def test_ordinary_calls_keep_their_latency_with_times_in_whole_seconds(self) -> None:
     """As live transcripts have them, at once or late, and with or without the reply's text in the report.
 
-    Live reports have no text. Only the call that asks for a tool has no time then.
+    Live reports have no text. Then only a reply that the Stop reads has a time.
     """
     for privacy in ("full", "metadata_only"):
       for late in (False, True):
@@ -2009,8 +2082,12 @@ class TestLatencyNeedsAProvenOwner(_LatencyTestCase):
             c.post(9_350, 0, say("Second"), n=5)
             c.stop(9_400, 2)
             hooks = [("hook", None)] if late and text else []
-            passed = None if late and text and privacy == "metadata_only" else 1_500
-            self._check(c, [*hooks, (1, None), *hooks, (3, passed), (5, 250)], [None, passed, 250])
+            # Under metadata_only nothing is left of a reported text to compare a late
+            # step with, nor can the next call tell where its part begins.
+            compared = text and not (late and privacy == "metadata_only")
+            passed = 1_500 if compared or (late and not text) else None
+            second = 250 if compared else None
+            self._check(c, [*hooks, (1, None), *hooks, (3, passed), (5, second)], [None, passed, second])
 
   def test_no_single_change_to_an_ordinary_conversation_gives_a_wrong_time(self) -> None:
     """Each hook and each step is left out, comes again, comes late, or lacks one of its fields."""
@@ -2079,19 +2156,23 @@ class TestLatencyIsGivenOutOnlyOnceProven(_LatencyTestCase):
   _TOOL = {"toolCall": {"id": "t", "name": "run_command", "args": {}}}
 
   def _check(self, name: str, play: Callable[[_Conversation], None], want: dict[int, object], *, start: bool = True) -> None:
-    """Plays a conversation in both privacy modes. `want` has the time of each reply by step index; hook rows have none."""
+    """Plays a conversation in both privacy modes."""
     for privacy in ("full", "metadata_only"):
       with self.subTest(name, privacy=privacy):
         c = self.conv(privacy, start=start)
         c.user(0, "Q1")
         play(c)
-        rows = [(json.loads(str(r["attributes"])), _total_ms(r)) for r in c.rows if r["event_type"] == "LLM_RESPONSE"]
-        steps = [(a["step_index"], ms) for a, ms in rows if a.get("source") != "hook"]
-        self.assertEqual(steps, list(want.items()))
-        self.assertEqual({ms for a, ms in rows if a.get("source") == "hook"} - {None}, set())
-        times = sorted(ms for ms in want.values() if ms is not None)
-        self.assertEqual(sorted(ms for _, ms in c.view() if ms is not None), times)
-        self.assertEqual(sorted(ms for ms in c.query3() if ms is not None), times)
+        self._assert_times(c, want)
+
+  def _assert_times(self, c: _Conversation, want: dict[int, object]) -> None:
+    """`want` has the time of each reply by step index; hook rows have none."""
+    rows = [(json.loads(str(r["attributes"])), _total_ms(r)) for r in c.rows if r["event_type"] == "LLM_RESPONSE"]
+    steps = [(a["step_index"], ms) for a, ms in rows if a.get("source") != "hook"]
+    self.assertEqual(steps, list(want.items()))
+    self.assertEqual({ms for a, ms in rows if a.get("source") == "hook"} - {None}, set())
+    times = sorted(ms for ms in want.values() if ms is not None)
+    self.assertEqual(sorted(ms for _, ms in c.view() if ms is not None), times)
+    self.assertEqual(sorted(ms for ms in c.query3() if ms is not None), times)
 
   def test_reply_that_asks_for_a_tool_has_no_time(self) -> None:
     """Its tool can have run before the report, without hooks, and its step can come later or never."""
@@ -2136,7 +2217,7 @@ class TestLatencyIsGivenOutOnlyOnceProven(_LatencyTestCase):
         c.tool(1_400 + 100 * i, 1_450 + 100 * i, 2 + i)
       c.pre(2_000, 1, n=2 + tools)
       c.reply(2 + tools, "Done")
-      c.post(2_500, 1, n=2 + tools)
+      c.post(2_500, 1, "Done", n=2 + tools)
       c.stop(2_600)
 
     self._check("both ran", lambda c: _play(c, 2), {1: None, 4: 500})
@@ -2217,7 +2298,8 @@ class TestLatencyIsGivenOutOnlyOnceProven(_LatencyTestCase):
       reply = lambda: c.reply(1, "Alpha", 0, **({"model": step} if step else {}))  # noqa: E731
       if not late:
         reply()
-      c.post(5_500, 0, n=1, model=post)
+      # A report without a text times no reply, but the Stop can.
+      c.post(5_500, 0, None if late else "Alpha", n=1, model=post)
       if late:
         reply()
       if fails:
@@ -2271,7 +2353,7 @@ class TestLatencyIsGivenOutOnlyOnceProven(_LatencyTestCase):
       c.step(2, "RUN_COMMAND", content="ok")
       c.pre(2_000, 1, n=3, model=FLASH)
       c.reply(3, "Done", 1, model=FLASH)
-      c.post(2_500, 1, n=3, model=FLASH)
+      c.post(2_500, 1, "Done", n=3, model=FLASH)
       c.stop(2_700)
 
     self._check("read by the next call", _tool_round, {1: None, 3: 500})
@@ -2300,12 +2382,15 @@ class TestLatencyIsGivenOutOnlyOnceProven(_LatencyTestCase):
     self.assertIsNone(llm_timing.row_latency({2: {"ms": 300}}, {"step_index": 2, "model": PRO}))
 
   def test_first_call_is_timed_only_after_its_session_start(self) -> None:
-    """Without that hook, an earlier start of the same call can have been lost with the whole state directory."""
+    """Without that hook, an earlier start of the same call can have been lost with the whole state directory.
+
+    Live, the first prompt is written before SessionStart.
+    """
 
     def _call(c: _Conversation, at: int, n: int, text: str) -> None:
       c.pre(at, 0, n=n)
       c.reply(n, text)
-      c.post(at + 300, 0, n=n)
+      c.post(at + 300, 0, text, n=n)
       c.stop(at + 400)
 
     def _lost(c: _Conversation, *hooks: tuple[str, dict[str, object]]) -> None:
@@ -2321,9 +2406,35 @@ class TestLatencyIsGivenOutOnlyOnceProven(_LatencyTestCase):
     again = {1: None, 3: 300}
     for start in (False, True):
       self._check(f"state lost, start seen: {start}", _lost, again, start=start)
-      # It finds a step already, or does not say where the steps would be.
-      self._check(f"start comes again: {start}", lambda c: _lost(c, ("start", {})), again, start=start)
+      # It finds only the prompt, as a first start does, so the call is timed from
+      # the PreInvocation after it.
+      self._check(f"start comes again: {start}", lambda c: _lost(c, ("start", {})), {1: 300, 3: 300}, start=start)
+      # It does not say where the steps would be.
       self._check(f"start names no transcript: {start}", lambda c: _lost(c, ("start", {"transcriptPath": ""})), again, start=start)
+
+    def _first(c: _Conversation, *, moved: bool = False, reply_first: bool = False, text: str | None = "Hello") -> None:
+      if reply_first:
+        c.reply(1, "Old")
+      away = c.tx.with_name("away.jsonl")
+      if moved:
+        # The transcript can be back later, with steps of earlier calls.
+        c.tx.rename(away)
+      c.fire("start", 900)
+      if moved:
+        away.rename(c.tx)
+      n = 2 if reply_first else 1
+      c.pre(1_000, 0, n=n)
+      if text:
+        c.reply(n, text)
+      c.post(1_300, 0, text, n=n)
+      if not text:
+        c.reply(n, "Hello")
+      c.stop(1_400)
+
+    self._check("start after the prompt", _first, {1: 300}, start=False)
+    self._check("start after the prompt, no text in the report", lambda c: _first(c, text=None), {1: 300}, start=False)
+    self._check("start after a reply", lambda c: _first(c, reply_first=True), {1: None, 2: None}, start=False)
+    self._check("start finds no transcript", lambda c: _first(c, moved=True), {1: None}, start=False)
 
     def _two_turns(c: _Conversation) -> None:
       _call(c, 1_000, 1, "Hello")
@@ -2342,9 +2453,453 @@ class TestLatencyIsGivenOutOnlyOnceProven(_LatencyTestCase):
       c.reply(1, "Hel")
       c.fire("stop", 5_600, executionNum=1, fullyIdle=True, **how)
 
-    for how in ({"terminationReason": "ERROR"}, {"terminationReason": "USER_CANCELED"}, {"terminationReason": "COMPLETED", "error": "stream reset"}):
+    for how in (
+        *({"terminationReason": reason} for reason in ("ERROR", "FAILED", "INTERNAL_ERROR", "ABORTED", "CANCELLED_ERROR", "CANCELLED", "USER_CANCELED")),
+        {"terminationReason": "COMPLETED", "error": "stream reset"},
+        # The turn's last reply is another one, or cannot be compared with it.
+        {"terminationReason": "COMPLETED", "finalModelOutput": "Bravo"},
+        {"terminationReason": "COMPLETED", "finalModelOutput": "password=example_two"},
+    ):
       self._check(f"{how}", lambda c: _play(c, how), {1: None})
-    self._check("no failure", lambda c: _play(c, {"terminationReason": "NO_TOOL_CALL"}), {1: 4_500})
+    for how in ({"terminationReason": "NO_TOOL_CALL"}, {"terminationReason": "COMPLETED", "finalModelOutput": "Hel"}):
+      self._check(f"no failure: {how}", lambda c: _play(c, how), {1: 4_500})
+
+  def test_late_reply_read_by_a_stop_that_cut_its_last_reply_has_no_time(self) -> None:
+    """A final output that was cut can be the start of another reply."""
+
+    def _play(c: _Conversation, cut: dict[str, object]) -> None:
+      c.pre(1_000, 0, n=1)
+      c.post(5_500, 0, n=1)
+      c.reply(1, "Hel")
+      c.stop(5_600, finalModelOutput="Hel", **cut)
+
+    for cut in ({"finalModelOutputTruncated": True}, {"truncatedFields": ["finalModelOutput"]}, {"truncated_fields": ["finalModelOutput"]}):
+      self._check(f"{cut}", lambda c: _play(c, cut), {1: None})
+    self._check("not cut", lambda c: _play(c, {}), {1: 4_500})
+
+  def test_report_without_a_text_times_no_reply_that_a_hidden_retry_can_follow(self) -> None:
+    """The reply can have been cut off, with the retry's steps still to come. Only the report's text, or the Stop, can tell."""
+
+    def _play(c: _Conversation, model: str | None, then: str, text: str | None = None) -> None:
+      named = {"model": model} if model else {}
+      c.pre(1_000, 0, n=1)
+      c.reply(1, "Alpha", **named)
+      c.post(5_500, 0, text, n=1)
+      if then == "error":
+        c.error(2, "stream reset")
+      if then != "nothing":
+        c.reply(3 if then == "error" else 2, "Bravo", **named)
+      c.stop(5_700)
+
+    for model in (PRO, None):
+      self._check(f"{model}, then an error", lambda c: _play(c, model, "error"), {1: None, 3: None})
+      self._check(f"{model}, then a late reply", lambda c: _play(c, model, "reply"), {1: None, 2: None})
+      self._check(f"{model}, nothing more", lambda c: _play(c, model, "nothing"), {1: None})
+      self._check(f"{model}, the report has the text", lambda c: _play(c, model, "nothing", "Alpha"), {1: 4_500})
+    self._check("read by the Stop", lambda c: (c.pre(1_000, 0, n=1), c.post(5_500, 0, n=1), c.reply(1, "Alpha"), c.stop(5_700)), {1: 4_500})
+
+  def test_replies_that_differ_only_in_a_secret_are_not_the_same(self) -> None:
+    """Redacted, they are. So a text with a secret is neither compared nor saved, not even as a hash."""
+
+    def _play(c: _Conversation, step: str, report: str, *, thinking: tuple[str, str] = ("", ""), fails: bool = False) -> None:
+      c.pre(1_000, 0, n=1)
+      c.reply(1, step, **({"thinking": thinking[0]} if thinking[0] else {}))
+      c.post(5_500, 0, report, n=1, **({"modelThinking": thinking[1]} if thinking[1] else {}))
+      if "password" in report + thinking[1]:
+        self.assertEqual([call for call in c.state()["llm_timing"]["calls"] if {"text", "thought"} & set(call)], [])
+      if fails:
+        c.error(2, "stream reset")
+        c.reply(3, report)
+      c.stop(5_700)
+
+    self._check("another secret, then an error", lambda c: _play(c, "password=example_1", "password=example_two", fails=True), {1: None, 3: None})
+    self._check("another secret in the thinking", lambda c: _play(c, "Alpha", "Alpha", thinking=("password=example_1", "password=example_two")), {1: None})
+    self._check("the same secret", lambda c: _play(c, "password=example_two", "password=example_two"), {1: None})
+    self._check("no secret", lambda c: _play(c, "Alpha", "Alpha"), {1: 4_500})
+
+  def test_report_that_names_tools_or_leaves_out_its_text_times_no_reply(self) -> None:
+    """A tool that only the report names can run before the reply's step. Output tokens without a text show a text that was left out."""
+
+    def _tools(c: _Conversation, **report: object) -> None:
+      c.pre(1_000, 0, n=1)
+      c.reply(1, "Run")
+      c.post(5_600, 0, "Run", n=1, **report)
+      c.stop(5_700)
+
+    for key in ("toolCalls", "tool_calls"):
+      self._check(key, lambda c: _tools(c, **{key: _RUN}), {1: None})
+    # A list that is cut or that is not a list of tools can name one.
+    for report in ({"toolCalls": {}}, {"toolCalls": False}, {"tool_calls": 0}, {"toolCalls": ""}, {"toolCalls": [], "tool_calls": {}}, {"toolCallsTruncated": True}):
+      self._check(f"{report}", lambda c: _tools(c, **report), {1: None})
+    for report in ({}, {"toolCalls": None}, {"toolCalls": [], "tool_calls": []}):
+      self._check(f"no tools, {report}", lambda c: _tools(c, **report), {1: 4_600})
+
+    def _tokens(c: _Conversation, usage: dict[str, int]) -> None:
+      c.pre(1_000, 0, n=1)
+      c.post(5_500, 0, n=1, usageMetadata=usage)
+      c.reply(1, "Hel")
+      c.stop(5_600)
+
+    for usage in ({"candidatesTokenCount": 9}, {"thoughtsTokenCount": 9}):
+      self._check(f"{usage}", lambda c: _tokens(c, usage), {1: None})
+    self._check("no output tokens", lambda c: _tokens(c, {"promptTokenCount": 9, "candidatesTokenCount": 0}), {1: 4_500})
+
+  def test_report_that_names_the_tools_of_its_reply_leaves_the_next_call_its_time(self) -> None:
+    """Once each tool that the reply or its report names has its step, the call after it is ordinary. A list that is cut or malformed can name more."""
+
+    def _play(c: _Conversation, asked: dict[str, object], report: dict[str, object], doubt: bool) -> None:
+      c.pre(1_000, 0, n=1)
+      c.reply(1, "Run", **asked)
+      c.post(1_300, 0, "Run", n=1, **report)
+      c.tool(1_400, 2_000, 2)
+      c.pre(2_100, 1, n=3)
+      c.reply(3, "Turn 1 final")
+      c.post(2_600, 1, "Turn 1 final", n=3)
+      c.stop(2_700)
+      c.user(4, "Q2")
+      c.pre(3_000, 0, user="Q2", n=5)
+      c.reply(5, "Turn 2 final")
+      c.post(3_400, 0, "Turn 2 final", n=5)
+      c.stop(3_500, 2)
+      self.assertIs(c.state()["llm_timing"]["doubt"], doubt)
+
+    for asked in ({"tool_calls": _RUN}, {}):
+      for key in ("toolCalls", "tool_calls"):
+        self._check(f"{asked}, {key}", lambda c: _play(c, asked, {key: _RUN}, False), {1: None, 3: 500, 5: 400})
+    self._check("only the reply names it", lambda c: _play(c, {"tool_calls": _RUN}, {}, False), {1: None, 3: 500, 5: 400})
+    self._check("both lists name it", lambda c: _play(c, {"tool_calls": _RUN}, {"toolCalls": _RUN, "tool_calls": _RUN}, False), {1: None, 3: 500, 5: 400})
+    malformed = (
+        {"toolCalls": "run_command"},
+        {"toolCalls": ["run_command"]},
+        {"toolCalls": True},
+        {"toolCalls": {}},
+        {"tool_calls": False},
+        {"toolCalls": _RUN, "truncatedFields": ["toolCalls"]},
+        {"toolCalls": _RUN, "toolCallsTruncated": True},
+        # Two lists that differ do not tell which one is right.
+        {"toolCalls": _RUN, "tool_calls": "x"},
+        {"toolCalls": _RUN, "tool_calls": _RUN * 2},
+        {"toolCalls": _RUN, "tool_calls": []},
+    )
+    for report in malformed:
+      self._check(f"{report}", lambda c: _play(c, {"tool_calls": _RUN}, report, True), {1: None, 3: None, 5: None})
+
+  def test_tools_that_a_report_after_them_names_count_too(self) -> None:
+    """A tool's hooks can read the reply before its report. That report can still name more tools than ran, and the ones that did not run yet can still run."""
+
+    def _play(c: _Conversation, asked: dict[str, object], named: int, *, step: bool = True) -> None:
+      c.pre(1_000, 0, n=1)
+      c.reply(1, "Run", **asked)
+      c.tool(1_100, 1_200, 2, step=step)
+      c.post(1_300, 0, n=1, toolCalls=_RUN * named)
+      n = 3 if step else 2
+      c.pre(2_000, 1, n=n)
+      c.reply(n, "Done")
+      c.post(2_500, 1, "Done", n=n)
+      c.stop(2_600)
+
+    for asked in ({}, {"tool_calls": _RUN}):
+      self._check(f"{asked}, two named", lambda c: _play(c, asked, 2), {1: None, 3: None})
+      self._check(f"{asked}, one named", lambda c: _play(c, asked, 1), {1: None, 3: 500})
+    self._check("the reply names two, its report one", lambda c: _play(c, {"tool_calls": _RUN * 2}, 1), {1: None, 3: None})
+    self._check("its step never came", lambda c: _play(c, {}, 1, step=False), {1: None, 2: None})
+
+    def _second_tool_without_hooks(c: _Conversation) -> None:
+      c.pre(1_000, 0, n=1)
+      c.reply(1, "Run both", tool_calls=_RUN)
+      c.tool(1_200, 1_300, 2)
+      c.post(1_400, 0, n=1, toolCalls=_RUN * 2)
+      c.pre(2_000, 1, n=3)
+      c.reply(3, "Done")
+      c.post(6_500, 1, "Done", n=3)
+      c.step(4, "RUN_COMMAND", content="ok", duration_ms=4_000)
+      c.stop(6_600)
+
+    # Else the time of the second tool would be the next call's.
+    self._check("a second tool without hooks", _second_tool_without_hooks, {1: None, 3: None})
+
+  def test_report_after_a_tool_has_to_agree_with_the_reply_that_its_hooks_read(self) -> None:
+    """The report can be of a retry that no hook shows, so it has to give the text and thinking of the reply. Under metadata_only, nothing of the reply is kept to compare them with."""
+
+    def _play(c: _Conversation, report: dict[str, object], *, thinking: str = "", start: int = 1_000, at: int | None = None) -> None:
+      fields: dict[str, object] = {"thinking": thinking} if thinking else {}
+      if at is not None:
+        fields["at"] = at
+      c.pre(start, 0, n=1)
+      c.reply(1, "Alpha", tool_calls=_RUN, **fields)
+      c.tool(start + 100, start + 200, 2)
+      kept = [call for call in c.state()["llm_timing"]["calls"] if {"text", "thought"} & set(call)]
+      self.assertEqual(len(kept), 1 if c.privacy == "full" else 0)
+      c.post(start + 300, 0, n=1, toolCalls=_RUN, **report)
+      c.pre(start + 1_000, 1, n=3)
+      c.reply(3, "Done")
+      c.post(start + 1_500, 1, "Done", n=3)
+      c.stop(start + 1_600)
+
+    self._check("another text", lambda c: _play(c, {"modelOutput": "Bravo"}), {1: None, 3: None})
+    self._check("text cut short", lambda c: _play(c, {"modelOutput": "Alpha", "modelOutputTruncated": True}), {1: None, 3: None})
+    self._check("only the thinking", lambda c: _play(c, {"modelOutput": "", "modelThinking": "Plan"}, thinking="Plan"), {1: None, 3: None})
+    self._check("the reply was made before the call", lambda c: _play(c, {}, start=5_000, at=1_000), {1: None, 3: None})
+    self._check("no text", lambda c: _play(c, {}), {1: None, 3: 500})
+    self._check("no text, the reply was made during the call", lambda c: _play(c, {}, start=5_000, at=5_050), {1: None, 3: 500})
+    # Nothing of the reply may be saved under metadata_only, so a report with a
+    # text cannot show that it is the same reply.
+    for name, report, thinking in (("the same text", {"modelOutput": "Alpha"}, ""), ("the same text and thinking", {"modelOutput": "Alpha", "modelThinking": "Plan"}, "Plan")):
+      for privacy, want in (("full", {1: None, 3: 500}), ("metadata_only", {1: None, 3: None})):
+        with self.subTest(name, privacy=privacy):
+          c = self.conv(privacy)
+          c.user(0, "Q1")
+          _play(c, report, thinking=thinking)
+          self._assert_times(c, want)
+
+    def _delayed(c: _Conversation) -> None:
+      c.pre(1_000, 0, n=1)
+      c.reply(1, "Alpha", tool_calls=_RUN)
+      c.tool(1_200, 1_300, 2)
+      c.post(1_400, 0, "Bravo", n=1, toolCalls=_RUN)
+      c.pre(2_000, 1, n=3)
+      c.post(2_500, 1, n=3)
+      c.reply(3, "Bravo")
+      c.stop(2_600, finalModelOutput="Bravo")
+
+    # The report is of a retry whose reply comes later. That reply is not the next call's.
+    self._check("the reply of the report comes later", _delayed, {1: None, 3: None})
+
+  def test_report_with_a_thinking_but_no_text_times_no_reply_that_a_hidden_retry_can_follow(self) -> None:
+    """A thinking alone does not tell one attempt's reply from the next one's. Output tokens without an output text show a text that was left out."""
+
+    def _play(c: _Conversation, step: tuple[str, str], report: dict[str, object], *, late: bool = False, retried: bool = False, **stop: object) -> None:
+      c.pre(1_000, 0, n=1)
+      if not late:
+        c.reply(1, step[0], thinking=step[1], model=PRO)
+      c.post(5_500, 0, n=1, **report)
+      if late:
+        c.reply(1, step[0], thinking=step[1], model=PRO)
+      if retried:
+        c.error(2, "stream reset")
+        c.reply(3, "Bravo", thinking="Plan", model=PRO)
+      c.stop(5_600, **stop)
+
+    plan = {"modelOutput": "", "modelThinking": "Plan"}
+    omitted = {**plan, "usageMetadata": {"candidatesTokenCount": 25, "thoughtsTokenCount": 5}}
+    for usage in ({}, {"usageMetadata": {"candidatesTokenCount": 9}}):
+      self._check(f"retried, {usage}", lambda c: _play(c, ("Alpha", "Plan"), {**plan, **usage}, retried=True), {1: None, 3: None})
+    self._check("retried, the reply has no text", lambda c: _play(c, ("", "Plan"), plan, retried=True, finalModelOutput="Bravo"), {1: None, 3: None})
+    self._check("late, the Stop gives its text", lambda c: _play(c, ("Alpha", "Plan"), plan, late=True, finalModelOutput="Alpha"), {1: None})
+    self._check("late, the reply has no text", lambda c: _play(c, ("", "Plan"), {**plan, "usageMetadata": {"candidatesTokenCount": 25}}, late=True), {1: None})
+    self._check("the text left out", lambda c: _play(c, ("Visible answer omitted from report", "Plan"), omitted), {1: None})
+
+    def _two_calls(c: _Conversation) -> None:
+      c.pre(1_000, 0, n=1)
+      c.reply(1, "Visible answer omitted from report", thinking="Plan")
+      c.post(1_300, 0, n=1, **omitted)
+      c.pre(1_400, 1, n=2)
+      c.reply(2, "Done")
+      c.post(2_000, 1, "Done", n=2)
+      c.stop(2_100)
+
+    self._check("the text left out, then another call", _two_calls, {1: None, 2: None})
+    # Thought tokens without a thinking text leave the reply's text to compare.
+    thoughts = {"modelOutput": "Alpha", "usageMetadata": {"candidatesTokenCount": 9, "thoughtsTokenCount": 5}}
+    self._check("only the thinking left out", lambda c: _play(c, ("Alpha", "Plan"), thoughts), {1: 4_500})
+
+  def test_reply_that_cannot_be_told_from_another_leaves_the_next_call_without_a_time(self) -> None:
+    """A reply cut short can be the report's, and so can any late one under metadata_only."""
+
+    def _play(c: _Conversation, *, late: bool, text: str = "Partial", **fields: object) -> None:
+      c.pre(1_000, 0, n=1)
+      if not late:
+        c.reply(1, text, **fields)
+      c.post(1_800, 0, "Result", n=1)
+      if late:
+        c.reply(1, text, **fields)
+      c.pre(2_500, 1, n=2)
+      c.reply(2, "Result")
+      c.post(3_200, 1, "Result", n=2)
+      c.stop(3_300)
+
+    self._check("thinking cut short", lambda c: _play(c, late=False, thinking="Check the f...[TRUNCATED]", truncated_fields=["thinking"]), {1: None, 2: None})
+    self._check("late", lambda c: _play(c, late=True), {1: None, 2: None})
+    self._check("the report's own", lambda c: _play(c, late=False, text="Result"), {1: 800, 2: 700})
+
+  def test_reply_cut_short_or_with_a_secret_has_no_time_when_neither_the_report_nor_the_stop_has_a_text(self) -> None:
+    """What is left of it can be the start of the real reply, which a hidden retry still writes."""
+
+    def _play(c: _Conversation, step: dict[str, object]) -> None:
+      c.pre(1_000, 0, n=1)
+      c.post(1_500, 0, n=1)
+      c.step(1, "PLANNER_RESPONSE", model=PRO, **step)
+      c.stop(1_600)
+
+    for step in (
+        {"content": "Partial", "truncated_fields": ["content"]},
+        {"content": "Alpha", "thinking": "Half", "truncated_fields": ["thinking"]},
+        {"content": "Partial[TRUNCATED]"},
+        {"content": "Alpha", "thinking": "Half[TRUNCATED]"},
+        {"content": "password=example_1"},
+    ):
+      self._check(f"{step}", lambda c: _play(c, step), {1: None})
+    self._check("whole", lambda c: _play(c, {"content": "Alpha", "thinking": "Half"}), {1: 500})
+
+  def test_reply_cut_short_or_with_a_secret_leaves_the_next_call_without_a_time(self) -> None:
+    """Its call's real reply can still come, also when the report has no text and a tool ran before or after the report."""
+
+    def _play(c: _Conversation, step: dict[str, object], *, tool_first: bool) -> None:
+      c.pre(1_000, 0, n=1)
+      c.step(1, "PLANNER_RESPONSE", model=PRO, tool_calls=_RUN, **step)
+      if tool_first:
+        c.tool(1_100, 1_200, 2)
+        c.post(1_300, 0, n=1, toolCalls=_RUN)
+      else:
+        c.post(1_100, 0, n=1, toolCalls=_RUN)
+        c.tool(1_200, 1_300, 2)
+      if c.privacy == "metadata_only":
+        self.assertEqual([call for call in c.state()["llm_timing"]["calls"] if {"text", "thought"} & set(call)], [])
+      c.pre(2_000, 1, n=3)
+      c.post(2_500, 1, n=3)
+      c.reply(3, "Retry answer")
+      c.stop(2_600)
+
+    for tool_first in (False, True):
+      for step in (
+          {"content": "Partial", "truncated_fields": ["content"]},
+          {"content": "Partial[TRUNCATED]"},
+          {"content": "password=example_1"},
+      ):
+        self._check(f"{step}, tool first: {tool_first}", lambda c: _play(c, step, tool_first=tool_first), {1: None, 3: None})
+      self._check(f"whole, tool first: {tool_first}", lambda c: _play(c, {"content": "Partial"}, tool_first=tool_first), {1: None, 3: 500})
+
+  def test_reply_whose_tools_were_cut_away_leaves_the_next_call_without_a_time(self) -> None:
+    """The list can have named more tools than ran."""
+
+    def _play(c: _Conversation, **asked: object) -> None:
+      c.pre(1_000, 0, n=1)
+      c.reply(1, "Run", **asked)
+      c.post(1_300, 0, n=1)
+      c.tool(1_400, 2_000, 2)
+      c.pre(2_100, 1, n=3)
+      c.reply(3, "Done")
+      c.post(2_600, 1, "Done", n=3)
+      c.stop(2_700)
+
+    self._check("cut away", lambda c: _play(c, truncated_fields=["tool_calls"]), {1: None, 3: None})
+    self._check("one left", lambda c: _play(c, tool_calls=_RUN, truncated_fields=["tool_calls"]), {1: None, 3: None})
+    self._check("all there", lambda c: _play(c, tool_calls=_RUN), {1: None, 3: 500})
+
+  def test_step_read_again_after_the_state_was_lost_gives_its_time_to_no_other_model(self) -> None:
+    """The copy has the model of the hook that read it again, and no time. The time was of a call that named none."""
+    for privacy in ("full", "metadata_only"):
+      for at in (None, 1_100):
+        with self.subTest(privacy=privacy, at=at):
+          c = self.conv(privacy)
+          c.user(0, "Q1")
+          c.pre(1_000, 0, n=1, model=None)
+          c.reply(1, "Hi", at=at)
+          c.post(1_300, 0, "Hi", n=1, model=None)
+          c.stop(1_400)
+          c.state_path().unlink()
+          c.user(2, "Q2")
+          c.pre(2_000, 0, user="Q2", n=3, model=FLASH)
+          self.assertEqual([ms for *_, ms in c.llm()], [300, None])
+          self.assertEqual([ms for _, ms in c.view()], [None])
+          self.assertEqual(c.query3(), [None])
+
+  def test_call_that_names_no_model_after_one_that_did_has_no_time(self) -> None:
+    """Its hook rows name the model of the call before, and the dedup view can give that model to its reply."""
+
+    def _turns(c: _Conversation, model: str | None, late: bool) -> None:
+      c.pre(1_000, 0, n=1, model=model)
+      c.reply(1, "One")
+      c.post(1_300, 0, "One", n=1, model=model)
+      c.stop(1_400)
+      c.user(2, "Q2")
+      c.pre(2_000, 0, user="Q2", n=3, model=None)
+      if not late:
+        c.reply(3, "Two")
+      c.post(2_450, 0, "Two", n=3, model=None)
+      if late:
+        c.reply(3, "Two")
+      c.stop(2_500, 2)
+
+    def _calls(c: _Conversation, model: str | None, late: bool) -> None:
+      c.pre(1_000, 0, n=1, model=model)
+      c.reply(1, "Run", tool_calls=_RUN)
+      c.post(1_300, 0, "Run", n=1, model=model)
+      c.tool(1_400, 2_000, 2)
+      c.pre(2_100, 1, n=3, model=None)
+      if not late:
+        c.reply(3, "Done")
+      c.post(2_550, 1, "Done", n=3, model=None)
+      if late:
+        c.reply(3, "Done")
+      c.stop(2_600)
+
+    for privacy in ("full", "metadata_only"):
+      for name, play, model, late, want in (
+          ("next turn, late reply", _turns, FLASH, True, {1: 300, 3: None}),
+          ("next turn", _turns, FLASH, False, {1: 300, 3: None}),
+          ("next call, late reply", _calls, FLASH, True, {1: None, 3: None}),
+          ("next call", _calls, FLASH, False, {1: None, 3: None}),
+          # No call names a model, so there is none to give.
+          ("no model at all, next turn", _turns, None, False, {1: 300, 3: 450}),
+          ("no model at all, next call", _calls, None, False, {1: None, 3: 450}),
+      ):
+        with self.subTest(name, privacy=privacy):
+          c = self.conv(privacy)
+          c.user(0, "Q1")
+          play(c, model, late)
+          self._assert_times(c, want)
+          timed = {(model, ms) for ms in want.values() if ms is not None}
+          dedup = sql_tests._eval_views_in_sqlite(c.rows)["dedup"]
+          self.assertEqual({(r["model"], r["total_latency_ms"]) for r in dedup if r["event_type"] == "LLM_RESPONSE" and r["total_latency_ms"] is not None}, timed)
+          self.assertEqual({row for row in sql_tests._eval_sample_query3_rows(c.rows) if row[1] is not None}, timed)
+
+  def test_steps_that_a_report_after_the_stop_reads_are_followed(self) -> None:
+    """A report that comes again after its turn's Stop reads on, and the next turn's steps follow the ones it read."""
+
+    def _play(c: _Conversation, case: str) -> object:
+      c.pre(1_000, 0, n=1)
+      if case != "late reply":
+        c.reply(1, "A1")
+      c.post(1_400, 0, "A1", n=1)
+      c.stop(1_500)
+      if case == "late reply":
+        c.reply(1, "A1")
+      elif case == "second reply":
+        c.reply(2, "A1 more")
+      else:
+        c.step(2, "CHECKPOINT")
+      c.post(1_600, 0, "A1", n=1)
+      last = c.state()["llm_timing"]["last"]
+      n = 2 if case == "late reply" else 3
+      c.user(n, "Q2", at=1_950)
+      c.pre(2_000, 0, user="Q2", n=n + 1)
+      c.reply(n + 1, "A2", at=2_100)
+      c.post(2_300, 0, "A2", n=n + 1)
+      c.stop(2_400, 2)
+      c.user(n + 2, "Q3")
+      c.pre(3_000, 0, user="Q3", n=n + 3)
+      c.reply(n + 3, "A3")
+      c.post(3_250, 0, "A3", n=n + 3)
+      c.stop(3_300, 3)
+      return last
+
+    for privacy in ("full", "metadata_only"):
+      for case, last, want in (
+          ("late reply", 1, {1: None, 3: 300, 5: 250}),
+          # The second reply leaves the next turn in doubt.
+          ("second reply", 2, {1: 400, 2: None, 4: None, 6: None}),
+          ("checkpoint", 2, {1: 400, 4: 300, 6: 250}),
+      ):
+        with self.subTest(case, privacy=privacy):
+          c = self.conv(privacy)
+          c.user(0, "Q1")
+          self.assertEqual(_play(c, case), last)
+          if privacy == "metadata_only":
+            # Nothing of the report is saved, so the one that comes again cannot be
+            # told from a new one.
+            want = {at: ms if at == 1 else None for at, ms in want.items()}
+          self._assert_times(c, want)
 
 
 class TestEachConditionOfATime(unittest.TestCase):
@@ -2360,18 +2915,18 @@ class TestEachConditionOfATime(unittest.TestCase):
       "user1": {"step": 0, "type": "USER_INPUT"},
       "pre1": {"hook": "pre", "ms": 1_000, "initialNumSteps": 1, "invocationNum": 0},
       "reply1": {"step": 1, "at": 1_001, "tool_calls": _RUN},
-      "post1": {"hook": "post", "ms": 1_300, "initialNumSteps": 1, "invocationNum": 0},
+      "post1": {"hook": "post", "ms": 1_300, "initialNumSteps": 1, "invocationNum": 0, "modelOutput": "Done"},
       "pretool": {"hook": "pretool", "stepIdx": 2},
       "tool": {"step": 2, "at": 1_400, "type": "RUN_COMMAND"},
       "posttool": {"hook": "posttool", "stepIdx": 2},
       "pre2": {"hook": "pre", "ms": 2_000, "initialNumSteps": 3, "invocationNum": 1},
       "reply2": {"step": 3, "at": 2_001},
-      "post2": {"hook": "post", "ms": 2_500, "initialNumSteps": 3, "invocationNum": 1},
+      "post2": {"hook": "post", "ms": 2_500, "initialNumSteps": 3, "invocationNum": 1, "modelOutput": "Done"},
       "stop1": {"hook": "stop"},
       "user2": {"step": 4, "type": "USER_INPUT"},
       "pre3": {"hook": "pre", "ms": 5_000, "initialNumSteps": 5, "invocationNum": 0},
       "reply3": {"step": 5, "at": 5_001},
-      "post3": {"hook": "post", "ms": 5_700, "initialNumSteps": 5, "invocationNum": 0},
+      "post3": {"hook": "post", "ms": 5_700, "initialNumSteps": 5, "invocationNum": 0, "modelOutput": "Done"},
       "stop2": {"hook": "stop"},
   }
   _ONE_CALL = {
@@ -2379,7 +2934,7 @@ class TestEachConditionOfATime(unittest.TestCase):
       "user": {"step": 0, "type": "USER_INPUT"},
       "pre": {"hook": "pre", "ms": 1_000, "initialNumSteps": 1, "invocationNum": 0},
       "reply": {"step": 1, "at": 1_001},
-      "post": {"hook": "post", "ms": 1_300, "initialNumSteps": 1, "invocationNum": 0},
+      "post": {"hook": "post", "ms": 1_300, "initialNumSteps": 1, "invocationNum": 0, "modelOutput": "Done"},
       "stop": {"hook": "stop"},
   }
 
@@ -2406,10 +2961,12 @@ class TestEachConditionOfATime(unittest.TestCase):
       if hook == "posttool":
         llm_timing.tool_ended(timing, named.get("p"))
       if hook == "post":
-        reported = llm_timing.text_hashes(event.get("modelOutput"), "", False, "{}|{}".format)
-        llm_timing.call_reported(timing, named, now, reported, failed="error" in event)
+        reported = llm_timing.text_hashes(event.get("modelOutput"), event.get("modelThinking"), False, "{}|{}".format)
+        asks = {"asks": event["asks"]} if "asks" in event else {}
+        llm_timing.call_reported(timing, named, now, reported, failed="error" in event, **asks)
+      final = llm_timing.text_hashes(event.get("finalModelOutput"), "", False, "{}|{}".format) if hook == "stop" else None
       timed = llm_timing.read_steps(
-          timing, unread, "{}|{}".format, schema.parse_iso_timestamp, reported=reported, renumbered="renumbered" in event
+          timing, unread, "{}|{}".format, schema.parse_iso_timestamp, reported=reported, renumbered="renumbered" in event, final=final
       )
       unread = []
       if hook == "start":
@@ -2439,20 +2996,28 @@ class TestEachConditionOfATime(unittest.TestCase):
   def test_ordinary_conversations(self) -> None:
     for privacy in ("full", "metadata_only"):
       late = {"reply2": None, "post2": ["post2", "reply2"]}
-      text = {"post2": {"modelOutput": "Done"}}
-      late_with_text = {"reply2": None, "post2": [{**self._TURNS["post2"], "modelOutput": "Done"}, "reply2"]}
+      textless = {**self._TURNS["post2"], "modelOutput": None}
       # The tool runs before the report. The call gets no time, the next one does.
       report = {**self._TURNS["post1"], "ms": 1_900}
       tool_first = {"post1": None, "posttool": ["posttool", report]}
       late_step = {"post1": None, "tool": None, "posttool": ["posttool", report, "tool"]}
+      # Nothing of the reply that the tool's hook read may be saved under
+      # metadata_only, so a report with a text cannot show that it is the same.
+      after_tool_first = {3: 500, 5: 700} if privacy == "full" else {5: 700}
       self._check(self._TURNS, [
           ("as it is", {}, {3: 500, 5: 700}),
-          ("late reply", late, {3: 500, 5: 700}),
-          ("text in the report", text, {3: 500, 5: 700}),
-          # Nothing of the text may be saved, so nothing can confirm the reply.
-          ("late reply, text in the report", late_with_text, {3: 500, 5: 700} if privacy == "full" else {5: 700}),
-          ("tool before the report", tool_first, {3: 500, 5: 700}),
-          ("tool before the report, late step", late_step, {3: 500, 5: 700}),
+          # Nothing of the text may be saved, so nothing can tell whose the reply
+          # is, nor where the next call starts.
+          ("late reply", late, {3: 500, 5: 700} if privacy == "full" else {}),
+          # More of the call can still come, so only the Stop can time its reply.
+          ("no text in the report", {"post2": {"modelOutput": None}}, {5: 700}),
+          ("no text in the report, late reply", {"reply2": None, "post2": [textless, "reply2"]}, {3: 500, 5: 700}),
+          ("tool before the report", tool_first, after_tool_first),
+          ("tool before the report, late step", late_step, after_tool_first),
+          ("tool before a report without a text", {"post1": None, "posttool": ["posttool", {**report, "modelOutput": None}]}, {3: 500, 5: 700}),
+          ("the report names the reply's tool", {"post1": {"asks": 1}}, {3: 500, 5: 700}),
+          # The tool's step was read before, so the report does not count it again.
+          ("tool before the report that names it", {"post1": None, "posttool": ["posttool", {**report, "asks": 1}]}, after_tool_first),
       ], privacy)
       self._check(self._ONE_CALL, [("as it is", {}, {1: 300})], privacy)
 
@@ -2473,10 +3038,12 @@ class TestEachConditionOfATime(unittest.TestCase):
     ])
 
   def test_first_call_of_a_conversation(self) -> None:
+    after_a_reply = {"session": None, "user": ["user", {"step": 1}, "session"], "pre": {"initialNumSteps": 2}, "reply": {"step": 2}, "post": {"initialNumSteps": 2}}
     self._check(self._ONE_CALL, [
         ("no SessionStart", {"session": None}, {}),
-        ("SessionStart after a step", {"session": None, "user": ["user", "session"]}, {}),
-        ("SessionStart names no transcript", {"session": {"no transcript": True}}, {}),
+        ("SessionStart after the prompt", {"session": None, "user": ["user", "session"]}, {1: 300}),
+        ("SessionStart after a reply", after_a_reply, {}),
+        ("SessionStart finds no transcript", {"session": {"no transcript": True}}, {}),
         ("SessionStart twice", {"session": ["session", "session"]}, {1: 300}),
         ("a call was before it", {"pre": {"invocationNum": 1}, "post": {"invocationNum": 1}}, {}),
     ])
@@ -2497,15 +3064,47 @@ class TestEachConditionOfATime(unittest.TestCase):
         ("comes twice", {"reply2": None, "post2": ["post2", {**self._TURNS["post2"], "ms": 2_900}, "reply2"]}, {}),
         ("before the start", {"post2": {"ms": 1_900}, "reply2": [{"step": 3}]}, {5: 700}),
         ("an hour later", {"post2": {"ms": 3_602_001}}, {5: 700}),
-        ("text cut short", cut, {5: 700}),
+        # A cut reply can also be another call's, so the next call has no time either.
+        ("text cut short", cut, {}),
+        ("names tools that it cannot count", {"post1": {"asks": None}}, {5: 700}),
+        # The tool that did not run yet can still run.
+        ("names more tools than ran", {"post1": {"asks": 2}}, {5: 700}),
+        ("names a tool that the reply does not ask for", {"post2": {"asks": 1}}, {}),
+        ("only a thinking, and the reply has a text", {"post2": {"modelOutput": None, "modelThinking": "Plan"}, "reply2": {"thinking": "Plan"}}, {}),
+        # The rest of the call can still come, so only the Stop could time the reply.
+        ("only a thinking, as in the reply", {"post2": {"modelOutput": None, "modelThinking": "Plan"}, "reply2": {"content": "", "thinking": "Plan"}}, {5: 700}),
     ])
+
+  def test_report_after_a_tool(self) -> None:
+    """A tool's hook read the reply before the report, which can be of a retry that no hook shows."""
+    report = {**self._TURNS["post1"], "ms": 1_900}
+
+    def tool_first(**changes: object) -> dict[str, object]:
+      return {"post1": None, "posttool": ["posttool", {**report, **changes}]}
+
+    for privacy in ("full", "metadata_only"):
+      self._check(self._TURNS, [
+          # The tool that did not run yet can still run.
+          ("names more tools than ran", tool_first(asks=2, modelOutput=None), {5: 700}),
+          ("another text", tool_first(modelOutput="Next"), {5: 700}),
+          ("text cut short", tool_first(modelOutput="D[TRUNCATED]"), {5: 700}),
+          ("no text", tool_first(modelOutput=None), {3: 500, 5: 700}),
+          ("the reply was made before the call", {**tool_first(modelOutput=None), "reply1": {"at": 999}}, {5: 700}),
+      ], privacy)
 
   def test_reply_of_a_call(self) -> None:
     named = {"pre2": {"modelName": PRO}, "post2": {"modelName": PRO}}
     second = {"reply2": ["reply2", {"step": 4}], "user2": {"step": 5}, "pre3": {"initialNumSteps": 6}, "reply3": {"step": 6}, "post3": {"initialNumSteps": 6}}
+
+    def read_at_stop(**stop: object) -> dict[str, object]:
+      return {"reply2": None, "stop1": ["reply2", {**self._TURNS["stop1"], **stop}]}
+
     self._check(self._TURNS, [
         ("asks for a tool", {"reply2": {"tool_calls": _RUN}}, {}),
         ("malformed tool calls", {"reply2": {"tool_calls": "x"}}, {}),
+        ("tool calls as an empty map", {"reply2": {"tool_calls": {}}}, {}),
+        ("tool calls as false", {"reply2": {"tool_calls": False}}, {}),
+        ("tool calls that are not tool calls", {"reply1": {"tool_calls": ["run_command"]}}, {5: 700}),
         ("tool calls cut", {"reply2": {"truncated_fields": ["tool_calls"]}}, {}),
         ("failed", {"reply2": {"error": "e"}}, {}),
         ("not done", {"reply2": {"status": "RUNNING"}}, {}),
@@ -2513,7 +3112,10 @@ class TestEachConditionOfATime(unittest.TestCase):
         ("other call number", {"reply2": {"call_index": 0}}, {}),
         ("other model", {**named, "reply2": {"model": FLASH}}, {}),
         ("other text", {"post2": {"modelOutput": "Next"}}, {}),
-        ("text cut short", {"post2": {"modelOutput": "Done"}, "reply2": {"truncated_fields": ["content"]}}, {5: 700}),
+        ("text cut short", {"reply2": {"truncated_fields": ["content"]}}, {}),
+        ("read by the Stop", read_at_stop(), {3: 500, 5: 700}),
+        ("read by the Stop, which gives it as the last reply", read_at_stop(finalModelOutput="Done"), {3: 500, 5: 700}),
+        ("read by the Stop, which gives another last reply", read_at_stop(finalModelOutput="Next"), {}),
         ("made before the call", {"reply2": {"at": 1_999}}, {}),
         ("made after the report", {"reply2": {"at": 2_501}}, {}),
         ("made at no known time", {"reply2": [{"step": 3, "created_at": "soon"}]}, {}),
@@ -2521,6 +3123,15 @@ class TestEachConditionOfATime(unittest.TestCase):
         ("no time in it, after a call that was not ordinary", {"post1": None, "reply3": [{"step": 5}]}, {}),
         ("no time in it, after ordinary calls", {"reply2": [{"step": 3}], "reply3": [{"step": 5}]}, {3: 500, 5: 700}),
     ])
+
+  def test_tools_of_a_reply_whose_list_was_cut(self) -> None:
+    """`truncated_fields` is read as the hooks read it: a name in any case, or a flag that is set."""
+    for cut in (["toolCalls"], ["TOOL_CALLS"], [" tool_calls "], "toolCalls", {"toolCalls": True}, True):
+      with self.subTest(cut=cut):
+        self.assertIsNone(llm_timing._tools_asked({"tool_calls": _RUN, "truncated_fields": cut}))
+    for cut in (None, [], ["content"], "content", {"tool_calls": False}):
+      with self.subTest(cut=cut):
+        self.assertEqual(llm_timing._tools_asked({"tool_calls": _RUN, "truncated_fields": cut}), 1)
 
   def test_reading_the_transcript(self) -> None:
     late = {"reply2": None, "post2": ["post2", {"hook": "pretool", "stepIdx": 4}, "reply2"]}
@@ -2625,6 +3236,7 @@ class TestLatencyState(_LatencyTestCase):
         # After the Stop, the call only still accounts for its step.
         self.assertEqual([[c.get("ms") for c in t["calls"]] for t in timings[0]], [[None, 300], [None, None]])
         for one, other in zip(*timings):
+          self.assertEqual((len(one["calls"]), len(other["calls"])), (2, 2))
           calls = list(zip(one.pop("calls"), other.pop("calls")))
           self.assertEqual(one, other)
           for a, b in calls:
@@ -2635,21 +3247,29 @@ class TestLatencyState(_LatencyTestCase):
   def test_state_stays_small(self) -> None:
     c = self.conv()
     c.user(0, "Q1")
-    for i in range(1, 60):
+    for i in range(1, 59):
       c.pre(1_000 * i, i - 1, n=i, model=f"model-{i}", executionId="e" * 5_000)
-      c.post(1_000 * i + 500, i - 1, "x" * 5_000, n=i, stepIdx=i, model=f"model-{i}", executionId="e" * 5_000, modelThinking="y" * 5_000)
+      # Each call takes its own time, and its reply only comes after all of them.
+      c.post(1_000 * i + 100 + i, i - 1, "x" * 2_000, n=i, stepIdx=i, model=f"model-{i}", executionId="e" * 5_000, modelThinking="y" * 5_000)
+    timing = c.state()["llm_timing"]
+    self.assertLessEqual(len(timing["calls"]), 16)
+    self.assertLess(len(json.dumps(timing)), 8_000)
+    # The steps leave out the thinking, so that one hook can read all of them.
+    for i in range(1, 59):
+      c.reply(i, "x" * 2_000, at=1_000 * i + 50)
+    c.pre(59_000, 58, n=59, model="model-59")
+    c.reply(59, "Done", at=59_100)
+    c.post(59_159, 58, "Done", n=59, stepIdx=59, model="model-59")
     for i in range(60, 160):
       c.fire("pretool", 60_000 + i, toolCall={"id": f"t{i}", "name": "run_command", "args": {}}, stepIdx=i)
     timing = c.state()["llm_timing"]
     self.assertEqual({key: len(timing[key]) for key in ("tools", "open")}, {"tools": 64, "open": 64})
     self.assertLessEqual(len(timing["calls"]), 16)
     self.assertLess(len(json.dumps(timing)), 8_000)
-    # What no longer has room costs times, and gives none to another call.
-    for i in range(1, 60):
-      c.reply(i, "x" * 5_000, thinking="y" * 5_000)
     c.stop(70_000)
-    times = {ms for _, writer, _, ms in c.llm() if writer == "step"}
-    self.assertLessEqual(times, {None, 500})
+    # What no longer had room cost times, and gave none to another call.
+    rows = [(json.loads(str(r["attributes"])), _total_ms(r)) for r in c.rows if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual([(a.get("step_index"), ms) for a, ms in rows if ms is not None], [(59, 159)])
 
   def test_other_privacy_mode_starts_afresh(self) -> None:
     c = self.conv()
@@ -2660,50 +3280,84 @@ class TestLatencyState(_LatencyTestCase):
     c.post(1_300, 0, n=1)
     self.assertEqual([_total_ms(r) for r in c.rows if r["event_type"] == "LLM_RESPONSE"], [None])
 
+  def test_metadata_only_state_with_a_hash_of_a_reply_starts_afresh(self) -> None:
+    """Only `full` keeps hashes of a reply, so nothing is compared with one under metadata_only."""
+    for key in (None, "text", "thought"):
+      with self.subTest(key=key):
+        c = self.conv("metadata_only")
+        c.user(0, "Q1")
+        c.pre(1_000, 0, n=1)
+        if key:
+          doc = c.state()
+          doc["llm_timing"]["calls"][-1][key] = "0" * 16
+          c.state_path().write_text(json.dumps(doc), encoding="utf-8")
+        c.reply(1, "Hi")
+        c.post(1_300, 0, "Hi", n=1)
+        self.assertEqual([_total_ms(r) for r in c.rows if r["event_type"] == "LLM_RESPONSE"], [None] if key else [300])
+        self.assertEqual(list(c.root.rglob("errors.log")), [])
+
   def test_malformed_latency_state_is_dropped_and_loses_no_row(self) -> None:
-    """What the state said of older calls is lost with it, so the report can be one of theirs."""
-    call = {"n": 1, "replied": False, "odd": False, "after_ordinary": False, "t": 1_760_000_001_000}
-    first = {**call, "n": -1, "replied": True}
-    del first["t"]
-    for name, timing, want in (
-        ("as it was", {}, 300),
-        ("text", "x", None),
-        ("list", [], None),
-        ("bad start", {"calls": [first, {**call, "t": "1"}]}, None),
-        ("negative start", {"calls": [first, {**call, "t": -1}]}, None),
-        ("bool start", {"calls": [first, {**call, "t": True}]}, None),
-        ("call without what its hook named", {"calls": [first, call]}, None),
-        ("bad names", {"calls": [first, {**call, "who": 7, "model": None}]}, None),
-        ("bad call number", {"calls": [first, {**call, "c": "0"}]}, None),
-        ("unknown name", {"calls": [first, {**call, "z": 1}]}, None),
-        ("bad flag of a call", {"calls": [first, {**call, "odd": 0}]}, None),
-        ("no calls", {"calls": []}, None),
-        ("too many calls", {"calls": [{**first, "n": i} for i in range(17)]}, None),
-        ("calls out of order", {"calls": [call, first]}, None),
-        ("bad lists", {"calls": {}, "tools": 3, "open": {}}, None),
-        ("bad call", {"calls": [first, "x"]}, None),
-        ("bad tool", {"tools": ["2"]}, None),
-        ("bad open tool", {"open": [-1]}, None),
-        ("too many tools", {"tools": list(range(2, 100))}, None),
-        ("no flag", {"running": None}, None),
-        ("bad highest index", {"top": "x"}, None),
-        ("bad last index", {"last": -2}, None),
-        ("bad gap", {"gap": "no"}, None),
-        ("bad doubt", {"doubt": 9}, None),
-        ("another privacy mode", {"privacy_mode": "metadata_only"}, None),
-        ("unknown field", {"upto": 1}, None),
-        ("missing field", {"last": ...}, None),
+    """What the state said of older calls is lost with it, so the report can be one of theirs.
+
+    Each case damages one thing of the state as the call's PreInvocation left it.
+    """
+
+    def field(**fields: object) -> Callable[[dict[str, object]], object]:
+      """Changes fields of the state. One set to `...` is taken out."""
+      return lambda timing: {k: v for k, v in {**timing, **fields}.items() if v is not ...}
+
+    def calls(change: Callable[[dict[str, object], dict[str, object]], object]) -> Callable[[dict[str, object]], object]:
+      """Gives the calls that `change` makes of the first entry and the running call."""
+      return lambda timing: {**timing, "calls": change(*timing["calls"])}
+
+    def running(**fields: object) -> Callable[[dict[str, object]], object]:
+      """Changes fields of the running call. One set to `...` is taken out."""
+      return calls(lambda first, call: [first, {k: v for k, v in {**call, **fields}.items() if v is not ...}])
+
+    for name, change, want in (
+        ("as it was", field(), 300),
+        ("count of tools read", running(done=1), 300),
+        ("count of tools read as text", running(done="1"), None),
+        ("text", lambda timing: "x", None),
+        ("list", lambda timing: [], None),
+        ("start as text", running(t="1"), None),
+        ("start as a fraction", calls(lambda first, call: [first, {**call, "t": call["t"] + 0.5}]), None),
+        ("negative start", running(t=-1), None),
+        ("start as a flag", running(t=True), None),
+        ("time too long", running(ms=10**25), None),
+        ("running call without what its hook named", running(who=...), None),
+        ("names as a number", running(who=7), None),
+        ("model as nothing", running(model=None), None),
+        ("call number as text", running(c="0"), None),
+        ("unknown name", running(z=1), None),
+        ("flag as a number", running(odd=0), None),
+        ("call without a flag", running(closed=...), None),
+        ("no calls", field(calls=[]), None),
+        ("too many calls", calls(lambda first, call: [{**call, "n": i} for i in range(17)]), None),
+        ("calls out of order", calls(lambda first, call: [{**call, "n": 2}, call]), None),
+        ("one first index twice", calls(lambda first, call: [first, call, call]), None),
+        ("bad lists", field(calls={}, tools=3, open={}), None),
+        ("bad call", calls(lambda first, call: [first, "x"]), None),
+        ("bad tool", field(tools=["2"]), None),
+        ("bad open tool", field(open=[-1]), None),
+        ("too many tools", field(tools=list(range(2, 100))), None),
+        ("no flag", field(running=None), None),
+        ("bad highest index", field(top="x"), None),
+        ("bad last index", field(last=-2), None),
+        ("bad gap", field(gap="no"), None),
+        ("bad doubt", field(doubt=9), None),
+        ("another privacy mode", field(privacy_mode="metadata_only"), None),
+        ("unknown field", field(upto=1), None),
+        ("missing field", field(last=...), None),
     ):
       with self.subTest(case=name):
         c = self.conv()
         c.user(0, "Q1")
         c.pre(1_000, 0, n=1)
         doc = c.state()
-        if isinstance(timing, dict):
-          merged = {**doc["llm_timing"], **timing}
-          doc["llm_timing"] = {k: v for k, v in merged.items() if v is not ...}
-        else:
-          doc["llm_timing"] = timing
+        doc["llm_timing"] = change(doc["llm_timing"])
+        kept = llm_timing.sanitize(json.loads(json.dumps(doc["llm_timing"])), "full")
+        self.assertEqual(kept == llm_timing.sanitize(None, "full"), want is None)
         c.state_path().write_text(json.dumps(doc), encoding="utf-8")
         c.reply(1, "Hi")
         c.post(1_300, 0, "Hi", n=1)
@@ -2722,6 +3376,54 @@ class TestLatencyState(_LatencyTestCase):
     c.step(1, "PLANNER_RESPONSE", content="Hi", model=[], call_index={})
     c.post(1_300, 0, "Hi", initialNumSteps=None, executionId=[1])
     self.assertEqual([(kind, writer, text) for kind, writer, text, _ in c.llm()], [("RESPONSE", "step", "Hi")])
+
+  def test_what_is_kept_of_a_reply(self) -> None:
+    """Hashes of its text and thinking, or nothing to compare if it is cut short or a hash cannot be made."""
+    h = "{}|{}".format
+    self.assertEqual(llm_timing.text_hashes(" Hi ", " Hm ", False, h), {"text": "Hi|", "thought": "|Hm"})
+    self.assertEqual(llm_timing.text_hashes("", None, False, h), {})
+    for output, thinking, is_cut in (("", "", True), ("Hi", "", True), ("Hi[TRUNCATED]", "", False), ("Hi", "Hm[TRUNCATED]", False)):
+      with self.subTest(output=output, thinking=thinking, is_cut=is_cut):
+        self.assertIsNone(llm_timing.text_hashes(output, thinking, is_cut, h))
+    self.assertIsNone(llm_timing.text_hashes("Hi", "", False, lambda output, thinking: None))
+
+  def test_latency_without_room_or_that_is_no_count_of_milliseconds_is_left_out(self) -> None:
+    """Nothing else of a row is cut for its latency."""
+    row = schema.make_row(event_type="LLM_RESPONSE", session_id="s" * 700, invocation_id="i" * 700, content={"content": "x" * 200}, attributes={"step_index": 1}, max_row_bytes=1_024)
+    kept = dict(row)
+    self.assertFalse(schema.add_latency(row, {"total_ms": 300}, 1_024))
+    self.assertEqual(row, kept)
+    for latency in ({"total_ms": float("nan")}, {"total_ms": -5}, {"total_ms": True}, {"total_ms": 1.5}, {"total_ms": "300"}, {}):
+      with self.subTest(latency=latency):
+        row = schema.make_row(event_type="LLM_RESPONSE", content={"content": "x"}, max_row_bytes=0)
+        self.assertFalse(schema.add_latency(row, latency, 0))
+        self.assertIsNone(row["latency_ms"])
+    self.assertTrue(schema.add_latency(row, {"total_ms": 300}, 0))
+    self.assertEqual(row["latency_ms"], '{"total_ms":300}')
+
+  def test_row_without_room_for_its_latency_costs_no_timing(self) -> None:
+    """It is written without one, with no error, and the timing goes on as without the size limit."""
+    for privacy in ("full", "metadata_only"):
+      timings = []
+      for limit in ("1024", None):
+        c = self.conv(privacy, start=False)
+        if limit:
+          c.env["BQAA_MAX_ROW_BYTES"] = limit
+        # Its IDs alone take a row over that limit.
+        cid = {"conversationId": "c" * 700}
+        c.fire("start", 0, **cid)
+        c.user(0, "Q1")
+        c.pre(1_000, 0, n=1, **cid)
+        c.reply(1, "Hi")
+        c.post(1_300, 0, "Hi", n=1, **cid)
+        c.stop(1_400, **cid)
+        with self.subTest(privacy=privacy, limit=limit):
+          self.assertEqual([_total_ms(r) for r in c.rows if r["event_type"] == "LLM_RESPONSE"], [None] if limit else [300])
+          self.assertEqual(list(c.root.rglob("errors.log")), [])
+        doc = json.loads((c.root / "state" / f"{state._state_prefix(cid['conversationId'])}.json").read_text(encoding="utf-8"))
+        timings.append(doc["llm_timing"])
+      with self.subTest(privacy=privacy):
+        self.assertEqual(*timings)
 
 
 class TestLatencyInSql(_LatencyTestCase):
@@ -2783,10 +3485,32 @@ class TestLatencyInSql(_LatencyTestCase):
     live = self._step("b", 0, 300, 0)
     again = self._step("b", 0, None, 0, usage_metadata={"prompt_token_count": 10, "candidates_token_count": 5, "total_token_count": 15})
     unnamed = self._row("b", {"source": "MODEL", "step_type": "PLANNER_RESPONSE", "step_index": 1, "call_index": 0, "model": None}, 300, 0)
-    for rows in ([live, again], [again, live], [unnamed, again], [again, unnamed]):
-      with self.subTest(first=rows[0] is again, unnamed=unnamed in rows):
+    flash = self._step("b", 0, None, 0, model=FLASH, usage_metadata={"total_token_count": 15})
+    later = self._step("b", 0, 300, 1)
+    for rows in ([live, again], [again, live]):
+      with self.subTest(first=rows[0] is again):
         self.assertEqual(self._view(rows), {"b": 300})
         self.assertEqual(sql_tests._eval_sample_query3_rows(rows), [(PRO, 300)])
+    # The time can be of another model than the one that the row shows. A copy at
+    # another time is a row of its own.
+    for name, rows in (("unnamed", [unnamed, again]), ("other model", [live, flash]), ("later", [again, later])):
+      for order in (rows, rows[::-1]):
+        with self.subTest(name, first=order is rows):
+          self.assertEqual(self._view(order), {"b": None})
+          self.assertEqual(sql_tests._eval_sample_query3_rows(order), [(PRO, None)])
+
+  def test_rows_with_an_empty_event_id_are_no_copies_of_each_other(self) -> None:
+    """Each keeps its own model, or none, and its latency, as rows without an event ID do."""
+    pro = {**self._step("b", 0, 300, 0), "event_id": ""}
+    flash = {**self._step("c", 1, 400, 1, index=2, model=FLASH), "event_id": ""}
+    unnamed = {**self._step("d", 2, 500, 2, index=3, model=None), "event_id": ""}
+    want = [(PRO, 300), (FLASH, 400), (None, 500)]
+    rows = [pro, flash, unnamed]
+    for order in (rows, rows[::-1]):
+      with self.subTest(reverse=order is not rows):
+        dedup = sql_tests._eval_views_in_sqlite(order)["dedup"]
+        self.assertEqual(sorted(((r["model"], r["total_latency_ms"]) for r in dedup), key=lambda r: r[1]), want)
+        self.assertEqual(sql_tests._eval_sample_query3_rows(order), want)
 
 
 class TestLlmResponseLatencyAttribution(unittest.TestCase):
@@ -2996,8 +3720,9 @@ class TestLlmResponseLatencyAttribution(unittest.TestCase):
     # (b) Call 1 misses PreInvocation(1) -> must NOT fall back to invocation_start_ms or Call 0
     tx2 = self.root / "miss_c1.jsonl"
     cid2 = "conv-lat-miss-c1"
-    self._fire("SessionStart", cid2, tx2, now_ms=0)
+    # Live, the first prompt is written before SessionStart.
     self._append_step(tx2, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Multi"})
+    self._fire("SessionStart", cid2, tx2, now_ms=0)
     self._fire("PreInvocation", cid2, tx2, now_ms=1_000, invocationNum=0, initialNumSteps=1, lastUserInput="Multi")
     self._append_step(tx2, {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Step 1"})
     r0 = self._fire("PostInvocation", cid2, tx2, now_ms=1_200, invocationNum=0, initialNumSteps=1, modelOutput="Step 1")
@@ -3045,10 +3770,10 @@ class TestLlmResponseLatencyAttribution(unittest.TestCase):
   def test_concurrent_sessions_isolated_latencies(self) -> None:
     tx_a = self.root / "sess_a.jsonl"
     tx_b = self.root / "sess_b.jsonl"
-    self._fire("SessionStart", "conv-lat-A", tx_a, now_ms=0)
-    self._fire("SessionStart", "conv-lat-B", tx_b, now_ms=0)
     self._append_step(tx_a, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "A"})
     self._append_step(tx_b, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "B"})
+    self._fire("SessionStart", "conv-lat-A", tx_a, now_ms=0)
+    self._fire("SessionStart", "conv-lat-B", tx_b, now_ms=0)
 
     self._fire("PreInvocation", "conv-lat-A", tx_a, now_ms=1_000, invocationNum=0, initialNumSteps=1, lastUserInput="A")
     self._fire("PreInvocation", "conv-lat-B", tx_b, now_ms=1_200, invocationNum=0, initialNumSteps=1, lastUserInput="B")

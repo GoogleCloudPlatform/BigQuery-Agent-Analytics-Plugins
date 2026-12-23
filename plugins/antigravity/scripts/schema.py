@@ -406,13 +406,17 @@ def add_latency(
   """Sets `latency_ms` of a finished row, unless that takes it over its limit.
 
   A row without room for it stays as it is: nothing else is cut for a latency,
-  and an error here never costs the row.
+  and an error here never costs the row. Each value is a count of milliseconds.
   """
   try:
-    timed = {**row, "latency_ms": _serialize_json_col(dict(latency_ms))}
-    fits = sanitize_mod.fit_row_bytes(dict(timed), max_row_bytes) == timed
+    values = dict(latency_ms)
+    if not values or not all(type(v) is int and v >= 0 for v in values.values()):
+      return False
+    timed = {**row, "latency_ms": _serialize_json_col(values)}
+    size = len(json.dumps(timed, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
   except Exception:
     return False
-  if fits:
-    row["latency_ms"] = timed["latency_ms"]
-  return fits
+  if 0 < max_row_bytes < size:
+    return False
+  row["latency_ms"] = timed["latency_ms"]
+  return True

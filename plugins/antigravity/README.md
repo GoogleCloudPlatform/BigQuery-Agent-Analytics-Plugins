@@ -83,11 +83,21 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   other calls have an empty `latency_ms`.
 
   A reply has a time only if all of this holds:
-  - **It is read in time**: by the call's own `PostInvocation`, or by the `Stop`
-    right after it. Any other hook in between ends the wait, and so does a `Stop`
-    with an error or a cancellation.
-  - **It asks for no tools.** A tool can run within the call, and its hooks and
-    its step can be missing or come later.
+  - **It is read in time**: by the call's own `PostInvocation` if the report
+    gives the reply's text, or by the `Stop` right after it. Until then, the rest
+    of the call's part can still come, such as the reply of a retry. Any other
+    hook in between ends the wait, and so does a `Stop` with an error, with a
+    `terminationReason` of `ERROR`, `FAILED`, `INTERNAL_ERROR` or `ABORTED` or
+    one that contains `CANCEL` (such as `USER_CANCELED` or `CANCELLED_ERROR`),
+    or with a `finalModelOutput` that is cut short or changed by redaction. A
+    `Stop` with `finalModelOutputTruncated` or any `truncatedFields` (or
+    `truncated_fields`) counts as cut short.
+  - **It asks for no tools**, and neither does the report (`toolCalls` or
+    `tool_calls`). A tool can run within the call, and its hooks and its step
+    can be missing or come later. The report's tools count as the reply's, so
+    the call after them can still have a time, unless their list is cut short
+    (`toolCallsTruncated` or `truncatedFields`), is not a list of tool calls, or
+    the two fields name a different number of them.
   - **Step indexes prove whose it is.** `initialNumSteps` is the index of the
     first step that a call can write, so the steps from one call's index up to
     the next call's are its part of the transcript. Both hooks give the same
@@ -96,26 +106,35 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
     there was read, in order, and no line was left out.
   - **The call before it was ordinary**, too: it has one report and one reply,
     which do not contradict each other, and then only tools that the hooks
-    showed. Each tool that the reply asked for has its step and has ended, and
-    none is dated before the report if its hooks came after it. The last of
-    these steps may come late, but not in pieces.
+    showed. If a tool's hooks read the reply before the report, the report is
+    not cut short, and any text or thinking in it is the reply's. Each tool that
+    the reply or its report asked for has its step and has ended, and none is
+    dated before the report if its hooks came after it. The last of these steps
+    may come late, but not in pieces.
   - **The call's start is known.** The hook before it left its state, or it was a
-    `SessionStart` that named the transcript and found no step in it yet.
-    Without that, a first call looks the same as one whose earlier state was
-    deleted.
+    `SessionStart` that found the transcript it names, with no step of a call in
+    it yet (its first prompt can be there). Without that, a first call looks the
+    same as one whose earlier state was deleted.
   - **The two hooks agree** on `invocationNum`, `executionNum`, `executionId` and
     model, and give no different prompt. A model that only one of them gives is a
-    difference. No tool hook comes between them, the report has no error, and the
+    difference. If neither gives one after an earlier call did, the call has no
+    time: its hook rows name that earlier model, which the dedup view can give to
+    its reply. No tool hook comes between them, the report has no error, and the
     time is not negative and at most 1 h.
   - **The step and its finished row agree with the hooks**: the step's index,
-    text, thinking and `created_at`, and the row's model and `call_index`. After
-    the first part of a conversation that was not ordinary, each later reply also
-    needs a `created_at`.
+    text, thinking and `created_at`, and the row's model and `call_index`. The
+    `Stop`'s `finalModelOutput`, if it has one, is the step's text. A report
+    with a thinking but no text is not that of a step with a text. No text or
+    thinking in the step or the report is cut short or changed by redaction, and
+    the report gives no output tokens without an output text, nor thought tokens
+    without any text. After the first part of a conversation that was not
+    ordinary, each later reply also needs a `created_at`.
   - **The row has room** for it under `max_row_bytes`.
 
-  Under `metadata_only`, nothing about a reported text is saved, and an equal
+  Under `metadata_only`, nothing about a reply's text is saved, and an equal
   byte count proves nothing. So a reply that only the `Stop` reads has no time
-  there if the report had a text.
+  there if the report had a text. Nor does the call after a reply that a tool's
+  hooks read before its report, if that report has a text or a thinking.
 
   These have no time either, for example: calls whose hooks give no
   `initialNumSteps`; a failed call, its retry, and often the call after them; a
@@ -129,18 +148,26 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
     both name the same `initialNumSteps`, the retry gets the time since the
     first start;
   - if the state directory is deleted during a conversation's first call, and
-    both `SessionStart` and the call's start come again before any step is
-    written, the call gets the time since that later start;
-  - if a call is cut off and tried again without hooks, its first, incomplete
-    reply can get the time before the error or the second reply is written;
-  - a tool that runs within a call without hooks counts, if the reply does not
-    list it and its step is not written yet;
+    both `SessionStart` and the call's start come again before any step but the
+    prompt is written, the call gets the time since that later start;
+  - if a call is cut off and tried again without hooks, and neither its report
+    nor the `Stop` gives the reply's text, its first, incomplete reply can get
+    the time if the `Stop` reads it before the error or the second reply is
+    written;
+  - a tool that runs within a call without hooks counts, if neither the reply
+    nor the report lists it and its step is not written yet;
   - a reply of another call that stands exactly where the call's own reply
     belongs is taken for it, unless its text, model, `call_index` or
     `created_at` says otherwise. `created_at` often has only whole seconds, and
     not every report has a text.
 
-  Rows from `import` have no model call latency.
+  `v_antigravity_events_dedup` and Sample Query 3 leave a time out when copies
+  of its row name different models, or when the timed copy names none while
+  another does. Sample Query 3 reads each raw row's own `attributes.model` (or
+  that of a copy with its `event_id`), while the dedup view also gives a step
+  that names no model the one of its hook row. So a timed step without a model
+  counts under a `NULL` model in Sample Query 3. Rows from `import` have no
+  model call latency.
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication
@@ -430,9 +457,11 @@ being written to spool or BigQuery:
   file under `state_dir` keeps the agent's latest reply only for the `Stop`-time
   `AGENT_RESPONSE` fallback: redacted and capped like row content, or just its
   byte count under `metadata_only`. Prompts are kept only as short hashes for
-  deduplication. To time model calls, the state also keeps the start times,
-  IDs, and model names of recent calls and a short hash of each recent reply
-  (its byte count under `metadata_only`), but no text. Spool and per-UID temp
+  deduplication. To time model calls, the state also keeps the start times and
+  the call and step numbers of recent calls, short hashes of their IDs, model
+  names, and prompts, and under `full` a short hash of each reported reply and
+  of each reply read before its report (none under `metadata_only`, nor of a
+  reply that redaction changes), but no text. Spool and per-UID temp
   base directories are created `0700`;
   user-owned legacy `0755`/`0775` directories are automatically self-healed to
   `0700`, while symlinks, foreign-owned directories, and world-writable
