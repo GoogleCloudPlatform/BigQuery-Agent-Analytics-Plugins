@@ -3217,6 +3217,281 @@ class RedactDiagnosticTests(unittest.TestCase):
         self.assertNotIn(password_val, truncated)
         self.assertNotIn(token_val, truncated)
 
+    def test_redact_diagnostic_fails_closed_when_sanitize_raises(self) -> None:
+        sanitize_mod = bigquery_rest._import_sibling("sanitize")
+        self.assertIsNotNone(sanitize_mod)
+        raw = "Cookie: sid=CookieCanary123; Path=/billing/123456"
+        with mock.patch.object(
+            sanitize_mod, "redact_diagnostic", side_effect=ValueError("boom")
+        ), mock.patch.object(
+            sanitize_mod, "redact_text", side_effect=ValueError("boom")
+        ):
+            self.assertEqual(bigquery_rest.redact_diagnostic(raw), "[REDACTED]")
+            msg = bigquery_rest.format_api_error(401, raw)
+        self.assertEqual(msg, "HTTP 401: [REDACTED]")
+        self.assertNotIn("CookieCanary123", msg)
+        # Without sanitize.py the linear fallback patterns still run.
+        with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+            fallback = bigquery_rest.redact_diagnostic("err token=abcd1234567890 x")
+        self.assertEqual(fallback, "err token=[REDACTED] x")
+
+    def test_redact_diagnostic_fails_closed_when_only_diag_sanitizer_fails(
+        self,
+    ) -> None:
+        sanitize_mod = bigquery_rest._import_sibling("sanitize")
+        self.assertIsNotNone(sanitize_mod)
+        raw = "Cookie: sid=CookieCanary123; Path=/billing/123456"
+        failures = (
+            ("raises", {"side_effect": ValueError("boom")}),
+            ("returns_non_str", {"return_value": None}),
+        )
+        for label, kwargs in failures:
+            with self.subTest(case=label):
+                # The row sanitizer still works, but its result must not be
+                # used in place of a failed diagnostic sanitizer.
+                with mock.patch.object(
+                    sanitize_mod, "redact_diagnostic", **kwargs
+                ):
+                    out = bigquery_rest.redact_diagnostic(raw)
+                    msg = bigquery_rest.format_api_error(401, raw)
+                self.assertEqual(out, "[REDACTED]")
+                self.assertEqual(msg, "HTTP 401: [REDACTED]")
+        # A sanitize module without redact_diagnostic still uses redact_text.
+        with mock.patch.object(sanitize_mod, "redact_diagnostic", None):
+            row_only = bigquery_rest.redact_diagnostic(raw)
+        self.assertNotIn("CookieCanary123", row_only)
+        self.assertTrue(
+            row_only.startswith("Cookie: sid=[REDACTED]"), row_only
+        )
+
+    def test_redact_diagnostic_row_sanitizer_tuple_needs_text_first(
+        self,
+    ) -> None:
+        sanitize_mod = bigquery_rest._import_sibling("sanitize")
+        self.assertIsNotNone(sanitize_mod)
+        raw = "Cookie: sid=CookieCanary123; Path=/billing/123456"
+        # Without redact_diagnostic, a row sanitizer tuple is a result only
+        # when its first item is the text; anything else fails closed.
+        bad_results = (
+            ("empty_tuple", ()),
+            ("none_first", (None,)),
+            ("bytes_first", (raw.encode(),)),
+            ("int_first", (7, True)),
+        )
+        for label, res in bad_results:
+            with self.subTest(case=label):
+                with mock.patch.object(
+                    sanitize_mod, "redact_diagnostic", None
+                ), mock.patch.object(
+                    sanitize_mod, "redact_text", return_value=res
+                ):
+                    out = bigquery_rest.redact_diagnostic(raw)
+                    msg = bigquery_rest.format_api_error(401, raw)
+                self.assertEqual(out, "[REDACTED]")
+                self.assertEqual(msg, "HTTP 401: [REDACTED]")
+        with mock.patch.object(
+            sanitize_mod, "redact_diagnostic", None
+        ), mock.patch.object(
+            sanitize_mod,
+            "redact_text",
+            return_value=("Cookie: sid=[REDACTED]", True),
+        ):
+            out = bigquery_rest.redact_diagnostic(raw)
+        self.assertEqual(out, "Cookie: sid=[REDACTED]")
+
+    def test_format_api_error_drops_body_status_prefix_when_body_fails_closed(
+        self,
+    ) -> None:
+        """Locks the message for a response body that starts with its own
+        status (`HTTP 403: ...`) when sanitize.py fails on the body: the
+        body fails closed to a bare redaction marker, so the message carries
+        only the response's status, as when both passes fail. A direct call
+        that fails closed keeps the text's status prefix unless asked not
+        to, and a body that does not fail keeps its text."""
+        sanitize_mod = bigquery_rest._import_sibling("sanitize")
+        self.assertIsNotNone(sanitize_mod)
+        real = sanitize_mod.redact_diagnostic
+        raw = "HTTP 403: SessionCanary123"
+        body = json.dumps({"error": {"code": 403, "message": raw}})
+
+        def failing_calls(fails: set[int]) -> Any:
+            calls = []
+
+            def side_effect(text: str, *args: Any, **kwargs: Any) -> str:
+                calls.append(text)
+                if len(calls) in fails:
+                    raise ValueError("boom")
+                return real(text, *args, **kwargs)
+
+            return side_effect
+
+        for label, fails in (("body_pass", {1}), ("both_passes", {1, 2})):
+            for src_label, src in (("raw", raw), ("json", body)):
+                with self.subTest(case=label, body=src_label):
+                    with mock.patch.object(
+                        sanitize_mod,
+                        "redact_diagnostic",
+                        side_effect=failing_calls(fails),
+                    ):
+                        msg = bigquery_rest.format_api_error(502, src)
+                    self.assertEqual(msg, "HTTP 502: [REDACTED]")
+        with mock.patch.object(
+            sanitize_mod, "redact_diagnostic", side_effect=ValueError("boom")
+        ):
+            kept = bigquery_rest.redact_diagnostic(raw)
+            bare = bigquery_rest.redact_diagnostic(
+                raw, keep_status_prefix=False
+            )
+        self.assertEqual(kept, "HTTP 403: [REDACTED]")
+        self.assertEqual(bare, "[REDACTED]")
+        self.assertEqual(
+            bigquery_rest.format_api_error(502, "HTTP 403: quota exceeded"),
+            "HTTP 502: HTTP 403: quota exceeded",
+        )
+
+    def test_format_api_error_keeps_status_and_method_after_cookie_lines(
+        self,
+    ) -> None:
+        """Locks `status=401; method=GET` on the line after a cookie header
+        line and a sibling sensitive header line: `format_api_error` runs
+        `redact_diagnostic` on the body and again on the message, and the
+        second pass keeps the fields that the first one joined after the
+        masked values, while a cookie pair there stays masked."""
+        lines = ("Cookie: sid=demo", "X-Api-Key: sample")
+        masked = "Cookie: sid=[REDACTED] X-Api-Key: [REDACTED]"
+        cases = (
+            (
+                "status_method",
+                "status=401; method=GET",
+                masked + " status=401; method=GET",
+            ),
+            ("cookie_pair", "status=401; sid=CookieCanary123", masked),
+        )
+        for brk_label, brk in (("lf", "\n"), ("crlf", "\r\n")):
+            for label, tail, expect in cases:
+                raw = brk.join(lines + (tail,))
+                body = json.dumps({"error": {"code": 401, "message": raw}})
+                with self.subTest(case=label, line_break=brk_label):
+                    once = bigquery_rest.redact_diagnostic(raw, max_chars=900)
+                    self.assertEqual(once, expect)
+                    self.assertEqual(
+                        bigquery_rest.redact_diagnostic(once, max_chars=900),
+                        once,
+                    )
+                    for src in (raw, body):
+                        msg = bigquery_rest.format_api_error(401, src)
+                        self.assertEqual(msg, "HTTP 401: " + expect)
+                        for sec in ("demo", "sample", "CookieCanary123"):
+                            self.assertNotIn(sec, msg)
+
+    def test_format_api_error_masks_repeated_cookie_value(self) -> None:
+        """Locks the diagnostic line after a cookie header line and a sibling
+        sensitive header line when it repeats the cookie value
+        (`error="denied ..."`): `format_api_error` returns only the masked
+        headers, with the line indented like the header or not."""
+        repeated = 'status=403; error="Permission denied CookieCanary123"'
+        for name in ("Cookie", "Set-Cookie"):
+            hdr = f"{name}: sid=CookieCanary123"
+            red = f"{name}: sid=[REDACTED]"
+            for label, raw in (
+                ("repeated", f"{hdr}\nX-Api-Key: sample\n{repeated}"),
+                (
+                    "repeated_indented",
+                    f"{hdr}\n  X-Api-Key: sample\n  {repeated}",
+                ),
+            ):
+                for brk_label, brk in (("lf", "\n"), ("crlf", "\r\n")):
+                    text = raw.replace("\n", brk)
+                    body = json.dumps({"error": {"code": 403, "message": text}})
+                    for src in (text, body):
+                        with self.subTest(
+                            header=name, case=label, line_break=brk_label
+                        ):
+                            self.assertEqual(
+                                bigquery_rest.format_api_error(403, src),
+                                f"HTTP 403: {red} X-Api-Key: [REDACTED]",
+                            )
+
+    def test_format_api_error_keeps_diagnostic_tail_after_masked_headers(
+        self,
+    ) -> None:
+        """Locks the diagnostic fields on the line after a cookie header line
+        and a sibling sensitive header line: `error`, `request_id`, and
+        `method` with `path`, parted by `;`, `,` or a line break. The first
+        `redact_diagnostic` pass joins them after the masked values, and the
+        second one, which `format_api_error` runs, keeps every field. A
+        cookie pair or flag among those fields still masks all of them."""
+        kept = (
+            ("error", 'status=403; error="Permission denied"'),
+            ("request_id", "status=403; request_id=req-1234"),
+            (
+                "error_request_id",
+                'status=403; error="Permission denied"; request_id=req-1234',
+            ),
+            ("method_path", "status=403; method=GET; path=/api/v1/query"),
+            ("method_path_semicolon", "method=GET; path=/api/v1/query"),
+            ("method_path_comma", "method=GET, path=/api/v1/query"),
+            ("method_path_lines", "method=GET\npath=/api/v1/query"),
+        )
+        masked = (
+            ("pair", "status=403; sid=CookieCanary123"),
+            ("flag", "status=403; Secure"),
+            ("numeric_pair", "status=403; otp=123456"),
+            (
+                "pair_after_error",
+                'status=403; error="Permission denied"; sid=CookieCanary123',
+            ),
+            (
+                "pair_in_error",
+                'status=403; error="Permission denied; sid=CookieCanary123"',
+            ),
+            ("flag_after_id", "status=403; request_id=req-1234; Secure"),
+            ("otp_after_id", "status=403; request_id=req-1234; otp=123456"),
+            (
+                "comma_pair_after_id",
+                "status=403; request_id=req-1234, sid=CookieCanary123",
+            ),
+            (
+                "pair_after_path",
+                "method=GET; path=/api/v1/query; theme=CookieCanary123",
+            ),
+        )
+        for name in ("Cookie", "Set-Cookie"):
+            head = f"{name}: sid=[REDACTED] X-Api-Key: [REDACTED]"
+            cases = [
+                (label, tail, f"{head} " + tail.replace("\n", " "))
+                for label, tail in kept
+            ]
+            cases += [(label, tail, head) for label, tail in masked]
+            for label, tail, expect in cases:
+                for brk_label, brk in (("lf", "\n"), ("crlf", "\r\n")):
+                    raw = f"{name}: sid=demo\nX-Api-Key: sample\n{tail}"
+                    raw = raw.replace("\n", brk)
+                    body = json.dumps({"error": {"code": 403, "message": raw}})
+                    with self.subTest(
+                        header=name, case=label, line_break=brk_label
+                    ):
+                        once = bigquery_rest.redact_diagnostic(
+                            raw, max_chars=900
+                        )
+                        self.assertEqual(once, expect)
+                        self.assertEqual(
+                            bigquery_rest.redact_diagnostic(
+                                once, max_chars=900
+                            ),
+                            once,
+                        )
+                        for src in (raw, body):
+                            msg = bigquery_rest.format_api_error(403, src)
+                            self.assertEqual(msg, "HTTP 403: " + expect)
+                            for sec in (
+                                "demo",
+                                "sample",
+                                "CookieCanary123",
+                                "123456",
+                            ):
+                                self.assertNotIn(sec, msg)
+
 
 class SpoolSecurityAndLockTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -5267,11 +5542,8 @@ class SqlArtifactsTests(unittest.TestCase):
         for idx, stmt in enumerate(statements, 1):
             # Every query deduplicates by event_id first.
             self.assertIn("PARTITION BY event_id", stmt, f"Query {idx} missing event_id dedup")
-            # Queries restricted strictly to LLM_RESPONSE / LLM_ERROR do not touch TOOL_COMPLETED.
-            if (
-                "WHERE event_type = 'LLM_RESPONSE'" in stmt
-                or "WHERE event_type IN ('LLM_RESPONSE', 'LLM_ERROR')" in stmt
-            ):
+            # Queries restricted strictly to LLM_RESPONSE do not touch TOOL_COMPLETED.
+            if "WHERE event_type = 'LLM_RESPONSE'" in stmt:
                 continue
             tool_touching_checked += 1
             self.assertIn(

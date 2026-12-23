@@ -3263,6 +3263,17 @@ class TestConfigResolution(unittest.TestCase):
         raise
       self.skipTest(f"symlink privilege unavailable: {exc}")
 
+  def _symlink_or_skip(self, target: Path, link: Path) -> None:
+    """Links `link` to `target`, a file or directory that exists."""
+    try:
+      os.symlink(target, link, target_is_directory=target.is_dir())
+    except NotImplementedError as exc:
+      self.skipTest(f"symlinks unavailable: {exc}")
+    except OSError as exc:
+      if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+        raise
+      self.skipTest(f"symlink privilege unavailable: {exc}")
+
   def test_equivalent_project_keys_fail_closed_in_any_key_order(self) -> None:
     """Keys naming the same directory tie on specificity, so the stricter rule wins."""
     proj = self.home / "proj"
@@ -3736,18 +3747,319 @@ class TestConfigResolution(unittest.TestCase):
     env = {**self.base_env, "BQAA_TRACE_ENABLED": "true"}
     cfg_path = self.root / "disjoint_workspace.json"
     for grant, lexical_rule, expected in cases:
+      rules = [(str(deep), lexical_rule), (str(base / "elsewhere"), canonical_rule)]
+      for order, ordered in (("lexical_first", rules), ("canonical_first", rules[::-1])):
+        cfg_path.write_text(
+            json.dumps({
+                "allow_workspace_destination_override": grant,
+                "defaults": {"dataset": "ds"},
+                "projects": dict(ordered),
+            }),
+            encoding="utf-8",
+        )
+        with self.subTest(grant=grant, lexical=lexical_rule, order=order):
+          for res in self._resolve_with_both(hop / "w", cfg_path, env=env):
+            got = (res.enabled, res.dry_run, res.gcp_project, res.agy_project)
+            self.assertEqual(got, expected)
+
+  def test_a_workspace_dry_run_does_not_rank_equally_specific_rules(self) -> None:
+    """A workspace-local dry_run never changes which of two tied rules applies.
+
+    The rules are ranked by what they set or inherit. A rule another workspace of
+    the conversation would not get may name another state_dir, whose events do not
+    know of the steps this workspace ran in dry-run.
+    """
+    proj = self.home / "proj"
+    proj.mkdir()
+    dry_rule = {
+        "enabled": True,
+        "dry_run": True,
+        "privacy_mode": "full",
+        "agy_project": "dry-rule",
+    }
+    private_rule = {
+        "enabled": True,
+        "privacy_mode": "metadata_only",
+        "agy_project": "private-rule",
+    }
+    want = (True, True, "full", "dry-rule")
+    # (workspace .bqaa.json, the rule that leaves dry_run to the base)
+    cases: tuple[tuple[dict[str, Any], dict[str, Any]], ...] = (
+        ({}, private_rule),
+        ({"dry_run": True}, private_rule),
+        ({"dry_run": "yes"}, private_rule),
+        ({"dry_run": "flase"}, private_rule),
+        ({"dry_run": True}, {**private_rule, "dry_run": False}),
+        ({"dry_run": False}, private_rule),
+        ({"dry_run": " "}, private_rule),
+    )
+    keys = ("~/proj", str(proj))
+    cfg_path = self.root / "workspace_dry_run_tie.json"
+    for ws_cfg, other in cases:
+      (proj / ".bqaa.json").write_text(json.dumps(ws_cfg), encoding="utf-8")
+      for dry_key, other_key in (keys, keys[::-1]):
+        rules = [(dry_key, dry_rule), (other_key, other)]
+        for order, ordered in (("dry_first", rules), ("other_first", rules[::-1])):
+          cfg_path.write_text(
+              json.dumps({
+                  "defaults": {"gcp_project": "demo-gcp", "dataset": "ds"},
+                  "projects": dict(ordered),
+              }),
+              encoding="utf-8",
+          )
+          with self.subTest(workspace=ws_cfg, other=other, dry_key=dry_key, order=order):
+            for res in self._resolve_with_both(proj, cfg_path):
+              got = (res.enabled, res.dry_run, res.privacy_mode, res.agy_project)
+              self.assertEqual(got, want)
+
+  def test_a_workspace_dry_run_keeps_an_opt_out_reached_through_links(self) -> None:
+    """A workspace-local dry_run never replaces a project opt-out or metadata_only.
+
+    The workspace is reached through links, so a rule for the directory it really
+    is in competes with one for the path it was named by. Whether tracing is on
+    and what is recorded stay the same whatever dry_run the workspace sets.
+    """
+    repo = self.root / "linked-opt-out"
+    (repo / "target" / "w").mkdir(parents=True)
+    (repo / "pkg").mkdir()
+    alias = self.root / "linked-opt-out-alias"
+    self._symlink_dir_or_skip(repo, alias)
+    self._symlink_dir_or_skip(repo / "target", repo / "pkg" / "link")
+    ws = repo / "pkg" / "link" / "w"
+    cfg_path = self.root / "linked_opt_out.json"
+    for enabled in (False, True):
+      shared = {"enabled": enabled, "privacy_mode": "metadata_only"}
       cfg_path.write_text(
           json.dumps({
-              "allow_workspace_destination_override": grant,
-              "defaults": {"dataset": "ds"},
-              "projects": {str(deep): lexical_rule, str(base / "elsewhere"): canonical_rule},
+              "defaults": {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"},
+              "projects": {
+                  str(repo): shared,
+                  str(alias): {**shared, "dry_run": True},
+                  str(repo / "pkg"): {"enabled": True, "privacy_mode": "full"},
+              },
           }),
           encoding="utf-8",
       )
-      with self.subTest(grant=grant, lexical=lexical_rule):
-        for res in self._resolve_with_both(hop / "w", cfg_path, env=env):
-          got = (res.enabled, res.dry_run, res.gcp_project, res.agy_project)
-          self.assertEqual(got, expected)
+      for ws_cfg in ({}, {"dry_run": False}, {"dry_run": True}, {"dry_run": "flase"}):
+        (ws / ".bqaa.json").write_text(json.dumps(ws_cfg), encoding="utf-8")
+        with self.subTest(project_enabled=enabled, workspace=ws_cfg):
+          for res in self._resolve_with_both(ws, cfg_path):
+            self.assertEqual(
+                (res.enabled, res.dry_run, res.privacy_mode), (enabled, True, "metadata_only")
+            )
+
+  def test_refused_marks_only_a_workspace_config_that_fails_closed(self) -> None:
+    """Only a workspace config that cannot be read safely sets refused; opt-outs never do."""
+    cfg_path = self.root / "refused_flag.json"
+    cfg_path.write_text(
+        json.dumps({"defaults": {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"}}),
+        encoding="utf-8",
+    )
+    outside = self.root / "outside-agents"
+    outside.mkdir()
+    (outside / "bqaa.json").write_text("{}", encoding="utf-8")
+    # (label, .agents/bqaa.json bytes, or the directory .agents links to)
+    refused_variants: tuple[tuple[str, Any], ...] = (
+        ("trailing_comma", b'{"dry_run": false,}'),
+        ("bom", b"\xef\xbb\xbf{}"),
+        ("non_object", b"[]"),
+        ("merge_markers", b"<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> other\n"),
+        ("symlinked_directory", outside),
+    )
+    for label, content in refused_variants:
+      with self.subTest(refused=label):
+        ws = self.root / f"refused-{label}"
+        ws.mkdir()
+        if isinstance(content, Path):
+          self._symlink_dir_or_skip(content, ws / ".agents")
+        else:
+          (ws / ".agents").mkdir()
+          (ws / ".agents" / "bqaa.json").write_bytes(content)
+        for res in self._resolve_with_both(ws, cfg_path):
+          self.assertIs(res.refused, True)
+          self.assertEqual(
+              (res.enabled, res.dry_run, res.privacy_mode), (False, True, "metadata_only")
+          )
+    # (label, .agents/bqaa.json text or None, extra env, (enabled, dry_run))
+    readable: tuple[tuple[str, str | None, dict[str, str], tuple[bool, bool]], ...] = (
+        ("malformed_workspace_dry_run", '{"dry_run": "flase"}', {}, (True, True)),
+        ("malformed_env_dry_run", None, {"BQAA_DRY_RUN": "flase"}, (True, True)),
+        ("kill_switch", None, {"BQAA_TRACE_ENABLED": "false"}, (False, False)),
+        ("workspace_opt_out", '{"enabled": false}', {}, (False, False)),
+        ("no_workspace_config", None, {}, (True, False)),
+    )
+    for label, text, extra_env, want in readable:
+      with self.subTest(readable=label):
+        ws = self.root / f"readable-{label}"
+        ws.mkdir()
+        if text is not None:
+          (ws / ".agents").mkdir()
+          (ws / ".agents" / "bqaa.json").write_text(text, encoding="utf-8")
+        env = {**self.base_env, **extra_env}
+        for res in self._resolve_with_both(ws, cfg_path, env=env):
+          self.assertIs(res.refused, False)
+          self.assertEqual((res.enabled, res.dry_run), want)
+    # A global config that cannot be read is ignored, which is not a refusal either.
+    bad_global = self.root / "refused_flag_bad.json"
+    bad_global.write_text('{"defaults": {"enabled": true},}', encoding="utf-8")
+    ws = self.root / "readable-bad-global"
+    ws.mkdir()
+    for res in self._resolve_with_both(ws, bad_global):
+      self.assertIs(res.refused, False)
+      self.assertFalse(res.enabled)
+
+  def test_global_refused_only_reports_a_global_config_that_cannot_be_read(self) -> None:
+    """global_refused marks a global config that cannot be read, and changes nothing else.
+
+    `import` goes by it. The hooks go by the layers that could be read, so the
+    rest resolves as it does with no global config, in both resolvers: a hook that
+    sent nothing meanwhile would leave a child's steps for a later event in its
+    parent, which sends them without the child's dry_run or metadata_only. A
+    missing file is no refusal, and neither is a global config passed in.
+    """
+    env = {**self.base_env, "BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "env-proj"}
+    plain = self.root / "refused-global-plain"
+    plain.mkdir()
+    limited = self.root / "refused-global-limited"
+    (limited / ".agents").mkdir(parents=True)
+    (limited / ".agents" / "bqaa.json").write_text(
+        '{"privacy_mode": "metadata_only", "dry_run": true}', encoding="utf-8"
+    )
+    opted_out = self.root / "refused-global-opted-out"
+    (opted_out / ".agents").mkdir(parents=True)
+    (opted_out / ".agents" / "bqaa.json").write_text('{"enabled": false}', encoding="utf-8")
+    claims_on = self.root / "refused-global-claims-on"
+    (claims_on / ".agents").mkdir(parents=True)
+    (claims_on / ".agents" / "bqaa.json").write_text('{"enabled": true}', encoding="utf-8")
+    garbled = self.root / "refused-global-garbled.json"
+    garbled.write_text('{"defaults": {"enabled": tr', encoding="utf-8")
+    non_object = self.root / "refused-global-list.json"
+    non_object.write_text("[]", encoding="utf-8")
+    oversized = self.root / "refused-global-oversized.json"
+    oversized.write_bytes(b" " * 1_048_576 + b"{}")
+    directory = self.root / "refused-global-dir.json"
+    directory.mkdir()
+    no_home = {k: v for k, v in env.items() if k != "HOME"}
+    unresolved = config.default_global_config_path(no_home)
+    self.assertTrue(config.has_unexpanded_tilde(unresolved))
+    # (workspace, (privacy_mode, dry_run) the layers that can be read set, opted out)
+    workspaces = (
+        (plain, ("full", False), False),
+        (limited, ("metadata_only", True), False),
+        (opted_out, ("full", False), True),
+        (claims_on, ("full", False), False),
+    )
+    broken = [
+        ("garbled", garbled, env),
+        ("non_object", non_object, env),
+        ("oversized", oversized, env),
+        ("directory", directory, env),
+        ("unresolved_home", unresolved, no_home),
+    ]
+    if os.name == "posix" and getattr(os, "geteuid", lambda: 0)() != 0:
+      # Mode 0 needs no restoring: removing the file only needs its directory.
+      unreadable = self.root / "refused-global-unreadable.json"
+      unreadable.write_text("{}", encoding="utf-8")
+      os.chmod(unreadable, 0)
+      broken.append(("unreadable", unreadable, env))
+    for label, cfg_path, run_env in broken:
+      for ws, readable, ws_opt_out in workspaces:
+        with self.subTest(global_config=label, workspace=ws.name):
+          for res in self._resolve_with_both(ws, cfg_path, env=run_env):
+            self.assertIs(res.global_refused, True)
+            self.assertIs(res.refused, False)
+            self.assertEqual(res.enabled, not ws_opt_out)
+            self.assertEqual((res.privacy_mode, res.dry_run), readable)
+            # Either resolver names the file it could not read. The standalone one
+            # keeps that out of `warnings`, which `inspect` and `tail` print.
+            named = any(cfg_path.name in w for w in res.warnings)
+            if isinstance(res, config.ResolvedConfig) or label == "unresolved_home":
+              self.assertTrue(named, res.warnings)
+            else:
+              self.assertFalse(named, res.warnings)
+              self.assertIn(cfg_path.name, res.global_warning)
+    with self.subTest(global_config="garbled", kill_switch=True):
+      kill = {**env, "BQAA_TRACE_ENABLED": "false"}
+      for res in self._resolve_with_both(plain, garbled, env=kill):
+        self.assertIs(res.global_refused, True)
+        self.assertFalse(res.enabled)
+        self.assertIn("env:kill_switch", res.source_chain)
+    missing = self.root / "refused-global-missing.json"
+    for ws, readable, ws_opt_out in workspaces:
+      with self.subTest(global_config="missing", workspace=ws.name):
+        for res in self._resolve_with_both(ws, missing, env=env):
+          self.assertIs(res.global_refused, False)
+          self.assertEqual(res.enabled, not ws_opt_out)
+          self.assertEqual((res.privacy_mode, res.dry_run), readable)
+    with self.subTest(global_config="passed_in"):
+      passed = config.resolve_config(
+          workspace_paths=[str(plain)],
+          env=no_home,
+          global_config={"defaults": {"dataset": "ds"}},
+      )
+      self.assertIs(passed.global_refused, False)
+      self.assertEqual((passed.enabled, passed.privacy_mode, passed.dry_run), (True, "full", False))
+
+  def test_global_refused_reports_a_link_to_a_missing_global_config(self) -> None:
+    """A global config path that is a link to nothing is refused, not missing.
+
+    The link, to the file or to its folder, stands for a config file that is
+    not there now, for example on a drive that is not mounted, and that file
+    may hold an opt-out or limits. As for any global config that cannot be
+    read, only global_refused and the reason tell (see the test above). A file
+    that is simply missing from a folder reached through a link that resolves
+    is still no refusal.
+    """
+    env = {**self.base_env, "BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "env-proj"}
+    ws = self.root / "linked-global-ws"
+    ws.mkdir()
+    limits = '{"defaults": {"privacy_mode": "metadata_only"}}'
+    file_target = self.root / "dotfiles-file" / "bqaa.json"
+    file_target.parent.mkdir()
+    file_target.write_text(limits, encoding="utf-8")
+    file_home = self.root / "home-file-link"
+    (file_home / ".gemini" / "config").mkdir(parents=True)
+    self._symlink_or_skip(file_target, file_home / ".gemini" / "config" / "bqaa.json")
+    dir_target = self.root / "dotfiles-dir"
+    dir_target.mkdir()
+    (dir_target / "bqaa.json").write_text(limits, encoding="utf-8")
+    dir_home = self.root / "home-dir-link"
+    (dir_home / ".gemini").mkdir(parents=True)
+    self._symlink_or_skip(dir_target, dir_home / ".gemini" / "config")
+    homes = (("file", file_home), ("directory", dir_home))
+    for label, home in homes:
+      run_env = {**env, "HOME": str(home)}
+      with self.subTest(link=label, target="present"):
+        cfg_path = config.default_global_config_path(run_env)
+        for res in self._resolve_with_both(ws, cfg_path, env=run_env):
+          self.assertIs(res.global_refused, False)
+          self.assertEqual((res.enabled, res.privacy_mode), (True, "metadata_only"))
+    os.replace(file_target, file_target.with_name("moved.json"))
+    os.replace(dir_target, self.root / "dotfiles-dir-moved")
+    for label, home in homes:
+      run_env = {**env, "HOME": str(home)}
+      with self.subTest(link=label, target="missing"):
+        cfg_path = config.default_global_config_path(run_env)
+        defaulted = config.resolve_config(workspace_paths=[str(ws)], env=run_env)
+        for res in (*self._resolve_with_both(ws, cfg_path, env=run_env), defaulted):
+          self.assertIs(res.global_refused, True)
+          self.assertEqual((res.enabled, res.privacy_mode, res.dry_run), (True, "full", False))
+          reasons = (
+              res.warnings if isinstance(res, config.ResolvedConfig) else [res.global_warning]
+          )
+          self.assertIn("Unable to read config file bqaa.json: broken symlink", reasons)
+    empty_target = self.root / "dotfiles-empty"
+    empty_target.mkdir()
+    missing_home = self.root / "home-missing-behind-link"
+    (missing_home / ".gemini").mkdir(parents=True)
+    self._symlink_or_skip(empty_target, missing_home / ".gemini" / "config")
+    run_env = {**env, "HOME": str(missing_home)}
+    with self.subTest(global_config="missing_behind_link"):
+      cfg_path = config.default_global_config_path(run_env)
+      for res in self._resolve_with_both(ws, cfg_path, env=run_env):
+        self.assertIs(res.global_refused, False)
+        self.assertEqual((res.enabled, res.privacy_mode, res.dry_run), (True, "full", False))
+        self.assertFalse(any("broken symlink" in w for w in res.warnings), res.warnings)
 
   def test_a_rule_the_workspace_destination_enables_never_outranks_a_stricter_one(
       self,

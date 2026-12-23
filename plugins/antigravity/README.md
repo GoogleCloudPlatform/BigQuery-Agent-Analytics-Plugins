@@ -68,33 +68,106 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   `total_token_count = input_tokens + cache_read_tokens + cache_write_tokens + output_tokens`—along
   with `model`, `content`, `thinking`, `tool_calls`, and tool/command
   `exit_code` (including generic tool steps and `"Command exited with code <N>."`
-  diagnostics). Live `LLM_RESPONSE` rows record hook-observed wall time from
-  `PreInvocation` to `PostInvocation` in `latency_ms.total_ms` (falling back to
-  transcript step latency or timestamps during static `import`). A repeated
-  `PreInvocation` for the same call within 15 s that reports no different
-  model or execution counts as a duplicate delivery and keeps the earliest
-  start. For a turn's first call (`invocationNum` 0), which could also be a
-  new turn's, both must also report the same non-empty execution ID. Any
-  other repeat, such as a retry after a lost `PostInvocation`, is timed from
-  its own start. The row stays without `latency_ms.total_ms` when the time
-  is not known to be the call's: its start was lost, is more than 1 h old or
-  is after its end (the clock was set back), or a tool ran since that start.
-  A retry under another model or execution is the exception: the tool can be
-  the earlier attempt's, so the retry keeps its time, which can then span a
-  tool if the hooks around that tool were lost. A report that leaves out its
-  model or execution, and so names none but the retry's, counts as the
-  retry's, under the model that the retry started with; one that may be
-  another attempt's keeps its reply without a time. A report that looks like
-  an earlier attempt's or turn's while a call runs writes its row only if that
-  call has reported nothing else by the time the turn goes on or stops, or if
-  another reply came that only the same earlier attempt can have sent. A call
-  that fails and gives only its error, or only thinking, writes an `LLM_ERROR`
-  row, with its time, so it counts as no response. The transcript's message of
-  that failure links to that row by the call index or the error's text, and a
-  planner step of the failed call that comes with or after that message is an
-  `LLM_RESPONSE` without a time. The failure is counted twice when the message
-  has neither the call index nor the text in common with the hook, or comes at
-  a later hook than that step.
+  diagnostics).
+- **Model call latency (live hooks only)**: `latency_ms.total_ms` of an
+  `LLM_RESPONSE` row is the wall time from the call's `PreInvocation` hook to
+  its `PostInvocation` hook. Only the row of a reply's transcript step can have
+  it, never a hook row, so a call has it at most once. A row is written either
+  way, and nothing else in it depends on the latency. An error in the timing
+  code leaves latencies empty and is noted in `errors.log`.
+
+  A written row is not corrected, so a time is only given when everything known
+  by then speaks for it. In practice these calls have one: **the last call of a
+  turn, whose reply asks for no tools**, in both privacy modes. For the first
+  call of a conversation, the plugin must also have seen its `SessionStart`. All
+  other calls have an empty `latency_ms`.
+
+  A reply has a time only if all of this holds:
+  - **It is read in time**: by the call's own `PostInvocation` if the report
+    gives the reply's text, or by the `Stop` right after it. Until then, the rest
+    of the call's part can still come, such as the reply of a retry. Any other
+    hook in between ends the wait, and so does a `Stop` with an error, with a
+    `terminationReason` of `ERROR`, `FAILED`, `INTERNAL_ERROR` or `ABORTED` or
+    one that contains `CANCEL` (such as `USER_CANCELED` or `CANCELLED_ERROR`),
+    or with a `finalModelOutput` that is cut short or changed by redaction. A
+    `Stop` with `finalModelOutputTruncated` or any `truncatedFields` (or
+    `truncated_fields`) counts as cut short.
+  - **It asks for no tools**, and neither does the report (`toolCalls` or
+    `tool_calls`). A tool can run within the call, and its hooks and its step
+    can be missing or come later. The report's tools count as the reply's, so
+    the call after them can still have a time, unless their list is cut short
+    (`toolCallsTruncated` or `truncatedFields`), is not a list of tool calls, or
+    the two fields name a different number of them.
+  - **Step indexes prove whose it is.** `initialNumSteps` is the index of the
+    first step that a call can write, so the steps from one call's index up to
+    the next call's are its part of the transcript. Both hooks give the same
+    index, higher than any before it. The reply is the only thing in its part so
+    far, apart from system messages and a prompt behind it. Every step up to
+    there was read, in order, and no line was left out.
+  - **The call before it was ordinary**, too: it has one report and one reply,
+    which do not contradict each other, and then only tools that the hooks
+    showed. If a tool's hooks read the reply before the report, the report is
+    not cut short, and any text or thinking in it is the reply's. Each tool that
+    the reply or its report asked for has its step and has ended, and none is
+    dated before the report if its hooks came after it. The last of these steps
+    may come late, but not in pieces.
+  - **The call's start is known.** The hook before it left its state, or it was a
+    `SessionStart` that found the transcript it names, with no step of a call in
+    it yet (its first prompt can be there). Without that, a first call looks the
+    same as one whose earlier state was deleted.
+  - **The two hooks agree** on `invocationNum`, `executionNum`, `executionId` and
+    model, and give no different prompt. A model that only one of them gives is a
+    difference. If neither gives one after an earlier call did, the call has no
+    time: its hook rows name that earlier model, which the dedup view can give to
+    its reply. No tool hook comes between them, the report has no error, and the
+    time is not negative and at most 1 h.
+  - **The step and its finished row agree with the hooks**: the step's index,
+    text, thinking and `created_at`, and the row's model and `call_index`. The
+    `Stop`'s `finalModelOutput`, if it has one, is the step's text. A report
+    with a thinking but no text is not that of a step with a text. No text or
+    thinking in the step or the report is cut short or changed by redaction, and
+    the report gives no output tokens without an output text, nor thought tokens
+    without any text. After the first part of a conversation that was not
+    ordinary, each later reply also needs a `created_at`.
+  - **The row has room** for it under `max_row_bytes`.
+
+  Under `metadata_only`, nothing about a reply's text is saved, and an equal
+  byte count proves nothing. So a reply that only the `Stop` reads has no time
+  there if the report had a text. Nor does the call after a reply that a tool's
+  hooks read before its report, if that report has a text or a thinking.
+
+  These have no time either, for example: calls whose hooks give no
+  `initialNumSteps`; a failed call, its retry, and often the call after them; a
+  call after a tool that has no hooks; and calls whose step comes after the
+  turn's `Stop` or never. After a lost or damaged state file, a changed
+  `privacy_mode`, or a replaced transcript, the first call is not timed.
+
+  A time includes the delays of the two hooks. It can still be wrong if nothing
+  that was read by then shows the problem:
+  - if the report of one attempt and the start of its retry are both lost and
+    both name the same `initialNumSteps`, the retry gets the time since the
+    first start;
+  - if the state directory is deleted during a conversation's first call, and
+    both `SessionStart` and the call's start come again before any step but the
+    prompt is written, the call gets the time since that later start;
+  - if a call is cut off and tried again without hooks, and neither its report
+    nor the `Stop` gives the reply's text, its first, incomplete reply can get
+    the time if the `Stop` reads it before the error or the second reply is
+    written;
+  - a tool that runs within a call without hooks counts, if neither the reply
+    nor the report lists it and its step is not written yet;
+  - a reply of another call that stands exactly where the call's own reply
+    belongs is taken for it, unless its text, model, `call_index` or
+    `created_at` says otherwise. `created_at` often has only whole seconds, and
+    not every report has a text.
+
+  `v_antigravity_events_dedup` and Sample Query 3 leave a time out when copies
+  of its row name different models, or when the timed copy names none while
+  another does. Sample Query 3 reads each raw row's own `attributes.model` (or
+  that of a copy with its `event_id`), while the dedup view also gives a step
+  that names no model the one of its hook row. So a timed step without a model
+  counts under a `NULL` model in Sample Query 3. Rows from `import` have no
+  model call latency.
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication
@@ -232,8 +305,13 @@ precedence (highest priority first):
    leaves `enabled` out ranks as enabled once it has a `gcp_project`: its own,
    an inherited one, or the one the workspace-local config sets when
    `allow_workspace_destination_override` (the rule's own valid value, else the
-   top-level or `"defaults"` one) lets it. Only the first workspace-local file
-   present counts, and one that is refused or cannot be read supplies no
+   top-level or `"defaults"` one) lets it. A rule that sets a blank
+   `"gcp_project": ""` clears the inherited project, for routing as well as for
+   this ranking, so only the workspace-local `gcp_project`, when the override
+   lets it, can then supply one. The workspace-local `enabled`, `dry_run`, and
+   `privacy_mode` tighten the rule that wins and take no part in the ranking
+   (see [Known Limitations](#known-limitations)). Only the first workspace-local
+   file present counts, and one that is refused or cannot be read supplies no
    project. A key whose `~user` cannot be expanded (an unknown account, or on
    Windows any account other than `USERNAME` or `USER`) matches nothing, and
    `bqaa_agy.py projects` lists it under `warnings`.
@@ -343,6 +421,64 @@ tighten-only**:
 - **Forbidden in workspace-local files**: `access_token_command`, `spool_dir`,
   `state_dir`, `user_id`, `record_hostname`, and `http_endpoint` are always
   ignored with a local warning.
+- **Unreadable workspace-local files fail closed**: A workspace-local file that
+  is present but refused or unreadable (for example a symlink, invalid JSON,
+  merge conflict markers, or a UTF-8 byte order mark) turns tracing off for that
+  workspace, and `bqaa_agy.py status` lists it under `warnings`.
+- **An unreadable user-global config is ignored**: While the user-global config
+  exists but is refused or cannot be read (not a regular file, larger than
+  1 MiB, unreadable, empty, not valid JSON, or not a JSON object), its path runs
+  through a symlink to nothing (for example into a dotfiles folder that is not
+  mounted), or its path's `~` cannot be expanded, none of its settings or
+  project rules apply, opt-outs included. Tracing is then off by default, but
+  with `BQAA_TRACE_ENABLED=true` and a destination in the environment the hooks
+  go on under the settings that can be read. `bqaa_agy.py status` lists the file
+  under `warnings`, and `import` refuses until it can be read. Set
+  `BQAA_TRACE_ENABLED=false` to stop tracing meanwhile.
+
+### Known Limitations
+
+The first two are in how the hooks follow a conversation and are tracked in the
+[held-turn follow-up issue](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/issues/251).
+The third is the open part of item 3 in the
+[earlier follow-up issue](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/issues/243).
+
+- **Turns that ran while tracing was off can be uploaded later**: The hooks skip
+  the events of a workspace that is opted out, under the kill switch, or whose
+  workspace-local file cannot be read, but they do not remember which turns they
+  skipped. If the same conversation goes on once tracing is back on, they read
+  its transcript from where they stopped and also upload the prompts and replies
+  of the skipped turns. To keep those local, start a new conversation when you
+  turn tracing back on.
+- **A short-lived read failure can keep a conversation in dry-run**: When the
+  file of the workspace a conversation began in cannot be read, and an event
+  meanwhile comes from a child directory or names no workspace, the conversation
+  keeps the `dry_run` and `metadata_only` that file fails closed to. Its later
+  events then stay in the local dry-run spool, without their text, even once the
+  file is fixed. A new conversation is not affected.
+- **A workspace-local `dry_run` does not count when project rules tie**: Of two
+  equally specific rules that are both enabled, one that sets `dry_run` and
+  records full text wins over one that sets only `metadata_only`, even when the
+  workspace-local `"dry_run": true` puts both in dry-run. Nothing is uploaded,
+  but the local dry-run spool then holds the text. To keep it out, set
+  `"privacy_mode": "metadata_only"` in both rules or in the workspace-local
+  config.
+- **`enable --local` hides another workspace-local file**: It always writes
+  `.agents/bqaa.json`, which is read before `_agents/bqaa.json` and
+  `.bqaa.json`. The settings of those files then no longer apply, an opt-out,
+  `dry_run`, or `metadata_only` included. To keep them, edit such a file by hand
+  instead, or repeat its limits with `--dry-run` and
+  `--privacy-mode metadata_only`.
+- **`--local` writes the whole file anew**: `enable --local` and `disable
+  --local` keep the settings of the file they edit but not its layout, its
+  permissions (the new file gets `0644` less the umask), its access control
+  list, or digits that a float cannot hold. Edit by hand a file that only you
+  may read.
+- **Labels are not checked for credentials**: `agy_project` and `tags` go into
+  every row, also under `metadata_only`. The punctuation in a label is replaced
+  before redaction, which may then not recognize a credential in it. Keep
+  secrets out of labels and tags, and out of the name of the workspace folder,
+  which is the label when none is set.
 
 ## Privacy, Secret Redaction, and `privacy_mode`
 
@@ -367,11 +503,25 @@ being written to spool or BigQuery:
   attributes (`Path`, `Domain`, `Expires`, `Max-Age`, `SameSite`, `Priority`,
   `Version`, `Secure`, `HttpOnly`, `Partitioned`), and tightly bounded
   canonical `Cookie` attributes (`Path=/`, `Max-Age` `0..86400`, safe
-  `Domain`, `Expires`, `SameSite`, `Priority`, `Version`, and flag
-  attributes) stay readable while unbounded request `Cookie` values redact.
+  `Domain`, `Expires`, `SameSite`, `Priority`, and flag attributes) stay
+  readable while unbounded request `Cookie` values (including `Version`)
+  redact. On wrapped cookie lines, a pair led by a comma or with a space
+  after `=` (`, session=abc`, `; session= abc`) stays in the redacted cookie
+  value. An attribute or flag line that ends in `;` or `,` ends the cookie
+  value only when the readable lines around it hold nothing but safe
+  attributes or status fields. The pair rule does not apply when a later line
+  of the same wrapped block (in diagnostics, any later line) holds another
+  sensitive header or a secret label such as `token=` at its end or right
+  before a quote, or, in diagnostics, when a sensitive header comes before the
+  cookie. A `Max-Age` with non-ASCII digits is not trusted: after the first
+  sensitive header, the rest of each header block with a cookie is masked,
+  except header names and status fields.
 - **Redact before truncate**: Redaction runs before field truncation and row
   byte capping (`512 KiB` default), ensuring secrets straddling a size limit
   never leak a prefix.
+- **BigQuery API errors**: REST error bodies are redacted with the same rules
+  before they are logged or raised; if redaction fails on a body, the message
+  becomes `HTTP <status>: [REDACTED]`.
 - **`privacy_mode = "metadata_only"`**: Strips prompts, model responses,
   reasoning traces, tool arguments, tool results, arbitrary error text
   (`content.error`, `content.message`, `content.reason`, and free-text
@@ -383,14 +533,13 @@ being written to spool or BigQuery:
 - **Local hook state & spool directory safety**: the per-conversation state
   file under `state_dir` keeps the agent's latest reply only for the `Stop`-time
   `AGENT_RESPONSE` fallback: redacted and capped like row content, or just its
-  byte count under `metadata_only`. While its turn runs, a reply that waits for
-  its transcript step is also kept as check codes of its redacted text, to tell
-  a truncated copy of it by, and a reply that may be an earlier attempt's as
-  the redacted row that it would write; treat both like that text. They go when
-  the turn stops, and no replay checkpoint has them: a waiting reply is then
-  kept as its length and one hash of its whole redacted text, or as its byte
-  count and length under `metadata_only`. Prompts are kept only as short hashes
-  for deduplication. Spool and per-UID temp base directories are created `0700`;
+  byte count under `metadata_only`. Prompts are kept only as short hashes for
+  deduplication. To time model calls, the state also keeps the start times and
+  the call and step numbers of recent calls, short hashes of their IDs, model
+  names, and prompts, and under `full` a short hash of each reported reply and
+  of each reply read before its report (none under `metadata_only`, nor of a
+  reply that redaction changes), but no text. Spool and per-UID temp
+  base directories are created `0700`;
   user-owned legacy `0755`/`0775` directories are automatically self-healed to
   `0700`, while symlinks, foreign-owned directories, and world-writable
   (`0777`) spool or base directories are refused with a `chmod 700` recovery
@@ -461,6 +610,61 @@ or on Windows any account other than `USERNAME` or `USER`) is an error and the
 command exits `1`.
 In any path setting, a leading `./~` (`.\~` on Windows), as in `./~build`,
 is never expanded: it names `~build` in the current directory.
+
+`bqaa_agy.py enable` and `disable` without `--local` rewrite the global config
+file. A missing file starts a new config, and so does one that cannot be read
+(the [security boundary](#workspace-security-boundary-safe-by-default-tighten-only)
+section lists the reasons), so what it held is lost. To keep it, look at the
+`warnings` of `bqaa_agy.py status --json` first and fix the file they name. The
+new file replaces a symlink at that path; the file it pointed to stays as it was.
+A `"defaults"` (with `--global`) or `"projects"` value that is not a JSON object
+is replaced too: the hooks ignore it.
+
+`enable --local` writes `.agents/bqaa.json`, and `disable --local` the
+workspace-local config the resolver reads: the first of `.agents/bqaa.json`,
+`_agents/bqaa.json`, and `.bqaa.json` that exists, else a new
+`.agents/bqaa.json` (see [Known Limitations](#known-limitations)). They refuse a
+file that is a symlink, cannot be read, or is not a JSON object, and text that
+UTF-8 cannot encode (a lone surrogate such as `"\ud800"`), before they write
+anything. With `--json`, the `entry` that `enable --local` prints holds all
+settings of the file, with secrets redacted.
+
+Config files larger than 1 MiB are not read. A change that takes a file over that
+size is saved all the same, and a note says so. Files are saved indented, and the
+global one with non-ASCII text as `\u` escapes, so a compact file can grow past
+the limit with any change. A workspace-local config that large turns tracing off
+for its workspace. A global one is ignored as a whole, opt-outs, `dry_run`, and
+`privacy_mode` included: tracing is then off, except where
+`BQAA_TRACE_ENABLED=true` turns it on. Remove entries you no longer need to make
+the file smaller, or set `BQAA_TRACE_ENABLED=false` to keep tracing off.
+
+When `disable` cannot save the global config, or cannot read or save a
+workspace-local one, it exits `1` and says how to stop tracing meanwhile: set
+`BQAA_TRACE_ENABLED=false`, or, for one workspace, use the other file
+(`disable --local` when the global config fails, `disable` without `--local`
+when the workspace-local one does). A command that an error suggests is on a
+line of its own, shown whole with its exact spacing however long. It has a
+`--config` whenever `--config` was given, so that it changes the same config. A
+path may be private, so the placeholders `<workspace>` and `<config>` stand for
+the files; only a message that names the workspace anyway (a missing destination
+in `import`, and the notes of `enable --local`) has its path in the command.
+When that path holds a secret, a character that is not shown or that a copy may
+lose (a control, zero-width, bidi, or joining character, as in some emoji), or
+on Windows a `%`, `$`, backquote, or curly quote, the message says what to do
+instead of giving a command. The path is quoted for the shell: with POSIX
+quoting, or on Windows with double quotes if it holds whitespace or a `cmd.exe`
+special character such as `&` or `^`.
+
+Messages are redacted both with and without control characters and characters
+that show as nothing, so none can split a secret or hide where it starts, and
+are shown without them. What `enable` and `disable` print, notices included, the
+warnings `projects` prints, and the config warnings can name the workspace or a
+config key, so they are redacted as errors are; JSON fields that hold a path,
+such as `workspace` and `config_file`, keep it as given. When `import` or `init-views` stops on a failed check, the
+error is followed by the config warnings (in `warnings` with `--json`), which
+often say why, for example a workspace-local `gcp_project` that was ignored.
+They name an ignored key only when it is a setting of this plugin, and a config
+file only when it is called `bqaa.json`; `status` names every ignored key.
 
 Notes on `bqaa_agy.py init`:
 
@@ -551,6 +755,25 @@ one budget shared by every lock wait and drain, across all destinations with
   Where `fcntl.flock` is unavailable (for example, on Windows) there is no lock
   to wait for, so `--wait` never blocks on one.
 
+`bqaa_agy.py import` writes rows only for a workspace whose tracing is on, as
+the hooks do. For a workspace that was never enabled or opted out, one whose
+workspace-local config is refused or cannot be read, or under the
+`BQAA_TRACE_ENABLED` kill switch, it exits `1`, names the reason, and enqueues
+nothing, before it reads any transcript or checks the destination. The message
+says how to turn tracing on without dropping a limit: when only the
+workspace-local config opts out, it says to remove that opt-out by hand, and when
+the rule of a parent folder applies, to repeat the limits of that rule in the new
+one, as a project rule replaces the one of a parent folder. It is
+stricter than the hooks while the user-global config cannot be read: that file
+may opt the workspace out, so `import` refuses every workspace, even with
+`BQAA_TRACE_ENABLED=true`. `--dry-run` still previews the rows, writing nothing,
+with a note that they would not be enqueued. When the config turns on `dry_run`
+(for example `BQAA_DRY_RUN=true` or a workspace-local `"dry_run": true`), the
+rows go to the local dry-run spool and are never uploaded: the output reports
+`dry_run: true` and says so, `--flush` is skipped with a note, and no BigQuery
+destination is needed. Like `status`, `import` and `init-views` also print the
+warnings found while loading the config (`warnings` in `--json` output).
+
 `bqaa_agy.py status` also reports `outbox` counts (`pending_files` and
 `quarantined_files`). Outbox files whose stored `spool_dir` permanently fails
 validation are moved to `quarantined-outbox-<id>.json` (or
@@ -574,9 +797,9 @@ the rows rebuilt from its `transcript_full.jsonl` (found through the hook
 state), else its pending rows. Once a session has gone live, its older dry-run
 rows stay hidden even when no live rows are left to show; a warning then says so
 (`--source dry-run` still shows them). Rows rebuilt for a live session come with
-a warning that their trace, span, and invocation ids, and their `latency_ms`
-(from the transcript, not hook timing), can differ from the rows the plugin
-sends to BigQuery. Choose with `--source dry-run|spool|state`,
+a warning that their trace, span, and invocation ids can differ from the rows
+the plugin sends to BigQuery, and that model calls have no `latency_ms`. Choose
+with `--source dry-run|spool|state`,
 `--session <id>`, or `--transcript <file>` (a transcript or one spool envelope
 `.json`). Each event shows its `event_type`, `trace_id`, token and cache counts,
 tool, exit code, latency, and a preview of its payload. The preview masks the
@@ -705,8 +928,10 @@ wakeup/Windows spawn, and CI schema validation live in
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| Zero rows in BigQuery | Plugin is off by default (`enabled: false`), or `BQAA_TRACE_ENABLED=false` | Run `bqaa_agy.py status --json` to inspect `enabled` and `source_chain`; enable in global config with `bqaa_agy.py enable --workspace <dir> --gcp-project ... --dataset ...` (or `BQAA_TRACE_ENABLED=true`). Workspace `.agents/bqaa.json` is tighten-only and cannot turn tracing ON alone. |
+| Zero rows in BigQuery | Plugin is off by default (`enabled: false`), `BQAA_TRACE_ENABLED=false`, or a config file that cannot be read | Run `bqaa_agy.py status --json` to inspect `enabled`, `source_chain`, and `warnings`, and fix a config file the warnings name; enable in global config with `bqaa_agy.py enable --workspace <dir> --gcp-project ... --dataset ...` (or `BQAA_TRACE_ENABLED=true`). Workspace `.agents/bqaa.json` is tighten-only and cannot turn tracing ON alone. |
 | `credentials_detected` fails in `doctor`, or auth errors in `status` | No usable credential source, an expired token, or an `access_token_command` whose executable cannot be found | Run `gcloud auth application-default login`, set `BQAA_ACCESS_TOKEN`, or fix `access_token_command` (an explicit command replaces the built-in chain, so remove it to fall back to ADC/`gcloud`). |
 | Rows moved to `dead-letter/` on `403` | Caller lacks `bigquery.tables.updateData` (permanent permission error) | Grant dataset/table write IAM, then run `bqaa_agy.py backfill`. Rate-limit `403`s (`rateLimitExceeded`/`quotaExceeded`) retry automatically without dead-lettering. |
 | `404` dataset not found | BigQuery dataset does not exist yet | Create the dataset (`bq mk --dataset ...`) and run `bqaa_agy.py backfill`. Missing `agent_events` tables inside an existing dataset are auto-created by default. |
+| `import` exits `1` with `import refused` | Tracing is off for the workspace: never enabled, opted out (in the global config or with a workspace-local `"enabled": false`), a workspace-local config that cannot be read, a global config that cannot be read (even with `BQAA_TRACE_ENABLED=true`), or `BQAA_TRACE_ENABLED=false` | Run `bqaa_agy.py status --json` to inspect `enabled`, `source_chain`, and `warnings`; enable the workspace or fix the file named in the warnings (or set `HOME` when the global config path's `~` cannot be expanded), or pass `--dry-run` to preview the rows. |
+| `enable` or `disable` notes that the file `is now over the 1048576-byte limit` | The change was saved, but a config file larger than 1 MiB is not read: the global one is ignored as a whole, and a workspace-local one turns tracing off for its workspace | Remove project rules, tags, or other entries you no longer need from the file. While the global one is that large, use `BQAA_TRACE_ENABLED=false` to keep tracing off where the environment turns it on. |
 | Need immediate disable / rollback | Emergency pause or uninstall | Export `BQAA_TRACE_ENABLED=false`, run `bqaa_agy.py disable --global`, or run `agy plugin disable bigquery-agent-analytics-antigravity`. |

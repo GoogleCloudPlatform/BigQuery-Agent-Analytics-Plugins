@@ -9,7 +9,7 @@ Use this skill when the user wants to configure, enable, inspect, flush, import,
 
 ## Safety Rules
 
-- Telemetry is **off by default** until explicitly enabled in user-global config (`~/.gemini/config/bqaa.json`) or via `BQAA_TRACE_ENABLED=true` with destination settings.
+- Telemetry is **off by default** until explicitly enabled in user-global config (`~/.gemini/config/bqaa.json`) or via `BQAA_TRACE_ENABLED=true` with destination settings. A user-global config that exists but cannot be read safely, or whose `~` cannot be expanded, is ignored, opt-outs included, until it is fixed; `bqaa_agy.py status` lists it under `warnings`.
 - Never print or store raw OAuth access tokens in config files, logs, or chat output.
 - Workspace-local configs (`.agents/bqaa.json`, `_agents/bqaa.json`, `.bqaa.json`) are **safe-by-default and tighten-only**: they may opt out (`enabled: false`), tighten privacy (`privacy_mode: "metadata_only"`), enable dry-run (`dry_run: true`), or set safe metadata (`agy_project`, `tags`, `auto_create_table`). They can never turn tracing on, weaken `metadata_only` to `full`, or disable `dry_run`.
 - Workspace-local destination overrides (`gcp_project`, `dataset`, `table`, `location`) are ignored by default unless `~/.gemini/config/bqaa.json` explicitly sets `"allow_workspace_destination_override": true`. Credential commands, spool/state paths, user IDs, hostname recording, and endpoints live strictly in user-global config or environment variables.
@@ -73,6 +73,7 @@ Run commands using the plugin's operator CLI (`scripts/bqaa_agy.py` inside the i
    ```
    Add `--privacy-mode metadata_only` to omit prompt text, model responses, tool arguments/results, and absolute paths while keeping token counts, latency, tool names, and status codes.
    `enable --workspace "$PWD" --gcp-project ... --dataset ...` registers and enables tracing in user-global `~/.gemini/config/bqaa.json`. Adding `--local` writes only tighten-only workspace metadata/overrides (such as `agy_project`, `privacy_mode: "metadata_only"`, `dry_run: true`, or `tags`) to `.agents/bqaa.json` and does **not** enable tracing on its own.
+   If the global config exists but cannot be read (for example invalid JSON or a UTF-8 byte order mark), `enable` and `disable` replace it with a new one, and what it held is lost. To keep it, fix the file that `status --json` lists under `warnings` first.
 
 4. **Verify plugin health and BigQuery connectivity**:
    ```bash
@@ -101,6 +102,7 @@ Run commands using the plugin's operator CLI (`scripts/bqaa_agy.py` inside the i
      /path/to/transcript_full.jsonl --workspace "$PWD" --dry-run
    ```
    Remove `--dry-run` to enqueue rows into the local spool with deterministic deduplication IDs, and pass `--flush` to send them to BigQuery immediately (otherwise spooled rows wait until the next `flush` or background drain).
+   Without `--dry-run`, `import` refuses (exit `1`, nothing enqueued) a workspace whose tracing is off: never enabled, opted out, a workspace-local config that cannot be read, a user-global config that cannot be read (even with `BQAA_TRACE_ENABLED=true`), or the `BQAA_TRACE_ENABLED` kill switch. Under a dry-run config the rows go to the local dry-run spool and are never uploaded, so `--flush` is skipped.
 
 8. **Disable or emergency kill switch**:
    - Disable the current workspace: `bqaa_agy.py disable --workspace "$PWD"`

@@ -23,41 +23,23 @@
 -- Deduplication order:
 --   1. Deduplicate retried or re-imported rows by `event_id` (earliest
 --      timestamp, deterministically tie-breaking same-timestamp re-imports in
---      favor of an `LLM_ERROR`, as the hooks can tell that a step's call
---      failed, richer legacy-normalized token totals, cached input, output,
+--      favor of richer legacy-normalized token totals, cached input, output,
 --      and prompt tokens, then explicit uncached field presence, populated
---      model, integer `total_ms`, latency, non-empty attributed user_id,
---      attributes length, content, deterministic non-null/ascending
---      `user_id`, and `total_ms` / serialized `latency_ms`). The kept row
---      takes the `fallback_event_id` of a copy with its timestamp when it
---      has none, and a kept `LLM_RESPONSE` or `LLM_ERROR` row takes the best
---      measured `latency_ms` of those copies, whichever has the richer usage:
---      one with `total_ms`, first the live hooks' measurement
---      (`attributes.writer.mode = 'hook+transcript'`), and the
---      `time_to_first_token_ms` of another such copy when that one has none.
---      Its `model` is that of the copy whose latency it takes, or of another
---      copy when that one names none. A row at another time can be another
---      step's: a rotated transcript numbers its steps anew.
+--      model, latency, non-empty attributed user_id, attributes length,
+--      content, deterministic non-null/ascending `user_id`, and `total_ms` /
+--      serialized `latency_ms`). A kept `LLM_RESPONSE` row without a
+--      `latency_ms.total_ms` takes the `latency_ms` of a copy with the same
+--      `event_id` and `timestamp` that has one: a re-import of a transcript has
+--      no times of model calls. If the copies name different models, or a
+--      timed copy names none while another names one, the row has no
+--      `latency_ms`: the time can be of another model than the one shown.
 --   2. For `TOOL_COMPLETED` rows with a non-null `attributes.step_index`,
 --      collapse provisional `transcript_pending = true` rows against the
 --      authoritative transcript row per `(session_id, event_type, step_index)`
 --      with deterministic usage, latency, and `event_id` tie-breakers.
---   3. For `PostInvocation` hook-only fallback `LLM_RESPONSE` rows, and the
---      `LLM_ERROR` rows of calls that gave their error alone
+--   3. For `PostInvocation` hook-only fallback `LLM_RESPONSE` rows
 --      (`attributes.source = 'hook'`, `attributes.step_type IS NULL`, and no
---      `usage_metadata`), first collapse each one into the transcript
---      `LLM_RESPONSE` or `LLM_ERROR` row of the same `session_id` whose
---      `attributes.fallback_event_id` is the hook row's `event_id`. The
---      writer sets that link on a transcript step it matched to the reply a
---      hook row recorded, also on a late step that flushes in a later
---      invocation, so the link can cross `invocation_id`. When several
---      transcript rows link to one hook row, the one in the hook's
---      `invocation_id` wins, then the nearest `timestamp`, then transcript
---      `invocation_id` and row order. The linked hook row is dropped, and
---      its `model` fills the winning transcript row when that row has none.
---      Linked hook rows, and transcript rows that carry a
---      `fallback_event_id`, stay out of the correlation-ID pairing below.
---      Otherwise, pair them causally (`h.timestamp >= t.timestamp`, or
+--      `usage_metadata`), pair them causally (`h.timestamp >= t.timestamp`, or
 --      regardless of flush timestamp when a unique 1-to-1 hook + transcript
 --      pair either shares a valid non-negative integer `step_index` with no
 --      invalid negative `call_index`, or has a `transcript_pending = true`
@@ -67,8 +49,7 @@
 --      `(session_id, invocation_id)` against an authoritative transcript
 --      `LLM_RESPONSE` or `LLM_ERROR` row ONLY when both share an explicit
 --      per-call correlation ID (`call_index`/`_call_index` or
---      `step_index`/`_step_index`) and compatible model and execution_id, and
---      an `LLM_ERROR` hook row only against an `LLM_ERROR` row: Pass 1 locks mutual-best degree-1
+--      `step_index`/`_step_index`) and compatible model and execution_id: Pass 1 locks mutual-best degree-1
 --      leaves and exact-affinity pairs (`h_deg = 1 OR t_deg = 1 OR step_rank = 0
 --      OR exec_rank = 0 OR model_rank = 0`, ordered by leaf priority first, then
 --      `step_rank ASC, exec_rank ASC, model_rank ASC, time_diff_us ASC`), and
@@ -243,14 +224,9 @@ event_id_carried_cte AS (
             1
           ) ASC,
           timestamp ASC,
-          IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 0, 1) ASC,
-          IF(latency_ms IS NOT NULL, 0, 1) ASC,
-          IF(COALESCE(JSON_VALUE(attributes, '$.writer.mode'), '') = 'hook+transcript', 0, 1) ASC,
-          IF(NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') IS NOT NULL, 0, 1) ASC,
-          COALESCE(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64), -1) DESC,
-          COALESCE(TO_JSON_STRING(latency_ms), '') DESC,
-          COALESCE(SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') AS INT64), -1) DESC,
-          NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') ASC
+          IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,
+          _norm_total_token_count DESC NULLS LAST,
+          COALESCE(TO_JSON_STRING(attributes), '') DESC
       ),
       NULL
     ) AS _carried_model,
@@ -403,50 +379,32 @@ event_id_carried_cte AS (
       NULL
     ) AS _carried_confirmed_invocation_id,
     IF(
-      NULLIF(event_id, '') IS NOT NULL,
-      FIRST_VALUE(
-        NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '')
-      ) OVER (
-        PARTITION BY event_id, timestamp
-        ORDER BY
-          IF(NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') IS NOT NULL, 0, 1) ASC,
-          NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') ASC
-      ),
-      NULL
-    ) AS _carried_fallback_event_id,
-    IF(
       NULLIF(event_id, '') IS NOT NULL
-      AND event_type IN ('LLM_RESPONSE', 'LLM_ERROR'),
+      AND event_type = 'LLM_RESPONSE'
+      AND SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NULL,
       FIRST_VALUE(latency_ms) OVER (
         PARTITION BY event_id, timestamp
         ORDER BY
           IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 0, 1) ASC,
           IF(latency_ms IS NOT NULL, 0, 1) ASC,
-          IF(COALESCE(JSON_VALUE(attributes, '$.writer.mode'), '') = 'hook+transcript', 0, 1) ASC,
-          IF(NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') IS NOT NULL, 0, 1) ASC,
           COALESCE(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64), -1) DESC,
           COALESCE(TO_JSON_STRING(latency_ms), '') DESC
       ),
       latency_ms
     ) AS _carried_latency_ms,
-    IF(
-      NULLIF(event_id, '') IS NOT NULL
-      AND event_type IN ('LLM_RESPONSE', 'LLM_ERROR'),
-      FIRST_VALUE(
-        SAFE_CAST(JSON_VALUE(latency_ms, '$.time_to_first_token_ms') AS INT64)
-      ) OVER (
-        PARTITION BY event_id, timestamp
-        ORDER BY
-          IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.time_to_first_token_ms') AS INT64) IS NOT NULL, 0, 1) ASC,
-          IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 0, 1) ASC,
-          IF(latency_ms IS NOT NULL, 0, 1) ASC,
-          IF(COALESCE(JSON_VALUE(attributes, '$.writer.mode'), '') = 'hook+transcript', 0, 1) ASC,
-          IF(NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') IS NOT NULL, 0, 1) ASC,
-          COALESCE(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64), -1) DESC,
-          COALESCE(TO_JSON_STRING(latency_ms), '') DESC
-      ),
-      NULL
-    ) AS _carried_ttft_ms
+    NULLIF(event_id, '') IS NOT NULL
+    AND event_type = 'LLM_RESPONSE'
+    AND MIN(
+      COALESCE(
+        NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)'),
+        IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, '', NULL)
+      )
+    ) OVER (PARTITION BY event_id) != MAX(
+      COALESCE(
+        NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)'),
+        IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, '', NULL)
+      )
+    ) OVER (PARTITION BY event_id) AS _latency_models_differ
   FROM normalized_usage_cte
 ),
 event_id_deduped_cte AS (
@@ -475,12 +433,7 @@ event_id_deduped_cte AS (
     content,
     content_parts,
     attributes,
-    IF(
-      _carried_ttft_ms IS NOT NULL
-      AND SAFE_CAST(JSON_VALUE(_carried_latency_ms, '$.time_to_first_token_ms') AS INT64) IS NULL,
-      JSON_SET(_carried_latency_ms, '$.time_to_first_token_ms', _carried_ttft_ms),
-      _carried_latency_ms
-    ) AS latency_ms,
+    IF(_latency_models_differ, NULL, _carried_latency_ms) AS latency_ms,
     status,
     error_message,
     is_truncated,
@@ -497,15 +450,13 @@ event_id_deduped_cte AS (
     _carried_call_index_confirmed,
     _carried_call_index,
     _carried_step_index,
-    _carried_execution_id,
-    _carried_fallback_event_id
+    _carried_execution_id
   FROM event_id_carried_cte
   QUALIFY NULLIF(event_id, '') IS NULL
     OR ROW_NUMBER() OVER (
          PARTITION BY event_id
          ORDER BY
            timestamp ASC,
-           IF(event_type = 'LLM_ERROR', 0, 1) ASC,
            IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,
            _norm_total_token_count DESC NULLS LAST,
            IF(raw_cached_content_token_count IS NOT NULL, 0, 1) ASC,
@@ -519,7 +470,6 @@ event_id_deduped_cte AS (
              WHEN NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL THEN 1
              ELSE 2
            END ASC,
-           IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 0, 1) ASC,
            IF(latency_ms IS NOT NULL, 0, 1) ASC,
            CASE
              WHEN user_id IS NOT NULL AND user_id != '' AND user_id != '(unknown)' THEN 0
@@ -567,8 +517,7 @@ tool_deduped_cte AS (
     _carried_call_index_confirmed,
     _carried_call_index,
     _carried_step_index,
-    _carried_execution_id,
-    _carried_fallback_event_id
+    _carried_execution_id
   FROM event_id_deduped_cte
   QUALIFY event_type IS NULL
     OR event_type != 'TOOL_COMPLETED'
@@ -630,10 +579,7 @@ indexed_events_cte AS (
         COALESCE(TO_JSON_STRING(content), '') ASC
     ) AS _row_seq,
     COALESCE(
-      (
-        event_type = 'LLM_RESPONSE'
-        OR event_type = 'LLM_ERROR'
-      )
+      event_type = 'LLM_RESPONSE'
       AND COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'
       AND JSON_VALUE(attributes, '$.step_type') IS NULL
       AND JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count') IS NULL
@@ -657,8 +603,8 @@ indexed_events_cte AS (
       FALSE
     ) AS _is_transcript_pending,
     COALESCE(
-      _carried_model,
-      NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)')
+      NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)'),
+      _carried_model
     ) AS _model,
     COALESCE(
       NULLIF(JSON_VALUE(attributes, '$.execution_id'), ''),
@@ -692,10 +638,6 @@ indexed_events_cte AS (
       NULLIF(JSON_VALUE(attributes, '$._step_index'), ''),
       _carried_step_index
     ) AS _step_index,
-    COALESCE(
-      _carried_fallback_event_id,
-      NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '')
-    ) AS _fallback_event_id,
     (
       COALESCE(
         LOWER(JSON_VALUE(attributes, '$.call_index_inferred')) = 'false',
@@ -746,7 +688,6 @@ indexed_events_counts_cte AS (
     _execution_id,
     _call_index,
     _step_index,
-    _fallback_event_id,
     _call_index_confirmed,
     IF(
       _is_hook_fallback
@@ -841,54 +782,8 @@ indexed_events_counts_cte AS (
           _call_index
       ),
       0
-    ) AS _transcript_call_count,
-    IF(
-      _is_hook_fallback
-      AND NULLIF(session_id, '') IS NOT NULL
-      AND NULLIF(invocation_id, '') IS NOT NULL
-      -- Exclude NULL/empty event_id so unlinked transcript rows (_fallback_event_id IS NULL) do not share a NULL partition.
-      AND NULLIF(event_id, '') IS NOT NULL,
-      SUM(
-        CASE
-          WHEN _is_transcript_llm THEN 1
-          ELSE 0
-        END
-      ) OVER (
-        PARTITION BY
-          session_id,
-          CASE
-            WHEN _is_hook_fallback THEN NULLIF(event_id, '')
-            ELSE _fallback_event_id
-          END
-      ) > 0,
-      FALSE
-    ) AS _has_explicit_fallback_match
+    ) AS _transcript_call_count
   FROM indexed_events_cte
-),
-hook_fallback_explicit_matched_cte AS (
-  SELECT
-    h_ex.session_id,
-    h_ex.invocation_id,
-    h_ex._row_seq AS hook_row_seq,
-    t_ex.invocation_id AS transcript_invocation_id,
-    t_ex._row_seq AS transcript_row_seq
-  FROM indexed_events_cte AS h_ex
-  JOIN indexed_events_cte AS t_ex
-    ON h_ex._is_hook_fallback
-    AND t_ex._is_transcript_llm
-    AND NULLIF(h_ex.session_id, '') IS NOT NULL
-    AND NULLIF(h_ex.invocation_id, '') IS NOT NULL
-    AND NULLIF(h_ex.event_id, '') IS NOT NULL
-    AND h_ex.session_id = t_ex.session_id
-    AND t_ex._fallback_event_id = h_ex.event_id
-  QUALIFY ROW_NUMBER() OVER (
-    PARTITION BY h_ex.session_id, h_ex.invocation_id, h_ex._row_seq
-    ORDER BY
-      IF(h_ex.invocation_id = t_ex.invocation_id, 0, 1) ASC,
-      COALESCE(ABS(TIMESTAMP_DIFF(h_ex.timestamp, t_ex.timestamp, MICROSECOND)), 9223372036854775807) ASC,
-      COALESCE(t_ex.invocation_id, '') ASC,
-      t_ex._row_seq ASC
-  ) = 1
 ),
 hook_fallback_edges_cte AS (
   SELECT
@@ -916,9 +811,6 @@ hook_fallback_edges_cte AS (
   JOIN indexed_events_counts_cte AS t
     ON h._is_hook_fallback
     AND t._is_transcript_llm
-    AND NOT h._has_explicit_fallback_match
-    AND t._fallback_event_id IS NULL
-    AND (h.event_type = 'LLM_RESPONSE' OR t.event_type = 'LLM_ERROR')
     AND NULLIF(h.session_id, '') IS NOT NULL
     AND NULLIF(h.invocation_id, '') IS NOT NULL
     AND h.session_id = t.session_id
@@ -1135,18 +1027,6 @@ matched_hook_fallbacks_cte AS (
 matched_transcript_models_cte AS (
   SELECT
     m.session_id,
-    m.transcript_invocation_id AS invocation_id,
-    m.transcript_row_seq,
-    h_win._model AS matched_hook_model
-  FROM hook_fallback_explicit_matched_cte AS m
-  JOIN indexed_events_cte AS h_win
-    ON m.session_id = h_win.session_id
-    AND m.invocation_id = h_win.invocation_id
-    AND m.hook_row_seq = h_win._row_seq
-  WHERE h_win._model IS NOT NULL
-  UNION ALL
-  SELECT
-    m.session_id,
     m.invocation_id,
     m.transcript_row_seq,
     IF(
@@ -1216,16 +1096,11 @@ canonical_events_cte AS (
     ON e.session_id = m.session_id
     AND e.invocation_id = m.invocation_id
     AND e._row_seq = m.hook_row_seq
-  LEFT JOIN hook_fallback_explicit_matched_cte AS m_ex
-    ON e.session_id = m_ex.session_id
-    AND e.invocation_id = m_ex.invocation_id
-    AND e._row_seq = m_ex.hook_row_seq
   LEFT JOIN matched_transcript_models_cte AS tm
     ON e.session_id = tm.session_id
     AND e.invocation_id = tm.invocation_id
     AND e._row_seq = tm.transcript_row_seq
   WHERE m.hook_row_seq IS NULL
-    AND m_ex.hook_row_seq IS NULL
 )
 SELECT
   timestamp,
@@ -1252,8 +1127,8 @@ SELECT
     'antigravity'
   ) AS agy_project,
   COALESCE(
-    _carried_model,
     NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)'),
+    _carried_model,
     _matched_hook_model,
     JSON_VALUE(attributes, '$.model')
   ) AS model,
