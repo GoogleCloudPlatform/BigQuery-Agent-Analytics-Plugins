@@ -727,12 +727,15 @@ def _tail_transcript_into_state(
   collected: list[dict[str, Any]] = []
   max_iters = _STOP_DRAIN_MAX_CHUNKS if drain_all else 1
   deadline = time.monotonic() + _STOP_DRAIN_MAX_SECONDS
+  gaps: list[str] = []
   for _ in range(max_iters):
+    gaps = [gap for gap in gaps if gap != "unread"]
     try:
       steps, new_offset, new_inode = transcript_mod.iter_transcript_steps(
-          tpath, offset=cur_offset, prev_inode=cur_inode or None
+          tpath, offset=cur_offset, prev_inode=cur_inode or None, gaps=gaps
       )
     except Exception as exc:
+      gaps.append("unread")
       state_mod.append_error_log(
           state_dir,
           f"Transcript tail skipped ({type(exc).__name__}): {exc}",
@@ -745,6 +748,8 @@ def _tail_transcript_into_state(
     cur_inode = new_inode
     if not drain_all or not progressed or time.monotonic() >= deadline:
       break
+  if gaps and isinstance(state.get("llm_timing"), dict):
+    state["llm_timing"]["gap"] = True
 
   if skip_digest or cur_offset <= 0:
     cur_digest = ""
@@ -4108,6 +4113,120 @@ def handle_hook(
     if model_name and not disabled_by_owner:
       st["last_model"] = model_name
 
+    # Times of model calls. They only fill `latency_ms`: which rows are written,
+    # and everything else in them, never depends on `llm_timing`.
+    saved_timing = None if disabled_by_owner else st.get("llm_timing")
+    llm_timing: dict[str, Any] = {}
+    st["llm_timing"] = llm_timing
+
+    def _timed(work: Callable[[Any], Any], default: Any = None) -> Any:
+      """Returns `work(llm_timing module)`. An error only costs latencies."""
+      try:
+        return work(
+            importlib.import_module(
+                f"{__package__}.llm_timing" if __package__ else "llm_timing"
+            )
+        )
+      except Exception as exc:
+        state_mod.append_error_log(
+            cfg.state_dir, f"LLM timing skipped ({type(exc).__name__})", env=env_map
+        )
+        # The next hook takes this for a lost state.
+        llm_timing.clear()
+        return default
+
+    llm_timing.update(_timed(lambda t: t.sanitize(saved_timing, cfg.privacy_mode), {}))
+    llm_named = _timed(
+        lambda t: t.identity(payload, transcript_mod.extract_user_request_text), {}
+    )
+
+    def _reply_hash(output: str, thinking: str) -> str | None:
+      """Returns the hash of a reply, None if redaction changes its text.
+
+      Texts that differ only in a secret are the same once redacted. The hash is
+      also made under metadata_only, where it must not leave this process.
+      """
+      redact = state_mod.sanitize_mod.redact_text
+      if redact(output) != output or redact(thinking) != thinking:
+        return None
+      return _content_sigs(
+          output, thinking, privacy_mode="full", sanitize_mod=state_mod.sanitize_mod
+      )[0]
+
+    def _follow_steps(
+        steps: list[dict[str, Any]],
+        *,
+        reported: Mapping[str, str] | None = None,
+        renumbered: bool = False,
+        final: Mapping[str, str] | None = None,
+    ) -> dict[int, dict[str, Any]]:
+      """Returns the timed calls by the index of their reply's step."""
+      return _timed(
+          lambda t: t.read_steps(
+              llm_timing,
+              steps,
+              _reply_hash,
+              schema_mod.parse_iso_timestamp,
+              reported=reported,
+              renumbered=renumbered
+              or bool(st.get("turn_transcript_rotated"))
+              or bool(st.get("_active_cursor_reset")),
+              final=final,
+          ),
+          {},
+      )
+
+    def _add_latencies(
+        new_rows: list[dict[str, Any]], timed_calls: Mapping[int, Mapping[str, Any]]
+    ) -> None:
+      """Fills `latency_ms` of finished rows whose own labels fit the timed call."""
+      for row in new_rows if timed_calls else ():
+        if row.get("event_type") != "LLM_RESPONSE":
+          continue
+        try:
+          attributes = json.loads(row.get("attributes"))
+        except (TypeError, ValueError):
+          # A row cut down to fit its size limit can have none.
+          continue
+        latency = isinstance(attributes, dict) and _timed(
+            lambda t: t.row_latency(timed_calls, attributes)
+        )
+        if latency:
+          schema_mod.add_latency(row, latency, cfg.max_row_bytes)
+
+    def _cursor() -> tuple[str, int, int]:
+      return (
+          str(st.get("transcript_path_hash") or ""),
+          int(st.get("transcript_inode") or 0),
+          int(st.get("transcript_offset") or 0),
+      )
+
+    # The transcript reads of a PostInvocation hook. Some only peek and are rolled
+    # back, but the steps of the others must all be followed.
+    tail_reads: list[tuple[Any, Any, list[dict[str, Any]]]] = []
+    followed = [_cursor()]
+
+    def _tail(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+      before = _cursor()
+      steps = _tail_transcript_into_state(*args, **kwargs)
+      tail_reads.append((before, _cursor(), steps))
+      return steps
+
+    def _unfollowed(fallback: list[dict[str, Any]]) -> list[dict[str, Any]]:
+      """Returns the steps between the last followed one and the cursor.
+
+      They are those of the reads that lead there, or `fallback` if no reads do.
+      """
+      end, chain = _cursor(), []
+      for before, after, steps in reversed(tail_reads):
+        if end == followed[0]:
+          break
+        if after == end:
+          chain[:0], end = steps, before
+      found = bool(chain) and end == followed[0]
+      followed[0] = _cursor()
+      return chain if found else fallback
+
     if disabled_by_owner:
       pass
     elif event_name == "SessionStart":
@@ -4136,6 +4255,8 @@ def handle_hook(
           )
           or (prev_tx_offset > 0 and int(st.get("transcript_offset") or 0) < prev_tx_offset)
       )
+      _follow_steps(new_steps, renumbered=transcript_rotated)
+      _timed(lambda t: t.session_started(llm_timing, os.path.isfile(transcript_path)))
       has_existing_ids = bool(
           st.get("trace_id")
           and st.get("invocation_id")
@@ -5157,6 +5278,7 @@ def handle_hook(
             st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
         )
         pre_planner_meta: list[dict[str, int | None]] = []
+        _follow_steps(new_steps)
         if new_steps:
           prev_emitted_before_pre = set(emitted_steps)
           pre_call_inferred: list[bool] = []
@@ -5353,6 +5475,7 @@ def handle_hook(
             )
             or (pre_prev_offset > 0 and int(st.get("transcript_offset") or 0) < pre_prev_offset)
         )
+        _follow_steps(new_steps, renumbered=pre_rotated)
         if pre_rotated:
           recent_fallbacks.clear()
           emitted_steps.clear()
@@ -5529,8 +5652,10 @@ def handle_hook(
             initial_num_steps,
             (max(emitted_planner_steps) + 1) if emitted_planner_steps else 0,
         )
+      _timed(lambda t: t.call_started(llm_timing, llm_named, now_ms))
 
     elif event_name == "PreToolUse":
+      _timed(lambda t: t.tool_began(llm_timing, llm_named.get("p")))
       _record_transcript_identity(st, transcript_path, state_mod=state_mod)
       tool_call = payload.get("toolCall")
       tc_map = tool_call if isinstance(tool_call, Mapping) else {}
@@ -5623,6 +5748,7 @@ def handle_hook(
       )
 
     elif event_name == "PostToolUse":
+      _timed(lambda t: t.tool_ended(llm_timing, llm_named.get("p")))
       trace_id, inv_id, inv_span = _ensure_active_turn(
           st,
           conversation_id,
@@ -5720,6 +5846,8 @@ def handle_hook(
           st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
       )
 
+      # The tool's own step counts too, so this takes all of the new steps.
+      _follow_steps(new_steps)
       matched_step: dict[str, Any] | None = None
       other_steps: list[dict[str, Any]] = []
       for s in new_steps:
@@ -6279,7 +6407,7 @@ def handle_hook(
           p_ino_d = int(st.get("transcript_inode") or 0)
           p_dig_d = str(st.get("transcript_prefix_digest") or "")
           p_poff_d = dict(st.get("prior_transcript_offsets") or {})
-          peek_d = _tail_transcript_into_state(
+          peek_d = _tail(
               st,
               transcript_path,
               cfg.state_dir,
@@ -6580,7 +6708,7 @@ def handle_hook(
             and not prompt_contradicts
             and not exec_num_contradicts
         ):
-          peek_steps = _tail_transcript_into_state(
+          peek_steps = _tail(
               st,
               transcript_path,
               cfg.state_dir,
@@ -6767,7 +6895,7 @@ def handle_hook(
             and not is_delayed_prior_retry
             and pretailed_post_steps is None
         ):
-          pretailed_post_steps = _tail_transcript_into_state(
+          pretailed_post_steps = _tail(
               st,
               transcript_path,
               cfg.state_dir,
@@ -6817,7 +6945,7 @@ def handle_hook(
           # cursor state so unemitted non-CHECKPOINT steps are never lost if
           # this delivery turns out to be a retry.
           if pretailed_post_steps is None:
-            pretailed_post_steps = _tail_transcript_into_state(
+            pretailed_post_steps = _tail(
                 st,
                 transcript_path,
                 cfg.state_dir,
@@ -8144,7 +8272,7 @@ def handle_hook(
             pre_tail_ino_chk = int(st.get("transcript_inode") or 0)
             pre_tail_dig_chk = str(st.get("transcript_prefix_digest") or "")
             pre_tail_poff_chk = dict(st.get("prior_transcript_offsets") or {})
-            pretailed_post_steps = _tail_transcript_into_state(
+            pretailed_post_steps = _tail(
                 st,
                 transcript_path,
                 cfg.state_dir,
@@ -8286,7 +8414,7 @@ def handle_hook(
                 pre_tail_inode_b = int(st.get("transcript_inode") or 0)
                 pre_tail_digest_b = str(st.get("transcript_prefix_digest") or "")
                 pre_tail_poff_b = dict(st.get("prior_transcript_offsets") or {})
-                pretailed_post_steps = _tail_transcript_into_state(
+                pretailed_post_steps = _tail(
                     st,
                     transcript_path,
                     cfg.state_dir,
@@ -9139,6 +9267,57 @@ def handle_hook(
           st["turn_had_post_inv"] = True
         if model_call_num is not None and not is_post_stop_attach_stopped_exec:
           st["current_call_index"] = model_call_num
+        post_usage = _extract_call_telemetry(payload)
+        reported = _timed(
+            lambda t: t.text_hashes(
+                model_output,
+                model_thinking,
+                model_output_truncated
+                or model_thinking_truncated
+                # Output tokens without an output text, or thought tokens without
+                # any text: a text was left out.
+                or (not model_output.strip() and bool(post_usage.get("out")))
+                or (
+                    not (model_output.strip() or model_thinking.strip())
+                    and bool(post_usage.get("th"))
+                ),
+                _reply_hash,
+            )
+        )
+        # A tool that the report names can run before the reply's step is written.
+        # A list of them that is cut or malformed does not tell how many there are,
+        # and neither do two lists of different lengths.
+        post_tools = [
+            payload[key]
+            for key in ("toolCalls", "tool_calls")
+            if payload.get(key) is not None
+        ]
+        post_asks = (
+            None
+            if hook_trunc_set & {"toolcalls", "tool_calls"}
+            or payload.get("toolCallsTruncated")
+            or not all(
+                isinstance(tools, list)
+                and all(isinstance(tool, Mapping) for tool in tools)
+                for tools in post_tools
+            )
+            or len({len(tools) for tools in post_tools}) > 1
+            else max((len(tools) for tools in post_tools), default=0)
+        )
+        _timed(
+            lambda t: t.call_reported(
+                llm_timing,
+                llm_named,
+                now_ms,
+                reported,
+                failed=bool(payload.get("error")),
+                asks=post_asks,
+            )
+        )
+        if model_name and "model" not in llm_named:
+          # The hook rows of the call name the model of an earlier one, and the
+          # dedup view can give that model to its reply.
+          _timed(lambda t: t.turn_ended(llm_timing))
         raw_post_init = payload.get("initialNumSteps")
         post_init_steps = (
             raw_post_init
@@ -9165,7 +9344,7 @@ def handle_hook(
         new_steps = (
             pretailed_post_steps
             if pretailed_post_steps is not None
-            else _tail_transcript_into_state(
+            else _tail(
                 st,
                 transcript_path,
                 cfg.state_dir,
@@ -9175,6 +9354,7 @@ def handle_hook(
                 env=env_map,
             )
         )
+        read_post_steps = new_steps
         post_reconciled_meta: list[dict[str, int | None]] = []
         if (
             (pretailed_post_steps is not None and pre_peek_rotated)
@@ -9268,6 +9448,10 @@ def handle_hook(
         prev_emitted_planner_step_calls = dict(emitted_planner_step_calls)
         emitted_rows: list[dict[str, Any]] = []
         post_planner_meta: list[dict[str, int | None]] = []
+        # This takes all steps that were read, also those of an earlier turn.
+        post_timed_calls = _follow_steps(
+            _unfollowed(read_post_steps), reported=reported
+        )
         if new_steps:
           prev_emitted_before_post = set(emitted_steps)
           post_call_inferred: list[bool] = []
@@ -9305,6 +9489,7 @@ def handle_hook(
               emitted_planner_meta=post_planner_meta,
               hook_context=payload,
           )
+          _add_latencies(emitted_rows, post_timed_calls)
           _record_emitted_planner_calls(
               emitted_rows,
               emitted_planner_call_indices,
@@ -9714,6 +9899,10 @@ def handle_hook(
             st["last_stopped_turn"] = lst_attach_upd
         if not bool(st.get("turn_active", False)) and bool(st.get("turn_user_hash")):
           st["backlog_post_inv_seen"] = True
+      # Steps that this hook read for good without following them, as a retry.
+      late_steps = _unfollowed([])
+      if late_steps:
+        _follow_steps(late_steps)
 
     elif event_name == "Stop":
       trace_id, inv_id, inv_span = _ensure_active_turn(
@@ -9881,6 +10070,26 @@ def handle_hook(
             st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
         )
         stop_planner_meta = []
+        stop_reason = str(payload.get("terminationReason") or "").upper()
+        # A Stop that cut any of its fields can have cut its final output.
+        stop_cut = bool(
+            payload.get("finalModelOutputTruncated")
+            or payload.get("truncatedFields")
+            or payload.get("truncated_fields")
+        )
+        stop_said = _timed(
+            lambda t: t.text_hashes(final_text, "", stop_cut, _reply_hash)
+        )
+        if (
+            payload.get("error")
+            or stop_reason in _ERROR_TERMINATION_REASONS
+            or "CANCEL" in stop_reason
+            or stop_said is None
+        ):
+          # A reply that comes only now can be one that was cut off. Nor can it be
+          # told apart from another one by a final output that is cut or redacted.
+          _timed(lambda t: t.turn_ended(llm_timing))
+        stop_timed_calls = _follow_steps(new_steps, final=stop_said)
         if new_steps:
           stop_call_inferred: list[bool] = []
           stop_call_indices = _planner_call_indices_for_steps(
@@ -9910,6 +10119,7 @@ def handle_hook(
               emitted_planner_meta=stop_planner_meta,
               hook_context=payload,
           )
+          _add_latencies(stop_tx_rows, stop_timed_calls)
           _record_emitted_planner_calls(
               stop_tx_rows,
               emitted_planner_call_indices,
@@ -10156,6 +10366,7 @@ def handle_hook(
           emitted_planner_step_records.clear()
         pending_planner_tool_names.clear()
         transcript_emitted_user_hashes.clear()
+      _timed(lambda t: t.turn_ended(llm_timing))
 
     _sync_pending_hook_turns(pending_hook_turns, pending_hook_user_hashes)
     if not disabled_by_owner and (

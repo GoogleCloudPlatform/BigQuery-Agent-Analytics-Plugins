@@ -64,6 +64,7 @@ def iter_transcript_steps(
     *,
     prev_inode: int | None = None,
     include_unterminated_eof: bool = False,
+    gaps: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], int, int]:
   """Tails complete JSONL lines from a regular non-symlink transcript file.
 
@@ -77,6 +78,9 @@ def iter_transcript_steps(
       JSON object. Live tails keep the default so a line the writer has not
       finished stays pending; a static import of a finished file sets it so the
       last step is not dropped.
+    gaps: Optional list that gets a note for what the returned steps leave out:
+      "skipped" for a line that no later read returns either, and "unread" for
+      data after the returned offset.
 
   Returns:
     Tuple of (parsed_steps, new_offset, file_inode).
@@ -168,15 +172,22 @@ def iter_transcript_steps(
   finally:
     os.close(fd)
 
+  if gaps is None:
+    gaps = []
   if skipped_oversized_offset is not None:
+    gaps.append("skipped")
+    if skipped_oversized_offset < file_size:
+      gaps.append("unread")
     return [], skipped_oversized_offset, inode
 
   if not raw:
+    gaps.append("unread")
     return [], eff_offset, inode
 
   last_nl = raw.rfind(b"\n")
   if last_nl == -1 and not at_eof:
     # Trailing partial line without newline: defer until writer completes line.
+    gaps.append("unread")
     return [], eff_offset, inode
 
   # A UTF-8 byte-order mark can only open the file. Parse past it, but keep the
@@ -195,9 +206,11 @@ def iter_transcript_steps(
     try:
       obj = json.loads(stripped.decode("utf-8", errors="replace"))
     except (ValueError, RecursionError):
-      continue
+      obj = None
     if isinstance(obj, dict):
       steps.append(obj)
+    else:
+      gaps.append("skipped")
   if at_eof:
     # A JSON object is self-delimiting, so one that parses whole at end-of-file
     # is a finished step even without its newline. Anything else (cut-off or
@@ -210,6 +223,8 @@ def iter_transcript_steps(
     if isinstance(obj, dict):
       steps.append(obj)
       new_offset = eff_offset + len(raw)
+  if new_offset < file_size:
+    gaps.append("unread")
   return steps, new_offset, inode
 
 

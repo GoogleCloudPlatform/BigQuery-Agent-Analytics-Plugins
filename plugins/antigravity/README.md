@@ -69,6 +69,105 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   with `model`, `content`, `thinking`, `tool_calls`, and tool/command
   `exit_code` (including generic tool steps and `"Command exited with code <N>."`
   diagnostics).
+- **Model call latency (live hooks only)**: `latency_ms.total_ms` of an
+  `LLM_RESPONSE` row is the wall time from the call's `PreInvocation` hook to
+  its `PostInvocation` hook. Only the row of a reply's transcript step can have
+  it, never a hook row, so a call has it at most once. A row is written either
+  way, and nothing else in it depends on the latency. An error in the timing
+  code leaves latencies empty and is noted in `errors.log`.
+
+  A written row is not corrected, so a time is only given when everything known
+  by then speaks for it. In practice these calls have one: **the last call of a
+  turn, whose reply asks for no tools**, in both privacy modes. For the first
+  call of a conversation, the plugin must also have seen its `SessionStart`. All
+  other calls have an empty `latency_ms`.
+
+  A reply has a time only if all of this holds:
+  - **It is read in time**: by the call's own `PostInvocation` if the report
+    gives the reply's text, or by the `Stop` right after it. Until then, the rest
+    of the call's part can still come, such as the reply of a retry. Any other
+    hook in between ends the wait, and so does a `Stop` with an error, with a
+    `terminationReason` of `ERROR`, `FAILED`, `INTERNAL_ERROR` or `ABORTED` or
+    one that contains `CANCEL` (such as `USER_CANCELED` or `CANCELLED_ERROR`),
+    or with a `finalModelOutput` that is cut short or changed by redaction. A
+    `Stop` with `finalModelOutputTruncated` or any `truncatedFields` (or
+    `truncated_fields`) counts as cut short.
+  - **It asks for no tools**, and neither does the report (`toolCalls` or
+    `tool_calls`). A tool can run within the call, and its hooks and its step
+    can be missing or come later. The report's tools count as the reply's, so
+    the call after them can still have a time, unless their list is cut short
+    (`toolCallsTruncated` or `truncatedFields`), is not a list of tool calls, or
+    the two fields name a different number of them.
+  - **Step indexes prove whose it is.** `initialNumSteps` is the index of the
+    first step that a call can write, so the steps from one call's index up to
+    the next call's are its part of the transcript. Both hooks give the same
+    index, higher than any before it. The reply is the only thing in its part so
+    far, apart from system messages and a prompt behind it. Every step up to
+    there was read, in order, and no line was left out.
+  - **The call before it was ordinary**, too: it has one report and one reply,
+    which do not contradict each other, and then only tools that the hooks
+    showed. If a tool's hooks read the reply before the report, the report is
+    not cut short, and any text or thinking in it is the reply's. Each tool that
+    the reply or its report asked for has its step and has ended, and none is
+    dated before the report if its hooks came after it. The last of these steps
+    may come late, but not in pieces.
+  - **The call's start is known.** The hook before it left its state, or it was a
+    `SessionStart` that found the transcript it names, with no step of a call in
+    it yet (its first prompt can be there). Without that, a first call looks the
+    same as one whose earlier state was deleted.
+  - **The two hooks agree** on `invocationNum`, `executionNum`, `executionId` and
+    model, and give no different prompt. A model that only one of them gives is a
+    difference. If neither gives one after an earlier call did, the call has no
+    time: its hook rows name that earlier model, which the dedup view can give to
+    its reply. No tool hook comes between them, the report has no error, and the
+    time is not negative and at most 1 h.
+  - **The step and its finished row agree with the hooks**: the step's index,
+    text, thinking and `created_at`, and the row's model and `call_index`. The
+    `Stop`'s `finalModelOutput`, if it has one, is the step's text. A report
+    with a thinking but no text is not that of a step with a text. No text or
+    thinking in the step or the report is cut short or changed by redaction, and
+    the report gives no output tokens without an output text, nor thought tokens
+    without any text. After the first part of a conversation that was not
+    ordinary, each later reply also needs a `created_at`.
+  - **The row has room** for it under `max_row_bytes`.
+
+  Under `metadata_only`, nothing about a reply's text is saved, and an equal
+  byte count proves nothing. So a reply that only the `Stop` reads has no time
+  there if the report had a text. Nor does the call after a reply that a tool's
+  hooks read before its report, if that report has a text or a thinking.
+
+  These have no time either, for example: calls whose hooks give no
+  `initialNumSteps`; a failed call, its retry, and often the call after them; a
+  call after a tool that has no hooks; and calls whose step comes after the
+  turn's `Stop` or never. After a lost or damaged state file, a changed
+  `privacy_mode`, or a replaced transcript, the first call is not timed.
+
+  A time includes the delays of the two hooks. It can still be wrong if nothing
+  that was read by then shows the problem:
+  - if the report of one attempt and the start of its retry are both lost and
+    both name the same `initialNumSteps`, the retry gets the time since the
+    first start;
+  - if the state directory is deleted during a conversation's first call, and
+    both `SessionStart` and the call's start come again before any step but the
+    prompt is written, the call gets the time since that later start;
+  - if a call is cut off and tried again without hooks, and neither its report
+    nor the `Stop` gives the reply's text, its first, incomplete reply can get
+    the time if the `Stop` reads it before the error or the second reply is
+    written;
+  - a tool that runs within a call without hooks counts, if neither the reply
+    nor the report lists it and its step is not written yet;
+  - a reply of another call that stands exactly where the call's own reply
+    belongs is taken for it, unless its text, model, `call_index` or
+    `created_at` says otherwise. `created_at` often has only whole seconds, and
+    not every report has a text.
+
+  `v_antigravity_events_dedup` and Sample Query 3 leave a time out when copies
+  of its row name different models, or when the timed copy names none while
+  another does. Sample Query 3 reads each raw row's own `attributes.model` (or
+  that of a copy with its `event_id`), while the dedup view also gives a step
+  that names no model the one of its hook row. So a timed step without a model
+  counts under a `NULL` model in Sample Query 3. Rows from `import` have no
+  model call latency.
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication
@@ -435,7 +534,12 @@ being written to spool or BigQuery:
   file under `state_dir` keeps the agent's latest reply only for the `Stop`-time
   `AGENT_RESPONSE` fallback: redacted and capped like row content, or just its
   byte count under `metadata_only`. Prompts are kept only as short hashes for
-  deduplication. Spool and per-UID temp base directories are created `0700`;
+  deduplication. To time model calls, the state also keeps the start times and
+  the call and step numbers of recent calls, short hashes of their IDs, model
+  names, and prompts, and under `full` a short hash of each reported reply and
+  of each reply read before its report (none under `metadata_only`, nor of a
+  reply that redaction changes), but no text. Spool and per-UID temp
+  base directories are created `0700`;
   user-owned legacy `0755`/`0775` directories are automatically self-healed to
   `0700`, while symlinks, foreign-owned directories, and world-writable
   (`0777`) spool or base directories are refused with a `chmod 700` recovery
@@ -694,7 +798,8 @@ state), else its pending rows. Once a session has gone live, its older dry-run
 rows stay hidden even when no live rows are left to show; a warning then says so
 (`--source dry-run` still shows them). Rows rebuilt for a live session come with
 a warning that their trace, span, and invocation ids can differ from the rows
-the plugin sends to BigQuery. Choose with `--source dry-run|spool|state`,
+the plugin sends to BigQuery, and that model calls have no `latency_ms`. Choose
+with `--source dry-run|spool|state`,
 `--session <id>`, or `--transcript <file>` (a transcript or one spool envelope
 `.json`). Each event shows its `event_type`, `trace_id`, token and cache counts,
 tool, exit code, latency, and a preview of its payload. The preview masks the
