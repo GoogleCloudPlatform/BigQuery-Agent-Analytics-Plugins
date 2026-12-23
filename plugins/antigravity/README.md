@@ -322,12 +322,6 @@ tighten-only**:
 - **Forbidden in workspace-local files**: `access_token_command`, `spool_dir`,
   `state_dir`, `user_id`, `record_hostname`, and `http_endpoint` are always
   ignored with a local warning.
-- **Credentials in labels and tags are not used**: `agy_project` and `tags` go
-  into every row, so a workspace-local `agy_project`, or tag name, that looks
-  like it holds a credential (`api_key=...`, a token, a URL with a password) is
-  ignored with a warning that does not repeat it, and such a tag value is
-  recorded as `[REDACTED]`. A credential with nothing to tell it by, such as a
-  bare password, is not recognized.
 - **Unreadable workspace-local files fail closed**: A workspace-local file that
   is present but refused or unreadable (for example a symlink, invalid JSON,
   merge conflict markers, or a UTF-8 byte order mark) turns tracing off for that
@@ -347,7 +341,7 @@ tighten-only**:
 
 The first two are in how the hooks follow a conversation and are tracked in the
 [held-turn follow-up issue](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/issues/251).
-The last is the open part of item 3 in the
+The third is the open part of item 3 in the
 [earlier follow-up issue](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/issues/243).
 
 - **Turns that ran while tracing was off can be uploaded later**: The hooks skip
@@ -370,6 +364,22 @@ The last is the open part of item 3 in the
   but the local dry-run spool then holds the text. To keep it out, set
   `"privacy_mode": "metadata_only"` in both rules or in the workspace-local
   config.
+- **`enable --local` hides another workspace-local file**: It always writes
+  `.agents/bqaa.json`, which is read before `_agents/bqaa.json` and
+  `.bqaa.json`. The settings of those files then no longer apply, an opt-out,
+  `dry_run`, or `metadata_only` included. To keep them, edit such a file by hand
+  instead, or repeat its limits with `--dry-run` and
+  `--privacy-mode metadata_only`.
+- **`--local` writes the whole file anew**: `enable --local` and `disable
+  --local` keep the settings of the file they edit but not its layout, its
+  permissions (the new file gets `0644` less the umask), its access control
+  list, or digits that a float cannot hold. Edit by hand a file that only you
+  may read.
+- **Labels are not checked for credentials**: `agy_project` and `tags` go into
+  every row, also under `metadata_only`. The punctuation in a label is replaced
+  before redaction, which may then not recognize a credential in it. Keep
+  secrets out of labels and tags, and out of the name of the workspace folder,
+  which is the label when none is set.
 
 ## Privacy, Secret Redaction, and `privacy_mode`
 
@@ -436,7 +446,7 @@ python3 -B plugins/antigravity/scripts/bqaa_agy.py enable \
 python3 -B plugins/antigravity/scripts/bqaa_agy.py enable \
   --global --gcp-project my-gcp-project --dataset agent_analytics
 
-# Write tighten-only workspace metadata in the workspace-local config (requires global enablement)
+# Write tighten-only workspace metadata in .agents/bqaa.json (requires global enablement)
 python3 -B plugins/antigravity/scripts/bqaa_agy.py enable \
   --local --workspace /path/to/workspace --agy-project my-service --privacy-mode metadata_only --tag repo=my-service
 
@@ -493,22 +503,12 @@ too deeply, or is not a JSON object, or one whose `"defaults"` (with
 `null` one counts as missing). They then exit `1`, name the reason, and change
 nothing; only a missing file starts a new config.
 
-`enable --local` and `disable --local` edit the workspace-local config the
-resolver reads: the first of `.agents/bqaa.json`, `_agents/bqaa.json`, and
-`.bqaa.json` that exists, else a new `.agents/bqaa.json`. So `enable --local`
-clears an opt-out where it is kept and keeps the file's other settings, such
-as `dry_run` or `metadata_only`, and it never writes a file that hides
-another. The file is edited in place: the settings that the command does not set
-keep their exact text, such as the digits of a large number, a repeated name,
-the order, and the spacing. It also keeps its permissions and its access control
-list (the entries `chmod +a`, `setfacl`, or `icacls` add), so one that only you
-can read stays that way. The command refuses (exit `1`, nothing changed) when
-the file in effect is a symlink or cannot be read, when its permissions, its
-access control list, or an owner who could then no longer read it cannot be
-kept, and when it was changed, moved, or replaced while it was being edited.
-With `--json`, the `entry` that `enable --local` prints holds only what the
-command set when the file is `_agents/bqaa.json` or `.bqaa.json`, and all
-settings when it is `.agents/bqaa.json`, with secrets redacted.
+`enable --local` writes `.agents/bqaa.json`, and `disable --local` the
+workspace-local config the resolver reads: the first of `.agents/bqaa.json`,
+`_agents/bqaa.json`, and `.bqaa.json` that exists, else a new
+`.agents/bqaa.json` (see [Known Limitations](#known-limitations)). With
+`--json`, the `entry` that `enable --local` prints holds all settings of the
+file, with secrets redacted.
 
 Config files larger than 1 MiB are not read (the global one is ignored and a
 workspace-local one turns tracing off for its workspace), so `enable` and
@@ -541,6 +541,8 @@ errors are; JSON fields that hold a path, such as `workspace` and `config_file`,
 keep it as given. When `import` or `init-views` stops on a failed check, the
 error is followed by the config warnings (in `warnings` with `--json`), which
 often say why, for example a workspace-local `gcp_project` that was ignored.
+They name an ignored key, or a config file, only when it is written like a
+setting (lowercase words); `status` names every ignored key.
 
 Notes on `bqaa_agy.py init`:
 

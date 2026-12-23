@@ -569,7 +569,7 @@ def _read_global_config_file(
     open with O_NONBLOCK, checked with fstat, so a FIFO never blocks and nothing
     is stat-ed before the open.
     """
-    name = _shown_name(config_path.name)
+    name = config_path.name
     flags = (
         os.O_RDONLY
         | getattr(os, "O_BINARY", 0)
@@ -754,10 +754,8 @@ def _load_global_config_for_update(
     return parsed
 
 
-def _encode_config_file(path: Path, data: Mapping[str, Any] | str) -> bytes:
+def _encode_config_file(path: Path, data: Mapping[str, Any]) -> bytes:
     """Serializes a config file for `_write_json_atomic`, refusing one over the cap.
-
-    JSON text (see `_LocalConfigEdit`) is only encoded.
 
     A config file over _MAX_CONFIG_FILE_BYTES is not read (the global one is
     ignored and a workspace-local one fails closed), so saving one would drop
@@ -767,18 +765,15 @@ def _encode_config_file(path: Path, data: Mapping[str, Any] | str) -> bytes:
     undecodable path byte as the OS hands it over), is written as its JSON
     escape and reads back unchanged.
     """
-    if isinstance(data, str):
-        text = data
-    else:
-        try:
-            text = json.dumps(
-                data, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False
-            ) + "\n"
-        except ValueError as exc:
-            raise ValueError(
-                f"Refusing to write config file {path}: {exc}. Nothing was changed."
-            ) from exc
-    payload = text.encode("utf-8", "backslashreplace")
+    try:
+        text = json.dumps(
+            data, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"Refusing to write config file {path}: {exc}. Nothing was changed."
+        ) from exc
+    payload = (text + "\n").encode("utf-8", "backslashreplace")
     if len(payload) > _MAX_CONFIG_FILE_BYTES:
         raise ValueError(
             f"Refusing to write config file {path}: it would be {len(payload)} bytes, "
@@ -809,258 +804,22 @@ def _refuse_replacing_non_regular(path: Path) -> None:
         )
 
 
-def _copy_permissions(fd: int, old: os.stat_result) -> None:
-    """Gives the new file `fd` the group and permission bits of the file it replaces.
-
-    When the group cannot be kept, the new file's group gets no more than every
-    user has. Raises OSError when the bits cannot be set, unless `fd` has them
-    already, as on a file system that gives every file the same ones. Entries the
-    bits do not show are kept apart (see `_copy_access_list`).
-    """
-    if not hasattr(os, "fchmod"):  # Windows has no such bits.
-        return
-    bits = stat.S_IMODE(old.st_mode) & 0o777
-    if os.fstat(fd).st_gid != old.st_gid:
-        try:
-            os.fchown(fd, -1, old.st_gid)
-        except OSError:
-            bits &= ~0o070 | (bits & 0o007) << 3
-    try:
-        os.fchmod(fd, bits)
-    except OSError:
-        if stat.S_IMODE(os.fstat(fd).st_mode) & 0o777 != bits:
-            raise
-
-
-def _copy_owner(fd: int, old: os.stat_result) -> None:
-    """Gives the new file `fd` the owner of the file it replaces, which root can.
-
-    Raises OSError when it cannot and the old owner may then not read the file.
-    """
-    if not hasattr(os, "fchown") or os.fstat(fd).st_uid == old.st_uid:
-        return
-    try:
-        os.fchown(fd, old.st_uid, -1)
-    except OSError:
-        if not old.st_mode & stat.S_IROTH:
-            raise
-
-
-# Where Linux keeps the access control list of a file, POSIX or NFSv4.
-_ACCESS_LIST_XATTRS = ("system.posix_acl_access", "system.nfs4_acl")
-
-
-def _copy_access_list(src: int | None, dst: int) -> None:
-    """Gives the open file `dst` the access control list of `src`, or none.
-
-    The list holds the entries `chmod +a` or `setfacl` add, which may deny what
-    the permission bits allow. A new file has none of the old one's and may
-    inherit others from its directory. With `src` None, or without a list of its
-    own, `dst` is left with none. Raises OSError when the list cannot be kept.
-    """
-    if sys.platform == "darwin":
-        _copy_macos_access_list(src, dst)
-    elif hasattr(os, "getxattr"):
-        for name in _ACCESS_LIST_XATTRS:
-            old = None if src is None else _read_access_xattr(src, name)
-            if old == _read_access_xattr(dst, name):
-                continue
-            if old is None:
-                os.removexattr(dst, name)
-            else:
-                os.setxattr(dst, name, old)
-
-
-def _read_access_xattr(fd: int, name: str) -> bytes | None:
-    """The access control list Linux keeps under `name`, or None without one."""
-    try:
-        return os.getxattr(fd, name)
-    except OSError as exc:
-        if exc.errno in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
-            return None
-        raise
-
-
-def _copy_macos_access_list(src: int | None, dst: int) -> None:
-    """`_copy_access_list` on macOS, whose lists only the C library reads."""
-    import ctypes  # noqa: PLC0415
-
-    libc = ctypes.CDLL(None, use_errno=True)
-    extended = 0x100  # ACL_TYPE_EXTENDED
-    libc.acl_get_fd_np.argtypes = [ctypes.c_int, ctypes.c_int]
-    libc.acl_get_fd_np.restype = ctypes.c_void_p
-    libc.acl_set_fd_np.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
-    libc.acl_init.argtypes = [ctypes.c_int]
-    libc.acl_init.restype = ctypes.c_void_p
-    libc.acl_free.argtypes = [ctypes.c_void_p]
-
-    def failure() -> OSError:
-        code = ctypes.get_errno()
-        return OSError(code, os.strerror(code))
-
-    def read(fd: int) -> int | None:
-        ctypes.set_errno(0)
-        acl = libc.acl_get_fd_np(fd, extended)
-        if not acl and ctypes.get_errno() not in (
-            0, errno.ENOENT, errno.ENOTSUP, errno.EOPNOTSUPP
-        ):
-            raise failure()
-        return acl
-
-    acl = None if src is None else read(src)
-    if not acl:
-        inherited = read(dst)
-        if not inherited:
-            return
-        libc.acl_free(inherited)
-        acl = libc.acl_init(1)
-        if not acl:
-            raise failure()
-    try:
-        if libc.acl_set_fd_np(dst, acl, extended) != 0:
-            raise failure()
-    finally:
-        libc.acl_free(acl)
-
-
-def _copy_windows_access_list(src: str, dst: str) -> None:
-    """Gives the file `dst` the access control list of the file `src` on Windows."""
-    import ctypes  # noqa: PLC0415
-    from ctypes import wintypes  # noqa: PLC0415
-
-    api = ctypes.WinDLL("advapi32", use_last_error=True)
-    dacl = 0x4  # DACL_SECURITY_INFORMATION
-    api.GetFileSecurityW.argtypes = [
-        wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
-        ctypes.POINTER(wintypes.DWORD),
-    ]
-    api.GetFileSecurityW.restype = wintypes.BOOL
-    api.SetFileSecurityW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
-    api.SetFileSecurityW.restype = wintypes.BOOL
-    size = wintypes.DWORD(0)
-    api.GetFileSecurityW(src, dacl, None, 0, ctypes.byref(size))  # Asks for the size.
-    descriptor = ctypes.create_string_buffer(max(size.value, 1))
-    if not api.GetFileSecurityW(src, dacl, descriptor, size, ctypes.byref(size)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    if not api.SetFileSecurityW(dst, dacl, descriptor):
-        raise ctypes.WinError(ctypes.get_last_error())
-
-
-def _keep_access(
-    path: Path, old: tuple[int, os.stat_result], final: str, tmp: str, fd: int
-) -> None:
-    """Gives the temp file `tmp`, open as `fd`, the access that the file `old` gives.
-
-    `old` is the file at `final`, open, and its status. Raises OSError, for a save
-    that then changes nothing, when its owner, permissions, or access control list
-    cannot be kept: replacing it would let others in, or keep its owner out.
-    """
-    what = "owner"
-    try:
-        _copy_owner(fd, old[1])
-        what = "permissions"
-        _copy_permissions(fd, old[1])
-        what = "access control list"
-        if os.name == "nt":
-            _copy_windows_access_list(final, tmp)
-        else:
-            _copy_access_list(old[0], fd)
-    except (OSError, ImportError, AttributeError) as exc:
-        raise OSError(
-            f"Refusing to replace {path}: its {what} cannot be kept ({exc}). "
-            "Nothing was changed."
-        ) from exc
-
-
-def _changed_since_read(path: Path) -> OSError:
-    return OSError(
-        f"Refusing to replace {path}: it was changed, moved, or replaced while it "
-        "was being edited. Nothing was changed; run the command again."
-    )
-
-
-def _status_now(final: str, at: Mapping[str, int]) -> os.stat_result | None:
-    """The status of the entry `final` itself, not followed, or None without one."""
-    try:
-        return os.stat(final, follow_symlinks=False, **at)
-    except FileNotFoundError:
-        return None
-
-
-def _same_status(old: os.stat_result | None, new: os.stat_result | None) -> bool:
-    """Whether both are of one file, with neither its content nor access changed."""
-    if old is None or new is None:
-        return old is new
-    return all(
-        getattr(old, name) == getattr(new, name)
-        for name in (
-            "st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_size",
-            "st_mtime_ns", "st_ctime_ns",
-        )
-    )
-
-
-def _open_as_read(
-    path: Path, final: str, before: bytes | None, at: Mapping[str, int]
-) -> tuple[int, os.stat_result] | None:
-    """Opens the file about to be replaced, or returns None when there was none.
-
-    Raises OSError unless it still holds `before`, what was read of it (None for
-    no file). So a private file that was moved aside is not written again with the
-    access of a new one, and a file another program saved is not overwritten.
-    """
-    status = _status_now(final, at)
-    if status is None and before is None:
-        return None
-    if status is None or before is None or not stat.S_ISREG(status.st_mode):
-        raise _changed_since_read(path)
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-    )
-    try:
-        fd = os.open(final, flags, **at)
-    except OSError as exc:
-        raise _changed_since_read(path) from exc
-    try:
-        with os.fdopen(os.dup(fd), "rb") as fh:
-            now = fh.read(len(before) + 1)
-        # Windows gives an open file other numbers than its path in some versions.
-        same = os.name == "nt" or os.path.samestat(os.fstat(fd), status)
-        if now != before or not same:
-            raise _changed_since_read(path)
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd, status
-
-
 def _write_json_atomic(
     path: Path,
-    data: Mapping[str, Any] | str,
+    data: Mapping[str, Any],
     *,
     mode: int = 0o600,
-    edits: "_LocalConfigEdit | None" = None,
     dir_fd: int | None = None,
 ) -> None:
     """Writes JSON to `path` through a temp file in the same directory and a rename.
-
-    A new file gets `mode`, less the umask. With `edits`, `data` is the outcome of
-    an edit of the file at `path`: the new file keeps the old one's access (see
-    `_keep_access`), and OSError is raised, with nothing changed, when that cannot
-    be done or when the file is not the one that was read (see `_open_as_read`).
-    That is checked again right before the rename, which no check can be part of.
 
     The size is checked first (see `_encode_config_file`), so a refused write
     creates nothing. With `dir_fd` (an open descriptor for the directory that
     holds `path`), the temp file, the rename, and cleanup all resolve relative
     to that descriptor, so swapping a parent directory for a symlink cannot move
-    the write elsewhere, and a link planted at the file name is never followed.
-    Without `dir_fd`, the rename is refused when `path` has become a symlink,
-    junction, or other non-regular file.
+    the write elsewhere, and the rename replaces a link planted at the file name
+    without following it. Without `dir_fd`, the rename is refused when `path`
+    has become a symlink, junction, or other non-regular file.
     """
     payload = _encode_config_file(path, data)
     tmp_name = f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
@@ -1082,52 +841,27 @@ def _write_json_atomic(
         | os.O_EXCL
         | getattr(os, "O_NOFOLLOW", 0)
     )
-    old = None if edits is None else _open_as_read(path, final, edits.before, at)
-    fd = listed = -1
+    fd = os.open(tmp, flags, mode, **at)
     try:
-        fd = os.open(tmp, flags, mode if old is None else 0o600, **at)
-        try:
-            # Before the content is written, so it is never open to more than it was.
-            if old is not None:
-                if os.name != "nt":  # Windows cannot rename a file that is open.
-                    listed = os.dup(fd)
-                _keep_access(path, old, final, tmp, fd)
-            with os.fdopen(fd, "wb") as fh:
-                fd = -1
-                fh.write(payload)
-                fh.flush()
-                try:
-                    os.fsync(fh.fileno())
-                except OSError:
-                    pass
-            if dir_fd is None:
-                _refuse_replacing_non_regular(path)
-            if old is not None:
-                os.close(old[0])  # Or Windows could not replace it.
-                old = (-1, old[1])
-            if edits is not None and not _same_status(
-                None if old is None else old[1], _status_now(final, at)
-            ):
-                raise _changed_since_read(path)
-            os.replace(tmp, final, **rename_at)
-        except BaseException:
-            if fd >= 0:
-                os.close(fd)
-            if listed >= 0:
-                # An entry that denies deleting the file would keep the temp file too.
-                try:
-                    _copy_access_list(None, listed)
-                except (OSError, ImportError, AttributeError):
-                    pass
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(payload)
+            fh.flush()
             try:
-                os.unlink(tmp, **at)
+                os.fsync(fh.fileno())
             except OSError:
                 pass
-            raise
-    finally:
-        for left in (listed, -1 if old is None else old[0]):
-            if left >= 0:
-                os.close(left)
+        if dir_fd is None:
+            _refuse_replacing_non_regular(path)
+        os.replace(tmp, final, **rename_at)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp, **at)
+        except OSError:
+            pass
+        raise
 
 
 # `enable --local` and `disable --local` read and rewrite a config file inside a
@@ -1372,104 +1106,8 @@ def _read_workspace_local_bytes(
         os.close(dir_fd)
 
 
-_JSON_SPACE_RE = re.compile(r"[ \t\r\n]*")
-
-
-def _json_members(text: str, start: int) -> tuple[list[tuple[str, int, int, int]], int]:
-    """The members of the JSON object at `start`, and where its `}` is.
-
-    Each member is its name, where the name starts, and where the value starts and
-    ends. `text` is valid JSON.
-    """
-
-    def skip(pos: int) -> int:
-        return _JSON_SPACE_RE.match(text, pos).end()  # type: ignore[union-attr]
-
-    decoder = json.JSONDecoder()
-    members: list[tuple[str, int, int, int]] = []
-    pos = skip(start + 1)
-    while text[pos] != "}":
-        name_start = pos
-        name, pos = decoder.raw_decode(text, pos)
-        value_start = skip(skip(pos) + 1)
-        value_end = decoder.raw_decode(text, value_start)[1]
-        members.append((name, name_start, value_start, value_end))
-        pos = skip(value_end)
-        if text[pos] == ",":
-            pos = skip(pos + 1)
-    return members, pos
-
-
-class _LocalConfigEdit:
-    """A workspace-local config being edited, changed only where it is set.
-
-    The file is the user's own, so its text is edited rather than written anew:
-    every other setting keeps its bytes, such as the digits of a number that a
-    float cannot hold, a repeated name, the order, and the spacing. `settings` is
-    the outcome as Python values, and `before` what was read, or None when there
-    was no file.
-    """
-
-    def __init__(self, before: bytes | None, text: str, settings: dict[str, Any]) -> None:
-        self.before = before
-        self.settings = settings
-        self._text = text
-
-    def _object_at(self, names: Sequence[str]) -> int:
-        """Where the object that `names` leads to starts."""
-        pos = _JSON_SPACE_RE.match(self._text).end()  # type: ignore[union-attr]
-        for name in names:
-            # Of members with one name, the last is the one readers use.
-            pos = [m[2] for m in _json_members(self._text, pos)[0] if m[0] == name][-1]
-        return pos
-
-    def set(self, *names_and_value: Any) -> None:
-        """Sets the member that the names lead to, adding it when it is missing."""
-        *names, name, value = names_and_value
-        target = self.settings
-        for outer in names:
-            target = target[outer]
-        target[name] = value
-        text, new = self._text, json.dumps(value, ensure_ascii=False, allow_nan=False)
-        start = self._object_at(names)
-        members, end = _json_members(text, start)
-        same = [m for m in members if m[0] == name]
-        if same:
-            self._text = text[: same[-1][2]] + new + text[same[-1][3]:]
-            return
-        new = f"{json.dumps(name, ensure_ascii=False)}: {new}"
-        if members:
-            # With the line break and indentation the last member has.
-            _, name_start, _, end = members[-1]
-            lead = text[len(text[:name_start].rstrip(" \t\r\n")):name_start]
-            new = f",{lead}{new}"
-        self._text = text[:end] + new + text[end:]
-
-    def remove(self, name: str) -> None:
-        """Removes every top-level member called `name`."""
-        self.settings.pop(name, None)
-        while True:
-            members = _json_members(self._text, self._object_at(()))[0]
-            at = next((i for i, m in enumerate(members) if m[0] == name), None)
-            if at is None:
-                return
-            if at + 1 < len(members):
-                start, end = members[at][1], members[at + 1][1]
-            else:
-                start, end = members[at - 1][3] if at else members[at][1], members[at][3]
-            self._text = self._text[:start] + self._text[end:]
-
-    def outcome(self) -> Mapping[str, Any] | str:
-        """What to save: the edited text, or the settings when there was no file."""
-        if self.before is None:
-            return self.settings
-        if _loads_strict_json(self._text) != self.settings:
-            raise ValueError("its text could not be edited")
-        return self._text
-
-
-def _read_workspace_local_config(workspace: Path, rel_path: Path) -> _LocalConfigEdit:
-    """Loads a workspace-local config to edit; without a file, an empty one."""
+def _read_workspace_local_config(workspace: Path, rel_path: Path) -> dict[str, Any]:
+    """Loads an existing workspace-local config, or {} if absent."""
     if _has_unexpanded_tilde(workspace):
         raise ValueError(
             f"Refusing workspace-local config for unresolved home directory: {workspace}"
@@ -1477,11 +1115,10 @@ def _read_workspace_local_config(workspace: Path, rel_path: Path) -> _LocalConfi
     _refuse_workspace_symlinks(workspace, rel_path)
     raw = _read_workspace_local_bytes(workspace, rel_path, strict=True)
     if raw is None:
-        return _LocalConfigEdit(None, "{}", {})
+        return {}
     target = workspace / rel_path
     try:
-        text = raw.decode("utf-8")
-        loaded = _loads_strict_json(text)
+        loaded = _loads_strict_json(raw.decode("utf-8"))
     except (ValueError, RecursionError) as exc:
         raise ValueError(
             f"Refusing to overwrite malformed workspace-local config {target}: {exc}"
@@ -1491,44 +1128,30 @@ def _read_workspace_local_config(workspace: Path, rel_path: Path) -> _LocalConfi
             f"Refusing to overwrite malformed workspace-local config {target}: "
             "expected a JSON object"
         )
-    return _LocalConfigEdit(raw, text, loaded)
+    return loaded
 
 
 def _write_workspace_local_config(
-    workspace: Path, rel_path: Path, edits: _LocalConfigEdit | Mapping[str, Any]
+    workspace: Path, rel_path: Path, data: Mapping[str, Any]
 ) -> None:
-    """Atomically saves an edit of `workspace / rel_path`, never outside the workspace.
-
-    Plain settings are those of a new file.
-
-    An existing file keeps its access, so settings kept private stay so, and one
-    that is no longer as it was read is left alone (see `_write_json_atomic`). A
-    new one gets mode 0o644, less the umask.
-    """
+    """Atomically writes `workspace / rel_path` (mode 0o644) without leaving the workspace."""
     if _has_unexpanded_tilde(workspace):
         raise ValueError(
             f"Refusing workspace-local config for unresolved home directory: {workspace}"
         )
     _refuse_workspace_symlinks(workspace, rel_path)
     target = workspace / rel_path
-    if not isinstance(edits, _LocalConfigEdit):
-        edits = _LocalConfigEdit(None, "{}", dict(edits))
-    try:
-        data = edits.outcome()
-    except (ValueError, RecursionError) as exc:
-        raise ValueError(
-            f"Refusing to write config file {target}: {exc}. Nothing was changed."
-        ) from exc
     if not _CAN_CONFINE_TO_DIR_FD:
-        _write_json_atomic(target, data, mode=0o644, edits=edits)
+        _write_json_atomic(target, data, mode=0o644)
         return
     # Checked before the directory is created, so a refused write leaves nothing.
     _encode_config_file(target, data)
     workspace.mkdir(parents=True, exist_ok=True)
     dir_fd = _open_workspace_config_dir(workspace, rel_path, create=True)
     try:
-        # The rename inside this directory never writes through a link.
-        _write_json_atomic(target, data, mode=0o644, edits=edits, dir_fd=dir_fd)
+        # The rename inside this directory replaces a link planted at the file
+        # name; it never writes through one.
+        _write_json_atomic(target, data, mode=0o644, dir_fd=dir_fd)
     finally:
         os.close(dir_fd)
 
@@ -1624,42 +1247,6 @@ def _parse_float(value: Any, *, minimum: float, maximum: float) -> float | None:
     if not math.isfinite(parsed):
         return None
     return max(minimum, min(maximum, parsed))
-
-
-def _may_hold_secret(text: str) -> bool:
-    """Whether `text` looks like it holds a credential; yes when that is unknown."""
-    try:
-        return bool(_sanitize.may_hold_secret(text))
-    except Exception:
-        return True
-
-
-def _shown_name(name: str) -> str:
-    """`name`, a key or a file name, as a warning may show it."""
-    return "[REDACTED]" if _may_hold_secret(name) else name
-
-
-def _safe_workspace_tags(tags: Mapping[str, str]) -> tuple[dict[str, str], bool]:
-    """Workspace-local tags without credentials, as in config.py."""
-    out: dict[str, str] = {}
-    dropped = False
-    for name, value in list(tags.items())[:256]:
-        if _may_hold_secret(name):
-            dropped = True
-        elif _may_hold_secret(value) or _may_hold_secret(f"{name}={value}"):
-            out[name] = "[REDACTED]"
-        else:
-            out[name] = value
-    return out, dropped
-
-
-# As in config.py: these do not repeat what they are about.
-_IGNORED_WORKSPACE_LABEL = (
-    "Ignored workspace-local agy_project: it looks like it holds a credential"
-)
-_IGNORED_WORKSPACE_TAG = (
-    "Ignored a workspace-local tag: its name looks like it holds a credential"
-)
 
 
 def _parse_config_tags(value: Any) -> dict[str, str] | None:
@@ -1980,9 +1567,7 @@ def _resolve_config(
         for key, val in layer.items():
             if workspace_local:
                 if key not in _WORKSPACE_ALLOWED_KEYS:
-                    cfg.warnings.append(
-                        f"Ignored forbidden workspace-local key: {_shown_name(key)}"
-                    )
+                    cfg.warnings.append(f"Ignored forbidden workspace-local key: {key}")
                     continue
                 if (
                     not cfg.allow_workspace_destination_override
@@ -2026,16 +1611,10 @@ def _resolve_config(
             if key == "tags":
                 parsed_tags = _parse_config_tags(val)
                 if parsed_tags:
-                    if workspace_local:
-                        parsed_tags, dropped = _safe_workspace_tags(parsed_tags)
-                        if dropped:
-                            cfg.warnings.append(_IGNORED_WORKSPACE_TAG)
                     cfg.tags.update(parsed_tags)
                     applied = True
             elif key == "agy_project":
-                if workspace_local and isinstance(val, str) and _may_hold_secret(val):
-                    cfg.warnings.append(_IGNORED_WORKSPACE_LABEL)
-                elif isinstance(val, str) and val.strip():
+                if isinstance(val, str) and val.strip():
                     cfg.agy_project = _sanitize_project_name(val)
                     applied = True
             elif key == "access_token_command":
@@ -2770,22 +2349,19 @@ def _names_a_credential(key: str) -> bool:
 def _scrub_settings(value: Any) -> Any:
     """Config settings made safe to print: credentials in them are masked.
 
-    A value under a key that names a credential, and a text that looks like it
-    holds one, is masked whole. Other text, keys included, is redacted as an
-    error is.
+    A value under a key that names a credential is masked whole, and any other
+    text, keys included, is redacted as an error is.
     """
     if isinstance(value, Mapping):
         return {
-            _scrub_settings(str(key)): (
+            _redact_display_line(str(key)): (
                 "[REDACTED]" if _names_a_credential(str(key)) else _scrub_settings(item)
             )
             for key, item in value.items()
         }
     if isinstance(value, (list, tuple)):
         return [_scrub_settings(item) for item in value]
-    if isinstance(value, str):
-        return "[REDACTED]" if _may_hold_secret(value) else _redact_display_line(value)
-    return value
+    return _redact_display_line(value) if isinstance(value, str) else value
 
 
 def _cmd_enable(args: argparse.Namespace) -> int:
@@ -2817,42 +2393,29 @@ def _cmd_enable(args: argparse.Namespace) -> int:
     notices: list[str] = []
 
     if args.local:
-        # Edit the file the resolver reads, so an opt-out kept in `.bqaa.json` or
-        # `_agents/bqaa.json` is cleared there instead of shadowed.
-        local_rel = _active_workspace_local_rel(workspace)
+        local_rel = _WORKSPACE_LOCAL_CANDIDATES[0]
         target = workspace / local_rel
-        edits = _read_workspace_local_config(workspace, local_rel)
-        existing = edits.settings
+        existing = _read_workspace_local_config(workspace, local_rel)
         # Workspace-local configs are opt-out only for `enabled` and tighten-only
         # for `privacy_mode` / `dry_run`. Clear any prior local opt-out without
         # writing enabled=true (which untrusted-workspace checks ignore).
         if _parse_bool(existing.get("enabled")) is False:
-            edits.remove("enabled")
+            existing.pop("enabled", None)
         local_updates = {
             k: v
             for k, v in updates.items()
             if k in _WORKSPACE_ALLOWED_KEYS and k != "enabled"
         }
-        for key, value in local_updates.items():
-            edits.set(key, value)
-        label_given = "agy_project" in existing
-        if not label_given:
-            edits.set("agy_project", _sanitize_project_name(workspace.name))
-        if tags and not isinstance(existing.get("tags"), dict):
-            edits.set("tags", {})
-        for key, value in tags.items():
-            edits.set("tags", key, value)
-        _write_workspace_local_config(workspace, local_rel, edits)
+        existing.update(local_updates)
+        existing.setdefault("agy_project", _sanitize_project_name(workspace.name))
+        if tags:
+            merged_tags = dict(existing.get("tags") or {}) if isinstance(existing.get("tags"), dict) else {}
+            merged_tags.update(tags)
+            existing["tags"] = merged_tags
+        _write_workspace_local_config(workspace, local_rel, existing)
         scope = "local"
         written_path = str(target)
-        if local_rel == _WORKSPACE_LOCAL_CANDIDATES[0]:
-            entry = existing
-        else:
-            # A `_agents/bqaa.json` or `.bqaa.json` may hold settings that are not
-            # this command's to repeat, so only what it set is printed.
-            entry = {k: existing[k] for k in (*local_updates, "agy_project")}
-            if tags:
-                entry["tags"] = dict(tags)
+        entry = existing
         if any((args.gcp_project, args.dataset, args.table, args.location)):
             notices.append(_enable_notice(
                 "Workspace-local destination overrides (gcp_project/dataset/table/location) "
@@ -2908,9 +2471,6 @@ def _cmd_enable(args: argparse.Namespace) -> int:
             "workspace in global config with:",
             target_args,
         ))
-    if args.local and label_given:
-        warnings = getattr(resolved, "warnings", [])
-        notices.extend(w for w in warnings if w == _IGNORED_WORKSPACE_LABEL)
     # Notices and text name paths, which may hold a secret, so they are redacted
     # as errors are. JSON fields that hold a path keep it as given, as in `status`.
     notices = [_redact_display_line(notice) for notice in notices]
@@ -2995,9 +2555,9 @@ def _cmd_disable(args: argparse.Namespace) -> int:
         target = workspace / local_rel
         hint = _disable_hint(target_args, local=False)
         try:
-            edits = _read_workspace_local_config(workspace, local_rel)
-            edits.set("enabled", False)
-            _write_workspace_local_config(workspace, local_rel, edits)
+            existing = _read_workspace_local_config(workspace, local_rel)
+            existing["enabled"] = False
+            _write_workspace_local_config(workspace, local_rel, existing)
         except (OSError, ValueError) as exc:
             raise ValueError(_with_exact_commands(f"{exc}\n{hint}")) from exc
         scope = "local"
@@ -4645,16 +4205,38 @@ def _require_import_destination(
     ))
 
 
-def _config_warnings(cfg: Any) -> list[str]:
+# How a setting, and a config file, is usually named. Any other name in a warning
+# may be private, such as a password that ended up in front of a colon.
+_SETTING_NAME_RE = re.compile(r"[a-z]+(?:_[a-z]+)*")
+_CONFIG_NAME_RE = re.compile(r"[a-z]+(?:[._-][a-z]+)*")
+_KEY_WARNING_RE = re.compile(r"(Ignored \w+ workspace-local key: )(.*)", re.DOTALL)
+
+
+def _config_warnings(cfg: Any, *, config_name: str | None = None) -> list[str]:
     """The resolved config's warnings, each on one line, redacted as an error is.
 
     A warning may quote a key or a value from a config file, so every command that
     lists the config warnings, in text or in JSON, takes them from here (see
     _redact_message_lines).
+
+    `status` shows the names as they are, so a mistyped key can be found. Other
+    commands list the warnings only to say what went wrong. They pass the name of
+    the global config file, and an ignored key or a config file with an unusual
+    name is then not named, as redaction does not know every secret.
     """
+    warnings = [str(w) for w in (getattr(cfg, "warnings", []) or [])]
+    if config_name is not None:
+        for i, warning in enumerate(warnings):
+            key = _KEY_WARNING_RE.fullmatch(warning)
+            if key is not None:
+                name = key.group(2)
+                if len(name) > 64 or not _SETTING_NAME_RE.fullmatch(name):
+                    warnings[i] = f"{key.group(1)}[REDACTED] (see status)"
+            elif "config file" in warning and not _CONFIG_NAME_RE.fullmatch(config_name):
+                warnings[i] = warning.replace(config_name, "(custom path)")
     return [
-        _sanitize_terminal_text(" ".join(_redact_message_lines(str(w), label="config warning")))
-        for w in (getattr(cfg, "warnings", []) or [])
+        _sanitize_terminal_text(" ".join(_redact_message_lines(w, label="config warning")))
+        for w in warnings
     ]
 
 
@@ -4693,11 +4275,26 @@ def _import_refusal(
             "tracing is turned off by the BQAA_TRACE_ENABLED kill switch",
             f"Unset BQAA_TRACE_ENABLED to import, {preview}.",
         )
+    local_rel = _active_workspace_local_rel(workspace)
+    # `enable --local` would write another file, which hides this one with the
+    # dry_run or metadata_only it may set.
+    by_hand = local_rel != _WORKSPACE_LOCAL_CANDIDATES[0]
+    clear_opt_out = f'remove an "enabled": false from {local_rel.as_posix()}'
     if target_args is None:
+        if not by_hand:
+            clear_opt_out = (
+                "run it once more with the workspace-local scope to clear an opt-out kept there"
+            )
         remedy = (
-            "Go to the workspace directory and run enable there, once with --gcp-project "
-            "and --dataset to enable it and once with the workspace-local scope to clear "
-            f"an opt-out kept there, {preview}.\n{_NO_COMMAND_NOTE}"
+            "Go to the workspace directory and run enable there with --gcp-project and "
+            f"--dataset to enable it, {clear_opt_out}, {preview}.\n{_NO_COMMAND_NOTE}"
+        )
+    elif by_hand:
+        remedy = (
+            f"Enable it with the command below, {clear_opt_out}, {preview}:\n"
+            + _suggested_command(
+                f"enable{target_args} --gcp-project <project> --dataset <dataset>"
+            )
         )
     else:
         remedy = (
@@ -4734,7 +4331,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
         and getattr(cfg, "global_refused", False) is not True
     )
     refused = getattr(cfg, "refused", False) is True
-    warnings = _config_warnings(cfg)
+    warnings = _config_warnings(cfg, config_name=cfg_path.name)
     # Listed with the error too if a later check fails (see main()).
     args._config_warnings = warnings
     target_args = _command_target(workspace, args.config, cfg_path)
@@ -5308,7 +4905,7 @@ def _cmd_init_views(args: argparse.Namespace) -> int:
         args, workspace, cfg_path, global_config=validated_config
     )
     # Reported as `status` reports them, e.g. why a malformed dry_run forced a dry run.
-    warnings = _config_warnings(cfg)
+    warnings = _config_warnings(cfg, config_name=cfg_path.name)
     # Listed with the error too if a later check fails (see main()).
     args._config_warnings = warnings
 
@@ -6035,7 +5632,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError(_ambiguous_plugin_data_error(args.command, info["candidates"]))
             # Listed with the error below, as a command lists them (a config
             # file that cannot be read, say).
-            args._config_warnings = _config_warnings(resolved_cfg)
+            args._config_warnings = _config_warnings(
+                resolved_cfg, config_name=cfg_path.name
+            )
             if not _spool_root_is_explicit(resolved_cfg):
                 raise ValueError(_ambiguous_plugin_data_error(args.command, info["candidates"]))
         args._resolved_cfg = resolved_cfg
