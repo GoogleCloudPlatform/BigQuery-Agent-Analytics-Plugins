@@ -494,30 +494,13 @@ In any path setting, a leading `./~` (`.\~` on Windows), as in `./~build`,
 is never expanded: it names `~build` in the current directory.
 
 `bqaa_agy.py enable` and `disable` without `--local` rewrite the global config
-file. They edit every file that the hooks can read, and a missing file starts a
-new config. The new file replaces a symlink at that path; the file it pointed to
-stays as it was.
-
-Rewriting a file that cannot be read would drop what it holds: one that is not
-a regular file, cannot be opened, is larger than 1 MiB, starts with a UTF-8 byte
-order mark, is not valid UTF-8, is empty, is not valid JSON, or is not a JSON
-object. For such a file:
-
-- `enable` exits `1`, names the reason, and changes nothing.
-- `disable` still turns tracing off. It renames the old file, which keeps its
-  content and permissions, to `<name>.kept-<random>` in the same directory, saves
-  the opt-out in a new file, and says so in a note. Copy the settings you still
-  need from the old file to the new one.
-- `enable` with `--dry-run` or `--privacy-mode metadata_only` does the same as
-  `disable` while tracing is on for the workspace, as with
-  `BQAA_TRACE_ENABLED=true`: refusing would leave it on without that limit.
-
-In a file that can be read, a `"defaults"` (with `--global`) or `"projects"` value
-that is not a JSON object is replaced: the hooks ignore it.
-
-Both refuse a directory, a junction, a file in a directory that cannot be
-searched, and a global config that was replaced by a symlink or anything but a
-regular file after they read it.
+file. A missing file starts a new config, and so does one that cannot be read
+(the [security boundary](#workspace-security-boundary-safe-by-default-tighten-only)
+section lists the reasons), so what it held is lost. To keep it, look at the
+`warnings` of `bqaa_agy.py status --json` first and fix the file they name. The
+new file replaces a symlink at that path; the file it pointed to stays as it was.
+A `"defaults"` (with `--global`) or `"projects"` value that is not a JSON object
+is replaced too: the hooks ignore it.
 
 `enable --local` writes `.agents/bqaa.json`, and `disable --local` the
 workspace-local config the resolver reads: the first of `.agents/bqaa.json`,
@@ -537,21 +520,22 @@ for its workspace. A global one is ignored as a whole, opt-outs, `dry_run`, and
 `BQAA_TRACE_ENABLED=true` turns it on. Remove entries you no longer need to make
 the file smaller, or set `BQAA_TRACE_ENABLED=false` to keep tracing off.
 
-When `disable` cannot read or save a config file, it exits `1` and says how to
-stop tracing meanwhile: set `BQAA_TRACE_ENABLED=false`, or, for one workspace,
-use the other file (`disable --local` when the global config fails, `disable`
-without `--local` when the workspace-local one does). A command that an error
-suggests is on a line of its own, shown whole with its exact spacing however
-long. It has a `--config` whenever `--config` was given, so that it changes the
-same config. A path may be private, so the placeholders `<workspace>` and
-`<config>` stand for the files; only a message that names the workspace anyway
-(a missing destination in `import`, and the notes of `enable --local`) has its
-path in the command. When that path holds a secret, a character that is not shown
-or that a copy may lose (a control, zero-width, bidi, or joining character, as in
-some emoji), or on Windows a `%`, `$`, backquote, or curly quote, the message
-says what to do instead of giving a command. The path is quoted for the shell:
-with POSIX quoting, or on Windows with double quotes if it holds whitespace or a
-`cmd.exe` special character such as `&` or `^`.
+When `disable` cannot save the global config, or cannot read or save a
+workspace-local one, it exits `1` and says how to stop tracing meanwhile: set
+`BQAA_TRACE_ENABLED=false`, or, for one workspace, use the other file
+(`disable --local` when the global config fails, `disable` without `--local`
+when the workspace-local one does). A command that an error suggests is on a
+line of its own, shown whole with its exact spacing however long. It has a
+`--config` whenever `--config` was given, so that it changes the same config. A
+path may be private, so the placeholders `<workspace>` and `<config>` stand for
+the files; only a message that names the workspace anyway (a missing destination
+in `import`, and the notes of `enable --local`) has its path in the command.
+When that path holds a secret, a character that is not shown or that a copy may
+lose (a control, zero-width, bidi, or joining character, as in some emoji), or
+on Windows a `%`, `$`, backquote, or curly quote, the message says what to do
+instead of giving a command. The path is quoted for the shell: with POSIX
+quoting, or on Windows with double quotes if it holds whitespace or a `cmd.exe`
+special character such as `&` or `^`.
 
 Messages are redacted both with and without control characters and characters
 that show as nothing, so none can split a secret or hide where it starts, and
@@ -830,7 +814,5 @@ wakeup/Windows spawn, and CI schema validation live in
 | Rows moved to `dead-letter/` on `403` | Caller lacks `bigquery.tables.updateData` (permanent permission error) | Grant dataset/table write IAM, then run `bqaa_agy.py backfill`. Rate-limit `403`s (`rateLimitExceeded`/`quotaExceeded`) retry automatically without dead-lettering. |
 | `404` dataset not found | BigQuery dataset does not exist yet | Create the dataset (`bq mk --dataset ...`) and run `bqaa_agy.py backfill`. Missing `agent_events` tables inside an existing dataset are auto-created by default. |
 | `import` exits `1` with `import refused` | Tracing is off for the workspace: never enabled, opted out (in the global config or with a workspace-local `"enabled": false`), a workspace-local config that cannot be read, a global config that cannot be read (even with `BQAA_TRACE_ENABLED=true`), or `BQAA_TRACE_ENABLED=false` | Run `bqaa_agy.py status --json` to inspect `enabled`, `source_chain`, and `warnings`; enable the workspace or fix the file named in the warnings (or set `HOME` when the global config path's `~` cannot be expanded), or pass `--dry-run` to preview the rows. |
-| `enable` exits `1` with `Refusing to update global config` | The global config (`~/.gemini/config/bqaa.json` or `--config`) cannot be read or is not a valid JSON object, and rewriting it would drop its other settings | Fix or move the file named in the error and retry. `disable` works meanwhile: it keeps the file under another name. |
-| `disable` notes that the config `could not be edited in place` | The global config could not be read, so the opt-out went into a new file | Copy the settings you still need from the file named in the note (`bqaa.json.kept-<random>`) to the new one, then delete the old one. |
 | `enable` or `disable` notes that the file `is now over the 1048576-byte limit` | The change was saved, but a config file larger than 1 MiB is not read: the global one is ignored as a whole, and a workspace-local one turns tracing off for its workspace | Remove project rules, tags, or other entries you no longer need from the file. While the global one is that large, use `BQAA_TRACE_ENABLED=false` to keep tracing off where the environment turns it on. |
 | Need immediate disable / rollback | Emergency pause or uninstall | Export `BQAA_TRACE_ENABLED=false`, run `bqaa_agy.py disable --global`, or run `agy plugin disable bigquery-agent-analytics-antigravity`. |

@@ -85,9 +85,6 @@ _FALSY = frozenset({"false", "0", "no", "off"})
 _AGY_PROJECT_BAD_RE = re.compile(r"[^A-Za-z0-9._-]+")
 # Module flag (not os.name directly) so tests can exercise the Windows rules.
 _IS_WINDOWS = os.name == "nt"
-# Config files larger than this are not read (the global one is ignored and a
-# workspace-local one fails closed), so writers refuse to produce one.
-_MAX_CONFIG_FILE_BYTES = 1_048_576
 
 
 @dataclass
@@ -1036,7 +1033,7 @@ def _read_json_dict(
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode):
       return None, f"{non_reg_prefix} config file: {path.name}"
-    if info.st_size > _MAX_CONFIG_FILE_BYTES:
+    if info.st_size > 1_048_576:
       return None, f"{action_prefix} oversized config file: {path.name}"
     handle = os.fdopen(fd, "r", encoding="utf-8")
     fd = None
@@ -1077,47 +1074,12 @@ def load_global_config(
   return data if data is not None else {}
 
 
-def _refuse_replacing_non_regular(path: Path, *, link_ok: bool = False) -> None:
-  """Raises OSError unless `path` is missing or a regular file.
-
-  Writers call this just before renaming their temp file over `path`: the
-  rename would replace a symlink or junction put there after the file was
-  read, or turn a special file into a regular one. With `link_ok`, a symlink is
-  replaced: it was there before the file was read.
-  """
-  try:
-    st = os.lstat(path)
-  except FileNotFoundError:
-    return
-  mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
-  junction = getattr(st, "st_reparse_tag", 0) == mount_tag
-  if link_ok and stat.S_ISLNK(st.st_mode):
-    return
-  if junction or not stat.S_ISREG(st.st_mode):
-    raise OSError(
-        f"Refusing to replace {path}: it is a symlink, junction, or not a"
-        " regular file. Nothing was changed."
-    )
-
-
 def save_global_config(
     data: Mapping[str, Any],
     config_path: str | os.PathLike[str] | None = None,
     env: Mapping[str, str] | None = None,
-    *,
-    replace_link: bool = False,
-    require_sync: bool = True,
 ) -> Path:
-  """Atomically saves the user-global config file with 0600 permissions.
-
-  Raises RuntimeError when the path keeps a `~` whose home directory cannot be
-  found, and OSError, leaving the file as it was, when the path is a symlink
-  (unless `replace_link`), a junction, or another non-regular file by the time
-  the new file would be renamed over it. Some file systems do not support fsync
-  or fchmod: without `require_sync`, an error from either is ignored, as the file
-  was created with 0600 permissions. A file over _MAX_CONFIG_FILE_BYTES is saved,
-  though readers ignore it.
-  """
+  """Atomically saves the user-global config file with 0600 permissions."""
   env_map = _get_env_map(env)
   path = (
       _expand_path(str(config_path), env_map)
@@ -1148,14 +1110,9 @@ def save_global_config(
     with handle:
       handle.write(payload)
       handle.flush()
-      try:
-        os.fsync(handle.fileno())
-        if hasattr(os, "fchmod"):
-          os.fchmod(handle.fileno(), 0o600)
-      except OSError:
-        if require_sync:
-          raise
-    _refuse_replacing_non_regular(path, link_ok=replace_link)
+      os.fsync(handle.fileno())
+      if hasattr(os, "fchmod"):
+        os.fchmod(handle.fileno(), 0o600)
     os.replace(tmp_path, path)
     if os.name == "posix":
       try:

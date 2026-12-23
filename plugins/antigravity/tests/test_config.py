@@ -3936,7 +3936,7 @@ class TestConfigResolution(unittest.TestCase):
     non_object = self.root / "refused-global-list.json"
     non_object.write_text("[]", encoding="utf-8")
     oversized = self.root / "refused-global-oversized.json"
-    oversized.write_bytes(b" " * config._MAX_CONFIG_FILE_BYTES + b"{}")
+    oversized.write_bytes(b" " * 1_048_576 + b"{}")
     directory = self.root / "refused-global-dir.json"
     directory.mkdir()
     no_home = {k: v for k, v in env.items() if k != "HOME"}

@@ -39,7 +39,7 @@ import shutil
 import stat
 import tempfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 _PLUGIN_ROOT = _SCRIPTS_DIR.parent
@@ -632,167 +632,39 @@ def _load_global_config(config_path: Path) -> dict[str, Any]:
                 return data
         except Exception:
             pass
-    parsed, _ = _read_global_config_file(config_path)
-    if parsed is None:
-        return {"version": 1, "defaults": {}, "projects": {}}
-    parsed.setdefault("version", 1)
-    parsed.setdefault("defaults", {})
-    parsed.setdefault("projects", {})
-    return parsed
-
-
-class _UnusableConfigError(ValueError):
-    """A global config that the hooks ignore; ``reason`` says why."""
-
-    def __init__(self, message: str, reason: str) -> None:
-        super().__init__(message)
-        self.reason = reason
-
-
-def _empty_global_config() -> dict[str, Any]:
-    return {"version": 1, "defaults": {}, "projects": {}}
-
-
-def _load_global_config_for_update(config_path: Path, section: str) -> dict[str, Any]:
-    """Reads the global config that `enable` or `disable` is about to rewrite.
-
-    Hooks and `status` ignore a file they cannot read, but rewriting such a file
-    would drop every setting in it. So this reader starts a new config only for a
-    missing file, accepts what the hooks read (through a symlink too), and
-    refuses the rest with ValueError: a file that is not a regular one,
-    unreadable, larger than 1 MiB, not strict UTF-8 (a byte order mark included),
-    empty, not valid JSON, or not a JSON object. A ``section`` (``defaults`` or
-    ``projects``, the one the command changes) that is not a JSON object is
-    replaced with an empty one, as the hooks ignore it, and other top-level values
-    are kept as they are. The error is an _UnusableConfigError when a new file can
-    take the place of this one (see _edit_global_config).
-    """
-
-    def message(reason: str) -> str:
-        return (
-            f"Refusing to update global config {config_path}: {reason}. Nothing was "
-            "changed; fix or move the file, then retry."
-        )
-
-    def unusable(reason: str) -> _UnusableConfigError:
-        return _UnusableConfigError(message(reason), reason)
-
-    try:
-        st = os.lstat(config_path)
-    except FileNotFoundError:
-        return _empty_global_config()
-    except OSError as exc:
-        reason = f"it cannot be inspected ({exc.strerror or exc})"
-        raise ValueError(message(reason)) from exc
-    is_link = stat.S_ISLNK(st.st_mode)
-    if not is_link and _is_symlink_or_junction(config_path)[0]:
-        raise ValueError(message("it is a symlink or junction, but not to a file"))
-    if not is_link and not stat.S_ISREG(st.st_mode):
-        if stat.S_ISFIFO(st.st_mode) or stat.S_ISSOCK(st.st_mode):
-            raise unusable("it is not a regular file")
-        raise ValueError(message("it is not a regular file"))
     flags = (
         os.O_RDONLY
         | getattr(os, "O_BINARY", 0)
         | getattr(os, "O_CLOEXEC", 0)
         | getattr(os, "O_NONBLOCK", 0)
-        | (0 if is_link else getattr(os, "O_NOFOLLOW", 0))
     )
     fd = -1
     try:
         fd = os.open(str(config_path), flags)
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise unusable("it is not a regular file")
-        if info.st_size > _MAX_CONFIG_FILE_BYTES:
-            raise unusable(f"it is larger than {_MAX_CONFIG_FILE_BYTES} bytes")
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_CONFIG_FILE_BYTES:
+            return {"version": 1, "defaults": {}, "projects": {}}
         with os.fdopen(fd, "rb") as fh:
             fd = -1
-            raw = fh.read(_MAX_CONFIG_FILE_BYTES + 1)
-    except OSError as exc:
-        if not is_link and exc.errno in (errno.ELOOP, errno.EMLINK):
-            reason = "it is a symlink or junction, put there while it was being read"
-            raise ValueError(message(reason)) from exc
-        if is_link and isinstance(exc, FileNotFoundError):
-            raise unusable("it is a symlink to nothing") from exc
-        raise unusable(f"it cannot be read ({exc.strerror or exc})") from exc
+            raw_bytes = fh.read(_MAX_CONFIG_FILE_BYTES + 1)
+        if len(raw_bytes) > _MAX_CONFIG_FILE_BYTES:
+            return {"version": 1, "defaults": {}, "projects": {}}
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+        if isinstance(parsed, dict):
+            parsed.setdefault("version", 1)
+            parsed.setdefault("defaults", {})
+            parsed.setdefault("projects", {})
+            return parsed
+    except (OSError, ValueError, RecursionError):
+        # Also covers Windows os.open() PermissionError on directories.
+        pass
     finally:
         if fd >= 0:
             try:
                 os.close(fd)
             except OSError:
                 pass
-    if len(raw) > _MAX_CONFIG_FILE_BYTES:
-        raise unusable(f"it is larger than {_MAX_CONFIG_FILE_BYTES} bytes")
-    if raw.startswith(b"\xef\xbb\xbf"):
-        raise unusable("it starts with a UTF-8 byte order mark")
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise unusable(f"it is not valid UTF-8 (byte {exc.start})") from exc
-    if not text.strip():
-        raise unusable("it is empty")
-    try:
-        parsed = json.loads(text)
-    except (ValueError, RecursionError) as exc:
-        raise unusable(f"it is not valid JSON ({exc})") from exc
-    if not isinstance(parsed, dict):
-        raise unusable("it does not contain a JSON object")
-    if not callable(getattr(_import_sibling("config"), "load_global_config", None)):
-        # As _load_global_config does without config.py.
-        parsed.setdefault("version", 1)
-        parsed.setdefault("defaults", {})
-        parsed.setdefault("projects", {})
-    if not isinstance(parsed.get(section), dict):
-        parsed[section] = {}
-    return parsed
-
-
-def _set_aside(path: Path) -> Path:
-    """Renames the file at `path`, which keeps its permissions, and returns its new path."""
-    kept = path.with_name(f"{path.name}.kept-{secrets.token_hex(4)}")
-    os.rename(path, kept)
-    return kept
-
-
-def _edit_global_config(
-    config_path: Path,
-    section: str,
-    edit: Callable[[dict[str, Any]], Any],
-    *,
-    must_save: Callable[[], bool],
-) -> tuple[Any, list[str]]:
-    """Applies `edit` to the global config and saves it.
-
-    Returns what `edit` returned, and notices. A config that cannot be read is
-    refused unless `must_save` says that a refusal would leave tracing on against
-    the user's wish. It is then renamed, not overwritten, and a new config holds
-    the edit. An edit is never refused for its size: tracing could then stay on
-    where a config too large to be read turns it off.
-    """
-    replace_link = os.path.islink(config_path)
-    unusable: _UnusableConfigError | None = None
-    try:
-        data = _load_global_config_for_update(config_path, section)
-    except _UnusableConfigError as exc:
-        if not must_save():
-            raise
-        unusable, data = exc, _empty_global_config()
-    result = edit(data)
-    if unusable is None:
-        _save_global_config(config_path, data, replace_link=replace_link)
-        return result, _too_large_notices(config_path)
-    kept = _set_aside(config_path)
-    try:
-        _save_global_config(config_path, data)
-    except BaseException:
-        if not os.path.lexists(config_path):
-            os.rename(kept, config_path)
-        raise
-    return result, [
-        f"The config could not be edited in place: {unusable.reason}. It is kept as "
-        f"{kept.name}, and none of its settings apply until you copy them to the new file."
-    ]
+    return {"version": 1, "defaults": {}, "projects": {}}
 
 
 def _too_large_notices(path: Path, *, local: bool = False) -> list[str]:
@@ -818,61 +690,19 @@ def _too_large_notices(path: Path, *, local: bool = False) -> list[str]:
     ]
 
 
-def _encode_config_file(data: Mapping[str, Any], *, errors: str = "backslashreplace") -> bytes:
-    """Serializes a config file for `_write_json_atomic`.
-
-    Text stays UTF-8. A lone surrogate, which UTF-8 cannot encode (an undecodable
-    path byte as the OS hands it over), is written as its JSON escape and reads
-    back unchanged, or refused with ``errors="strict"``.
-    """
-    text = json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False)
-    return (text + "\n").encode("utf-8", errors)
-
-
-def _refuse_replacing_non_regular(path: Path, *, link_ok: bool = False) -> None:
-    """Raises OSError unless `path` is missing or a regular file.
-
-    Called just before a temp file is renamed over `path`: the rename would
-    replace a symlink or junction put there after the file was read, or turn a
-    special file into a regular one. With `link_ok`, a symlink is replaced: it
-    was there before the file was read.
-    """
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return
-    mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
-    junction = getattr(st, "st_reparse_tag", 0) == mount_tag
-    if link_ok and stat.S_ISLNK(st.st_mode):
-        return
-    if junction or not stat.S_ISREG(st.st_mode):
-        raise OSError(
-            f"Refusing to replace {path}: it is a symlink, junction, or not a regular "
-            "file. Nothing was changed."
-        )
-
-
 def _write_json_atomic(
     path: Path,
     data: Mapping[str, Any],
     *,
     mode: int = 0o600,
     dir_fd: int | None = None,
-    replace_link: bool = False,
-    errors: str = "backslashreplace",
 ) -> None:
     """Writes JSON to `path` through a temp file in the same directory and a rename.
 
-    The text is encoded first (see `_encode_config_file` for `errors`), so a
-    refused write creates nothing. With `dir_fd` (an open descriptor for the
-    directory that holds `path`), the temp file, the rename, and cleanup all
-    resolve relative to that descriptor, so swapping a parent directory for a
-    symlink cannot move the write elsewhere, and the rename replaces a link planted
-    at the file name without following it. Without `dir_fd`, the rename is refused
-    when `path` is a symlink (unless `replace_link`), a junction, or another
-    non-regular file.
+    With `dir_fd` (an open descriptor for the directory that holds `path`), the
+    temp file, the rename, and cleanup all resolve relative to that descriptor,
+    so swapping a parent directory for a symlink cannot move the write elsewhere.
     """
-    payload = _encode_config_file(data, errors=errors)
     tmp_name = f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     at: dict[str, int] = {}
     rename_at: dict[str, int] = {}
@@ -885,6 +715,9 @@ def _write_json_atomic(
         final = path.name
         at = {"dir_fd": dir_fd}
         rename_at = {"src_dir_fd": dir_fd, "dst_dir_fd": dir_fd}
+    payload = (json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode(
+        "utf-8"
+    )
     flags = (
         os.O_WRONLY
         | getattr(os, "O_BINARY", 0)
@@ -902,8 +735,6 @@ def _write_json_atomic(
                 os.fsync(fh.fileno())
             except OSError:
                 pass
-        if dir_fd is None:
-            _refuse_replacing_non_regular(path, link_ok=replace_link)
         os.replace(tmp, final, **rename_at)
     except BaseException:
         if fd >= 0:
@@ -1194,59 +1025,42 @@ def _write_workspace_local_config(workspace: Path, rel_path: Path, data: Mapping
         )
     _refuse_workspace_symlinks(workspace, rel_path)
     target = workspace / rel_path
-    if not _CAN_CONFINE_TO_DIR_FD:
-        _write_json_atomic(target, data, mode=0o644, errors="strict")
-        return
     # Checked before the directory is created, so a refused write leaves nothing.
-    _encode_config_file(data, errors="strict")
+    json.dumps(data, ensure_ascii=False).encode("utf-8")
+    if not _CAN_CONFINE_TO_DIR_FD:
+        _write_json_atomic(target, data, mode=0o644)
+        return
     workspace.mkdir(parents=True, exist_ok=True)
     dir_fd = _open_workspace_config_dir(workspace, rel_path, create=True)
     try:
         # The rename inside this directory replaces a link planted at the file
         # name; it never writes through one.
-        _write_json_atomic(target, data, mode=0o644, dir_fd=dir_fd, errors="strict")
+        _write_json_atomic(target, data, mode=0o644, dir_fd=dir_fd)
     finally:
         os.close(dir_fd)
 
 
-def _save_global_config(
-    config_path: Path, data: dict[str, Any], *, replace_link: bool = False
-) -> None:
-    """Saves the global config with config.py, or without it when it is unusable.
-
-    The built-in writer stands in only when config.py, or its save_global_config,
-    is missing or has a signature that cannot be read or takes fewer than two
-    parameters. An error from the save itself (such as a full disk)
-    propagates, so the command fails instead of a second writer trying again. An
-    error from fsync or fchmod is ignored, as the built-in writer does: a file
-    system without them must not stop an opt-out. A symlink at the path is replaced
-    with a file if `replace_link`, else refused.
-    """
+def _save_global_config(config_path: Path, data: dict[str, Any]) -> None:
     if _has_unexpanded_tilde(config_path):
         raise ValueError(
             f"Cannot resolve home directory for global config path: {config_path}"
         )
     config_mod = _import_sibling("config")
-    save = getattr(config_mod, "save_global_config", None) if config_mod is not None else None
-    params: list[inspect.Parameter] = []
-    if callable(save):
+    if config_mod is not None and callable(getattr(config_mod, "save_global_config", None)):
         try:
-            params = list(inspect.signature(save).parameters.values())
-        except (TypeError, ValueError):
-            params = []
-    if len(params) < 2:
-        _write_json_atomic(config_path, data, mode=0o600, replace_link=replace_link)
-        return
-    # Only given if it is needed, or known, so a config.py without it still works.
-    extra = {"replace_link": True} if replace_link else {}
-    if any(param.name == "require_sync" for param in params):
-        extra["require_sync"] = False
-    # Support both (data, path) and (path, data) conventions.
-    first_name = params[0].name.lower()
-    if "path" in first_name or "file" in first_name:
-        save(str(config_path), data, **extra)
-    else:
-        save(data, str(config_path), **extra)
+            sig = inspect.signature(config_mod.save_global_config)
+            params = list(sig.parameters.values())
+            if len(params) >= 2:
+                # Support both (data, path) and (path, data) conventions cleanly.
+                first_name = params[0].name.lower()
+                if "path" in first_name or "file" in first_name:
+                    config_mod.save_global_config(str(config_path), data)
+                else:
+                    config_mod.save_global_config(data, str(config_path))
+                return
+        except Exception:
+            pass
+    _write_json_atomic(config_path, data, mode=0o600)
 
 
 @dataclasses.dataclass
@@ -2480,18 +2294,6 @@ def _cmd_enable(args: argparse.Namespace) -> int:
 
     notices: list[str] = []
 
-    def limits_live_tracing() -> bool:
-        """Whether tracing is on and this edit asks for it to send less, or nothing.
-
-        A refusal would then leave it on without the limit. The environment can
-        keep it on when the global config cannot be read, also in other workspaces
-        when a workspace-local config turns it off in this one.
-        """
-        if not (args.dry_run or args.privacy_mode == "metadata_only"):
-            return False
-        now = _resolve_config(workspace, config_path=cfg_path)
-        return bool(now.enabled or now.workspace_opt_out or now.refused)
-
     if args.local:
         local_rel = _WORKSPACE_LOCAL_CANDIDATES[0]
         target = workspace / local_rel
@@ -2526,24 +2328,30 @@ def _cmd_enable(args: argparse.Namespace) -> int:
                 " --gcp-project ... --dataset ...",
             ))
     else:
-
-        def edit(data: dict[str, Any]) -> tuple[dict[str, Any], str | None, list[str], list[str]]:
-            if args.is_global:
-                section = data["defaults"]
-                section.update(updates)
-                if tags:
-                    old_tags = section.get("tags")
-                    merged_tags = dict(old_tags) if isinstance(old_tags, dict) else {}
-                    merged_tags.update(tags)
-                    section["tags"] = merged_tags
-                return section, None, [], []
-            projects = data["projects"]
+        data = _load_global_config(cfg_path)
+        if args.is_global:
+            section = data.setdefault("defaults", {})
+            if not isinstance(section, dict):
+                section = {}
+                data["defaults"] = section
+            section.update(updates)
+            if tags:
+                merged_tags = dict(section.get("tags") or {}) if isinstance(section.get("tags"), dict) else {}
+                merged_tags.update(tags)
+                section["tags"] = merged_tags
+            scope = "global"
+            entry = section
+        else:
+            projects = data.setdefault("projects", {})
+            if not isinstance(projects, dict):
+                projects = {}
+                data["projects"] = projects
             # Keys naming the same directory under another spelling (`~/proj`, a
             # trailing separator, a symlink) tie on specificity. Update them all in
             # place and keep their settings in step, so no spelling can mask the
             # update or resolve without the routing another one carries.
-            key, aliases = _project_keys_for_write(projects, workspace)
-            target_keys = [key, *aliases]
+            project_key, aliases_updated = _project_keys_for_write(projects, workspace)
+            target_keys = [project_key, *aliases_updated]
             for target_key in target_keys:
                 target = projects[target_key]
                 target.update(updates)
@@ -2552,22 +2360,15 @@ def _cmd_enable(args: argparse.Namespace) -> int:
                     merged_tags = dict(old_tags) if isinstance(old_tags, dict) else {}
                     merged_tags.update(tags)
                     target["tags"] = merged_tags
-            copied = _reconcile_project_rules(projects, target_keys)
+            notices.extend(_reconcile_project_rules(projects, target_keys))
             for target_key in target_keys:
                 projects[target_key].setdefault(
                     "agy_project", _sanitize_project_name(workspace.name)
                 )
-            return projects[key], key, aliases, copied
-
-        # Fails closed: a global config that cannot be read is never overwritten.
-        (entry, project_key, aliases_updated, copied_notices), save_notices = _edit_global_config(
-            cfg_path,
-            "defaults" if args.is_global else "projects",
-            edit,
-            must_save=limits_live_tracing,
-        )
-        notices.extend([*copied_notices, *save_notices])
-        scope = "global" if args.is_global else "project"
+            scope = "project"
+            entry = projects[project_key]
+        _save_global_config(cfg_path, data)
+        notices.extend(_too_large_notices(cfg_path))
         written_path = str(cfg_path)
 
     resolved = _resolve_config(workspace, config_path=cfg_path)
@@ -2666,37 +2467,37 @@ def _cmd_disable(args: argparse.Namespace) -> int:
         scope = "local"
         written_path = str(target)
     else:
+        data = _load_global_config(cfg_path)
+        if args.is_global:
+            defaults = data.setdefault("defaults", {})
+            if not isinstance(defaults, dict):
+                defaults = {}
+                data["defaults"] = defaults
+            defaults["enabled"] = False
+            scope = "global"
+        else:
+            projects = data.setdefault("projects", {})
+            if not isinstance(projects, dict):
+                projects = {}
+                data["projects"] = projects
+            # Opt out every key naming the same directory, in place, so an enabling
+            # alias such as `~/proj` cannot survive the disable and a later enable
+            # finds the alias's settings where they were.
+            project_key, aliases_updated = _project_keys_for_write(projects, workspace)
+            target_keys = [project_key, *aliases_updated]
+            for target_key in target_keys:
+                projects[target_key]["enabled"] = False
+            notices.extend(_reconcile_project_rules(projects, target_keys))
+            scope = "project"
         if args.is_global:
             hint = "To stop tracing meanwhile, set BQAA_TRACE_ENABLED=false."
         else:
             hint = _disable_hint(args.config, local=True)
-
-        def edit(data: dict[str, Any]) -> tuple[str | None, list[str], list[str]]:
-            if args.is_global:
-                data["defaults"]["enabled"] = False
-                return None, [], []
-            projects = data["projects"]
-            # Opt out every key naming the same directory, in place, so an enabling
-            # alias such as `~/proj` cannot survive the disable and a later enable
-            # finds the alias's settings where they were.
-            key, aliases = _project_keys_for_write(projects, workspace)
-            target_keys = [key, *aliases]
-            for target_key in target_keys:
-                projects[target_key]["enabled"] = False
-            return key, aliases, _reconcile_project_rules(projects, target_keys)
-
         try:
-            # An opt-out is always saved if it can be, whatever the file holds.
-            (project_key, aliases_updated, copied_notices), save_notices = _edit_global_config(
-                cfg_path,
-                "defaults" if args.is_global else "projects",
-                edit,
-                must_save=lambda: True,
-            )
+            _save_global_config(cfg_path, data)
         except (OSError, ValueError) as exc:
             raise ValueError(_with_exact_commands(f"{exc}\n{hint}")) from exc
-        notices.extend([*copied_notices, *save_notices])
-        scope = "global" if args.is_global else "project"
+        notices.extend(_too_large_notices(cfg_path))
         written_path = str(cfg_path)
 
     # Redacted as enable's are (see _cmd_enable).
