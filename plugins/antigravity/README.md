@@ -71,49 +71,69 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   diagnostics).
 - **Model call latency (live hooks only)**: `latency_ms.total_ms` of an
   `LLM_RESPONSE` row is the wall time from the call's `PreInvocation` hook to
-  its `PostInvocation` hook. One row per call has it: the transcript row, or
-  the provisional hook row when the transcript step comes later. Once the
-  plugin has matched that later step to the call, the step's row repeats the
-  number as `latency_ms.hook_row_total_ms`, and only then does
+  its `PostInvocation` hook. At most one raw row per call has it: the transcript
+  row, or the provisional hook row when the transcript step comes later. When
+  the plugin then finds that step, the step's row repeats the number as
+  `latency_ms.hook_row_total_ms`, and only then does
   `v_antigravity_events_dedup` give it the hook row's `total_ms` when it merges
   the two. The view never works out by itself which step a time belongs to.
 
-  A row is written either way, and nothing else in it depends on the latency.
-  It stays without one when it is not certain whose time it is:
-  - the call's start or its report was lost or came twice, or the report may be
-    another attempt's or an earlier turn's. That includes a report whose
-    `executionNum` or `executionId` differs from the start's, or that only one
-    of the two hooks gives;
-  - an older report may be forgotten. The state keeps the newest 64 reports and
-    8 calls without a report. After one is dropped, or the state is lost or
-    `privacy_mode` changes, only calls that both hooks give a new highest
-    `initialNumSteps` are timed for the rest of the conversation;
+  A row is written either way, and nothing else in it depends on the latency. An
+  error in the timing code leaves latencies empty and is noted in `errors.log`.
+
+  A transcript row gets a time only while the hooks explain everything that the
+  transcript has had since the turn's prompt: one reply per reported call, in
+  order, and no more tools than the hooks showed. From the first exception on,
+  the transcript rows of that turn have no time, also those of later calls and
+  of a retry that succeeded:
+  - a call failed or was started again, its report was lost or fits no running
+    call, or two reports without text, or with the same error, are alike;
+  - the transcript has an error or a reply that no hook reported, or a reply
+    that differs from the reported one;
+  - a step index is missing, a line cannot be read or is not finished yet, one
+    hook could not read the transcript to its end (a hook other than `Stop`
+    reads about 256 KB), or the transcript was replaced;
+  - more than 16 reported replies wait for their steps.
+
+  Later turns are timed again once their prompt is in the transcript. Until then,
+  only a reply at or after the step index that its call names is, and only if its
+  whole text is the reported one. A tool step without its hooks takes the time
+  only from the replies that are read together with it.
+
+  These calls have no time either:
   - a tool ran before the report. Antigravity can send a call's
     `PostInvocation` after the call's tools, so calls that run tools are often
     not timed;
-  - the transcript shows a tool, an error, or another reply that the hooks do
-    not account for, between the call's first step and its reply or right after
-    the reply. Without `initialNumSteps` that is any such step that was not yet
-    written when the call was reported, also one of the call before;
   - the call failed, or its time is negative or over 1 h;
-  - the reply's transcript step is not certain: the hooks give neither the
-    reply's text nor a step index (`initialNumSteps` or `stepIdx`), the step
-    that they name is missing or has another text, two replies are alike, the
-    text of a later step is cut short, the transcript was rewritten in this
-    turn, or the step comes after its turn has ended. The provisional hook row,
-    if there is one, can still have the time;
-  - an attempt before the call failed, gave no text, or was not seen to end, so
-    the step can be that attempt's, and only an index, a size, or the start of
-    a text says otherwise;
+  - only one of the two hooks gives an `executionId` or `executionNum`, or the
+    two differ;
+  - the hooks give neither the reply's text nor a step index (`initialNumSteps`
+    or `stepIdx`), or they give no step index and an earlier report whose step
+    is not known had the same text;
+  - the call's step comes after its turn ended or after the next prompt, or a
+    late step's text is cut short. The provisional hook row, if there is one,
+    keeps its time;
   - the row has no room for it under `max_row_bytes`.
 
-  This is only as good as the hooks and steps that arrive. If the hooks of a
-  tool or of a retry are lost and no step shows it yet when the row is written,
-  the time includes that tool or attempt. If a call's start is lost and its
-  report comes after the next call's start, it can get the time since that
-  start. A hook row that is already written is not corrected when a later step
-  shows the mistake: the merged row of the view then has no latency, but a
-  query on the raw table, like Sample Query 3, still counts the hook row's.
+  The state keeps the newest 64 reports and 8 calls without a report. When one
+  is dropped, the state file is lost or damaged, `privacy_mode` changes, or a
+  part of the transcript was not read, an older report can no longer be told
+  from a new one. From then on only calls whose two hooks give a new highest
+  `initialNumSteps` are timed, and after a lost state not before the second such
+  call.
+
+  This is only as good as the hooks and steps that have arrived when a row is
+  written:
+  - a time includes a tool or a failed attempt whose hooks were lost if no step
+    shows it yet;
+  - if a call's start is lost, its report can get the time since another start
+    that names nothing different. The same goes for a start that comes again
+    after the whole state directory was deleted;
+  - a provisional hook row has the time between its call's own hooks, also for a
+    retry. It is not corrected when a later step shows that the time is wrong or
+    uncertain. The merged row of the view then has no latency, but a query on the
+    raw table, like Sample Query 3, still counts the hook row's.
+
   Rows from `import` have no model call latency.
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.

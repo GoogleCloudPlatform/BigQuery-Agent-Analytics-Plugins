@@ -3764,6 +3764,9 @@ def locked_conversation_state(
   lock_path = directory / f"conv-{digest}.lock"
   state_path = directory / f"conv-{digest}.json"
   replay_path = directory / f"replay-{digest}.json"
+  # Every hook leaves a lock file. Without any of these files the conversation
+  # is new, as far as this directory can tell.
+  is_new = not any(os.path.lexists(p) for p in (lock_path, state_path, replay_path))
 
   lock_flags = (
       os.O_RDWR
@@ -3836,6 +3839,8 @@ def locked_conversation_state(
         or _sanitize_privacy_mode(state.get("privacy_mode"))
     )
     _drop_text_for_privacy_mode(state, load_pm, env=env)
+    if is_new and not state.get("llm_timing"):
+      state["llm_timing"] = {"new": True}
     yield state
     if write_back:
       commit_locked_state(
