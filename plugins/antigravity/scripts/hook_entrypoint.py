@@ -2028,8 +2028,13 @@ def _content_sigs(
     out_b = len(output_text.encode("utf-8", errors="replace"))
     think_b = len(thinking_text.encode("utf-8", errors="replace"))
     return f"bytes:{out_b}:{think_b}", f"bytes:{out_b}:0"
-  red_out = sanitize_mod.redact_text(output_text)
-  red_think = sanitize_mod.redact_text(thinking_text)
+  return _redacted_sigs(
+      sanitize_mod.redact_text(output_text), sanitize_mod.redact_text(thinking_text)
+  )
+
+
+def _redacted_sigs(red_out: str, red_think: str) -> tuple[str, str]:
+  """Returns (full_sig, output_only_sig) of a reply that is already redacted."""
   full_sig = hashlib.sha256(
       f"{red_out}\0{red_think}".encode("utf-8", errors="replace")
   ).hexdigest()[:16]
@@ -4149,9 +4154,7 @@ def handle_hook(
       redact = state_mod.sanitize_mod.redact_text
       if redact(output) != output or redact(thinking) != thinking:
         return None
-      return _content_sigs(
-          output, thinking, privacy_mode="full", sanitize_mod=state_mod.sanitize_mod
-      )[0]
+      return _redacted_sigs(output, thinking)[0]
 
     def _follow_steps(
         steps: list[dict[str, Any]],
@@ -4193,6 +4196,23 @@ def handle_hook(
         )
         if latency:
           schema_mod.add_latency(row, latency, cfg.max_row_bytes)
+
+    # Which LLM rows are errors. A report's facts, its error text too, are only
+    # held in memory, for this hook.
+    hook_report: dict[str, Any] | None = None
+
+    def _guarded(work: Callable[[], Any], default: Any = None) -> Any:
+      """Returns `work()`. An error only costs the error refinements of LLM rows."""
+      try:
+        return work()
+      except Exception as exc:
+        state_mod.append_error_log(
+            cfg.state_dir, f"LLM row plan skipped ({type(exc).__name__})", env=env_map
+        )
+        return default
+
+    def _row_mod(name: str) -> Any:
+      return importlib.import_module(f"{__package__}.{name}" if __package__ else name)
 
     def _cursor() -> tuple[str, int, int]:
       return (
@@ -6123,6 +6143,26 @@ def handle_hook(
           if isinstance(raw_post_user, str) and raw_post_user.strip()
           else ""
       )
+      # A failed attempt and its retry never share a hook row: an entry whose
+      # event id this report would take must have its outcome. Matches that only
+      # drop a repeated report stay as they were, since they also decide which
+      # turn owns it. Without the module, as before.
+      hook_report = _guarded(
+          lambda: _row_mod("llm_errors").report_facts(
+              payload, inv=inv_id, cut=model_output_truncated
+          )
+      )
+      report_er = hook_report["er"] if hook_report else None
+      hook_kw = (
+          hook_report["row"]
+          if hook_report
+          else {"event_type": "LLM_RESPONSE", "status": "OK"}
+      )
+      er_kw = {} if report_er is None else {"er": report_er}
+
+      def same_er(entry: Any) -> bool:
+        return not hook_report or _row_mod("llm_errors").same_outcome(report_er, entry)
+
       matched_same_turn_fb: dict[str, Any] | None = None
       matched_prior_turn_fb: dict[str, Any] | None = None
       has_same_turn_other_fb = False
@@ -6167,10 +6207,13 @@ def handle_hook(
               and entry.get("o") == fb_out_sig
           )
           if entry.get("i") == inv_id:
-            if stable_id_match or (
-                not x_conflict
-                and not p_conflict
-                and (entry.get("f") == fb_fp or output_only_match)
+            if same_er(entry) and (
+                stable_id_match
+                or (
+                    not x_conflict
+                    and not p_conflict
+                    and (entry.get("f") == fb_fp or output_only_match)
+                )
             ):
               matched_same_turn_fb = entry
               break
@@ -6178,6 +6221,7 @@ def handle_hook(
           elif (
               has_turn_discriminator
               and matched_prior_turn_fb is None
+              and same_er(entry)
               and not x_conflict
               and not p_conflict
               and not (
@@ -8734,7 +8778,7 @@ def handle_hook(
             attrs["call_index"] = eff_call_idx
           rows.append(
               schema_mod.make_row(
-                  event_type="LLM_RESPONSE",
+                  **hook_kw,
                   session_id=conversation_id,
                   invocation_id=str(matched_prior_turn_fb["i"]),
                   trace_id=str(matched_prior_turn_fb["t"]),
@@ -8742,7 +8786,6 @@ def handle_hook(
                   parent_span_id=str(matched_prior_turn_fb["s"]),
                   content=content_obj,
                   attributes=attrs,
-                  status="OK",
                   event_id=str(matched_prior_turn_fb["e"]),
                   cfg=cfg,
               )
@@ -8777,7 +8820,7 @@ def handle_hook(
             attrs["call_index"] = eff_call_idx
           rows.append(
               schema_mod.make_row(
-                  event_type="LLM_RESPONSE",
+                  **hook_kw,
                   session_id=conversation_id,
                   invocation_id=inv_id,
                   trace_id=trace_id,
@@ -8785,7 +8828,6 @@ def handle_hook(
                   parent_span_id=inv_span,
                   content=content_obj,
                   attributes=attrs,
-                  status="OK",
                   event_id=str(matched_same_turn_fb["e"]),
                   cfg=cfg,
               )
@@ -8840,7 +8882,7 @@ def handle_hook(
             )
             attach_event_id = schema_mod.deterministic_event_id(
                 conversation_id,
-                "LLM_RESPONSE",
+                hook_kw["event_type"],
                 fallback_step_key,
                 "hook_fallback",
             )
@@ -8852,6 +8894,7 @@ def handle_hook(
                 "f": fb_fp,
                 "e": attach_event_id,
                 **attach_tel,
+                **er_kw,
             }
             is_dr_idx = bool(cfg.dry_run or matched_dry_run_fb)
             if is_dr_idx:
@@ -8896,7 +8939,7 @@ def handle_hook(
                   has_fb_step_idx and u_p != fb_step_idx
               ):
                 continue
-              if not _telemetry_compatible(u_entry, attach_tel):
+              if not (_telemetry_compatible(u_entry, attach_tel) and same_er(u_entry)):
                 continue
               u_rh = str(u_entry.get("rh") or "")
               u_rb = int(u_entry.get("rb") or 0)
@@ -8952,7 +8995,7 @@ def handle_hook(
                 )
                 if has_fb_step_idx and has_fb_p and fb_p != fb_step_idx:
                   continue
-                if not _telemetry_compatible(fb, attach_tel):
+                if not (_telemetry_compatible(fb, attach_tel) and same_er(fb)):
                   continue
                 if (
                     cfg.privacy_mode != "metadata_only"
@@ -8983,7 +9026,7 @@ def handle_hook(
                   and attach_tel.get(uk) == lst_mutable.get(uk)
                   for uk in ("in", "out", "th", "ca")
               )
-              if prior_usage_ok and (
+              if prior_usage_ok and same_er(lst_mutable) and (
                   (bool(prior_rh) and prior_rh == unidx_sig)
                   or (
                       (
@@ -9010,7 +9053,7 @@ def handle_hook(
               )
               attach_event_id = schema_mod.deterministic_event_id(
                   conversation_id,
-                  "LLM_RESPONSE",
+                  hook_kw["event_type"],
                   post_stop_step_key,
                   "hook_fallback",
               )
@@ -9019,6 +9062,7 @@ def handle_hook(
                   "rb": unidx_bytes,
                   "e": attach_event_id,
                   **attach_tel,
+                  **er_kw,
               }
               if has_fb_step_idx:
                 new_unidx_entry["p"] = fb_step_idx
@@ -9030,6 +9074,8 @@ def handle_hook(
               matched_dry_run_fb = is_dr_unidx
           lst_mutable["emitted_fb"] = True
           lst_mutable["fb_event_id"] = attach_event_id
+          lst_mutable.pop("er", None)
+          lst_mutable.update(er_kw)
           if model_output or model_thinking:
             attach_full_sig_rec, _ = _content_sigs(
                 model_output,
@@ -9097,6 +9143,7 @@ def handle_hook(
                 "f": attach_full_sig,
                 "o": attach_out_sig,
                 **attach_tel,
+                **er_kw,
             }
             if has_fb_step_idx:
               attach_comp["p"] = fb_step_idx
@@ -9113,7 +9160,7 @@ def handle_hook(
           if not (matched_dry_run_fb and not cfg.dry_run):
             rows.append(
                 schema_mod.make_row(
-                    event_type="LLM_RESPONSE",
+                    **hook_kw,
                     session_id=conversation_id,
                     invocation_id=inv_id,
                     trace_id=trace_id,
@@ -9121,7 +9168,6 @@ def handle_hook(
                     parent_span_id=inv_span,
                     content=content_obj,
                     attributes=attrs,
-                    status="OK",
                     event_id=attach_event_id,
                     cfg=cfg,
                 )
@@ -9782,7 +9828,7 @@ def handle_hook(
               )
               fallback_event_id = schema_mod.deterministic_event_id(
                   conversation_id,
-                  "LLM_RESPONSE",
+                  hook_kw["event_type"],
                   fallback_step_key,
                   "hook_fallback",
               )
@@ -9794,6 +9840,7 @@ def handle_hook(
                   "f": fb_fp,
                   "e": fallback_event_id,
                   **fb_tel,
+                  **er_kw,
               }
               if cfg.dry_run:
                 fb_rec["dr"] = True
@@ -9811,7 +9858,7 @@ def handle_hook(
             st["fallback_seq"] = fallback_seq
             fallback_step_key = f"{inv_id}:baseline-{baseline}:seq-{fallback_seq}"
             fallback_event_id = schema_mod.deterministic_event_id(
-                conversation_id, "LLM_RESPONSE", fallback_step_key, "hook_fallback"
+                conversation_id, hook_kw["event_type"], fallback_step_key, "hook_fallback"
             )
           if exec_fp:
             fb_full_sig, fb_comp_out_sig = _content_sigs(
@@ -9827,6 +9874,7 @@ def handle_hook(
                 "f": fb_full_sig,
                 "o": fb_comp_out_sig,
                 **fb_tel,
+                **er_kw,
             }
             if has_fb_step_idx:
               fb_comp["p"] = fb_step_idx
@@ -9838,7 +9886,7 @@ def handle_hook(
               last_turn_completed_calls.append(fb_comp)
           rows.append(
               schema_mod.make_row(
-                  event_type="LLM_RESPONSE",
+                  **hook_kw,
                   session_id=conversation_id,
                   invocation_id=inv_id,
                   trace_id=trace_id,
@@ -9846,7 +9894,6 @@ def handle_hook(
                   parent_span_id=inv_span,
                   content=content_obj,
                   attributes=attrs,
-                  status="OK",
                   event_id=fallback_event_id,
                   cfg=cfg,
               )

@@ -181,6 +181,15 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   disagree, and they read only rows between `@start` and `@end`, so for a
   session that crosses either bound, the hook rows they leave out can differ
   from the view's.
+- **Failed model calls**: when a call's `PostInvocation` report has an error
+  and its text is only that error, maybe after a one-line label such as
+  `API Error:`, or it has no text but a thinking, its hook row is an
+  `LLM_ERROR` whose `error_message` is that error, and it keeps any thinking.
+  A report with a real reply and an error, or whose reply is cut short, stays
+  an `LLM_RESPONSE`, and a report with an error and nothing else writes no
+  hook row. The `event_id` of such a row differs from that of a reply row of
+  the same call, and a report reuses the `event_id` of an earlier attempt only
+  when their outcomes agree.
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication

@@ -594,6 +594,8 @@ def _sanitize_last_stopped_turn(
         clean_unidx_entry["p"] = u_p
       if entry.get("dr") is True:
         clean_unidx_entry["dr"] = True
+      if _sanitize_outcome(entry.get("er")) is not None:
+        clean_unidx_entry["er"] = entry["er"]
       u_m = entry.get("m")
       if isinstance(u_m, str) and u_m.strip():
         clean_unidx_entry["m"] = u_m.strip()[:64]
@@ -618,6 +620,8 @@ def _sanitize_last_stopped_turn(
   }
   if raw.get("dr") is True:
     clean_lst["dr"] = True
+  if _sanitize_outcome(raw.get("er")) is not None:
+    clean_lst["er"] = raw["er"]
   if "du" in raw and isinstance(raw.get("du"), bool):
     clean_lst["du"] = bool(raw.get("du"))
   raw_uh = raw.get("uh")
@@ -715,6 +719,13 @@ def _sanitize_completed_tool_spans(raw: Any) -> dict[str, dict[str, Any]]:
         entry[id_key] = val[:max_len]
     out[k[:128]] = entry
   return out
+
+
+def _sanitize_outcome(raw: Any) -> int | None:
+  """Returns a saved report outcome `er`: 0, 1 or 2 (see llm_errors), else None."""
+  if isinstance(raw, int) and not isinstance(raw, bool) and 0 <= raw <= 2:
+    return raw
+  return None
 
 
 def _sanitize_call_index(raw: Any) -> int | None:
@@ -941,6 +952,8 @@ def _sanitize_recent_fallbacks(raw: Any) -> list[dict[str, Any]]:
         clean_fb["o"] = raw_o
       if item.get("dr") is True:
         clean_fb["dr"] = True
+      if _sanitize_outcome(item.get("er")) is not None:
+        clean_fb["er"] = item["er"]
       raw_m = item.get("m")
       if isinstance(raw_m, str) and raw_m.strip():
         clean_fb["m"] = raw_m.strip()[:64]
@@ -1137,6 +1150,8 @@ def _sanitize_completed_turn_calls(raw: Any) -> list[dict[str, Any]]:
           clean[tk] = tv
       if item.get("dr") is True:
         clean["dr"] = True
+      if _sanitize_outcome(item.get("er")) is not None:
+        clean["er"] = item["er"]
       out.append(clean)
   return out
 
@@ -2003,6 +2018,43 @@ def _drop_text_for_privacy_mode(
         if isinstance(entry, dict):
           entry["text"] = ""
           entry["truncated"] = False
+    _drop_reply_digests(state)
+
+
+def _drop_reply_digests(state: dict[str, Any]) -> None:
+  """Replaces what a `full` hook kept of reply text, which only `full` may keep.
+
+  `llm_timing` goes through its own sanitizer, which starts over from one that
+  was saved under `full`. A fallback entry or completed call that a `full` hook
+  saved keeps its ids, so a retry still finds the row that it repeats, but its
+  reply digests become digests of those ids. This mode compares byte counts,
+  which such a digest never equals, and two such entries only match when their
+  ids agree.
+  """
+  timing = state.get("llm_timing")
+  if isinstance(timing, Mapping) and timing and timing.get("new") is not True:
+    try:
+      state["llm_timing"] = importlib.import_module(
+          f"{_pkg}.llm_timing" if _pkg else "llm_timing"
+      ).sanitize(timing, "metadata_only")
+    except Exception:
+      # Then earlier calls are unknown, as after any lost state.
+      state["llm_timing"] = {}
+  # Only `full` saves `o` on a fallback entry; its `f` is a digest in both modes.
+  for key, marks, sizes in (
+      ("recent_fallbacks", ("o",), {"f": 12}),
+      ("last_turn_completed_calls", ("f", "o"), {"f": 16, "o": 16}),
+  ):
+    entries = state.get(key)
+    for entry in entries if isinstance(entries, list) else ():
+      if not isinstance(entry, dict) or all(
+          str(entry.get(k) or "bytes:").startswith("bytes:") for k in marks
+      ):
+        continue
+      ids = repr([entry.get(k) for k in ("c", "i", "x", "p", "e")])
+      entry.pop("o", None)
+      for k, size in sizes.items():
+        entry[k] = hashlib.sha256(f"{k}\0{ids}".encode("utf-8")).hexdigest()[:size]
 
 
 def _fsync_dir(target_dir: Path) -> None:

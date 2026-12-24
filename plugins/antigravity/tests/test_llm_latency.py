@@ -490,13 +490,14 @@ class TestLatencyOfRetriedAndRepeatedCalls(_LatencyTestCase):
             self.assertEqual(c.llm(), [("RESPONSE", "hook", text, None) for text in texts])
 
   def test_failed_call_whose_report_has_text_keeps_its_rows_without_a_latency(self) -> None:
+    """A report that gives only its error, maybe after a label, writes an error row."""
     inner = "Internal server error: connection reset"
     http = "HTTP error 503: Service Unavailable"
     for name, output, err, steps, want in (
-        ("the error alone", inner, inner, [("reply", inner)], [("RESPONSE", "hook", inner), ("RESPONSE", "step", inner)]),
-        ("a label", f"Request failed: {http}", http, [("error", http)], [("RESPONSE", "hook", f"Request failed: {http}"), ("ERROR", "step", http)]),
+        ("the error alone", inner, inner, [("reply", inner)], [("ERROR", "hook", inner), ("RESPONSE", "step", inner)]),
+        ("a label", f"Request failed: {http}", http, [("error", http)], [("ERROR", "hook", f"Request failed: {http}"), ("ERROR", "step", http)]),
         ("a partial reply", "Partial", "boom", [("reply", "Partial"), ("error", "boom")], [("RESPONSE", "hook", "Partial"), ("RESPONSE", "step", "Partial"), ("ERROR", "step", "boom")]),
-        ("an API error", "API Error: boom", "boom", [("reply", "API Error: boom"), ("error", "boom")], [("RESPONSE", "hook", "API Error: boom"), ("RESPONSE", "step", "API Error: boom"), ("ERROR", "step", "boom")]),
+        ("an API error", "API Error: boom", "boom", [("reply", "API Error: boom"), ("error", "boom")], [("ERROR", "hook", "API Error: boom"), ("RESPONSE", "step", "API Error: boom"), ("ERROR", "step", "boom")]),
     ):
       with self.subTest(case=name):
         c = self.conv()
