@@ -1208,11 +1208,11 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     self.assertIn("h.session_id = t.session_id", edges_sql)
     self.assertIn("h.invocation_id = t.invocation_id", edges_sql)
     self.assertIn("TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND) >= 0", edges_sql)
-    self.assertIn("h._hook_step_count = 1", edges_sql)
-    self.assertIn("t._transcript_step_count = 1", edges_sql)
+    self.assertIn("t._hook_step_count = 1", edges_sql)
+    self.assertIn("h._transcript_step_count = 1", edges_sql)
     self.assertIn("h._is_transcript_pending", edges_sql)
-    self.assertIn("h._hook_call_count = 1", edges_sql)
-    self.assertIn("t._transcript_call_count = 1", edges_sql)
+    self.assertIn("t._hook_call_count = 1", edges_sql)
+    self.assertIn("h._transcript_call_count = 1", edges_sql)
     self.assertIn("h._execution_id = t._execution_id", edges_sql)
     self.assertIn("h._call_index = t._call_index", edges_sql)
     self.assertIn("h._step_index = t._step_index", edges_sql)
@@ -10517,18 +10517,144 @@ class TestSampleQueryLlmRows(unittest.TestCase):
     self.assertEqual(self._turn(error_step), (2, 1))
     self._view_llm_rows(error_step)
 
-    # The view pairs the step with the failed hook row of its execution, so the
-    # other hook row stays.
-    error_hook = [
+    # The view pairs the step with the hook row of its execution, so the other
+    # hook row stays. A failed hook row could not pair with the step (see
+    # test_failed_attempts_hook_row_pairs_only_with_a_failed_step).
+    two_hooks = [
         _q_hook_row("h1", "2026-12-03T10:00:07Z", step=1),
-        _q_hook_row("h2", "2026-12-03T10:00:07Z", step=1, event_type="LLM_ERROR", execution_id="x1"),
+        _q_hook_row("h2", "2026-12-03T10:00:07Z", step=1, execution_id="x1"),
         _q_step_row("t1", "2026-12-03T10:00:05Z", 1, timed_ms=300, execution_id="x1"),
     ]
     self.assertEqual(
-        self._view_llm_rows(error_hook), [("h1", "LLM_RESPONSE"), ("t1", "LLM_RESPONSE")]
+        self._view_llm_rows(two_hooks), [("h1", "LLM_RESPONSE"), ("t1", "LLM_RESPONSE")]
     )
-    self.assertEqual(_eval_sample_query3_rows(error_hook), [(_MODEL, None), (_MODEL, 300)])
-    self.assertEqual(self._turn(error_hook), (2, 1))
+    self.assertEqual(_eval_sample_query3_rows(two_hooks), [(_MODEL, None), (_MODEL, None), (_MODEL, 300)])
+    self.assertEqual(self._turn(two_hooks), (3, 0))
+
+  def test_failed_attempts_hook_row_pairs_only_with_a_failed_step(self) -> None:
+    """A failed attempt's hook row and the reply's step of its retry are two calls.
+
+    Before, the view and the queries paired a failed hook row with a reply's
+    step, by index or by name, and lost the failure. A reply's step does not
+    count a failed hook row as a rival, nor a failed hook row a reply's step:
+    a hook row written before its step pairs with it only when no other row
+    that could pair with either one has their index.
+    """
+    ts = "2026-12-03T10:00:0"
+    reply = _q_step_row("t3", f"{ts}5Z", 3, call=1, timed_ms=300)
+    failed_hook = _q_hook_row("h1", f"{ts}6Z", call=1, event_type="LLM_ERROR")
+    cases = {
+        # The failed attempt wrote no step, and the step of its retry has the call.
+        "a failed hook row and a reply's step": ([failed_hook, reply], [("h1", "LLM_ERROR"), ("t3", "LLM_RESPONSE")]),
+        "a failed hook row that the reply's step names": (
+            [failed_hook, _with_attrs(reply, fallback_event_id="h1")],
+            [("h1", "LLM_ERROR"), ("t3", "LLM_RESPONSE")],
+        ),
+        "a reply's hook row, a failed one of the step's execution, and the step": (
+            [
+                _q_hook_row("h1", f"{ts}7Z", step=1),
+                _q_hook_row("h2", f"{ts}7Z", step=1, event_type="LLM_ERROR", execution_id="x1"),
+                _q_step_row("t1", f"{ts}5Z", 1, timed_ms=300, execution_id="x1"),
+            ],
+            [("h2", "LLM_ERROR"), ("t1", "LLM_RESPONSE")],
+        ),
+        "a reply's and a failed hook row before their step": (
+            [
+                _q_hook_row("h1", f"{ts}5Z", step=1),
+                _q_hook_row("h2", f"{ts}5Z", step=1, event_type="LLM_ERROR"),
+                _q_step_row("t1", f"{ts}7Z", 1, timed_ms=300),
+            ],
+            [("h2", "LLM_ERROR"), ("t1", "LLM_RESPONSE")],
+        ),
+        "a reply's and a failed hook row of the call before its step": (
+            [
+                _q_hook_row("h1", f"{ts}5Z", call=1, pending=True),
+                _q_hook_row("h2", f"{ts}5Z", call=1, pending=True, event_type="LLM_ERROR"),
+                _q_step_row("t3", f"{ts}7Z", 3, call=1, timed_ms=300),
+            ],
+            [("h2", "LLM_ERROR"), ("t3", "LLM_RESPONSE")],
+        ),
+        "a failed hook row before its failed step, and a reply's step": (
+            [
+                _q_hook_row("h1", f"{ts}5Z", step=1, event_type="LLM_ERROR"),
+                _q_step_row("t1", f"{ts}6Z", 1, event_type="LLM_ERROR", usage=False),
+                _q_step_row("t2", f"{ts}7Z", 1, timed_ms=300),
+            ],
+            [("t1", "LLM_ERROR"), ("t2", "LLM_RESPONSE")],
+        ),
+        "a failed hook row of the call before its failed step, and a reply's step": (
+            [
+                _q_hook_row("h1", f"{ts}5Z", call=1, pending=True, event_type="LLM_ERROR"),
+                _q_step_row("t3", f"{ts}6Z", 3, call=1, event_type="LLM_ERROR", usage=False),
+                _q_step_row("t4", f"{ts}7Z", 4, call=1, timed_ms=300),
+            ],
+            [("t3", "LLM_ERROR"), ("t4", "LLM_RESPONSE")],
+        ),
+    }
+    for name, (rows, view) in cases.items():
+      with self.subTest(name):
+        self.assertEqual(self._view_llm_rows(rows), view)
+        self.assertEqual(_eval_sample_query3_rows(rows), [(_MODEL, 300)])
+        self.assertEqual(self._turn(rows), (1, 1))
+        self.assertEqual(self._day(rows), (2, 1))
+    # Each attempt wrote a hook row and a step. The view pairs each hook row
+    # with the step of its type. The queries keep both hook rows: the reply's
+    # hook row could pair with either step, and the failed step with either
+    # hook row. The failed hook row still does not pair with the reply's step.
+    rows = [
+        _q_hook_row("h1", f"{ts}7Z", call=1),
+        _q_hook_row("h2", f"{ts}7Z", call=1, event_type="LLM_ERROR"),
+        _q_step_row("t3", f"{ts}5Z", 3, call=1, event_type="LLM_ERROR", usage=False),
+        _q_step_row("t4", f"{ts}6Z", 4, call=1, timed_ms=300),
+    ]
+    self.assertEqual(self._view_llm_rows(rows), [("t3", "LLM_ERROR"), ("t4", "LLM_RESPONSE")])
+    self.assertEqual(_eval_sample_query3_rows(rows), [(_MODEL, None), (_MODEL, 300)])
+    self.assertEqual(self._turn(rows), (2, 2))
+    self.assertEqual(self._day(rows), (4, 2))
+
+  def test_reply_hook_row_pairs_with_a_step_of_either_type(self) -> None:
+    """As before, a failed step takes the place of a reply's hook row of its call, and is its rival.
+
+    An attempt whose reply is cut off by an error writes such a hook row too,
+    so a failed step of its retry takes its place (see
+    test_failed_attempt_and_the_reply_of_its_retry_count_as_two_calls).
+    """
+    ts = "2026-12-03T10:00:0"
+    rows = [
+        _q_hook_row("h1", f"{ts}6Z", call=1),
+        _q_step_row("t3", f"{ts}5Z", 3, call=1, event_type="LLM_ERROR", usage=False),
+    ]
+    self.assertEqual(self._view_llm_rows(rows), [("t3", "LLM_ERROR")])
+    self.assertEqual(_eval_sample_query3_rows(rows), [])
+    self.assertEqual(self._turn(rows), (0, 1))
+    self.assertEqual(self._day(rows), (1, 1))
+    # Written before its steps, the hook row pairs with neither.
+    cases = {
+        "by its step": [
+            _q_hook_row("h1", f"{ts}5Z", step=1),
+            _q_step_row("t1", f"{ts}6Z", 1, event_type="LLM_ERROR", usage=False),
+            _q_step_row("t2", f"{ts}7Z", 1, timed_ms=300),
+        ],
+        "by its call": [
+            _q_hook_row("h1", f"{ts}5Z", call=1, pending=True),
+            _q_step_row("t3", f"{ts}6Z", 3, call=1, event_type="LLM_ERROR", usage=False),
+            _q_step_row("t4", f"{ts}7Z", 4, call=1, timed_ms=300),
+        ],
+    }
+    for name, rows in cases.items():
+      with self.subTest(name):
+        self.assertEqual(len(self._view_llm_rows(rows)), 3)
+        self.assertEqual(_eval_sample_query3_rows(rows), [(_MODEL, None), (_MODEL, 300)])
+        self.assertEqual(self._turn(rows), (2, 1))
+        self.assertEqual(self._day(rows), (3, 1))
+    # A failed step that names the hook row takes its place all the same.
+    for name, (hook, failed, reply) in cases.items():
+      with self.subTest(name, named=True):
+        rows = [hook, _with_attrs(failed, fallback_event_id="h1"), reply]
+        self.assertEqual([t for _, t in self._view_llm_rows(rows)], ["LLM_ERROR", "LLM_RESPONSE"])
+        self.assertEqual(_eval_sample_query3_rows(rows), [(_MODEL, 300)])
+        self.assertEqual(self._turn(rows), (1, 1))
+        self.assertEqual(self._day(rows), (2, 1))
 
   def test_query3_keeps_hook_rows_of_a_session_whose_copies_disagree(self) -> None:
     # The view moves the hook row to the turn its confirmed copy names.
@@ -10618,6 +10744,16 @@ class TestSampleQueryLlmRows(unittest.TestCase):
       with self.subTest(name):
         rows = [target, _message_row("m1", "2026-12-03T10:00:06Z", 2, "p1")]
         self.assertIn(("m1", "LLM_ERROR"), self._view_llm_rows(rows))
+
+  def test_message_of_a_blank_session_is_not_left_out_by_its_name(self) -> None:
+    """A blank session id names no session, so its message counts as before."""
+    rows = [
+        {**_echo_row("p1", "2026-12-03T10:00:05Z", 1), "session_id": ""},
+        {**_message_row("m1", "2026-12-03T10:00:06Z", 2, "p1"), "session_id": ""},
+    ]
+    self.assertEqual(self._view_llm_rows(rows), [("m1", "LLM_ERROR"), ("p1", "LLM_ERROR")])
+    self.assertEqual(self._turn(rows), (0, 2))
+    self.assertEqual(self._day(rows), (2, 2))
 
   def test_only_an_error_message_row_is_left_out_by_its_name(self) -> None:
     """Not a failed planner row, and not a message row that is no error."""

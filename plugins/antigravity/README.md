@@ -199,10 +199,14 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   without a time when exactly one transcript row of its turn can replace it and
   it can replace no other: the two share a valid `step_index`, or the hook row
   has none and they share a confirmed `call_index`. `v_antigravity_events_dedup`
-  collapses these pairs too, and more. The queries leave out nothing in a
-  session where copies of a row disagree, and they read only rows between
-  `@start` and `@end`, so for a session that crosses either bound, the hook rows
-  they leave out can differ from the view's.
+  collapses these pairs too, and more. In the queries and the view, a
+  transcript `LLM_RESPONSE` row can never replace an `LLM_ERROR` hook row, by
+  name or by index: a failed attempt and the reply of its retry are two calls.
+  As before, a transcript `LLM_ERROR` row can replace a hook row of either
+  type. The queries leave out nothing in a session where copies of a row
+  disagree, and they read only rows between `@start` and `@end`, so for a
+  session that crosses either bound, the hook rows they leave out can differ
+  from the view's.
 - **Failed model calls**: when a call's `PostInvocation` report has an error
   and its text is only that error, maybe after a one-line label such as
   `API Error:`, or it has no text but a thinking, its hook row is an
@@ -211,7 +215,11 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   an `LLM_RESPONSE`, and a report with an error and nothing else writes no
   hook row. The `event_id` of such a row differs from that of a reply row of
   the same call, and a report reuses the `event_id` of an earlier attempt only
-  when their outcomes agree.
+  when their outcomes agree. After a `Stop`, a report of the stopped turn's
+  call with another outcome than the call's hook row is its retry, with a row
+  of its own in that turn. Limit: as before, such a retry starts a turn of its
+  own when nothing ties it to the stopped turn: it names no `stepIdx`, and its
+  reply differs from the first one (under `metadata_only`, in size).
 
   A transcript step that only repeats a failed call's error (an echo, such as
   `API Error: <error>`, with no tool calls) is an `LLM_ERROR` with that error
@@ -244,8 +252,9 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   `LLM_ERROR` for an error alone, else an `LLM_RESPONSE`), the two name no
   different models, and no other report, the hook's own included, can claim
   the step; each report is named once at most. The view leaves the hook row
-  out only when no other transcript row of the session names it and their
-  models do not differ, and the step then takes the hook row's model.
+  out only when no other transcript row of the session names it, their models
+  do not differ, and the hook row is not an `LLM_ERROR` named by an
+  `LLM_RESPONSE` step; the step then takes the hook row's model.
   Limits: a report without `stepIdx` and `initialNumSteps` is never named
   under `metadata_only`, nor by a step of a later turn or one written after
   the next call starts under `full`, so its call can count twice; after a
@@ -298,7 +307,8 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
     failed report, a failed `Stop`, or its `ERROR_MESSAGE` step right after
     it. A message that a later hook reads names no echo, so the failure counts
     twice (`test_full_hook_pairs_them_by_a_digest_of_the_error`), and an echo
-    that a later hook reads without its message stays a reply
+    that a later hook reads without its message stays a reply, so the call
+    counts as a reply and as the report's `LLM_ERROR`
     (`test_echo_in_the_next_turn`).
   - Under `metadata_only`, another attempt of a call at the same start that
     is reported only in a later turn, and never written to the transcript,
@@ -327,6 +337,10 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   - A retry of a turn's first call starts another invocation, so an attempt
     whose reply was reported but never written counts as well
     (`test_retry_after_a_reply_that_is_never_written_leaves_the_reply_untimed`).
+    An attempt whose reply an error cuts short is an `LLM_RESPONSE`, so a
+    failed step of its retry takes the place of its hook row, and the attempt
+    is not counted
+    (`test_failed_attempt_and_the_reply_of_its_retry_count_as_two_calls`).
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication

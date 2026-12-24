@@ -160,6 +160,21 @@ def _retry_of_call_1(c, first, again, *, pre=None, post=None):
   c.stop(2_300)
 
 
+def _retry_of_another_type(c, said, reply, **failed):
+  """Call 1's first attempt says `said` and fails before any step; its retry writes step 3, `reply`, which can fail too."""
+  c.user(0, "Q1")
+  c.pre(100, 0, n=1)
+  c.reply(1, "Run", tool_calls=latency_tests._RUN)
+  c.post(300, 0, "Run", n=1)
+  c.tool(400, 900, 2)
+  c.pre(1_000, 1, n=3)
+  c.post(1_300, 1, said, n=3, error=ERR)
+  c.pre(1_700, 1, n=3)
+  c.reply(3, reply, 1, **({"status": "ERROR", "error": failed["error"]} if failed else {}))
+  c.post(2_200, 1, reply, n=3, **failed)
+  c.stop(2_300)
+
+
 def _late_report_and_retry(c, first, again, *, retry_call=0):
   """After a Stop with no steps, a report of call 0 and then its retry."""
   c.pre(1_000, None, user="q1", executionId="exec-1")
@@ -185,6 +200,26 @@ def _report_again_after_stop(c, first, again, *, next_prompt=False):
   if next_prompt:
     c.user(2, "Q2")
   c.post(2_000, 0, "Done", n=1, executionId="e1", **again)
+
+
+def _retry_after_stop(c, first, again, *, execution=True, step=False, go_on=False, other_execution=False, **usage):
+  """A report of call 0, a Stop, and the call's next report, with no PreInvocation before it.
+
+  `first` and `again` are the (text, fields) of the two reports. Both can name
+  step 1, where the call starts, which is never written; the Stop can let the
+  turn go on. The next report can name another execution.
+  """
+  e1 = {"executionId": "e1"} if execution else {}
+  e2 = {"executionId": "e2"} if other_execution else e1
+  at = {"stepIdx": 1} if step else {}
+  c.user(0, "Q1")
+  c.pre(1_000, 0, n=1, **e1)
+  c.post(1_300, 0, first[0], n=1, **at, **e1, **usage, **first[1])
+  if go_on:
+    _continue(c, 1_400)
+  else:
+    c.stop(1_400)
+  c.post(2_000, 0, again[0], n=1, **at, **e2, **usage, **again[1])
 
 
 def _delayed_report_in_next_turn(c, first, again, *, n=1):
@@ -391,14 +426,16 @@ class TestAttemptOutcomes(latency_tests._LatencyTestCase):
     })
 
   def test_repeated_report_with_another_outcome_starts_no_turn(self) -> None:
-    """A report that repeats a call of the turn before is still dropped, whatever its outcome.
+    """A report of a call of the turn before, with another outcome, starts no turn of its own.
 
-    Those matches also say which turn a report is of, so without them the report
-    would start a turn of its own. A report of turn 1 that comes in turn 2 is
-    dropped, as when its reply differs. With the same outcome and its step
-    count, it comes again (see TestRedeliveredReports) and writes no row at all.
+    After the Stop, it is the call's retry, with a row of its own in that turn
+    (see test_retry_after_stop_with_another_outcome_is_a_row_of_its_turn). In
+    turn 2, and after the next prompt under full, it is still dropped, whatever
+    its outcome, as when its reply differs: those matches also say which turn a
+    report is of. With the same outcome and its step count, it comes again (see
+    TestRedeliveredReports) and writes no row at all.
     """
-    again = {m: ("1", "1hA 1hA", "1hA") for m in _MODES}
+    again = {m: ("1", "1hA 1hA", "1hA 1hB") for m in _MODES}
     nxt = {m: ("2", "1hA 1hA 2hB", "1hA 2hB") for m in _MODES}
     self._check({
         "after Stop": (_report_again_after_stop, again),
@@ -406,6 +443,100 @@ class TestAttemptOutcomes(latency_tests._LatencyTestCase):
         "in the next turn": (_delayed_report_in_next_turn, {m: ("2", "1hA 2hB", "1hA 2hB") for m in _MODES}),
         "in the next turn, no step count": (lambda c, f, a: _delayed_report_in_next_turn(c, f, a, n=None), nxt),
     })
+
+  def test_retry_after_stop_with_another_outcome_is_a_row_of_its_turn(self) -> None:
+    """After the Stop, a report of the call with another outcome than its row is a row of its own in that turn.
+
+    So it is when both reports name the step where the call starts, also with
+    replies that differ; when their replies have one size, under metadata_only;
+    and when the text of an error alone is the reply's. The view keeps both
+    rows. As before, a report that nothing ties to the stopped turn starts a
+    turn of its own: under full, a reply of another text, and under
+    metadata_only one of another size, that names no step.
+    """
+    failed, long_reply = ("API Error: 503", {"error": "503"}), ("A much longer real reply after retry!", {})
+    own, apart = ("1hA 1hB", "1"), ("1hA 2hB", "2*")
+    cases = {
+        "a step index": ((failed, long_reply), {"step": True}, {m: own for m in _MODES}),
+        "a step index, no execution": ((failed, long_reply), {"step": True, "execution": False}, {m: own for m in _MODES}),
+        "one size": (
+            (("API Error: stream reset", _FAILED), ("Twenty-three byte reply", {})),
+            {"inputTokens": 100},
+            {"metadata_only": own, "full": apart},
+        ),
+        "the reply's text": ((("stream reset", _FAILED), ("stream reset", {})), {}, {m: own for m in _MODES}),
+        "another size": ((failed, long_reply), {}, {m: apart for m in _MODES}),
+    }
+    for name, (pair, kwargs, shapes) in cases.items():
+      for privacy, shape in shapes.items():
+        for go_on in (False, True):
+          for order, (first, again) in (("first fails", pair), ("second fails", pair[::-1])):
+            with self.subTest(name, privacy=privacy, go_on=go_on, order=order):
+              c = self.conv(privacy)
+              _retry_after_stop(c, first, again, go_on=go_on, **kwargs)
+              self.assertEqual(_shape(c), shape)
+              kinds = ["ERROR", "RESPONSE"] if order == "first fails" else ["RESPONSE", "ERROR"]
+              self.assertEqual([r[0] for r in _hook_rows(c)], [f"LLM_{k}" for k in kinds])
+              self.assertEqual(c.view(), [(k, None) for k in kinds])
+
+  def test_report_of_another_execution_after_stop_is_no_retry(self) -> None:
+    """After the Stop, a report of the call from another execution writes no row, as before.
+
+    So it is when both reports name the step where the call starts, and with
+    either outcome first.
+    """
+    failed, long_reply = ("API Error: 503", {"error": "503"}), ("A much longer real reply after retry!", {})
+    for privacy in _MODES:
+      for go_on in (False, True):
+        for order, (first, again) in (("first fails", (failed, long_reply)), ("second fails", (long_reply, failed))):
+          with self.subTest(privacy=privacy, go_on=go_on, order=order):
+            c = self.conv(privacy)
+            _retry_after_stop(c, first, again, step=True, go_on=go_on, other_execution=True)
+            kind = "ERROR" if order == "first fails" else "RESPONSE"
+            self.assertEqual(_shape(c), ("1hA", "1"))
+            self.assertEqual([r[0] for r in _hook_rows(c)], [f"LLM_{kind}"])
+            self.assertEqual(c.view(), [(kind, None)])
+
+  def test_three_attempts_with_three_outcomes_keep_three_ids(self) -> None:
+    """An error alone, a reply cut off by an error, and a whole reply of one call are three rows, whatever names them."""
+    e1 = {"executionId": "e1"}
+    for privacy in _MODES:
+      for name, pre, post in (("an execution", e1, e1), ("a step index", {}, {"stepIdx": 3}), ("nothing", {}, {})):
+        with self.subTest(name, privacy=privacy):
+          c = self.conv(privacy)
+          c.user(0, "Q1")
+          c.pre(100, 0, n=1, **pre)
+          c.reply(1, "Run", tool_calls=latency_tests._RUN)
+          c.post(300, 0, "Run", n=1, **pre)
+          c.tool(400, 900, 2)
+          for ms, out, report in ((1_000, TEXT, _FAILED), (1_700, "Here it is.", _FAILED), (2_400, "Here it is.", {})):
+            c.pre(ms, 1, n=3, **pre)
+            c.post(ms + 300, 1, out, n=3, **post, **report)
+          c.stop(3_000)
+          self.assertEqual(_shape(c), ("1sA 1hB 1hC 1hD", "1"))
+          self.assertEqual([r[0] for r in _hook_rows(c)], ["LLM_ERROR", "LLM_RESPONSE", "LLM_RESPONSE"])
+
+  def test_failed_attempt_and_the_reply_of_its_retry_count_as_two_calls(self) -> None:
+    """A failed attempt's hook row never pairs with the reply's step of its retry, so the view and Queries 3, 5 and 7 keep both.
+
+    The first attempt writes no step, and its error alone is an LLM_ERROR. As
+    before, when an error cuts its reply short, its hook row is a reply's, and
+    the failed step of its retry takes its place (see TestKnownLimits).
+    """
+    cases = {
+        "an error, then a reply": ((TEXT, "Here it is."), {}, ["RESPONSE", "ERROR", "RESPONSE"], (2, 2, 1, 1)),
+        "a part of a reply, then an error": (("Here is the first part", "Own."), {"error": "own"}, ["RESPONSE", "ERROR"], (1, 1, 1, 1)),
+    }
+    for name, ((said, reply), failed, view, counts) in cases.items():
+      for privacy in _MODES:
+        with self.subTest(name, privacy=privacy):
+          c = self.conv(privacy)
+          _retry_of_another_type(c, said, reply, **failed)
+          self.assertEqual(c.view(), [(kind, None) for kind in view])
+          (latency,) = latency_tests.sql_tests._eval_sample_query_rows(3, c.rows)
+          (turn,) = latency_tests.sql_tests._eval_sample_query_rows(5, c.rows)
+          (day,) = latency_tests.sql_tests._eval_sample_query_rows(7, c.rows)
+          self.assertEqual((latency["requests"], turn["llm_calls"], turn["error_rows"], day["error_rows"]), counts)
 
   def test_stopped_turn_saved_without_its_reports_lends_its_id_only_with_its_outcome(self) -> None:
     """A stopped turn that names its last hook row, but not its reports, as an older version saved it."""
@@ -464,8 +595,8 @@ class TestStateOfOutcomes(unittest.TestCase):
 class TestMetadataOnlyKeepsNoReplyDigest(latency_tests._LatencyTestCase):
   """What `full` hooks kept of reply text is not kept once the mode is metadata_only."""
 
-  def _full_state(self) -> dict[str, Any]:
-    c = self.conv("full")
+  def _full_state(self, c: latency_tests._Conversation | None = None) -> dict[str, Any]:
+    c = c or self.conv("full")
     _retry_of_call_1(c, {}, {}, pre={"executionId": "e1"}, post={"executionId": "e1"})
     doc = c.state()
     self.assertTrue(any("o" in fb for fb in doc["recent_fallbacks"]))
@@ -536,6 +667,42 @@ class TestMetadataOnlyKeepsNoReplyDigest(latency_tests._LatencyTestCase):
     with tempfile.TemporaryDirectory() as tmp:
       written = state.commit_locked_state(tmp, "conv", json.loads(json.dumps(before)), privacy_mode="metadata_only")
       self._assert_scrubbed(before, json.loads(written.decode("utf-8")))
+
+  def test_replay_checkpoint_keeps_no_reply_digest_once_the_mode_is_metadata_only(self) -> None:
+    """A checkpoint of a workspace that is now metadata_only keeps the ids alone.
+
+    Its reply digests become the digests of those ids that the state of such a
+    workspace keeps, made before the invocation ids are cut to their numbers.
+    Under full, the checkpoint keeps the digests.
+    """
+    for live in ("metadata_only", "full"):
+      with self.subTest(live=live):
+        c = self.conv("full")
+        before = self._full_state(c)
+        if live == "metadata_only":
+          (c.root / "ws" / ".agents").mkdir()
+          (c.root / "ws" / ".agents" / "bqaa.json").write_text(json.dumps({"privacy_mode": live}), encoding="utf-8")
+        ckpt = state._build_replay_checkpoint(
+            json.loads(json.dumps(before)), privacy_mode=live, owner_workspace_hash=before.get("workspace_root_hash"), env=c.env
+        )
+        self.assertEqual(ckpt["privacy_mode"], live)
+        text = json.dumps(ckpt)
+        digests = self._digests(before)
+        self.assertTrue(digests)
+        self.assertEqual({d for d in digests if d in text}, set() if live == "metadata_only" else digests)
+        want = json.loads(json.dumps(before))
+        if live == "metadata_only":
+          state._drop_reply_digests(want)
+        for key in ("recent_fallbacks", "last_turn_completed_calls"):
+          self.assertEqual(
+              [{k: e.get(k) for k in ("c", "x", "p", "e", "er", "f", "o")} for e in want[key]],
+              [{k: e.get(k) for k in ("c", "x", "p", "e", "er", "f", "o")} for e in ckpt[key]],
+          )
+          self.assertNotIn("i", _keys(ckpt[key]))
+          self.assertEqual([state._split_inv_num(e["i"]) for e in before[key]], [e["inv_n"] for e in ckpt[key]])
+        self.assertEqual("o" in _keys(ckpt["recent_fallbacks"]), live == "full")
+        # Different calls keep different digests, so neither starts to match the other.
+        self.assertEqual(len({e["f"] for e in ckpt["last_turn_completed_calls"]}), 2)
 
   def test_scrub_leaves_markers_and_bytes_and_empties_timing_it_cannot_read(self) -> None:
     for marker in ({"new": True}, {"new": True, "gap": True}, {}):
@@ -935,13 +1102,11 @@ class TestStepsNameTheHookRowsOfTheirCalls(latency_tests._LatencyTestCase):
     """A step that only says the report's error alone is that call's error, with the step's text.
 
     Under `metadata_only` nothing of the error is kept, so the step stays a reply.
+    The view then keeps the hook row of the error too, also when the report
+    names the step: a failed hook row never pairs with a reply's step.
     """
-    cases = {
-        "its count of steps": ({"n": 1}, [("ERROR", None), ("RESPONSE", None), ("RESPONSE", None)]),
-        # As before, the view drops the hook row of the step's index.
-        "its step": ({"stepIdx": 1}, [("RESPONSE", None), ("RESPONSE", None)]),
-    }
-    for name, (named, metadata_view) in cases.items():
+    cases = {"its count of steps": {"n": 1}, "its step": {"stepIdx": 1}}
+    for name, named in cases.items():
       for privacy in _MODES:
         with self.subTest(name, privacy=privacy):
           full = privacy == "full"
@@ -949,6 +1114,7 @@ class TestStepsNameTheHookRowsOfTheirCalls(latency_tests._LatencyTestCase):
           _late_step(c, named=named, text=TEXT, report={"error": ERR})
           step = _step_rows(c.rows)[1]
           self.assertEqual((step["event_type"], step["error_message"]), ("LLM_ERROR", TEXT) if full else ("LLM_RESPONSE", None))
+          metadata_view = [("ERROR", None), ("RESPONSE", None), ("RESPONSE", None)]
           self._check(c, 1, full, [("ERROR", None), ("RESPONSE", None)] if full else metadata_view)
 
   def test_message_at_which_a_failed_call_starts_names_its_hook_row(self) -> None:
@@ -1395,7 +1561,8 @@ class TestImportedLatency(latency_tests._LatencyTestCase):
         ("an hour", {"duration_ms": 3_600_000}, {"total_ms": 3_600_000}),
         ("an hour once rounded", {"duration_ms": 3_600_000.4}, {"total_ms": 3_600_000}),
         ("an hour apart", _apart("2026-12-02T11:00:00.500Z"), {"total_ms": 3_600_000}),
-        ("0.6 ms apart", _apart("2026-12-02T10:00:00.500600Z"), {"total_ms": 1}),
+        ("1 ms apart", _apart("2026-12-02T10:00:00.501Z"), {"total_ms": 1}),
+        ("1.4 ms apart", _apart("2026-12-02T10:00:00.501400Z"), {"total_ms": 1}),
     ])
 
   def test_step_without_a_good_first_field_gives_no_time(self) -> None:
@@ -1407,6 +1574,8 @@ class TestImportedLatency(latency_tests._LatencyTestCase):
         ("only completed_at", {"completed_at": _START}, None),
         ("equal times", _apart(_START), None),
         ("0.4 ms apart", _apart("2026-12-02T10:00:00.500400Z"), None),
+        ("0.6 ms apart", _apart("2026-12-02T10:00:00.500600Z"), None),
+        ("0.999 ms apart", _apart("2026-12-02T10:00:00.500999Z"), None),
         ("times backward", _apart("2026-12-02T10:00:00.190Z"), None),
         ("over an hour apart", _apart("2026-12-02T11:00:00.501Z"), None),
         ("a time that is none", _apart("2026-12-02T10:00:00.810Z", "soon"), None),
@@ -2444,7 +2613,7 @@ class TestLateErrorMessagesOfAnEarlierTurn(_RowsTestCase):
         )
 
   def test_echo_in_the_next_turn(self) -> None:
-    """T2 ok follows a failed call; under metadata_only no digest of an error is kept, so the echo stays a reply and the view keeps it in place of the report's error row."""
+    """T2 ok follows a failed call; under metadata_only no digest of an error is kept, so the echo stays a reply, and the view keeps both it and the report's error row."""
     for indexed in (False, True):
       with self.subTest(indexed=indexed):
         self._check_rows(
@@ -2467,7 +2636,7 @@ class TestLateErrorMessagesOfAnEarlierTurn(_RowsTestCase):
                     *([] if indexed else [("RESPONSE", "hook", 5, None)]),
                     ("RESPONSE", "step", 5, None),
                 ],
-                [_ERROR, _ERROR, _REPLY, _REPLY],
+                [_ERROR, _ERROR, _ERROR, _REPLY, _REPLY],
             ),
         )
 

@@ -6170,9 +6170,9 @@ def handle_hook(
           else ""
       )
       # A failed attempt and its retry never share a hook row: an entry whose
-      # event id this report would take must have its outcome. Matches that only
-      # drop a repeated report stay as they were, since they also decide which
-      # turn owns it. Without the module, as before.
+      # event id this report would take must have its outcome, and so must a
+      # completed call that drops it as a repeat. After Stop, a call of another
+      # outcome keeps the report in its turn. Without the module, as before.
       hook_report = _guarded(
           lambda: _row_mod("llm_errors").report_facts(
               payload, inv=inv_id, cut=model_output_truncated,
@@ -6196,9 +6196,21 @@ def handle_hook(
         return bool(_guarded(lambda: _row_mod("llm_links").is_redelivery(
             st, hook_report, privacy_mode=cfg.privacy_mode), False))
 
+      # The event id of a new hook row of this call. Once the call has another
+      # row in the turn, the slot and a failure of the report set it apart.
+      def fallback_id() -> str:
+        key = f"{inv_id}:call-{model_call_num}"
+        if has_same_turn_other_fb:
+          slot = f"s-{fb_step_idx}" if has_fb_step_idx else fb_fp
+          key += f":x-{exec_fp}" if exec_fp else f":{slot}"
+          key += f":er-{report_er}" if report_er else ""
+        return schema_mod.deterministic_event_id(
+            conversation_id, hook_kw["event_type"], key, "hook_fallback"
+        )
+
       matched_same_turn_fb: dict[str, Any] | None = None
       matched_prior_turn_fb: dict[str, Any] | None = None
-      has_same_turn_other_fb = False
+      has_same_turn_other_fb = retried_fb = False
       has_turn_discriminator = bool(exec_id_str) or has_fb_step_idx
       if (model_output or model_thinking) and model_call_num is not None:
         content_sig, fb_out_sig = _content_sigs(
@@ -6251,6 +6263,9 @@ def handle_hook(
               matched_same_turn_fb = entry
               break
             has_same_turn_other_fb = True
+            # Another outcome in the same slot: this report can be its retry.
+            if not (same_er(entry) or x_conflict or p_conflict):
+              retried_fb = True
           elif (
               has_turn_discriminator
               and matched_prior_turn_fb is None
@@ -7420,6 +7435,8 @@ def handle_hook(
                     continue
                   if not _telemetry_compatible(comp, cur_telemetry):
                     continue
+                  if not same_er(comp):  # The loop below keeps the turn.
+                    continue
                   comp_f = str(comp.get("f") or "")
                   if cfg.privacy_mode == "metadata_only" and (
                       model_output or model_thinking
@@ -7521,6 +7538,10 @@ def handle_hook(
                   else None
               )
               turn_candidate_steps = pretailed_post_steps
+              # A completed call of another outcome drops only a report of the
+              # turn before; the loop below keeps a report of this turn in it.
+              kept_comps = [c for c in last_turn_completed_calls
+                            if has_new_turn_user or same_er(c)]
               if first_new_user_idx is None and pretailed_post_steps:
                 for pos, step_item in enumerate(pretailed_post_steps):
                   if _is_unemitted_user_input(step_item, eff_emitted_stop):
@@ -7577,7 +7598,7 @@ def handle_hook(
                   and (
                       matched_same_turn_fb_content
                       or _matches_prior_completed_call(
-                          last_turn_completed_calls,
+                          kept_comps,
                           cur_inv_id=inv_id,
                           exec_fp=exec_fp,
                           eff_call_idx=eff_call_idx,
@@ -7741,7 +7762,7 @@ def handle_hook(
                                       )
                                   )
                               )
-                              for comp in last_turn_completed_calls
+                              for comp in kept_comps
                           )
                       )
                   )
@@ -7893,9 +7914,12 @@ def handle_hook(
                   and not model_thinking
                   and comp.get("o") == cur_out_sig
               ):
+                # A completed call of another outcome keeps the report in this
+                # turn, and does not drop it.
                 is_stopped_turn_retry = True
-                matched_consumed_transcript_retry = True
-                break
+                matched_consumed_transcript_retry = same_er(comp)
+                if matched_consumed_transcript_retry:
+                  break
           if (
               (is_stopped_turn_retry or matched_stopped_empty_tx)
               and not emitted_pretailed_late
@@ -8824,12 +8848,19 @@ def handle_hook(
               )
           )
       elif is_stopped_turn_retry:
+        # As before, a report that matches a hook row of the turn repeats it.
+        # After Stop, a retry of a call with a row of another outcome in the
+        # turn is a row of its own there.
+        retry_fb = matched_same_turn_fb or {}
+        retry_id = str(retry_fb["e"]) if retry_fb else (
+            fallback_id() if retried_fb and is_stopped_state else ""
+        )
         if (
             not matched_consumed_transcript_retry
-            and matched_same_turn_fb is not None
+            and retry_id
             and eff_call_idx not in emitted_planner_call_indices
             and (model_output or model_thinking)
-            and not (bool(matched_same_turn_fb.get("dr")) and not cfg.dry_run)
+            and not (bool(retry_fb.get("dr")) and not cfg.dry_run)
             and not redelivered()
         ):
           content_obj = {
@@ -8862,7 +8893,7 @@ def handle_hook(
                   parent_span_id=inv_span,
                   content=content_obj,
                   attributes=attrs,
-                  event_id=str(matched_same_turn_fb["e"]),
+                  event_id=retry_id,
                   cfg=cfg,
               )
           )
@@ -8904,22 +8935,7 @@ def handle_hook(
                 matched_same_turn_fb.get("dr") or lst_mutable.get("dr")
             )
           elif model_call_num is not None:
-            disambig_fp = (
-                f"x-{exec_fp}"
-                if exec_fp
-                else (f"s-{fb_step_idx}" if has_fb_step_idx else fb_fp)
-            )
-            fallback_step_key = (
-                f"{inv_id}:call-{model_call_num}:{disambig_fp}"
-                if has_same_turn_other_fb
-                else f"{inv_id}:call-{model_call_num}"
-            )
-            attach_event_id = schema_mod.deterministic_event_id(
-                conversation_id,
-                hook_kw["event_type"],
-                fallback_step_key,
-                "hook_fallback",
-            )
+            attach_event_id = fallback_id()
             fb_rec = {
                 "c": model_call_num,
                 "i": inv_id,
@@ -9852,22 +9868,7 @@ def handle_hook(
             if matched_same_turn_fb is not None:
               fallback_event_id = str(matched_same_turn_fb["e"])
             else:
-              disambig_fp = (
-                  f"x-{exec_fp}"
-                  if exec_fp
-                  else (f"s-{fb_step_idx}" if has_fb_step_idx else fb_fp)
-              )
-              fallback_step_key = (
-                  f"{inv_id}:call-{model_call_num}:{disambig_fp}"
-                  if has_same_turn_other_fb
-                  else f"{inv_id}:call-{model_call_num}"
-              )
-              fallback_event_id = schema_mod.deterministic_event_id(
-                  conversation_id,
-                  hook_kw["event_type"],
-                  fallback_step_key,
-                  "hook_fallback",
-              )
+              fallback_event_id = fallback_id()
               fb_rec: dict[str, Any] = {
                   "c": model_call_num,
                   "i": inv_id,

@@ -402,7 +402,8 @@ def _import_latency_ms(step: Mapping[str, Any]) -> dict[str, int] | None:
       t0 = schema_mod.parse_iso_timestamp(start)
       t1 = schema_mod.parse_iso_timestamp(end)
       if t0 is not None and t1 is not None:
-        total = _call_ms((t1 - t0).total_seconds() * 1000.0) or None
+        ms = (t1 - t0).total_seconds() * 1000.0
+        total = _call_ms(ms) if ms >= 1.0 else None
   if total is None:
     return None
   latency = {"total_ms": total}

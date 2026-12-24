@@ -103,7 +103,10 @@ ORDER BY sum_total_tokens DESC;
 -- different models. Of the other rows, a hook row without a time is left out when
 -- exactly one transcript row of its turn can replace it and it can replace no
 -- other: the two share a valid `step_index`, or the hook row has none and they share
--- a confirmed `call_index`. Other pairs stay two rows (use
+-- a confirmed `call_index`. A transcript `LLM_RESPONSE` row never replaces a hook
+-- `LLM_ERROR` row, by name or by index, and is not counted against it: a failed
+-- attempt and the reply of its retry are two calls. A transcript `LLM_ERROR` row
+-- replaces a hook row of either type, as in the view. Other pairs stay two rows (use
 -- `v_antigravity_events_dedup` to collapse them), and nothing is left out in a
 -- session where copies of a row disagree. Only rows between @start and @end are
 -- read, so for a session that crosses either bound, the hook rows left out here can
@@ -287,7 +290,8 @@ latency_llm_deduped_cte AS (
     model_name,
     SAFE_CAST(JSON_VALUE(call_latency, '$.total_ms') AS INT64) AS elapsed_ms,
     SAFE_CAST(JSON_VALUE(call_latency, '$.time_to_first_token_ms') AS INT64) AS ttft_ms,
-    MIN(copies_agree) OVER (PARTITION BY session_id) AS session_copies_agree
+    MIN(copies_agree) OVER (PARTITION BY session_id) AS session_copies_agree,
+    IF(event_type = 'LLM_RESPONSE', 1, 0) AS is_reply
   FROM latency_llm_windows_cte
   QUALIFY NULLIF(event_id, '') IS NULL
     OR ROW_NUMBER() OVER (
@@ -320,33 +324,38 @@ latency_llm_degrees_cte AS (
     elapsed_ms,
     ttft_ms,
     session_copies_agree,
+    -- A hook row counts the step rows that it can pair with, and a step row
+    -- the hook rows. A window with ORDER BY stops at the last row of its own
+    -- type: with errors first, a hook `LLM_ERROR` row counts only
+    -- `LLM_ERROR` step rows, and with replies first, a step `LLM_RESPONSE`
+    -- row counts only `LLM_RESPONSE` hook rows.
     CASE
       WHEN is_hook_row = 0 THEN 0
       WHEN SAFE_CAST(step_ref AS INT64) >= 0
-        THEN SUM(is_step_row) OVER (PARTITION BY session_id, invocation_id, step_ref)
+        THEN SUM(is_step_row) OVER (PARTITION BY session_id, invocation_id, step_ref ORDER BY is_reply)
           + IF(
             SAFE_CAST(call_ref AS INT64) >= 0,
             SUM(IF(is_step_row = 1 AND step_ref IS NULL AND event_call_confirmed = 1, 1, 0))
-              OVER (PARTITION BY session_id, invocation_id, call_ref),
+              OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply),
             0
           )
       WHEN step_ref IS NULL AND SAFE_CAST(call_ref AS INT64) >= 0
         THEN SUM(IF(is_step_row = 1 AND event_call_confirmed = 1, 1, 0))
-          OVER (PARTITION BY session_id, invocation_id, call_ref)
+          OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply)
       ELSE 0
     END AS step_candidates,
     CASE
       WHEN is_step_row = 0 THEN 0
       WHEN SAFE_CAST(step_ref AS INT64) >= 0
-        THEN SUM(is_hook_row) OVER (PARTITION BY session_id, invocation_id, step_ref)
+        THEN SUM(is_hook_row) OVER (PARTITION BY session_id, invocation_id, step_ref ORDER BY is_reply DESC)
           + IF(
             event_call_confirmed = 1 AND SAFE_CAST(call_ref AS INT64) >= 0,
             SUM(IF(is_hook_row = 1 AND step_ref IS NULL, 1, 0))
-              OVER (PARTITION BY session_id, invocation_id, call_ref),
+              OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply DESC),
             0
           )
       WHEN step_ref IS NULL AND event_call_confirmed = 1 AND SAFE_CAST(call_ref AS INT64) >= 0
-        THEN SUM(is_hook_row) OVER (PARTITION BY session_id, invocation_id, call_ref)
+        THEN SUM(is_hook_row) OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply DESC)
       ELSE 0
     END AS hook_candidates,
     SUM(
@@ -357,7 +366,7 @@ latency_llm_degrees_cte AS (
         1,
         0
       )
-    ) OVER (PARTITION BY session_id, invocation_id, call_ref) AS hook_call_rows,
+    ) OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply DESC) AS hook_call_rows,
     SUM(
       IF(
         is_step_row = 1
@@ -367,7 +376,7 @@ latency_llm_degrees_cte AS (
         1,
         0
       )
-    ) OVER (PARTITION BY session_id, invocation_id, call_ref) AS step_call_rows
+    ) OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply) AS step_call_rows
   FROM latency_llm_deduped_cte
 ),
 latency_linked_hook_cte AS (
@@ -388,6 +397,7 @@ latency_linked_hook_cte AS (
       AND NULLIF(step_row.session_id, '') IS NOT NULL
       AND NULLIF(step_row.event_id, '') IS NOT NULL
       AND step_row.session_id = hook_row.session_id
+      AND (hook_row.event_type = 'LLM_RESPONSE' OR step_row.event_type = 'LLM_ERROR')
       AND hook_row.event_id = step_row.event_link
   ) AS latency_link_edges
   WHERE links = 1
@@ -409,6 +419,7 @@ latency_superseded_hook_cte AS (
     AND NULLIF(hook_row.invocation_id, '') IS NOT NULL
     AND hook_row.session_id = step_row.session_id
     AND hook_row.invocation_id = step_row.invocation_id
+    AND (hook_row.event_type = 'LLM_RESPONSE' OR step_row.event_type = 'LLM_ERROR')
     AND (
       hook_row.event_model IS NULL
       OR step_row.event_model IS NULL
@@ -444,8 +455,8 @@ latency_superseded_hook_cte AS (
           OR TIMESTAMP_DIFF(hook_row.timestamp, step_row.timestamp, MICROSECOND) >= 0
           OR (
             hook_row.is_pending = 1
-            AND hook_row.hook_call_rows = 1
-            AND step_row.step_call_rows = 1
+            AND step_row.hook_call_rows = 1
+            AND hook_row.step_call_rows = 1
           )
         )
       )
@@ -717,7 +728,8 @@ turn_llm_deduped_cte AS (
     event_call_confirmed,
     event_timed,
     event_link,
-    MIN(copies_agree) OVER (PARTITION BY session_id) AS session_copies_agree
+    MIN(copies_agree) OVER (PARTITION BY session_id) AS session_copies_agree,
+    IF(event_type = 'LLM_RESPONSE', 1, 0) AS is_reply
   FROM turn_llm_windows_cte
   QUALIFY NULLIF(event_id, '') IS NULL
     OR ROW_NUMBER() OVER (
@@ -746,33 +758,38 @@ turn_llm_degrees_cte AS (
     event_timed,
     event_link,
     session_copies_agree,
+    -- A hook row counts the step rows that it can pair with, and a step row
+    -- the hook rows. A window with ORDER BY stops at the last row of its own
+    -- type: with errors first, a hook `LLM_ERROR` row counts only
+    -- `LLM_ERROR` step rows, and with replies first, a step `LLM_RESPONSE`
+    -- row counts only `LLM_RESPONSE` hook rows.
     CASE
       WHEN is_hook_row = 0 THEN 0
       WHEN SAFE_CAST(step_ref AS INT64) >= 0
-        THEN SUM(is_step_row) OVER (PARTITION BY session_id, invocation_id, step_ref)
+        THEN SUM(is_step_row) OVER (PARTITION BY session_id, invocation_id, step_ref ORDER BY is_reply)
           + IF(
             SAFE_CAST(call_ref AS INT64) >= 0,
             SUM(IF(is_step_row = 1 AND step_ref IS NULL AND event_call_confirmed = 1, 1, 0))
-              OVER (PARTITION BY session_id, invocation_id, call_ref),
+              OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply),
             0
           )
       WHEN step_ref IS NULL AND SAFE_CAST(call_ref AS INT64) >= 0
         THEN SUM(IF(is_step_row = 1 AND event_call_confirmed = 1, 1, 0))
-          OVER (PARTITION BY session_id, invocation_id, call_ref)
+          OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply)
       ELSE 0
     END AS step_candidates,
     CASE
       WHEN is_step_row = 0 THEN 0
       WHEN SAFE_CAST(step_ref AS INT64) >= 0
-        THEN SUM(is_hook_row) OVER (PARTITION BY session_id, invocation_id, step_ref)
+        THEN SUM(is_hook_row) OVER (PARTITION BY session_id, invocation_id, step_ref ORDER BY is_reply DESC)
           + IF(
             event_call_confirmed = 1 AND SAFE_CAST(call_ref AS INT64) >= 0,
             SUM(IF(is_hook_row = 1 AND step_ref IS NULL, 1, 0))
-              OVER (PARTITION BY session_id, invocation_id, call_ref),
+              OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply DESC),
             0
           )
       WHEN step_ref IS NULL AND event_call_confirmed = 1 AND SAFE_CAST(call_ref AS INT64) >= 0
-        THEN SUM(is_hook_row) OVER (PARTITION BY session_id, invocation_id, call_ref)
+        THEN SUM(is_hook_row) OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply DESC)
       ELSE 0
     END AS hook_candidates,
     SUM(
@@ -783,7 +800,7 @@ turn_llm_degrees_cte AS (
         1,
         0
       )
-    ) OVER (PARTITION BY session_id, invocation_id, call_ref) AS hook_call_rows,
+    ) OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply DESC) AS hook_call_rows,
     SUM(
       IF(
         is_step_row = 1
@@ -793,7 +810,7 @@ turn_llm_degrees_cte AS (
         1,
         0
       )
-    ) OVER (PARTITION BY session_id, invocation_id, call_ref) AS step_call_rows
+    ) OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply) AS step_call_rows
   FROM turn_llm_deduped_cte
 ),
 turn_linked_hook_cte AS (
@@ -814,6 +831,7 @@ turn_linked_hook_cte AS (
       AND NULLIF(step_row.session_id, '') IS NOT NULL
       AND NULLIF(step_row.event_id, '') IS NOT NULL
       AND step_row.session_id = hook_row.session_id
+      AND (hook_row.event_type = 'LLM_RESPONSE' OR step_row.event_type = 'LLM_ERROR')
       AND hook_row.event_id = step_row.event_link
   ) AS turn_link_edges
   WHERE links = 1
@@ -835,6 +853,7 @@ turn_superseded_hook_cte AS (
     AND NULLIF(hook_row.invocation_id, '') IS NOT NULL
     AND hook_row.session_id = step_row.session_id
     AND hook_row.invocation_id = step_row.invocation_id
+    AND (hook_row.event_type = 'LLM_RESPONSE' OR step_row.event_type = 'LLM_ERROR')
     AND (
       hook_row.event_model IS NULL
       OR step_row.event_model IS NULL
@@ -870,8 +889,8 @@ turn_superseded_hook_cte AS (
           OR TIMESTAMP_DIFF(hook_row.timestamp, step_row.timestamp, MICROSECOND) >= 0
           OR (
             hook_row.is_pending = 1
-            AND hook_row.hook_call_rows = 1
-            AND step_row.step_call_rows = 1
+            AND step_row.hook_call_rows = 1
+            AND hook_row.step_call_rows = 1
           )
         )
       )
@@ -909,6 +928,7 @@ turn_error_of_cte AS (
     WHERE message_row.event_type = 'LLM_ERROR'
       AND JSON_VALUE(message_row.attributes, '$.step_type') = 'ERROR_MESSAGE'
       AND NULLIF(message_row.event_id, '') IS NOT NULL
+      AND NULLIF(message_row.session_id, '') IS NOT NULL
   ) AS turn_error_of_edges
   WHERE echo_messages = 1
 ),
@@ -1211,7 +1231,8 @@ daily_llm_deduped_cte AS (
     event_call_confirmed,
     event_timed,
     event_link,
-    MIN(copies_agree) OVER (PARTITION BY session_id) AS session_copies_agree
+    MIN(copies_agree) OVER (PARTITION BY session_id) AS session_copies_agree,
+    IF(event_type = 'LLM_RESPONSE', 1, 0) AS is_reply
   FROM daily_llm_windows_cte
   QUALIFY NULLIF(event_id, '') IS NULL
     OR ROW_NUMBER() OVER (
@@ -1240,33 +1261,38 @@ daily_llm_degrees_cte AS (
     event_timed,
     event_link,
     session_copies_agree,
+    -- A hook row counts the step rows that it can pair with, and a step row
+    -- the hook rows. A window with ORDER BY stops at the last row of its own
+    -- type: with errors first, a hook `LLM_ERROR` row counts only
+    -- `LLM_ERROR` step rows, and with replies first, a step `LLM_RESPONSE`
+    -- row counts only `LLM_RESPONSE` hook rows.
     CASE
       WHEN is_hook_row = 0 THEN 0
       WHEN SAFE_CAST(step_ref AS INT64) >= 0
-        THEN SUM(is_step_row) OVER (PARTITION BY session_id, invocation_id, step_ref)
+        THEN SUM(is_step_row) OVER (PARTITION BY session_id, invocation_id, step_ref ORDER BY is_reply)
           + IF(
             SAFE_CAST(call_ref AS INT64) >= 0,
             SUM(IF(is_step_row = 1 AND step_ref IS NULL AND event_call_confirmed = 1, 1, 0))
-              OVER (PARTITION BY session_id, invocation_id, call_ref),
+              OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply),
             0
           )
       WHEN step_ref IS NULL AND SAFE_CAST(call_ref AS INT64) >= 0
         THEN SUM(IF(is_step_row = 1 AND event_call_confirmed = 1, 1, 0))
-          OVER (PARTITION BY session_id, invocation_id, call_ref)
+          OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply)
       ELSE 0
     END AS step_candidates,
     CASE
       WHEN is_step_row = 0 THEN 0
       WHEN SAFE_CAST(step_ref AS INT64) >= 0
-        THEN SUM(is_hook_row) OVER (PARTITION BY session_id, invocation_id, step_ref)
+        THEN SUM(is_hook_row) OVER (PARTITION BY session_id, invocation_id, step_ref ORDER BY is_reply DESC)
           + IF(
             event_call_confirmed = 1 AND SAFE_CAST(call_ref AS INT64) >= 0,
             SUM(IF(is_hook_row = 1 AND step_ref IS NULL, 1, 0))
-              OVER (PARTITION BY session_id, invocation_id, call_ref),
+              OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply DESC),
             0
           )
       WHEN step_ref IS NULL AND event_call_confirmed = 1 AND SAFE_CAST(call_ref AS INT64) >= 0
-        THEN SUM(is_hook_row) OVER (PARTITION BY session_id, invocation_id, call_ref)
+        THEN SUM(is_hook_row) OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply DESC)
       ELSE 0
     END AS hook_candidates,
     SUM(
@@ -1277,7 +1303,7 @@ daily_llm_degrees_cte AS (
         1,
         0
       )
-    ) OVER (PARTITION BY session_id, invocation_id, call_ref) AS hook_call_rows,
+    ) OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply DESC) AS hook_call_rows,
     SUM(
       IF(
         is_step_row = 1
@@ -1287,7 +1313,7 @@ daily_llm_degrees_cte AS (
         1,
         0
       )
-    ) OVER (PARTITION BY session_id, invocation_id, call_ref) AS step_call_rows
+    ) OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply) AS step_call_rows
   FROM daily_llm_deduped_cte
 ),
 daily_linked_hook_cte AS (
@@ -1308,6 +1334,7 @@ daily_linked_hook_cte AS (
       AND NULLIF(step_row.session_id, '') IS NOT NULL
       AND NULLIF(step_row.event_id, '') IS NOT NULL
       AND step_row.session_id = hook_row.session_id
+      AND (hook_row.event_type = 'LLM_RESPONSE' OR step_row.event_type = 'LLM_ERROR')
       AND hook_row.event_id = step_row.event_link
   ) AS daily_link_edges
   WHERE links = 1
@@ -1329,6 +1356,7 @@ daily_superseded_hook_cte AS (
     AND NULLIF(hook_row.invocation_id, '') IS NOT NULL
     AND hook_row.session_id = step_row.session_id
     AND hook_row.invocation_id = step_row.invocation_id
+    AND (hook_row.event_type = 'LLM_RESPONSE' OR step_row.event_type = 'LLM_ERROR')
     AND (
       hook_row.event_model IS NULL
       OR step_row.event_model IS NULL
@@ -1364,8 +1392,8 @@ daily_superseded_hook_cte AS (
           OR TIMESTAMP_DIFF(hook_row.timestamp, step_row.timestamp, MICROSECOND) >= 0
           OR (
             hook_row.is_pending = 1
-            AND hook_row.hook_call_rows = 1
-            AND step_row.step_call_rows = 1
+            AND step_row.hook_call_rows = 1
+            AND hook_row.step_call_rows = 1
           )
         )
       )
@@ -1403,6 +1431,7 @@ daily_error_of_cte AS (
     WHERE message_row.event_type = 'LLM_ERROR'
       AND JSON_VALUE(message_row.attributes, '$.step_type') = 'ERROR_MESSAGE'
       AND NULLIF(message_row.event_id, '') IS NOT NULL
+      AND NULLIF(message_row.session_id, '') IS NOT NULL
   ) AS daily_error_of_edges
   WHERE echo_messages = 1
 ),

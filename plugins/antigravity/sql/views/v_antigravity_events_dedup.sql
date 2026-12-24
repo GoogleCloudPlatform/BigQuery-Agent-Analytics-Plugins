@@ -52,7 +52,12 @@
 --      transcript row names it and the two do not name different models;
 --      the transcript row takes the hook row's model. `fallback_event_id`
 --      is read from every copy of the transcript row before step 1 picks
---      one (copies that name different rows name none). Then pair the rest
+--      one (copies that name different rows name none). A hook `LLM_ERROR`
+--      row is never dropped for a transcript `LLM_RESPONSE` row, by name or
+--      by index: a failed attempt and the reply of its retry are two calls.
+--      A hook `LLM_RESPONSE` row pairs with a row of either type, as before,
+--      so a failed step stands in for the report of its call. A unique pair
+--      below is unique among the rows that can pair. Then pair the rest
 --      causally (`h.timestamp >= t.timestamp`, or
 --      regardless of flush timestamp when a unique 1-to-1 hook + transcript
 --      pair either shares a valid non-negative integer `step_index` with no
@@ -739,8 +744,13 @@ indexed_events_counts_cte AS (
     _call_index,
     _step_index,
     _call_index_confirmed,
+    -- Each LLM row of one kind counts the rows of the other kind at its
+    -- step or call that it can pair with. A window with ORDER BY stops at
+    -- the last row of its own type: with errors first, a hook `LLM_ERROR`
+    -- row counts only transcript `LLM_ERROR` rows, and with replies first, a
+    -- transcript `LLM_RESPONSE` row counts only hook `LLM_RESPONSE` rows.
     IF(
-      _is_hook_fallback
+      _is_transcript_llm
       AND NULLIF(session_id, '') IS NOT NULL
       AND NULLIF(invocation_id, '') IS NOT NULL
       AND (_call_index IS NULL OR SAFE_CAST(_call_index AS INT64) >= 0)
@@ -757,13 +767,13 @@ indexed_events_counts_cte AS (
         PARTITION BY
           session_id,
           invocation_id,
-          _is_hook_fallback,
           _step_index
+        ORDER BY IF(event_type = 'LLM_RESPONSE', 1, 0) DESC
       ),
       0
     ) AS _hook_step_count,
     IF(
-      _is_transcript_llm
+      _is_hook_fallback
       AND NULLIF(session_id, '') IS NOT NULL
       AND NULLIF(invocation_id, '') IS NOT NULL
       AND (_call_index IS NULL OR SAFE_CAST(_call_index AS INT64) >= 0)
@@ -780,13 +790,14 @@ indexed_events_counts_cte AS (
         PARTITION BY
           session_id,
           invocation_id,
-          _is_transcript_llm,
           _step_index
+        ORDER BY IF(event_type = 'LLM_RESPONSE', 1, 0)
       ),
       0
     ) AS _transcript_step_count,
     IF(
-      _is_hook_fallback
+      _is_transcript_llm
+      AND _call_index_confirmed
       AND NULLIF(session_id, '') IS NOT NULL
       AND NULLIF(invocation_id, '') IS NOT NULL
       AND SAFE_CAST(_call_index AS INT64) >= 0
@@ -803,14 +814,13 @@ indexed_events_counts_cte AS (
         PARTITION BY
           session_id,
           invocation_id,
-          _is_hook_fallback,
           _call_index
+        ORDER BY IF(event_type = 'LLM_RESPONSE', 1, 0) DESC
       ),
       0
     ) AS _hook_call_count,
     IF(
-      _is_transcript_llm
-      AND _call_index_confirmed
+      _is_hook_fallback
       AND NULLIF(session_id, '') IS NOT NULL
       AND NULLIF(invocation_id, '') IS NOT NULL
       AND SAFE_CAST(_call_index AS INT64) >= 0
@@ -828,8 +838,8 @@ indexed_events_counts_cte AS (
         PARTITION BY
           session_id,
           invocation_id,
-          _is_transcript_llm,
           _call_index
+        ORDER BY IF(event_type = 'LLM_RESPONSE', 1, 0)
       ),
       0
     ) AS _transcript_call_count
@@ -856,6 +866,7 @@ exact_links_cte AS (
       AND NULLIF(t.session_id, '') IS NOT NULL
       AND NULLIF(t.event_id, '') IS NOT NULL
       AND t.session_id = h.session_id
+      AND (h.event_type = 'LLM_RESPONSE' OR t.event_type = 'LLM_ERROR')
       AND h.event_id = t._carried_fallback_event_id
   ) AS exact_link_edges
   WHERE links = 1
@@ -891,6 +902,7 @@ hook_fallback_edges_cte AS (
     AND NULLIF(h.invocation_id, '') IS NOT NULL
     AND h.session_id = t.session_id
     AND h.invocation_id = t.invocation_id
+    AND (h.event_type = 'LLM_RESPONSE' OR t.event_type = 'LLM_ERROR')
     AND (
       h.timestamp IS NULL
       OR t.timestamp IS NULL
@@ -899,8 +911,8 @@ hook_fallback_edges_cte AS (
         h._step_index IS NOT NULL
         AND t._step_index IS NOT NULL
         AND h._step_index = t._step_index
-        AND h._hook_step_count = 1
-        AND t._transcript_step_count = 1
+        AND t._hook_step_count = 1
+        AND h._transcript_step_count = 1
       )
       OR (
         h._is_transcript_pending
@@ -909,8 +921,8 @@ hook_fallback_edges_cte AS (
         AND t._call_index IS NOT NULL
         AND t._call_index_confirmed
         AND h._call_index = t._call_index
-        AND h._hook_call_count = 1
-        AND t._transcript_call_count = 1
+        AND t._hook_call_count = 1
+        AND h._transcript_call_count = 1
       )
     )
     AND (h._model IS NULL OR t._model IS NULL OR h._model = t._model)
@@ -1163,6 +1175,7 @@ error_of_drops_cte AS (
     WHERE message_row.event_type = 'LLM_ERROR'
       AND JSON_VALUE(message_row.attributes, '$.step_type') = 'ERROR_MESSAGE'
       AND NULLIF(message_row.event_id, '') IS NOT NULL
+      AND NULLIF(message_row.session_id, '') IS NOT NULL
   ) AS error_of_edges
   WHERE echo_messages = 1
 ),

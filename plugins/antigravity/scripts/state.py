@@ -4493,9 +4493,20 @@ def _build_replay_checkpoint(
   )
   call_tracking_v2 = _has_call_tracking_schema(raw_state)
   raw_conv_id = raw_state.get("conversation_id")
+  recent_fallbacks = _sanitize_recent_fallbacks(
+      raw_state.get("recent_fallbacks")
+  )
+  completed_turn_calls = _sanitize_completed_turn_calls(
+      raw_state.get("last_turn_completed_calls")
+  )
+  if effective_privacy_mode == "metadata_only":
+    # Their digests come from the ids, so this goes before the scrub of "i".
+    _drop_reply_digests({
+        "recent_fallbacks": recent_fallbacks,
+        "last_turn_completed_calls": completed_turn_calls,
+    })
   recent_fallbacks = [
-      _scrub_inv_field_for_checkpoint(fb, key="i")
-      for fb in _sanitize_recent_fallbacks(raw_state.get("recent_fallbacks"))
+      _scrub_inv_field_for_checkpoint(fb, key="i") for fb in recent_fallbacks
   ]
   completed_exec_calls = [
       _scrub_completed_exec_entry(entry, conv_id=raw_conv_id)
@@ -4518,9 +4529,7 @@ def _build_replay_checkpoint(
   )
   completed_turn_calls = [
       _scrub_inv_field_for_checkpoint(c_item, key="i")
-      for c_item in _sanitize_completed_turn_calls(
-          raw_state.get("last_turn_completed_calls")
-      )
+      for c_item in completed_turn_calls
   ]
   stop_retry_replies = {
       _scrub_stop_retry_key(k, raw_conv_id): v
