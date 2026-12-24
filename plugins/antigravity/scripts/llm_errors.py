@@ -46,7 +46,9 @@ This module is pure and uses only the standard library. The text of an error is
 only held in memory: nothing here keeps it or logs it. `error_digest` gives the
 digest that a `full` hook may keep, and only of a text that redaction leaves
 unchanged; `reply_digest` does the same for a reply, and `says_error` compares
-the text of a step with the digest of an error.
+the text of a step with the digest of an error. `report_facts` also gives
+digests of a report's call, prompt and model, so that a later hook can tell
+when the report comes again (see `llm_links`).
 """
 
 from __future__ import annotations
@@ -133,6 +135,8 @@ def report_facts(
     inv: str,
     cut: bool = False,
     redact: Callable[[str], str] | None = None,
+    ud: str = "",
+    model: str = "",
 ) -> dict[str, Any]:
   """Returns what a hook needs of a PostInvocation report, for this hook only.
 
@@ -141,13 +145,18 @@ def report_facts(
     inv: The hook's invocation id. Only rows of this invocation are the report's.
     cut: Whether the report's reply was cut short.
     redact: The redaction of row text. Without it, no digest is made.
+    ud: The digest of the report's `lastUserInput`, or '' if it has none.
+    model: The model that the report's hook row names.
 
   Returns:
     `inv`; `err`, the error text, which is never saved; `er`, the outcome;
     `row`, the `make_row` keywords of the report's hook row; when they are
-    valid, `n` (`initialNumSteps`) and `p` (`stepIdx`); and, with `redact`,
-    when there is one, `ed`, the `error_digest` of an error alone, or `o`, the
-    `reply_digest` of any other reply that was not cut short.
+    valid, `n` (`initialNumSteps`) and `p` (`stepIdx`); when the report gives
+    any of them, `id`, a digest of its `invocationNum`, `executionNum` and
+    `executionId`; `ud`, when given; `md`, a digest of a known model; and,
+    with `redact`, when there is one, `ed`, the `error_digest` of an error
+    alone, or `o`, the `reply_digest` of any other reply that was not cut
+    short.
   """
   err = str(payload.get("error") or "")
   reply = str(payload.get("modelOutput") or "")
@@ -156,6 +165,18 @@ def report_facts(
   for key, field in (("n", "initialNumSteps"), ("p", "stepIdx")):
     if _index(payload.get(field)) is not None:
       facts[key] = payload[field]
+  call = (
+      _index(payload.get("invocationNum")),
+      _index(payload.get("executionNum")),
+      str(payload.get("executionId") or ""),
+  )
+  if call != (None, None, ""):
+    # The two numbers never hold a newline, so the joined text tells all three.
+    facts["id"] = _digest("\n".join(map(str, call)))
+  if ud:
+    facts["ud"] = ud
+  if model and model != "(unknown)":
+    facts["md"] = _digest(model)
   if redact is not None:
     if er == ERROR_ALONE:
       key, digest = "ed", error_digest(err, redact)

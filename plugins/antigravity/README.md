@@ -211,7 +211,7 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   A step that the hook times is never an echo.
 - **Steps name the hook rows of their calls**: for each `PostInvocation`
   report, the state keeps the `event_id` of the hook row that it wrote, a
-  digest of that row's model, and where its call starts in the transcript:
+  digest of the report's model, and where its call starts in the transcript:
   its `stepIdx`, or else the first step at its `initialNumSteps`. The hook
   that later writes the row of that step, in any turn, gives it
   `attributes.fallback_event_id`, the hook row's `event_id`, so
@@ -236,6 +236,23 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   the same text: one of an earlier call written after the report, or one of
   a later call whose `PreInvocation` hook came after the report or never
   came.
+- **Reports that come again**: a `PostInvocation` report that comes again in
+  a later turn writes no second hook row, so its call counts once. For this,
+  the state also keeps digests of each report's `invocationNum`,
+  `executionNum` and `executionId` together and of its `lastUserInput`, and,
+  under `full` only, of its reply or its error alone. A report comes again
+  when one of an earlier turn in the same transcript has the same ids, model
+  and outcome, and either the same `initialNumSteps`, from before the start
+  of this turn's latest call, with the same `lastUserInput` when both give
+  one and, under `full`, the same reply or error alone; or, under `full` only
+  and without `initialNumSteps`, the same `lastUserInput` and reply, while a
+  turn with another known prompt runs. Limits: under `metadata_only`, another
+  attempt of the same call at the same start that is only reported in a later
+  turn writes no row either, as under `full` when redaction changes the
+  replies of both; a report without `initialNumSteps` comes again only under
+  `full`, and not after a `Stop` or when the turn's prompt is unknown; and
+  after a replaced or renumbered transcript, a report with `initialNumSteps`
+  writes its row as before.
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication

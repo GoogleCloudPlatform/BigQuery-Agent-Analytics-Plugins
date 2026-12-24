@@ -760,13 +760,14 @@ def _sanitize_llm_reports(
 
   Each has `t`, `tx` and `er`: digests of its turn and transcript, and its
   outcome; and, if known, `n` and `p`, where its call starts, `e`, the event
-  id of its hook row, `md`, a digest of that row's model, `k`, whether a step
-  took it, and `nc`, whether another call of its turn started after it. Only
-  `full` keeps `o` and `ed`, digests of its reply or error.
+  id of its hook row, `id`, `ud` and `md`, digests of its call, prompt and
+  model, `k`, whether a step took it, and `nc`, whether another call of its
+  turn started after it. Only `full` keeps `o` and `ed`, digests of its reply
+  or error.
   """
   if not isinstance(raw, list):
     return []
-  digests = ("e", "md")
+  digests = ("e", "md", "id", "ud")
   if privacy_mode != "metadata_only":
     digests += ("o", "ed")
   out: list[dict[str, Any]] = []

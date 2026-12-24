@@ -6177,6 +6177,7 @@ def handle_hook(
           lambda: _row_mod("llm_errors").report_facts(
               payload, inv=inv_id, cut=model_output_truncated,
               redact=state_mod.sanitize_mod.redact_text,
+              ud=raw_post_user_hash, model=model_name,
           )
       )
       report_er = hook_report["er"] if hook_report else None
@@ -6189,6 +6190,11 @@ def handle_hook(
 
       def same_er(entry: Any) -> bool:
         return not hook_report or _row_mod("llm_errors").same_outcome(report_er, entry)
+
+      # A report that comes again from an earlier turn writes no row (llm_links).
+      def redelivered() -> bool:
+        return bool(_guarded(lambda: _row_mod("llm_links").is_redelivery(
+            st, hook_report, privacy_mode=cfg.privacy_mode), False))
 
       matched_same_turn_fb: dict[str, Any] | None = None
       matched_prior_turn_fb: dict[str, Any] | None = None
@@ -8782,7 +8788,7 @@ def handle_hook(
           st.pop("_active_cursor_reset", None)
 
       if is_delayed_prior_retry:
-        if not (bool(matched_prior_turn_fb.get("dr")) and not cfg.dry_run):
+        if not (bool(matched_prior_turn_fb.get("dr")) and not cfg.dry_run) and not redelivered():
           content_obj = {
               "content": model_output,
               "content_bytes": len(model_output.encode("utf-8", errors="replace")),
@@ -8824,6 +8830,7 @@ def handle_hook(
             and eff_call_idx not in emitted_planner_call_indices
             and (model_output or model_thinking)
             and not (bool(matched_same_turn_fb.get("dr")) and not cfg.dry_run)
+            and not redelivered()
         ):
           content_obj = {
               "content": model_output,
@@ -8863,7 +8870,7 @@ def handle_hook(
         inv_id = str(last_stopped["i"])
         trace_id = str(last_stopped["t"])
         inv_span = str(last_stopped["s"])
-        if model_output or model_thinking:
+        if (model_output or model_thinking) and not redelivered():
           content_obj = {
               "content": model_output,
               "content_bytes": len(model_output.encode("utf-8", errors="replace")),
@@ -9807,6 +9814,7 @@ def handle_hook(
             _record_llm_call_bound(
                 llm_call_bounds, eff_call_idx, text_fallback=True
             )
+        if not saw_planner and (model_output or model_thinking) and not redelivered():
           content_obj = {
               "content": model_output,
               "content_bytes": len(model_output.encode("utf-8", errors="replace")),

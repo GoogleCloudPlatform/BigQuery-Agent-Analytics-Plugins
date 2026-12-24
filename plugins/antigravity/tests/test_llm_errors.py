@@ -44,6 +44,7 @@ _REPLY_ROW = {"event_type": "LLM_RESPONSE", "status": "OK"}
 _ECHO = "API Error: boom"
 _TX = "a" * 16
 _DENIED = transcript._is_denied_tool_error
+_MODES = ("full", "metadata_only")
 
 
 def _user(i: int) -> dict[str, Any]:
@@ -248,6 +249,27 @@ class TestReportFacts(unittest.TestCase):
         self.assertEqual({k: v for k, v in facts.items() if k in ("o", "ed")}, want)
         without = llm_errors.report_facts(payload, inv="i", cut=cut)
         self.assertEqual({k: v for k, v in facts.items() if k not in ("o", "ed")}, without)
+
+  def test_digests_of_the_call_the_prompt_and_the_model(self) -> None:
+    """They tell a report that comes again in a later turn (see `llm_links`)."""
+    for payload, want in (
+        ({}, None),
+        ({"invocationNum": -1, "executionNum": True, "executionId": ""}, None),
+        ({"invocationNum": "0", "executionNum": 2.0, "executionId": None}, None),
+        ({"invocationNum": 0}, _sha("0\nNone\n")),
+        ({"executionNum": 0}, _sha("None\n0\n")),
+        ({"executionId": "e1"}, _sha("None\nNone\ne1")),
+        ({"invocationNum": 1, "executionNum": 2, "executionId": "e\n1"}, _sha("1\n2\ne\n1")),
+    ):
+      with self.subTest(payload=payload):
+        self.assertEqual(llm_errors.report_facts({"modelOutput": "Hi", **payload}, inv="i").get("id"), want)
+    calls = ({"invocationNum": 1}, {"executionNum": 1}, {"executionId": "1"}, {"invocationNum": 1, "executionNum": 1})
+    self.assertEqual(len({llm_errors.report_facts(call, inv="i")["id"] for call in calls}), len(calls))
+    facts = llm_errors.report_facts({}, inv="i", ud="f" * 24, model="pro")
+    self.assertEqual((facts["ud"], facts["md"]), ("f" * 24, _sha("pro")))
+    for model in ("", "(unknown)"):
+      with self.subTest(model=model):
+        self.assertFalse({"id", "ud", "md"} & set(llm_errors.report_facts({}, inv="i", model=model)))
 
   def test_facts_of_a_stop(self) -> None:
     """A Stop that fails only by its reason has no error text, so it makes no step an error."""
@@ -935,8 +957,8 @@ class TestRememberReport(unittest.TestCase):
     return st.get("llm_reports")
 
   def test_entry_of_a_report(self) -> None:
-    done = llm_errors.report_facts({"modelOutput": "Done.", "initialNumSteps": 1, "stepIdx": 2}, inv="inv-1", redact=_redact)
-    failed = llm_errors.report_facts({"error": "boom"}, inv="inv-1", redact=_redact)
+    done = llm_errors.report_facts({"modelOutput": "Done.", "initialNumSteps": 1, "stepIdx": 2}, inv="inv-1", redact=_redact, model="pro")
+    failed = llm_errors.report_facts({"error": "boom"}, inv="inv-1", redact=_redact, model="pro")
     error_row = self._hook_row(event_type="LLM_ERROR")
     for privacy_mode, kept in (("full", {"o", "ed"}), ("metadata_only", set())):
       with self.subTest(privacy_mode=privacy_mode):
@@ -946,13 +968,14 @@ class TestRememberReport(unittest.TestCase):
         self.assertEqual(self._remember(failed, [error_row], privacy_mode=privacy_mode), [{k: v for k, v in want.items() if k in kept or k not in ("o", "ed")}])
 
   def test_hook_row_is_kept_only_when_the_report_wrote_one(self) -> None:
+    """The model is the report's: the row's is not kept."""
     report = llm_errors.report_facts({"modelOutput": "Done."}, inv="inv-1")
     step_row = {"event_type": "LLM_RESPONSE", "event_id": "f" * 32, "attributes": json.dumps({"source": "hook", "step_type": "PLANNER_RESPONSE"})}
     for name, rows, want in (
-        ("one", [self._hook_row()], {"e": _HOOK_ROW, "md": _sha("pro")}),
-        ("one, with its attributes as a dict", [{**self._hook_row(), "attributes": {"source": "hook", "model": "pro"}}], {"e": _HOOK_ROW, "md": _sha("pro")}),
-        ("one and a step's", [step_row, self._hook_row()], {"e": _HOOK_ROW, "md": _sha("pro")}),
-        ("one and a row of another source", [{**step_row, "attributes": json.dumps({"source": "MODEL"})}, self._hook_row()], {"e": _HOOK_ROW, "md": _sha("pro")}),
+        ("one", [self._hook_row()], {"e": _HOOK_ROW}),
+        ("one, with its attributes as a dict", [{**self._hook_row(), "attributes": {"source": "hook", "model": "pro"}}], {"e": _HOOK_ROW}),
+        ("one and a step's", [step_row, self._hook_row()], {"e": _HOOK_ROW}),
+        ("one and a row of another source", [{**step_row, "attributes": json.dumps({"source": "MODEL"})}, self._hook_row()], {"e": _HOOK_ROW}),
         ("one without a model", [self._hook_row(model=None)], {"e": _HOOK_ROW}),
         ("one of an unknown model", [self._hook_row(model="(unknown)")], {"e": _HOOK_ROW}),
         ("none", [], {}),
@@ -963,6 +986,38 @@ class TestRememberReport(unittest.TestCase):
       with self.subTest(name):
         entry = self._remember(report, rows)[0]
         self.assertEqual({k: v for k, v in entry.items() if k in ("e", "md")}, want)
+
+  def test_entry_keeps_the_digests_of_the_call_the_prompt_and_the_model(self) -> None:
+    """In both modes, and also without a hook row; a value that is no digest is not kept."""
+    report = llm_errors.report_facts({"modelOutput": "Done.", "invocationNum": 0, "executionId": "e1"}, inv="inv-1", redact=_redact, ud="f" * 24, model="flash")
+    digests = {"id": _sha("0\nNone\ne1"), "ud": "f" * 24, "md": _sha("flash")}
+    for privacy_mode in _MODES:
+      for rows in ([self._hook_row()], []):
+        with self.subTest(privacy_mode=privacy_mode, rows=len(rows)):
+          entry = self._remember(report, rows, privacy_mode=privacy_mode)[0]
+          self.assertEqual({k: entry.get(k) for k in digests}, digests)
+          self.assertEqual("o" in entry, privacy_mode == "full")
+    entry = self._remember({**report, "id": 5, "ud": "", "md": None}, [self._hook_row()])[0]
+    self.assertFalse({"id", "ud", "md"} & set(entry))
+
+  def test_report_that_comes_again_is_kept_only_with_a_hook_row(self) -> None:
+    """Without one, its entry would claim the step of its call against the first one's."""
+
+    def facts(inv: str, **payload: Any) -> dict[str, Any]:
+      return llm_errors.report_facts({"modelOutput": "Done.", "initialNumSteps": 1, "invocationNum": 0, **payload}, inv=inv, redact=_redact, model="pro")
+
+    for privacy_mode in _MODES:
+      for name, again, rows, kept in (
+          ("again, without a row", facts("inv-2"), [], False),
+          ("again, with a row", facts("inv-2"), [self._hook_row(_OTHER_HOOK_ROW)], True),
+          ("another call, without a row", facts("inv-2", invocationNum=1), [], True),
+      ):
+        with self.subTest(name, privacy_mode=privacy_mode):
+          st = {"transcript_path_hash": "a" * 64, "pre_inv_step_baseline": 3}
+          first = [dict(e) for e in self._remember(facts("inv-1"), [self._hook_row()], st, privacy_mode=privacy_mode)]
+          after = self._remember(again, rows, st, privacy_mode=privacy_mode)
+          self.assertEqual(after[:1], first)
+          self.assertEqual(len(after), 2 if kept else 1)
 
   def test_reports_that_are_not_kept(self) -> None:
     good = llm_errors.report_facts({"modelOutput": "Done."}, inv="inv-1")
@@ -979,14 +1034,14 @@ class TestRememberReport(unittest.TestCase):
         self.assertIsNone(self._remember(report, [self._hook_row()], st))
 
   def test_report_of_the_same_hook_row_replaces_its_entry_and_stays_taken(self) -> None:
-    report = llm_errors.report_facts({"modelOutput": "Done.", "initialNumSteps": 3}, inv="inv-1")
+    report = llm_errors.report_facts({"modelOutput": "Done.", "initialNumSteps": 3}, inv="inv-1", model="pro")
     st = {"transcript_path_hash": "a" * 64, "llm_reports": [_saved(n=1, k=True), _saved(n=2, e=_OTHER_HOOK_ROW), "junk"]}
     self.assertEqual(self._remember(report, [self._hook_row()], st), [_saved(n=2, e=_OTHER_HOOK_ROW), _saved(n=3, md=_sha("pro"), k=True)])
-    report = llm_errors.report_facts({"modelOutput": "Done.", "initialNumSteps": 4}, inv="inv-1")
+    report = llm_errors.report_facts({"modelOutput": "Done.", "initialNumSteps": 4}, inv="inv-1", model="pro")
     self.assertEqual(self._remember(report, [self._hook_row(_OTHER_HOOK_ROW)], st)[-1], _saved(n=4, e=_OTHER_HOOK_ROW, md=_sha("pro")))
 
   def test_report_of_the_same_hook_row_stays_marked(self) -> None:
-    report = llm_errors.report_facts({"modelOutput": "Done."}, inv="inv-1")
+    report = llm_errors.report_facts({"modelOutput": "Done."}, inv="inv-1", model="pro")
     st = {"transcript_path_hash": "a" * 64, "llm_reports": [_saved(nc=True), _saved(e=_OTHER_HOOK_ROW)]}
     self.assertEqual(self._remember(report, [self._hook_row()], st), [_saved(e=_OTHER_HOOK_ROW), _saved(md=_sha("pro"), nc=True)])
     self.assertEqual(self._remember(report, [self._hook_row(_OTHER_HOOK_ROW)], st)[-1], _saved(e=_OTHER_HOOK_ROW, md=_sha("pro")))
@@ -1009,11 +1064,126 @@ class TestRememberReport(unittest.TestCase):
     self.assertEqual(kept, [*old[-(llm_links.MAX_REPORTS - 1):], _saved(e=None)])
 
   def test_renumbered_transcript_keeps_no_step_positions(self) -> None:
-    report = llm_errors.report_facts({"modelOutput": "Done.", "initialNumSteps": 3, "stepIdx": 4}, inv="inv-1")
+    report = llm_errors.report_facts({"modelOutput": "Done.", "initialNumSteps": 3, "stepIdx": 4}, inv="inv-1", model="pro")
     for flag in ("turn_transcript_rotated", "_active_cursor_reset"):
       with self.subTest(flag=flag):
         st = {"transcript_path_hash": "a" * 64, flag: True, "llm_reports": [_saved(n=1, p=2, e=_OTHER_HOOK_ROW)]}
         self.assertEqual(self._remember(report, [self._hook_row()], st), [_saved(e=_OTHER_HOOK_ROW), _saved(md=_sha("pro"))])
+
+
+class TestRedelivery(unittest.TestCase):
+  """A report that comes again in a later turn, whose hook then writes no row."""
+
+  _U1, _U2 = "1" * 24, "2" * 24
+  _ALONE = {"modelOutput": None, "error": "boom"}
+
+  @staticmethod
+  def _facts(inv: str = "inv-2", *, n: int | None = 1, ud: str = "", model: str = "pro", **payload: Any) -> dict[str, Any]:
+    fields = {"modelOutput": "Done.", "invocationNum": 0, "executionId": "e1", "initialNumSteps": n, **payload}
+    return llm_errors.report_facts({k: v for k, v in fields.items() if v is not None}, inv=inv, redact=_redact, ud=ud, model=model)
+
+  def _state(self, first: Any = None, *, privacy_mode: str = "full", **st: Any) -> dict[str, Any]:
+    """Returns the state once the hook of turn 1 kept `first` with its hook row, while turn 2 runs."""
+    state: dict[str, Any] = {"transcript_path_hash": "a" * 64}
+    first = self._facts("inv-1") if first is None else first
+    llm_links.remember_report(state, first, [TestRememberReport._hook_row()], privacy_mode=privacy_mode)
+    return {**state, "pre_inv_step_baseline": 3, **st}
+
+  def _again(self, again: Any = None, first: Any = None, *, privacy_mode: str = "full", **st: Any) -> bool:
+    state = self._state(first, privacy_mode=privacy_mode, **st)
+    return llm_links.is_redelivery(state, self._facts() if again is None else again, privacy_mode=privacy_mode)
+
+  def test_same_call_at_the_same_start_from_before_this_turn(self) -> None:
+    """Fields that neither has are the same, and a prompt that only one has does not count.
+
+    Replies that redaction changes have no digest, so two different ones are the same too.
+    """
+    u1 = self._U1
+    for name, again, first in (
+        ("the same report", None, None),
+        ("no ids", self._facts(invocationNum=None, executionId=None), self._facts("inv-1", invocationNum=None, executionId=None)),
+        ("no model", self._facts(model=""), self._facts("inv-1", model="")),
+        ("the same prompt", self._facts(ud=u1), self._facts("inv-1", ud=u1)),
+        ("a prompt only again", self._facts(ud=u1), None),
+        ("a prompt only in the first", None, self._facts("inv-1", ud=u1)),
+        ("the same error alone", self._facts(**self._ALONE), self._facts("inv-1", **self._ALONE)),
+        ("replies with a secret", self._facts(modelOutput="the key is hunter2"), self._facts("inv-1", modelOutput="the key is hunter2")),
+        ("two replies with secrets", self._facts(modelOutput="hunter2 is the key"), self._facts("inv-1", modelOutput="the key is hunter2")),
+    ):
+      for privacy_mode in _MODES:
+        with self.subTest(name, privacy_mode=privacy_mode):
+          self.assertTrue(self._again(again, first, privacy_mode=privacy_mode))
+    state = self._state()
+    state["llm_reports"] = ["junk", None, 3, *state["llm_reports"]]
+    self.assertTrue(llm_links.is_redelivery(state, self._facts(), privacy_mode="full"))
+
+  def test_another_call_model_outcome_start_or_prompt_is_none(self) -> None:
+    for name, again, first, st in (
+        ("another invocation", self._facts(invocationNum=1), None, {}),
+        ("another execution", self._facts(executionId="e2"), None, {}),
+        ("ids only in the first", self._facts(invocationNum=None, executionId=None), None, {}),
+        ("ids only again", None, self._facts("inv-1", invocationNum=None, executionId=None), {}),
+        ("another model", self._facts(model="flash"), None, {}),
+        ("a model only in the first", self._facts(model=""), None, {}),
+        ("a model only again", None, self._facts("inv-1", model=""), {}),
+        ("another outcome", self._facts(error="boom"), None, {}),
+        ("another start", self._facts(n=2), None, {}),
+        ("a first without a start", None, self._facts("inv-1", n=None), {}),
+        ("another prompt", self._facts(ud=self._U2), self._facts("inv-1", ud=self._U1), {}),
+        ("the same turn", self._facts("inv-1"), None, {}),
+        ("a start of this turn", None, None, {"pre_inv_step_baseline": 1}),
+        ("no start of this turn", None, None, {"pre_inv_step_baseline": None}),
+        ("a start of this turn that is no index", None, None, {"pre_inv_step_baseline": "3"}),
+        ("a replaced transcript", None, None, {"turn_transcript_rotated": True}),
+        ("a reset cursor", None, None, {"_active_cursor_reset": True}),
+        ("another transcript", None, None, {"transcript_path_hash": "b" * 64}),
+        ("no transcript", None, None, {"transcript_path_hash": ""}),
+        ("no reports", None, None, {"llm_reports": "junk"}),
+        ("no reports at all", None, None, {"llm_reports": None}),
+    ):
+      for privacy_mode in _MODES:
+        with self.subTest(name, privacy_mode=privacy_mode):
+          self.assertFalse(self._again(again, first, privacy_mode=privacy_mode, **st))
+    for report in (None, "junk", _stop()):
+      with self.subTest(report=report):
+        self.assertFalse(llm_links.is_redelivery(self._state(), report, privacy_mode="full"))
+
+  def test_under_full_the_reply_or_the_error_alone_must_be_the_same(self) -> None:
+    """Under `metadata_only` no digest of either is kept, so two attempts of a call look the same."""
+    alone = self._ALONE
+    for name, again, first in (
+        ("another reply", self._facts(modelOutput="Done!"), None),
+        ("a reply with a secret", self._facts(modelOutput="the key is hunter2"), None),
+        ("a first reply with a secret", None, self._facts("inv-1", modelOutput="the key is hunter2")),
+        ("another error alone", self._facts(**{**alone, "error": "bang"}), self._facts("inv-1", **alone)),
+        ("an error alone with a secret", self._facts(**{**alone, "error": "hunter2 failed"}), self._facts("inv-1", **alone)),
+    ):
+      for privacy_mode in _MODES:
+        with self.subTest(name, privacy_mode=privacy_mode):
+          self.assertEqual(self._again(again, first, privacy_mode=privacy_mode), privacy_mode == "metadata_only")
+
+  def test_report_without_a_start_only_under_full_by_its_prompt_and_reply(self) -> None:
+    """The prompt must be known and not this turn's, and the reply must have a digest."""
+    u1, u2 = self._U1, self._U2
+    for name, again, first, st, want in (
+        ("its prompt and reply", self._facts(n=None, ud=u1), self._facts("inv-1", n=None, ud=u1), {}, True),
+        ("a first with a start", self._facts(n=None, ud=u1), self._facts("inv-1", ud=u1), {}, True),
+        ("this turn's prompt", self._facts(n=None, ud=u2), self._facts("inv-1", n=None, ud=u2), {}, False),
+        ("no prompt of this turn", self._facts(n=None, ud=u1), self._facts("inv-1", n=None, ud=u1), {"turn_user_hash": ""}, False),
+        ("no prompt", self._facts(n=None), self._facts("inv-1", n=None), {}, False),
+        ("another prompt", self._facts(n=None, ud=u1), self._facts("inv-1", n=None, ud="3" * 24), {}, False),
+        ("a first without a prompt", self._facts(n=None, ud=u1), self._facts("inv-1", n=None), {}, False),
+        ("another reply", self._facts(n=None, ud=u1, modelOutput="Done!"), self._facts("inv-1", n=None, ud=u1), {}, False),
+        ("replies with a secret", self._facts(n=None, ud=u1, modelOutput="the key is hunter2"), self._facts("inv-1", n=None, ud=u1, modelOutput="the key is hunter2"), {}, False),
+        ("an error alone", self._facts(n=None, ud=u1, **self._ALONE), self._facts("inv-1", n=None, ud=u1, **self._ALONE), {}, False),
+        ("another model", self._facts(n=None, ud=u1, model="flash"), self._facts("inv-1", n=None, ud=u1), {}, False),
+        ("the same turn", self._facts("inv-1", n=None, ud=u1), self._facts("inv-1", n=None, ud=u1), {}, False),
+        ("a start of this turn", self._facts(ud=u1), self._facts("inv-1", ud=u1), {"pre_inv_step_baseline": 1}, False),
+    ):
+      for privacy_mode in _MODES:
+        with self.subTest(name, privacy_mode=privacy_mode):
+          got = self._again(again, first, privacy_mode=privacy_mode, **{"turn_user_hash": u2, **st})
+          self.assertEqual(got, want and privacy_mode == "full")
 
 
 class TestModuleImports(unittest.TestCase):

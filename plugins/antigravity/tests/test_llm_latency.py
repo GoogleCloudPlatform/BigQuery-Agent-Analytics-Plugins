@@ -450,7 +450,10 @@ class TestLatencyOfRetriedAndRepeatedCalls(_LatencyTestCase):
         self.assertEqual(c.llm(), [("RESPONSE", "hook", "Run tests", None), ("RESPONSE", "hook", "Tests passed", None)])
 
   def test_report_that_comes_again_takes_no_other_calls_latency(self) -> None:
-    """Nor does the call keep its own, which the other report interrupts."""
+    """Nor does the call keep its own, which the other report interrupts.
+
+    With the step count of its first turn, the report writes no row at all.
+    """
     for call in (0, None):
       for model in (PRO, FLASH):
         for turns_later in (1, 2):
@@ -478,7 +481,8 @@ class TestLatencyOfRetriedAndRepeatedCalls(_LatencyTestCase):
               c.reply(n, "Here it is.")
               c.post(2_550, call, "Here it is.", model=model, n=n)
               c.stop(2_600, 3)
-              want += [("RESPONSE", "hook", "Done.", None), ("RESPONSE", "step", "Here it is.", None)]
+              hook = [("RESPONSE", "hook", "Done.", None)] if again is None else []
+              want += [*hook, ("RESPONSE", "step", "Here it is.", None)]
               self.assertEqual(c.llm(), want)
 
           with self.subTest(call=call, model=model, turns_later=turns_later, steps=False):
@@ -1994,7 +1998,10 @@ class TestLatencyNeedsAProvenOwner(_LatencyTestCase):
           self._check(c, [(2, None), (4, want)], [None, want])
 
   def test_report_that_comes_again_without_its_first_step_index_takes_no_start(self) -> None:
-    """The state is all there. The report is the first turn's and names no index, while the second turn's call runs."""
+    """The state is all there. The report is the first turn's and names no index, while the second turn's call runs.
+
+    With the index of its first turn, the report writes no row at all.
+    """
     for privacy in ("full", "metadata_only"):
       for again in (None, 1):
         with self.subTest(privacy=privacy, again=again):
@@ -2012,7 +2019,8 @@ class TestLatencyNeedsAProvenOwner(_LatencyTestCase):
           c.reply(3, "Fresh")
           c.post(2_500, 0, "Fresh", n=3)
           c.stop(2_600, 2)
-          self._check(c, [(1, 300), ("hook", None), (3, None)], [300, None])
+          hook = [("hook", None)] if again is None else []
+          self._check(c, [(1, 300), *hook, (3, None)], [300, None])
 
   def test_tool_that_only_the_transcript_shows_takes_the_time_of_its_call_and_the_next_one(self) -> None:
     for privacy in ("full", "metadata_only"):

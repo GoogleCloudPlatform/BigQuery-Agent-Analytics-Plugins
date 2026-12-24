@@ -38,6 +38,14 @@ report's kind (an error for an error alone, else a reply), and the two must
 not name different models. Under `full`, the step at which the call of an
 error alone starts also becomes an error when it says that error.
 
+`is_redelivery` tells when a report comes again in a later turn, so that the
+hook writes no second row for it: an entry of an earlier turn in the same
+transcript has the same call, model and outcome, and either the same start,
+from before the start of this turn's latest call, or, under `full` only, the
+same prompt and reply, where the prompt is not this turn's. Under
+`metadata_only` no reply is kept, so a second attempt of the same call at the
+same start that is only reported in a later turn also counts as one.
+
 This module is pure and uses only the standard library. It never imports
 `llm_errors`, which the hook passes in, so a broken module only costs the plan.
 """
@@ -341,6 +349,56 @@ def call_started(st: MutableMapping[str, Any], inv: str | None) -> None:
       entry["nc"] = True
 
 
+def is_redelivery(
+    st: Mapping[str, Any], report: Any, *, privacy_mode: str
+) -> bool:
+  """Returns whether a PostInvocation report comes again from an earlier turn.
+
+  It does when an entry of an earlier turn in the same transcript has the
+  same `id`, `md` and `er` as the report (a field that only one of them has
+  counts as different), and either:
+    - the same `n`, which is below the start of this turn's latest call, in
+      step indexes that still hold; the same `ud` when both have one; and,
+      under `full`, the same `o` and `ed`; or
+    - under `full` only, for a report without `n`: the same `ud` and `o`,
+      which the report has, when this turn's prompt is known and another.
+  """
+  if not isinstance(report, Mapping) or report.get("stop"):
+    return False
+  tx = str(st.get("transcript_path_hash") or "")[:16]
+  saved = st.get("llm_reports")
+  if not tx or not isinstance(saved, list):
+    return False
+  full = privacy_mode == "full"
+  turn = _digest(str(report.get("inv") or ""))
+  n, start = _index(report.get("n")), _index(st.get("pre_inv_step_baseline"))
+  ud, ours = report.get("ud"), str(st.get("turn_user_hash") or "")
+  # A start from before this turn's latest call, in indexes that still hold.
+  earlier = n is not None and start is not None and n < start
+  earlier = earlier and not _renumbered(st)
+
+  def same(e: Mapping[str, Any], *keys: str) -> bool:
+    return all(e.get(k) == report.get(k) for k in keys)
+
+  for e in saved:
+    if not isinstance(e, Mapping) or e.get("tx") != tx or e.get("t") == turn:
+      continue
+    if not same(e, "id", "md", "er"):
+      continue
+    if n is not None:
+      if (
+          earlier
+          and _index(e.get("n")) == n
+          and not (ud and e.get("ud") and e.get("ud") != ud)
+          and (not full or same(e, "o", "ed"))
+      ):
+        return True
+    elif full and ud and ours and ud != ours and same(e, "ud"):
+      if report.get("o") and same(e, "o"):
+        return True
+  return False
+
+
 def remember_report(
     st: MutableMapping[str, Any],
     report: Mapping[str, Any] | None,
@@ -352,11 +410,14 @@ def remember_report(
 
   Its entry in `llm_reports` has digests of its turn (`t`) and transcript
   (`tx`), its outcome (`er`), and, while the transcript's step indexes hold,
-  where its call starts (`n`, `p`). When the hook wrote one hook row, it has
-  that row's event id (`e`) and a digest of its model (`md`). Only `full`
-  keeps the digest of its reply (`o`) or of its error alone (`ed`). The entry
-  of a report that wrote the same hook row is replaced, and this one is taken
-  (`k`) or marked (`nc`) if that one was. At most `MAX_REPORTS` are kept.
+  where its call starts (`n`, `p`). From the report, it has the digests of its
+  call (`id`), prompt (`ud`) and model (`md`), and only `full` keeps that of
+  its reply (`o`) or of its error alone (`ed`). When the hook wrote one hook
+  row, it has that row's event id (`e`). The entry of a report that wrote the
+  same hook row is replaced, and this one is taken (`k`) or marked (`nc`) if
+  that one was. A report that comes again and wrote no row is not kept: its
+  entry would claim the step of its call against the first one's. At most
+  `MAX_REPORTS` are kept.
   """
   if not isinstance(report, Mapping) or report.get("stop"):
     return
@@ -381,14 +442,14 @@ def remember_report(
       and _attrs(r).get("source") == "hook"
       and "step_type" not in _attrs(r)
   ]
-  if len(hooks) == 1 and hooks[0].get("event_id"):
-    entry["e"] = str(hooks[0]["event_id"])
-    named = _model(_attrs(hooks[0]).get("model"))
-    if named:
-      entry["md"] = _digest(named)
-  for key in ("o", "ed") if privacy_mode == "full" else ():
+  texts = ("o", "ed") if privacy_mode == "full" else ()
+  for key in ("id", "ud", "md", *texts):
     if isinstance(report.get(key), str) and report[key]:
       entry[key] = report[key]
+  if len(hooks) == 1 and hooks[0].get("event_id"):
+    entry["e"] = str(hooks[0]["event_id"])
+  elif is_redelivery(st, report, privacy_mode=privacy_mode):
+    return
   saved = st.get("llm_reports")
   kept = [
       dict(x)

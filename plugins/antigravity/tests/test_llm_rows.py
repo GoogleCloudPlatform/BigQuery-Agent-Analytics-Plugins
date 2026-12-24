@@ -384,14 +384,15 @@ class TestAttemptOutcomes(latency_tests._LatencyTestCase):
 
     Those matches also say which turn a report is of, so without them the report
     would start a turn of its own. A report of turn 1 that comes in turn 2 is
-    dropped, as when its reply differs.
+    dropped, as when its reply differs. With the same outcome and its step
+    count, it comes again (see TestRedeliveredReports) and writes no row at all.
     """
     again = {m: ("1", "1hA 1hA", "1hA") for m in _MODES}
     nxt = {m: ("2", "1hA 1hA 2hB", "1hA 2hB") for m in _MODES}
     self._check({
         "after Stop": (_report_again_after_stop, again),
         "after the next prompt": (lambda c, f, a: _report_again_after_stop(c, f, a, next_prompt=True), {"full": ("1", "1hA", "1hA")}),
-        "in the next turn": (_delayed_report_in_next_turn, nxt),
+        "in the next turn": (_delayed_report_in_next_turn, {m: ("2", "1hA 2hB", "1hA 2hB") for m in _MODES}),
         "in the next turn, no step count": (lambda c, f, a: _delayed_report_in_next_turn(c, f, a, n=None), nxt),
     })
 
@@ -991,10 +992,155 @@ class TestStepsNameTheHookRowsOfTheirCalls(latency_tests._LatencyTestCase):
         self.assertIsNone(_attrs(_step_rows(c.rows)[3]).get("fallback_event_id"))
 
 
+_Q1 = {"lastUserInput": "Q1"}
+
+
+def _again_in_next_turn(c, *, call=0, n=1, text="Done.", model=PRO, first=None, again=None, prompt="Q2", late=False):
+  """A report of turn 1 that comes again while turn 2 runs, before turn 2's own.
+
+  With `late`, the steps of turn 1 are only written once it came again. Returns
+  the rows that the hook of the report that came again wrote.
+  """
+  c.user(0, "Q1")
+  c.pre(1_000, call, n=1)
+  if not late:
+    c.reply(1, "Done.")
+  c.post(1_300, call, "Done.", n=1, **(first or {}))
+  c.stop(1_400)
+  if not late:
+    c.user(2, prompt)
+  c.pre(2_000, call, n=3, user=prompt)
+  rows = c.post(2_200, call, text, n=n, model=model, **(again or {}))
+  if late:
+    c.reply(1, "Done.")
+    c.user(2, prompt)
+  c.reply(3, "Here it is.")
+  c.post(2_550, call, "Here it is.", n=3)
+  c.stop(2_600, 2)
+  return rows
+
+
+class TestRedeliveredReports(latency_tests._LatencyTestCase):
+  """A report that comes again in a later turn writes no second row (see llm_links).
+
+  It has the call, model and outcome of a report that an earlier turn kept, and
+  the same start, from before the turn's latest call, or, under `full` only and
+  without a start, the same prompt, which is not the turn's, and reply.
+  """
+
+  def _check(self, c: latency_tests._Conversation, rows: list[dict[str, Any]], *, again: bool, text: str = "Done.") -> None:
+    """Checks the rows when the report came again, or else that it wrote its hook row as before."""
+    def size(t: str) -> object:
+      return t if c.privacy == "full" else len(t)
+
+    hook = [] if again else [("RESPONSE", "hook", size(text), None)]
+    self.assertEqual(c.llm(), [("RESPONSE", "step", size("Done."), 300), *hook, ("RESPONSE", "step", size("Here it is."), None)])
+    self.assertEqual(len([r for r in rows if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR")]), 0 if again else 1)
+    # Nor does the state keep it, so it claims no step against the first one.
+    self.assertEqual(len(c.state()["llm_reports"]), 2 if again else 3)
+
+  def test_report_that_comes_again_writes_no_row(self) -> None:
+    """Also without a call number, when the view counted the call twice before."""
+    for privacy in _MODES:
+      for call in (0, None):
+        for name, kwargs in (("the same report", {}), ("with the same prompt", {"first": _Q1, "again": _Q1})):
+          with self.subTest(name, privacy=privacy, call=call):
+            c = self.conv(privacy)
+            self._check(c, _again_in_next_turn(c, call=call, **kwargs), again=True)
+            self.assertEqual(c.view(), [("RESPONSE", 300), ("RESPONSE", None)])
+
+  def test_report_of_another_call_prompt_or_model_writes_its_row_as_before(self) -> None:
+    for privacy in _MODES:
+      for name, kwargs in (
+          ("another prompt", {"first": _Q1, "again": {"lastUserInput": "Q0"}}),
+          ("another model", {"model": latency_tests.FLASH}),
+          ("another execution", {"again": {"executionId": "e9"}}),
+          ("another execution number", {"again": {"executionNum": 2}}),
+          ("no step count and no prompt", {"n": None}),
+          ("no step count and this turn's prompt", {"n": None, "first": _Q1, "again": _Q1, "prompt": "Q1"}),
+      ):
+        with self.subTest(name, privacy=privacy):
+          c = self.conv(privacy)
+          self._check(c, _again_in_next_turn(c, **kwargs), again=False)
+
+  def test_another_reply_tells_another_attempt_only_under_full(self) -> None:
+    """Under `metadata_only` no digest of a reply is kept, so a second attempt of the call writes no row."""
+    for privacy in _MODES:
+      with self.subTest(privacy=privacy):
+        c = self.conv(privacy)
+        self._check(c, _again_in_next_turn(c, text="Done!"), again=privacy == "metadata_only", text="Done!")
+
+  def test_report_without_a_step_count_comes_again_by_its_prompt_and_reply_only_under_full(self) -> None:
+    for privacy in _MODES:
+      with self.subTest(privacy=privacy):
+        c = self.conv(privacy)
+        self._check(c, _again_in_next_turn(c, n=None, first=_Q1, again=_Q1), again=privacy == "full")
+
+  def test_late_step_names_the_hook_row_of_the_first_report(self) -> None:
+    """The steps of turn 1 come after the report came again, and the call counts once."""
+    for privacy in _MODES:
+      for call in (0, None):
+        with self.subTest(privacy=privacy, call=call):
+          c = self.conv(privacy)
+          rows = _again_in_next_turn(c, call=call, late=True)
+          self.assertEqual([r for r in rows if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR")], [])
+          hook = _hook_row_of_turn(c, 1)
+          self.assertEqual(_attrs(_step_rows(c.rows)[1]).get("fallback_event_id"), hook["event_id"])
+          self.assertEqual(c.view(), [("RESPONSE", None)] * 2)
+
+  def test_report_that_comes_again_after_the_next_turn_stopped_writes_no_row(self) -> None:
+    """The hook took it for a report of the stopped turn: a retry of its own, or the one it never had.
+
+    With one execution id for all reports, the report looks like a retry of the
+    stopped turn's own. Before, it took the place of a turn that had no report,
+    whose own late report then started another turn.
+    """
+    for privacy in _MODES:
+      for name, x, reported, n, own, want in (
+          ("after the turn's report", {"executionId": "e1"}, True, 1, False, "1sA 2hB"),
+          ("in a turn without a report", {}, False, 1, False, "1sA"),
+          ("before the turn's own late report", {}, False, 1, True, "1sA 2hB"),
+          ("the turn's own late report", {}, False, 3, False, "1sA 2hB"),
+      ):
+        with self.subTest(name, privacy=privacy):
+          c = self.conv(privacy)
+          c.user(0, "Q1")
+          c.pre(1_000, 0, n=1, **x)
+          c.reply(1, "Done.")
+          c.post(1_300, 0, "Done.", n=1, **x)
+          c.stop(1_400)
+          c.user(2, "Q2")
+          c.pre(2_000, 0, n=3, user="Q2", **x)
+          if reported:
+            c.post(2_300, 0, "Done.", n=3, **x)
+          c.stop(2_400, 2)
+          rows = c.post(2_500, 0, "Done.", n=n, **x)
+          self.assertEqual(len([r for r in rows if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR")]), int(n == 3))
+          if own:
+            c.post(2_700, 0, "Bravo", n=3)
+            self.assertEqual(c.llm()[-1], ("RESPONSE", "hook", "Bravo" if privacy == "full" else 5, None))
+          self.assertEqual(_shape(c), (want, "2"))
+
+  def test_failing_check_writes_the_row_as_before(self) -> None:
+    """It costs only the entries of the reports that wrote no hook row, which each hook logs once."""
+    for privacy in _MODES:
+      with self.subTest(privacy=privacy):
+        c = self.conv(privacy)
+        with mock.patch.object(llm_links, "is_redelivery", side_effect=RuntimeError("boom")):
+          rows = _again_in_next_turn(c)
+        size = (lambda t: t) if privacy == "full" else len
+        hook = ("RESPONSE", "hook", size("Done."), None)
+        self.assertEqual(c.llm(), [("RESPONSE", "step", size("Done."), 300), hook, ("RESPONSE", "step", size("Here it is."), None)])
+        written = [r["event_id"] for r in rows if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR")]
+        self.assertEqual(len(written), 1)
+        self.assertEqual([e.get("e") for e in c.state()["llm_reports"]], written)
+        self.assertEqual(_errors_log(c).count("LLM row plan skipped (RuntimeError)"), 3)
+
+
 class TestStateOfReports(unittest.TestCase):
   """What the state keeps of the reports that later steps name (see llm_links)."""
 
-  _ENTRY = {"t": "a" * 16, "tx": "b" * 16, "er": 0, "n": 3, "p": 4, "e": "c" * 32, "md": "d" * 16, "o": "e" * 16, "k": True, "nc": True}
+  _ENTRY = {"t": "a" * 16, "tx": "b" * 16, "er": 0, "n": 3, "p": 4, "e": "c" * 32, "md": "d" * 16, "id": "1" * 16, "ud": "2" * 24, "o": "e" * 16, "k": True, "nc": True}
   _ERROR = {"t": "a" * 16, "tx": "b" * 16, "er": 2, "e": "f" * 32, "ed": "9" * 16}
 
   @staticmethod
@@ -1022,7 +1168,7 @@ class TestStateOfReports(unittest.TestCase):
         self.assertEqual(clean([item, entry]), [entry])
     fields = [
         *((k, v) for k in ("n", "p") for v in (-1, True, "3", 3.0, None)),
-        *((k, v) for k in ("e", "md", "o", "ed") for v in ("not hex", 12, "", "a" * 65)),
+        *((k, v) for k in ("e", "md", "id", "ud", "o", "ed") for v in ("not hex", 12, "", "a" * 65)),
         *((k, v) for k in ("k", "nc") for v in (False, 1, "yes", None)),
     ]
     for key, bad in fields:
