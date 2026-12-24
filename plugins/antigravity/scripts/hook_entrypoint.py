@@ -4837,10 +4837,13 @@ def handle_hook(
       # holds: the transcript it names and how large that is, the request it
       # has yet to write there, and its execution, also when it names no
       # transcript. One that only the skip record holds is over elsewhere, so
-      # that holds back no more than the states that did not skip it, and all
-      # that is added there, with no tag, as a state that skipped the record
-      # still has. While that cannot be, as when its lock is not free, the
-      # turn is marked held, and else held by this state.
+      # that is added to the record. While that cannot be, as when its lock is
+      # not free, the turn is marked held, and else held by this state. A state
+      # that skipped the record did not skip a transcript, request or execution
+      # this adds, so the record then takes a new tag, and that state waits for
+      # its next turn start too. A larger size of a transcript the record lists
+      # keeps the tag, as that state reads it only from where it ended when a
+      # turn started in it.
       if not (transcript_path or ran_steps or event_execution):
         return
       tx_hash = state_mod.path_hash(transcript_path) if transcript_path else ""
@@ -4869,6 +4872,7 @@ def handle_hook(
               ran_steps=ran_steps,
               executions=[event_execution] if event_execution else [],
               request_written=_request_written,
+              renew_tag=True,
           )
       ):
         return

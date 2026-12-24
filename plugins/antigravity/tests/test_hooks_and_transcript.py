@@ -27951,6 +27951,237 @@ class TestParityAndTranscript(unittest.TestCase):
     named = state.path_hash(str(turn.transcript))
     self.assertEqual((named in noted[0], named in noted[3]), (True, False))
 
+  def _skipped_elsewhere(self, tag: str) -> tuple[_ChildTurn, Path, Path, str]:
+    """A held turn of the owner that a turn in another workspace skipped.
+
+    Both keep their states in state_dirs of their own (see _split_turn). The
+    held turn ran in an execution of its own in another transcript, and the
+    usual directory keeps the skip record of it, which the owner's state did
+    not skip. Returns the conversation, that workspace, the transcript and
+    the tag of the record the other workspace's state skipped.
+    """
+    turn, other, _c1, _c2 = self._split_turn(tag)
+    self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+    turn.start(other)
+    turn.reply(other)
+    turn.stop(other)
+    held_in = turn.transcript.with_name("held.jsonl")
+    held_in.write_text("", encoding="utf-8")
+    turn.set_policy(turn.owner, '{"enabled": false}')
+    turn.fire(
+        "PreInvocation",
+        turn.owner,
+        invocationNum=0,
+        executionId="exec-held",
+        transcriptPath=str(held_in),
+        lastUserInput="a held request",
+    )
+    turn.set_policy(turn.owner, "{}")
+    turn.start(other)
+    turn.reply(other)
+    turn.stop(other)
+    turn.take_calls()
+    skipped = state.read_skip_record(turn.env["BQAA_STATE_DIR"], turn.conv_id)
+    self.assertTrue(skipped and skipped[2])
+    return turn, other, held_in, skipped[2]
+
+  def test_what_an_event_that_waits_adds_holds_back_a_state_that_skipped_the_record(
+      self,
+  ) -> None:
+    """What an event that waits for a skip record adds holds back every state.
+
+    A turn of another workspace skipped a held turn of the owner, which the
+    owner's state did not skip yet (see _skipped_elsewhere). An event of the
+    owner waits for the record and adds to it: an execution of its own, a
+    transcript it wrote a request and a reply to, or a request it has yet to
+    write. The record then takes a new tag, and notes the one it had, so the
+    other workspace waits again: a late event of that execution, a retry of
+    that request with no invocationNum, or a turn there that asks the same
+    sends nothing of that turn. Such a turn sends nothing at all while the
+    request is not written yet, and only its own request once it is. The next
+    turns of both go out.
+    """
+    ask = "a private request"
+    secret = "PRIVATE_WAIT_REPLY body"
+    tool = {"toolCall": {"id": "t1", "name": "run_command"}, "executionId": "exec-wait"}
+    for case in ("execution", "transcript", "request", "request_unwritten"):
+      with self.subTest(case=case):
+        turn, other, held_in, skipped = self._skipped_elsewhere(f"waits_adds_{case}")
+        wait_in = turn.transcript.with_name("wait.jsonl")
+        if case == "execution":
+          turn.fire("PreToolUse", turn.owner, transcriptPath=str(held_in), **tool)
+          self.assertEqual(turn.take_calls(), [])
+          late = {"executionId": "exec-wait", "transcriptPath": str(held_in)}
+          turn.fire("PostInvocation", other, invocationNum=1, modelOutput=secret, **late)
+          turn.stop(other, lastAssistantMessage=secret, **late)
+        elif case == "transcript":
+          turn.fire(
+              "PreInvocation",
+              turn.owner,
+              invocationNum=0,
+              executionId="exec-wait",
+              lastUserInput=ask,
+              transcriptPath="",
+          )
+          turn.write_step(wait_in, "USER_INPUT", ask)
+          turn.write_step(wait_in, "PLANNER_RESPONSE", secret)
+          turn.fire("PreToolUse", turn.owner, transcriptPath=str(wait_in), **tool)
+          self.assertEqual(turn.take_calls(), [])
+          retry = {"executionId": "exec-retry", "transcriptPath": str(wait_in)}
+          turn.fire("PreInvocation", other, lastUserInput=ask, **retry)
+          turn.stop(other, **retry)
+        else:
+          # The line before the request is only begun, so that is not written.
+          wait_in.write_text('{"begun": ', encoding="utf-8")
+          turn.fire(
+              "PreInvocation",
+              turn.owner,
+              invocationNum=0,
+              executionId="exec-wait",
+              lastUserInput=ask,
+              transcriptPath=str(wait_in),
+          )
+          self.assertEqual(turn.take_calls(), [])
+          same = {"executionId": "exec-other", "transcriptPath": str(wait_in)}
+          if case == "request_unwritten":
+            turn.fire("PreInvocation", other, invocationNum=0, lastUserInput=ask, **same)
+          wait_in.write_text("", encoding="utf-8")
+          turn.write_step(wait_in, "USER_INPUT", ask)
+          turn.write_step(wait_in, "PLANNER_RESPONSE", secret)
+          if case == "request":
+            turn.fire("PreInvocation", other, invocationNum=0, lastUserInput=ask, **same)
+          turn.stop(other, **same)
+        sent = turn.take_calls()
+        now, absorbed = state.read_skip_record_with_absorbed(
+            turn.env["BQAA_STATE_DIR"], turn.conv_id
+        )
+        turn.start(other)
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", "a later reply")
+        turn.stop(other)
+        later = turn.take_calls()
+        after = turn.owner_turn("an owner reply")
+        self.assertNotIn("PRIVATE_WAIT_REPLY", json.dumps(sent + later + after))
+        asked = [
+            (event, row["event_type"])
+            for event, _dry, _mode, rows in sent + later + after
+            for row in rows
+            if ask in json.dumps(row)
+        ]
+        # A turn that starts once the request is written asks it itself.
+        own = [("PreInvocation", "USER_MESSAGE_RECEIVED")] if case == "request" else []
+        self.assertEqual(asked, own)
+        self.assertIn("a later reply", self._live(later))
+        self.assertIn("an owner reply", self._live(after))
+        self.assertNotEqual(now[2], skipped)
+        self.assertIn(skipped, absorbed)
+
+  def test_an_event_that_waits_and_holds_back_no_more_leaves_a_turn_elsewhere(self) -> None:
+    """An event that waits but adds no transcript, request or execution holds back no other.
+
+    A turn of another workspace skipped a held turn of the owner, which the
+    owner's state did not skip yet (see _skipped_elsewhere). While the next
+    turn runs there, events of the owner wait for the record but add to it
+    nothing that turn would send: a SessionStart and a Stop that name the held
+    transcript, no larger than the record knows it, and a late event of the
+    held turn, in its own execution, once that wrote one more step there. The
+    record keeps its tag, with the larger size, and the reply of that turn
+    goes out, but not that step. One that adds an execution then holds back
+    the rest of that turn: a late event of that execution sends nothing.
+    """
+    turn, other, held_in, skipped = self._skipped_elsewhere("waits_adds_nothing")
+    turn.start(other)
+    tx = {"transcriptPath": str(held_in)}
+    turn.fire("SessionStart", turn.owner, **tx)
+    turn.stop(turn.owner, **tx)
+    held_step = "LATE_HELD_STEP body"
+    turn.write_step(held_in, "PLANNER_RESPONSE", held_step)
+    turn.fire(
+        "PostInvocation",
+        turn.owner,
+        invocationNum=1,
+        executionId="exec-held",
+        modelOutput=held_step,
+        **tx,
+    )
+    kept = state.read_skip_record(turn.env["BQAA_STATE_DIR"], turn.conv_id)
+    turn.write_step(turn.transcript, "PLANNER_RESPONSE", "a clean reply")
+    turn.fire("PostInvocation", other, invocationNum=0, modelOutput="a clean reply")
+    sent = turn.take_calls()
+    tool = {"toolCall": {"id": "t1", "name": "run_command"}}
+    turn.fire("PreToolUse", turn.owner, executionId="exec-wait", **tool, **tx)
+    late = "LATE_WAIT_SECRET body"
+    turn.fire(
+        "PostInvocation", other, invocationNum=1, executionId="exec-wait", modelOutput=late
+    )
+    turn.stop(other, executionId="exec-wait", lastAssistantMessage=late)
+    later = turn.take_calls()
+    held_size = kept[3].get(state.path_hash(str(held_in)))
+    self.assertEqual((kept[2], held_size), (skipped, len(held_in.read_bytes())))
+    self.assertIn("a clean reply", self._live(sent))
+    self.assertNotIn("LATE_HELD_STEP", json.dumps(sent + later))
+    self.assertNotIn("LATE_WAIT_SECRET", json.dumps(later))
+
+  def test_a_marker_kept_elsewhere_that_cannot_be_read_again_is_left(self) -> None:
+    """A held marker kept elsewhere is left while it cannot be read again.
+
+    The owner and another workspace keep their states in state_dirs of their
+    own. As the owner's next turn starts, right after it looked for what to
+    share, a held turn of the other workspace keeps a held marker in that
+    workspace's state_dir, with the execution it ran in. That directory
+    cannot be looked in for a moment as the turn start records the marker in
+    the usual directory, so what the marker holds back is not read with it.
+    The marker is left rather than removed: a late event of that execution in
+    the other workspace sends nothing, and the next turn goes out.
+    """
+    if os.name != "posix" or os.geteuid() == 0:
+      self.skipTest("needs a directory that cannot be searched")
+    turn, other, _c1, c2 = self._split_turn("unreadable_elsewhere")
+    marker = c2 / f"held-{state._conv_digest(turn.conv_id)}.json"
+    self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+    held_in = turn.transcript.with_name("held.jsonl")
+    held_in.write_text("", encoding="utf-8")
+    held_exec = state.execution_hash("exec-held")
+    real_share, real_add = state.share_held_records, state.add_to_skip_record
+    written: list[bool] = []
+
+    def written_meanwhile(from_dir: object, *args: object, **kwargs: object) -> object:
+      shared = real_share(from_dir, *args, **kwargs)
+      if not written and state.same_directory(from_dir, c2):
+        written.append(
+            state.mark_transcript_held(
+                c2, turn.conv_id, str(held_in), env=turn.env, execution=held_exec
+            )
+        )
+      return shared
+
+    def add_while_unreadable(*args: object, **kwargs: object) -> object:
+      # Only a marker a turn start read is read again in its own directory.
+      if not kwargs.get("held_dir"):
+        return real_add(*args, **kwargs)
+      c2.chmod(0o000)
+      try:
+        return real_add(*args, **kwargs)
+      finally:
+        c2.chmod(0o700)
+
+    with mock.patch.object(
+        state, "share_held_records", written_meanwhile
+    ), mock.patch.object(state, "add_to_skip_record", add_while_unreadable):
+      turn.start(turn.owner)
+    left = marker.is_file()
+    turn.take_calls()
+    turn.start(other)
+    late = "LATE_HELD_REPLY body"
+    turn.write_step(held_in, "PLANNER_RESPONSE", late)
+    tx = {"executionId": "exec-held"}
+    turn.fire("PostInvocation", other, invocationNum=0, modelOutput=late, **tx)
+    turn.stop(other, lastAssistantMessage=late, **tx)
+    later = turn.take_calls()
+    after = turn.owner_turn("later reply")
+    self.assertNotIn("LATE_HELD_REPLY", json.dumps(later + after))
+    self.assertIn("later reply", self._live(after))
+    self.assertEqual((written, left), ([True], True))
+
   def test_a_blocked_event_that_names_no_transcript_holds_back_other_directories(
       self,
   ) -> None:
@@ -29757,6 +29988,131 @@ class TestParityAndTranscript(unittest.TestCase):
             state.read_skip_record(st_dir, conv), ([held_hash], False, skipped, {held_hash: 3})
         )
     self.assertEqual(state.read_held_marker_with_tag(held_dir, conv), marker)
+
+  def test_a_skip_record_takes_a_marker_kept_elsewhere_only_as_it_was_read(self) -> None:
+    """A skip record takes a held marker kept elsewhere only as it was read.
+
+    A turn start read a held marker in another directory, which is read there
+    again, without its lock, as it is added to the record. Where that finds no
+    marker, another write of it, or one that cannot be read or makes no sense,
+    as while its directory cannot be looked in, nothing is written: what the
+    marker holds would be left out of the record, and the turn start would
+    then remove it. Once it can be read again, sharing it adds what it holds.
+    """
+    tx = self.root / "read_again.jsonl"
+    tx.write_text("{}\n", encoding="utf-8")
+    held_hash, ask = state.path_hash(str(tx)), state.path_hash("a request")
+    ran = state.execution_hash("exec-read-again")
+    cases = ["gone", "written_since", "garbled"]
+    if os.name == "posix" and os.geteuid() != 0:
+      cases += ["unreadable", "unreadable_untagged"]
+    for case in cases:
+      with self.subTest(case=case):
+        held_dir, st_dir = (self.root / f"{name}_{case}" for name in ("held", "record"))
+        conv = f"conv-read-again-{case}"
+        marker = held_dir / f"held-{state._conv_digest(conv)}.json"
+        self.assertTrue(
+            state.mark_transcript_held(
+                held_dir, conv, str(tx), request_hash=ask, ran_steps=True, execution=ran
+            )
+        )
+        if case == "unreadable_untagged":
+          doc = json.loads(marker.read_text(encoding="utf-8"))
+          del doc["n"]
+          marker.write_text(json.dumps(doc), encoding="utf-8")
+        elif case == "garbled":
+          marker.write_text("{", encoding="utf-8")
+        seen = state.read_held_marker_with_tag(held_dir, conv)
+        if case == "gone":
+          marker.unlink()
+        elif case == "written_since":
+          self.assertTrue(state.mark_transcript_held(held_dir, conv, str(tx)))
+        kept = marker.read_bytes() if marker.exists() else b""
+        if case.startswith("unreadable"):
+          held_dir.chmod(0o000)
+        try:
+          added = state.add_to_skip_record(
+              st_dir,
+              conv,
+              # The tag the turn start keeps (see _skip_record_tag).
+              (seen[0], seen[1], seen[2] or state.new_held_marker_tag(), seen[3]),
+              None,
+              absorbed=[seen[2]] if seen[2] else [],
+              held_dir=held_dir,
+          )
+        finally:
+          held_dir.chmod(0o700)
+        self.assertFalse(added)
+        self.assertIsNone(state.read_skip_record(st_dir, conv))
+        self.assertEqual(marker.read_bytes() if marker.exists() else b"", kept)
+        if case.startswith("unreadable"):
+          self.assertIsNotNone(state.share_held_records(held_dir, st_dir, conv))
+          self.assertEqual(state.read_held_requests(st_dir, conv), {held_hash: ask})
+          self.assertEqual(state.read_held_executions(st_dir, conv), [ran])
+
+  def test_a_skip_record_renewed_takes_a_new_tag_only_where_it_holds_back_more(
+      self,
+  ) -> None:
+    """With renew_tag, a record that holds back more than before takes a new tag.
+
+    A state that skipped the record did not skip what is added since: a
+    transcript, a request yet to be written, an execution, or that one was
+    lost track of. The record then takes a new tag, and notes the one it had
+    as a write it holds all of. Where it holds back nothing more, it keeps its
+    tag, and a state that skipped it before still counts as having done so: a
+    size no larger than known, a transcript or execution it holds already,
+    also when that comes last now, or a larger size of a transcript it lists,
+    also as a request noted there is found written by then. Such a state reads
+    that transcript only from where it ended when a turn started in it.
+    """
+    h0, h1, h2 = (state.path_hash(name) for name in ("a", "b", "c"))
+    ask = state.path_hash("a request")
+    ran, ran_too, new_run = (state.execution_hash(f"exec-renewed-{i}") for i in range(3))
+    first = state.new_held_marker_tag()
+    cases = {
+        "nothing": (([h1], False, "", {h1: 3}), {}, False),
+        "smaller": (([h1], False, "", {h1: 2}), {}, False),
+        "reordered": (([h0], False, "", {h0: 3}), {}, False),
+        "rerun": (([], False, "", {}), {"executions": [ran]}, False),
+        "larger": (([h1], False, "", {h1: 4}), {}, False),
+        "written": (([h1], False, "", {h1: 4}), {"request_written": lambda *_: True}, False),
+        "transcript": (([h2], False, "", {}), {}, True),
+        "request": (([h1], False, "", {}), {"request_hash": ask}, True),
+        "execution": (([], False, "", {}), {"executions": [new_run]}, True),
+        "lost": (([], True, "", {}), {}, True),
+    }
+    for case, (added, noted, renewed) in cases.items():
+      with self.subTest(case=case):
+        st_dir, conv = self.root / f"renewed_{case}", f"conv-renewed-{case}"
+        self.assertTrue(
+            state.add_to_skip_record(
+                st_dir,
+                conv,
+                ([h0, h1], False, first, {h0: 3, h1: 3}),
+                None,
+                executions=[ran, ran_too],
+            )
+        )
+        if case == "written":
+          # A request noted as not written yet, which the larger size holds.
+          self.assertTrue(
+              state.add_to_skip_record(
+                  st_dir,
+                  conv,
+                  ([h1], False, "", {}),
+                  state.read_skip_record(st_dir, conv),
+                  request_hash=ask,
+              )
+          )
+          self.assertEqual(state.read_held_requests(st_dir, conv), {h1: ask})
+        seen = state.read_skip_record(st_dir, conv)
+        self.assertTrue(
+            state.add_to_skip_record(st_dir, conv, added, seen, renew_tag=True, **noted)
+        )
+        now, absorbed = state.read_skip_record_with_absorbed(st_dir, conv)
+        self.assertEqual((now[2] == first, first in absorbed), (not renewed, renewed))
+        if case == "written":
+          self.assertEqual(state.read_held_requests(st_dir, conv), {})
 
   def test_a_held_marker_is_not_written_while_its_lock_is_not_free(self) -> None:
     """A held marker whose lock is not free is neither written nor created.

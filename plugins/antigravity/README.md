@@ -635,7 +635,14 @@ tighten-only**:
   starts there, which skips it. Such an event adds to the record what an event
   of the held turn holds: the transcript it names and how large that is, the
   request it has yet to write there, and its execution, also when it names no
-  transcript. An event blocked in a child workspace, or by the
+  transcript. When that adds a transcript, request or execution the record
+  does not hold yet, it takes a new tag, so a state that skipped it waits for
+  its next turn start too, and what is left of a turn in progress there is
+  not sent. That recurs with each such event until a turn starts in the state
+  it ran in. One that adds nothing else, as a larger size of a transcript the
+  record lists, keeps the tag, as a state that skipped the record reads that
+  transcript only from where it ended when a turn started in it. An event
+  blocked in a child workspace, or by the
   parent workspace's config, adds its transcript as well, or the one read last
   when it names none, and its execution, as only the state it ran under holds
   its limits; with no transcript known, the record still holds back that
@@ -647,7 +654,9 @@ tighten-only**:
   holds back, only to the record in the first directory, also when it is kept
   in another one, and is removed only then. While that lock is not free, or
   the record the turn start read is kept in another directory, the marker is
-  left for a later event of the turn, or the next turn start. The
+  left for a later event of the turn, or the next turn start. Nothing is added
+  or removed either while the marker, read again then, is gone, written since
+  or cannot be read, as what it holds would be left out of the record. The
   record also keeps the largest size each was seen with, the request a held
   turn has yet to write there, so a turn that may ask the same is held in
   every state, and the executions of the turns it holds. What a held turn left

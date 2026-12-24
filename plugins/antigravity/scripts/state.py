@@ -3504,14 +3504,20 @@ def add_to_skip_record(
     request_written: RequestWritten | None = None,
     absorbed: Sequence[str] = (),
     held_dir: str | os.PathLike[str] | None = None,
+    renew_tag: bool = False,
 ) -> bool:
   """Adds what ``marker`` lists to the skip record (see read_skip_record).
 
   ``seen`` is the record as the caller read it. The record takes the tag of
   ``marker``, or a new one when it was written since, as the state that keeps
   that tag did not skip what was added; with no tag it keeps its own, so a
-  state that skipped it before still counts as having done so. Nothing is
-  written while the lock of its directory cannot be taken within
+  state that skipped it before still counts as having done so. With
+  ``renew_tag`` it does so only where this adds to it no transcript, request
+  or execution, nor that one was lost track of: else it takes a new tag, as
+  a state that skipped it before did not skip that. A larger size of a
+  transcript it lists does not count, as such a state reads that one only
+  from where it ended when a turn started in it.
+  Nothing is written while the lock of its directory cannot be taken within
   ``lock_timeout_s``: another hook may write the record meanwhile, and what
   either adds would be lost. The requests a held marker there says are not
   written yet are kept too, and that of the event (see note_held_request for
@@ -3524,10 +3530,13 @@ def add_to_skip_record(
   still written with: the tag of one ``marker`` holds all of, as what a turn
   start skipped of it. The held marker meant is the one kept with the record,
   or the one in ``held_dir`` when given, as one a turn start read in another
-  directory. That one is read without its lock: what is read is that write or
-  a later one, and the caller removes it only while it has the tag it read
-  (see unlink_held_marker). Best effort, as mark_transcript_held is; returns
-  whether it was written.
+  directory. That one is read again here, without its lock where it is kept
+  elsewhere, and may be gone, written since or not readable for now. So
+  nothing is written then unless it is still the write the caller read: one
+  with the tag of each of ``absorbed``, or, with none, one that can be read.
+  What it holds would else be left out, and the caller removes it only while
+  it has the tag it read (see unlink_held_marker). Best effort, as
+  mark_transcript_held is; returns whether it was written.
   """
   try:
     directory = ensure_private_dir(state_dir, env=env)
@@ -3563,10 +3572,23 @@ def add_to_skip_record(
             request_written,
         )
       held, held_requests, held_executions, _absorbed = _held_doc(held_path)
+      if held_dir is not None and (
+          held is None
+          or held == ([], True, "", {})
+          or any(t != held[2] for t in absorbed)
+      ):
+        return False
       requests = merge_held_requests(requests, held_requests)
       all_executions = merge_execution_hashes(
           kept, list(executions), held_executions
       )
+      if renew_tag and (
+          set(merged[0]) != set(hashes)
+          or merged[1] != over
+          or any(noted.get(h) != r for h, r in requests.items())
+          or set(all_executions) != set(kept)
+      ):
+        merged = (merged[0], merged[1], new_held_marker_tag(), merged[3])
       taken = [
           t
           for t in _merge_tags(
