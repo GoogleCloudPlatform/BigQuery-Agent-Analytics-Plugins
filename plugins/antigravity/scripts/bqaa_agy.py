@@ -2228,7 +2228,10 @@ def _local_destination_refusal(
     shown exactly: it repeats each value given, which is checked as a path is
     (see _command_target). While the global config cannot be read, whether it
     sets the override is unknown, and no command is given: `enable` without
-    --local would replace that file.
+    --local would replace that file. Each line of an error is cut on its own
+    (see _ERROR_MAX_LINE_CHARS), so the workspace path, which can be long, ends
+    the first line, and what to do next is on a later line that holds no path
+    or warning.
     """
     destination = [
         (flag, value)
@@ -2269,14 +2272,14 @@ def _local_destination_refusal(
     ]
     text = (
         "Refusing enable --local with destination flag(s) "
-        f"({', '.join(flag for flag, _ in destination)}) for workspace {workspace}: "
+        f"({', '.join(flag for flag, _ in destination)}) for workspace {workspace}:\n"
         "workspace-local configs ignore destination keys unless "
         "\"allow_workspace_destination_override\": true is set in the global config."
     )
     if warning is not None:
         return (
-            f"{text} The global config cannot be read ({warning}), so whether it is "
-            "set is unknown. Nothing was changed. Fix that file (see status), then "
+            f"{text}\nThe global config cannot be read ({warning}), so whether it is "
+            "set is unknown.\nNothing was changed. Fix that file (see status), then "
             "run this command again."
         )
     text += (
@@ -2330,6 +2333,24 @@ def _scrub_settings(value: Any, depth: int = 0) -> Any:
     if isinstance(value, (list, tuple)):
         return [_scrub_settings(item, depth + 1) for item in value]
     return _redact_display_line(value) if isinstance(value, str) else value
+
+
+def _masked_userinfo(value: Any) -> Any:
+    """The URL `value` with the user name and password in it masked, if any.
+
+    As in https://[REDACTED]@host/path: what comes before the last @ of the host
+    part is masked. A value that is not text is returned as it is.
+    """
+    if not isinstance(value, str):
+        return value
+    scheme, sep, rest = value.partition("://")
+    if not sep:
+        scheme, rest = "", value
+    end = min([len(rest)] + [i for i in map(rest.find, "/?#") if i != -1])
+    host = rest[:end]
+    if "@" not in host:
+        return value
+    return f"{scheme}{sep}[REDACTED]@{host.rpartition('@')[2]}{rest[end:]}"
 
 
 def _copy_parent_rule(
@@ -2553,10 +2574,13 @@ def _cmd_enable(args: argparse.Namespace) -> int:
     # Notices and text name paths, which may hold a secret, so they are redacted
     # as errors are. JSON fields that hold a path keep it as given, as in `status`.
     notices = [_redact_display_line(notice) for notice in notices]
-    # Print the token command the way `status` and `projects` do, with secrets masked.
+    # Print the token command the way `status` and `projects` do, with secrets masked,
+    # and the endpoint without a user name or password in its URL.
     entry_out = dict(entry)
     if "access_token_command" in entry_out:
         entry_out["access_token_command"] = _redacted_command(entry_out["access_token_command"])
+    if "http_endpoint" in entry_out:
+        entry_out["http_endpoint"] = _masked_userinfo(entry_out["http_endpoint"])
     effective = {
         "enabled": bool(getattr(resolved, "enabled", False)),
         "dry_run": bool(getattr(resolved, "dry_run", False)),
@@ -2767,6 +2791,8 @@ def _cmd_projects(args: argparse.Namespace) -> int:
         defaults_out["access_token_command"] = _redacted_command(
             defaults_out["access_token_command"]
         )
+    if "http_endpoint" in defaults_out:
+        defaults_out["http_endpoint"] = _masked_userinfo(defaults_out["http_endpoint"])
     # A warning may name a project key, which may hold a secret, so it is
     # redacted as an error is, the same for --json as for the text output.
     warnings = [_redact_display_line(w) for w in warnings]
@@ -3412,6 +3438,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     state_dir_raw = str(getattr(cfg, "state_dir", "") or "").strip()
     if _state is not None and state_dir_raw:
         outbox_stats = _state.outbox_status(state_dir_raw)
+    held = _upload_hold(cfg, cfg_path)
 
     payload: dict[str, Any] = {
         "ok": not bool(spool_error),
@@ -3438,6 +3465,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         },
         "spool": stats,
         "outbox": outbox_stats,
+        "upload_held": held,
     }
     if spool_error:
         payload["error"] = spool_error
@@ -3472,6 +3500,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
         f"  spool pending : {stats['pending_files']} file(s), {stats['pending_rows']} row(s), {stats['pending_bytes']} bytes",
         f"  dead-letter   : {stats['dead_letter_files']} file(s), {stats['dead_letter_rows']} row(s)",
     ]
+    if held is not None:
+        lines.append(f"  upload held   : {_drainer.describe_hold(held)}")
     if outbox_stats["pending_files"] > 0 or outbox_stats["quarantined_files"] > 0:
         lines.append(
             f"  outbox        : {outbox_stats['pending_files']} pending, {outbox_stats['quarantined_files']} quarantined"
@@ -3683,6 +3713,18 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         )
         _record("state_permissions", st_ok, f"{state_dir_raw}: {st_msg}")
 
+    if not bool(getattr(cfg, "dry_run", False)) and gcp_project and dataset:
+        held = _upload_hold(cfg, cfg_path)
+        _record(
+            "queue_routing",
+            held is None,
+            "flush and the hooks send this table's queue"
+            if held is None
+            else "flush and the hooks leave this table's queue unsent: "
+            + _drainer.describe_hold(held),
+            advisory=not cfg_enabled,
+        )
+
     if args.live:
         if not gcp_project or not dataset:
             _record(
@@ -3774,6 +3816,19 @@ def _drain_configs(cfg: Any, cfg_path: Path, targets: Sequence[Path]) -> dict[Pa
         config_path=cfg_path,
         read_config=_read_global_config_file,
     )
+
+
+def _upload_hold(cfg: Any, cfg_path: Path) -> str | None:
+    """Why `flush` and the hooks leave the queue of `cfg` unsent, or None.
+
+    See drainer.route_queues. It is checked with this shell's environment, which
+    may differ from the one the hooks run with. A dry run sends nothing.
+    """
+    if bool(getattr(cfg, "dry_run", False)):
+        return None
+    dest = _spool.destination_dir(cfg)
+    plan = _drain_configs(cfg, cfg_path, [dest])[dest]
+    return plan if isinstance(plan, str) else None
 
 
 def _drain_routed(cfg: Any, cfg_path: Path, dest: Path, **kwargs: Any) -> dict[str, Any]:

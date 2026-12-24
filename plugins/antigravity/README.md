@@ -346,7 +346,10 @@ precedence (highest priority first):
    `BQAA_ACCESS_TOKEN`, `BQAA_ACCESS_TOKEN_COMMAND`, `BQAA_SPOOL_DIR`,
    `BQAA_STATE_DIR`, `BQAA_HTTP_ENDPOINT`. `PLUGIN_DATA` is not one of them: it
    only moves the spool and state directories that no setting names (see
-   [Local Data Directories](#local-data-directories)).
+   [Local Data Directories](#local-data-directories)). Nor is
+   `BQAA_BIGQUERY_API_BASE`: it sends every BigQuery request to one base URL,
+   over any `http_endpoint`, so queues are not routed by endpoint while it is
+   set.
 5. **Global `"defaults"`** in `~/.gemini/config/bqaa.json`.
 6. **Built-in defaults**: `enabled: false`, `dataset: "agent_analytics"`,
    `table: "agent_events"`, `location: "US"`, `privacy_mode: "full"`,
@@ -535,6 +538,11 @@ The third is the open part of item 3 in the
   hooks start no drainer, and its rows wait for `flush`. `scripts/drainer.py`
   without `scripts/config.py` keeps every queue while a project rule sets an
   `http_endpoint`.
+- **A shell's `BQAA_ACCESS_TOKEN` goes to every endpoint**: That token comes
+  before the `access_token_command` of every config, so `flush`, `drain`,
+  `import --flush`, and `backfill` run where it is set send it with every
+  queue they send, whatever `http_endpoint` the configs of the queue give.
+  Unset it to send each queue with the token command of its config.
 
 ## Privacy, Secret Redaction, and `privacy_mode`
 
@@ -861,12 +869,22 @@ It is left as it is instead, and when it holds rows it reports
 `outcome: "error"`, the command exits `1`, and the text output counts it on a
 `Left queued:` line, when:
 
-- configs with different `http_endpoint` values write to its table, or may: a
-  config that turns `allow_workspace_destination_override` on lets a workspace
-  choose its table, so it counts for every table in its spool directory when it
-  is a project rule or its tracing is on, or while `BQAA_TRACE_ENABLED=true` is
-  set. `last_error` starts with `endpoint_conflict:`. Give them one
-  `http_endpoint`, or separate tables.
+- configs with different `http_endpoint` values write to its table, or may.
+  `last_error` starts with `endpoint_conflict:` and says which case it is:
+  - configs that are on disagree. Give them one `http_endpoint`, or separate
+    tables.
+  - the configs that are on agree, but a project rule that is off names the
+    table with another `http_endpoint`. It may have queued rows there before,
+    and rows do not record their endpoint, so they could reach one that their
+    owner never chose, such as a private or regional endpoint. Give the configs
+    one `http_endpoint`, or remove the rule that is off; the rows it queued
+    then go to the other endpoint.
+  - a config with another `http_endpoint` turns
+    `allow_workspace_destination_override` on, which lets a workspace choose
+    its table, so it counts for every table in its spool directory when it is
+    a project rule or its tracing is on, or while `BQAA_TRACE_ENABLED=true` is
+    set. Give the configs one `http_endpoint`, give that config a `spool_dir`
+    of its own, or turn the override off in it.
 - no config names its table in its spool directory, while the configs use more
   than one `http_endpoint`: `endpoint_unknown:`. Flush it from the workspace
   that queued it (`flush --workspace <dir>`).
@@ -877,8 +895,14 @@ It is left as it is instead, and when it holds rows it reports
 The hooks check a queue this way, with their own environment, before they start
 a background drainer for it, and start none for a queue that would be left, or
 while the global config cannot be read: its rows wait for a `flush` that can
-send them. They pass `--routed` to the drainer, which then skips the check, as
-the endpoint and table it is given would hide a conflict. `scripts/drainer.py`
+send them. They pass `--routed` to a drainer they start, which then skips the
+check, as the endpoint and table it is given would hide a conflict. When the
+check stops them, they write the table, the reason, and what to do to
+`errors.log` in the state directory, with no path, at most once an hour for
+each table and reason. `status` shows the same as `upload held`
+(`upload_held` in `--json`, `null` while nothing is held), and `doctor` fails
+`queue_routing`, or warns while the workspace does not trace; both check with
+the shell's environment, which may differ from the hooks'. `scripts/drainer.py`
 run by hand checks its queue unless `--routed` is given, and prints the
 `Left queued:` line to stderr. When it sends the queue with another config, its
 `--batch-size`, `--max-batch-bytes`, `--max-retry-age`, `--http-timeout`, and

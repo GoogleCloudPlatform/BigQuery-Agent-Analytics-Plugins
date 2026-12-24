@@ -805,13 +805,13 @@ def _normalize_drainer_command(value: Any) -> tuple[list[str] | None, bool]:
     return None, True
 
 
-def ensure_drainer(cfg: Any) -> bool:
+def ensure_drainer(cfg: Any, *, on_held: Callable[[str], Any] | None = None) -> bool:
     """Spawn a detached single-instance drainer for ``cfg`` if not already running.
 
     Returns False when ``cfg.dry_run`` is True, logging is disabled, a drainer
     is already holding ``.drainer.lock``, or `flush` would leave the queue
     unsent (see route_queues): its rows then wait for a `flush` that can send
-    them.
+    them, and `on_held`, when given, gets the reason (see describe_hold).
     """
     if bool(getattr(cfg, "dry_run", False)):
         return False
@@ -843,7 +843,10 @@ def ensure_drainer(cfg: Any) -> bool:
             return False
     # Checked here, with this caller's environment: the drainer gets this
     # caller's endpoint and destination as variables, which would hide a conflict.
-    if route_queues(cfg, [dest_dir], config_mod=_import_sibling("config"))[dest_dir] is not cfg:
+    plan = route_queues(cfg, [dest_dir], config_mod=_import_sibling("config"))[dest_dir]
+    if plan is not cfg:
+        if isinstance(plan, str) and on_held is not None:
+            on_held(plan)
         return False
 
     cmd = [
@@ -1810,32 +1813,52 @@ def skipped_destination_result(
 
 
 # Why a queue is left unsent (see route_queues): the last_error of its result,
-# then what the text output says after the number of such queues.
-DRAIN_HOLDS: tuple[tuple[str, str], ...] = (
+# what the text output says after the number of such queues, and what to do.
+DRAIN_HOLDS: tuple[tuple[str, str, str], ...] = (
     (
-        "endpoint_conflict: configs with different http_endpoint values write, or "
-        "may write, to this table",
-        "that configs with different http_endpoint values write to, or may (with "
-        "allow_workspace_destination_override, a workspace can choose its table). "
+        "endpoint_conflict: configs with different http_endpoint values write to "
+        "this table",
+        "that configs with different http_endpoint values write to.",
         "Give them one http_endpoint, or separate tables, then try again.",
+    ),
+    (
+        "endpoint_conflict: a project rule that is off names this table with "
+        "another http_endpoint",
+        "whose table a project rule that is off names with another http_endpoint, "
+        "as it may have queued rows there before.",
+        "Give the configs one http_endpoint, or remove the rule that is off (rows it "
+        "queued then go to the other endpoint), then try again.",
+    ),
+    (
+        "endpoint_conflict: a config with another http_endpoint lets workspaces "
+        "choose any table in this spool directory",
+        "in a spool directory where a config with another http_endpoint lets "
+        "workspaces choose their table (allow_workspace_destination_override).",
+        "Give the configs one http_endpoint, give that config a spool_dir of its "
+        "own, or turn allow_workspace_destination_override off in it, then try again.",
     ),
     (
         "endpoint_unknown: no config names this table in this spool directory, and "
         "the configs use more than one http_endpoint",
         "whose table no config names in their spool directory, while the configs use "
-        "more than one http_endpoint. Flush from the workspace that queued them "
-        "(flush --workspace DIR).",
+        "more than one http_endpoint.",
+        "Flush from the workspace that queued them (flush --workspace DIR).",
     ),
     (
         "routing_unavailable: the http_endpoint for this table cannot be found, as "
         "the global config cannot be read or config.py is missing",
         "whose http_endpoint cannot be found, as the global config cannot be read "
-        "or config.py is missing. Fix that (see status), then try again.",
+        "or config.py is missing.",
+        "Fix that (see status), then try again.",
     ),
 )
-ENDPOINT_CONFLICT, ENDPOINT_UNKNOWN, ROUTING_UNAVAILABLE = (
-    reason for reason, _ in DRAIN_HOLDS
-)
+(
+    ENDPOINT_CONFLICT,
+    ENDPOINT_CONFLICT_OFF_RULE,
+    ENDPOINT_CONFLICT_ANY_TABLE,
+    ENDPOINT_UNKNOWN,
+    ROUTING_UNAVAILABLE,
+) = (reason for reason, _, _ in DRAIN_HOLDS)
 # BQAA_TRACE_ENABLED values, as config.py reads them.
 _TRACE_ON = frozenset({"true", "1", "yes", "on"})
 _TRACE_OFF = frozenset({"false", "0", "no", "off"})
@@ -1846,16 +1869,23 @@ def held_queue_lines(results: Iterable[Mapping[str, Any]]) -> list[str]:
     """The text lines counting the queues that route_queues left unsent, by reason."""
     results = list(results)
     lines: list[str] = []
-    for reason, remedy in DRAIN_HOLDS:
-        code = reason.split(":", 1)[0] + ":"
-        held = sum(
+    for reason, held, remedy in DRAIN_HOLDS:
+        count = sum(
             1
             for r in results
-            if r.get("outcome") == "error" and str(r.get("last_error") or "").startswith(code)
+            if r.get("outcome") == "error" and str(r.get("last_error") or "").startswith(reason)
         )
-        if held:
-            lines.append(f"Left queued: {held} destination(s) {remedy}")
+        if count:
+            lines.append(f"Left queued: {count} destination(s) {held} {remedy}")
     return lines
+
+
+def describe_hold(reason: str) -> str:
+    """`reason`, why route_queues leaves a queue unsent, and what to do about it."""
+    for known, _, remedy in DRAIN_HOLDS:
+        if reason.startswith(known):
+            return f"{reason}. {remedy}"
+    return reason
 
 
 def _read_global_config(path: Path, config_mod: Any) -> tuple[Any, str | None]:
@@ -1945,7 +1975,9 @@ def _queue_dir_parts(dest: Path) -> tuple[str, str]:
     """The spool dir of the queue `dest`, as a key, and the name of the queue.
 
     A path that ends in "." or ".." names its queue only once links are resolved,
-    as the system resolves them when the queue is drained.
+    as the system resolves them when the queue is drained: os.path.realpath takes
+    a ".." after a link from where the link leads on POSIX, and drops the link
+    with it on Windows, as Windows does before it opens a path.
     """
     path = Path(dest)
     if path.name in ("", os.pardir):
@@ -1994,7 +2026,10 @@ def route_queues(
     along. It stays queued when configs with different endpoints write to its
     table, or may, when no config names its table in its spool directory while
     there is more than one endpoint, or when the global config could not be read,
-    here or when `cfg` was resolved, so the rules that set one are unknown. With
+    here or when `cfg` was resolved, so the rules that set one are unknown. For
+    the first, the reason says whether configs that are on disagree, a project
+    rule that is off has another endpoint (and holds the queue, as rows do not
+    record theirs), or a config that lets workspaces choose their table does. With
     BQAA_BIGQUERY_API_BASE set, or one endpoint for all, `cfg` sends every queue.
     When `cfg` is for another endpoint, a config that is on now goes first, as
     the token command of a rule that is off may be out of use.
@@ -2090,13 +2125,18 @@ def route_queues(
         ]
         named = [row for row in local if row[1] == name]
         writers = [row for row in named if row[3]] or named
-        endpoints = {row[2] for row in writers} | {row[2] for row in local if row[4]}
+        on = [row for row in writers if getattr(row[5], "enabled", False) is True]
+        ends = {row[2] for row in writers}
+        endpoints = ends | {row[2] for row in local if row[4]}
         if not writers:
             plan[dest] = ENDPOINT_UNKNOWN
+        elif len(ends) > 1:
+            # The configs that are on agree, so a project rule that is off does not.
+            off_rule = len({row[2] for row in on}) == 1
+            plan[dest] = ENDPOINT_CONFLICT_OFF_RULE if off_rule else ENDPOINT_CONFLICT
         elif len(endpoints) > 1:
-            plan[dest] = ENDPOINT_CONFLICT
+            plan[dest] = ENDPOINT_CONFLICT_ANY_TABLE
         else:
-            on = [row for row in writers if getattr(row[5], "enabled", False) is True]
             plan[dest] = cfg if rows[0][2] in endpoints else (on or writers)[0][5]
     return plan
 

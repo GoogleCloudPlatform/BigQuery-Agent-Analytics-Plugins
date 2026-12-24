@@ -5266,7 +5266,7 @@ class CliAndE2ETests(unittest.TestCase):
                     self.assertIn(named, message)
                     self.assertIn("The global config cannot be read (", message)
                     self.assertIn(
-                        "so whether it is set is unknown. Nothing was changed. Fix that file "
+                        "so whether it is set is unknown.\nNothing was changed. Fix that file "
                         "(see status), then run this command again.",
                         message,
                     )
@@ -5274,6 +5274,58 @@ class CliAndE2ETests(unittest.TestCase):
                     self.assertNotIn("without --local", out + err)
                     self.assertEqual(cfg.read_bytes(), raw)
                     self.assertFalse((ws / ".agents").exists())
+
+    def test_enable_local_refusal_keeps_its_advice_for_a_long_workspace_path(self) -> None:
+        """A long workspace path never cuts off what the refusal says to do next.
+
+        Each line of an error is cut on its own at 500 characters, so the path
+        ends the line that names it: shown whole when that line fits, and cut
+        there alone when it does not. The path too long for its line is tried
+        outside Windows only, where a path that long may not be usable.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        cfg = self.root / "long-cfg" / "bqaa.json"
+        cfg.parent.mkdir()
+        flags = ["--gcp-project", "p", "--dataset", "d", "--table", "t", "--location", "EU"]
+        fits = self.root / "work" / ("w" * 150)
+        for ws in (fits,) if os.name == "nt" else (fits, fits / ("w" * 200) / ("w" * 200)):
+            ws.mkdir(parents=True, exist_ok=True)
+            command = (
+                f"\n  bqaa_agy.py enable --workspace {bqaa_agy._shell_arg(str(ws))} "
+                "--config <config> --gcp-project p --dataset d --table t --location EU"
+            )
+            for label, raw in (
+                ("refused", b'{"defaults": {"dataset": "ds"}}'), ("unreadable", b"[]"),
+            ):
+                for json_flag in ([], ["--json"]):
+                    with self.subTest(length=len(str(ws)), config=label, flags=json_flag):
+                        cfg.write_bytes(raw)
+                        rc, out, err = self._main_in_process([
+                            "enable", "--local", "--workspace", str(ws), "--config", str(cfg),
+                            *flags, *json_flag,
+                        ])
+                        self.assertEqual(rc, 1, out + err)
+                        message = json.loads(out)["error"] if json_flag else err
+                        first = message.splitlines()[0]
+                        self.assertIn(
+                            "Refusing enable --local with destination flag(s) (--gcp-project, "
+                            "--dataset, --table, --location) for workspace ",
+                            first,
+                        )
+                        self.assertEqual(first.endswith(f" {ws}:"), ws == fits, first)
+                        if label == "refused":
+                            self.assertIn(
+                                f"run the same command without --local:{command}", message
+                            )
+                        else:
+                            self.assertIn("\nThe global config cannot be read (", message)
+                            self.assertIn(
+                                "\nNothing was changed. Fix that file (see status), then run "
+                                "this command again.",
+                                message,
+                            )
+                        self.assertFalse((ws / ".agents").exists())
 
     def test_windows_command_words_split_as_the_c_runtime_does(self) -> None:
         """The test helper splits a Windows command line as a Windows program would.
@@ -8253,9 +8305,20 @@ class CliAndE2ETests(unittest.TestCase):
 
     # The text `flush` and `drain` print after the number of queues left for each reason.
     _CONFLICT_LINE = (
-        " destination(s) that configs with different http_endpoint values write to, or may "
-        "(with allow_workspace_destination_override, a workspace can choose its table). Give "
+        " destination(s) that configs with different http_endpoint values write to. Give "
         "them one http_endpoint, or separate tables, then try again."
+    )
+    _OFF_RULE_LINE = (
+        " destination(s) whose table a project rule that is off names with another "
+        "http_endpoint, as it may have queued rows there before. Give the configs one "
+        "http_endpoint, or remove the rule that is off (rows it queued then go to the other "
+        "endpoint), then try again."
+    )
+    _ANY_TABLE_LINE = (
+        " destination(s) in a spool directory where a config with another http_endpoint "
+        "lets workspaces choose their table (allow_workspace_destination_override). Give the "
+        "configs one http_endpoint, give that config a spool_dir of its own, or turn "
+        "allow_workspace_destination_override off in it, then try again."
     )
     _UNKNOWN_LINE = (
         " destination(s) whose table no config names in their spool directory, while the "
@@ -8268,11 +8331,15 @@ class CliAndE2ETests(unittest.TestCase):
     )
 
     def _assert_held(self, out: str, queue: Path, code: str) -> None:
-        """Asserts that a `flush --json` run left `queue` alone, for the reason `code`."""
+        """Asserts that a `flush --json` run left `queue` alone, for the reason `code`.
+
+        `code` is the whole reason, or the part of it before the colon.
+        """
         payload = json.loads(out)
         (result,) = [r for r in payload["destinations"] if r["dest_dir"] == str(queue)]
         self.assertEqual(result["outcome"], "error", result)
-        self.assertTrue(str(result["last_error"]).startswith(f"{code}: "), result)
+        reason = str(result["last_error"])
+        self.assertTrue(reason == code or reason.startswith(f"{code}: "), result)
         self.assertEqual((result["pending_remaining"], result["rows_sent"]), (1, 0), result)
         if "wait" in payload:
             # Like every destination of `flush --wait`, though it waits for no lock.
@@ -8331,6 +8398,8 @@ class CliAndE2ETests(unittest.TestCase):
         without --all or --wait, sends them; a queue for one endpoint still goes
         out. With BQAA_BIGQUERY_API_BASE set, every request goes there, so all do.
         """
+        import drainer  # noqa: PLC0415
+
         server_b = self._second_server()
         ws_a, ws_b, ws_c = self._workspaces("ws-a", "ws-b", "ws-c")
         self._write_global_config({"projects": {
@@ -8354,7 +8423,7 @@ class CliAndE2ETests(unittest.TestCase):
                     rc, out, err = self._routed("flush", ws, "--json", *flags, env=env)
                     self.assertEqual(rc, 1, out + err)
                     self.assertEqual(len(json.loads(out)["destinations"]), 1)
-                    self._assert_held(out, shared, "endpoint_conflict")
+                    self._assert_held(out, shared, drainer.ENDPOINT_CONFLICT)
                     self.assertEqual(envelope.read_bytes(), envelope_bytes)
                     rc, out, err = self._routed("flush", ws, *flags, env=env)
                     self.assertEqual(rc, 1, out + err)
@@ -8364,7 +8433,7 @@ class CliAndE2ETests(unittest.TestCase):
                 queue_c = self._queue_sample_rows("p-c", "evt-c1")
                 rc, out, err = self._routed("flush", ws_a, "--all", "--json", *flags, env=env)
                 self.assertEqual(rc, 1, out + err)
-                self._assert_held(out, shared, "endpoint_conflict")
+                self._assert_held(out, shared, drainer.ENDPOINT_CONFLICT)
                 self.assertEqual(spool.list_pending_files(queue_c), [])
         self.assertEqual(self._sent_ids(self.server), ["evt-c1", "evt-c1"])
         self.assertEqual(self._sent_ids(server_b), [])
@@ -8461,6 +8530,8 @@ class CliAndE2ETests(unittest.TestCase):
         A rule that lets workspaces choose their table can write to any queue, so
         its endpoint counts for all.
         """
+        import drainer  # noqa: PLC0415
+
         server_b = self._second_server()
         ws_a, ws_none, ws_w = self._workspaces("ws-a", "ws-none", "ws-w")
         env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
@@ -8489,7 +8560,7 @@ class CliAndE2ETests(unittest.TestCase):
                 queue = self._queue_sample_rows("p-def", "evt-d2")
                 rc, out, err = self._routed("flush", ws_a, "--json", env={**env, **trace})
                 self.assertEqual(rc, 1, out + err)
-                self._assert_held(out, queue, "endpoint_conflict")
+                self._assert_held(out, queue, drainer.ENDPOINT_CONFLICT)
                 spool.list_pending_files(queue)[0].unlink()
         rule_w = {"enabled": True, "gcp_project": "p-w", "dataset": "ds"}
         for override in (True, False):
@@ -8503,7 +8574,14 @@ class CliAndE2ETests(unittest.TestCase):
                 rc, out, err = self._routed("flush", ws_a, "--json", env=env)
                 if override:
                     self.assertEqual(rc, 1, out + err)
-                    self._assert_held(out, queue, "endpoint_conflict")
+                    self._assert_held(out, queue, drainer.ENDPOINT_CONFLICT_ANY_TABLE)
+                    rc, out, err = self._routed("flush", ws_a, env=env)
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertEqual(
+                        [ln for ln in out.splitlines() if ln.startswith("Left queued:")],
+                        [f"Left queued: 1{self._ANY_TABLE_LINE}"],
+                        out,
+                    )
                     spool.list_pending_files(queue)[0].unlink()
                 else:
                     self.assertEqual(rc, 0, out + err)
@@ -8517,6 +8595,8 @@ class CliAndE2ETests(unittest.TestCase):
         endpoint still counts against a config that writes to the same table. A
         table that no config can queue rows for now goes by the ones that name it.
         """
+        import drainer  # noqa: PLC0415
+
         server_b = self._second_server()
         ws_a, ws_none = self._workspaces("ws-a", "ws-none")
         env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
@@ -8529,7 +8609,14 @@ class CliAndE2ETests(unittest.TestCase):
             queue = self._queue_sample_rows("p-a", "evt-a1")
             rc, out, err = self._routed("flush", ws_none, "--json", env=env)
             self.assertEqual(rc, 1, out + err)
-            self._assert_held(out, queue, "endpoint_conflict")
+            self._assert_held(out, queue, drainer.ENDPOINT_CONFLICT_OFF_RULE)
+            rc, out, err = self._routed("flush", ws_none, env=env)
+            self.assertEqual(rc, 1, out + err)
+            self.assertEqual(
+                [ln for ln in out.splitlines() if ln.startswith("Left queued:")],
+                [f"Left queued: 1{self._OFF_RULE_LINE}"],
+                out,
+            )
             spool.list_pending_files(queue)[0].unlink()
         with self.subTest(rule="on", defaults="off"):
             self._write_global_config({
@@ -8545,6 +8632,8 @@ class CliAndE2ETests(unittest.TestCase):
     def test_flush_counts_a_table_choosing_config_only_while_it_can_queue_rows(self) -> None:
         """allow_workspace_destination_override in defaults counts for every queue only
         while a workspace without a rule can trace, as BQAA_TRACE_ENABLED=true lets it."""
+        import drainer  # noqa: PLC0415
+
         server_b = self._second_server()
         (ws_a,) = self._workspaces("ws-a")
         self._write_global_config({
@@ -8560,7 +8649,7 @@ class CliAndE2ETests(unittest.TestCase):
             "flush", ws_a, "--json", env={**env, "BQAA_TRACE_ENABLED": "true"}
         )
         self.assertEqual(rc, 1, out + err)
-        self._assert_held(out, queue, "endpoint_conflict")
+        self._assert_held(out, queue, drainer.ENDPOINT_CONFLICT_ANY_TABLE)
         rc, out, err = self._routed("flush", ws_a, "--json", env=env)
         self.assertEqual(rc, 0, out + err)
         self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), (["evt-a1"], []))
@@ -8679,14 +8768,18 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual(self._sent_ids(self.server), [])
 
     def _assert_drain_held(self, out: str, code: str) -> None:
-        """Asserts that a `drain --json` run left its one queued envelope, for the reason `code`."""
+        """Asserts that a `drain --json` run left its one queued envelope, for the reason `code`.
+
+        `code` is the whole reason, or the part of it before the colon.
+        """
         payload = json.loads(out)
         self.assertEqual(
             (payload["outcome"], payload["pending_remaining"], payload["rows_sent"]),
             ("error", 1, 0),
             payload,
         )
-        self.assertTrue(payload["last_error"].startswith(f"{code}: "), payload)
+        reason = payload["last_error"]
+        self.assertTrue(reason == code or reason.startswith(f"{code}: "), payload)
 
     def test_flush_and_drain_keep_rows_queued_before_the_kill_switch(self) -> None:
         """BQAA_TRACE_ENABLED=false stops new rows, not the ones queued before it.
@@ -8696,15 +8789,27 @@ class CliAndE2ETests(unittest.TestCase):
         allow_workspace_destination_override). With the kill switch set, `flush`,
         `flush --all`, and `drain` keep that queue all the same.
         """
+        import drainer  # noqa: PLC0415
+
         server_b = self._second_server()
         (ws_a,) = self._workspaces("ws-a")
         env = {"BQAA_HTTP_ENDPOINT": server_b.base_url, "BQAA_TRACE_ENABLED": "false"}
         rule_a = {"enabled": True, "dataset": "ds", "http_endpoint": self.server.base_url}
         cases = (
-            ("same table", {"enabled": True, "gcp_project": "p-shared", "dataset": "ds"}, "p-shared"),
-            ("chosen table", {"enabled": True, "allow_workspace_destination_override": True}, "p-a"),
+            (
+                "same table",
+                {"enabled": True, "gcp_project": "p-shared", "dataset": "ds"},
+                "p-shared",
+                drainer.ENDPOINT_CONFLICT,
+            ),
+            (
+                "chosen table",
+                {"enabled": True, "allow_workspace_destination_override": True},
+                "p-a",
+                drainer.ENDPOINT_CONFLICT_ANY_TABLE,
+            ),
         )
-        for label, defaults, project in cases:
+        for label, defaults, project, reason in cases:
             self._write_global_config(
                 {"defaults": defaults, "projects": {str(ws_a): {**rule_a, "gcp_project": project}}}
             )
@@ -8716,9 +8821,9 @@ class CliAndE2ETests(unittest.TestCase):
                     )
                     self.assertEqual(rc, 1, out + err)
                     if command[0] == "flush":
-                        self._assert_held(out, queue, "endpoint_conflict")
+                        self._assert_held(out, queue, reason)
                     else:
-                        self._assert_drain_held(out, "endpoint_conflict")
+                        self._assert_drain_held(out, reason)
             spool.list_pending_files(queue)[0].unlink()
         self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), ([], []))
 
@@ -8811,6 +8916,45 @@ class CliAndE2ETests(unittest.TestCase):
                 self._assert_held(out, shared, "endpoint_conflict")
         self.assertEqual(len(spool.list_pending_files(shared)), 1)
         self.assertEqual(self._sent_ids(self.server), [])
+
+    def test_flush_and_drain_take_a_queue_named_through_a_link_from_where_it_leads(
+        self,
+    ) -> None:
+        """A queue named through a link to its spool dir counts the configs of that dir.
+
+        B's BQAA_SPOOL_DIR, or drain --dest-dir, may name the spool that A's rule
+        sets through a link. The queue's folder is taken with links resolved, so
+        A's endpoint counts, and the queue stays.
+        """
+        import drainer  # noqa: PLC0415
+
+        server_b = self._second_server()
+        ws_a, ws_b = self._workspaces("ws-a", "ws-b")
+        queue = self._queue_sample_rows("p-target", "evt-t1")
+        link = self.root / "spool-link"
+        self._symlink_or_skip(self.spool_dir, link)
+        linked = link / queue.name
+        self.assertEqual(
+            drainer._queue_dir_parts(linked),
+            (drainer._spool_dir_key(self.spool_dir), queue.name),
+        )
+        self._write_global_config({"projects": {
+            str(ws_a): {
+                "enabled": True, "spool_dir": str(self.spool_dir), "gcp_project": "p-target",
+                "dataset": "ds", "http_endpoint": self.server.base_url,
+            },
+            str(ws_b): {"enabled": True, "gcp_project": "p-target", "dataset": "ds"},
+        }})
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
+        rc, out, err = self._routed("flush", ws_b, "--json", env={**env, "BQAA_SPOOL_DIR": str(link)})
+        self.assertEqual(rc, 1, out + err)
+        self._assert_held(out, linked, drainer.ENDPOINT_CONFLICT)
+        rc, out, err = self._routed(
+            "drain", ws_b, "--once", "--dest-dir", str(linked), "--json", env=env
+        )
+        self.assertEqual(rc, 1, out + err)
+        self._assert_drain_held(out, drainer.ENDPOINT_CONFLICT)
+        self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), ([], []))
 
     def test_import_flush_and_backfill_route_their_queue_as_flush_does(self) -> None:
         """`import --flush` and `backfill` send their queue as `flush` would, or keep it.
@@ -9140,6 +9284,8 @@ class CliAndE2ETests(unittest.TestCase):
 
     def test_drain_and_drainer_route_a_dest_dir_that_ends_in_a_dot(self) -> None:
         """A --dest-dir of "." or ".." is routed as the queue it names once resolved."""
+        import drainer  # noqa: PLC0415
+
         server_b = self._second_server()
         ws_a, ws_b = self._workspaces("ws-a", "ws-b")
         self._write_global_config({"projects": {
@@ -9177,8 +9323,10 @@ class CliAndE2ETests(unittest.TestCase):
                     self.assertEqual(rc, 0, out + err)
                     self.assertEqual(left, [])
                     self.assertIn(event, self._sent_ids(self.server))
-        # After a link, ".." is taken from where the link leads, as the system takes
-        # it when the drainer drains that queue.
+        # After a link, ".." is taken as the system takes it when the drainer opens
+        # the path: from where the link leads on POSIX, but from the folder of the
+        # link on Windows, which drops "link\.." before it follows a link (and so
+        # does os.path.realpath there). The path is routed as the folder opened.
         with self.subTest("drainer", dest_dir="link/.."):
             queue = self._queue_sample_rows("p-a", "evt-link")
             below = spool.dead_letter_dir(queue)
@@ -9186,15 +9334,18 @@ class CliAndE2ETests(unittest.TestCase):
             link = self.root / "elsewhere" / "link"
             link.parent.mkdir()
             self._symlink_or_skip(below, link)
-            rc, err = self._run_drainer(
-                ["--dest-dir", os.path.join(link, os.pardir), "--once", "--ignore-backoff"], env
-            )
+            dest = os.path.join(link, os.pardir)
+            routed = os.path.join(*drainer._queue_dir_parts(Path(dest)))
+            self.assertTrue(os.path.samefile(dest, routed), routed)
+            opens_queue = os.path.samefile(dest, queue)
+            self.assertEqual(opens_queue, os.name != "nt")
+            rc, err = self._run_drainer(["--dest-dir", dest, "--once", "--ignore-backoff"], env)
             left = spool.list_pending_files(queue)
             for envelope in left:
                 envelope.unlink()
             self.assertEqual(rc, 0, err)
-            self.assertEqual(left, [])
-            self.assertIn("evt-link", self._sent_ids(self.server))
+            self.assertEqual(len(left), 0 if opens_queue else 1)
+            self.assertEqual("evt-link" in self._sent_ids(self.server), opens_queue)
         self.assertEqual(self._sent_ids(server_b), [])
 
     def test_drainer_reads_the_global_config_as_config_py_does(self) -> None:
@@ -9260,7 +9411,8 @@ class CliAndE2ETests(unittest.TestCase):
         ensure_drainer checks the queue as `flush` does, with its caller's
         environment, and starts none while the global config cannot be read. A
         drainer it starts gets --routed. With BQAA_BIGQUERY_API_BASE set, every
-        queue goes there.
+        queue goes there. on_held gets the reason a queue stays, and nothing when
+        no drainer starts for another reason, as in a dry run.
         """
         import config  # noqa: PLC0415
         import drainer  # noqa: PLC0415
@@ -9288,26 +9440,219 @@ class CliAndE2ETests(unittest.TestCase):
                 env[key] = os.environ[key]
         (self.root / "tmp").mkdir(exist_ok=True)
 
-        def started(ws: Path, **extra: str) -> list[list[str]]:
+        def started(ws: Path, held: tuple[str, ...] = (), **extra: str) -> list[list[str]]:
             calls: list[list[str]] = []
+            reasons: list[str] = []
             with mock.patch.dict(os.environ, {**env, **extra}, clear=True), mock.patch.object(
                 drainer.subprocess, "Popen", side_effect=lambda cmd, **kwargs: calls.append(list(cmd))
             ):
                 cfg = config.resolve_config(
                     workspace_paths=[str(ws)], config_path=str(self.config_path)
                 )
-                self.assertEqual(drainer.ensure_drainer(cfg), bool(calls))
+                self.assertEqual(
+                    drainer.ensure_drainer(cfg, on_held=reasons.append), bool(calls)
+                )
+            self.assertEqual(reasons, list(held))
             return calls
 
         for ws in (ws_a, ws_b):
             with self.subTest(ws=ws.name):
-                self.assertEqual(started(ws), [])
+                self.assertEqual(started(ws, (drainer.ENDPOINT_CONFLICT,)), [])
+        self.assertEqual(started(ws_b, BQAA_DRY_RUN="true"), [])
         (cmd,) = started(ws_c)
         self.assertIn("--routed", cmd)
         self.assertEqual(len(started(ws_b, BQAA_BIGQUERY_API_BASE=server_b.base_url)), 1)
         self.config_path.write_bytes(b"[]")
         trace = {"BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "p-env", "BQAA_DATASET": "ds"}
-        self.assertEqual(started(ws_c, **trace), [])
+        self.assertEqual(started(ws_c, (drainer.ROUTING_UNAVAILABLE,), **trace), [])
+
+    def test_status_and_doctor_show_a_queue_that_flush_and_the_hooks_keep(self) -> None:
+        """`status` and `doctor` say why `flush` and the hooks leave a queue unsent.
+
+        `status` gives the reason and what to do, in its text and as upload_held
+        in --json, and still exits 0. `doctor` fails queue_routing, or warns
+        while the workspace does not trace. Nothing is held with one endpoint for
+        all, and a dry run, which sends nothing, shows no hold.
+        """
+        import drainer  # noqa: PLC0415
+
+        # What status and doctor say about a queue that is held: why, then what to do.
+        self.assertEqual(
+            drainer.describe_hold(drainer.ENDPOINT_CONFLICT),
+            "endpoint_conflict: configs with different http_endpoint values write to this "
+            "table. Give them one http_endpoint, or separate tables, then try again.",
+        )
+        server_b = self._second_server()
+        ws_a, ws_b = self._workspaces("ws-a", "ws-b")
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
+        rule_a = {
+            "enabled": True, "gcp_project": "p-shared", "dataset": "ds",
+            "http_endpoint": self.server.base_url,
+        }
+        rule_b = {"enabled": True, "gcp_project": "p-shared", "dataset": "ds"}
+        a_off = {**rule_a, "enabled": False}
+        a_any = {**rule_a, "gcp_project": "p-a", "allow_workspace_destination_override": True}
+        # (label, A's rule, B's rule, the workspace checked, why its queue stays)
+        cases = (
+            ("rules on", rule_a, rule_b, ws_b, drainer.ENDPOINT_CONFLICT),
+            ("A's rule off", a_off, rule_b, ws_b, drainer.ENDPOINT_CONFLICT_OFF_RULE),
+            ("A's rule off, from A", a_off, rule_b, ws_a, drainer.ENDPOINT_CONFLICT_OFF_RULE),
+            ("A chooses tables", a_any, rule_b, ws_b, drainer.ENDPOINT_CONFLICT_ANY_TABLE),
+            ("both rules off", a_off, {**rule_b, "enabled": False}, ws_b, drainer.ENDPOINT_CONFLICT),
+            ("one endpoint", {**rule_a, "http_endpoint": server_b.base_url}, rule_b, ws_b, None),
+            ("dry run", rule_a, {**rule_b, "dry_run": True}, ws_b, None),
+        )
+        for label, a, b, ws, reason in cases:
+            with self.subTest(label):
+                self._write_global_config({"projects": {str(ws_a): a, str(ws_b): b}})
+                rc, out, err = self._routed("status", ws, "--json", env=env)
+                self.assertEqual((rc, json.loads(out)["upload_held"]), (0, reason), out + err)
+                rc, out, err = self._routed("status", ws, env=env)
+                self.assertEqual(rc, 0, out + err)
+                self.assertEqual(
+                    [line for line in out.splitlines() if line.startswith("  upload held")],
+                    [] if reason is None else [f"  upload held   : {drainer.describe_hold(reason)}"],
+                    out,
+                )
+                rc, out, err = self._routed("doctor", ws, "--json", env=env)
+                payload = json.loads(out)
+                checks = {c["name"]: c for c in payload["checks"]}
+                if label == "dry run":
+                    self.assertNotIn("queue_routing", checks)
+                    continue
+                if reason is None:
+                    self.assertEqual(rc, 0, out + err)
+                    self.assertEqual(
+                        checks["queue_routing"],
+                        {
+                            "name": "queue_routing", "ok": True, "advisory": False,
+                            "detail": "flush and the hooks send this table's queue",
+                        },
+                    )
+                    continue
+                detail = (
+                    "flush and the hooks leave this table's queue unsent: "
+                    + drainer.describe_hold(reason)
+                )
+                traces = (a if ws is ws_a else b)["enabled"] is True
+                self.assertEqual(
+                    checks["queue_routing"],
+                    {"name": "queue_routing", "ok": False, "advisory": not traces, "detail": detail},
+                )
+                if traces:
+                    self.assertEqual((rc, payload["ok"]), (1, False), out + err)
+                rc, out, err = self._routed("doctor", ws, env=env)
+                marker = "FAIL" if traces else "WARN"
+                self.assertIn(f"\n  [{marker}] queue_routing: {detail}\n", out)
+        self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), ([], []))
+
+    def test_hooks_log_why_they_start_no_drainer_once_an_hour(self) -> None:
+        """The hooks log why they start no drainer for a queue that `flush` would keep.
+
+        errors.log gets the table, the reason, and what to do, and no path. The
+        same line is logged again only after an hour, or at once when the one
+        logged has a time still to come, and another line at once.
+        """
+        import datetime  # noqa: PLC0415
+
+        import config  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+        import hook_entrypoint  # noqa: PLC0415
+        import schema  # noqa: PLC0415
+        import state  # noqa: PLC0415
+
+        server_b = self._second_server()
+        ws_a, ws_b = self._workspaces("ws-a", "ws-b")
+        rule_a = {
+            "enabled": True, "gcp_project": "p-shared", "dataset": "ds",
+            "http_endpoint": self.server.base_url,
+        }
+        rule_b = {"enabled": True, "gcp_project": "p-shared", "dataset": "ds"}
+        state_dir = self.root / "state"
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(self.home),
+            "TMPDIR": str(self.root / "tmp"),
+            "BQAA_SPOOL_DIR": str(self.spool_dir),
+            "BQAA_STATE_DIR": str(state_dir),
+            "BQAA_HTTP_ENDPOINT": server_b.base_url,
+        }
+        for key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        (self.root / "tmp").mkdir(exist_ok=True)
+        log = state_dir / "errors.log"
+
+        def hook_event() -> list[str]:
+            """Runs the hooks' drainer step for B; returns what errors.log says, by line."""
+            calls: list[list[str]] = []
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                drainer.subprocess, "Popen", side_effect=lambda cmd, **kwargs: calls.append(list(cmd))
+            ):
+                cfg = config.resolve_config(
+                    workspace_paths=[str(ws_b)], config_path=str(self.config_path)
+                )
+                hook_entrypoint._spawn_drainer(cfg, [{}], os.environ, state_mod=state)
+            self.assertEqual(calls, [])
+            lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+            return [line.split("] ", 1)[1] for line in lines]
+
+        def logged(reason: str) -> str:
+            return (
+                "Background upload to p-shared.ds.agent_events is held: "
+                f"{drainer.describe_hold(reason)} Its rows stay queued (see status)."
+            )
+
+        self._write_global_config({"projects": {str(ws_a): rule_a, str(ws_b): rule_b}})
+        conflict = logged(drainer.ENDPOINT_CONFLICT)
+        self.assertEqual(hook_event(), [conflict])
+        self.assertEqual(hook_event(), [conflict])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        for stamp in (
+            now - datetime.timedelta(hours=1, seconds=1), now + datetime.timedelta(days=1)
+        ):
+            log.write_text(f"[{schema.iso_timestamp(stamp)}] {conflict}\n", encoding="utf-8")
+            self.assertEqual(hook_event(), [conflict, conflict])
+        self._write_global_config({"projects": {
+            str(ws_a): {**rule_a, "enabled": False}, str(ws_b): rule_b,
+        }})
+        off_rule = logged(drainer.ENDPOINT_CONFLICT_OFF_RULE)
+        self.assertEqual(hook_event(), [conflict, conflict, off_rule])
+        self.assertEqual(hook_event(), [conflict, conflict, off_rule])
+
+    def test_enable_and_projects_json_mask_the_user_name_and_password_of_http_endpoint(
+        self,
+    ) -> None:
+        """`enable --json` and `projects --json` print http_endpoint without its userinfo.
+
+        As they mask the token command; the config file keeps the URL as given.
+        """
+        for given, shown in (
+            ("https://user:" + "FAKE_PASS_31337@bq.example/x", "https://[REDACTED]@bq.example/x"),
+            ("https://FAKE_" + "TOKEN_31337@bq.example", "https://[REDACTED]@bq.example"),
+            ("https://user:FAKE@" + "PASS_31337@bq.example", "https://[REDACTED]@bq.example"),
+            ("user:FAKE_" + "PASS_31337@bq.example/x", "[REDACTED]@bq.example/x"),
+            ("https://bq.example/a@b", "https://bq.example/a@b"),
+        ):
+            with self.subTest(given):
+                rule = {"gcp_project": "p", "dataset": "ds", "http_endpoint": given}
+                self._write_global_config({
+                    "defaults": {"http_endpoint": given},
+                    "projects": {str(self.workspace): rule},
+                })
+                for scope in (["--global"], []):
+                    proc = self._run_cli([
+                        "enable", *scope, "--json",
+                        "--config", str(self.config_path), "--workspace", str(self.workspace),
+                    ])
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(json.loads(proc.stdout)["entry"]["http_endpoint"], shown)
+                proc = self._run_cli(["projects", "--json", "--config", str(self.config_path)])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(json.loads(proc.stdout)["defaults"]["http_endpoint"], shown)
+                saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["defaults"]["http_endpoint"], given)
+                self.assertEqual(saved["projects"][str(self.workspace)]["http_endpoint"], given)
 
     def test_projects_and_status_never_print_token_command_unredacted(self) -> None:
         secret = "FAKE_CMD_" + "SECRET_31337"

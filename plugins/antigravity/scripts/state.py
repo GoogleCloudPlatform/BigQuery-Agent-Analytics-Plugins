@@ -3864,18 +3864,73 @@ def locked_conversation_state(
         pass
 
 
+def _logged_since(log_path: Path, message: str, since: float) -> bool:
+  """Whether the end of errors.log at `log_path` has `message` from `since` on.
+
+  Only the last 64 KiB are read, and a line stamped with a time still to come
+  does not count.
+  """
+  flags = (
+      os.O_RDONLY
+      | getattr(os, "O_NOFOLLOW", 0)
+      | getattr(os, "O_CLOEXEC", 0)
+      | getattr(os, "O_NONBLOCK", 0)
+  )
+  try:
+    fd = os.open(log_path, flags)
+  except OSError:
+    return False
+  chunks: list[bytes] = []
+  try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+      return False
+    os.lseek(fd, max(0, st.st_size - 65_536), os.SEEK_SET)
+    left = 65_536
+    while left > 0:
+      chunk = os.read(fd, left)
+      if not chunk:
+        break
+      chunks.append(chunk)
+      left -= len(chunk)
+  except OSError:
+    return False
+  finally:
+    os.close(fd)
+  now = time.time()
+  for raw in b"".join(chunks).decode("utf-8", "replace").splitlines():
+    stamp, sep, text = raw[1:].partition("] ")
+    if not raw.startswith("[") or not sep or text != message:
+      continue
+    when = schema_mod.parse_iso_timestamp(stamp)
+    if when is not None and since <= when.timestamp() <= now:
+      return True
+  return False
+
+
 def append_error_log(
     state_dir: str | os.PathLike[str],
     message: str,
     *,
     max_bytes: int = 262_144,
     env: Mapping[str, str] | None = None,
+    once_per_s: float = 0.0,
 ) -> None:
-  """Appends a single redacted diagnostic line to <state_dir>/errors.log."""
+  """Appends a single redacted diagnostic line to <state_dir>/errors.log.
+
+  With `once_per_s`, the line is left out when the same line was logged less
+  than that many seconds ago, so a check that fails on every hook event does
+  not fill the log.
+  """
   try:
     directory = ensure_private_dir(state_dir, env=env)
     log_path = directory / "errors.log"
     if os.path.islink(log_path):
+      return
+    clean_msg = sanitize_mod.redact_diagnostic(str(message), max_chars=2048)
+    if once_per_s > 0 and _logged_since(
+        log_path, clean_msg, time.time() - once_per_s
+    ):
       return
     try:
       st = os.lstat(log_path)
@@ -3886,7 +3941,6 @@ def append_error_log(
     except FileNotFoundError:
       pass
 
-    clean_msg = sanitize_mod.redact_diagnostic(str(message), max_chars=2048)
     line = f"[{schema_mod.iso_timestamp()}] {clean_msg}\n"
     flags = (
         os.O_WRONLY

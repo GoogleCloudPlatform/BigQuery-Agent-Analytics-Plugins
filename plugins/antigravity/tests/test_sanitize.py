@@ -66,13 +66,19 @@ class _WorkStr(str):
 
 
 class _CountingRegex:
-  """Proxy around a compiled regex counting calls and matched characters."""
+  """Proxy around a compiled regex counting calls and matched characters.
+
+  `window_chars` adds up the text each call is given. `scanned_chars` adds up
+  the text that match and search must read: from `pos` to the end of the
+  match, or to the end of the window when a search finds nothing.
+  """
 
   def __init__(self, pat: object) -> None:
     self._pat = pat
     self.calls = 0
     self.matched_chars = 0
     self.window_chars = 0
+    self.scanned_chars = 0
 
   def match(self, string: str, pos: int = 0, endpos: int | None = None) -> object:
     self.calls += 1
@@ -81,6 +87,7 @@ class _CountingRegex:
     m = self._pat.match(string, pos) if endpos is None else self._pat.match(string, pos, endpos)
     if m is not None:
       self.matched_chars += m.end() - m.start()
+      self.scanned_chars += m.end() - m.start()
     return m
 
   def search(self, string: str, pos: int = 0, endpos: int | None = None) -> object:
@@ -90,6 +97,7 @@ class _CountingRegex:
     m = self._pat.search(string, pos) if endpos is None else self._pat.search(string, pos, endpos)
     if m is not None:
       self.matched_chars += m.end() - m.start()
+    self.scanned_chars += max(0, (hi if m is None else m.end()) - pos)
     return m
 
   def finditer(self, string: str, pos: int = 0, endpos: int | None = None) -> object:
@@ -2009,7 +2017,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       specs[google] = (pat_b, c_key, c_prefix, repl, end_b)
       with mock.patch.object(sanitize, "_TOKEN_PATTERN_SPECS", tuple(specs)):
         out = sanitize.redact_text(payload)
-      work = c_key.calls + c_key.matched_chars + c_prefix.calls + c_prefix.matched_chars
+      work = sum(
+          c.calls + c.matched_chars + c.scanned_chars for c in (c_key, c_prefix)
+      )
       return work, out
 
     def fallback_work(payload: str) -> tuple[int, str]:
@@ -2020,8 +2030,11 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           bigquery_rest, "_DIAG_SECRET_PATTERNS", tuple(patterns)
       ), mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
         out = bigquery_rest.redact_diagnostic(payload, max_chars=0)
-      return c_key.calls + c_key.matched_chars, out
+      return c_key.calls + c_key.matched_chars + c_key.scanned_chars, out
 
+    # scanned_chars, not window_chars: each try is given the rest of the text,
+    # so window_chars grows with the square of its length even when each try
+    # reads only a few characters.
     for label, builder in (
         ("keys_inside_keys", lambda n: ("AIza1234" * n) + "B" * 35),
         ("prefixes_without_keys", lambda n: "xAIza1234 " * n),
