@@ -23,6 +23,7 @@ sys.dont_write_bytecode = True
 
 import argparse
 import contextlib
+import copy
 import importlib
 import inspect
 import json
@@ -1912,6 +1913,46 @@ def _spool_dir_key(path: str | os.PathLike[str]) -> str:
     return os.path.normcase(os.path.realpath(os.fspath(path)))
 
 
+def _spool_dir_is_set(cfg: Any) -> bool:
+    """True when BQAA_SPOOL_DIR or a config's spool_dir set cfg.spool_dir.
+
+    Otherwise config.py puts the spool in PLUGIN_DATA, or in the temp directory.
+    """
+    return str(getattr(cfg, "spool_dir_source", "") or "") in (
+        "env", "global:defaults", "global:project",
+    )
+
+
+def _default_spool_keys(env: Mapping[str, str], config_mod: Any) -> frozenset[str]:
+    """The spool dirs of hooks for a config whose spool_dir is not set, as keys.
+
+    A host gives its hooks PLUGIN_DATA, its plugin data directory, so these are
+    the `spool` folder of every one that bqaa_agy.py would discover, and the spool
+    in the temp directory, which is used without PLUGIN_DATA.
+    """
+    roots: list[Path] = []
+    base_data_dir = getattr(config_mod, "_default_base_data_dir", None)
+    if callable(base_data_dir):
+        no_plugin_data = {k: v for k, v in env.items() if k != "PLUGIN_DATA"}
+        roots.append(Path(base_data_dir(no_plugin_data)) / "spool")
+    home = _expand_path_with_env("~", env, config_mod=config_mod)
+    if not _has_unexpanded_tilde(home):
+        roots.extend(path / "spool" for path in _spool.host_plugin_data_dirs(home))
+    return frozenset(_spool_dir_key(root) for root in roots if not _has_unexpanded_tilde(root))
+
+
+def _queue_dir_parts(dest: Path) -> tuple[str, str]:
+    """The spool dir of the queue `dest`, as a key, and the name of the queue.
+
+    A path that ends in "." or ".." names its queue only once links are resolved,
+    as the system resolves them when the queue is drained.
+    """
+    path = Path(dest)
+    if path.name in ("", os.pardir):
+        path = Path(os.path.realpath(path))
+    return _spool_dir_key(path.parent), path.name
+
+
 def route_queues(
     cfg: Any,
     dest_dirs: Iterable[Path],
@@ -1932,7 +1973,13 @@ def route_queues(
     config a workspace can resolve to (config.routing_configs, and `cfg`) is
     matched to the queues by table, among the configs that queue rows in the
     queue's spool directory: a config whose spool_dir is another directory never
-    wrote there. Only a project rule (one that is off now may have queued rows
+    wrote there. A config whose spool_dir is not set (by BQAA_SPOOL_DIR or a
+    spool_dir of its own) may have queued rows in the spool of any host's plugin
+    data directory, as the hooks get PLUGIN_DATA from the host that runs them, or
+    in the one in the temp directory. The hooks may also run without the
+    BQAA_SPOOL_DIR of this shell, so the configs are taken without it too. A
+    path in `dest_dirs` that ends in "." or ".." is taken once links are
+    resolved. Only a project rule (one that is off now may have queued rows
     before) or a config with tracing on writes to the table it names; when none
     of them names a queue's table, its rows are from before, and every config
     naming it counts. BQAA_TRACE_ENABLED=false stops new rows, not the ones
@@ -1949,6 +1996,8 @@ def route_queues(
     there is more than one endpoint, or when the global config could not be read,
     here or when `cfg` was resolved, so the rules that set one are unknown. With
     BQAA_BIGQUERY_API_BASE set, or one endpoint for all, `cfg` sends every queue.
+    When `cfg` is for another endpoint, a config that is on now goes first, as
+    the token command of a rule that is off may be out of use.
 
     `config_path` is the global config file (by default the one `cfg` was
     resolved from), and `read_config` reads it as (content, warning).
@@ -2001,7 +2050,14 @@ def route_queues(
     # can write to any table; config)
     rows: list[tuple[str | None, str, str, bool, bool, Any]] = []
     try:
-        for scope in [cfg, *routing(data, env=env, config_path=str(path))]:
+        scopes = [cfg, *routing(data, env=env, config_path=str(path))]
+        if (env.get("BQAA_SPOOL_DIR") or "").strip():
+            scopes += routing(
+                data,
+                env={k: v for k, v in env.items() if k != "BQAA_SPOOL_DIR"},
+                config_path=str(path),
+            )
+        for scope in scopes:
             root = _spool._spool_root(scope)
             live = getattr(scope, "enabled", False) is True or any(
                 str(source).startswith("global:project:")
@@ -2016,15 +2072,23 @@ def route_queues(
                 anywhere and (live or trace in _TRACE_ON),
                 scope,
             ))
-        dest_roots = {dest: _spool_dir_key(Path(dest).parent) for dest in targets}
+        parts = {dest: _queue_dir_parts(dest) for dest in targets}
+        if len({row[2] for row in rows}) == 1:
+            return same
+        shared = _default_spool_keys(env, config_mod)
     except (OSError, RuntimeError, ValueError):
         return unavailable
-    if len({row[2] for row in rows}) == 1:
-        return same
     plan: dict[Path, Any] = {}
     for dest in targets:
-        local = [row for row in rows if row[0] is None or row[0] == dest_roots[dest]]
-        named = [row for row in local if row[1] == Path(dest).name]
+        root, name = parts[dest]
+        local = [
+            row
+            for row in rows
+            if row[0] is None
+            or row[0] == root
+            or (root in shared and not _spool_dir_is_set(row[5]))
+        ]
+        named = [row for row in local if row[1] == name]
         writers = [row for row in named if row[3]] or named
         endpoints = {row[2] for row in writers} | {row[2] for row in local if row[4]}
         if not writers:
@@ -2032,7 +2096,8 @@ def route_queues(
         elif len(endpoints) > 1:
             plan[dest] = ENDPOINT_CONFLICT
         else:
-            plan[dest] = cfg if rows[0][2] in endpoints else writers[0][5]
+            on = [row for row in writers if getattr(row[5], "enabled", False) is True]
+            plan[dest] = cfg if rows[0][2] in endpoints else (on or writers)[0][5]
     return plan
 
 
@@ -2346,6 +2411,26 @@ def _load_drainer_config(
     # override resolved defaults.
     if config_path:
         cfg.config_path = config_path
+    return _apply_drainer_flags(
+        cfg,
+        http_timeout=http_timeout,
+        max_retry_age=max_retry_age,
+        batch_size=batch_size,
+        max_batch_bytes=max_batch_bytes,
+        partition_expiration_days=partition_expiration_days,
+    )
+
+
+def _apply_drainer_flags(
+    cfg: Any,
+    *,
+    http_timeout: float | None,
+    max_retry_age: int | None,
+    batch_size: int | None,
+    max_batch_bytes: int | None,
+    partition_expiration_days: Any = _RETENTION_NOT_FORWARDED,
+) -> Any:
+    """Sets on `cfg` the settings that drainer flags give, and returns it."""
     if http_timeout is not None:
         cfg.http_timeout_s = float(http_timeout)
     if max_retry_age is not None:
@@ -2391,14 +2476,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    cfg = _load_drainer_config(
-        config_path=args.config,
-        http_timeout=args.http_timeout,
-        max_retry_age=args.max_retry_age,
-        batch_size=args.batch_size,
-        max_batch_bytes=args.max_batch_bytes,
-        partition_expiration_days=args.partition_expiration_days,
-    )
+    flags = {
+        "http_timeout": args.http_timeout,
+        "max_retry_age": args.max_retry_age,
+        "batch_size": args.batch_size,
+        "max_batch_bytes": args.max_batch_bytes,
+        "partition_expiration_days": args.partition_expiration_days,
+    }
+    cfg = _load_drainer_config(config_path=args.config, **flags)
     config_mod = _import_sibling("config")
     dest_dir = _expand_path_with_env(
         args.dest_dir, os.environ, config_mod=config_mod
@@ -2409,6 +2494,9 @@ def main(argv: list[str] | None = None) -> int:
             # As `drain` does: the queue goes to the endpoint of the configs that
             # write to it, or stays. (A ~ that cannot be expanded fails below.)
             drain_cfg = route_queues(cfg, [dest_dir], config_mod=config_mod)[dest_dir]
+            if drain_cfg is not cfg and not isinstance(drain_cfg, str):
+                # The flags given apply to the config the queue goes out with.
+                drain_cfg = _apply_drainer_flags(copy.copy(drain_cfg), **flags)
         if isinstance(drain_cfg, str):
             res = skipped_destination_result(dest_dir, drain_cfg)
             for line in held_queue_lines([res]):

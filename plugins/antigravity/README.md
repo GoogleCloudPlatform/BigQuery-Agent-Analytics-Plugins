@@ -839,7 +839,14 @@ rules, the config of a workspace that no rule applies to, and the one of the
 current workspace, each with the current environment. Only the configs that
 queue rows in the queue's spool directory count: a config whose `spool_dir` is
 another directory, once links are resolved, never wrote there, but one whose `~`
-cannot be expanded may have. A project rule writes to the table it names even
+cannot be expanded may have. A config whose spool directory is not set (no
+`spool_dir` of its own or in `"defaults"`, and no `BQAA_SPOOL_DIR`) counts in
+the `spool` folder of every host plugin data directory
+(`~/.gemini/*/plugin_data/bigquery-agent-analytics-antigravity`) and in the
+one in the temp directory, as the hooks queue rows under the `PLUGIN_DATA` of
+the host that runs them. The hooks may also run without the shell's
+`BQAA_SPOOL_DIR`, so the configs count as they are without it too. A project
+rule writes to the table it names even
 while it is off, as it may have queued rows before; another config does while
 its tracing is on. `BQAA_TRACE_ENABLED=false` stops new rows, not the ones
 queued before, so the configs count as they would without it. When none of them
@@ -848,9 +855,11 @@ Where they all use one `http_endpoint`, or `BQAA_BIGQUERY_API_BASE` sends every
 request to one place, every queue is sent as before. Otherwise a queue goes to
 the `http_endpoint` of the configs that write to its table, with the current
 workspace's config (its token command included) when that is for the same
-endpoint, as before, or else with one of theirs. It is left as it is instead,
-and when it holds rows it reports `outcome: "error"`, the command exits `1`,
-and the text output counts it on a `Left queued:` line, when:
+endpoint, as before, or else with one of theirs, one whose tracing is on when
+there is one, as the token command of a rule that is off may be out of use.
+It is left as it is instead, and when it holds rows it reports
+`outcome: "error"`, the command exits `1`, and the text output counts it on a
+`Left queued:` line, when:
 
 - configs with different `http_endpoint` values write to its table, or may: a
   config that turns `allow_workspace_destination_override` on lets a workspace
@@ -871,7 +880,9 @@ while the global config cannot be read: its rows wait for a `flush` that can
 send them. They pass `--routed` to the drainer, which then skips the check, as
 the endpoint and table it is given would hide a conflict. `scripts/drainer.py`
 run by hand checks its queue unless `--routed` is given, and prints the
-`Left queued:` line to stderr.
+`Left queued:` line to stderr. When it sends the queue with another config, its
+`--batch-size`, `--max-batch-bytes`, `--max-retry-age`, `--http-timeout`, and
+`--partition-expiration-days` apply to that config too.
 
 `bqaa_agy.py import` writes rows only for a workspace whose tracing is on, as
 the hooks do. For a workspace that was never enabled or opted out, one whose

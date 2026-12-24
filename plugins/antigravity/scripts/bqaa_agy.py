@@ -381,19 +381,6 @@ def _expand_user_path(raw: str, env: Mapping[str, str]) -> str:
     return raw
 
 
-def _lstat_dir_owned(path: Path, euid: int | None) -> os.stat_result | None:
-    """Returns lstat for a real (non-symlink) directory owned by euid, else None."""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return None
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        return None
-    if euid is not None and getattr(st, "st_uid", euid) != euid:
-        return None
-    return st
-
-
 def _candidate_activity_mtime(path: Path) -> float:
     """Most recent activity time for a host plugin data dir (bounded, no symlinks).
 
@@ -451,31 +438,15 @@ def _candidate_activity_mtime(path: Path) -> float:
 def _discover_plugin_data_dirs(env: Mapping[str, str] | None = None) -> list[Path]:
     """Returns host plugin data dirs for this plugin, most recently active first.
 
-    Hosts place per-plugin data at `~/.gemini/<app-data-dir>/plugin_data/<plugin>`.
-    Only one directory level under `~/.gemini` is scanned. Every traversed
-    component must be a real directory (not a symlink) owned by the current user,
-    matching the symlink rules used for spool and state directories.
+    The directories are those of spool.host_plugin_data_dirs: hosts place
+    per-plugin data at `~/.gemini/<app-data-dir>/plugin_data/<plugin>`, and
+    every component must be a real directory owned by the current user.
     """
     active_env = env if env is not None else os.environ
     home = Path(_expand_user_path("~", active_env))
     if _has_unexpanded_tilde(home):
         return []
-    gemini_dir = home / ".gemini"
-    getuid = getattr(os, "geteuid", None)
-    euid = int(getuid()) if getuid is not None else None
-    # The search root itself must also be a real directory owned by the user.
-    if _lstat_dir_owned(gemini_dir, euid) is None:
-        return []
-    found: list[Path] = []
-    try:
-        children = sorted(gemini_dir.iterdir(), key=lambda p: p.name)
-    except OSError:
-        return []
-    for child in children:
-        plugin_data = child / "plugin_data"
-        candidate = plugin_data / _PLUGIN_NAME
-        if all(_lstat_dir_owned(p, euid) is not None for p in (child, plugin_data, candidate)):
-            found.append(candidate)
+    found = _spool.host_plugin_data_dirs(home)
     # Most recent activity first; ties broken deterministically by path.
     found.sort(key=lambda p: (-_candidate_activity_mtime(p), str(p)))
     return found
@@ -2007,9 +1978,11 @@ def _reconcile_project_rules(projects: Mapping[str, Any], keys: Sequence[str]) -
     routing setting missing from that key would silently fall back to
     ``defaults``. A key that leaves out a safety setting (``enabled``,
     ``dry_run``, ``privacy_mode``, ``record_hostname``,
-    ``allow_workspace_destination_override``) inherits it from ``defaults`` and
-    environment variables instead, which can be stricter than any key, so only a
-    fail-closed value is copied and the result is never looser than before.
+    ``allow_workspace_destination_override``), or gives one a value the resolver
+    ignores (such as null), inherits it from ``defaults`` and environment
+    variables instead, which can be stricter than any key, so only a fail-closed
+    value is copied, over such a value too, and the result is never looser than
+    before.
     Values the keys disagree on stay as written. Returns notices naming every
     copied setting and every disagreement, including a safety setting that one
     key loosens and another leaves to be inherited.
@@ -2034,7 +2007,7 @@ def _reconcile_project_rules(projects: Mapping[str, Any], keys: Sequence[str]) -
             }
             if True in states.values():
                 for k in order:
-                    if field not in projects[k]:
+                    if states[k] is None:
                         projects[k][field] = _FAIL_CLOSED_RULE_VALUES[field]
                         copied[k].append(field)
                         states[k] = True
@@ -2377,8 +2350,9 @@ def _copy_parent_rule(
     Both resolvers name the rule that applied by its own key. Another key for the
     same folder (``~/proj``, a trailing separator, a symlink) did not apply, and
     its settings are not copied, but a fail-closed safety setting it gives that
-    the rule that applied leaves to be inherited is, as _reconcile_project_rules
-    copies one between such keys, so the new rule is never looser than both.
+    the rule that applied leaves to be inherited (leaves out, or gives a value
+    the resolver ignores, such as null) is, as _reconcile_project_rules copies
+    one between such keys, so the new rule is never looser than both.
     Returns notices naming the settings copied and the ones left out.
     """
     before = {k: v for k, v in projects.items() if k != new_key}
@@ -2401,13 +2375,6 @@ def _copy_parent_rule(
         for k, v in before[parent_key].items()
         if k not in ("enabled", "agy_project")
     }
-    notices: list[str] = []
-    if inherited:
-        notices.append(
-            f"Copied {', '.join(sorted(inherited))} from the project rule for {parent_key}, "
-            "which applied to this workspace until now: a project rule replaces the one "
-            "of a parent folder"
-        )
     folder = Path(_expand_user_path(parent_key, os.environ))
     others = [] if _has_unexpanded_tilde(folder) else sorted(
         k
@@ -2417,12 +2384,25 @@ def _copy_parent_rule(
     final = dict(inherited)
     taken: dict[str, list[str]] = {k: [] for k in others}
     for field, closed in _FAIL_CLOSED_RULE_VALUES.items():
-        if field == "enabled" or field in inherited:
+        # A value the resolver ignores leaves the setting to be inherited, as
+        # leaving it out does.
+        if field == "enabled" or (
+            field in inherited and _is_fail_closed_value(field, inherited[field]) is not None
+        ):
             continue
         for k in others:
             if field in before[k] and _is_fail_closed_value(field, before[k][field]) is True:
                 final[field] = closed
                 taken[k].append(field)
+    replaced = {field for names in taken.values() for field in names}
+    kept = sorted(field for field in inherited if field not in replaced)
+    notices: list[str] = []
+    if kept:
+        notices.append(
+            f"Copied {', '.join(kept)} from the project rule for {parent_key}, "
+            "which applied to this workspace until now: a project rule replaces the one "
+            "of a parent folder"
+        )
     missing = object()
     for k in others:
         left = sorted(
