@@ -23899,8 +23899,9 @@ class TestParityAndTranscript(unittest.TestCase):
     """The held marker is rewritten and removed under one lock, leaving no file.
 
     A transcript marked while the marker is being removed is not lost: the
-    mark waits for the removal, then lists it alone. A removal that cannot
-    take the lock in time removes nothing; a mark rewrites the marker anyway.
+    mark waits for the removal, then lists it alone. Neither a removal nor a
+    mark that cannot take the lock in time changes the marker, as the other
+    may be under way meanwhile: the caller of the mark keeps the turn elsewhere.
     """
     env = self._hook_env("held_lock")
     st_dir = Path(env["BQAA_STATE_DIR"])
@@ -23943,11 +23944,13 @@ class TestParityAndTranscript(unittest.TestCase):
       state.fcntl.flock(fd, state.fcntl.LOCK_EX)
       state.unlink_held_marker(st_dir, conv, env=env, lock_timeout_s=0.05)
       self.assertTrue(marker.is_file())
-      state.mark_transcript_held(st_dir, conv, txs[0], env=env, lock_timeout_s=0.05)
-      self.assertEqual(state.read_held_marker(st_dir, conv, env=env), (hashes[::-1], False))
+      self.assertFalse(
+          state.mark_transcript_held(st_dir, conv, txs[0], env=env, lock_timeout_s=0.05)
+      )
+      self.assertEqual(state.read_held_marker(st_dir, conv, env=env), ([hashes[1]], False))
     finally:
       os.close(fd)
-    state.unlink_held_marker(st_dir, conv, env=env, seen=(hashes, False))
+    state.unlink_held_marker(st_dir, conv, env=env, seen=([hashes[1]], False))
     self.assertEqual(os.listdir(st_dir), [])
 
   def test_a_held_marker_written_again_after_a_turn_start_skips_again(self) -> None:
@@ -26750,6 +26753,25 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(len(files), 1)
     return json.loads(files[0].read_text(encoding="utf-8"))
 
+  def _assert_held_in_state(self, kept: dict[str, object]) -> None:
+    """Checks that the state ``kept`` holds a turn no state directory could.
+
+    It is dry-run until each transcript of the turn is read to its end, and
+    sends no text from then on; the steps of the turn keep both limits.
+    """
+    limited = kept.get("limited_turn")
+    limited = limited if isinstance(limited, dict) else {}
+    self.assertEqual(
+        (
+            kept.get("privacy_mode"),
+            kept.get("dry_run"),
+            kept.get("held_steps"),
+            limited.get("d"),
+            limited.get("w"),
+        ),
+        ("metadata_only", True, True, True, True),
+    )
+
   def test_an_event_that_cannot_share_a_held_turn_still_holds_its_own(
       self,
   ) -> None:
@@ -26760,9 +26782,10 @@ class TestParityAndTranscript(unittest.TestCase):
     tell whether it is of that turn and sends nothing. Its own policy and that
     of the child it runs in still hold: an opt-out holds its turn, and the
     limits of a child are kept for the next turns. Its transcript, which the
-    conversation did not name before, and its execution are held as well, so
-    once the lock is free, an opt-out is lifted and the next turn has started
-    in the owner, a late Stop of the turn sends nothing of it.
+    conversation did not name before, and its execution are held as well, in
+    the owner's own directory while that lock is not free, so once it is, an
+    opt-out is lifted and the next turn has started in the owner, a late Stop
+    of the turn sends nothing of it.
     """
     if state.fcntl is None:
       self.skipTest("needs fcntl to hold the lock of the usual directory")
@@ -26810,13 +26833,15 @@ class TestParityAndTranscript(unittest.TestCase):
             (kept.get("dry_run"), kept.get("privacy_mode")),
             (next_sent[0], next_sent[1]),
         )
-        # Its turn is held, as one that waits for a held turn is.
-        held = state.read_held_marker_with_tag(base, turn.conv_id)
+        # Its turn is held, as one that waits for a held turn is: in the
+        # owner's own directory, as the lock of the usual one is not free.
+        self.assertEqual(list(base.glob("held-*.json")), [])
+        held = state.read_held_marker_with_tag(c1, turn.conv_id)
         self.assertIsNotNone(held)
         self.assertIn(state.path_hash(str(secret_in)), held[0])
         self.assertIn(
             state.execution_hash(execution["executionId"]),
-            state.read_held_executions(base, turn.conv_id),
+            state.read_held_executions(c1, turn.conv_id),
         )
         turn.write_step(secret_in, "PLANNER_RESPONSE", f"{_CHILD_SECRET} body")
         if "enabled" in policy:
@@ -26927,6 +26952,600 @@ class TestParityAndTranscript(unittest.TestCase):
     later = turn.owner_turn("later reply")
     self.assertIn("later reply", self._live(later))
     self.assertNotIn(_CHILD_SECRET, json.dumps(sent + later))
+
+  def test_a_child_that_opts_out_is_held_while_the_usual_record_cannot_be_written(
+      self,
+  ) -> None:
+    """A child's opt-out holds its turn while what is held elsewhere cannot be shared.
+
+    As above, the owner's own directory keeps a skip record its state took,
+    which cannot be added where it goes in the usual directory. A turn starts
+    in a child that opts out: it is held, and the record and the tag the state
+    keeps are left as they were, so once the record can be written and the
+    child opts in again, the late events of that turn send nothing, and the
+    next turn goes out under the limits the opt-out left.
+    """
+    turn, _other, c1, _c2 = self._split_turn("unwritable_record_child")
+    self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+    held_in = turn.transcript.with_name("held.jsonl")
+    held_in.write_text("", encoding="utf-8")
+    with self._base_dir_unusable(turn):
+      self._run_held_turn(turn, "owner", turn.owner, held_in, reply=True)
+      self.assertIn("second reply", self._live(turn.owner_turn("second reply")))
+    digest = state._conv_digest(turn.conv_id)
+    record = c1 / f"skip-{digest}.json"
+    kept = (record.read_bytes(), self._conv_state(c1).get("held_marker_tag"))
+    self.assertEqual(state.read_skip_record(c1, turn.conv_id)[2], kept[1])
+    base = Path(turn.env["BQAA_STATE_DIR"])
+    if not base.exists():
+      base.mkdir(mode=0o700)
+    in_the_way = base / f"skip-{digest}.json"
+    in_the_way.mkdir()
+    child = turn.child("child", '{"enabled": false}')
+    prompt = f"{_CHILD_SECRET} prompt"
+    turn.write_step(turn.transcript, "USER_INPUT", prompt)
+    turn.fire("PreInvocation", child, invocationNum=0, lastUserInput=prompt)
+    self.assertEqual(turn.take_calls(), [])
+    left = (record.read_bytes(), self._conv_state(c1).get("held_marker_tag"))
+    in_the_way.rmdir()
+    turn.set_policy(child, "{}")
+    reply = f"{_CHILD_SECRET} reply"
+    turn.write_step(turn.transcript, "PLANNER_RESPONSE", reply)
+    turn.fire("PostInvocation", turn.owner, invocationNum=0, modelOutput=reply)
+    turn.stop(turn.owner)
+    self.assertEqual(turn.take_calls(), [])
+    self._assert_turn_sent(turn.owner_turn("later reply"), (False, "metadata_only"))
+    self.assertEqual(left, kept)
+
+  def test_an_event_with_no_workspace_is_held_while_a_record_cannot_be_shared(
+      self,
+  ) -> None:
+    """An event that names no workspace is held while a record cannot be shared.
+
+    The state_dir of another workspace keeps a skip record the usual directory
+    does not hold yet, and the lock there is not free. An event of the traced
+    conversation that names no workspace cannot tell whether it is of the
+    turn that record holds back, so its turn is held, in the owner's own
+    directory: once the lock is free and the next turn has started, a late
+    Stop that names its transcript sends nothing of it.
+    """
+    if state.fcntl is None:
+      self.skipTest("needs fcntl to hold the lock of the usual directory")
+    turn, _other, c1, c2 = self._split_turn("unnamed_unshared")
+    self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+    held_in = turn.transcript.with_name("held.jsonl")
+    secret_in = turn.transcript.with_name("secret.jsonl")
+    for path in (held_in, secret_in):
+      path.write_text("", encoding="utf-8")
+    marker = ([state.path_hash(str(held_in))], False, state.new_held_marker_tag(), {})
+    self.assertTrue(state.add_to_skip_record(c2, turn.conv_id, marker, None))
+    turn.write_step(secret_in, "USER_INPUT", "a private request")
+    turn.write_step(secret_in, "PLANNER_RESPONSE", f"{_CHILD_SECRET} body")
+    tx = {"transcriptPath": str(secret_in)}
+    with self._usual_dir_locked(turn):
+      turn.fire("PostInvocation", None, invocationNum=0, **tx)
+    self.assertEqual(turn.take_calls(), [])
+    held = state.read_held_marker_with_tag(c1, turn.conv_id)
+    sent = turn.owner_turn("second reply")
+    self.assertIn("second reply", self._live(sent))
+    turn.stop(turn.owner, **tx)
+    sent += turn.take_calls()
+    self.assertNotIn("a private request", json.dumps(sent))
+    self.assertNotIn(_CHILD_SECRET, json.dumps(sent))
+    self.assertIsNotNone(held)
+    self.assertIn(state.path_hash(str(secret_in)), held[0])
+
+  def test_an_event_with_no_workspace_is_held_while_a_skip_record_waits(
+      self,
+  ) -> None:
+    """An event that names no workspace is held while a skip record waits.
+
+    The usual directory keeps a skip record the state of the conversation did
+    not skip: one written for it, or one a turn left while the global config
+    could not be read. An event that names no workspace adds the transcript it
+    names to that record, as an event that names one does, so once the next
+    turn has started a late Stop that names it sends nothing of it.
+    """
+    for case in ("record", "refused"):
+      with self.subTest(case=case):
+        tag = f"unnamed_waits_{case}"
+        env = self._hook_env(tag)
+        env.pop("BQAA_TRACE_ENABLED")
+        gpath = config.default_global_config_path(env)
+        gpath.parent.mkdir(parents=True)
+        turn = _ChildTurn(self.root, env, tag)
+        good = json.dumps({"projects": {str(turn.owner): _TRACED}})
+        gpath.write_text(good, encoding="utf-8")
+        turn.fire("SessionStart", turn.owner)
+        self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+        base = Path(env["BQAA_STATE_DIR"])
+        held_in = turn.transcript.with_name("held.jsonl")
+        secret_in = turn.transcript.with_name("secret.jsonl")
+        for path in (held_in, secret_in):
+          path.write_text("", encoding="utf-8")
+        if case == "record":
+          tag_now = state.new_held_marker_tag()
+          marker = ([state.path_hash(str(held_in))], False, tag_now, {})
+          self.assertTrue(
+              state.add_to_skip_record(base, turn.conv_id, marker, None, env=env)
+          )
+        else:
+          gpath.write_text('{"projects":', encoding="utf-8")
+          turn.start(turn.owner)
+          self.assertEqual(turn.take_calls(), [])
+          gpath.write_text(good, encoding="utf-8")
+        digest = state._conv_digest(turn.conv_id)
+        self.assertTrue((base / f"skip-{digest}.json").is_file())
+        self.assertEqual(list(base.glob("held-*.json")), [])
+        turn.write_step(secret_in, "USER_INPUT", "a private request")
+        turn.write_step(secret_in, "PLANNER_RESPONSE", f"{_CHILD_SECRET} body")
+        tx = {"transcriptPath": str(secret_in)}
+        turn.fire("PostInvocation", None, invocationNum=0, **tx)
+        self.assertEqual(turn.take_calls(), [])
+        recorded = state.read_skip_record(base, turn.conv_id)
+        sent = turn.owner_turn("second reply")
+        self.assertIn("second reply", self._live(sent))
+        turn.stop(turn.owner, **tx)
+        sent += turn.take_calls()
+        self.assertNotIn("a private request", json.dumps(sent))
+        self.assertNotIn(_CHILD_SECRET, json.dumps(sent))
+        self.assertIn(state.path_hash(str(secret_in)), recorded[0])
+
+  def test_a_blocked_tool_keeps_its_record_elsewhere_while_the_usual_lock_is_taken(
+      self,
+  ) -> None:
+    """A tool a child blocks leaves its record elsewhere while the usual lock is taken.
+
+    The skip record of the steps it leaves is not written where the lock is
+    not free, as another hook may write it meanwhile, but in the owner's own
+    directory. Not every state of the conversation reads that one, so this
+    state does not count those steps as skipped either: the rest of the turn
+    sends nothing, and the next turn goes out under the limits the opt-out
+    left.
+    """
+    if state.fcntl is None:
+      self.skipTest("needs fcntl to hold the lock of the usual directory")
+    turn, _other, c1, _c2 = self._split_turn("blocked_tool_locked")
+    base = Path(turn.env["BQAA_STATE_DIR"])
+    self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+    child = turn.child("child", '{"enabled": false}')
+    turn.start(turn.owner)
+    self.assertTrue(turn.take_calls())
+    with self._usual_dir_locked(turn):
+      turn.fire(
+          "PreToolUse",
+          child,
+          toolCall={"id": "t1", "name": "run_command"},
+          stepIdx=turn._next_step,
+      )
+    self.assertEqual(turn.take_calls(), [])
+    digest = state._conv_digest(turn.conv_id)
+    left = (
+        (base / f"skip-{digest}.json").exists(),
+        (c1 / f"skip-{digest}.json").is_file(),
+    )
+    turn.write_step(turn.transcript, "RUN_COMMAND", f"{_CHILD_SECRET} out")
+    turn.write_step(turn.transcript, "PLANNER_RESPONSE", "second reply")
+    turn.set_policy(child, "{}")
+    turn.fire("PostInvocation", turn.owner, invocationNum=0)
+    turn.stop(turn.owner)
+    self.assertEqual(turn.take_calls(), [])
+    self._assert_turn_sent(turn.owner_turn("later reply"), (False, "metadata_only"))
+    self.assertEqual(left, (False, True))
+
+  def test_a_turn_held_while_a_marker_is_removed_is_not_lost_with_it(self) -> None:
+    """A turn held while the held marker is being removed is kept elsewhere.
+
+    A hook takes the lock of the usual directory to remove the marker there.
+    The owner opts out and a turn runs meanwhile: it is not marked held in the
+    file the removal takes with it, but in the owner's own directory, so once
+    the owner opts in again the late Stop of that turn sends nothing of it,
+    and the next turn goes out.
+    """
+    if state.fcntl is None:
+      self.skipTest("needs fcntl to hold the lock of the usual directory")
+    turn, _other, c1, _c2 = self._split_turn("held_while_removed")
+    base = Path(turn.env["BQAA_STATE_DIR"])
+    self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+    held_in = turn.transcript.with_name("held.jsonl")
+    held_in.write_text("", encoding="utf-8")
+    self.assertTrue(state.mark_transcript_held(base, turn.conv_id, str(held_in)))
+    marker = base / f"held-{state._conv_digest(turn.conv_id)}.json"
+    self.assertTrue(marker.is_file())
+    turn.set_policy(turn.owner, '{"enabled": false}')
+    with self._usual_dir_locked(turn):
+      turn.start(turn.owner)
+      turn.reply(turn.owner)
+      # The removal goes on: the turn that skipped the marker started.
+      marker.unlink()
+    self.assertEqual(turn.take_calls(), [])
+    kept_in = len(list(c1.glob("held-*.json")))
+    turn.set_policy(turn.owner, "{}")
+    turn.stop(turn.owner)
+    sent = turn.take_calls()
+    later = turn.owner_turn("later reply")
+    self.assertIn("later reply", self._live(later))
+    self.assertNotIn(_CHILD_SECRET, json.dumps(sent + later))
+    self.assertEqual(kept_in, 1)
+
+  def test_an_event_a_saved_child_holds_back_leaves_a_record_it_cannot_share(
+      self,
+  ) -> None:
+    """An event a saved child holds back leaves the records as they are.
+
+    The owner's own directory keeps a skip record its state took, left while
+    the usual directory could not be used, and the lock of that one is not
+    free once it can be. A child the conversation ran in now opts out, or can
+    no longer be checked, and an event in the owner runs. As what the owner's
+    directory keeps cannot be shared, the turn is held there: the record and
+    the tag the state keeps are left as they were, so nothing counts the turn
+    as skipped, and its steps never go out live.
+    """
+    if state.fcntl is None:
+      self.skipTest("needs fcntl to hold the lock of the usual directory")
+    for case in ("opted_out", "lost"):
+      with self.subTest(case=case):
+        turn, _other, c1, _c2 = self._split_turn(f"saved_child_{case}")
+        base = Path(turn.env["BQAA_STATE_DIR"])
+        self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+        child = turn.child("child", "{}")
+        turn.start(child)
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", "child reply")
+        turn.fire("PostInvocation", child, invocationNum=0)
+        turn.stop(turn.owner)
+        self.assertIn("child reply", self._live(turn.take_calls()))
+        held_in = turn.transcript.with_name("held.jsonl")
+        held_in.write_text("", encoding="utf-8")
+        with self._base_dir_unusable(turn):
+          self._run_held_turn(turn, "owner", turn.owner, held_in, reply=True)
+          self.assertIn("second reply", self._live(turn.owner_turn("second reply")))
+        digest = state._conv_digest(turn.conv_id)
+        record = c1 / f"skip-{digest}.json"
+        kept = (record.read_bytes(), self._conv_state(c1).get("held_marker_tag"))
+        self.assertEqual(state.read_skip_record(c1, turn.conv_id)[2], kept[1])
+        if case == "opted_out":
+          turn.set_policy(child, '{"enabled": false}')
+        else:
+          elsewhere = turn.owner.parent / "elsewhere"
+          elsewhere.mkdir()
+          shutil.rmtree(child)
+          try:
+            os.symlink(elsewhere, child, target_is_directory=True)
+          except (OSError, NotImplementedError):
+            # Only Windows may lack symlink support; elsewhere a failure is a bug.
+            if os.name != "nt":
+              raise
+            self.skipTest("symlinks are not supported here")
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} body")
+        with self._usual_dir_locked(turn):
+          turn.fire("PostInvocation", turn.owner, invocationNum=0)
+        self.assertEqual(turn.take_calls(), [])
+        left = (
+            (base / f"skip-{digest}.json").exists(),
+            record.read_bytes(),
+            self._conv_state(c1).get("held_marker_tag"),
+            len(list(c1.glob("held-*.json"))),
+        )
+        if case == "opted_out":
+          turn.set_policy(child, "{}")
+        else:
+          child.unlink()
+        turn.stop(turn.owner)
+        self.assertNotIn(_CHILD_SECRET, self._live(turn.take_calls()))
+        self.assertEqual(left, (False, *kept, 1))
+
+  def test_a_transcript_a_waiting_event_cannot_add_to_the_record_is_held(
+      self,
+  ) -> None:
+    """A transcript an event cannot add to the skip record it waits for is held.
+
+    The usual directory keeps a skip record the owner's state did not skip,
+    and its lock is not free. An event of the turn names another transcript:
+    the record is not written meanwhile, so the transcript is marked held in
+    the owner's own directory instead, and a late Stop that names it once the
+    next turn has started sends nothing of it.
+    """
+    if state.fcntl is None:
+      self.skipTest("needs fcntl to hold the lock of the usual directory")
+    turn, _other, c1, _c2 = self._split_turn("waiting_record_locked")
+    base = Path(turn.env["BQAA_STATE_DIR"])
+    self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+    held_in = turn.transcript.with_name("held.jsonl")
+    secret_in = turn.transcript.with_name("secret.jsonl")
+    for path in (held_in, secret_in):
+      path.write_text("", encoding="utf-8")
+    marker = ([state.path_hash(str(held_in))], False, state.new_held_marker_tag(), {})
+    self.assertTrue(state.add_to_skip_record(base, turn.conv_id, marker, None))
+    record = base / f"skip-{state._conv_digest(turn.conv_id)}.json"
+    kept = record.read_bytes()
+    turn.write_step(secret_in, "PLANNER_RESPONSE", f"{_CHILD_SECRET} body")
+    tx = {"transcriptPath": str(secret_in)}
+    with self._usual_dir_locked(turn):
+      turn.fire("PostInvocation", turn.owner, invocationNum=0, **tx)
+    self.assertEqual(turn.take_calls(), [])
+    left = (record.read_bytes(), len(list(c1.glob("held-*.json"))))
+    sent = turn.owner_turn("second reply")
+    self.assertIn("second reply", self._live(sent))
+    turn.stop(turn.owner, **tx)
+    sent += turn.take_calls()
+    self.assertNotIn(_CHILD_SECRET, json.dumps(sent))
+    self.assertEqual(left, (kept, 1))
+
+  def test_a_blocked_event_no_directory_takes_the_record_of_is_held(self) -> None:
+    """A blocked event whose skip record no directory takes holds its turn.
+
+    A tool runs in a child that opts out, and the record of the steps it
+    leaves cannot be written anywhere. Its turn is marked held instead, which
+    holds back every state of the conversation, so a Stop in a workspace with
+    a state_dir of its own sends nothing of it. Where no directory takes the
+    mark either, the state of the conversation holds the turn.
+    """
+    for case in ("marked", "nowhere"):
+      with self.subTest(case=case):
+        turn, other, c1, _c2 = self._split_turn(f"blocked_unrecorded_{case}")
+        base = Path(turn.env["BQAA_STATE_DIR"])
+        self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+        child = turn.child("child", '{"enabled": false}')
+        turn.start(turn.owner)
+        self.assertTrue(turn.take_calls())
+        with contextlib.ExitStack() as stack:
+          stack.enter_context(
+              mock.patch.object(state, "add_to_skip_record", return_value=False)
+          )
+          if case == "nowhere":
+            stack.enter_context(
+                mock.patch.object(state, "mark_transcript_held", return_value=False)
+            )
+          turn.fire(
+              "PreToolUse",
+              child,
+              toolCall={"id": "t1", "name": "run_command"},
+              stepIdx=turn._next_step,
+          )
+        self.assertEqual(turn.take_calls(), [])
+        if case == "nowhere":
+          self._assert_held_in_state(self._conv_state(c1))
+          continue
+        self.assertEqual(len(list(base.glob("held-*.json"))), 1)
+        turn.write_step(turn.transcript, "RUN_COMMAND", f"{_CHILD_SECRET} out")
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} reply")
+        turn.stop(other)
+        self.assertNotIn(_CHILD_SECRET, json.dumps(turn.take_calls()))
+
+  def test_a_turn_no_directory_can_keep_held_is_held_in_its_state(self) -> None:
+    """A turn no state directory can keep held is held by the state it opened.
+
+    The turn may not be sent: the owner opts out, a held turn it may be of
+    waits, a child it joins opts out, or a child it ran in before does. No
+    directory takes the held marker, so the state holds the turn instead:
+    dry-run until each transcript it may be left in is read, no text from then
+    on, and the same for the steps of the turn. Nothing of it goes out once
+    every policy is lifted, nor from a late Stop that names its transcript.
+    """
+    for case in ("owner_opted_out", "waiting", "joined", "disabled_with_marker"):
+      with self.subTest(case=case):
+        turn, _gpath, _good = self._traced_turn(f"unkept_in_state_{case}")
+        base = Path(turn.env["BQAA_STATE_DIR"])
+        held_in = turn.transcript.with_name("held.jsonl")
+        secret_in = turn.transcript.with_name("secret.jsonl")
+        for path in (held_in, secret_in):
+          path.write_text("", encoding="utf-8")
+        child = turn.child("child", "{}")
+        if case == "disabled_with_marker":
+          turn.start(child)
+          turn.write_step(turn.transcript, "PLANNER_RESPONSE", "child reply")
+          turn.fire("PostInvocation", child, invocationNum=0)
+          turn.stop(turn.owner)
+          self.assertIn("child reply", self._live(turn.take_calls()))
+        if case == "owner_opted_out":
+          turn.set_policy(turn.owner, '{"enabled": false}')
+        else:
+          self.assertTrue(
+              state.mark_transcript_held(base, turn.conv_id, str(held_in), env=turn.env)
+          )
+        if case in ("joined", "disabled_with_marker"):
+          turn.set_policy(child, '{"enabled": false}')
+        tx = {"transcriptPath": str(secret_in)} if case == "waiting" else {}
+        with mock.patch.object(state, "mark_transcript_held", return_value=False):
+          if case in ("owner_opted_out", "joined"):
+            where = child if case == "joined" else turn.owner
+            turn.start(where)
+            turn.reply(where)
+          else:
+            turn.write_step(
+                secret_in if tx else turn.transcript,
+                "PLANNER_RESPONSE",
+                f"{_CHILD_SECRET} body",
+            )
+            turn.fire("PostInvocation", turn.owner, invocationNum=0, **tx)
+        self.assertEqual(turn.take_calls(), [])
+        kept = self._conv_state(base)
+        for workspace in (turn.owner, child):
+          turn.set_policy(workspace, "{}")
+        turn.stop(turn.owner)
+        sent = turn.take_calls() + turn.owner_turn("later reply")
+        turn.stop(turn.owner, **tx)
+        sent += turn.take_calls()
+        self.assertNotIn(_CHILD_SECRET, json.dumps(sent))
+        self._assert_held_in_state(kept)
+
+  def test_a_turn_held_while_a_record_is_not_shared_is_held_in_its_state(
+      self,
+  ) -> None:
+    """A turn held while a record cannot be shared is held by its state.
+
+    The state_dir of another workspace keeps a held turn the usual directory
+    does not hold yet, and the lock there is not free. An event in the owner,
+    in a child that opts out, or that names no workspace is held, and no
+    directory takes the held marker, so the state holds the turn instead.
+    Nothing of it goes out once the lock is free and the next turn has
+    started, nor from a late Stop that names its transcript.
+    """
+    if state.fcntl is None:
+      self.skipTest("needs fcntl to hold the lock of the usual directory")
+    for case in ("owner", "child_opted_out", "no_workspace"):
+      with self.subTest(case=case):
+        turn, _other, c1, c2 = self._split_turn(f"unshared_in_state_{case}")
+        self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+        held_in = turn.transcript.with_name("held.jsonl")
+        secret_in = turn.transcript.with_name("secret.jsonl")
+        for path in (held_in, secret_in):
+          path.write_text("", encoding="utf-8")
+        if case == "owner":
+          self.assertTrue(state.mark_transcript_held(c2, turn.conv_id, str(held_in)))
+        else:
+          tag_now = state.new_held_marker_tag()
+          marker = ([state.path_hash(str(held_in))], False, tag_now, {})
+          self.assertTrue(state.add_to_skip_record(c2, turn.conv_id, marker, None))
+        child = turn.child("child", '{"enabled": false}')
+        where = {"owner": turn.owner, "child_opted_out": child}.get(case)
+        turn.write_step(secret_in, "USER_INPUT", "a private request")
+        turn.write_step(secret_in, "PLANNER_RESPONSE", f"{_CHILD_SECRET} body")
+        tx = {"transcriptPath": str(secret_in)}
+        with self._usual_dir_locked(turn), mock.patch.object(
+            state, "mark_transcript_held", return_value=False
+        ):
+          turn.fire("PostInvocation", where, invocationNum=0, **tx)
+        self.assertEqual(turn.take_calls(), [])
+        kept = self._conv_state(c1)
+        turn.set_policy(child, "{}")
+        sent = turn.owner_turn("second reply")
+        turn.stop(turn.owner, **tx)
+        sent += turn.take_calls()
+        self.assertNotIn("a private request", json.dumps(sent))
+        self.assertNotIn(_CHILD_SECRET, json.dumps(sent))
+        self._assert_held_in_state(kept)
+
+  def test_an_unnamed_event_no_directory_can_hold_is_held_in_its_state(self) -> None:
+    """An event that names no workspace, where nothing takes its turn, holds it in its state.
+
+    The owner's state is kept in the usual directory. The owner opts out, or
+    a skip record its state did not skip waits there, and an event of the turn
+    names no workspace. Neither the record nor a held marker can be written,
+    so the state holds the turn instead, and nothing of it goes out once the
+    opt-out is lifted and the next turn has started, nor from a late Stop that
+    names its transcript.
+    """
+    for case in ("owner_off", "record_waits"):
+      with self.subTest(case=case):
+        tag = f"unnamed_in_state_{case}"
+        env = self._hook_env(tag)
+        env.pop("BQAA_TRACE_ENABLED")
+        gpath = config.default_global_config_path(env)
+        gpath.parent.mkdir(parents=True)
+        turn = _ChildTurn(self.root, env, tag)
+        rules = {"projects": {str(turn.owner): _TRACED}}
+        gpath.write_text(json.dumps(rules), encoding="utf-8")
+        turn.fire("SessionStart", turn.owner)
+        self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+        base = Path(env["BQAA_STATE_DIR"])
+        held_in = turn.transcript.with_name("held.jsonl")
+        secret_in = turn.transcript.with_name("secret.jsonl")
+        for path in (held_in, secret_in):
+          path.write_text("", encoding="utf-8")
+        if case == "owner_off":
+          turn.set_policy(turn.owner, '{"enabled": false}')
+        else:
+          tag_now = state.new_held_marker_tag()
+          marker = ([state.path_hash(str(held_in))], False, tag_now, {})
+          self.assertTrue(
+              state.add_to_skip_record(base, turn.conv_id, marker, None, env=env)
+          )
+        turn.write_step(secret_in, "USER_INPUT", "a private request")
+        turn.write_step(secret_in, "PLANNER_RESPONSE", f"{_CHILD_SECRET} body")
+        tx = {"transcriptPath": str(secret_in)}
+        with mock.patch.object(
+            state, "mark_transcript_held", return_value=False
+        ), mock.patch.object(state, "add_to_skip_record", return_value=False):
+          turn.fire("PostInvocation", None, invocationNum=0, **tx)
+        self.assertEqual(turn.take_calls(), [])
+        kept = self._conv_state(base)
+        turn.set_policy(turn.owner, "{}")
+        sent = turn.owner_turn("second reply")
+        turn.stop(turn.owner, **tx)
+        sent += turn.take_calls()
+        self.assertNotIn("a private request", json.dumps(sent))
+        self.assertNotIn(_CHILD_SECRET, json.dumps(sent))
+        self._assert_held_in_state(kept)
+
+  def test_a_turn_its_state_holds_keeps_the_limits_left_before_it(self) -> None:
+    """A turn its state holds keeps the limits of the steps left before it.
+
+    A child whose config cannot be read left the steps of a turn limited until
+    the next turn starts, and a held turn waits. An event that waits for it
+    names another transcript, which no state directory can mark held, so the
+    state holds the turn, and what the turn before left keeps its limits too.
+    Nothing of the new transcript goes out once the next turn has started, nor
+    from a late Stop that names it.
+    """
+    tag = "state_holds_after_limits"
+    turn, _held_in = self._after_a_held_turn(tag, "not_traced_turn")
+    self._assert_turn_sent(turn.owner_turn("first reply"), (False, "full"))
+    child = turn.child("child", '{"enabled":')
+    turn.start(child)
+    turn.set_policy(child, "{}")
+    turn.fire("PostInvocation", self.root / tag / "beside", invocationNum=1)
+    before = turn.state_doc()["limited_turn"]
+    self.assertEqual((before.get("d"), before.get("w")), (None, True))
+    secret_in = turn.transcript.with_name("secret.jsonl")
+    turn.write_step(secret_in, "USER_INPUT", "a later private request")
+    turn.write_step(secret_in, "PLANNER_RESPONSE", "LATE_PRIVATE_REPLY body")
+    tx = {"transcriptPath": str(secret_in)}
+    with mock.patch.object(state, "mark_transcript_held", return_value=False):
+      turn.fire("PostInvocation", turn.owner, invocationNum=0, **tx)
+    self.assertEqual(turn.take_calls(), [])
+    kept = turn.state_doc()
+    sent = turn.owner_turn("second reply")
+    turn.stop(turn.owner, **tx)
+    sent += turn.take_calls()
+    self.assertNotIn("a later private request", json.dumps(sent))
+    self.assertNotIn("LATE_PRIVATE_REPLY", json.dumps(sent))
+    self._assert_held_in_state(kept)
+    self.assertLessEqual(
+        {*before["t"], state.path_hash(str(secret_in))},
+        set(kept["limited_turn"]["t"]),
+    )
+
+  def test_a_transcript_named_while_a_marker_waits_is_held_for_every_state(
+      self,
+  ) -> None:
+    """A transcript named while a held marker waits is held for every state.
+
+    A skip record waits in the usual directory, which the state of another
+    workspace skipped already, and so does a held marker written since. An
+    event in the owner names another transcript. That is added to the marker,
+    which every state reads, not to the record, which the other state skipped,
+    so the next turn there skips it as well, and a late event there that names
+    it sends nothing of it.
+    """
+    turn, other, _c1, _c2 = self._split_turn("marked_for_every_state")
+    base = Path(turn.env["BQAA_STATE_DIR"])
+    self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+    held_in = turn.transcript.with_name("held.jsonl")
+    marked_in = turn.transcript.with_name("marked.jsonl")
+    secret_in = turn.transcript.with_name("secret.jsonl")
+    for path in (held_in, marked_in, secret_in):
+      path.write_text("", encoding="utf-8")
+    record = ([state.path_hash(str(held_in))], False, state.new_held_marker_tag(), {})
+    self.assertTrue(
+        state.add_to_skip_record(base, turn.conv_id, record, None, env=turn.env)
+    )
+    turn.start(other)
+    turn.take_calls()
+    self.assertTrue(
+        state.mark_transcript_held(base, turn.conv_id, str(marked_in), env=turn.env)
+    )
+    turn.write_step(secret_in, "USER_INPUT", "a later private request")
+    turn.write_step(secret_in, "PLANNER_RESPONSE", "LATE_PRIVATE_REPLY body")
+    tx = {"transcriptPath": str(secret_in)}
+    turn.fire("PostInvocation", turn.owner, invocationNum=0, **tx)
+    self.assertEqual(turn.take_calls(), [])
+    turn.start(other)
+    turn.fire("PostInvocation", other, invocationNum=0, **tx)
+    turn.stop(other, **tx)
+    sent = turn.take_calls()
+    self.assertNotIn("a later private request", json.dumps(sent))
+    self.assertNotIn("LATE_PRIVATE_REPLY", json.dumps(sent))
 
   def test_a_blocked_event_that_names_no_transcript_holds_back_other_directories(
       self,
@@ -28649,11 +29268,11 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(state.cleanup_held_markers(st_dir), 1)
     self.assertFalse(path.exists())
 
-  def test_a_skip_record_written_without_its_lock_takes_a_new_tag(self) -> None:
-    """A record whose lock is not free may be written meanwhile.
+  def test_a_skip_record_is_not_written_while_its_lock_is_not_free(self) -> None:
+    """A record whose lock is not free is left as it is.
 
-    The tag read before is not put back then: a state that keeps it would
-    count as having skipped what the record holds now.
+    Another hook may write it meanwhile, and what either adds would be lost,
+    whatever tag it took: the caller keeps the turn elsewhere instead.
     """
     st_dir = self.root / "skip_record_unlocked"
     conv = "conv-skip-record-unlocked"
@@ -28661,16 +29280,60 @@ class TestParityAndTranscript(unittest.TestCase):
     tag = state.new_held_marker_tag()
     self.assertTrue(state.add_to_skip_record(st_dir, conv, ([h0], False, tag, {}), None))
     seen = state.read_skip_record(st_dir, conv)
+    path = st_dir / f"skip-{state._conv_digest(conv)}.json"
+    kept = path.read_bytes()
 
     @contextlib.contextmanager
     def not_free(_directory: Path, _timeout_s: float) -> Iterator[bool]:
       yield False
 
     with mock.patch.object(state, "_held_marker_lock", not_free):
-      self.assertTrue(state.add_to_skip_record(st_dir, conv, ([h1], False, "", {}), seen))
-    now = state.read_skip_record(st_dir, conv)
-    self.assertEqual(now[0], [h0, h1])
-    self.assertNotIn(now[2], ("", tag))
+      for marker_tag in ("", state.new_held_marker_tag()):
+        added = ([h1], False, marker_tag, {h1: 5})
+        self.assertFalse(state.add_to_skip_record(st_dir, conv, added, seen))
+        self.assertEqual(path.read_bytes(), kept)
+    if state.fcntl is not None:
+      fd = os.open(st_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+      try:
+        state.fcntl.flock(fd, state.fcntl.LOCK_EX)
+        self.assertFalse(
+            state.add_to_skip_record(
+                st_dir, conv, ([h1], False, "", {}), seen, lock_timeout_s=0.05
+            )
+        )
+        self.assertEqual(path.read_bytes(), kept)
+      finally:
+        os.close(fd)
+    self.assertTrue(state.add_to_skip_record(st_dir, conv, ([h1], False, "", {}), seen))
+    self.assertEqual(state.read_skip_record(st_dir, conv), ([h0, h1], False, tag, {}))
+
+  def test_a_held_marker_is_not_written_while_its_lock_is_not_free(self) -> None:
+    """A held marker whose lock is not free is neither written nor created.
+
+    It may be being removed meanwhile, and what was added would go with it:
+    the caller keeps the turn in another directory instead.
+    """
+    st_dir = self.root / "held_unlocked"
+    conv = "conv-held-unlocked"
+    txs = [str(self.root / f"held_unlocked_{i}.jsonl") for i in range(2)]
+    path = st_dir / f"held-{state._conv_digest(conv)}.json"
+
+    @contextlib.contextmanager
+    def not_free(_directory: Path, _timeout_s: float) -> Iterator[bool]:
+      yield False
+
+    with mock.patch.object(state, "_held_marker_lock", not_free):
+      self.assertFalse(state.mark_transcript_held(st_dir, conv, txs[0]))
+    self.assertFalse(path.exists())
+    self.assertTrue(state.mark_transcript_held(st_dir, conv, txs[0]))
+    kept = path.read_bytes()
+    with mock.patch.object(state, "_held_marker_lock", not_free):
+      self.assertFalse(
+          state.mark_transcript_held(
+              st_dir, conv, txs[1], execution=state.execution_hash("exec-1")
+          )
+      )
+    self.assertEqual(path.read_bytes(), kept)
 
   def test_a_request_not_written_yet_is_kept_with_the_marker(self) -> None:
     """The marker, and the record of it, keep the request a held turn has to write.

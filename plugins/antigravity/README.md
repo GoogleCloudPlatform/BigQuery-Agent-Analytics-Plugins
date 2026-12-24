@@ -548,9 +548,11 @@ tighten-only**:
   otherwise, also when the conversation has state in more than one directory,
   as no state then knows every workspace of the turn. As such a turn is held
   even where each workspace is traced, `<state_dir>/errors.log` then gets a
-  line that starts `held a turn:` and says in how many directories. An event a
-  policy turns off that cannot open the conversation's state, for example as
-  its lock is not free, leaves one as well.
+  line that starts `held a turn:` and says in how many directories. It is also
+  held as an event of a held turn is (see below) while such a turn waits for a
+  turn start in its state, or while what another directory keeps of one cannot
+  be shared. An event a policy turns off that cannot open the conversation's
+  state, for example as its lock is not free, leaves one as well.
 
   The marker lists the transcripts such events named (up to 16) and how large
   each was, with a hash of the request of the held turn until an event that
@@ -570,12 +572,15 @@ tighten-only**:
   one in its defaults first, then those of its project rules in order), so that
   the events of every workspace keep it in one place, and else in the
   conversation's own. Events look in each of these, but not in one that is no
-  directory of this user. When no state directory can be written, for example
-  on a full disk, `<state_dir>/errors.log` gets a line that starts
-  `could not keep a held turn:` (see [Known Limitations](#known-limitations)).
-  The marker is changed and removed under a lock so that none marked meanwhile
-  is lost; if the lock is not free after a short wait, a removal leaves the
-  marker and a mark writes it anyway.
+  directory of this user. The marker is changed and removed only under a lock,
+  so that none marked meanwhile is lost: if the lock is not free after a short
+  wait, a removal leaves the marker, and a mark goes to the next of these
+  directories. When no state directory can be written, for example on a full
+  disk or while each of those locks is taken, `<state_dir>/errors.log` gets a
+  line that starts `could not keep a held turn:`, and the conversation's
+  state, if the event opened it, holds the turn instead: it stays in
+  `dry_run` until each transcript of the turn is read to its end, and in
+  `metadata_only` for good (see [Known Limitations](#known-limitations)).
 
   Once the conversation is traced, nothing goes out until its next turn starts,
   and a transcript an event names until then is listed too. The workspaces such
@@ -631,23 +636,28 @@ tighten-only**:
   parent workspace's config, adds its transcript as well, or the one read last
   when it names none, and its execution, as only the state it ran under holds
   its limits; with no transcript known, the record still holds back that
-  execution, and every state that did not skip it. The record also keeps the
-  largest size each was seen with, the request a held turn has yet to write
-  there, so a turn that may ask the same is held in every state, and the
-  executions of the turns it holds. What a held turn left in another of the
-  directories events look in, as the first one could not be written then, is
-  added by the next event to the record in the first one that can be written
-  now. Only a regular file is added. A record added is removed from where it
-  was only if nothing was written to it since it was read, and only when it
-  went to the usual directory, the one every state reads. While what is there
-  cannot be added, for example as the lock of the record it goes to is not
-  free (the record is then not written, as a write another hook makes
-  meanwhile would be lost), the event sends nothing, as it cannot tell whether
-  it is of that turn. It is held as an event of that turn is, once its own
-  policy and that of a child it runs in are applied: the transcript it names
-  and its execution are held too, and the workspaces and limits it found are
-  kept. A later event adds what is left. The record is written under the same
-  lock as the marker and swept like it.
+  execution, and every state that did not skip it. When the first directory
+  cannot take the record, as its lock is not free, it goes to the next one,
+  and the state of the blocked event then waits for a turn start too, as not
+  every state reads that one; when none can, the turn is held (see above). The
+  record also keeps the largest size each was seen with, the request a held
+  turn has yet to write there, so a turn that may ask the same is held in
+  every state, and the executions of the turns it holds. What a held turn left
+  in another of the directories events look in, as the first one could not be
+  written then, is added by the next event to the record in the first one that
+  can be written now. Only a regular file is added. A record added is removed
+  from where it was only if nothing was written to it since it was read, and
+  only when it went to the usual directory, the one every state reads. While
+  what is there cannot be added, for example as the lock of the record it goes
+  to is not free (the record is then not written, as a write another hook
+  makes meanwhile would be lost), the event sends nothing, as it cannot tell
+  whether it is of that turn. An event that names no workspace, or is blocked,
+  sends nothing then as well, and its turn is held rather than added to the
+  record. It is held as an event of that turn is, once its own policy and that
+  of a child it runs in are applied: the transcript it names and its execution
+  are held too, and the workspaces and limits it found are kept. A later event
+  adds what is left. The record, like the marker, is written only under their
+  lock, and swept like it.
 
   The other events of that turn send while the marker keeps the tag that turn
   start read, for example when its lock was not free in time to remove it, as
@@ -691,7 +701,12 @@ open part of item 3 in the
   cannot remember a held turn (see **Held turns** above). They say so in
   `<state_dir>/errors.log` if they can, and if the same conversation goes on
   once tracing is on, they may upload the prompts and replies of that turn. To
-  keep those local, start a new conversation.
+  keep those local, start a new conversation. When the state directories could
+  be written but none of their locks is free in time, the conversation's state
+  holds the turn instead (see **Held turns** above), and the conversation then
+  sends no text for good, also of later turns. A state of the conversation in
+  another directory is not told. An event that saves nothing in the state
+  (see **Held turns** above), or cannot open it either, holds nothing.
 - **A late event that carries no `executionId` is not told apart**: Once the
   next turn has started, the hooks tell an event of a held or blocked turn by
   the `executionId` it carries. One that carries none passes for an event of
@@ -722,7 +737,8 @@ open part of item 3 in the
   there, but not that its disk has room, or what a Windows access control
   list allows. While the first one they may write in cannot be written and
   another keeps part of a held turn, the events of that conversation send
-  nothing; once it can be written, a later event sends the steps they left.
+  nothing and are held as those of that turn: once it can be written, the
+  next turn start skips the steps they left, which are never sent.
   When a directory turns read-only while it keeps a held turn, the skip
   record counts that turn as skipped for its last 8 writes only: past those,
   the next turn start skips again, and the steps of the turns in between are

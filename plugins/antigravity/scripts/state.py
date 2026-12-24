@@ -3314,18 +3314,20 @@ def mark_transcript_held(
   ``execution`` is of the execution of the event too, as later events of that
   one send nothing (see execution_hash). Rewriting it keeps it fresh for the
   sweep, and gives it a new random tag, so what was read of it before tells
-  whether it was written since (see read_held_marker_with_tag). It is rewritten
-  under a lock that unlink_held_marker takes too, so a transcript marked
-  meanwhile is not lost;
-  one that cannot be taken within ``lock_timeout_s`` is not waited for. Best
-  effort: nothing is raised. Returns whether it was written.
+  whether it was written since (see read_held_marker_with_tag). It is written
+  only under a lock that unlink_held_marker takes too, so what is marked while
+  the marker is removed is not lost: while that lock cannot be taken within
+  ``lock_timeout_s`` nothing is written, and the caller keeps the turn
+  elsewhere. Best effort: nothing is raised. Returns whether it was written.
   """
   size = transcript_size(transcript_path) if note_size else 0
   try:
     directory = ensure_private_dir(state_dir, env=env)
     digest = _conv_digest(conversation_id or "default")
     path = directory / f"held-{digest}.json"
-    with _held_marker_lock(directory, lock_timeout_s):
+    with _held_marker_lock(directory, lock_timeout_s) as locked:
+      if not locked:
+        return False
       seen, requests, executions, _absorbed = _held_doc(path)
       hashes, over, _, sizes = seen if seen is not None else ([], False, "", {})
       held = path_hash(transcript_path)
@@ -3507,31 +3509,32 @@ def add_to_skip_record(
   ``seen`` is the record as the caller read it. The record takes the tag of
   ``marker``, or a new one when it was written since, as the state that keeps
   that tag did not skip what was added; with no tag it keeps its own, so a
-  state that skipped it before still counts as having done so. It takes a new
-  one then as well when the lock could not be taken: the record may be written
-  meanwhile, and the tag it was read with put back would count what was added
-  as skipped. The requests a held marker there says are not written yet are
-  kept too, and that of the event (see note_held_request for ``request_hash``,
-  ``ran_steps`` and ``request_written``). Those of the marker are as new as its
-  sizes, so only one the record noted before may be written by now. So are the
-  ``executions`` that marker holds back, and those of a held marker there (see
-  execution_hash). The record notes the tag it had when it takes another, as
-  it still holds all that was written with that (see share_held_records), and
-  each of ``absorbed`` a held marker there is still written with: the tag of
-  one ``marker`` holds all of, as what a turn start skipped of it. Best effort,
-  as mark_transcript_held is; returns whether it was written.
+  state that skipped it before still counts as having done so. Nothing is
+  written while the lock of its directory cannot be taken within
+  ``lock_timeout_s``: another hook may write the record meanwhile, and what
+  either adds would be lost. The requests a held marker there says are not
+  written yet are kept too, and that of the event (see note_held_request for
+  ``request_hash``, ``ran_steps`` and ``request_written``). Those of the marker
+  are as new as its sizes, so only one the record noted before may be written
+  by now. So are the ``executions`` that marker holds back, and those of a
+  held marker there (see execution_hash). The record notes the tag it had
+  when it takes another, as it still holds all that was written with that
+  (see share_held_records), and each of ``absorbed`` a held marker there is
+  still written with: the tag of one ``marker`` holds all of, as what a turn
+  start skipped of it. Best effort, as mark_transcript_held is; returns
+  whether it was written.
   """
   try:
     directory = ensure_private_dir(state_dir, env=env)
     digest = _conv_digest(conversation_id or "default")
     path = directory / f"skip-{digest}.json"
     with _held_marker_lock(directory, lock_timeout_s) as locked:
+      if not locked:
+        return False
       cur, noted, kept, had = _held_doc(path)
       hashes, over, tag, sizes = cur if cur is not None else ([], False, "", {})
       if marker[2]:
         tag = marker[2] if cur == seen else ""
-      elif not locked:
-        tag = ""
       merged = (
           [*(h for h in hashes if h not in marker[0]), *marker[0]],
           bool(over or marker[1]),
