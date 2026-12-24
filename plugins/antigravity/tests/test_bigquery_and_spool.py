@@ -1260,12 +1260,16 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
                         self.assertEqual(drainer.main(captured["argv"]), 0)
                     self.assertEqual(seen["api_base"], expected, f"without config.py: {without_config}")
 
-        # The project rule names the default endpoint, another one, or none.
+        # The project rule names the default endpoint, another one, or none, for a
+        # table of its own: ensure_drainer starts no drainer for a table that
+        # configs with different endpoints share (see drainer.route_queues).
         for index, rule_ep in enumerate(
             ("https://bigquery.googleapis.com", "https://proj.example.test/", None)
         ):
             cfg_path = root / f"bqaa_parity_{index}.json"
-            rule = {} if rule_ep is None else {"http_endpoint": rule_ep}
+            rule = {"dataset": "ws_ds"}
+            if rule_ep is not None:
+                rule["http_endpoint"] = rule_ep
             cfg_path.write_text(
                 json.dumps({
                     "defaults": {
@@ -2446,10 +2450,11 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         self.assertEqual(persisted["outcome"], "timeout")
         self.assertEqual(persisted["last_error"], "drain_timeout")
 
-        # Verify drainer.main also exits 1 on partial-progress timeout.
+        # Verify drainer.main also exits 1 on partial-progress timeout (as started
+        # by ensure_drainer, which has checked the queue's endpoint).
         with mock.patch.object(drainer, "drain_destination", return_value=res):
             with mock.patch.object(drainer, "_load_drainer_config", return_value=self.cfg):
-                rc = drainer.main(["--dest-dir", str(dest)])
+                rc = drainer.main(["--dest-dir", str(dest), "--routed"])
         self.assertEqual(rc, 1)
 
         # Even if an earlier envelope recorded a non-timeout error, hitting the

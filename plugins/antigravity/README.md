@@ -335,9 +335,10 @@ precedence (highest priority first):
    `dry_run`, `privacy_mode`, the destination, `http_endpoint`, and
    `access_token_command`, and `notices` names them. The flags given then
    change the copy, and a later `enable` of a rule that `disable` added keeps
-   them. When the parent rule cannot be told from another key for the same
-   folder, nothing is copied, and the notice asks to repeat the settings to
-   keep instead.
+   them. Of several keys for the parent folder, the one that applied is copied.
+   A fail-closed value that another of them gives for a safety setting the copy
+   leaves out is copied too, so the new rule is never looser than both, and
+   `notices` names the settings of those keys that were left out.
 4. **Environment variables**: `BQAA_PROJECT_ID` (`GCP_PROJECT_ID`,
    `GOOGLE_CLOUD_PROJECT`), `BQAA_DATASET` (`BQ_DATASET`), `BQAA_TABLE`
    (`BQ_TABLE`), `BQAA_AGY_PROJECT`, `BQAA_PRIVACY_MODE`, `BQAA_DRY_RUN`,
@@ -523,6 +524,17 @@ The third is the open part of item 3 in the
   before redaction, which may then not recognize a credential in it. Keep
   secrets out of labels and tags, and out of the name of the workspace folder,
   which is the label when none is set.
+- **Queues go by the configs of the time they are sent**: Queued rows do not
+  record the `http_endpoint` or `spool_dir` they were queued for, so `flush`,
+  `drain`, `import --flush`, `backfill`, and the hooks before they start a
+  drainer route a queue by the environment and global config of that moment.
+  After a change to either, rows queued before it go to the endpoint the
+  configs give now, or stay queued. A drainer that is already running keeps
+  sending until its queue is empty or its `--deadline` (600 s by default)
+  passes. While a queue would be left, or the global config cannot be read, the
+  hooks start no drainer, and its rows wait for `flush`. `scripts/drainer.py`
+  without `scripts/config.py` keeps every queue while a project rule sets an
+  `http_endpoint`.
 
 ## Privacy, Secret Redaction, and `privacy_mode`
 
@@ -820,14 +832,19 @@ one budget shared by every lock wait and drain, across all destinations with
 The queue of a BigQuery table holds the rows of every workspace that writes to
 it, and the `http_endpoint` they are for depends on the workspace: a project
 rule can set one, and other workspaces use `"defaults"` or
-`BQAA_HTTP_ENDPOINT`. So `flush` (with or without `--all`) and `drain` send
-each queue with a config that writes to its table, out of the global config's
-project rules, the config of a workspace that no rule applies to, and the one
-of the current workspace, each with the current environment. A project rule
-writes to the table it names even while it is off, as it may have queued rows
-before; another config does while its tracing is on. When none of them names a
-table, its rows are from before, and every config that names it counts. Where
-they all use one `http_endpoint`, or `BQAA_BIGQUERY_API_BASE` sends every
+`BQAA_HTTP_ENDPOINT`. So every command that sends queued rows (`flush`, with
+or without `--all`, `drain`, `import --flush`, and `backfill`) sends each queue
+with a config that writes to its table, out of the global config's project
+rules, the config of a workspace that no rule applies to, and the one of the
+current workspace, each with the current environment. Only the configs that
+queue rows in the queue's spool directory count: a config whose `spool_dir` is
+another directory, once links are resolved, never wrote there, but one whose `~`
+cannot be expanded may have. A project rule writes to the table it names even
+while it is off, as it may have queued rows before; another config does while
+its tracing is on. `BQAA_TRACE_ENABLED=false` stops new rows, not the ones
+queued before, so the configs count as they would without it. When none of them
+names a table, its rows are from before, and every config that names it counts.
+Where they all use one `http_endpoint`, or `BQAA_BIGQUERY_API_BASE` sends every
 request to one place, every queue is sent as before. Otherwise a queue goes to
 the `http_endpoint` of the configs that write to its table, with the current
 workspace's config (its token command included) when that is for the same
@@ -837,20 +854,24 @@ and the text output counts it on a `Left queued:` line, when:
 
 - configs with different `http_endpoint` values write to its table, or may: a
   config that turns `allow_workspace_destination_override` on lets a workspace
-  choose its table, so it counts for every table when it is a project rule or
-  its tracing is on, or while `BQAA_TRACE_ENABLED=true` is set. `last_error`
-  starts with `endpoint_conflict:`. Give them one `http_endpoint`, or separate
-  tables.
-- no config names its table, while the configs use more than one
-  `http_endpoint`: `endpoint_unknown:`. Flush it from the workspace that
-  queued it (`flush --workspace <dir>`).
+  choose its table, so it counts for every table in its spool directory when it
+  is a project rule or its tracing is on, or while `BQAA_TRACE_ENABLED=true` is
+  set. `last_error` starts with `endpoint_conflict:`. Give them one
+  `http_endpoint`, or separate tables.
+- no config names its table in its spool directory, while the configs use more
+  than one `http_endpoint`: `endpoint_unknown:`. Flush it from the workspace
+  that queued it (`flush --workspace <dir>`).
 - the global config cannot be read, so the rules that may set an endpoint are
   unknown, or `scripts/config.py` is missing while a rule sets one:
   `routing_unavailable:`.
 
-The background drainer, `import --flush`, and `backfill` send the queue of the
-current workspace with its own config, so configs that write to one table
-should use one `http_endpoint`.
+The hooks check a queue this way, with their own environment, before they start
+a background drainer for it, and start none for a queue that would be left, or
+while the global config cannot be read: its rows wait for a `flush` that can
+send them. They pass `--routed` to the drainer, which then skips the check, as
+the endpoint and table it is given would hide a conflict. `scripts/drainer.py`
+run by hand checks its queue unless `--routed` is given, and prints the
+`Left queued:` line to stderr.
 
 `bqaa_agy.py import` writes rows only for a workspace whose tracing is on, as
 the hooks do. For a workspace that was never enabled or opted out, one whose

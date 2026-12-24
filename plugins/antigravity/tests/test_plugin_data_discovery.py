@@ -1191,7 +1191,8 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                 self.assertTrue(persisted["scan_timed_out"])
 
         # Direct drainer.main() exit-code contract: non-zero on timeout/error/locked,
-        # zero on ok/idle.
+        # zero on ok/idle. --routed, as ensure_drainer passes it, skips the
+        # endpoint check, which reads the global config of this process's HOME.
         for outcome_val, expected_rc in (
             ("timeout", 1),
             ("error", 1),
@@ -1206,7 +1207,7 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                     return_value={"outcome": outcome_val, "pending_remaining": 0},
                 ):
                     self.assertEqual(
-                        drainer.main(["--dest-dir", str(dest), "--once"]),
+                        drainer.main(["--dest-dir", str(dest), "--once", "--routed"]),
                         expected_rc,
                     )
 

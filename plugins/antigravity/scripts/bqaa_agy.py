@@ -1797,7 +1797,8 @@ def _resolve_config(
         base_workspace_override=cfg.allow_workspace_destination_override,
         workspace_gcp_project=ws_project,
     )
-    best_prefix = winner[1] if winner is not None else ""
+    # The rule's own key, as config.py records it: `enable` and `disable` look it up.
+    best_prefix = winner[0] if winner is not None else ""
     best_rule: Mapping[str, Any] | None = winner[2] if winner is not None else None
     enabled_overridden_by_project = False
     if best_rule is not None:
@@ -2371,10 +2372,14 @@ def _copy_parent_rule(
     so without a copy its dry_run, privacy_mode, destination, endpoint, token
     command, and other settings would silently stop applying. Every setting is
     copied but ``enabled``, which `enable` and `disable` set, and
-    ``agy_project``, which `enable` sets for the workspace. Returns a notice
-    naming the copied settings, or asking to repeat them when the rule cannot be
-    told from another spelling of its folder (without config.py the resolver
-    names a rule by its normalized path).
+    ``agy_project``, which `enable` sets for the workspace.
+
+    Both resolvers name the rule that applied by its own key. Another key for the
+    same folder (``~/proj``, a trailing separator, a symlink) did not apply, and
+    its settings are not copied, but a fail-closed safety setting it gives that
+    the rule that applied leaves to be inherited is, as _reconcile_project_rules
+    copies one between such keys, so the new rule is never looser than both.
+    Returns notices naming the settings copied and the ones left out.
     """
     before = {k: v for k, v in projects.items() if k != new_key}
     prior = _resolve_config(
@@ -2389,34 +2394,53 @@ def _copy_parent_rule(
         ),
         None,
     )
-    if parent_key is None:
+    if parent_key is None or not isinstance(before.get(parent_key), dict):
         return []
-    if not isinstance(before.get(parent_key), dict):
-        spellings = [
-            k for k in _equivalent_project_keys(before, Path(parent_key))
-            if isinstance(before[k], dict)
-        ]
-        if len(spellings) != 1:
-            return [
-                f"The project rule for {parent_key} applied to this workspace until now, "
-                "and its settings were not copied: repeat the ones to keep, such as "
-                "dry_run, privacy_mode, and gcp_project, in the new rule, as it "
-                "replaces that one"
-            ]
-        parent_key = spellings[0]
     inherited = {
         k: copy.deepcopy(v)
         for k, v in before[parent_key].items()
         if k not in ("enabled", "agy_project")
     }
-    if not inherited:
-        return []
-    projects[new_key].update(inherited)
-    return [
-        f"Copied {', '.join(sorted(inherited))} from the project rule for {parent_key}, "
-        "which applied to this workspace until now: a project rule replaces the one "
-        "of a parent folder"
-    ]
+    notices: list[str] = []
+    if inherited:
+        notices.append(
+            f"Copied {', '.join(sorted(inherited))} from the project rule for {parent_key}, "
+            "which applied to this workspace until now: a project rule replaces the one "
+            "of a parent folder"
+        )
+    folder = Path(_expand_user_path(parent_key, os.environ))
+    others = [] if _has_unexpanded_tilde(folder) else sorted(
+        k
+        for k in {str(folder), *_equivalent_project_keys(before, folder)}
+        if k != parent_key and isinstance(before.get(k), dict)
+    )
+    final = dict(inherited)
+    taken: dict[str, list[str]] = {k: [] for k in others}
+    for field, closed in _FAIL_CLOSED_RULE_VALUES.items():
+        if field == "enabled" or field in inherited:
+            continue
+        for k in others:
+            if field in before[k] and _is_fail_closed_value(field, before[k][field]) is True:
+                final[field] = closed
+                taken[k].append(field)
+    missing = object()
+    for k in others:
+        left = sorted(
+            field
+            for field, value in before[k].items()
+            if field not in ("enabled", "agy_project", *taken[k])
+            and final.get(field, missing) != value
+        )
+        parts = [f"copied its fail-closed {', '.join(taken[k])}"] if taken[k] else []
+        if left:
+            parts.append(f"left out its {', '.join(left)}")
+        if parts:
+            notices.append(
+                f"The project rule for {k} names the same folder as {parent_key} but did "
+                f"not apply: {', and '.join(parts)}"
+            )
+    projects[new_key].update(final)
+    return notices
 
 
 def _cmd_enable(args: argparse.Namespace) -> int:
@@ -3758,135 +3782,26 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if overall_ok else 1
 
 
-# Why `flush` or `drain` leaves a queue unsent (see _drain_configs): the
-# last_error of its result, then what the text output says after the number of
-# such queues.
-_DRAIN_HOLDS: tuple[tuple[str, str], ...] = (
-    (
-        "endpoint_conflict: configs with different http_endpoint values write, or "
-        "may write, to this table",
-        "that configs with different http_endpoint values write to, or may (with "
-        "allow_workspace_destination_override, a workspace can choose its table). "
-        "Give them one http_endpoint, or separate tables, then try again.",
-    ),
-    (
-        "endpoint_unknown: no config names this table, and the configs use more "
-        "than one http_endpoint",
-        "whose table no config names, while the configs use more than one "
-        "http_endpoint. Flush from the workspace that queued them "
-        "(flush --workspace DIR).",
-    ),
-    (
-        "routing_unavailable: the http_endpoint for this table cannot be found, as "
-        "the global config cannot be read or config.py is missing",
-        "whose http_endpoint cannot be found, as the global config cannot be read "
-        "or config.py is missing. Fix that (see status), then try again.",
-    ),
-)
-_ENDPOINT_CONFLICT, _ENDPOINT_UNKNOWN, _ROUTING_UNAVAILABLE = (
-    reason for reason, _ in _DRAIN_HOLDS
-)
-
-
-def _held_queue_lines(results: Sequence[Mapping[str, Any]]) -> list[str]:
-    """The text lines counting the queues left unsent by _drain_configs, by reason."""
-    lines: list[str] = []
-    for reason, remedy in _DRAIN_HOLDS:
-        code = reason.split(":", 1)[0] + ":"
-        held = sum(
-            1
-            for r in results
-            if r.get("outcome") == "error" and str(r.get("last_error") or "").startswith(code)
-        )
-        if held:
-            lines.append(f"Left queued: {held} destination(s) {remedy}")
-    return lines
-
-
 def _drain_configs(cfg: Any, cfg_path: Path, targets: Sequence[Path]) -> dict[Path, Any]:
     """The config to drain each queue in `targets` with, or why it stays queued (a str).
 
-    A queue is named by its table alone, but the http_endpoint its rows are for
-    depends on the workspace that queued them: a project rule can set one, and
-    other workspaces use the defaults section or BQAA_HTTP_ENDPOINT. So every
-    config a workspace can resolve to (config.routing_configs, and this
-    workspace's own) is matched to the queues by table. Only a project rule (one
-    that is off now may have queued rows before) or a config with tracing on
-    writes to the table it names; when none of them names a queue's table, its
-    rows are from before, and every config naming it counts. A config that turns
-    allow_workspace_destination_override on lets a workspace-local config choose
-    the table, so it counts for every table when it is a project rule or has
-    tracing on, or while BQAA_TRACE_ENABLED=true is set (a workspace-local config
-    cannot turn tracing on, but that can). A queue whose configs agree on one
-    endpoint is drained with one of them, this workspace's own when it is for
-    that endpoint, so the token command and limits for it go along. It stays
-    queued when configs with different endpoints write to its table, or may,
-    when no config names its table while there is more than one endpoint, or
-    when the global config could not be read, here or when this workspace's
-    config was resolved, so the rules that set one are unknown. With
-    BQAA_BIGQUERY_API_BASE set, or one endpoint for all, this config drains every
-    queue.
+    See drainer.route_queues; the global config is read as the resolver here reads it.
     """
-    same = dict.fromkeys(targets, cfg)
-    if _bq_rest is None or (os.environ.get("BQAA_BIGQUERY_API_BASE") or "").strip().rstrip("/"):
-        # Every drain goes to the same place then (see bigquery_rest.resolve_api_base).
-        return same
-    unavailable = dict.fromkeys(targets, _ROUTING_UNAVAILABLE)
-    if getattr(cfg, "global_refused", False) is True:
-        return unavailable
-    data, warning = _read_global_config_file(cfg_path)
-    if warning:
-        return unavailable
-    data = data or {}
-    config_mod = _import_sibling("config")
-    routing = getattr(config_mod, "routing_configs", None) if config_mod is not None else None
-    if not callable(routing):
-        # Without config.py only a project rule can set another endpoint.
-        projects = data.get("projects")
-        if isinstance(projects, Mapping) and any(
-            isinstance(rule, dict)
-            and isinstance(rule.get("http_endpoint"), str)
-            and rule["http_endpoint"].strip().rstrip("/")
-            for rule in projects.values()
-        ):
-            return unavailable
-        return same
-    try:
-        scopes = [cfg, *routing(data, env=os.environ, config_path=str(cfg_path))]
-    except (OSError, RuntimeError, ValueError):
-        return unavailable
-    trace_on = _truthy(os.environ.get("BQAA_TRACE_ENABLED")) is True
-    # (queue name, endpoint, can queue rows, can write to any table, config)
-    table: list[tuple[str, str, bool, bool, Any]] = []
-    for scope in scopes:
-        live = getattr(scope, "enabled", False) is True or any(
-            str(source).startswith("global:project:")
-            for source in getattr(scope, "source_chain", None) or ()
-        )
-        anywhere = getattr(scope, "allow_workspace_destination_override", False) is True
-        table.append((
-            _spool._destination_key(scope),
-            _bq_rest.resolve_api_base(scope),
-            live,
-            anywhere and (live or trace_on),
-            scope,
-        ))
-    if len({row[1] for row in table}) == 1:
-        return same
-    own_endpoint = table[0][1]
-    any_table = {row[1] for row in table if row[3]}
-    plan: dict[Path, Any] = {}
-    for dest in targets:
-        named = [row for row in table if row[0] == Path(dest).name]
-        writers = [row for row in named if row[2]] or named
-        endpoints = {row[1] for row in writers} | any_table
-        if not writers:
-            plan[dest] = _ENDPOINT_UNKNOWN
-        elif len(endpoints) > 1:
-            plan[dest] = _ENDPOINT_CONFLICT
-        else:
-            plan[dest] = cfg if own_endpoint in endpoints else writers[0][4]
-    return plan
+    return _drainer.route_queues(
+        cfg,
+        targets,
+        config_mod=_import_sibling("config"),
+        config_path=cfg_path,
+        read_config=_read_global_config_file,
+    )
+
+
+def _drain_routed(cfg: Any, cfg_path: Path, dest: Path, **kwargs: Any) -> dict[str, Any]:
+    """Drains `dest` as `flush` does: with the config for its endpoint, or not at all."""
+    drain_cfg = _drain_configs(cfg, cfg_path, [dest])[dest]
+    if isinstance(drain_cfg, str):
+        return _drainer.skipped_destination_result(dest, drain_cfg)
+    return _drainer.drain_destination(dest, drain_cfg, **kwargs)
 
 
 def _cmd_flush(args: argparse.Namespace) -> int:
@@ -4079,7 +3994,7 @@ def _cmd_flush(args: argparse.Namespace) -> int:
                 f"{wait_info['locked_destinations']} destination(s); "
                 "retry with a larger --timeout"
             )
-    text_lines.extend(_held_queue_lines(results))
+    text_lines.extend(_drainer.held_queue_lines(results))
     if payload.get("error"):
         text_lines.append(f"Outbox error: {payload['error']}")
     _emit(
@@ -4164,9 +4079,11 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
         and not bool(getattr(cfg, "dry_run", False))
         and (replayed["replayed_files"] > 0 or outbox_res["recovered_files"] > 0)
     ):
-        drain_res = _drainer.drain_destination(
-            dest,
+        # As `flush`: the queue goes to the endpoint of the configs that write to it, or stays.
+        drain_res = _drain_routed(
             cfg,
+            cfg_path,
+            dest,
             once=True,
             ignore_backoff=True,
             deadline_s=float(args.timeout),
@@ -4219,6 +4136,7 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
             f"Drain result: outcome={drain_res['outcome']} sent={drain_res['rows_sent']} "
             f"dead_lettered={drain_res['rows_dead_lettered']} pending={drain_res['pending_remaining']}"
         )
+        lines.extend(_drainer.held_queue_lines([drain_res]))
     if err_parts:
         lines.append(f"Backfill error: {payload['error']}")
     _emit(payload, as_json=bool(args.json), text_lines=lines)
@@ -4675,9 +4593,11 @@ def _cmd_import(args: argparse.Namespace) -> int:
         enqueued_files = [str(p) for p in written]
         if args.flush and not dry_run:
             dest = _spool.destination_dir(cfg)
-            drain_res = _drainer.drain_destination(
-                dest,
+            # As `flush`: the queue goes to the endpoint of the configs that write to it, or stays.
+            drain_res = _drain_routed(
                 cfg,
+                cfg_path,
+                dest,
                 once=True,
                 ignore_backoff=True,
                 deadline_s=float(args.timeout),
@@ -4725,6 +4645,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
             f"Flush result: outcome={drain_res['outcome']} sent={drain_res['rows_sent']} "
             f"dead_lettered={drain_res['rows_dead_lettered']}"
         )
+        lines.extend(_drainer.held_queue_lines([drain_res]))
     lines.extend(f"  warning: {warning}" for warning in warnings)
     lines.extend(f"  note: {note}" for note in notes)
     _emit(payload, as_json=bool(args.json), text_lines=lines)
@@ -4914,21 +4835,18 @@ def _cmd_drain(args: argparse.Namespace) -> int:
             text_lines=[f"dry_run: skipped drain of {_sanitize_terminal_text(str(dest))}"],
         )
         return 0
-    # As in `flush`: the queue goes to the endpoint of the configs that write to
-    # it (--dest-dir can name another workspace's queue), or stays.
-    drain_cfg = _drain_configs(cfg, cfg_path, [dest])[dest]
     try:
-        if isinstance(drain_cfg, str):
-            res = _drainer.skipped_destination_result(dest, drain_cfg)
-        else:
-            res = _drainer.drain_destination(
-                dest,
-                drain_cfg,
-                once=bool(args.once),
-                ignore_backoff=bool(args.ignore_backoff),
-                deadline_s=float(args.timeout),
-                idle_exit_s=float(args.idle_exit),
-            )
+        # As in `flush`: the queue goes to the endpoint of the configs that write
+        # to it (--dest-dir can name another workspace's queue), or stays.
+        res = _drain_routed(
+            cfg,
+            cfg_path,
+            dest,
+            once=bool(args.once),
+            ignore_backoff=bool(args.ignore_backoff),
+            deadline_s=float(args.timeout),
+            idle_exit_s=float(args.idle_exit),
+        )
     except OSError as exc:
         err_msg = _sanitize_terminal_text(
             _redact_diag(f"drain_error: {exc}", max_chars=1000)
@@ -4983,7 +4901,7 @@ def _cmd_drain(args: argparse.Namespace) -> int:
         text_lines=[
             f"Drain finished: outcome={payload['outcome']} sent={payload['rows_sent']} "
             f"dead_lettered={payload['rows_dead_lettered']} pending={payload['pending_remaining']}",
-            *_held_queue_lines([payload]),
+            *_drainer.held_queue_lines([payload]),
         ],
     )
     return 1 if payload.get("outcome") in ("error", "timeout", "locked") else 0
