@@ -22,13 +22,21 @@ that a later batch reads names the call's hook row, so that the call counts once
 
 An import has no hooks, so a reply's row there takes only the time that its
 step gives.
+
+A retry, or an error message of an earlier turn that comes late, leaves a reply
+untimed unless the hooks can show which attempt it is of. Each of those tests
+says why its replies have no time. When hooks are lost, they can show the wrong
+attempt; the README lists this and the other known limits, each with the tests
+that show it.
 """
 
 from __future__ import annotations
 
 import ast
+import functools
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 from typing import Any, Callable
@@ -1488,6 +1496,22 @@ class TestImportedLatency(latency_tests._LatencyTestCase):
   def test_bound_is_that_of_the_hooks(self) -> None:
     self.assertEqual(transcript._MAX_CALL_MS, llm_timing._MAX_CALL_MS)
 
+  def test_other_keys_of_latency_ms_are_left_out(self) -> None:
+    """A row keeps only the total and the time to the first token, however many other keys the step gives."""
+    given = {f"key_{i}": i for i in range(1_000)}
+    given.update(total_ms=100, time_to_first_token_ms=35)
+    want = {"total_ms": 100, "time_to_first_token_ms": 35}
+    self.assertEqual(transcript._import_latency_ms({"latency_ms": given}), want)
+    for privacy in _MODES:
+      with self.subTest(privacy=privacy):
+        steps = [
+            {"step_index": 0, "type": "USER_INPUT", "content": "Q1"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Hi", "latency_ms": given},
+        ]
+        rows = transcript.steps_to_rows(steps, _cfg(privacy), "conv", writer_mode="import")
+        (row,) = [r for r in rows if r["event_type"] == "LLM_RESPONSE"]
+        self.assertEqual(json.loads(str(row["latency_ms"])), want)
+
   def test_dedup_keeps_the_time_that_the_hooks_give_or_leave_out(self) -> None:
     """An import of a live transcript writes its rows again; the time of an import copy counts only alone."""
     for n, live in ((1, 4_500), (None, None)):
@@ -1603,6 +1627,867 @@ class TestRowPlanFaults(latency_tests._LatencyTestCase):
     visit(tree, None, None)
     self.assertEqual([(func, call) for func, call, _ in found], [("_rows_for", True)])
     self.assertIn("step_overrides", found[0][2])
+
+
+# Retries of a call, and error messages of an earlier turn that come late.
+
+_OTHER = "other-model"
+_EXEC_1 = {"executionId": "exec-1", "executionNum": 1}
+_LIMIT = "rate limit exceeded"
+_REPLY = ("RESPONSE", None)
+_ERROR = ("ERROR", None)
+
+
+def _hook(text: Any, kind: str = "RESPONSE") -> tuple[Any, ...]:
+  """The (type, writer, text, ms) of a hook row, which has no time here."""
+  return (kind, "hook", text, None)
+
+
+def _step(text: Any, ms: Any = None, kind: str = "RESPONSE") -> tuple[Any, ...]:
+  """The (type, writer, text, ms) of a step's row."""
+  return (kind, "step", text, ms)
+
+
+def _failed(text: Any) -> tuple[Any, ...]:
+  """The (type, writer, text, ms) of a step's error row."""
+  return ("ERROR", "step", text, None)
+
+
+def _sizes(rows: list[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
+  """The rows as metadata_only writes them: each text is its size in bytes."""
+  return [(kind, writer, len(text.encode("utf-8")) if isinstance(text, str) else 0, ms) for kind, writer, text, ms in rows]
+
+
+_PLANNED = ("RESPONSE", 200)  # The view of the reply of `_plan`.
+
+
+def _plan(c, **pre):
+  """Turn 1's first call, whose reply "Plan" takes 200 ms."""
+  c.user(0, "Q1")
+  c.pre(1_000, 0, n=1, **pre)
+  c.reply(1, "Plan", model=PRO)
+  c.post(1_200, 0, "Plan", n=1, **pre)
+
+
+def _retry_behind_its_report(c, text, written_first):
+  """Call 1 is reported, then its retry starts at the same first step and is reported with a time before its start."""
+  _plan(c)
+  c.pre(2_000, 1, n=2)
+  c.post(2_300, 1, text, n=2)
+  c.pre(2_500, 1, n=2)
+  if written_first:
+    c.reply(2, text, model=PRO)
+  c.post(2_400, 1, text, n=2)
+  if not written_first:
+    c.reply(2, text, model=PRO)
+  c.stop(2_700)
+
+
+def _retry_after_an_unwritten_reply(c, call):
+  """`call` is reported, then retried at the same first step; only the retry's reply is written."""
+  if call:
+    _plan(c)
+    c.pre(2_000, 1, n=2)
+  else:
+    c.user(0, "Q1")
+    c.pre(2_000, 0, n=1)
+  c.post(2_300, call, "Alpha", n=call + 1)
+  c.pre(2_500, call, n=call + 1)
+  c.reply(call + 1, "BravoZ", model=PRO)
+  c.post(2_400, call, "BravoZ", n=call + 1)
+  c.stop(3_000)
+
+
+def _retry_on_another_model(c, report_at):
+  """Call 1 runs on another model and is reported; its retry is reported at `report_at`, and both steps come after."""
+  _plan(c)
+  c.pre(2_000, 1, n=2, model=_OTHER)
+  c.post(2_300, 1, "Same", n=2, model=_OTHER)
+  c.pre(2_500, 1, n=3)
+  c.reply(2, "Same", call=1, model=_OTHER)
+  c.reply(3, "Same", call=1, model=PRO)
+  c.post(report_at, 1, "Same", n=3)
+  c.stop(3_000)
+
+
+def _report_again_in_the_next_turn(c):
+  """Turn 1's call is reported twice and never written; its report comes a third time in turn 2."""
+  c.user(0, "T1")
+  c.pre(1_000, 0, n=1, user="T1", executionId="exec-r1")
+  c.post(1_400, 0, "Reply 1", n=1, executionId="exec-r1")
+  c.post(1_900, 0, "Reply 1", n=1, executionId="exec-r1")
+  c.stop(2_000)
+  c.user(1, "T2")
+  c.pre(5_000, 0, n=2, user="T2", executionId="exec-r2")
+  c.post(5_200, 0, "Reply 1", n=1, executionId="exec-r1")
+  c.reply(2, "Reply 2", model=PRO)
+  c.post(5_600, 0, "Reply 2", n=2, executionId="exec-r2")
+  c.stop(5_700, 2)
+
+
+def _retry_after_a_lost_report(c, retries, first_model=PRO, first=_EXEC_1):
+  """Call 1 starts with `first`, and again for each of `retries` (ms, model, fields); only the last is reported."""
+  _plan(c, **_EXEC_1)
+  c.pre(2_000, 1, n=2, model=first_model, **first)
+  last_ms, last_model, last = 2_000, first_model, first
+  for ms, model, fields in retries:
+    c.pre(ms, 1, n=2, model=model, **fields)
+    last_ms, last_model, last = ms, model, fields
+  c.post(last_ms + 200, 1, "Answer", n=2, model=last_model or PRO, **last)
+  c.reply(2, "Answer", model=last_model or PRO)
+  c.stop(last_ms + 300, executionId="exec-1")
+
+
+def _call_started_again(c):
+  """Call 0 is reported twice, then starts again at the same first step."""
+  c.user(0, "Retry call")
+  c.pre(1_000, 0, n=1, user="Retry call")
+  c.post(1_300, 0, "First attempt", n=1)
+  c.post(1_800, 0, "First attempt", n=1)
+  c.pre(5_000, 0, n=1, user="Retry call")
+  c.reply(1, "Second attempt", model=PRO)
+  c.post(5_900, 0, "Second attempt", n=1)
+  c.stop(6_000)
+
+
+def _three_attempts(c):
+  """Three attempts of call 0; the steps of all three are written before the third report."""
+  c.user(0, "N3")
+  for k, (pre, post) in enumerate(((1_000, 1_300), (2_000, 2_500), (3_000, 3_900))):
+    c.pre(pre, 0, n=k + 1, user="N3")
+    if k == 2:
+      for i in (1, 2, 3):
+        c.reply(i, "SameOut", call=0, model=PRO)
+    c.post(post, 0, "SameOut", n=k + 1)
+  c.stop(4_000)
+
+
+def _attempts_read_by_a_tool_hook(c):
+  """Two attempts of call 0; a PostToolUse hook reads their steps, and a tool step between them."""
+  c.user(0, "StagIdx")
+  c.pre(1_000, 0, n=1, user="StagIdx")
+  c.post(1_300, 0, "SameOut", n=1)
+  c.pre(2_000, 0, n=3, user="StagIdx")
+  c.post(2_500, 0, "SameOut", n=3)
+  c.reply(1, "SameOut", call=0, model=PRO)
+  c.step(2, "VIEW_FILE", content="ok")
+  c.fire("posttool", 2_600, stepIdx=2, toolCall={"name": "read_file", "id": "tc-si", "args": {}})
+  c.reply(3, "SameOut", call=0, model=PRO)
+  c.stop(2_700)
+
+
+def _failed_step(c, index, call=None, error=_LIMIT):
+  """A planner step of a failed call."""
+  c.step(index, "PLANNER_RESPONSE", status="ERROR", model=PRO, content="", error=error, **({} if call is None else {"call_index": call}))
+
+
+def _retry_after_a_failed_step(c, error, reply):
+  """Call 1 fails with `error` and its retry says `reply`."""
+  c.user(0, "Q")
+  c.pre(500, 0, n=1, user="Q")
+  c.reply(1, "Step0", call=0, model=PRO)
+  c.post(700, 0, "Step0", n=1)
+  c.pre(1_000, 1, n=2, user="Q")
+  c.post(1_300, 1, "", n=2)
+  c.pre(2_000, 1, n=3, user="Q")
+  _failed_step(c, 2, 1, error)
+  c.post(2_600, 1, reply, n=3)
+  c.reply(3, reply, call=1, model=PRO)
+  c.stop(2_700)
+
+
+def _error_reply_then_retry(c):
+  """Call 0's report says its error; call 1 starts before the failed step is written."""
+  c.user(0, "Q")
+  c.pre(1_000, 0, n=1, user="Q")
+  c.post(1_300, 0, "Error: rate limit exceeded", n=1)
+  c.pre(2_000, 1, n=2, user="Q")
+  _failed_step(c, 1, 0)
+  c.reply(2, "Retried OK", call=1, model=PRO)
+  c.post(2_600, 1, "Retried OK", n=2)
+  c.stop(2_700)
+
+
+def _error_reply_then_stop(c):
+  """Call 0's report says its error; the failed step is written before the Stop."""
+  c.user(0, "Q")
+  c.pre(1_000, 0, n=1, user="Q")
+  c.post(1_300, 0, "Error: rate limit exceeded", n=1)
+  _failed_step(c, 1, 0)
+  c.stop(1_400)
+
+
+def _error_step_before_its_report(c):
+  """The failed step is written before the report that says its error."""
+  c.user(0, "Q")
+  c.pre(1_000, None, n=1, user="Q")
+  _failed_step(c, 1)
+  c.post(1_300, None, "Error: rate limit exceeded", n=1)
+  c.stop(1_400)
+
+
+def _error_reply_then_retry_of_the_call(c, call, **report):
+  """The report of `call` says its error, with the fields of `report`; the call is retried."""
+  c.user(0, "Q")
+  c.pre(1_000, call, n=1, user="Q")
+  c.post(1_300, call, "Error: rate limit exceeded", n=1, **report)
+  c.pre(2_000, call, n=2, user="Q")
+  _failed_step(c, 1, call)
+  c.post(2_600, call, "Error: rate limit exceeded (retry)", n=2)
+  c.reply(2, "Error: rate limit exceeded (retry)", call=call, model=PRO)
+  c.stop(2_700)
+
+
+def _report_twice(c, call):
+  """The report of `call` comes twice before its step is written."""
+  c.user(0, "Hello")
+  c.pre(1_000, call, n=1, user="Hello")
+  c.post(1_250, call, "Reply text", n=1)
+  c.post(1_260, call, "Reply text", n=1)
+  c.reply(1, "Reply text", model=PRO)
+  c.stop(1_300)
+
+
+def _report_after_the_stop(c):
+  """Turn 1's report comes after its Stop; turn 2 has a call of its own."""
+  c.user(0, "Q1")
+  c.pre(1_000, None, n=1)
+  c.stop(1_400)
+  c.post(1_450, None, "Post-stop answer", n=1, lastUserInput="Q1")
+  c.reply(1, "Post-stop answer", model=PRO)
+  c.user(2, "Q2")
+  c.pre(2_000, None, n=3, user="Q2")
+  c.reply(3, "Turn 2", model=PRO)
+  c.post(2_300, None, "Turn 2", n=3)
+  c.stop(2_400, 2)
+
+
+def _first_call_started_again(c, execution, prompt):
+  """Call 0 starts again with no new prompt step, and its step is written before its report."""
+  c.user(0, "Q1")
+  c.pre(1_000, 0, n=1, executionId="exec-1")
+  c.pre(20_000, 0, n=1, user=prompt, executionId=execution)
+  c.reply(1, "Answer", model=PRO)
+  c.post(20_400, 0, "Answer", n=1, executionId=execution)
+  c.stop(20_500)
+
+
+def _lost_report_and_retry_start(c):
+  """Call 1's first attempt writes no step, and its report and the start of its retry are lost."""
+  _plan(c)
+  c.pre(2_000, 1, n=2)
+  c.reply(2, "Answer", model=PRO)
+  c.post(2_900, 1, "Answer", n=2)
+  c.stop(3_000)
+
+
+def _start_at_the_step_before(c, held):
+  """`held` calls start and none writes a step; then a start names the first step of the last of them."""
+  c.user(0, "Q1")
+  for k in range(held):
+    c.pre(1_000 + 10 * k, k, n=k + 1)
+  c.pre(2_000, held - 1, n=held)
+  for k in range(1, held):
+    c.reply(k, f"R{k}", at=1_000 + 10 * k, model=PRO)
+  c.reply(held, "Retry", at=2_500, model=PRO)
+  c.post(3_000, held - 1, "Retry", n=held)
+  c.pre(4_000, held, n=held + 1)
+  c.reply(held + 1, "Next", at=4_500, model=PRO)
+  c.post(5_000, held, "Next", n=held + 1)
+  c.stop(6_000)
+
+
+def _continue(c, ms):
+  """A Stop after which the turn goes on."""
+  c.fire("stop", ms, executionNum=1, terminationReason="COMPLETED", fullyIdle=False, continuationActive=True)
+
+
+def _say(c, ms, call, out, n, execution):
+  """A report whose `out` is the reply's text, or a dict of its fields."""
+  if isinstance(out, dict):
+    c.post(ms, call, n=n, executionId=execution, **out)
+  else:
+    c.post(ms, call, out, n=n, executionId=execution)
+
+
+def _turn_1(c, outs):
+  """Turn 1: a call for each of `outs` (300, 500 and 700 ms), and no step before it goes on."""
+  c.user(0, "Q1")
+  start = 1_000
+  for k, (out, ms) in enumerate(zip(outs, (300, 500, 700))):
+    c.pre(start, k, n=k + 1, executionId="exec-1")
+    _say(c, start + ms, k, out, k + 1, "exec-1")
+    start += ms + 100
+  _continue(c, 3_000)
+
+
+def _message(c, index, text, call=None, field="error"):
+  """An ERROR_MESSAGE step whose `field` says `text`."""
+  c.step(index, "ERROR_MESSAGE", status="ERROR", **{field: text}, **({} if call is None else {"call_index": call}))
+
+
+def _late_message(c, read_by, late, out1="Error: boom"):
+  """Turn 1's call 1 fails with `out1`; its message comes early, or `late`, before the hook named by `read_by`."""
+  alone = read_by == "call 0"
+  _turn_1(c, ["T1 call0", out1])
+  c.reply(1, "T1 call0", model=PRO)
+  if not late:
+    _message(c, 2, "boom", 1, "content")
+  c.pre(5_000, 0, n=3, executionId="exec-2")
+  if alone and late:
+    _message(c, 2, "boom", 1, "content")
+  _say(c, 5_600, 0, "" if alone else "T2 call0", 3, "exec-2")
+  c.pre(5_700, 1, n=4, executionId="exec-2")
+  if read_by == "call 1":
+    if late:
+      _message(c, 2, "boom", 1, "content")
+    c.reply(3, "T2 call0", model=PRO, tool_calls=latency_tests._RUN)
+  _say(c, 6_100, 1, "T2 call1", 4, "exec-2")
+  if read_by == "stop":
+    if late:
+      _message(c, 2, "boom", 1, "content")
+    c.reply(3, "T2 call0", model=PRO, tool_calls=latency_tests._RUN)
+  elif alone:
+    c.reply(3, "", model=PRO, tool_calls=latency_tests._RUN)
+  c.reply(4, "T2 call1", model=PRO)
+  c.stop(6_200, 2)
+
+
+def _late_message_read_alone(c, out1, call):
+  """Turn 1's call 1 fails with `out1`; its message, of `call`, is read alone by turn 2's second start."""
+  _turn_1(c, ["T1 call0", out1])
+  c.reply(1, "T1 call0", model=PRO)
+  c.pre(5_000, 0, n=3, executionId="exec-2")
+  _message(c, 2, "boom", call, "content")
+  _say(c, 5_600, 0, "", 3, "exec-2")
+  c.pre(5_700, 1, n=4, executionId="exec-2")
+  _say(c, 6_100, 1, "T2 call1", 4, "exec-2")
+  c.reply(3, "", model=PRO, tool_calls=latency_tests._RUN)
+  c.reply(4, "T2 call1", model=PRO)
+  c.stop(6_200, 2)
+
+
+def _late_denial(c, late):
+  """Turn 1's call 1 asks for a tool that is denied; its steps come early, or `late`, in turn 2."""
+  _turn_1(c, ["T1 call0", "T1 call1"])
+  c.reply(1, "T1 call0", model=PRO)
+
+  def steps():
+    c.reply(2, "T1 call1", model=PRO, tool_calls=latency_tests._RUN)
+    _message(c, 3, "Tool bash was denied by the user", 1, "content")
+
+  if not late:
+    steps()
+  c.pre(5_000, 0, n=4, executionId="exec-2")
+  _say(c, 5_600, 0, "T2 call0", 4, "exec-2")
+  c.pre(5_700, 1, n=5, executionId="exec-2")
+  if late:
+    steps()
+  c.reply(4, "T2 call0", model=PRO, tool_calls=latency_tests._RUN)
+  _say(c, 6_100, 1, "T2 call1", 5, "exec-2")
+  c.reply(5, "T2 call1", model=PRO)
+  c.stop(6_200, 2)
+
+
+def _failures_in_both_turns(c, failed, t1_error, t2_error, by_reply):
+  """Turn 1's call `failed` and turn 2's call 0 fail; every step is read at turn 2's Stop."""
+  c.user(0, "Q1")
+  for k, (start, ms) in enumerate(((1_000, 300), (1_400, 500))):
+    out = f"T1 call{k}"
+    if k == failed:
+      out = f"Error: {t1_error}" if by_reply else {"error": t1_error}
+    c.pre(start, k, n=k + 1, executionId="exec-1")
+    _say(c, start + ms, k, out, k + 1, "exec-1")
+  _continue(c, 2_100)
+  c.pre(3_000, 0, n=3, executionId="exec-2")
+  _say(c, 3_250, 0, f"Error: {t2_error}" if by_reply else {"error": t2_error}, 3, "exec-2")
+  c.pre(3_400, 1, n=4, executionId="exec-2")
+  _say(c, 3_850, 1, "T2 ok", 4, "exec-2")
+  for k in (0, 1):
+    if k == failed:
+      _message(c, k + 1, t1_error, k)
+    else:
+      c.reply(k + 1, f"T1 call{k}", model=PRO)
+  _message(c, 3, t2_error, 0)
+  c.reply(4, "T2 ok", model=PRO)
+  c.stop(3_900, 2)
+
+
+def _late_message_of_a_failed_report(c, t2_ms, t2_out, same_batch, call):
+  """Turn 1's call 0 fails; its message, of `call`, comes in turn 2, whose call 0 says `t2_out`."""
+  failed = isinstance(t2_out, dict) or t2_out.startswith("Error")
+  c.user(0, "Q1")
+  c.pre(1_000, 0, n=1, executionId="exec-1")
+  _say(c, 1_300, 0, {"error": "rate limit"}, 1, "exec-1")
+  c.pre(1_400, 1, n=2, executionId="exec-1")
+  _say(c, 1_900, 1, "T1 call1", 2, "exec-1")
+  _continue(c, 2_100)
+  c.pre(3_000, 0, n=3, executionId="exec-2")
+  _say(c, 3_000 + t2_ms, 0, t2_out, 3, "exec-2")
+  _message(c, 1, "rate limit", call)
+  c.reply(2, "T1 call1", model=PRO)
+  if same_batch:
+    c.reply(3, "T2 call0", model=PRO)
+  start = 3_100 + t2_ms
+  c.pre(start, 1, n=4, executionId="exec-2")
+  if failed:
+    _message(c, 3, "rate limit", call)
+  elif not same_batch:
+    c.reply(3, "T2 call0", model=PRO)
+  _say(c, start + 450, 1, "T2 call1", 4, "exec-2")
+  c.reply(4, "T2 call1", model=PRO)
+  c.stop(start + 500, 2)
+
+
+def _late_messages_of_failed_reports(c, errors):
+  """Turn 1's first two calls fail with `errors`; only a "boom" has a message, read in turn 2."""
+  c.user(0, "Q1")
+  boom = [e for e in errors if e == "boom"]
+  ns = (1, 2) if len(boom) == 2 else (1, 1)
+  for k, (start, ms, error) in enumerate(zip((1_000, 1_400), (300, 500), errors)):
+    c.pre(start, k, n=ns[k], executionId="exec-1")
+    _say(c, start + ms, k, {"error": error}, ns[k], "exec-1")
+  late = len(boom) + 1
+  c.pre(2_000, 2, n=late, executionId="exec-1")
+  _say(c, 2_600, 2, "T1 call2", late, "exec-1")
+  _continue(c, 2_700)
+  c.pre(3_000, 0, n=late + 1, executionId="exec-2")
+  for i, error in enumerate(boom, start=1):
+    _message(c, i, error)
+  c.reply(late, "T1 call2", model=PRO)
+  c.reply(late + 1, "", model=PRO, tool_calls=latency_tests._RUN)
+  _say(c, 3_400, 0, "", late + 1, "exec-2")
+  c.stop(3_500, 2)
+
+
+def _two_failed_calls(c):
+  """Turn 1: calls 0 and 1 fail, and no step comes before it goes on."""
+  c.user(0, "Q1")
+  for k, (start, ms, error) in enumerate(((1_000, 300, "rate limit"), (1_400, 500, "timeout"))):
+    c.pre(start, k, n=k + 1, executionId="exec-1")
+    _say(c, start + ms, k, {"error": error}, k + 1, "exec-1")
+  _continue(c, 2_000)
+
+
+def _turn_2_fails_again(c, indexed):
+  """Turn 2's call 0 fails as turn 1's did; the messages name their calls when `indexed`."""
+  _two_failed_calls(c)
+  c.pre(3_000, 0, n=3, executionId="exec-2")
+  _say(c, 3_600, 0, {"error": "rate limit"}, 3, "exec-2")
+  for i, error in enumerate(("rate limit", "timeout"), start=1):
+    _message(c, i, error, i - 1 if indexed else None)
+  c.pre(3_700, 1, n=4, executionId="exec-2")
+  _message(c, 3, "rate limit", 0 if indexed else None)
+  _say(c, 4_150, 1, "T2 ok", 4, "exec-2")
+  c.reply(4, "T2 ok", model=PRO)
+  c.stop(4_200, 2)
+
+
+def _turn_2_error_reply(c, indexed):
+  """Turn 2's call 0 fails with an echo of turn 1's first error; the messages name their calls when `indexed`."""
+  _two_failed_calls(c)
+  c.pre(3_000, 0, n=3, executionId="exec-2")
+  _say(c, 3_400, 0, {"modelOutput": "Error: rate limit", "error": "rate limit"}, 3, "exec-2")
+  for i, error in enumerate(("rate limit", "timeout"), start=1):
+    _message(c, i, error, i - 1 if indexed else None)
+  c.reply(3, "Error: rate limit", model=PRO)
+  c.pre(3_500, 1, n=4, executionId="exec-2")
+  _say(c, 3_950, 1, "T2 ok", 4, "exec-2")
+  c.reply(4, "T2 ok", model=PRO)
+  c.stop(4_000, 2)
+
+
+class _RowsTestCase(latency_tests._LatencyTestCase):
+
+  def _check_rows(
+      self,
+      run: Callable[..., None],
+      rows: list[tuple[Any, ...]],
+      view: list[tuple[Any, Any]],
+      *,
+      metadata_only: tuple[list[tuple[Any, ...]], list[tuple[Any, Any]]] | None = None,
+  ) -> None:
+    """Checks the LLM rows and the dedup view of the turns that `run` makes.
+
+    Under metadata_only they are the sizes of `rows` and the same view, unless
+    `metadata_only` gives them.
+    """
+    for privacy in _MODES:
+      with self.subTest(privacy=privacy):
+        c = self.conv(privacy)
+        run(c)
+        want = (rows, view) if privacy == "full" else metadata_only or (_sizes(rows), view)
+        self.assertEqual((c.llm(), c.view()), want)
+
+
+class TestRetriedCallRows(_RowsTestCase):
+  """Retries of a call. A reply has a time only when the hooks show which attempt it is of; each test says why one has none."""
+
+  def test_retry_at_the_first_step_of_its_attempt_leaves_the_reply_untimed(self) -> None:
+    """The retry starts at the first step of the attempt before it, so no reply can be told to be either's; a report without a text writes no row; the reply counts once."""
+    for text, written_first, hooks in (
+        ("", True, []),
+        ("", False, []),
+        ("Same", True, [_hook("Same")]),
+        ("Same", False, [_hook("Same"), _hook("Same")]),
+    ):
+      with self.subTest(text=text, written_first=written_first):
+        self._check_rows(
+            functools.partial(_retry_behind_its_report, text=text, written_first=written_first),
+            [_step("Plan", 200), *hooks, _step(text or None)],
+            [_PLANNED, _REPLY],
+        )
+
+  def test_retry_after_a_reply_that_is_never_written_leaves_the_reply_untimed(self) -> None:
+    """The retry starts at the first step of the attempt before it, as above; a retry of a turn's first call starts another invocation, so the attempt's row counts too, as before."""
+    for call, before, view in ((1, [_step("Plan", 200)], [_PLANNED, _REPLY]), (0, [], [_REPLY, _REPLY])):
+      with self.subTest(call=call):
+        self._check_rows(
+            functools.partial(_retry_after_an_unwritten_reply, call=call),
+            [*before, _hook("Alpha"), _step("BravoZ")],
+            view,
+        )
+
+  def test_retry_on_another_model_is_timed_only_by_a_report_after_its_start_and_only_under_full(self) -> None:
+    """Step 2 is written after its report, and the retry's start closes its call; a report dated before its start gives no time; under metadata_only no reply is kept, so step 2 cannot be shown to be the attempt's and the part before the retry is not ordinary."""
+    untimed = [_step("Plan", 200), _hook("Same"), _step("Same"), _step("Same")]
+    for report_at, ms in ((2_400, None), (2_600, 100)):
+      with self.subTest(report_at=report_at):
+        self._check_rows(
+            functools.partial(_retry_on_another_model, report_at=report_at),
+            [*untimed[:3], _step("Same", ms)],
+            [_PLANNED, _REPLY, ("RESPONSE", ms)],
+            metadata_only=(_sizes(untimed), [_PLANNED, _REPLY, _REPLY]),
+        )
+
+  def test_report_that_comes_again_in_the_next_turn_leaves_both_replies_untimed(self) -> None:
+    """Turn 1's reply is never written; its two reports write hook rows with one event id; the third, in turn 2, writes no row and names another first step, which spoils turn 2's running call."""
+    self._check_rows(_report_again_in_the_next_turn, [_hook("Reply 1"), _hook("Reply 1"), _step("Reply 2")], [_REPLY, _REPLY])
+
+  def test_retry_after_a_lost_report_leaves_the_reply_untimed(self) -> None:
+    """Each retry starts while the attempt before it runs, at the same first step."""
+    for name, retries, first in (
+        ("on another model", [(2_500, _OTHER, _EXEC_1)], {}),
+        ("on the same model 40 s later", [(42_000, PRO, _EXEC_1)], {}),
+        ("with another execution number", [(2_500, PRO, {**_EXEC_1, "executionNum": 2})], {}),
+        ("with another execution", [(2_500, PRO, {**_EXEC_1, "executionId": "exec-2"})], {}),
+        ("58 minutes later", [(2_000 + 58 * 60_000, PRO, _EXEC_1)], {}),
+        ("the same start again", [(2_150, PRO, _EXEC_1)], {}),
+        ("again without its fields", [(2_150, None, {})], {}),
+        ("again 15 s later", [(17_000, PRO, _EXEC_1)], {}),
+        ("again just over 15 s later", [(17_001, PRO, _EXEC_1)], {}),
+        ("after a first start without its fields", [(2_100, PRO, _EXEC_1), (2_500, _OTHER, _EXEC_1)], {"first_model": None, "first": {}}),
+        ("after the same start without its fields", [(2_150, None, {}), (2_500, _OTHER, _EXEC_1)], {}),
+    ):
+      with self.subTest(name):
+        self._check_rows(
+            functools.partial(_retry_after_a_lost_report, retries=retries, **first),
+            [_step("Plan", 200), _hook("Answer"), _step("Answer")],
+            [_PLANNED, _REPLY],
+        )
+
+  def test_call_that_starts_again_at_its_first_step_leaves_the_reply_untimed(self) -> None:
+    """The second start names the same first step; the two reports share one event id, so each attempt counts once."""
+    self._check_rows(_call_started_again, [_hook("First attempt"), _hook("First attempt"), _step("Second attempt")], [_REPLY, _REPLY])
+
+  def test_third_attempt_is_timed_only_under_full(self) -> None:
+    """Steps 1 and 2 are written after their reports, and the next start closes their calls; under metadata_only no reply is kept, so the part before the third is not ordinary."""
+    untimed = [_hook("SameOut"), _hook("SameOut"), _step("SameOut"), _step("SameOut"), _step("SameOut")]
+    self._check_rows(
+        _three_attempts,
+        [*untimed[:4], _step("SameOut", 900)],
+        [_REPLY, _REPLY, ("RESPONSE", 900)],
+        metadata_only=(_sizes(untimed), [_REPLY, _REPLY, _REPLY]),
+    )
+
+  def test_attempts_whose_steps_a_tool_hook_reads_leave_the_replies_untimed(self) -> None:
+    """Step 1 is written after its report, as above; the PostToolUse hook after the second report closes that call, and the tool step had no PreToolUse hook, so the part before step 3 is not ordinary."""
+    self._check_rows(
+        _attempts_read_by_a_tool_hook,
+        [_hook("SameOut"), _hook("SameOut"), _step("SameOut"), _step("SameOut")],
+        [_REPLY, _REPLY],
+    )
+
+  def test_retry_after_a_failed_step_is_a_reply_without_a_time(self) -> None:
+    """The retry follows its call's failed step; errors have no time; a reply that holds the error, or that the error holds, stays a reply."""
+    for error, reply in (("TOKEN_LIMIT_EXCEEDED", "OK"), ("timeout", "Fixed the timeout issue in client.py.")):
+      with self.subTest(error=error):
+        self._check_rows(
+            functools.partial(_retry_after_a_failed_step, error=error, reply=reply),
+            [_step("Step0", 200), _failed(None), _step(reply)],
+            [("RESPONSE", 200), _ERROR, _REPLY],
+        )
+
+  def test_error_reply_and_its_failed_step_count_once_without_a_time(self) -> None:
+    """Errors have no time; the next call follows a part that is not ordinary; the report that says the error and its failed step count once."""
+    said = _hook("Error: rate limit exceeded")
+    for run, rows, view in (
+        (_error_reply_then_retry, [said, _failed(None), _step("Retried OK")], [_ERROR, _REPLY]),
+        (_error_reply_then_stop, [said, _failed(None)], [_ERROR]),
+        (_error_step_before_its_report, [_failed(None)], [_ERROR]),
+    ):
+      with self.subTest(run.__name__):
+        self._check_rows(run, rows, view)
+
+  def test_retry_after_an_error_reply_counts_the_failure_once_only_with_its_error(self) -> None:
+    """The retry follows the failed step; a report that says the error only in its text stays a reply row and the failure counts twice, as before; with its error field it counts once."""
+    said, again = "Error: rate limit exceeded", "Error: rate limit exceeded (retry)"
+    for call in (None, 0):
+      retry = [_hook(again), _step(again)] if call is None else [_step(again)]
+      for report, kind, view in (
+          ({}, "RESPONSE", [_REPLY, _ERROR, _REPLY]),
+          ({"error": _LIMIT}, "ERROR", [_ERROR, _REPLY]),
+      ):
+        with self.subTest(call=call, report=report):
+          self._check_rows(
+              functools.partial(_error_reply_then_retry_of_the_call, call=call, **report),
+              [_hook(said, kind), _failed(None), *retry],
+              view,
+          )
+
+  def test_call_reported_twice_counts_once_only_with_its_number(self) -> None:
+    """A second report spoils its call; with a call number both reports share one event id, which the step names; without one the reply counts three times, as before."""
+    for call, view in ((0, [_REPLY]), (None, [_REPLY, _REPLY, _REPLY])):
+      with self.subTest(call=call):
+        self._check_rows(
+            functools.partial(_report_twice, call=call),
+            [_hook("Reply text"), _hook("Reply text"), _step("Reply text")],
+            view,
+        )
+
+  def test_report_after_the_stop_leaves_both_turns_untimed(self) -> None:
+    """Turn 1 ends while its call runs; turn 2 follows a part that is not ordinary."""
+    self._check_rows(_report_after_the_stop, [_hook("Post-stop answer"), _step("Post-stop answer"), _step("Turn 2")], [_REPLY, _REPLY])
+
+  def test_first_call_that_starts_again_leaves_the_reply_untimed(self) -> None:
+    """The second start comes while the first runs, at the same first step."""
+    for execution, prompt in (("exec-1", "Q1"), ("exec-2", "Q1"), ("exec-1", None)):
+      with self.subTest(execution=execution, prompt=prompt):
+        self._check_rows(
+            functools.partial(_first_call_started_again, execution=execution, prompt=prompt),
+            [_step("Answer")],
+            [_REPLY],
+        )
+
+  def test_start_at_the_first_step_of_the_call_before_leaves_the_next_reply_untimed(self) -> None:
+    """Such a start makes each held call odd, so the next call follows a part that is not ordinary; also with 15 calls held, when the state keeps no more."""
+    for held in (1, 15):
+      with self.subTest(held=held):
+        self._check_rows(
+            functools.partial(_start_at_the_step_before, held=held),
+            [*(_step(f"R{k}") for k in range(1, held)), _step("Retry"), _step("Next")],
+            [_REPLY] * (held + 1),
+        )
+
+  def test_lost_report_and_retry_start_time_the_retry_from_the_first_start(self) -> None:
+    """A known limit: nothing that is read shows the retry, so its reply gets the time of both attempts, in both modes."""
+    self._check_rows(_lost_report_and_retry_start, [_step("Plan", 200), _step("Answer", 900)], [_PLANNED, ("RESPONSE", 900)])
+
+
+class TestLateErrorMessagesOfAnEarlierTurn(_RowsTestCase):
+  """An error message makes its call's part not ordinary, so every later reply needs the time that its step was made, which these steps do not give; a turn that ends before its reply is read leaves it no time. Each test says what else applies."""
+
+  def test_view_is_the_same_whenever_the_message_is_read(self) -> None:
+    """Turn 2's first reply asks for a tool that gets no step; turn 1's late step of call 0 writes no row and its hook row counts the call, as before; a failure said only in a text counts twice, with its error field once."""
+    boom, t2 = _failed("boom"), [_step("T2 call0"), _step("T2 call1")]
+    t1 = [_hook("T1 call0"), _hook("Error: boom")]
+    early = [*t1, boom, _hook("T2 call0"), *t2]
+    alone = [*t1, boom, _step(None), _step("T2 call1")]
+    for read_by, late, rows in (
+        ("call 1", True, [*t1, _hook("T2 call0"), boom, *t2]),
+        ("call 1", False, early),
+        ("stop", True, [*t1, _hook("T2 call0"), _hook("T2 call1"), boom, *t2]),
+        ("stop", False, early),
+        ("call 0", True, alone),
+        ("call 0", False, alone),
+    ):
+      with self.subTest(read_by=read_by, late=late):
+        self._check_rows(
+            functools.partial(_late_message, read_by=read_by, late=late),
+            rows,
+            [_REPLY, _REPLY, _ERROR, _REPLY, _REPLY],
+        )
+    t1 = [_hook("T1 call0"), _hook("Error: boom", "ERROR")]
+    for late, rows in ((True, [*t1, _hook("T2 call0"), boom, *t2]), (False, [*t1, boom, _hook("T2 call0"), *t2])):
+      with self.subTest("with its error field", late=late):
+        self._check_rows(
+            functools.partial(_late_message, read_by="call 1", late=late, out1={"modelOutput": "Error: boom", "error": "boom"}),
+            rows,
+            [_REPLY, _ERROR, _REPLY, _REPLY],
+        )
+
+  def test_message_read_alone_or_of_a_denied_tool(self) -> None:
+    """Turn 2's first reply asks for a tool that gets no step; a failure said only in a text counts twice, as before, and one reported without a text once; the message of a denied tool is no LLM row."""
+    boom = _failed("boom")
+    for out1, call, rows, view in (
+        (
+            "Error: boom",
+            None,
+            [_hook("T1 call0"), _hook("Error: boom"), boom, _hook("T2 call1"), _step(None), _step("T2 call1")],
+            [_REPLY, _REPLY, _ERROR, _REPLY, _REPLY],
+        ),
+        ("", 1, [_hook("T1 call0"), boom, _step(None), _step("T2 call1")], [_REPLY, _ERROR, _REPLY, _REPLY]),
+    ):
+      with self.subTest(out1=out1, call=call):
+        self._check_rows(functools.partial(_late_message_read_alone, out1=out1, call=call), rows, view)
+    t1, t2 = [_hook("T1 call0"), _hook("T1 call1")], [_hook("T2 call1"), _step("T2 call1")]
+    for late, rows in (
+        (True, [*t1, _hook("T2 call0"), _step("T1 call1"), _step("T2 call0"), *t2]),
+        (False, [*t1, _step("T1 call1"), _hook("T2 call0"), _step("T2 call0"), *t2]),
+    ):
+      with self.subTest("a denied tool", late=late):
+        self._check_rows(functools.partial(_late_denial, late=late), rows, [_REPLY, _REPLY, _REPLY, _REPLY])
+
+  def test_failures_in_both_turns(self) -> None:
+    """T2 ok follows turn 2's failed first call; failures said only in a text count twice, as before."""
+    for failed, t1_error, t2_error, by_reply, rows, view in (
+        (
+            0,
+            "T1 timeout",
+            "T2 boom",
+            False,
+            [_hook("T1 call1"), _hook("T2 ok"), _failed("T1 timeout"), _step("T1 call1"), _failed("T2 boom"), _step("T2 ok")],
+            [_ERROR, _REPLY, _ERROR, _REPLY],
+        ),
+        (
+            1,
+            "boom",
+            "boom",
+            False,
+            [_hook("T1 call0"), _hook("T2 ok"), _step("T1 call0"), _failed("boom"), _failed("boom"), _step("T2 ok")],
+            [_REPLY, _ERROR, _ERROR, _REPLY],
+        ),
+        (
+            0,
+            "boom",
+            "boom",
+            False,
+            [_hook("T1 call1"), _hook("T2 ok"), _failed("boom"), _step("T1 call1"), _failed("boom"), _step("T2 ok")],
+            [_ERROR, _REPLY, _ERROR, _REPLY],
+        ),
+        (
+            1,
+            "boom",
+            "boom",
+            True,
+            [
+                _hook("T1 call0"),
+                _hook("Error: boom"),
+                _hook("Error: boom"),
+                _hook("T2 ok"),
+                _step("T1 call0"),
+                _failed("boom"),
+                _failed("boom"),
+                _step("T2 ok"),
+            ],
+            [_REPLY, _REPLY, _REPLY, _ERROR, _ERROR, _REPLY],
+        ),
+    ):
+      with self.subTest(failed=failed, t1_error=t1_error, t2_error=t2_error, by_reply=by_reply):
+        self._check_rows(
+            functools.partial(_failures_in_both_turns, failed=failed, t1_error=t1_error, t2_error=t2_error, by_reply=by_reply),
+            rows,
+            view,
+        )
+
+  def test_late_message_of_a_failed_report(self) -> None:
+    """When turn 2's call 0 is replied later, the next start closes it before its step is read; when it fails, T2 call1 follows a failed call; so with or without call numbers; a failure said only in a text counts twice, as before."""
+    t1, t2 = [_failed("rate limit"), _step("T1 call1")], [_hook("T2 call1"), _step("T2 call1")]
+    replied = ([_hook("T1 call1"), _hook("T2 call0"), *t1, _step("T2 call0"), *t2], [_ERROR, _REPLY, _REPLY, _REPLY])
+    for name, t2_ms, t2_out, same_batch, (rows, view) in (
+        ("replied later", 200, "T2 call0", False, replied),
+        ("replied with the late steps", 200, "T2 call0", True, replied),
+        (
+            "failed without a reply",
+            600,
+            {"error": "rate limit"},
+            False,
+            ([_hook("T1 call1"), *t1, _failed("rate limit"), *t2], [_ERROR, _REPLY, _ERROR, _REPLY]),
+        ),
+        (
+            "failed with an error reply",
+            600,
+            "Error: rate limit",
+            False,
+            ([_hook("T1 call1"), _hook("Error: rate limit"), *t1, _failed("rate limit"), *t2], [_REPLY, _ERROR, _REPLY, _ERROR, _REPLY]),
+        ),
+    ):
+      for call in (0, None):
+        with self.subTest(name, call=call):
+          self._check_rows(
+              functools.partial(_late_message_of_a_failed_report, t2_ms=t2_ms, t2_out=t2_out, same_batch=same_batch, call=call),
+              rows,
+              view,
+          )
+
+  def test_late_messages_of_failed_reports(self) -> None:
+    """T1 call2's step is read after its turn's Stop; turn 2's report gives no text and its reply asks for a tool; a failure without a step writes no row and is not counted, as before."""
+    for errors, rows, view in (
+        (
+            ("boom", "boom"),
+            [_hook("T1 call2"), _failed("boom"), _failed("boom"), _step("T1 call2"), _step(None)],
+            [_ERROR, _ERROR, _REPLY, _REPLY],
+        ),
+        (("rate limit", "boom"), [_hook("T1 call2"), _failed("boom"), _step("T1 call2"), _step(None)], [_ERROR, _REPLY, _REPLY]),
+    ):
+      with self.subTest(errors=errors):
+        self._check_rows(functools.partial(_late_messages_of_failed_reports, errors=errors), rows, view)
+
+  def test_failure_again_in_the_next_turn(self) -> None:
+    """T2 ok follows a failed call."""
+    for indexed in (False, True):
+      with self.subTest(indexed=indexed):
+        self._check_rows(
+            functools.partial(_turn_2_fails_again, indexed=indexed),
+            [_failed("rate limit"), _failed("timeout"), _failed("rate limit"), *([] if indexed else [_hook("T2 ok")]), _step("T2 ok")],
+            [_ERROR, _ERROR, _ERROR, _REPLY],
+        )
+
+  def test_echo_in_the_next_turn(self) -> None:
+    """T2 ok follows a failed call; under metadata_only no digest of an error is kept, so the echo stays a reply and the view keeps it in place of the report's error row."""
+    for indexed in (False, True):
+      with self.subTest(indexed=indexed):
+        self._check_rows(
+            functools.partial(_turn_2_error_reply, indexed=indexed),
+            [
+                _hook("Error: rate limit", "ERROR"),
+                _failed("rate limit"),
+                _failed("timeout"),
+                _failed("Error: rate limit"),
+                *([] if indexed else [_hook("T2 ok")]),
+                _step("T2 ok"),
+            ],
+            [_ERROR, _ERROR, _ERROR, _REPLY],
+            metadata_only=(
+                [
+                    ("ERROR", "hook", 17, None),
+                    ("ERROR", "step", 10, None),
+                    ("ERROR", "step", 7, None),
+                    ("RESPONSE", "step", 17, None),
+                    *([] if indexed else [("RESPONSE", "hook", 5, None)]),
+                    ("RESPONSE", "step", 5, None),
+                ],
+                [_ERROR, _ERROR, _REPLY, _REPLY],
+            ),
+        )
+
+
+class TestKnownLimits(unittest.TestCase):
+  """The README's known limits of model call rows."""
+
+  def test_each_names_tests_that_exist(self) -> None:
+    readme = (Path(_TESTS_DIR).parent / "README.md").read_text(encoding="utf-8")
+    start = readme.index("- **Known limits of model call rows**")
+    items = readme[start : readme.index("\n- **", start)].split("\n  - ")[1:]
+    self.assertEqual(len(items), 13)
+    defined: set[str] = set()
+    for path in Path(_TESTS_DIR).glob("test_*.py"):
+      defined |= set(re.findall(r"^ *def (test_\w+)\(", path.read_text(encoding="utf-8"), re.M))
+    for item in items:
+      with self.subTest(item=item[:50]):
+        named = set(re.findall(r"`(test_\w+)`", item))
+        self.assertTrue(named)
+        self.assertLessEqual(named, defined)
 
 
 if __name__ == "__main__":

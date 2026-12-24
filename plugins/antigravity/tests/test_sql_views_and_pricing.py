@@ -824,15 +824,18 @@ def _eval_sample_query_rows(
     number: int,
     rows: list[dict[str, object]],
     final_select: str | None = None,
+    bounds: tuple[str, str] | None = None,
 ) -> list[dict[str, object]]:
   """Runs shipped Sample Query `number` (1-based) on raw rows.
 
-  Its time filter always holds and `@trace_id` is `'tr-1'`. With
-  `final_select`, the query's final SELECT is swapped for that one.
+  Its time filter always holds, unless `bounds` gives `@start` and `@end` in the
+  rows' own timestamp format, and `@trace_id` is `'tr-1'`. With `final_select`,
+  the query's final SELECT is swapped for that one.
   """
   sample_sql = (_PLUGIN_ROOT / "sql" / "sample_queries.sql").read_text(encoding="utf-8")
   query = _split_sql_statements(sample_sql)[number - 1]
-  query, n_filters = re.subn(r"timestamp\s+BETWEEN\s+@start\s+AND\s+@end", "1 = 1", query)
+  held = "1 = 1" if bounds is None else f"timestamp BETWEEN '{bounds[0]}' AND '{bounds[1]}'"
+  query, n_filters = re.subn(r"timestamp\s+BETWEEN\s+@start\s+AND\s+@end", held, query)
   if n_filters < 1:
     raise AssertionError(f"Query {number} has no time filter")
   query = query.replace("@trace_id", "'tr-1'")
@@ -10635,6 +10638,29 @@ class TestSampleQueryLlmRows(unittest.TestCase):
         rows = [echo, named]
         self.assertIn(("m1", event_type), self._view_llm_rows(rows))
         self.assertEqual(self._turn(rows), turn)
+
+  def test_queries_read_only_rows_between_their_bounds(self) -> None:
+    """So a call whose hook row and step's row fall on two sides of a bound counts in both windows, and in none that holds neither row; the view reads every row and counts it once."""
+    rows = [
+        _q_hook_row("h1", "2026-12-03T10:00:05Z", step=1, call=1),
+        _q_step_row("t1", "2026-12-03T10:00:06Z", 1, call=1, timed_ms=4500),
+    ]
+    self.assertEqual(self._view_llm_rows(rows), [("t1", "LLM_RESPONSE")])
+    windows = (
+        ("2026-12-03T10:00:00.000000Z", "2026-12-03T10:00:06.500000Z", 1),
+        ("2026-12-03T10:00:00.000000Z", "2026-12-03T10:00:05.500000Z", 0),
+        ("2026-12-03T10:00:05.500000Z", "2026-12-03T10:00:10.000000Z", 1),
+    )
+    for start, end, timed in windows:
+      with self.subTest(start=start, end=end):
+        bounds = (start, end)
+        (latency,) = _eval_sample_query_rows(3, rows, bounds=bounds)
+        self.assertEqual((latency["requests"], latency["timed_requests"]), (1, timed))
+        (turn,) = _eval_sample_query_rows(5, rows, bounds=bounds)
+        (day,) = _eval_sample_query_rows(7, rows, bounds=bounds)
+        self.assertEqual((turn["llm_calls"], day["rows_written"]), (1, 1))
+    bounds = ("2026-12-03T10:00:06.500000Z", "2026-12-03T10:00:10.000000Z")
+    self.assertEqual([_eval_sample_query_rows(n, rows, bounds=bounds) for n in (3, 5, 7)], [[], [], []])
 
 
 class TestRowsThatNameTheirHookRow(unittest.TestCase):

@@ -273,6 +273,60 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   `full`, and not after a `Stop` or when the turn's prompt is unknown; and
   after a replaced or renumbered transcript, a report with `initialNumSteps`
   writes its row as before.
+- **Known limits of model call rows**: the plugin leaves these cases as they
+  are, and the tests named with each one show what it does.
+  - A text or an error that redaction changes is never saved, not even as a
+    digest, and proves nothing: a message that a later hook reads names no
+    echo of such an error, and a reply with such a text has no time
+    (`test_echo_of_an_error_with_a_secret_is_never_kept`,
+    `test_replies_that_differ_only_in_a_secret_are_not_the_same`).
+  - If the report of one attempt and the start of its retry are both lost,
+    and both attempts name the same `initialNumSteps`, the rest looks like one
+    call, and the retry's reply gets the time since the first start
+    (`test_lost_report_and_retry_start_time_the_retry_from_the_first_start`).
+  - When the live copy of a row shows its call failed and its `import` copy,
+    at the same `timestamp`, does not, the view and the sample queries keep
+    the live copy, so the call's usage is lost if `max_row_bytes` cut it from
+    that copy (`test_a_call_that_one_copy_shows_failed_counts_as_failed`).
+  - A failed call whose report has neither `stepIdx` nor `initialNumSteps`
+    counts twice, as the hook's `LLM_ERROR` and as its step's: under
+    `metadata_only`, and under `full` when the step is written after the next
+    call starts
+    (`test_message_of_a_failed_call_names_its_hook_row_until_the_next_call_starts`).
+  - Under `metadata_only`, nothing of an error is kept, so an echo is an
+    `LLM_ERROR` only when a hook that holds the error reads it: that of its
+    failed report, a failed `Stop`, or its `ERROR_MESSAGE` step right after
+    it. A message that a later hook reads names no echo, so the failure counts
+    twice (`test_full_hook_pairs_them_by_a_digest_of_the_error`), and an echo
+    that a later hook reads without its message stays a reply
+    (`test_echo_in_the_next_turn`).
+  - Under `metadata_only`, another attempt of a call at the same start that
+    is reported only in a later turn, and never written to the transcript,
+    has no row: no digest of a reply tells it from the report before it
+    (`test_another_reply_tells_another_attempt_only_under_full`).
+  - A step that the hook times stays an `LLM_RESPONSE`, even if a later step
+    repeats its text as an error
+    (`test_step_that_the_hook_times_is_never_made_an_error`).
+  - The sample queries read only rows between `@start` and `@end`, so
+    Queries 3, 5 and 7 count a call whose hook row and step's row fall on two
+    sides of a bound in both windows, while the view counts it once
+    (`test_queries_read_only_rows_between_their_bounds`).
+  - `import` rows have only the time that their steps give, and Antigravity's
+    own transcripts give none today
+    (`test_step_without_a_good_first_field_gives_no_time`).
+  - A report that says its error only in its text, without an `error` field,
+    stays an `LLM_RESPONSE`, so with its `ERROR_MESSAGE` step the failure
+    counts twice
+    (`test_retry_after_an_error_reply_counts_the_failure_once_only_with_its_error`).
+  - A report that comes twice without `invocationNum` writes two hook rows
+    with different `event_id`s, so its reply counts three times
+    (`test_call_reported_twice_counts_once_only_with_its_number`).
+  - A failed call whose report gives only its error, and that writes no
+    step, has no row, so it is not counted
+    (`test_late_messages_of_failed_reports`).
+  - A retry of a turn's first call starts another invocation, so an attempt
+    whose reply was reported but never written counts as well
+    (`test_retry_after_a_reply_that_is_never_written_leaves_the_reply_untimed`).
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication
