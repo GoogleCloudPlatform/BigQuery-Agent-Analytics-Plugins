@@ -4212,12 +4212,6 @@ def handle_hook(
         cfg.state_dir, conversation_id, env=env_map
     )
     _share_own_records()
-    if unshared_records:
-      # What another directory keeps of a held turn could not be added to
-      # the skip record every state reads, as when its lock was not free, so
-      # this event cannot tell whether it is of that turn. A later one adds
-      # it, and is sent as it tells.
-      return response, []
     if (
         event_execution
         and event_execution in (st.get("blocked_execution_hashes") or ())
@@ -5337,6 +5331,19 @@ def handle_hook(
       for entry in st.get("child_workspace_roots") or []:
         entry["p"] = True
       _record_blocked_transcript(st)
+    if unshared_records:
+      # What another directory keeps of a held turn could not be added to the
+      # skip record every state reads, as when its lock was not free, so this
+      # event cannot tell whether it is of that turn, and sends nothing. It
+      # waits as an event of that turn does, once its own policy and that of
+      # the child it runs in hold: the transcript it names and its execution
+      # are held too, and the workspaces and limits it found are kept (see
+      # _keep_policy_while_held). A later event adds what is left, and the
+      # next turn start skips what is held.
+      if transcript_path or ran_steps:
+        _mark_held()
+      _keep_policy_while_held(None)
+      return response, []
     held_marker_dir, held_marker_seen = _read_held_marker()
     skip_record_dir, skip_record, skip_absorbed = _read_skip_record()
     if disabled_by_owner:
@@ -5424,6 +5431,9 @@ def handle_hook(
         held_size = state_mod.merge_held_sizes(
             limits.get("z") or {}, *(seen[3] for seen in waiting)
         ).get(tx_hash, 0)
+        if held_size > state_mod.transcript_size(transcript_path):
+          # One that is smaller now is no longer the file that turn wrote to.
+          held_size = 0
         if held_size and not _transcript_ends_with_request(
             transcript_path,
             str(turn_request_hash or ""),

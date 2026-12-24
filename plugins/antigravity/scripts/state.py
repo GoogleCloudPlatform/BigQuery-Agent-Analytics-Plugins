@@ -2766,7 +2766,33 @@ def _drop_text_for_privacy_mode(
       state["emitted_planner_step_records"] = _sanitize_planner_step_records(
           step_recs_drop, privacy_mode="metadata_only"
       )
+    _drop_reply_signatures(state)
     _drop_reply_text(state)
+
+
+def _drop_reply_signatures(state: dict[str, Any]) -> None:
+  """Drops what the latencies of LLM calls keep that is no metadata_only.
+
+  Only full keeps signatures of a reply there, and what was kept under another
+  mode is not read under this one (see llm_timing.sanitize), so all of it
+  goes. It is cleared where it is, as a hook may go on with it. What tells
+  that a conversation is new tells nothing of a reply, and stays.
+  """
+  timing = state.get("llm_timing")
+  if not isinstance(timing, dict):
+    if "llm_timing" in state:
+      state["llm_timing"] = {}
+    return
+  calls = timing.get("calls")
+  if set(timing) - {"new"} and (
+      timing.get("privacy_mode") != "metadata_only"
+      or not isinstance(calls, list)
+      or any(
+          not isinstance(call, dict) or {"text", "thought"} & set(call)
+          for call in calls
+      )
+  ):
+    timing.clear()
 
 
 def _drop_reply_text(state: dict[str, Any]) -> None:
@@ -3581,8 +3607,9 @@ def share_held_records(
   not written since, but only with ``remove``: as once ``to_dir`` is the one
   directory every state reads. Returns that marker when the record in
   ``to_dir`` holds all of it. Best effort: what cannot be written there stays
-  where it is, and its kind is added to ``unshared``. So does all of it while
-  the lock of ``to_dir`` is not free, as the record may be written meanwhile.
+  where it is, and its kind is added to ``unshared``. So does what the record
+  does not hold yet while the lock of ``to_dir`` is not free: it is not written
+  then, as another hook may write it meanwhile and what it adds would be lost.
   Nothing is done when both name the same directory. Only a file is added:
   where ``from_dir`` cannot be looked in, as when a file took its place, the
   states that read it hold back what it may hold meanwhile (see _held_doc),
@@ -3640,17 +3667,19 @@ def share_held_records(
             or (merged[1], merged[3], requests, executions)
             != (cur[1], cur[3], noted, kept)
         ):
-          tag = (merged[2] if to_locked else "") or new_held_marker_tag()
+          # Only under the lock: another hook may write the record meanwhile,
+          # and what either adds would be lost.
           if to_locked:
             absorbed += [*(held_absorbed if kind == "skip" else ()), marker[2]]
-          _write_held_marker(
-              to_path,
-              (merged[0], merged[1], tag, merged[3]),
-              requests,
-              executions,
-              absorbed,
-          )
-          complete = to_locked
+            tag = merged[2] or new_held_marker_tag()
+            _write_held_marker(
+                to_path,
+                (merged[0], merged[1], tag, merged[3]),
+                requests,
+                executions,
+                absorbed,
+            )
+            complete = True
         else:
           complete = True
       if not complete and unshared is not None:

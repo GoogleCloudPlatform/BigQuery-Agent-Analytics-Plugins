@@ -26732,6 +26732,202 @@ class TestParityAndTranscript(unittest.TestCase):
     for private in (_CHILD_SECRET, "a private request"):
       self.assertNotIn(private, self._live(sent + later))
 
+  @contextlib.contextmanager
+  def _usual_dir_locked(self, turn: _ChildTurn) -> Iterator[None]:
+    """Holds the lock of the usual directory, as another hook would."""
+    base = Path(turn.env["BQAA_STATE_DIR"])
+    if not base.exists():
+      base.mkdir(mode=0o700)
+    lock_fd = os.open(base, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+      state.fcntl.flock(lock_fd, state.fcntl.LOCK_EX)
+      yield
+    finally:
+      os.close(lock_fd)
+
+  def _conv_state(self, state_dir: Path) -> dict[str, object]:
+    files = sorted(state_dir.glob("conv-*.json"))
+    self.assertEqual(len(files), 1)
+    return json.loads(files[0].read_text(encoding="utf-8"))
+
+  def test_an_event_that_cannot_share_a_held_turn_still_holds_its_own(
+      self,
+  ) -> None:
+    """An event that cannot share a held turn still does what its policy says.
+
+    The state_dir of another workspace keeps a held turn the usual directory
+    does not hold yet, and the lock there is not free, so an event cannot
+    tell whether it is of that turn and sends nothing. Its own policy and that
+    of the child it runs in still hold: an opt-out holds its turn, and the
+    limits of a child are kept for the next turns. Its transcript, which the
+    conversation did not name before, and its execution are held as well, so
+    once the lock is free, an opt-out is lifted and the next turn has started
+    in the owner, a late Stop of the turn sends nothing of it.
+    """
+    if state.fcntl is None:
+      self.skipTest("needs fcntl to hold the lock of the usual directory")
+    cases = {
+        # Where the turn runs, its policy, and how the next turn goes out.
+        "owner_opted_out": ("owner", '{"enabled": false}', (False, "full")),
+        "child_opted_out": (
+            "child",
+            '{"enabled": false}',
+            (False, "metadata_only"),
+        ),
+        "child_metadata_only_dry_run": (
+            "child",
+            '{"privacy_mode": "metadata_only", "dry_run": true}',
+            (True, "metadata_only"),
+        ),
+        "child_dry_run": ("child", '{"dry_run": true}', (True, "full")),
+    }
+    for case, (runs_in, policy, next_sent) in cases.items():
+      with self.subTest(case=case):
+        turn, _other, c1, c2 = self._split_turn(f"unshared_{case}")
+        base = Path(turn.env["BQAA_STATE_DIR"])
+        self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+        held_in = turn.transcript.with_name("held.jsonl")
+        secret_in = turn.transcript.with_name("secret.jsonl")
+        for path in (held_in, secret_in):
+          path.write_text("", encoding="utf-8")
+        self.assertTrue(
+            state.mark_transcript_held(c2, turn.conv_id, str(held_in))
+        )
+        if runs_in == "owner":
+          where = turn.owner
+          turn.set_policy(where, policy)
+        else:
+          where = turn.child("child", policy)
+        execution = {"executionId": f"exec-{case}"}
+        turn.transcript = secret_in
+        with self._usual_dir_locked(turn):
+          turn.start(where, **execution)
+        self.assertEqual(turn.take_calls(), [])
+        kept = self._conv_state(c1)
+        if runs_in == "child":
+          self.assertTrue(kept.get("child_workspace_roots"))
+        self.assertEqual(
+            (kept.get("dry_run"), kept.get("privacy_mode")),
+            (next_sent[0], next_sent[1]),
+        )
+        # Its turn is held, as one that waits for a held turn is.
+        held = state.read_held_marker_with_tag(base, turn.conv_id)
+        self.assertIsNotNone(held)
+        self.assertIn(state.path_hash(str(secret_in)), held[0])
+        self.assertIn(
+            state.execution_hash(execution["executionId"]),
+            state.read_held_executions(base, turn.conv_id),
+        )
+        turn.write_step(secret_in, "PLANNER_RESPONSE", f"{_CHILD_SECRET} body")
+        if "enabled" in policy:
+          # Nothing goes out while the opt-out holds.
+          turn.set_policy(where, "{}")
+        turn.transcript = held_in
+        sent = turn.owner_turn("second reply")
+        self._assert_turn_sent(sent, next_sent)
+        turn.stop(turn.owner, transcriptPath=str(secret_in), **execution)
+        sent += turn.take_calls()
+        self.assertNotIn(_CHILD_SECRET, json.dumps(sent))
+
+  def test_a_tool_run_in_a_child_while_a_record_cannot_be_shared_keeps_limits(
+      self,
+  ) -> None:
+    """A child's limits are kept while a skip record cannot be shared.
+
+    The owner's own directory keeps a skip record its state took, left while
+    the usual directory could not be used, and the lock of that one is not
+    free once it can be. A tool runs in a child that opts out, sends no text
+    or is dry-run: what the child says is kept all the same, so the next
+    turns in the owner go out under it, once an opt-out is lifted, and nothing
+    the tool wrote goes out live.
+    """
+    if state.fcntl is None:
+      self.skipTest("needs fcntl to hold the lock of the usual directory")
+    cases = {
+        "opted_out": ('{"enabled": false}', (False, "metadata_only")),
+        "metadata_only": ('{"privacy_mode": "metadata_only"}', (False, "metadata_only")),
+        "dry_run": ('{"dry_run": true}', (True, "full")),
+    }
+    for case, (policy, later_sent) in cases.items():
+      with self.subTest(case=case):
+        turn, _other, c1, _c2 = self._split_turn(f"unshared_tool_{case}")
+        self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+        held_in = turn.transcript.with_name("held.jsonl")
+        held_in.write_text("", encoding="utf-8")
+        child = turn.child("child", policy)
+        with self._base_dir_unusable(turn):
+          self._run_held_turn(turn, "owner", turn.owner, held_in, reply=True)
+          # The turn the tool runs in starts, and skips the held one.
+          turn.start(turn.owner)
+        digest = state._conv_digest(turn.conv_id)
+        self.assertTrue((c1 / f"skip-{digest}.json").is_file())
+        with self._usual_dir_locked(turn):
+          turn.fire(
+              "PreToolUse",
+              child,
+              toolCall={"id": "t1", "name": "run_command"},
+              stepIdx=turn._next_step,
+          )
+        turn.write_step(turn.transcript, "RUN_COMMAND", f"{_CHILD_SECRET} out")
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", "second reply")
+        turn.fire("PostInvocation", turn.owner, invocationNum=0)
+        turn.stop(turn.owner)
+        sent = turn.take_calls()
+        self.assertNotIn(_CHILD_SECRET, self._live(sent))
+        kept = self._conv_state(c1)
+        self.assertTrue(kept.get("child_workspace_roots"))
+        self.assertEqual(
+            (kept.get("dry_run"), kept.get("privacy_mode")), later_sent
+        )
+        if case == "opted_out":
+          # Nothing goes out while the child opts out.
+          turn.set_policy(child, "{}")
+        later = turn.owner_turn("later reply")
+        self._assert_turn_sent(later, later_sent)
+        self.assertNotIn(_CHILD_SECRET, self._live(later))
+
+  def test_an_opted_out_turn_is_held_while_the_usual_record_cannot_be_written(
+      self,
+  ) -> None:
+    """An opt-out holds its turn while what is held elsewhere cannot be shared.
+
+    The owner's own directory keeps a skip record its state took, left while
+    the usual directory could not be used. Now a directory is where that
+    record goes in the usual one, so it cannot be added there. The owner opts
+    out and its turn starts: the turn is held all the same, so once the
+    record can be written and the owner opts in again, the late events of
+    that turn send nothing of it, and the next turn goes out.
+    """
+    turn, _other, c1, _c2 = self._split_turn("unwritable_record")
+    self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+    held_in = turn.transcript.with_name("held.jsonl")
+    held_in.write_text("", encoding="utf-8")
+    with self._base_dir_unusable(turn):
+      self._run_held_turn(turn, "owner", turn.owner, held_in, reply=True)
+      self.assertIn("second reply", self._live(turn.owner_turn("second reply")))
+    digest = state._conv_digest(turn.conv_id)
+    self.assertTrue((c1 / f"skip-{digest}.json").is_file())
+    base = Path(turn.env["BQAA_STATE_DIR"])
+    if not base.exists():
+      base.mkdir(mode=0o700)
+    in_the_way = base / f"skip-{digest}.json"
+    in_the_way.mkdir()
+    turn.set_policy(turn.owner, '{"enabled": false}')
+    prompt = f"{_CHILD_SECRET} prompt"
+    turn.write_step(turn.transcript, "USER_INPUT", prompt)
+    turn.fire("PreInvocation", turn.owner, invocationNum=0, lastUserInput=prompt)
+    self.assertEqual(turn.take_calls(), [])
+    in_the_way.rmdir()
+    turn.set_policy(turn.owner, "{}")
+    reply = f"{_CHILD_SECRET} reply"
+    turn.write_step(turn.transcript, "PLANNER_RESPONSE", reply)
+    turn.fire("PostInvocation", turn.owner, invocationNum=0, modelOutput=reply)
+    turn.stop(turn.owner)
+    sent = turn.take_calls()
+    later = turn.owner_turn("later reply")
+    self.assertIn("later reply", self._live(later))
+    self.assertNotIn(_CHILD_SECRET, json.dumps(sent + later))
+
   def test_a_blocked_event_that_names_no_transcript_holds_back_other_directories(
       self,
   ) -> None:
@@ -26934,6 +27130,43 @@ class TestParityAndTranscript(unittest.TestCase):
         later = turn.owner_turn("later reply")
         self.assertIn("later reply", self._live(later))
         self.assertNotIn(_CHILD_SECRET, self._live(sent + later))
+
+  def test_a_turn_in_a_smaller_file_than_a_held_turn_wrote_to_starts(self) -> None:
+    """A turn whose transcript is smaller than a held turn left it is its own.
+
+    The owner opts out of a turn that writes a long reply, and opts in again.
+    Another, smaller file then takes the place of the transcript, and a turn
+    starts there with no invocationNum. That file is no longer the one the
+    held turn wrote to, so the request it ends with is that of the new turn:
+    the turn goes out, and nothing of the held one does.
+    """
+    turn, _gpath, _good = self._traced_turn("smaller_file")
+    turn.set_policy(turn.owner, '{"enabled": false}')
+    prompt = f"{_CHILD_SECRET} prompt"
+    turn.write_step(turn.transcript, "USER_INPUT", prompt)
+    turn.fire("PreInvocation", turn.owner, invocationNum=0, lastUserInput=prompt)
+    turn.write_step(
+        turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} {'reply ' * 200}"
+    )
+    turn.fire("PostInvocation", turn.owner, invocationNum=0)
+    turn.stop(turn.owner)
+    self.assertEqual(turn.take_calls(), [])
+    turn.set_policy(turn.owner, "{}")
+    held_size = turn.transcript.stat().st_size
+    request = "a request in a new file"
+    smaller = turn.transcript.with_name("smaller.jsonl")
+    smaller.write_text("", encoding="utf-8")
+    turn.write_step(smaller, "USER_INPUT", request)
+    smaller.replace(turn.transcript)
+    self.assertLess(turn.transcript.stat().st_size, held_size)
+    turn.fire("PreInvocation", turn.owner, lastUserInput=request)
+    turn.write_step(turn.transcript, "PLANNER_RESPONSE", "new reply")
+    turn.fire("PostInvocation", turn.owner, invocationNum=0, modelOutput="new reply")
+    turn.stop(turn.owner)
+    sent = turn.take_calls()
+    self.assertIn(request, self._live(sent))
+    self.assertIn("new reply", self._live(sent))
+    self.assertNotIn(_CHILD_SECRET, json.dumps(sent))
 
   def test_a_refusal_with_no_transcript_still_limits_the_turn(self) -> None:
     """A child config that cannot be read limits its turn with no transcript known.
@@ -28668,12 +28901,14 @@ class TestParityAndTranscript(unittest.TestCase):
         self.assertIsNone(state.share_held_records(own, base, conv))
         self.assertEqual(read(own, kind), own_doc)
         base.unlink()
-        # Without the locks it is added, but may have been written meanwhile.
+        # Nor is it while the lock is not free: the record may be written
+        # meanwhile, and what that adds would be lost.
+        unshared: list[str] = []
         with mock.patch.object(state, "_held_marker_lock", not_free):
-          state.share_held_records(own, base, conv)
+          state.share_held_records(own, base, conv, unshared=unshared)
         self.assertEqual(read(own, kind), own_doc)
-        self.assertEqual(read(base, "skip")[0][0], [h1])
-        self.assertNotIn(read(base, "skip")[0][2], ("", new))
+        self.assertEqual(unshared, [kind])
+        self.assertEqual(read(base, "skip"), (None, {}))
 
       with self.subTest(kind=kind, case="written_meanwhile"):
         own, base = (self.root / f"{kind}_again_{name}" for name in ("own", "base"))
@@ -28917,9 +29152,10 @@ class TestParityAndTranscript(unittest.TestCase):
   def test_what_is_shared_while_the_usual_lock_is_not_free_stays_too(self) -> None:
     """What is shared while the lock of the usual directory is not free stays.
 
-    The record there may be written meanwhile, so it need not hold what was
-    added. The marker is not returned as shared, and the record in the own
-    directory is not removed, though the lock of that one is free.
+    The record there may be written meanwhile, so nothing is added to it, and
+    what could not be is told. The marker is not returned as shared, and the
+    record in the own directory is not removed, though the lock of that one
+    is free.
     """
     conv = "conv-not-free"
     h1, ask = state.path_hash("a"), state.path_hash("a request")
@@ -28946,18 +29182,66 @@ class TestParityAndTranscript(unittest.TestCase):
             with real_lock(directory, timeout_s) as held:
               yield held
 
+        unshared: list[str] = []
         with mock.patch.object(state, "_held_marker_lock", usual_not_free):
-          shared = state.share_held_records(own, base, conv)
+          shared = state.share_held_records(own, base, conv, unshared=unshared)
         self.assertIsNone(shared)
+        self.assertEqual(unshared, [kind])
         self.assertEqual([p.name for p in own.iterdir()], [path.name])
         self.assertEqual(path.read_bytes(), before)
-        record = base / f"skip-{digest}.json"
-        hashes, over, kept_tag, sizes = state._held_marker_doc(record)
-        self.assertEqual(
-            (hashes, over, sizes, state._held_requests_doc(record)),
-            ([h1], False, {h1: 7}, {h1: ask}),
+        self.assertEqual(list(base.iterdir()), [])
+
+  def test_a_record_another_hook_holds_the_lock_of_is_not_written(self) -> None:
+    """The usual record is not written while another hook holds its lock.
+
+    That hook may write the record meanwhile, and what it adds would be lost.
+    So what the own directory holds that the record does not is told as not
+    shared, and stays where it is. Once the record holds all of it, nothing is
+    told, though the lock is still not free.
+    """
+    if state.fcntl is None:
+      self.skipTest("needs fcntl to hold the lock of the usual directory")
+    conv = "conv-lock-taken"
+    h0, h1 = (state.path_hash(name) for name in ("a", "b"))
+    digest = state._conv_digest(conv)
+    own, base = (self.root / f"lock_taken_{name}" for name in ("own", "base"))
+    own.mkdir(mode=0o700)
+    base.mkdir(mode=0o700)
+    record = base / f"skip-{digest}.json"
+    state._write_held_marker(
+        record, ([h0], False, state.new_held_marker_tag(), {h0: 3}), {}
+    )
+    for kind in ("held", "skip"):
+      state._write_held_marker(
+          own / f"{kind}-{digest}.json",
+          ([h1], False, state.new_held_marker_tag(), {h1: 7}),
+          {},
+      )
+    kept = {p.name: p.read_bytes() for p in own.iterdir()}
+
+    def share_while_taken() -> tuple[object, list[str]]:
+      unshared: list[str] = []
+      lock_fd = os.open(base, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+      try:
+        state.fcntl.flock(lock_fd, state.fcntl.LOCK_EX)
+        shared = state.share_held_records(
+            own, base, conv, lock_timeout_s=0.05, unshared=unshared
         )
-        self.assertNotIn(kept_tag, ("", tag))
+      finally:
+        os.close(lock_fd)
+      return shared, unshared
+
+    before = record.read_bytes()
+    self.assertEqual(share_while_taken(), (None, ["held", "skip"]))
+    self.assertEqual(record.read_bytes(), before)
+    self.assertEqual({p.name: p.read_bytes() for p in own.iterdir()}, kept)
+    unshared: list[str] = []
+    state.share_held_records(own, base, conv, remove=False, unshared=unshared)
+    self.assertEqual(unshared, [])
+    self.assertEqual(sorted(state.read_skip_record(base, conv)[0]), sorted([h0, h1]))
+    before = record.read_bytes()
+    self.assertEqual(share_while_taken(), (None, []))
+    self.assertEqual(record.read_bytes(), before)
 
   def test_a_shared_record_is_read_once_and_removed_only_as_read(self) -> None:
     """What the own directory holds is read once, and removed only as it was read.

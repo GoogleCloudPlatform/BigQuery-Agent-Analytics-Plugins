@@ -588,8 +588,9 @@ tighten-only**:
   would else pass for a turn start. None starts in an execution the held turn
   ran in, as that is a late call or a retry of that turn, and one that has no
   `invocationNum` starts none while its request was written by the last time a
-  held event named the transcript, or may be the one the held turn has yet to
-  write there. The start of the next turn skips what its transcript holds by
+  held event named the transcript (unless the transcript is smaller now, as it
+  is then another file), or may be the one the held turn has yet to write
+  there. The start of the next turn skips what its transcript holds by
   then. The held turn may still write its last steps, or the rest of a line,
   after that, so everything before the new turn's own request is dropped as
   well, unless the transcript already ended with that request. A
@@ -640,9 +641,13 @@ tighten-only**:
   was only if nothing was written to it since it was read, and only when it
   went to the usual directory, the one every state reads. While what is there
   cannot be added, for example as the lock of the record it goes to is not
-  free, the event sends nothing, as it cannot tell whether it is of that turn;
-  a later one adds it. The record is written under the same lock as the marker
-  and swept like it.
+  free (the record is then not written, as a write another hook makes
+  meanwhile would be lost), the event sends nothing, as it cannot tell whether
+  it is of that turn. It is held as an event of that turn is, once its own
+  policy and that of a child it runs in are applied: the transcript it names
+  and its execution are held too, and the workspaces and limits it found are
+  kept. A later event adds what is left. The record is written under the same
+  lock as the marker and swept like it.
 
   The other events of that turn send while the marker keeps the tag that turn
   start read, for example when its lock was not free in time to remove it, as
