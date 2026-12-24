@@ -3605,6 +3605,199 @@ class RedactDiagnosticTests(unittest.TestCase):
         ):
             _check("fallback")
 
+    def test_redact_diagnostic_masks_text_after_a_marker_and_backslash(
+        self,
+    ) -> None:
+        """Without sanitize.py, text that a backslash glues to a redaction
+        marker in a secret value (`[REDACTED]\\tail`, `"[REDACTED]\\tail"`)
+        is masked and a second pass changes nothing; sanitize.py masks it
+        too. So is text, or an escaped backslash, between a marker and the
+        quote that closes the string around the value. Escaped quotes that
+        close a marker stay as they are, with or without sanitize.py, and so
+        does an escaped line break before the next YAML line without it."""
+        masked = (
+            ("api_key=[REDACTED]\\leaked_secret_999", "api_key=[REDACTED]"),
+            ('api_key="[REDACTED]\\leaked_secret_999"', 'api_key="[REDACTED]"'),
+            ('api_key="[REDACTED]\\nleaked_secret_999"', 'api_key="[REDACTED]"'),
+            ("password=[REDACTED:secret]\\secret_999", "password=[REDACTED]"),
+            (
+                "error: api_key=[REDACTED]\\super_secret_tail_999",
+                "error: api_key=[REDACTED]",
+            ),
+            (
+                'error: (api_key="[REDACTED]\\super_secret_tail_999")',
+                'error: (api_key="[REDACTED]")',
+            ),
+            (
+                "error: api_key=[REDACTED]\\\\super_secret_tail_999",
+                "error: api_key=[REDACTED]",
+            ),
+            ("api_key=[REDACTED]\\tsuper_secret_tail_999", "api_key=[REDACTED]"),
+            ('msg="api_key=[REDACTED]abc_999"', 'msg="api_key=[REDACTED]"'),
+            ('msg="api_key=[REDACTED]\\\\"', 'msg="api_key=[REDACTED]"'),
+        )
+        kept = (
+            '{"msg": "api_key=\\"[REDACTED]\\""}',
+            'api_key=\\"[REDACTED]\\"',
+            "api_key=[REDACTED], next=1",
+        )
+        kept_without_sanitize = (
+            'api_key="[REDACTED]"',
+            "api_key=[REDACTED]\\n- item",
+            "api_key=[REDACTED]\\nhost: x",
+        )
+
+        def _check_kept(mode: str, cases: tuple[str, ...]) -> None:
+            for raw in cases:
+                body = json.dumps({"error": {"code": 403, "message": raw}})
+                with self.subTest(mode=mode, case=raw):
+                    self.assertEqual(
+                        bigquery_rest.redact_diagnostic(raw, max_chars=0), raw
+                    )
+                    self.assertEqual(
+                        bigquery_rest.format_api_error(401, raw),
+                        "HTTP 401: " + raw,
+                    )
+                    self.assertEqual(
+                        bigquery_rest.format_api_error(403, body),
+                        "HTTP 403: " + raw,
+                    )
+
+        with mock.patch.object(
+            bigquery_rest, "_import_sibling", return_value=None
+        ):
+            for raw, want in masked:
+                with self.subTest(mode="fallback", case=raw):
+                    once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                    self.assertEqual(once, want)
+                    self.assertEqual(
+                        bigquery_rest.redact_diagnostic(once, max_chars=0), once
+                    )
+                    self.assertEqual(
+                        bigquery_rest.format_api_error(401, raw),
+                        "HTTP 401: " + want,
+                    )
+            _check_kept("fallback", kept + kept_without_sanitize)
+        for raw, _ in masked:
+            with self.subTest(mode="sanitize", case=raw):
+                once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                self.assertIn("[REDACTED", once)
+                self.assertNotIn("_999", once)
+                self.assertNotIn("_999", bigquery_rest.format_api_error(401, raw))
+        _check_kept("sanitize", kept)
+
+    def test_redact_diagnostic_masks_values_in_escaped_quotes(self) -> None:
+        """Without sanitize.py, a secret value in escaped quotes, as in a
+        JSON string (`api_key=\\"value\\"`), is masked inside its quotes and
+        a second pass changes nothing. A value that opens with an escaped
+        quote but ends at a plain one is masked up to that quote. With
+        sanitize.py the values are masked too."""
+        cases = (
+            ('api_key=\\"abc_secret_999\\"', 'api_key=\\"[REDACTED]\\"'),
+            ("api_key=\\'abc_secret_999\\'", "api_key=\\'[REDACTED]\\'"),
+            (
+                'api_key=\\\\\\"abc_secret_999\\\\\\"',
+                'api_key=\\\\\\"[REDACTED]\\\\\\"',
+            ),
+            (
+                'token: \\"abc_secret_999\\", next=1',
+                'token=\\"[REDACTED]\\", next=1',
+            ),
+            (
+                'error: {"msg": "password=\\"abc_secret_999\\" next"}',
+                'error: {"msg": "password=\\"[REDACTED]\\" next"}',
+            ),
+            ('api_key=\\"abc_secret_999"', 'api_key=[REDACTED]"'),
+        )
+        with mock.patch.object(
+            bigquery_rest, "_import_sibling", return_value=None
+        ):
+            for raw, want in cases:
+                body = json.dumps({"error": {"code": 403, "message": raw}})
+                with self.subTest(mode="fallback", case=raw):
+                    once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                    self.assertEqual(once, want)
+                    self.assertEqual(
+                        bigquery_rest.redact_diagnostic(once, max_chars=0), once
+                    )
+                    self.assertEqual(
+                        bigquery_rest.format_api_error(401, raw),
+                        "HTTP 401: " + want,
+                    )
+                    self.assertEqual(
+                        bigquery_rest.format_api_error(403, body),
+                        "HTTP 403: " + want,
+                    )
+        for raw, _ in cases:
+            body = json.dumps({"error": {"code": 403, "message": raw}})
+            for out in (
+                bigquery_rest.redact_diagnostic(raw, max_chars=0),
+                bigquery_rest.format_api_error(401, raw),
+                bigquery_rest.format_api_error(403, body),
+            ):
+                with self.subTest(mode="sanitize", case=raw):
+                    self.assertIn("[REDACTED", out)
+                    self.assertNotIn("abc_secret_999", out)
+
+    def test_redact_diagnostic_masks_keys_split_by_escapes_without_sanitize(
+        self,
+    ) -> None:
+        """Without sanitize.py, a key or a token that a terminal escape or a
+        control character splits is masked, and so is a key right after a
+        control character. The escapes are dropped and a second pass changes
+        nothing. sanitize.py masks the same text."""
+        cases = (
+            (
+                "host: ok\tclient_\x1b[31msecret: raw_tab_secret_999",
+                "host: ok client_secret=[REDACTED]",
+            ),
+            ("pass\x1b[31mword=hunter22_secret", "password=[REDACTED]"),
+            (
+                "pass\x1b]8;;http://x\x07word: hunter22_secret",
+                "password=[REDACTED]",
+            ),
+            ("pass\x9bword=hunter22_secret", "password=[REDACTED]"),
+            ("ya29" + "\x00.nul_split_secret_987654", "[REDACTED]"),
+            ("\x1b[1mtoken\x1b[0m: abcd1234567890 ok", "token=[REDACTED] ok"),
+            ("x\x00password=hunter22_secret", "xpassword=[REDACTED]"),
+            ("err\x1b[0m: ok", "err: ok"),
+        )
+        secrets = (
+            "raw_tab_secret_999",
+            "hunter22_secret",
+            "nul_split_secret_987654",
+            "abcd1234567890",
+        )
+        with mock.patch.object(
+            bigquery_rest, "_import_sibling", return_value=None
+        ):
+            for raw, want in cases:
+                body = json.dumps({"error": {"code": 403, "message": raw}})
+                with self.subTest(mode="fallback", case=raw):
+                    once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                    self.assertEqual(once, want)
+                    self.assertEqual(
+                        bigquery_rest.redact_diagnostic(once, max_chars=0), once
+                    )
+                    self.assertEqual(
+                        bigquery_rest.format_api_error(401, raw),
+                        "HTTP 401: " + want,
+                    )
+                    self.assertEqual(
+                        bigquery_rest.format_api_error(403, body),
+                        "HTTP 403: " + want,
+                    )
+        for raw, _ in cases:
+            body = json.dumps({"error": {"code": 403, "message": raw}})
+            for out in (
+                bigquery_rest.format_api_error(401, raw),
+                bigquery_rest.format_api_error(403, body),
+            ):
+                with self.subTest(mode="sanitize", case=raw):
+                    self.assertNotIn("\x1b", out)
+                    for secret in secrets:
+                        self.assertNotIn(secret, out)
+
 
 class SpoolSecurityAndLockTests(unittest.TestCase):
     def setUp(self) -> None:

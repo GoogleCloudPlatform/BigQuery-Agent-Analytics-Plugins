@@ -22707,6 +22707,147 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         with self.subTest(case=raw, surface=surface):
           self.assertEqual(out, raw)
 
+  def test_free_text_mapping_lists_repr_quotes_and_tab_columns(self) -> None:
+    """Every string item of a flow list in a JSON string under a secret key
+    is masked whatever item comes first (`null`, a number, or one in single
+    quotes), across raw line breaks, doubly escaped, and in a line that left
+    some of its quotes unescaped. So are a value with a doubled single quote
+    in a Python repr, each item of a flow list there whatever its quotes, a
+    `- ` list item that opens a JSON string, a key after a tab that a
+    terminal escape splits or that a no-break space follows, the middle
+    column of a tab-separated line, and an escaped-quote `key=\\"value\\"`.
+    Each row surface masks them and a second pass changes nothing. Each
+    diagnostic surface gives the same text, with whitespace and terminal
+    escapes made single spaces."""
+    red = "[REDACTED]"
+    cases = (
+        (
+            r'{"msg": "api_keys: [null, \"secret_alpha_999\", '
+            r'\"secret_beta_888\"]"}',
+            r'{"msg": "api_keys: [null, \"' + red + r'\", \"' + red + r'\"]"}',
+        ),
+        (
+            r'{"msg": "api_keys: [123, \"secret_alpha_999\"]"}',
+            r'{"msg": "api_keys: [123, \"' + red + r'\"]"}',
+        ),
+        (
+            r'{"msg": "api_keys: [' + "'ok', " + r'\"secret_alpha_999\"]"}',
+            r'{"msg": "api_keys: [' + f"'{red}', " + r'\"' + red + r'\"]"}',
+        ),
+        (
+            r'{"msg": "api_keys: (null, \"secret_alpha_999\")"}',
+            r'{"msg": "api_keys: (null, \"' + red + r'\")"}',
+        ),
+        (
+            '{"cfg": "api_keys: [\n  \\"k1_secret_999\\"\n]"}',
+            '{"cfg": "api_keys: [\n  \\"' + red + '\\"\n]"}',
+        ),
+        (
+            r'{\"cfg\": \"api_keys: [\\\"k1_secret_999\\\"]\"}',
+            r'{\"cfg\": \"api_keys: [\\\"' + red + r'\\\"]\"}',
+        ),
+        (
+            r'{"cfg": "api_keys: [\"k1_secret_7\", ' + "'k2_secret_8'" + ']"}',
+            r'{"cfg": "api_keys: [\"' + red + r'\", ' + f"'{red}'" + ']"}',
+        ),
+        (
+            r'{"msg": "note: "x", api_keys: ["k1_secret_7", '
+            r"\'it''s_k2_secret_8\']" + '"}',
+            r'{"msg": "note: "x", api_keys: ["' + red + r'", '
+            + r"\'" + red + r"\']" + '"}',
+        ),
+        (
+            repr('{"a": "b"}\npassword: \'it\'\'s_my_secret_999\''),
+            repr('{"a": "b"}\npassword: \'' + red + '\''),
+        ),
+        (
+            repr(
+                '{"a": "b"}\napi_keys: [\'it\'\'s_k1_999\', "k2_secret_888"]'
+                '\nhost: "ok"'
+            ),
+            repr(
+                '{"a": "b"}\napi_keys: [\'' + red + '\', "' + red + '"]'
+                '\nhost: "ok"'
+            ),
+        ),
+        (
+            repr(
+                '{"a": "b"}\napi_keys: ["k0_secret_666", \'it\'\'s_k1_999\', '
+                '"k2_secret_888"]'
+            ),
+            repr(
+                '{"a": "b"}\napi_keys: ["' + red + '", \'' + red + '\', "'
+                + red + '"]'
+            ),
+        ),
+        (
+            r'{"cfg": "- db_password: list_item_pw_999"}',
+            r'{"cfg": "- db_password: ' + red + '"}',
+        ),
+        (
+            "host: ok\tclient_\x1b[31msecret: raw_tab_secret_999",
+            "host: ok\tclient_\x1b[31msecret: " + red,
+        ),
+        (
+            "host: ok\t\u00a0password: my_secret_999",
+            "host: ok\t\u00a0password: " + red,
+        ),
+        (
+            "prefix\tpassword: my_secret_999\tother: ok",
+            f"prefix\tpassword: {red}\tother: ok",
+        ),
+        (
+            r'{"cfg": "prefix\tpassword: my_secret_999\tother: ok"}',
+            r'{"cfg": "prefix\tpassword: ' + red + r'\tother: ok"}',
+        ),
+        (r'api_key=\"env_secret_val_1\"', "api_key=" + red),
+        (
+            r'{"msg": "api_key=\"env_secret_val_1\" next"}',
+            '{"msg": "api_key=' + red + ' next"}',
+        ),
+    )
+    prefixes = {"api_error": "HTTP 401: ", "api_error_json": "HTTP 403: "}
+    for raw, want in cases:
+      for surface, once in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, want)
+          self.assertEqual(self._mapping_row_outputs(once)[surface], once)
+      flat = " ".join(want.replace("\x1b[31m", " ").split())
+      for surface, once in self._mapping_diag_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, prefixes.get(surface, "") + flat)
+      with self.subTest(case=raw, surface="redact_diagnostic_twice"):
+        once = sanitize.redact_diagnostic(raw, max_chars=0)
+        self.assertEqual(sanitize.redact_diagnostic(once, max_chars=0), once)
+
+  def test_free_text_mapping_lists_and_tab_columns_keep_metadata(self) -> None:
+    """The same forms under a metadata key, or with values already
+    redacted, stay verbatim on every row surface. Each diagnostic surface
+    gives the same text, with whitespace and terminal escapes made single
+    spaces, and keeps the escaped quotes around a marker."""
+    prefixes = {"api_error": "HTTP 401: ", "api_error_json": "HTTP 403: "}
+    for raw in (
+        r'{"msg": "tags: [null, \"plain_a\"]"}',
+        r'{"msg": "tags: (1, \"x_y_z\")"}',
+        r'{"msg": "api_keys: [null, \"[REDACTED]\"]"}',
+        r'{"msg": "api_key=\"[REDACTED]\""}',
+        repr('{"a": "b"}\nhost: \'it\'\'s_fine\''),
+        r'{"cfg": "- host: ok"}',
+        r'{"cfg": "- token_type: Bearer"}',
+        "host: ok\tclient_\x1b[31mid: abc_123",
+        "host: ok\t\u00a0token_count: 5",
+        "a\u00a0b: c",
+        "a\tb\thost: ok\tc",
+        "col1\tcol2\tpassword_policy: strict",
+    ):
+      for surface, out in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(out, raw)
+      flat = " ".join(raw.replace("\x1b[31m", " ").split())
+      for surface, out in self._mapping_diag_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(out, prefixes.get(surface, "") + flat)
+
 
 if __name__ == "__main__":
   unittest.main()

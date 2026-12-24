@@ -456,13 +456,22 @@ _ANSI_OR_INLINE_CTRL_RE = re.compile(
 # while preserving line breaks (\r, \n, U+2028, U+2029) so line-bounded
 # redactors never swallow following diagnostic lines.
 _DIAGNOSTIC_HWS_RE = re.compile(r"\t|[^\S\x00-\x1f\x7f-\x9f \u2028\u2029]")
+# The printable Unicode spaces of _DIAGNOSTIC_HWS_RE, without the tab.
+_DIAGNOSTIC_UNI_HWS_RE = re.compile(r"[^\S\x00-\x1f\x7f-\x9f \u2028\u2029]")
+# Horizontal whitespace other than a tab.
+_DIAG_HWS_NO_TAB_CLASS = r"[^\S\t\r\n\x0b\x0c\x1c-\x1f\x85\u2028\u2029]"
 # A raw tab before a possible mapping key ("host: ok\tpassword: x"), with
-# spaces and one YAML "- " marker between them. Row surfaces take such a tab
-# as the start of the key. A later tab in the same run starts its own match,
-# so the runs before the key hold spaces only and the scan stays linear.
+# spaces (U+00A0 too) and one YAML "- " marker between them. Row surfaces
+# take such a tab as the start of the key. A later tab in the same run starts
+# its own match, so the runs before the key hold no tab and the scan stays
+# linear.
 _DIAG_TAB_KEY_RE = re.compile(
-    r"\t(?=[ ]*(?:-[ ]+)?([\"']?)([A-Za-z_][A-Za-z0-9_.\-]{0,63})\1[ \t]*:)"
+    rf"\t(?={_DIAG_HWS_NO_TAB_CLASS}*(?:-{_DIAG_HWS_NO_TAB_CLASS}+)?"
+    rf"([\"']?)([A-Za-z_][A-Za-z0-9_.\-]{{0,63}})\1{_HORIZ_WS_RE_CLASS}*:)"
 )
+# How far after a tab a key split by ANSI or control characters is looked
+# for ("\tclient_\x1b[31msecret: x").
+_DIAG_TAB_KEY_CTRL_WINDOW = 1024
 # Matches a contiguous run of >=4 NUL-interleaved characters (e.g. UTF-16LE/BE ASCII).
 _NUL_INTERLEAVED_RUN_RE = re.compile(r"(?:[^\x00]\x00){4,}")
 
@@ -1089,7 +1098,7 @@ def _sensitive_env_val_end_at_eq(
   if val_end <= val_start or val_end > target:
     return -1
   val = text[val_start:val_end]
-  if val in ('""', "''") or _is_already_redacted_val(val):
+  if _is_blank_or_redacted_assign_val(val):
     return -1
   return val_end
 
@@ -16427,6 +16436,43 @@ def _match_mapping_val_opener(
   return None
 
 
+def _match_mapping_list_item_opener(
+    text: str, pos: int, stop: int, tried_bs: int
+) -> tuple[str, int, int] | None:
+  """Matches a list item's quote at another escape depth than ``tried_bs``.
+
+  Items of a list inside a string need not share one depth: ``[null,
+  \\"k1\\"]``, ``['ok', \\"k2\\"]``, or JSON in JSON with ``\\\\\\"k3\\\\\\"``.
+  Tries the other of the raw and once-escaped depths, then three
+  backslashes. Returns ``(quote_char, val_bs, quote_open)`` or None.
+  """
+  opener = _match_mapping_val_opener(text, pos, stop, 1 - tried_bs)
+  if opener is not None:
+    return opener
+  if (
+      pos + 3 < stop
+      and text.startswith("\\\\\\", pos)
+      and text[pos + 3] in ('"', "'")
+  ):
+    return text[pos + 3], 3, pos
+  return None
+
+
+def _continues_yaml_single_quote(
+    text: str, pos: int, stop: int, escaped_bs: int, outer_quote: str
+) -> bool:
+  """True when a YAML ``''`` starts at ``pos``, right after a closing quote.
+
+  YAML writes a quote inside a single-quoted scalar as ``''``. A Python
+  repr that escapes its own single quotes writes that pair as ``\\'\\'``.
+  """
+  if pos >= stop:
+    return False
+  if escaped_bs == 0:
+    return outer_quote != "'" and text[pos] == "'"
+  return escaped_bs == 1 and text.startswith("\\'", pos, stop)
+
+
 def _skip_mapping_ws(text: str, pos: int, stop: int) -> int:
   """Advances ``pos`` monotonically past raw and escaped (\\r/\\n/\\t) whitespace."""
   i = pos
@@ -16812,6 +16858,11 @@ def _mapping_key_opens_string(
   j = key_open
   while j > floor and _is_horiz_ws(text[j - 1]):
     j -= 1
+  if j < key_open and j > floor and text[j - 1] == "-":
+    # A YAML list item: "- db_password: x".
+    j -= 1
+    while j > floor and _is_horiz_ws(text[j - 1]):
+      j -= 1
   return open_positions[-1] + len(stack[-1]) == j
 
 
@@ -16841,8 +16892,28 @@ def _scan_mapping_plain_scalar(text: str, start: int, stop: int) -> int:
   return -1 if closers or i == start else i
 
 
+def _mapping_key_tab_anchored(text: str, key_start: int, floor: int) -> bool:
+  """True when a raw or escaped tab sets off a mapping key, as in TSV.
+
+  Walks back like _has_mapping_key_anchor, over horizontal whitespace and
+  one optional YAML ``- `` marker, never past ``floor``.
+  """
+  j = key_start
+  while j > floor and _is_horiz_ws(text[j - 1]):
+    j -= 1
+    if text[j] == "\t":
+      return True
+  if j < key_start and j > floor and text[j - 1] == "-":
+    j -= 1
+    while j > floor and _is_horiz_ws(text[j - 1]):
+      j -= 1
+      if text[j] == "\t":
+        return True
+  return j >= 2 and text[j - 1] == "t" and text[j - 2] == "\\"
+
+
 def _mapping_scalar_ends(
-    text: str, end: int, stop: int, enclosing: str
+    text: str, end: int, stop: int, enclosing: str, tab_ends: bool = False
 ) -> bool:
   """True when only whitespace sits between ``end`` and the scalar's end.
 
@@ -16850,15 +16921,23 @@ def _mapping_scalar_ends(
   record, a flow entry (``,`` ``}`` ``]`` ``;``), start a comment (``#``),
   or close the string that encloses the mapping (``enclosing`` is the top
   quote frame there). Multi-word prose ("Password: please reset") fails.
+  With ``tab_ends`` (a key set off by a tab), a raw or escaped tab ends the
+  scalar too, as the next column of a TSV line.
   """
   i = end
   while i < stop:
     ch = text[i]
+    if ch == "\t" and tab_ends:
+      return True
     if _is_horiz_ws(ch):
       i += 1
     elif ch == "\\" and i + 1 < stop and text[i + 1] == "t":
+      if tab_ends:
+        return True
       i += 2
     elif ch == "\\" and text.startswith("\\\\t", i, stop):
+      if tab_ends:
+        return True
       i += 3
     else:
       break
@@ -17201,10 +17280,9 @@ def _collect_mapping_secret_spans(
       while (
           closed
           and quote_char == "'"
-          and not q_bs
-          and outer_quote != "'"
-          and next_pos < hdr_stop
-          and text[next_pos] == "'"
+          and _continues_yaml_single_quote(
+              text, next_pos, hdr_stop, q_bs, outer_quote
+          )
       ):
         # YAML writes a quote inside a single-quoted scalar as ''.
         _, val_end, next_pos, closed = _scan_mapping_quoted_value(
@@ -17212,7 +17290,7 @@ def _collect_mapping_secret_spans(
             next_pos,
             hdr_stop,
             quote_char,
-            0,
+            q_bs,
             outer_quote,
             raw_outer=raw_outer,
         )
@@ -17245,6 +17323,21 @@ def _collect_mapping_secret_spans(
         elem_opener = _match_mapping_val_opener(
             text, cur, elem_stop, val_bs, key_quote
         )
+        elem_outer, elem_raw_outer = outer_quote, raw_outer
+        if elem_opener is None and not key_quote:
+          # Each item of a list in a string has its own escape depth.
+          elem_opener = _match_mapping_list_item_opener(
+              text, cur, elem_stop, val_bs
+          )
+          if elem_opener is not None:
+            elem_outer, elem_raw_outer = _mapping_outer_quote(
+                text,
+                quote_stack,
+                quote_open_pos,
+                elem_opener[1],
+                elem_opener[0],
+                outer_opener_cache,
+            )
         if elem_opener is not None:
           quote_char, q_bs, quote_open = elem_opener
           val_start, val_end, next_pos, closed = _scan_mapping_quoted_value(
@@ -17253,18 +17346,17 @@ def _collect_mapping_secret_spans(
               elem_stop,
               quote_char,
               q_bs,
-              outer_quote,
-              raw_outer=raw_outer,
+              elem_outer,
+              raw_outer=elem_raw_outer,
               in_list=True,
               close_delim=close_delim,
           )
           while (
               closed
               and quote_char == "'"
-              and not q_bs
-              and outer_quote != "'"
-              and next_pos < elem_stop
-              and text[next_pos] == "'"
+              and _continues_yaml_single_quote(
+                  text, next_pos, elem_stop, q_bs, elem_outer
+              )
           ):
             # A YAML flow item writes a quote inside a single-quoted
             # scalar as '' too ('it''s_a_secret').
@@ -17273,9 +17365,9 @@ def _collect_mapping_secret_spans(
                 next_pos,
                 elem_stop,
                 quote_char,
-                0,
-                outer_quote,
-                raw_outer=raw_outer,
+                q_bs,
+                elem_outer,
+                raw_outer=elem_raw_outer,
                 in_list=True,
                 close_delim=close_delim,
             )
@@ -17318,7 +17410,13 @@ def _collect_mapping_secret_spans(
     if val_end == -1:
       continue
     enclosing = quote_stack[-1] if quote_stack else ""
-    if not _mapping_scalar_ends(text, val_end, hdr_stop, enclosing):
+    if not _mapping_scalar_ends(
+        text,
+        val_end,
+        hdr_stop,
+        enclosing,
+        tab_ends=_mapping_key_tab_anchored(text, key_open, lo),
+    ):
       continue
     val = text[val_open:val_end]
     if (
@@ -17472,6 +17570,27 @@ def _is_escaped_assign_break(
   ):
     return True
   return _SENSITIVE_HEADER_RE.match(text, after) is not None
+
+
+def _is_blank_or_redacted_assign_val(val: str) -> bool:
+  """True for an empty or already redacted assignment value.
+
+  The value may sit in quotes, escaped ones too (``key=\\"[REDACTED]\\"``
+  inside a JSON string), so such a value keeps both of its quotes.
+  """
+  if val in ('""', "''") or _is_already_redacted_val(val):
+    return True
+  bs = len(val) - len(val.lstrip("\\"))
+  if (
+      not bs & 1
+      or len(val) < 2 * bs + 2
+      or val[bs] not in ('"', "'")
+      or val[-1] != val[bs]
+      or val[len(val) - 1 - bs : len(val) - 1] != "\\" * bs
+  ):
+    return False
+  inner = val[bs + 1 : len(val) - 1 - bs]
+  return not inner or _is_already_redacted_val(inner)
 
 
 def _find_unescaped_dq_cached(
@@ -17729,6 +17848,8 @@ def _scan_assign_val_end(
     return q_end + 1
 
   i = val_start
+  open_bs = 0
+  open_q = ""
   while i < n:
     ch = text[i]
     if ch == "[":
@@ -17760,8 +17881,15 @@ def _scan_assign_val_end(
           and _is_escaped_assign_break(text, j + 1, stop_chars)
       ):
         return i
-      if (bs_cnt & 1) and j < n and text[j] in ('"', "'") and i > val_start:
-        return i
+      if (bs_cnt & 1) and j < n and text[j] in ('"', "'"):
+        if i == val_start:
+          # The value opens with an escaped quote (key=\"v\" in JSON).
+          open_bs, open_q = bs_cnt, text[j]
+        elif text[j] == open_q and _matches_bs_quote_count(bs_cnt, open_bs):
+          # Its matching quote closes it, and belongs to it.
+          return j + 1
+        else:
+          return i
       i = j + (1 if (bs_cnt & 1) and j < n and text[j] not in "\r\n" else 0)
       continue
     if ch == "=" and i > val_start:
@@ -18447,8 +18575,7 @@ def _collect_spans_once(
             continue
           val = text[b:val_end]
           if (
-              _is_already_redacted_val(val)
-              or val in ('""', "''")
+              _is_blank_or_redacted_assign_val(val)
               or val.startswith("--")
               or (val == "-" and val_end < f_end_eff)
           ):
@@ -18506,8 +18633,7 @@ def _collect_spans_once(
             and is_sensitive_key(flag_name + val)
         )
         if (
-            _is_already_redacted_val(val)
-            or val in ('""', "''")
+            _is_blank_or_redacted_assign_val(val)
             or (sep != "=" and val == "=")
             or followed_by_eq
         ):
@@ -18668,7 +18794,7 @@ def _collect_spans_once(
         pos = eq + 1
         continue
       val = text[val_start:val_end]
-      if val in ('""', "''") or _is_already_redacted_val(val):
+      if _is_blank_or_redacted_assign_val(val):
         pos = val_end
         continue
       if p_idx < n_prior and prior_starts[p_idx] <= val_start and prior_ends[p_idx] >= val_end:
@@ -19382,26 +19508,48 @@ def _normalize_diagnostic_uni_line_seps(text: str) -> str:
   return "".join(out)
 
 
+def _has_diag_tab_secret_key(text: str) -> bool:
+  """True when a raw tab in ``text`` sets off a secret mapping key.
+
+  A key that ANSI or control characters split ("\tclient_\x1b[31msecret:")
+  counts too: the part of the text after each tab, up to the next tab or
+  line break and at most _DIAG_TAB_KEY_CTRL_WINDOW characters, is matched
+  again without them. Those parts never overlap, so the scan is linear.
+  """
+  for m in _DIAG_TAB_KEY_RE.finditer(text):
+    if _is_mapping_secret_key(m.group(2)):
+      return True
+  if "\x1b" not in text and _INLINE_CONTROL_CHARS_RE.search(text) is None:
+    return False
+  n = len(text)
+  pos = text.find("\t")
+  while pos != -1:
+    nxt = text.find("\t", pos + 1)
+    end = min(n if nxt == -1 else nxt, pos + _DIAG_TAB_KEY_CTRL_WINDOW)
+    for brk in ("\n", "\r"):
+      b = text.find(brk, pos, end)
+      if b != -1:
+        end = b
+    part = text[pos:end]
+    if "\x1b" in part or _INLINE_CONTROL_CHARS_RE.search(part) is not None:
+      m = _DIAG_TAB_KEY_RE.match(_ANSI_OR_INLINE_CTRL_RE.sub("", part))
+      if m is not None and _is_mapping_secret_key(m.group(2)):
+        return True
+    pos = nxt
+  return False
+
+
 def _normalize_diag_hws(text: str) -> tuple[str, bool]:
   """Turns tabs and Unicode spaces into spaces for diagnostic Pass 1.
 
-  A raw tab before a secret mapping key stays a tab, because row surfaces
-  take it as the start of the key and a space would hide that key. Returns
-  the text and whether any tab stayed.
+  When a raw tab sets off a secret mapping key, every raw tab stays a tab:
+  row surfaces take such a tab as the start of the key, and the next tab
+  as the end of its value (TSV), so a space in either place would hide the
+  value. Returns the text and whether the tabs stayed.
   """
-  if "\t" not in text:
+  if "\t" not in text or not _has_diag_tab_secret_key(text):
     return _DIAGNOSTIC_HWS_RE.sub(" ", text), False
-  parts: list[str] = []
-  last = 0
-  for m in _DIAG_TAB_KEY_RE.finditer(text):
-    if _is_mapping_secret_key(m.group(2)):
-      parts.append(_DIAGNOSTIC_HWS_RE.sub(" ", text[last : m.start()]))
-      parts.append("\t")
-      last = m.start() + 1
-  if not parts:
-    return _DIAGNOSTIC_HWS_RE.sub(" ", text), False
-  parts.append(_DIAGNOSTIC_HWS_RE.sub(" ", text[last:]))
-  return "".join(parts), True
+  return _DIAGNOSTIC_UNI_HWS_RE.sub(" ", text), True
 
 
 def redact_diagnostic(text: str, max_chars: int = 1000) -> str:

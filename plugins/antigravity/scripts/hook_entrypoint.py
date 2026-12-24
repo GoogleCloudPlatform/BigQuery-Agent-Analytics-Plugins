@@ -4284,7 +4284,7 @@ def handle_hook(
         )
     )
     deferred_turns: list[dict[str, Any]] = state_mod._sanitize_deferred_turns(
-        st.get("deferred_turns")
+        st.get("deferred_turns"), privacy_mode=cfg.privacy_mode
     )
     model_name = str(payload.get("modelName") or st.get("last_model") or "")
     if model_name and not disabled_by_owner:
@@ -4463,7 +4463,12 @@ def handle_hook(
         plan: tuple[list[int | None], list[bool]],
         planned_to: int | None,
     ) -> None:
-      """Saves the model calls still to give, and how far steps have theirs."""
+      """Saves the model calls still to give, and how far steps have theirs.
+
+      Until a newer turn starts, the calls still pending in the state are
+      those of the owner's turn. `pp` and `pb` keep them, and their step
+      bounds, for the steps after `r` once that turn's state is gone.
+      """
       cap = state_mod._MAX_PENDING_LLM_CALLS
       owner["pc"] = plan[0][:cap]
       owner["pi"] = [
@@ -4474,14 +4479,26 @@ def handle_hook(
         owner.pop("r", None)
       else:
         owner["r"] = planned_to
+      if "r" not in owner:
+        owner.pop("pp", None)
+        owner.pop("pb", None)
+      elif owner["i"] == str(st.get("invocation_id") or ""):
+        owner["pp"] = pending_llm_call_indices[:cap]
+        wanted = {str(c) for c in owner["pp"]}
+        owner["pb"] = {
+            k: dict(v) for k, v in llm_call_bounds.items() if k in wanted
+        }
 
     def _drain_deferred_steps(
         gaps: list[str],
+        plain: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[int], int] | None:
       """Makes the rows of the steps in `deferred_turns`; see the caller.
 
       Returns the rows, the steps read, their line ends and how many of them
-      have rows, or None if the file is not the one that the Stops saw.
+      have rows, or None if the file is not the one that the Stops saw. A
+      `plain` drain reads as far as this hook's own read would, and has no
+      row budget: it writes all steps read up to the entries' ends.
       """
       ends: list[int] = []
       cut: list[bool] = []
@@ -4498,7 +4515,7 @@ def handle_hook(
           max_drain_bytes=_BACKLOG_DRAIN_MAX_BYTES,
           step_end_offsets_out=ends,
           drain_incomplete_out=cut,
-          stop_offset=deferred_turns[-1]["e"],
+          stop_offset=0 if plain else deferred_turns[-1]["e"],
           gaps_out=gaps,
       )
       read_end = int(st.get("transcript_offset") or 0)
@@ -4509,9 +4526,10 @@ def handle_hook(
       ):
         return None
       drain_rows: list[dict[str, Any]] = []
-      rows_left = _BACKLOG_ROWS_MAX_BYTES
+      # A budget of 0 is none.
+      rows_left = 0 if plain else _BACKLOG_ROWS_MAX_BYTES
       written = 0
-      while deferred_turns and rows_left > 0:
+      while deferred_turns and (plain or rows_left > 0):
         owner = deferred_turns[0]
         part_end = written
         while part_end < len(steps) and ends[part_end] <= owner["e"]:
@@ -4521,19 +4539,23 @@ def handle_hook(
         own_turn = str(st.get("invocation_id") or "") == owner["i"]
         plan = (list(owner["pc"]), list(owner["pi"]))
         planned_to = owner.get("r")
-        if planned_to is not None and not own_turn:
-          # The calls still pending are those of a newer turn.
+        # The calls still pending: in the state during the owner's turn, and
+        # those that its entry kept once a newer turn has its own there.
+        turn_pending = pending_llm_call_indices if own_turn else owner.get("pp")
+        if planned_to is not None and turn_pending is None:
           planned_to = None
         elif planned_to is not None and part and part_ends[-1] > planned_to:
           # The Stop did not read these steps: their calls are still pending.
           tail_inferred: list[bool] = []
           plan[0].extend(
               _planner_call_indices_for_steps(
-                  st,
+                  st if own_turn else {"llm_call_bounds": owner.get("pb") or {}},
                   [s for s, end in zip(part, part_ends) if end > planned_to],
-                  pending_llm_call_indices,
+                  turn_pending,
                   emitted_steps=emitted_steps,
-                  emitted_planner_call_indices=emitted_planner_call_indices,
+                  emitted_planner_call_indices=(
+                      emitted_planner_call_indices if own_turn else set()
+                  ),
                   strict_ambiguous=True,
                   transcript_mod=transcript_mod,
                   inferred_out=tail_inferred,
@@ -4583,6 +4605,17 @@ def handle_hook(
         )
         drain_rows.extend(part_rows)
         written += keep
+        drained_replies = [
+            m["step_index"]
+            for m in meta
+            if isinstance(m.get("step_index"), int)
+            and not isinstance(m.get("step_index"), bool)
+        ]
+        if drained_replies and not own_turn:
+          # Replies of an older turn are none of the newer turn's calls.
+          st["pre_inv_step_baseline"] = max(
+              int(st.get("pre_inv_step_baseline") or 0), max(drained_replies) + 1
+          )
         # As at the end of a Stop, the call maps of an ended turn stay only for
         # its pending calls.
         keep_maps = own_turn and (
@@ -4609,6 +4642,7 @@ def handle_hook(
             sanitize_mod=state_mod.sanitize_mod,
             fallback_model=str(ctx.get("modelName") or model_name),
             execution_id=owner_exec,
+            execution_fp=str(owner.get("xf") or ""),
             invocation_id=owner["i"],
             user_hash=str(owner.get("uh") or ""),
             user_hash_fn=transcript_mod.user_input_hash,
@@ -4621,7 +4655,7 @@ def handle_hook(
         lst_upd = (
             dict(lst)
             if isinstance(lst, Mapping)
-            and str(lst.get("i") or "") == owner["i"][:128]
+            and str(lst.get("i") or "") == owner["i"]
             and not lst.get("tx")
             else None
         )
@@ -4645,9 +4679,41 @@ def handle_hook(
           lst_upd.pop("df", None)
           lst_upd.pop("du", None)
           st["last_stopped_turn"] = lst_upd
-        if deferred_turns and part_end < len(steps):
+        if not plain and deferred_turns and part_end < len(steps):
           rows_left -= sum(transcript_mod._row_json_bytes(r) for r in part_rows)
       return drain_rows, steps, ends, written
+
+    def _stopped_turn_of(owner: Mapping[str, Any]) -> dict[str, Any]:
+      """Returns the `last_stopped_turn` record of a deferred turn's Stop.
+
+      It has the IDs, prompt hash and execution ID fingerprint of the entry,
+      and marks the turn's steps as left on disk.
+      """
+      exec_id = str(owner.get("x") or "")
+      exec_fp = str(owner.get("xf") or "") or (
+          hashlib.sha256(exec_id.encode("utf-8", errors="replace")).hexdigest()[:12]
+          if exec_id
+          else ""
+      )
+      user_hash = str(owner.get("uh") or "")
+      return state_mod._sanitize_last_stopped_turn(
+          {
+              "i": owner["i"],
+              "t": owner["t"],
+              "s": owner["s"],
+              "x": exec_fp,
+              "has_x": bool(exec_fp),
+              "df": True,
+              **({"uh": user_hash} if user_hash else {}),
+              # As at a Stop: the turn's prompt step can still be on disk.
+              **(
+                  {"du": False}
+                  if user_hash and user_hash in pending_hook_user_hashes
+                  else {}
+              ),
+          },
+          privacy_mode=cfg.privacy_mode,
+      )
 
     def _drain_deferred_turns() -> None:
       """Writes the steps that Stops left on disk, under their own turns.
@@ -4656,7 +4722,12 @@ def handle_hook(
       file size `e` at its Stop are still to be written. They go first, with
       the IDs, model calls and hook fields of their turn, within their own
       read and row budgets. While any are left, `_tx_hold` keeps this hook from
-      reading the steps after them.
+      reading the steps after them. A drain that fails changes nothing, and
+      the entries wait for a later hook unless the oldest one already failed
+      `_MAX_DEFERRED_DRAIN_FAILS` times. Then this hook reads the steps itself
+      and still writes them under their own turns. Only if that fails too, or
+      the file is no longer the same, does it take them as steps that the last
+      Stop left on disk.
       """
       st.pop("_tx_hold", None)
       if not deferred_turns or not transcript_path:
@@ -4682,18 +4753,47 @@ def handle_hook(
           )
       }
       saved_gap = {"gap": llm_timing["gap"]} if "gap" in llm_timing else {}
-      saved = (
-          set(emitted_steps),
-          set(emitted_planner_steps),
-          list(pending_hook_user_hashes),
-          list(pending_planner_tool_names),
+      # All that writing the steps changes, to undo it if the drain fails.
+      live: tuple[Any, ...] = (
+          emitted_steps,
+          emitted_planner_steps,
+          pending_hook_user_hashes,
+          pending_planner_tool_names,
+          step_tool_meta,
+          pending_llm_call_indices,
+          llm_call_bounds,
+          emitted_planner_call_indices,
+          emitted_planner_step_calls,
+          emitted_planner_step_records,
+          last_turn_completed_calls,
+          completed_exec_calls,
+          deferred_turns,
       )
+      saved = copy.deepcopy(live)
+      turn_keys = ("last_stopped_turn", "pre_inv_step_baseline")
+      saved_turn = {k: copy.deepcopy(st[k]) for k in turn_keys if k in st}
 
       def _restore_gap() -> None:
         llm_timing.pop("gap", None)
         llm_timing.update(saved_gap)
 
+      def _undo_drain() -> None:
+        st.update(saved_cursor)
+        for k in turn_keys:
+          if k in saved_turn:
+            st[k] = saved_turn[k]
+          else:
+            st.pop(k, None)
+        for now, before in zip(live, saved):
+          if isinstance(now, list):
+            now[:] = before
+          else:
+            now.clear()
+            now.update(before)
+        _restore_gap()
+
       gaps: list[str] = []
+      failed = False
       try:
         drained = _drain_deferred_steps(gaps)
       except Exception as exc:
@@ -4703,17 +4803,38 @@ def handle_hook(
             env=env_map,
         )
         drained = None
+        failed = True
       if drained is None:
-        # This hook then reads those steps itself, as steps that the last Stop
-        # left on disk, so none of them may count as written.
-        st.update(saved_cursor)
-        _restore_gap()
-        emitted_steps.clear()
-        emitted_steps.update(saved[0])
-        emitted_planner_steps.clear()
-        emitted_planner_steps.update(saved[1])
-        pending_hook_user_hashes[:] = saved[2]
-        pending_planner_tool_names[:] = saved[3]
+        _undo_drain()
+        fails = int(deferred_turns[0].get("f") or 0)
+        if failed and fails < state_mod._MAX_DEFERRED_DRAIN_FAILS:
+          # The file is still the one that the Stops saw: a later hook writes
+          # the steps, under their own turns, and this one reads none after.
+          deferred_turns[0]["f"] = fails + 1
+          st["_tx_hold"] = True
+          return
+        if failed:
+          # After the holds, this hook reads the steps itself, with no row
+          # budget, and the steps of each entry still go to its own turn: a
+          # newer turn gets only the steps after them.
+          gaps.clear()
+          try:
+            drained = _drain_deferred_steps(gaps, plain=True)
+          except Exception as exc:
+            state_mod.append_error_log(
+                cfg.state_dir,
+                f"Deferred transcript steps left to this hook ({type(exc).__name__})",
+                env=env_map,
+            )
+            drained = None
+          if drained is None:
+            _undo_drain()
+      if drained is None:
+        # This hook then takes those steps as steps that the last Stop left on
+        # disk, so none of them may count as written. A newer turn's start
+        # cleared that Stop's record: it comes from the newest entry.
+        if not st.get("last_stopped_turn"):
+          st["last_stopped_turn"] = _stopped_turn_of(deferred_turns[-1])
         deferred_turns.clear()
         return
       drain_rows, steps, ends, written = drained
@@ -10574,7 +10695,7 @@ def handle_hook(
           if (
               stop_undrained_tx_hash
               or not tx_hash
-              or len(inv_id) > 512
+              or len(inv_id) > state_mod._MAX_INV_ID_CHARS
               or len(deferred_turns) >= state_mod._MAX_DEFERRED_TURNS
               or any(
                   (o["tx"], o["ino"]) != (tx_hash, tx_ino)
@@ -10808,19 +10929,28 @@ def handle_hook(
           stop_owner_uh = str(st.get("turn_user_hash") or "")
           if state_mod._is_hex_hash(stop_owner_uh):
             stop_owner["uh"] = stop_owner_uh
-          stop_owner_exec = str(
-              extra_1p.get("execution_id") or st.get("turn_execution_id") or ""
+          state_mod._set_deferred_hook_fields(
+              stop_owner,
+              str(
+                  extra_1p.get("execution_id")
+                  or st.get("turn_execution_id")
+                  or ""
+              ),
+              payload,
+              cfg.privacy_mode,
           )
-          if 1 <= len(stop_owner_exec) <= 256:
-            stop_owner["x"] = stop_owner_exec
-          stop_owner_ctx = {
-              k: payload[k]
-              for k in state_mod._DEFERRED_CTX_KEYS
-              if isinstance(payload.get(k), str) and 1 <= len(payload[k]) <= 256
-          }
-          if stop_owner_ctx:
-            stop_owner["ctx"] = stop_owner_ctx
           deferred_turns.append(stop_owner)
+        elif stop_deferred and stop_plan_clean:
+          # No entry has the steps left on disk written under this turn: a
+          # later hook reads them, and their calls stay pending until then.
+          pending_llm_call_indices[:0] = [
+              c
+              for c in stop_rest[0]
+              if isinstance(c, int)
+              and not isinstance(c, bool)
+              and c >= 0
+              and c not in pending_llm_call_indices
+          ]
         stop_combined_meta = _merge_planner_meta_in_transcript_order(
             stop_reconciled_meta, stop_planner_meta
         )

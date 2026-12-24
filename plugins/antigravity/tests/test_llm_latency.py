@@ -24,6 +24,7 @@ when a reply is lost, written twice, or relabelled.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -5100,15 +5101,16 @@ class TestStopRowBudget(_LatencyTestCase):
     self.assertNotIn("drain skipped", log)
 
   def test_failed_read_of_steps_left_on_disk_falls_back_to_the_stopped_turn(self) -> None:
-    """When reading them fails, the hook goes on as if the Stop had not read
-    them: the prompt step left on disk still marks where the turn ended, and
-    none of them go to the next turn. As for any step a Stop did not read, a
-    reply whose call has its hook row is not written again."""
+    """When both reads of them fail and no later hook is to try again, the
+    hook goes on as if the Stop had not read them: the prompt step left on
+    disk still marks where the turn ended, and none of them go to the next
+    turn. As for any step a Stop did not read, a reply whose call has its hook
+    row is not written again."""
     real = hook_entrypoint._tail_transcript_into_state
 
     def failing(when: str):
       def read(*args: object, **kwargs: object) -> object:
-        if not kwargs.get("stop_offset"):
+        if "stop_offset" not in kwargs:
           return real(*args, **kwargs)
         if when == "after the read":
           real(*args, **kwargs)
@@ -5119,6 +5121,7 @@ class TestStopRowBudget(_LatencyTestCase):
     def assert_skipped(c: _Conversation) -> None:
       log = (c.root / "state" / "errors.log").read_text(encoding="utf-8")
       self.assertEqual(log.count("Deferred transcript drain skipped (RuntimeError)"), 1, log)
+      self.assertEqual(log.count("Deferred transcript steps left to this hook (RuntimeError)"), 1, log)
       self.assertEqual(c.state()["deferred_turns"], [])
 
     for privacy in ("full", "metadata_only"):
@@ -5134,7 +5137,7 @@ class TestStopRowBudget(_LatencyTestCase):
             c.stop(2_000)
           turn_1 = self._by_step(c)[0]["invocation_id"]
           c.user(3, "Q2")
-          with failing(when):
+          with failing(when), mock.patch.object(state, "_MAX_DEFERRED_DRAIN_FAILS", 0):
             c.pre(3_000, 0, user="Q2", n=4)
           assert_skipped(c)
           c.reply(4, "Answer 2")
@@ -5159,10 +5162,434 @@ class TestStopRowBudget(_LatencyTestCase):
           c.stop(1_600)
         self.assertEqual(sorted(self._by_step(c)), [0])
         c.user(4, "Q2")
-        with failing(when):
+        with failing(when), mock.patch.object(state, "_MAX_DEFERRED_DRAIN_FAILS", 0):
           c.pre(2_100, 0, user="Q2", n=5)
         assert_skipped(c)
         self.assertEqual(self._turns(c), [[0, 1, 2, 3], [4]])
+
+  def _fail_drains(self, *, plain: bool = False):
+    """Makes each read of steps left on disk fail; other reads still work.
+
+    With `plain`, so does the read of them that a hook makes itself after the
+    holds.
+    """
+    real = hook_entrypoint._tail_transcript_into_state
+
+    def read(*args: object, **kwargs: object) -> object:
+      if kwargs.get("stop_offset") or (plain and "stop_offset" in kwargs):
+        raise RuntimeError("read failed")
+      return real(*args, **kwargs)
+
+    return mock.patch.object(hook_entrypoint, "_tail_transcript_into_state", side_effect=read)
+
+  @staticmethod
+  def _skips(c: _Conversation) -> int:
+    log = c.root / "state" / "errors.log"
+    text = log.read_text(encoding="utf-8") if log.exists() else ""
+    return text.count("Deferred transcript drain skipped")
+
+  @staticmethod
+  def _two_calls(c: _Conversation) -> None:
+    """Runs a first turn of two model calls with hook rows; its steps follow."""
+    c.user(0, "Q1")
+    c.pre(1_000, 0, n=1)
+    c.post(1_100, 0, "r1", n=1, toolCalls=_RUN)
+    c.pre(1_200, 1, n=1)
+    c.post(1_300, 1, "r3", n=1)
+    c.reply(1, "r1", tool_calls=_RUN)
+    c.step(2, "RUN_COMMAND", content="o2_" + "x" * 3_000)
+    c.reply(3, "r3")
+
+  def test_steps_written_in_parts_after_a_newer_turn_starts_stay_in_their_turn(self) -> None:
+    """Hooks of a newer turn write the steps that a Stop left on disk in parts.
+    The newer turn's hooks then take none of them as its own: its call keeps
+    its hook row, with or without its PreInvocation hook or a reply step."""
+    for case in ("no reply", "reply", "no PreInvocation"):
+      with self.subTest(case=case):
+        c = self.conv()
+        self._tool_turn(c, 2)
+        c.reply(4, "r4", tool_calls=_RUN)
+        c.step(5, "RUN_COMMAND", content="o5_" + "x" * 3_000)
+        c.reply(6, "r6", tool_calls=_RUN)
+        c.step(7, "RUN_COMMAND", content="o7_" + "x" * 3_000)
+        c.reply(8, "r8")
+        with self._budget(1):
+          c.stop(2_000)
+        with mock.patch.object(hook_entrypoint, "_BACKLOG_ROWS_MAX_BYTES", 1):
+          c.user(9, "Q2")
+          if case != "no PreInvocation":
+            c.pre(3_000, 0, user="Q2")
+          if case == "reply":
+            c.reply(10, "a2")
+          c.post(3_500, 0, "a2")
+        c.stop(4_000, num=2)
+        for k in range(8):
+          c.fire("start", 5_000 + k)
+        steps = self._by_step(c)
+        turn_1 = steps[0]["invocation_id"]
+        self.assertEqual({steps[i]["invocation_id"] for i in range(9)}, {turn_1})
+        turn_2_calls = [
+            (self._attrs(r).get("source"), self._attrs(r).get("step_index"), self._attrs(r).get("call_index"))
+            for r in c.rows
+            if r["event_type"] == "LLM_RESPONSE" and r["invocation_id"] != turn_1
+        ]
+        want = [("hook", None, 0)] + ([("MODEL", 10, 0)] if case == "reply" else [])
+        self.assertEqual(turn_2_calls, want)
+        self.assertEqual(c.state()["deferred_turns"], [])
+
+  def test_turns_left_on_disk_behind_another_keep_their_pending_calls(self) -> None:
+    """A turn whose Stop read none of its steps, behind an older one, keeps
+    the calls still pending in its entry: its reply gets its call even once a
+    newer turn has started, and the view keeps one row per call."""
+    for privacy in ("full", "metadata_only"):
+      with self.subTest(privacy=privacy):
+        c = self.conv(privacy)
+        self._tool_turn(c, 5)
+        with self._budget(1):
+          c.stop(2_000)
+        with mock.patch.object(hook_entrypoint, "_BACKLOG_ROWS_MAX_BYTES", 1):
+          for turn, at in ((2, 7), (3, 9)):
+            c.user(at, f"Q{turn}")
+            c.pre(turn * 2_000 - 1_000, 0, user=f"Q{turn}", n=at + 1)
+            c.reply(at + 1, f"a{turn}")
+            c.post(turn * 2_000 - 500, 0, f"a{turn}", n=at + 1)
+            c.stop(turn * 2_000, num=turn)
+            if turn == 2:
+              owners = c.state()["deferred_turns"]
+        self.assertEqual((owners[1]["r"], owners[1]["pp"]), (0, [0]))
+        for k in range(8):
+          c.fire("start", 7_000 + k)
+        self.assertEqual(self._turns(c), [[0, 1, 2, 3, 4, 5, 6], [8], [10]])
+        steps = self._by_step(c)
+        self.assertEqual([self._attrs(steps[i]).get("call_index") for i in (1, 8, 10)], [0, 0, 0])
+        self.assertEqual([kind for kind, _ in c.view()], ["RESPONSE"] * 3)
+
+  def test_failed_drain_holds_the_steps_after_it_for_a_later_hook(self) -> None:
+    """A drain that fails, after one that wrote part of the steps left on
+    disk, leaves the rest for a later hook: they keep their own turn, and the
+    newer turn's steps wait behind them."""
+    c = self.conv()
+    self._tool_turn(c, 2)
+    c.reply(4, "done1")
+    with self._budget(1):
+      c.stop(2_000)
+    with mock.patch.object(hook_entrypoint, "_BACKLOG_ROWS_MAX_BYTES", 1):
+      c.user(5, "Q2")
+      c.pre(3_000, 0, user="Q2", n=6)
+      self.assertEqual(len(c.state()["deferred_turns"]), 1)
+      with self._fail_drains():
+        c.post(3_500, 0, "a2", n=6)
+    self.assertEqual([o.get("f") for o in c.state()["deferred_turns"]], [1])
+    self.assertEqual(self._skips(c), 1)
+    c.reply(6, "a2")
+    c.stop(4_000, num=2)
+    for k in range(8):
+      c.fire("start", 5_000 + k)
+    self.assertEqual(self._turns(c), [[0, 1, 2, 3, 4], [6]])
+    self.assertEqual(self._attrs(self._by_step(c)[6]).get("call_index"), 0)
+    self.assertEqual(c.state()["deferred_turns"], [])
+
+  def test_drain_that_keeps_failing_falls_back_after_its_holds(self) -> None:
+    """Only a bounded number of hooks hold back for a drain that fails: the
+    next one reads the steps itself and writes them under their own turn. If
+    that read fails too, it takes them as steps that the Stop did not read,
+    which keeps them in their turn as well."""
+    for plain in (False, True):
+      with self.subTest(plain_read_fails=plain):
+        c = self.conv()
+        self._tool_turn(c, 1)
+        c.reply(3, "done1")
+        with self._budget(1):
+          c.stop(2_000)
+        with self._fail_drains(plain=plain):
+          c.fire("start", 2_100)
+          self.assertEqual([o.get("f") for o in c.state()["deferred_turns"]], [1])
+          for k in range(1, state._MAX_DEFERRED_DRAIN_FAILS):
+            c.fire("start", 2_100 + k)
+            self.assertEqual([o.get("f") for o in c.state()["deferred_turns"]], [k + 1])
+          c.user(4, "Q2")
+          c.pre(3_000, 0, user="Q2", n=5)
+          self.assertEqual(c.state()["deferred_turns"], [])
+        self.assertEqual(self._skips(c), state._MAX_DEFERRED_DRAIN_FAILS + 1)
+        log = (c.root / "state" / "errors.log").read_text(encoding="utf-8")
+        self.assertEqual(log.count("Deferred transcript steps left to this hook"), int(plain))
+        c.reply(5, "a2")
+        c.post(3_500, 0, "a2", n=5)
+        c.stop(4_000, num=2)
+        self.assertEqual(self._turns(c), [[0, 1, 2, 3], [4, 5]])
+        self.assertEqual(self._attrs(self._by_step(c)[5]).get("call_index"), 0)
+
+  def test_drain_that_keeps_failing_after_a_newer_turn_starts_keeps_its_turn(self) -> None:
+    """Once a newer turn's start has cleared the Stop's record, the hook that
+    reads the steps itself after the holds still writes them under their own
+    turn, at the newer turn's PostInvocation hook or at its Stop. The newer
+    turn gets only the steps after them; its prompt step has its hook row."""
+    for at in ("PostInvocation", "Stop"):
+      with self.subTest(at=at):
+        c = self.conv()
+        self._tool_turn(c, 1)
+        c.reply(3, "done1")
+        with self._budget(1):
+          c.stop(2_000)
+        c.user(4, "Q2")
+        with self._fail_drains():
+          c.pre(3_000, 0, user="Q2", n=5)
+          self.assertFalse(c.state().get("last_stopped_turn"))
+          for k in range(1, state._MAX_DEFERRED_DRAIN_FAILS - (at == "Stop")):
+            c.fire("start", 3_000 + k)
+          c.reply(5, "a2")
+          if at == "Stop":
+            c.post(3_500, 0, "a2", n=5)
+          self.assertEqual([o.get("f") for o in c.state()["deferred_turns"]], [state._MAX_DEFERRED_DRAIN_FAILS])
+          if at == "Stop":
+            c.stop(4_000, num=2)
+          else:
+            c.post(3_500, 0, "a2", n=5)
+          self.assertEqual(c.state()["deferred_turns"], [])
+        self.assertEqual(self._skips(c), state._MAX_DEFERRED_DRAIN_FAILS + 1)
+        if at == "PostInvocation":
+          c.stop(4_000, num=2)
+        self.assertEqual(self._turns(c), [[0, 1, 2, 3], [5]])
+        self.assertEqual(self._attrs(self._by_step(c)[5]).get("call_index"), 0)
+
+  def test_turns_left_on_disk_after_failed_drains_each_keep_their_steps(self) -> None:
+    """A Stop held back by a drain that keeps failing leaves its own turn's
+    steps on disk too. The hook that reads them itself after the holds, at a
+    newer turn's start, writes the steps of each turn under that turn."""
+    c = self.conv()
+    with mock.patch.object(state, "_MAX_DEFERRED_DRAIN_FAILS", 3):
+      self._tool_turn(c, 2)
+      c.reply(4, "done1")
+      with self._budget(1):
+        c.stop(2_000)
+      c.user(5, "Q2")
+      with self._fail_drains():
+        c.pre(3_000, 0, user="Q2", n=6)
+        c.reply(6, "a2")
+        c.post(3_500, 0, "a2", n=6)
+        c.stop(4_000, num=2)
+        owners = c.state()["deferred_turns"]
+        self.assertEqual((len(owners), owners[0].get("f")), (2, 3))
+        c.user(7, "Q3")
+        # That read has no row budget: it writes the steps of both at once,
+        # the two steps of the first one too.
+        with mock.patch.object(hook_entrypoint, "_BACKLOG_ROWS_MAX_BYTES", 1):
+          c.pre(5_000, 0, user="Q3", n=8)
+        self.assertEqual(c.state()["deferred_turns"], [])
+      self.assertEqual(self._skips(c), 4)
+    c.reply(8, "a3")
+    c.post(5_500, 0, "a3", n=8)
+    c.stop(6_000, num=3)
+    self.assertEqual(self._turns(c), [[0, 1, 2, 3, 4], [6], [7, 8]])
+    steps = self._by_step(c)
+    self.assertEqual([self._attrs(steps[i]).get("call_index") for i in (1, 6, 8)], [0, 0, 0])
+    self.assertEqual([kind for kind, _ in c.view()], ["RESPONSE"] * 4)
+
+  def test_failed_reads_after_a_newer_turn_starts_keep_the_stopped_turn(self) -> None:
+    """If the hook's own read of the steps fails too, after a newer turn has
+    started and was cut short, the next turn's start takes them as steps that
+    the stopped turn's Stop left on disk: the record rebuilt from its entry
+    keeps them in that turn."""
+    c = self.conv()
+    self._tool_turn(c, 1)
+    c.reply(3, "done1")
+    with self._budget(1):
+      c.stop(2_000)
+    turn_1 = self._by_step(c)[0]["invocation_id"]
+    c.user(4, "Q2")
+    with self._fail_drains(plain=True):
+      c.pre(3_000, 0, user="Q2", n=5)
+      c.reply(5, "a2")
+      c.post(3_500, 0, "a2", n=5)
+      self.assertFalse(c.state().get("last_stopped_turn"))
+      c.user(6, "Q3")
+      c.pre(5_000, 0, user="Q3", n=7)
+      self.assertEqual(c.state()["deferred_turns"], [])
+    log = (c.root / "state" / "errors.log").read_text(encoding="utf-8")
+    self.assertEqual(log.count("Deferred transcript steps left to this hook (RuntimeError)"), 1, log)
+    c.reply(7, "a3")
+    c.post(5_500, 0, "a3", n=7)
+    c.stop(6_000, num=3)
+    steps = self._by_step(c)
+    self.assertEqual([i for i in sorted(steps) if steps[i]["invocation_id"] == turn_1], [0, 1, 2, 3])
+
+  def test_steps_left_on_disk_without_an_entry_keep_their_calls_pending(self) -> None:
+    """A Stop whose turn cannot get an entry leaves the calls of the steps it
+    did not read pending: the hook that reads those steps gives them theirs,
+    and their hook rows are not counted twice."""
+    for privacy in ("full", "metadata_only"):
+      with self.subTest(privacy=privacy):
+        c = self.conv(privacy)
+        self._two_calls(c)
+        with self._budget(1), mock.patch.object(state, "_MAX_DEFERRED_TURNS", 0):
+          c.stop(2_000)
+        st = c.state()
+        self.assertEqual((st["deferred_turns"], st["pending_llm_call_indices"]), ([], [1]))
+        for k in range(3):
+          c.fire("start", 3_000 + k)
+        self.assertEqual(self._calls(self._by_step(c)), [None, 0, None, 1])
+        self.assertEqual([kind for kind, _ in c.view()], ["RESPONSE"] * 2)
+
+  def test_turn_of_a_long_conversation_id_keeps_its_entry(self) -> None:
+    """A turn's invocation ID is kept whole, up to that of a 512-character
+    conversation ID: its entry and its Stop's record match."""
+    cid = "c" * 510
+    for privacy in ("full", "metadata_only"):
+      with self.subTest(privacy=privacy):
+        c = self.conv(privacy, start=False)
+        fire = c.fire
+        c.fire = lambda hook, ms, **payload: fire(hook, ms, **{"conversationId": cid, **payload})
+        c.fire("start", 0)
+        self._two_calls(c)
+        with self._budget(1):
+          c.stop(2_000)
+        path = c.root / "state" / f"{state._state_prefix(cid)}.json"
+        st = json.loads(path.read_text(encoding="utf-8"))
+        (owner,) = st["deferred_turns"]
+        self.assertGreater(len(owner["i"]), 512)
+        self.assertEqual(st["last_stopped_turn"]["i"], owner["i"])
+        for k in range(3):
+          c.fire("start", 3_000 + k)
+        self.assertEqual(self._calls(self._by_step(c)), [None, 0, None, 1])
+        self.assertEqual([kind for kind, _ in c.view()], ["RESPONSE"] * 2)
+        # Once its steps are written, the record no longer marks them as left.
+        lst = json.loads(path.read_text(encoding="utf-8"))["last_stopped_turn"]
+        self.assertEqual((lst["i"], "df" in lst), (owner["i"], False))
+
+  def test_entries_keep_no_secret_or_path_of_their_hook_fields(self) -> None:
+    """A turn's entry keeps its hook fields redacted, and under metadata_only
+    without paths. An execution ID that this would change is kept only as
+    its fingerprint. The rows of the turn's steps get the kept fields."""
+    fields = {
+        "agentName": "/Users/alice/secret_agent_api_key=my_secret_999",
+        "executionId": "exec-secret-path-/Users/alice/password=hunter22",
+    }
+    kept = {
+        "full": {
+            "agentName": "/Users/alice/secret_agent_api_key=[REDACTED]",
+            "executionId": "exec-secret-path-/Users/alice/password=[REDACTED]",
+        },
+        "metadata_only": {"agentName": "[PATH]=[REDACTED]"},
+    }
+    for privacy in ("full", "metadata_only"):
+      with self.subTest(privacy=privacy):
+        c = self.conv(privacy)
+        self._tool_turn(c, 1)
+        c.reply(3, "done1")
+        with self._budget(1):
+          c.stop(2_000, **fields)
+        raw = c.state_path().read_text(encoding="utf-8")
+        for text in ("my_secret_999", "hunter22") + (("/Users/alice",) if privacy == "metadata_only" else ()):
+          self.assertNotIn(text, raw)
+        (owner,) = json.loads(raw)["deferred_turns"]
+        self.assertNotIn("x", owner)
+        self.assertEqual(owner["xf"], hashlib.sha256(fields["executionId"].encode()).hexdigest()[:12])
+        self.assertEqual(owner["ctx"], kept[privacy])
+        written = set(self._by_step(c))
+        c.user(4, "Q2")
+        c.pre(3_000, 0, user="Q2", n=5)
+        steps = self._by_step(c)
+        self.assertEqual({steps[i]["invocation_id"] for i in range(4)}, {steps[0]["invocation_id"]})
+        drained = sorted(set(range(4)) - written)
+        self.assertTrue(drained)
+        # The completed calls of its replies keep the execution ID fingerprint.
+        done = [e for e in c.state()["last_turn_completed_calls"] if e.get("p") in drained]
+        self.assertTrue(done)
+        self.assertEqual({(e.get("x"), e.get("i")) for e in done}, {(owner["xf"], steps[0]["invocation_id"])})
+        for i in drained:
+          got = self._attrs(steps[i])
+          self.assertEqual(got.get("agent_name"), kept[privacy]["agentName"], i)
+          self.assertEqual(got.get("execution_id"), kept[privacy].get("executionId"), i)
+
+  def test_failed_drain_leaves_the_state_as_it_was(self) -> None:
+    """A drain that fails after writing part of its rows changes no state but
+    the entry's count of failed drains; the next hook writes each step once,
+    with its call."""
+    c = self.conv()
+    self._two_calls(c)
+    with self._budget(1):
+      c.stop(2_000)
+    before = c.state()
+    real = hook_entrypoint._record_completed_exec_calls
+    failed: list[bool] = []
+
+    def record(*args: object, **kwargs: object) -> object:
+      out = real(*args, **kwargs)
+      if not failed:
+        failed.append(True)
+        raise RuntimeError("late failure")
+      return out
+
+    with mock.patch.object(hook_entrypoint, "_record_completed_exec_calls", side_effect=record):
+      c.fire("start", 2_500)
+    after = c.state()
+    self.assertEqual((failed, self._skips(c)), ([True], 1))
+    owners = after.pop("deferred_turns")
+    self.assertEqual([o.pop("f") for o in owners], [1])
+    self.assertEqual(owners, before.pop("deferred_turns"))
+    for key in (
+        "pending_llm_call_indices", "llm_call_bounds", "emitted_planner_call_indices",
+        "emitted_planner_step_calls", "emitted_planner_step_records", "last_turn_completed_calls",
+        "completed_exec_calls", "pre_inv_step_baseline", "emitted_steps", "emitted_planner_steps",
+        "step_tool_meta", "transcript_offset",
+    ):
+      self.assertEqual(after.get(key), before.get(key), key)
+    self.assertEqual(after["last_stopped_turn"], state._sanitize_last_stopped_turn(before["last_stopped_turn"]))
+    for k in range(3):
+      c.fire("start", 3_000 + k)
+    self.assertEqual(self._calls(self._by_step(c)), [None, 0, None, 1])
+    self.assertEqual([kind for kind, _ in c.view()], ["RESPONSE"] * 2)
+    self.assertEqual(c.state()["deferred_turns"], [])
+
+  def test_failed_drain_after_a_newer_turn_starts_leaves_the_state_as_it_was(self) -> None:
+    """A drain under a newer turn that fails after writing a reply of the
+    older turn leaves the newer turn's step baseline and the Stop's record as
+    they were. Later hooks write each step once, in its own turn."""
+    c = self.conv()
+    self._tool_turn(c, 2)
+    c.reply(4, "r4", tool_calls=_RUN)
+    c.step(5, "RUN_COMMAND", content="o5_" + "x" * 3_000)
+    c.reply(6, "r6")
+    with self._budget(1):
+      c.stop(2_000)
+    real = hook_entrypoint._record_completed_exec_calls
+    failed: list[bool] = []
+
+    def record(*args: object, **kwargs: object) -> object:
+      out = real(*args, **kwargs)
+      if not failed and args[3]:
+        # Only once the drain has written a reply.
+        failed.append(True)
+        raise RuntimeError("late failure")
+      return out
+
+    with mock.patch.object(hook_entrypoint, "_BACKLOG_ROWS_MAX_BYTES", 1):
+      c.user(7, "Q2")
+      c.pre(3_000, 0, user="Q2")
+      for k in range(6):
+        before = c.state()
+        with mock.patch.object(hook_entrypoint, "_record_completed_exec_calls", side_effect=record):
+          c.fire("start", 3_100 + k)
+        if failed:
+          break
+      after = c.state()
+      self.assertEqual((failed, self._skips(c)), ([True], 1))
+      for key in ("pre_inv_step_baseline", "last_stopped_turn", "last_turn_completed_calls", "completed_exec_calls", "emitted_steps", "transcript_offset"):
+        self.assertEqual(after.get(key), before.get(key), key)
+      c.post(3_500, 0, "a2")
+    c.stop(4_000, num=2)
+    for k in range(8):
+      c.fire("start", 5_000 + k)
+    steps = self._by_step(c)
+    turn_1 = steps[0]["invocation_id"]
+    self.assertEqual({steps[i]["invocation_id"] for i in range(7)}, {turn_1})
+    turn_2_calls = [
+        (self._attrs(r).get("source"), self._attrs(r).get("call_index"))
+        for r in c.rows
+        if r["event_type"] == "LLM_RESPONSE" and r["invocation_id"] != turn_1
+    ]
+    self.assertEqual(turn_2_calls, [("hook", 0)])
+    self.assertEqual(c.state()["deferred_turns"], [])
 
   def test_saved_deferred_turns_keep_only_well_formed_entries(self) -> None:
     good = {
@@ -5201,6 +5628,51 @@ class TestStopRowBudget(_LatencyTestCase):
     saved = json.loads(path.read_text(encoding="utf-8"))
     self.assertNotIn("_tx_hold", saved)
     self.assertEqual(saved["deferred_turns"], out)
+
+  def test_saved_deferred_turns_keep_pending_calls_and_no_secrets(self) -> None:
+    good = {
+        "i": "inv-1", "t": "a" * 32, "s": "b" * 16, "tx": "c" * 64, "ino": 7, "e": 100,
+        "pc": [0], "pi": [False], "r": 50,
+    }
+    secret = dict(
+        good,
+        x="exec-9 password=hunter22",
+        ctx={"agentName": "/home/bob/agent token=abc12345", "modelName": PRO, "rootConversationId": "x-/home/bob/r"},
+    )
+    path = self.root / "state.json"
+    state._write_state_atomic(path, {**state._default_state("conv"), "privacy_mode": "metadata_only", "deferred_turns": [secret]})
+    raw = path.read_text(encoding="utf-8")
+    for text in ("hunter22", "abc12345", "/home/bob"):
+      self.assertNotIn(text, raw)
+    bounds = {"0": {"min": 1}, "3": {"min": 2}, "9": {"min": 4}}
+    out = state._sanitize_deferred_turns([
+        dict(good, pp=[3, 3, -1, True, "4", 0], pb=bounds, f=1),
+        dict(good, i="inv-2", e=200, pp=[], f=state._MAX_DEFERRED_DRAIN_FAILS + 1, xf="e" * 12),
+        dict(good, i="i" * (state._MAX_INV_ID_CHARS + 1), e=300),
+        dict(good, i="i" * state._MAX_INV_ID_CHARS, e=400, f=True, xf="e" * 64),
+        dict(good, i="inv-5", e=500, r=None, pp=[1], pb=bounds),
+    ])
+    self.assertEqual([len(o["i"]) for o in out], [5, 5, state._MAX_INV_ID_CHARS, 5])
+    self.assertEqual((out[0]["pp"], out[0]["pb"], out[0]["f"]), ([3, 0], {"0": {"min": 1}, "3": {"min": 2}}, 1))
+    self.assertEqual((out[1]["pp"], out[1]["xf"]), ([], "e" * 12))
+    self.assertFalse({"pb", "f"} & set(out[1]))
+    self.assertFalse({"f", "xf"} & set(out[2]))
+    self.assertFalse({"r", "pp", "pb"} & set(out[3]))
+    fp = hashlib.sha256(b"exec-9 password=hunter22").hexdigest()[:12]
+    for privacy, ctx in (
+        (None, {"agentName": "/home/bob/agent token=[REDACTED]", "modelName": PRO, "rootConversationId": "x-/home/bob/r"}),
+        ("metadata_only", {"agentName": "[PATH] token=[REDACTED]", "modelName": PRO}),
+    ):
+      with self.subTest(privacy=privacy):
+        (got,) = state._sanitize_deferred_turns([secret], privacy_mode=privacy)
+        self.assertEqual((got.get("x"), got["xf"], got["ctx"]), (None, fp, ctx))
+    (got,) = state._sanitize_deferred_turns([dict(good, x="exec-7", ctx={"agentName": "agent-7"})], privacy_mode="metadata_only")
+    self.assertEqual((got["x"], got["ctx"]), ("exec-7", {"agentName": "agent-7"}))
+    # Entries saved under full are scrubbed again once the mode is metadata_only.
+    (full,) = state._sanitize_deferred_turns([secret])
+    st = {"deferred_turns": [full]}
+    state._drop_text_for_privacy_mode(st, "metadata_only")
+    self.assertEqual(st["deferred_turns"], state._sanitize_deferred_turns([secret], privacy_mode="metadata_only"))
 
 
 if __name__ == "__main__":

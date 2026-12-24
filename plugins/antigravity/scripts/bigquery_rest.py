@@ -240,28 +240,81 @@ _DIAG_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}"),
     re.compile(r"(https?://)([^/\s:@]{1,128}):([^/\s@]{1,256})@"),
     # A `key=value` secret; _redact_diag_secret_value decides what to mask.
+    # The value may open with a quote that is escaped (`api_key=\"v\"` in a
+    # JSON string).
     re.compile(
         r"(?i)\b(access_token|refresh_token|id_token|client_secret|api_key"
         r"|apikey|password|passwd|token)\s*[:=]\s*"
-        r"(['\"]?[^\s'\",;}]{4,})"
+        r"((?:\\{1,8}['\"]|['\"])?[^\s'\",;}]{4,})"
     ),
 )
 _DIAG_MARKER_RE = re.compile(r"\[REDACTED(?::[a-z0-9-]+)?\]", re.IGNORECASE)
 _DIAG_BRACKET_PAIRS = {")": "(", "]": "["}
+# An escaped line break or tab right after a marker, alone or before a YAML
+# `-` or the next mapping key, as in YAML text that sits in a JSON string
+# (`password: [REDACTED]\n- item`, `[REDACTED]\nhost: x`).
+_DIAG_MARKER_NEXT_LINE_RE = re.compile(
+    r"\\(?:r\\n|[nrt])(?:-|-?[A-Za-z_][A-Za-z0-9_.-]{0,63}:)?"
+)
+# Terminal escape sequences and control characters other than whitespace.
+# Text that sanitize.py did not clean still holds them when the patterns
+# run, and one may split a key or a token (`client_\x1b[31msecret: v`).
+_DIAG_CONTROL_RE = re.compile(
+    r"\x1b(?:\[[0-9:;<=>?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\^_])"
+    r"|[\x00-\x08\x0e-\x1f\x7f-\x9f]"
+)
+
+
+def _diag_marker_rest_is_kept(rest: str, at_end: bool, after: str) -> bool:
+    """True when the text after a marker in a secret value is no secret.
+
+    That text may be empty, an escaped line break or tab that starts the
+    next line of YAML text, or the escape of the quote right after the value
+    that closes the string around it (`\\"password: [REDACTED]\\"`). Any
+    other text, such as `[REDACTED]\\tail`, may hold a secret.
+    """
+    if not rest or _DIAG_MARKER_NEXT_LINE_RE.fullmatch(rest) is not None:
+        return True
+    return (
+        at_end
+        and after in ("'", '"')
+        and len(rest) % 2 == 1
+        and not rest.strip("\\")
+    )
 
 
 def _redact_diag_secret_value(match: re.Match[str]) -> str:
     """Masks the value of one `key=value` match of the secret pattern.
 
-    Closing brackets at the end of the value that the value never opened
-    belong to the text around it, so `(api_key=abcd)` becomes
-    `(api_key=[REDACTED])`. A value that is already exactly a redaction
-    marker (`api_key: "[REDACTED]"`, `[api_key: [REDACTED]]`, or a marker
-    right before a backslash escape) is left as it is instead of being
-    rewritten with a dangling quote or a lost bracket. Text glued to a
-    marker (`[REDACTED]tail`, `[REDACTED])tail`) is still masked.
+    A value in quotes, escaped ones too, that its matching quote closes is
+    masked inside them (`api_key="[REDACTED]"`), so no quote is left
+    dangling. Otherwise closing brackets at the end of the value that the
+    value never opened belong to the text around it, so `(api_key=abcd)`
+    becomes `(api_key=[REDACTED])`. A value that is already exactly a
+    redaction marker (`api_key: "[REDACTED]"`, `[api_key: [REDACTED]]`) is
+    left as it is instead of being rewritten with a lost quote or bracket.
+    Text glued to a marker (`[REDACTED]tail`, `[REDACTED])tail`, or
+    `[REDACTED]\\tail`) is still masked.
     """
     value = match.group(2)
+    lead = len(value) - len(value.lstrip("\\"))
+    quote = value[lead] if lead < len(value) and value[lead] in ("'", '"') else ""
+    if not quote:
+        lead = 0
+    after = match.string[match.end() : match.end() + 1]
+    if quote and after == quote:
+        content = value[lead + 1 :]
+        tail = len(content) - len(content.rstrip("\\"))
+        if tail >= lead and (tail - lead) % (2 * (lead + 1)) == 0:
+            # The quote after the match closes the value: `\"v\"` has the
+            # escape of its closing quote at the end of the match.
+            body = value[lead + 1 : len(value) - lead]
+            if _DIAG_MARKER_RE.fullmatch(body) is not None:
+                return match.group(0)
+            return (
+                f"{match.group(1)}={value[: lead + 1]}[REDACTED]"
+                f"{value[len(value) - lead :]}"
+            )
     closes = {")": value.count(")"), "]": value.count("]")}
     opens = {"(": value.count("("), "[": value.count("[")}
     end = len(value)
@@ -272,13 +325,29 @@ def _redact_diag_secret_value(match: re.Match[str]) -> str:
             break
         closes[closer] -= 1
         end -= 1
-    body = value[1:end] if value[:1] in ("'", '"') else value[:end]
+    body = value[lead + 1 : end] if quote else value[:end]
     marker = _DIAG_MARKER_RE.match(body)
-    if marker is not None and (
-        marker.end() == len(body) or body[marker.end()] == "\\"
+    if marker is not None and _diag_marker_rest_is_kept(
+        body[marker.end() :], end == len(value), after
     ):
         return match.group(0)
     return f"{match.group(1)}=[REDACTED]{value[end:]}"
+
+
+def _apply_diag_patterns(text: str) -> str:
+    """Runs each linear fallback secret pattern over `text` once."""
+    for idx, pat in enumerate(_DIAG_SECRET_PATTERNS):
+        if idx == 0:
+            text = pat.sub(r"\1 [REDACTED]", text)
+        elif idx == 6:
+            text = pat.sub(r"\1[REDACTED]:[REDACTED]@", text)
+        elif idx == 7:
+            text = pat.sub(_redact_diag_secret_value, text)
+        else:
+            text = pat.sub("[REDACTED]", text)
+    return text
+
+
 # Status prefix kept when sanitize.py is present but fails on an input.
 _HTTP_STATUS_PREFIX_RE = re.compile(r"HTTP [0-9]{3}: ")
 
@@ -358,15 +427,12 @@ def redact_diagnostic(
                     else None
                 )
                 cleaned = (prefix.group(0) if prefix else "") + "[REDACTED]"
-    for idx, pat in enumerate(_DIAG_SECRET_PATTERNS):
-        if idx == 0:
-            cleaned = pat.sub(r"\1 [REDACTED]", cleaned)
-        elif idx == 6:
-            cleaned = pat.sub(r"\1[REDACTED]:[REDACTED]@", cleaned)
-        elif idx == 7:
-            cleaned = pat.sub(_redact_diag_secret_value, cleaned)
-        else:
-            cleaned = pat.sub("[REDACTED]", cleaned)
+    cleaned = _apply_diag_patterns(cleaned)
+    if _DIAG_CONTROL_RE.search(cleaned) is not None:
+        # Without sanitize.py, escape sequences and control characters are
+        # still in the text. Drop them and run the patterns again, so that a
+        # key or token one of them split (`pass\x1b[31mword=v`) is masked.
+        cleaned = _apply_diag_patterns(_DIAG_CONTROL_RE.sub("", cleaned))
     cleaned = " ".join(cleaned.split())
     if max_chars > 0 and len(cleaned) > max_chars:
         cut = max(0, max_chars - 3)
