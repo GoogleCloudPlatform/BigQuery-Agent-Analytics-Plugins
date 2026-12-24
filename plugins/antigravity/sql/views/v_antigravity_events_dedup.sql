@@ -41,7 +41,14 @@
 --      with deterministic usage, latency, and `event_id` tie-breakers.
 --   3. For `PostInvocation` hook-only fallback `LLM_RESPONSE` and `LLM_ERROR`
 --      rows (`attributes.source = 'hook'`, `attributes.step_type IS NULL`, and
---      no `usage_metadata`), pair them causally (`h.timestamp >= t.timestamp`, or
+--      no `usage_metadata`), first drop each one that a transcript
+--      `LLM_RESPONSE` or `LLM_ERROR` row of the same session names in
+--      `attributes.fallback_event_id`, in any invocation, when no other
+--      transcript row names it and the two do not name different models;
+--      the transcript row takes the hook row's model. `fallback_event_id`
+--      is read from every copy of the transcript row before step 1 picks
+--      one (copies that name different rows name none). Then pair the rest
+--      causally (`h.timestamp >= t.timestamp`, or
 --      regardless of flush timestamp when a unique 1-to-1 hook + transcript
 --      pair either shares a valid non-negative integer `step_index` with no
 --      invalid negative `call_index`, or has a `transcript_pending = true`
@@ -100,7 +107,7 @@
 
 CREATE OR REPLACE VIEW `{PROJECT}.{DATASET}.v_antigravity_events_dedup`
 OPTIONS (
-  description = 'Canonically deduplicated Antigravity plugin events (event_id + TOOL_COMPLETED transcript_pending + PostInvocation hook-fallback LLM_RESPONSE and LLM_ERROR dedup + error_of ERROR_MESSAGE dedup) with all 17 base columns and typed convenience fields.'
+  description = 'Canonically deduplicated Antigravity plugin events (event_id + TOOL_COMPLETED transcript_pending + PostInvocation hook-fallback LLM_RESPONSE and LLM_ERROR dedup (fallback_event_id links first) + error_of ERROR_MESSAGE dedup) with all 17 base columns and typed convenience fields.'
 )
 AS
 WITH raw_usage_cte AS (
@@ -421,7 +428,14 @@ event_id_carried_cte AS (
         = MAX(NULLIF(JSON_VALUE(attributes, '$.error_of'), '')) OVER (PARTITION BY event_id),
       MAX(NULLIF(JSON_VALUE(attributes, '$.error_of'), '')) OVER (PARTITION BY event_id),
       NULL
-    ) AS _carried_error_of
+    ) AS _carried_error_of,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL
+      AND MIN(NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '')) OVER (PARTITION BY event_id)
+        = MAX(NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '')) OVER (PARTITION BY event_id),
+      MAX(NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '')) OVER (PARTITION BY event_id),
+      NULL
+    ) AS _carried_fallback_event_id
   FROM normalized_usage_cte
 ),
 event_id_deduped_cte AS (
@@ -468,7 +482,8 @@ event_id_deduped_cte AS (
     _carried_call_index,
     _carried_step_index,
     _carried_execution_id,
-    _carried_error_of
+    _carried_error_of,
+    _carried_fallback_event_id
   FROM event_id_carried_cte
   QUALIFY NULLIF(event_id, '') IS NULL
     OR ROW_NUMBER() OVER (
@@ -537,7 +552,8 @@ tool_deduped_cte AS (
     _carried_call_index,
     _carried_step_index,
     _carried_execution_id,
-    _carried_error_of
+    _carried_error_of,
+    _carried_fallback_event_id
   FROM event_id_deduped_cte
   QUALIFY event_type IS NULL
     OR event_type != 'TOOL_COMPLETED'
@@ -588,6 +604,7 @@ indexed_events_cte AS (
     _carried_model,
     _carried_step_index,
     _carried_error_of,
+    _carried_fallback_event_id,
     ROW_NUMBER() OVER (
       PARTITION BY session_id, invocation_id
       ORDER BY
@@ -806,6 +823,32 @@ indexed_events_counts_cte AS (
     ) AS _transcript_call_count
   FROM indexed_events_cte
 ),
+exact_links_cte AS (
+  SELECT
+    session_id,
+    transcript_event_id,
+    hook_event_id,
+    hook_model
+  FROM (
+    SELECT
+      t.session_id,
+      t.event_id AS transcript_event_id,
+      h.event_id AS hook_event_id,
+      t._model AS transcript_model,
+      h._model AS hook_model,
+      COUNT(*) OVER (PARTITION BY t.session_id, h.event_id) AS links
+    FROM indexed_events_cte AS t
+    JOIN indexed_events_cte AS h
+      ON t._is_transcript_llm
+      AND h._is_hook_fallback
+      AND NULLIF(t.session_id, '') IS NOT NULL
+      AND NULLIF(t.event_id, '') IS NOT NULL
+      AND t.session_id = h.session_id
+      AND h.event_id = t._carried_fallback_event_id
+  ) AS exact_link_edges
+  WHERE links = 1
+    AND (transcript_model IS NULL OR hook_model IS NULL OR transcript_model = hook_model)
+),
 hook_fallback_edges_cte AS (
   SELECT
     h.session_id,
@@ -888,6 +931,14 @@ hook_fallback_edges_cte AS (
         )
       )
     )
+  LEFT JOIN exact_links_cte AS linked_h
+    ON h.session_id = linked_h.session_id
+    AND h.event_id = linked_h.hook_event_id
+  LEFT JOIN exact_links_cte AS linked_t
+    ON t.session_id = linked_t.session_id
+    AND t.event_id = linked_t.transcript_event_id
+  WHERE linked_h.hook_event_id IS NULL
+    AND linked_t.transcript_event_id IS NULL
 ),
 hook_fallback_pass1_ranked_cte AS (
   SELECT
@@ -1134,7 +1185,7 @@ canonical_events_cte AS (
     e._carried_model,
     e._carried_step_index,
     e._is_hook_fallback,
-    tm.matched_hook_model AS _matched_hook_model
+    COALESCE(tm.matched_hook_model, linked_t.hook_model) AS _matched_hook_model
   FROM indexed_events_cte AS e
   LEFT JOIN matched_hook_fallbacks_cte AS m
     ON e.session_id = m.session_id
@@ -1147,8 +1198,15 @@ canonical_events_cte AS (
   LEFT JOIN error_of_drops_cte AS d
     ON e.session_id = d.session_id
     AND e.event_id = d.event_id
+  LEFT JOIN exact_links_cte AS linked_h
+    ON e.session_id = linked_h.session_id
+    AND e.event_id = linked_h.hook_event_id
+  LEFT JOIN exact_links_cte AS linked_t
+    ON e.session_id = linked_t.session_id
+    AND e.event_id = linked_t.transcript_event_id
   WHERE m.hook_row_seq IS NULL
     AND d.event_id IS NULL
+    AND linked_h.hook_event_id IS NULL
 )
 SELECT
   timestamp,

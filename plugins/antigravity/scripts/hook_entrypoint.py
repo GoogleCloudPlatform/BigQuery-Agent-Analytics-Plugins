@@ -4222,12 +4222,14 @@ def handle_hook(
         *args: Any, timed: Mapping[int, Any] | None = None, **kwargs: Any
     ) -> list[dict[str, Any]]:
       """`steps_to_rows` with the plan of the hook; `timed` steps stay replies."""
-      own = bool(hook_report) and kwargs.get("invocation_id") == hook_report["inv"]
+      ctx = kwargs.get("hook_context")
       plan = _guarded(lambda: _row_mod("llm_links").plan_rows(
-          args[0], st, _row_mod("llm_errors"), report=hook_report, own=own,
-          keep=set(timed or ()), emitted=kwargs.get("emitted_steps"),
-          privacy_mode=cfg.privacy_mode, denied=transcript_mod._is_denied_tool_error,
+          args[0], st, _row_mod("llm_errors"), report=hook_report,
+          inv=kwargs.get("invocation_id"), keep=set(timed or ()),
+          emitted=kwargs.get("emitted_steps"), privacy_mode=cfg.privacy_mode,
+          denied=transcript_mod._is_denied_tool_error,
           redact=state_mod.sanitize_mod.redact_text,
+          model=ctx.get("modelName") if isinstance(ctx, Mapping) else None,
           event_id=lambda i: schema_mod.deterministic_event_id(
               args[2], "LLM_RESPONSE", i, "planner")))
       overrides = plan.overrides if plan else {}
@@ -5696,6 +5698,7 @@ def handle_hook(
             (max(emitted_planner_steps) + 1) if emitted_planner_steps else 0,
         )
       _timed(lambda t: t.call_started(llm_timing, llm_named, now_ms))
+      _guarded(lambda: _row_mod("llm_links").call_started(st, inv_id))
 
     elif event_name == "PreToolUse":
       _timed(lambda t: t.tool_began(llm_timing, llm_named.get("p")))
@@ -6172,7 +6175,8 @@ def handle_hook(
       # turn owns it. Without the module, as before.
       hook_report = _guarded(
           lambda: _row_mod("llm_errors").report_facts(
-              payload, inv=inv_id, cut=model_output_truncated
+              payload, inv=inv_id, cut=model_output_truncated,
+              redact=state_mod.sanitize_mod.redact_text,
           )
       )
       report_er = hook_report["er"] if hook_report else None
@@ -9974,6 +9978,9 @@ def handle_hook(
       late_steps = _unfollowed([])
       if late_steps:
         _follow_steps(late_steps)
+      # For the steps of later hooks that name this report's hook row.
+      _guarded(lambda: _row_mod("llm_links").remember_report(
+          st, hook_report, rows, privacy_mode=cfg.privacy_mode))
 
     elif event_name == "Stop":
       trace_id, inv_id, inv_span = _ensure_active_turn(

@@ -241,7 +241,9 @@ class TestLlmResponseLatency(_LatencyTestCase):
     """One raw row per call has the time, and it is the one that the dedup view keeps.
 
     Under metadata_only nothing but the size of a reported text may be saved, and
-    that does not tell whether a later step has the same text.
+    that does not tell whether a later step has the same text. A later step names
+    the hook row of its call when the report's `initialNumSteps` or, under full,
+    its text shows that it is the call's step.
     """
     for privacy, text in (("full", "Late answer."), ("metadata_only", 12)):
       for named in (True, False):
@@ -264,10 +266,16 @@ class TestLlmResponseLatency(_LatencyTestCase):
               want = 750 if named and not at_next_turn and (privacy == "full" or not reported) else None
               hook = [("RESPONSE", "hook", text, None)] if reported else []
               self.assertEqual(c.llm(), [*hook, ("RESPONSE", "step", text, want)])
-              # A step that comes after the Stop does not take the hook row's place.
-              self.assertEqual(c.view(), [("RESPONSE", None)] * (1 + len(hook)) if at_next_turn else [("RESPONSE", want)])
+              linked = reported and (named or privacy == "full")
+              llm_rows = [r for r in c.rows if r["event_type"] == "LLM_RESPONSE"]
+              self.assertEqual(
+                  [json.loads(str(r["attributes"])).get("fallback_event_id") for r in llm_rows],
+                  [None, llm_rows[0]["event_id"]] if linked else [None] * len(llm_rows),
+              )
+              # A step that comes after the Stop takes the hook row's place only by that link.
+              self.assertEqual(c.view(), [("RESPONSE", None)] * (1 + len(hook) - linked) if at_next_turn else [("RESPONSE", want)])
               # Sample Query 3 leaves out the hook row where the view does.
-              self.assertEqual(c.query3(), [None, want] if reported and at_next_turn else [want])
+              self.assertEqual(c.query3(), [None, want] if reported and at_next_turn and not linked else [want])
 
   def test_report_without_text_times_the_step_that_its_call_starts_at(self) -> None:
     """External builds report no text; `initialNumSteps` then names the call's step.

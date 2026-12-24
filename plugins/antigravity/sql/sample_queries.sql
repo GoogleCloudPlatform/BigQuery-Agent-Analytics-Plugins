@@ -95,7 +95,10 @@ ORDER BY sum_total_tokens DESC;
 -- replies are cut short more often, so the percentiles can lean toward shorter ones.
 -- Copies of a row are deduplicated across `LLM_RESPONSE` and `LLM_ERROR` first, and
 -- an error wins a same-timestamp tie. A hook row without a time is then left out
--- when exactly one transcript row of its turn can replace it and it can replace no
+-- when exactly one transcript row of its session names it in
+-- `attributes.fallback_event_id` (read from every copy) and the two name no
+-- different models. Of the other rows, a hook row without a time is left out when
+-- exactly one transcript row of its turn can replace it and it can replace no
 -- other: the two share a valid `step_index`, or the hook row has none and they share
 -- a confirmed `call_index`. Other pairs stay two rows (use
 -- `v_antigravity_events_dedup` to collapse them), and nothing is left out in a
@@ -136,6 +139,7 @@ WITH latency_llm_copies_cte AS (
     ) AS call_confirmed,
     NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') AS model_ref,
     NULLIF(JSON_VALUE(attributes, '$.execution_id'), '') AS execution_ref,
+    NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') AS link_ref,
     IF(
       COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'
       AND JSON_VALUE(attributes, '$.step_type') IS NULL
@@ -187,6 +191,12 @@ latency_llm_windows_cte AS (
       MAX(call_confirmed) OVER (PARTITION BY event_id)
     ) AS event_call_confirmed,
     IF(NULLIF(event_id, '') IS NULL, is_timed, MAX(is_timed) OVER (PARTITION BY event_id)) AS event_timed,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL
+      AND MIN(link_ref) OVER (PARTITION BY event_id) = MAX(link_ref) OVER (PARTITION BY event_id),
+      MAX(link_ref) OVER (PARTITION BY event_id),
+      NULL
+    ) AS event_link,
     IF(
       NULLIF(event_id, '') IS NULL
       OR (
@@ -251,6 +261,7 @@ latency_llm_deduped_cte AS (
     event_execution,
     event_call_confirmed,
     event_timed,
+    event_link,
     model_name,
     elapsed_ms,
     ttft_ms,
@@ -282,6 +293,7 @@ latency_llm_degrees_cte AS (
     event_execution,
     event_call_confirmed,
     event_timed,
+    event_link,
     model_name,
     elapsed_ms,
     ttft_ms,
@@ -335,6 +347,29 @@ latency_llm_degrees_cte AS (
       )
     ) OVER (PARTITION BY session_id, invocation_id, call_ref) AS step_call_rows
   FROM latency_llm_deduped_cte
+),
+latency_linked_hook_cte AS (
+  SELECT
+    hook_event_id,
+    step_event_id
+  FROM (
+    SELECT
+      hook_row.event_id AS hook_event_id,
+      step_row.event_id AS step_event_id,
+      hook_row.event_model AS hook_model,
+      step_row.event_model AS step_model,
+      COUNT(*) OVER (PARTITION BY step_row.session_id, hook_row.event_id) AS links
+    FROM latency_llm_degrees_cte AS step_row
+    JOIN latency_llm_degrees_cte AS hook_row
+      ON step_row.is_step_row = 1
+      AND hook_row.is_hook_row = 1
+      AND NULLIF(step_row.session_id, '') IS NOT NULL
+      AND NULLIF(step_row.event_id, '') IS NOT NULL
+      AND step_row.session_id = hook_row.session_id
+      AND hook_row.event_id = step_row.event_link
+  ) AS latency_link_edges
+  WHERE links = 1
+    AND (step_model IS NULL OR hook_model IS NULL OR step_model = hook_model)
 ),
 latency_superseded_hook_cte AS (
   SELECT
@@ -393,6 +428,20 @@ latency_superseded_hook_cte AS (
         )
       )
     )
+  LEFT JOIN latency_linked_hook_cte AS linked_hook
+    ON hook_row.event_id = linked_hook.hook_event_id
+  LEFT JOIN latency_linked_hook_cte AS linked_step
+    ON step_row.event_id = linked_step.step_event_id
+  WHERE linked_hook.hook_event_id IS NULL
+    AND linked_step.step_event_id IS NULL
+  UNION ALL
+  SELECT
+    hook_row.event_id AS superseded_event_id
+  FROM latency_linked_hook_cte AS linked_pair
+  JOIN latency_llm_degrees_cte AS hook_row
+    ON hook_row.event_id = linked_pair.hook_event_id
+    AND hook_row.event_timed = 0
+    AND hook_row.session_copies_agree = 1
 ),
 llm_latency_cte AS (
   SELECT
@@ -467,9 +516,9 @@ GROUP BY agy_project, tool_name
 ORDER BY failures DESC, calls DESC;
 
 -- 5. Per-turn (invocation) overview with trace_id, counts, tokens, and errors.
--- A hook row is left out when a transcript row replaces it, as in Query 3, so a
--- call that has both rows counts once in `llm_calls` and `error_rows`. An error
--- message row whose `attributes.error_of` names the step that repeated its
+-- A hook row is left out when a transcript row names or replaces it, as in Query
+-- 3, so a call that has both rows counts once in `llm_calls` and `error_rows`. An
+-- error message row whose `attributes.error_of` names the step that repeated its
 -- error is left out too, as in `v_antigravity_events_dedup`, so that failure
 -- counts once in `error_rows`.
 WITH turn_copies_cte AS (
@@ -546,6 +595,7 @@ turn_llm_copies_cte AS (
     ) AS call_confirmed,
     NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') AS model_ref,
     NULLIF(JSON_VALUE(attributes, '$.execution_id'), '') AS execution_ref,
+    NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') AS link_ref,
     IF(
       COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'
       AND JSON_VALUE(attributes, '$.step_type') IS NULL
@@ -595,6 +645,12 @@ turn_llm_windows_cte AS (
     ) AS event_call_confirmed,
     IF(NULLIF(event_id, '') IS NULL, is_timed, MAX(is_timed) OVER (PARTITION BY event_id)) AS event_timed,
     IF(
+      NULLIF(event_id, '') IS NOT NULL
+      AND MIN(link_ref) OVER (PARTITION BY event_id) = MAX(link_ref) OVER (PARTITION BY event_id),
+      MAX(link_ref) OVER (PARTITION BY event_id),
+      NULL
+    ) AS event_link,
+    IF(
       NULLIF(event_id, '') IS NULL
       OR (
         MIN(COALESCE(session_id, '')) OVER (PARTITION BY event_id)
@@ -638,6 +694,7 @@ turn_llm_deduped_cte AS (
     event_execution,
     event_call_confirmed,
     event_timed,
+    event_link,
     MIN(copies_agree) OVER (PARTITION BY session_id) AS session_copies_agree
   FROM turn_llm_windows_cte
   QUALIFY NULLIF(event_id, '') IS NULL
@@ -665,6 +722,7 @@ turn_llm_degrees_cte AS (
     event_execution,
     event_call_confirmed,
     event_timed,
+    event_link,
     session_copies_agree,
     CASE
       WHEN is_hook_row = 0 THEN 0
@@ -715,6 +773,29 @@ turn_llm_degrees_cte AS (
       )
     ) OVER (PARTITION BY session_id, invocation_id, call_ref) AS step_call_rows
   FROM turn_llm_deduped_cte
+),
+turn_linked_hook_cte AS (
+  SELECT
+    hook_event_id,
+    step_event_id
+  FROM (
+    SELECT
+      hook_row.event_id AS hook_event_id,
+      step_row.event_id AS step_event_id,
+      hook_row.event_model AS hook_model,
+      step_row.event_model AS step_model,
+      COUNT(*) OVER (PARTITION BY step_row.session_id, hook_row.event_id) AS links
+    FROM turn_llm_degrees_cte AS step_row
+    JOIN turn_llm_degrees_cte AS hook_row
+      ON step_row.is_step_row = 1
+      AND hook_row.is_hook_row = 1
+      AND NULLIF(step_row.session_id, '') IS NOT NULL
+      AND NULLIF(step_row.event_id, '') IS NOT NULL
+      AND step_row.session_id = hook_row.session_id
+      AND hook_row.event_id = step_row.event_link
+  ) AS turn_link_edges
+  WHERE links = 1
+    AND (step_model IS NULL OR hook_model IS NULL OR step_model = hook_model)
 ),
 turn_superseded_hook_cte AS (
   SELECT
@@ -773,6 +854,20 @@ turn_superseded_hook_cte AS (
         )
       )
     )
+  LEFT JOIN turn_linked_hook_cte AS linked_hook
+    ON hook_row.event_id = linked_hook.hook_event_id
+  LEFT JOIN turn_linked_hook_cte AS linked_step
+    ON step_row.event_id = linked_step.step_event_id
+  WHERE linked_hook.hook_event_id IS NULL
+    AND linked_step.step_event_id IS NULL
+  UNION ALL
+  SELECT
+    hook_row.event_id AS superseded_event_id
+  FROM turn_linked_hook_cte AS linked_pair
+  JOIN turn_llm_degrees_cte AS hook_row
+    ON hook_row.event_id = linked_pair.hook_event_id
+    AND hook_row.event_timed = 0
+    AND hook_row.session_copies_agree = 1
 ),
 turn_error_of_cte AS (
   SELECT
@@ -922,8 +1017,9 @@ LEFT JOIN parent_spans_cte AS parent_row
 ORDER BY child_row.event_ts;
 
 -- 7. Daily plugin health: volume, truncation rate, privacy mode, and errors by project.
--- A hook row is left out when a transcript row replaces it, as in Query 3, and
--- an error message row that names the step repeating its error, as in Query 5.
+-- A hook row is left out when a transcript row names or replaces it, as in Query
+-- 3, and an error message row that names the step repeating its error, as in
+-- Query 5.
 WITH daily_copies_cte AS (
   SELECT
     timestamp,
@@ -993,6 +1089,7 @@ daily_llm_copies_cte AS (
     ) AS call_confirmed,
     NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') AS model_ref,
     NULLIF(JSON_VALUE(attributes, '$.execution_id'), '') AS execution_ref,
+    NULLIF(JSON_VALUE(attributes, '$.fallback_event_id'), '') AS link_ref,
     IF(
       COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'
       AND JSON_VALUE(attributes, '$.step_type') IS NULL
@@ -1042,6 +1139,12 @@ daily_llm_windows_cte AS (
     ) AS event_call_confirmed,
     IF(NULLIF(event_id, '') IS NULL, is_timed, MAX(is_timed) OVER (PARTITION BY event_id)) AS event_timed,
     IF(
+      NULLIF(event_id, '') IS NOT NULL
+      AND MIN(link_ref) OVER (PARTITION BY event_id) = MAX(link_ref) OVER (PARTITION BY event_id),
+      MAX(link_ref) OVER (PARTITION BY event_id),
+      NULL
+    ) AS event_link,
+    IF(
       NULLIF(event_id, '') IS NULL
       OR (
         MIN(COALESCE(session_id, '')) OVER (PARTITION BY event_id)
@@ -1085,6 +1188,7 @@ daily_llm_deduped_cte AS (
     event_execution,
     event_call_confirmed,
     event_timed,
+    event_link,
     MIN(copies_agree) OVER (PARTITION BY session_id) AS session_copies_agree
   FROM daily_llm_windows_cte
   QUALIFY NULLIF(event_id, '') IS NULL
@@ -1112,6 +1216,7 @@ daily_llm_degrees_cte AS (
     event_execution,
     event_call_confirmed,
     event_timed,
+    event_link,
     session_copies_agree,
     CASE
       WHEN is_hook_row = 0 THEN 0
@@ -1162,6 +1267,29 @@ daily_llm_degrees_cte AS (
       )
     ) OVER (PARTITION BY session_id, invocation_id, call_ref) AS step_call_rows
   FROM daily_llm_deduped_cte
+),
+daily_linked_hook_cte AS (
+  SELECT
+    hook_event_id,
+    step_event_id
+  FROM (
+    SELECT
+      hook_row.event_id AS hook_event_id,
+      step_row.event_id AS step_event_id,
+      hook_row.event_model AS hook_model,
+      step_row.event_model AS step_model,
+      COUNT(*) OVER (PARTITION BY step_row.session_id, hook_row.event_id) AS links
+    FROM daily_llm_degrees_cte AS step_row
+    JOIN daily_llm_degrees_cte AS hook_row
+      ON step_row.is_step_row = 1
+      AND hook_row.is_hook_row = 1
+      AND NULLIF(step_row.session_id, '') IS NOT NULL
+      AND NULLIF(step_row.event_id, '') IS NOT NULL
+      AND step_row.session_id = hook_row.session_id
+      AND hook_row.event_id = step_row.event_link
+  ) AS daily_link_edges
+  WHERE links = 1
+    AND (step_model IS NULL OR hook_model IS NULL OR step_model = hook_model)
 ),
 daily_superseded_hook_cte AS (
   SELECT
@@ -1220,6 +1348,20 @@ daily_superseded_hook_cte AS (
         )
       )
     )
+  LEFT JOIN daily_linked_hook_cte AS linked_hook
+    ON hook_row.event_id = linked_hook.hook_event_id
+  LEFT JOIN daily_linked_hook_cte AS linked_step
+    ON step_row.event_id = linked_step.step_event_id
+  WHERE linked_hook.hook_event_id IS NULL
+    AND linked_step.step_event_id IS NULL
+  UNION ALL
+  SELECT
+    hook_row.event_id AS superseded_event_id
+  FROM daily_linked_hook_cte AS linked_pair
+  JOIN daily_llm_degrees_cte AS hook_row
+    ON hook_row.event_id = linked_pair.hook_event_id
+    AND hook_row.event_timed = 0
+    AND hook_row.session_copies_agree = 1
 ),
 daily_error_of_cte AS (
   SELECT

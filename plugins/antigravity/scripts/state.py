@@ -56,6 +56,7 @@ _MAX_PRIOR_TRANSCRIPT_PATH_HASHES = 8
 _MAX_PRIOR_TRANSCRIPT_OFFSETS = 16
 _MAX_PRIOR_TX_META = 32
 _MAX_ERROR_ECHOES = 4
+_MAX_LLM_REPORTS = 16
 _CALL_TRACKING_SCHEMA_KEYS = (
     "pending_llm_call_indices",
     "llm_call_bounds",
@@ -750,6 +751,43 @@ def _sanitize_error_echoes(
         echo["ci"] = item["ci"]
       out.append(echo)
   return out[-_MAX_ERROR_ECHOES:]
+
+
+def _sanitize_llm_reports(
+    raw: Any, *, privacy_mode: str | None = None
+) -> list[dict[str, Any]]:
+  """Returns the saved reports of model calls (see llm_links).
+
+  Each has `t`, `tx` and `er`: digests of its turn and transcript, and its
+  outcome; and, if known, `n` and `p`, where its call starts, `e`, the event
+  id of its hook row, `md`, a digest of that row's model, `k`, whether a step
+  took it, and `nc`, whether another call of its turn started after it. Only
+  `full` keeps `o` and `ed`, digests of its reply or error.
+  """
+  if not isinstance(raw, list):
+    return []
+  digests = ("e", "md")
+  if privacy_mode != "metadata_only":
+    digests += ("o", "ed")
+  out: list[dict[str, Any]] = []
+  for item in raw:
+    er = item.get("er") if isinstance(item, Mapping) else None
+    if _sanitize_outcome(er) is None:
+      continue
+    if not (_is_hex_hash(item.get("t")) and _is_hex_hash(item.get("tx"))):
+      continue
+    entry = {"t": item["t"], "tx": item["tx"], "er": item["er"]}
+    for k in ("n", "p"):
+      if _sanitize_step_index(item.get(k)) is not None:
+        entry[k] = item[k]
+    for k in digests:
+      if _is_hex_hash(item.get(k)):
+        entry[k] = item[k]
+    for k in ("k", "nc"):
+      if item.get(k) is True:
+        entry[k] = True
+    out.append(entry)
+  return out[-_MAX_LLM_REPORTS:]
 
 
 def _sanitize_call_index(raw: Any) -> int | None:
@@ -1841,6 +1879,11 @@ def _read_state_file(
   )
   if error_echoes:
     merged["error_echoes"] = error_echoes
+  llm_reports = _sanitize_llm_reports(
+      merged.pop("llm_reports", None), privacy_mode=eff_pm_load
+  )
+  if llm_reports:
+    merged["llm_reports"] = llm_reports
   merged["current_call_index"] = _sanitize_call_index(
       merged.get("current_call_index")
   )
@@ -2058,9 +2101,15 @@ def _drop_reply_digests(state: dict[str, Any]) -> None:
   saved keeps its ids, so a retry still finds the row that it repeats, but its
   reply digests become digests of those ids. This mode compares byte counts,
   which such a digest never equals, and two such entries only match when their
-  ids agree. The echoes of failed calls, digests of their errors, are dropped.
+  ids agree. The echoes of failed calls, digests of their errors, are dropped,
+  and so are the digests of the replies and errors of saved reports.
   """
   state.pop("error_echoes", None)
+  reports = state.get("llm_reports")
+  for report in reports if isinstance(reports, list) else ():
+    if isinstance(report, dict):
+      report.pop("o", None)
+      report.pop("ed", None)
   timing = state.get("llm_timing")
   if isinstance(timing, Mapping) and timing and timing.get("new") is not True:
     try:
@@ -2232,6 +2281,13 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
         -_MAX_PRIOR_TRANSCRIPT_PATH_HASHES:
     ]
 
+  if state.get("turn_transcript_rotated") or state.get("_active_cursor_reset"):
+    # Where the calls of saved reports start no longer holds (llm_links).
+    reports = state.get("llm_reports")
+    for report in reports if isinstance(reports, list) else ():
+      if isinstance(report, dict):
+        report.pop("n", None)
+        report.pop("p", None)
   state.pop("_active_cursor_reset", None)
   state.pop("_unexpanded_tilde_root_scrubbed", None)
   save_privacy_mode = _sanitize_privacy_mode(state.get("privacy_mode"))

@@ -17,7 +17,8 @@
 A report that gives its error alone writes an `LLM_ERROR` hook row, and so does
 a planner step that only says the error of its failed call, an echo. A failed
 attempt and its retry never share a row. Once the privacy mode is metadata_only,
-no digest of a reply's text or of an error is kept.
+no digest of a reply's text or of an error is kept. A step of a reported call
+that a later batch reads names the call's hook row, so that the call counts once.
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ import test_llm_latency as latency_tests  # noqa: E402  (it puts scripts/ on the
 import config  # noqa: E402
 import hook_entrypoint  # noqa: E402
 import llm_errors  # noqa: E402
+import llm_links  # noqa: E402
 import llm_timing  # noqa: E402
 import state  # noqa: E402
 import transcript  # noqa: E402
@@ -793,6 +795,293 @@ class TestEchoAndMessageInTwoBatches(latency_tests._LatencyTestCase):
         self.assertEqual(c.llm(), [("RESPONSE", "step", TEXT if full else len(TEXT), 300), ("ERROR", "step", ERR if full else len(ERR), None)])
         self.assertIsNone(_attrs(_step_rows(c.rows)[2]).get("error_of"))
         self.assertEqual(c.view(), [("RESPONSE", 300), ("ERROR", None)])
+
+
+# A report, and a step of its call that a later batch reads (see llm_links).
+
+
+def _hook_row_of_turn(c: latency_tests._Conversation, turn: int) -> dict[str, Any]:
+  """Returns the one hook LLM row of turn `turn`."""
+  (row,) = [
+      r
+      for r in c.rows
+      if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR")
+      and _attrs(r).get("source") == "hook"
+      and str(r["invocation_id"]).endswith(f":inv-{turn}")
+  ]
+  return row
+
+
+def _late_step(c, *, named, text="Done", report=None, step=None, model=PRO):
+  """A report of turn 1, and a step of its call that only the first hook of turn 2 reads."""
+  c.user(0, "Q1")
+  c.pre(1_000, None, n=named.get("n"))
+  c.post(1_300, None, text, model=model, **named, **(report or {}))
+  c.stop(1_400)
+  if step is None:
+    c.reply(1, text)
+  else:
+    step(c)
+  c.user(2, "Q2")
+  c.pre(2_000, 0, n=3, user="Q2")
+  c.post(2_300, 0, "Second", n=3)
+  c.reply(3, "Second", 0)
+  c.stop(2_500, 2)
+
+
+class TestStepsNameTheHookRowsOfTheirCalls(latency_tests._LatencyTestCase):
+  """A later step of a reported call names the call's hook row, so the call counts once.
+
+  The step's row names it in `attributes.fallback_event_id`, and the dedup view
+  and the sample queries leave the hook row out.
+  """
+
+  def _check(self, c: latency_tests._Conversation, step: int, linked: bool, view: list[tuple[Any, Any]]) -> None:
+    """Checks whether step `step` names the hook row of turn 1, and the view's rows.
+
+    Evaluating the view also checks that the sample queries leave out only rows
+    that it leaves out, and Query 3 times the replies that the view keeps.
+    """
+    hook = _hook_row_of_turn(c, 1)
+    self.assertEqual(_attrs(_step_rows(c.rows)[step]).get("fallback_event_id"), hook["event_id"] if linked else None)
+    self.assertEqual(c.view(), view)
+    replies = [ms for kind, ms in view if kind == "RESPONSE"]
+    self.assertEqual(c.query3(), sorted(replies, key=lambda ms: -1 if ms is None else ms))
+    entry = c.state()["llm_reports"][0]
+    self.assertEqual((entry.get("e"), entry.get("k")), (hook["event_id"], True if linked else None))
+
+  def test_late_step_names_the_hook_row_by_where_its_call_starts(self) -> None:
+    """In either mode, by the report's count of steps or by its step, also in a later turn."""
+    cases = {
+        "its count of steps": ({"n": 1}, [("RESPONSE", None), ("RESPONSE", 300)], [("RESPONSE", None)] * 2),
+        "its step": ({"stepIdx": 1}, [("RESPONSE", None)] * 2, [("RESPONSE", None)] * 2),
+    }
+    for name, (named, full_view, metadata_view) in cases.items():
+      for privacy in _MODES:
+        with self.subTest(name, privacy=privacy):
+          full = privacy == "full"
+          c = self.conv(privacy)
+          _late_step(c, named=named)
+          self._check(c, 1, True, full_view if full else metadata_view)
+          where = "n" if "n" in named else "p"
+          self.assertEqual(set(c.state()["llm_reports"][0]), {"t", "tx", "er", where, "e", "md", "k", *(["o"] if full else [])})
+
+  def test_late_step_names_the_hook_row_by_its_reply_only_under_full(self) -> None:
+    """Only `full` keeps a digest of the reply. Here no step of the turn but the late one has it."""
+    for privacy in _MODES:
+      with self.subTest(privacy=privacy):
+        full = privacy == "full"
+        c = self.conv(privacy)
+        _late_step(c, named={})
+        self._check(c, 1, full, [("RESPONSE", None)] * (2 if full else 3))
+        self.assertEqual("o" in c.state()["llm_reports"][0], full)
+
+  def test_step_written_after_the_next_call_starts_names_no_hook_row_by_its_reply(self) -> None:
+    """A step of that call can have the same reply, so only a step written before it names the row.
+
+    The step written before is read by the next call's PreInvocation hook,
+    before that hook marks the report.
+    """
+    for privacy in _MODES:
+      for before in (True, False):
+        with self.subTest(privacy=privacy, before=before):
+          c = self.conv(privacy)
+          c.user(0, "Q1")
+          c.pre(1_000, 0)
+          c.post(1_300, 0, "Done")
+          if before:
+            c.reply(1, "Done")
+          c.pre(1_600, 1)
+          self.assertIs(c.state()["llm_reports"][0].get("nc"), True)
+          if not before:
+            c.reply(1, "Done")
+          c.stop(2_000)
+          # As before, the view pairs a hook row and a step of one call number.
+          self._check(c, 1, before and privacy == "full", [("RESPONSE", None)] * (1 if before else 2))
+
+  def test_message_of_a_failed_call_names_its_hook_row_until_the_next_call_starts(self) -> None:
+    """Under `full`, by the digest of the report's error alone; the message only says that error."""
+    for privacy in _MODES:
+      for before in (True, False):
+        with self.subTest(privacy=privacy, before=before):
+          c = self.conv(privacy)
+          c.user(0, "Q1")
+          c.pre(1_000, None)
+          c.post(1_300, None, TEXT, error=ERR)
+          if before:
+            c.error(1, ERR)
+          c.pre(1_600, 1, n=2)
+          if not before:
+            c.error(1, ERR)
+          c.reply(3, "Second")
+          c.post(1_900, 1, "Second", n=2)
+          c.stop(2_000)
+          linked = before and privacy == "full"
+          self._check(c, 1, linked, [("ERROR", None)] * (1 if linked else 2) + [("RESPONSE", None)])
+
+  def test_step_at_which_a_failed_call_starts_is_its_error_row_under_full(self) -> None:
+    """A step that only says the report's error alone is that call's error, with the step's text.
+
+    Under `metadata_only` nothing of the error is kept, so the step stays a reply.
+    """
+    cases = {
+        "its count of steps": ({"n": 1}, [("ERROR", None), ("RESPONSE", None), ("RESPONSE", None)]),
+        # As before, the view drops the hook row of the step's index.
+        "its step": ({"stepIdx": 1}, [("RESPONSE", None), ("RESPONSE", None)]),
+    }
+    for name, (named, metadata_view) in cases.items():
+      for privacy in _MODES:
+        with self.subTest(name, privacy=privacy):
+          full = privacy == "full"
+          c = self.conv(privacy)
+          _late_step(c, named=named, text=TEXT, report={"error": ERR})
+          step = _step_rows(c.rows)[1]
+          self.assertEqual((step["event_type"], step["error_message"]), ("LLM_ERROR", TEXT) if full else ("LLM_RESPONSE", None))
+          self._check(c, 1, full, [("ERROR", None), ("RESPONSE", None)] if full else metadata_view)
+
+  def test_message_at_which_a_failed_call_starts_names_its_hook_row(self) -> None:
+    """And so does a planner step there with an error of its own."""
+    steps = {"a message": lambda c: c.error(1, ERR), "a planner step": lambda c: c.reply(1, TEXT, error=ERR)}
+    for name, step in steps.items():
+      for privacy in _MODES:
+        with self.subTest(name, privacy=privacy):
+          c = self.conv(privacy)
+          _late_step(c, named={"n": 1}, text=TEXT, report={"error": ERR}, step=step)
+          self._check(c, 1, True, [("ERROR", None), ("RESPONSE", None)])
+
+  def test_no_step_names_a_hook_row_without_proof(self) -> None:
+    """Not a step of another model, and not a step of a rewritten transcript."""
+    for privacy in _MODES:
+      with self.subTest("another model", privacy=privacy):
+        c = self.conv(privacy)
+        _late_step(c, named={"n": 1}, model=latency_tests.FLASH)
+        self._check(c, 1, False, [("RESPONSE", None)] * 3)
+      for again in (False, True):
+        with self.subTest("a rewritten transcript" if again else "the same transcript", privacy=privacy):
+          c = self.conv(privacy)
+          c.user(0, "Q1")
+          c.reply(1, "An old reply that makes the file longer than the new one", tool_calls=latency_tests._RUN)
+          c.pre(1_000, None, n=2)
+          c.post(1_300, None, "Hi", n=2)
+          if again:
+            c.tx.write_text("", encoding="utf-8")
+            c.user(0, "Q1")
+          c.reply(2, "Hi")
+          c.stop(1_400)
+          self._check(c, 2, not again, [("RESPONSE", None)] * (3 if again else 2))
+          self.assertEqual("n" in c.state()["llm_reports"][0], not again)
+
+  def test_report_that_wrote_no_hook_row_is_named_by_no_step(self) -> None:
+    """Its step was written before it, so a later step with its reply names nothing."""
+    for privacy in _MODES:
+      with self.subTest(privacy=privacy):
+        c = self.conv(privacy)
+        c.user(0, "Q1")
+        c.pre(1_000, None, n=1)
+        c.reply(1, "Done")
+        c.post(1_300, None, "Done", n=1)
+        c.stop(1_400)
+        c.user(2, "Q2")
+        c.pre(2_000, None, n=3, user="Q2")
+        c.reply(3, "Done")
+        c.stop(2_500, 2)
+        text = "Done" if privacy == "full" else 4
+        self.assertEqual(c.llm(), [("RESPONSE", "step", text, 300), ("RESPONSE", "step", text, None)])
+        self.assertNotIn("e", c.state()["llm_reports"][0])
+        self.assertIsNone(_attrs(_step_rows(c.rows)[3]).get("fallback_event_id"))
+
+
+class TestStateOfReports(unittest.TestCase):
+  """What the state keeps of the reports that later steps name (see llm_links)."""
+
+  _ENTRY = {"t": "a" * 16, "tx": "b" * 16, "er": 0, "n": 3, "p": 4, "e": "c" * 32, "md": "d" * 16, "o": "e" * 16, "k": True, "nc": True}
+  _ERROR = {"t": "a" * 16, "tx": "b" * 16, "er": 2, "e": "f" * 32, "ed": "9" * 16}
+
+  @staticmethod
+  def _without(entry: dict[str, Any], *keys: str) -> dict[str, Any]:
+    return {k: v for k, v in entry.items() if k not in keys}
+
+  def test_sanitizer_keeps_only_whole_entries_and_their_known_fields(self) -> None:
+    clean = state._sanitize_llm_reports
+    entry, error = self._ENTRY, self._ERROR
+    self.assertEqual(clean([entry, error]), [entry, error])
+    self.assertEqual(clean([entry, error], privacy_mode="metadata_only"), [self._without(entry, "o"), self._without(error, "ed")])
+    self.assertEqual(clean([{**entry, "text": "Done", "model": PRO}]), [entry])
+    for raw in (None, "junk", {"0": entry}):
+      with self.subTest(raw=raw):
+        self.assertEqual(clean(raw), [])
+    broken = [
+        "junk",
+        None,
+        self._without(entry, "er"),
+        *({**entry, "er": er} for er in (True, -1, 3, "0", 0.0, None)),
+        *({**entry, k: v} for k in ("t", "tx") for v in ("not hex", 12, "", "a" * 65, None)),
+    ]
+    for item in broken:
+      with self.subTest(item=item):
+        self.assertEqual(clean([item, entry]), [entry])
+    fields = [
+        *((k, v) for k in ("n", "p") for v in (-1, True, "3", 3.0, None)),
+        *((k, v) for k in ("e", "md", "o", "ed") for v in ("not hex", 12, "", "a" * 65)),
+        *((k, v) for k in ("k", "nc") for v in (False, 1, "yes", None)),
+    ]
+    for key, bad in fields:
+      with self.subTest(key=key, bad=bad):
+        self.assertEqual(clean([{**entry, key: bad}]), [self._without(entry, key)])
+    self.assertEqual(state._MAX_LLM_REPORTS, llm_links.MAX_REPORTS)
+    many = [{**entry, "n": i} for i in range(llm_links.MAX_REPORTS + 2)]
+    self.assertEqual(clean(many), many[-llm_links.MAX_REPORTS:])
+
+  def test_load_keeps_the_entries_that_the_mode_allows(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      c = latency_tests._Conversation(Path(tmp) / "c")
+      c.fire("start", 0)
+      doc = c.state()
+      for reports, full, metadata_only in (
+          (["junk", self._ENTRY, {**self._ERROR, "er": 5}], [self._ENTRY], [self._without(self._ENTRY, "o")]),
+          (["junk"], None, None),
+      ):
+        with self.subTest(reports=reports):
+          c.state_path().write_text(json.dumps({**doc, "llm_reports": reports}), encoding="utf-8")
+          for privacy, want in (("full", full), ("metadata_only", metadata_only)):
+            self.assertEqual(state._read_state_file(c.state_path(), "conv", privacy_mode=privacy).get("llm_reports"), want)
+      # A state that metadata_only saved keeps no digest of a reply when full loads it.
+      c.state_path().write_text(json.dumps({**doc, "privacy_mode": "metadata_only", "llm_reports": [self._ENTRY]}), encoding="utf-8")
+      loaded = state._read_state_file(c.state_path(), "conv", privacy_mode="full")
+      self.assertEqual(loaded.get("llm_reports"), [self._without(self._ENTRY, "o")])
+
+  def test_metadata_only_drops_only_the_digests_of_replies_and_errors(self) -> None:
+    """The ids, positions and marks stay, so a step can still name a hook row by its position."""
+    want = [self._without(self._ENTRY, "o"), self._without(self._ERROR, "ed")]
+    scrubs = {
+        "full": (lambda doc: state._drop_text_for_privacy_mode(doc, "full"), [self._ENTRY, self._ERROR]),
+        "metadata_only": (lambda doc: state._drop_text_for_privacy_mode(doc, "metadata_only"), want),
+        "reply digests": (state._drop_reply_digests, want),
+    }
+    for name, (scrub, kept) in scrubs.items():
+      with self.subTest(name):
+        doc = {"llm_reports": [dict(self._ENTRY), dict(self._ERROR)]}
+        scrub(doc)
+        self.assertEqual(doc["llm_reports"], kept)
+    raw = json.dumps({"llm_reports": [self._ENTRY, self._ERROR]}).encode("utf-8")
+    rolled = state._sanitize_rollback_bytes(raw, privacy_mode="metadata_only")
+    self.assertEqual(json.loads(rolled.decode("utf-8"))["llm_reports"], want)
+
+  def test_save_forgets_where_calls_start_once_step_indexes_may_change(self) -> None:
+    for flag in (None, "turn_transcript_rotated", "_active_cursor_reset"):
+      for privacy in _MODES:
+        with self.subTest(flag=flag, privacy=privacy):
+          doc: dict[str, Any] = {"llm_reports": [dict(self._ENTRY), dict(self._ERROR)]}
+          if flag:
+            doc[flag] = True
+          with tempfile.TemporaryDirectory() as tmp:
+            written = json.loads(state.commit_locked_state(tmp, "conv", doc, privacy_mode=privacy).decode("utf-8"))
+          entry, error = dict(self._ENTRY), dict(self._ERROR)
+          if flag:
+            entry = self._without(entry, "n", "p")
+          if privacy == "metadata_only":
+            entry, error = self._without(entry, "o"), self._without(error, "ed")
+          self.assertEqual(written["llm_reports"], [entry, error])
 
 
 class TestImportedRows(unittest.TestCase):

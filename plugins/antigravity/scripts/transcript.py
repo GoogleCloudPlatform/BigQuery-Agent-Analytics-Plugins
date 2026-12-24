@@ -389,8 +389,10 @@ def steps_to_rows(
   own an `LLM_ERROR` row with that error, which keeps its event id. `{"echo":
   i}` gives an `ERROR_MESSAGE` row `attributes.error_of`, the event id of step
   `i` if this call made it an error, and `{"error_of": event_id}` gives it that
-  one. Without a plan, `llm_errors.plan_errors` plans the batch from its own
-  steps; if that fails, no step becomes an error.
+  one. `{"fallback_event_id": event_id}` gives a planner row, or an
+  `ERROR_MESSAGE` row that is not a denied tool call, the event id of the hook
+  row of the same call. Without a plan, `llm_errors.plan_errors` plans the
+  batch from its own steps; if that fails, no step becomes an error.
   """
   rows: list[dict[str, Any]] = []
   if isinstance(step_overrides, Mapping):
@@ -546,8 +548,10 @@ def steps_to_rows(
       # The event id keeps the type of the step's own error, so a step that the
       # plan makes an error keeps its id.
       id_type = event_type = "LLM_ERROR" if is_err else "LLM_RESPONSE"
-      planned = overrides.get(step_idx) if has_int_idx and not is_err else None
-      echo_err = planned.get("error") if isinstance(planned, Mapping) else None
+      planned = overrides.get(step_idx) if has_int_idx else None
+      if not isinstance(planned, Mapping):
+        planned = {}
+      echo_err = None if is_err else planned.get("error")
       if isinstance(echo_err, str) and echo_err.strip():
         event_type, err_str, is_err = "LLM_ERROR", echo_err, True
 
@@ -623,6 +627,9 @@ def steps_to_rows(
         attrs["error_code"] = step["error_code"]
       if step.get("media"):
         attrs["media"] = step["media"]
+      link = planned.get("fallback_event_id")
+      if isinstance(link, str) and link:
+        attrs["fallback_event_id"] = link
 
       row = schema_mod.make_row(
           event_type=event_type,
@@ -688,6 +695,9 @@ def steps_to_rows(
           error_of = relabeled.get(planned["echo"])
         if isinstance(error_of, str) and error_of:
           attrs["error_of"] = error_of
+        link = planned.get("fallback_event_id")
+        if isinstance(link, str) and link:
+          attrs["fallback_event_id"] = link
       if step.get("error_code"):
         attrs["error_code"] = step["error_code"]
 

@@ -36,15 +36,17 @@ agree.
 A failed call can also write a transcript step, an echo: a planner step without
 tool calls or an error of its own that says only the call's error, like "API
 Error: <error>". `plan_errors` says which steps of a batch are echoes, from the
-error of the hook's own report, of a failed `Stop`, or of the `ERROR_MESSAGE`
-step right after the echo. A step that the hook may time is never one. An
-`ERROR_MESSAGE` step of the same failure as an echo names the echo's event id in
-`attributes.error_of`, so the failure counts once.
+error of the hook's own report, of a failed `Stop`, of the `ERROR_MESSAGE` step
+right after the echo, or, under `full`, from the digest of the error of an
+earlier report whose call starts at the step. A step that the hook may time is
+never one. An `ERROR_MESSAGE` step of the same failure as an echo names the
+echo's event id in `attributes.error_of`, so the failure counts once.
 
 This module is pure and uses only the standard library. The text of an error is
 only held in memory: nothing here keeps it or logs it. `error_digest` gives the
 digest that a `full` hook may keep, and only of a text that redaction leaves
-unchanged.
+unchanged; `reply_digest` does the same for a reply, and `says_error` compares
+the text of a step with the digest of an error.
 """
 
 from __future__ import annotations
@@ -126,7 +128,11 @@ def hook_row_kwargs(er: int | None, error: str) -> dict[str, Any]:
 
 
 def report_facts(
-    payload: Mapping[str, Any], *, inv: str, cut: bool = False
+    payload: Mapping[str, Any],
+    *,
+    inv: str,
+    cut: bool = False,
+    redact: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
   """Returns what a hook needs of a PostInvocation report, for this hook only.
 
@@ -134,18 +140,29 @@ def report_facts(
     payload: The PostInvocation payload.
     inv: The hook's invocation id. Only rows of this invocation are the report's.
     cut: Whether the report's reply was cut short.
+    redact: The redaction of row text. Without it, no digest is made.
 
   Returns:
     `inv`; `err`, the error text, which is never saved; `er`, the outcome;
-    `row`, the `make_row` keywords of the report's hook row; and, when they are
-    valid, `n` (`initialNumSteps`) and `p` (`stepIdx`).
+    `row`, the `make_row` keywords of the report's hook row; when they are
+    valid, `n` (`initialNumSteps`) and `p` (`stepIdx`); and, with `redact`,
+    when there is one, `ed`, the `error_digest` of an error alone, or `o`, the
+    `reply_digest` of any other reply that was not cut short.
   """
   err = str(payload.get("error") or "")
-  er = outcome(str(payload.get("modelOutput") or ""), err, cut=cut)
+  reply = str(payload.get("modelOutput") or "")
+  er = outcome(reply, err, cut=cut)
   facts = {"inv": inv, "err": err, "er": er, "row": hook_row_kwargs(er, err)}
   for key, field in (("n", "initialNumSteps"), ("p", "stepIdx")):
     if _index(payload.get(field)) is not None:
       facts[key] = payload[field]
+  if redact is not None:
+    if er == ERROR_ALONE:
+      key, digest = "ed", error_digest(err, redact)
+    else:
+      key, digest = "o", None if cut else reply_digest(reply, redact)
+    if digest:
+      facts[key] = digest
   return facts
 
 
@@ -186,6 +203,39 @@ def _live(steps: Iterable[Any]) -> list[Mapping[str, Any]]:
   """
   quiet = ("", *QUIET_STEPS)
   return [s for s in steps if isinstance(s, Mapping) and _kind(s) not in quiet]
+
+
+def steps_by_index(steps: Iterable[Any]) -> dict[int, Mapping[str, Any]]:
+  """Returns the steps that become rows and have an index, by their index."""
+  by_index = {_index(s.get("step_index")): s for s in _live(steps)}
+  by_index.pop(None, None)
+  return by_index
+
+
+def row_kind(
+    step: Mapping[str, Any],
+    planned: Mapping[str, Any] | None,
+    denied: Callable[[Mapping[str, Any]], bool],
+) -> str | None:
+  """Returns "error" or "reply", the LLM row that a step becomes, or None.
+
+  A planner step becomes an error when it has an error of its own or its plan
+  (`planned`) gives it one. An `ERROR_MESSAGE` step that is not a denied tool
+  call is an error. Other steps become no LLM row.
+  """
+  kind = _kind(step)
+  if kind == "ERROR_MESSAGE":
+    return None if denied(step) else "error"
+  if kind != "PLANNER_RESPONSE":
+    return None
+  err = planned.get("error") if isinstance(planned, Mapping) else None
+  if (
+      str(step.get("status") or "").upper() in ("ERROR", "INVALID")
+      or str(step.get("error") or "")
+      or (isinstance(err, str) and err.strip())
+  ):
+    return "error"
+  return "reply"
 
 
 def first_at(
@@ -253,6 +303,8 @@ def plan_errors(
     starts: Collection[Any] = (),
     keep: Collection[Any] = (),
     renumbered: bool = False,
+    earlier: Mapping[Any, Any] | None = None,
+    redact: Callable[[str], str] | None = None,
 ) -> dict[int, dict[str, Any]]:
   """Returns which steps of a batch are echoes of failed calls, by step index.
 
@@ -264,6 +316,10 @@ def plan_errors(
       the transcript was replaced or renumbered (`renumbered`);
     - of a failed `Stop`: the batch's last live step that is not an
       `ERROR_MESSAGE`, when it is a planner step;
+    - of an earlier report that gives its error alone, at the step at which
+      its call starts (`earlier`), when the step's text says the error that
+      the report's digest names (`says_error`). Then the step's own text is
+      its error;
     - of the `ERROR_MESSAGE` step right after it, when it is written as an LLM
       error, their call numbers agree, and no known call starts in between.
   A step of `keep`, which the hook may time, is never one.
@@ -276,6 +332,9 @@ def plan_errors(
     starts: The step indexes at which known calls start (`initialNumSteps`).
     keep: The indexes of the steps that the hook may time.
     renumbered: Whether step indexes of earlier hooks may no longer hold.
+    earlier: The `ed` of earlier reports, by the step at which their call
+      starts.
+    redact: The redaction of row text, which `earlier` needs.
 
   Returns:
     `{i: {"error": err}}` for each echo `i`, and `{m: {"echo": i}}` for each
@@ -285,8 +344,7 @@ def plan_errors(
   starts = {j for j in starts if _index(j) is not None}
   keep = {j for j in keep if _index(j) is not None}
   live = _live(steps)
-  by_index = {_index(s.get("step_index")): s for s in live}
-  by_index.pop(None, None)
+  by_index = steps_by_index(live)
   relabels: dict[int, dict[str, Any]] = {}
   pairs: dict[int, dict[str, Any]] = {}
 
@@ -310,6 +368,14 @@ def plan_errors(
       if p is None and n is not None:
         p = first_at(n, steps, emitted, starts - {n})
       relabel(p, err)
+  if redact is not None and not renumbered:
+    for key, ed in (earlier or {}).items():
+      i = _index(key)
+      if i is None or i in emitted or i in keep or i in relabels:
+        continue
+      text = _echo_text(by_index[i]) if i in by_index else ""
+      if text and says_error(text, ed, redact):
+        relabels[i] = {"error": text.strip()}
   for a, b in zip(live, live[1:]):
     i, m = _index(a.get("step_index")), _index(b.get("step_index"))
     msg = _message_text(b, denied)
@@ -328,6 +394,10 @@ def plan_errors(
   return {**relabels, **pairs}
 
 
+def _digest(text: str) -> str:
+  return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
 def error_digest(text: str, redact: Callable[[str], str]) -> str | None:
   """Returns a digest of an error that a `full` hook may keep, or None.
 
@@ -338,7 +408,40 @@ def error_digest(text: str, redact: Callable[[str], str]) -> str | None:
   if not text.strip() or redact(text) != text:
     return None
   norm = _norm(text)
-  return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16] if norm else None
+  return _digest(norm) if norm else None
+
+
+def reply_digest(text: str, redact: Callable[[str], str]) -> str | None:
+  """Returns a digest of a reply that a `full` hook may keep, or None.
+
+  It is None when the reply is blank, was cut short, or has a secret. Only the
+  space around the reply is ignored.
+  """
+  text = text.strip()
+  if not text or text.endswith("[TRUNCATED]") or redact(text) != text:
+    return None
+  return _digest(text)
+
+
+def says_error(text: str, ed: Any, redact: Callable[[str], str]) -> bool:
+  """Returns whether `text` says nothing but the error whose digest is `ed`.
+
+  As `gives_error_alone`, with an `error_digest` for the error: the text is the
+  error, or the error after an error lead or after a one-line label that ends
+  in ":". A blank text, or one with a secret, says none.
+  """
+  if not isinstance(ed, str) or not ed or not text.strip():
+    return False
+  if redact(text) != text:
+    return False
+  norm = _norm(text)
+  first = re.split(r"[\r\n]", norm, maxsplit=1)[0]
+  rests = {norm, _after_lead(norm)}
+  # The rest after each ":" of the first line, after a one-line label.
+  rests.update(
+      norm[i + 1 :].strip(_WRAP) for i, c in enumerate(first) if c == ":"
+  )
+  return any(rest and _digest(rest) == ed for rest in rests)
 
 
 def plan_error_of(
@@ -363,7 +466,7 @@ def plan_error_of(
   """
   emitted = {j for j in emitted if _index(j) is not None}
   starts = {j for j in starts if _index(j) is not None}
-  by_index = {_index(s.get("step_index")): s for s in _live(steps)}
+  by_index = steps_by_index(steps)
   out: dict[int, dict[str, Any]] = {}
   for entry in echoes:
     pi = _index(entry.get("pi")) if isinstance(entry, Mapping) else None

@@ -173,14 +173,16 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   time in `timed_requests`. A reply that is cut short (`[TRUNCATED]` or
   `truncated_fields`) has no time, and long replies are cut short more often,
   so the percentiles can lean toward shorter replies. Sample Queries 3, 5 and 7
-  leave out a hook row without a time when exactly one transcript row of its
-  turn can replace it and it can replace no other: the two share a valid
-  `step_index`, or the hook row has none and they share a confirmed
-  `call_index`. `v_antigravity_events_dedup` collapses these pairs too, and
-  more. The queries leave out nothing in a session where copies of a row
-  disagree, and they read only rows between `@start` and `@end`, so for a
-  session that crosses either bound, the hook rows they leave out can differ
-  from the view's.
+  leave out a hook row without a time that exactly one transcript row of its
+  session names in `attributes.fallback_event_id` (see below), unless the two
+  name different models. Of the other rows, they leave out a hook row without
+  a time when exactly one transcript row of its turn can replace it and it can
+  replace no other: the two share a valid `step_index`, or the hook row has
+  none and they share a confirmed `call_index`. `v_antigravity_events_dedup`
+  collapses these pairs too, and more. The queries leave out nothing in a
+  session where copies of a row disagree, and they read only rows between
+  `@start` and `@end`, so for a session that crosses either bound, the hook
+  rows they leave out can differ from the view's.
 - **Failed model calls**: when a call's `PostInvocation` report has an error
   and its text is only that error, maybe after a one-line label such as
   `API Error:`, or it has no text but a thinking, its hook row is an
@@ -196,7 +198,10 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   when the hook that writes it sees the failure: the call's own report gives
   that error alone and names the step by `stepIdx` or `initialNumSteps`, a
   `Stop` with that error reads the step as the turn's last reply, or the
-  `ERROR_MESSAGE` step right after it, of the same call, has that error. The
+  `ERROR_MESSAGE` step right after it, of the same call, has that error.
+  Under `full`, a later hook also makes the step at which the call of such a
+  report starts an echo when the step says that error, by a digest of the
+  error that the state keeps (see below); its own text is then its error. The
   echo keeps its `event_id`, usage and model, and that `ERROR_MESSAGE` row
   names it in `attributes.error_of`, so `v_antigravity_events_dedup` and Sample
   Queries 5 and 7 count the failure once. Under `full`, a message that a later
@@ -204,6 +209,33 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   and a digest of its error, never of a text that redaction changes. Under
   `metadata_only` nothing of an error is kept, so such a failure counts twice.
   A step that the hook times is never an echo.
+- **Steps name the hook rows of their calls**: for each `PostInvocation`
+  report, the state keeps the `event_id` of the hook row that it wrote, a
+  digest of that row's model, and where its call starts in the transcript:
+  its `stepIdx`, or else the first step at its `initialNumSteps`. The hook
+  that later writes the row of that step, in any turn, gives it
+  `attributes.fallback_event_id`, the hook row's `event_id`, so
+  `v_antigravity_events_dedup` and Sample Queries 3, 5 and 7 leave the hook
+  row out and the call counts once. Under `full`, a report with neither is
+  named by the one step of its own turn that has its reply or says its error
+  alone, by digests that are never of a text that redaction changes, until
+  another call of the turn starts: a step of that call can have the same
+  text. A step names a hook row only when its row is of the report's kind (an
+  `LLM_ERROR` for an error alone, else an `LLM_RESPONSE`), the two name no
+  different models, and no other report, the hook's own included, can claim
+  the step; each report is named once at most. The view leaves the hook row
+  out only when no other transcript row of the session names it and their
+  models do not differ, and the step then takes the hook row's model.
+  Limits: a report without `stepIdx` and `initialNumSteps` is never named
+  under `metadata_only`, nor by a step of a later turn or one written after
+  the next call starts under `full`, so its call can count twice; after a
+  replaced or renumbered transcript, the state forgets where calls start; a
+  step that says the error without a lead that the report's error has
+  (`boom` for `API Error: boom`) does not say it; and a report whose call
+  wrote no step can be named by a step of another call of its turn that has
+  the same text: one of an earlier call written after the report, or one of
+  a later call whose `PreInvocation` hook came after the report or never
+  came.
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication

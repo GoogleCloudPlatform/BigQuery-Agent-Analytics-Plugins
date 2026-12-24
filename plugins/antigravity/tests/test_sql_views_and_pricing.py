@@ -10637,5 +10637,150 @@ class TestSampleQueryLlmRows(unittest.TestCase):
         self.assertEqual(self._turn(rows), turn)
 
 
+class TestRowsThatNameTheirHookRow(unittest.TestCase):
+  """A transcript row that names a hook row in `attributes.fallback_event_id` replaces it.
+
+  The hook row and the row that names it can be of different turns.
+  """
+
+  _HOOK = _q_hook_row("h1", "2026-12-03T10:00:05Z")
+
+  @staticmethod
+  def _named(
+      event_id: str = "t1", ts: str = "2026-12-03T10:00:06Z", hook: str | None = "h1", **kwargs: object
+  ) -> dict[str, object]:
+    """A reply step of turn 2 that names hook row `hook`."""
+    row = _q_step_row(event_id, ts, 1, invocation="s-q:inv-2", **kwargs)
+    return row if hook is None else _with_attrs(row, fallback_event_id=hook)
+
+  @staticmethod
+  def _view(rows: list[dict[str, object]]) -> list[tuple[object, object]]:
+    """(event id, model) of the view's LLM rows; evaluating it runs the subset check."""
+    dedup = _eval_views_in_sqlite(rows)["dedup"]
+    return sorted(
+        (r["event_id"], r["model"])
+        for r in dedup
+        if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR")
+    )
+
+  @staticmethod
+  def _counts(rows: list[dict[str, object]]) -> tuple[int, int, int]:
+    """The rows of Query 3, the calls of all turns of Query 5, and Query 7's rows."""
+    turns = _eval_sample_query_rows(5, rows)
+    (day,) = _eval_sample_query_rows(7, rows)
+    calls = sum(int(t["llm_calls"] or 0) + int(t["error_rows"] or 0) for t in turns)
+    return len(_eval_sample_query3_rows(rows)), calls, int(day["rows_written"])
+
+  def test_row_that_names_a_hook_row_of_another_turn_replaces_it(self) -> None:
+    for name, ts in (("named after", "2026-12-03T10:00:06Z"), ("named before", "2026-12-03T10:00:04Z")):
+      with self.subTest(name):
+        rows = [self._HOOK, self._named(ts=ts)]
+        self.assertEqual(self._view(rows), [("t1", _MODEL)])
+        self.assertEqual(self._counts(rows), (1, 1, 1))
+    unnamed = [self._HOOK, self._named(hook=None)]
+    self.assertEqual(self._view(unnamed), [("h1", _MODEL), ("t1", _MODEL)])
+    self.assertEqual(self._counts(unnamed), (2, 2, 2))
+
+  def test_failed_call_counts_once_as_its_error(self) -> None:
+    hook = _q_hook_row("h1", "2026-12-03T10:00:05Z", event_type="LLM_ERROR")
+    message = _with_attrs(_message_row("m1", "2026-12-03T10:00:06Z", 1, None), fallback_event_id="h1")
+    rows = [hook, {**message, "invocation_id": "s-q:inv-2"}]
+    self.assertEqual(self._view(rows), [("m1", _MODEL)])
+    self.assertEqual(self._counts(rows), (0, 1, 1))
+    (day,) = _eval_sample_query_rows(7, rows)
+    self.assertEqual(day["error_rows"], 1)
+
+  def test_row_that_names_a_hook_row_takes_its_model(self) -> None:
+    """When the row names none, and only from a hook row of its own session."""
+    for hook, session, model in (("h1", "s-q", _MODEL), (None, "s-q", None), ("h1", "s-other", None)):
+      with self.subTest(hook=hook, session=session):
+        step = self._named(hook=hook)
+        attrs = json.loads(str(step["attributes"]))
+        del attrs["model"]
+        rows = [self._HOOK, {**step, "attributes": json.dumps(attrs), "session_id": session}]
+        self.assertIn(("t1", model), self._view(rows))
+
+  def test_no_row_alone_names_a_hook_row(self) -> None:
+    """Two rows that name it, a row of another model, and rows that are no transcript rows of its session.
+
+    Nor does a row drop another row that is no hook row by naming it.
+    """
+    cases = {
+        "two rows name it": [self._named(), self._named("t2", "2026-12-03T10:00:07Z")],
+        "the models differ": [_with_attrs(self._named(), model="gemini-2.5-flash")],
+        "a row of another session": [{**self._named(), "session_id": "s-other"}],
+        "a hook row": [
+            _with_attrs(_q_hook_row("t1", "2026-12-03T10:00:06Z", invocation="s-q:inv-2"), fallback_event_id="h1")
+        ],
+        "a row that names a step's row": [
+            _q_step_row("t0", "2026-12-03T10:00:04Z", 0, invocation="s-q:inv-3"),
+            self._named(hook="t0"),
+        ],
+    }
+    for name, named in cases.items():
+      with self.subTest(name):
+        rows = [self._HOOK, *named]
+        self.assertIn(("h1", _MODEL), self._view(rows))
+        self.assertEqual([event_id for event_id, _ in self._view(rows)], sorted(str(r["event_id"]) for r in rows))
+        self.assertEqual(self._counts(rows)[0], len(rows))
+
+  def test_every_copy_of_a_row_is_read_for_the_hook_row_that_it_names(self) -> None:
+    """A copy that names none, as an import's, leaves the others' name; copies that disagree name none."""
+    hooks = [self._HOOK, _q_hook_row("h2", "2026-12-03T10:00:05Z", invocation="s-q:inv-3")]
+    named = self._named()
+    # The import's copy is older, so it is the one that is kept.
+    imported = self._named(ts="2026-12-03T10:00:03Z", hook=None, writer_mode="import")
+    cases = {
+        "a copy names none": ([imported, named], ["h2", "t1"]),
+        "copies disagree": ([named, self._named(hook="h2")], ["h1", "h2", "t1"]),
+    }
+    for name, (copies, kept) in cases.items():
+      for first in (0, 1):
+        with self.subTest(name, first=first):
+          rows = [*hooks, copies[first], copies[1 - first]]
+          self.assertEqual([event_id for event_id, _ in self._view(rows)], kept)
+          self.assertEqual(self._counts(rows)[0], len(kept))
+
+  def test_named_hook_row_and_its_row_pair_with_no_other_row(self) -> None:
+    """The row is that hook row's call, so a hook row of its step stays, and the hook row is no other's."""
+    named = _with_attrs(_q_step_row("t1", "2026-12-03T10:00:06Z", 1), fallback_event_id="h1")
+    cases = {
+        # Without the name, the step and the hook row of its index pair.
+        "another hook row of its step": ([self._HOOK, named, _q_hook_row("h2", "2026-12-03T10:00:07Z", step=1)], ["h2", "t1"]),
+        # Without the name, the step of its index has two hook rows and pairs with neither.
+        "a step of the hook row's index": (
+            [
+                _q_hook_row("h1", "2026-12-03T10:00:05Z", step=2),
+                _with_attrs(_q_step_row("t1", "2026-12-03T10:00:08Z", 5, invocation="s-q:inv-2"), fallback_event_id="h1"),
+                _q_hook_row("h3", "2026-12-03T10:00:06Z", step=2),
+                _q_step_row("t2", "2026-12-03T10:00:04Z", 2),
+            ],
+            ["t1", "t2"],
+        ),
+    }
+    for name, (rows, kept) in cases.items():
+      with self.subTest(name):
+        self.assertEqual([event_id for event_id, _ in self._view(rows)], kept)
+
+  def test_queries_leave_out_a_named_hook_row_only_without_a_time(self) -> None:
+    """As for a hook row that a row replaces by its step; the view leaves it out either way."""
+    rows = [_q_hook_row("h1", "2026-12-03T10:00:05Z", timed_ms=10), self._named()]
+    self.assertEqual(self._view(rows), [("t1", _MODEL)])
+    self.assertEqual(_eval_sample_query3_rows(rows), [(_MODEL, None), (_MODEL, 10)])
+    self.assertEqual(_sample_query_drops(3, [self._HOOK, self._named()])["hook"], ["h1"])
+    self.assertEqual(_sample_query_drops(3, rows)["hook"], [])
+
+  def test_queries_leave_out_no_named_hook_row_of_a_session_whose_copies_disagree(self) -> None:
+    rows = [
+        self._HOOK,
+        self._named(),
+        _q_hook_row("h2", "2026-12-03T10:00:07Z", step=4),
+        _q_hook_row("h2", "2026-12-03T10:00:08Z", step=4, invocation="s-q:inv-3"),
+    ]
+    self.assertEqual([event_id for event_id, _ in self._view(rows)], ["h2", "t1"])
+    for number in (3, 5, 7):
+      self.assertEqual(_sample_query_drops(number, rows)["hook"], [])
+
+
 if __name__ == "__main__":
   unittest.main()
