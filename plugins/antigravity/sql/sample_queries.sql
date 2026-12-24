@@ -88,11 +88,14 @@ ORDER BY sum_total_tokens DESC;
 -- 3. Model response latency percentiles (p50 / p95) by Antigravity project and model.
 -- `latency_ms.total_ms` is the time from a call's `PreInvocation` hook to its
 -- `PostInvocation` hook. Only the row of a reply's transcript step has it, so the
--- percentiles, which skip rows without a time, weigh each timed call once.
+-- percentiles, which skip rows without a time, weigh each timed call once. A row
+-- from `import` has only the time that its step gives, and loses it when a copy of
+-- the row was not written by `import`, even a copy without a time.
 -- `requests` counts `LLM_RESPONSE` rows and `timed_requests` the ones with a time.
--- Only replies that ask for no tools, typically a turn's last, can have a time, and
--- a reply that was cut short (`[TRUNCATED]` or `truncated_fields`) has none. Long
--- replies are cut short more often, so the percentiles can lean toward shorter ones.
+-- Only replies that ask for no tools, typically a turn's last, can have a time from
+-- the hooks, and a reply that was cut short (`[TRUNCATED]` or `truncated_fields`)
+-- has none. Long replies are cut short more often, so the percentiles can lean
+-- toward shorter ones.
 -- Copies of a row are deduplicated across `LLM_RESPONSE` and `LLM_ERROR` first, and
 -- an error wins a same-timestamp tie. A hook row without a time is then left out
 -- when exactly one transcript row of its session names it in
@@ -105,10 +108,33 @@ ORDER BY sum_total_tokens DESC;
 -- session where copies of a row disagree. Only rows between @start and @end are
 -- read, so for a session that crosses either bound, the hook rows left out here can
 -- differ from the view's. A time is left out when copies of its row name different
--- models, or the timed one names none while another does. A row without a model
--- takes one only from a copy with its `event_id`, while `v_antigravity_events_dedup`
--- also gives a step the model of its hook row.
-WITH latency_llm_copies_cte AS (
+-- models, or the timed one names none while another does, and so is the time to
+-- its first token. A row without a model takes one only from a copy with its
+-- `event_id`, while `v_antigravity_events_dedup` also gives a step the model of its
+-- hook row.
+WITH latency_llm_rows_cte AS (
+  SELECT
+    agent,
+    event_id,
+    event_type,
+    session_id,
+    invocation_id,
+    timestamp,
+    attributes,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL
+      AND COALESCE(JSON_VALUE(attributes, '$.writer.mode'), '') = 'import'
+      AND COUNTIF(COALESCE(JSON_VALUE(attributes, '$.writer.mode'), '') != 'import')
+        OVER (PARTITION BY event_id) > 0,
+      NULL,
+      latency_ms
+    ) AS latency_ms
+  FROM `{PROJECT}.{DATASET}.{TABLE}`
+  WHERE event_type IN ('LLM_RESPONSE', 'LLM_ERROR')
+    AND timestamp BETWEEN @start AND @end
+    AND JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
+),
+latency_llm_copies_cte AS (
   SELECT
     agent AS project_name,
     event_id,
@@ -160,10 +186,7 @@ WITH latency_llm_copies_cte AS (
     ) AS is_step_row,
     IF(JSON_VALUE(attributes, '$.transcript_pending') = 'true', 1, 0) AS is_pending,
     IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 1, 0) AS is_timed
-  FROM `{PROJECT}.{DATASET}.{TABLE}`
-  WHERE event_type IN ('LLM_RESPONSE', 'LLM_ERROR')
-    AND timestamp BETWEEN @start AND @end
-    AND JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
+  FROM latency_llm_rows_cte
 ),
 latency_llm_windows_cte AS (
   SELECT
@@ -239,9 +262,8 @@ latency_llm_windows_cte AS (
       AND MIN(COALESCE(model_ref, IF(is_timed = 1, '', NULL))) OVER (PARTITION BY event_id)
         != MAX(COALESCE(model_ref, IF(is_timed = 1, '', NULL))) OVER (PARTITION BY event_id),
       NULL,
-      SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64)
-    ) AS elapsed_ms,
-    SAFE_CAST(JSON_VALUE(latency_ms, '$.time_to_first_token_ms') AS INT64) AS ttft_ms
+      latency_ms
+    ) AS call_latency
   FROM latency_llm_copies_cte
 ),
 latency_llm_deduped_cte AS (
@@ -263,8 +285,8 @@ latency_llm_deduped_cte AS (
     event_timed,
     event_link,
     model_name,
-    elapsed_ms,
-    ttft_ms,
+    SAFE_CAST(JSON_VALUE(call_latency, '$.total_ms') AS INT64) AS elapsed_ms,
+    SAFE_CAST(JSON_VALUE(call_latency, '$.time_to_first_token_ms') AS INT64) AS ttft_ms,
     MIN(copies_agree) OVER (PARTITION BY session_id) AS session_copies_agree
   FROM latency_llm_windows_cte
   QUALIFY NULLIF(event_id, '') IS NULL

@@ -29,12 +29,17 @@
 --      and prompt tokens, then explicit uncached field presence, populated
 --      model, latency, non-empty attributed user_id, attributes length,
 --      content, deterministic non-null/ascending `user_id`, and `total_ms` /
---      serialized `latency_ms`). A kept `LLM_RESPONSE` row without a
---      `latency_ms.total_ms` takes the `latency_ms` of a copy with the same
---      `event_id` and `timestamp` that has one: a re-import of a transcript has
---      no times of model calls. If the copies name different models, or a
---      timed copy names none while another names one, the row has no
---      `latency_ms`: the time can be of another model than the one shown.
+--      serialized `latency_ms`). Before a copy is picked, an `import` copy
+--      (`attributes.writer.mode = 'import'`) has no `latency_ms` when another
+--      copy of its `event_id` was not written by `import`, whatever their
+--      timestamps: the time that the hooks measured, or their choice to give
+--      none, wins over a time that a transcript gives. A kept `LLM_RESPONSE`
+--      row without a `latency_ms.total_ms` takes the `latency_ms` of a copy
+--      with the same `event_id` and `timestamp` that has one: a re-import of a
+--      transcript times a model call only when its step gives a time. If the
+--      copies name different models, or a timed copy names none while another
+--      names one, the row has no `latency_ms`: the time can be of another
+--      model than the one shown.
 --   2. For `TOOL_COMPLETED` rows with a non-null `attributes.step_index`,
 --      collapse provisional `transcript_pending = true` rows against the
 --      authoritative transcript row per `(session_id, event_type, step_index)`
@@ -125,7 +130,14 @@ WITH raw_usage_cte AS (
     content,
     content_parts,
     attributes,
-    latency_ms,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL
+      AND COALESCE(JSON_VALUE(attributes, '$.writer.mode'), '') = 'import'
+      AND COUNTIF(COALESCE(JSON_VALUE(attributes, '$.writer.mode'), '') != 'import')
+        OVER (PARTITION BY event_id) > 0,
+      NULL,
+      latency_ms
+    ) AS latency_ms,
     status,
     error_message,
     is_truncated,

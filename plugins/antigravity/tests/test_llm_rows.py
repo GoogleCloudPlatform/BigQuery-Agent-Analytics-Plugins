@@ -19,6 +19,9 @@ a planner step that only says the error of its failed call, an echo. A failed
 attempt and its retry never share a row. Once the privacy mode is metadata_only,
 no digest of a reply's text or of an error is kept. A step of a reported call
 that a later batch reads names the call's hook row, so that the call counts once.
+
+An import has no hooks, so a reply's row there takes only the time that its
+step gives.
 """
 
 from __future__ import annotations
@@ -1316,6 +1319,192 @@ class TestImportedRows(unittest.TestCase):
         },
     )
     self.assertIsNone(got[4][2])
+
+
+# When the call of a step started, and 310 ms later, when it ended.
+_START = "2026-12-02T10:00:00.500Z"
+_TIMES = {"started_at": _START, "completed_at": "2026-12-02T10:00:00.810Z"}
+
+
+def _apart(end: str, start: str = "2026-12-02T10:00:00.500000Z") -> dict[str, str]:
+  """The fields of a step whose call started at `start` and ended at `end`."""
+  return {"started_at": start, "completed_at": end}
+
+
+def _times(rows: list[dict[str, Any]]) -> list[tuple[str, Any]]:
+  """(type, total) of each LLM row of the dedup view of `rows`."""
+  dedup = latency_tests.sql_tests._eval_views_in_sqlite(rows)["dedup"]
+  return [(r["event_type"], r["total_latency_ms"]) for r in dedup if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR")]
+
+
+class TestImportedLatency(latency_tests._LatencyTestCase):
+  """An import has no hooks, so a reply's row there takes only the time that its step gives."""
+
+  # A reply, an error of its own, an echo, a tool, an error message, and a reply cut short.
+  _STEPS = (
+      {"step_index": 0, "type": "USER_INPUT", "content": "Q1"},
+      {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Hi", "duration_ms": 880},
+      {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "Own.", "status": "ERROR", "error": "own", "duration_ms": 700},
+      {"step_index": 3, "type": "PLANNER_RESPONSE", "content": TEXT, "duration_ms": 600},
+      {"step_index": 4, "type": "RUN_COMMAND", "content": "ok", "duration_ms": 500},
+      {"step_index": 5, "type": "ERROR_MESSAGE", "error": ERR, "duration_ms": 400},
+      {"step_index": 6, "type": "PLANNER_RESPONSE", "content": "Long", "truncated_fields": ["content"], "duration_ms": 300},
+  )
+
+  def _rows(self, privacy: str, mode: str = "import") -> list[dict[str, Any]]:
+    steps = [{**s, "created_at": f"2026-12-02T10:00:0{s['step_index']}.000000Z"} for s in self._STEPS]
+    return transcript.steps_to_rows(steps, _cfg(privacy), "conv", writer_mode=mode, step_overrides={3: {"error": ERR}})
+
+  def _check(self, cases: list[tuple[str, dict[str, Any], Any]]) -> None:
+    """Checks the time of each step, and of the row that an import writes of it."""
+    for name, fields, want in cases:
+      with self.subTest(name, fields=fields):
+        self.assertEqual(transcript._import_latency_ms(fields), want)
+        steps = [
+            {"step_index": 0, "type": "USER_INPUT", "content": "Q1"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Hi", **fields},
+        ]
+        rows = transcript.steps_to_rows(steps, _cfg("full"), "conv", writer_mode="import")
+        (row,) = [r for r in rows if r["event_type"] == "LLM_RESPONSE"]
+        self.assertEqual(json.loads(str(row["latency_ms"])) if row["latency_ms"] else None, want)
+
+  def test_total_comes_from_the_first_field_that_the_step_gives(self) -> None:
+    """`latency_ms.total_ms` (or a number as `latency_ms`), `duration_ms`, then `completed_at` minus `started_at`."""
+    self._check([
+        ("a total in latency_ms", {"latency_ms": {"total_ms": 880}}, {"total_ms": 880}),
+        ("a number as latency_ms", {"latency_ms": 880}, {"total_ms": 880}),
+        ("duration_ms", {"duration_ms": 880}, {"total_ms": 880}),
+        ("completed_at minus started_at", _TIMES, {"total_ms": 310}),
+        ("latency_ms first", {"latency_ms": {"total_ms": 880}, "duration_ms": 999, **_TIMES}, {"total_ms": 880}),
+        ("duration_ms before the times", {"duration_ms": 999, **_TIMES}, {"total_ms": 999}),
+        ("a null is no field", {"latency_ms": None, "duration_ms": None, **_TIMES}, {"total_ms": 310}),
+        ("a null total is no field", {"latency_ms": {"total_ms": None}, "duration_ms": 880}, {"total_ms": 880}),
+        ("an empty latency_ms has no total", {"latency_ms": {}, "duration_ms": 880}, {"total_ms": 880}),
+        ("a fraction rounds", {"duration_ms": 880.6}, {"total_ms": 881}),
+        ("times in other zones", _apart("2026-12-02T10:00:00.810Z", "2026-12-02T11:00:00.500+01:00"), {"total_ms": 310}),
+        ("a time of 0", {"duration_ms": 0}, {"total_ms": 0}),
+        ("a total of 0", {"latency_ms": {"total_ms": 0}}, {"total_ms": 0}),
+        ("an hour", {"duration_ms": 3_600_000}, {"total_ms": 3_600_000}),
+        ("an hour once rounded", {"duration_ms": 3_600_000.4}, {"total_ms": 3_600_000}),
+        ("an hour apart", _apart("2026-12-02T11:00:00.500Z"), {"total_ms": 3_600_000}),
+        ("0.6 ms apart", _apart("2026-12-02T10:00:00.500600Z"), {"total_ms": 1}),
+    ])
+
+  def test_step_without_a_good_first_field_gives_no_time(self) -> None:
+    """A field after a bad one is not read, and `created_at`, when the step was written, never counts."""
+    self._check([
+        ("no field", {}, None),
+        ("created_at is no start", {"created_at": _START, "completed_at": "2026-12-02T10:00:00.810Z"}, None),
+        ("only started_at", {"started_at": _START}, None),
+        ("only completed_at", {"completed_at": _START}, None),
+        ("equal times", _apart(_START), None),
+        ("0.4 ms apart", _apart("2026-12-02T10:00:00.500400Z"), None),
+        ("times backward", _apart("2026-12-02T10:00:00.190Z"), None),
+        ("over an hour apart", _apart("2026-12-02T11:00:00.501Z"), None),
+        ("a time that is none", _apart("2026-12-02T10:00:00.810Z", "soon"), None),
+        ("a blank time", _apart("2026-12-02T10:00:00.810Z", " "), None),
+        ("times that are no text", {"started_at": 1, "completed_at": 2}, None),
+        ("below 0", {"duration_ms": -1}, None),
+        ("below 0 before it rounds", {"duration_ms": -0.4}, None),
+        ("over an hour", {"duration_ms": 3_600_001}, None),
+        ("over an hour once rounded", {"duration_ms": 3_600_000.6}, None),
+        ("a huge number", {"duration_ms": 10**30}, None),
+        ("a huge fraction", {"latency_ms": 1e30}, None),
+        ("infinity", {"duration_ms": float("inf")}, None),
+        ("minus infinity", {"duration_ms": float("-inf")}, None),
+        ("not a number", {"latency_ms": {"total_ms": float("nan")}}, None),
+        ("a bool", {"duration_ms": True}, None),
+        ("a bool as latency_ms", {"latency_ms": False}, None),
+        ("text", {"duration_ms": "880"}, None),
+        ("a list", {"latency_ms": [880]}, None),
+        ("a bad total hides duration_ms", {"latency_ms": {"total_ms": -1}, "duration_ms": 880}, None),
+        ("a bad latency_ms hides duration_ms", {"latency_ms": "880", "duration_ms": 880}, None),
+        ("a bad duration_ms hides the times", {"duration_ms": "880", **_TIMES}, None),
+    ])
+
+  def test_time_to_the_first_token_comes_only_from_latency_ms_and_within_the_total(self) -> None:
+    """By the first of its names that `latency_ms` gives; if that is no good, the step gives no time."""
+    both = {"total_ms": 500, "time_to_first_token_ms": 120}
+    self._check([
+        ("its own name", {"latency_ms": {"total_ms": 500, "time_to_first_token_ms": 120}}, both),
+        ("ttft_ms", {"latency_ms": {"total_ms": 500, "ttft_ms": 120}}, both),
+        ("first_token_ms", {"latency_ms": {"total_ms": 500, "first_token_ms": 120}}, both),
+        (
+            "its own name first",
+            {"latency_ms": {"total_ms": 500, "first_token_ms": 300, "ttft_ms": 200, "time_to_first_token_ms": 120}},
+            both,
+        ),
+        ("ttft_ms before first_token_ms", {"latency_ms": {"total_ms": 500, "first_token_ms": 300, "ttft_ms": 120}}, both),
+        ("a null is no name", {"latency_ms": {"total_ms": 500, "time_to_first_token_ms": None, "ttft_ms": 120}}, both),
+        ("a fraction rounds", {"latency_ms": {"total_ms": 500, "ttft_ms": 119.6}}, both),
+        ("as long as the total", {"latency_ms": {"total_ms": 500, "ttft_ms": 500}}, {"total_ms": 500, "time_to_first_token_ms": 500}),
+        ("as long once rounded", {"latency_ms": {"total_ms": 500, "ttft_ms": 500.4}}, {"total_ms": 500, "time_to_first_token_ms": 500}),
+        ("0", {"latency_ms": {"total_ms": 500, "ttft_ms": 0}}, {"total_ms": 500, "time_to_first_token_ms": 0}),
+        ("with the total of duration_ms", {"latency_ms": {"ttft_ms": 40}, "duration_ms": 250}, {"total_ms": 250, "time_to_first_token_ms": 40}),
+        ("with the total of the times", {"latency_ms": {"ttft_ms": 40}, **_TIMES}, {"total_ms": 310, "time_to_first_token_ms": 40}),
+        ("names outside latency_ms", {"duration_ms": 250, "ttft_ms": 40, "time_to_first_token_ms": 40}, {"total_ms": 250}),
+        ("other fields of latency_ms", {"latency_ms": {"total_ms": 500, "queue_ms": 7}}, {"total_ms": 500}),
+        ("over the total", {"latency_ms": {"total_ms": 500, "ttft_ms": 501}}, None),
+        ("over the total once rounded", {"latency_ms": {"total_ms": 500, "ttft_ms": 500.6}}, None),
+        ("below 0", {"latency_ms": {"total_ms": 500, "ttft_ms": -1}}, None),
+        ("text", {"latency_ms": {"total_ms": 500, "ttft_ms": "40"}}, None),
+        ("a bool", {"latency_ms": {"total_ms": 500, "ttft_ms": True}}, None),
+        ("not a number", {"latency_ms": {"total_ms": 500, "ttft_ms": float("nan")}}, None),
+        ("a bad first name hides the next", {"latency_ms": {"total_ms": 500, "time_to_first_token_ms": "x", "ttft_ms": 40}}, None),
+        ("no total", {"latency_ms": {"ttft_ms": 40}}, None),
+    ])
+
+  def test_only_the_reply_rows_of_an_import_take_a_time(self) -> None:
+    """Not error, echo, or tool rows, nor rows that the hooks write; a reply cut short keeps its step's time."""
+    kinds = {
+        0: "USER_MESSAGE_RECEIVED",
+        1: "LLM_RESPONSE",
+        2: "LLM_ERROR",
+        3: "LLM_ERROR",
+        4: "TOOL_COMPLETED",
+        5: "LLM_ERROR",
+        6: "LLM_RESPONSE",
+    }
+    for privacy in _MODES:
+      for mode, want in (("import", {1: 880, 6: 300}), ("hook+transcript", {}), ("init-smoke", {})):
+        with self.subTest(privacy=privacy, mode=mode):
+          rows = self._rows(privacy, mode)
+          self.assertEqual({_attrs(r)["step_index"]: r["event_type"] for r in rows}, kinds)
+          self.assertEqual(
+              {_attrs(r)["step_index"]: json.loads(str(r["latency_ms"]))["total_ms"] for r in rows if r["latency_ms"]},
+              want,
+          )
+          self.assertEqual([_attrs(r)["step_index"] for r in rows if r["is_truncated"]], [6])
+
+  def test_failing_time_costs_only_the_time(self) -> None:
+    for privacy in _MODES:
+      with self.subTest(privacy=privacy):
+        want = self._rows(privacy)
+        self.assertEqual(sum(1 for r in want if r["latency_ms"]), 2)
+        with mock.patch.object(transcript, "_import_latency_ms", side_effect=RuntimeError("boom")):
+          got = self._rows(privacy)
+        self.assertEqual(got, [{**r, "latency_ms": None} for r in want])
+
+  def test_bound_is_that_of_the_hooks(self) -> None:
+    self.assertEqual(transcript._MAX_CALL_MS, llm_timing._MAX_CALL_MS)
+
+  def test_dedup_keeps_the_time_that_the_hooks_give_or_leave_out(self) -> None:
+    """An import of a live transcript writes its rows again; the time of an import copy counts only alone."""
+    for n, live in ((1, 4_500), (None, None)):
+      for privacy in _MODES:
+        with self.subTest(n=n, privacy=privacy):
+          c = self.conv(privacy)
+          c.user(0, "Q1", at=0)
+          c.pre(1_000, 0, n=n)
+          c.reply(1, "Hi", at=1_200, model=PRO, duration_ms=9_999)
+          c.post(5_500, 0, "Hi", n=n)
+          c.stop(6_000)
+          imported = _imported(c)
+          self.assertEqual(_times(imported), [("LLM_RESPONSE", 9_999)])
+          self.assertEqual(latency_tests.sql_tests._eval_sample_query3(imported), [9_999])
+          self.assertEqual(_times(c.rows), [("LLM_RESPONSE", live)])
+          self.assertEqual(_times(c.rows + imported), [("LLM_RESPONSE", live)])
+          self.assertEqual(latency_tests.sql_tests._eval_sample_query3(imported + c.rows), [live])
 
 
 class TestRowPlanFaults(latency_tests._LatencyTestCase):

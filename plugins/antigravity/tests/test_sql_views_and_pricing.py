@@ -10782,5 +10782,118 @@ class TestRowsThatNameTheirHookRow(unittest.TestCase):
       self.assertEqual(_sample_query_drops(number, rows)["hook"], [])
 
 
+class TestImportCopyTimes(unittest.TestCase):
+  """The time of a copy that `import` wrote counts only when no other writer wrote one.
+
+  The time that the hooks measured, or their choice to give none, wins.
+  """
+
+  _TS = "2026-12-03T10:00:06Z"
+
+  @staticmethod
+  def _copy(mode: str, latency: dict[str, int] | None, ts: str = _TS) -> dict[str, object]:
+    """A reply step's row as `mode` wrote it, with `latency` as its `latency_ms`."""
+    row = _q_step_row("t1", ts, 1, call=1, writer_mode=mode)
+    return {**row, "latency_ms": None if latency is None else json.dumps(latency)}
+
+  @staticmethod
+  def _view(rows: list[dict[str, object]]) -> list[tuple[object, object]]:
+    """(total, latency_ms) of the view's replies; evaluating it runs the subset check."""
+    dedup = _eval_views_in_sqlite(rows)["dedup"]
+    out = [
+        (r["total_latency_ms"], None if r["latency_ms"] is None else json.loads(str(r["latency_ms"])))
+        for r in dedup
+        if r["event_type"] == "LLM_RESPONSE"
+    ]
+    return sorted(out, key=repr)
+
+  @staticmethod
+  def _query3(rows: list[dict[str, object]]) -> tuple[object, ...]:
+    """(requests, timed requests, p50 total, p50 time to the first token) of Query 3."""
+    (latency,) = _eval_sample_query_rows(3, rows)
+    return latency["requests"], latency["timed_requests"], latency["p50_total_ms"], latency["p50_ttft_ms"]
+
+  def test_time_of_the_hooks_wins_over_the_time_of_a_step(self) -> None:
+    for live_ms, import_ms in ((500, 9_999), (9_999, 500)):
+      live = self._copy("hook+transcript", {"total_ms": live_ms})
+      imported = self._copy("import", {"total_ms": import_ms})
+      for order, rows in (("live first", [live, imported]), ("import first", [imported, live])):
+        with self.subTest(live_ms=live_ms, order=order):
+          self.assertEqual(self._view(rows), [(live_ms, {"total_ms": live_ms})])
+          self.assertEqual(self._query3(rows), (1, 1, live_ms, None))
+
+  def test_each_writer_alone_keeps_its_time(self) -> None:
+    """Also two copies that `import` wrote."""
+    for mode, copies in (("hook+transcript", 1), ("import", 1), ("import", 2)):
+      with self.subTest(mode=mode, copies=copies):
+        rows = [self._copy(mode, {"total_ms": 880}) for _ in range(copies)]
+        self.assertEqual(self._view(rows), [(880, {"total_ms": 880})])
+        self.assertEqual(self._query3(rows), (1, 1, 880, None))
+
+  def test_copy_without_a_time_from_the_hooks_leaves_the_row_without_one(self) -> None:
+    """Whatever the timestamps of the copies."""
+    live = self._copy("hook+transcript", None)
+    for name, ts in (("same time", self._TS), ("import older", "2026-12-03T10:00:05Z"), ("import newer", "2026-12-03T10:00:07Z")):
+      imported = self._copy("import", {"total_ms": 9_999}, ts)
+      for order, rows in (("live first", [live, imported]), ("import first", [imported, live])):
+        with self.subTest(name, order=order):
+          self.assertEqual(self._view(rows), [(None, None)])
+          self.assertEqual(self._query3(rows), (1, 0, None, None))
+
+  def test_copy_that_names_no_writer_mode_is_no_import_copy(self) -> None:
+    """So it, too, leaves an `import` copy without its time."""
+    other = self._copy("hook+transcript", None)
+    attrs = json.loads(str(other["attributes"]))
+    del attrs["writer"]["mode"]
+    other = {**other, "attributes": json.dumps(attrs)}
+    imported = self._copy("import", {"total_ms": 9_999})
+    for order, rows in (("other first", [other, imported]), ("import first", [imported, other])):
+      with self.subTest(order=order):
+        self.assertEqual(self._view(rows), [(None, None)])
+        self.assertEqual(self._query3(rows), (1, 0, None, None))
+
+  def test_older_import_copy_leaves_the_row_without_a_time(self) -> None:
+    """Copies share a time only at the same timestamp, and the older copy is the one kept."""
+    live = self._copy("hook+transcript", {"total_ms": 500})
+    older = self._copy("import", {"total_ms": 9_999}, "2026-12-03T10:00:05Z")
+    newer = self._copy("import", {"total_ms": 9_999}, "2026-12-03T10:00:07Z")
+    self.assertEqual(self._view([live, older]), [(None, None)])
+    self.assertEqual(self._query3([live, older]), (1, 0, None, None))
+    self.assertEqual(self._view([live, newer]), [(500, {"total_ms": 500})])
+    self.assertEqual(self._query3([live, newer]), (1, 1, 500, None))
+
+  def test_time_to_the_first_token_comes_with_its_total(self) -> None:
+    live = self._copy("hook+transcript", {"total_ms": 150})
+    imported = self._copy("import", {"total_ms": 9_999, "time_to_first_token_ms": 200})
+    self.assertEqual(self._view([live, imported]), [(150, {"total_ms": 150})])
+    self.assertEqual(self._query3([imported, live]), (1, 1, 150, None))
+    self.assertEqual(self._view([imported]), [(9_999, {"total_ms": 9_999, "time_to_first_token_ms": 200})])
+    self.assertEqual(self._query3([imported]), (1, 1, 9_999, 200))
+    timed = self._copy("hook+transcript", {"total_ms": 150, "time_to_first_token_ms": 40})
+    self.assertEqual(self._query3([timed]), (1, 1, 150, 40))
+
+  def test_copies_that_name_different_models_have_no_time(self) -> None:
+    """Nor a time to the first token in Query 3; also when the timed copy names no model."""
+    timed = self._copy("hook+transcript", {"total_ms": 500, "time_to_first_token_ms": 100})
+    attrs = json.loads(str(timed["attributes"]))
+    del attrs["model"]
+    unnamed = {**timed, "attributes": json.dumps(attrs)}
+    other = _with_attrs(self._copy("hook+transcript", None), model="gemini-2.5-flash")
+    named = self._copy("hook+transcript", None)
+    for name, rows in (("other model", [timed, other]), ("no model", [unnamed, named])):
+      with self.subTest(name):
+        self.assertEqual(self._view(rows), [(None, None)])
+        self.assertEqual(self._query3(rows), (1, 0, None, None))
+
+  def test_rows_without_an_event_id_keep_their_times(self) -> None:
+    """They are no copies of one another."""
+    imported = {**self._copy("import", {"total_ms": 9_999}), "event_id": ""}
+    live = {**self._copy("hook+transcript", None), "event_id": ""}
+    for order, rows in (("live first", [live, imported]), ("import first", [imported, live])):
+      with self.subTest(order=order):
+        self.assertEqual(self._view(rows), [(9_999, {"total_ms": 9_999}), (None, None)])
+        self.assertEqual(self._query3(rows), (2, 1, 9_999, None))
+
+
 if __name__ == "__main__":
   unittest.main()

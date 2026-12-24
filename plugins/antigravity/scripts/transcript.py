@@ -20,6 +20,7 @@ import errno
 import hashlib
 import importlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -44,6 +45,11 @@ _COMMAND_TOOL_NAMES = frozenset({
     "execute_command",
     "command_status",
 })
+# A model call that takes longer gets no time. The live hooks use the same
+# bound (`llm_timing._MAX_CALL_MS`), which this module does not import.
+_MAX_CALL_MS = 3_600_000
+# The names that `latency_ms` of a step can give its first token's time by.
+_FIRST_TOKEN_KEYS = ("time_to_first_token_ms", "ttft_ms", "first_token_ms")
 _EXPLICIT_TOOL_DENIAL_PHRASES = (
     "rejected by hook",
     "blocked by hook",
@@ -359,6 +365,57 @@ def _safe_int(value: Any, default: int = 0) -> int:
   return int(value)
 
 
+def _call_ms(value: Any) -> int | None:
+  """Returns `value` as whole milliseconds from 0 to `_MAX_CALL_MS`, or None."""
+  if isinstance(value, bool) or not isinstance(value, (int, float)):
+    return None
+  if isinstance(value, float) and not math.isfinite(value):
+    return None
+  if value < 0:
+    return None
+  ms = int(round(value))
+  return ms if ms <= _MAX_CALL_MS else None
+
+
+def _import_latency_ms(step: Mapping[str, Any]) -> dict[str, int] | None:
+  """Returns the `latency_ms` that a step of an imported transcript gives.
+
+  An import has no hooks to time a call, so only the step can say how long it
+  took: the first of `latency_ms.total_ms` (or a number in `latency_ms`),
+  `duration_ms`, and `completed_at` minus `started_at` that the step gives.
+  `created_at` is when the step was written, not when its call started, so it
+  never counts. A first field that is no count of milliseconds from 0 to an
+  hour gives no time, and neither does a difference of times under 1 ms. The
+  time to the first token comes only from `latency_ms`, by the first of
+  `_FIRST_TOKEN_KEYS` that it gives, and is kept only within the total.
+  """
+  raw = step.get("latency_ms")
+  given = raw if isinstance(raw, Mapping) else {"total_ms": raw}
+  if given.get("total_ms") is not None:
+    total = _call_ms(given["total_ms"])
+  elif step.get("duration_ms") is not None:
+    total = _call_ms(step["duration_ms"])
+  else:
+    total = None
+    start, end = step.get("started_at"), step.get("completed_at")
+    if isinstance(start, str) and isinstance(end, str):
+      t0 = schema_mod.parse_iso_timestamp(start)
+      t1 = schema_mod.parse_iso_timestamp(end)
+      if t0 is not None and t1 is not None:
+        total = _call_ms((t1 - t0).total_seconds() * 1000.0) or None
+  if total is None:
+    return None
+  latency = {"total_ms": total}
+  for key in _FIRST_TOKEN_KEYS:
+    if given.get(key) is not None:
+      first = _call_ms(given[key])
+      if first is None or first > total:
+        return None
+      latency["time_to_first_token_ms"] = first
+      break
+  return latency
+
+
 def steps_to_rows(
     steps: list[dict[str, Any]],
     cfg: Any,
@@ -393,6 +450,10 @@ def steps_to_rows(
   `ERROR_MESSAGE` row that is not a denied tool call, the event id of the hook
   row of the same call. Without a plan, `llm_errors.plan_errors` plans the
   batch from its own steps; if that fails, no step becomes an error.
+
+  With `writer_mode="import"`, the `LLM_RESPONSE` row of a planner step takes
+  the time that the step gives (see `_import_latency_ms`). Other planner rows
+  get none here: the live hooks time model calls themselves.
   """
   rows: list[dict[str, Any]] = []
   if isinstance(step_overrides, Mapping):
@@ -630,6 +691,12 @@ def steps_to_rows(
       link = planned.get("fallback_event_id")
       if isinstance(link, str) and link:
         attrs["fallback_event_id"] = link
+      call_latency: dict[str, int] | None = None
+      if writer_mode == "import" and event_type == "LLM_RESPONSE":
+        try:
+          call_latency = _import_latency_ms(step)
+        except Exception:
+          call_latency = None  # A time never costs the row.
 
       row = schema_mod.make_row(
           event_type=event_type,
@@ -640,6 +707,7 @@ def steps_to_rows(
           parent_span_id=p_span,
           content=content_obj,
           attributes=attrs,
+          latency_ms=call_latency,
           status="ERROR" if is_err else "OK",
           error_message=err_str or None,
           event_id=schema_mod.deterministic_event_id(

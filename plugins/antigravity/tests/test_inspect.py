@@ -954,6 +954,21 @@ class InspectAndTailTests(unittest.TestCase):
         payload = self._main_json(["inspect", "--transcript", str(path)])
         self.assertEqual([e["event_id"] for e in payload["events"]], import_ids)
 
+    def test_rebuilt_rows_take_only_the_latency_their_steps_give(self) -> None:
+        """As the rows of `import` do."""
+        steps = _transcript_steps()
+        steps[1]["latency_ms"] = {"total_ms": 880, "ttft_ms": 200}
+        want = [{}, {"total_ms": 880, "time_to_first_token_ms": 200}, {}]
+        path = self._write_transcript("conv-timed", steps)
+        payload = self._main_json(["inspect", "--transcript", str(path)])
+        self.assertEqual([e["latency_ms"] for e in payload["events"]], want)
+        cfg = _trace_inspector()._PrivacyOverride(_FixtureCfg(self.spool_dir, dry_run=True), "full")
+        rows = bqaa_agy._steps_to_rows(importlib.import_module("transcript"), steps, cfg, "conv-timed")
+        self.assertEqual([json.loads(r["latency_ms"]) if r["latency_ms"] else {} for r in rows], want)
+        plain = self._write_transcript("conv-plain", _transcript_steps())
+        payload = self._main_json(["inspect", "--transcript", str(plain)])
+        self.assertEqual([e["latency_ms"] for e in payload["events"]], [{}, {}, {}])
+
     def test_infer_conversation_id_matches_import(self) -> None:
         ti = _trace_inspector()
         candidates = [

@@ -1638,7 +1638,8 @@ class _SourceReader:
                     warnings.append(
                         f"Rows for session {_disp(session)} were rebuilt from its transcript; "
                         "their trace, span, and invocation ids can differ from the rows the "
-                        "plugin sends to BigQuery, and model calls have no latency_ms."
+                        "plugin sends to BigQuery, and a model call has a latency_ms only "
+                        "when its transcript step gives one."
                     )
                 paths = [str(info.transcript), str(info.state_file)]
                 return _Selection(

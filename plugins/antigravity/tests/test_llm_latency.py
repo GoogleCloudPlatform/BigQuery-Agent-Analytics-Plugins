@@ -365,14 +365,18 @@ class TestLlmResponseLatency(_LatencyTestCase):
         first += [] if missing else [("RESPONSE", "step", "Run", None)]
         self.assertEqual(c.llm(), [*first, ("RESPONSE", "step", "Passed", None if missing else 500)])
 
-  def test_only_live_rows_have_a_latency(self) -> None:
+  def test_import_rows_take_only_the_latency_their_steps_give(self) -> None:
+    """An import has no hooks to time a call, while the hooks never take a time from a step."""
     cfg = config.ResolvedConfig(enabled=True, agy_project="p", gcp_project="g", dataset="d", user_id="u")
     steps = [
         {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"},
         {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Hi", "duration_ms": 880},
     ]
-    rows = transcript.steps_to_rows(steps, cfg, "conv", writer_mode="import")
-    self.assertEqual([r["latency_ms"] for r in rows if r["event_type"] == "LLM_RESPONSE"], [None])
+    for mode, want in (("import", {"total_ms": 880}), ("hook+transcript", None)):
+      with self.subTest(mode=mode):
+        rows = transcript.steps_to_rows(steps, cfg, "conv", writer_mode=mode)
+        got = [r["latency_ms"] for r in rows if r["event_type"] == "LLM_RESPONSE"]
+        self.assertEqual([json.loads(str(v)) if v else None for v in got], [want])
 
 
 class TestLatencyOfRetriedAndRepeatedCalls(_LatencyTestCase):

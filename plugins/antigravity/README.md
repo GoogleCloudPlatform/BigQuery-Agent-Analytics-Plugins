@@ -69,12 +69,13 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   with `model`, `content`, `thinking`, `tool_calls`, and tool/command
   `exit_code` (including generic tool steps and `"Command exited with code <N>."`
   diagnostics).
-- **Model call latency (live hooks only)**: `latency_ms.total_ms` of an
-  `LLM_RESPONSE` row is the wall time from the call's `PreInvocation` hook to
-  its `PostInvocation` hook. Only the row of a reply's transcript step can have
-  it, never a hook row, so a call has it at most once. A row is written either
-  way, and nothing else in it depends on the latency. An error in the timing
-  code leaves latencies empty and is noted in `errors.log`.
+- **Model call latency**: `latency_ms.total_ms` of an `LLM_RESPONSE` row is the
+  wall time from the call's `PreInvocation` hook to its `PostInvocation` hook
+  (for rows from `import`, which have no hooks, see below). Only the row of a
+  reply's transcript step can have it, never a hook row, so a call has it at
+  most once. A row is written either way, and nothing else in it depends on the
+  latency. An error in the timing code leaves latencies empty and is noted in
+  `errors.log`.
 
   A written row is not corrected, so a time is only given when everything known
   by then speaks for it. In practice these calls have one: **the last call of a
@@ -163,26 +164,45 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
 
   `v_antigravity_events_dedup` and Sample Query 3 leave a time out when copies
   of its row name different models, or when the timed copy names none while
-  another does. Sample Query 3 reads each raw row's own `attributes.model` (or
-  that of a copy with its `event_id`), while the dedup view also gives a step
-  that names no model the one of its hook row. So a timed step without a model
-  counts under a `NULL` model in Sample Query 3. Rows from `import` have no
-  model call latency.
+  another does, and Sample Query 3 then leaves out the time to the first token
+  too. Sample Query 3 reads each raw row's own `attributes.model` (or that of a
+  copy with its `event_id`), while the dedup view also gives a step that names
+  no model the one of its hook row. So a timed step without a model counts under
+  a `NULL` model in Sample Query 3.
+
+  Rows from `import` (`attributes.writer.mode` is `import`) are written without
+  hooks, so a reply's row there has only the time that its own step gives: the
+  first of `latency_ms.total_ms` (or a number in `latency_ms`), `duration_ms`,
+  and `completed_at` minus `started_at` that the step has, never its
+  `created_at`, which is when the step was written. `time_to_first_token_ms` in
+  `latency_ms` (or `ttft_ms` or `first_token_ms`) comes with it as
+  `time_to_first_token_ms`. If that first field, or the time to the first token,
+  is not a number of milliseconds from 0 to one hour, if `completed_at` is less
+  than 1 ms after `started_at`, or if the time to the first token is over the
+  total, the row has no time, and error rows never have one. Antigravity's own
+  transcripts give none of these fields today, so their `import` rows have no
+  time. When a copy of the row with the same `event_id` was not written by
+  `import`, `v_antigravity_events_dedup` and Sample Query 3 drop the time of the
+  `import` copy, even if that other copy has none. Copies share a time only at
+  the same `timestamp`, so a row whose `import` copy is older than its other
+  copy has no time; both normally carry the step's `created_at`. Sample Query 3
+  sees the other copy only between `@start` and `@end`, and Sample Queries 1 and
+  6 show the time of the copy that they keep, which can be an `import` copy's.
 
   Sample Query 3 counts `LLM_RESPONSE` rows in `requests` and the ones with a
   time in `timed_requests`. A reply that is cut short (`[TRUNCATED]` or
-  `truncated_fields`) has no time, and long replies are cut short more often,
-  so the percentiles can lean toward shorter replies. Sample Queries 3, 5 and 7
-  leave out a hook row without a time that exactly one transcript row of its
-  session names in `attributes.fallback_event_id` (see below), unless the two
-  name different models. Of the other rows, they leave out a hook row without
-  a time when exactly one transcript row of its turn can replace it and it can
-  replace no other: the two share a valid `step_index`, or the hook row has
-  none and they share a confirmed `call_index`. `v_antigravity_events_dedup`
+  `truncated_fields`) has no time from the hooks, and long replies are cut short
+  more often, so the percentiles can lean toward shorter replies. Sample Queries
+  3, 5 and 7 leave out a hook row without a time that exactly one transcript row
+  of its session names in `attributes.fallback_event_id` (see below), unless the
+  two name different models. Of the other rows, they leave out a hook row
+  without a time when exactly one transcript row of its turn can replace it and
+  it can replace no other: the two share a valid `step_index`, or the hook row
+  has none and they share a confirmed `call_index`. `v_antigravity_events_dedup`
   collapses these pairs too, and more. The queries leave out nothing in a
   session where copies of a row disagree, and they read only rows between
-  `@start` and `@end`, so for a session that crosses either bound, the hook
-  rows they leave out can differ from the view's.
+  `@start` and `@end`, so for a session that crosses either bound, the hook rows
+  they leave out can differ from the view's.
 - **Failed model calls**: when a call's `PostInvocation` report has an error
   and its text is only that error, maybe after a one-line label such as
   `API Error:`, or it has no text but a thinking, its hook row is an
@@ -888,8 +908,8 @@ state), else its pending rows. Once a session has gone live, its older dry-run
 rows stay hidden even when no live rows are left to show; a warning then says so
 (`--source dry-run` still shows them). Rows rebuilt for a live session come with
 a warning that their trace, span, and invocation ids can differ from the rows
-the plugin sends to BigQuery, and that model calls have no `latency_ms`. Choose
-with `--source dry-run|spool|state`,
+the plugin sends to BigQuery, and that a model call has a `latency_ms` only when
+its transcript step gives one. Choose with `--source dry-run|spool|state`,
 `--session <id>`, or `--transcript <file>` (a transcript or one spool envelope
 `.json`). Each event shows its `event_type`, `trace_id`, token and cache counts,
 tool, exit code, latency, and a preview of its payload. The preview masks the
