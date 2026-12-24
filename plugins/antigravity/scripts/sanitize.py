@@ -456,6 +456,13 @@ _ANSI_OR_INLINE_CTRL_RE = re.compile(
 # while preserving line breaks (\r, \n, U+2028, U+2029) so line-bounded
 # redactors never swallow following diagnostic lines.
 _DIAGNOSTIC_HWS_RE = re.compile(r"\t|[^\S\x00-\x1f\x7f-\x9f \u2028\u2029]")
+# A raw tab before a possible mapping key ("host: ok\tpassword: x"), with
+# spaces and one YAML "- " marker between them. Row surfaces take such a tab
+# as the start of the key. A later tab in the same run starts its own match,
+# so the runs before the key hold spaces only and the scan stays linear.
+_DIAG_TAB_KEY_RE = re.compile(
+    r"\t(?=[ ]*(?:-[ ]+)?([\"']?)([A-Za-z_][A-Za-z0-9_.\-]{0,63})\1[ \t]*:)"
+)
 # Matches a contiguous run of >=4 NUL-interleaved characters (e.g. UTF-16LE/BE ASCII).
 _NUL_INTERLEAVED_RUN_RE = re.compile(r"(?:[^\x00]\x00){4,}")
 
@@ -16766,22 +16773,26 @@ def _has_mapping_key_anchor(text: str, key_start: int, floor: int) -> bool:
 
   Walks back from ``key_start`` (never past ``floor``) over horizontal
   whitespace and one optional YAML ``- `` marker, then needs the text start,
-  a CR/LF (raw or escaped), ``{``, or ``,``. Prose such as "enter your
-  password: x" has no such anchor.
+  a CR/LF or tab (raw or escaped), ``{``, or ``,``. Prose such as "enter
+  your password: x" has no such anchor.
   """
   j = key_start
   while j > floor and _is_horiz_ws(text[j - 1]):
     j -= 1
+    if text[j] == "\t":
+      return True
   if j < key_start and j > floor and text[j - 1] == "-":
     j -= 1
     while j > floor and _is_horiz_ws(text[j - 1]):
       j -= 1
+      if text[j] == "\t":
+        return True
   if j == 0:
     return True
   ch = text[j - 1]
   if ch in "\r\n{,":
     return True
-  return ch in "rn" and j >= 2 and text[j - 2] == "\\"
+  return ch in "rnt" and j >= 2 and text[j - 2] == "\\"
 
 
 def _mapping_key_opens_string(
@@ -17045,9 +17056,20 @@ def _collect_mapping_secret_spans(
       k_floor = max(lo, key_close - 64)
       while k > k_floor and text[k - 1] in _ENV_KEY_CHARS:
         k -= 1
-      if (k > 0 and text[k - 1] in _ENV_KEY_CHARS) or (
-          text[k] not in _ENV_KEY_START_CHARS
+      if k > 0 and text[k - 1] in _ENV_KEY_CHARS:
+        continue
+      if (
+          text[k] in "rnt"
+          and k > lo
+          and text[k - 1] == "\\"
+          and _is_mapping_secret_key(text[k + 1 : key_close])
       ):
+        # The walk stopped on the letter of an escaped break or tab (\n,
+        # \r\n, \t, or the doubled \\n of JSON in JSON), so "\npassword"
+        # holds the key "password". The letter stays part of the key when
+        # the shorter name is not a secret, so C:\token keeps "token".
+        k += 1
+      if text[k] not in _ENV_KEY_START_CHARS:
         continue
       key = text[k:key_close]
       key_open = k
@@ -17141,6 +17163,15 @@ def _collect_mapping_secret_spans(
         inner_quote = ch
       elif ch == "\\" and quote_stack:
         val_bs = 1
+      elif ch in ("[", "(") and quote_stack:
+        # A flow list inside a JSON string: api_keys: [\"k1\", \"k2\"].
+        first = _skip_mapping_ws(text, val_open + 1, hdr_stop)
+        if (
+            first + 1 < hdr_stop
+            and text[first] == "\\"
+            and text[first + 1] in ('"', "'")
+        ):
+          val_bs = 1
     outer_quote, raw_outer = _mapping_outer_quote(
         text, quote_stack, quote_open_pos, val_bs, inner_quote,
         outer_opener_cache,
@@ -17227,6 +17258,27 @@ def _collect_mapping_secret_spans(
               in_list=True,
               close_delim=close_delim,
           )
+          while (
+              closed
+              and quote_char == "'"
+              and not q_bs
+              and outer_quote != "'"
+              and next_pos < elem_stop
+              and text[next_pos] == "'"
+          ):
+            # A YAML flow item writes a quote inside a single-quoted
+            # scalar as '' too ('it''s_a_secret').
+            _, val_end, next_pos, closed = _scan_mapping_quoted_value(
+                text,
+                next_pos,
+                elem_stop,
+                quote_char,
+                0,
+                outer_quote,
+                raw_outer=raw_outer,
+                in_list=True,
+                close_delim=close_delim,
+            )
           _emit_mapping_secret_value(text, val_start, val_end, spans)
           cur = next_pos
           if not closed:
@@ -19330,6 +19382,28 @@ def _normalize_diagnostic_uni_line_seps(text: str) -> str:
   return "".join(out)
 
 
+def _normalize_diag_hws(text: str) -> tuple[str, bool]:
+  """Turns tabs and Unicode spaces into spaces for diagnostic Pass 1.
+
+  A raw tab before a secret mapping key stays a tab, because row surfaces
+  take it as the start of the key and a space would hide that key. Returns
+  the text and whether any tab stayed.
+  """
+  if "\t" not in text:
+    return _DIAGNOSTIC_HWS_RE.sub(" ", text), False
+  parts: list[str] = []
+  last = 0
+  for m in _DIAG_TAB_KEY_RE.finditer(text):
+    if _is_mapping_secret_key(m.group(2)):
+      parts.append(_DIAGNOSTIC_HWS_RE.sub(" ", text[last : m.start()]))
+      parts.append("\t")
+      last = m.start() + 1
+  if not parts:
+    return _DIAGNOSTIC_HWS_RE.sub(" ", text), False
+  parts.append(_DIAGNOSTIC_HWS_RE.sub(" ", text[last:]))
+  return "".join(parts), True
+
+
 def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
   """Strips ANSI/control chars first, then redacts secrets for diagnostics."""
   if not text:
@@ -19348,7 +19422,7 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
   # containing U+2028/2029 stay intact. Collapse contiguous UTF-16LE/BE
   # NUL-interleaved runs while keeping remaining ANSI/inline control characters
   # intact for dual-view + control-stripped span merging.
-  cleaned = _DIAGNOSTIC_HWS_RE.sub(" ", window)
+  cleaned, kept_tabs = _normalize_diag_hws(window)
   if "\u2028" in cleaned or "\u2029" in cleaned:
     cleaned = _normalize_diagnostic_uni_line_seps(cleaned)
   if "\x00" in cleaned:
@@ -19365,6 +19439,9 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
   if had_line_break:
     cleaned = _LINE_BREAK_RE.sub(" ", cleaned)
     cleaned = _redact_diagnostic_pass(cleaned, include_headers=False)
+  if kept_tabs:
+    # The control-character strip below would glue the words around a tab.
+    cleaned = cleaned.replace("\t", " ")
   if "\x1b" in cleaned:
     cleaned = _ANSI_ESCAPE_RE.sub(" ", cleaned)
   replaced_nul_boundary = False

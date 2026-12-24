@@ -3548,6 +3548,63 @@ class RedactDiagnosticTests(unittest.TestCase):
                         f"HTTP 401: api_key: {quote}[REDACTED]{quote}",
                     )
 
+    def test_redact_diagnostic_keeps_brackets_around_secret_values(
+        self,
+    ) -> None:
+        """A secret value inside brackets or parentheses is masked without
+        the closing bracket that it never opened, with or without
+        sanitize.py, and a redaction marker already in its place keeps its
+        brackets. Text glued to a marker is still masked, and a second pass
+        changes nothing."""
+        cases = (
+            ("error (api_key=[REDACTED])", "error (api_key=[REDACTED])"),
+            ("[api_key: [REDACTED]]", "[api_key: [REDACTED]]"),
+            ("(api_key: [REDACTED])", "(api_key: [REDACTED])"),
+            ("[password=[REDACTED:api-key]]", "[password=[REDACTED:api-key]]"),
+            (
+                "keys (token=[REDACTED]) and (password=[REDACTED])",
+                "keys (token=[REDACTED]) and (password=[REDACTED])",
+            ),
+            ("(api_key=abcd1234)", "(api_key=[REDACTED])"),
+            ("[token: abcd1234]", "[token=[REDACTED]]"),
+            ("f(g(api_key=abcd1234))", "f(g(api_key=[REDACTED]))"),
+            ("x [a (token=abcd1234)] y", "x [a (token=[REDACTED])] y"),
+            ("(password=p@ss)w0rd_tail)", "(password=[REDACTED])"),
+            ("api_key=abcd1234)", "api_key=[REDACTED])"),
+            ("password: [REDACTED])tail_secret", "password=[REDACTED]"),
+            ("password: [REDACTED]]tail_secret", "password=[REDACTED]"),
+        )
+
+        def _check(mode: str) -> None:
+            for raw, want in cases:
+                body = json.dumps({"error": {"code": 403, "message": raw}})
+                with self.subTest(mode=mode, case=raw):
+                    once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                    self.assertEqual(once, want)
+                    self.assertEqual(
+                        bigquery_rest.redact_diagnostic(once, max_chars=0), once
+                    )
+                    self.assertEqual(
+                        bigquery_rest.format_api_error(401, raw),
+                        "HTTP 401: " + want,
+                    )
+                    self.assertEqual(
+                        bigquery_rest.format_api_error(403, body),
+                        "HTTP 403: " + want,
+                    )
+            with self.subTest(mode=mode, case="quoted marker"):
+                out = bigquery_rest.redact_diagnostic(
+                    'error (api_key="[REDACTED]")', max_chars=0
+                )
+                self.assertIn("[REDACTED]", out)
+                self.assertTrue(out.endswith(")"), out)
+
+        _check("sanitize")
+        with mock.patch.object(
+            bigquery_rest, "_import_sibling", return_value=None
+        ):
+            _check("fallback")
+
 
 class SpoolSecurityAndLockTests(unittest.TestCase):
     def setUp(self) -> None:

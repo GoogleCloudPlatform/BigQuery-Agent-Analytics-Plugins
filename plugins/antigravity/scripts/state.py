@@ -56,6 +56,15 @@ _MAX_COMPLETED_TURN_CALLS = 16
 _MAX_PRIOR_TRANSCRIPT_PATH_HASHES = 8
 _MAX_PRIOR_TRANSCRIPT_OFFSETS = 16
 _MAX_PRIOR_TX_META = 32
+# Stopped turns whose steps a Stop left on disk, waiting to be written.
+_MAX_DEFERRED_TURNS = 4
+_DEFERRED_CTX_KEYS = (
+    "agentName",
+    "parentConversationId",
+    "rootConversationId",
+    "executionId",
+    "modelName",
+)
 # Counters kept in state stop here instead of growing without bound.
 _MAX_INT64 = (1 << 63) - 1
 _CALL_TRACKING_SCHEMA_KEYS = (
@@ -427,6 +436,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "completed_exec_calls": [],
       "last_turn_completed_calls": [],
       "last_stopped_turn": {},
+      "deferred_turns": [],
       "stop_retry_replies": {},
       "stop_retry_destinations": {},
       "last_assistant_text": "",
@@ -648,6 +658,86 @@ def _sanitize_last_stopped_turn(
   if isinstance(raw_et, int) and not isinstance(raw_et, bool) and raw_et > 0:
     clean_lst["et"] = raw_et
   return clean_lst
+
+
+def _sanitize_deferred_turns(raw: Any) -> list[dict[str, Any]]:
+  """Keeps the well-formed stopped turns that still have steps on disk.
+
+  Each one is a turn whose Stop left steps unread: its IDs (`i`, `t`, `s`),
+  the transcript's path hash (`tx`) and inode (`ino`), and the file's size at
+  the Stop (`e`), which ends the turn's steps. `pc` holds the model calls of
+  its unwritten replies in their order (None for no call), and `pi` whether
+  each was inferred. Steps whose line ends after `r` still need theirs. `uh`,
+  `x` and `ctx` are the turn's prompt hash, execution ID and hook fields. The
+  oldest comes first and each one ends after the one before.
+  """
+  if not isinstance(raw, list):
+    return []
+  out: list[dict[str, Any]] = []
+  for entry in raw:
+    if len(out) >= _MAX_DEFERRED_TURNS:
+      break
+    if not isinstance(entry, Mapping):
+      continue
+    inv_id, ino, end = entry.get("i"), entry.get("ino"), entry.get("e")
+    if (
+        not isinstance(inv_id, str)
+        or not 1 <= len(inv_id) <= 512
+        or not all(_is_hex_hash(entry.get(k)) for k in ("t", "s", "tx"))
+        or not all(
+            isinstance(v, int) and not isinstance(v, bool) and 0 < v <= _MAX_INT64
+            for v in (ino, end)
+        )
+        or (out and end <= out[-1]["e"])
+    ):
+      continue
+    raw_calls = entry.get("pc")
+    calls: list[int | None] = [
+        c
+        if isinstance(c, int) and not isinstance(c, bool) and 0 <= c <= _MAX_INT64
+        else None
+        for c in (raw_calls if isinstance(raw_calls, list) else ())
+    ]
+    raw_inferred = entry.get("pi")
+    inferred = raw_inferred if isinstance(raw_inferred, list) else []
+    clean: dict[str, Any] = {
+        "i": inv_id,
+        "t": str(entry["t"]),
+        "s": str(entry["s"]),
+        "tx": str(entry["tx"]),
+        "ino": ino,
+        "e": end,
+        "pc": calls[:_MAX_PENDING_LLM_CALLS],
+        "pi": [
+            k < len(inferred) and inferred[k] is True
+            for k in range(min(len(calls), _MAX_PENDING_LLM_CALLS))
+        ],
+    }
+    raw_r = entry.get("r")
+    # Calls cut from `pc` leave later steps without theirs: none can be planned.
+    if (
+        isinstance(raw_r, int)
+        and not isinstance(raw_r, bool)
+        and 0 <= raw_r <= end
+        and len(calls) <= _MAX_PENDING_LLM_CALLS
+    ):
+      clean["r"] = raw_r
+    if _is_hex_hash(entry.get("uh")):
+      clean["uh"] = str(entry["uh"])
+    raw_x = entry.get("x")
+    if isinstance(raw_x, str) and 1 <= len(raw_x) <= 256:
+      clean["x"] = raw_x
+    raw_ctx = entry.get("ctx")
+    if isinstance(raw_ctx, Mapping):
+      ctx = {
+          k: raw_ctx[k]
+          for k in _DEFERRED_CTX_KEYS
+          if isinstance(raw_ctx.get(k), str) and 1 <= len(raw_ctx[k]) <= 256
+      }
+      if ctx:
+        clean["ctx"] = ctx
+    out.append(clean)
+  return out
 
 
 def _sanitize_oversized_line_warn(raw: Any) -> dict[str, Any]:
@@ -1772,6 +1862,9 @@ def _read_state_file(
   merged["oversized_line_warn"] = _sanitize_oversized_line_warn(
       merged.get("oversized_line_warn")
   )
+  merged["deferred_turns"] = _sanitize_deferred_turns(
+      merged.get("deferred_turns")
+  )
   if not isinstance(merged.get("open_tool_spans"), dict):
     merged["open_tool_spans"] = {}
   if not isinstance(merged.get("completed_tool_spans"), dict):
@@ -2185,6 +2278,7 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
 
   state.pop("_active_cursor_reset", None)
   state.pop("_unexpanded_tilde_root_scrubbed", None)
+  state.pop("_tx_hold", None)
   save_privacy_mode = _sanitize_privacy_mode(state.get("privacy_mode"))
   if save_privacy_mode == "metadata_only":
     state["transcript_prefix_digest"] = ""
@@ -2238,6 +2332,10 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   if "oversized_line_warn" in state:
     state["oversized_line_warn"] = _sanitize_oversized_line_warn(
         state.get("oversized_line_warn")
+    )
+  if "deferred_turns" in state:
+    state["deferred_turns"] = _sanitize_deferred_turns(
+        state.get("deferred_turns")
     )
 
   state["updated_at"] = time.time()
@@ -2377,6 +2475,7 @@ def _sanitize_rollback_bytes(
     for transient_key in (
         "_active_cursor_reset",
         "_unexpanded_tilde_root_scrubbed",
+        "_tx_hold",
     ):
       parsed.pop(transient_key, None)
     return (

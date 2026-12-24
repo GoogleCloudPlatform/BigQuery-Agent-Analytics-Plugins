@@ -45882,6 +45882,40 @@ class TestTranscriptLineLimits(unittest.TestCase):
         self.assertGreater(len(got), 0)
         self.assertEqual(ends, [])
 
+  def test_drain_ends_after_the_read_that_reaches_its_stop_offset(self) -> None:
+    tpath = self.root / "stop_offset.jsonl"
+    lines = [self._line(i, "x" * 2000) + b"\n" for i in range(300)]
+    tpath.write_bytes(b"".join(lines))
+    line_ends = []
+    total = 0
+    for raw in lines:
+      total += len(raw)
+      line_ends.append(total)
+    for stop_at in (10, 200):
+      with self.subTest(stop_at=stop_at):
+        st = state._default_state("conv-stop-offset")
+        ends: list[int] = []
+        cut: list[bool] = []
+        got = hook_entrypoint._tail_transcript_into_state(
+            st,
+            str(tpath),
+            str(self.root / "st_stop_offset"),
+            state_mod=state,
+            transcript_mod=transcript,
+            drain_all=True,
+            stop_offset=line_ends[stop_at],
+            step_end_offsets_out=ends,
+            drain_incomplete_out=cut,
+        )
+        # The read that passes the offset is the last one: the lines after it
+        # are left, and the drain is not cut.
+        self.assertEqual(ends, line_ends[: len(got)])
+        self.assertEqual(st["transcript_offset"], ends[-1])
+        self.assertGreaterEqual(ends[-1], line_ends[stop_at])
+        self.assertLess(ends[-1] - line_ends[stop_at], 262_144)
+        self.assertLess(len(got), 300)
+        self.assertEqual(cut, [])
+
   def _env(self, tag: str, **extra: str) -> dict[str, str]:
     env = {
         "HOME": str(self.root / f"h_{tag}"),

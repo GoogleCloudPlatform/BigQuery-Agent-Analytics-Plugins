@@ -239,16 +239,46 @@ _DIAG_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:ghp|gho|ghs|ghu|github_pat|glpat)_[A-Za-z0-9_-]{12,}"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}"),
     re.compile(r"(https?://)([^/\s:@]{1,128}):([^/\s@]{1,256})@"),
-    # The lookahead keeps a value that is already exactly a redaction marker
-    # (api_key: "[REDACTED]") instead of rewriting it with a dangling quote.
-    # Text glued to the marker (`[REDACTED]tail`) is still masked.
+    # A `key=value` secret; _redact_diag_secret_value decides what to mask.
     re.compile(
         r"(?i)\b(access_token|refresh_token|id_token|client_secret|api_key"
         r"|apikey|password|passwd|token)\s*[:=]\s*"
-        r"(?!['\"]?\[REDACTED(?::[a-z0-9-]+)?\](?![^\s'\",;}\\]))"
-        r"['\"]?[^\s'\",;}]{4,}"
+        r"(['\"]?[^\s'\",;}]{4,})"
     ),
 )
+_DIAG_MARKER_RE = re.compile(r"\[REDACTED(?::[a-z0-9-]+)?\]", re.IGNORECASE)
+_DIAG_BRACKET_PAIRS = {")": "(", "]": "["}
+
+
+def _redact_diag_secret_value(match: re.Match[str]) -> str:
+    """Masks the value of one `key=value` match of the secret pattern.
+
+    Closing brackets at the end of the value that the value never opened
+    belong to the text around it, so `(api_key=abcd)` becomes
+    `(api_key=[REDACTED])`. A value that is already exactly a redaction
+    marker (`api_key: "[REDACTED]"`, `[api_key: [REDACTED]]`, or a marker
+    right before a backslash escape) is left as it is instead of being
+    rewritten with a dangling quote or a lost bracket. Text glued to a
+    marker (`[REDACTED]tail`, `[REDACTED])tail`) is still masked.
+    """
+    value = match.group(2)
+    closes = {")": value.count(")"), "]": value.count("]")}
+    opens = {"(": value.count("("), "[": value.count("[")}
+    end = len(value)
+    while end > 0:
+        closer = value[end - 1]
+        opener = _DIAG_BRACKET_PAIRS.get(closer)
+        if opener is None or closes[closer] <= opens[opener]:
+            break
+        closes[closer] -= 1
+        end -= 1
+    body = value[1:end] if value[:1] in ("'", '"') else value[:end]
+    marker = _DIAG_MARKER_RE.match(body)
+    if marker is not None and (
+        marker.end() == len(body) or body[marker.end()] == "\\"
+    ):
+        return match.group(0)
+    return f"{match.group(1)}=[REDACTED]{value[end:]}"
 # Status prefix kept when sanitize.py is present but fails on an input.
 _HTTP_STATUS_PREFIX_RE = re.compile(r"HTTP [0-9]{3}: ")
 
@@ -334,7 +364,7 @@ def redact_diagnostic(
         elif idx == 6:
             cleaned = pat.sub(r"\1[REDACTED]:[REDACTED]@", cleaned)
         elif idx == 7:
-            cleaned = pat.sub(r"\1=[REDACTED]", cleaned)
+            cleaned = pat.sub(_redact_diag_secret_value, cleaned)
         else:
             cleaned = pat.sub("[REDACTED]", cleaned)
     cleaned = " ".join(cleaned.split())

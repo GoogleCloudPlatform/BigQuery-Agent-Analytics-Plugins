@@ -22567,6 +22567,146 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
               f"2000={dt_s:.4f}s, 8000={dt_l:.4f}s",
           )
 
+  def test_free_text_mapping_keys_after_escaped_breaks_and_tabs(self) -> None:
+    """A YAML key right after an escaped line break or tab inside a JSON
+    string (`\\n`, `\\r\\n`, `\\t`, or doubly escaped `\\\\n`), or after a raw
+    tab, is still a key: its secret value is masked on every surface and a
+    second pass changes nothing. The escape letter is no part of the key, and
+    a list value keeps its masking past a doubled single quote."""
+    red = "[REDACTED]"
+    cases = (
+        (
+            r'{"stdout": "user: admin\npassword: real_secret_123"}',
+            r'{"stdout": "user: admin\npassword: ' + red + '"}',
+            "real_secret_123",
+        ),
+        (
+            r'{"stdout": "user: admin\npassword: \"real_secret_123\""}',
+            r'{"stdout": "user: admin\npassword: \"' + red + r'\""}',
+            "real_secret_123",
+        ),
+        (
+            r'{"stdout": "user: admin\r\napi_key: real_key_456"}',
+            r'{"stdout": "user: admin\r\napi_key: ' + red + '"}',
+            "real_key_456",
+        ),
+        (
+            r'{"stdout": "user: admin\nclient_secret: cs_secret_111"}',
+            r'{"stdout": "user: admin\nclient_secret: ' + red + '"}',
+            "cs_secret_111",
+        ),
+        (
+            r'{"stdout": "user: admin\\npassword: dbl_esc_secret_222"}',
+            r'{"stdout": "user: admin\\npassword: ' + red + '"}',
+            "dbl_esc_secret_222",
+        ),
+        (
+            r'{"config_yaml": "password: s1\napi_key: s2_secret"}',
+            r'{"config_yaml": "password: ' + red + r'\napi_key: ' + red + '"}',
+            "s2_secret",
+        ),
+        (
+            r'{"config_yaml": "host: ok\tclient_secret: my_secret_123"}',
+            r'{"config_yaml": "host: ok\tclient_secret: ' + red + '"}',
+            "my_secret_123",
+        ),
+        (
+            r'{"stdout": "a: b\n\tpassword: tab_indented_333"}',
+            r'{"stdout": "a: b\n\tpassword: ' + red + '"}',
+            "tab_indented_333",
+        ),
+        (
+            r'{"cfg": "a: b\n\\tpassword: x_secret_4"}',
+            r'{"cfg": "a: b\n\\tpassword: ' + red + '"}',
+            "x_secret_4",
+        ),
+        (
+            r'{"stdout": "x\r\npassword: \'sq_val_666\'"}',
+            r'{"stdout": "x\r\npassword: \'' + red + r'\'"}',
+            "sq_val_666",
+        ),
+        (
+            r'{"cfg": "a: b\npassword: ' + "'sq_secret_5'" + '"}',
+            r'{"cfg": "a: b\npassword: ' + f"'{red}'" + '"}',
+            "sq_secret_5",
+        ),
+        (
+            r'"{\"cfg\": \"a: b\\npassword: jj_secret_3\"}"',
+            r'"{\"cfg\": \"a: b\\npassword: ' + red + r'\"}"',
+            "jj_secret_3",
+        ),
+        (
+            "host: ok\tclient_secret: raw_tab_secret_1",
+            f"host: ok\tclient_secret: {red}",
+            "raw_tab_secret_1",
+        ),
+        (
+            "host: ok\t- client_secret: raw_tab_item_2",
+            f"host: ok\t- client_secret: {red}",
+            "raw_tab_item_2",
+        ),
+        (
+            r'{"cfg": "a\napi_keys: [\"k1_secret_8\"]"}',
+            r'{"cfg": "a\napi_keys: [\"' + red + r'\"]"}',
+            "k1_secret_8",
+        ),
+        (
+            "api_keys: ['it''s_my_secret_999', 'second_secret_888']",
+            f"api_keys: ['{red}', '{red}']",
+            "second_secret_888",
+        ),
+        (
+            "api_keys: ('it''s_my_secret_999', 'second_secret_888')",
+            f"api_keys: ('{red}', '{red}')",
+            "s_my_secret_999",
+        ),
+        (
+            r'{"cfg": "a\napi_keys: [' + "'k1_secret_8', 'k2''x_secret_9'" + ']"}',
+            r'{"cfg": "a\napi_keys: [' + f"'{red}', '{red}'" + ']"}',
+            "x_secret_9",
+        ),
+        # A backslash that ends a path is no escape of the key.
+        (r'C:\token: "abc_secret_val"', r'C:\token: "' + red + '"', "abc_secret_val"),
+    )
+    for raw, want, secret in cases:
+      for surface, once in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, want)
+          self.assertEqual(self._mapping_row_outputs(once)[surface], once)
+      for surface, once in self._mapping_diag_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertIn("[REDACTED", once)
+          self.assertNotIn(secret, once)
+      with self.subTest(case=raw, surface="redact_diagnostic_twice"):
+        once = sanitize.redact_diagnostic(raw, max_chars=0)
+        self.assertEqual(sanitize.redact_diagnostic(once, max_chars=0), once)
+    # On the diagnostic surface the raw tab before the key ends up a space.
+    self.assertEqual(
+        sanitize.redact_diagnostic("host: ok\tclient_secret: raw_tab_secret_1", max_chars=0),
+        f"host: ok client_secret: {red}",
+    )
+
+  def test_free_text_mapping_escapes_keep_metadata_keys_and_prose(self) -> None:
+    """After an escaped line break or tab, metadata keys, prose and plain
+    words stay verbatim on every row surface, and a key whose escape letter
+    would make a secret word is not taken for one."""
+    for raw in (
+        r'{"stdout": "user: admin\nhost: example"}',
+        r'{"stdout": "note\nnpassword_policy: strict"}',
+        r'{"stdout": "path C:\new\token: hello world"}',
+        r'{"msg": "Error\nPassword: please reset your credentials"}',
+        r'{"msg": "line\npassword: str"}',
+        r'{"msg": "x\npassword_policy: strict"}',
+        r'{"msg": "x\ntoken: OK"}',
+        r'{"msg": "x\ntoken: expired"}',
+        r'{"msg": "C:\\new\\token_type: Bearer"}',
+        r'{"msg": "a\n\ttoken_count: 5"}',
+        "col1\tPassword: please reset your credentials",
+    ):
+      for surface, out in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(out, raw)
+
 
 if __name__ == "__main__":
   unittest.main()
