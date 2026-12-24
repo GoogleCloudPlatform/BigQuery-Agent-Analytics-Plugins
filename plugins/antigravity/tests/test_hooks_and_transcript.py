@@ -27420,13 +27420,13 @@ class TestParityAndTranscript(unittest.TestCase):
     """An event that names no workspace, where nothing takes its turn, holds it in its state.
 
     The owner's state is kept in the usual directory. The owner opts out, or
-    a skip record its state did not skip waits there, and an event of the turn
-    names no workspace. Neither the record nor a held marker can be written,
-    so the state holds the turn instead, and nothing of it goes out once the
-    opt-out is lifted and the next turn has started, nor from a late Stop that
-    names its transcript.
+    a skip record or held marker its state did not skip waits there, and an
+    event of the turn names no workspace. Neither the record nor a held marker
+    can be written, so the state holds the turn instead, and nothing of it goes
+    out once the opt-out is lifted and the next turn has started, nor from a
+    late Stop that names its transcript.
     """
-    for case in ("owner_off", "record_waits"):
+    for case in ("owner_off", "record_waits", "marker_waits"):
       with self.subTest(case=case):
         tag = f"unnamed_in_state_{case}"
         env = self._hook_env(tag)
@@ -27445,11 +27445,15 @@ class TestParityAndTranscript(unittest.TestCase):
           path.write_text("", encoding="utf-8")
         if case == "owner_off":
           turn.set_policy(turn.owner, '{"enabled": false}')
-        else:
+        elif case == "record_waits":
           tag_now = state.new_held_marker_tag()
           marker = ([state.path_hash(str(held_in))], False, tag_now, {})
           self.assertTrue(
               state.add_to_skip_record(base, turn.conv_id, marker, None, env=env)
+          )
+        else:
+          self.assertTrue(
+              state.mark_transcript_held(base, turn.conv_id, str(held_in), env=env)
           )
         turn.write_step(secret_in, "USER_INPUT", "a private request")
         turn.write_step(secret_in, "PLANNER_RESPONSE", f"{_CHILD_SECRET} body")
@@ -27546,6 +27550,406 @@ class TestParityAndTranscript(unittest.TestCase):
     sent = turn.take_calls()
     self.assertNotIn("a later private request", json.dumps(sent))
     self.assertNotIn("LATE_PRIVATE_REPLY", json.dumps(sent))
+
+  def _owner_traced_turn(self, tag: str) -> tuple[_ChildTurn, Path, str]:
+    """A conversation a project rule traces in its owner alone.
+
+    Its state is kept in the usual directory, and its first turn went out.
+    Returns it with the path of the global config and what that holds.
+    """
+    env = self._hook_env(tag)
+    env.pop("BQAA_TRACE_ENABLED")
+    gpath = config.default_global_config_path(env)
+    gpath.parent.mkdir(parents=True)
+    turn = _ChildTurn(self.root, env, tag)
+    good = json.dumps({"projects": {str(turn.owner): _TRACED}})
+    gpath.write_text(good, encoding="utf-8")
+    turn.fire("SessionStart", turn.owner)
+    self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+    return turn, gpath, good
+
+  @unittest.skipIf(state.fcntl is None, "files cannot be locked here")
+  def test_a_marker_a_turn_start_cannot_record_is_left_with_what_it_holds(
+      self,
+  ) -> None:
+    """A held marker a turn start cannot record is left with all it holds.
+
+    The owner keeps its state in a state_dir of its own, and a held turn ran
+    there in an execution of its own, with no skip record before it, or with
+    one the owner skipped already. The next turn starts in the owner while
+    the lock of the usual directory, which keeps the marker, is not free. The
+    marker is not recorded in another directory, where the record would not
+    hold back that execution, but left for a later event of the turn. Late
+    events of the execution in a workspace with a state_dir of its own,
+    naming the transcript it ran in or not, then send nothing, and the next
+    turn goes out; so does the reply of the turn, when no record was read
+    with the marker.
+    """
+    for prior in ("none", "record"):
+      with self.subTest(prior=prior):
+        turn, other, c1, c2 = self._split_turn(f"left_marker_{prior}")
+        base = Path(turn.env["BQAA_STATE_DIR"])
+        marker = base / f"held-{state._conv_digest(turn.conv_id)}.json"
+        self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+        before_in, held_in = (
+            turn.transcript.with_name(name) for name in ("before.jsonl", "held.jsonl")
+        )
+        for path in (before_in, held_in):
+          path.write_text("", encoding="utf-8")
+        if prior == "record":
+          self._run_held_turn(turn, "owner", turn.owner, before_in)
+          self.assertIn("between reply", self._live(turn.owner_turn("between reply")))
+          self.assertIsNotNone(state.read_skip_record(base, turn.conv_id))
+        turn.set_policy(turn.owner, '{"enabled": false}')
+        turn.fire(
+            "PreInvocation",
+            turn.owner,
+            invocationNum=0,
+            executionId="exec-held",
+            transcriptPath=str(held_in),
+            lastUserInput="a private request",
+        )
+        turn.set_policy(turn.owner, "{}")
+        self.assertEqual(turn.take_calls(), [])
+        held_exec = state.execution_hash("exec-held")
+        self.assertIn(held_exec, state.read_held_executions(base, turn.conv_id))
+        real_add = state.add_to_skip_record
+        busy = [base]
+
+        def add_while_busy(state_dir: object, *args: object, **kwargs: object) -> object:
+          # The first record written in the usual directory finds its lock taken.
+          if busy and state.same_directory(state_dir, busy[0]):
+            busy.clear()
+            with self._usual_dir_locked(turn):
+              return real_add(state_dir, *args, **kwargs)
+          return real_add(state_dir, *args, **kwargs)
+
+        with mock.patch.object(state, "add_to_skip_record", add_while_busy):
+          turn.start(turn.owner)
+        left = (
+            marker.is_file(),
+            sorted(p.name for kept in (c1, c2) for p in kept.glob("skip-*.json")),
+        )
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", "a public reply")
+        turn.fire(
+            "PostInvocation", turn.owner, invocationNum=0, modelOutput="a public reply"
+        )
+        turn.stop(turn.owner)
+        sent = turn.take_calls()
+        removed = not marker.exists()
+        held_now = held_exec in state.read_held_executions(base, turn.conv_id)
+        turn.start(other)
+        late = "LATE_HELD_REPLY body"
+        turn.write_step(held_in, "PLANNER_RESPONSE", late)
+        # Late events of the execution, naming the transcript it ran in or not.
+        tx = {"executionId": "exec-held"}
+        turn.fire("PostInvocation", other, invocationNum=0, modelOutput=late, **tx)
+        named = {**tx, "transcriptPath": str(held_in)}
+        turn.fire("PostInvocation", other, invocationNum=0, modelOutput=late, **named)
+        turn.stop(other, lastAssistantMessage=late, **tx)
+        later = turn.take_calls()
+        after = turn.owner_turn("later reply")
+        for private in ("LATE_HELD_REPLY", "a private request"):
+          self.assertNotIn(private, json.dumps(sent + later + after))
+        self.assertIn("later reply", self._live(after))
+        self.assertEqual((busy, left, held_now), ([], (True, []), True))
+        if prior == "none":
+          self.assertIn("a public reply", self._live(sent))
+          self.assertTrue(removed)
+
+  def test_a_marker_or_record_kept_elsewhere_as_a_turn_starts_holds_its_execution(
+      self,
+  ) -> None:
+    """What another directory keeps as a turn starts holds back its execution.
+
+    The owner keeps its state in a state_dir of its own. As its next turn
+    starts, right after it looked for what to share, a held turn of another
+    workspace keeps a held marker in that workspace's state_dir, or a skip
+    record there while the usual directory keeps a marker. The marker found
+    is recorded in the usual directory with the execution it holds back
+    before it is removed, and none is removed into a record read in another
+    directory. Late events of that execution in the other workspace, naming
+    the transcript it ran in or not, then send nothing, and the next turn
+    goes out; so does the reply of the turn, when only a marker was found.
+    """
+    for case in ("marker", "record"):
+      with self.subTest(case=case):
+        turn, other, _c1, c2 = self._split_turn(f"kept_elsewhere_{case}")
+        base = Path(turn.env["BQAA_STATE_DIR"])
+        digest = state._conv_digest(turn.conv_id)
+        self.assertIn("first reply", self._live(turn.owner_turn("first reply")))
+        held_in = turn.transcript.with_name("held.jsonl")
+        held_in.write_text("", encoding="utf-8")
+        held_exec = state.execution_hash("exec-held")
+        if case == "record":
+          self.assertTrue(
+              state.mark_transcript_held(base, turn.conv_id, str(held_in), env=turn.env)
+          )
+        real_share = state.share_held_records
+        written: list[bool] = []
+
+        def written_meanwhile(from_dir: object, *args: object, **kwargs: object) -> object:
+          shared = real_share(from_dir, *args, **kwargs)
+          if not written and state.same_directory(from_dir, c2):
+            if case == "marker":
+              written.append(
+                  state.mark_transcript_held(
+                      c2, turn.conv_id, str(held_in), env=turn.env, execution=held_exec
+                  )
+              )
+            else:
+              recorded = (
+                  [state.path_hash(str(held_in))], False, state.new_held_marker_tag(), {}
+              )
+              written.append(
+                  state.add_to_skip_record(
+                      c2, turn.conv_id, recorded, None, env=turn.env, executions=[held_exec]
+                  )
+              )
+          return shared
+
+        with mock.patch.object(state, "share_held_records", written_meanwhile):
+          turn.start(turn.owner)
+        started = (
+            (base / f"held-{digest}.json").is_file(),
+            sorted(p.name for p in c2.glob("*.json") if p.name.startswith(("held-", "skip-"))),
+        )
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", "second reply")
+        turn.fire("PostInvocation", turn.owner, invocationNum=0, modelOutput="second reply")
+        turn.stop(turn.owner)
+        sent = turn.take_calls()
+        held_now = held_exec in state.read_held_executions(base, turn.conv_id)
+        turn.start(other)
+        late = "LATE_HELD_REPLY body"
+        turn.write_step(held_in, "PLANNER_RESPONSE", late)
+        # Late events of the execution, naming the transcript it ran in or not.
+        tx = {"executionId": "exec-held"}
+        turn.fire("PostInvocation", other, invocationNum=0, modelOutput=late, **tx)
+        named = {**tx, "transcriptPath": str(held_in)}
+        turn.fire("PostInvocation", other, invocationNum=0, modelOutput=late, **named)
+        turn.stop(other, lastAssistantMessage=late, **tx)
+        later = turn.take_calls()
+        after = turn.owner_turn("later reply")
+        self.assertNotIn("LATE_HELD_REPLY", json.dumps(sent + later + after))
+        self.assertIn("later reply", self._live(after))
+        if case == "marker":
+          self.assertIn("second reply", self._live(sent))
+          self.assertEqual((written, started, held_now), ([True], (False, []), True))
+        else:
+          # The rest of the turn waits for the next turn start (see the README).
+          self.assertEqual(
+              (written, started, held_now),
+              ([True], (True, [f"skip-{digest}.json"]), True),
+          )
+
+  @unittest.skipIf(state.fcntl is None, "files cannot be locked here")
+  def test_an_unnamed_event_of_a_turn_that_skipped_a_marker_is_of_that_turn(
+      self,
+  ) -> None:
+    """An event that names no workspace is of the turn that skipped a marker.
+
+    The owner's state is kept in the usual directory, where a held marker
+    waits. The next turn starts in the owner while the lock of the directory
+    is not free, so the marker it skipped is left. An event of the turn that
+    names no workspace then runs a step. As the state keeps the tag of the
+    marker, that is of the turn: nothing of the held turn goes out, the reply
+    does, and a later event removes the marker.
+    """
+    turn, _gpath, _good = self._owner_traced_turn("unnamed_after_skip")
+    base = Path(turn.env["BQAA_STATE_DIR"])
+    marker = base / f"held-{state._conv_digest(turn.conv_id)}.json"
+    held_in = turn.transcript.with_name("held.jsonl")
+    held_in.write_text("", encoding="utf-8")
+    turn.write_step(held_in, "USER_INPUT", "a private request")
+    turn.write_step(held_in, "PLANNER_RESPONSE", f"{_CHILD_SECRET} body")
+    self.assertTrue(
+        state.mark_transcript_held(base, turn.conv_id, str(held_in), env=turn.env)
+    )
+    with self._usual_dir_locked(turn):
+      turn.start(turn.owner)
+    left = marker.is_file()
+    turn.write_step(turn.transcript, "PLANNER_RESPONSE", "a clean reply")
+    turn.fire("PostInvocation", None, invocationNum=0, modelOutput="a clean reply")
+    turn.stop(turn.owner)
+    sent = turn.take_calls()
+    removed = not marker.exists()
+    for private in ("a private request", _CHILD_SECRET):
+      self.assertNotIn(private, json.dumps(sent))
+    self.assertIn("a clean reply", self._live(sent))
+    self.assertEqual((left, removed), (True, True))
+
+  def test_an_event_that_waits_holds_back_its_execution(self) -> None:
+    """An event that waits for a held turn holds back its execution.
+
+    The owner's state is kept in the usual directory. A held marker waits
+    there, or a skip record its state did not skip, also one a turn start left
+    while the global config could not be read. A step in the owner, or one
+    that names no workspace, then runs in an execution of its own, and names
+    a transcript or none. Its execution is held back with the turn: once the
+    next turn has started and gone out, a late event of it sends nothing.
+    """
+    cases = itertools.product(
+        ("marker", "record", "refused"), (True, False), ("owner", "unnamed")
+    )
+    for held_by, named, where in cases:
+      with self.subTest(held_by=held_by, named=named, where=where):
+        turn, gpath, good = self._owner_traced_turn(
+            f"waits_exec_{held_by}_{named}_{where}"
+        )
+        base = Path(turn.env["BQAA_STATE_DIR"])
+        held_in, tool_in = (
+            turn.transcript.with_name(name) for name in ("held.jsonl", "tool.jsonl")
+        )
+        for path in (held_in, tool_in):
+          path.write_text("", encoding="utf-8")
+        if held_by == "marker":
+          self.assertTrue(
+              state.mark_transcript_held(base, turn.conv_id, str(held_in), env=turn.env)
+          )
+        elif held_by == "record":
+          recorded = (
+              [state.path_hash(str(held_in))], False, state.new_held_marker_tag(), {}
+          )
+          self.assertTrue(
+              state.add_to_skip_record(base, turn.conv_id, recorded, None, env=turn.env)
+          )
+        else:
+          gpath.write_text('{"projects":', encoding="utf-8")
+          turn.start(turn.owner)
+          self.assertEqual(turn.take_calls(), [])
+          gpath.write_text(good, encoding="utf-8")
+          self.assertIsNone(state.read_held_marker(base, turn.conv_id))
+          self.assertIsNotNone(state.read_skip_record(base, turn.conv_id))
+        turn.fire(
+            "PreToolUse",
+            turn.owner if where == "owner" else None,
+            toolCall={"id": "t1", "name": "run_command"},
+            stepIdx=turn._next_step,
+            executionId="exec-tool",
+            transcriptPath=str(tool_in) if named else "",
+        )
+        self.assertEqual(turn.take_calls(), [])
+        held = state.execution_hash("exec-tool") in state.read_held_executions(
+            base, turn.conv_id
+        )
+        next_sent = turn.owner_turn("next reply")
+        late = "LATE_TOOL_SECRET body"
+        tx = {"executionId": "exec-tool"}
+        turn.fire("PostInvocation", turn.owner, invocationNum=1, modelOutput=late, **tx)
+        turn.stop(turn.owner, lastAssistantMessage=late, **tx)
+        later = turn.take_calls()
+        self.assertNotIn("LATE_TOOL_SECRET", json.dumps(next_sent + later))
+        self.assertIn("next reply", self._live(next_sent))
+        self.assertTrue(held)
+
+  def test_a_retry_of_a_turn_that_waits_on_a_record_starts_no_turn(self) -> None:
+    """A retry of a turn that waits for a skip record starts no turn.
+
+    The owner's state is kept in the usual directory, where a skip record its
+    state did not skip waits. A turn waits for it in another transcript: one
+    its request was written to, or not yet, as the line before it was only
+    begun, one that was empty as the turn ran a step, one that grew since the
+    record noted the request, or one a Stop of the turn named once its request
+    was written. A retry of that request with no invocationNum is a call of
+    that turn, not a turn start: neither the request nor the reply goes out,
+    and the next turn does.
+    """
+    ask = "a private request"
+    asked = transcript.user_input_hash(transcript.extract_user_request_text(ask))
+    for case in ("written", "begun", "empty", "grown", "stopped"):
+      with self.subTest(case=case):
+        turn, _gpath, _good = self._owner_traced_turn(f"retry_waits_{case}")
+        base = Path(turn.env["BQAA_STATE_DIR"])
+        held_in, secret_in = (
+            turn.transcript.with_name(name) for name in ("held.jsonl", "secret.jsonl")
+        )
+        for path in (held_in, secret_in):
+          path.write_text("", encoding="utf-8")
+        tx = {"transcriptPath": str(secret_in)}
+        tool = {"toolCall": {"id": "t1", "name": "run_command"}, "executionId": "exec-start"}
+        recorded = ([state.path_hash(str(held_in))], False, state.new_held_marker_tag(), {})
+        noted: dict[str, str] = {}
+        if case == "grown":
+          turn.write_step(secret_in, "PLANNER_RESPONSE", "an earlier step")
+          secret_hash = state.path_hash(str(secret_in))
+          sizes = {secret_hash: secret_in.stat().st_size}
+          recorded = ([secret_hash], False, recorded[2], sizes)
+          noted = {"request_hash": asked}
+        self.assertTrue(
+            state.add_to_skip_record(base, turn.conv_id, recorded, None, env=turn.env, **noted)
+        )
+        if case == "written":
+          turn.write_step(secret_in, "USER_INPUT", ask)
+          turn.fire("PreToolUse", turn.owner, stepIdx=turn._next_step, **tool, **tx)
+        elif case == "begun":
+          begun = {"step_index": turn._next_step, "type": "PLANNER_RESPONSE", "status": "DONE"}
+          turn._next_step += 1
+          with open(secret_in, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(begun)[:-1])
+          turn.fire(
+              "PreInvocation",
+              turn.owner,
+              invocationNum=0,
+              lastUserInput=ask,
+              executionId="exec-start",
+              **tx,
+          )
+          with open(secret_in, "a", encoding="utf-8") as fh:
+            fh.write(', "content": "a begun step"}\n')
+          turn.write_step(secret_in, "USER_INPUT", ask)
+        elif case == "empty":
+          turn.fire("PreToolUse", turn.owner, stepIdx=turn._next_step, **tool, **tx)
+          turn.write_step(secret_in, "USER_INPUT", ask)
+        elif case == "grown":
+          turn.write_step(secret_in, "PLANNER_RESPONSE", "a later step")
+          turn.fire("PreToolUse", turn.owner, stepIdx=turn._next_step, **tool, **tx)
+          turn.write_step(secret_in, "USER_INPUT", ask)
+        else:
+          turn.write_step(secret_in, "USER_INPUT", ask)
+          turn.stop(turn.owner, executionId="exec-start", **tx)
+        self.assertEqual(turn.take_calls(), [])
+        retry = {"executionId": "exec-retry", **tx}
+        turn.fire("PreInvocation", turn.owner, lastUserInput=ask, **retry)
+        reply = f"{_CHILD_SECRET} body"
+        turn.write_step(secret_in, "PLANNER_RESPONSE", reply)
+        turn.fire("PostInvocation", turn.owner, modelOutput=reply, **retry)
+        turn.stop(turn.owner, **retry)
+        sent = turn.take_calls()
+        later = turn.owner_turn("later reply")
+        for private in (ask, _CHILD_SECRET):
+          self.assertNotIn(private, json.dumps(sent + later))
+        self.assertIn("later reply", self._live(later))
+
+  def test_a_session_start_while_a_record_waits_notes_no_size(self) -> None:
+    """A SessionStart that waits for a skip record notes no size of its transcript.
+
+    The owner's state is kept in the usual directory, where a skip record its
+    state did not skip waits. The next request is written before a
+    SessionStart names the transcript, which is added to the record as of no
+    size known: that request is of the next turn, which goes out.
+    """
+    turn, _gpath, _good = self._owner_traced_turn("session_start_waits")
+    base = Path(turn.env["BQAA_STATE_DIR"])
+    held_in = turn.transcript.with_name("held.jsonl")
+    held_in.write_text("", encoding="utf-8")
+    recorded = ([state.path_hash(str(held_in))], False, state.new_held_marker_tag(), {})
+    self.assertTrue(
+        state.add_to_skip_record(base, turn.conv_id, recorded, None, env=turn.env)
+    )
+    turn.write_step(turn.transcript, "USER_INPUT", "the next request")
+    turn.fire("SessionStart", turn.owner)
+    self.assertEqual(turn.take_calls(), [])
+    noted = state.read_skip_record(base, turn.conv_id)
+    turn.fire(
+        "PreInvocation", turn.owner, invocationNum=0, lastUserInput="the next request"
+    )
+    turn.write_step(turn.transcript, "PLANNER_RESPONSE", "the next reply")
+    turn.fire("PostInvocation", turn.owner, invocationNum=0, modelOutput="the next reply")
+    turn.stop(turn.owner)
+    sent = turn.take_calls()
+    self.assertIn("the next reply", self._live(sent))
+    named = state.path_hash(str(turn.transcript))
+    self.assertEqual((named in noted[0], named in noted[3]), (True, False))
 
   def test_a_blocked_event_that_names_no_transcript_holds_back_other_directories(
       self,
@@ -29306,6 +29710,53 @@ class TestParityAndTranscript(unittest.TestCase):
         os.close(fd)
     self.assertTrue(state.add_to_skip_record(st_dir, conv, ([h1], False, "", {}), seen))
     self.assertEqual(state.read_skip_record(st_dir, conv), ([h0, h1], False, tag, {}))
+
+  def test_a_skip_record_takes_what_a_marker_kept_elsewhere_holds(self) -> None:
+    """A skip record takes what a held marker in another directory holds.
+
+    A turn start may read the marker in another directory than the record.
+    Told where, the record takes the request and execution the marker holds
+    back, and notes its tag as one it holds all of; the marker kept with the
+    record, which is none here, holds nothing of that. The marker is left.
+    """
+    held_dir = self.root / "held_elsewhere"
+    conv = "conv-held-elsewhere"
+    tx = self.root / "held_elsewhere.jsonl"
+    tx.write_text("{}\n", encoding="utf-8")
+    held_hash, ask = state.path_hash(str(tx)), state.path_hash("a request")
+    ran = state.execution_hash("exec-held")
+    self.assertTrue(
+        state.mark_transcript_held(
+            held_dir, conv, str(tx), request_hash=ask, ran_steps=True, execution=ran
+        )
+    )
+    marker = state.read_held_marker_with_tag(held_dir, conv)
+    self.assertEqual((marker[0], marker[3]), ([held_hash], {held_hash: 3}))
+    skipped = state.new_held_marker_tag()
+    for where in ("", "elsewhere"):
+      with self.subTest(where=where):
+        st_dir = self.root / f"record_{where or 'here'}"
+        self.assertTrue(
+            state.add_to_skip_record(
+                st_dir,
+                conv,
+                (marker[0], marker[1], skipped, marker[3]),
+                None,
+                absorbed=[marker[2]],
+                held_dir=held_dir if where else None,
+            )
+        )
+        took = (
+            state.read_held_executions(st_dir, conv),
+            state.read_held_requests(st_dir, conv),
+            state.read_skip_record_with_absorbed(st_dir, conv)[1],
+        )
+        want = ([ran], {held_hash: ask}, [marker[2]]) if where else ([], {}, [])
+        self.assertEqual(took, want)
+        self.assertEqual(
+            state.read_skip_record(st_dir, conv), ([held_hash], False, skipped, {held_hash: 3})
+        )
+    self.assertEqual(state.read_held_marker_with_tag(held_dir, conv), marker)
 
   def test_a_held_marker_is_not_written_while_its_lock_is_not_free(self) -> None:
     """A held marker whose lock is not free is neither written nor created.

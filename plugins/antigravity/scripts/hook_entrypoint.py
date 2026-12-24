@@ -4011,16 +4011,31 @@ def handle_hook(
     # What it lists is recorded first, for a state of the conversation kept
     # in another directory (see state.read_skip_record), and so is its tag,
     # as the record then holds all of it even where it cannot be removed.
-    # The record that was skipped as well holds all a marker shared lists,
-    # which would else be shared again.
+    # That is only in the first of _record_dirs, which every state reads,
+    # and into the record this event read there, with the requests and
+    # executions the marker holds back, wherever it is kept. While that
+    # cannot be, as when the lock there is not free, or the record read is
+    # kept in another directory, the marker is left for a later event of the
+    # turn, or the next turn start: a record elsewhere would not hold all it
+    # lists for every state, and one written since it was read would take a
+    # new tag. The record that was skipped as well holds all a marker shared
+    # lists, which would else be shared again.
     markers = dict(shared_markers)
     if held_marker_seen is not None:
+      first = _record_dirs()[0]
+      if skip_record is not None and not _same_dir(skip_record_dir, first):
+        return
       hashes, lost, seen_tag, sizes = held_marker_seen
-      if not _add_to_skip_record(
+      if not state_mod.add_to_skip_record(
+          first,
+          conversation_id,
           (hashes, lost, tag, sizes),
           skip_record,
+          env=env_map,
+          lock_timeout_s=lock_timeout_s,
           request_written=_request_written,
           absorbed=[seen_tag] if seen_tag else [],
+          held_dir=held_marker_dir,
       ):
         return
       markers[held_marker_dir] = held_marker_seen
@@ -4057,6 +4072,8 @@ def handle_hook(
   # another, which the skip record then holds as well (see shared_markers).
   held_marker_dir = ""
   held_marker_seen: Any = None
+  # The skip record it read, and where.
+  skip_record_dir = ""
   skip_record: Any = None
   # By directory, each marker of another one the skip record holds all of.
   shared_markers: dict[str, Any] = {}
@@ -4115,7 +4132,6 @@ def handle_hook(
         # With more than one, no state knows every workspace of the turn.
         and len({os.path.realpath(kept_dir) for kept_dir in kept_in}) == 1
         and ran_steps
-        and not _read_held_marker()[0]
     )
     if unnamed_ws_event:
       cfg = dataclasses.replace(cfg, state_dir=kept_in[0])
@@ -4817,23 +4833,42 @@ def handle_hook(
     def _hold_while_waiting(
         waiting: list[Any], marker: Any, record_dir: str, record: Any
     ) -> None:
-      # An event that waits for a held turn holds the transcript it names as
-      # well. One that only the skip record holds is over elsewhere, so that
-      # holds back no more than the states that did not skip it, and the
-      # transcript is added there. While that cannot be, as when its lock is
-      # not free, the turn is marked held, and else held by this state.
-      if not transcript_path:
+      # An event that waits for a held turn holds what an event of that turn
+      # holds: the transcript it names and how large that is, the request it
+      # has yet to write there, and its execution, also when it names no
+      # transcript. One that only the skip record holds is over elsewhere, so
+      # that holds back no more than the states that did not skip it, and all
+      # that is added there, with no tag, as a state that skipped the record
+      # still has. While that cannot be, as when its lock is not free, the
+      # turn is marked held, and else held by this state.
+      if not (transcript_path or ran_steps or event_execution):
         return
+      tx_hash = state_mod.path_hash(transcript_path) if transcript_path else ""
+      # The request of the next turn may be written by then.
+      size = (
+          0
+          if event_name == "SessionStart"
+          else state_mod.transcript_size(transcript_path)
+      )
       if (
           marker not in waiting
           and record is not None
           and state_mod.add_to_skip_record(
               record_dir,
               conversation_id,
-              ([state_mod.path_hash(transcript_path)], False, "", {}),
+              (
+                  [tx_hash] if tx_hash else [],
+                  False,
+                  "",
+                  {tx_hash: size} if tx_hash and size else {},
+              ),
               record,
               env=env_map,
               lock_timeout_s=lock_timeout_s,
+              request_hash=_unwritten_request(),
+              ran_steps=ran_steps,
+              executions=[event_execution] if event_execution else [],
+              request_written=_request_written,
           )
       ):
         return

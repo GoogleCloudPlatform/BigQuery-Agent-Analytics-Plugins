@@ -3503,6 +3503,7 @@ def add_to_skip_record(
     executions: Sequence[str] = (),
     request_written: RequestWritten | None = None,
     absorbed: Sequence[str] = (),
+    held_dir: str | os.PathLike[str] | None = None,
 ) -> bool:
   """Adds what ``marker`` lists to the skip record (see read_skip_record).
 
@@ -3521,13 +3522,22 @@ def add_to_skip_record(
   when it takes another, as it still holds all that was written with that
   (see share_held_records), and each of ``absorbed`` a held marker there is
   still written with: the tag of one ``marker`` holds all of, as what a turn
-  start skipped of it. Best effort, as mark_transcript_held is; returns
+  start skipped of it. The held marker meant is the one kept with the record,
+  or the one in ``held_dir`` when given, as one a turn start read in another
+  directory. That one is read without its lock: what is read is that write or
+  a later one, and the caller removes it only while it has the tag it read
+  (see unlink_held_marker). Best effort, as mark_transcript_held is; returns
   whether it was written.
   """
   try:
     directory = ensure_private_dir(state_dir, env=env)
     digest = _conv_digest(conversation_id or "default")
     path = directory / f"skip-{digest}.json"
+    held_path = (
+        directory / f"held-{digest}.json"
+        if held_dir is None
+        else _existing_state_path(held_dir, "held", conversation_id, env=env)
+    )
     with _held_marker_lock(directory, lock_timeout_s) as locked:
       if not locked:
         return False
@@ -3552,9 +3562,7 @@ def add_to_skip_record(
             sizes.get(added, 0),
             request_written,
         )
-      held, held_requests, held_executions, _absorbed = _held_doc(
-          directory / f"held-{digest}.json"
-      )
+      held, held_requests, held_executions, _absorbed = _held_doc(held_path)
       requests = merge_held_requests(requests, held_requests)
       all_executions = merge_execution_hashes(
           kept, list(executions), held_executions

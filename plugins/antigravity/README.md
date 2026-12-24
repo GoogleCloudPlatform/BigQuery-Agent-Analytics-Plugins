@@ -632,14 +632,22 @@ tighten-only**:
   starts in skips the held turn, so once the marker is removed a skip record
   (`skip-<digest>.json`, kept where a marker would be) keeps what it listed. A
   state that has not skipped what the record lists sends nothing until a turn
-  starts there, which skips it. An event blocked in a child workspace, or by the
+  starts there, which skips it. Such an event adds to the record what an event
+  of the held turn holds: the transcript it names and how large that is, the
+  request it has yet to write there, and its execution, also when it names no
+  transcript. An event blocked in a child workspace, or by the
   parent workspace's config, adds its transcript as well, or the one read last
   when it names none, and its execution, as only the state it ran under holds
   its limits; with no transcript known, the record still holds back that
   execution, and every state that did not skip it. When the first directory
   cannot take the record, as its lock is not free, it goes to the next one,
   and the state of the blocked event then waits for a turn start too, as not
-  every state reads that one; when none can, the turn is held (see above). The
+  every state reads that one; when none can, the turn is held (see above). A
+  marker a turn start skipped is added, with the requests and executions it
+  holds back, only to the record in the first directory, also when it is kept
+  in another one, and is removed only then. While that lock is not free, or
+  the record the turn start read is kept in another directory, the marker is
+  left for a later event of the turn, or the next turn start. The
   record also keeps the largest size each was seen with, the request a held
   turn has yet to write there, so a turn that may ask the same is held in
   every state, and the executions of the turns it holds. What a held turn left
@@ -659,10 +667,11 @@ tighten-only**:
   adds what is left. The record, like the marker, is written only under their
   lock, and swept like it.
 
-  The other events of that turn send while the marker keeps the tag that turn
-  start read, for example when its lock was not free in time to remove it, as
-  long as a skip record read with it had the same tag, if any. A marker or
-  record written again since, or one that can no longer be read, holds
+  The other events of that turn, those that name no workspace too, send while
+  the marker keeps the tag that turn start read, for example when its lock was
+  not free in time to remove it, as long as a skip record read with it had the
+  same tag, if any. A skip record read with it that had another tag, a marker
+  or record written again since, or one that can no longer be read, holds
   everything back again until the next turn starts, which skips again what its
   transcript holds by then, so the steps of the turn in between are not sent.
   The record takes a new tag whenever a marker or record it has not taken yet
