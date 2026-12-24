@@ -1274,6 +1274,47 @@ def _skip_record_tag(record: Any, marker: Any, *, state_mod: Any) -> str:
   return tag or state_mod.new_held_marker_tag()
 
 
+def _grown_past_skipped(
+    state: Mapping[str, Any], grown: Mapping[str, int], *, state_mod: Any
+) -> bool:
+  """Whether a transcript the skip record lists grew past what a state skipped.
+
+  ``grown`` holds the size each grew to while the record kept the tag that
+  ``state`` keeps (see state.read_skip_record_with_grown). The state skipped
+  each only as far as it was when a turn started there. It may have read on
+  since in the one it reads now, but that counts only while it is still the
+  file it read. What was written past both may be of the held turn, so the
+  state waits for its next turn start, which skips it, as a state that did not
+  skip the record does. Where it read other transcripts to is not counted, so
+  it waits for those too.
+  """
+  if not grown:
+    return False
+  raw = state.get("skip_transcript_sizes")
+  skipped = raw if isinstance(raw, Mapping) else {}
+  path = str(state.get("transcript_path") or "")
+  current = str(state.get("transcript_path_hash") or "") or (
+      state_mod.path_hash(path) if path else ""
+  )
+  for held_hash, size in grown.items():
+    known = int(skipped.get(held_hash) or 0)
+    if size > known and path and held_hash == current:
+      offset = int(state.get("transcript_offset") or 0)
+      if size <= offset and (
+          _validate_saved_transcript_offset(
+              Path(path),
+              offset,
+              saved_inode=int(state.get("transcript_inode") or 0),
+              saved_digest=str(state.get("transcript_prefix_digest") or ""),
+          )
+          is not None
+      ):
+        known = offset
+    if size > known:
+      return True
+  return False
+
+
 def _skip_held_turn(
     state: dict[str, Any],
     transcript_path: str,
@@ -3836,7 +3877,7 @@ def handle_hook(
     # The first held marker the skip record does not hold all of, as one
     # written since the record took it (see state.share_held_records); else,
     # unless ``uncovered_only``, the first there is.
-    _record_dir, record, taken = _read_skip_record()
+    _record_dir, record, taken, _grown = _read_skip_record()
     covered: tuple[str, Any] = ("", None)
     for held_dir in _record_dirs():
       seen = state_mod.read_held_marker_with_tag(
@@ -3854,16 +3895,17 @@ def handle_hook(
         covered = (held_dir, seen)
     return ("", None) if uncovered_only else covered
 
-  def _read_skip_record() -> tuple[str, Any, list[str]]:
-    # The first skip record there is, and the tags of the writes it holds all
-    # of (see state.read_skip_record_with_absorbed).
+  def _read_skip_record() -> tuple[str, Any, list[str], dict[str, int]]:
+    # The first skip record there is, the tags of the writes it holds all of
+    # (see state.read_skip_record_with_absorbed), and what the transcripts it
+    # lists grew to since it took its tag (see _grown_past_skipped).
     for held_dir in _record_dirs():
-      seen, absorbed = state_mod.read_skip_record_with_absorbed(
+      seen, absorbed, grown = state_mod.read_skip_record_with_grown(
           held_dir, conversation_id, env=env_map
       )
       if seen is not None:
-        return held_dir, seen, absorbed
-    return "", None, []
+        return held_dir, seen, absorbed, grown
+    return "", None, [], {}
 
   def _share_own_records() -> None:
     # What a held turn left in another of _record_dirs than the first, as
@@ -3923,7 +3965,7 @@ def handle_hook(
     if _read_held_marker(uncovered_only=True)[0]:
       # A held marker holds back every state already.
       return False
-    _skip_dir, seen, _absorbed = _read_skip_record()
+    _skip_dir, seen, _absorbed, grown = _read_skip_record()
     tag = state_mod.new_held_marker_tag()
     tx_hash = (
         state_mod.path_hash(transcript_path)
@@ -3958,11 +4000,17 @@ def handle_hook(
       return True
     if written != _record_dirs()[0] or (
         seen is not None
-        and not (seen[2] and seen[2] == state.get("held_marker_tag"))
+        and not (
+            seen[2]
+            and seen[2] == state.get("held_marker_tag")
+            and not _grown_past_skipped(state, grown, state_mod=state_mod)
+        )
     ):
-      # It has still to skip what the record held before, or the record is
-      # kept where not every state of the conversation reads it, as the
-      # first directory could not be written, so this one waits for it too.
+      # It has still to skip what the record held before, also where a
+      # transcript it lists grew past what this one skipped of it, or the
+      # record is kept where not every state of the conversation reads it, as
+      # the first directory could not be written, so this one waits for it
+      # too.
       return False
     state["held_marker_tag"] = tag
     return True
@@ -4809,7 +4857,7 @@ def handle_hook(
       )
 
     def _not_skipped(
-        record: Any, marker: Any, absorbed: list[str]
+        record: Any, marker: Any, absorbed: list[str], grown: Mapping[str, int]
     ) -> list[Any]:
       # Those of the skip record and held marker read that this state did not
       # skip (see below): an event waits for the turn start that skips them.
@@ -4817,7 +4865,7 @@ def handle_hook(
       record_skipped = bool(
           record is not None and record[2] and record[2] == state_tag
       )
-      return [
+      waiting = [
           seen
           for seen in (record, marker)
           if seen is not None
@@ -4829,6 +4877,11 @@ def handle_hook(
               )
           )
       ]
+      if record_skipped and _grown_past_skipped(st, grown, state_mod=state_mod):
+        # It skipped the record, but not all that a transcript it lists grew
+        # to since.
+        waiting.insert(0, record)
+      return waiting
 
     def _hold_while_waiting(
         waiting: list[Any], marker: Any, record_dir: str, record: Any
@@ -4842,8 +4895,8 @@ def handle_hook(
       # that skipped the record did not skip a transcript, request or execution
       # this adds, so the record then takes a new tag, and that state waits for
       # its next turn start too. A larger size of a transcript the record lists
-      # keeps the tag, as that state reads it only from where it ended when a
-      # turn started in it.
+      # keeps the tag, but the record notes it: a state that did not skip or
+      # read that transcript as far waits as well (see _grown_past_skipped).
       if not (transcript_path or ran_steps or event_execution):
         return
       tx_hash = state_mod.path_hash(transcript_path) if transcript_path else ""
@@ -5046,8 +5099,8 @@ def handle_hook(
       # turn, so they are held as those of an event of that turn are (see
       # below).
       _unnamed_dir, unnamed_marker = _read_held_marker()
-      record_dir, record, absorbed = _read_skip_record()
-      waiting = _not_skipped(record, unnamed_marker, absorbed)
+      record_dir, record, absorbed, grown = _read_skip_record()
+      waiting = _not_skipped(record, unnamed_marker, absorbed, grown)
       if unshared_records:
         if not _mark_held():
           _hold_in_state()
@@ -5497,7 +5550,9 @@ def handle_hook(
       _keep_policy_while_held()
       return response, []
     held_marker_dir, held_marker_seen = _read_held_marker()
-    skip_record_dir, skip_record, skip_absorbed = _read_skip_record()
+    skip_record_dir, skip_record, skip_absorbed, skip_grown = (
+        _read_skip_record()
+    )
     if disabled_by_owner:
       if held_marker_seen is not None:
         if not _mark_held():
@@ -5525,8 +5580,13 @@ def handle_hook(
       # nothing, so the skip record a removed marker leaves holds it back the
       # same way until a turn starts there. A state that skipped the record
       # skipped as well a marker it holds all of, as one that could not be
-      # removed (see state.read_skip_record_with_absorbed).
-      waiting_for = _not_skipped(skip_record, held_marker_seen, skip_absorbed)
+      # removed (see state.read_skip_record_with_absorbed). A state that keeps
+      # the tag of the record skipped what it held then, but not what a
+      # transcript it lists grew to since past where the state skipped or read
+      # it to, which holds the state back too (see _grown_past_skipped).
+      waiting_for = _not_skipped(
+          skip_record, held_marker_seen, skip_absorbed, skip_grown
+      )
       if held_marker_seen is not None and held_marker_seen not in waiting_for:
         # Skipped already, but not removed yet. A skip record that does not
         # keep the tag of this state was written since, also when the marker

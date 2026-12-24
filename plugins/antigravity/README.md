@@ -636,13 +636,15 @@ tighten-only**:
   of the held turn holds: the transcript it names and how large that is, the
   request it has yet to write there, and its execution, also when it names no
   transcript. When that adds a transcript, request or execution the record
-  does not hold yet, it takes a new tag, so a state that skipped it waits for
-  its next turn start too, and what is left of a turn in progress there is
-  not sent. That recurs with each such event until a turn starts in the state
-  it ran in. One that adds nothing else, as a larger size of a transcript the
-  record lists, keeps the tag, as a state that skipped the record reads that
-  transcript only from where it ended when a turn started in it. An event
-  blocked in a child workspace, or by the
+  does not hold yet, or a request the record noted is found written by then,
+  it takes a new tag, so a state that skipped it waits for its next turn
+  start too, and what is left of a turn in progress there is not sent. That
+  recurs with each such event until a turn starts in the state it ran in. A
+  larger size of a transcript the record lists keeps the tag, but the record
+  notes it until it takes another: a state that skipped the record, but less
+  of that transcript, waits for its next turn start as well, unless that is
+  the one it reads now, and it read that file as far. An event blocked in a
+  child workspace, or by the
   parent workspace's config, adds its transcript as well, or the one read last
   when it names none, and its execution, as only the state it ran under holds
   its limits; with no transcript known, the record still holds back that
