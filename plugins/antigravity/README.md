@@ -329,6 +329,15 @@ precedence (highest priority first):
    `"metadata_only"`, `false`, and `false`) is copied and a copy never loosens
    a key. `notices` names each copied setting and each setting the keys
    disagree on.
+   When `enable` or `disable` adds the first key for a workspace that the rule
+   of a parent folder applied to, the new rule replaces that one, so it starts
+   as a copy of it: every setting but `enabled` and `agy_project`, such as
+   `dry_run`, `privacy_mode`, the destination, `http_endpoint`, and
+   `access_token_command`, and `notices` names them. The flags given then
+   change the copy, and a later `enable` of a rule that `disable` added keeps
+   them. When the parent rule cannot be told from another key for the same
+   folder, nothing is copied, and the notice asks to repeat the settings to
+   keep instead.
 4. **Environment variables**: `BQAA_PROJECT_ID` (`GCP_PROJECT_ID`,
    `GOOGLE_CLOUD_PROJECT`), `BQAA_DATASET` (`BQ_DATASET`), `BQAA_TABLE`
    (`BQ_TABLE`), `BQAA_AGY_PROJECT`, `BQAA_PRIVACY_MODE`, `BQAA_DRY_RUN`,
@@ -664,13 +673,21 @@ UTF-8 cannot encode (a lone surrogate such as `"\ud800"`), before they write
 anything. With `--json`, the `entry` that `enable --local` prints holds all
 settings of the file, with secrets redacted.
 
-`enable --local` refuses `--gcp-project` (or `--project`), `--dataset`,
-`--table`, and `--location`, even with a blank value, as a workspace-local
-config sets no destination unless the global config sets
-`"allow_workspace_destination_override": true`. It exits `1`, changes no file,
-and gives the same command without `--local`, which saves the destination and
-the other settings given in the workspace's project rule. It gives no command
-when a destination value is blank.
+`enable --local` writes `--gcp-project` (or `--project`), `--dataset`,
+`--table`, and `--location` only when the global config turns
+`allow_workspace_destination_override` on for the workspace: with `true` in
+the project rule that applies to it or, when that rule does not set it, at the
+top level or in `"defaults"`. A workspace-local config sets no destination
+otherwise, so without it `enable --local` refuses these flags: it exits `1`,
+changes no file, and gives the same command without `--local`, which saves the
+destination and the other settings given in the workspace's project rule.
+While the global config cannot be read, whether it turns the override on is
+unknown, so `enable --local` refuses these flags without a command, as
+`enable` without `--local` would replace that file: fix the file first (see
+the `warnings` of `bqaa_agy.py status --json`). In every scope, `enable`
+refuses a destination flag with a blank value, such as `--dataset "$DATASET"`
+with `DATASET` unset, and asks for a non-empty value or no flag, so a missing
+value never falls back to the default destination unnoticed.
 
 Config files larger than 1 MiB are not read. A change that takes a file over that
 size is saved all the same, and a note says so. Files are saved indented, and the
@@ -799,6 +816,41 @@ one budget shared by every lock wait and drain, across all destinations with
   50 ms, and an insert already in flight can finish shortly after the deadline.
   Where `fcntl.flock` is unavailable (for example, on Windows) there is no lock
   to wait for, so `--wait` never blocks on one.
+
+The queue of a BigQuery table holds the rows of every workspace that writes to
+it, and the `http_endpoint` they are for depends on the workspace: a project
+rule can set one, and other workspaces use `"defaults"` or
+`BQAA_HTTP_ENDPOINT`. So `flush` (with or without `--all`) and `drain` send
+each queue with a config that writes to its table, out of the global config's
+project rules, the config of a workspace that no rule applies to, and the one
+of the current workspace, each with the current environment. A project rule
+writes to the table it names even while it is off, as it may have queued rows
+before; another config does while its tracing is on. When none of them names a
+table, its rows are from before, and every config that names it counts. Where
+they all use one `http_endpoint`, or `BQAA_BIGQUERY_API_BASE` sends every
+request to one place, every queue is sent as before. Otherwise a queue goes to
+the `http_endpoint` of the configs that write to its table, with the current
+workspace's config (its token command included) when that is for the same
+endpoint, as before, or else with one of theirs. It is left as it is instead,
+and when it holds rows it reports `outcome: "error"`, the command exits `1`,
+and the text output counts it on a `Left queued:` line, when:
+
+- configs with different `http_endpoint` values write to its table, or may: a
+  config that turns `allow_workspace_destination_override` on lets a workspace
+  choose its table, so it counts for every table when it is a project rule or
+  its tracing is on, or while `BQAA_TRACE_ENABLED=true` is set. `last_error`
+  starts with `endpoint_conflict:`. Give them one `http_endpoint`, or separate
+  tables.
+- no config names its table, while the configs use more than one
+  `http_endpoint`: `endpoint_unknown:`. Flush it from the workspace that
+  queued it (`flush --workspace <dir>`).
+- the global config cannot be read, so the rules that may set an endpoint are
+  unknown, or `scripts/config.py` is missing while a rule sets one:
+  `routing_unavailable:`.
+
+The background drainer, `import --flush`, and `backfill` send the queue of the
+current workspace with its own config, so configs that write to one table
+should use one `http_endpoint`.
 
 `bqaa_agy.py import` writes rows only for a workspace whose tracing is on, as
 the hooks do. For a workspace that was never enabled or opted out, one whose

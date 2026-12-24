@@ -1771,6 +1771,35 @@ def _deadline_spent_result(dest_dir: Path) -> dict[str, Any]:
     return stats
 
 
+def skipped_destination_result(
+    dest_dir: Path, reason: str, *, wait_for_lock: bool = False
+) -> dict[str, Any]:
+    """Report a destination that ``flush`` or ``drain`` leaves queued for ``reason``.
+
+    Counts the queue without taking ``.drainer.lock``, sending, or writing
+    ``.drain_status.json``. Queued rows give ``outcome="error"`` with
+    ``last_error=reason``; an empty or missing queue is ``idle``. With
+    ``wait_for_lock`` the result also carries the ``flush --wait`` fields.
+    """
+    dest_dir = Path(dest_dir)
+    stats = _new_drain_stats(dest_dir)
+    if wait_for_lock:
+        stats.update(lock_wait_s=0.0, lock_wait_timed_out=False)
+    try:
+        stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
+    except OSError as exc:
+        stats["outcome"] = "error"
+        stats["pending_count_complete"] = False
+        stats["last_error"] = _bq_rest.redact_diagnostic(
+            f"{reason}; queue_dir_unreadable: {exc}", 1000
+        )
+        return stats
+    if stats["pending_remaining"] > 0:
+        stats["outcome"] = "error"
+        stats["last_error"] = reason
+    return stats
+
+
 def drain_destinations_with_wait(
     dest_dirs: Iterable[Path],
     cfg: Any = None,
@@ -1779,6 +1808,7 @@ def drain_destinations_with_wait(
     ignore_backoff: bool = True,
     client: Any | None = None,
     api_base: str | None = None,
+    cfg_by_dest: Mapping[Path, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Drain ``dest_dirs`` in order under one shared ``timeout_s`` budget.
 
@@ -1787,6 +1817,8 @@ def drain_destinations_with_wait(
     whatever remains of the single wall-clock budget. A destination reached
     after the budget is spent is only counted (``outcome="timeout"`` with
     ``last_error="drain_timeout"`` when rows are queued): no wait, lock, or send.
+    A destination in ``cfg_by_dest`` is drained with the config given for it
+    (``flush`` gives each queue the config for its endpoint), others with ``cfg``.
 
     Lock polling has 50 ms granularity, and the deadline is checked between
     envelopes, so an insert already in flight (and its status write) can end
@@ -1804,7 +1836,7 @@ def drain_destinations_with_wait(
         results.append(
             drain_destination(
                 dest,
-                cfg,
+                cfg_by_dest.get(dest, cfg) if cfg_by_dest is not None else cfg,
                 once=True,
                 deadline_s=remaining_s,
                 ignore_backoff=ignore_backoff,

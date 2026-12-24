@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 import errno
 import getpass
@@ -1998,3 +1999,66 @@ def resolve_config(
       cfg.state_dir = _stored_path_text(plugin_data, base_data, "state")
 
   return cfg
+
+
+def routing_configs(
+    global_config: Mapping[str, Any],
+    *,
+    env: Mapping[str, str] | None = None,
+    config_path: str | None = None,
+) -> list[ResolvedConfig]:
+  """Returns the configs a workspace can resolve to under ``global_config``.
+
+  The first is for a workspace that no project rule applies to. Then comes one
+  per project rule, in sorted key order, as resolve_config gives it for a
+  workspace that the rule applies to and that has no workspace-local config; keys
+  that name no directory are skipped, as there. No workspace is read. A
+  workspace-local config can change the destination (with
+  allow_workspace_destination_override) but never http_endpoint or
+  access_token_command, so these name every endpoint that rows queued under
+  ``env`` can be meant for. ``global_config`` is the already-validated content of
+  the global config file at ``config_path``. Costs two resolve_config passes
+  without a workspace, plus one layer per rule.
+  """
+  env_map = _get_env_map(env)
+  configs = [
+      resolve_config(env=env_map, config_path=config_path, global_config=global_config)
+  ]
+  projects = global_config.get("projects")
+  if not isinstance(projects, Mapping):
+    return configs
+  trace = (env_map.get("BQAA_TRACE_ENABLED") or "").strip().lower()
+  # The layers under a project rule: resolve_config applies BQAA_TRACE_ENABLED
+  # (to turn tracing on, or off as the kill switch) after the rule.
+  under = configs[0]
+  if "BQAA_TRACE_ENABLED" in env_map:
+    under = resolve_config(
+        env={k: v for k, v in env_map.items() if k != "BQAA_TRACE_ENABLED"},
+        config_path=config_path,
+        global_config=global_config,
+    )
+    if trace in _TRUTHY and "env" not in under.source_chain:
+      under.source_chain.append("env")
+  for raw_prefix in sorted(k for k in projects if isinstance(k, str)):
+    entry = projects[raw_prefix]
+    if not raw_prefix.strip() or not isinstance(entry, dict):
+      continue
+    try:
+      prefix_expanded = _expand_path(raw_prefix, env_map)
+      if has_unexpanded_tilde(prefix_expanded):
+        continue
+      os.path.realpath(os.path.abspath(str(prefix_expanded)))
+    except (OSError, RuntimeError, ValueError):
+      continue
+    scoped = copy.deepcopy(under)
+    enabled_set = _apply_trusted_layer(
+        scoped, entry, env_map, layer_label="global:project"
+    )
+    scoped.source_chain.append(f"global:project:{raw_prefix}")
+    if trace in _TRUTHY and not enabled_set and scoped.gcp_project and scoped.dataset:
+      scoped.enabled = True
+    if trace in _FALSY:
+      scoped.enabled = False
+      scoped.source_chain.append("env:kill_switch")
+    configs.append(scoped)
+  return configs

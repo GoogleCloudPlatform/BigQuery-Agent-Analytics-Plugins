@@ -5441,6 +5441,91 @@ class FlushWaitDrainerTests(unittest.TestCase):
                 client=self.client,
             )
 
+    def test_skipped_destination_result_counts_the_queue_without_draining_it(self) -> None:
+        """A queue that ``flush`` or ``drain`` leaves for a reason is only counted.
+
+        No lock, request, or drain status: queued rows give an error naming the
+        reason, an empty or missing queue is idle, and a queue that cannot be
+        listed is an error with an incomplete count.
+        """
+        _, dest = self._queue("ds_held", 2)
+        empty = self.spool_root / "dest-0000000000000000"
+        empty.mkdir(mode=0o700)
+        missing = self.spool_root / "dest-1111111111111111"
+        reason = "endpoint_conflict: held in a test"
+        with mock.patch.object(
+            drainer, "acquire_dest_lock", side_effect=AssertionError("lock touched")
+        ):
+            for wait in (False, True):
+                with self.subTest(wait=wait):
+                    keys = self.BASE_KEYS | (
+                        {"lock_wait_s", "lock_wait_timed_out"} if wait else set()
+                    )
+                    held = drainer.skipped_destination_result(dest, reason, wait_for_lock=wait)
+                    self.assertEqual(set(held), keys)
+                    self.assertEqual(
+                        [held[k] for k in ("outcome", "last_error", "pending_remaining", "dest_dir")],
+                        ["error", reason, 2, str(dest)],
+                    )
+                    self.assertIs(held["pending_count_complete"], True)
+                    if wait:
+                        self.assertEqual(
+                            (held["lock_wait_s"], held["lock_wait_timed_out"]), (0.0, False)
+                        )
+                    for idle_dir in (empty, missing):
+                        idle = drainer.skipped_destination_result(
+                            idle_dir, reason, wait_for_lock=wait
+                        )
+                        self.assertEqual(set(idle), keys)
+                        self.assertEqual(
+                            [idle[k] for k in ("outcome", "last_error", "pending_remaining")],
+                            ["idle", None, 0],
+                        )
+            with mock.patch.object(
+                drainer._spool, "list_pending_files",
+                side_effect=PermissionError(13, "Permission denied"),
+            ):
+                unreadable = drainer.skipped_destination_result(dest, reason)
+        self.assertEqual(unreadable["outcome"], "error")
+        self.assertIs(unreadable["pending_count_complete"], False)
+        self.assertTrue(
+            unreadable["last_error"].startswith(f"{reason}; queue_dir_unreadable: "), unreadable
+        )
+        self.assertEqual(len(spool.list_pending_files(dest)), 2)
+        self.assertFalse(spool.status_file(dest).exists())
+        self.assertFalse(missing.exists())
+        self.assertEqual(self.server.requests, [])
+
+    def test_wait_drains_each_destination_with_the_config_given_for_it(self) -> None:
+        """A queue in ``cfg_by_dest`` is sent with that config, to its http_endpoint."""
+        server_b = MockBigQueryServer()
+        self.addCleanup(server_b.close)
+        cfg_a, dest_a = self._queue("ds_route_a", 1)
+        cfg_b, dest_b = self._queue("ds_route_b", 1)
+        cfg_b.http_endpoint = server_b.base_url
+        env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("BQAA_BIGQUERY_API_BASE", "BQAA_HTTP_ENDPOINT")
+        }
+        env["BQAA_ACCESS_TOKEN"] = "tok-route"
+        with mock.patch.dict(os.environ, env, clear=True):
+            results = drainer.drain_destinations_with_wait(
+                [dest_a, dest_b], cfg_a, timeout_s=30, cfg_by_dest={dest_b: cfg_b}
+            )
+        self.assertEqual([r["outcome"] for r in results], ["ok", "ok"])
+
+        def insert_paths(server: MockBigQueryServer) -> list[str]:
+            return [
+                req["path"] for req in server.requests
+                if req["method"] == "POST" and req["path"].endswith("/insertAll")
+            ]
+
+        (path_a,) = insert_paths(self.server)
+        (path_b,) = insert_paths(server_b)
+        self.assertIn("/datasets/ds_route_a/", path_a)
+        self.assertIn("/datasets/ds_route_b/", path_b)
+        self.assertEqual(spool.list_pending_files(dest_a) + spool.list_pending_files(dest_b), [])
+
     def test_validate_wait_timeout_accepts_finite_non_negative_seconds_only(self) -> None:
         for value, expected in (
             (0, "0.0"),
