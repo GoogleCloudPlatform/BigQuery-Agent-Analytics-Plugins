@@ -4003,7 +4003,7 @@ def handle_hook(
           else []
       )
       prior_rows = (
-          transcript_mod.steps_to_rows(
+          _rows_for(
               steps_for_rows,
               cfg,
               conversation_id,
@@ -4200,19 +4200,40 @@ def handle_hook(
     # Which LLM rows are errors. A report's facts, its error text too, are only
     # held in memory, for this hook.
     hook_report: dict[str, Any] | None = None
+    row_plan_faults: list[str] = []
+    relabeled_ids: set[str] = set()  # LLM rows that the plan made errors
 
     def _guarded(work: Callable[[], Any], default: Any = None) -> Any:
       """Returns `work()`. An error only costs the error refinements of LLM rows."""
       try:
         return work()
       except Exception as exc:
-        state_mod.append_error_log(
-            cfg.state_dir, f"LLM row plan skipped ({type(exc).__name__})", env=env_map
-        )
+        if not row_plan_faults:  # Logged once per hook.
+          state_mod.append_error_log(
+              cfg.state_dir, f"LLM row plan skipped ({type(exc).__name__})", env=env_map
+          )
+        row_plan_faults.append(type(exc).__name__)
         return default
 
     def _row_mod(name: str) -> Any:
       return importlib.import_module(f"{__package__}.{name}" if __package__ else name)
+
+    def _rows_for(
+        *args: Any, timed: Mapping[int, Any] | None = None, **kwargs: Any
+    ) -> list[dict[str, Any]]:
+      """`steps_to_rows` with the plan of the hook; `timed` steps stay replies."""
+      own = bool(hook_report) and kwargs.get("invocation_id") == hook_report["inv"]
+      plan = _guarded(lambda: _row_mod("llm_links").plan_rows(
+          args[0], st, _row_mod("llm_errors"), report=hook_report, own=own,
+          keep=set(timed or ()), emitted=kwargs.get("emitted_steps"),
+          privacy_mode=cfg.privacy_mode, denied=transcript_mod._is_denied_tool_error,
+          redact=state_mod.sanitize_mod.redact_text,
+          event_id=lambda i: schema_mod.deterministic_event_id(
+              args[2], "LLM_RESPONSE", i, "planner")))
+      overrides = plan.overrides if plan else {}
+      rows = transcript_mod.steps_to_rows(*args, step_overrides=overrides, **kwargs)
+      relabeled_ids.update(_guarded(lambda: plan.commit(st, rows), set()) if plan else ())
+      return rows
 
     def _cursor() -> tuple[str, int, int]:
       return (
@@ -4351,7 +4372,7 @@ def handle_hook(
           seg_planner_meta: list[dict[str, int | None]] = (
               planner_meta_out if planner_meta_out is not None else []
           )
-          seg_rows = transcript_mod.steps_to_rows(
+          seg_rows = _rows_for(
               seg_steps,
               cfg,
               conversation_id,
@@ -4587,6 +4608,7 @@ def handle_hook(
                 )
               if any(
                   r.get("event_type") in ("LLM_RESPONSE", "USER_MESSAGE_RECEIVED")
+                  or r.get("event_id") in relabeled_ids
                   for r in seg_rows
               ):
                 st["last_stopped_turn"] = {}
@@ -4631,6 +4653,7 @@ def handle_hook(
               )
             if any(
                 r.get("event_type") in ("LLM_RESPONSE", "USER_MESSAGE_RECEIVED")
+                or r.get("event_id") in relabeled_ids
                 for r in seg_rows
             ):
               st["last_stopped_turn"] = {}
@@ -5310,7 +5333,7 @@ def handle_hook(
               emitted_planner_call_indices=emitted_planner_call_indices,
               inferred_out=pre_call_inferred,
           )
-          emitted_pre_rows = transcript_mod.steps_to_rows(
+          emitted_pre_rows = _rows_for(
               new_steps,
               cfg,
               conversation_id,
@@ -5541,7 +5564,7 @@ def handle_hook(
               emitted_planner_call_indices=emitted_planner_call_indices,
               inferred_out=pre_adopt_inferred,
           )
-          emitted_pre_rows = transcript_mod.steps_to_rows(
+          emitted_pre_rows = _rows_for(
               new_steps,
               cfg,
               conversation_id,
@@ -5894,7 +5917,7 @@ def handle_hook(
             strict_ambiguous=True,
             inferred_out=pt_call_inferred,
         )
-        emitted_other_rows = transcript_mod.steps_to_rows(
+        emitted_other_rows = _rows_for(
             other_steps,
             cfg,
             conversation_id,
@@ -7127,7 +7150,7 @@ def handle_hook(
                   break
               if late_planner_match:
                 late_meta: list[dict[str, int | None]] = []
-                late_rows = transcript_mod.steps_to_rows(
+                late_rows = _rows_for(
                     pretailed_post_steps,
                     cfg,
                     conversation_id,
@@ -7961,7 +7984,7 @@ def handle_hook(
                       else []
                   )
                   late_stop_rows = (
-                      transcript_mod.steps_to_rows(
+                      _rows_for(
                           flush_steps_to_emit,
                           cfg,
                           conversation_id,
@@ -8166,7 +8189,7 @@ def handle_hook(
                   else []
               )
               sc_rows = (
-                  transcript_mod.steps_to_rows(
+                  _rows_for(
                       sc_steps_to_emit,
                       cfg,
                       conversation_id,
@@ -9517,7 +9540,7 @@ def handle_hook(
               explicit_call_output_truncated=model_output_truncated,
               explicit_call_thinking_truncated=model_thinking_truncated,
           )
-          emitted_rows = transcript_mod.steps_to_rows(
+          emitted_rows = _rows_for(
               new_steps,
               cfg,
               conversation_id,
@@ -9534,6 +9557,7 @@ def handle_hook(
               planner_call_inferred=post_call_inferred,
               emitted_planner_meta=post_planner_meta,
               hook_context=payload,
+              timed=post_timed_calls,
           )
           _add_latencies(emitted_rows, post_timed_calls)
           _record_emitted_planner_calls(
@@ -10137,6 +10161,7 @@ def handle_hook(
           # told apart from another one by a final output that is cut or redacted.
           _timed(lambda t: t.turn_ended(llm_timing))
         stop_timed_calls = _follow_steps(new_steps, final=stop_said)
+        hook_report = _guarded(lambda: _row_mod("llm_errors").stop_facts(payload, inv=inv_id))
         if new_steps:
           stop_call_inferred: list[bool] = []
           stop_call_indices = _planner_call_indices_for_steps(
@@ -10148,7 +10173,7 @@ def handle_hook(
               strict_ambiguous=True,
               inferred_out=stop_call_inferred,
           )
-          stop_tx_rows = transcript_mod.steps_to_rows(
+          stop_tx_rows = _rows_for(
               new_steps,
               cfg,
               conversation_id,
@@ -10165,6 +10190,7 @@ def handle_hook(
               planner_call_inferred=stop_call_inferred,
               emitted_planner_meta=stop_planner_meta,
               hook_context=payload,
+              timed=stop_timed_calls,
           )
           _add_latencies(stop_tx_rows, stop_timed_calls)
           _record_emitted_planner_calls(

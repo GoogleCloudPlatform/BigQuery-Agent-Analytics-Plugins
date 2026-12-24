@@ -380,9 +380,29 @@ def steps_to_rows(
     emitted_planner_meta: list[dict[str, int | None]] | None = None,
     hook_context: Mapping[str, Any] | None = None,
     writer_mode: str = "hook+transcript",
+    step_overrides: Mapping[int, Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-  """Converts parsed transcript steps into normalized 17-column BQAA rows."""
+  """Converts parsed transcript steps into normalized 17-column BQAA rows.
+
+  `step_overrides` is the complete plan of the batch by step index (see
+  `llm_links`). `{"error": text}` makes a planner step without an error of its
+  own an `LLM_ERROR` row with that error, which keeps its event id. `{"echo":
+  i}` gives an `ERROR_MESSAGE` row `attributes.error_of`, the event id of step
+  `i` if this call made it an error, and `{"error_of": event_id}` gives it that
+  one. Without a plan, `llm_errors.plan_errors` plans the batch from its own
+  steps; if that fails, no step becomes an error.
+  """
   rows: list[dict[str, Any]] = []
+  if isinstance(step_overrides, Mapping):
+    overrides: Mapping[Any, Any] = step_overrides
+  else:
+    try:
+      overrides = importlib.import_module(
+          f"{_pkg}.llm_errors" if _pkg else "llm_errors"
+      ).plan_errors(steps, emitted_steps or (), denied=_is_denied_tool_error)
+    except Exception:
+      overrides = {}  # As before: no step becomes an error.
+  relabeled: dict[int, str] = {}
   extra_1p = _extract_correlation_attrs(hook_context)
   fallback_model = (
       str(hook_context.get("modelName") or "")
@@ -523,7 +543,13 @@ def steps_to_rows(
 
       err_str = str(step.get("error") or "")
       is_err = sstatus in ("ERROR", "INVALID") or bool(err_str)
-      event_type = "LLM_ERROR" if is_err else "LLM_RESPONSE"
+      # The event id keeps the type of the step's own error, so a step that the
+      # plan makes an error keeps its id.
+      id_type = event_type = "LLM_ERROR" if is_err else "LLM_RESPONSE"
+      planned = overrides.get(step_idx) if has_int_idx and not is_err else None
+      echo_err = planned.get("error") if isinstance(planned, Mapping) else None
+      if isinstance(echo_err, str) and echo_err.strip():
+        event_type, err_str, is_err = "LLM_ERROR", echo_err, True
 
       in_tok = step.get("input_tokens")
       cache_tok = step.get("cache_read_tokens")
@@ -610,13 +636,15 @@ def steps_to_rows(
           status="ERROR" if is_err else "OK",
           error_message=err_str or None,
           event_id=schema_mod.deterministic_event_id(
-              conversation_id, event_type, skey, "planner"
+              conversation_id, id_type, skey, "planner"
           ),
           timestamp=created_at,
           writer_mode=writer_mode,
           is_truncated=bool(step.get("truncated_fields")),
           cfg=cfg,
       )
+      if event_type != id_type:
+        relabeled[step_idx] = row["event_id"]
       if has_int_idx and emitted_steps is not None:
         emitted_steps.add(step_idx)
       if has_int_idx and emitted_planner_steps is not None:
@@ -652,6 +680,14 @@ def steps_to_rows(
           attrs["call_index"] = err_call_index
       if denied:
         attrs["denied"] = True
+      planned = overrides.get(step_idx) if has_int_idx and not denied else None
+      if isinstance(planned, Mapping):
+        # The message repeats the error of an echo, which counts the failure.
+        error_of = planned.get("error_of")
+        if isinstance(planned.get("echo"), int):
+          error_of = relabeled.get(planned["echo"])
+        if isinstance(error_of, str) and error_of:
+          attrs["error_of"] = error_of
       if step.get("error_code"):
         attrs["error_code"] = step["error_code"]
 

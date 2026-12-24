@@ -190,6 +190,20 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   hook row. The `event_id` of such a row differs from that of a reply row of
   the same call, and a report reuses the `event_id` of an earlier attempt only
   when their outcomes agree.
+
+  A transcript step that only repeats a failed call's error (an echo, such as
+  `API Error: <error>`, with no tool calls) is an `LLM_ERROR` with that error
+  when the hook that writes it sees the failure: the call's own report gives
+  that error alone and names the step by `stepIdx` or `initialNumSteps`, a
+  `Stop` with that error reads the step as the turn's last reply, or the
+  `ERROR_MESSAGE` step right after it, of the same call, has that error. The
+  echo keeps its `event_id`, usage and model, and that `ERROR_MESSAGE` row
+  names it in `attributes.error_of`, so `v_antigravity_events_dedup` and Sample
+  Queries 5 and 7 count the failure once. Under `full`, a message that a later
+  hook writes names its echo too: the state keeps the echo's id and position
+  and a digest of its error, never of a text that redaction changes. Under
+  `metadata_only` nothing of an error is kept, so such a failure counts twice.
+  A step that the hook times is never an echo.
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication

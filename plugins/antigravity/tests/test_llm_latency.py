@@ -371,9 +371,9 @@ class TestLatencyOfRetriedAndRepeatedCalls(_LatencyTestCase):
   """Sequences where it is easy to lose a reply, write it twice, or give it another call's time."""
 
   def test_failed_call_that_only_reports_its_error_times_no_step(self) -> None:
-    """A later step that repeats the error is no reply that the failed call's time belongs to."""
+    """A later step that repeats the error is the failed call's echo: an error row, which has no time."""
     err = "stream reset"
-    for privacy, text in (("full", f"API Error: {err}"), ("metadata_only", 23)):
+    for privacy, text, message in (("full", f"API Error: {err}", err), ("metadata_only", 23, f"[REDACTED: {len(err)} bytes]")):
       for call_index in (0, None):
         for at_report in (True, False):
           with self.subTest(privacy=privacy, call_index=call_index, at_report=at_report):
@@ -386,8 +386,9 @@ class TestLatencyOfRetriedAndRepeatedCalls(_LatencyTestCase):
             if not at_report:
               c.reply(1, f"API Error: {err}", call_index)
             c.stop(1_500, error=err)
-            self.assertEqual(c.llm(), [("RESPONSE", "step", text, None)])
-            self.assertEqual(c.query3(), [None])
+            self.assertEqual(c.llm(), [("ERROR", "step", text, None)])
+            self.assertEqual([r["error_message"] for r in c.rows if r["event_type"] == "LLM_ERROR"], [message])
+            self.assertEqual((c.view(), c.query3()), ([("ERROR", None)], []))
 
   def test_retry_of_a_failed_call_has_one_row_without_a_latency(self) -> None:
     """A late step of the failed attempt can come at any index, so the retry's step is not certain."""
@@ -490,14 +491,18 @@ class TestLatencyOfRetriedAndRepeatedCalls(_LatencyTestCase):
             self.assertEqual(c.llm(), [("RESPONSE", "hook", text, None) for text in texts])
 
   def test_failed_call_whose_report_has_text_keeps_its_rows_without_a_latency(self) -> None:
-    """A report that gives only its error, maybe after a label, writes an error row."""
+    """A report that gives only its error, maybe after a label, writes an error row, and so does a step that only repeats it.
+
+    A message that repeats the error of such a step names the step's row, so the
+    view counts the failure once.
+    """
     inner = "Internal server error: connection reset"
     http = "HTTP error 503: Service Unavailable"
-    for name, output, err, steps, want in (
-        ("the error alone", inner, inner, [("reply", inner)], [("ERROR", "hook", inner), ("RESPONSE", "step", inner)]),
-        ("a label", f"Request failed: {http}", http, [("error", http)], [("ERROR", "hook", f"Request failed: {http}"), ("ERROR", "step", http)]),
-        ("a partial reply", "Partial", "boom", [("reply", "Partial"), ("error", "boom")], [("RESPONSE", "hook", "Partial"), ("RESPONSE", "step", "Partial"), ("ERROR", "step", "boom")]),
-        ("an API error", "API Error: boom", "boom", [("reply", "API Error: boom"), ("error", "boom")], [("ERROR", "hook", "API Error: boom"), ("RESPONSE", "step", "API Error: boom"), ("ERROR", "step", "boom")]),
+    for name, output, err, steps, want, view in (
+        ("the error alone", inner, inner, [("reply", inner)], [("ERROR", "hook", inner), ("ERROR", "step", inner)], [("ERROR", None)]),
+        ("a label", f"Request failed: {http}", http, [("error", http)], [("ERROR", "hook", f"Request failed: {http}"), ("ERROR", "step", http)], None),
+        ("a partial reply", "Partial", "boom", [("reply", "Partial"), ("error", "boom")], [("RESPONSE", "hook", "Partial"), ("RESPONSE", "step", "Partial"), ("ERROR", "step", "boom")], [("RESPONSE", None), ("ERROR", None)]),
+        ("an API error", "API Error: boom", "boom", [("reply", "API Error: boom"), ("error", "boom")], [("ERROR", "hook", "API Error: boom"), ("ERROR", "step", "API Error: boom"), ("ERROR", "step", "boom")], [("ERROR", None)]),
     ):
       with self.subTest(case=name):
         c = self.conv()
@@ -508,8 +513,14 @@ class TestLatencyOfRetriedAndRepeatedCalls(_LatencyTestCase):
           getattr(c, kind)(i, text, 0)
         c.stop(1_500, error=err)
         self.assertEqual(c.llm(), [(*row, None) for row in want])
+        steps_by_index = {json.loads(str(r["attributes"])).get("step_index"): r for r in c.rows if r["event_type"] == "LLM_ERROR"}
+        error_of = json.loads(str(steps_by_index[2]["attributes"])).get("error_of") if 2 in steps_by_index else None
+        self.assertEqual(error_of, steps_by_index[1]["event_id"] if name == "an API error" else None)
+        if view is not None:
+          self.assertEqual(c.view(), view)
 
   def test_failed_calls_with_steps_in_one_batch_time_no_step(self) -> None:
+    """Each echo is an error row, and the message after it names it, so the view counts each failure once."""
     c = self.conv()
     c.user(0, "Q1")
     c.pre(1_000, 0)
@@ -522,11 +533,15 @@ class TestLatencyOfRetriedAndRepeatedCalls(_LatencyTestCase):
     c.error(4, "bang")
     c.stop(2_900, error="bang")
     self.assertEqual(c.llm(), [
-        ("RESPONSE", "step", "API Error: boom", None),
+        ("ERROR", "step", "API Error: boom", None),
         ("ERROR", "step", "boom", None),
-        ("RESPONSE", "step", "API Error: bang", None),
+        ("ERROR", "step", "API Error: bang", None),
         ("ERROR", "step", "bang", None),
     ])
+    ids = [r["event_id"] for r in c.rows if r["event_type"] == "LLM_ERROR"]
+    error_of = [json.loads(str(r["attributes"])).get("error_of") for r in c.rows if r["event_type"] == "LLM_ERROR"]
+    self.assertEqual(error_of, [None, ids[0], None, ids[2]])
+    self.assertEqual(c.view(), [("ERROR", None), ("ERROR", None)])
 
   def test_reply_whose_step_came_before_its_late_report_has_one_row(self) -> None:
     for next_call in (False, True):

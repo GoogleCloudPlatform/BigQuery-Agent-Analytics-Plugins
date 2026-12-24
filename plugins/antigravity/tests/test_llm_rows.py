@@ -12,15 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the hook rows of failed model calls, and for what their state keeps.
+"""Tests for the LLM rows of failed model calls, and for what their state keeps.
 
-A report that gives its error alone writes an `LLM_ERROR` hook row. A failed
+A report that gives its error alone writes an `LLM_ERROR` hook row, and so does
+a planner step that only says the error of its failed call, an echo. A failed
 attempt and its retry never share a row. Once the privacy mode is metadata_only,
-no digest of a reply's text is kept.
+no digest of a reply's text or of an error is kept.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 from pathlib import Path
 import sys
@@ -35,12 +37,16 @@ if _TESTS_DIR not in sys.path:
 
 import test_llm_latency as latency_tests  # noqa: E402  (it puts scripts/ on the path)
 
+import config  # noqa: E402
+import hook_entrypoint  # noqa: E402
 import llm_errors  # noqa: E402
 import llm_timing  # noqa: E402
 import state  # noqa: E402
+import transcript  # noqa: E402
 
 PRO = latency_tests.PRO
 ERR = "stream reset"
+TEXT = f"API Error: {ERR}"  # What the echo of a failed call says.
 _MODES = ("full", "metadata_only")
 
 
@@ -79,6 +85,48 @@ def _keys(value: Any) -> set[str]:
   if isinstance(value, list):
     return set().union(*(_keys(v) for v in value))
   return set()
+
+
+def _attrs(row: dict[str, Any]) -> dict[str, Any]:
+  return json.loads(str(row["attributes"]))
+
+
+def _step_rows(rows: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+  """Returns the LLM rows of transcript steps, by step index."""
+  return {
+      _attrs(r)["step_index"]: r
+      for r in rows
+      if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR") and _attrs(r).get("source") != "hook"
+  }
+
+
+def _cfg(privacy: str) -> config.ResolvedConfig:
+  return config.ResolvedConfig(
+      enabled=True,
+      agy_project="lat-proj",
+      gcp_project="gcp-lat",
+      dataset="agent_analytics",
+      user_id="dev",
+      privacy_mode=privacy,
+  )
+
+
+def _imported(c: latency_tests._Conversation) -> list[dict[str, Any]]:
+  """Returns the rows that an import of the conversation's transcript writes."""
+  steps, _, _ = transcript.iter_transcript_steps(c.tx, offset=0, max_bytes=0)
+  return transcript.steps_to_rows(steps, _cfg(c.privacy), "conv", writer_mode="import")
+
+
+def _view_steps(rows: list[dict[str, Any]]) -> list[tuple[Any, Any]]:
+  """Returns (type, step index) of the dedup view's model call rows."""
+  view = latency_tests.sql_tests._eval_views_in_sqlite(rows)["dedup"]
+  found = [(r["event_type"], r["step_index"]) for r in view if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR")]
+  return sorted(found, key=lambda t: (str(t[0]), -1 if t[1] is None else t[1]))
+
+
+def _errors_log(c: latency_tests._Conversation) -> str:
+  path = c.root / "state" / "errors.log"
+  return path.read_text(encoding="utf-8") if path.exists() else ""
 
 
 # Sequences whose first report can fail (`first`), and its next one (`again`).
@@ -141,6 +189,55 @@ def _delayed_report_in_next_turn(c, first, again, *, n=1):
 
 _SAME = (("both succeed", {}, {}), ("both fail", {"error": ERR}, {"error": ERR}))
 _FAILED = {"error": ERR}
+
+
+# Turns with an echo. Its step and the import's copy of it are made at one time.
+
+
+def _echo_named_by_its_report(c):
+  """The report of the failed call names its echo by stepIdx."""
+  c.user(0, "Q1", at=900)
+  c.pre(1_000, 0, n=1)
+  c.reply(1, TEXT, at=1_200)
+  c.post(1_300, 0, n=1, stepIdx=1, error=ERR)
+  c.stop(1_400)
+
+
+def _echo_after_quiet_steps(c):
+  """The echo is the first step at the report's initialNumSteps that becomes a row."""
+  c.user(0, "Q1", at=900)
+  c.pre(1_000, 0, n=1)
+  c.step(1, "CHECKPOINT")
+  c.step(2, "EPHEMERAL_MESSAGE")
+  c.reply(3, TEXT, at=1_200)
+  c.post(1_300, 0, n=1, error=ERR)
+  c.stop(1_400)
+
+
+def _echo_of_a_failed_stop(c):
+  """The echo comes after the report, and the Stop fails with its error."""
+  c.user(0, "Q1", at=900)
+  c.pre(1_000, 0, n=1)
+  c.post(1_300, 0, n=1, error=ERR)
+  c.reply(1, TEXT, at=1_350)
+  c.stop(1_400, error=ERR)
+
+
+def _echo_and_its_message(c):
+  """No report; the ERROR_MESSAGE step right after the echo gives its error."""
+  c.user(0, "Q1", at=900)
+  c.pre(1_000, 0, n=1)
+  c.reply(1, TEXT, at=1_200)
+  c.step(2, "ERROR_MESSAGE", at=1_200, error=ERR)
+  c.stop(1_400)
+
+
+_ECHOES = {
+    "named by its report": (_echo_named_by_its_report, 1),
+    "after quiet steps": (_echo_after_quiet_steps, 3),
+    "of a failed Stop": (_echo_of_a_failed_stop, 1),
+    "with its message": (_echo_and_its_message, 1),
+}
 
 
 class TestFailedReportRows(latency_tests._LatencyTestCase):
@@ -385,6 +482,7 @@ class TestMetadataOnlyKeepsNoReplyDigest(latency_tests._LatencyTestCase):
     # Different calls keep different digests, so neither starts to match the other.
     self.assertEqual(len({e["f"] for e in after["last_turn_completed_calls"]}), 2)
     self.assertEqual(after["llm_timing"], llm_timing.sanitize({}, "metadata_only"))
+    self.assertNotIn("error_echoes", after)  # Nor the digests of errors.
 
   def test_switch_to_metadata_only_drops_reply_digests_and_keeps_ids(self) -> None:
     """A retry of a call that a `full` hook reported still repeats its row."""
@@ -412,6 +510,7 @@ class TestMetadataOnlyKeepsNoReplyDigest(latency_tests._LatencyTestCase):
 
   def test_scrub_on_load_save_and_rollback(self) -> None:
     before = self._full_state()
+    before["error_echoes"] = [{"pe": "a" * 32, "pi": 3, "tx": "b" * 16, "ed": "c" * 16, "ci": 1}]
     scrubbed = json.loads(json.dumps(before))
     state._drop_text_for_privacy_mode(scrubbed, "metadata_only")
     self._assert_scrubbed(before, scrubbed)
@@ -435,6 +534,353 @@ class TestMetadataOnlyKeepsNoReplyDigest(latency_tests._LatencyTestCase):
     with mock.patch.object(state.importlib, "import_module", side_effect=ImportError):
       state._drop_reply_digests(doc)
     self.assertEqual(doc["llm_timing"], {})
+
+
+class TestEchoRows(latency_tests._LatencyTestCase):
+  """A planner step that only says the error of its failed call is an error row."""
+
+  def test_echo_is_an_error_row_that_keeps_its_event_id(self) -> None:
+    """Its call counts once, as a failure, also next to an import of the transcript.
+
+    An import has no report, so there only an echo with its message is an
+    error. The echo keeps the event id of a reply, and the view takes that id
+    once, the failed copy first.
+    """
+    for name, (scenario, echo) in _ECHOES.items():
+      for privacy in _MODES:
+        with self.subTest(name, privacy=privacy):
+          c = self.conv(privacy)
+          scenario(c)
+          full = privacy == "full"
+          want = [("ERROR", "step", TEXT if full else len(TEXT), None)]
+          if name == "with its message":
+            want.append(("ERROR", "step", ERR if full else len(ERR), None))
+          self.assertEqual(c.llm(), want)
+          self.assertEqual((c.view(), c.query3()), ([("ERROR", None)], []))
+          rows = _step_rows(c.rows)
+          self.assertEqual(rows[echo]["error_message"], ERR if full else f"[REDACTED: {len(ERR)} bytes]")
+          if name == "with its message":
+            self.assertEqual(_attrs(rows[2])["error_of"], rows[echo]["event_id"])
+          imported = _imported(c)
+          copy = _step_rows(imported)[echo]
+          self.assertEqual(copy["event_id"], rows[echo]["event_id"])
+          self.assertEqual(copy["event_type"], "LLM_ERROR" if name == "with its message" else "LLM_RESPONSE")
+          self.assertEqual(_view_steps(c.rows + imported), [("LLM_ERROR", echo)])
+
+  def test_stop_that_fails_only_by_its_reason_makes_no_echo(self) -> None:
+    """Without the text of an error there is nothing to compare a step with."""
+    for reason in ("FAILED", "INTERNAL_ERROR", "ABORTED", "CANCELLED_ERROR"):
+      for privacy in _MODES:
+        for error in ({}, {"error": ERR}):
+          with self.subTest(reason=reason, privacy=privacy, error=bool(error)):
+            c = self.conv(privacy)
+            c.user(0, "Q1")
+            c.pre(1_000, 0, n=1)
+            c.reply(1, TEXT)
+            c.fire("stop", 1_400, executionNum=1, terminationReason=reason, fullyIdle=True, **error)
+            kind = "ERROR" if error else "RESPONSE"
+            self.assertEqual(c.llm(), [(kind, "step", TEXT if privacy == "full" else len(TEXT), None)])
+            self.assertEqual((c.view(), c.query3()), ([(kind, None)], [] if error else [None]))
+
+  def test_step_that_the_hook_times_is_never_made_an_error(self) -> None:
+    """Not even by a plan that makes every planner step one.
+
+    A real echo is never timed, so a fake plan stands in for a wrong one.
+    """
+
+    def every_step(steps, emitted=(), *, keep=(), **_):
+      return {
+          s["step_index"]: {"error": "boom"}
+          for s in steps
+          if isinstance(s, dict) and s.get("type") == "PLANNER_RESPONSE" and s.get("step_index") not in keep
+      }
+
+    cases = (
+        ("by its report", "full", [("RESPONSE", "step", "Hi", 300)]),
+        ("by its report", "metadata_only", [("RESPONSE", "step", 2, 300)]),
+        ("by the Stop", "full", [("RESPONSE", "hook", "Hi", None), ("RESPONSE", "step", "Hi", 300)]),
+        # Untimed, the same step is made an error, so the fake plan is used.
+        ("by the Stop", "metadata_only", [("RESPONSE", "hook", 2, None), ("ERROR", "step", 2, None)]),
+    )
+    for timed_by, privacy, want in cases:
+      with self.subTest(timed_by=timed_by, privacy=privacy):
+        c = self.conv(privacy)
+        with mock.patch.object(llm_errors, "plan_errors", side_effect=every_step):
+          c.user(0, "Q1")
+          c.pre(1_000, 0, n=1)
+          if timed_by == "by its report":
+            c.reply(1, "Hi")
+          c.post(1_300, 0, "Hi", n=1)
+          if timed_by == "by the Stop":
+            c.reply(1, "Hi")
+          c.stop(1_400)
+        self.assertEqual(c.llm(), want)
+
+  def test_report_names_no_step_past_one_that_an_earlier_hook_wrote(self) -> None:
+    """The step at the report's count was written before, so a later step is no echo of it."""
+    for privacy in _MODES:
+      with self.subTest(privacy=privacy):
+        c = self.conv(privacy)
+        c.user(0, "Q1")
+        c.pre(1_000, 0, n=1)
+        c.reply(1, "Run", tool_calls=latency_tests._RUN)
+        c.tool(1_100, 1_200, 2)
+        c.reply(3, TEXT)
+        c.post(1_300, 0, n=1, error=ERR)
+        c.stop(1_400)
+        self.assertEqual({i: r["event_type"] for i, r in _step_rows(c.rows).items()}, {1: "LLM_RESPONSE", 3: "LLM_RESPONSE"})
+
+  def test_message_of_a_denied_tool_call_names_no_echo(self) -> None:
+    """A denied tool call is no failed model call, though the step before says its error."""
+    for privacy in _MODES:
+      with self.subTest(privacy=privacy):
+        c = self.conv(privacy)
+        c.user(0, "Q1")
+        c.pre(1_000, 0, n=1)
+        c.reply(1, "Error: tool command denied")
+        c.error(2, "tool command denied")
+        c.stop(1_400)
+        self.assertEqual({i: r["event_type"] for i, r in _step_rows(c.rows).items()}, {1: "LLM_RESPONSE"})
+
+  def test_late_echo_ends_a_stopped_turn_as_a_late_reply_does(self) -> None:
+    """A model call row read after a Stop means that the turn went on, and an echo is one.
+
+    A message alone is not. Here a SessionStart hook reads the late steps.
+    """
+    late = {
+        "a reply": (lambda c: c.reply(1, "Hi"), {1: "LLM_RESPONSE"}),
+        "an echo and its message": (lambda c: (c.reply(1, TEXT), c.error(2, ERR)), {1: "LLM_ERROR", 2: "LLM_ERROR"}),
+        "a message alone": (lambda c: c.error(1, ERR), {1: "LLM_ERROR"}),
+    }
+    for name, (write, want) in late.items():
+      for privacy in _MODES:
+        with self.subTest(name, privacy=privacy):
+          c = self.conv(privacy)
+          c.user(0, "Q1")
+          c.pre(1_000, 0, n=1)
+          c.post(1_300, 0, "Done", n=1)
+          c.stop(1_400)
+          self.assertTrue(c.state().get("last_stopped_turn"))
+          write(c)
+          c.fire("start", 2_000)
+          self.assertEqual({i: r["event_type"] for i, r in _step_rows(c.rows).items()}, want)
+          self.assertEqual(bool(c.state().get("last_stopped_turn")), name == "a message alone")
+
+
+class TestEchoAndMessageInTwoBatches(latency_tests._LatencyTestCase):
+  """An echo that one hook writes, and its ERROR_MESSAGE step that a later hook reads."""
+
+  def _echo(self, c: latency_tests._Conversation, call: int | None = None) -> None:
+    c.user(0, "Q1")
+    c.pre(1_000, 0, n=1)
+    c.reply(1, TEXT, call)
+    c.post(1_300, 0, n=1, error=ERR)
+
+  def test_full_hook_pairs_them_by_a_digest_of_the_error(self) -> None:
+    """Only `full` keeps the echo, without its text, until its message is read."""
+    for privacy in _MODES:
+      with self.subTest(privacy=privacy):
+        c = self.conv(privacy)
+        self._echo(c, 0)
+        echo_id = _step_rows(c.rows)[1]["event_id"]
+        saved = c.state().get("error_echoes")
+        if privacy == "full":
+          self.assertEqual(len(saved), 1)
+          self.assertEqual(set(saved[0]), {"pe", "pi", "tx", "ed", "ci"})
+          self.assertEqual((saved[0]["pe"], saved[0]["pi"], saved[0]["ci"]), (echo_id, 1, 0))
+          self.assertNotIn(ERR, json.dumps(saved))
+        else:
+          self.assertIsNone(saved)
+        c.error(2, ERR)
+        c.stop(1_400)
+        self.assertNotIn("error_echoes", c.state())
+        rows = _step_rows(c.rows)
+        self.assertEqual([rows[i]["event_type"] for i in (1, 2)], ["LLM_ERROR", "LLM_ERROR"])
+        self.assertEqual(_attrs(rows[2]).get("error_of"), echo_id if privacy == "full" else None)
+        self.assertEqual(c.view(), [("ERROR", None)] * (1 if privacy == "full" else 2))
+
+  def test_echo_of_an_error_with_a_secret_is_never_kept(self) -> None:
+    """Not even as a digest, so its message in a later batch names no echo."""
+    secret = "password=example_1 rejected"
+    c = self.conv("full")
+    c.user(0, "Q1")
+    c.pre(1_000, 0, n=1)
+    c.reply(1, f"API Error: {secret}", 0)
+    c.post(1_300, 0, n=1, error=secret)
+    self.assertNotIn("error_echoes", c.state())
+    c.error(2, secret, 0)
+    c.stop(1_400)
+    rows = _step_rows(c.rows)
+    self.assertEqual([rows[i]["event_type"] for i in (1, 2)], ["LLM_ERROR", "LLM_ERROR"])
+    self.assertIsNone(_attrs(rows[2]).get("error_of"))
+    self.assertNotIn("example_1", json.dumps(c.rows))
+
+  def test_state_keeps_only_whole_echoes_and_only_under_full(self) -> None:
+    """An echo is digests, indexes and a call number; the state drops any other as it is read."""
+    c = self.conv("full")
+    self._echo(c, 0)
+    echo = c.state()["error_echoes"][0]
+    bare = {k: v for k, v in echo.items() if k != "ci"}
+    clean = state._sanitize_error_echoes
+    self.assertEqual(clean([echo]), [echo])
+    self.assertEqual(clean([echo], privacy_mode="metadata_only"), [])
+    self.assertEqual(clean({"0": echo}), [])
+    broken = [
+        "junk",
+        None,
+        *({**echo, "pi": pi} for pi in (-1, True, "1", None, 1.0)),
+        *({**echo, k: v} for k in ("pe", "tx", "ed") for v in ("not hex", 12, "", "a" * 65)),
+    ]
+    for item in broken:
+      with self.subTest(item=item):
+        self.assertEqual(clean([item, echo]), [echo])
+    for ci in (True, -1, "0", 1.0, None):
+      with self.subTest(ci=ci):
+        self.assertEqual(clean([{**echo, "ci": ci}]), [bare])
+    self.assertEqual(state._MAX_ERROR_ECHOES, llm_errors.MAX_ECHOES)
+    many = [{**echo, "pi": i} for i in range(llm_errors.MAX_ECHOES + 2)]
+    self.assertEqual(clean(many), many[-llm_errors.MAX_ECHOES:])
+    doc = c.state()
+    doc["error_echoes"] = ["junk", {**echo, "ed": "x"}, {**echo, "pi": 2, "text": ERR}]
+    c.state_path().write_text(json.dumps(doc), encoding="utf-8")
+    loaded = state._read_state_file(c.state_path(), "conv", privacy_mode="full")
+    self.assertEqual(loaded["error_echoes"], [{**echo, "pi": 2}])
+    loaded = state._read_state_file(c.state_path(), "conv", privacy_mode="metadata_only")
+    self.assertNotIn("error_echoes", loaded)
+
+  def test_message_after_a_later_call_or_prompt_names_no_echo(self) -> None:
+    """A call that starts between them, or the next prompt, sets them apart."""
+    for privacy in _MODES:
+      full = privacy == "full"
+      with self.subTest("a later call", privacy=privacy):
+        c = self.conv(privacy)
+        self._echo(c)
+        c.pre(1_700, 1, n=2)
+        c.error(2, ERR)
+        c.stop(2_000)
+        self.assertEqual(c.state()["pre_inv_step_baseline"], 2)
+        self._assert_apart(c, 2)
+      with self.subTest("the next prompt", privacy=privacy):
+        c = self.conv(privacy)
+        self._echo(c)
+        c.stop(1_400)
+        self.assertEqual("error_echoes" in c.state(), full)
+        c.user(2, "Q2")
+        c.pre(2_000, 0, n=3, user="Q2")
+        self.assertNotIn("error_echoes", c.state())  # A later step was read.
+        c.error(3, ERR)
+        c.stop(2_400, 2)
+        self._assert_apart(c, 3)
+
+  def _assert_apart(self, c: latency_tests._Conversation, message: int) -> None:
+    full = c.privacy == "full"
+    self.assertEqual(c.llm(), [("ERROR", "step", TEXT if full else len(TEXT), None), ("ERROR", "step", ERR if full else len(ERR), None)])
+    self.assertIsNone(_attrs(_step_rows(c.rows)[message]).get("error_of"))
+    self.assertEqual(c.view(), [("ERROR", None), ("ERROR", None)])
+
+  def test_message_after_a_reply_names_nothing(self) -> None:
+    """A step written as a reply stays one, and the message after it is an error of its own."""
+    for privacy in _MODES:
+      with self.subTest(privacy=privacy):
+        full = privacy == "full"
+        c = self.conv(privacy)
+        c.user(0, "Q1")
+        c.pre(1_000, 0, n=1)
+        c.reply(1, TEXT)
+        c.post(1_300, 0, TEXT, n=1)
+        c.error(2, ERR)
+        c.stop(1_400)
+        self.assertEqual(c.llm(), [("RESPONSE", "step", TEXT if full else len(TEXT), 300), ("ERROR", "step", ERR if full else len(ERR), None)])
+        self.assertIsNone(_attrs(_step_rows(c.rows)[2]).get("error_of"))
+        self.assertEqual(c.view(), [("RESPONSE", 300), ("ERROR", None)])
+
+
+class TestImportedRows(unittest.TestCase):
+  """An import has no report, so it makes only an echo with its message an error."""
+
+  def _rows(self, privacy: str, **kwargs: Any) -> list[dict[str, Any]]:
+    steps = [
+        {"step_index": 0, "type": "USER_INPUT", "content": "Q1"},
+        {"step_index": 1, "type": "PLANNER_RESPONSE", "content": TEXT},
+        {"step_index": 2, "type": "ERROR_MESSAGE", "error": ERR},
+        {"step_index": 3, "type": "PLANNER_RESPONSE", "content": TEXT},
+    ]
+    for s in steps:
+      s["created_at"] = f"2026-12-02T10:00:0{s['step_index']}.000000Z"
+    return transcript.steps_to_rows(steps, _cfg(privacy), "conv", writer_mode="import", **kwargs)
+
+  @staticmethod
+  def _projection(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+    return [
+        (r["event_type"], r["event_id"], r["status"], r["error_message"], r["content"], _attrs(r).get("error_of"))
+        for r in rows
+    ]
+
+  def test_echo_with_its_message_is_an_error_that_the_message_names(self) -> None:
+    """Each row keeps the event id that it has without a plan."""
+    for privacy in _MODES:
+      with self.subTest(privacy=privacy):
+        rows = _step_rows(self._rows(privacy))
+        self.assertEqual([rows[i]["event_type"] for i in (1, 2, 3)], ["LLM_ERROR", "LLM_ERROR", "LLM_RESPONSE"])
+        self.assertEqual(_attrs(rows[2])["error_of"], rows[1]["event_id"])
+        plain = _step_rows(self._rows(privacy, step_overrides={}))
+        self.assertEqual([plain[i]["event_type"] for i in (1, 2, 3)], ["LLM_RESPONSE", "LLM_ERROR", "LLM_RESPONSE"])
+        self.assertEqual({i: r["event_id"] for i, r in rows.items()}, {i: r["event_id"] for i, r in plain.items()})
+
+  def test_plan_skips_the_steps_written_before(self) -> None:
+    """A message that was written before is no proof that the step before it is an echo."""
+    for privacy in _MODES:
+      with self.subTest(privacy=privacy):
+        rows = _step_rows(self._rows(privacy, emitted_steps={2}))
+        self.assertEqual({i: r["event_type"] for i, r in rows.items()}, {1: "LLM_RESPONSE", 3: "LLM_RESPONSE"})
+
+  def test_failing_or_missing_plan_writes_the_rows_of_before(self) -> None:
+    faults = {
+        "it raises": lambda: mock.patch.object(llm_errors, "plan_errors", side_effect=RuntimeError("boom")),
+        "it is missing": lambda: mock.patch.dict(sys.modules, {"llm_errors": None}),
+    }
+    for privacy in _MODES:
+      want = self._projection(self._rows(privacy, step_overrides={}))
+      for name, fault in faults.items():
+        with self.subTest(name, privacy=privacy):
+          with fault():
+            got = self._projection(self._rows(privacy))
+          self.assertEqual(got, want)
+
+  def test_plan_makes_only_a_planner_step_without_an_error_of_its_own_an_error(self) -> None:
+    """And only an `ERROR_MESSAGE` step that is no denied tool call names an echo."""
+    steps = [
+        {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Own.", "status": "ERROR", "error": "own"},
+        {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "Hi"},
+        {"step_index": 3, "type": "ERROR_MESSAGE", "error": ERR},
+        {"step_index": 4, "type": "ERROR_MESSAGE", "error": ERR, "tool_calls": [{"name": "run_command"}]},
+        {"step_index": 5, "type": "ERROR_MESSAGE", "error": ERR},
+        {"step_index": 6, "type": "PLANNER_RESPONSE", "content": TEXT},
+    ]
+    plan = {
+        1: {"error": "boom"},  # It keeps its own error.
+        2: {"error": "  "},  # A blank error is none.
+        3: {"echo": 2},  # Step 2 is no error, so there is nothing to name.
+        4: {"error_of": "ab" * 16},  # A denied tool call names nothing.
+        5: {"error_of": "cd" * 16},
+        6: {"error": ERR},
+    }
+    rows = transcript.steps_to_rows(steps, _cfg("full"), "conv", writer_mode="import", step_overrides=plan)
+    got = {
+        _attrs(r)["step_index"]: (r["event_type"], r["error_message"], _attrs(r).get("error_of"))
+        for r in rows
+    }
+    self.assertEqual(
+        {i: got[i] for i in (1, 2, 3, 5, 6)},
+        {
+            1: ("LLM_ERROR", "own", None),
+            2: ("LLM_RESPONSE", None, None),
+            3: ("LLM_ERROR", ERR, None),
+            5: ("LLM_ERROR", ERR, "cd" * 16),
+            6: ("LLM_ERROR", ERR, None),
+        },
+    )
+    self.assertIsNone(got[4][2])
 
 
 class TestRowPlanFaults(latency_tests._LatencyTestCase):
@@ -462,10 +908,77 @@ class TestRowPlanFaults(latency_tests._LatencyTestCase):
             self._turn(c)
           self.assertEqual([r[:3] for r in _hook_rows(c)], [("LLM_RESPONSE", "OK", None)])
           self.assertNotIn("er", _keys(c.state()))
-          log = (c.root / "state" / "errors.log").read_text(encoding="utf-8")
-          self.assertEqual(log.count("LLM row plan skipped ("), 1, log)
+          log = _errors_log(c)
+          # Only the report's hook reads the report, but each of the three hooks
+          # that write rows plans them, and notices a missing module once.
+          self.assertEqual(log.count("LLM row plan skipped ("), {"it raises": 1, "it is missing": 3}[name], log)
           self.assertNotIn(ERR, log)
           self.assertEqual(c.state()["llm_timing"], plain.state()["llm_timing"])
+
+  def _echo_turn(self, c: latency_tests._Conversation) -> None:
+    """An echo named by its report, and its message, which the Stop reads."""
+    c.user(0, "Q1")
+    c.pre(1_000, 0, n=1, executionId="e1")
+    c.reply(1, TEXT, 0)
+    c.post(1_300, 0, n=1, executionId="e1", error=ERR)
+    c.error(2, ERR, 0)
+    c.stop(1_400)
+
+  def test_failing_plan_of_echoes_costs_only_the_echoes(self) -> None:
+    """An echo the plan cannot make stays a reply; one it cannot keep names no message."""
+    faults = {
+        "its plan raises": lambda: mock.patch.object(llm_errors, "plan_errors", side_effect=RuntimeError("boom")),
+        "its planner is missing": lambda: mock.patch.dict(sys.modules, {"llm_links": None}),
+        "its rules are missing": lambda: mock.patch.dict(sys.modules, {"llm_errors": None}),
+        "keeping it raises": lambda: mock.patch.object(llm_errors, "remember_echoes", side_effect=RuntimeError("boom")),
+    }
+    for privacy in _MODES:
+      full = privacy == "full"
+      healthy = self.conv(privacy)
+      self._echo_turn(healthy)
+      rows = _step_rows(healthy.rows)
+      self.assertEqual([rows[i]["event_type"] for i in (1, 2)], ["LLM_ERROR", "LLM_ERROR"])
+      self.assertEqual(_attrs(rows[2]).get("error_of"), rows[1]["event_id"] if full else None)
+      self.assertEqual(_errors_log(healthy), "")
+      # (type of the echo's row, lines logged); only `full` keeps echoes. A hook
+      # logs once, also when both the facts of its report and its plan fail.
+      want = {
+          "its plan raises": ("LLM_RESPONSE", 3),
+          "its planner is missing": ("LLM_RESPONSE", 3),
+          "its rules are missing": ("LLM_RESPONSE", 3),
+          "keeping it raises": ("LLM_ERROR", 3 if full else 0),
+      }
+      for name, fault in faults.items():
+        with self.subTest(name, privacy=privacy):
+          c = self.conv(privacy)
+          with fault():
+            self._echo_turn(c)
+          rows = _step_rows(c.rows)
+          self.assertEqual([rows[i]["event_type"] for i in (1, 2)], [want[name][0], "LLM_ERROR"])
+          self.assertIsNone(_attrs(rows[2]).get("error_of"))
+          self.assertNotIn("error_echoes", c.state())
+          log = _errors_log(c)
+          self.assertEqual(log.count("LLM row plan skipped ("), want[name][1], log)
+          self.assertNotIn(ERR, log)
+          self.assertEqual(c.state()["llm_timing"], healthy.state()["llm_timing"])
+
+  def test_hook_converts_steps_in_one_place_with_its_plan(self) -> None:
+    """So no batch of steps is written without the plan of its errors."""
+    tree = ast.parse(Path(hook_entrypoint.__file__).read_text(encoding="utf-8"))
+    found: list[tuple[str | None, bool, list[str]]] = []
+
+    def visit(node: ast.AST, func: str | None, parent: ast.AST | None) -> None:
+      if isinstance(node, ast.Attribute) and node.attr == "steps_to_rows":
+        call = isinstance(parent, ast.Call) and parent.func is node
+        found.append((func, call, sorted(k.arg for k in parent.keywords if k.arg) if call else []))
+      if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        func = node.name
+      for child in ast.iter_child_nodes(node):
+        visit(child, func, node)
+
+    visit(tree, None, None)
+    self.assertEqual([(func, call) for func, call, _ in found], [("_rows_for", True)])
+    self.assertIn("step_overrides", found[0][2])
 
 
 if __name__ == "__main__":

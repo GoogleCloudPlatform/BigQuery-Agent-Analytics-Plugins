@@ -55,6 +55,7 @@ _MAX_COMPLETED_TURN_CALLS = 16
 _MAX_PRIOR_TRANSCRIPT_PATH_HASHES = 8
 _MAX_PRIOR_TRANSCRIPT_OFFSETS = 16
 _MAX_PRIOR_TX_META = 32
+_MAX_ERROR_ECHOES = 4
 _CALL_TRACKING_SCHEMA_KEYS = (
     "pending_llm_call_indices",
     "llm_call_bounds",
@@ -726,6 +727,29 @@ def _sanitize_outcome(raw: Any) -> int | None:
   if isinstance(raw, int) and not isinstance(raw, bool) and 0 <= raw <= 2:
     return raw
   return None
+
+
+def _sanitize_error_echoes(
+    raw: Any, *, privacy_mode: str | None = None
+) -> list[dict[str, Any]]:
+  """Returns the saved echoes of failed calls (see llm_links), `full` only.
+
+  Each is `{pe, pi, tx, ed}`: the echo's event id, its step index, its
+  transcript and the digest of its error, and `ci`, its call number, if known.
+  """
+  if privacy_mode == "metadata_only" or not isinstance(raw, list):
+    return []
+  out: list[dict[str, Any]] = []
+  for item in raw:
+    pi = item.get("pi") if isinstance(item, Mapping) else None
+    if _sanitize_step_index(pi) is None:
+      continue
+    if all(_is_hex_hash(item.get(k)) for k in ("pe", "tx", "ed")):
+      echo = {k: item[k] for k in ("pe", "pi", "tx", "ed")}
+      if _sanitize_call_index(item.get("ci")) is not None:
+        echo["ci"] = item["ci"]
+      out.append(echo)
+  return out[-_MAX_ERROR_ECHOES:]
 
 
 def _sanitize_call_index(raw: Any) -> int | None:
@@ -1812,6 +1836,11 @@ def _read_state_file(
       merged.get("emitted_planner_step_records"),
       privacy_mode=eff_pm_load,
   )
+  error_echoes = _sanitize_error_echoes(
+      merged.pop("error_echoes", None), privacy_mode=eff_pm_load
+  )
+  if error_echoes:
+    merged["error_echoes"] = error_echoes
   merged["current_call_index"] = _sanitize_call_index(
       merged.get("current_call_index")
   )
@@ -2029,8 +2058,9 @@ def _drop_reply_digests(state: dict[str, Any]) -> None:
   saved keeps its ids, so a retry still finds the row that it repeats, but its
   reply digests become digests of those ids. This mode compares byte counts,
   which such a digest never equals, and two such entries only match when their
-  ids agree.
+  ids agree. The echoes of failed calls, digests of their errors, are dropped.
   """
+  state.pop("error_echoes", None)
   timing = state.get("llm_timing")
   if isinstance(timing, Mapping) and timing and timing.get("new") is not True:
     try:

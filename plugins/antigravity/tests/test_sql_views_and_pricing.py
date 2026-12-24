@@ -851,24 +851,52 @@ _SUPERSEDED_HOOK_CTES: tuple[tuple[int, str], ...] = (
     (5, "turn_superseded_hook_cte"),
     (7, "daily_superseded_hook_cte"),
 )
+# The CTE of each sample query that lists the error message rows it leaves out.
+_ERROR_OF_CTES: dict[int, str] = {5: "turn_error_of_cte", 7: "daily_error_of_cte"}
+
+
+def _sample_query_drops(
+    number: int, rows: list[dict[str, object]]
+) -> dict[str, list[str]]:
+  """Returns the event ids that Query `number` leaves out, by reason."""
+  final_select = (
+      "SELECT superseded_event_id AS dropped_event_id, 'hook' AS reason"
+      f" FROM {dict(_SUPERSEDED_HOOK_CTES)[number]}"
+  )
+  if number in _ERROR_OF_CTES:
+    final_select += (
+        "\nUNION ALL\nSELECT error_of_event_id AS dropped_event_id,"
+        f" 'error_of' AS reason FROM {_ERROR_OF_CTES[number]}"
+    )
+  out = _eval_sample_query_rows(number, rows, final_select=final_select)
+  return {
+      reason: sorted(
+          str(r["dropped_event_id"]) for r in out if r["reason"] == reason
+      )
+      for reason in ("hook", "error_of")
+  }
 
 
 def _assert_query_drops_are_view_drops(
     rows: list[dict[str, object]], dedup_rows: list[dict[str, object]]
 ) -> None:
-  """Checks that Queries 3, 5 and 7 leave out the same hook rows, all dropped by the view."""
-  dropped: dict[int, list[object]] = {}
-  for number, cte_name in _SUPERSEDED_HOOK_CTES:
-    out = _eval_sample_query_rows(
-        number, rows, final_select=f"SELECT superseded_event_id FROM {cte_name}"
+  """Checks that Queries 3, 5 and 7 leave out the same rows, all dropped by the view.
+
+  All three leave out the same hook rows; Queries 5 and 7 also leave out the
+  same error message rows (Query 3 reads no error rows).
+  """
+  drops = {number: _sample_query_drops(number, rows) for number, _ in _SUPERSEDED_HOOK_CTES}
+  hook = {number: d["hook"] for number, d in drops.items()}
+  if not hook[3] == hook[5] == hook[7]:
+    raise AssertionError(f"Queries 3, 5 and 7 leave out different hook rows: {hook}")
+  if drops[5]["error_of"] != drops[7]["error_of"]:
+    raise AssertionError(
+        f"Queries 5 and 7 leave out different error rows: {drops[5]} {drops[7]}"
     )
-    dropped[number] = sorted(str(r["superseded_event_id"]) for r in out)
-  if not dropped[3] == dropped[5] == dropped[7]:
-    raise AssertionError(f"Queries 3, 5 and 7 leave out different hook rows: {dropped}")
   kept = {r.get("event_id") for r in dedup_rows}
-  leaked = sorted(set(dropped[3]) & kept)
+  leaked = sorted(set(hook[3] + drops[5]["error_of"]) & kept)
   if leaked:
-    raise AssertionError(f"Sample queries leave out hook rows that the view keeps: {leaked}")
+    raise AssertionError(f"Sample queries leave out rows that the view keeps: {leaked}")
 
 
 _ERROR_FIRST_KEY = "timestamp ASC, IF(event_type = 'LLM_ERROR', 0, 1) ASC"
@@ -10353,6 +10381,26 @@ def _q_hook_row(
   )
 
 
+def _with_attrs(row: dict[str, object], **attrs: object) -> dict[str, object]:
+  """Returns `row` with `attrs` set in its attributes."""
+  return {**row, "attributes": json.dumps({**json.loads(str(row["attributes"])), **attrs})}
+
+
+def _echo_row(event_id: str, ts: str, step: int) -> dict[str, object]:
+  """A `PLANNER_RESPONSE` step written as an `LLM_ERROR`: the echo of a failed call."""
+  return _with_attrs(
+      _q_step_row(event_id, ts, step, event_type="LLM_ERROR"), step_type="PLANNER_RESPONSE"
+  )
+
+
+def _message_row(event_id: str, ts: str, step: int, error_of: str | None) -> dict[str, object]:
+  """An `ERROR_MESSAGE` step, which can name the echo of its error."""
+  named = {} if error_of is None else {"error_of": error_of}
+  return _with_attrs(
+      _q_step_row(event_id, ts, step, event_type="LLM_ERROR", usage=False), source="SYSTEM", **named
+  )
+
+
 _MODEL = "gemini-2.5-pro"
 
 
@@ -10511,6 +10559,82 @@ class TestSampleQueryLlmRows(unittest.TestCase):
         (latency["model"], latency["requests"], latency["timed_requests"], latency["p50_total_ms"]),
         (_MODEL, 2, 1, 4500),
     )
+
+  def test_message_that_names_its_echo_counts_once(self) -> None:
+    """The echo keeps the failure; without it, a message counts as before."""
+    echo = _echo_row("p1", "2026-12-03T10:00:05Z", 1)
+    message = _message_row("m1", "2026-12-03T10:00:06Z", 2, "p1")
+    for name, rows in (("echo first", [echo, message]), ("message first", [message, echo])):
+      with self.subTest(name):
+        self.assertEqual(self._view_llm_rows(rows), [("p1", "LLM_ERROR")])
+        self.assertEqual(self._turn(rows), (0, 1))
+        self.assertEqual(self._day(rows), (1, 1))
+    unnamed = _message_row("m1", "2026-12-03T10:00:06Z", 2, None)
+    for name, rows in (("no echo", [message]), ("no name", [echo, unnamed])):
+      with self.subTest(name):
+        self.assertIn(("m1", "LLM_ERROR"), self._view_llm_rows(rows))
+        self.assertEqual(self._turn(rows), (0, len(rows)))
+
+  def test_copies_of_a_message_name_its_echo_only_when_they_agree(self) -> None:
+    """A copy that names no row leaves the others' name, whichever copy is kept."""
+    echoes = [_echo_row("p1", "2026-12-03T10:00:04Z", 1), _echo_row("p2", "2026-12-03T10:00:05Z", 2)]
+    named = _message_row("m1", "2026-12-03T10:00:06Z", 3, "p1")
+    cases = {
+        # The copy without a name is older, so it is the one that is kept.
+        "a copy names none": ([_message_row("m1", "2026-12-03T10:00:03Z", 3, None), named], 2),
+        "copies disagree": ([named, _message_row("m1", "2026-12-03T10:00:06Z", 3, "p2")], 3),
+    }
+    for name, (copies, errors) in cases.items():
+      with self.subTest(name):
+        rows = [*echoes, *copies]
+        kept = [("m1", "LLM_ERROR")] if errors == 3 else []
+        self.assertEqual(self._view_llm_rows(rows), [*kept, ("p1", "LLM_ERROR"), ("p2", "LLM_ERROR")])
+        self.assertEqual(self._turn(rows), (0, errors))
+        self.assertEqual(self._day(rows), (errors, errors))
+
+  def test_echo_that_two_messages_name_drops_neither(self) -> None:
+    rows = [
+        _echo_row("p1", "2026-12-03T10:00:05Z", 1),
+        _message_row("m1", "2026-12-03T10:00:06Z", 2, "p1"),
+        _message_row("m2", "2026-12-03T10:00:07Z", 3, "p1"),
+    ]
+    self.assertEqual(
+        self._view_llm_rows(rows), [("m1", "LLM_ERROR"), ("m2", "LLM_ERROR"), ("p1", "LLM_ERROR")]
+    )
+    self.assertEqual(self._turn(rows), (0, 3))
+
+  def test_message_names_only_a_failed_planner_row_of_its_session(self) -> None:
+    """Not a reply, not another message, and not a row of another session."""
+    ts = "2026-12-03T10:00:05Z"
+    cases = {
+        "a reply": _q_step_row("p1", ts, 1),
+        "another message": _message_row("p1", ts, 1, None),
+        "a row of another session": {**_echo_row("p1", ts, 1), "session_id": "s-other"},
+    }
+    for name, target in cases.items():
+      with self.subTest(name):
+        rows = [target, _message_row("m1", "2026-12-03T10:00:06Z", 2, "p1")]
+        self.assertIn(("m1", "LLM_ERROR"), self._view_llm_rows(rows))
+
+  def test_only_an_error_message_row_is_left_out_by_its_name(self) -> None:
+    """Not a failed planner row, and not a message row that is no error."""
+    echo = _echo_row("p1", "2026-12-03T10:00:05Z", 1)
+    planner = _with_attrs(_echo_row("m1", "2026-12-03T10:00:06Z", 2), error_of="p1")
+    message = _with_attrs(
+        _q_step_row("m1", "2026-12-03T10:00:06Z", 2, usage=False),
+        step_type="ERROR_MESSAGE",
+        source="SYSTEM",
+        error_of="p1",
+    )
+    cases = {
+        "a failed planner row": (planner, "LLM_ERROR", (0, 2)),
+        "a message row that is no error": (message, "LLM_RESPONSE", (1, 1)),
+    }
+    for name, (named, event_type, turn) in cases.items():
+      with self.subTest(name):
+        rows = [echo, named]
+        self.assertIn(("m1", event_type), self._view_llm_rows(rows))
+        self.assertEqual(self._turn(rows), turn)
 
 
 if __name__ == "__main__":

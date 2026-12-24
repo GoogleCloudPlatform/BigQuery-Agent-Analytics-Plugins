@@ -332,6 +332,35 @@ def _random_steps(rng: random.Random, count: int, *, broken: bool) -> list[dict[
     return steps
 
 
+def _echo_steps(rng: random.Random, count: int) -> list[dict[str, Any]]:
+    """Transcript steps with echoes: planner steps that only say an error.
+
+    An echo is mostly followed by an ERROR_MESSAGE step, of its error or of
+    another one, at times with steps that never become rows in between.
+    """
+    errors = ("stream reset", "quota exceeded")
+    quiet = ("SYSTEM_MESSAGE", "CHECKPOINT", "EPHEMERAL_MESSAGE", "", None)
+    steps: list[dict[str, Any]] = []
+    while len(steps) < count:
+        if rng.random() < 0.4:
+            echo = _step(len(steps), "PLANNER_RESPONSE", content=f"API Error: {rng.choice(errors)}")
+            if rng.random() < 0.1:
+                echo["tool_calls"] = [{"name": "run_command"}]  # Then it is no echo.
+            steps.append(echo)
+            for _ in range(rng.choice((0, 0, 1, 2))):
+                steps.append(_step(len(steps), rng.choice(quiet), content="quiet"))
+            if rng.random() < 0.8:
+                steps.append(_step(len(steps), "ERROR_MESSAGE", error=rng.choice(errors)))
+            continue
+        kind = rng.choice(("USER_INPUT", "PLANNER_RESPONSE", "ERROR_MESSAGE", "RUN_COMMAND", *quiet))
+        fields = {"error": rng.choice(errors)} if kind == "ERROR_MESSAGE" else {"content": "Done."}
+        step = _step(len(steps), kind, **fields)
+        if rng.random() < 0.1:
+            del step["step_index"]  # Keyed by a hash of the step instead.
+        steps.append(step)
+    return steps
+
+
 # Runs `bqaa_agy.py` commands in a fresh interpreter, which has not called
 # tempfile.gettempdir() yet. Arguments: the scripts dir, a dir for the control
 # probe, and a dir to use in place of the default data dir, so that no real
@@ -3018,6 +3047,61 @@ class InspectAndTailTests(unittest.TestCase):
                     got = [builder.extend(steps, end) for end in (2, 5)]
                 self.assertFalse(builder._incremental)
                 self.assertEqual(got, expected)
+
+    def test_row_builder_matches_a_full_rebuild_around_echoes(self) -> None:
+        """Also where a planner step only says the error of the ERROR_MESSAGE step after it."""
+        ti = _trace_inspector()
+        cfg = ti._PrivacyOverride(_FixtureCfg(self.spool_dir, dry_run=True), "full")
+        rng = random.Random(253)
+        echoes = pairs = rebuilt = 0
+        for trial in range(40):
+            steps = _echo_steps(rng, rng.randint(2, 30))
+            conv = f"conv-echo-{trial}"
+            builder = ti._RowBuilder(cfg, conv)
+            end = 0
+            rows: list[dict[str, Any]] = []
+            with self.subTest(trial=trial):
+                while end < len(steps):
+                    end = min(len(steps), end + rng.randint(1, 6))
+                    rows = builder.extend(steps, end)
+                    self.assertEqual(rows, ti._steps_to_rows(steps[:end], cfg, conv))
+            for row in rows:
+                attrs = _col(row, "attributes")
+                echoes += row["event_type"] == "LLM_ERROR" and attrs.get("source") == "MODEL"
+                pairs += "error_of" in attrs
+            rebuilt += not builder._incremental
+        # The steps have echoes, and splits part some of them from their messages.
+        self.assertGreater(echoes, 20)
+        self.assertGreater(pairs, 20)
+        self.assertGreater(rebuilt, 3)
+
+    def test_row_builder_rebuilds_when_a_split_parts_an_echo_and_its_message(self) -> None:
+        """steps_to_rows() makes the echo an error only when it converts both."""
+        ti = _trace_inspector()
+        cfg = ti._PrivacyOverride(_FixtureCfg(self.spool_dir, dry_run=True), "full")
+        steps = [
+            _step(0, "USER_INPUT", content="Hi."),
+            _step(1, "PLANNER_RESPONSE", content="API Error: stream reset"),
+            _step(2, "CHECKPOINT"),
+            _step(3, "ERROR_MESSAGE", error="stream reset"),
+            _step(4, "USER_INPUT", content="Again."),
+            _step(5, "PLANNER_RESPONSE", content="Sure."),
+        ]
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                patch = mock.patch.dict(sys.modules, {"llm_errors": None}) if missing else contextlib.nullcontext()
+                rows: list[dict[str, Any]] = []
+                with patch:
+                    builder = ti._RowBuilder(cfg, "conv-echo")
+                    for end in (3, 6):
+                        rows = builder.extend(steps, end)
+                        self.assertEqual(rows, ti._steps_to_rows(steps[:end], cfg, "conv-echo"))
+                # Without the module no step is an error, so nothing is converted again.
+                self.assertEqual(builder._incremental, missing)
+                by_step = {_col(row, "attributes")["step_index"]: row for row in rows}
+                echo, message = by_step[1], by_step[3]
+                self.assertEqual(echo["event_type"], "LLM_RESPONSE" if missing else "LLM_ERROR")
+                self.assertEqual(_col(message, "attributes").get("error_of"), None if missing else echo["event_id"])
 
     def test_tail_converts_each_transcript_step_once(self) -> None:
         steps: list[dict[str, Any]] = []

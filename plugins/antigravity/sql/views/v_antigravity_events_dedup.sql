@@ -12,7 +12,7 @@
 -- See the License for the specific language governing permissions and
 -- limitations under the License.
 
--- Canonical three-step deduplicated view over raw Antigravity `agent_events` v2
+-- Canonical four-step deduplicated view over raw Antigravity `agent_events` v2
 -- rows, exposing all 17 base columns plus typed convenience columns.
 --
 -- Replace {PROJECT}, {DATASET}, and {TABLE} before deploying with
@@ -79,6 +79,14 @@
 --      keeping the transcript's identity and tokens); older rows that omit
 --      correlation IDs stay visible, with model-less fallbacks filtered from
 --      `v_antigravity_daily_usage_by_model` via `is_hook_fallback`.
+--   4. Drop an `ERROR_MESSAGE` `LLM_ERROR` row whose
+--      `attributes.error_of` names the `event_id` of a `PLANNER_RESPONSE`
+--      `LLM_ERROR` row of the same session: that step only repeated the
+--      failed call's error, and keeps the failure's usage and model, so one
+--      failure counts once. `error_of` is read from every copy of the
+--      message row before step 1 picks one (copies that name different rows
+--      name none), and a row is dropped only when it is the only message
+--      row that names that `event_id`.
 --
 -- Legacy token normalization:
 --   Current writer rows populate `usage_metadata.uncached_input_token_count`
@@ -92,7 +100,7 @@
 
 CREATE OR REPLACE VIEW `{PROJECT}.{DATASET}.v_antigravity_events_dedup`
 OPTIONS (
-  description = 'Canonically deduplicated Antigravity plugin events (event_id + TOOL_COMPLETED transcript_pending + PostInvocation hook-fallback LLM_RESPONSE and LLM_ERROR dedup) with all 17 base columns and typed convenience fields.'
+  description = 'Canonically deduplicated Antigravity plugin events (event_id + TOOL_COMPLETED transcript_pending + PostInvocation hook-fallback LLM_RESPONSE and LLM_ERROR dedup + error_of ERROR_MESSAGE dedup) with all 17 base columns and typed convenience fields.'
 )
 AS
 WITH raw_usage_cte AS (
@@ -406,7 +414,14 @@ event_id_carried_cte AS (
         NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)'),
         IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, '', NULL)
       )
-    ) OVER (PARTITION BY event_id) AS _latency_models_differ
+    ) OVER (PARTITION BY event_id) AS _latency_models_differ,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL
+      AND MIN(NULLIF(JSON_VALUE(attributes, '$.error_of'), '')) OVER (PARTITION BY event_id)
+        = MAX(NULLIF(JSON_VALUE(attributes, '$.error_of'), '')) OVER (PARTITION BY event_id),
+      MAX(NULLIF(JSON_VALUE(attributes, '$.error_of'), '')) OVER (PARTITION BY event_id),
+      NULL
+    ) AS _carried_error_of
   FROM normalized_usage_cte
 ),
 event_id_deduped_cte AS (
@@ -452,7 +467,8 @@ event_id_deduped_cte AS (
     _carried_call_index_confirmed,
     _carried_call_index,
     _carried_step_index,
-    _carried_execution_id
+    _carried_execution_id,
+    _carried_error_of
   FROM event_id_carried_cte
   QUALIFY NULLIF(event_id, '') IS NULL
     OR ROW_NUMBER() OVER (
@@ -520,7 +536,8 @@ tool_deduped_cte AS (
     _carried_call_index_confirmed,
     _carried_call_index,
     _carried_step_index,
-    _carried_execution_id
+    _carried_execution_id,
+    _carried_error_of
   FROM event_id_deduped_cte
   QUALIFY event_type IS NULL
     OR event_type != 'TOOL_COMPLETED'
@@ -570,6 +587,7 @@ indexed_events_cte AS (
     _norm_total_token_count,
     _carried_model,
     _carried_step_index,
+    _carried_error_of,
     ROW_NUMBER() OVER (
       PARTITION BY session_id, invocation_id
       ORDER BY
@@ -1062,6 +1080,29 @@ matched_transcript_models_cte AS (
     )
   GROUP BY m.session_id, m.invocation_id, m.transcript_row_seq
 ),
+error_of_drops_cte AS (
+  SELECT
+    session_id,
+    event_id
+  FROM (
+    SELECT
+      message_row.session_id,
+      message_row.event_id,
+      COUNT(*) OVER (
+        PARTITION BY message_row.session_id, message_row._carried_error_of
+      ) AS echo_messages
+    FROM indexed_events_cte AS message_row
+    JOIN indexed_events_cte AS echo_row
+      ON message_row.session_id = echo_row.session_id
+      AND echo_row.event_id = message_row._carried_error_of
+      AND echo_row.event_type = 'LLM_ERROR'
+      AND JSON_VALUE(echo_row.attributes, '$.step_type') = 'PLANNER_RESPONSE'
+    WHERE message_row.event_type = 'LLM_ERROR'
+      AND JSON_VALUE(message_row.attributes, '$.step_type') = 'ERROR_MESSAGE'
+      AND NULLIF(message_row.event_id, '') IS NOT NULL
+  ) AS error_of_edges
+  WHERE echo_messages = 1
+),
 canonical_events_cte AS (
   SELECT
     e.timestamp,
@@ -1103,7 +1144,11 @@ canonical_events_cte AS (
     ON e.session_id = tm.session_id
     AND e.invocation_id = tm.invocation_id
     AND e._row_seq = tm.transcript_row_seq
+  LEFT JOIN error_of_drops_cte AS d
+    ON e.session_id = d.session_id
+    AND e.event_id = d.event_id
   WHERE m.hook_row_seq IS NULL
+    AND d.event_id IS NULL
 )
 SELECT
   timestamp,

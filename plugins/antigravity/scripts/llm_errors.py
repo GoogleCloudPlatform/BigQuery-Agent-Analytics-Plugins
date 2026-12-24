@@ -33,18 +33,34 @@ failed attempt and its retry can share a call number, an execution and a step
 index, so an entry is only taken for the attempt of a report when their outcomes
 agree.
 
+A failed call can also write a transcript step, an echo: a planner step without
+tool calls or an error of its own that says only the call's error, like "API
+Error: <error>". `plan_errors` says which steps of a batch are echoes, from the
+error of the hook's own report, of a failed `Stop`, or of the `ERROR_MESSAGE`
+step right after the echo. A step that the hook may time is never one. An
+`ERROR_MESSAGE` step of the same failure as an echo names the echo's event id in
+`attributes.error_of`, so the failure counts once.
+
 This module is pure and uses only the standard library. The text of an error is
-only held in memory: nothing here keeps it or logs it.
+only held in memory: nothing here keeps it or logs it. `error_digest` gives the
+digest that a `full` hook may keep, and only of a text that redaction leaves
+unchanged.
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
-from typing import Any, Mapping
+from typing import Any, Callable, Collection, Iterable, Mapping, Sequence
 
 NO_ERROR = 0
 ERROR_WITH_REPLY = 1
 ERROR_ALONE = 2
+
+# Steps that never become a row and never end a call, as in `llm_timing`.
+QUIET_STEPS = ("SYSTEM_MESSAGE", "CHECKPOINT", "EPHEMERAL_MESSAGE")
+# How many echoes a `full` hook keeps for the messages of later batches.
+MAX_ECHOES = 4
 
 # What can wrap an error or its label, as in "[Error] boom." or "`boom`".
 _WRAP = " \t\r\n[](){}<>`'\"*."
@@ -120,12 +136,26 @@ def report_facts(
     cut: Whether the report's reply was cut short.
 
   Returns:
-    `inv`; `err`, the error text, which is never saved; `er`, the outcome; and
-    `row`, the `make_row` keywords of the report's hook row.
+    `inv`; `err`, the error text, which is never saved; `er`, the outcome;
+    `row`, the `make_row` keywords of the report's hook row; and, when they are
+    valid, `n` (`initialNumSteps`) and `p` (`stepIdx`).
   """
   err = str(payload.get("error") or "")
   er = outcome(str(payload.get("modelOutput") or ""), err, cut=cut)
-  return {"inv": inv, "err": err, "er": er, "row": hook_row_kwargs(er, err)}
+  facts = {"inv": inv, "err": err, "er": er, "row": hook_row_kwargs(er, err)}
+  for key, field in (("n", "initialNumSteps"), ("p", "stepIdx")):
+    if _index(payload.get(field)) is not None:
+      facts[key] = payload[field]
+  return facts
+
+
+def stop_facts(payload: Mapping[str, Any], *, inv: str) -> dict[str, Any]:
+  """Returns what a hook needs of a `Stop` payload, for this hook only.
+
+  Its `err` is held like a report's. A `Stop` that fails only by its
+  `terminationReason` has no error text, so it makes no step an error.
+  """
+  return {"inv": inv, "err": str(payload.get("error") or ""), "stop": True}
 
 
 def same_outcome(er: int | None, entry: Any) -> bool:
@@ -136,3 +166,258 @@ def same_outcome(er: int | None, entry: Any) -> bool:
   """
   saved = entry.get("er") if isinstance(entry, Mapping) else None
   return er is None or saved is None or saved == er
+
+
+def _index(value: Any) -> int | None:
+  """Returns `value` if it is a step index or a call number, else None."""
+  if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+    return value
+  return None
+
+
+def _kind(step: Mapping[str, Any]) -> str:
+  return str(step.get("type") or "").upper()
+
+
+def _live(steps: Iterable[Any]) -> list[Mapping[str, Any]]:
+  """Returns the steps that become rows: those with a type that is not quiet.
+
+  A step without a type never becomes a row, so here it is quiet.
+  """
+  quiet = ("", *QUIET_STEPS)
+  return [s for s in steps if isinstance(s, Mapping) and _kind(s) not in quiet]
+
+
+def first_at(
+    n: int,
+    steps: Sequence[Any],
+    emitted: Collection[Any] = (),
+    starts: Collection[Any] = (),
+) -> int | None:
+  """Returns the index of the first step at `n` of a call, or None.
+
+  That is the lowest index `s >= n` of a live step of `steps`, when it is
+  certain that no step between them was written: no index of `emitted` (the
+  steps written before this batch) is in [n, s), and no other call starts in
+  (n, s]. A live step without an index leaves that open.
+  """
+  indexes = [_index(s.get("step_index")) for s in _live(steps)]
+  if None in indexes or not any(i >= n for i in indexes):
+    return None
+  s = min(i for i in indexes if i >= n)
+  if any(_index(j) is not None and n <= j < s for j in emitted):
+    return None
+  if any(_index(j) is not None and n < j <= s for j in starts):
+    return None
+  return s
+
+
+def _echo_text(step: Mapping[str, Any]) -> str:
+  """Returns the text of a planner step that can be an echo, else ''.
+
+  It has no tool calls and no error of its own, and nothing of it was cut.
+  """
+  if (
+      _kind(step) != "PLANNER_RESPONSE"
+      or step.get("tool_calls")
+      or step.get("truncated_fields")
+      or str(step.get("status") or "").upper() in ("ERROR", "INVALID")
+      or str(step.get("error") or "")
+  ):
+    return ""
+  text = str(step.get("content") or "")
+  return text if text.strip() else ""
+
+
+def _message_text(
+    step: Mapping[str, Any], denied: Callable[[Mapping[str, Any]], bool]
+) -> str:
+  """Returns the error of a non-denied `ERROR_MESSAGE` step, or ''."""
+  if _kind(step) != "ERROR_MESSAGE" or denied(step):
+    return ""
+  return str(step.get("error") or step.get("content") or "")
+
+
+def _same_call(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+  """Returns whether two steps can be of one call: their call numbers agree."""
+  x, y = _index(a.get("call_index")), _index(b.get("call_index"))
+  return x is None or y is None or x == y
+
+
+def plan_errors(
+    steps: Sequence[Any],
+    emitted: Collection[Any] = (),
+    *,
+    denied: Callable[[Mapping[str, Any]], bool],
+    report: Mapping[str, Any] | None = None,
+    starts: Collection[Any] = (),
+    keep: Collection[Any] = (),
+    renumbered: bool = False,
+) -> dict[int, dict[str, Any]]:
+  """Returns which steps of a batch are echoes of failed calls, by step index.
+
+  Only a live step with an index that is not in `emitted` can be one. Its text
+  must say the error alone (`gives_error_alone`), and it must be the step of a
+  failed call:
+    - of the hook's own report, when the report gives its error alone: its
+      `stepIdx`, or the first step at its `initialNumSteps` (`first_at`), unless
+      the transcript was replaced or renumbered (`renumbered`);
+    - of a failed `Stop`: the batch's last live step that is not an
+      `ERROR_MESSAGE`, when it is a planner step;
+    - of the `ERROR_MESSAGE` step right after it, when it is written as an LLM
+      error, their call numbers agree, and no known call starts in between.
+  A step of `keep`, which the hook may time, is never one.
+
+  Args:
+    steps: The batch, in transcript order.
+    emitted: The indexes of the steps written before this batch.
+    denied: Whether an `ERROR_MESSAGE` step is a denied tool call.
+    report: `report_facts` or `stop_facts` of this hook, if these rows are its.
+    starts: The step indexes at which known calls start (`initialNumSteps`).
+    keep: The indexes of the steps that the hook may time.
+    renumbered: Whether step indexes of earlier hooks may no longer hold.
+
+  Returns:
+    `{i: {"error": err}}` for each echo `i`, and `{m: {"echo": i}}` for each
+    `ERROR_MESSAGE` step `m` right after echo `i` whose error `i` says alone.
+  """
+  emitted = {j for j in emitted if _index(j) is not None}
+  starts = {j for j in starts if _index(j) is not None}
+  keep = {j for j in keep if _index(j) is not None}
+  live = _live(steps)
+  by_index = {_index(s.get("step_index")): s for s in live}
+  by_index.pop(None, None)
+  relabels: dict[int, dict[str, Any]] = {}
+  pairs: dict[int, dict[str, Any]] = {}
+
+  def relabel(i: int | None, err: str) -> None:
+    if i is None or i in emitted or i in keep or i in relabels:
+      return
+    if i not in by_index:
+      return
+    text = _echo_text(by_index[i])
+    if text and gives_error_alone(text, err):
+      relabels[i] = {"error": err}
+
+  err = str(report.get("err") or "") if report else ""
+  if report and err.strip():
+    if report.get("stop"):
+      rest = [s for s in live if _kind(s) != "ERROR_MESSAGE"]
+      if rest and _kind(rest[-1]) == "PLANNER_RESPONSE":
+        relabel(_index(rest[-1].get("step_index")), err)
+    elif report.get("er") == ERROR_ALONE and not renumbered:
+      p, n = _index(report.get("p")), _index(report.get("n"))
+      if p is None and n is not None:
+        p = first_at(n, steps, emitted, starts - {n})
+      relabel(p, err)
+  for a, b in zip(live, live[1:]):
+    i, m = _index(a.get("step_index")), _index(b.get("step_index"))
+    msg = _message_text(b, denied)
+    if (
+        i is None
+        or m is None
+        or m in emitted
+        or not msg.strip()
+        or not _same_call(a, b)
+        or any(i < j <= m for j in starts)
+    ):
+      continue
+    relabel(i, msg)
+    if i in relabels and gives_error_alone(_echo_text(a), msg):
+      pairs[m] = {"echo": i}
+  return {**relabels, **pairs}
+
+
+def error_digest(text: str, redact: Callable[[str], str]) -> str | None:
+  """Returns a digest of an error that a `full` hook may keep, or None.
+
+  It is None when the text is blank, or when redaction changes it: a text with
+  a secret is never hashed. Texts that differ only in case or in the characters
+  that wrap them have one digest.
+  """
+  if not text.strip() or redact(text) != text:
+    return None
+  norm = _norm(text)
+  return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16] if norm else None
+
+
+def plan_error_of(
+    echoes: Iterable[Any],
+    steps: Sequence[Any],
+    emitted: Collection[Any] = (),
+    *,
+    tx: str,
+    denied: Callable[[Mapping[str, Any]], bool],
+    redact: Callable[[str], str],
+    starts: Collection[Any] = (),
+) -> dict[int, dict[str, Any]]:
+  """Pairs the `ERROR_MESSAGE` steps of a batch with echoes of earlier batches.
+
+  An echo kept by `remember_echoes` gets the first step after it, in the same
+  transcript, when that step is an `ERROR_MESSAGE` written as an LLM error whose
+  error has the echo's digest, their call numbers agree, and no known call
+  starts in between.
+
+  Returns:
+    `{m: {"error_of": event id of the echo}}` for each such step `m`.
+  """
+  emitted = {j for j in emitted if _index(j) is not None}
+  starts = {j for j in starts if _index(j) is not None}
+  by_index = {_index(s.get("step_index")): s for s in _live(steps)}
+  out: dict[int, dict[str, Any]] = {}
+  for entry in echoes:
+    pi = _index(entry.get("pi")) if isinstance(entry, Mapping) else None
+    if pi is None or not tx or entry.get("tx") != tx:
+      continue
+    m = first_at(pi + 1, steps, emitted)
+    if m is None or m in emitted or m in out:
+      continue
+    if any(pi < j <= m for j in starts):
+      continue
+    if not _same_call({"call_index": entry.get("ci")}, by_index[m]):
+      continue
+    msg = _message_text(by_index[m], denied)
+    if msg and entry.get("ed") and error_digest(msg, redact) == entry.get("ed"):
+      out[m] = {"error_of": entry.get("pe")}
+  return out
+
+
+def remember_echoes(
+    echoes: Iterable[Any],
+    steps: Sequence[Any],
+    overrides: Mapping[int, Mapping[str, Any]],
+    written: Collection[str],
+    *,
+    tx: str,
+    event_id: Callable[[int], str],
+    redact: Callable[[str], str],
+) -> list[dict[str, Any]]:
+  """Returns the echoes that a `full` hook keeps for later batches.
+
+  An echo is kept until a batch reads a later step of its transcript, since
+  its message can only be the first such step. The last live step of the
+  batch is added if it is an echo whose row was written and whose error has a
+  digest, with its call number if it has one. At most `MAX_ECHOES` are kept.
+  """
+  live = _live(steps)
+  read = [_index(s.get("step_index")) for s in live]
+  top = max((i for i in read if i is not None), default=None)
+  kept = [
+      dict(e)
+      for e in echoes
+      if isinstance(e, Mapping)
+      and tx
+      and e.get("tx") == tx
+      and _index(e.get("pi")) is not None
+      and (top is None or e["pi"] >= top)
+  ]
+  last = read[-1] if read else None
+  err = overrides.get(last, {}).get("error") if last is not None else None
+  if err is not None and event_id(last) in written:
+    ed = error_digest(str(err), redact)
+    if ed and tx:
+      kept = [e for e in kept if e["pi"] != last]
+      echo = {"pe": event_id(last), "pi": last, "tx": tx, "ed": ed}
+      ci = _index(live[-1].get("call_index"))
+      kept.append(echo if ci is None else {**echo, "ci": ci})
+  return kept[-MAX_ECHOES:]

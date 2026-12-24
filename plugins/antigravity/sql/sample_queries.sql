@@ -468,7 +468,10 @@ ORDER BY failures DESC, calls DESC;
 
 -- 5. Per-turn (invocation) overview with trace_id, counts, tokens, and errors.
 -- A hook row is left out when a transcript row replaces it, as in Query 3, so a
--- call that has both rows counts once in `llm_calls` and `error_rows`.
+-- call that has both rows counts once in `llm_calls` and `error_rows`. An error
+-- message row whose `attributes.error_of` names the step that repeated its
+-- error is left out too, as in `v_antigravity_events_dedup`, so that failure
+-- counts once in `error_rows`.
 WITH turn_copies_cte AS (
   SELECT
     agent,
@@ -498,7 +501,14 @@ turn_event_id_deduped_cte AS (
     content,
     attributes,
     latency_ms,
-    status
+    status,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL
+      AND MIN(NULLIF(JSON_VALUE(attributes, '$.error_of'), '')) OVER (PARTITION BY event_id)
+        = MAX(NULLIF(JSON_VALUE(attributes, '$.error_of'), '')) OVER (PARTITION BY event_id),
+      MAX(NULLIF(JSON_VALUE(attributes, '$.error_of'), '')) OVER (PARTITION BY event_id),
+      NULL
+    ) AS error_of
   FROM turn_copies_cte
   QUALIFY event_id IS NULL
     OR ROW_NUMBER() OVER (
@@ -764,6 +774,27 @@ turn_superseded_hook_cte AS (
       )
     )
 ),
+turn_error_of_cte AS (
+  SELECT
+    event_id AS error_of_event_id
+  FROM (
+    SELECT
+      message_row.event_id,
+      COUNT(*) OVER (
+        PARTITION BY message_row.session_id, message_row.error_of
+      ) AS echo_messages
+    FROM turn_event_id_deduped_cte AS message_row
+    JOIN turn_event_id_deduped_cte AS echo_row
+      ON message_row.session_id = echo_row.session_id
+      AND echo_row.event_id = message_row.error_of
+      AND echo_row.event_type = 'LLM_ERROR'
+      AND JSON_VALUE(echo_row.attributes, '$.step_type') = 'PLANNER_RESPONSE'
+    WHERE message_row.event_type = 'LLM_ERROR'
+      AND JSON_VALUE(message_row.attributes, '$.step_type') = 'ERROR_MESSAGE'
+      AND NULLIF(message_row.event_id, '') IS NOT NULL
+  ) AS turn_error_of_edges
+  WHERE echo_messages = 1
+),
 turn_events_cte AS (
   SELECT
     agent AS project_name,
@@ -779,8 +810,11 @@ turn_events_cte AS (
   FROM turn_event_id_deduped_cte
   LEFT JOIN turn_superseded_hook_cte
     ON turn_event_id_deduped_cte.event_id = turn_superseded_hook_cte.superseded_event_id
+  LEFT JOIN turn_error_of_cte
+    ON turn_event_id_deduped_cte.event_id = turn_error_of_cte.error_of_event_id
   WHERE invocation_id IS NOT NULL
     AND turn_superseded_hook_cte.superseded_event_id IS NULL
+    AND turn_error_of_cte.error_of_event_id IS NULL
   QUALIFY event_type != 'TOOL_COMPLETED'
     OR JSON_VALUE(attributes, '$.step_index') IS NULL
     OR ROW_NUMBER() OVER (
@@ -888,7 +922,8 @@ LEFT JOIN parent_spans_cte AS parent_row
 ORDER BY child_row.event_ts;
 
 -- 7. Daily plugin health: volume, truncation rate, privacy mode, and errors by project.
--- A hook row is left out when a transcript row replaces it, as in Query 3.
+-- A hook row is left out when a transcript row replaces it, as in Query 3, and
+-- an error message row that names the step repeating its error, as in Query 5.
 WITH daily_copies_cte AS (
   SELECT
     timestamp,
@@ -916,7 +951,14 @@ daily_event_id_deduped_cte AS (
     attributes,
     latency_ms,
     is_truncated,
-    status
+    status,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL
+      AND MIN(NULLIF(JSON_VALUE(attributes, '$.error_of'), '')) OVER (PARTITION BY event_id)
+        = MAX(NULLIF(JSON_VALUE(attributes, '$.error_of'), '')) OVER (PARTITION BY event_id),
+      MAX(NULLIF(JSON_VALUE(attributes, '$.error_of'), '')) OVER (PARTITION BY event_id),
+      NULL
+    ) AS error_of
   FROM daily_copies_cte
   QUALIFY event_id IS NULL
     OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC, IF(event_type = 'LLM_ERROR', 0, 1) ASC) = 1
@@ -1179,6 +1221,27 @@ daily_superseded_hook_cte AS (
       )
     )
 ),
+daily_error_of_cte AS (
+  SELECT
+    event_id AS error_of_event_id
+  FROM (
+    SELECT
+      message_row.event_id,
+      COUNT(*) OVER (
+        PARTITION BY message_row.session_id, message_row.error_of
+      ) AS echo_messages
+    FROM daily_event_id_deduped_cte AS message_row
+    JOIN daily_event_id_deduped_cte AS echo_row
+      ON message_row.session_id = echo_row.session_id
+      AND echo_row.event_id = message_row.error_of
+      AND echo_row.event_type = 'LLM_ERROR'
+      AND JSON_VALUE(echo_row.attributes, '$.step_type') = 'PLANNER_RESPONSE'
+    WHERE message_row.event_type = 'LLM_ERROR'
+      AND JSON_VALUE(message_row.attributes, '$.step_type') = 'ERROR_MESSAGE'
+      AND NULLIF(message_row.event_id, '') IS NOT NULL
+  ) AS daily_error_of_edges
+  WHERE echo_messages = 1
+),
 daily_health_cte AS (
   SELECT
     DATE(timestamp) AS event_day,
@@ -1191,7 +1254,10 @@ daily_health_cte AS (
   FROM daily_event_id_deduped_cte
   LEFT JOIN daily_superseded_hook_cte
     ON daily_event_id_deduped_cte.event_id = daily_superseded_hook_cte.superseded_event_id
+  LEFT JOIN daily_error_of_cte
+    ON daily_event_id_deduped_cte.event_id = daily_error_of_cte.error_of_event_id
   WHERE daily_superseded_hook_cte.superseded_event_id IS NULL
+    AND daily_error_of_cte.error_of_event_id IS NULL
   QUALIFY event_type != 'TOOL_COMPLETED'
     OR JSON_VALUE(attributes, '$.step_index') IS NULL
     OR ROW_NUMBER() OVER (
