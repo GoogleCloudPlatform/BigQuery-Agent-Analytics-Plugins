@@ -253,10 +253,14 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   text. A step names a hook row only when its row is of the report's kind (an
   `LLM_ERROR` for an error alone, else an `LLM_RESPONSE`), the two name no
   different models, and no other report, the hook's own included, can claim
-  the step; each report is named once at most. The view leaves the hook row
-  out only when no other transcript row of the session names it, their models
-  do not differ, and the hook row is not an `LLM_ERROR` named by an
-  `LLM_RESPONSE` step; the step then takes the hook row's model.
+  the step. Under `full`, a step that two reports claim, such as two attempts
+  of one call, still names the report of an earlier hook when each has a
+  digest of its reply or its error alone and the step, not cut short, has the
+  reply or says the error of just that report. Each report is named once at
+  most. The view leaves the hook row out only when no other transcript row of
+  the session names it, their models do not differ, and the hook row is not
+  an `LLM_ERROR` named by an `LLM_RESPONSE` step; the step then takes the hook
+  row's model.
   Limits: a report without `stepIdx` and `initialNumSteps` is never named
   under `metadata_only`, nor by a step of a later turn or one written after
   the next call starts under `full`, so its call can count twice; after a

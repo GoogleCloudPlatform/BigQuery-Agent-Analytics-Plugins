@@ -917,6 +917,41 @@ class TestPlanRows(unittest.TestCase):
         st = {"transcript_path_hash": "a" * 64, "llm_reports": [report]}
         self.assertEqual(self._plan([_reply(1, _ECHO)], st, emitted={0}, **kwargs).overrides, link)
 
+  def test_full_hook_tells_by_their_digests_which_of_two_reports_a_step_is_of(self) -> None:
+    """Two attempts of a call can report the step that the call starts at.
+
+    Under `full`, when each has a digest of its reply or its error alone, the
+    step is of the one whose reply it has or whose error it says, if just one.
+    """
+    failed = _saved(n=1, er=2, ed=_digest("boom"))
+    done = _saved(n=1, o=_sha("Done."), e=_OTHER_HOOK_ROW)
+    partial = _saved(n=1, er=1, o=_sha("Partial"))
+    retry = {1: {"fallback_event_id": _OTHER_HOOK_ROW}}
+
+    def own(reply: str) -> dict[str, Any]:
+      return llm_errors.report_facts({"modelOutput": reply, "initialNumSteps": 1}, inv="inv-1", redact=_redact)
+
+    for name, steps, reports, kwargs, want in (
+        ("the retry's reply", [_reply(1, "Done.")], [failed, done], {}, retry),
+        ("the other order", [_reply(1, "Done.")], [done, failed], {}, retry),
+        ("the echo of the failed attempt", [_reply(1, _ECHO)], [failed, done], {}, {1: {"error": _ECHO, "fallback_event_id": _HOOK_ROW}}),
+        ("the reply of an error with a reply", [_reply(1, "Partial")], [partial, done], {}, {1: {"fallback_event_id": _HOOK_ROW}}),
+        ("not the hook's own report", [_reply(1, "Done.")], [done], {"report": own("Other.")}, retry),
+        ("the hook's own report", [_reply(1, "Done.")], [failed], {"report": own("Done.")}, {}),
+        ("the hook's own report has the same reply", [_reply(1, "Done.")], [done], {"report": own("Done.")}, {}),
+        ("metadata_only", [_reply(1, "Done.")], [failed, done], {"privacy_mode": "metadata_only"}, {}),
+        ("a report without a digest", [_reply(1, "Done.")], [_saved(n=1, er=2), done], {}, {}),
+        ("both", [_reply(1, "Done.")], [_saved(n=1, o=_sha("Done.")), done], {}, {}),
+        ("neither", [_reply(1, "Other.")], [failed, done], {}, {}),
+        ("a step cut short", [_reply(1, "Done.", truncated_fields=["content"])], [failed, done], {}, {}),
+        # Its whole error can be the other's.
+        ("a message cut short", [_message(1, "boom", truncated_fields=["error"])], [failed, _saved(n=1, er=2, ed=_digest("boom: quota"), e=_OTHER_HOOK_ROW)], {}, {}),
+        ("one of another model", [_reply(1, "Done.", model="flash")], [failed, {**done, "md": _sha("pro")}], {}, {}),
+    ):
+      with self.subTest(name):
+        st = {"transcript_path_hash": "a" * 64, "llm_reports": reports}
+        self.assertEqual(self._plan(steps, st, emitted={0}, **kwargs).overrides, want)
+
   def test_full_hook_names_the_report_of_its_turn_by_its_reply_or_its_error(self) -> None:
     """For a report without its step index or count, the one step left that matches."""
     done = _saved(o=_sha("Done."))

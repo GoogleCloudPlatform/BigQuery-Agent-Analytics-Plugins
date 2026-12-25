@@ -1332,6 +1332,41 @@ class TestStepsNameTheHookRowsOfTheirCalls(latency_tests._LatencyTestCase):
         self.assertNotIn("e", c.state()["llm_reports"][0])
         self.assertIsNone(_attrs(_step_rows(c.rows)[3]).get("fallback_event_id"))
 
+  def test_late_step_of_one_of_two_attempts_names_the_hook_row_of_that_attempt(self) -> None:
+    """Both attempts of call 1 report the step count of the step, which a hook of turn 2 reads.
+
+    Under `full`, the digest of each attempt's reply tells which one the step
+    is of, so the call's two attempts count as two calls, not three. Under
+    `metadata_only` no digest is kept, so the step names neither.
+    """
+    for first in (("First try.", {}), ("Here is the first part", {"error": ERR})):
+      for privacy in _MODES:
+        with self.subTest(first=first, privacy=privacy):
+          full = privacy == "full"
+          c = self.conv(privacy)
+          c.user(0, "Q1")
+          c.pre(100, 0, n=1)
+          c.reply(1, "Run", tool_calls=latency_tests._RUN)
+          c.post(300, 0, "Run", n=1)
+          c.tool(400, 900, 2)
+          c.pre(1_000, 1, n=3)
+          c.post(1_300, 1, first[0], n=3, **first[1])
+          c.pre(1_700, 1, n=3)
+          c.post(2_200, 1, "Here it is.", n=3)
+          c.stop(2_300)
+          c.reply(3, "Here it is.", 1)
+          c.user(4, "Q2")
+          c.pre(2_500, 0, n=5, user="Q2")
+          c.reply(5, "Second", 0)
+          c.post(3_000, 0, "Second", n=5)
+          c.stop(3_100, 2)
+          hooks = _hook_rows(c)
+          self.assertEqual([h[:2] for h in hooks], [("LLM_RESPONSE", "OK")] * 2)
+          self.assertEqual(_attrs(_step_rows(c.rows)[3]).get("fallback_event_id"), hooks[1][3] if full else None)
+          calls = 4 if full else 5
+          self.assertEqual((c.view(), c.query3()), ([("RESPONSE", None)] * calls, [None] * calls))
+          self.assertEqual([e.get("k") for e in c.state()["llm_reports"]], [None, None, True if full else None, None])
+
 
 _Q1 = {"lastUserInput": "Q1"}
 

@@ -33,10 +33,13 @@ in `attributes.fallback_event_id`, so that the call counts once. That step is:
     another call of the turn starts (`call_started`): a step of that call can
     have the same text.
 A step names at most one report, and a report is named by at most one step. A
-step that two reports can claim names neither. The step's row must be of the
-report's kind (an error for an error alone, else a reply), and the two must
-not name different models. Under `full`, the step at which the call of an
-error alone starts also becomes an error when it says that error.
+step that two reports can claim names neither, unless, under `full`, each of
+them has a digest of its reply or its error alone, the step was not cut, it
+has the reply or says the error of just one of them, and that one is of an
+earlier hook. The step's row must be of the report's kind (an error for an
+error alone, else a reply), and the two must not name different models. Under
+`full`, the step at which the call of an error alone starts also becomes an
+error when it says that error.
 
 `is_redelivery` tells when a report comes again in a later turn, so that the
 hook writes no second row for it: an entry of an earlier turn in the same
@@ -191,9 +194,40 @@ def plan_rows(
     i = claim(report)
     if i is not None:
       claims.setdefault(i, []).append(None)
-  at = {
-      i: js[0] for i, js in claims.items() if len(js) == 1 and js[0] is not None
-  }
+
+  def says(i: int, e: Mapping[str, Any]) -> bool:
+    """Whether step `i` has the reply of report `e`, or says its error."""
+    step = by_index[i]
+    if e.get("er") == errors.ERROR_ALONE:
+      text = str(step.get("error") or step.get("content") or "")
+      return errors.says_error(text, e.get("ed"), redact)
+    if step.get("truncated_fields") or not e.get("o"):
+      return False
+    content = str(step.get("content") or "")
+    return errors.reply_digest(content, redact) == e.get("o")
+
+  def claimant(i: int, js: list[int | None]) -> int | None:
+    """Returns the report of an earlier hook that step `i` is of, or None.
+
+    It is the one report that claims the step. Of more, under `full`, it is the
+    one whose reply or error the step has, if each has a digest of its own.
+    """
+    if len(js) == 1:
+      return js[0]
+    if not full or by_index[i].get("truncated_fields"):
+      return None
+    of = {j: report if j is None else open_reports[j] for j in js}
+    for e in of.values():
+      if not (e and e.get("ed" if e.get("er") == errors.ERROR_ALONE else "o")):
+        return None
+    told = [j for j, e in of.items() if says(i, e)]
+    return told[0] if len(told) == 1 else None
+
+  at = {}
+  for i, js in claims.items():
+    j = claimant(i, js)
+    if j is not None:
+      at[i] = j
   earlier = {
       i: open_reports[j]["ed"]
       for i, j in at.items()
@@ -238,17 +272,6 @@ def plan_rows(
     planner = str(step.get("type") or "").upper() == "PLANNER_RESPONSE"
     named = _model(step.get("model") or model) if planner else ""
     return not (named and e.get("md") and _digest(named) != e.get("md"))
-
-  def says(i: int, e: Mapping[str, Any]) -> bool:
-    """Whether step `i` has the reply of report `e`, or says its error."""
-    step = by_index[i]
-    if e.get("er") == errors.ERROR_ALONE:
-      text = str(step.get("error") or step.get("content") or "")
-      return errors.says_error(text, e.get("ed"), redact)
-    if step.get("truncated_fields") or not e.get("o"):
-      return False
-    content = str(step.get("content") or "")
-    return errors.reply_digest(content, redact) == e.get("o")
 
   # A report's hook row is named by the step that its call starts at...
   links = {
