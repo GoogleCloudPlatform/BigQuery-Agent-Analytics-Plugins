@@ -4624,6 +4624,184 @@ class RedactDiagnosticTests(unittest.TestCase):
                     )
                 self.assertLess(spy.call_count, 50)
 
+    def test_redact_diagnostic_masks_long_values_of_split_first_column_keys(
+        self,
+    ) -> None:
+        """A first-column secret key that ANSI or NUL characters split, at
+        the start of the text or of a line, has its one-word value masked
+        however long the value is, with or without sanitize.py. The column
+        after the tab stays."""
+        for size in (1010, 5000):
+            sec = ("s0_secret_" + "a9B8c7D6" * 700)[:size]
+            for raw in (
+                f"client_\x1b[31msecret: {sec}\tother: ok",
+                f"pass\x00word: {sec}\tother: ok",
+                f"host: ok\nclient_\x1b[31msecret: {sec}\tother: ok",
+                f"host: ok\\nclient_\x1b[31msecret: {sec}\tother: ok",
+            ):
+                with mock.patch.object(
+                    bigquery_rest, "_import_sibling", return_value=None
+                ):
+                    fallback = self._diag_outputs(raw)
+                for mode, outs in (
+                    ("fallback", fallback),
+                    ("sanitize", self._diag_outputs(raw)),
+                ):
+                    for out in outs:
+                        with self.subTest(mode=mode, size=size, case=raw[:32]):
+                            self.assertNotIn("s0_secret_", out)
+                            self.assertNotIn("a9B8c7D6a9B8c7D6", out)
+                            self.assertIn("other: ok", out)
+
+    def test_redact_diagnostic_ends_shell_escaped_single_quotes_in_json(
+        self,
+    ) -> None:
+        """A secret value that opens with a shell-escaped single quote in a
+        JSON string (`token=\\'v`) is masked, with or without sanitize.py,
+        up to its matching quote or, when it has none, up to the double
+        quote that closes the JSON string. A double quote that the string
+        escapes is part of the value, and so is one escaped in plain text
+        when the value opens with no backslash. In plain text, an even run
+        of backslashes before the opening quote is escaped backslashes, and
+        the value runs up to its closing quote. The text after the value
+        stays, JSON stays valid at every level, and a second pass changes
+        nothing. Without sanitize.py, a value that its own quote closes
+        keeps both quotes around the marker."""
+        dumps = json.dumps
+        red = "[REDACTED]"
+        bs3 = "\\" * 3
+        closed = r"token=\'my_secret_999\' host=db1"
+        closed3 = f"token={bs3}'my_secret_999\" tail{bs3}' host=db1"
+        plain = "echo password='my \\\"x\\\" secret_999'"
+        raw_sq = "password=\\\\'secret_999 value' rest"
+        cases = (
+            # (raw text, output with sanitize.py, output without it)
+            (
+                dumps({"cmd": r"token=\'my_secret_999", "keep": "ok"}),
+                dumps({"cmd": f"token={red}", "keep": "ok"}),
+                dumps({"cmd": f"token={red}", "keep": "ok"}),
+            ),
+            (
+                dumps({"cmd": closed, "keep": "ok"}),
+                dumps({"cmd": f"token={red} host=db1", "keep": "ok"}),
+                dumps({"cmd": f"token=\\'{red}\\' host=db1", "keep": "ok"}),
+            ),
+            (
+                dumps({"cmd": "token=\\'my_secret_999\\", "keep": "ok"}),
+                dumps({"cmd": f"token={red}", "keep": "ok"}),
+                dumps({"cmd": f"token={red}", "keep": "ok"}),
+            ),
+            (
+                dumps({"o": dumps({"cmd": r"token=\'my_secret_999"})}),
+                dumps({"o": dumps({"cmd": f"token={red}"})}),
+                dumps({"o": dumps({"cmd": f"token={red}"})}),
+            ),
+            (
+                dumps({"o": dumps({"cmd": closed})}),
+                dumps({"o": dumps({"cmd": f"token={red} host=db1"})}),
+                dumps({"o": dumps({"cmd": f"token=\\'{red}\\' host=db1"})}),
+            ),
+            (
+                dumps({"cmd": 'token=\\\'my_secret_999" tail x', "k": 1}),
+                dumps({"cmd": f"token={red}", "k": 1}),
+                dumps({"cmd": f"token={red}", "k": 1}),
+            ),
+            (
+                dumps({"cmd": f"token={bs3}'my_secret_999\" tail x", "k": 1}),
+                dumps({"cmd": f"token={red}", "k": 1}),
+                dumps({"cmd": f"token={red}", "k": 1}),
+            ),
+            (
+                dumps({"cmd": closed3}),
+                dumps({"cmd": f"token={red} host=db1"}),
+                dumps({"cmd": f"token={bs3}'{red}{bs3}' host=db1"}),
+            ),
+            (
+                dumps({"cmd": plain + " x"}),
+                dumps({"cmd": f"echo password={red} x"}),
+                dumps({"cmd": f"echo password='{red}' x"}),
+            ),
+            (plain, f"echo password={red}", f"echo password='{red}'"),
+            (raw_sq, f"password={red}' rest", f"password={red}' rest"),
+            (
+                "echo password=\\\\'secret_999' && ls",
+                f"echo password={red}' && ls",
+                f"echo password={red}' && ls",
+            ),
+            (
+                "token=\\\\'secret_999 v\\\\' tail",
+                f"token={red} tail",
+                f"token=\\\\'{red}\\\\' tail",
+            ),
+            (
+                dumps({"cmd": raw_sq, "k": 1}),
+                dumps({"cmd": f"password={red}' rest", "k": 1}),
+                dumps({"cmd": f"password={red}' rest", "k": 1}),
+            ),
+        )
+        for raw, want_sanitize, want_fallback in cases:
+            for want in (want_sanitize, want_fallback):
+                self.assertNotIn("secret_999", want)
+                if want.startswith("{"):
+                    outer = json.loads(want)
+                    if "o" in outer:
+                        json.loads(outer["o"])
+            with mock.patch.object(
+                bigquery_rest, "_import_sibling", return_value=None
+            ):
+                with self.subTest(mode="fallback", case=raw):
+                    want = want_fallback
+                    self.assertEqual(
+                        self._diag_outputs(raw), (want, want, want)
+                    )
+                    self.assertEqual(
+                        bigquery_rest.redact_diagnostic(want, max_chars=0), want
+                    )
+            with self.subTest(mode="sanitize", case=raw):
+                want = want_sanitize
+                self.assertEqual(self._diag_outputs(raw), (want, want, want))
+                self.assertEqual(
+                    bigquery_rest.redact_diagnostic(want, max_chars=0), want
+                )
+
+    def test_redact_diagnostic_keeps_text_glued_to_closed_values(self) -> None:
+        """A closed secret in plain quotes keeps them, with the marker
+        inside, when text other than whitespace, `,`, `;`, a closing
+        bracket, a quote, or an escaped quote is glued to its closing quote.
+        So the glued text stays, with or without sanitize.py, and a second
+        pass changes nothing."""
+        red = "[REDACTED]"
+        tok = "HMAC dG9rZW4xMjM="
+        kept = (
+            f'password="{tok}"&next=1',
+            f'<auth password="{tok}">body</auth>',
+            f'password="{tok}"| next',
+            f'password="{tok}"#frag',
+            f'password="{tok}".next',
+            f'password="{tok}".',
+            f"token='{tok}'&x=1",
+            f'GET /a?api_key="{tok}"&x=1',
+            f'password="{tok}"\\x',
+            json.dumps({"cmd": f"access_token='{tok}'&next=1\nhost=\"db1\""}),
+        )
+        for raw in kept:
+            want = raw.replace(tok, red)
+            with mock.patch.object(
+                bigquery_rest, "_import_sibling", return_value=None
+            ):
+                with self.subTest(mode="fallback", case=raw):
+                    self.assertEqual(
+                        self._diag_outputs(raw), (want, want, want)
+                    )
+                    self.assertEqual(
+                        bigquery_rest.redact_diagnostic(want, max_chars=0), want
+                    )
+            with self.subTest(mode="sanitize", case=raw):
+                self.assertEqual(self._diag_outputs(raw), (want, want, want))
+                self.assertEqual(
+                    bigquery_rest.redact_diagnostic(want, max_chars=0), want
+                )
+
 
 class SpoolSecurityAndLockTests(unittest.TestCase):
     def setUp(self) -> None:

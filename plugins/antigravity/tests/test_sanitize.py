@@ -7285,25 +7285,27 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "sh -c 'PASSWORD=[REDACTED]' && echo ok",
             ("abc", "def999"),
         ),
+        # The quotes stay when text is glued to them, so a bare marker never
+        # takes that text with it.
         (
             "multiline_glued_closing_quote_before_sensitive_assignment",
             'PASSWORD="abc\ndef999secret"TOKEN="secondsecret"',
-            "PASSWORD=[REDACTED]TOKEN=[REDACTED]",
-            "PASSWORD=[REDACTED]TOKEN=[REDACTED]",
+            'PASSWORD="[REDACTED]"TOKEN=[REDACTED]',
+            'PASSWORD="[REDACTED]"TOKEN=[REDACTED]',
             ("abc", "def999secret", "secondsecret"),
         ),
         (
             "multiline_glued_closing_quote_before_safe_assignment",
             'PASSWORD="abc\ndef999secret"next_key=ok',
-            "PASSWORD=[REDACTED]next_key=ok",
-            "PASSWORD=[REDACTED]next_key=ok",
+            'PASSWORD="[REDACTED]"next_key=ok',
+            'PASSWORD="[REDACTED]"next_key=ok',
             ("abc", "def999secret"),
         ),
         (
             "multiline_glued_closing_quote_before_header",
             'PASSWORD="abc\ndef999secret"X-Api-Key: secret2',
-            "PASSWORD=[REDACTED]X-Api-Key: [REDACTED]",
-            "PASSWORD=[REDACTED]X-Api-Key: [REDACTED]",
+            'PASSWORD="[REDACTED]"X-Api-Key: [REDACTED]',
+            'PASSWORD="[REDACTED]"X-Api-Key: [REDACTED]',
             ("abc", "def999secret", "secret2"),
         ),
         (
@@ -23082,6 +23084,53 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       with self.subTest(text=text):
         self.assertFalse(sanitize._has_diag_tab_secret_key(text))
 
+  def test_diag_tab_check_counts_split_first_column_keys_before_long_values(
+      self,
+  ) -> None:
+    """A first-column secret key that ANSI or control characters split
+    counts however long its one-word value is, so the tab stays and the
+    value is masked on every surface. The check looks back from each tab
+    only as far as the tab before it, so it stays linear in the length of
+    the text."""
+    for size in (1010, 5000):
+      sec = ("s0_secret_" + "a9B8c7D6" * 700)[:size]
+      for text in (
+          f"client_\x1b[31msecret: {sec}\tother: ok",
+          f"pass\x00word: {sec}\tother: ok",
+          f'- "pass\x00word": {sec}\tother: ok',
+          f"host: ok\nclient_\x1b[31msecret: {sec}\tother: ok",
+          f"host: ok\rclient_\x1b[31msecret: {sec}\tother: ok",
+          f"host: ok\\nclient_\x1b[31msecret: {sec}\tother: ok",
+          f"client_secret\x1b[0m: {sec}\tother: ok",
+          f"a: 1\tb: 2\\npass\x00word: {sec}\tother: ok",
+      ):
+        with self.subTest(size=size, text=text[:32]):
+          self.assertTrue(sanitize._has_diag_tab_secret_key(text))
+        outs = {
+            **self._mapping_row_outputs(text),
+            **self._mapping_diag_outputs(text),
+        }
+        for surface, out in outs.items():
+          with self.subTest(size=size, case=text[:32], surface=surface):
+            self.assertNotIn("s0_secret_", out)
+            self.assertNotIn("a9B8c7D6a9B8c7D6", out)
+            self.assertIn("other: ok", out)
+      text = f"x client_\x1b[31msecret: {sec}\tother: ok"
+      with self.subTest(size=size, text=text[:32]):
+        self.assertFalse(sanitize._has_diag_tab_secret_key(text))
+    spans = []
+    look = sanitize._ctrl_split_line_key_before
+
+    def spy(text: str, lo: int, pos: int) -> bool:
+      spans.append(pos - lo)
+      return look(text, lo, pos)
+
+    text = ("x\x1b[31my: " + "v" * 300 + "\t") * 200
+    with mock.patch.object(sanitize, "_ctrl_split_line_key_before", spy):
+      self.assertFalse(sanitize._has_diag_tab_secret_key(text))
+    self.assertEqual(len(spans), 200)
+    self.assertLessEqual(sum(spans), len(text))
+
   def test_escaped_break_values_keep_later_text_and_second_pass_is_stable(
       self,
   ) -> None:
@@ -23574,6 +23623,148 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertNotIn("HMAC", out)
           self.assertNotIn("my ", out)
           self.assertIn(red, out)
+
+  def test_shell_escaped_single_quote_values_end_at_the_json_string(
+      self,
+  ) -> None:
+    """A secret value that opens with a shell-escaped single quote in a
+    JSON string (`token=\\'v`), one or two JSON levels deep, is masked on
+    every surface up to its matching quote or, when it has none, up to the
+    double quote that closes the JSON string. A double quote that the
+    string escapes is part of the value, and so is one escaped in plain
+    text when the value opens with no backslash. In plain text, an even
+    run of backslashes before the opening quote is escaped backslashes,
+    and the value runs up to its closing quote. The backslashes before
+    the closing double quote that it does not need are masked with the
+    value. The text after the value stays, JSON stays valid, and a second
+    pass changes nothing."""
+    red = "[REDACTED]"
+    dumps = json.dumps
+    bs3 = "\\" * 3
+    cases = [
+        (
+            dumps({"cmd": cmd, "keep": "ok"}),
+            dumps({"cmd": want, "keep": "ok"}),
+        )
+        for cmd, want in (
+            (r"token=\'my_secret_999", f"token={red}"),
+            (r"token=\'my_secret_999\' host=db1", f"token={red} host=db1"),
+            (r"token=\'my_secret_999\'", f"token={red}"),
+            (r"echo password=\'my secret 999 x", f"echo password={red}"),
+            ("token=\\'my_secret_999\\", f"token={red}"),
+            (
+                r"run --password=\'my_secret_999\' --host db1",
+                f"run --password={red} --host db1",
+            ),
+            ('token=\\\'my_secret_999" tail x', f"token={red}"),
+            (f"token={bs3}'my_secret_999\" tail x", f"token={red}"),
+            (
+                f"token={bs3}'my_secret_999\" tail{bs3}' host=db1",
+                f"token={red} host=db1",
+            ),
+            (
+                "echo password='my \\\"x\\\" secret_999' x",
+                f"echo password={red} x",
+            ),
+        )
+    ]
+    cases += [
+        (
+            dumps({"o": dumps({"cmd": cmd}), "keep": "ok"}),
+            dumps({"o": dumps({"cmd": want}), "keep": "ok"}),
+        )
+        for cmd, want in (
+            (r"token=\'my_secret_999", f"token={red}"),
+            (r"token=\'my_secret_999\' host=db1", f"token={red} host=db1"),
+        )
+    ]
+    cases.append(
+        ("echo password='my \\\"x\\\" secret_999'", f"echo password={red}")
+    )
+    raw_sq = "password=\\\\'secret_999 value' rest"
+    cases += [
+        (raw_sq, f"password={red}' rest"),
+        ("echo password=\\\\'secret_999' && ls", f"echo password={red}' && ls"),
+        ("token=\\\\'secret_999 v\\\\' tail", f"token={red} tail"),
+        (
+            dumps({"cmd": raw_sq, "k": 1}),
+            dumps({"cmd": f"password={red}' rest", "k": 1}),
+        ),
+    ]
+    prefixes = {"api_error": "HTTP 401: ", "api_error_json": "HTTP 403: "}
+    for raw, want in cases:
+      self.assertNotIn("secret_999", want)
+      if want.startswith("{"):
+        outer = json.loads(want)
+        if "o" in outer:
+          json.loads(outer["o"])
+      for surface, once in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, want)
+          self.assertEqual(self._mapping_row_outputs(once)[surface], once)
+      for surface, once in self._mapping_diag_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, prefixes.get(surface, "") + want)
+          self.assertEqual(sanitize.redact_diagnostic(once, max_chars=0), once)
+          self.assertEqual(
+              bigquery_rest.redact_diagnostic(once, max_chars=0), once
+          )
+
+  def test_closed_values_keep_their_quotes_before_glued_text(self) -> None:
+    """A closed secret in plain quotes keeps them, with the marker inside,
+    when text is glued to its closing quote: anything but whitespace, `,`,
+    `;`, a closing bracket, a quote, or an escaped quote. A bare marker
+    there would take that text with it on a second pass or in
+    bigquery_rest, so every surface keeps the text and a second pass
+    changes nothing. Before those characters, and at the end of the text,
+    the value is masked whole as before."""
+    red = "[REDACTED]"
+    tok = "HMAC dG9rZW4xMjM="
+    kept = (
+        f'password="{tok}"&next=1',
+        f'<auth password="{tok}">body</auth>',
+        f'password="{tok}"| next',
+        f'password="{tok}"! next',
+        f'password="{tok}"? next',
+        f'Use `password="{tok}"` here',
+        f'<auth password="{tok}"/>',
+        f'password="{tok}"#frag',
+        f'password="{tok}".next',
+        f'password="{tok}".',
+        json.dumps({"cmd": f"access_token='{tok}'&next=1\nhost=\"db1\""}),
+        f"token='{tok}'&x=1",
+        f'run --password="{tok}"&next=1',
+        f'GET /a?api_key="{tok}"&x=1',
+        f'password="{tok}"\\x',
+        f'password="{tok}"\\\\"',
+    )
+    cases = [(raw, raw.replace(tok, red)) for raw in kept]
+    cases += [
+        (f'func(password="{tok}")', f"func(password={red})"),
+        (f'password="{tok}",x', f"password={red},x"),
+        (f'password="{tok}";x', f"password={red};x"),
+        (f'{{password="{tok}"}}', f"{{password={red}}}"),
+        (f'[password="{tok}"]', f"[password={red}]"),
+        (f'password="{tok}"', f"password={red}"),
+        (f'password="{tok}" next', f"password={red} next"),
+        (f"echo \"password='{tok}'\"", f'echo "password={red}"'),
+        (f"sh -c 'password=\"{tok}\"' && x", f"sh -c 'password={red}' && x"),
+        (f'password="{tok}"\\"rest', f'password={red}\\"rest'),
+    ]
+    prefixes = {"api_error": "HTTP 401: ", "api_error_json": "HTTP 403: "}
+    for raw, want in cases:
+      self.assertNotIn("dG9rZW4xMjM", want)
+      for surface, once in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, want)
+          self.assertEqual(self._mapping_row_outputs(once)[surface], once)
+      for surface, once in self._mapping_diag_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, prefixes.get(surface, "") + want)
+          self.assertEqual(sanitize.redact_diagnostic(once, max_chars=0), once)
+          self.assertEqual(
+              bigquery_rest.redact_diagnostic(once, max_chars=0), once
+          )
 
   def test_next_entry_value_starts_with_a_word_character_or_a_marker(
       self,

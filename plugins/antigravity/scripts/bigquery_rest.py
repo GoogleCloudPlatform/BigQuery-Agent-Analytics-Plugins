@@ -452,6 +452,30 @@ def _diag_quote_closes(run: int, depth: int) -> bool:
     return run >= depth and (run - depth) % (2 * depth + 2) == 0
 
 
+def _diag_double_quote_level(run: int, depth: int) -> int:
+    """Returns how many of `run` backslashes a double quote needs to end a
+    value that opened with a single quote after `depth` backslashes, or -1
+    when the quote does not end it.
+
+    JSON never escapes a single quote, so an even `depth` comes from the
+    text in a JSON string (a shell escape, `key=\\'v`), and each string
+    around the value doubles it. `depth` is thus a multiple of 2, 4, or 8
+    when the value may sit one, two, or three strings deep, and the double
+    quote that closes any of those strings, after 0, 1, or 3 backslashes,
+    ends the value. With no backslashes the value may sit in plain text,
+    where `\\"` is part of it (`echo password='a \\"b\\" c'`), so only a
+    double quote that closes the outermost string ends it. No double quote
+    ends a value whose `depth` is odd. The other backslashes before the
+    quote are escaped ones in the value.
+    """
+    if depth % 2:
+        return -1
+    for outer in (0, 1, 3, 7) if depth else (0,):
+        if depth % (2 * outer + 2) == 0 and _diag_quote_closes(run, outer):
+            return outer
+    return -1
+
+
 def _diag_quote_end(
     text: str, pos: int, quote: str, depth: int
 ) -> tuple[int, int, bool]:
@@ -466,13 +490,13 @@ def _diag_quote_end(
     unless the text after it is glued to the value (see
     _diag_word_follows_break); at a quote that closes a string around the
     value, after any backslashes that the quote does not need, which are
-    escaped ones in the value; or, for a single quote with no backslashes,
-    at a double quote that closes the JSON string around it. A quote that
-    would close the value or the string around it but opens the value of
-    the next entry instead (see _diag_next_entry) does not close it: the
-    value ends before the gap ahead of that entry's key. `event` is where
-    that quote, stop, or key starts, and no other one comes between `pos`
-    and `event`.
+    escaped ones in the value; or, for a single quote, at a double quote
+    that closes a JSON string around it (see _diag_double_quote_level). A
+    quote that would close the value or the string around it but opens the
+    value of the next entry instead (see _diag_next_entry) does not close
+    it: the value ends before the gap ahead of that entry's key. `event` is
+    where that quote, stop, or key starts, and no other one comes between
+    `pos` and `event`.
     """
     n = len(text)
     i = pos
@@ -507,8 +531,10 @@ def _diag_quote_end(
             # the break before it.
             i = _diag_break_end(text, stop + 1)
             continue
-        elif char == '"' and quote == "'" and depth == 0 and run % 2 == 0:
-            return start, start, False
+        elif char == '"' and quote == "'":
+            outer = _diag_double_quote_level(run, depth)
+            if outer != -1:
+                return start, stop - outer, False
         i = stop + 1
 
 

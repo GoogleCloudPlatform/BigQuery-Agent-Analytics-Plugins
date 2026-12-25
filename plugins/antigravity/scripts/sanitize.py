@@ -785,6 +785,25 @@ def _closes_shallower_quote(bs_cnt: int, depth: int) -> bool:
   )
 
 
+def _double_quote_ends_single(bs_cnt: int, depth: int) -> bool:
+  """True when `bs_cnt` backslashes and a double quote end a value that
+  opened with a single quote after an even `depth` of backslashes, above 0.
+
+  JSON never escapes a single quote, so such backslashes come from the
+  text in a JSON string (a shell escape, ``key=\\'v``), and each string
+  around the value doubles them. `depth` is thus a multiple of 2, 4, or 8
+  when the value may sit one, two, or three strings deep, and the double
+  quote that closes any of those strings, after 0, 1, or 3 backslashes,
+  ends the value. This is the rule of bigquery_rest._diag_double_quote_level
+  for a depth above 0.
+  """
+  return not depth & 1 and any(
+      _matches_bs_quote_count(bs_cnt, d)
+      for d in (0, 1, 3, 7)
+      if depth % ((d + 1) << 1) == 0
+  )
+
+
 def _advance_quote_state(
     text: str,
     pos: int,
@@ -17970,6 +17989,32 @@ def _entry_follows_marker(text: str, pos: int, stop: int) -> bool:
   return _REDACTED_VALUE_RE.match(text, rest, stop) is not None
 
 
+# The characters after the closing quote of a value in plain quotes that
+# end a bare marker in place of the value. A second pass ends an assignment
+# value at each of them, and bigquery_rest._scan_diag_plain_value ends a
+# value at each one but ``)`` and ``]``, which bigquery_rest._diag_bracket_cut
+# cuts when the value never opened them (``func(key=[REDACTED])``).
+_BARE_MARKER_END_CHARS = frozenset(",;)}]\"'")
+
+
+def _bare_marker_ends_at(text: str, pos: int) -> bool:
+  """True when a bare marker that ends at ``pos`` ends the value there.
+
+  That is so at the end of the text, before whitespace or a character in
+  _BARE_MARKER_END_CHARS, and before an odd run of backslashes and then a
+  quote, which is an escaped quote (``key=[REDACTED]\\"`` in a JSON
+  string). A second pass and bigquery_rest end the value there too, so
+  they keep the text after the marker.
+  """
+  n = len(text)
+  if pos >= n or text[pos].isspace() or text[pos] in _BARE_MARKER_END_CHARS:
+    return True
+  j = pos
+  while j < n and text[j] == "\\":
+    j += 1
+  return (j - pos) % 2 == 1 and j < n and text[j] in "'\""
+
+
 def _assign_val_mask_span(
     text: str, val_start: int, val_end: int
 ) -> tuple[int, int]:
@@ -17978,10 +18023,13 @@ def _assign_val_mask_span(
   A value in escaped quotes that its own quote closes (``key=\\"v\\"`` in a
   JSON string) is masked inside its quotes. Both quotes stay, so JSON stays
   valid and a second pass finds a value that is already redacted. A value
-  in plain quotes is masked inside them only when an escaped line break or
-  tab and text glued to the value come right after it (``key='v'\\nnext=1``
-  in a JSON string). Without the quotes, a second pass would mask that text
-  with the marker before it. Any other value is masked whole.
+  in plain quotes is masked inside them when text glued to the value comes
+  right after it: text where a bare marker would not end the value (see
+  _bare_marker_ends_at), such as ``key="v"&next=1``, or, after an escaped
+  line break or tab, a glued word (``key='v'\\nnext=1`` in a JSON string).
+  Without the quotes, a second pass, or bigquery_rest after this module,
+  would mask that text with the marker before it. Any other value is
+  masked whole.
   """
   bs = 0
   while val_start + bs < val_end and text[val_start + bs] == "\\":
@@ -17995,9 +18043,11 @@ def _assign_val_mask_span(
     return val_start, val_end
   if bs == 0:
     after = _after_escaped_break(text, val_end, len(text))
-    if after == -1 or not _glued_after_escaped_break(text, after, len(text)):
-      return val_start, val_end
-    return body, close_at
+    if after != -1:
+      glued = _glued_after_escaped_break(text, after, len(text))
+    else:
+      glued = not _bare_marker_ends_at(text, val_end)
+    return (body, close_at) if glued else (val_start, val_end)
   run_start = val_end - 1
   while run_start > body and text[run_start - 1] == "\\":
     run_start -= 1
@@ -18125,12 +18175,15 @@ def _scan_escaped_quote_assign_end(
   """Returns the end of an assignment value that opens with an escaped quote.
 
   The value's text starts at ``body``, right after ``quote`` escaped at
-  ``depth`` (1 for ``key=\\"v\\"`` in a JSON string, 3 for JSON in JSON). It
+  ``depth`` (1 for ``key=\\"v\\"`` in a JSON string, 3 for JSON in JSON, or
+  an even depth for the shell escape ``key=\\'v`` in a JSON string). It
   runs to the matching quote, so spaces, ``,``, ``;``, and quotes escaped
   more deeply stay inside it. A value with no matching quote ends before a
   raw line break, before an escaped line break at its depth or a lower one,
   or before a quote that closes an outer string, so the rest of the line
-  stays. Backslashes before such a quote that the quote does not need are
+  stays. For a single quote at an even depth, that quote may be a double
+  quote (see _double_quote_ends_single), so the JSON stays valid.
+  Backslashes before such a quote that the quote does not need are
   escaped ones and stay in the value. An escaped line break does not end
   the value when the text after it is glued to the value (see
   _glued_after_escaped_break), so that text is masked with the value. A
@@ -18152,6 +18205,8 @@ def _scan_escaped_quote_assign_end(
         # An unescaped quote closes the string that holds the value.
         entry = _next_entry_before_quote(text, body, k, k, stop)
         return k if entry is None else entry[1]
+      if ch == '"' and quote == "'" and _double_quote_ends_single(0, depth):
+        return k
       i = k + 1
       continue
     j = k + 1
@@ -18170,6 +18225,10 @@ def _scan_escaped_quote_assign_end(
         return j + 1 if closes else j - _quote_open_bs_level(run)
     elif nxt == "\r" or nxt == "\n":
       return j
+    elif nxt == '"' and quote == "'" and _double_quote_ends_single(run, depth):
+      # The backslashes that the quote does not need are escaped ones in the
+      # value.
+      return j - _quote_open_bs_level(run)
     elif nxt in "rn" and run <= depth:
       if not _glued_after_escaped_break(text, j + 1, stop):
         return k
@@ -18416,6 +18475,11 @@ def _scan_assign_val_end(
               text, j + 1, _quote_open_bs_level(bs_cnt), text[j], n
           )
         return i
+      if i == val_start and bs_cnt <= 8 and j < n and text[j] == "'":
+        # JSON never escapes a single quote, so an even run before one is a
+        # shell escape in a JSON string ("key=\\'v w" for key=\'v w). The
+        # value runs to its matching quote or to the end of that string.
+        return _scan_escaped_quote_assign_end(text, j + 1, bs_cnt, "'", n)
       i = j + (1 if (bs_cnt & 1) and j < n and text[j] not in "\r\n" else 0)
       continue
     if ch == "=" and i > val_start:
@@ -20075,10 +20139,11 @@ def _has_diag_tab_secret_key(text: str) -> bool:
   ("\tclient_\x1b[31msecret:") counts too: the part of the text after each
   tab, up to the next tab or line break and at most
   _DIAG_TAB_KEY_CTRL_WINDOW characters, is matched again without them. So
-  is the part before each tab, back to the tab before it and at most as
-  far, for a first-column key (see _ctrl_split_line_key_before). The parts
-  after the tabs never overlap, and neither do the parts before them, so
-  the scan is linear.
+  is the part before each tab, back to the tab before it, for a
+  first-column key (see _ctrl_split_line_key_before). That part holds the
+  whole value, which may be much longer than the key, so it has no limit.
+  The parts after the tabs never overlap, and neither do the parts before
+  them, so the scan is linear.
   """
   for m in _DIAG_TAB_KEY_RE.finditer(text):
     if _is_mapping_secret_key(m.group(2)):
@@ -20104,8 +20169,7 @@ def _has_diag_tab_secret_key(text: str) -> bool:
       m = _DIAG_TAB_KEY_RE.match(_ANSI_OR_INLINE_CTRL_RE.sub("", part))
       if m is not None and _is_mapping_secret_key(m.group(2)):
         return True
-    lo = max(prev + 1, pos - _DIAG_TAB_KEY_CTRL_WINDOW)
-    if _ctrl_split_line_key_before(text, lo, pos):
+    if _ctrl_split_line_key_before(text, prev + 1, pos):
       return True
     prev = pos
     pos = nxt
