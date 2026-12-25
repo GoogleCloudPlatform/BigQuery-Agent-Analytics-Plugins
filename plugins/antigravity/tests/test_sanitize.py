@@ -23766,6 +23766,407 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
               bigquery_rest.redact_diagnostic(once, max_chars=0), once
           )
 
+  def _assert_json_kept(self, raw: str, want: str) -> None:
+    """Checks that each string of ``raw`` that holds a JSON object still
+    holds one in ``want``, at every level."""
+    try:
+      raw_obj = json.loads(raw)
+    except ValueError:
+      return
+    pairs = [(raw_obj, json.loads(want))]
+    while pairs:
+      before, after = pairs.pop()
+      if isinstance(before, dict):
+        self.assertIsInstance(after, dict)
+        self.assertEqual(set(before), set(after))
+        pairs.extend((before[key], after[key]) for key in before)
+      elif isinstance(before, str) and before.startswith("{"):
+        try:
+          inner = json.loads(before)
+        except ValueError:
+          continue
+        pairs.append((inner, json.loads(after)))
+
+  def _assert_masked_on_every_surface(
+      self, cases: list[tuple[str, str]], secrets: tuple[str, ...]
+  ) -> None:
+    """Checks that every row surface turns each raw text into the wanted
+    text, which holds no secret and keeps JSON valid at every level, that
+    every diagnostic surface gives that text with one space for each run
+    of whitespace, and that a second pass changes nothing."""
+    prefixes = {"api_error": "HTTP 401: ", "api_error_json": "HTTP 403: "}
+    for raw, want in cases:
+      for secret in secrets:
+        self.assertNotIn(secret, want)
+      self._assert_json_kept(raw, want)
+      for surface, once in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, want)
+          self.assertEqual(self._mapping_row_outputs(once)[surface], once)
+      flat = " ".join(want.split())
+      for surface, once in self._mapping_diag_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, prefixes.get(surface, "") + flat)
+          self.assertEqual(sanitize.redact_diagnostic(once, max_chars=0), once)
+          self.assertEqual(
+              bigquery_rest.redact_diagnostic(once, max_chars=0), once
+          )
+
+  def test_shell_escaped_values_keep_quotes_before_glued_text(self) -> None:
+    """A closed secret value in shell-escaped single quotes (``key=\\'v\\'``
+    in a JSON string, at any JSON level, or ``key=\\\\'v\\\\'`` in plain
+    text) keeps its quotes, with the marker inside, when text is glued to
+    its closing quote, as a value in plain quotes does. Every surface so
+    keeps that text, and a second pass changes nothing. Before
+    whitespace, ``,``, ``;``, a closing bracket, a quote, or an escaped
+    quote, the value is masked whole as before. A value that is already
+    masked keeps its quotes before any text, and a value of backslashes
+    alone, with no quote after them, is masked whole."""
+    red = "[REDACTED]"
+    dumps = json.dumps
+    deep = dumps({"cmd": r"api_key=\'my_secret_999\'&o=1", "k": 1})
+    kept = [
+        dumps({"cmd": r"token=\'my_secret_999\'&other=1", "keep": "ok"}),
+        dumps({"cmd": r"<auth password=\'my_secret_999\'>body</auth>"}),
+        dumps({"cmd": "token=\\'my_secret_999\\'&next=1\nhost=\"db1\""}),
+        dumps({"cmd": "token=\\'my_secret_999\\'\nnext=1"}),
+        dumps({"cmd": r"password=\'my_secret_999\'| next"}),
+        dumps({"cmd": r"password=\'my_secret_999\'.next"}),
+        dumps({"cmd": r"run --password=\'my_secret_999\'&next=1"}),
+        dumps({"cmd": r"token=\\'my_secret_999\\'&other=1", "keep": "ok"}),
+        dumps({"o": dumps({"cmd": r"token=\'my_secret_999\'&o=1", "k": 1})}),
+        dumps({"p": dumps({"o": deep})}),
+        r"token=\\'my_secret_999\\'&other=1",
+        dumps({"cmd": r"token=\'[REDACTED]\' rest"}),
+        r"token=\\'[REDACTED]\\' rest",
+    ]
+    cases = [(raw, raw.replace("my_secret_999", red)) for raw in kept]
+    cases += [
+        (r"password=\\ rest", f"password={red} rest"),
+        (
+            dumps({"cmd": r"token=\'my_secret_999\',x=1"}),
+            dumps({"cmd": f"token={red},x=1"}),
+        ),
+        (
+            dumps({"cmd": r"f(token=\'my_secret_999\')"}),
+            dumps({"cmd": f"f(token={red})"}),
+        ),
+        (
+            dumps({"cmd": "x=\"token=\\'my_secret_999\\'\" y"}),
+            dumps({"cmd": f'x="token={red}" y'}),
+        ),
+        (r"token=\\'my_secret_999\\';x=1", f"token={red};x=1"),
+    ]
+    self._assert_masked_on_every_surface(cases, ("my_secret_999",))
+
+  def test_shell_escaped_value_ends_before_the_next_entry(self) -> None:
+    """A secret value in shell-escaped single quotes with no closing quote
+    of its own ends before the next ``key=`` or ``key:`` entry whose value
+    opens with the same quote (``password=\\'abc token=\\'v\\'`` in a JSON
+    string), so that quote opens the next value and does not close this
+    one. Both values are masked on every surface, the text after them
+    stays, and a second pass changes nothing."""
+    red = "[REDACTED]"
+    dumps = json.dumps
+    two = r"password=\'abcd_pw token=\'my_secret_999\'"
+    both = f"password={red} token={red}"
+    cases = [
+        (
+            dumps({"cmd": two, "keep": "ok"}),
+            dumps({"cmd": both, "keep": "ok"}),
+        ),
+        (
+            dumps({"cmd": r"password=\'abc token=\'my_secret_999\'", "k": 1}),
+            dumps({"cmd": both, "k": 1}),
+        ),
+        (
+            dumps({"cmd": r"password=\'abcd_pw&token=\'my_secret_999\'&x=1"}),
+            dumps({"cmd": f"password={red}&token=\\'{red}\\'&x=1"}),
+        ),
+        (
+            dumps({"o": dumps({"cmd": two, "keep": "ok"})}),
+            dumps({"o": dumps({"cmd": both, "keep": "ok"})}),
+        ),
+        (
+            r"password=\\'abcd_pw token=\\'my_secret_999\\' rest",
+            f"{both} rest",
+        ),
+        (
+            dumps({"cmd": r"password=\'abcd_pw token: \'my_secret_999\'"}),
+            dumps({"cmd": f"password={red} token: \\'{red}\\'"}),
+        ),
+        (
+            dumps({"cmd": r"password=\\'abcd_pw token=\\'my_secret_999\\'"}),
+            dumps({"cmd": both}),
+        ),
+    ]
+    self._assert_masked_on_every_surface(cases, ("my_secret_999", "abcd_pw"))
+
+  def test_colon_mapped_shell_escaped_values_are_masked(self) -> None:
+    """A secret value after ``key:`` that opens with a shell-escaped single
+    quote (``token: \\'v`` in a JSON string, at any JSON level, after a
+    quoted key, or ``token: \\\\'v`` in plain text) is masked inside its
+    quotes on every surface, as the same value after ``key=`` is masked.
+    It runs to its own closing quote or, with none, to the end of the
+    string around it: a double quote ends it only when it closes a string
+    open around the key, not in plain text or in single quotes, and a
+    quote whose backslashes do not match those of the opening one is part
+    of the value. The text after it stays, JSON stays valid at every
+    level, and a second pass changes nothing."""
+    red = "[REDACTED]"
+    dumps = json.dumps
+    opened = r"token: \'my_secret_999"
+    closed = r"token: \'my_secret_999\' host: db1"
+    masked = f"token: \\'{red}\\' host: db1"
+    cases = [
+        (
+            dumps({"msg": opened, "keep": "ok"}),
+            dumps({"msg": f"token: \\'{red}", "keep": "ok"}),
+        ),
+        (
+            dumps({"msg": closed, "keep": "ok"}),
+            dumps({"msg": masked, "keep": "ok"}),
+        ),
+        (
+            dumps({"msg": r"password: \'my_secret_999\' host: db1"}),
+            dumps({"msg": f"password: \\'{red}\\' host: db1"}),
+        ),
+        (
+            dumps({"o": dumps({"msg": opened, "keep": "ok"})}),
+            dumps({"o": dumps({"msg": f"token: \\'{red}", "keep": "ok"})}),
+        ),
+        (
+            dumps({"o": dumps({"msg": closed, "keep": "ok"})}),
+            dumps({"o": dumps({"msg": masked, "keep": "ok"})}),
+        ),
+        (
+            r"token: \\'my_secret_999\\' host: db1",
+            f"token: \\\\'{red}\\\\' host: db1",
+        ),
+        (
+            dumps({"msg": r"token: \'my_secret_999\'&host=db1"}),
+            dumps({"msg": f"token: \\'{red}\\'&host=db1"}),
+        ),
+        (
+            dumps({"msg": r"api_key: \'my_secret_999 tail_888\' host: db1"}),
+            dumps({"msg": f"api_key: \\'{red}\\' host: db1"}),
+        ),
+        (
+            dumps({"msg": r"token: \\'my_secret_999", "keep": "ok"}),
+            dumps({"msg": f"token: \\\\'{red}", "keep": "ok"}),
+        ),
+        (
+            dumps({"msg": "{\"token\": \\'my_secret_999\\'}"}),
+            dumps({"msg": f"{{\"token\": \\'{red}\\'}}"}),
+        ),
+        (
+            dumps({"msg": "{\"token\": \\'my_secret_999"}),
+            dumps({"msg": f"{{\"token\": \\'{red}"}),
+        ),
+        (
+            r"""token: \\'abcd "my_secret_999" value\\' rest""",
+            f"token: \\\\'{red}\\\\' rest",
+        ),
+        (
+            r"""x 'token: \\'abcd "my_secret_999" value\\' y' z""",
+            f"x 'token: \\\\'{red}\\\\' y' z",
+        ),
+        (r"token: \\'abcd_sec_tail\\\'", f"token: \\\\'{red}"),
+    ]
+    self._assert_masked_on_every_surface(
+        cases, ("my_secret_999", "tail_888", "sec_tail")
+    )
+
+  def test_double_quote_ends_shell_escaped_value_only_in_an_open_string(
+      self,
+  ) -> None:
+    """A double quote ends a secret value in shell-escaped single quotes
+    only when it closes a string that is open around the value. In plain
+    text, or after a string that is closed again, the value runs past it
+    up to its closing quote, so text in double quotes inside the value
+    stays masked. In a JSON string, at any level, in escaped JSON with no
+    quote around it, or in double quotes in plain text, the quote that
+    closes that string still ends the value. The text after the value
+    stays, JSON stays valid at every level, and a second pass changes
+    nothing."""
+    red = "[REDACTED]"
+    dumps = json.dumps
+    sq = "password=\\\\'abcd \"my_secret_999\" value' rest"
+    short = "password=\\\\'a \"my_secret_999\" value' rest"
+    tok = "token=\\\\'abcd \"my_secret_999\" value' rest"
+    want = f"password={red}' rest"
+    cases = [
+        (sq, want),
+        (short, want),
+        (tok, f"token={red}' rest"),
+        ('say "hi" then ' + sq, 'say "hi" then ' + want),
+        (dumps({"cmd": sq, "keep": "ok"}), dumps({"cmd": want, "keep": "ok"})),
+        (dumps({"cmd": short, "k": 1}), dumps({"cmd": want, "k": 1})),
+        (
+            dumps({"o": dumps({"cmd": sq, "keep": "ok"})}),
+            dumps({"o": dumps({"cmd": want, "keep": "ok"})}),
+        ),
+    ]
+    opened = r"token=\'my_secret_999"
+    snippet = dumps(dumps({"cmd": opened, "keep": "ok"}))[1:-1]
+    deep_want = dumps({"cmd": f"token={red}", "k": 1})
+    cases += [
+        (
+            "echo \"token=\\\\'my_secret_999 x\" rest",
+            f'echo "token={red}" rest',
+        ),
+        (
+            "Error: " + snippet,
+            "Error: " + snippet.replace(r"\\\\'my_secret_999", red),
+        ),
+        (
+            dumps({"cmd": r"token=\\'my_secret_999", "keep": "ok"}),
+            dumps({"cmd": f"token={red}", "keep": "ok"}),
+        ),
+        (
+            dumps({"o": dumps({"cmd": r"token=\\'my_secret_999", "k": 1})}),
+            dumps({"o": dumps({"cmd": f"token={red}", "k": 1})}),
+        ),
+        (
+            dumps({"p": dumps({"o": dumps({"cmd": opened, "k": 1})})}),
+            dumps({"p": dumps({"o": deep_want})}),
+        ),
+    ]
+    self._assert_masked_on_every_surface(cases, ("my_secret_999",))
+
+  def test_strings_open_around_a_shell_escaped_value_follow_json_rules(
+      self,
+  ) -> None:
+    """Which strings are open around a secret value in shell-escaped single
+    quotes follows the rules of JSON: a raw line break closes them all, a
+    quote that closes a string closes the strings inside it too, and
+    backslashes in escaped pairs before a quote leave it a plain quote. A
+    double quote in the value that closes none of the open strings is
+    part of the value, so the value is masked up to its own closing quote
+    on every surface, and a second pass changes nothing."""
+    red = "[REDACTED]"
+    dumps = json.dumps
+    sq = "password=\\\\'abcd \"my_secret_999\" value' rest"
+    cmd = r"""echo password=\\'abcd "my_secret_999" value\\' rest"""
+    masked = f"echo password={red} rest"
+    path = r'dir C:\\"tmp '
+    cases = [
+        ('say "hi\n' + sq, f"say \"hi\npassword={red}' rest"),
+        ('say "hi\r\n' + sq, f"say \"hi\r\npassword={red}' rest"),
+        (
+            dumps({"o": '{"p": "cut', "cmd": cmd}),
+            dumps({"o": '{"p": "cut', "cmd": masked}),
+        ),
+        (
+            dumps({"o": 'cut" more', "cmd": cmd}),
+            dumps({"o": 'cut" more', "cmd": masked}),
+        ),
+        (
+            path + r"password=\\\\'abcd \"my_secret_999\" value\\\\' rest",
+            path + f"password={red} rest",
+        ),
+    ]
+    self._assert_masked_on_every_surface(cases, ("my_secret_999",))
+
+  def test_open_double_quoted_strings_are_tracked_by_level(self) -> None:
+    """Bit ``d + 1`` is set while a double-quoted string whose quotes have
+    ``d`` backslashes is open: 0 in plain text or JSON, 1 for JSON in a
+    JSON string, then 3 and 7. Deeper strings are not tracked, and
+    backslashes in escaped pairs before a quote do not change its level.
+    A quote closes its level and every deeper one when its level is open,
+    and opens it when not. Single quotes do not count, and a raw line
+    break closes every string. sanitize.py and bigquery_rest.py agree at
+    every position, a walk with targets in order saves where it stopped,
+    and a walk with an earlier target reads from the start of the line
+    and leaves the saved walk as it is."""
+    cases = [
+        ('a "b', 1),
+        ('a "b" c', 0),
+        ("'a \"b' c", 1),
+        ('x \\"y', 2),
+        ('{"k": "x \\"y', 3),
+        ('"a \\"b\\" c', 1),
+        ('C:\\\\"x', 1),
+        ('\\\\\\"x', 4),
+        ("\\" * 5 + '"x', 2),
+        ("\\" * 7 + '"x', 8),
+        ("\\" * 15 + '"x', 0),
+        ('"a \\"b \\\\\\"c', 7),
+        ('"a \\"b \\\\\\"c "d', 0),
+        ('"a\nb', 0),
+        ('"a\r\nb "c', 1),
+    ]
+    for text, want in cases:
+      with self.subTest(text=text):
+        n = len(text)
+        self.assertEqual(sanitize._open_dq_levels(text, None, n), want)
+        cursor = [0, 0, 0, 0, 0]
+        levels = [0, 0]
+        for target in range(n + 1):
+          fresh = sanitize._open_dq_levels(text, None, target)
+          self.assertEqual(
+              sanitize._open_dq_levels(text, cursor, target), fresh
+          )
+          self.assertEqual(cursor, [0, 0, 0, target, fresh])
+          self.assertEqual(
+              bigquery_rest._diag_open_levels(text, levels, target), fresh
+          )
+          self.assertEqual(levels, [target, fresh])
+        cursor = [0, 0, 0, n + 1, 5]
+        self.assertEqual(sanitize._open_dq_levels(text, cursor, n), want)
+        self.assertEqual(cursor, [0, 0, 0, n + 1, 5])
+        levels = [n + 1, 5]
+        self.assertEqual(bigquery_rest._diag_open_levels(text, levels, n), want)
+        self.assertEqual(levels, [n + 1, 5])
+
+  def test_open_strings_are_found_in_one_walk_per_line(self) -> None:
+    """Finding the strings open before each secret value in shell-escaped
+    single quotes reads each character of a line a bounded number of
+    times, so the work grows linearly with the number of such values on
+    the line: after ``key=``, after a command-line flag, before a header,
+    and in bigquery_rest.py without sanitize.py. Every value is masked."""
+    red = "[REDACTED]"
+    value = r"""\\'abcd_pw "q" v\\' """
+    header = "Authorization: Bearer "
+
+    def rest_fallback(text: str) -> str:
+      with mock.patch.object(
+          bigquery_rest, "_import_sibling", return_value=None
+      ):
+        return bigquery_rest.redact_diagnostic(text, max_chars=0)
+
+    dq = (sanitize, "_DQ_OR_LINE_BREAK_RE")
+    rest_dq = (bigquery_rest, "_DIAG_DQ_OR_BREAK_RE")
+    rest_value = value.replace('abcd_pw "q" v', red)
+    cases = (
+        (dq, sanitize.redact_text, "password=", f"{red} ", "end", "end"),
+        (dq, sanitize.redact_text, "--password=", f"{red} ", "end", "end"),
+        (
+            dq,
+            sanitize.redact_text,
+            "password=",
+            f"{red} ",
+            header + "tok_abc_123",
+            header + red,
+        ),
+        (rest_dq, rest_fallback, "password=", rest_value, "end", "end"),
+    )
+    for (module, name), redact, key, masked, tail, masked_tail in cases:
+      works = []
+      for count in (32, 64, 128):
+        counter = _CountingRegex(getattr(module, name))
+        with mock.patch.object(module, name, counter):
+          out = redact("x " + (key + value) * count + tail)
+        with self.subTest(key=key, tail=tail, count=count):
+          self.assertEqual(out, "x " + (key + masked) * count + masked_tail)
+        works.append(
+            counter.calls + counter.matched_chars + counter.window_chars
+        )
+      with self.subTest(key=key, tail=tail, module=module.__name__):
+        self.assertGreater(works[0], 0)
+        for small, large in zip(works, works[1:]):
+          self.assertLessEqual(large / small, 2.2, f"work: {works}")
+
   def test_next_entry_value_starts_with_a_word_character_or_a_marker(
       self,
   ) -> None:

@@ -265,6 +265,8 @@ _DIAG_INDENT_RE = re.compile(r"(?:\\+t)*")
 # The characters that may end a secret value in quotes: quotes, backslashes,
 # and raw line breaks.
 _DIAG_QUOTE_SCAN_RE = re.compile(r"[\"'\\\r\n]")
+# A double quote or a raw line break, for _diag_open_levels.
+_DIAG_DQ_OR_BREAK_RE = re.compile(r'["\r\n]')
 # Characters that a value in quotes may not start with. They follow the
 # closing quote of a JSON string (`"token=", "b": 1`), so a quote before them
 # closes a string instead of opening a value.
@@ -414,11 +416,15 @@ def _diag_next_entry(
     such as `,`, `&`, or a bracket, a quote, or an escaped line break or
     tab, the quote opens the value of the next entry
     (`password="abc host="db1"`, `api_key=\\'abc"token='xyz'`). The value
-    before it then has no closing quote of its own. Returns where the key
-    starts and where the value ends before the gap ahead of the key, or
-    None. Each walk stops at `lo`, and a key has at most 64 characters.
+    before it then has no closing quote of its own. A single quote may also
+    come after an even run of backslashes, a shell escape in a JSON string
+    (`password=\\\\'abc token=\\\\'v\\\\'`). Returns where the key starts
+    and where the value ends before the gap ahead of the key, or None. Each
+    walk stops at `lo`, and a key has at most 64 characters.
     """
-    if stop - start not in (0, 1, 3, 7) or not _diag_next_value_starts(
+    run = stop - start
+    shell = run in (2, 4, 6, 8) and text[stop] == "'"
+    if not (run in (0, 1, 3, 7) or shell) or not _diag_next_value_starts(
         text, stop + 1
     ):
         return None
@@ -452,7 +458,50 @@ def _diag_quote_closes(run: int, depth: int) -> bool:
     return run >= depth and (run - depth) % (2 * depth + 2) == 0
 
 
-def _diag_double_quote_level(run: int, depth: int) -> int:
+def _diag_open_levels(text: str, levels: list[int], target: int) -> int:
+    """Returns which double-quoted strings are open at `target`.
+
+    Bit `d + 1` is set while a string whose quotes have `d` backslashes
+    before them is open: 0 in plain text or JSON, 1 for JSON in a JSON
+    string, then 3 and 7. A double quote after `r` backslashes is at the
+    level whose bit is the lowest set bit of `r + 1`, as the other
+    backslashes are escaped ones. When that level is open, the quote closes
+    it and every deeper one; else it opens it, so escaped JSON with no quote
+    around it counts too. A raw line break closes them all, as a JSON string
+    never holds one. Single quotes do not count. `levels` keeps the position
+    and bits of the last call, so calls with targets in order read each
+    character once; any other call reads from the start of the line and
+    leaves `levels` as it is. This is sanitize._open_dq_levels.
+    """
+    keep = levels[0] <= target
+    if keep:
+        pos, opened = levels[0], levels[1]
+    else:
+        pos = max(text.rfind("\n", 0, target), text.rfind("\r", 0, target))
+        pos += 1
+        opened = 0
+    while True:
+        found = _DIAG_DQ_OR_BREAK_RE.search(text, pos, target)
+        if found is None:
+            break
+        at = found.start()
+        pos = at + 1
+        if text[at] != '"':
+            opened = 0
+            continue
+        k = at
+        while k > 0 and text[k - 1] == "\\":
+            k -= 1
+        bit = (at - k + 1) & -(at - k + 1)
+        if bit <= 8:
+            opened = opened & (bit - 1) if opened & bit else opened | bit
+    if keep:
+        levels[0] = target
+        levels[1] = opened
+    return opened
+
+
+def _diag_double_quote_level(run: int, depth: int, opened: int) -> int:
     """Returns how many of `run` backslashes a double quote needs to end a
     value that opened with a single quote after `depth` backslashes, or -1
     when the quote does not end it.
@@ -464,20 +513,28 @@ def _diag_double_quote_level(run: int, depth: int) -> int:
     quote that closes any of those strings, after 0, 1, or 3 backslashes,
     ends the value. With no backslashes the value may sit in plain text,
     where `\\"` is part of it (`echo password='a \\"b\\" c'`), so only a
-    double quote that closes the outermost string ends it. No double quote
-    ends a value whose `depth` is odd. The other backslashes before the
-    quote are escaped ones in the value.
+    double quote that closes the outermost string ends it. Either way, the
+    quote ends the value only when that string is open around it: bit
+    `outer + 1` of `opened` is set for an open string whose quotes have
+    `outer` backslashes (see _diag_open_levels). Any other double quote, as
+    in plain text (`echo password='a "b" c'`), is part of the value. No
+    double quote ends a value whose `depth` is odd. The other backslashes
+    before the quote are escaped ones in the value.
     """
     if depth % 2:
         return -1
     for outer in (0, 1, 3, 7) if depth else (0,):
-        if depth % (2 * outer + 2) == 0 and _diag_quote_closes(run, outer):
+        if (
+            opened & (outer + 1)
+            and depth % (2 * outer + 2) == 0
+            and _diag_quote_closes(run, outer)
+        ):
             return outer
     return -1
 
 
 def _diag_quote_end(
-    text: str, pos: int, quote: str, depth: int
+    text: str, pos: int, quote: str, depth: int, opened: int
 ) -> tuple[int, int, bool]:
     """Finds where a secret value in quotes ends.
 
@@ -491,12 +548,12 @@ def _diag_quote_end(
     _diag_word_follows_break); at a quote that closes a string around the
     value, after any backslashes that the quote does not need, which are
     escaped ones in the value; or, for a single quote, at a double quote
-    that closes a JSON string around it (see _diag_double_quote_level). A
-    quote that would close the value or the string around it but opens the
-    value of the next entry instead (see _diag_next_entry) does not close
-    it: the value ends before the gap ahead of that entry's key. `event` is
-    where that quote, stop, or key starts, and no other one comes between
-    `pos` and `event`.
+    that closes a JSON string open around it, as `opened` tells (see
+    _diag_double_quote_level). A quote that would close the value or the
+    string around it but opens the value of the next entry instead (see
+    _diag_next_entry) does not close it: the value ends before the gap
+    ahead of that entry's key. `event` is where that quote, stop, or key
+    starts, and no other one comes between `pos` and `event`.
     """
     n = len(text)
     i = pos
@@ -532,7 +589,7 @@ def _diag_quote_end(
             i = _diag_break_end(text, stop + 1)
             continue
         elif char == '"' and quote == "'":
-            outer = _diag_double_quote_level(run, depth)
+            outer = _diag_double_quote_level(run, depth, opened)
             if outer != -1:
                 return start, stop - outer, False
         i = stop + 1
@@ -648,10 +705,11 @@ def _diag_entry_follows(text: str, pos: int) -> bool:
 
     The entry is a gap, `key=` or `key:`, and then a quote that could open a
     value (see _diag_quoted_value_ok) or a marker
-    (`[REDACTED]&host=\\'db1\\'`, `[REDACTED])token=[REDACTED]`). A first
-    pass ends a value before such an entry when its value starts as
-    _diag_next_entry needs, so a second pass keeps the marker as the whole
-    value.
+    (`[REDACTED]&host=\\'db1\\'`, `[REDACTED])token=[REDACTED]`). As in
+    _diag_next_entry, a single quote may come after an even run of
+    backslashes (`[REDACTED]&token=\\\\'[REDACTED]\\\\'`). A first pass ends a
+    value before such an entry when its value starts as _diag_next_entry
+    needs, so a second pass keeps the marker as the whole value.
     """
     entry = _DIAG_ENTRY_RE.match(text, pos)
     if entry is None:
@@ -659,7 +717,9 @@ def _diag_entry_follows(text: str, pos: int) -> bool:
     rest = entry.end()
     quote_at = _diag_backslashes_end(text, rest)
     if quote_at < len(text) and text[quote_at] in "'\"":
-        return quote_at - rest in (0, 1, 3, 7) and _diag_quoted_value_ok(
+        run = quote_at - rest
+        shell = run in (2, 4, 6, 8) and text[quote_at] == "'"
+        return (run in (0, 1, 3, 7) or shell) and _diag_quoted_value_ok(
             text[quote_at + 1 : quote_at + 2]
         )
     return _DIAG_MARKER_RE.match(text, rest) is not None
@@ -668,7 +728,8 @@ def _diag_entry_follows(text: str, pos: int) -> bool:
 def _diag_secret_value(
     text: str,
     match: re.Match[str],
-    quote_ends: dict[tuple[str, int], tuple[int, int, int, bool]],
+    quote_ends: dict[tuple[str, int, int], tuple[int, int, int, bool]],
+    levels: list[int],
 ) -> tuple[int, str] | None:
     """Masks the value after one match of the `key=value` secret pattern.
 
@@ -696,9 +757,11 @@ def _diag_secret_value(
     glued to it, and so is a marker before the next entry (see
     _diag_entry_follows), so a second pass keeps what the first pass kept.
 
-    `quote_ends` keeps the last scan for each kind of opening quote. A scan
-    from `pos` that stopped at `event` holds for any later value whose text
-    starts between the two.
+    `quote_ends` keeps the last scan for each kind of opening quote and,
+    for a single quote after an even run of backslashes, the strings open
+    around it, which `levels` tracks (see _diag_open_levels). A scan from
+    `pos` that stopped at `event` holds for any later value of the same
+    kind whose text starts between the two.
     """
     key = match.group(1)
     start = _diag_value_start(text, match.end())
@@ -708,12 +771,22 @@ def _diag_secret_value(
     if depth <= 8 and run_end < len(text) and text[run_end] in "'\"":
         quote = text[run_end]
         body = run_end + 1
-        last = quote_ends.get((quote, depth))
+        # Only a double quote that may end a value in single quotes needs to
+        # know which strings are open (see _diag_double_quote_level).
+        opened = (
+            _diag_open_levels(text, levels, start)
+            if quote == "'" and not depth % 2
+            else 0
+        )
+        kind = (quote, depth, opened)
+        last = quote_ends.get(kind)
         if last is not None and last[0] <= body <= last[1]:
             event, end, closed = last[1], last[2], last[3]
         else:
-            event, end, closed = _diag_quote_end(text, body, quote, depth)
-            quote_ends[(quote, depth)] = (body, event, end, closed)
+            event, end, closed = _diag_quote_end(
+                text, body, quote, depth, opened
+            )
+            quote_ends[kind] = (body, event, end, closed)
         if closed:
             close_at = end - 1 - depth
             content = text[body:close_at]
@@ -762,10 +835,12 @@ def _redact_diag_key_values(text: str) -> str:
     As in a regex substitution, a match whose value is too short is skipped
     and the search goes on one character later. Values start in order, so
     each scan for the end of a value in quotes is used again while it
-    holds, and the pass takes linear time.
+    holds, the strings open before each value are tracked in one forward
+    walk, and the pass takes linear time.
     """
     pat = _DIAG_SECRET_PATTERNS[7]
-    quote_ends: dict[tuple[str, int], tuple[int, int, int, bool]] = {}
+    quote_ends: dict[tuple[str, int, int], tuple[int, int, int, bool]] = {}
+    levels = [0, 0]
     parts: list[str] = []
     last = 0
     pos = 0
@@ -773,7 +848,7 @@ def _redact_diag_key_values(text: str) -> str:
         match = pat.search(text, pos)
         if match is None:
             break
-        found = _diag_secret_value(text, match, quote_ends)
+        found = _diag_secret_value(text, match, quote_ends, levels)
         if found is None:
             pos = match.start() + 1
             continue
