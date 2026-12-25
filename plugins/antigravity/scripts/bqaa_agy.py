@@ -2339,13 +2339,18 @@ def _masked_userinfo(value: Any) -> Any:
     """The URL `value` with the user name and password in it masked, if any.
 
     As in https://[REDACTED]@host/path: what comes before the last @ of the host
-    part is masked. A value that is not text is returned as it is.
+    part is masked. The host part follows the scheme and its ://, or a leading //
+    when there is no scheme, and ends at the first /, ?, or #. A scheme holds none
+    of /?#@, so a :// in a path, query, or fragment does not end one. A value
+    that is not text is returned as it is.
     """
     if not isinstance(value, str):
         return value
     scheme, sep, rest = value.partition("://")
-    if not sep:
-        scheme, rest = "", value
+    if not sep or any(c in scheme for c in "/?#@"):
+        scheme, sep, rest = "", "", value
+        if rest.startswith("//"):
+            sep, rest = "//", rest[2:]
     end = min([len(rest)] + [i for i in map(rest.find, "/?#") if i != -1])
     host = rest[:end]
     if "@" not in host:
@@ -3438,7 +3443,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
     state_dir_raw = str(getattr(cfg, "state_dir", "") or "").strip()
     if _state is not None and state_dir_raw:
         outbox_stats = _state.outbox_status(state_dir_raw)
-    held = _upload_hold(cfg, cfg_path)
+    # A spool that cannot be read is the error to fix first.
+    held = None if spool_error else _upload_hold(cfg, cfg_path)
 
     payload: dict[str, Any] = {
         "ok": not bool(spool_error),
@@ -3713,7 +3719,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         )
         _record("state_permissions", st_ok, f"{state_dir_raw}: {st_msg}")
 
-    if not bool(getattr(cfg, "dry_run", False)) and gcp_project and dataset:
+    if _upload_hold_checked(cfg):
         held = _upload_hold(cfg, cfg_path)
         _record(
             "queue_routing",
@@ -3818,13 +3824,30 @@ def _drain_configs(cfg: Any, cfg_path: Path, targets: Sequence[Path]) -> dict[Pa
     )
 
 
+def _upload_hold_checked(cfg: Any) -> bool:
+    """Whether `status` and `doctor` check why the queue of `cfg` may stay unsent.
+
+    Not for a dry run, which sends nothing, nor for a config without a
+    destination, as the hooks queue no rows for it, nor without config.py, which
+    the hooks need. Without it every queue stays while a project rule sets an
+    http_endpoint, and `status` gives no warning about a global config that
+    cannot be read, so the reason would point to what it does not show.
+    """
+    return (
+        not bool(getattr(cfg, "dry_run", False))
+        and all(getattr(cfg, key, "") for key in ("gcp_project", "dataset", "table"))
+        and _import_sibling("config") is not None
+    )
+
+
 def _upload_hold(cfg: Any, cfg_path: Path) -> str | None:
     """Why `flush` and the hooks leave the queue of `cfg` unsent, or None.
 
     See drainer.route_queues. It is checked with this shell's environment, which
-    may differ from the one the hooks run with. A dry run sends nothing.
+    may differ from the one the hooks run with, and only where
+    _upload_hold_checked says so.
     """
-    if bool(getattr(cfg, "dry_run", False)):
+    if not _upload_hold_checked(cfg):
         return None
     dest = _spool.destination_dir(cfg)
     plan = _drain_configs(cfg, cfg_path, [dest])[dest]

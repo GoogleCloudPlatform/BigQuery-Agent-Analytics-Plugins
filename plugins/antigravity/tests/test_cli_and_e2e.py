@@ -9546,6 +9546,166 @@ class CliAndE2ETests(unittest.TestCase):
                 self.assertIn(f"\n  [{marker}] queue_routing: {detail}\n", out)
         self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), ([], []))
 
+    def test_status_and_doctor_show_no_hold_where_the_hooks_queue_nothing(self) -> None:
+        """`status` and `doctor` check no queue that the hooks do not fill.
+
+        The hooks queue nothing for a workspace without a destination, and do not
+        run without config.py. Without it, `status` gives no warning about a
+        global config that cannot be read, so a hold would name a cause that it
+        does not show. `status` shows no hold either while it cannot read the
+        spool. A workspace with a destination still shows why its queue stays.
+        """
+        import bqaa_agy  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+
+        server_b = self._second_server()
+        ws_a, ws_none = self._workspaces("ws-a", "ws-none")
+        env = {"BQAA_BIGQUERY_API_BASE": "", "BQAA_HTTP_ENDPOINT": server_b.base_url}
+        destination = {"BQAA_PROJECT_ID": "p-b", "BQAA_DATASET": "ds"}
+        rule_a = {
+            "enabled": True, "gcp_project": "p-a", "dataset": "ds",
+            "http_endpoint": self.server.base_url,
+        }
+
+        def check(
+            config: Path, extra: dict[str, str], held: str | None, *, standalone: bool = False
+        ) -> dict[str, Any]:
+            """Checks `status` and `doctor` for ws_none; returns what `status --json` printed."""
+            where = ["--workspace", str(ws_none), "--config", str(config)]
+            run_env = {**env, **extra}
+            with self._resolver(standalone):
+                rc, out, err = self._main_in_process(["status", *where, "--json"], extra_env=run_env)
+                payload = json.loads(out)
+                self.assertEqual((rc, payload["upload_held"]), (0, held), out + err)
+                if standalone:
+                    self.assertEqual(payload["warnings"], [], out)
+                rc, out, err = self._main_in_process(["status", *where], extra_env=run_env)
+                self.assertEqual(rc, 0, out + err)
+                self.assertEqual(
+                    [line for line in out.splitlines() if line.startswith("  upload held")],
+                    [] if held is None else [f"  upload held   : {drainer.describe_hold(held)}"],
+                    out,
+                )
+                rc, out, err = self._main_in_process(["doctor", *where, "--json"], extra_env=run_env)
+            checks = {c["name"]: c for c in json.loads(out)["checks"]}
+            if held is None:
+                self.assertNotIn("queue_routing", checks, out)
+            else:
+                self.assertEqual(
+                    checks["queue_routing"]["detail"],
+                    "flush and the hooks leave this table's queue unsent: "
+                    + drainer.describe_hold(held),
+                )
+            return payload
+
+        # A's rule, for another endpoint, lets workspaces choose their table.
+        self._write_global_config(
+            {"projects": {str(ws_a): {**rule_a, "allow_workspace_destination_override": True}}}
+        )
+        with self.subTest("no destination, a rule that lets workspaces choose"):
+            check(self.config_path, {}, None)
+        with self.subTest("a destination, a rule that lets workspaces choose"):
+            payload = check(self.config_path, destination, drainer.ENDPOINT_CONFLICT_ANY_TABLE)
+        with self.subTest("a destination, a spool that cannot be read"):
+            dest = Path(payload["spool"]["dest_dir"])
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text("", encoding="utf-8")
+            try:
+                rc, out, err = self._routed("status", ws_none, "--json", env={**env, **destination})
+                rc_text, text, _ = self._routed("status", ws_none, env={**env, **destination})
+            finally:
+                dest.unlink()
+            payload = json.loads(out)
+            self.assertEqual((rc, payload["upload_held"]), (1, None), out + err)
+            self.assertTrue(payload["error"].startswith("spool_stats_error: "), out)
+            self.assertEqual(rc_text, 1, text)
+            self.assertNotIn("  upload held", text)
+        self.config_path.write_text("[]", encoding="utf-8")
+        with self.subTest("no destination, a global config that cannot be read"):
+            check(self.config_path, {}, None)
+        with self.subTest("a destination, a global config that cannot be read"):
+            check(self.config_path, destination, drainer.ROUTING_UNAVAILABLE)
+        self._write_global_config({"projects": {str(ws_none): rule_a}})
+        with self.subTest("without config.py, a rule that sets an endpoint"):
+            check(self.config_path, {}, None, standalone=True)
+        with self.subTest("without config.py, a global config that links to nothing"):
+            broken = self.config_path.parent / "broken.json"
+            self._symlink_or_skip(self.root / "missing.json", broken)
+            check(broken, {}, None, standalone=True)
+            check(broken, destination, None, standalone=True)
+        for blank in ("gcp_project", "dataset", "table"):
+            cfg = types.SimpleNamespace(dry_run=False, gcp_project="p", dataset="ds", table="t")
+            self.assertTrue(bqaa_agy._upload_hold_checked(cfg))
+            setattr(cfg, blank, "")
+            self.assertFalse(bqaa_agy._upload_hold_checked(cfg), blank)
+        self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), ([], []))
+
+    def test_a_workspace_turned_off_counts_as_on_while_its_project_rule_is_on(self) -> None:
+        """A project rule that is on is never named as the one that is off.
+
+        BQAA_TRACE_ENABLED=false and a workspace-local opt-out stop new rows, not
+        the ones queued before, so the workspace checked counts as on while its
+        project rule is on. A rule that is off is still named, with or without
+        the kill switch.
+        """
+        import drainer  # noqa: PLC0415
+
+        conflict, off_rule = drainer.ENDPOINT_CONFLICT, drainer.ENDPOINT_CONFLICT_OFF_RULE
+        server_b = self._second_server()
+        ws_a, ws_b = self._workspaces("ws-a", "ws-b")
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
+        killed = {**env, "BQAA_TRACE_ENABLED": "false"}
+        # A's rule, for another endpoint, lets A's workspace-local config choose B's table.
+        rule_a = {
+            "enabled": True, "gcp_project": "p-a", "dataset": "ds",
+            "http_endpoint": self.server.base_url, "allow_workspace_destination_override": True,
+        }
+        rule_b = {"enabled": True, "gcp_project": "p-shared", "dataset": "ds"}
+        a_off, b_off = {**rule_a, "enabled": False}, {**rule_b, "enabled": False}
+        local = ws_a / ".agents" / "bqaa.json"
+        local.parent.mkdir()
+        shared = {"gcp_project": "p-shared"}
+        opt_out = {**shared, "enabled": False}
+        # (label, A's rule, B's rule, A's local config, environment, why A's queue stays)
+        cases = (
+            ("rules on", rule_a, rule_b, shared, env, conflict),
+            ("kill switch", rule_a, rule_b, shared, killed, conflict),
+            ("A opts out", rule_a, rule_b, opt_out, env, conflict),
+            ("A's rule off", a_off, rule_b, shared, env, off_rule),
+            ("A's rule off, kill switch", a_off, rule_b, shared, killed, off_rule),
+            ("B's rule off, kill switch", rule_a, b_off, shared, killed, off_rule),
+        )
+        for label, a, b, ws_cfg, run_env, reason in cases:
+            with self.subTest(label):
+                self._write_global_config({"projects": {str(ws_a): a, str(ws_b): b}})
+                local.write_text(json.dumps(ws_cfg), encoding="utf-8")
+                rc, out, err = self._routed("status", ws_a, "--json", env=run_env)
+                payload = json.loads(out)
+                self.assertEqual(payload["gcp_project"], "p-shared", out)
+                self.assertEqual((rc, payload["upload_held"]), (0, reason), out + err)
+                rc, out, err = self._routed("doctor", ws_a, "--json", env=run_env)
+                checks = {c["name"]: c for c in json.loads(out)["checks"]}
+                self.assertEqual(
+                    checks["queue_routing"]["detail"],
+                    "flush and the hooks leave this table's queue unsent: "
+                    + drainer.describe_hold(reason),
+                )
+        # `flush` keeps the queue for the same reason.
+        self._write_global_config({"projects": {str(ws_a): rule_a, str(ws_b): rule_b}})
+        local.write_text(json.dumps(shared), encoding="utf-8")
+        queue = self._queue_sample_rows("p-shared", "evt-s1")
+        rc, out, err = self._routed("flush", ws_a, "--json", env=killed)
+        self.assertEqual(rc, 1, out + err)
+        self._assert_held(out, queue, conflict)
+        rc, out, err = self._routed("flush", ws_a, env=killed)
+        self.assertEqual(rc, 1, out + err)
+        self.assertEqual(
+            [line for line in out.splitlines() if line.startswith("Left queued:")],
+            [f"Left queued: 1{self._CONFLICT_LINE}"],
+            out,
+        )
+        self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), ([], []))
+
     def test_hooks_log_why_they_start_no_drainer_once_an_hour(self) -> None:
         """The hooks log why they start no drainer for a queue that `flush` would keep.
 
@@ -9626,6 +9786,9 @@ class CliAndE2ETests(unittest.TestCase):
         """`enable --json` and `projects --json` print http_endpoint without its userinfo.
 
         As they mask the token command; the config file keeps the URL as given.
+        The host part follows the scheme, or a leading // without one, and ends
+        at the first /, ?, or #. A scheme holds none of /?#@, so a :// in the
+        query or fragment of a URL without one does not start the host part.
         """
         for given, shown in (
             ("https://user:" + "FAKE_PASS_31337@bq.example/x", "https://[REDACTED]@bq.example/x"),
@@ -9633,6 +9796,16 @@ class CliAndE2ETests(unittest.TestCase):
             ("https://user:FAKE@" + "PASS_31337@bq.example", "https://[REDACTED]@bq.example"),
             ("user:FAKE_" + "PASS_31337@bq.example/x", "[REDACTED]@bq.example/x"),
             ("https://bq.example/a@b", "https://bq.example/a@b"),
+            ("https://user:FAKE_" + "PASS_31337@[::1]:8443/x", "https://[REDACTED]@[::1]:8443/x"),
+            ("//user:FAKE_" + "PASS_31337@bq.example/v2", "//[REDACTED]@bq.example/v2"),
+            (
+                "user:FAKE_" + "PASS_31337@bq.example/v2?next=https://other.example",
+                "[REDACTED]@bq.example/v2?next=https://other.example",
+            ),
+            (
+                "user:FAKE_" + "PASS_31337@bq.example/v2#https://alice@other.example",
+                "[REDACTED]@bq.example/v2#https://alice@other.example",
+            ),
         ):
             with self.subTest(given):
                 rule = {"gcp_project": "p", "dataset": "ds", "http_endpoint": given}
@@ -9653,6 +9826,27 @@ class CliAndE2ETests(unittest.TestCase):
                 saved = json.loads(self.config_path.read_text(encoding="utf-8"))
                 self.assertEqual(saved["defaults"]["http_endpoint"], given)
                 self.assertEqual(saved["projects"][str(self.workspace)]["http_endpoint"], given)
+        import bqaa_agy  # noqa: PLC0415
+
+        secret = "FAKE_" + "PASS_31337"
+        for given, shown in (
+            (f"//user:{secret}@[::1]:8443/x", "//[REDACTED]@[::1]:8443/x"),
+            (f"user:{secret}@bq.example://x", "[REDACTED]@bq.example://x"),
+            (f"ab:cd://user:{secret}@bq.example/x", "ab:cd://[REDACTED]@bq.example/x"),
+            ("https://@bq.example/x", "https://[REDACTED]@bq.example/x"),
+        ):
+            with self.subTest(given):
+                self.assertEqual(bqaa_agy._masked_userinfo(given), shown)
+        for kept in (
+            "bq.example/v2/https://alice@other.example",
+            "bq.example?next=https://alice@other.example",
+            "bq.example#https://alice@other.example",
+            "//bq.example/a@b",
+            "///a@b",
+            None,
+        ):
+            with self.subTest(kept=kept):
+                self.assertEqual(bqaa_agy._masked_userinfo(kept), kept)
 
     def test_projects_and_status_never_print_token_command_unredacted(self) -> None:
         secret = "FAKE_CMD_" + "SECRET_31337"

@@ -2029,7 +2029,9 @@ def route_queues(
     here or when `cfg` was resolved, so the rules that set one are unknown. For
     the first, the reason says whether configs that are on disagree, a project
     rule that is off has another endpoint (and holds the queue, as rows do not
-    record theirs), or a config that lets workspaces choose their table does. With
+    record theirs), or a config that lets workspaces choose their table does.
+    `cfg` counts as on while its project rule is on, as BQAA_TRACE_ENABLED=false
+    or a workspace-local config that turns it off stops new rows only. With
     BQAA_BIGQUERY_API_BASE set, or one endpoint for all, `cfg` sends every queue.
     When `cfg` is for another endpoint, a config that is on now goes first, as
     the token command of a rule that is off may be out of use.
@@ -2113,6 +2115,17 @@ def route_queues(
         shared = _default_spool_keys(env, config_mod)
     except (OSError, RuntimeError, ValueError):
         return unavailable
+    # The project rules that are on, taken without BQAA_TRACE_ENABLED=false.
+    rules_on = {
+        str(source)
+        for scope in scopes[1:]
+        if getattr(scope, "enabled", False) is True
+        for source in getattr(scope, "source_chain", None) or ()
+        if str(source).startswith("global:project:")
+    }
+    cfg_rule_on = any(
+        str(source) in rules_on for source in getattr(cfg, "source_chain", None) or ()
+    )
     plan: dict[Path, Any] = {}
     for dest in targets:
         root, name = parts[dest]
@@ -2132,7 +2145,10 @@ def route_queues(
             plan[dest] = ENDPOINT_UNKNOWN
         elif len(ends) > 1:
             # The configs that are on agree, so a project rule that is off does not.
-            off_rule = len({row[2] for row in on}) == 1
+            agree = {row[2] for row in on}
+            if cfg_rule_on:
+                agree |= {row[2] for row in writers if row[5] is cfg}
+            off_rule = len(agree) == 1
             plan[dest] = ENDPOINT_CONFLICT_OFF_RULE if off_rule else ENDPOINT_CONFLICT
         elif len(endpoints) > 1:
             plan[dest] = ENDPOINT_CONFLICT_ANY_TABLE

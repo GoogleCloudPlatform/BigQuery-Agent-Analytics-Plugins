@@ -872,7 +872,9 @@ It is left as it is instead, and when it holds rows it reports
 - configs with different `http_endpoint` values write to its table, or may.
   `last_error` starts with `endpoint_conflict:` and says which case it is:
   - configs that are on disagree. Give them one `http_endpoint`, or separate
-    tables.
+    tables. A workspace that `BQAA_TRACE_ENABLED=false` or its workspace-local
+    config turns off counts as on while its project rule is on, as either stops
+    new rows, not the ones queued before.
   - the configs that are on agree, but a project rule that is off names the
     table with another `http_endpoint`. It may have queued rows there before,
     and rows do not record their endpoint, so they could reach one that their
@@ -902,8 +904,11 @@ check stops them, they write the table, the reason, and what to do to
 each table and reason. `status` shows the same as `upload held`
 (`upload_held` in `--json`, `null` while nothing is held), and `doctor` fails
 `queue_routing`, or warns while the workspace does not trace; both check with
-the shell's environment, which may differ from the hooks'. `scripts/drainer.py`
-run by hand checks its queue unless `--routed` is given, and prints the
+the shell's environment, which may differ from the hooks'. Both skip the check
+for a workspace without a destination, as the hooks queue nothing for it, and
+without `scripts/config.py`, which the hooks need; `status` also skips it
+while it cannot read the spool. `scripts/drainer.py` run by hand checks its
+queue unless `--routed` is given, and prints the
 `Left queued:` line to stderr. When it sends the queue with another config, its
 `--batch-size`, `--max-batch-bytes`, `--max-retry-age`, `--http-timeout`, and
 `--partition-expiration-days` apply to that config too.
