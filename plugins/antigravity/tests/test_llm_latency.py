@@ -159,7 +159,7 @@ class _Conversation:
 
   def view(self) -> list[tuple[object, object]]:
     """Returns (type, ms) of the dedup view's model call rows, by step and time."""
-    rows = [r for r in sql_tests._eval_views_in_sqlite(self.rows)["dedup"] if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR")]
+    rows = [r for r in sql_tests._eval_dedup_in_sqlite(self.rows) if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR")]
     rows.sort(key=lambda r: (str(r["timestamp"]), r["step_index"] or 0))
     return [(str(r["event_type"])[4:], r["total_latency_ms"]) for r in rows]
 

@@ -132,7 +132,7 @@ def _imported(c: latency_tests._Conversation) -> list[dict[str, Any]]:
 
 def _view_steps(rows: list[dict[str, Any]]) -> list[tuple[Any, Any]]:
   """Returns (type, step index) of the dedup view's model call rows."""
-  view = latency_tests.sql_tests._eval_views_in_sqlite(rows)["dedup"]
+  view = latency_tests.sql_tests._eval_dedup_in_sqlite(rows)
   found = [(r["event_type"], r["step_index"]) for r in view if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR")]
   return sorted(found, key=lambda t: (str(t[0]), -1 if t[1] is None else t[1]))
 

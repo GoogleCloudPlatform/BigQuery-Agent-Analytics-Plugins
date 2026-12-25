@@ -18,6 +18,7 @@ Looker Studio blueprint, and configuration examples.
 
 from __future__ import annotations
 
+import atexit
 from datetime import datetime, timedelta
 import functools
 import json
@@ -45,6 +46,7 @@ import schema  # noqa: E402
 _VIEWS_DIR = _PLUGIN_ROOT / "sql" / "views"
 _MODEL_PRICING_SQL = _PLUGIN_ROOT / "sql" / "model_pricing.sql"
 _VALUE_QUERIES_SQL = _PLUGIN_ROOT / "sql" / "value_queries.sql"
+_SAMPLE_QUERIES_SQL = _PLUGIN_ROOT / "sql" / "sample_queries.sql"
 _LOOKER_README = _PLUGIN_ROOT / "dashboards" / "looker_studio" / "README.md"
 _EXAMPLES_DIR = _PLUGIN_ROOT / "examples"
 
@@ -160,6 +162,18 @@ def _split_sql_statements(sql: str) -> list[str]:
   if tail:
     parts.append(tail)
   return parts
+
+
+@functools.lru_cache(maxsize=None)
+def _read_sql_file(path: Path) -> str:
+  """Returns the text of a checked-in SQL file, read once per test run."""
+  return path.read_text(encoding="utf-8")
+
+
+@functools.lru_cache(maxsize=None)
+def _sql_file_statements(path: Path) -> tuple[str, ...]:
+  """Returns the statements of a checked-in SQL file, split once per test run."""
+  return tuple(_split_sql_statements(_read_sql_file(path)))
 
 
 def _extract_cte_body(sql: str, cte_name: str) -> str:
@@ -672,6 +686,24 @@ class _BqAnyValueAgg:
     return self.val
 
 
+def _insert_agent_events(conn: sqlite3.Connection, rows: list[dict[str, object]]) -> None:
+  """Adds `rows` to the `agent_events` table of `conn`."""
+  placeholders = ", ".join("?" for _ in schema.AGENT_EVENTS_COLUMNS)
+  insert_sql = f"INSERT INTO agent_events ({', '.join(schema.AGENT_EVENTS_COLUMNS)}) VALUES ({placeholders})"
+  for row in rows:
+    values = []
+    for col in schema.AGENT_EVENTS_COLUMNS:
+      val = row.get(col)
+      if col == "timestamp" and isinstance(val, str) and schema.parse_iso_timestamp(val) is not None:
+        val = schema.iso_timestamp(val)
+      elif col == "content_parts" and not isinstance(val, (str, type(None))):
+        val = json.dumps(val)
+      elif col == "is_truncated" and val is not None:
+        val = 1 if bool(val) else 0
+      values.append(val)
+    conn.execute(insert_sql, values)
+
+
 def _open_sqlite_with_agent_events(rows: list[dict[str, object]]) -> sqlite3.Connection:
   conn = sqlite3.connect(":memory:")
   conn.row_factory = sqlite3.Row
@@ -697,21 +729,75 @@ def _open_sqlite_with_agent_events(rows: list[dict[str, object]]) -> sqlite3.Con
       for col in schema.AGENT_EVENTS_COLUMNS
   )
   conn.execute(f"CREATE TABLE agent_events ({col_defs})")
-  placeholders = ", ".join("?" for _ in schema.AGENT_EVENTS_COLUMNS)
-  insert_sql = f"INSERT INTO agent_events ({', '.join(schema.AGENT_EVENTS_COLUMNS)}) VALUES ({placeholders})"
-  for row in rows:
-    values = []
-    for col in schema.AGENT_EVENTS_COLUMNS:
-      val = row.get(col)
-      if col == "timestamp" and isinstance(val, str) and schema.parse_iso_timestamp(val) is not None:
-        val = schema.iso_timestamp(val)
-      elif col == "content_parts" and not isinstance(val, (str, type(None))):
-        val = json.dumps(val)
-      elif col == "is_truncated" and val is not None:
-        val = 1 if bool(val) else 0
-      values.append(val)
-    conn.execute(insert_sql, values)
+  _insert_agent_events(conn, rows)
   return conn
+
+
+@functools.lru_cache(maxsize=None)
+def _shared_sqlite() -> sqlite3.Connection:
+  """Returns the one SQLite connection that the eval helpers below share.
+
+  SQLite compiles a statement once per connection, and compiling the shipped
+  views and queries takes far longer than running them on test rows. Each
+  helper first replaces the rows of every table it reads, so no call sees the
+  rows of an earlier one.
+  """
+  conn = _open_sqlite_with_agent_events([])
+  conn.isolation_level = None
+  atexit.register(conn.close)
+  return conn
+
+
+def _shared_sqlite_with_agent_events(rows: list[dict[str, object]]) -> sqlite3.Connection:
+  """Returns the shared connection, with `rows` as all of its agent_events rows."""
+  conn = _shared_sqlite()
+  conn.execute("DELETE FROM agent_events")
+  _insert_agent_events(conn, rows)
+  return conn
+
+
+def _fill_temp_table(conn: sqlite3.Connection, name: str, query: str) -> None:
+  """Makes TEMP table `name` hold just the rows of `query`.
+
+  The first call on a connection makes the table; later calls refill it, so
+  they must pass the same query.
+  """
+  made = conn.execute(
+      "SELECT 1 FROM sqlite_temp_master WHERE type = 'table' AND name = ?", (name,)
+  ).fetchall()
+  if not made:
+    conn.execute(f"CREATE TEMP TABLE {name} AS {query}")
+  else:
+    conn.execute(f"DELETE FROM temp.{name}")
+    conn.execute(f"INSERT INTO temp.{name} {query}")
+
+
+def _dedup_view_rows(conn: sqlite3.Connection, dedup_src: str) -> list[dict[str, object]]:
+  """Runs a dedup view on the `agent_events` rows of `conn` and returns its rows.
+
+  They are sorted by timestamp, then event id, and stay in TEMP table
+  `v_antigravity_events_dedup` for the queries that read the view.
+  """
+  _fill_temp_table(conn, "v_antigravity_events_dedup", _transpile_bq_view_to_sqlite(dedup_src))
+  return [
+      dict(r)
+      for r in conn.execute(
+          "SELECT * FROM v_antigravity_events_dedup ORDER BY timestamp ASC, COALESCE(event_id, '') ASC"
+      ).fetchall()
+  ]
+
+
+def _eval_dedup_in_sqlite(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+  """Returns `_eval_views_in_sqlite(rows)["dedup"]`, for tests that read nothing else.
+
+  It makes the same check that Queries 3, 5 and 7 leave out only rows that the
+  checked-in dedup view drops, but runs none of the views and the query that
+  read the view.
+  """
+  conn = _shared_sqlite_with_agent_events(rows)
+  dedup_rows = _dedup_view_rows(conn, _read_sql_file(_VIEWS_DIR / "v_antigravity_events_dedup.sql"))
+  _assert_query_drops_are_view_drops(rows, dedup_rows, conn=conn)
+  return dedup_rows
 
 
 def _eval_views_in_sqlite(
@@ -722,56 +808,47 @@ def _eval_views_in_sqlite(
     tool_health_sql: str | None = None,
     q3_sql: str | None = None,
 ) -> dict[str, list[dict[str, object]]]:
-  """Evaluates the checked-in dedup + model/user/tool rollup views on real rows."""
-  conn = _open_sqlite_with_agent_events(rows)
+  """Evaluates the checked-in dedup + model/user/tool rollup views on real rows.
+
+  The dedup and tool health views each run once, into a TEMP table of the same
+  name that the later queries read, as `agent_events` does not change during
+  the call. A call that passes its own SQL gets a new connection.
+  """
+  shipped = dedup_sql is None and by_model_sql is None and tool_health_sql is None and q3_sql is None
+  conn = _shared_sqlite_with_agent_events(rows) if shipped else _open_sqlite_with_agent_events(rows)
   try:
     dedup_src = (
         dedup_sql
         if dedup_sql is not None
-        else (_VIEWS_DIR / "v_antigravity_events_dedup.sql").read_text(encoding="utf-8")
+        else _read_sql_file(_VIEWS_DIR / "v_antigravity_events_dedup.sql")
     )
     by_model_src = (
         by_model_sql
         if by_model_sql is not None
-        else (_VIEWS_DIR / "v_antigravity_daily_usage_by_model.sql").read_text(
-            encoding="utf-8"
-        )
+        else _read_sql_file(_VIEWS_DIR / "v_antigravity_daily_usage_by_model.sql")
     )
-    by_user_src = (_VIEWS_DIR / "v_antigravity_daily_usage_by_user.sql").read_text(
-        encoding="utf-8"
-    )
+    by_user_src = _read_sql_file(_VIEWS_DIR / "v_antigravity_daily_usage_by_user.sql")
     tool_health_src = (
         tool_health_sql
         if tool_health_sql is not None
-        else (_VIEWS_DIR / "v_antigravity_tool_health.sql").read_text(encoding="utf-8")
+        else _read_sql_file(_VIEWS_DIR / "v_antigravity_tool_health.sql")
     )
-    dedup_query = _transpile_bq_view_to_sqlite(dedup_src)
-    conn.execute(f"CREATE VIEW v_antigravity_events_dedup AS {dedup_query}")
-    dedup_rows = [
-        dict(r)
-        for r in conn.execute(
-            "SELECT * FROM v_antigravity_events_dedup ORDER BY timestamp ASC, COALESCE(event_id, '') ASC"
-        ).fetchall()
-    ]
+    dedup_rows = _dedup_view_rows(conn, dedup_src)
     if dedup_sql is None:
-      _assert_query_drops_are_view_drops(rows, dedup_rows)
+      _assert_query_drops_are_view_drops(rows, dedup_rows, conn=conn)
     by_model_query = _transpile_bq_view_to_sqlite(by_model_src)
     by_model_rows = [dict(r) for r in conn.execute(by_model_query).fetchall()]
     by_user_query = _transpile_bq_view_to_sqlite(by_user_src)
     by_user_rows = [dict(r) for r in conn.execute(by_user_query).fetchall()]
     tool_health_query = _transpile_bq_view_to_sqlite(tool_health_src)
-    conn.execute(f"CREATE VIEW v_antigravity_tool_health AS {tool_health_query}")
+    _fill_temp_table(conn, "v_antigravity_tool_health", tool_health_query)
     tool_health_rows = [
         dict(r)
         for r in conn.execute(
             "SELECT * FROM v_antigravity_tool_health ORDER BY tool_name ASC"
         ).fetchall()
     ]
-    q3_raw = (
-        q3_sql
-        if q3_sql is not None
-        else _split_sql_statements(_VALUE_QUERIES_SQL.read_text(encoding="utf-8"))[2]
-    )
+    q3_raw = q3_sql if q3_sql is not None else _sql_file_statements(_VALUE_QUERIES_SQL)[2]
     q3_clean = _strip_sql_comments_preserving_strings(q3_raw)
     q3_clean = q3_clean.replace("DATE(@start)", "'2026-12-01'").replace("DATE(@end)", "'2026-12-10'")
     q3_query = _transpile_bq_query_to_sqlite(q3_clean)
@@ -784,7 +861,8 @@ def _eval_views_in_sqlite(
         "query3_tool_health": q3_rows,
     }
   finally:
-    conn.close()
+    if not shipped:
+      conn.close()
 
 
 def _eval_sample_query3_rows(rows: list[dict[str, object]]) -> list[tuple[object, object]]:
@@ -794,7 +872,14 @@ def _eval_sample_query3_rows(rows: list[dict[str, object]]) -> list[tuple[object
   the final percentile rollup is swapped for the `(model_name, elapsed_ms)`
   rows of `llm_latency_cte`, sorted by elapsed_ms (NULL first), then model.
   """
-  sample_sql = (_PLUGIN_ROOT / "sql" / "sample_queries.sql").read_text(encoding="utf-8")
+  out = _shared_sqlite_with_agent_events(rows).execute(_sample_query3_rows_sql()).fetchall()
+  return [(r[0], r[1]) for r in out]
+
+
+@functools.lru_cache(maxsize=None)
+def _sample_query3_rows_sql() -> str:
+  """Returns the SQLite form of the query that `_eval_sample_query3_rows` runs."""
+  sample_sql = _read_sql_file(_SAMPLE_QUERIES_SQL)
   q3_start = sample_sql.index("-- 3. Model response latency percentiles")
   q4_start = sample_sql.index("-- 4. Tool usage")
   q3_sql = _strip_sql_comments_preserving_strings(sample_sql[q3_start:q4_start])
@@ -807,12 +892,7 @@ def _eval_sample_query3_rows(rows: list[dict[str, object]]) -> list[tuple[object
       + "\nSELECT model_name, elapsed_ms FROM llm_latency_cte"
       + " ORDER BY elapsed_ms ASC, model_name ASC"
   )
-  conn = _open_sqlite_with_agent_events(rows)
-  try:
-    out = conn.execute(_transpile_bq_query_to_sqlite(q3_sql)).fetchall()
-  finally:
-    conn.close()
-  return [(r[0], r[1]) for r in out]
+  return _transpile_bq_query_to_sqlite(q3_sql)
 
 
 def _eval_sample_query3(rows: list[dict[str, object]]) -> list[object]:
@@ -825,15 +905,17 @@ def _eval_sample_query_rows(
     rows: list[dict[str, object]],
     final_select: str | None = None,
     bounds: tuple[str, str] | None = None,
+    *,
+    conn: sqlite3.Connection | None = None,
 ) -> list[dict[str, object]]:
   """Runs shipped Sample Query `number` (1-based) on raw rows.
 
   Its time filter always holds, unless `bounds` gives `@start` and `@end` in the
   rows' own timestamp format, and `@trace_id` is `'tr-1'`. With `final_select`,
-  the query's final SELECT is swapped for that one.
+  the query's final SELECT is swapped for that one. With `conn`, the query runs
+  on the `agent_events` rows that `conn` already holds, which must be `rows`.
   """
-  sample_sql = (_PLUGIN_ROOT / "sql" / "sample_queries.sql").read_text(encoding="utf-8")
-  query = _split_sql_statements(sample_sql)[number - 1]
+  query = _sql_file_statements(_SAMPLE_QUERIES_SQL)[number - 1]
   held = "1 = 1" if bounds is None else f"timestamp BETWEEN '{bounds[0]}' AND '{bounds[1]}'"
   query, n_filters = re.subn(r"timestamp\s+BETWEEN\s+@start\s+AND\s+@end", held, query)
   if n_filters < 1:
@@ -841,11 +923,9 @@ def _eval_sample_query_rows(
   query = query.replace("@trace_id", "'tr-1'")
   if final_select is not None:
     query = query[: query.rindex("\nSELECT\n")] + "\n" + final_select
-  conn = _open_sqlite_with_agent_events(rows)
-  try:
-    return [dict(r) for r in conn.execute(_transpile_bq_query_to_sqlite(query)).fetchall()]
-  finally:
-    conn.close()
+  if conn is None:
+    conn = _shared_sqlite_with_agent_events(rows)
+  return [dict(r) for r in conn.execute(_transpile_bq_query_to_sqlite(query)).fetchall()]
 
 
 # The CTE of each sample query that lists the hook rows it leaves out.
@@ -859,7 +939,7 @@ _ERROR_OF_CTES: dict[int, str] = {5: "turn_error_of_cte", 7: "daily_error_of_cte
 
 
 def _sample_query_drops(
-    number: int, rows: list[dict[str, object]]
+    number: int, rows: list[dict[str, object]], *, conn: sqlite3.Connection | None = None
 ) -> dict[str, list[str]]:
   """Returns the event ids that Query `number` leaves out, by reason."""
   final_select = (
@@ -871,7 +951,7 @@ def _sample_query_drops(
         "\nUNION ALL\nSELECT error_of_event_id AS dropped_event_id,"
         f" 'error_of' AS reason FROM {_ERROR_OF_CTES[number]}"
     )
-  out = _eval_sample_query_rows(number, rows, final_select=final_select)
+  out = _eval_sample_query_rows(number, rows, final_select=final_select, conn=conn)
   return {
       reason: sorted(
           str(r["dropped_event_id"]) for r in out if r["reason"] == reason
@@ -881,14 +961,22 @@ def _sample_query_drops(
 
 
 def _assert_query_drops_are_view_drops(
-    rows: list[dict[str, object]], dedup_rows: list[dict[str, object]]
+    rows: list[dict[str, object]],
+    dedup_rows: list[dict[str, object]],
+    *,
+    conn: sqlite3.Connection | None = None,
 ) -> None:
   """Checks that Queries 3, 5 and 7 leave out the same rows, all dropped by the view.
 
   All three leave out the same hook rows; Queries 5 and 7 also leave out the
-  same error message rows (Query 3 reads no error rows).
+  same error message rows (Query 3 reads no error rows). With `conn`, the
+  queries run on the `agent_events` rows it already holds, which must be `rows`.
   """
-  drops = {number: _sample_query_drops(number, rows) for number, _ in _SUPERSEDED_HOOK_CTES}
+  if conn is None:
+    conn = _shared_sqlite_with_agent_events(rows)
+  drops = {
+      number: _sample_query_drops(number, rows, conn=conn) for number, _ in _SUPERSEDED_HOOK_CTES
+  }
   hook = {number: d["hook"] for number, d in drops.items()}
   if not hook[3] == hook[5] == hook[7]:
     raise AssertionError(f"Queries 3, 5 and 7 leave out different hook rows: {hook}")
