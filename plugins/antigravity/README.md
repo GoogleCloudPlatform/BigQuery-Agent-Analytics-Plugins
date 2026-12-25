@@ -217,7 +217,9 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   the same call, and a report reuses the `event_id` of an earlier attempt only
   when their outcomes agree. After a `Stop`, a report of the stopped turn's
   call with another outcome than the call's hook row is its retry, with a row
-  of its own in that turn. Limit: as before, such a retry starts a turn of its
+  of its own in that turn. The state keeps that row as it keeps other hook
+  rows, and a dry run of the turn holds for it, also after a `SessionStart`
+  that ends the dry run. Limit: as before, such a retry starts a turn of its
   own when nothing ties it to the stopped turn: it names no `stepIdx`, and its
   reply differs from the first one (under `metadata_only`, in size).
 

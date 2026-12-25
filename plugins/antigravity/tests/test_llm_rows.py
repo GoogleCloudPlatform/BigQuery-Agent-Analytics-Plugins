@@ -497,6 +497,109 @@ class TestAttemptOutcomes(latency_tests._LatencyTestCase):
             self.assertEqual([r[0] for r in _hook_rows(c)], [f"LLM_{kind}"])
             self.assertEqual(c.view(), [(kind, None)])
 
+  def test_retry_after_stop_of_a_dry_run_writes_no_live_row(self) -> None:
+    """After the Stop of a dry run's turn, its retry writes no live row, nor does that report when it comes again.
+
+    So it is after a SessionStart that ends the dry run, with either outcome
+    first, for a reply cut off by an error, and without an execution. The state
+    keeps the retry's row as a dry run's, so when the reports name an
+    execution, a step of the retry that the next turn reads writes no row.
+    """
+    cases = {
+        "an error, then a reply": ((TEXT, _FAILED), ("Here it is.", {}), {"step": True}),
+        "a reply, then an error": (("Here it is.", {}), (TEXT, _FAILED), {"step": True}),
+        "an error, then a part of a reply": ((TEXT, _FAILED), ("Here is the first part", _FAILED), {"step": True}),
+        "the reply's text": (("stream reset", _FAILED), ("stream reset", {}), {}),
+        "no execution": ((TEXT, _FAILED), ("Here it is.", {}), {"step": True, "execution": False}),
+    }
+
+    def turns(c: latency_tests._Conversation, since: int) -> list[str]:
+      return [str(r["invocation_id"])[-1] for r in c.rows[since:] if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR")]
+
+    for name, (first, again, kwargs) in cases.items():
+      for privacy in _MODES:
+        with self.subTest(name, privacy=privacy):
+          c = self.conv(privacy)
+          e1 = {"executionId": "e1"} if kwargs.get("execution", True) else {}
+          at = {"stepIdx": 1} if kwargs.get("step") else {}
+          c.env["BQAA_DRY_RUN"] = "true"
+          c.user(0, "Q1")
+          c.pre(1_000, 0, n=1, **e1)
+          c.post(1_300, 0, first[0], n=1, **at, **e1, **first[1])
+          c.stop(1_400)
+          del c.env["BQAA_DRY_RUN"]
+          live = len(c.rows)
+          c.fire("start", 1_500)
+          self.assertFalse(c.state()["dry_run"])
+          for ms in (2_000, 2_100):
+            c.post(ms, 0, again[0], n=1, **at, **e1, **again[1])
+          self.assertEqual(turns(c, live), [])
+          self.assertEqual([fb.get("dr") for fb in c.state()["recent_fallbacks"]], [True, True])
+          if e1:
+            c.reply(1, again[0], 0)
+            c.user(2, "Q2")
+            c.pre(2_500, 0, n=3, user="Q2", executionId="e2")
+            c.reply(3, "Second", 0)
+            c.post(3_000, 0, "Second", n=3, executionId="e2")
+            c.stop(3_100, 2)
+            self.assertEqual(turns(c, live), ["2"])
+
+  def test_retry_after_stop_and_its_late_step_count_as_one_reply(self) -> None:
+    """After the Stop, the state keeps a retry's row, so a step of the retry that the next turn reads writes no row.
+
+    The view and Query 3 count its reply once. Without an execution, the step
+    writes its row, as before, and the view leaves out the retry's hook row for
+    it. As before, no reply has a time: the reports of the failed call leave
+    it and the next call untimed.
+    """
+    for execution, shape in ((True, "1hA 1hB 2sC"), (False, "1hA 1hB 1sC 2sD")):
+      for privacy in _MODES:
+        with self.subTest(execution=execution, privacy=privacy):
+          c = self.conv(privacy)
+          e2 = {"executionId": "e2"} if execution else {}
+          _retry_after_stop(c, (TEXT, _FAILED), ("Recovered", {}), execution=execution, step=True)
+          c.reply(1, "Recovered", 0)
+          c.user(2, "Q2")
+          c.pre(2_500, 0, n=3, user="Q2", **e2)
+          c.reply(3, "Second", 0)
+          c.post(3_000, 0, "Second", n=3, **e2)
+          c.stop(3_100, 2)
+          self.assertEqual(c.view(), [("ERROR", None), ("RESPONSE", None), ("RESPONSE", None)])
+          self.assertEqual(c.query3(), [None, None])
+          self.assertEqual(_shape(c), (shape, "2"))
+
+  def test_report_after_stop_that_a_dry_run_writes_stays_a_dry_runs_row(self) -> None:
+    """After a live turn's Stop, a report that a dry run writes is kept as a dry run's.
+
+    So when it comes again after a SessionStart that ends the dry run, it writes
+    no live row: a retry with another outcome, and a late report after a Stop
+    with no steps, as before.
+    """
+    e1 = {"executionId": "e1"}
+    for name in ("a retry", "a late report"):
+      for privacy in _MODES:
+        with self.subTest(name, privacy=privacy):
+          c = self.conv(privacy)
+          if name == "a retry":
+            c.user(0, "Q1")
+            c.pre(1_000, 0, n=1, **e1)
+            c.post(1_300, 0, TEXT, n=1, stepIdx=1, **e1, **_FAILED)
+            c.stop(1_400)
+            report = lambda ms: c.post(ms, 0, "Here it is.", n=1, stepIdx=1, **e1)
+          else:
+            c.pre(1_000, None, user="q1", executionId="exec-1")
+            c.stop(1_100, executionId="exec-1", finalModelOutput="Done", modelName=PRO)
+            report = lambda ms: c.post(ms, 0, "Done", executionId="exec-1")
+          c.env["BQAA_DRY_RUN"] = "true"
+          report(2_000)
+          del c.env["BQAA_DRY_RUN"]
+          c.fire("start", 2_050)
+          self.assertFalse(c.state()["dry_run"])
+          live = len(c.rows)
+          report(2_100)
+          self.assertEqual([r["event_type"] for r in c.rows[live:] if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR")], [])
+          self.assertTrue(c.state()["recent_fallbacks"][-1].get("dr"))
+
   def test_three_attempts_with_three_outcomes_keep_three_ids(self) -> None:
     """An error alone, a reply cut off by an error, and a whole reply of one call are three rows, whatever names them."""
     e1 = {"executionId": "e1"}

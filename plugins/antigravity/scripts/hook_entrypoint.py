@@ -6208,9 +6208,47 @@ def handle_hook(
             conversation_id, hook_kw["event_type"], key, "hook_fallback"
         )
 
+      # Keeps a new hook row of this call in the state, where later steps and
+      # reports look for it: its entry, given its event id, and the completed
+      # call of a report that names an execution.
+      def keep_row(eid: str, dr: bool, uh: str) -> None:
+        pm = payload.get("modelName")
+        tel = _extract_call_telemetry(
+            payload, fallback_model=pm if isinstance(pm, str) else model_name
+        )
+        more: dict[str, Any] = {"dr": True} if dr else {}
+        if has_fb_step_idx:
+          more["p"] = fb_step_idx
+        if uh:
+          more["uh"] = uh
+        if eid:
+          rec = {
+              "c": model_call_num, "i": inv_id, "t": trace_id, "s": inv_span,
+              "f": fb_fp, "e": eid, **tel, **er_kw, **more,
+          }
+          if exec_fp:
+            rec["x"] = exec_fp
+          if fb_out_sig and cfg.privacy_mode != "metadata_only":
+            rec["o"] = fb_out_sig
+          recent_fallbacks.append(rec)
+        if exec_fp:
+          full, out = _content_sigs(
+              model_output,
+              model_thinking,
+              privacy_mode=cfg.privacy_mode,
+              sanitize_mod=state_mod.sanitize_mod,
+          )
+          comp = {
+              "i": inv_id, "c": -1 if eff_call_idx is None else eff_call_idx,
+              "x": exec_fp, "f": full, "o": out, **tel, **er_kw, **more,
+          }
+          if comp not in last_turn_completed_calls:
+            last_turn_completed_calls.append(comp)
+
       matched_same_turn_fb: dict[str, Any] | None = None
       matched_prior_turn_fb: dict[str, Any] | None = None
-      has_same_turn_other_fb = retried_fb = False
+      has_same_turn_other_fb = False
+      retried_fb: dict[str, Any] = {}
       has_turn_discriminator = bool(exec_id_str) or has_fb_step_idx
       if (model_output or model_thinking) and model_call_num is not None:
         content_sig, fb_out_sig = _content_sigs(
@@ -6265,7 +6303,7 @@ def handle_hook(
             has_same_turn_other_fb = True
             # Another outcome in the same slot: this report can be its retry.
             if not (same_er(entry) or x_conflict or p_conflict):
-              retried_fb = True
+              retried_fb = retried_fb or entry
           elif (
               has_turn_discriminator
               and matched_prior_turn_fb is None
@@ -8850,19 +8888,25 @@ def handle_hook(
       elif is_stopped_turn_retry:
         # As before, a report that matches a hook row of the turn repeats it.
         # After Stop, a retry of a call with a row of another outcome in the
-        # turn is a row of its own there.
+        # turn is a row of its own there, kept in the state as such rows are.
+        # The dry run of its turn holds, also after a SessionStart ends it.
         retry_fb = matched_same_turn_fb or {}
         retry_id = str(retry_fb["e"]) if retry_fb else (
             fallback_id() if retried_fb and is_stopped_state else ""
         )
+        lst_dr = isinstance(last_stopped, Mapping) and (
+            last_stopped.get("i") == inv_id and bool(last_stopped.get("dr")))
+        retry_dr = bool(retry_fb.get("dr") or retried_fb.get("dr") or lst_dr)
         if (
             not matched_consumed_transcript_retry
             and retry_id
             and eff_call_idx not in emitted_planner_call_indices
             and (model_output or model_thinking)
-            and not (bool(retry_fb.get("dr")) and not cfg.dry_run)
             and not redelivered()
         ):
+          if not retry_fb:
+            keep_row(retry_id, retry_dr or cfg.dry_run, str(
+                retried_fb.get("uh") or lst_uh or raw_post_user_hash))
           content_obj = {
               "content": model_output,
               "content_bytes": len(model_output.encode("utf-8", errors="replace")),
@@ -8883,20 +8927,21 @@ def handle_hook(
             attrs["step_index"] = fb_step_idx
           if eff_call_idx is not None:
             attrs["call_index"] = eff_call_idx
-          rows.append(
-              schema_mod.make_row(
-                  **hook_kw,
-                  session_id=conversation_id,
-                  invocation_id=inv_id,
-                  trace_id=trace_id,
-                  span_id=uuid.uuid4().hex[:16],
-                  parent_span_id=inv_span,
-                  content=content_obj,
-                  attributes=attrs,
-                  event_id=retry_id,
-                  cfg=cfg,
-              )
-          )
+          if not (retry_dr and not cfg.dry_run):
+            rows.append(
+                schema_mod.make_row(
+                    **hook_kw,
+                    session_id=conversation_id,
+                    invocation_id=inv_id,
+                    trace_id=trace_id,
+                    span_id=uuid.uuid4().hex[:16],
+                    parent_span_id=inv_span,
+                    content=content_obj,
+                    attributes=attrs,
+                    event_id=retry_id,
+                    cfg=cfg,
+                )
+            )
       elif matched_stopped_empty_tx and isinstance(last_stopped, Mapping):
         inv_id = str(last_stopped["i"])
         trace_id = str(last_stopped["t"])
@@ -8929,41 +8974,15 @@ def handle_hook(
               fallback_model=raw_pm_att if isinstance(raw_pm_att, str) else model_name,
           )
           matched_dry_run_fb = bool(lst_mutable.get("dr"))
+          new_eid = ""
           if matched_same_turn_fb is not None:
             attach_event_id = str(matched_same_turn_fb["e"])
             matched_dry_run_fb = bool(
                 matched_same_turn_fb.get("dr") or lst_mutable.get("dr")
             )
           elif model_call_num is not None:
-            attach_event_id = fallback_id()
-            fb_rec = {
-                "c": model_call_num,
-                "i": inv_id,
-                "t": trace_id,
-                "s": inv_span,
-                "f": fb_fp,
-                "e": attach_event_id,
-                **attach_tel,
-                **er_kw,
-            }
-            is_dr_idx = bool(cfg.dry_run or matched_dry_run_fb)
-            if is_dr_idx:
-              fb_rec["dr"] = True
-            matched_dry_run_fb = is_dr_idx
-            if exec_fp:
-              fb_rec["x"] = exec_fp
-            if has_fb_step_idx:
-              fb_rec["p"] = fb_step_idx
-            if fb_out_sig and cfg.privacy_mode != "metadata_only":
-              fb_rec["o"] = fb_out_sig
-            attach_uh = str(
-                (lst_mutable.get("uh") if isinstance(lst_mutable, Mapping) else "")
-                or raw_post_user_hash
-                or ""
-            )
-            if attach_uh:
-              fb_rec["uh"] = attach_uh
-            recent_fallbacks.append(fb_rec)
+            attach_event_id = new_eid = fallback_id()
+            matched_dry_run_fb = bool(cfg.dry_run or matched_dry_run_fb)
           else:
             unidx_sig, unidx_out_sig = _content_sigs(
                 model_output,
@@ -9180,33 +9199,8 @@ def handle_hook(
                     "step_index": fb_step_idx if has_fb_step_idx else None,
                 }],
             )
-            attach_full_sig, attach_out_sig = _content_sigs(
-                model_output,
-                model_thinking,
-                privacy_mode=cfg.privacy_mode,
-                sanitize_mod=state_mod.sanitize_mod,
-            )
-            attach_comp: dict[str, Any] = {
-                "i": inv_id,
-                "c": eff_call_idx if eff_call_idx is not None else -1,
-                "x": exec_fp,
-                "f": attach_full_sig,
-                "o": attach_out_sig,
-                **attach_tel,
-                **er_kw,
-            }
-            if has_fb_step_idx:
-              attach_comp["p"] = fb_step_idx
-            if matched_dry_run_fb:
-              attach_comp["dr"] = True
-            attach_comp_uh = str(
-                (lst_mutable.get("uh") if isinstance(lst_mutable, Mapping) else "")
-                or raw_post_user_hash
-                or ""
-            )
-            if attach_comp_uh:
-              attach_comp["uh"] = attach_comp_uh
-            last_turn_completed_calls.append(attach_comp)
+          keep_row(new_eid, matched_dry_run_fb, str(
+              lst_mutable.get("uh") or raw_post_user_hash))
           if not (matched_dry_run_fb and not cfg.dry_run):
             rows.append(
                 schema_mod.make_row(
