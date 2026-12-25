@@ -69,12 +69,13 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   with `model`, `content`, `thinking`, `tool_calls`, and tool/command
   `exit_code` (including generic tool steps and `"Command exited with code <N>."`
   diagnostics).
-- **Model call latency (live hooks only)**: `latency_ms.total_ms` of an
-  `LLM_RESPONSE` row is the wall time from the call's `PreInvocation` hook to
-  its `PostInvocation` hook. Only the row of a reply's transcript step can have
-  it, never a hook row, so a call has it at most once. A row is written either
-  way, and nothing else in it depends on the latency. An error in the timing
-  code leaves latencies empty and is noted in `errors.log`.
+- **Model call latency**: `latency_ms.total_ms` of an `LLM_RESPONSE` row is the
+  wall time from the call's `PreInvocation` hook to its `PostInvocation` hook
+  (for rows from `import`, which have no hooks, see below). Only the row of a
+  reply's transcript step can have it, never a hook row, so a call has it at
+  most once. A row is written either way, and nothing else in it depends on the
+  latency. An error in the timing code leaves latencies empty and is noted in
+  `errors.log`.
 
   A written row is not corrected, so a time is only given when everything known
   by then speaks for it. In practice these calls have one: **the last call of a
@@ -163,18 +164,197 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
 
   `v_antigravity_events_dedup` and Sample Query 3 leave a time out when copies
   of its row name different models, or when the timed copy names none while
-  another does. Sample Query 3 reads each raw row's own `attributes.model` (or
-  that of a copy with its `event_id`), while the dedup view also gives a step
-  that names no model the one of its hook row. So a timed step without a model
-  counts under a `NULL` model in Sample Query 3. Rows from `import` have no
-  model call latency.
+  another does, and Sample Query 3 then leaves out the time to the first token
+  too. Sample Query 3 reads each raw row's own `attributes.model` (or that of a
+  copy with its `event_id`), while the dedup view also gives a step that names
+  no model the one of its hook row. So a timed step without a model counts under
+  a `NULL` model in Sample Query 3.
+
+  Rows from `import` (`attributes.writer.mode` is `import`) are written without
+  hooks, so a reply's row there has only the time that its own step gives: the
+  first of `latency_ms.total_ms` (or a number in `latency_ms`), `duration_ms`,
+  and `completed_at` minus `started_at` that the step has, never its
+  `created_at`, which is when the step was written. `time_to_first_token_ms` in
+  `latency_ms` (or `ttft_ms` or `first_token_ms`) comes with it as
+  `time_to_first_token_ms`. If that first field, or the time to the first token,
+  is not a number of milliseconds from 0 to one hour, if `completed_at` is less
+  than 1 ms after `started_at`, or if the time to the first token is over the
+  total, the row has no time, and error rows never have one. Antigravity's own
+  transcripts give none of these fields today, so their `import` rows have no
+  time. When a copy of the row with the same `event_id` was not written by
+  `import`, `v_antigravity_events_dedup` and Sample Query 3 drop the time of the
+  `import` copy, even if that other copy has none. Copies share a time only at
+  the same `timestamp`, so a row whose `import` copy is older than its other
+  copy has no time; both normally carry the step's `created_at`. Sample Query 3
+  sees the other copy only between `@start` and `@end`, and Sample Queries 1 and
+  6 show the time of the copy that they keep, which can be an `import` copy's.
+
+  Sample Query 3 counts `LLM_RESPONSE` rows in `requests` and the ones with a
+  time in `timed_requests`. A reply that is cut short (`[TRUNCATED]` or
+  `truncated_fields`) has no time from the hooks, and long replies are cut short
+  more often, so the percentiles can lean toward shorter replies. Sample Queries
+  3, 5 and 7 leave out a hook row without a time that exactly one transcript row
+  of its session names in `attributes.fallback_event_id` (see below), unless the
+  two name different models. Of the other rows, they leave out a hook row
+  without a time when exactly one transcript row of its turn can replace it and
+  it can replace no other: the two share a valid `step_index`, or the hook row
+  has none and they share a confirmed `call_index`. `v_antigravity_events_dedup`
+  collapses these pairs too, and more. In the queries and the view, a
+  transcript `LLM_RESPONSE` row can never replace an `LLM_ERROR` hook row, by
+  name or by index: a failed attempt and the reply of its retry are two calls.
+  As before, a transcript `LLM_ERROR` row can replace a hook row of either
+  type. The queries leave out nothing in a session where copies of a row
+  disagree, and they read only rows between `@start` and `@end`, so for a
+  session that crosses either bound, the hook rows they leave out can differ
+  from the view's.
+- **Failed model calls**: when a call's `PostInvocation` report has an error
+  and its text is only that error, maybe after a one-line label such as
+  `API Error:`, or it has no text but a thinking, its hook row is an
+  `LLM_ERROR` whose `error_message` is that error, and it keeps any thinking.
+  A report with a real reply and an error, or whose reply is cut short, stays
+  an `LLM_RESPONSE`, and a report with an error and nothing else writes no
+  hook row. The `event_id` of such a row differs from that of a reply row of
+  the same call, and a report reuses the `event_id` of an earlier attempt only
+  when their outcomes agree. After a `Stop`, a report of the stopped turn's
+  call with another outcome than the call's hook row is its retry, with a row
+  of its own in that turn. The state keeps that row as it keeps other hook
+  rows, and a dry run of the turn holds for it, also after a `SessionStart`
+  that ends the dry run. Limit: as before, such a retry starts a turn of its
+  own when nothing ties it to the stopped turn: it names no `stepIdx`, and its
+  reply differs from the first one (under `metadata_only`, in size).
+
+  A transcript step that only repeats a failed call's error (an echo, such as
+  `API Error: <error>`, with no tool calls) is an `LLM_ERROR` with that error
+  when the hook that writes it sees the failure: the call's own report gives
+  that error alone and names the step by `stepIdx` or `initialNumSteps`, a
+  `Stop` with that error reads the step as the turn's last reply, or the
+  `ERROR_MESSAGE` step right after it, of the same call, has that error.
+  Under `full`, a later hook also makes the step at which the call of such a
+  report starts an echo when the step says that error, by a digest of the
+  error that the state keeps (see below); its own text is then its error. The
+  echo keeps its `event_id`, usage and model, and that `ERROR_MESSAGE` row
+  names it in `attributes.error_of`, so `v_antigravity_events_dedup` and Sample
+  Queries 5 and 7 count the failure once. Under `full`, a message that a later
+  hook writes names its echo too: the state keeps the echo's id and position
+  and a digest of its error, never of a text that redaction changes. Under
+  `metadata_only` nothing of an error is kept, so such a failure counts twice.
+  A step that the hook times is never an echo.
+- **Steps name the hook rows of their calls**: for each `PostInvocation`
+  report, the state keeps the `event_id` of the hook row that it wrote, a
+  digest of the report's model, and where its call starts in the transcript:
+  its `stepIdx`, or else the first step at its `initialNumSteps`. The hook
+  that later writes the row of that step, in any turn, gives it
+  `attributes.fallback_event_id`, the hook row's `event_id`, so
+  `v_antigravity_events_dedup` and Sample Queries 3, 5 and 7 leave the hook
+  row out and the call counts once. Under `full`, a report with neither is
+  named by the one step of its own turn that has its reply or says its error
+  alone, by digests that are never of a text that redaction changes, until
+  another call of the turn starts: a step of that call can have the same
+  text. A step names a hook row only when its row is of the report's kind (an
+  `LLM_ERROR` for an error alone, else an `LLM_RESPONSE`), the two name no
+  different models, and no other report, the hook's own included, can claim
+  the step; each report is named once at most. The view leaves the hook row
+  out only when no other transcript row of the session names it, their models
+  do not differ, and the hook row is not an `LLM_ERROR` named by an
+  `LLM_RESPONSE` step; the step then takes the hook row's model.
+  Limits: a report without `stepIdx` and `initialNumSteps` is never named
+  under `metadata_only`, nor by a step of a later turn or one written after
+  the next call starts under `full`, so its call can count twice; after a
+  replaced or renumbered transcript, the state forgets where calls start; a
+  step that says the error without a lead that the report's error has
+  (`boom` for `API Error: boom`) does not say it; and a report whose call
+  wrote no step can be named by a step of another call of its turn that has
+  the same text: one of an earlier call written after the report, or one of
+  a later call whose `PreInvocation` hook came after the report or never
+  came.
+- **Reports that come again**: a `PostInvocation` report that comes again in
+  a later turn writes no second hook row, so its call counts once. For this,
+  the state also keeps digests of each report's `invocationNum`,
+  `executionNum` and `executionId` together and of its `lastUserInput`, and,
+  under `full` only, of its reply or its error alone. A report comes again
+  when one of an earlier turn in the same transcript has the same ids, model
+  and outcome, and either the same `initialNumSteps`, from before the start
+  of this turn's latest call, with the same `lastUserInput` when both give
+  one and, under `full`, the same reply or error alone; or, under `full` only
+  and without `initialNumSteps`, the same `lastUserInput` and reply, while a
+  turn with another known prompt runs. Limits: under `metadata_only`, another
+  attempt of the same call at the same start that is only reported in a later
+  turn writes no row either, as under `full` when redaction changes the
+  replies of both; a report without `initialNumSteps` comes again only under
+  `full`, and not after a `Stop` or when the turn's prompt is unknown; and
+  after a replaced or renumbered transcript, a report with `initialNumSteps`
+  writes its row as before.
+- **Known limits of model call rows**: the plugin leaves these cases as they
+  are, and the tests named with each one show what it does.
+  - A text or an error that redaction changes is never saved, not even as a
+    digest, and proves nothing: a message that a later hook reads names no
+    echo of such an error, and a reply with such a text has no time
+    (`test_echo_of_an_error_with_a_secret_is_never_kept`,
+    `test_replies_that_differ_only_in_a_secret_are_not_the_same`).
+  - If the report of one attempt and the start of its retry are both lost,
+    and both attempts name the same `initialNumSteps`, the rest looks like one
+    call, and the retry's reply gets the time since the first start
+    (`test_lost_report_and_retry_start_time_the_retry_from_the_first_start`).
+  - When the live copy of a row shows its call failed and its `import` copy,
+    at the same `timestamp`, does not, the view and the sample queries keep
+    the live copy, so the call's usage is lost if `max_row_bytes` cut it from
+    that copy (`test_a_call_that_one_copy_shows_failed_counts_as_failed`).
+  - A failed call whose report has neither `stepIdx` nor `initialNumSteps`
+    counts twice, as the hook's `LLM_ERROR` and as its step's: under
+    `metadata_only`, and under `full` when the step is written after the next
+    call starts
+    (`test_message_of_a_failed_call_names_its_hook_row_until_the_next_call_starts`).
+  - Under `metadata_only`, nothing of an error is kept, so an echo is an
+    `LLM_ERROR` only when a hook that holds the error reads it: that of its
+    failed report, a failed `Stop`, or its `ERROR_MESSAGE` step right after
+    it. A message that a later hook reads names no echo, so the failure counts
+    twice (`test_full_hook_pairs_them_by_a_digest_of_the_error`), and an echo
+    that a later hook reads without its message stays a reply, so the call
+    counts as a reply and as the report's `LLM_ERROR`
+    (`test_echo_in_the_next_turn`).
+  - Under `metadata_only`, another attempt of a call at the same start that
+    is reported only in a later turn, and never written to the transcript,
+    has no row: no digest of a reply tells it from the report before it
+    (`test_another_reply_tells_another_attempt_only_under_full`).
+  - A step that the hook times stays an `LLM_RESPONSE`, even if a later step
+    repeats its text as an error
+    (`test_step_that_the_hook_times_is_never_made_an_error`).
+  - The sample queries read only rows between `@start` and `@end`, so
+    Queries 3, 5 and 7 count a call whose hook row and step's row fall on two
+    sides of a bound in both windows, while the view counts it once
+    (`test_queries_read_only_rows_between_their_bounds`).
+  - `import` rows have only the time that their steps give, and Antigravity's
+    own transcripts give none today
+    (`test_step_without_a_good_first_field_gives_no_time`).
+  - A report that says its error only in its text, without an `error` field,
+    stays an `LLM_RESPONSE`, so with its `ERROR_MESSAGE` step the failure
+    counts twice
+    (`test_retry_after_an_error_reply_counts_the_failure_once_only_with_its_error`).
+  - A report that comes twice without `invocationNum` writes two hook rows
+    with different `event_id`s, so its reply counts three times
+    (`test_call_reported_twice_counts_once_only_with_its_number`).
+  - A failed call whose report gives only its error, and that writes no
+    step, has no row, so it is not counted
+    (`test_late_messages_of_failed_reports`).
+  - A retry of a turn's first call starts another invocation, so an attempt
+    whose reply was reported but never written counts as well
+    (`test_retry_after_a_reply_that_is_never_written_leaves_the_reply_untimed`).
+    An attempt whose reply an error cuts short is an `LLM_RESPONSE`, so a
+    failed step of its retry takes the place of its hook row, and the attempt
+    is not counted
+    (`test_failed_attempt_and_the_reply_of_its_retry_count_as_two_calls`).
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication
   within a short window; for strict analytics accuracy, deduplicate at query
-  time with `QUALIFY ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1`
+  time with `QUALIFY ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC, IF(event_type = 'LLM_ERROR', 0, 1) ASC) = 1`
   (or `COUNT(DISTINCT event_id)`), and avoid running offline `import` on
-  conversations already captured live.
+  conversations already captured live. The second key lets a copy that shows
+  a call as failed (`LLM_ERROR`) win a same-timestamp tie, as in the sample
+  queries and `v_antigravity_events_dedup`. Sample Query 2 deduplicates
+  `LLM_RESPONSE` and `LLM_ERROR` rows together and keeps `LLM_RESPONSE` rows
+  only after that, so it leaves out the tokens of failed calls, which the
+  daily usage views count.
 - **Large-transcript prefix & retry cap (8 MiB)**: To keep hook latency bounded,
   full-prefix rewrite digests (`v2:`) and ephemeral in-memory consumed-step
   retry verification read at most **8 MiB** of the already-tailed transcript
@@ -798,8 +978,8 @@ state), else its pending rows. Once a session has gone live, its older dry-run
 rows stay hidden even when no live rows are left to show; a warning then says so
 (`--source dry-run` still shows them). Rows rebuilt for a live session come with
 a warning that their trace, span, and invocation ids can differ from the rows
-the plugin sends to BigQuery, and that model calls have no `latency_ms`. Choose
-with `--source dry-run|spool|state`,
+the plugin sends to BigQuery, and that a model call has a `latency_ms` only when
+its transcript step gives one. Choose with `--source dry-run|spool|state`,
 `--session <id>`, or `--transcript <file>` (a transcript or one spool envelope
 `.json`). Each event shows its `event_type`, `trace_id`, token and cache counts,
 tool, exit code, latency, and a preview of its payload. The preview masks the
@@ -891,7 +1071,8 @@ WITH deduped_by_event_id AS (
   WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 24 HOUR)
     AND event_type = 'TOOL_COMPLETED'
     AND JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
-  QUALIFY event_id IS NULL OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1
+  QUALIFY event_id IS NULL
+    OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC, IF(event_type = 'LLM_ERROR', 0, 1) ASC) = 1
 ),
 canonical_tool_completions AS (
   SELECT *

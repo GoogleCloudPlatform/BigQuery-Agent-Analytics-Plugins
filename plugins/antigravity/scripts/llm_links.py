@@ -1,0 +1,467 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Plans the LLM rows that a hook builds from a batch of transcript steps.
+
+A hook reads the transcript in batches. `plan_rows` gives `steps_to_rows` the
+complete plan of a batch: which planner steps are echoes of failed calls and
+which `ERROR_MESSAGE` steps repeat them (see `llm_errors`), and which steps
+are the calls of reports of earlier hooks. `Plan.commit` runs after the rows
+are built. It returns the event ids of the rows that became errors, and keeps
+what a later batch needs to pair a message with its echo: under `full` only,
+as digests, and only within one transcript.
+
+`remember_report` keeps an entry for each PostInvocation report in
+`llm_reports`. A later step of the report's call names the report's hook row
+in `attributes.fallback_event_id`, so that the call counts once. That step is:
+  - the step at the report's `stepIdx`, or else the first step at its
+    `initialNumSteps` (`llm_errors.first_at`), in the same transcript, while
+    its step indexes hold;
+  - under `full` only, for a report with neither, the step of the same turn
+    that has the report's reply or says its error alone, by digest, until
+    another call of the turn starts (`call_started`): a step of that call can
+    have the same text.
+A step names at most one report, and a report is named by at most one step. A
+step that two reports can claim names neither. The step's row must be of the
+report's kind (an error for an error alone, else a reply), and the two must
+not name different models. Under `full`, the step at which the call of an
+error alone starts also becomes an error when it says that error.
+
+`is_redelivery` tells when a report comes again in a later turn, so that the
+hook writes no second row for it: an entry of an earlier turn in the same
+transcript has the same call, model and outcome, and either the same start,
+from before the start of this turn's latest call, or, under `full` only, the
+same prompt and reply, where the prompt is not this turn's. Under
+`metadata_only` no reply is kept, so a second attempt of the same call at the
+same start that is only reported in a later turn also counts as one.
+
+This module is pure and uses only the standard library. It never imports
+`llm_errors`, which the hook passes in, so a broken module only costs the plan.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import (
+    Any,
+    Callable,
+    Collection,
+    Mapping,
+    MutableMapping,
+    NamedTuple,
+    Sequence,
+)
+
+# How many reports a hook keeps for the steps of later batches.
+MAX_REPORTS = 16
+
+
+class Plan(NamedTuple):
+  """The plan of a batch: `steps_to_rows` overrides, and what to save after."""
+
+  overrides: dict[int, dict[str, Any]]
+  commit: Callable[
+      [MutableMapping[str, Any], Sequence[Mapping[str, Any]]], set[str]
+  ]
+
+
+def _index(value: Any) -> int | None:
+  if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+    return value
+  return None
+
+
+def _digest(text: str) -> str:
+  return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _renumbered(st: Mapping[str, Any]) -> bool:
+  """Whether step indexes of earlier hooks may no longer hold in this hook."""
+  return bool(
+      st.get("turn_transcript_rotated") or st.get("_active_cursor_reset")
+  )
+
+
+def _attrs(row: Any) -> Mapping[str, Any]:
+  """Returns the attributes of a row, which rows keep as JSON."""
+  raw = row.get("attributes") if isinstance(row, Mapping) else None
+  if isinstance(raw, str):
+    try:
+      raw = json.loads(raw)
+    except ValueError:
+      return {}
+  return raw if isinstance(raw, Mapping) else {}
+
+
+def _model(name: Any) -> str:
+  """Returns the model that a row names, or '' if it names none."""
+  name = str(name or "")
+  return "" if name == "(unknown)" else name
+
+
+def plan_rows(
+    steps: Sequence[Any],
+    st: Mapping[str, Any],
+    errors: Any,
+    *,
+    report: Mapping[str, Any] | None,
+    inv: str | None,
+    keep: Collection[int],
+    emitted: Collection[int] | None,
+    privacy_mode: str,
+    denied: Callable[[Mapping[str, Any]], bool],
+    redact: Callable[[str], str],
+    event_id: Callable[[int], str],
+    model: str | None = None,
+) -> Plan:
+  """Returns the plan of the rows of `steps`.
+
+  Args:
+    steps: The batch, as `steps_to_rows` gets it.
+    st: The hook's state.
+    errors: The `llm_errors` module.
+    report: `report_facts` or `stop_facts` of this hook, or None.
+    inv: The invocation id of the rows. The report of an error only makes a
+      step of its own turn an error, but the step at which its call starts is
+      known in any batch.
+    keep: The indexes of the steps that the hook may time. They stay replies.
+    emitted: The indexes of the steps written before this batch.
+    privacy_mode: `full` or `metadata_only`.
+    denied: Whether an `ERROR_MESSAGE` step is a denied tool call.
+    redact: The redaction of row text.
+    event_id: The event id of the planner row of a step index.
+    model: The model that a planner row names when its step names none.
+  """
+  steps = list(steps)
+  emitted = set(emitted or ())
+  renumbered = _renumbered(st)
+  own = bool(report) and inv == report.get("inv")
+  n = report.get("n") if report and not report.get("stop") else None
+  tx = str(st.get("transcript_path_hash") or "")[:16]
+  full = privacy_mode == "full"
+  saved = st.get("llm_reports")
+  # The reports of earlier hooks in this transcript, while its indexes hold.
+  reports = {
+      j: e
+      for j, e in enumerate(saved if isinstance(saved, list) else ())
+      if isinstance(e, Mapping) and tx and not renumbered and e.get("tx") == tx
+  }
+  # Known call starts: the report's, that of the hook's latest call, and those
+  # of the reports of earlier hooks.
+  starts = {
+      v
+      for v in (
+          n,
+          st.get("pre_inv_step_baseline"),
+          *(e.get("n") for e in reports.values()),
+      )
+      if _index(v) is not None
+  }
+  by_index = errors.steps_by_index(steps)
+  rowable = {i for i in by_index if i not in emitted}
+
+  def claim(e: Mapping[str, Any]) -> int | None:
+    """Returns the step of the batch at which a report's call starts."""
+    p, first = _index(e.get("p")), _index(e.get("n"))
+    if p is None and first is not None:
+      p = errors.first_at(first, steps, emitted, starts - {first})
+    return p if p in rowable else None
+
+  # Which reports claim each step: those of earlier hooks that no step took,
+  # and this hook's report, which is None here.
+  open_reports = {j: e for j, e in reports.items() if e.get("k") is not True}
+  claims: dict[int, list[int | None]] = {}
+  for j, e in open_reports.items():
+    i = claim(e)
+    if i is not None:
+      claims.setdefault(i, []).append(j)
+  if report and not report.get("stop") and not renumbered:
+    i = claim(report)
+    if i is not None:
+      claims.setdefault(i, []).append(None)
+  at = {
+      i: js[0] for i, js in claims.items() if len(js) == 1 and js[0] is not None
+  }
+  earlier = {
+      i: open_reports[j]["ed"]
+      for i, j in at.items()
+      if full
+      and open_reports[j].get("er") == errors.ERROR_ALONE
+      and open_reports[j].get("ed")
+  }
+  overrides = errors.plan_errors(
+      steps,
+      emitted,
+      denied=denied,
+      report=report if own else None,
+      starts=starts,
+      keep=keep,
+      renumbered=renumbered,
+      earlier=earlier,
+      redact=redact,
+  )
+  # Under `metadata_only` nothing of an error is kept, so a message of a later
+  # batch is never paired with its echo; nor across a replaced transcript.
+  cross = full and not renumbered and bool(tx)
+  if cross:
+    echoes = st.get("error_echoes")
+    paired = errors.plan_error_of(
+        echoes if isinstance(echoes, list) else [],
+        steps,
+        emitted,
+        tx=tx,
+        denied=denied,
+        redact=redact,
+        starts=starts,
+    )
+    for m, link in paired.items():
+      overrides.setdefault(m, link)
+
+  def fits(i: int, e: Mapping[str, Any]) -> bool:
+    """Whether step `i` becomes a row of the kind and model of report `e`."""
+    step = by_index[i]
+    kind = errors.row_kind(step, overrides.get(i), denied)
+    if kind != ("error" if e.get("er") == errors.ERROR_ALONE else "reply"):
+      return False
+    planner = str(step.get("type") or "").upper() == "PLANNER_RESPONSE"
+    named = _model(step.get("model") or model) if planner else ""
+    return not (named and e.get("md") and _digest(named) != e.get("md"))
+
+  def says(i: int, e: Mapping[str, Any]) -> bool:
+    """Whether step `i` has the reply of report `e`, or says its error."""
+    step = by_index[i]
+    if e.get("er") == errors.ERROR_ALONE:
+      text = str(step.get("error") or step.get("content") or "")
+      return errors.says_error(text, e.get("ed"), redact)
+    if step.get("truncated_fields") or not e.get("o"):
+      return False
+    content = str(step.get("content") or "")
+    return errors.reply_digest(content, redact) == e.get("o")
+
+  # A report's hook row is named by the step that its call starts at...
+  links = {
+      i: j
+      for i, j in at.items()
+      if open_reports[j].get("e") and fits(i, open_reports[j])
+  }
+  if full and inv:
+    # ... or, for a report of this turn without either position, under `full`,
+    # by the one step left that has its reply or says its error.
+    turn = _digest(str(inv))
+    loose = [
+        j
+        for j, e in open_reports.items()
+        if e.get("e")
+        and e.get("t") == turn
+        and e.get("nc") is not True
+        and _index(e.get("n")) is None
+        and _index(e.get("p")) is None
+    ]
+    pairs = [
+        (i, j)
+        for i in sorted(rowable - set(claims))
+        for j in loose
+        if fits(i, open_reports[j]) and says(i, open_reports[j])
+    ]
+    for i, j in pairs:
+      if [a for a, _ in pairs].count(i) == [b for _, b in pairs].count(j) == 1:
+        links[i] = j
+  for i, j in links.items():
+    overrides[i] = {
+        **overrides.get(i, {}),
+        "fallback_event_id": open_reports[j]["e"],
+    }
+
+  def commit(
+      state: MutableMapping[str, Any], rows: Sequence[Mapping[str, Any]]
+  ) -> set[str]:
+    """Saves the echoes for later batches; returns the ids of new error rows.
+
+    A report is taken by a step whose row names its hook row, or whose row
+    became an error by its digest.
+    """
+    written = {
+        str(r.get("event_id") or "") for r in rows if isinstance(r, Mapping)
+    }
+    named = {str(_attrs(r).get("fallback_event_id") or "") for r in rows}
+    saved = state.get("error_echoes")
+    kept = (
+        errors.remember_echoes(
+            saved if isinstance(saved, list) else [],
+            steps,
+            overrides,
+            written,
+            tx=tx,
+            event_id=event_id,
+            redact=redact,
+        )
+        if cross
+        else []
+    )
+    if kept:
+      state["error_echoes"] = kept
+    else:
+      state.pop("error_echoes", None)
+    errs = {event_id(i) for i, o in overrides.items() if "error" in o}
+    errs &= written
+    taken = {j for j in links.values() if open_reports[j]["e"] in named}
+    taken.update(
+        j for i, j in at.items() if i in earlier and event_id(i) in errs
+    )
+    entries = state.get("llm_reports")
+    for j, entry in enumerate(entries if isinstance(entries, list) else ()):
+      if not isinstance(entry, MutableMapping):
+        continue
+      if j in taken and all(
+          entry.get(k) == open_reports[j].get(k) for k in ("t", "e")
+      ):
+        entry["k"] = True
+      if renumbered:
+        entry.pop("n", None)
+        entry.pop("p", None)
+    return errs
+
+  return Plan(overrides, commit)
+
+
+def call_started(st: MutableMapping[str, Any], inv: str | None) -> None:
+  """Marks the reports of turn `inv` when another call of the turn starts.
+
+  A step of the new call can have the reply or the error of an earlier one,
+  so from then on a marked report (`nc`) takes no step by digest.
+  """
+  saved = st.get("llm_reports")
+  turn = _digest(str(inv or ""))
+  for entry in saved if inv and isinstance(saved, list) else ():
+    if isinstance(entry, MutableMapping) and entry.get("t") == turn:
+      entry["nc"] = True
+
+
+def is_redelivery(
+    st: Mapping[str, Any], report: Any, *, privacy_mode: str
+) -> bool:
+  """Returns whether a PostInvocation report comes again from an earlier turn.
+
+  It does when an entry of an earlier turn in the same transcript has the
+  same `id`, `md` and `er` as the report (a field that only one of them has
+  counts as different), and either:
+    - the same `n`, which is below the start of this turn's latest call, in
+      step indexes that still hold; the same `ud` when both have one; and,
+      under `full`, the same `o` and `ed`; or
+    - under `full` only, for a report without `n`: the same `ud` and `o`,
+      which the report has, when this turn's prompt is known and another.
+  """
+  if not isinstance(report, Mapping) or report.get("stop"):
+    return False
+  tx = str(st.get("transcript_path_hash") or "")[:16]
+  saved = st.get("llm_reports")
+  if not tx or not isinstance(saved, list):
+    return False
+  full = privacy_mode == "full"
+  turn = _digest(str(report.get("inv") or ""))
+  n, start = _index(report.get("n")), _index(st.get("pre_inv_step_baseline"))
+  ud, ours = report.get("ud"), str(st.get("turn_user_hash") or "")
+  # A start from before this turn's latest call, in indexes that still hold.
+  earlier = n is not None and start is not None and n < start
+  earlier = earlier and not _renumbered(st)
+
+  def same(e: Mapping[str, Any], *keys: str) -> bool:
+    return all(e.get(k) == report.get(k) for k in keys)
+
+  for e in saved:
+    if not isinstance(e, Mapping) or e.get("tx") != tx or e.get("t") == turn:
+      continue
+    if not same(e, "id", "md", "er"):
+      continue
+    if n is not None:
+      if (
+          earlier
+          and _index(e.get("n")) == n
+          and not (ud and e.get("ud") and e.get("ud") != ud)
+          and (not full or same(e, "o", "ed"))
+      ):
+        return True
+    elif full and ud and ours and ud != ours and same(e, "ud"):
+      if report.get("o") and same(e, "o"):
+        return True
+  return False
+
+
+def remember_report(
+    st: MutableMapping[str, Any],
+    report: Mapping[str, Any] | None,
+    rows: Sequence[Any],
+    *,
+    privacy_mode: str,
+) -> None:
+  """Keeps the report of a PostInvocation hook for the steps of later batches.
+
+  Its entry in `llm_reports` has digests of its turn (`t`) and transcript
+  (`tx`), its outcome (`er`), and, while the transcript's step indexes hold,
+  where its call starts (`n`, `p`). From the report, it has the digests of its
+  call (`id`), prompt (`ud`) and model (`md`), and only `full` keeps that of
+  its reply (`o`) or of its error alone (`ed`). When the hook wrote one hook
+  row, it has that row's event id (`e`). The entry of a report that wrote the
+  same hook row is replaced, and this one is taken (`k`) or marked (`nc`) if
+  that one was. A report that comes again and wrote no row is not kept: its
+  entry would claim the step of its call against the first one's. At most
+  `MAX_REPORTS` are kept.
+  """
+  if not isinstance(report, Mapping) or report.get("stop"):
+    return
+  tx = str(st.get("transcript_path_hash") or "")[:16]
+  er = report.get("er")
+  if not tx or isinstance(er, bool) or er not in (0, 1, 2):
+    return
+  renumbered = _renumbered(st)
+  entry: dict[str, Any] = {
+      "t": _digest(str(report.get("inv") or "")),
+      "tx": tx,
+      "er": er,
+  }
+  for key in ("n", "p") if not renumbered else ():
+    if _index(report.get(key)) is not None:
+      entry[key] = report[key]
+  hooks = [
+      r
+      for r in rows
+      if isinstance(r, Mapping)
+      and r.get("event_type") in ("LLM_RESPONSE", "LLM_ERROR")
+      and _attrs(r).get("source") == "hook"
+      and "step_type" not in _attrs(r)
+  ]
+  texts = ("o", "ed") if privacy_mode == "full" else ()
+  for key in ("id", "ud", "md", *texts):
+    if isinstance(report.get(key), str) and report[key]:
+      entry[key] = report[key]
+  if len(hooks) == 1 and hooks[0].get("event_id"):
+    entry["e"] = str(hooks[0]["event_id"])
+  elif is_redelivery(st, report, privacy_mode=privacy_mode):
+    return
+  saved = st.get("llm_reports")
+  kept = [
+      dict(x)
+      for x in (saved if isinstance(saved, list) else ())
+      if isinstance(x, Mapping)
+  ]
+  for old in kept if renumbered else ():
+    old.pop("n", None)
+    old.pop("p", None)
+  if "e" in entry:
+    for key in ("k", "nc"):
+      if any(x.get("e") == entry["e"] and x.get(key) is True for x in kept):
+        entry[key] = True
+    kept = [x for x in kept if x.get("e") != entry["e"]]
+  st["llm_reports"] = [*kept, entry][-MAX_REPORTS:]

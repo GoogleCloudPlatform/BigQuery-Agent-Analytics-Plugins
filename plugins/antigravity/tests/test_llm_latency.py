@@ -241,7 +241,9 @@ class TestLlmResponseLatency(_LatencyTestCase):
     """One raw row per call has the time, and it is the one that the dedup view keeps.
 
     Under metadata_only nothing but the size of a reported text may be saved, and
-    that does not tell whether a later step has the same text.
+    that does not tell whether a later step has the same text. A later step names
+    the hook row of its call when the report's `initialNumSteps` or, under full,
+    its text shows that it is the call's step.
     """
     for privacy, text in (("full", "Late answer."), ("metadata_only", 12)):
       for named in (True, False):
@@ -264,9 +266,16 @@ class TestLlmResponseLatency(_LatencyTestCase):
               want = 750 if named and not at_next_turn and (privacy == "full" or not reported) else None
               hook = [("RESPONSE", "hook", text, None)] if reported else []
               self.assertEqual(c.llm(), [*hook, ("RESPONSE", "step", text, want)])
-              # A step that comes after the Stop does not take the hook row's place.
-              self.assertEqual(c.view(), [("RESPONSE", None)] * (1 + len(hook)) if at_next_turn else [("RESPONSE", want)])
-              self.assertEqual(c.query3(), [None, want] if reported else [want])
+              linked = reported and (named or privacy == "full")
+              llm_rows = [r for r in c.rows if r["event_type"] == "LLM_RESPONSE"]
+              self.assertEqual(
+                  [json.loads(str(r["attributes"])).get("fallback_event_id") for r in llm_rows],
+                  [None, llm_rows[0]["event_id"]] if linked else [None] * len(llm_rows),
+              )
+              # A step that comes after the Stop takes the hook row's place only by that link.
+              self.assertEqual(c.view(), [("RESPONSE", None)] * (1 + len(hook) - linked) if at_next_turn else [("RESPONSE", want)])
+              # Sample Query 3 leaves out the hook row where the view does.
+              self.assertEqual(c.query3(), [None, want] if reported and at_next_turn and not linked else [want])
 
   def test_report_without_text_times_the_step_that_its_call_starts_at(self) -> None:
     """External builds report no text; `initialNumSteps` then names the call's step.
@@ -356,23 +365,27 @@ class TestLlmResponseLatency(_LatencyTestCase):
         first += [] if missing else [("RESPONSE", "step", "Run", None)]
         self.assertEqual(c.llm(), [*first, ("RESPONSE", "step", "Passed", None if missing else 500)])
 
-  def test_only_live_rows_have_a_latency(self) -> None:
+  def test_import_rows_take_only_the_latency_their_steps_give(self) -> None:
+    """An import has no hooks to time a call, while the hooks never take a time from a step."""
     cfg = config.ResolvedConfig(enabled=True, agy_project="p", gcp_project="g", dataset="d", user_id="u")
     steps = [
         {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Q1"},
         {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Hi", "duration_ms": 880},
     ]
-    rows = transcript.steps_to_rows(steps, cfg, "conv", writer_mode="import")
-    self.assertEqual([r["latency_ms"] for r in rows if r["event_type"] == "LLM_RESPONSE"], [None])
+    for mode, want in (("import", {"total_ms": 880}), ("hook+transcript", None)):
+      with self.subTest(mode=mode):
+        rows = transcript.steps_to_rows(steps, cfg, "conv", writer_mode=mode)
+        got = [r["latency_ms"] for r in rows if r["event_type"] == "LLM_RESPONSE"]
+        self.assertEqual([json.loads(str(v)) if v else None for v in got], [want])
 
 
 class TestLatencyOfRetriedAndRepeatedCalls(_LatencyTestCase):
   """Sequences where it is easy to lose a reply, write it twice, or give it another call's time."""
 
   def test_failed_call_that_only_reports_its_error_times_no_step(self) -> None:
-    """A later step that repeats the error is no reply that the failed call's time belongs to."""
+    """A later step that repeats the error is the failed call's echo: an error row, which has no time."""
     err = "stream reset"
-    for privacy, text in (("full", f"API Error: {err}"), ("metadata_only", 23)):
+    for privacy, text, message in (("full", f"API Error: {err}", err), ("metadata_only", 23, f"[REDACTED: {len(err)} bytes]")):
       for call_index in (0, None):
         for at_report in (True, False):
           with self.subTest(privacy=privacy, call_index=call_index, at_report=at_report):
@@ -385,8 +398,9 @@ class TestLatencyOfRetriedAndRepeatedCalls(_LatencyTestCase):
             if not at_report:
               c.reply(1, f"API Error: {err}", call_index)
             c.stop(1_500, error=err)
-            self.assertEqual(c.llm(), [("RESPONSE", "step", text, None)])
-            self.assertEqual(c.query3(), [None])
+            self.assertEqual(c.llm(), [("ERROR", "step", text, None)])
+            self.assertEqual([r["error_message"] for r in c.rows if r["event_type"] == "LLM_ERROR"], [message])
+            self.assertEqual((c.view(), c.query3()), ([("ERROR", None)], []))
 
   def test_retry_of_a_failed_call_has_one_row_without_a_latency(self) -> None:
     """A late step of the failed attempt can come at any index, so the retry's step is not certain."""
@@ -440,7 +454,10 @@ class TestLatencyOfRetriedAndRepeatedCalls(_LatencyTestCase):
         self.assertEqual(c.llm(), [("RESPONSE", "hook", "Run tests", None), ("RESPONSE", "hook", "Tests passed", None)])
 
   def test_report_that_comes_again_takes_no_other_calls_latency(self) -> None:
-    """Nor does the call keep its own, which the other report interrupts."""
+    """Nor does the call keep its own, which the other report interrupts.
+
+    With the step count of its first turn, the report writes no row at all.
+    """
     for call in (0, None):
       for model in (PRO, FLASH):
         for turns_later in (1, 2):
@@ -468,7 +485,8 @@ class TestLatencyOfRetriedAndRepeatedCalls(_LatencyTestCase):
               c.reply(n, "Here it is.")
               c.post(2_550, call, "Here it is.", model=model, n=n)
               c.stop(2_600, 3)
-              want += [("RESPONSE", "hook", "Done.", None), ("RESPONSE", "step", "Here it is.", None)]
+              hook = [("RESPONSE", "hook", "Done.", None)] if again is None else []
+              want += [*hook, ("RESPONSE", "step", "Here it is.", None)]
               self.assertEqual(c.llm(), want)
 
           with self.subTest(call=call, model=model, turns_later=turns_later, steps=False):
@@ -489,13 +507,18 @@ class TestLatencyOfRetriedAndRepeatedCalls(_LatencyTestCase):
             self.assertEqual(c.llm(), [("RESPONSE", "hook", text, None) for text in texts])
 
   def test_failed_call_whose_report_has_text_keeps_its_rows_without_a_latency(self) -> None:
+    """A report that gives only its error, maybe after a label, writes an error row, and so does a step that only repeats it.
+
+    A message that repeats the error of such a step names the step's row, so the
+    view counts the failure once.
+    """
     inner = "Internal server error: connection reset"
     http = "HTTP error 503: Service Unavailable"
-    for name, output, err, steps, want in (
-        ("the error alone", inner, inner, [("reply", inner)], [("RESPONSE", "hook", inner), ("RESPONSE", "step", inner)]),
-        ("a label", f"Request failed: {http}", http, [("error", http)], [("RESPONSE", "hook", f"Request failed: {http}"), ("ERROR", "step", http)]),
-        ("a partial reply", "Partial", "boom", [("reply", "Partial"), ("error", "boom")], [("RESPONSE", "hook", "Partial"), ("RESPONSE", "step", "Partial"), ("ERROR", "step", "boom")]),
-        ("an API error", "API Error: boom", "boom", [("reply", "API Error: boom"), ("error", "boom")], [("RESPONSE", "hook", "API Error: boom"), ("RESPONSE", "step", "API Error: boom"), ("ERROR", "step", "boom")]),
+    for name, output, err, steps, want, view in (
+        ("the error alone", inner, inner, [("reply", inner)], [("ERROR", "hook", inner), ("ERROR", "step", inner)], [("ERROR", None)]),
+        ("a label", f"Request failed: {http}", http, [("error", http)], [("ERROR", "hook", f"Request failed: {http}"), ("ERROR", "step", http)], None),
+        ("a partial reply", "Partial", "boom", [("reply", "Partial"), ("error", "boom")], [("RESPONSE", "hook", "Partial"), ("RESPONSE", "step", "Partial"), ("ERROR", "step", "boom")], [("RESPONSE", None), ("ERROR", None)]),
+        ("an API error", "API Error: boom", "boom", [("reply", "API Error: boom"), ("error", "boom")], [("ERROR", "hook", "API Error: boom"), ("ERROR", "step", "API Error: boom"), ("ERROR", "step", "boom")], [("ERROR", None)]),
     ):
       with self.subTest(case=name):
         c = self.conv()
@@ -506,8 +529,14 @@ class TestLatencyOfRetriedAndRepeatedCalls(_LatencyTestCase):
           getattr(c, kind)(i, text, 0)
         c.stop(1_500, error=err)
         self.assertEqual(c.llm(), [(*row, None) for row in want])
+        steps_by_index = {json.loads(str(r["attributes"])).get("step_index"): r for r in c.rows if r["event_type"] == "LLM_ERROR"}
+        error_of = json.loads(str(steps_by_index[2]["attributes"])).get("error_of") if 2 in steps_by_index else None
+        self.assertEqual(error_of, steps_by_index[1]["event_id"] if name == "an API error" else None)
+        if view is not None:
+          self.assertEqual(c.view(), view)
 
   def test_failed_calls_with_steps_in_one_batch_time_no_step(self) -> None:
+    """Each echo is an error row, and the message after it names it, so the view counts each failure once."""
     c = self.conv()
     c.user(0, "Q1")
     c.pre(1_000, 0)
@@ -520,11 +549,15 @@ class TestLatencyOfRetriedAndRepeatedCalls(_LatencyTestCase):
     c.error(4, "bang")
     c.stop(2_900, error="bang")
     self.assertEqual(c.llm(), [
-        ("RESPONSE", "step", "API Error: boom", None),
+        ("ERROR", "step", "API Error: boom", None),
         ("ERROR", "step", "boom", None),
-        ("RESPONSE", "step", "API Error: bang", None),
+        ("ERROR", "step", "API Error: bang", None),
         ("ERROR", "step", "bang", None),
     ])
+    ids = [r["event_id"] for r in c.rows if r["event_type"] == "LLM_ERROR"]
+    error_of = [json.loads(str(r["attributes"])).get("error_of") for r in c.rows if r["event_type"] == "LLM_ERROR"]
+    self.assertEqual(error_of, [None, ids[0], None, ids[2]])
+    self.assertEqual(c.view(), [("ERROR", None), ("ERROR", None)])
 
   def test_reply_whose_step_came_before_its_late_report_has_one_row(self) -> None:
     for next_call in (False, True):
@@ -1501,7 +1534,7 @@ class TestLatencyIsLeftOutInDoubt(_LatencyTestCase):
         c.step(2, "RUN_COMMAND", content="ok", duration_ms=4_000)
         c.stop(5_700)
         self.assertEqual(self._times(c), [("hook", None), (1, None)])
-        self.assertEqual((c.view(), c.query3()), ([("RESPONSE", None)], [None, None]))
+        self.assertEqual((c.view(), c.query3()), ([("RESPONSE", None)], [None]))
 
   def test_late_step_of_a_failed_attempt_takes_no_time_of_the_retry(self) -> None:
     """Its call number is the retry's, and so is its size, or it has no text but thinking."""
@@ -1719,7 +1752,7 @@ class TestLatencyNeedsTheWholeStory(_LatencyTestCase):
             c.reply(2, reply, 0)
             c.stop(3_000)
             self.assertEqual(self._ms(c), [("hook", None), ("step", None)])
-            self.assertEqual((c.view(), c.query3()), ([("RESPONSE", None)], [None, None]))
+            self.assertEqual((c.view(), c.query3()), ([("RESPONSE", None)], [None]))
 
   def test_step_that_the_hook_could_not_read_leaves_the_turn_without_latencies(self) -> None:
     """The call's time can span what was not read, and its reply can come late. The second turn after that is timed again."""
@@ -1878,13 +1911,17 @@ class TestLatencyNeedsAProvenOwner(_LatencyTestCase):
   """
 
   def _check(self, c: _Conversation, want: list[tuple[object, object]], view: list[object]) -> None:
-    """Compares the (writer or step index, ms) of all replies, and what the view and Sample Query 3 make of them."""
+    """Compares the (writer or step index, ms) of all replies, and what the view and Sample Query 3 make of them.
+
+    Sample Query 3 leaves out the same hook rows as the view: here each one it drops is replaced by its step.
+    """
     rows = [r for r in c.rows if r["event_type"] == "LLM_RESPONSE"]
     names = [json.loads(str(r["attributes"])) for r in rows]
     got = [("hook" if a.get("source") == "hook" else a.get("step_index"), _total_ms(r)) for a, r in zip(names, rows)]
     self.assertEqual(got, want)
-    self.assertCountEqual([ms for _, ms in c.view()], view)
-    self.assertCountEqual(c.query3(), [ms for _, ms in want])
+    kept = c.view()
+    self.assertCountEqual([ms for _, ms in kept], view)
+    self.assertCountEqual(c.query3(), [ms for kind, ms in kept if kind == "RESPONSE"])
 
   def test_call_without_a_first_step_index_can_span_a_tool_that_has_no_hooks(self) -> None:
     """The tool step is there before the call's report, and nothing says which call it belongs to."""
@@ -1965,7 +2002,10 @@ class TestLatencyNeedsAProvenOwner(_LatencyTestCase):
           self._check(c, [(2, None), (4, want)], [None, want])
 
   def test_report_that_comes_again_without_its_first_step_index_takes_no_start(self) -> None:
-    """The state is all there. The report is the first turn's and names no index, while the second turn's call runs."""
+    """The state is all there. The report is the first turn's and names no index, while the second turn's call runs.
+
+    With the index of its first turn, the report writes no row at all.
+    """
     for privacy in ("full", "metadata_only"):
       for again in (None, 1):
         with self.subTest(privacy=privacy, again=again):
@@ -1983,7 +2023,8 @@ class TestLatencyNeedsAProvenOwner(_LatencyTestCase):
           c.reply(3, "Fresh")
           c.post(2_500, 0, "Fresh", n=3)
           c.stop(2_600, 2)
-          self._check(c, [(1, 300), ("hook", None), (3, None)], [300, None])
+          hook = [("hook", None)] if again is None else []
+          self._check(c, [(1, 300), *hook, (3, None)], [300, None])
 
   def test_tool_that_only_the_transcript_shows_takes_the_time_of_its_call_and_the_next_one(self) -> None:
     for privacy in ("full", "metadata_only"):

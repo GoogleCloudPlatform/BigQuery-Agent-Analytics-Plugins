@@ -767,9 +767,11 @@ class _RowBuilder:
     are converted a turn at a time, passing the ids of that turn and the queue of
     tool names announced by the last planner step: the state that steps_to_rows()
     carries from one step to the next. When a step fails to convert (and
-    steps_to_rows() skips it, maybe after changing that state), or when
-    steps_to_rows() cannot take that state, every later call converts all the
-    steps again instead.
+    steps_to_rows() skips it, maybe after changing that state), when
+    steps_to_rows() cannot take that state, or when the last step converted
+    before repeats the error of the first new one (steps_to_rows() makes such a
+    step an error only when it converts both), every later call converts all
+    the steps again instead.
     """
 
     def __init__(self, cfg: Any, conversation_id: str) -> None:
@@ -790,6 +792,8 @@ class _RowBuilder:
         end = min(end, len(steps))
         if end <= self.done:
             return self.rows
+        if self._incremental and self._echo_split(steps, end):
+            self._incremental = False
         if self._incremental:
             added = self._convert(steps[self.done:end])
             if added is not None:
@@ -804,6 +808,34 @@ class _RowBuilder:
         ]
         self.done = end
         return self.rows
+
+    def _row_step(self, step: Any) -> bool:
+        if not isinstance(step, Mapping):
+            return False
+        return str(step.get("type") or "").upper() in _ROW_STEP_TYPES or bool(self._is_tool(step))
+
+    def _echo_split(self, steps: list[dict[str, Any]], end: int) -> bool:
+        """Whether the last row step before steps[done] is an echo of the next one.
+
+        That is a planner step that only repeats the error of the `ERROR_MESSAGE`
+        step after it, as `llm_errors.plan_errors` says.
+        """
+        before = next((p for p in range(self.done - 1, -1, -1) if self._row_step(steps[p])), None)
+        after = next((p for p in range(self.done, end) if self._row_step(steps[p])), None)
+        if before is None or after is None:
+            return False
+        kinds = [str(steps[p].get("type") or "").upper() for p in (before, after)]
+        if kinds != ["PLANNER_RESPONSE", "ERROR_MESSAGE"]:
+            return False
+        plan = getattr(_import_sibling("llm_errors"), "plan_errors", None)
+        denied = getattr(_import_sibling("transcript"), "_is_denied_tool_error", None)
+        if not callable(plan) or not callable(denied):
+            return False  # steps_to_rows() makes no step an error either.
+        try:
+            found = plan(steps[before : after + 1], (), denied=denied)
+        except Exception:
+            return True  # The rows of all the steps are always right.
+        return any(isinstance(v, Mapping) and "error" in v for v in found.values())
 
     def _convert(self, steps: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
         """Rows of the next steps, or None when all the steps must be converted again."""
@@ -1606,7 +1638,8 @@ class _SourceReader:
                     warnings.append(
                         f"Rows for session {_disp(session)} were rebuilt from its transcript; "
                         "their trace, span, and invocation ids can differ from the rows the "
-                        "plugin sends to BigQuery, and model calls have no latency_ms."
+                        "plugin sends to BigQuery, and a model call has a latency_ms only "
+                        "when its transcript step gives one."
                     )
                 paths = [str(info.transcript), str(info.state_file)]
                 return _Selection(
