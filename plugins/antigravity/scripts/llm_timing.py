@@ -462,6 +462,7 @@ def read_steps(
     reported: Mapping[str, str] | None,
     renumbered: bool,
     final: Mapping[str, str] | None = None,
+    cut: bool = False,
 ) -> dict[int, dict[str, Any]]:
   """Follows the transcript and returns the timed calls by their reply's index.
 
@@ -475,6 +476,10 @@ def read_steps(
     renumbered: Whether the transcript is not the file that was read before.
     final: `text_hashes` of the reply that a Stop gives as its turn's last. It
       can rule out the last call's reply, never prove it.
+    cut: Whether the steps end where a read limit put them, not where the
+      transcript ended. The steps after them are read later, in order, so the
+      part read last is not taken for one that the transcript is behind on.
+      Its call gets no time from these steps: the rest can still make it odd.
   """
   steps = list(steps)
   index = [_index(s.get("step_index")) for s in steps]
@@ -532,16 +537,22 @@ def read_steps(
       # An error, a second reply, a tool without its hook, or a step that comes
       # before the call's reply.
       call["odd"] = True
+  calls, held = timing["calls"], None
   if index:
-    if len(timing["calls"]) > 1 and index[-1] + 1 < timing["calls"][1]["n"]:
+    goes_on = len(calls) > 1 and index[-1] + 1 < calls[1]["n"]
+    if goes_on and not cut:
       # The part that was just read is known to go on.
-      timing["calls"][0]["odd"] = True
+      calls[0]["odd"] = True
+    elif cut and (goes_on or len(calls) == 1):
+      # The rest of the part comes after the limit.
+      held = calls[0]
     timing["last"] = index[-1]
     timing["tools"] = [i for i in timing["tools"] if i > index[-1]]
   return {
       at: dict(call)
       for at, call in timed.items()
       if "ms" in call and call["after_ordinary"] and not (call["odd"] or call["closed"])
+      and call is not held
   }
 
 

@@ -20,6 +20,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
+import copy
 import dataclasses
 import hashlib
 import importlib
@@ -62,6 +63,18 @@ _ERROR_TERMINATION_REASONS = frozenset({
 
 _STOP_DRAIN_MAX_CHUNKS = 64
 _STOP_DRAIN_MAX_SECONDS = 1.5
+# A Stop reads about this much new transcript at most, and the rows it writes
+# for those steps take at most this much as JSON. The rest waits on disk for the
+# next hook.
+_STOP_DRAIN_MAX_BYTES = 4 * 1024 * 1024
+_STOP_ROWS_MAX_BYTES = 4 * 1024 * 1024
+# The same limits for the steps that Stops left on disk, which the next hooks
+# write before anything else.
+_BACKLOG_DRAIN_MAX_BYTES = 4 * 1024 * 1024
+_BACKLOG_ROWS_MAX_BYTES = 4 * 1024 * 1024
+# errors.log gets at most one line per this many seconds about skipped
+# oversized transcript lines; the rest are counted in the next one.
+_OVERSIZED_WARN_COOLDOWN_S = 60.0
 _MAX_STDIN_BYTES = 4 * 1024 * 1024
 _POST_TOOL_WAIT_OPEN_SPAN_S = 0.05
 _POST_TOOL_WAIT_POLL_S = 0.015
@@ -625,9 +638,27 @@ def _tail_transcript_into_state(
     drain_all: bool = False,
     privacy_mode: str = "",
     env: Mapping[str, str] | None = None,
+    max_drain_bytes: int = 0,
+    step_end_offsets_out: list[int] | None = None,
+    drain_incomplete_out: list[bool] | None = None,
+    stop_offset: int = 0,
+    gaps_out: list[str] | None = None,
 ) -> list[dict[str, Any]]:
+  """Reads new transcript steps and moves the saved cursor past them.
+
+  `max_drain_bytes` > 0 ends a drain once that many bytes of lines were read,
+  after at least one read; skipped oversized lines do not count. A drain also
+  ends once the cursor reaches `stop_offset` > 0. Each returned step's line end
+  offset goes to `step_end_offsets_out`, which is left shorter than the steps
+  when the file changed under the drain. A drain that stops at a limit (reads,
+  time or bytes) with data left after the cursor appends True to
+  `drain_incomplete_out`. What the reads left out goes to `gaps_out`. Lines
+  skipped as oversized get one rate-limited errors.log line. While the state
+  has `_tx_hold`, steps of stopped turns are still to be written first, and
+  nothing is read.
+  """
   state.pop("_active_cursor_reset", None)
-  if not transcript_path:
+  if not transcript_path or state.get("_tx_hold"):
     return []
   tpath = Path(transcript_path)
   if not os.path.lexists(tpath):
@@ -728,11 +759,22 @@ def _tail_transcript_into_state(
   max_iters = _STOP_DRAIN_MAX_CHUNKS if drain_all else 1
   deadline = time.monotonic() + _STOP_DRAIN_MAX_SECONDS
   gaps: list[str] = []
+  skipped: list[dict[str, int]] = []
+  drained_bytes = 0
+  drain_cut = False
+  ends_ok = step_end_offsets_out is not None
   for _ in range(max_iters):
     gaps = [gap for gap in gaps if gap != "unread"]
+    iter_skipped: list[dict[str, int]] = []
+    iter_ends: list[int] = []
     try:
       steps, new_offset, new_inode = transcript_mod.iter_transcript_steps(
-          tpath, offset=cur_offset, prev_inode=cur_inode or None, gaps=gaps
+          tpath,
+          offset=cur_offset,
+          prev_inode=cur_inode or None,
+          gaps=gaps,
+          skipped_out=iter_skipped,
+          step_end_offsets_out=iter_ends,
       )
     except Exception as exc:
       gaps.append("unread")
@@ -742,14 +784,48 @@ def _tail_transcript_into_state(
           env=env,
       )
       break
+    if ends_ok and step_end_offsets_out is not None:
+      # Offsets from before a file swap or a restart from 0 mean nothing for
+      # the file read now: stop giving any, so a caller cannot rewind to them.
+      restarted = (
+          new_inode != cur_inode
+          or new_offset < cur_offset
+          or (bool(iter_ends) and iter_ends[0] <= cur_offset)
+      )
+      if (collected and restarted) or len(iter_ends) != len(steps):
+        ends_ok = False
+        step_end_offsets_out.clear()
+      else:
+        step_end_offsets_out.extend(iter_ends)
     collected.extend(steps)
+    skipped.extend(iter_skipped)
     progressed = (new_offset != cur_offset) or (new_inode != cur_inode)
+    if not iter_skipped:
+      drained_bytes += max(0, new_offset - cur_offset)
     cur_offset = new_offset
     cur_inode = new_inode
-    if not drain_all or not progressed or time.monotonic() >= deadline:
+    if not drain_all or not progressed:
       break
+    if 0 < stop_offset <= cur_offset:
+      break
+    if time.monotonic() >= deadline or (
+        max_drain_bytes > 0 and drained_bytes >= max_drain_bytes
+    ):
+      drain_cut = "unread" in gaps
+      break
+  else:
+    # Only a drain gets here: it used up its reads.
+    drain_cut = "unread" in gaps
+  if gaps_out is not None:
+    gaps_out.extend(gaps)
+  if drain_cut and drain_incomplete_out is not None:
+    drain_incomplete_out.append(True)
   if gaps and isinstance(state.get("llm_timing"), dict):
     state["llm_timing"]["gap"] = True
+  if skipped and state_dir:
+    _warn_oversized_lines(
+        state, skipped, cur_path_hash, state_dir, state_mod=state_mod, env=env
+    )
 
   if skip_digest or cur_offset <= 0:
     cur_digest = ""
@@ -772,6 +848,98 @@ def _tail_transcript_into_state(
   if active_reset:
     state["_active_cursor_reset"] = True
   return collected
+
+
+def _warn_oversized_lines(
+    state: dict[str, Any],
+    skipped: list[dict[str, int]],
+    path_hash_val: str,
+    state_dir: str,
+    *,
+    state_mod: Any,
+    env: Mapping[str, str] | None = None,
+) -> None:
+  """Logs one line for transcript lines skipped as oversized, rate-limited.
+
+  The line holds only counts, offsets, sizes, the inode and a short path hash:
+  never line content or a path. Lines already reported (the same inode, at or
+  before the last reported offset) are not counted again, and within the
+  cooldown new ones are only counted, into the next line's `suppressed`.
+  """
+  prev = state.get("oversized_line_warn")
+  prev = prev if isinstance(prev, dict) else {}
+  prev_i = _non_negative_int(prev.get("i"))
+  prev_o = _non_negative_int(prev.get("o"))
+  prev_n = _non_negative_int(prev.get("n"))
+  raw_t = prev.get("t")
+  prev_t = (
+      float(raw_t)
+      if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool)
+      else 0.0
+  )
+  fresh = [
+      s for s in skipped if not (s["inode"] == prev_i and s["offset"] <= prev_o)
+  ]
+  if not fresh:
+    return
+  ino = int(fresh[-1]["inode"])
+  last_off = int(fresh[-1]["offset"])
+  now = time.time()
+  if prev_t > 0 and 0 <= now - prev_t < _OVERSIZED_WARN_COOLDOWN_S:
+    state["oversized_line_warn"] = {
+        "i": ino,
+        "o": max(prev_o, last_off) if ino == prev_i else last_off,
+        "t": prev_t,
+        "n": min(state_mod._MAX_INT64, prev_n + len(fresh)),
+    }
+    return
+  msg = (
+      f"Skipped {len(fresh)} oversized transcript line(s) "
+      f"(> {int(fresh[0]['limit'])} bytes; tx={path_hash_val[:12]}, "
+      f"inode={ino}, first_offset={int(fresh[0]['offset'])}, "
+      f"max_line_bytes={max(int(s['bytes']) for s in fresh)}"
+      + (f", suppressed={prev_n}" if prev_n > 0 else "")
+      + ")"
+  )
+  state_mod.append_error_log(state_dir, msg, env=env)
+  state["oversized_line_warn"] = {"i": ino, "o": last_off, "t": now, "n": 0}
+
+
+def _non_negative_int(value: Any) -> int:
+  if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+    return value
+  return 0
+
+
+def _stop_kept_steps(step_ends: list[int], processed: int) -> int:
+  """Returns how many of a Stop's steps to keep so that they end a line.
+
+  Steps parsed from one line (split by a bare carriage return) share its end
+  offset, and a cursor cannot stop inside a line: a cut among them moves back
+  to before that line, or past its end when it is the first line.
+  """
+  total = len(step_ends)
+  keep = max(0, min(processed, total))
+  while 0 < keep < total and step_ends[keep - 1] == step_ends[keep]:
+    keep -= 1
+  if keep == 0:
+    keep = min(1, total)
+    while 0 < keep < total and step_ends[keep] == step_ends[keep - 1]:
+      keep += 1
+  return keep
+
+
+def _transcript_size(path: str, inode: int) -> int:
+  """Returns the size of the regular file at `path`, 0 if it has another inode."""
+  if not path or inode <= 0:
+    return 0
+  try:
+    info = os.lstat(path)
+  except (OSError, ValueError):
+    return 0
+  if not stat.S_ISREG(info.st_mode) or int(info.st_ino) != inode:
+    return 0
+  return int(info.st_size)
 
 
 def _transcript_cursor_rotated(
@@ -3973,8 +4141,14 @@ def handle_hook(
       else:
         prior_steps = list(steps[:first_u_pos])
         remaining_steps = list(steps[first_u_pos:])
-      if not prev_tx and not _has_unemitted_planner_step(
-          prior_steps, emitted_planner_steps, state_mod=state_mod
+      # A Stop that left steps on disk ("df") makes the steps before the next
+      # prompt its own, even without a model reply among them.
+      if (
+          not prev_tx
+          and not prev_stopped.get("df")
+          and not _has_unemitted_planner_step(
+              prior_steps, emitted_planner_steps, state_mod=state_mod
+          )
       ):
         return steps, 0
       steps_for_rows = _filter_already_emitted_prior_steps(
@@ -4109,6 +4283,9 @@ def handle_hook(
             st.get("stop_retry_destinations")
         )
     )
+    deferred_turns: list[dict[str, Any]] = state_mod._sanitize_deferred_turns(
+        st.get("deferred_turns"), privacy_mode=cfg.privacy_mode
+    )
     model_name = str(payload.get("modelName") or st.get("last_model") or "")
     if model_name and not disabled_by_owner:
       st["last_model"] = model_name
@@ -4159,6 +4336,7 @@ def handle_hook(
         reported: Mapping[str, str] | None = None,
         renumbered: bool = False,
         final: Mapping[str, str] | None = None,
+        cut: bool = False,
     ) -> dict[int, dict[str, Any]]:
       """Returns the timed calls by the index of their reply's step."""
       return _timed(
@@ -4172,6 +4350,7 @@ def handle_hook(
               or bool(st.get("turn_transcript_rotated"))
               or bool(st.get("_active_cursor_reset")),
               final=final,
+              cut=cut,
           ),
           {},
       )
@@ -4226,6 +4405,470 @@ def handle_hook(
       found = bool(chain) and end == followed[0]
       followed[0] = _cursor()
       return chain if found else fallback
+
+    def _rows_in_budget(
+        steps: list[dict[str, Any]],
+        step_ends: list[int],
+        plan: tuple[list[int | None], list[bool]],
+        budget: int,
+        convert: Callable[..., list[dict[str, Any]]],
+        meta: list[dict[str, int | None]],
+    ) -> tuple[list[dict[str, Any]], int]:
+      """Returns the rows of the steps that fit in `budget` bytes, and how many.
+
+      The steps kept end a line, so that a cursor can stop after them.
+      `convert(steps, calls, inferred, max_bytes, budget_out)` makes the rows
+      with the model calls in `plan` and fills `meta`. The calls of the steps
+      left out stay in `plan`, in their order. Without the line end of each
+      step, all steps are kept.
+      """
+      if budget <= 0 or len(step_ends) != len(steps):
+        return convert(steps, plan[0], plan[1], 0, None), len(steps)
+      saved = (
+          set(emitted_steps),
+          set(emitted_planner_steps),
+          list(pending_hook_user_hashes),
+          list(transcript_emitted_user_hashes),
+          list(pending_planner_tool_names),
+          list(plan[0]),
+          list(plan[1]),
+      )
+      budget_out: dict[str, int] = {}
+      out = convert(steps, plan[0], plan[1], budget, budget_out)
+      if not budget_out:
+        return out, len(steps)
+      done = int(budget_out.get("processed_steps") or 0)
+      keep = _stop_kept_steps(step_ends, done)
+      if keep > done:
+        # The cut fell inside the first line: write the rest of its steps.
+        out += convert(steps[done:keep], plan[0], plan[1], 0, None)
+      elif keep < done:
+        # The cut fell inside a line: write only the lines before it, from the
+        # state before these steps.
+        emitted_steps.clear()
+        emitted_steps.update(saved[0])
+        emitted_planner_steps.clear()
+        emitted_planner_steps.update(saved[1])
+        pending_hook_user_hashes[:] = saved[2]
+        transcript_emitted_user_hashes[:] = saved[3]
+        pending_planner_tool_names[:] = saved[4]
+        plan[0][:] = saved[5]
+        plan[1][:] = saved[6]
+        meta.clear()
+        out = convert(steps[:keep], plan[0], plan[1], 0, None)
+      return out, keep
+
+    def _keep_deferred_rest(
+        owner: dict[str, Any],
+        plan: tuple[list[int | None], list[bool]],
+        planned_to: int | None,
+    ) -> None:
+      """Saves the model calls still to give, and how far steps have theirs.
+
+      Until a newer turn starts, the calls still pending in the state are
+      those of the owner's turn. `pp` and `pb` keep them, and their step
+      bounds, for the steps after `r` once that turn's state is gone.
+      """
+      cap = state_mod._MAX_PENDING_LLM_CALLS
+      owner["pc"] = plan[0][:cap]
+      owner["pi"] = [
+          k < len(plan[1]) and plan[1][k] is True
+          for k in range(len(owner["pc"]))
+      ]
+      if planned_to is None or len(plan[0]) > cap:
+        owner.pop("r", None)
+      else:
+        owner["r"] = planned_to
+      if "r" not in owner:
+        owner.pop("pp", None)
+        owner.pop("pb", None)
+      elif owner["i"] == str(st.get("invocation_id") or ""):
+        owner["pp"] = pending_llm_call_indices[:cap]
+        wanted = {str(c) for c in owner["pp"]}
+        owner["pb"] = {
+            k: dict(v) for k, v in llm_call_bounds.items() if k in wanted
+        }
+
+    def _drain_deferred_steps(
+        gaps: list[str],
+        plain: bool = False,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[int], int] | None:
+      """Makes the rows of the steps in `deferred_turns`; see the caller.
+
+      Returns the rows, the steps read, their line ends and how many of them
+      have rows, or None if the file is not the one that the Stops saw. A
+      `plain` drain reads as far as this hook's own read would, and has no
+      row budget: it writes all steps read up to the entries' ends.
+      """
+      ends: list[int] = []
+      cut: list[bool] = []
+      tx_ino = int(st.get("transcript_inode") or 0)
+      steps = _tail_transcript_into_state(
+          st,
+          transcript_path,
+          cfg.state_dir,
+          state_mod=state_mod,
+          transcript_mod=transcript_mod,
+          drain_all=True,
+          privacy_mode=cfg.privacy_mode,
+          env=env_map,
+          max_drain_bytes=_BACKLOG_DRAIN_MAX_BYTES,
+          step_end_offsets_out=ends,
+          drain_incomplete_out=cut,
+          stop_offset=0 if plain else deferred_turns[-1]["e"],
+          gaps_out=gaps,
+      )
+      read_end = int(st.get("transcript_offset") or 0)
+      if (
+          st.pop("_active_cursor_reset", None)
+          or int(st.get("transcript_inode") or 0) != tx_ino
+          or len(ends) != len(steps)
+      ):
+        return None
+      drain_rows: list[dict[str, Any]] = []
+      # A budget of 0 is none.
+      rows_left = 0 if plain else _BACKLOG_ROWS_MAX_BYTES
+      written = 0
+      while deferred_turns and (plain or rows_left > 0):
+        owner = deferred_turns[0]
+        part_end = written
+        while part_end < len(steps) and ends[part_end] <= owner["e"]:
+          part_end += 1
+        part = steps[written:part_end]
+        part_ends = ends[written:part_end]
+        own_turn = str(st.get("invocation_id") or "") == owner["i"]
+        plan = (list(owner["pc"]), list(owner["pi"]))
+        planned_to = owner.get("r")
+        # The calls still pending: in the state during the owner's turn, and
+        # those that its entry kept once a newer turn has its own there.
+        turn_pending = pending_llm_call_indices if own_turn else owner.get("pp")
+        if planned_to is not None and turn_pending is None:
+          planned_to = None
+        elif planned_to is not None and part and part_ends[-1] > planned_to:
+          # The Stop did not read these steps: their calls are still pending.
+          tail_inferred: list[bool] = []
+          plan[0].extend(
+              _planner_call_indices_for_steps(
+                  st if own_turn else {"llm_call_bounds": owner.get("pb") or {}},
+                  [s for s, end in zip(part, part_ends) if end > planned_to],
+                  turn_pending,
+                  emitted_steps=emitted_steps,
+                  emitted_planner_call_indices=(
+                      emitted_planner_call_indices if own_turn else set()
+                  ),
+                  strict_ambiguous=True,
+                  transcript_mod=transcript_mod,
+                  inferred_out=tail_inferred,
+              )
+          )
+          plan[1].extend(tail_inferred)
+          planned_to = part_ends[-1]
+        ctx = owner.get("ctx") or {}
+        meta: list[dict[str, int | None]] = []
+
+        def _owner_rows(
+            c_steps: list[dict[str, Any]],
+            calls: list[int | None],
+            inferred: list[bool],
+            max_bytes: int,
+            budget_out: dict[str, int] | None,
+            owner: dict[str, Any] = owner,
+            ctx: Mapping[str, Any] = ctx,
+            meta: list[dict[str, int | None]] = meta,
+        ) -> list[dict[str, Any]]:
+          return transcript_mod.steps_to_rows(
+              c_steps,
+              cfg,
+              conversation_id,
+              invocation_id=owner["i"],
+              trace_id=owner["t"],
+              parent_span_id=owner["s"],
+              emitted_steps=emitted_steps,
+              emitted_planner_steps=emitted_planner_steps,
+              pending_user_input_hashes=pending_hook_user_hashes,
+              # The turn is over: like its Stop, it leaves none for the next.
+              transcript_emitted_user_hashes=[],
+              step_tool_meta=step_tool_meta,
+              pending_planner_tool_names=pending_planner_tool_names,
+              planner_call_indices=calls,
+              planner_call_inferred=inferred,
+              emitted_planner_meta=meta,
+              hook_context=ctx,
+              max_total_bytes=max_bytes or None,
+              budget_stopped_out=budget_out,
+          )
+
+        part_rows, keep = (
+            _rows_in_budget(part, part_ends, plan, rows_left, _owner_rows, meta)
+            if part
+            else ([], 0)
+        )
+        drain_rows.extend(part_rows)
+        written += keep
+        drained_replies = [
+            m["step_index"]
+            for m in meta
+            if isinstance(m.get("step_index"), int)
+            and not isinstance(m.get("step_index"), bool)
+        ]
+        if drained_replies and not own_turn:
+          # Replies of an older turn are none of the newer turn's calls.
+          st["pre_inv_step_baseline"] = max(
+              int(st.get("pre_inv_step_baseline") or 0), max(drained_replies) + 1
+          )
+        # As at the end of a Stop, the call maps of an ended turn stay only for
+        # its pending calls.
+        keep_maps = own_turn and (
+            bool(pending_llm_call_indices) or bool(st.get("turn_active"))
+        )
+        if keep_maps:
+          _record_emitted_planner_calls(
+              part_rows,
+              emitted_planner_call_indices,
+              emitted_planner_step_calls,
+              emitted_planner_meta=meta,
+          )
+        elif own_turn:
+          llm_call_bounds.clear()
+          emitted_planner_call_indices.clear()
+          emitted_planner_step_calls.clear()
+          emitted_planner_step_records.clear()
+        owner_exec = str(owner.get("x") or "")
+        _record_completed_turn_calls(
+            part[:keep],
+            meta,
+            last_turn_completed_calls,
+            privacy_mode=cfg.privacy_mode,
+            sanitize_mod=state_mod.sanitize_mod,
+            fallback_model=str(ctx.get("modelName") or model_name),
+            execution_id=owner_exec,
+            execution_fp=str(owner.get("xf") or ""),
+            invocation_id=owner["i"],
+            user_hash=str(owner.get("uh") or ""),
+            user_hash_fn=transcript_mod.user_input_hash,
+            step_records=emitted_planner_step_records if keep_maps else None,
+        )
+        _record_completed_exec_calls(
+            completed_exec_calls, owner["i"], owner_exec, meta
+        )
+        lst = st.get("last_stopped_turn")
+        lst_upd = (
+            dict(lst)
+            if isinstance(lst, Mapping)
+            and str(lst.get("i") or "") == owner["i"]
+            and not lst.get("tx")
+            else None
+        )
+        if lst_upd is not None and meta:
+          if any(not m.get("is_error") for m in meta):
+            lst_upd["empty_tx"] = False
+          _update_last_stopped_et_ec(lst_upd, meta)
+        if keep < len(part) or (
+            cut and read_end < owner["e"] and part_end >= len(steps)
+        ):
+          # The budget or the read ended inside this turn's steps.
+          _keep_deferred_rest(owner, plan, planned_to)
+          if lst_upd is not None:
+            st["last_stopped_turn"] = lst_upd
+          break
+        deferred_turns.pop(0)
+        # As at the end of its Stop.
+        pending_planner_tool_names.clear()
+        if lst_upd is not None:
+          # The steps that its Stop left on disk are all written now.
+          lst_upd.pop("df", None)
+          lst_upd.pop("du", None)
+          st["last_stopped_turn"] = lst_upd
+        if not plain and deferred_turns and part_end < len(steps):
+          rows_left -= sum(transcript_mod._row_json_bytes(r) for r in part_rows)
+      return drain_rows, steps, ends, written
+
+    def _stopped_turn_of(owner: Mapping[str, Any]) -> dict[str, Any]:
+      """Returns the `last_stopped_turn` record of a deferred turn's Stop.
+
+      It has the IDs, prompt hash and execution ID fingerprint of the entry,
+      and marks the turn's steps as left on disk.
+      """
+      exec_id = str(owner.get("x") or "")
+      exec_fp = str(owner.get("xf") or "") or (
+          hashlib.sha256(exec_id.encode("utf-8", errors="replace")).hexdigest()[:12]
+          if exec_id
+          else ""
+      )
+      user_hash = str(owner.get("uh") or "")
+      return state_mod._sanitize_last_stopped_turn(
+          {
+              "i": owner["i"],
+              "t": owner["t"],
+              "s": owner["s"],
+              "x": exec_fp,
+              "has_x": bool(exec_fp),
+              "df": True,
+              **({"uh": user_hash} if user_hash else {}),
+              # As at a Stop: the turn's prompt step can still be on disk.
+              **(
+                  {"du": False}
+                  if user_hash and user_hash in pending_hook_user_hashes
+                  else {}
+              ),
+          },
+          privacy_mode=cfg.privacy_mode,
+      )
+
+    def _drain_deferred_turns() -> None:
+      """Writes the steps that Stops left on disk, under their own turns.
+
+      Each entry of `deferred_turns` is a stopped turn whose steps up to the
+      file size `e` at its Stop are still to be written. They go first, with
+      the IDs, model calls and hook fields of their turn, within their own
+      read and row budgets. While any are left, `_tx_hold` keeps this hook from
+      reading the steps after them. A drain that fails changes nothing, and
+      the entries wait for a later hook unless the oldest one already failed
+      `_MAX_DEFERRED_DRAIN_FAILS` times. Then this hook reads the steps itself
+      and still writes them under their own turns. Only if that fails too, or
+      the file is no longer the same, does it take them as steps that the last
+      Stop left on disk.
+      """
+      st.pop("_tx_hold", None)
+      if not deferred_turns or not transcript_path:
+        return
+      tx_hash = str(st.get("transcript_path_hash") or "")
+      tx_ino = int(st.get("transcript_inode") or 0)
+      if (
+          state_mod.path_hash(transcript_path) != tx_hash
+          or any(o["tx"] != tx_hash or o["ino"] != tx_ino for o in deferred_turns)
+          or _transcript_size(transcript_path, tx_ino) <= 0
+      ):
+        # This hook reads another file than the one with the steps left.
+        deferred_turns.clear()
+        return
+      saved_cursor = {
+          k: st.get(k)
+          for k in (
+              "transcript_path",
+              "transcript_path_hash",
+              "transcript_offset",
+              "transcript_inode",
+              "transcript_prefix_digest",
+          )
+      }
+      saved_gap = {"gap": llm_timing["gap"]} if "gap" in llm_timing else {}
+      # All that writing the steps changes, to undo it if the drain fails.
+      live: tuple[Any, ...] = (
+          emitted_steps,
+          emitted_planner_steps,
+          pending_hook_user_hashes,
+          pending_planner_tool_names,
+          step_tool_meta,
+          pending_llm_call_indices,
+          llm_call_bounds,
+          emitted_planner_call_indices,
+          emitted_planner_step_calls,
+          emitted_planner_step_records,
+          last_turn_completed_calls,
+          completed_exec_calls,
+          deferred_turns,
+      )
+      saved = copy.deepcopy(live)
+      turn_keys = ("last_stopped_turn", "pre_inv_step_baseline")
+      saved_turn = {k: copy.deepcopy(st[k]) for k in turn_keys if k in st}
+
+      def _restore_gap() -> None:
+        llm_timing.pop("gap", None)
+        llm_timing.update(saved_gap)
+
+      def _undo_drain() -> None:
+        # Each undo restores fresh copies: a drain after a first undo may
+        # change the values in place, and a second undo must still find the
+        # saved values as they were.
+        st.update(saved_cursor)
+        for k in turn_keys:
+          if k in saved_turn:
+            st[k] = copy.deepcopy(saved_turn[k])
+          else:
+            st.pop(k, None)
+        for now, before in zip(live, saved):
+          if isinstance(now, list):
+            now[:] = copy.deepcopy(before)
+          else:
+            now.clear()
+            now.update(copy.deepcopy(before))
+        _restore_gap()
+
+      gaps: list[str] = []
+      failed = False
+      try:
+        drained = _drain_deferred_steps(gaps)
+      except Exception as exc:
+        state_mod.append_error_log(
+            cfg.state_dir,
+            f"Deferred transcript drain skipped ({type(exc).__name__})",
+            env=env_map,
+        )
+        drained = None
+        failed = True
+      if drained is None:
+        _undo_drain()
+        fails = int(deferred_turns[0].get("f") or 0)
+        if failed and fails < state_mod._MAX_DEFERRED_DRAIN_FAILS:
+          # The file is still the one that the Stops saw: a later hook writes
+          # the steps, under their own turns, and this one reads none after.
+          deferred_turns[0]["f"] = fails + 1
+          st["_tx_hold"] = True
+          return
+        if failed:
+          # After the holds, this hook reads the steps itself, with no row
+          # budget, and the steps of each entry still go to its own turn: a
+          # newer turn gets only the steps after them.
+          gaps.clear()
+          try:
+            drained = _drain_deferred_steps(gaps, plain=True)
+          except Exception as exc:
+            state_mod.append_error_log(
+                cfg.state_dir,
+                f"Deferred transcript steps left to this hook ({type(exc).__name__})",
+                env=env_map,
+            )
+            drained = None
+          if drained is None:
+            _undo_drain()
+      if drained is None:
+        # This hook then takes those steps as steps that the last Stop left on
+        # disk, so none of them may count as written. A newer turn's start
+        # cleared that Stop's record: it comes from the newest entry.
+        if not st.get("last_stopped_turn"):
+          st["last_stopped_turn"] = _stopped_turn_of(deferred_turns[-1])
+        deferred_turns.clear()
+        return
+      drain_rows, steps, ends, written = drained
+      if not written and steps:
+        st.update(saved_cursor)
+      elif written < len(steps):
+        # The steps after the last one written are read again later.
+        offset = ends[written - 1]
+        st["transcript_offset"] = offset
+        st["transcript_prefix_digest"] = (
+            ""
+            if (cfg.privacy_mode or str(st.get("privacy_mode") or ""))
+            == "metadata_only"
+            else _compute_transcript_prefix_digest(
+                Path(transcript_path), offset, expected_inode=tx_ino
+            )
+        )
+      if "skipped" not in gaps:
+        # Data after the steps written is no gap: the next read starts there.
+        _restore_gap()
+      followed[0] = _cursor()
+      if written:
+        # These steps end at a Stop's file size or a budget, not where the
+        # transcript does.
+        _add_latencies(drain_rows, _follow_steps(steps[:written], cut=True))
+      rows.extend(drain_rows)
+      if deferred_turns:
+        st["_tx_hold"] = True
+
+    if not disabled_by_owner and event_name != "PreToolUse":
+      _drain_deferred_turns()
 
     if disabled_by_owner:
       pass
@@ -9963,6 +10606,8 @@ def handle_hook(
               and not owner_dest_verified
           )
       )
+      # Whether this Stop left steps of its turn on disk for a later hook.
+      stop_deferred = False
       if is_already_stopped_stale_dup and not dest_unverified:
         final_bytes = 0
         backup_text = ""
@@ -10037,6 +10682,39 @@ def handle_hook(
           stop_tx_path = str(st.get("transcript_path") or "")
           if not stop_tx_path:
             stop_undrained_tx_hash = stop_prev_path_hash
+        stop_step_ends: list[int] = []
+        stop_drain_cut: list[bool] = []
+        stop_gaps: list[str] = []
+        stop_gap = {"gap": llm_timing["gap"]} if "gap" in llm_timing else {}
+
+        def _stop_entry_size() -> int:
+          """Returns the file size that ends this turn's `deferred_turns` entry.
+
+          It is 0 when the turn can have none: the queue is full, the entries
+          before are of another file, or the file holds nothing after them.
+          """
+          tx_hash = str(st.get("transcript_path_hash") or "")
+          tx_ino = int(st.get("transcript_inode") or 0)
+          if (
+              stop_undrained_tx_hash
+              or not tx_hash
+              or len(inv_id) > state_mod._MAX_INV_ID_CHARS
+              or len(deferred_turns) >= state_mod._MAX_DEFERRED_TURNS
+              or any(
+                  (o["tx"], o["ino"]) != (tx_hash, tx_ino)
+                  for o in deferred_turns
+              )
+          ):
+            return 0
+          size = _transcript_size(
+              str(st.get("transcript_path") or stop_tx_path), tx_ino
+          )
+          done = max(
+              [int(st.get("transcript_offset") or 0)]
+              + [o["e"] for o in deferred_turns]
+          )
+          return size if size > done else 0
+
         new_steps = _tail_transcript_into_state(
             st,
             stop_tx_path,
@@ -10046,7 +10724,19 @@ def handle_hook(
             drain_all=True,
             privacy_mode=cfg.privacy_mode,
             env=env_map,
+            max_drain_bytes=_STOP_DRAIN_MAX_BYTES,
+            step_end_offsets_out=stop_step_ends,
+            drain_incomplete_out=stop_drain_cut,
+            gaps_out=stop_gaps,
         )
+        stop_deferred = bool(stop_drain_cut)
+        stop_read_end = int(st.get("transcript_offset") or 0)
+        stop_tx_size = _stop_entry_size() if stop_deferred else 0
+        if stop_tx_size and "skipped" not in stop_gaps:
+          # The data after the read is this turn's, and its entry has it read
+          # next, in order: the steps followed have no gap.
+          llm_timing.pop("gap", None)
+          llm_timing.update(stop_gap)
         _record_prior_transcript_path_hash(
             st, stop_prev_path_hash, str(st.get("transcript_path_hash") or "")
         )
@@ -10089,8 +10779,21 @@ def handle_hook(
           # A reply that comes only now can be one that was cut off. Nor can it be
           # told apart from another one by a final output that is cut or redacted.
           _timed(lambda t: t.turn_ended(llm_timing))
-        stop_timed_calls = _follow_steps(new_steps, final=stop_said)
+        # Steps that this Stop leaves on disk are followed by the hook that
+        # writes them. Then the timing goes back here to follow only the steps
+        # that this Stop writes, and their rows keep the times of this follow,
+        # which saw every step read. A read cut short ends at its limit.
+        stop_timing_snap = copy.deepcopy(llm_timing)
+        stop_timed_calls = _follow_steps(
+            new_steps, final=stop_said, cut=stop_deferred
+        )
+        stop_rest: tuple[list[int | None], list[bool]] = ([], [])
+        stop_plan_clean = True
         if new_steps:
+          # The rows of one Stop have a byte budget. Steps past it stay on disk:
+          # the cursor goes back to the end of the last line written, and the
+          # turn's entry in `deferred_turns` has them written later. That needs
+          # each step's line end.
           stop_call_inferred: list[bool] = []
           stop_call_indices = _planner_call_indices_for_steps(
               st,
@@ -10101,24 +10804,79 @@ def handle_hook(
               strict_ambiguous=True,
               inferred_out=stop_call_inferred,
           )
-          stop_tx_rows = transcript_mod.steps_to_rows(
-              new_steps,
-              cfg,
-              conversation_id,
-              invocation_id=inv_id,
-              trace_id=trace_id,
-              parent_span_id=inv_span,
-              emitted_steps=emitted_steps,
-              emitted_planner_steps=emitted_planner_steps,
-              pending_user_input_hashes=pending_hook_user_hashes,
-              transcript_emitted_user_hashes=transcript_emitted_user_hashes,
-              step_tool_meta=step_tool_meta,
-              pending_planner_tool_names=pending_planner_tool_names,
-              planner_call_indices=stop_call_indices,
-              planner_call_inferred=stop_call_inferred,
-              emitted_planner_meta=stop_planner_meta,
-              hook_context=payload,
+          # A reply left without a call can be the one that a pending call
+          # belongs to, so no later step may take that call.
+          stop_plan_clean = all(
+              isinstance(c, int) and not isinstance(c, bool)
+              for c in stop_call_indices
           )
+          stop_rest = (stop_call_indices, stop_call_inferred)
+
+          def _stop_rows(
+              steps: list[dict[str, Any]],
+              call_indices: list[int | None],
+              call_inferred: list[bool],
+              max_bytes: int,
+              budget_out: dict[str, int] | None,
+          ) -> list[dict[str, Any]]:
+            return transcript_mod.steps_to_rows(
+                steps,
+                cfg,
+                conversation_id,
+                invocation_id=inv_id,
+                trace_id=trace_id,
+                parent_span_id=inv_span,
+                emitted_steps=emitted_steps,
+                emitted_planner_steps=emitted_planner_steps,
+                pending_user_input_hashes=pending_hook_user_hashes,
+                transcript_emitted_user_hashes=transcript_emitted_user_hashes,
+                step_tool_meta=step_tool_meta,
+                pending_planner_tool_names=pending_planner_tool_names,
+                planner_call_indices=call_indices,
+                planner_call_inferred=call_inferred,
+                emitted_planner_meta=stop_planner_meta,
+                hook_context=payload,
+                max_total_bytes=max_bytes or None,
+                budget_stopped_out=budget_out,
+            )
+
+          stop_tx_rows, stop_keep = _rows_in_budget(
+              new_steps,
+              stop_step_ends,
+              stop_rest,
+              _STOP_ROWS_MAX_BYTES,
+              _stop_rows,
+              stop_planner_meta,
+          )
+          stop_admitted = new_steps[:stop_keep]
+          if stop_keep < len(new_steps):
+            stop_deferred = True
+            stop_off = stop_step_ends[stop_keep - 1]
+            st["transcript_offset"] = stop_off
+            st["transcript_prefix_digest"] = (
+                ""
+                if (cfg.privacy_mode or str(st.get("privacy_mode") or ""))
+                == "metadata_only"
+                else _compute_transcript_prefix_digest(
+                    Path(str(st.get("transcript_path") or stop_tx_path)),
+                    stop_off,
+                    expected_inode=int(st.get("transcript_inode") or 0),
+                )
+            )
+            llm_timing.clear()
+            llm_timing.update(stop_timing_snap)
+            _follow_steps(stop_admitted, final=stop_said, cut=True)
+            stop_row_bytes = sum(
+                transcript_mod._row_json_bytes(r) for r in stop_tx_rows
+            )
+            state_mod.append_error_log(
+                cfg.state_dir,
+                f"Stop hook deferred {len(new_steps) - stop_keep} transcript "
+                f"step(s) at {_STOP_ROWS_MAX_BYTES}-byte budget "
+                f"(emitted_rows={len(stop_tx_rows)}, "
+                f"bytes={stop_row_bytes}, offset={stop_off})",
+                env=env_map,
+            )
           _add_latencies(stop_tx_rows, stop_timed_calls)
           _record_emitted_planner_calls(
               stop_tx_rows,
@@ -10127,7 +10885,7 @@ def handle_hook(
               emitted_planner_meta=stop_planner_meta,
           )
           _record_completed_turn_calls(
-              new_steps,
+              stop_admitted,
               stop_planner_meta,
               last_turn_completed_calls,
               privacy_mode=cfg.privacy_mode,
@@ -10148,6 +10906,54 @@ def handle_hook(
               stop_planner_meta,
           )
           rows.extend(stop_tx_rows)
+        if st.get("_tx_hold"):
+          # Older turns still have steps on disk, so this Stop read none.
+          stop_deferred = True
+        if stop_deferred and not stop_tx_size:
+          stop_tx_size = _stop_entry_size()
+        if stop_tx_size:
+          # All that the file holds now came before this Stop: the steps up to
+          # its end are this turn's, and get written under its IDs.
+          stop_owner: dict[str, Any] = {
+              "i": inv_id,
+              "t": trace_id,
+              "s": inv_span,
+              "tx": str(st.get("transcript_path_hash") or ""),
+              "ino": int(st.get("transcript_inode") or 0),
+              "e": stop_tx_size,
+          }
+          _keep_deferred_rest(
+              stop_owner,
+              stop_rest,
+              0
+              if st.get("_tx_hold")
+              else (stop_read_end if stop_drain_cut and stop_plan_clean else None),
+          )
+          stop_owner_uh = str(st.get("turn_user_hash") or "")
+          if state_mod._is_hex_hash(stop_owner_uh):
+            stop_owner["uh"] = stop_owner_uh
+          state_mod._set_deferred_hook_fields(
+              stop_owner,
+              str(
+                  extra_1p.get("execution_id")
+                  or st.get("turn_execution_id")
+                  or ""
+              ),
+              payload,
+              cfg.privacy_mode,
+          )
+          deferred_turns.append(stop_owner)
+        elif stop_deferred and stop_plan_clean:
+          # No entry has the steps left on disk written under this turn: a
+          # later hook reads them, and their calls stay pending until then.
+          pending_llm_call_indices[:0] = [
+              c
+              for c in stop_rest[0]
+              if isinstance(c, int)
+              and not isinstance(c, bool)
+              and c >= 0
+              and c not in pending_llm_call_indices
+          ]
         stop_combined_meta = _merge_planner_meta_in_transcript_order(
             stop_reconciled_meta, stop_planner_meta
         )
@@ -10303,8 +11109,9 @@ def handle_hook(
       )
       if not pending_stop_backup_kept:
         stop_uh_val = str(st.get("turn_user_hash") or "")
+        # Whether the turn's prompt step was read, unless it is still on disk.
         stop_du = not (
-            bool(stop_undrained_tx_hash)
+            (bool(stop_undrained_tx_hash) or stop_deferred)
             and bool(stop_uh_val)
             and stop_uh_val in pending_hook_user_hashes
         )
@@ -10330,6 +11137,7 @@ def handle_hook(
             **({"uh": stop_uh_val} if stop_uh_val else {}),
             **({"dr": True} if cfg.dry_run else {}),
             **({"tx": stop_undrained_tx_hash} if stop_undrained_tx_hash else {}),
+            **({"df": True} if stop_deferred else {}),
             **({"du": False} if not stop_du else {}),
             **({"en": stop_exec_num} if stop_exec_num > 0 else {}),
             **(
@@ -10364,7 +11172,9 @@ def handle_hook(
           emitted_planner_call_indices.clear()
           emitted_planner_step_calls.clear()
           emitted_planner_step_records.clear()
-        pending_planner_tool_names.clear()
+        if not stop_deferred:
+          # A step left on disk can be a tool that a written reply asked for.
+          pending_planner_tool_names.clear()
         transcript_emitted_user_hashes.clear()
       _timed(lambda t: t.turn_ended(llm_timing))
 
@@ -10434,6 +11244,7 @@ def handle_hook(
       st["last_turn_completed_calls"] = last_turn_completed_calls[-16:]
     st["stop_retry_replies"] = stop_retry_replies
     st["stop_retry_destinations"] = stop_retry_destinations
+    st["deferred_turns"] = deferred_turns
 
     if not disabled_by_owner:
       needs_enqueue = bool(rows) and (

@@ -4722,6 +4722,45 @@ class CliAndE2ETests(unittest.TestCase):
                         bqaa_agy._read_all_transcript_steps(mod, bom_file), expected
                     )
 
+    def test_import_reports_skipped_oversized_lines_by_count_and_size_only(self) -> None:
+        import bqaa_agy  # noqa: PLC0415
+        import transcript  # noqa: PLC0415
+
+        lines = self._sample_transcript_lines()
+        secret = "ya29." + "S" * 40
+        # An import reads 1 MiB at a time, so a line is too long only past that.
+        huge = [
+            json.dumps({
+                "step_index": i,
+                "type": "PLANNER_RESPONSE",
+                "content": secret + "x" * (1024 * 1024 + 100 * i),
+            })
+            for i in (1, 3)
+        ]
+        tfile = self._write_transcript(
+            "conv-oversized", [lines[0], huge[0], lines[2], huge[1]], trailing_newline=True
+        )
+        plain = self._write_transcript("conv-plain", lines, trailing_newline=True)
+        with mock.patch.object(transcript, "_MAX_SINGLE_LINE_BYTES", 1024):
+            for path, want_steps, want_err in (
+                (
+                    tfile,
+                    [0, 2],
+                    "warning: skipped 2 oversized transcript line(s) over "
+                    f"{1024 * 1024} bytes (largest {len(huge[1]) + 1} bytes)\n",
+                ),
+                (plain, [0, 1, 2], ""),
+            ):
+                with self.subTest(path=path.parent.parent.parent.name):
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        steps = bqaa_agy._read_all_transcript_steps(transcript, path)
+                    self.assertEqual([s["step_index"] for s in steps], want_steps)
+                    self.assertEqual(err.getvalue(), want_err)
+                    for leak in (secret, "SSSS", str(self.root), path.name):
+                        self.assertNotIn(leak, err.getvalue())
+        self.assertEqual(list(self.root.rglob("errors.log")), [])
+
     def test_d7_local_dry_run_warnings_and_hostile_workspace_guard(self) -> None:
         # (a) enable --local --dry-run sets dry_run=true in status --json,
         #     and passing --gcp-project/--dataset emits the D7 override notice.

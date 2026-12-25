@@ -1273,7 +1273,8 @@ class InitViewsCliAndRestTests(unittest.TestCase):
         data = json.loads(proc_json.stdout)
         self.assertFalse(data["ok"])
         self.assertEqual(data["views"][0]["status"], "error")
-        self.assertIn("[REDACTED]", data["error"])
+        # A value that is already a redaction marker keeps it.
+        self.assertIn("access_token=[REDACTED:google-oauth-token]", data["error"])
 
         # Re-arm override for text output
         self.server.status_overrides[("POST", "agent_analytics", "v_antigravity_events_dedup")] = [

@@ -22,6 +22,7 @@ import errno
 import hashlib
 import importlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
@@ -55,6 +56,25 @@ _MAX_COMPLETED_TURN_CALLS = 16
 _MAX_PRIOR_TRANSCRIPT_PATH_HASHES = 8
 _MAX_PRIOR_TRANSCRIPT_OFFSETS = 16
 _MAX_PRIOR_TX_META = 32
+# Stopped turns whose steps a Stop left on disk, waiting to be written.
+_MAX_DEFERRED_TURNS = 4
+_DEFERRED_CTX_KEYS = (
+    "agentName",
+    "parentConversationId",
+    "rootConversationId",
+    "executionId",
+    "modelName",
+)
+# A stopped turn's invocation ID is kept whole up to this length: that of a
+# 512-character conversation ID and its ":inv-<N>" suffix.
+_MAX_INV_ID_CHARS = 544
+# Failed drains after which a later hook still writes a deferred turn's steps.
+_MAX_DEFERRED_DRAIN_FAILS = 2
+# The start of a path that row path stripping leaves, such as "x-/home/a":
+# a slash or backslash that no letter or digit comes right before.
+_DEFERRED_PATH_LEFT_RE = re.compile(r"(?<![A-Za-z0-9])[/\\][A-Za-z0-9._~+-]")
+# Counters kept in state stop here instead of growing without bound.
+_MAX_INT64 = (1 << 63) - 1
 _CALL_TRACKING_SCHEMA_KEYS = (
     "pending_llm_call_indices",
     "llm_call_bounds",
@@ -424,6 +444,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "completed_exec_calls": [],
       "last_turn_completed_calls": [],
       "last_stopped_turn": {},
+      "deferred_turns": [],
       "stop_retry_replies": {},
       "stop_retry_destinations": {},
       "last_assistant_text": "",
@@ -439,6 +460,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "transcript_prefix_digest": "",
       "transcript_path": "",
       "transcript_path_hash": "",
+      "oversized_line_warn": {},
       "prior_transcript_path_hashes": [],
       "prior_transcript_offsets": {},
       "prior_tx_user_hashes": [],
@@ -603,7 +625,7 @@ def _sanitize_last_stopped_turn(
           clean_unidx_entry[tk] = tv
       clean_unidx.append(clean_unidx_entry)
   clean_lst: dict[str, Any] = {
-      "i": inv_id[:128],
+      "i": inv_id[:_MAX_INV_ID_CHARS],
       "t": str(trace_id),
       "s": str(span_id),
       "x": str(raw_x) if _is_hex_hash(raw_x) else "",
@@ -618,6 +640,8 @@ def _sanitize_last_stopped_turn(
   }
   if raw.get("dr") is True:
     clean_lst["dr"] = True
+  if raw.get("df") is True:
+    clean_lst["df"] = True
   if "du" in raw and isinstance(raw.get("du"), bool):
     clean_lst["du"] = bool(raw.get("du"))
   raw_uh = raw.get("uh")
@@ -642,6 +666,180 @@ def _sanitize_last_stopped_turn(
   if isinstance(raw_et, int) and not isinstance(raw_et, bool) and raw_et > 0:
     clean_lst["et"] = raw_et
   return clean_lst
+
+
+def _deferred_text(value: Any, privacy_mode: str | None) -> str:
+  """Returns a hook field of a deferred turn as it may be kept on disk.
+
+  As in rows, secrets are redacted, and paths too under metadata_only. The
+  secrets go first, so that a path cannot hide the key before one. Under
+  metadata_only, a field that still has a path after that is not kept. It
+  is "" too for a field longer than 256 characters before or after.
+  """
+  if not isinstance(value, str) or not 1 <= len(value) <= 256:
+    return ""
+  value = sanitize_mod.redact_text(value)
+  if privacy_mode == "metadata_only":
+    value = sanitize_mod.strip_absolute_paths(value)
+    if _DEFERRED_PATH_LEFT_RE.search(value):
+      return ""
+  return value if len(value) <= 256 else ""
+
+
+def _set_deferred_hook_fields(
+    out: dict[str, Any],
+    exec_id: Any,
+    ctx: Any,
+    privacy_mode: str | None,
+) -> None:
+  """Sets a deferred turn's execution ID (`x`) and hook fields (`ctx`).
+
+  An execution ID that redaction or the privacy mode would change is kept
+  only as the fingerprint (`xf`) that the turn's completed calls get.
+  """
+  if isinstance(exec_id, str) and exec_id:
+    if _deferred_text(exec_id, privacy_mode) == exec_id:
+      out["x"] = exec_id
+    else:
+      out["xf"] = hashlib.sha256(
+          exec_id.encode("utf-8", errors="replace")
+      ).hexdigest()[:12]
+  if isinstance(ctx, Mapping):
+    clean_ctx = {
+        k: _deferred_text(ctx.get(k), privacy_mode) for k in _DEFERRED_CTX_KEYS
+    }
+    clean_ctx = {k: v for k, v in clean_ctx.items() if v}
+    if clean_ctx:
+      out["ctx"] = clean_ctx
+
+
+def _sanitize_deferred_turns(
+    raw: Any, *, privacy_mode: str | None = None
+) -> list[dict[str, Any]]:
+  """Keeps the well-formed stopped turns that still have steps on disk.
+
+  Each one is a turn whose Stop left steps unread: its IDs (`i`, `t`, `s`),
+  the transcript's path hash (`tx`) and inode (`ino`), and the file's size at
+  the Stop (`e`), which ends the turn's steps. `pc` holds the model calls of
+  its unwritten replies in their order (None for no call), and `pi` whether
+  each was inferred. Steps whose line ends after `r` still need theirs: they
+  come from `pp`, the calls that were still pending, with their step bounds
+  in `pb`. `f` counts the drains that failed. `uh`, `x` (or its fingerprint
+  `xf`) and `ctx` are the turn's prompt hash, execution ID and hook fields.
+  The oldest comes first and each one ends after the one before.
+  """
+  if not isinstance(raw, list):
+    return []
+  out: list[dict[str, Any]] = []
+  for entry in raw:
+    if len(out) >= _MAX_DEFERRED_TURNS:
+      break
+    if not isinstance(entry, Mapping):
+      continue
+    inv_id, ino, end = entry.get("i"), entry.get("ino"), entry.get("e")
+    if (
+        not isinstance(inv_id, str)
+        or not 1 <= len(inv_id) <= _MAX_INV_ID_CHARS
+        or not all(_is_hex_hash(entry.get(k)) for k in ("t", "s", "tx"))
+        or not all(
+            isinstance(v, int) and not isinstance(v, bool) and 0 < v <= _MAX_INT64
+            for v in (ino, end)
+        )
+        or (out and end <= out[-1]["e"])
+    ):
+      continue
+    raw_calls = entry.get("pc")
+    calls: list[int | None] = [
+        c
+        if isinstance(c, int) and not isinstance(c, bool) and 0 <= c <= _MAX_INT64
+        else None
+        for c in (raw_calls if isinstance(raw_calls, list) else ())
+    ]
+    raw_inferred = entry.get("pi")
+    inferred = raw_inferred if isinstance(raw_inferred, list) else []
+    clean: dict[str, Any] = {
+        "i": inv_id,
+        "t": str(entry["t"]),
+        "s": str(entry["s"]),
+        "tx": str(entry["tx"]),
+        "ino": ino,
+        "e": end,
+        "pc": calls[:_MAX_PENDING_LLM_CALLS],
+        "pi": [
+            k < len(inferred) and inferred[k] is True
+            for k in range(min(len(calls), _MAX_PENDING_LLM_CALLS))
+        ],
+    }
+    raw_r = entry.get("r")
+    # Calls cut from `pc` leave later steps without theirs: none can be planned.
+    if (
+        isinstance(raw_r, int)
+        and not isinstance(raw_r, bool)
+        and 0 <= raw_r <= end
+        and len(calls) <= _MAX_PENDING_LLM_CALLS
+    ):
+      clean["r"] = raw_r
+      raw_pending = entry.get("pp")
+      if isinstance(raw_pending, list):
+        pending: list[int] = []
+        for c in raw_pending[:_MAX_PENDING_LLM_CALLS]:
+          if (
+              isinstance(c, int)
+              and not isinstance(c, bool)
+              and 0 <= c <= _MAX_INT64
+              and c not in pending
+          ):
+            pending.append(c)
+        clean["pp"] = pending
+        wanted = {str(c) for c in pending}
+        bounds = {
+            k: v
+            for k, v in _sanitize_llm_call_bounds(entry.get("pb")).items()
+            if k in wanted
+        }
+        if bounds:
+          clean["pb"] = bounds
+    raw_fails = entry.get("f")
+    if (
+        isinstance(raw_fails, int)
+        and not isinstance(raw_fails, bool)
+        and 1 <= raw_fails <= _MAX_DEFERRED_DRAIN_FAILS
+    ):
+      clean["f"] = raw_fails
+    if _is_hex_hash(entry.get("uh")):
+      clean["uh"] = str(entry["uh"])
+    _set_deferred_hook_fields(
+        clean, entry.get("x"), entry.get("ctx"), privacy_mode
+    )
+    raw_fp = entry.get("xf")
+    if "x" not in clean and _is_hex_hash(raw_fp) and len(raw_fp) == 12:
+      clean.setdefault("xf", str(raw_fp))
+    out.append(clean)
+  return out
+
+
+def _sanitize_oversized_line_warn(raw: Any) -> dict[str, Any]:
+  """Keeps the last oversized-line warning record only if it is well formed.
+
+  It holds the inode (`i`) and offset (`o`) of the last line reported, when
+  that line went to errors.log (`t`), and how many were held back since (`n`).
+  """
+  if not isinstance(raw, Mapping):
+    return {}
+  ino, off, cnt, when = raw.get("i"), raw.get("o"), raw.get("n"), raw.get("t")
+  if not all(
+      isinstance(v, int) and not isinstance(v, bool) and v >= 0
+      for v in (ino, off, cnt)
+  ):
+    return {}
+  if (
+      not isinstance(when, (int, float))
+      or isinstance(when, bool)
+      or not math.isfinite(when)
+      or when < 0
+  ):
+    return {}
+  return {"i": ino, "o": off, "t": float(when), "n": min(cnt, _MAX_INT64)}
 
 
 def _sanitize_open_tool_spans(raw: Any) -> dict[str, dict[str, Any]]:
@@ -1739,6 +1937,13 @@ def _read_state_file(
       merged.get("last_stopped_turn"),
       privacy_mode=merged.get("privacy_mode") or None,
   )
+  merged["oversized_line_warn"] = _sanitize_oversized_line_warn(
+      merged.get("oversized_line_warn")
+  )
+  merged["deferred_turns"] = _sanitize_deferred_turns(
+      merged.get("deferred_turns"),
+      privacy_mode=merged.get("privacy_mode") or None,
+  )
   if not isinstance(merged.get("open_tool_spans"), dict):
     merged["open_tool_spans"] = {}
   if not isinstance(merged.get("completed_tool_spans"), dict):
@@ -1992,6 +2197,10 @@ def _drop_text_for_privacy_mode(
       state["last_stopped_turn"] = _sanitize_last_stopped_turn(
           state.get("last_stopped_turn"), privacy_mode="metadata_only"
       )
+    if state.get("deferred_turns"):
+      state["deferred_turns"] = _sanitize_deferred_turns(
+          state.get("deferred_turns"), privacy_mode="metadata_only"
+      )
     step_recs_drop = state.get("emitted_planner_step_records")
     if isinstance(step_recs_drop, dict):
       state["emitted_planner_step_records"] = _sanitize_planner_step_records(
@@ -2152,6 +2361,7 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
 
   state.pop("_active_cursor_reset", None)
   state.pop("_unexpanded_tilde_root_scrubbed", None)
+  state.pop("_tx_hold", None)
   save_privacy_mode = _sanitize_privacy_mode(state.get("privacy_mode"))
   if save_privacy_mode == "metadata_only":
     state["transcript_prefix_digest"] = ""
@@ -2201,6 +2411,15 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
     state["pending_planner_tool_names"] = planner_tools[
         -_MAX_PLANNER_TOOL_NAMES:
     ]
+
+  if "oversized_line_warn" in state:
+    state["oversized_line_warn"] = _sanitize_oversized_line_warn(
+        state.get("oversized_line_warn")
+    )
+  if "deferred_turns" in state:
+    state["deferred_turns"] = _sanitize_deferred_turns(
+        state.get("deferred_turns"), privacy_mode=save_privacy_mode
+    )
 
   state["updated_at"] = time.time()
   return _write_json_atomic(path, state)
@@ -2339,6 +2558,7 @@ def _sanitize_rollback_bytes(
     for transient_key in (
         "_active_cursor_reset",
         "_unexpanded_tilde_root_scrubbed",
+        "_tx_hold",
     ):
       parsed.pop(transient_key, None)
     return (
