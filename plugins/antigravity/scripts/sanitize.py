@@ -17726,6 +17726,12 @@ _BREAK_SECRET_KEY_RE = re.compile(
 # closing quote of a string (`"token=", "b": 1`), so a quote before them
 # closes a string instead of opening a value.
 _QUOTED_VALUE_BAD_START = "'\",;:}]"
+# The characters that the value of the next entry may start with right after
+# its opening quote (see _opens_next_entry_value). A quote before any other
+# character closes the value before it instead.
+_NEXT_ENTRY_VALUE_START = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+)
 # The characters of the key of an entry that may follow an unclosed value.
 _NEXT_ENTRY_KEY_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"
@@ -17757,6 +17763,29 @@ def _opens_quoted_value(text: str, pos: int, stop: int) -> bool:
       and text[q] in "'\""
       and not text[q + 1].isspace()
       and text[q + 1] not in _QUOTED_VALUE_BAD_START
+  )
+
+
+def _opens_next_entry_value(text: str, quote_at: int, stop: int) -> bool:
+  """True when the quote at ``quote_at`` may open the value of the next entry.
+
+  The value must start right after the quote, before ``stop``, with an ASCII
+  letter, a digit, ``_``, or a redaction marker (``token="[REDACTED]"`` on a
+  second pass). This is stricter than _opens_quoted_value: the last word of
+  a closed value may end with ``=`` or ``:``, as padded Base64 does, and its
+  closing quote is often followed by ``)``, ``.``, ``&``, a backtick, or the
+  backslash of an escaped line break (``password="HMAC dG9rZW4xMjM=")``).
+  Taking that quote as the start of the next entry would leave the last word
+  bare. This is bigquery_rest._diag_next_value_starts.
+  """
+  nxt = quote_at + 1
+  return (
+      nxt < stop
+      and text[quote_at] in "'\""
+      and (
+          text[nxt] in _NEXT_ENTRY_VALUE_START
+          or _REDACTED_VALUE_RE.match(text, nxt, stop) is not None
+      )
   )
 
 
@@ -17860,17 +17889,18 @@ def _next_entry_before_quote(
   """Finds the key of the next entry right before a quote.
 
   A value in quotes starts at ``lo``, and a quote that would end it is at
-  ``quote_at``, after the backslashes from ``run_start``. When that quote
-  could open a value (see _opens_quoted_value) and ``key=`` or ``key:``
-  comes right before it, after whitespace, punctuation such as ``,``,
-  ``&``, or a bracket, a quote, or an escaped line break or tab, the quote
-  opens the value of the next entry (``password="abc host="db1"``,
+  ``quote_at``, after the backslashes from ``run_start``. When the value of
+  an entry may start right after that quote (see _opens_next_entry_value)
+  and ``key=`` or ``key:`` comes right before it, after whitespace,
+  punctuation such as ``,``, ``&``, or a bracket, a quote, or an escaped
+  line break or tab, the quote opens the value of the next entry
+  (``password="abc host="db1"``,
   ``api_key=\\'abc"token='xyz'``). The value before it then has no closing
   quote of its own. Returns where the key starts and where the value ends
   before the gap ahead of the key, or None. Each walk stops at ``lo``, and
   a key has at most 64 characters. This is bigquery_rest._diag_next_entry.
   """
-  if quote_at - run_start not in (0, 1, 3, 7) or not _opens_quoted_value(
+  if quote_at - run_start not in (0, 1, 3, 7) or not _opens_next_entry_value(
       text, quote_at, stop
   ):
     return None
@@ -17924,9 +17954,9 @@ def _entry_follows_marker(text: str, pos: int, stop: int) -> bool:
 
   The entry is a gap, ``key=`` or ``key:``, and then a quote that could
   open a value (see _opens_quoted_value) or a marker. A first pass ends a
-  value before such an entry (see _next_entry_before_quote), so a second
-  pass keeps the marker as the whole value. This is
-  bigquery_rest._diag_entry_follows.
+  value before such an entry when its value starts as
+  _next_entry_before_quote needs, so a second pass keeps the marker as the
+  whole value. This is bigquery_rest._diag_entry_follows.
   """
   entry = _ENTRY_AFTER_MARKER_RE.match(text, pos, stop)
   if entry is None:
@@ -20007,6 +20037,35 @@ def _normalize_diagnostic_uni_line_seps(text: str) -> str:
   return "".join(out)
 
 
+def _ctrl_split_line_key_before(text: str, lo: int, pos: int) -> bool:
+  """True when a first-column secret key that ANSI or control characters
+  split ("client_\x1b[31msecret: x\t") ends its one-word value at the raw
+  tab at ``pos``.
+
+  The key starts a line, no earlier than ``lo``: at the start of ``text``,
+  after a raw CR or LF, or after an escaped one. The text from the start
+  of that line to the tab is matched again without those characters, as
+  _DIAG_LINE_KEY_TAB_RE and _DIAG_ESC_LINE_KEY_TAB_RE match it. Runs in
+  O(pos - lo) time.
+  """
+  brk = max(text.rfind("\n", lo, pos), text.rfind("\r", lo, pos))
+  if brk != -1:
+    lo = brk + 1
+  at_line_start = lo == 0 or text[lo - 1] in "\r\n"
+  head = text[lo:pos]
+  if "\x1b" not in head and _INLINE_CONTROL_CHARS_RE.search(head) is None:
+    return False
+  clean = _ANSI_OR_INLINE_CTRL_RE.sub("", head) + "\t"
+  m = _DIAG_LINE_KEY_TAB_RE.match(clean) if at_line_start else None
+  if m is not None and _is_mapping_secret_key(m.group(2)):
+    return True
+  esc = max(clean.rfind("\\n"), clean.rfind("\\r"))
+  if esc == -1:
+    return False
+  m = _DIAG_ESC_LINE_KEY_TAB_RE.match(clean, esc + 2)
+  return m is not None and _is_mapping_secret_key(m.group(2))
+
+
 def _has_diag_tab_secret_key(text: str) -> bool:
   """True when a raw tab in ``text`` sets off a secret mapping key.
 
@@ -20015,8 +20074,11 @@ def _has_diag_tab_secret_key(text: str) -> bool:
   TSV row). A key that ANSI or control characters split
   ("\tclient_\x1b[31msecret:") counts too: the part of the text after each
   tab, up to the next tab or line break and at most
-  _DIAG_TAB_KEY_CTRL_WINDOW characters, is matched again without them.
-  Those parts never overlap, so the scan is linear.
+  _DIAG_TAB_KEY_CTRL_WINDOW characters, is matched again without them. So
+  is the part before each tab, back to the tab before it and at most as
+  far, for a first-column key (see _ctrl_split_line_key_before). The parts
+  after the tabs never overlap, and neither do the parts before them, so
+  the scan is linear.
   """
   for m in _DIAG_TAB_KEY_RE.finditer(text):
     if _is_mapping_secret_key(m.group(2)):
@@ -20028,6 +20090,7 @@ def _has_diag_tab_secret_key(text: str) -> bool:
   if "\x1b" not in text and _INLINE_CONTROL_CHARS_RE.search(text) is None:
     return False
   n = len(text)
+  prev = -1
   pos = text.find("\t")
   while pos != -1:
     nxt = text.find("\t", pos + 1)
@@ -20041,6 +20104,10 @@ def _has_diag_tab_secret_key(text: str) -> bool:
       m = _DIAG_TAB_KEY_RE.match(_ANSI_OR_INLINE_CTRL_RE.sub("", part))
       if m is not None and _is_mapping_secret_key(m.group(2)):
         return True
+    lo = max(prev + 1, pos - _DIAG_TAB_KEY_CTRL_WINDOW)
+    if _ctrl_split_line_key_before(text, lo, pos):
+      return True
+    prev = pos
     pos = nxt
   return False
 

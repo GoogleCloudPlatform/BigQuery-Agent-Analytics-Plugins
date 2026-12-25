@@ -23049,6 +23049,39 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       with self.subTest(text=text):
         self.assertFalse(sanitize._has_diag_tab_secret_key(text))
 
+  def test_diag_tab_check_counts_control_split_first_column_keys(self) -> None:
+    """The diagnostic tab check also counts a first-column secret key that
+    ANSI or control characters split, at the start of the text or after a
+    raw or escaped line break, so the tab stays and the value is masked on
+    every surface. A split key that is no secret, or that does not start a
+    line, does not count."""
+    split = (
+        "client_\x1b[31msecret: s0_secret_val\tother: ok",
+        "pass\x00word: s0_secret_val\tother: ok",
+        '- "pass\x00word": s0_secret_val\tother: ok',
+        "host: ok\nclient_\x1b[31msecret: s0_secret_val\tother: ok",
+        "host: ok\rclient_\x1b[31msecret: s0_secret_val\tother: ok",
+        "host: ok\r\npass\x07word: s0_secret_val\tother: ok",
+        "host: ok\\nclient_\x1b[31msecret: s0_secret_val\tother: ok",
+        "host: ok\\rpass\x00word: s0_secret_val\tother: ok",
+        "a: 1\tb: 2\\npass\x00word: s0_secret_val\tother: ok",
+    )
+    for text in split:
+      with self.subTest(text=text):
+        self.assertTrue(sanitize._has_diag_tab_secret_key(text))
+      outs = {**self._mapping_row_outputs(text), **self._mapping_diag_outputs(text)}
+      for surface, out in outs.items():
+        with self.subTest(case=text, surface=surface):
+          self.assertNotIn("s0_secret_val", out)
+          self.assertIn("other: ok", out)
+    for text in (
+        "host_\x1b[31mname: h0_value\tother: ok",
+        "x client_\x1b[31msecret: s0_secret_val\tother: ok",
+        "a: 1\tclient_\x1b[31msecret\x1b[0m\tother: ok",
+    ):
+      with self.subTest(text=text):
+        self.assertFalse(sanitize._has_diag_tab_secret_key(text))
+
   def test_escaped_break_values_keep_later_text_and_second_pass_is_stable(
       self,
   ) -> None:
@@ -23452,6 +23485,123 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertEqual(
               bigquery_rest.redact_diagnostic(once, max_chars=0), once
           )
+
+  def test_closed_values_ending_in_equals_or_colon_are_masked_whole(
+      self,
+  ) -> None:
+    """A closed quoted secret whose last word ends with `=` or `:`, as
+    padded Base64 does, is masked whole on every surface when `)`, `.`, a
+    list bracket, or an escaped line break or tab follows its closing
+    quote, in assignments, mappings, lists, and JSON strings one or three
+    levels deep. That quote does not open the value of a next entry, so the
+    last word does not show. JSON stays valid and a second pass changes
+    nothing. After `&`, `|`, `!`, `?`, a backtick, `/`, or `>`, no part of
+    the secret shows either."""
+    red = "[REDACTED]"
+    dumps = json.dumps
+    tok = "HMAC dG9rZW4xMjM="
+    cases = [
+        (f'func(password="{tok}")', f"func(password={red})"),
+        (f"token='{tok}')", f"token={red})"),
+        ('token="Token xq_secret_tail:")', f"token={red})"),
+        (f'password: "{tok}")', f'password: "{red}")'),
+        (f'password: "{tok}".', f'password: "{red}".'),
+        (f'api_keys: ("{tok}")', f'api_keys: ("{red}")'),
+        (f'api_keys: ["{tok}"]', f'api_keys: ["{red}"]'),
+        (
+            dumps({"msg": f'password: "{tok}"\nhost: db1'}),
+            dumps({"msg": f'password: "{red}"\nhost: db1'}),
+        ),
+        (
+            dumps({"msg": 'password="fooq bar_sec="\nhost=db1'}),
+            dumps({"msg": f'password="{red}"\nhost=db1'}),
+        ),
+        (
+            dumps({"msg": f"token='{tok}'\nhost=db1"}),
+            dumps({"msg": f"token='{red}'\nhost=db1"}),
+        ),
+        (
+            dumps({"o": dumps({"msg": f'password="{tok}"\nhost=db1'})}),
+            dumps({"o": dumps({"msg": f'password="{red}"\nhost=db1'})}),
+        ),
+        (
+            dumps({"o": dumps({"msg": f'password: "{tok}"\nhost: db1'})}),
+            dumps({"o": dumps({"msg": f'password: "{red}"\nhost: db1'})}),
+        ),
+    ]
+    cases += [
+        (
+            dumps({"msg": f'password="{tok}"{brk}host=db1'}),
+            dumps({"msg": f'password="{red}"{brk}host=db1'}),
+        )
+        for brk in ("\n", "\r\n", "\t")
+    ]
+    prefixes = {"api_error": "HTTP 401: ", "api_error_json": "HTTP 403: "}
+    for raw, want in cases:
+      self.assertNotIn("dG9rZW4xMjM", want)
+      self.assertNotIn("bar_sec", want)
+      if raw.startswith("{"):
+        outer = json.loads(want)
+        if "o" in outer:
+          json.loads(outer["o"])
+      for surface, once in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, want)
+          self.assertEqual(self._mapping_row_outputs(once)[surface], once)
+      flat = " ".join(want.split())
+      for surface, once in self._mapping_diag_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, prefixes.get(surface, "") + flat)
+          self.assertEqual(sanitize.redact_diagnostic(once, max_chars=0), once)
+          self.assertEqual(
+              bigquery_rest.redact_diagnostic(once, max_chars=0), once
+          )
+    masked = (
+        f'Failed with password="{tok}".',
+        'api_key="my dG9rZW4xMjM="&other=1',
+        f'password="{tok}"| next',
+        f'password="{tok}"! next',
+        f'password="{tok}"? next',
+        f'Use `password="{tok}"` here',
+        f'<auth password="{tok}"/>',
+        f'<auth password="{tok}">',
+    )
+    for raw in masked:
+      outs = {**self._mapping_row_outputs(raw), **self._mapping_diag_outputs(raw)}
+      for surface, out in outs.items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertNotIn("dG9rZW4xMjM", out)
+          self.assertNotIn("HMAC", out)
+          self.assertNotIn("my ", out)
+          self.assertIn(red, out)
+
+  def test_next_entry_value_starts_with_a_word_character_or_a_marker(
+      self,
+  ) -> None:
+    """A quote opens the value of a next entry only before an ASCII letter,
+    a digit, `_`, or a redaction marker. Before any other character, or at
+    the end of the text, it closes the value that it ends. Such a character
+    may still start a secret value of its own, which stays masked."""
+    opens = sanitize._opens_next_entry_value
+    for text in ('"abc', "'Abc", '"9x', '"_x', '"[REDACTED]"', "'[REDACTED]'"):
+      with self.subTest(text=text):
+        self.assertTrue(opens(text, 0, len(text)))
+    for text in (
+        '")', '".', '"&', '"|', '"!', '"?', '"\\n', '"`', '"/', '">', '"',
+        '" x', '"\u5931', '"[x]', 'x"a', "abc",
+    ):
+      with self.subTest(text=text):
+        self.assertFalse(opens(text, 0, len(text)))
+    self.assertFalse(opens('"abc', 0, 1))
+    for first in "!./)\\":
+      raw = f'password="{first}s3cret_abc_99" host=db1'
+      with self.subTest(first=first):
+        self.assertTrue(sanitize._opens_quoted_value(raw, 9, len(raw)))
+      outs = {**self._mapping_row_outputs(raw), **self._mapping_diag_outputs(raw)}
+      for surface, out in outs.items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertNotIn("s3cret_abc_99", out)
+          self.assertIn("host=db1", out)
 
   def test_crlf_blank_lines_and_indents_count_as_one_escaped_break(
       self,

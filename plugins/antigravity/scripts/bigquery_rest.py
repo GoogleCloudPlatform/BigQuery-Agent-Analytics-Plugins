@@ -269,6 +269,12 @@ _DIAG_QUOTE_SCAN_RE = re.compile(r"[\"'\\\r\n]")
 # closing quote of a JSON string (`"token=", "b": 1`), so a quote before them
 # closes a string instead of opening a value.
 _DIAG_QUOTED_BAD_START = "'\",;:}]"
+# The characters that the value of the next entry may start with right after
+# its opening quote (see _diag_next_value_starts). A quote before any other
+# character closes the value before it instead.
+_DIAG_NEXT_VALUE_START = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+)
 # Terminal escape sequences and control characters other than whitespace.
 # Text that sanitize.py did not clean still holds them when the patterns
 # run, and one may split a key or a token (`client_\x1b[31msecret: v`).
@@ -378,23 +384,42 @@ def _diag_gap_start(text: str, lo: int, pos: int, tabs_only: bool) -> int:
     return i
 
 
+def _diag_next_value_starts(text: str, pos: int) -> bool:
+    """True when the value of the next entry may start at `pos`, right
+    after the quote that would open it.
+
+    The value must start with an ASCII letter, a digit, `_`, or a
+    redaction marker (`token="[REDACTED]"` on a second pass). This is
+    stricter than _diag_quoted_value_ok: the last word of a closed value
+    may end with `=` or `:`, as padded Base64 does, and its closing quote
+    is often followed by `)`, `.`, `&`, a backtick, or the backslash of an
+    escaped line break (`password="HMAC dG9rZW4xMjM=")`). Taking that
+    quote as the start of the next entry would leave the last word bare.
+    """
+    return pos < len(text) and (
+        text[pos] in _DIAG_NEXT_VALUE_START
+        or _DIAG_MARKER_RE.match(text, pos) is not None
+    )
+
+
 def _diag_next_entry(
     text: str, lo: int, start: int, stop: int
 ) -> tuple[int, int] | None:
     """Finds the key of the next entry right before a quote.
 
     A value in quotes starts at `lo`, and a quote that would end it is at
-    `stop`, after the backslashes from `start`. When that quote could open
-    a value and `key=` or `key:` comes right before it, after whitespace,
-    punctuation such as `,`, `&`, or a bracket, a quote, or an escaped line
-    break or tab, the quote opens the value of the next entry
+    `stop`, after the backslashes from `start`. When the value of an entry
+    may start right after that quote (see _diag_next_value_starts) and
+    `key=` or `key:` comes right before it, after whitespace, punctuation
+    such as `,`, `&`, or a bracket, a quote, or an escaped line break or
+    tab, the quote opens the value of the next entry
     (`password="abc host="db1"`, `api_key=\\'abc"token='xyz'`). The value
     before it then has no closing quote of its own. Returns where the key
     starts and where the value ends before the gap ahead of the key, or
     None. Each walk stops at `lo`, and a key has at most 64 characters.
     """
-    if stop - start not in (0, 1, 3, 7) or not _diag_quoted_value_ok(
-        text[stop + 1 : stop + 2]
+    if stop - start not in (0, 1, 3, 7) or not _diag_next_value_starts(
+        text, stop + 1
     ):
         return None
     i = _diag_gap_start(text, lo, start, True)
@@ -596,9 +621,11 @@ def _diag_entry_follows(text: str, pos: int) -> bool:
     `pos`.
 
     The entry is a gap, `key=` or `key:`, and then a quote that could open a
-    value, as in _diag_next_entry, or a marker (`[REDACTED]&host=\\'db1\\'`,
-    `[REDACTED])token=[REDACTED]`). A first pass ends a value before such
-    an entry, so a second pass keeps the marker as the whole value.
+    value (see _diag_quoted_value_ok) or a marker
+    (`[REDACTED]&host=\\'db1\\'`, `[REDACTED])token=[REDACTED]`). A first
+    pass ends a value before such an entry when its value starts as
+    _diag_next_entry needs, so a second pass keeps the marker as the whole
+    value.
     """
     entry = _DIAG_ENTRY_RE.match(text, pos)
     if entry is None:

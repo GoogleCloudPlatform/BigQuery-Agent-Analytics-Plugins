@@ -4414,6 +4414,85 @@ class RedactDiagnosticTests(unittest.TestCase):
                     bigquery_rest.redact_diagnostic(want, max_chars=0), want
                 )
 
+    def test_redact_diagnostic_masks_closed_values_ending_in_equals_whole(
+        self,
+    ) -> None:
+        """A closed quoted secret whose last word ends with `=` or `:`, as
+        padded Base64 does, is masked whole when `)`, `.`, `&`, `|`, `!`,
+        `?`, a backtick, `/`, `>`, or an escaped line break or tab follows
+        its closing quote, with or without sanitize.py. Without it, the
+        quotes stay around the marker. That quote does not open the value of
+        a next entry, which needs a letter, a digit, `_`, or a marker right
+        after it. JSON stays valid and a second pass changes nothing."""
+        dumps = json.dumps
+        red = "[REDACTED]"
+        tok = "HMAC dG9rZW4xMjM="
+        cases = [
+            # (raw text, output without sanitize.py)
+            (f'password="{tok}"{char} next', f'password="{red}"{char} next')
+            for char in ").&|!?`/>"
+        ]
+        cases += [
+            (
+                dumps({"msg": f'password="{tok}"{brk}host=db1'}),
+                dumps({"msg": f'password="{red}"{brk}host=db1'}),
+            )
+            for brk in ("\n", "\r\n", "\t")
+        ]
+        cases += [
+            (f'func(password="{tok}")', f'func(password="{red}")'),
+            ('api_key="my dG9rZW4xMjM="&other=1', f'api_key="{red}"&other=1'),
+            ('token="Token xq_secret_tail:")', f'token="{red}")'),
+            (f"token='{tok}')", f"token='{red}')"),
+            (f'password: "{tok}")', f'password="{red}")'),
+            (
+                dumps({"msg": 'password="fooq bar_sec="\nhost=db1'}),
+                dumps({"msg": f'password="{red}"\nhost=db1'}),
+            ),
+            (
+                dumps({"msg": f'password: "{tok}"\nhost: db1'}),
+                dumps({"msg": f'password="{red}"\nhost: db1'}),
+            ),
+            (
+                dumps({"o": dumps({"msg": f'password="{tok}"\nhost=db1'})}),
+                dumps({"o": dumps({"msg": f'password="{red}"\nhost=db1'})}),
+            ),
+        ]
+        for raw, want_fallback in cases:
+            for secret in ("dG9rZW4xMjM", "bar_sec", "xq_secret_tail"):
+                self.assertNotIn(secret, want_fallback)
+            with mock.patch.object(
+                bigquery_rest, "_import_sibling", return_value=None
+            ):
+                with self.subTest(mode="fallback", case=raw):
+                    want = want_fallback
+                    self.assertEqual(self._diag_outputs(raw), (want, want, want))
+                    self.assertEqual(
+                        bigquery_rest.redact_diagnostic(want, max_chars=0), want
+                    )
+            for out in self._diag_outputs(raw):
+                with self.subTest(mode="sanitize", case=raw, out=out):
+                    for secret in ("dG9rZW4xMjM", "HMAC", "bar_sec", "my "):
+                        self.assertNotIn(secret, out)
+                    self.assertNotIn("xq_secret_tail", out)
+                    self.assertEqual(
+                        bigquery_rest.redact_diagnostic(out, max_chars=0), out
+                    )
+                    if raw.startswith("{"):
+                        outer = json.loads(out)
+                        if "o" in outer:
+                            json.loads(outer["o"])
+        starts = bigquery_rest._diag_next_value_starts
+        for text in ('"abc', "'Abc", '"9x', '"_x', '"[REDACTED]"'):
+            with self.subTest(text=text):
+                self.assertTrue(starts(text, 1))
+        for text in ('")', '".', '"&', '"!', '"\\n', '"`', '"/', '"', '"\u5931'):
+            with self.subTest(text=text):
+                self.assertFalse(starts(text, 1))
+        for first in "!./)\\":
+            with self.subTest(first=first):
+                self.assertTrue(bigquery_rest._diag_quoted_value_ok(first + "x"))
+
     def test_redact_diagnostic_counts_crlf_blank_lines_and_indents_as_one_break(
         self,
     ) -> None:
