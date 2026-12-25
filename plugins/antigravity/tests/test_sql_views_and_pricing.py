@@ -10863,6 +10863,32 @@ class TestSampleQueryLlmRows(unittest.TestCase):
         self.assertIn(("m1", event_type), self._view_llm_rows(rows))
         self.assertEqual(self._turn(rows), turn)
 
+  def test_message_row_that_is_no_error_is_not_one_of_the_messages_of_its_echo(self) -> None:
+    """So the error message that names the same echo is its one message, and is left out alone."""
+    rows = [
+        _echo_row("p1", "2026-12-03T10:00:05Z", 1),
+        _message_row("m1", "2026-12-03T10:00:06Z", 2, "p1"),
+        _with_attrs(
+            _q_step_row("m2", "2026-12-03T10:00:07Z", 3, usage=False),
+            step_type="ERROR_MESSAGE",
+            source="SYSTEM",
+            error_of="p1",
+        ),
+    ]
+    self.assertEqual(self._view_llm_rows(rows), [("m2", "LLM_RESPONSE"), ("p1", "LLM_ERROR")])
+    self.assertEqual(self._turn(rows), (1, 1))
+    self.assertEqual(self._day(rows), (2, 1))
+
+  def test_message_that_names_no_echo_is_not_left_out_by_an_echo_without_an_event_id(self) -> None:
+    """Such rows are in one window, as are rows without a name."""
+    rows = [
+        {**_echo_row("p1", "2026-12-03T10:00:05Z", 1), "event_id": None},
+        _message_row("m1", "2026-12-03T10:00:06Z", 2, None),
+    ]
+    self.assertEqual([r["event_id"] for r in _eval_views_in_sqlite(rows)["dedup"]], [None, "m1"])
+    self.assertEqual(self._turn(rows), (0, 2))
+    self.assertEqual(self._day(rows), (2, 2))
+
   def test_queries_read_only_rows_between_their_bounds(self) -> None:
     """So a call whose hook row and step's row fall on two sides of a bound counts in both windows, and in none that holds neither row; the view reads every row and counts it once."""
     rows = [
@@ -10902,6 +10928,13 @@ class TestRowsThatNameTheirHookRow(unittest.TestCase):
     """A reply step of turn 2 that names hook row `hook`."""
     row = _q_step_row(event_id, ts, 1, invocation="s-q:inv-2", **kwargs)
     return row if hook is None else _with_attrs(row, fallback_event_id=hook)
+
+  @staticmethod
+  def _modelless(row: dict[str, object]) -> dict[str, object]:
+    """`row` without a model in its attributes."""
+    attrs = json.loads(str(row["attributes"]))
+    del attrs["model"]
+    return {**row, "attributes": json.dumps(attrs)}
 
   @staticmethod
   def _view(rows: list[dict[str, object]]) -> list[tuple[object, object]]:
@@ -10973,6 +11006,84 @@ class TestRowsThatNameTheirHookRow(unittest.TestCase):
         self.assertIn(("h1", _MODEL), self._view(rows))
         self.assertEqual([event_id for event_id, _ in self._view(rows)], sorted(str(r["event_id"]) for r in rows))
         self.assertEqual(self._counts(rows)[0], len(rows))
+
+  def test_no_row_alone_names_a_failed_hook_row(self) -> None:
+    """Two error rows that name it, or one of another model; nor is a reply row that names it its row.
+
+    The reply row still pairs with the hook row of its step.
+    """
+    hook = _q_hook_row("h1", "2026-12-03T10:00:05Z", event_type="LLM_ERROR")
+
+    def message(event_id: str, ts: str, **attrs: object) -> dict[str, object]:
+      row = _with_attrs(_message_row(event_id, ts, 2, None), fallback_event_id="h1", **attrs)
+      return {**row, "invocation_id": "s-q:inv-2"}
+
+    cases = {
+        "two error rows name it": [message("m1", "2026-12-03T10:00:06Z"), message("m2", "2026-12-03T10:00:07Z")],
+        "the models differ": [message("m1", "2026-12-03T10:00:06Z", model="gemini-2.5-flash")],
+    }
+    for name, named in cases.items():
+      with self.subTest(name):
+        rows = [hook, *named]
+        self.assertEqual([event_id for event_id, _ in self._view(rows)], sorted(str(r["event_id"]) for r in rows))
+        self.assertEqual(self._counts(rows)[1:], (len(rows), len(rows)))
+    rows = [
+        hook,
+        message("m1", "2026-12-03T10:00:06Z"),
+        self._named(ts="2026-12-03T10:00:07Z"),
+        _q_hook_row("h2", "2026-12-03T10:00:08Z", step=1, invocation="s-q:inv-2"),
+    ]
+    self.assertEqual(self._view(rows), [("m1", _MODEL), ("t1", _MODEL)])
+    self.assertEqual(self._counts(rows), (1, 2, 2))
+
+  def test_rows_of_no_session_and_a_hook_row_without_an_event_id_name_nothing(self) -> None:
+    """Neither replaces the other, and a row takes no model from such a hook row nor loses its pair."""
+    named = self._modelless(self._named())
+    for session in ("", None):
+      with self.subTest(session=session):
+        rows = [{**self._HOOK, "session_id": session}, {**named, "session_id": session}]
+        self.assertEqual(self._view(rows), [("h1", _MODEL), ("t1", None)])
+        self.assertEqual(self._counts(rows), (2, 2, 2))
+    # A hook row without an event id is in one window with the rows that name no hook row.
+    rows = [
+        {**_q_hook_row("h0", "2026-12-03T10:00:04Z", invocation="s-q:inv-3"), "event_id": None},
+        _q_step_row("t1", "2026-12-03T10:00:06Z", 1),
+        _q_hook_row("h2", "2026-12-03T10:00:07Z", step=1),
+    ]
+    self.assertEqual([r["event_id"] for r in _eval_views_in_sqlite(rows)["dedup"]], [None, "t1"])
+    self.assertEqual(self._counts(rows), (2, 2, 2))
+
+  def test_row_that_is_not_the_one_row_of_the_hook_row_that_it_names_keeps_its_pair(self) -> None:
+    """As when another row names it too, the two name different models, or it is not there.
+
+    Nor does such a row take the model of that hook row.
+    """
+    pair = _q_hook_row("h2", "2026-12-03T10:00:09Z", step=1, invocation="s-q:inv-2")
+    for event_type in ("LLM_RESPONSE", "LLM_ERROR"):
+      with self.subTest("another row names it too", event_type=event_type):
+        named = [
+            self._modelless(
+                _with_attrs(
+                    _q_step_row(event_id, ts, step, invocation="s-q:inv-2", event_type=event_type), fallback_event_id="h1"
+                )
+            )
+            for event_id, ts, step in (("t1", "2026-12-03T10:00:06Z", 1), ("t2", "2026-12-03T10:00:07Z", 2))
+        ]
+        rows = [_q_hook_row("h1", "2026-12-03T10:00:05Z", event_type=event_type), *named, pair]
+        self.assertEqual(self._view(rows), [("h1", _MODEL), ("t1", _MODEL), ("t2", None)])
+        self.assertEqual(self._counts(rows), (3 if event_type == "LLM_RESPONSE" else 0, 3, 3))
+    flash = "gemini-2.5-flash"
+    with self.subTest("the models differ"):
+      rows = [self._HOOK, _with_attrs(self._named(), model=flash), _with_attrs(pair, model=flash)]
+      self.assertEqual(self._view(rows), [("h1", _MODEL), ("t1", flash)])
+      self.assertEqual(self._counts(rows), (2, 2, 2))
+    with self.subTest("it is not there"):
+      rows = [
+          _with_attrs(_q_step_row("t1", "2026-12-03T10:00:06Z", 1), fallback_event_id="h9"),
+          _q_hook_row("h2", "2026-12-03T10:00:07Z", step=1),
+      ]
+      self.assertEqual(self._view(rows), [("t1", _MODEL)])
+      self.assertEqual(self._counts(rows), (1, 1, 1))
 
   def test_every_copy_of_a_row_is_read_for_the_hook_row_that_it_names(self) -> None:
     """A copy that names none, as an import's, leaves the others' name; copies that disagree name none."""

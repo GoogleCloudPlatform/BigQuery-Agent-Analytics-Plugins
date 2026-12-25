@@ -376,32 +376,57 @@ latency_llm_degrees_cte AS (
         1,
         0
       )
-    ) OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply) AS step_call_rows
+    ) OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply) AS step_call_rows,
+    -- A hook row is in one window with the step rows of its session that
+    -- name it in `fallback_event_id`. It is linked when exactly one of them
+    -- can pair with it and the two do not name different models. That step
+    -- row is linked too.
+    IF(
+      is_hook_row = 1
+      AND NULLIF(session_id, '') IS NOT NULL
+      AND NULLIF(event_id, '') IS NOT NULL
+      AND IF(
+        event_type = 'LLM_RESPONSE',
+        SUM(is_step_row) OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)) = 1
+        AND COALESCE(
+          event_model = MAX(IF(is_step_row = 1, event_model, NULL))
+            OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
+          TRUE
+        ),
+        SUM(IF(is_step_row = 1 AND event_type = 'LLM_ERROR', 1, 0))
+          OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)) = 1
+        AND COALESCE(
+          event_model = MAX(IF(is_step_row = 1 AND event_type = 'LLM_ERROR', event_model, NULL))
+            OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
+          TRUE
+        )
+      ),
+      1,
+      0
+    ) AS is_linked_hook,
+    IF(
+      is_step_row = 1
+      AND NULLIF(session_id, '') IS NOT NULL
+      AND event_link IS NOT NULL
+      AND CASE MAX(IF(is_hook_row = 1, event_type, NULL))
+        OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link))
+        WHEN 'LLM_RESPONSE'
+          THEN SUM(is_step_row) OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)) = 1
+        WHEN 'LLM_ERROR'
+          THEN event_type = 'LLM_ERROR'
+            AND SUM(IF(is_step_row = 1 AND event_type = 'LLM_ERROR', 1, 0))
+              OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)) = 1
+        ELSE FALSE
+      END
+      AND COALESCE(
+        event_model = MAX(IF(is_hook_row = 1, event_model, NULL))
+          OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
+        TRUE
+      ),
+      1,
+      0
+    ) AS is_linked_step
   FROM latency_llm_deduped_cte
-),
-latency_linked_hook_cte AS (
-  SELECT
-    hook_event_id,
-    step_event_id
-  FROM (
-    SELECT
-      hook_row.event_id AS hook_event_id,
-      step_row.event_id AS step_event_id,
-      hook_row.event_model AS hook_model,
-      step_row.event_model AS step_model,
-      COUNT(*) OVER (PARTITION BY step_row.session_id, hook_row.event_id) AS links
-    FROM latency_llm_degrees_cte AS step_row
-    JOIN latency_llm_degrees_cte AS hook_row
-      ON step_row.is_step_row = 1
-      AND hook_row.is_hook_row = 1
-      AND NULLIF(step_row.session_id, '') IS NOT NULL
-      AND NULLIF(step_row.event_id, '') IS NOT NULL
-      AND step_row.session_id = hook_row.session_id
-      AND (hook_row.event_type = 'LLM_RESPONSE' OR step_row.event_type = 'LLM_ERROR')
-      AND hook_row.event_id = step_row.event_link
-  ) AS latency_link_edges
-  WHERE links = 1
-    AND (step_model IS NULL OR hook_model IS NULL OR step_model = hook_model)
 ),
 latency_superseded_hook_cte AS (
   SELECT
@@ -461,18 +486,13 @@ latency_superseded_hook_cte AS (
         )
       )
     )
-  LEFT JOIN latency_linked_hook_cte AS linked_hook
-    ON hook_row.event_id = linked_hook.hook_event_id
-  LEFT JOIN latency_linked_hook_cte AS linked_step
-    ON step_row.event_id = linked_step.step_event_id
-  WHERE linked_hook.hook_event_id IS NULL
-    AND linked_step.step_event_id IS NULL
+  WHERE hook_row.is_linked_hook = 0
+    AND step_row.is_linked_step = 0
   UNION ALL
   SELECT
     hook_row.event_id AS superseded_event_id
-  FROM latency_linked_hook_cte AS linked_pair
-  JOIN latency_llm_degrees_cte AS hook_row
-    ON hook_row.event_id = linked_pair.hook_event_id
+  FROM latency_llm_degrees_cte AS hook_row
+  WHERE hook_row.is_linked_hook = 1
     AND hook_row.event_timed = 0
     AND hook_row.session_copies_agree = 1
 ),
@@ -810,32 +830,57 @@ turn_llm_degrees_cte AS (
         1,
         0
       )
-    ) OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply) AS step_call_rows
+    ) OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply) AS step_call_rows,
+    -- A hook row is in one window with the step rows of its session that
+    -- name it in `fallback_event_id`. It is linked when exactly one of them
+    -- can pair with it and the two do not name different models. That step
+    -- row is linked too.
+    IF(
+      is_hook_row = 1
+      AND NULLIF(session_id, '') IS NOT NULL
+      AND NULLIF(event_id, '') IS NOT NULL
+      AND IF(
+        event_type = 'LLM_RESPONSE',
+        SUM(is_step_row) OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)) = 1
+        AND COALESCE(
+          event_model = MAX(IF(is_step_row = 1, event_model, NULL))
+            OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
+          TRUE
+        ),
+        SUM(IF(is_step_row = 1 AND event_type = 'LLM_ERROR', 1, 0))
+          OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)) = 1
+        AND COALESCE(
+          event_model = MAX(IF(is_step_row = 1 AND event_type = 'LLM_ERROR', event_model, NULL))
+            OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
+          TRUE
+        )
+      ),
+      1,
+      0
+    ) AS is_linked_hook,
+    IF(
+      is_step_row = 1
+      AND NULLIF(session_id, '') IS NOT NULL
+      AND event_link IS NOT NULL
+      AND CASE MAX(IF(is_hook_row = 1, event_type, NULL))
+        OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link))
+        WHEN 'LLM_RESPONSE'
+          THEN SUM(is_step_row) OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)) = 1
+        WHEN 'LLM_ERROR'
+          THEN event_type = 'LLM_ERROR'
+            AND SUM(IF(is_step_row = 1 AND event_type = 'LLM_ERROR', 1, 0))
+              OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)) = 1
+        ELSE FALSE
+      END
+      AND COALESCE(
+        event_model = MAX(IF(is_hook_row = 1, event_model, NULL))
+          OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
+        TRUE
+      ),
+      1,
+      0
+    ) AS is_linked_step
   FROM turn_llm_deduped_cte
-),
-turn_linked_hook_cte AS (
-  SELECT
-    hook_event_id,
-    step_event_id
-  FROM (
-    SELECT
-      hook_row.event_id AS hook_event_id,
-      step_row.event_id AS step_event_id,
-      hook_row.event_model AS hook_model,
-      step_row.event_model AS step_model,
-      COUNT(*) OVER (PARTITION BY step_row.session_id, hook_row.event_id) AS links
-    FROM turn_llm_degrees_cte AS step_row
-    JOIN turn_llm_degrees_cte AS hook_row
-      ON step_row.is_step_row = 1
-      AND hook_row.is_hook_row = 1
-      AND NULLIF(step_row.session_id, '') IS NOT NULL
-      AND NULLIF(step_row.event_id, '') IS NOT NULL
-      AND step_row.session_id = hook_row.session_id
-      AND (hook_row.event_type = 'LLM_RESPONSE' OR step_row.event_type = 'LLM_ERROR')
-      AND hook_row.event_id = step_row.event_link
-  ) AS turn_link_edges
-  WHERE links = 1
-    AND (step_model IS NULL OR hook_model IS NULL OR step_model = hook_model)
 ),
 turn_superseded_hook_cte AS (
   SELECT
@@ -895,18 +940,13 @@ turn_superseded_hook_cte AS (
         )
       )
     )
-  LEFT JOIN turn_linked_hook_cte AS linked_hook
-    ON hook_row.event_id = linked_hook.hook_event_id
-  LEFT JOIN turn_linked_hook_cte AS linked_step
-    ON step_row.event_id = linked_step.step_event_id
-  WHERE linked_hook.hook_event_id IS NULL
-    AND linked_step.step_event_id IS NULL
+  WHERE hook_row.is_linked_hook = 0
+    AND step_row.is_linked_step = 0
   UNION ALL
   SELECT
     hook_row.event_id AS superseded_event_id
-  FROM turn_linked_hook_cte AS linked_pair
-  JOIN turn_llm_degrees_cte AS hook_row
-    ON hook_row.event_id = linked_pair.hook_event_id
+  FROM turn_llm_degrees_cte AS hook_row
+  WHERE hook_row.is_linked_hook = 1
     AND hook_row.event_timed = 0
     AND hook_row.session_copies_agree = 1
 ),
@@ -915,22 +955,28 @@ turn_error_of_cte AS (
     event_id AS error_of_event_id
   FROM (
     SELECT
-      message_row.event_id,
-      COUNT(*) OVER (
-        PARTITION BY message_row.session_id, message_row.error_of
+      event_id,
+      event_type,
+      session_id,
+      attributes,
+      error_of,
+      -- A message row is in one window with the row that it names in
+      -- `error_of`.
+      COUNTIF(event_type = 'LLM_ERROR' AND JSON_VALUE(attributes, '$.step_type') = 'PLANNER_RESPONSE') OVER (
+        PARTITION BY session_id, IF(JSON_VALUE(attributes, '$.step_type') = 'ERROR_MESSAGE', error_of, event_id)
+      ) AS echoes,
+      COUNTIF(event_type = 'LLM_ERROR' AND JSON_VALUE(attributes, '$.step_type') = 'ERROR_MESSAGE') OVER (
+        PARTITION BY session_id, IF(JSON_VALUE(attributes, '$.step_type') = 'ERROR_MESSAGE', error_of, event_id)
       ) AS echo_messages
-    FROM turn_event_id_deduped_cte AS message_row
-    JOIN turn_event_id_deduped_cte AS echo_row
-      ON message_row.session_id = echo_row.session_id
-      AND echo_row.event_id = message_row.error_of
-      AND echo_row.event_type = 'LLM_ERROR'
-      AND JSON_VALUE(echo_row.attributes, '$.step_type') = 'PLANNER_RESPONSE'
-    WHERE message_row.event_type = 'LLM_ERROR'
-      AND JSON_VALUE(message_row.attributes, '$.step_type') = 'ERROR_MESSAGE'
-      AND NULLIF(message_row.event_id, '') IS NOT NULL
-      AND NULLIF(message_row.session_id, '') IS NOT NULL
-  ) AS turn_error_of_edges
-  WHERE echo_messages = 1
+    FROM turn_event_id_deduped_cte
+  ) AS turn_error_of_rows
+  WHERE event_type = 'LLM_ERROR'
+    AND JSON_VALUE(attributes, '$.step_type') = 'ERROR_MESSAGE'
+    AND NULLIF(event_id, '') IS NOT NULL
+    AND NULLIF(session_id, '') IS NOT NULL
+    AND error_of IS NOT NULL
+    AND echoes > 0
+    AND echo_messages = 1
 ),
 turn_events_cte AS (
   SELECT
@@ -1313,32 +1359,57 @@ daily_llm_degrees_cte AS (
         1,
         0
       )
-    ) OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply) AS step_call_rows
+    ) OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply) AS step_call_rows,
+    -- A hook row is in one window with the step rows of its session that
+    -- name it in `fallback_event_id`. It is linked when exactly one of them
+    -- can pair with it and the two do not name different models. That step
+    -- row is linked too.
+    IF(
+      is_hook_row = 1
+      AND NULLIF(session_id, '') IS NOT NULL
+      AND NULLIF(event_id, '') IS NOT NULL
+      AND IF(
+        event_type = 'LLM_RESPONSE',
+        SUM(is_step_row) OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)) = 1
+        AND COALESCE(
+          event_model = MAX(IF(is_step_row = 1, event_model, NULL))
+            OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
+          TRUE
+        ),
+        SUM(IF(is_step_row = 1 AND event_type = 'LLM_ERROR', 1, 0))
+          OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)) = 1
+        AND COALESCE(
+          event_model = MAX(IF(is_step_row = 1 AND event_type = 'LLM_ERROR', event_model, NULL))
+            OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
+          TRUE
+        )
+      ),
+      1,
+      0
+    ) AS is_linked_hook,
+    IF(
+      is_step_row = 1
+      AND NULLIF(session_id, '') IS NOT NULL
+      AND event_link IS NOT NULL
+      AND CASE MAX(IF(is_hook_row = 1, event_type, NULL))
+        OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link))
+        WHEN 'LLM_RESPONSE'
+          THEN SUM(is_step_row) OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)) = 1
+        WHEN 'LLM_ERROR'
+          THEN event_type = 'LLM_ERROR'
+            AND SUM(IF(is_step_row = 1 AND event_type = 'LLM_ERROR', 1, 0))
+              OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)) = 1
+        ELSE FALSE
+      END
+      AND COALESCE(
+        event_model = MAX(IF(is_hook_row = 1, event_model, NULL))
+          OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
+        TRUE
+      ),
+      1,
+      0
+    ) AS is_linked_step
   FROM daily_llm_deduped_cte
-),
-daily_linked_hook_cte AS (
-  SELECT
-    hook_event_id,
-    step_event_id
-  FROM (
-    SELECT
-      hook_row.event_id AS hook_event_id,
-      step_row.event_id AS step_event_id,
-      hook_row.event_model AS hook_model,
-      step_row.event_model AS step_model,
-      COUNT(*) OVER (PARTITION BY step_row.session_id, hook_row.event_id) AS links
-    FROM daily_llm_degrees_cte AS step_row
-    JOIN daily_llm_degrees_cte AS hook_row
-      ON step_row.is_step_row = 1
-      AND hook_row.is_hook_row = 1
-      AND NULLIF(step_row.session_id, '') IS NOT NULL
-      AND NULLIF(step_row.event_id, '') IS NOT NULL
-      AND step_row.session_id = hook_row.session_id
-      AND (hook_row.event_type = 'LLM_RESPONSE' OR step_row.event_type = 'LLM_ERROR')
-      AND hook_row.event_id = step_row.event_link
-  ) AS daily_link_edges
-  WHERE links = 1
-    AND (step_model IS NULL OR hook_model IS NULL OR step_model = hook_model)
 ),
 daily_superseded_hook_cte AS (
   SELECT
@@ -1398,18 +1469,13 @@ daily_superseded_hook_cte AS (
         )
       )
     )
-  LEFT JOIN daily_linked_hook_cte AS linked_hook
-    ON hook_row.event_id = linked_hook.hook_event_id
-  LEFT JOIN daily_linked_hook_cte AS linked_step
-    ON step_row.event_id = linked_step.step_event_id
-  WHERE linked_hook.hook_event_id IS NULL
-    AND linked_step.step_event_id IS NULL
+  WHERE hook_row.is_linked_hook = 0
+    AND step_row.is_linked_step = 0
   UNION ALL
   SELECT
     hook_row.event_id AS superseded_event_id
-  FROM daily_linked_hook_cte AS linked_pair
-  JOIN daily_llm_degrees_cte AS hook_row
-    ON hook_row.event_id = linked_pair.hook_event_id
+  FROM daily_llm_degrees_cte AS hook_row
+  WHERE hook_row.is_linked_hook = 1
     AND hook_row.event_timed = 0
     AND hook_row.session_copies_agree = 1
 ),
@@ -1418,22 +1484,28 @@ daily_error_of_cte AS (
     event_id AS error_of_event_id
   FROM (
     SELECT
-      message_row.event_id,
-      COUNT(*) OVER (
-        PARTITION BY message_row.session_id, message_row.error_of
+      event_id,
+      event_type,
+      session_id,
+      attributes,
+      error_of,
+      -- A message row is in one window with the row that it names in
+      -- `error_of`.
+      COUNTIF(event_type = 'LLM_ERROR' AND JSON_VALUE(attributes, '$.step_type') = 'PLANNER_RESPONSE') OVER (
+        PARTITION BY session_id, IF(JSON_VALUE(attributes, '$.step_type') = 'ERROR_MESSAGE', error_of, event_id)
+      ) AS echoes,
+      COUNTIF(event_type = 'LLM_ERROR' AND JSON_VALUE(attributes, '$.step_type') = 'ERROR_MESSAGE') OVER (
+        PARTITION BY session_id, IF(JSON_VALUE(attributes, '$.step_type') = 'ERROR_MESSAGE', error_of, event_id)
       ) AS echo_messages
-    FROM daily_event_id_deduped_cte AS message_row
-    JOIN daily_event_id_deduped_cte AS echo_row
-      ON message_row.session_id = echo_row.session_id
-      AND echo_row.event_id = message_row.error_of
-      AND echo_row.event_type = 'LLM_ERROR'
-      AND JSON_VALUE(echo_row.attributes, '$.step_type') = 'PLANNER_RESPONSE'
-    WHERE message_row.event_type = 'LLM_ERROR'
-      AND JSON_VALUE(message_row.attributes, '$.step_type') = 'ERROR_MESSAGE'
-      AND NULLIF(message_row.event_id, '') IS NOT NULL
-      AND NULLIF(message_row.session_id, '') IS NOT NULL
-  ) AS daily_error_of_edges
-  WHERE echo_messages = 1
+    FROM daily_event_id_deduped_cte
+  ) AS daily_error_of_rows
+  WHERE event_type = 'LLM_ERROR'
+    AND JSON_VALUE(attributes, '$.step_type') = 'ERROR_MESSAGE'
+    AND NULLIF(event_id, '') IS NOT NULL
+    AND NULLIF(session_id, '') IS NOT NULL
+    AND error_of IS NOT NULL
+    AND echoes > 0
+    AND echo_messages = 1
 ),
 daily_health_cte AS (
   SELECT

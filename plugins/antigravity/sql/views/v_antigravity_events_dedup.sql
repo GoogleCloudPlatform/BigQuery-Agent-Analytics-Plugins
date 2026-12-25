@@ -735,6 +735,8 @@ indexed_events_counts_cte AS (
     _norm_prompt_token_count,
     _norm_uncached_input_token_count,
     _norm_total_token_count,
+    _carried_model,
+    _carried_step_index,
     _row_seq,
     _is_hook_fallback,
     _is_transcript_llm,
@@ -842,35 +844,67 @@ indexed_events_counts_cte AS (
         ORDER BY IF(event_type = 'LLM_RESPONSE', 1, 0)
       ),
       0
-    ) AS _transcript_call_count
+    ) AS _transcript_call_count,
+    -- A hook row is in one window with the transcript rows of its session
+    -- that name it in `fallback_event_id`. It is linked when exactly one of
+    -- them can pair with it and the two do not name different models. That
+    -- transcript row is linked too, and takes the model of the hook row. A
+    -- hook `LLM_ERROR` row pairs only with a transcript `LLM_ERROR` row.
+    MAX(IF(_is_hook_fallback, _model, NULL)) OVER (
+      PARTITION BY session_id, IF(_is_hook_fallback, event_id, _carried_fallback_event_id)
+    ) AS _named_hook_model,
+    COALESCE(
+      _is_hook_fallback
+      AND NULLIF(session_id, '') IS NOT NULL
+      AND NULLIF(event_id, '') IS NOT NULL
+      AND IF(
+        event_type = 'LLM_RESPONSE',
+        COUNTIF(_is_transcript_llm) OVER (
+          PARTITION BY session_id, IF(_is_hook_fallback, event_id, _carried_fallback_event_id)
+        ) = 1
+        AND COALESCE(
+          _model = MAX(IF(_is_transcript_llm, _model, NULL)) OVER (
+            PARTITION BY session_id, IF(_is_hook_fallback, event_id, _carried_fallback_event_id)
+          ),
+          TRUE
+        ),
+        COUNTIF(_is_transcript_llm AND event_type = 'LLM_ERROR') OVER (
+          PARTITION BY session_id, IF(_is_hook_fallback, event_id, _carried_fallback_event_id)
+        ) = 1
+        AND COALESCE(
+          _model = MAX(IF(_is_transcript_llm AND event_type = 'LLM_ERROR', _model, NULL)) OVER (
+            PARTITION BY session_id, IF(_is_hook_fallback, event_id, _carried_fallback_event_id)
+          ),
+          TRUE
+        )
+      ),
+      FALSE
+    ) AS _is_linked_hook,
+    COALESCE(
+      _is_transcript_llm
+      AND NULLIF(session_id, '') IS NOT NULL
+      AND _carried_fallback_event_id IS NOT NULL
+      AND CASE MAX(IF(_is_hook_fallback, event_type, NULL)) OVER (
+        PARTITION BY session_id, IF(_is_hook_fallback, event_id, _carried_fallback_event_id)
+      )
+        WHEN 'LLM_RESPONSE' THEN COUNTIF(_is_transcript_llm) OVER (
+          PARTITION BY session_id, IF(_is_hook_fallback, event_id, _carried_fallback_event_id)
+        ) = 1
+        WHEN 'LLM_ERROR' THEN event_type = 'LLM_ERROR'
+          AND COUNTIF(_is_transcript_llm AND event_type = 'LLM_ERROR') OVER (
+            PARTITION BY session_id, IF(_is_hook_fallback, event_id, _carried_fallback_event_id)
+          ) = 1
+        ELSE FALSE
+      END
+      AND COALESCE(
+        _model = MAX(IF(_is_hook_fallback, _model, NULL)) OVER (
+          PARTITION BY session_id, IF(_is_hook_fallback, event_id, _carried_fallback_event_id)
+        ),
+        TRUE
+      ),
+      FALSE
+    ) AS _is_linked_transcript
   FROM indexed_events_cte
-),
-exact_links_cte AS (
-  SELECT
-    session_id,
-    transcript_event_id,
-    hook_event_id,
-    hook_model
-  FROM (
-    SELECT
-      t.session_id,
-      t.event_id AS transcript_event_id,
-      h.event_id AS hook_event_id,
-      t._model AS transcript_model,
-      h._model AS hook_model,
-      COUNT(*) OVER (PARTITION BY t.session_id, h.event_id) AS links
-    FROM indexed_events_cte AS t
-    JOIN indexed_events_cte AS h
-      ON t._is_transcript_llm
-      AND h._is_hook_fallback
-      AND NULLIF(t.session_id, '') IS NOT NULL
-      AND NULLIF(t.event_id, '') IS NOT NULL
-      AND t.session_id = h.session_id
-      AND (h.event_type = 'LLM_RESPONSE' OR t.event_type = 'LLM_ERROR')
-      AND h.event_id = t._carried_fallback_event_id
-  ) AS exact_link_edges
-  WHERE links = 1
-    AND (transcript_model IS NULL OR hook_model IS NULL OR transcript_model = hook_model)
 ),
 hook_fallback_edges_cte AS (
   SELECT
@@ -955,14 +989,8 @@ hook_fallback_edges_cte AS (
         )
       )
     )
-  LEFT JOIN exact_links_cte AS linked_h
-    ON h.session_id = linked_h.session_id
-    AND h.event_id = linked_h.hook_event_id
-  LEFT JOIN exact_links_cte AS linked_t
-    ON t.session_id = linked_t.session_id
-    AND t.event_id = linked_t.transcript_event_id
-  WHERE linked_h.hook_event_id IS NULL
-    AND linked_t.transcript_event_id IS NULL
+  WHERE NOT h._is_linked_hook
+    AND NOT t._is_linked_transcript
 ),
 hook_fallback_pass1_ranked_cte AS (
   SELECT
@@ -1161,23 +1189,38 @@ error_of_drops_cte AS (
     event_id
   FROM (
     SELECT
-      message_row.session_id,
-      message_row.event_id,
-      COUNT(*) OVER (
-        PARTITION BY message_row.session_id, message_row._carried_error_of
+      session_id,
+      event_id,
+      event_type,
+      attributes,
+      _carried_error_of,
+      -- A message row is in one window with the row that it names in
+      -- `error_of`.
+      COUNTIF(
+        event_type = 'LLM_ERROR'
+        AND JSON_VALUE(attributes, '$.step_type') = 'PLANNER_RESPONSE'
+      ) OVER (
+        PARTITION BY
+          session_id,
+          IF(JSON_VALUE(attributes, '$.step_type') = 'ERROR_MESSAGE', _carried_error_of, event_id)
+      ) AS echoes,
+      COUNTIF(
+        event_type = 'LLM_ERROR'
+        AND JSON_VALUE(attributes, '$.step_type') = 'ERROR_MESSAGE'
+      ) OVER (
+        PARTITION BY
+          session_id,
+          IF(JSON_VALUE(attributes, '$.step_type') = 'ERROR_MESSAGE', _carried_error_of, event_id)
       ) AS echo_messages
-    FROM indexed_events_cte AS message_row
-    JOIN indexed_events_cte AS echo_row
-      ON message_row.session_id = echo_row.session_id
-      AND echo_row.event_id = message_row._carried_error_of
-      AND echo_row.event_type = 'LLM_ERROR'
-      AND JSON_VALUE(echo_row.attributes, '$.step_type') = 'PLANNER_RESPONSE'
-    WHERE message_row.event_type = 'LLM_ERROR'
-      AND JSON_VALUE(message_row.attributes, '$.step_type') = 'ERROR_MESSAGE'
-      AND NULLIF(message_row.event_id, '') IS NOT NULL
-      AND NULLIF(message_row.session_id, '') IS NOT NULL
-  ) AS error_of_edges
-  WHERE echo_messages = 1
+    FROM indexed_events_cte
+  ) AS error_of_rows
+  WHERE event_type = 'LLM_ERROR'
+    AND JSON_VALUE(attributes, '$.step_type') = 'ERROR_MESSAGE'
+    AND NULLIF(event_id, '') IS NOT NULL
+    AND NULLIF(session_id, '') IS NOT NULL
+    AND _carried_error_of IS NOT NULL
+    AND echoes > 0
+    AND echo_messages = 1
 ),
 canonical_events_cte AS (
   SELECT
@@ -1210,8 +1253,11 @@ canonical_events_cte AS (
     e._carried_model,
     e._carried_step_index,
     e._is_hook_fallback,
-    COALESCE(tm.matched_hook_model, linked_t.hook_model) AS _matched_hook_model
-  FROM indexed_events_cte AS e
+    COALESCE(
+      tm.matched_hook_model,
+      IF(e._is_linked_transcript, e._named_hook_model, NULL)
+    ) AS _matched_hook_model
+  FROM indexed_events_counts_cte AS e
   LEFT JOIN matched_hook_fallbacks_cte AS m
     ON e.session_id = m.session_id
     AND e.invocation_id = m.invocation_id
@@ -1223,15 +1269,9 @@ canonical_events_cte AS (
   LEFT JOIN error_of_drops_cte AS d
     ON e.session_id = d.session_id
     AND e.event_id = d.event_id
-  LEFT JOIN exact_links_cte AS linked_h
-    ON e.session_id = linked_h.session_id
-    AND e.event_id = linked_h.hook_event_id
-  LEFT JOIN exact_links_cte AS linked_t
-    ON e.session_id = linked_t.session_id
-    AND e.event_id = linked_t.transcript_event_id
   WHERE m.hook_row_seq IS NULL
     AND d.event_id IS NULL
-    AND linked_h.hook_event_id IS NULL
+    AND NOT e._is_linked_hook
 )
 SELECT
   timestamp,
