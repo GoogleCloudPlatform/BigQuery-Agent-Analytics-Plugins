@@ -3878,14 +3878,17 @@ def handle_hook(
     )
     return False
 
-  def _read_held_marker(uncovered_only: bool = False) -> tuple[str, Any]:
+  def _read_held_marker(
+      uncovered_only: bool = False,
+  ) -> tuple[str, Any, dict[str, int]]:
     # The first held marker the skip record does not hold all of, as one
     # written since the record took it (see state.share_held_records); else,
-    # unless ``uncovered_only``, the first there is.
-    _record_dir, record, taken, _grown = _read_skip_record()
-    covered: tuple[str, Any] = ("", None)
+    # unless ``uncovered_only``, the first there is. With it, when each size
+    # it holds was told (see state.newest_held_sizes).
+    _record_dir, record, taken, _grown, _stamps = _read_skip_record()
+    covered: tuple[str, Any, dict[str, int]] = ("", None, {})
     for held_dir in _record_dirs():
-      seen = state_mod.read_held_marker_with_tag(
+      seen, stamps = state_mod.read_held_marker_with_stamps(
           held_dir, conversation_id, env=env_map
       )
       if seen is None:
@@ -3895,22 +3898,25 @@ def handle_hook(
           and seen[2]
           and (seen[2] == record[2] or seen[2] in taken)
       ):
-        return held_dir, seen
+        return held_dir, seen, stamps
       if covered[1] is None:
-        covered = (held_dir, seen)
-    return ("", None) if uncovered_only else covered
+        covered = (held_dir, seen, stamps)
+    return ("", None, {}) if uncovered_only else covered
 
-  def _read_skip_record() -> tuple[str, Any, list[str], dict[str, int]]:
+  def _read_skip_record() -> (
+      tuple[str, Any, list[str], dict[str, int], dict[str, int]]
+  ):
     # The first skip record there is, the tags of the writes it holds all of
-    # (see state.read_skip_record_with_absorbed), and what the transcripts it
-    # lists grew to since it took its tag (see _grown_past_skipped).
+    # (see state.read_skip_record_with_absorbed), what the transcripts it
+    # lists grew to since it took its tag (see _grown_past_skipped), and when
+    # each size it holds was told (see state.newest_held_sizes).
     for held_dir in _record_dirs():
-      seen, absorbed, grown = state_mod.read_skip_record_with_grown(
+      seen, absorbed, grown, stamps = state_mod.read_skip_record_with_stamps(
           held_dir, conversation_id, env=env_map
       )
       if seen is not None:
-        return held_dir, seen, absorbed, grown
-    return "", None, [], {}
+        return held_dir, seen, absorbed, grown, stamps
+    return "", None, [], {}, {}
 
   def _share_own_records() -> None:
     # What a held turn left in another of _record_dirs than the first, as
@@ -3970,7 +3976,7 @@ def handle_hook(
     if _read_held_marker(uncovered_only=True)[0]:
       # A held marker holds back every state already.
       return False
-    _skip_dir, seen, _absorbed, grown = _read_skip_record()
+    _skip_dir, seen, _absorbed, grown, _stamps = _read_skip_record()
     tag = state_mod.new_held_marker_tag()
     tx_hash = (
         state_mod.path_hash(transcript_path)
@@ -4089,8 +4095,9 @@ def handle_hook(
     # turn, or the next turn start: a record elsewhere would not hold all it
     # lists for every state, and one written since it was read would take a
     # new tag. The record that was skipped as well holds all a marker shared
-    # lists, which would else be shared again. The record takes the size a
-    # marker newer than it tells, also a smaller one (see held_marker_newer).
+    # lists, which would else be shared again. Of each transcript the record
+    # keeps the size told last, also a smaller one, as the marker keeps when
+    # each of its sizes was told (see state.newest_held_sizes).
     markers = dict(shared_markers)
     if held_marker_seen is not None:
       first = _record_dirs()[0]
@@ -4107,7 +4114,7 @@ def handle_hook(
           request_written=_request_written,
           absorbed=[seen_tag] if seen_tag else [],
           held_dir=held_marker_dir,
-          current_sizes=held_marker_newer,
+          stamps=held_marker_stamps,
       ):
         return
       markers[held_marker_dir] = held_marker_seen
@@ -4144,11 +4151,12 @@ def handle_hook(
   # another, which the skip record then holds as well (see shared_markers).
   held_marker_dir = ""
   held_marker_seen: Any = None
-  # The skip record it read, and where.
+  # When each size that marker holds was told (see state.newest_held_sizes).
+  held_marker_stamps: dict[str, int] = {}
+  # The skip record it read, and where, and when each size it holds was told.
   skip_record_dir = ""
   skip_record: Any = None
-  # Whether that marker is newer than that record (see the turn start).
-  held_marker_newer = False
+  skip_stamps: dict[str, int] = {}
   # By directory, each marker of another one the skip record holds all of.
   shared_markers: dict[str, Any] = {}
   # The kinds of what another directory holds that could not be added to the
@@ -5123,8 +5131,8 @@ def handle_hook(
       # a held turn this state did not skip waits, its steps may be of that
       # turn, so they are held as those of an event of that turn are (see
       # below).
-      _unnamed_dir, unnamed_marker = _read_held_marker()
-      record_dir, record, absorbed, grown = _read_skip_record()
+      _unnamed_dir, unnamed_marker, _unnamed_stamps = _read_held_marker()
+      record_dir, record, absorbed, grown, _record_stamps = _read_skip_record()
       waiting = _not_skipped(record, unnamed_marker, absorbed, grown)
       if unshared_records:
         if not _mark_held():
@@ -5574,8 +5582,8 @@ def handle_hook(
         _hold_in_state()
       _keep_policy_while_held()
       return response, []
-    held_marker_dir, held_marker_seen = _read_held_marker()
-    skip_record_dir, skip_record, skip_absorbed, skip_grown = (
+    held_marker_dir, held_marker_seen, held_marker_stamps = _read_held_marker()
+    skip_record_dir, skip_record, skip_absorbed, skip_grown, skip_stamps = (
         _read_skip_record()
     )
     if disabled_by_owner:
@@ -5584,6 +5592,7 @@ def handle_hook(
           _hold_in_state()
         held_marker_seen = None
         held_marker_dir = ""
+        held_marker_stamps = {}
     else:
       # The conversation ran steps no policy allowed, and nothing kept their
       # limits (see the start of this function). The events left of that turn
@@ -5622,40 +5631,25 @@ def handle_hook(
         held_marker_consumed = True
       elif skip_record is None and held_marker_seen is None:
         st.pop("held_marker_tag", None)
-      # The sizes a held marker tells are taken as newer than those of the
-      # skip record where both are kept in the first of _record_dirs, and the
-      # record does not hold all of the marker, which has a tag of its own
-      # this state did not skip: a blocked event does not write the record
-      # while such a marker is kept (see _record_blocked_transcript), nor does
-      # an event that waits for it (see _hold_while_waiting). One smaller then
-      # is another file, so it takes the place of the larger size the record
-      # holds (see _held_sizes). What another directory adds to the record
-      # (see _share_own_records) may be newer still.
-      held_marker_newer = bool(
-          held_marker_seen in waiting_for
-          and skip_record is not None
-          and held_marker_seen[2]
-          and held_marker_seen[2] != skip_record[2]
-          and held_marker_seen[2] not in skip_absorbed
-          and _same_dir(held_marker_dir, _record_dirs()[0])
-          and _same_dir(skip_record_dir, _record_dirs()[0])
-      )
 
       def _held_sizes(
           waiting: list[Any], limits: Mapping[str, Any]
       ) -> dict[str, int]:
         # How large each transcript was when the turn held or limited last
-        # named it, the largest known (see state.merge_held_sizes), but that
-        # the size a newer held marker tells replaces that of the skip record.
-        return state_mod.merge_held_sizes(
-            limits.get("z") or {},
+        # named it: of the sizes the state, the held marker and the skip
+        # record keep, the one told last (see state.newest_held_sizes), as
+        # one kept elsewhere, or before the turn held, may be older, and one
+        # smaller than told before is another file.
+        return state_mod.newest_held_sizes(
+            (limits.get("z") or {}, state_mod.limited_turn_stamps(limits)),
             *(
-                {**seen[3], **held_marker_seen[3]}
-                if held_marker_newer
-                else seen[3]
+                (
+                    seen[3],
+                    skip_stamps if seen is skip_record else held_marker_stamps,
+                )
                 for seen in waiting
             ),
-        )
+        )[0]
 
       def _end_limited_turn() -> None:
         # The late events of that turn send nothing from then on (see

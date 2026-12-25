@@ -721,6 +721,8 @@ _MAX_HELD_EXECUTIONS = 8
 # The most writes of other held markers and skip records a skip record keeps
 # the tags of, as taken in whole (see share_held_records).
 _MAX_ABSORBED_TAGS = 8
+# The largest stamp of when a size was told that is read (see _new_stamp).
+_MAX_STAMP = 10**13 - 1
 
 
 def _is_held_marker_tag(value: Any) -> bool:
@@ -788,11 +790,14 @@ def _sanitize_held_until(raw: Any) -> tuple[dict[str, dict[str, Any]], bool]:
   return out, lost
 
 
-def _sanitize_sizes(raw: Any, hashes: Sequence[str]) -> dict[str, int]:
+def _sanitize_sizes(
+    raw: Any, hashes: Sequence[str], *, allow_zero: bool = True
+) -> dict[str, int]:
   """The sizes ``raw`` holds for ``hashes``, 0 for one that was empty.
 
   One with none was not told: a SessionStart tells no size, as the request
-  of the next turn may be written by then.
+  of the next turn may be written by then. Without ``allow_zero`` one of 0
+  is left out as well, as a state skipped nothing of an empty transcript.
   """
   if not isinstance(raw, dict):
     return {}
@@ -801,8 +806,40 @@ def _sanitize_sizes(raw: Any, hashes: Sequence[str]) -> dict[str, int]:
       for h in hashes
       if isinstance(raw.get(h), int)
       and not isinstance(raw[h], bool)
-      and raw[h] >= 0
+      and raw[h] >= (0 if allow_zero else 1)
   }
+
+
+def _listed_stamps(
+    raw: Any, listed: Any, sizes: Mapping[str, int]
+) -> dict[str, int]:
+  """When each of ``sizes`` was told, by the stamps ``raw`` holds.
+
+  ``raw`` holds, by place, the stamp of each transcript ``listed`` holds (see
+  _new_stamp), 0 for one with none. Only one over 0, and no larger than
+  _MAX_STAMP, of a transcript with a size counts, the last where one is
+  listed twice. None does where the two are no lists of one length, as which
+  goes with which is then not known.
+  """
+  if (
+      not isinstance(raw, list)
+      or not isinstance(listed, list)
+      or len(raw) != len(listed)
+  ):
+    return {}
+  out: dict[str, int] = {}
+  for held_hash, stamp in zip(listed, raw):
+    if not _is_hex_hash(held_hash) or held_hash not in sizes:
+      continue
+    if (
+        isinstance(stamp, int)
+        and not isinstance(stamp, bool)
+        and 0 < stamp <= _MAX_STAMP
+    ):
+      out[held_hash] = stamp
+    else:
+      out.pop(held_hash, None)
+  return out
 
 
 def _sanitize_grown(
@@ -952,15 +989,71 @@ def merge_held_requests(*noted: Mapping[str, str]) -> dict[str, str]:
 def merge_held_sizes(*known: Mapping[str, int]) -> dict[str, int]:
   """The largest size each transcript was known to have.
 
-  A held turn may still write what it asked while a transcript is no larger
-  than that, and what was seen last need not be merged last: a marker kept in
-  another directory may be older than the skip record.
+  As what each grew to while a skip record kept its tag (see
+  add_to_skip_record).
   """
   out: dict[str, int] = {}
   for sizes in known:
     for held_hash, size in sizes.items():
       out[held_hash] = max(size, out.get(held_hash, 0))
   return out
+
+
+# The last stamp this process gave (see _new_stamp).
+_last_stamp = 0
+
+
+def _new_stamp(known: int = 0) -> int:
+  """A stamp of when a size is told now: milliseconds since the epoch.
+
+  It takes the time, later than the time it took before in this process,
+  and is later than ``known`` too: the stamp the file it goes to holds of
+  that transcript, as that file is written under its lock, in the order its
+  sizes were told. Each file keeps, with each size, its stamp, so where they
+  are merged the one told last counts (see newest_held_sizes). None is
+  larger than _MAX_STAMP, so one after a stamp that large is no later.
+  """
+  global _last_stamp
+  _last_stamp = max(time.time_ns() // 1_000_000, _last_stamp + 1)
+  return min(max(_last_stamp, known + 1), _MAX_STAMP)
+
+
+def newest_held_sizes(
+    *told: tuple[Mapping[str, int], Mapping[str, int]],
+) -> tuple[dict[str, int], dict[str, int]]:
+  """The size each transcript was told to have last, and its stamp.
+
+  Each of ``told`` holds sizes, and the stamp of when each was told (see
+  _new_stamp), as a held marker, a skip record or a limited turn keeps them.
+  Of each transcript the size told last counts, as one smaller than told
+  before is another file in its place, and what was seen last need not be
+  merged last: one kept in another directory may be older. Of two told at
+  once, or with no stamp, the larger counts, as a held turn may still write
+  what it asked while a transcript is no larger than that; one with no stamp
+  counts as told before any with one.
+  """
+  sizes: dict[str, int] = {}
+  stamps: dict[str, int] = {}
+  for known, known_stamps in told:
+    for held_hash, size in known.items():
+      stamp = known_stamps.get(held_hash, 0)
+      if held_hash not in sizes or (stamp, size) > (
+          stamps[held_hash],
+          sizes[held_hash],
+      ):
+        sizes[held_hash] = size
+        stamps[held_hash] = stamp
+  return sizes, {h: s for h, s in stamps.items() if s}
+
+
+def limited_turn_stamps(limited: Mapping[str, Any]) -> dict[str, int]:
+  """When each size ``limited`` holds was told (see limit_turn)."""
+  sizes = limited.get("z")
+  return _listed_stamps(
+      limited.get("s"),
+      limited.get("t"),
+      sizes if isinstance(sizes, dict) else {},
+  )
 
 
 def _sanitize_limited_turn(raw: Any) -> tuple[dict[str, Any], bool]:
@@ -977,6 +1070,9 @@ def _sanitize_limited_turn(raw: Any) -> tuple[dict[str, Any], bool]:
   sizes = _sanitize_sizes(raw.get("z"), hashes)
   if sizes:
     out["z"] = sizes
+    stamps = _listed_stamps(raw.get("s"), raw.get("t"), sizes)
+    if stamps:
+      out["s"] = [stamps.get(h, 0) for h in hashes]
   requests = _sanitize_requests(raw.get("r"), hashes)
   if requests:
     out["r"] = requests
@@ -1015,10 +1111,14 @@ def limit_turn(
   ``current_size``, as of an event that tells how large the transcript is
   now, a smaller ``size`` is another file, read from its start: ``z`` keeps
   that size, 0 for an empty one, and a request noted there is looked for in
-  all of it. Else a ``size`` of 0 keeps the one known.
+  all of it. Else a ``size`` of 0 keeps the one known. ``s`` holds, by place
+  in ``t``, the stamp of when each size was told (see newest_held_sizes):
+  now with ``current_size``, else none, as of where a read ended, which
+  counts as told before any size an event told.
   """
   raw = state.get("limited_turn")
   limited = dict(raw) if isinstance(raw, dict) else {}
+  stamps = limited_turn_stamps(limited)
   hashes = [h for h in limited.get("t") or [] if h != transcript_hash]
   sizes = dict(limited.get("z") or {})
   known_size = sizes.get(transcript_hash, 0)
@@ -1031,6 +1131,9 @@ def limit_turn(
     hashes.append(transcript_hash)
     if size > 0 or current_size:
       sizes[transcript_hash] = size
+      known_stamp = stamps.pop(transcript_hash, 0)
+      if current_size:
+        stamps[transcript_hash] = _new_stamp(known_stamp)
   if len(hashes) > _MAX_HELD_TRANSCRIPTS:
     del hashes[: len(hashes) - _MAX_HELD_TRANSCRIPTS]
     state["held_transcript_hashes_overflowed"] = True
@@ -1042,6 +1145,9 @@ def limit_turn(
   sizes = _sanitize_sizes(sizes, hashes)
   if sizes:
     out["z"] = sizes
+    told = [stamps.get(h, 0) if h in sizes else 0 for h in hashes]
+    if any(told):
+      out["s"] = told
   requests = dict(limited.get("r") or {})
   note_held_request(
       requests,
@@ -1108,7 +1214,9 @@ def _put_held_transcripts(
       ("skip_transcript_hashes", skip),
       (
           "skip_transcript_sizes",
-          _sanitize_sizes(source.get("skip_transcript_sizes"), skip),
+          _sanitize_sizes(
+              source.get("skip_transcript_sizes"), skip, allow_zero=False
+          ),
       ),
       (
           "skip_transcript_requests",
@@ -3212,34 +3320,52 @@ def _held_doc(
 ) -> tuple[
     _HeldMarker | None, dict[str, str], list[str], list[str], dict[str, int]
 ]:
+  """What _held_doc_with_stamps returns, but the stamps."""
+  marker, requests, executions, absorbed, grown, _stamps = (
+      _held_doc_with_stamps(path)
+  )
+  return marker, requests, executions, absorbed, grown
+
+
+def _held_doc_with_stamps(
+    path: Path | None,
+) -> tuple[
+    _HeldMarker | None,
+    dict[str, str],
+    list[str],
+    list[str],
+    dict[str, int],
+    dict[str, int],
+]:
   """What the held marker or skip record at ``path`` holds, read at once.
 
   Its marker (see read_held_marker_with_tag), the requests it notes (see
   note_held_request), the executions it holds back (see execution_hash), the
-  tags of the writes it holds all of (see share_held_records), and what the
+  tags of the writes it holds all of (see share_held_records), what the
   transcripts it lists grew to since it took its tag (see
-  read_skip_record_with_grown), none for one that makes no sense. Where only
-  the last makes no sense, the marker has no tag: no state then counts as
+  read_skip_record_with_grown), none for one that makes no sense, and the
+  stamp of when each size it holds was told (see newest_held_sizes). Where
+  what grew makes no sense, the marker has no tag: no state then counts as
   having skipped it, and it takes a new tag when it is written again. Two
   reads could each see another write of it.
   """
   lost: _HeldMarker = ([], True, "", {})
   if path is None:
-    return None, {}, [], [], {}
+    return None, {}, [], [], {}, {}
   try:
     if not stat.S_ISREG(os.lstat(path).st_mode):
-      return None, {}, [], [], {}
+      return None, {}, [], [], {}, {}
   except FileNotFoundError:
-    return None, {}, [], [], {}
+    return None, {}, [], [], {}, {}
   except (OSError, ValueError):
-    return lost, {}, [], [], {}
+    return lost, {}, [], [], {}, {}
   try:
     doc = _read_json_nofollow(path, max_bytes=_MAX_HELD_MARKER_BYTES)
   except (OSError, ValueError):
     # It went away, or something else took its place, while it was read.
-    return None, {}, [], [], {}
+    return None, {}, [], [], {}, {}
   if doc is None:
-    return lost, {}, [], [], {}
+    return lost, {}, [], [], {}, {}
   raw_requests = doc.get("r")
   requests = (
       _sanitize_requests(
@@ -3257,7 +3383,7 @@ def _held_doc(
       or version != 1
       or not isinstance(raw, list)
   ):
-    return lost, requests, executions, [], {}
+    return lost, requests, executions, [], {}, {}
   hashes, over = _sanitize_transcript_hashes(raw)
   tag = doc.get("n")
   sizes = _sanitize_sizes(doc.get("z"), hashes)
@@ -3268,7 +3394,14 @@ def _held_doc(
       tag if _is_held_marker_tag(tag) and grown is not None else "",
       sizes,
   )
-  return marker, requests, executions, _merge_tags(doc.get("a")), grown or {}
+  return (
+      marker,
+      requests,
+      executions,
+      _merge_tags(doc.get("a")),
+      grown or {},
+      _listed_stamps(doc.get("s"), raw, sizes),
+  )
 
 
 def _held_marker_doc(path: Path | None) -> _HeldMarker | None:
@@ -3288,8 +3421,13 @@ def _write_held_marker(
     executions: Sequence[str] = (),
     absorbed: Sequence[str] = (),
     grown: Mapping[str, int] | None = None,
+    stamps: Mapping[str, int] | None = None,
 ) -> None:
-  """Writes what _held_doc reads back, the last transcripts it lists."""
+  """Writes what _held_doc_with_stamps reads, the last transcripts it lists.
+
+  ``s`` holds, by place in ``t``, the stamp of when each size was told, 0
+  for one with none, and is left out when none has one.
+  """
   hashes, over, tag, sizes = marker
   over = over or len(hashes) > _MAX_HELD_TRANSCRIPTS
   hashes = hashes[-_MAX_HELD_TRANSCRIPTS:]
@@ -3299,6 +3437,11 @@ def _write_held_marker(
   kept_sizes = {h: sizes[h] for h in hashes if h in sizes}
   if kept_sizes:
     doc["z"] = kept_sizes
+  kept_stamps = [
+      (stamps or {}).get(h, 0) if h in kept_sizes else 0 for h in hashes
+  ]
+  if any(kept_stamps):
+    doc["s"] = kept_stamps
   kept_grown = {h: grown[h] for h in hashes if h in (grown or {})}
   if kept_grown:
     doc["g"] = kept_grown
@@ -3369,7 +3512,9 @@ def mark_transcript_held(
   only under a lock that unlink_held_marker takes too, so what is marked while
   the marker is removed is not lost: while that lock cannot be taken within
   ``lock_timeout_s`` nothing is written, and the caller keeps the turn
-  elsewhere. Best effort: nothing is raised. Returns whether it was written.
+  elsewhere. A size it keeps has the stamp of when it was told (see
+  newest_held_sizes). Best effort: nothing is raised. Returns whether it was
+  written.
   """
   size = transcript_size(transcript_path) if note_size else 0
   try:
@@ -3379,7 +3524,9 @@ def mark_transcript_held(
     with _held_marker_lock(directory, lock_timeout_s) as locked:
       if not locked:
         return False
-      seen, requests, executions, _absorbed, _grown = _held_doc(path)
+      seen, requests, executions, _absorbed, _grown, stamps = (
+          _held_doc_with_stamps(path)
+      )
       hashes, over, _, sizes = seen if seen is not None else ([], False, "", {})
       held = path_hash(transcript_path)
       if held:
@@ -3400,11 +3547,13 @@ def mark_transcript_held(
         )
         if note_size:
           sizes[held] = size
+          stamps[held] = _new_stamp(stamps.get(held, 0))
       _write_held_marker(
           path,
           (hashes, over, new_held_marker_tag(), sizes),
           requests,
           merge_execution_hashes(executions, [execution] if execution else []),
+          stamps=stamps,
       )
       return True
   except (OSError, RuntimeError, ValueError):
@@ -3502,6 +3651,40 @@ def read_skip_record_with_grown(
   return doc[0], doc[3], doc[4]
 
 
+def read_skip_record_with_stamps(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[_HeldMarker | None, list[str], dict[str, int], dict[str, int]]:
+  """What read_skip_record_with_grown returns, and when each size was told.
+
+  That is the stamp of each size the record holds (see newest_held_sizes).
+  All are of one read.
+  """
+  doc = _held_doc_with_stamps(
+      _existing_state_path(state_dir, "skip", conversation_id, env=env)
+  )
+  return doc[0], doc[3], doc[4], doc[5]
+
+
+def read_held_marker_with_stamps(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[_HeldMarker | None, dict[str, int]]:
+  """What read_held_marker_with_tag returns, and when each size was told.
+
+  That is the stamp of each size the marker holds (see newest_held_sizes).
+  Both are of one read.
+  """
+  doc = _held_doc_with_stamps(
+      _existing_state_path(state_dir, "held", conversation_id, env=env)
+  )
+  return doc[0], doc[5]
+
+
 def read_held_requests(
     state_dir: str | os.PathLike[str],
     conversation_id: str,
@@ -3581,6 +3764,7 @@ def add_to_skip_record(
     held_dir: str | os.PathLike[str] | None = None,
     renew_tag: bool = False,
     current_sizes: bool = False,
+    stamps: Mapping[str, int] | None = None,
 ) -> bool:
   """Adds what ``marker`` lists to the skip record (see read_skip_record).
 
@@ -3595,16 +3779,16 @@ def add_to_skip_record(
   the tag, but while it does, the record notes the size each grew to (see
   read_skip_record_with_grown): a state that skipped it before skipped that
   transcript only as far as it was then, or read it to since. That is gone
-  once it takes another tag, as no state skipped it with that one yet. With
-  ``renew_tag``, as of an event that tells how large each is now, a smaller
-  size of one it lists gives it a new tag too, as that is another file, read
-  from its start: the record keeps that size, 0 for an empty one, and looks
-  for a request it noted there in all of it. So it does with
-  ``current_sizes``, for a ``marker`` with a new tag of its own whose sizes
-  are newer than those of the record, as of such an event, or of a held
-  marker written since the record was: the record takes another tag then
-  anyway. Else it keeps the larger one, as a marker added may tell an older
-  size.
+  once it takes another tag, as no state skipped it with that one yet. Of
+  each transcript the record keeps the size told last (see
+  newest_held_sizes): with ``renew_tag``, as of an event that tells how large
+  each is now, or ``current_sizes``, as of a blocked event, whose new tag the
+  record takes then anyway, the sizes of ``marker`` are told now; else
+  ``stamps`` holds when each was told, as a held marker keeps it. So a size
+  a marker tells that was told before one the record holds changes nothing.
+  A smaller one told after is another file, read from its start: the record
+  keeps that size, 0 for an empty one, looks for a request it noted there in
+  all of it, and takes a new tag where it would else keep its own.
   Nothing is written while the lock of its directory cannot be taken within
   ``lock_timeout_s``: another hook may write the record meanwhile, and what
   either adds would be lost. The requests a held marker there says are not
@@ -3638,23 +3822,27 @@ def add_to_skip_record(
     with _held_marker_lock(directory, lock_timeout_s) as locked:
       if not locked:
         return False
-      cur, noted, kept, had, grown = _held_doc(path)
+      cur, noted, kept, had, grown, cur_stamps = _held_doc_with_stamps(path)
       hashes, over, tag, sizes = cur if cur is not None else ([], False, "", {})
       if marker[2]:
         tag = marker[2] if cur == seen else ""
-      # One smaller now than the record knew is another file, as a hook then
-      # reads it from its start: what was known of it is dropped.
-      shrunk = (
-          {h for h, s in marker[3].items() if s < sizes.get(h, 0)}
+      told = (
+          {h: _new_stamp(cur_stamps.get(h, 0)) for h in marker[3]}
           if renew_tag or current_sizes
-          else set()
+          else dict(stamps or {})
       )
+      new_sizes, new_stamps = newest_held_sizes(
+          (sizes, cur_stamps), (marker[3], told)
+      )
+      # One smaller than the record knew is another file, as a hook then
+      # reads it from its start: what was known of it is dropped.
+      shrunk = {h for h, s in new_sizes.items() if s < sizes.get(h, 0)}
       known = {h: s for h, s in sizes.items() if h not in shrunk}
       merged = (
           [*(h for h in hashes if h not in marker[0]), *marker[0]],
           bool(over or marker[1]),
           tag or new_held_marker_tag(),
-          merge_held_sizes(known, marker[3]),
+          new_sizes,
       )
       requests = dict(noted)
       for added in marker[0]:
@@ -3688,6 +3876,10 @@ def add_to_skip_record(
           or set(all_executions) != set(kept)
       ):
         merged = (merged[0], merged[1], new_held_marker_tag(), merged[3])
+      elif shrunk and cur is not None and merged[2] == cur[2]:
+        # A state that skipped the record skipped what was in that file, but
+        # nothing written to the one in its place.
+        merged = (merged[0], merged[1], new_held_marker_tag(), merged[3])
       if cur is not None and merged[2] == cur[2]:
         grown = merge_held_sizes(
             grown, {h: s for h, s in merged[3].items() if s > sizes.get(h, 0)}
@@ -3708,8 +3900,17 @@ def add_to_skip_record(
           or requests != noted
           or all_executions != kept
           or set(taken) != set(had)
+          or new_stamps != cur_stamps
       ):
-        _write_held_marker(path, merged, requests, all_executions, taken, grown)
+        _write_held_marker(
+            path,
+            merged,
+            requests,
+            all_executions,
+            taken,
+            grown,
+            new_stamps,
+        )
       return True
   except (OSError, RuntimeError, ValueError):
     return False
@@ -3732,8 +3933,8 @@ def share_held_records(
   a held turn left in the first of them they can write to, ``to_dir``. What
   another one holds, as kept there while that could not be written, is added
   to the record there, which tells them (see read_skip_record), with the
-  requests noted (see note_held_request) and the larger size of each
-  transcript. The record takes a new tag when a held marker or record it did
+  requests noted (see note_held_request) and the size of each transcript
+  told last. The record takes a new tag when a held marker or record it did
   not take yet is added, even when that adds nothing it does not hold: a state
   that keeps its tag did not skip a turn held since. With none, it takes the
   tag of what is added. It notes the tags of the writes it holds all of, its
@@ -3753,7 +3954,9 @@ def share_held_records(
   states that read it hold back what it may hold meanwhile (see _held_doc),
   which the record would else keep for good. A record copied whole keeps
   what it notes its transcripts grew to as well, as it keeps its tag (see
-  read_skip_record_with_grown).
+  read_skip_record_with_grown). Each size keeps the stamp of when it was
+  told last (see newest_held_sizes): where only that is later, the record
+  takes it, and keeps all else, its tag too.
   """
   shared: _HeldMarker | None = None
   for kind in ("held", "skip"):
@@ -3763,8 +3966,15 @@ def share_held_records(
         continue
     except (OSError, ValueError):
       continue
-    seen = _held_doc(path)
-    marker, held_requests, held_executions, held_absorbed, held_grown = seen
+    seen = _held_doc_with_stamps(path)
+    (
+        marker,
+        held_requests,
+        held_executions,
+        held_absorbed,
+        held_grown,
+        held_stamps,
+    ) = seen
     if marker is None:
       continue
     # Whether the record in to_dir holds all of it by now.
@@ -3776,7 +3986,9 @@ def share_held_records(
         break
       to_path = directory / f"skip-{_conv_digest(conversation_id or 'default')}.json"
       with _held_marker_lock(directory, lock_timeout_s) as to_locked:
-        cur, noted, kept, had, _grown = _held_doc(to_path)
+        cur, noted, kept, had, cur_grown, cur_stamps = _held_doc_with_stamps(
+            to_path
+        )
         taken = bool(
             marker[2]
             and cur is not None
@@ -3791,13 +4003,17 @@ def share_held_records(
         )
         executions = merge_execution_hashes(kept, held_executions)
         merged = marker
+        merged_stamps = held_stamps
         absorbed: list[str] = []
         if cur is not None:
+          sizes, merged_stamps = newest_held_sizes(
+              (cur[3], cur_stamps), (marker[3], held_stamps)
+          )
           merged = (
               [*(h for h in cur[0] if h not in marker[0]), *marker[0]],
               cur[1] or marker[1],
               "",
-              merge_held_sizes(cur[3], marker[3]),
+              sizes,
           )
           absorbed = [*had, cur[2]]
         if (
@@ -3819,6 +4035,16 @@ def share_held_records(
                 executions,
                 absorbed,
                 held_grown if merged[2] else {},
+                merged_stamps,
+            )
+            complete = True
+        elif cur is not None and merged_stamps != cur_stamps:
+          # It holds all of it, but a size it holds was told again since: it
+          # takes that stamp, and keeps all else, its tag too, as a size told
+          # between the two would else count as told last.
+          if to_locked:
+            _write_held_marker(
+                to_path, cur, noted, kept, had, cur_grown, merged_stamps
             )
             complete = True
         else:
@@ -3833,7 +4059,7 @@ def share_held_records(
       if not remove:
         continue
       with _held_marker_lock(path.parent, lock_timeout_s) as from_locked:
-        if from_locked and _held_doc(path) == seen:
+        if from_locked and _held_doc_with_stamps(path) == seen:
           os.unlink(path)
     except (OSError, RuntimeError, ValueError):
       if not complete and unshared is not None:

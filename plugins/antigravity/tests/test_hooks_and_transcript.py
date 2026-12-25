@@ -21655,7 +21655,8 @@ class TestParityAndTranscript(unittest.TestCase):
         self.assertRegex(
             marker.read_text(encoding="utf-8"),
             rf'\A\{{"version":1,"t":\["{held}"\],"z":\{{"{held}":'
-            rf'{turn.transcript.stat().st_size}\}},"n":"[0-9a-f]{{32}}"\}}\n\Z',
+            rf'{turn.transcript.stat().st_size}\}},"s":\[[1-9][0-9]*\],'
+            rf'"n":"[0-9a-f]{{32}}"\}}\n\Z',
         )
         if os.name == "posix":
           self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
@@ -21995,7 +21996,8 @@ class TestParityAndTranscript(unittest.TestCase):
     else while it lists more, or, read with its tag, has one now. The sweep
     removes a marker of a conversation that has had nothing else for as long
     as a replay checkpoint is kept. It keeps how large each transcript was
-    when last named, 0 where it was empty or no regular file.
+    when last named, 0 where it was empty or no regular file, and when that
+    was, by a stamp (see state._new_stamp).
     """
     base = self.root / "held_marker"
     st_dir = base / "state"
@@ -22013,7 +22015,7 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertRegex(
         text,
         rf'\A\{{"version":1,"t":\["{hashes[0]}"\],"z":\{{"{hashes[0]}":0\}},'
-        rf'"n":"[0-9a-f]{{32}}"\}}\n\Z',
+        rf'"s":\[[1-9][0-9]*\],"n":"[0-9a-f]{{32}}"\}}\n\Z',
     )
     tag = json.loads(text)["n"]
     if os.name == "posix":
@@ -28705,22 +28707,35 @@ class TestParityAndTranscript(unittest.TestCase):
         if mode in ("owner_then_waiting", "retry_directly"):
           self.assertEqual(sent, [])
 
-  def test_only_a_held_marker_newer_than_the_skip_record_replaces_its_sizes(self) -> None:
-    """Only a held marker newer than the skip record replaces the sizes it holds.
+  def test_a_turn_start_keeps_the_size_told_last_of_a_marker_and_the_record(self) -> None:
+    """A turn start keeps, of a held marker and the skip record, the size told last.
 
-    Both are kept in the usual directory, which every state reads, and the
-    marker tells a smaller size of the transcript both list. One with a tag
-    of its own that the record does not hold all of, and that the state did
-    not skip, was written after the record, as no blocked event writes it
-    while such a marker is kept: the owner's turn start that skips both
-    keeps that size, in the record and in its state, as that is another
-    file. Else it keeps the larger one, as the marker may be older: one with
-    the tag of the record, one the record notes it holds all of, one with no
-    tag, or one the state skipped already.
+    Both are kept in the usual directory, which every state reads, and list
+    one transcript, the marker as smaller. Each keeps when it was told its
+    size (see state._new_stamp). The owner's turn start that skips both
+    keeps the size told last, in the record and in its state, also the
+    smaller one, as that is another file. Of two told at once, or with no
+    stamp, it keeps the larger one, as a held turn may still write what it
+    asked while a transcript is no larger than that, and one with no stamp
+    counts as told before any with one. So it does with no stamps where the
+    marker has the tag of the record, one the record notes it holds all of,
+    no tag, or one the state skipped already.
     """
-    for case in ("newer", "same_tag", "absorbed", "untagged", "skipped"):
+    cases = {
+        "newer": (1000, 2000, 5),
+        "older": (2000, 1000, 9),
+        "at_once": (1000, 1000, 9),
+        "record_unstamped": (0, 1000, 5),
+        "marker_unstamped": (1000, 0, 9),
+        "unstamped": (0, 0, 9),
+        "same_tag": (0, 0, 9),
+        "absorbed": (0, 0, 9),
+        "untagged": (0, 0, 9),
+        "skipped": (0, 0, 9),
+    }
+    for case, (record_stamp, marker_stamp, size) in cases.items():
       with self.subTest(case=case):
-        turn, _other, c1, _c2 = self._split_turn(f"newer_only_{case}")
+        turn, _other, c1, _c2 = self._split_turn(f"told_last_{case}")
         st_dir = Path(turn.env["BQAA_STATE_DIR"])
         turn.owner_turn("first reply")
         held_hash = state.path_hash(str(turn.transcript.with_name("held.jsonl")))
@@ -28738,9 +28753,13 @@ class TestParityAndTranscript(unittest.TestCase):
             {},
             (),
             [marker_tag] if case == "absorbed" else [],
+            stamps={held_hash: record_stamp},
         )
         state._write_held_marker(
-            st_dir / f"held-{digest}.json", ([held_hash], False, marker_tag, {held_hash: 5}), {}
+            st_dir / f"held-{digest}.json",
+            ([held_hash], False, marker_tag, {held_hash: 5}),
+            {},
+            stamps={held_hash: marker_stamp},
         )
         if case == "skipped":
           st_file = c1 / f"{state._state_prefix(turn.conv_id)}.json"
@@ -28748,11 +28767,60 @@ class TestParityAndTranscript(unittest.TestCase):
           doc["held_marker_tag"] = marker_tag
           st_file.write_text(json.dumps(doc), encoding="utf-8")
         self.assertIn("second reply", self._live(turn.owner_turn("second reply")))
-        kept = {held_hash: 5 if case == "newer" else 9}
+        kept = {held_hash: size}
         raw = json.loads(record.read_text(encoding="utf-8"))
         self.assertEqual(raw["z"], kept)
         self.assertEqual(self._conv_state(c1).get("skip_transcript_sizes"), kept)
         self.assertFalse((st_dir / f"held-{digest}.json").exists())
+
+  def test_a_turn_start_keeps_the_size_told_last_of_a_limited_turn_and_the_record(
+      self,
+  ) -> None:
+    """A turn start keeps, of a limited turn and the skip record, the size told last.
+
+    The record is kept in the usual directory, which every state reads, and
+    lists one transcript, and the owner's state limits the turn before, which
+    ran steps there too (see state.limit_turn). Each keeps when it was told
+    its size (see state._new_stamp), the limited turn none for where a read
+    ended. The owner's turn start that skips the record keeps in its state
+    the size told last: a larger one, as what the limited turn wrote there
+    since keeps its limits, and a smaller one, as that is another file. Of
+    two told at once, or with no stamp, it keeps the larger one, and one with
+    no stamp counts as told before any with one.
+    """
+    cases = {
+        "grown_since": (5, 1000, 9, 2000, 9),
+        "smaller_since": (9, 1000, 5, 2000, 5),
+        "told_before": (5, 2000, 9, 1000, 5),
+        "at_once": (5, 1000, 9, 1000, 9),
+        "read_end": (5, 1000, 9, 0, 5),
+        "unstamped": (5, 0, 9, 0, 9),
+    }
+    for case, (record_size, record_stamp, limited_size, limited_stamp, size) in cases.items():
+      with self.subTest(case=case):
+        turn, _other, c1, _c2 = self._split_turn(f"limited_told_last_{case}")
+        st_dir = Path(turn.env["BQAA_STATE_DIR"])
+        turn.owner_turn("first reply")
+        held_hash = state.path_hash(str(turn.transcript.with_name("held.jsonl")))
+        digest = state._conv_digest(turn.conv_id)
+        state.ensure_private_dir(st_dir, env=turn.env)
+        state._write_held_marker(
+            st_dir / f"skip-{digest}.json",
+            ([held_hash], False, state.new_held_marker_tag(), {held_hash: record_size}),
+            {},
+            stamps={held_hash: record_stamp},
+        )
+        st_file = c1 / f"{state._state_prefix(turn.conv_id)}.json"
+        doc = json.loads(st_file.read_text(encoding="utf-8"))
+        limited = {"t": [held_hash], "w": True, "z": {held_hash: limited_size}}
+        if limited_stamp:
+          limited["s"] = [limited_stamp]
+        doc["limited_turn"] = limited
+        st_file.write_text(json.dumps(doc), encoding="utf-8")
+        self.assertIn("second reply", self._live(turn.owner_turn("second reply")))
+        owner = self._conv_state(c1)
+        self.assertNotIn("limited_turn", owner)
+        self.assertEqual(owner.get("skip_transcript_sizes"), {held_hash: size})
 
   def test_a_limited_turn_keeps_a_size_until_an_event_tells_it_anew(self) -> None:
     """A limited turn keeps the size of its transcript until an event tells it anew.
@@ -28799,6 +28867,307 @@ class TestParityAndTranscript(unittest.TestCase):
         limited = turn.state_doc()["limited_turn"]
         self.assertEqual(limited["t"], [held_hash])
         self.assertEqual(limited.get("z"), {held_hash: 0} if case.endswith("emptied") else noted)
+
+  def _limit_turn_in(self, turn: _ChildTurn, held_in: Path, limited_in: str) -> Path:
+    """Runs steps of a turn in ``held_in`` where no policy can be read.
+
+    The turn writes a long request and reply there first. In the owner, it
+    starts there, runs a step while the owner's policy cannot be read, and
+    stops once that is repaired; in a child, whose policy cannot be read, it
+    runs a step, and the child is left as it is. Either way the owner's state
+    limits the turn (see state.limit_turn) and keeps how large the transcript
+    was then. Returns where the step ran.
+    """
+    tool = {"toolCall": {"id": "t0", "name": "run_command"}}
+    named = {"transcriptPath": str(held_in)}
+    ask = "a limited request " + "x" * 240
+    reply = "a limited reply " + "y" * 240
+    turn.write_step(held_in, "USER_INPUT", ask)
+    if limited_in == "child":
+      turn.write_step(held_in, "PLANNER_RESPONSE", reply)
+      child = turn.child("limited", "not valid json {")
+      turn.fire("PreToolUse", child, executionId="exec-limited", **named, **tool)
+      turn.take_calls()
+      return child
+    turn.fire("PreInvocation", turn.owner, invocationNum=0, lastUserInput=ask, **named)
+    turn.write_step(held_in, "PLANNER_RESPONSE", reply)
+    turn.set_policy(turn.owner, "not valid json {")
+    turn.fire("PreToolUse", turn.owner, executionId="exec-limited", **named, **tool)
+    turn.set_policy(turn.owner, "{}")
+    turn.stop(turn.owner, **named)
+    turn.take_calls()
+    return turn.owner
+
+  def test_a_retry_skips_a_transcript_told_smaller_after_its_turn_was_limited(self) -> None:
+    """A retry skips a transcript told smaller after a turn there was limited.
+
+    The owner's state limits a turn that ran steps in a transcript where no
+    policy could be read, in the owner or in a child, and keeps how large it
+    was (see _limit_turn_in). The transcript is replaced by a smaller file
+    holding a request, or emptied and the request written to it, and events
+    of a held turn name it meanwhile: held while the global config cannot be
+    read, where the owner's state is kept; held as they name no workspace,
+    while the owner keeps a state_dir of its own; or blocked in a child of
+    another workspace that opts out. Each tells the smaller size after the
+    limited turn told its own, so that is the size that counts (see
+    state.newest_held_sizes): a retry of that request in the owner with no
+    invocationNum sends nothing of it, nor of what is written after it. The
+    next turn goes out.
+    """
+    ask, secret = "TOLD_SMALLER_ASK", "TOLD_SMALLER_REPLY"
+    tool = {"toolCall": {"id": "t0", "name": "run_command"}}
+    runs = itertools.product(
+        ("owner", "child"), ("config_broken", "unnamed", "opted_out"), ("smaller", "emptied")
+    )
+    for limited_in, told_by, how in runs:
+      with self.subTest(limited_in=limited_in, told_by=told_by, how=how):
+        tag = f"told_smaller_{limited_in}_{told_by}_{how}"
+        if told_by == "config_broken":
+          turn, _gpath, _good = self._traced_turn(tag)
+          where = turn.owner.parent / "plain"
+        else:
+          turn, other, _c1, _c2 = self._split_turn(tag)
+          turn.owner_turn("first reply")
+          turn.start(other)
+          turn.reply(other)
+          turn.stop(other)
+          where = other / "kid"
+        where.mkdir()
+        if told_by == "opted_out":
+          turn.set_policy(where, '{"enabled": false}')
+        gpath = config.default_global_config_path(turn.env)
+        good = gpath.read_text(encoding="utf-8")
+        held_in = turn.transcript.with_name("held.jsonl")
+        held_in.write_text("", encoding="utf-8")
+        limited = self._limit_turn_in(turn, held_in, limited_in)
+        told_in = None if told_by == "unnamed" else where
+        named = {"transcriptPath": str(held_in), **tool}
+        if told_by == "config_broken":
+          gpath.write_text("{", encoding="utf-8")
+        if how == "smaller":
+          swap = held_in.with_name("swap.jsonl")
+          turn.write_step(swap, "USER_INPUT", ask)
+          os.replace(swap, held_in)
+        else:
+          held_in.write_text("", encoding="utf-8")
+          turn.fire("PreToolUse", told_in, executionId="exec-told-0", **named)
+          turn.write_step(held_in, "USER_INPUT", ask)
+        turn.fire("PreToolUse", told_in, executionId="exec-told-1", **named)
+        gpath.write_text(good, encoding="utf-8")
+        turn.set_policy(where, "{}")
+        turn.set_policy(limited, "{}")
+        turn.take_calls()
+        retry = {"executionId": "exec-retry", "transcriptPath": str(held_in)}
+        turn.fire("PreInvocation", turn.owner, lastUserInput=ask, **retry)
+        turn.fire("PreToolUse", turn.owner, **retry, **tool)
+        turn.write_step(held_in, "PLANNER_RESPONSE", secret)
+        turn.fire("PostInvocation", turn.owner, invocationNum=0, modelOutput=secret, **retry)
+        turn.stop(turn.owner, **retry)
+        sent = json.dumps(turn.take_calls())
+        self.assertNotIn(ask, sent)
+        self.assertNotIn(secret, sent)
+        self.assertIn("the next reply", self._live(turn.owner_turn("the next reply")))
+
+  def test_a_turn_start_skips_as_much_as_was_told_after_its_turn_was_limited(self) -> None:
+    """A turn start skips a transcript as large as told after a turn was limited.
+
+    The owner and another workspace keep their states in state_dirs of their
+    own (see _split_turn), and the owner's state limits a turn that ran steps
+    in a transcript while the owner's policy could not be read, as large as
+    it was then (see _limit_turn_in). That transcript is replaced by a
+    smaller file holding a request, which an event that names no workspace
+    names then, or emptied, which a Stop of such a turn names. The owner's
+    next turn start skips that held turn as of the size told since, or none
+    for an empty one, not the larger one its limited turn kept. So once the
+    held turn writes a reply and another request there, which the skip
+    record notes it grew to, a retry of that request in the owner with no
+    invocationNum sends nothing of it, nor of what is written after it.
+    """
+    early, ask, secret = "AN_EARLY_HELD_ASK", "A_GROWN_HELD_ASK", "A_GROWN_HELD_REPLY"
+    tool = {"toolCall": {"id": "t0", "name": "run_command"}}
+    for how in ("smaller", "emptied"):
+      with self.subTest(how=how):
+        turn, other, c1, _c2 = self._split_turn(f"skipped_as_told_{how}")
+        st_dir = turn.env["BQAA_STATE_DIR"]
+        turn.owner_turn("first reply")
+        turn.start(other)
+        turn.reply(other)
+        turn.stop(other)
+        held_in = turn.transcript.with_name("held.jsonl")
+        held_in.write_text("", encoding="utf-8")
+        held_hash = state.path_hash(str(held_in))
+        self._limit_turn_in(turn, held_in, "owner")
+        if how == "smaller":
+          swap = held_in.with_name("swap.jsonl")
+          turn.write_step(swap, "USER_INPUT", early)
+          os.replace(swap, held_in)
+          turn.fire(
+              "PreToolUse", None, executionId="exec-held", transcriptPath=str(held_in), **tool
+          )
+        else:
+          held_in.write_text("", encoding="utf-8")
+          turn.fire("PreToolUse", None, executionId="exec-held", **tool)
+          turn.stop(None, transcriptPath=str(held_in))
+        told = len(held_in.read_bytes())
+        turn.owner_turn("an unrelated reply")
+        sizes = self._conv_state(c1).get("skip_transcript_sizes") or {}
+        self.assertEqual(sizes.get(held_hash), told or None)
+        turn.write_step(held_in, "PLANNER_RESPONSE", "a held reply")
+        turn.write_step(held_in, "USER_INPUT", ask)
+        grown = len(held_in.read_bytes())
+        turn.stop(other, transcriptPath=str(held_in))
+        turn.take_calls()
+        noted = state.read_skip_record_with_grown(st_dir, turn.conv_id)[2]
+        self.assertEqual(noted.get(held_hash), grown)
+        retry = {"executionId": "exec-retry", "transcriptPath": str(held_in)}
+        turn.fire("PreInvocation", turn.owner, lastUserInput=ask, **retry)
+        turn.write_step(held_in, "PLANNER_RESPONSE", secret)
+        turn.fire("PostInvocation", turn.owner, invocationNum=0, modelOutput=secret, **retry)
+        turn.stop(turn.owner, **retry)
+        sent = json.dumps(turn.take_calls())
+        self.assertNotIn(ask, sent)
+        self.assertNotIn(secret, sent)
+
+  def test_an_older_held_marker_keeps_the_size_a_shared_record_tells(self) -> None:
+    """A held marker older than a record shared next to it lowers no size it holds.
+
+    The owner and another workspace keep their states in state_dirs of their
+    own (see _split_turn). An event that names no workspace was held in a
+    transcript holding a request, or none yet, so the usual directory keeps
+    a held marker of how large it was. While that directory cannot be used,
+    the held turn writes a reply and another request there, and an event of
+    it is kept in the owner's state_dir, as large as the transcript is then.
+    A turn start of either workspace, or an event blocked in a child of the
+    owner that opts out, shares that into the usual skip record (see
+    _share_own_records), which keeps that size, told last, not the smaller
+    one the older marker tells, and so does each state that skips it. So a
+    retry of the later request in the other workspace with no invocationNum
+    sends nothing of what is written after it.
+    """
+    early, ask = "AN_OLDER_MARKER_ASK", "A_SHARED_RECORD_ASK"
+    secret = "A_SHARED_RECORD_REPLY"
+    tool = {"toolCall": {"id": "t0", "name": "run_command"}}
+    runs = itertools.product(("request", "empty"), ("other_start", "owner_start", "blocked"))
+    for old, via in runs:
+      with self.subTest(old=old, via=via):
+        turn, other, c1, c2 = self._split_turn(f"older_marker_{old}_{via}")
+        st_dir = turn.env["BQAA_STATE_DIR"]
+        turn.owner_turn("first reply")
+        turn.start(other)
+        turn.reply(other)
+        turn.stop(other)
+        held_in = turn.transcript.with_name("held.jsonl")
+        held_in.write_text("", encoding="utf-8")
+        held_hash = state.path_hash(str(held_in))
+        named = {"transcriptPath": str(held_in), **tool}
+        if old == "request":
+          turn.write_step(held_in, "USER_INPUT", early)
+        turn.fire("PreToolUse", None, executionId="exec-older", **named)
+        with self._base_dir_unusable(turn):
+          if old == "empty":
+            turn.write_step(held_in, "USER_INPUT", early)
+          turn.write_step(held_in, "PLANNER_RESPONSE", "an intermediate reply " * 6)
+          turn.write_step(held_in, "USER_INPUT", ask)
+          turn.fire("PreToolUse", None, executionId="exec-newer", **named)
+        told = len(held_in.read_bytes())
+        if via == "blocked":
+          kid = turn.child("kid", '{"enabled": false}')
+          turn.fire("PreToolUse", kid, executionId="exec-blocked", **tool)
+          turn.set_policy(kid, "{}")
+        if via != "other_start":
+          turn.owner_turn("an owner reply")
+        turn.start(other)
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", "an unrelated reply")
+        turn.stop(other)
+        turn.take_calls()
+        record = state.read_skip_record(st_dir, turn.conv_id)
+        self.assertEqual(record[3].get(held_hash), told)
+        for skipped_in in (c2,) if via == "other_start" else (c1, c2):
+          sizes = self._conv_state(skipped_in).get("skip_transcript_sizes") or {}
+          self.assertEqual(sizes.get(held_hash), told)
+        retry = {"executionId": "exec-retry", "transcriptPath": str(held_in)}
+        turn.fire("PreInvocation", other, lastUserInput=ask, **retry)
+        turn.write_step(held_in, "PLANNER_RESPONSE", secret)
+        turn.stop(other, **retry)
+        self.assertNotIn(secret, json.dumps(turn.take_calls()))
+
+  def test_a_turn_start_keeps_the_size_told_since_a_child_limited_the_turn(self) -> None:
+    """A turn start keeps the size told since a child limited a turn, in its state too.
+
+    The owner and another workspace keep their states in state_dirs of their
+    own (see _split_turn), and the owner's state limits a turn that ran steps
+    in a transcript in a child whose policy cannot be read, as large as it
+    was then (see _limit_turn_in). That transcript is emptied, or replaced by
+    a smaller file, and an event that names no workspace is held there then.
+    The owner's next turn start skips the held turn: the skip record keeps
+    the size told then, and so does the owner's state, with the tag of the
+    record, or none for an empty one, not the larger one the limited turn
+    kept.
+    """
+    tool = {"toolCall": {"id": "t0", "name": "run_command"}}
+    for how in ("emptied", "smaller"):
+      with self.subTest(how=how):
+        turn, other, c1, _c2 = self._split_turn(f"child_limited_{how}")
+        st_dir = turn.env["BQAA_STATE_DIR"]
+        turn.owner_turn("first reply")
+        turn.start(other)
+        turn.reply(other)
+        turn.stop(other)
+        held_in = turn.transcript.with_name("held.jsonl")
+        held_in.write_text("", encoding="utf-8")
+        held_hash = state.path_hash(str(held_in))
+        limited = self._limit_turn_in(turn, held_in, "child")
+        smaller = "" if how == "emptied" else '{"x": "' + "y" * 60 + '"}\n'
+        held_in.write_text(smaller, encoding="utf-8")
+        turn.fire("PreToolUse", None, executionId="exec-held", transcriptPath=str(held_in), **tool)
+        told = len(held_in.read_bytes())
+        turn.set_policy(limited, "{}")
+        turn.owner_turn("an owner reply")
+        record = state.read_skip_record(st_dir, turn.conv_id)
+        owner = self._conv_state(c1)
+        self.assertEqual(record[3].get(held_hash), told)
+        self.assertEqual(owner.get("held_marker_tag"), record[2])
+        sizes = owner.get("skip_transcript_sizes") or {}
+        self.assertEqual(sizes.get(held_hash), told or None)
+
+  def test_a_turn_starts_anew_in_a_transcript_removed_since_a_child_limited_one(
+      self,
+  ) -> None:
+    """A turn starts anew in a transcript removed since a child limited a turn there.
+
+    The owner and another workspace keep their states in state_dirs of their
+    own (see _split_turn), and the owner's state limits a turn that ran steps
+    in a transcript in a child whose policy cannot be read, as large as it
+    was then (see _limit_turn_in). An event that names no workspace is held
+    there, and once the transcript is removed a Stop of that held turn tells
+    it is gone. A turn of the owner that starts there anew, as of a
+    transcript that may have been missing, skips the held turn and goes out,
+    and the held marker is removed.
+    """
+    ask, answer = "A_REQUEST_STARTED_ANEW", "A_REPLY_SENT_ANEW"
+    tool = {"toolCall": {"id": "t0", "name": "run_command"}}
+    turn, other, _c1, _c2 = self._split_turn("removed_since_limited")
+    st_dir = Path(turn.env["BQAA_STATE_DIR"])
+    turn.owner_turn("first reply")
+    turn.start(other)
+    turn.reply(other)
+    turn.stop(other)
+    held_in = turn.transcript.with_name("held.jsonl")
+    held_in.write_text("", encoding="utf-8")
+    limited = self._limit_turn_in(turn, held_in, "child")
+    named = {"transcriptPath": str(held_in)}
+    turn.fire("PreToolUse", None, executionId="exec-held", **named, **tool)
+    held_in.unlink()
+    turn.stop(None, **named)
+    turn.set_policy(limited, "{}")
+    turn.take_calls()
+    anew = {"executionId": "exec-anew", **named}
+    turn.fire("PreInvocation", turn.owner, invocationNum=0, lastUserInput=ask, **anew)
+    turn.write_step(held_in, "USER_INPUT", ask)
+    turn.write_step(held_in, "PLANNER_RESPONSE", answer)
+    turn.stop(turn.owner, **anew)
+    self.assertIn(answer, self._live(turn.take_calls()))
+    self.assertEqual(list(st_dir.glob("held-*.json")), [])
 
   def test_a_transcript_that_grew_holds_back_a_turn_that_read_less_of_it(self) -> None:
     """A transcript the record lists that grew holds back a turn that read less of it.
@@ -30626,6 +30995,24 @@ class TestParityAndTranscript(unittest.TestCase):
         ),
         (
             "limited_turn",
+            {"t": [h0, h1], "w": True, "z": {h0: 5, h1: 0}, "s": [6, True]},
+            {"t": [h0, h1], "w": True, "z": {h0: 5, h1: 0}, "s": [6, 0]},
+            False,
+        ),
+        (
+            "limited_turn",
+            {"t": [h0, h1], "w": True, "z": {h1: 0}, "s": [6, 7]},
+            {"t": [h0, h1], "w": True, "z": {h1: 0}, "s": [0, 7]},
+            False,
+        ),
+        (
+            "limited_turn",
+            {"t": [h0, h1], "w": True, "z": {h0: 5, h1: 0}, "s": [6]},
+            {"t": [h0, h1], "w": True, "z": {h0: 5, h1: 0}},
+            False,
+        ),
+        (
+            "limited_turn",
             {"t": [h0, h1], "w": True, "r": {h0: h1, h1: "nope", "x": h0}},
             {"t": [h0, h1], "w": True, "r": {h0: h1, h1: ""}},
             False,
@@ -30662,6 +31049,17 @@ class TestParityAndTranscript(unittest.TestCase):
     sizes = {"skip_transcript_hashes": [h0], "skip_transcript_sizes": {h0: 9, h1: 4}}
     built = state._build_replay_checkpoint({**raw, **sizes}, env=env)
     self.assertEqual(built.get("skip_transcript_sizes"), {h0: 9})
+    # A state skipped nothing of an empty transcript, so a size of 0 is not read.
+    emptied = {"skip_transcript_hashes": [h0, h1], "skip_transcript_sizes": {h0: 0, h1: 4}}
+    state_path, replay_path = base / "state.json", base / "replay.json"
+    state_path.write_text(json.dumps({**raw, **emptied}), encoding="utf-8")
+    replay_path.write_text(json.dumps({**ckpt, **emptied}), encoding="utf-8")
+    for doc in (
+        state._read_state_file(state_path, conv),
+        state._read_replay_file(replay_path, conv),
+        state._build_replay_checkpoint({**raw, **emptied}, env=env),
+    ):
+      self.assertEqual(doc.get("skip_transcript_sizes"), {h1: 4})
     asked = {"skip_transcript_hashes": [h0], "skip_transcript_requests": {h0: h1, h1: h0}}
     built = state._build_replay_checkpoint({**raw, **asked}, env=env)
     self.assertEqual(built.get("skip_transcript_requests"), {h0: h1})
@@ -30722,6 +31120,39 @@ class TestParityAndTranscript(unittest.TestCase):
         self.assertEqual(seen, [(held_hash, ask, 0, size)] if written else [])
         self.assertEqual(limited.get("r"), None if written else {held_hash: ask})
 
+  def test_a_limited_turn_keeps_when_an_event_told_each_size(self) -> None:
+    """A limited turn keeps, by place in its transcripts, when each size was told.
+
+    A size told with current_size is told now, later than the one known. One
+    of where a read ended has no stamp, as it counts as told before any an
+    event told, and a size of 0 without current_size keeps the size and the
+    stamp known. One with none has none (see state.limited_turn_stamps).
+    """
+    h0, h1 = (state.path_hash(name) for name in ("a", "b"))
+    doc: dict[str, object] = {}
+    state.limit_turn(doc, h0, 10, current_size=True)
+    first = state.limited_turn_stamps(doc["limited_turn"])
+    self.assertEqual(doc["limited_turn"]["s"], [first[h0]])
+    state.limit_turn(doc, h1, 7)
+    state.limit_turn(doc, h0, 0)
+    state.limit_turn(doc, "", 0, current_size=True)
+    limited = doc["limited_turn"]
+    self.assertEqual(
+        (limited["t"], limited["z"], limited["s"]), ([h1, h0], {h0: 10, h1: 7}, [0, first[h0]])
+    )
+    state.limit_turn(doc, h0, 4, current_size=True)
+    told = state.limited_turn_stamps(doc["limited_turn"])
+    self.assertEqual((doc["limited_turn"]["z"], list(told)), ({h0: 4, h1: 7}, [h0]))
+    self.assertGreater(told[h0], first[h0])
+    state.limit_turn(doc, h0, 6)
+    self.assertEqual(doc["limited_turn"]["z"], {h0: 6, h1: 7})
+    self.assertNotIn("s", doc["limited_turn"])
+    state.limit_turn(doc, h1, 0, current_size=True)
+    limited = doc["limited_turn"]
+    self.assertEqual((limited["t"], limited["z"]), ([h0, h1], {h0: 6, h1: 0}))
+    self.assertEqual(limited["s"][0], 0)
+    self.assertGreater(limited["s"][1], told[h0])
+
   def test_a_held_marker_reads_a_smaller_transcript_from_its_start(self) -> None:
     """A held marker takes a transcript smaller than it kept as another file.
 
@@ -30765,6 +31196,110 @@ class TestParityAndTranscript(unittest.TestCase):
         self.assertEqual(
             state.read_held_requests(st_dir, conv), {} if written else {held_hash: ask}
         )
+
+  def test_of_each_transcript_the_size_told_last_counts(self) -> None:
+    """newest_held_sizes keeps, of each transcript, the size told last, and its stamp.
+
+    Of two told at once, or with no stamp, the larger counts, as a held turn
+    may still write what it asked while a transcript is no larger than that,
+    and one with no stamp counts as told before any with one, whatever the
+    order they come in.
+    """
+    h0, h1, h2, h3 = (state.path_hash(name) for name in ("a", "b", "c", "d"))
+    first = ({h0: 9, h1: 9, h2: 9, h3: 9}, {h0: 5, h1: 5, h3: 7})
+    second = ({h0: 4, h1: 12, h2: 3, h3: 2}, {h0: 6, h1: 5, h2: 1, h3: 6})
+    newest = ({h0: 4, h1: 12, h2: 3, h3: 9}, {h0: 6, h1: 5, h2: 1, h3: 7})
+    self.assertEqual(state.newest_held_sizes(first, second), newest)
+    self.assertEqual(state.newest_held_sizes(second, first), newest)
+    unstamped = (({h0: 3}, {}), ({h0: 5, h1: 0}, {}), ({h1: 2}, {}))
+    for told in itertools.permutations(unstamped):
+      self.assertEqual(state.newest_held_sizes(*told), ({h0: 5, h1: 2}, {}))
+    self.assertEqual(state.newest_held_sizes(), ({}, {}))
+
+  def test_a_stamp_is_read_by_place_only_where_it_makes_sense(self) -> None:
+    """Each stamp read goes, by place, with a transcript listed with a size.
+
+    One that is no int, a bool, 0 or less, or larger than state._MAX_STAMP
+    is not read, nor one of a transcript listed with no size or as no hash,
+    and of one listed twice the last counts. Where the stamps and the
+    transcripts are no lists of one length none is read, as which goes with
+    which is not known.
+    """
+    h0, h1, h2, h3 = (state.path_hash(name) for name in ("a", "b", "c", "d"))
+    sizes = {h0: 1, h1: 2, h2: 0}
+    top = state._MAX_STAMP
+    listed = [h0, h1, h2, "not a hash", h3, h0]
+    self.assertEqual(state._listed_stamps([5, True, top + 1, 8, 9, 7], listed, sizes), {h0: 7})
+    self.assertEqual(state._listed_stamps([top, "6", -1], [h0, h1, h2], sizes), {h0: top})
+    self.assertEqual(
+        state._listed_stamps([1, 6, 8], [h0, h1, h2], sizes), {h0: 1, h1: 6, h2: 8}
+    )
+    self.assertEqual(state._listed_stamps([5, 0], [h0, h0], sizes), {})
+    for raw, hashes in (([5], [h0, h1]), ({h0: 5}, [h0]), ([5], {h0: 1}), (None, None)):
+      with self.subTest(raw=raw, hashes=hashes):
+        self.assertEqual(state._listed_stamps(raw, hashes, sizes), {})
+
+  def test_a_stamp_is_later_than_the_time_before_and_the_one_known(self) -> None:
+    """A stamp is later than the time this process took before, and the one known.
+
+    That is the stamp of the transcript in the file it goes to, which raises
+    no stamp given after it of another. None is larger than state._MAX_STAMP.
+    """
+    now = time.time_ns() // 1_000_000
+    first = state._new_stamp()
+    second = state._new_stamp()
+    self.assertGreaterEqual(first, now)
+    self.assertGreater(second, first)
+    known = second + 10**9
+    self.assertEqual(state._new_stamp(known), known + 1)
+    third = state._new_stamp()
+    self.assertGreater(third, second)
+    self.assertLess(third, known)
+    self.assertEqual(state._new_stamp(state._MAX_STAMP), state._MAX_STAMP)
+
+  def test_a_held_marker_keeps_when_each_of_its_sizes_was_told(self) -> None:
+    """A held marker or skip record keeps, by place, the stamp of each size it holds.
+
+    0 stands for none, as of a transcript with no size, and none is written
+    where none has one. Stamps that make no sense (see state._listed_stamps)
+    are not read, and leave what else it holds as it is.
+    """
+    st_dir = self.root / "stamped"
+    st_dir.mkdir(mode=0o700)
+    conv = "conv-stamped"
+    digest = state._conv_digest(conv)
+    h0, h1 = (state.path_hash(name) for name in ("a", "b"))
+    tag = state.new_held_marker_tag()
+    # The sizes and stamps written, and the stamps the file holds and reads.
+    cases = (
+        ({h0: 3}, {h0: 6, h1: 8}, [6, 0], {h0: 6}),
+        ({h0: 3, h1: 0}, {h1: 8}, [0, 8], {h1: 8}),
+        ({h0: 3, h1: 0}, {}, None, {}),
+    )
+    for kind in ("held", "skip"):
+      path = st_dir / f"{kind}-{digest}.json"
+      for case, (sizes, stamps, written, read) in enumerate(cases):
+        with self.subTest(kind=kind, case=case):
+          marker = ([h0, h1], False, tag, sizes)
+          state._write_held_marker(path, marker, {}, stamps=stamps)
+          self.assertEqual(json.loads(path.read_text(encoding="utf-8")).get("s"), written)
+          self.assertEqual(state._held_doc_with_stamps(path), (marker, {}, [], [], {}, read))
+      with self.subTest(kind=kind, case="unaligned"):
+        doc = {"version": 1, "t": [h0, h1], "z": {h0: 3, h1: 4}, "s": [5], "n": tag}
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        marker = ([h0, h1], False, tag, {h0: 3, h1: 4})
+        self.assertEqual(state._held_doc_with_stamps(path), (marker, {}, [], [], {}, {}))
+    self.assertEqual(
+        state.read_held_marker_with_stamps(st_dir, conv),
+        (([h0, h1], False, tag, {h0: 3, h1: 4}), {}),
+    )
+    state._write_held_marker(
+        st_dir / f"skip-{digest}.json", ([h1], False, tag, {h1: 4}), {}, stamps={h1: 9}
+    )
+    self.assertEqual(
+        state.read_skip_record_with_stamps(st_dir, conv),
+        (([h1], False, tag, {h1: 4}), [], {}, {h1: 9}),
+    )
 
   def test_a_skip_record_written_since_it_was_read_takes_a_new_tag(self) -> None:
     """A state counts as having skipped only what the record held as it read it."""
@@ -31037,9 +31572,9 @@ class TestParityAndTranscript(unittest.TestCase):
     anyway. One smaller than the record knew, also empty, is another file: the
     record keeps that size, also 0, and looks for a request it noted there in
     all of it. It takes the tag of the marker and no other, and notes nothing
-    grown. Without current_sizes it keeps the larger size, as a marker may
-    tell an older one. Of one the marker tells no size of, it keeps the one
-    it knew.
+    grown. Without current_sizes, or a stamp of when each size was told, it
+    keeps the larger size, as a marker may tell an older one. Of one the
+    marker tells no size of, it keeps the one it knew.
     """
     h0, h1 = (state.path_hash(name) for name in ("a", "b"))
     ask = state.path_hash("a request")
@@ -31094,6 +31629,57 @@ class TestParityAndTranscript(unittest.TestCase):
         written = case == "smaller"
         self.assertEqual(seen, [(h1, ask, 0, 2)] if written else [])
         self.assertEqual(state.read_held_requests(st_dir, conv), {} if written else {h1: ask})
+
+  def test_a_skip_record_keeps_the_size_of_each_transcript_told_last(self) -> None:
+    """A skip record keeps, of each transcript, the size told last (see newest_held_sizes).
+
+    A size a marker tells that was told before the one the record holds
+    changes nothing, also a smaller one. One told after is kept, and where it
+    is smaller, which is another file, the record takes a new tag: a state
+    that skipped it skipped nothing written to that one. Of two told at once,
+    or with no stamp, the larger counts, and one with no stamp counts as told
+    before one with one. With renew_tag the sizes a marker tells are told
+    now. Of a transcript it tells no size of, the record keeps the size and
+    the stamp it holds.
+    """
+    h0, h1 = (state.path_hash(name) for name in ("a", "b"))
+    first = state.new_held_marker_tag()
+    stamped = {h0: 7, h1: 1000}
+    renew = {"renew_tag": True}
+    # The stamps the record holds, what the marker tells and how, the size and
+    # stamp of h1 kept (None for one told now, 0 for none), and whether the
+    # record takes a new tag.
+    cases = {
+        "older": (stamped, {h1: 5}, {"stamps": {h1: 500}}, 9, 1000, False),
+        "newer": (stamped, {h1: 5}, {"stamps": {h1: 2000}}, 5, 2000, True),
+        "newer_larger": (stamped, {h1: 12}, {"stamps": {h1: 2000}}, 12, 2000, False),
+        "at_once": (stamped, {h1: 5}, {"stamps": {h1: 1000}}, 9, 1000, False),
+        "unstamped": (stamped, {h1: 5}, {}, 9, 1000, False),
+        "record_unstamped": ({}, {h1: 5}, {"stamps": {h1: 500}}, 5, 500, True),
+        "none_stamped": ({}, {h1: 5}, {}, 9, 0, False),
+        "renewed": (stamped, {h1: 5}, renew, 5, None, True),
+        "renewed_same": (stamped, {h1: 9}, renew, 9, None, False),
+        "renewed_untold": (stamped, {}, renew, 9, 1000, False),
+    }
+    for case, (had, sizes, how, size, stamp, renewed) in cases.items():
+      with self.subTest(case=case):
+        st_dir, conv = self.root / f"told_last_{case}", f"conv-told-last-{case}"
+        st_dir.mkdir(mode=0o700)
+        path = st_dir / f"skip-{state._conv_digest(conv)}.json"
+        state._write_held_marker(path, ([h0, h1], False, first, {h0: 9, h1: 9}), {}, stamps=had)
+        before = time.time_ns() // 1_000_000
+        seen = state.read_skip_record(st_dir, conv)
+        self.assertTrue(
+            state.add_to_skip_record(st_dir, conv, ([h1], False, "", sizes), seen, **how)
+        )
+        now, absorbed, _grown, stamps = state.read_skip_record_with_stamps(st_dir, conv)
+        self.assertEqual(now[3], {h0: 9, h1: size})
+        self.assertEqual(stamps.get(h0), had.get(h0))
+        if stamp is None:
+          self.assertGreaterEqual(stamps[h1], before)
+        else:
+          self.assertEqual(stamps.get(h1, 0), stamp)
+        self.assertEqual((now[2] != first, first in absorbed), (renewed, renewed))
 
   def test_a_skip_record_notes_what_its_transcripts_grew_to_while_it_keeps_its_tag(
       self,
@@ -31486,6 +32072,105 @@ class TestParityAndTranscript(unittest.TestCase):
         self.assertEqual(read(base, "skip"), own_doc)
         self.assertEqual(read(own, kind), newer)
 
+  def test_a_shared_record_keeps_the_size_of_each_transcript_told_last(self) -> None:
+    """A record shared into another directory keeps, of each transcript, the size told last.
+
+    So a held marker or record kept in a conversation's own directory changes
+    nothing of a size the usual record holds that was told after it, also a
+    smaller one (see newest_held_sizes). Of two told at once, or with no
+    stamp, the larger counts, and one with no stamp counts as told before one
+    with one. What it tells nothing of stays as it is.
+    """
+    conv = "conv-shared-told-last"
+    digest = state._conv_digest(conv)
+    h0, h1 = (state.path_hash(name) for name in ("a", "b"))
+    old, new = state.new_held_marker_tag(), state.new_held_marker_tag()
+    # The size and stamp of h1 kept in the own directory, in the usual one
+    # (None for nothing there), and kept there once shared; 0 is no stamp.
+    cases = {
+        "nothing_there": ((426, 2000), None, (426, 2000)),
+        "older": ((426, 2000), (120, 3000), (120, 3000)),
+        "newer": ((426, 2000), (114, 1000), (426, 2000)),
+        "newer_than_empty": ((426, 2000), (0, 1000), (426, 2000)),
+        "empty_told_after": ((0, 2000), (114, 1000), (0, 2000)),
+        "at_once": ((426, 2000), (900, 2000), (900, 2000)),
+        "unstamped_there": ((0, 2000), (114, 0), (0, 2000)),
+        "unstamped_here": ((426, 0), (900, 1000), (900, 1000)),
+        "none_stamped": ((426, 0), (114, 0), (426, 0)),
+    }
+
+    def stamped(stamp: int) -> dict[str, int]:
+      return {h1: stamp} if stamp else {}
+
+    for kind in ("held", "skip"):
+      for case, ((size, stamp), there, (kept, kept_stamp)) in cases.items():
+        with self.subTest(kind=kind, case=case):
+          own, base = (self.root / f"told_last_{kind}_{case}_{name}" for name in ("own", "base"))
+          own.mkdir(mode=0o700)
+          base.mkdir(mode=0o700)
+          state._write_held_marker(
+              own / f"{kind}-{digest}.json",
+              ([h1], False, new, {h1: size}),
+              {},
+              stamps=stamped(stamp),
+          )
+          known: tuple[dict[str, int], dict[str, int]] = ({}, {})
+          if there is not None:
+            known = ({h0: 5}, {h0: 7})
+            state._write_held_marker(
+                base / f"skip-{digest}.json",
+                ([h0, h1], False, old, {**known[0], h1: there[0]}),
+                {},
+                stamps={**known[1], **stamped(there[1])},
+            )
+          state.share_held_records(own, base, conv)
+          marker, _absorbed, _grown, stamps = state.read_skip_record_with_stamps(base, conv)
+          self.assertEqual(marker[3], {**known[0], h1: kept})
+          self.assertEqual(stamps, {**known[1], **stamped(kept_stamp)})
+
+  def test_a_shared_record_takes_a_later_stamp_of_a_size_it_holds(self) -> None:
+    """A record takes a later stamp of a size it holds from one it took already.
+
+    A held marker or record in a conversation's own directory whose tag the
+    usual record took may tell a size it holds again, later, with nothing else
+    new. The record takes that stamp, but keeps all else, its tag too: else a
+    smaller size told between the two would count as told last (see
+    newest_held_sizes). The same stamp, or an earlier one, changes nothing.
+    """
+    conv = "conv-shared-later-stamp"
+    digest = state._conv_digest(conv)
+    h1 = state.path_hash("a")
+    taken, tag = state.new_held_marker_tag(), state.new_held_marker_tag()
+    # The stamp of h1 in the own directory, and the one the record keeps.
+    cases = {"later": (3000, 3000), "same": (2000, 2000), "earlier": (1000, 2000)}
+    for kind in ("held", "skip"):
+      for case, (stamp, kept) in cases.items():
+        with self.subTest(kind=kind, case=case):
+          own, base = (self.root / f"later_stamp_{kind}_{case}_{name}" for name in ("own", "base"))
+          own.mkdir(mode=0o700)
+          base.mkdir(mode=0o700)
+          state._write_held_marker(
+              own / f"{kind}-{digest}.json",
+              ([h1], False, taken, {h1: 426}),
+              {},
+              stamps={h1: stamp},
+          )
+          state._write_held_marker(
+              base / f"skip-{digest}.json",
+              ([h1], False, tag, {h1: 426}),
+              {},
+              (),
+              [taken],
+              {h1: 300},
+              stamps={h1: 2000},
+          )
+          state.share_held_records(own, base, conv)
+          marker, absorbed, grown, stamps = state.read_skip_record_with_stamps(base, conv)
+          self.assertEqual(marker, ([h1], False, tag, {h1: 426}))
+          self.assertEqual((absorbed, grown, stamps), ([taken], {h1: 300}, {h1: kept}))
+          sizes, _stamps = state.newest_held_sizes((marker[3], stamps), ({h1: 120}, {h1: 2500}))
+          self.assertEqual(sizes, {h1: 426 if kept > 2500 else 120})
+
   def test_only_a_directory_this_user_may_write_in_may_be_written(self) -> None:
     """may_be_writable_dir tells whether a held turn could be kept somewhere.
 
@@ -31636,6 +32321,29 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertLess(path.stat().st_size, state._MAX_HELD_MARKER_BYTES)
     self.assertEqual(
         state._held_doc(path), (marker, requests, executions, tags[-8:], grown)
+    )
+
+  def test_a_record_that_holds_as_much_as_one_may_fits_with_a_stamp_of_each_size(self) -> None:
+    """A held marker or record that holds as much as one may fits in what is read of it.
+
+    That is with a stamp of each size (see state._new_stamp), each as large as
+    one that is read, and each size, and what it grew to, as large as that of
+    a file may be.
+    """
+    path = self.root / "largest" / f"skip-{state._conv_digest('conv-largest')}.json"
+    path.parent.mkdir(mode=0o700)
+    hashes = [state.path_hash(f"t{i}") for i in range(state._MAX_HELD_TRANSCRIPTS)]
+    largest = (1 << 63) - 1
+    sizes = {h: largest - i for i, h in enumerate(hashes)}
+    marker = (hashes, True, state.new_held_marker_tag(), sizes)
+    requests = {h: state.path_hash(f"r{i}") for i, h in enumerate(hashes)}
+    executions = [state.execution_hash(f"e{i}") for i in range(state._MAX_HELD_EXECUTIONS)]
+    tags = [state.new_held_marker_tag() for _ in range(state._MAX_ABSORBED_TAGS)]
+    stamps = dict.fromkeys(hashes, state._MAX_STAMP)
+    state._write_held_marker(path, marker, requests, executions, tags, sizes, stamps)
+    self.assertLess(path.stat().st_size, state._MAX_HELD_MARKER_BYTES)
+    self.assertEqual(
+        state._held_doc_with_stamps(path), (marker, requests, executions, tags, sizes, stamps)
     )
 
   def test_two_names_of_one_directory_are_told_from_two_directories(self) -> None:

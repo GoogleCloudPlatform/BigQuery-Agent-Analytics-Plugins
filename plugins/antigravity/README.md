@@ -640,9 +640,10 @@ tighten-only**:
   it takes a new tag, so a state that skipped it waits for its next turn
   start too, and what is left of a turn in progress there is not sent. That
   recurs with each such event until a turn starts in the state it ran in. The
-  record takes a new tag as well when a transcript it lists is smaller than it
-  knew, also empty, as that is another file, and keeps the smaller size, 0
-  for an empty one. A larger size keeps the tag, but the record notes it
+  record takes a new tag as well when it is told, after the size it knew, that
+  a transcript it lists is smaller, also empty, as that is another file, and
+  keeps the smaller size, 0 for an empty one. A larger size keeps the tag, but
+  the record notes it
   until it takes another: a state that skipped the record, but less of that
   transcript, waits for its next turn start as well, unless that is the one it
   reads now, and it read that file as far. It tells that by the path and
@@ -659,15 +660,19 @@ tighten-only**:
   none where that is 0, as what is written to an emptied file was not
   skipped, and keeps the size it knew where the record tells none. The state
   of a blocked event that takes the new tag of the record takes a smaller
-  size it tells too. A held marker with a tag of its own that the record
-  does not hold all of, and that the state did not skip, is taken as written
-  after the record where both are kept in the first directory, as no blocked
-  event writes the record while such a marker is kept. So a turn start that
-  adds the marker to the record keeps a smaller size the marker tells, as
-  that is another file, and a retry with no `invocationNum` right after the
-  marker tells by that size whether it is of the held turn. Only sizes
-  that events tell count, so another file of the same size put in the
-  place of a listed transcript is not told apart. When the first directory
+  size it tells too. Each size a held marker, a skip record or a limited
+  turn keeps has a stamp of when an event told it, later than the one told
+  before it there. Wherever two are merged, as by a turn start, by a record
+  that takes a marker or the record of another directory, or to tell whether
+  a retry with no `invocationNum` is of the held turn, the size told last
+  counts, also a smaller one, as that is another file, so an older size kept
+  elsewhere does not hide it. Of two told at once, and of two with no stamp,
+  the larger counts, as a held turn may still write what it asked while a
+  transcript is no larger than that; one with no stamp counts as told before
+  any with one, as one kept before stamps were, or of where a read ended. A
+  clock set back may make a size told since count as older. Only sizes that
+  events tell count, so another file of the same size put in the place of a
+  listed transcript is not told apart. When the first directory
   cannot take the record, as its lock is not free, it goes to the next one,
   and the state of the blocked event then waits for a turn start too, as not
   every state reads that one; when none can, the turn is held (see above). A
