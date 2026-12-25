@@ -651,7 +651,14 @@ tighten-only**:
   workspace's config, adds its transcript as well, or the one read last
   when it names none, and its execution, as only the state it ran under holds
   its limits; with no transcript known, the record still holds back that
-  execution, and every state that did not skip it. When the first directory
+  execution, and every state that did not skip it. A blocked event adds how
+  large the transcript it names is then, also when empty, as a smaller size
+  is that of another file there too; a `SessionStart` adds none, as the
+  request of the next turn may be written by then. A state that skips the
+  record again keeps of each transcript it lists only the size the record
+  tells, if any, as one it knew may be of a file emptied since. Only sizes
+  that events tell count, so another file of the same size put in the
+  place of a listed transcript is not told apart. When the first directory
   cannot take the record, as its lock is not free, it goes to the next one,
   and the state of the blocked event then waits for a turn start too, as not
   every state reads that one; when none can, the turn is held (see above). A

@@ -993,6 +993,7 @@ def limit_turn(
     ran_steps: bool = False,
     execution: str = "",
     request_written: RequestWritten | None = None,
+    current_size: bool = False,
 ) -> None:
   """Notes in ``state`` that the turn in progress ran steps under limits.
 
@@ -1006,13 +1007,20 @@ def limit_turn(
   events named, ``z`` how large each was then, where that is known, ``r`` the
   request the turn has yet to write (see note_held_request for
   ``request_written``), and ``e`` the executions its events ran in, by the
-  hash ``execution`` is of the one of this event (see execution_hash).
+  hash ``execution`` is of the one of this event (see execution_hash). With
+  ``current_size``, as of an event that tells how large the transcript is
+  now, a smaller ``size`` is another file, read from its start: ``z`` keeps
+  that size, or none for an empty one, and a request noted there is looked
+  for in all of it. Else a ``size`` of 0 keeps the one known.
   """
   raw = state.get("limited_turn")
   limited = dict(raw) if isinstance(raw, dict) else {}
   hashes = [h for h in limited.get("t") or [] if h != transcript_hash]
   sizes = dict(limited.get("z") or {})
   known_size = sizes.get(transcript_hash, 0)
+  if current_size and size < known_size:
+    known_size = 0
+    del sizes[transcript_hash]
   # A later event of the turn that is not blocked lists one only with room.
   if _is_hex_hash(transcript_hash) and (
       dry_run or without_text or len(hashes) < _MAX_HELD_TRANSCRIPTS
@@ -3347,7 +3355,9 @@ def mark_transcript_held(
   of (see read_held_marker). With ``note_size`` it keeps how large the
   transcript is as well, as a request found before that is one of the held
   turn, and the request that turn has yet to write (see note_held_request for
-  ``request_hash``, ``ran_steps`` and ``request_written``). It keeps the hash
+  ``request_hash``, ``ran_steps`` and ``request_written``). One smaller than
+  it kept is another file, read from its start, so it keeps that size, or none
+  for one emptied, and looks for such a request in all of it. It keeps the hash
   ``execution`` is of the execution of the event too, as later events of that
   one send nothing (see execution_hash). Rewriting it keeps it fresh for the
   sweep, and gives it a new random tag, so what was read of it before tells
@@ -3372,13 +3382,17 @@ def mark_transcript_held(
         if held in hashes:
           hashes.remove(held)
         hashes.append(held)
+        known_size = sizes.get(held, 0)
+        if note_size and size < known_size:
+          known_size = 0
+          del sizes[held]
         note_held_request(
             requests,
             held,
             request_hash,
             ran_steps,
             size,
-            sizes.get(held, 0),
+            known_size,
             request_written,
         )
         if size > 0:
@@ -3563,6 +3577,7 @@ def add_to_skip_record(
     absorbed: Sequence[str] = (),
     held_dir: str | os.PathLike[str] | None = None,
     renew_tag: bool = False,
+    current_sizes: bool = False,
 ) -> bool:
   """Adds what ``marker`` lists to the skip record (see read_skip_record).
 
@@ -3581,7 +3596,9 @@ def add_to_skip_record(
   ``renew_tag``, as of an event that tells how large each is now, a smaller
   size of one it lists gives it a new tag too, as that is another file, read
   from its start: the record keeps that size, or none for an empty one, and
-  looks for a request it noted there in all of it. Else it keeps the larger
+  looks for a request it noted there in all of it. So it does with
+  ``current_sizes``, for a ``marker`` of such an event with a new tag of its
+  own, as the record takes another tag then anyway. Else it keeps the larger
   one, as a marker added may tell an older size.
   Nothing is written while the lock of its directory cannot be taken within
   ``lock_timeout_s``: another hook may write the record meanwhile, and what
@@ -3624,7 +3641,7 @@ def add_to_skip_record(
       # reads it from its start: what was known of it is dropped.
       shrunk = (
           {h for h, s in marker[3].items() if s < sizes.get(h, 0)}
-          if renew_tag
+          if renew_tag or current_sizes
           else set()
       )
       known = {h: s for h, s in sizes.items() if h not in shrunk}

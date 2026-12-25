@@ -1417,6 +1417,15 @@ def _skip_held_turn(
         for h, item in waiting.items()
         if h == starts_in or h not in listed
     }
+  sized = state.get("skip_transcript_sizes")
+  if isinstance(sized, dict):
+    # Of each transcript that turn named, only the size it tells is known from
+    # then on: one it tells none of may have been emptied since, and an older
+    # size would count what is written there anew as skipped (see
+    # _grown_past_skipped).
+    state["skip_transcript_sizes"] = {
+        h: s for h, s in sized.items() if h not in hashes
+    }
   return _skip_held_transcripts(
       state, listed, lost, state_mod=state_mod, sizes=sizes, requests=requests
   )
@@ -3972,19 +3981,23 @@ def handle_hook(
         if transcript_path
         else last_read or str((state or {}).get("transcript_path_hash") or "")
     )
-    size = state_mod.transcript_size(transcript_path)
+    # A SessionStart tells no size, as the request of the next turn may be
+    # written by then. Another event that names one does, also that of an
+    # empty one, so one smaller than the record knew is another file there
+    # too (see state.add_to_skip_record); the record takes the new tag anyway.
+    sizes = (
+        {tx_hash: state_mod.transcript_size(transcript_path)}
+        if transcript_path and event_name != "SessionStart"
+        else {}
+    )
     written = _add_to_skip_record(
-        (
-            [tx_hash] if tx_hash else [],
-            False,
-            tag,
-            {tx_hash: size} if tx_hash and size else {},
-        ),
+        ([tx_hash] if tx_hash else [], False, tag, sizes),
         seen,
         request_hash=_unwritten_request(),
         ran_steps=ran_steps,
         executions=[event_execution] if event_execution else [],
         request_written=_request_written,
+        current_sizes=True,
     )
     if not written:
       # No directory takes the record, so the turn is held instead, which
@@ -4039,6 +4052,9 @@ def handle_hook(
         ran_steps=ran_steps,
         execution=event_execution,
         request_written=_request_written,
+        # How large one it names is now, but for a SessionStart; that of the
+        # one read last is not known.
+        current_size=bool(transcript_path) and event_name != "SessionStart",
     )
     return True
 
@@ -5784,6 +5800,7 @@ def handle_hook(
               ran_steps=ran_steps,
               execution=event_execution,
               request_written=_request_written,
+              current_size=event_name != "SessionStart",
           )
         if limited.get("d"):
           cfg = dataclasses.replace(cfg, dry_run=True)
