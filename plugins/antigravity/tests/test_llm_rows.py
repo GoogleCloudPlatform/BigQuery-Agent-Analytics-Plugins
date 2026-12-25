@@ -951,6 +951,30 @@ class TestEchoRows(latency_tests._LatencyTestCase):
         c.stop(1_400)
         self.assertEqual({i: r["event_type"] for i, r in _step_rows(c.rows).items()}, {1: "LLM_RESPONSE", 3: "LLM_RESPONSE"})
 
+  def test_echo_of_a_report_that_starts_its_turn_is_an_error_row(self) -> None:
+    """The PreInvocation hook of the next turn's call never came, so the report's
+    hook starts that turn; the report is then of that turn, as its rows are.
+    """
+    for named in ({"stepIdx": 3}, {}):
+      for privacy in _MODES:
+        with self.subTest(named=named, privacy=privacy):
+          c = self.conv(privacy)
+          c.user(0, "Q1")
+          c.pre(1_000, 0, n=1)
+          c.reply(1, "Done")
+          c.post(1_300, 0, "Done", n=1)
+          c.stop(1_400)
+          c.user(2, "Q2")
+          c.reply(3, TEXT)
+          c.post(2_000, 0, n=3, error=ERR, lastUserInput="Q2", **named)
+          c.stop(2_100, 2)
+          self.assertEqual(_shape(c), ("1sA 2sB", "2"))
+          row = _step_rows(c.rows)[3]
+          message = ERR if privacy == "full" else f"[REDACTED: {len(ERR)} bytes]"
+          self.assertEqual((row["event_type"], row["status"], row["error_message"]), ("LLM_ERROR", "ERROR", message))
+          self.assertEqual(_view_steps(c.rows), [("LLM_ERROR", 3), ("LLM_RESPONSE", 1)])
+          self.assertEqual(c.state()["llm_reports"][-1]["t"], llm_links._digest("conv:inv-2"))
+
   def test_message_of_a_denied_tool_call_names_no_echo(self) -> None:
     """A denied tool call is no failed model call, though the step before says its error."""
     for privacy in _MODES:

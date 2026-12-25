@@ -6173,6 +6173,7 @@ def handle_hook(
       # event id this report would take must have its outcome, and so must a
       # completed call that drops it as a repeat. After Stop, a call of another
       # outcome keeps the report in its turn. Without the module, as before.
+      # Where the report joins another turn below, its `inv` follows `inv_id`.
       hook_report = _guarded(
           lambda: _row_mod("llm_errors").report_facts(
               payload, inv=inv_id, cut=model_output_truncated,
@@ -8944,6 +8945,8 @@ def handle_hook(
             )
       elif matched_stopped_empty_tx and isinstance(last_stopped, Mapping):
         inv_id = str(last_stopped["i"])
+        if hook_report:
+          hook_report["inv"] = inv_id
         trace_id = str(last_stopped["t"])
         inv_span = str(last_stopped["s"])
         if (model_output or model_thinking) and not redelivered():
@@ -9291,6 +9294,8 @@ def handle_hook(
         )
         if is_post_stop_attach_stopped_exec and isinstance(last_stopped, Mapping):
           inv_id = attach_stopped_inv_id
+          if hook_report:
+            hook_report["inv"] = inv_id
           trace_id = str(last_stopped["t"])
           inv_span = str(last_stopped["s"])
           exec_call_key = attach_stopped_exec_key
@@ -9299,6 +9304,8 @@ def handle_hook(
           inv_num = _alloc_invocation_num(st)
           trace_id = uuid.uuid4().hex
           inv_id = f"{conversation_id}:inv-{inv_num}"
+          if hook_report:
+            hook_report["inv"] = inv_id
           inv_span = uuid.uuid4().hex[:16]
           st["invocation_num"] = inv_num
           st["trace_id"] = trace_id
