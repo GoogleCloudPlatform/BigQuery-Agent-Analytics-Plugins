@@ -21995,7 +21995,7 @@ class TestParityAndTranscript(unittest.TestCase):
     else while it lists more, or, read with its tag, has one now. The sweep
     removes a marker of a conversation that has had nothing else for as long
     as a replay checkpoint is kept. It keeps how large each transcript was
-    when last named, where it is a regular file that holds something.
+    when last named, 0 where it was empty or no regular file.
     """
     base = self.root / "held_marker"
     st_dir = base / "state"
@@ -22011,7 +22011,9 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(sorted(st_dir.iterdir()), [marker])
     text = marker.read_text(encoding="utf-8")
     self.assertRegex(
-        text, rf'\A\{{"version":1,"t":\["{hashes[0]}"\],"n":"[0-9a-f]{{32}}"\}}\n\Z'
+        text,
+        rf'\A\{{"version":1,"t":\["{hashes[0]}"\],"z":\{{"{hashes[0]}":0\}},'
+        rf'"n":"[0-9a-f]{{32}}"\}}\n\Z',
     )
     tag = json.loads(text)["n"]
     if os.name == "posix":
@@ -22020,7 +22022,7 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(state.read_held_marker(st_dir, conv), ([hashes[0]], False))
     self.assertEqual(state.read_held_marker(str(st_dir), conv), ([hashes[0]], False))
     self.assertEqual(
-        state.read_held_marker_with_tag(st_dir, conv), ([hashes[0]], False, tag, {})
+        state.read_held_marker_with_tag(st_dir, conv), ([hashes[0]], False, tag, {hashes[0]: 0})
     )
     self.assertIsNone(state.read_held_marker(st_dir, "conv-other"))
     self.assertIsNone(state.read_held_marker_with_tag(st_dir, "conv-other"))
@@ -22111,7 +22113,7 @@ class TestParityAndTranscript(unittest.TestCase):
             state.read_held_marker_with_tag(st_dir, conv), ([hashes[0]], False, "", {})
         )
     # The size of a transcript that is there is kept with it, also by a mark
-    # that takes none, but not once it is gone, as one there again is another
+    # that takes none, but 0 once it is gone, as one there again is another
     # file; one that is no size is dropped.
     marker.unlink()
     present = Path(txs[0])
@@ -22125,7 +22127,9 @@ class TestParityAndTranscript(unittest.TestCase):
     present.unlink()
     state.mark_transcript_held(st_dir, conv, txs[0])
     state.mark_transcript_held(st_dir, conv, txs[1])
-    self.assertEqual(state.read_held_marker_with_tag(st_dir, conv)[3], {})
+    self.assertEqual(
+        state.read_held_marker_with_tag(st_dir, conv)[3], {hashes[0]: 0, hashes[1]: 0}
+    )
     for sizes in ({hashes[0]: True}, {hashes[0]: -1}, {hashes[0]: "9"}, {hashes[1]: 9}, [9]):
       with self.subTest(sizes=sizes):
         marker.write_text(
@@ -28463,7 +28467,7 @@ class TestParityAndTranscript(unittest.TestCase):
         # The record kept the size each blocked event told, and the owner's
         # state the tag the record took then.
         if emptied is not None:
-          self.assertEqual((emptied[0], emptied[3]), ([held_hash], {}))
+          self.assertEqual((emptied[0], emptied[3]), ([held_hash], {held_hash: 0}))
         self.assertEqual((record[3], owner_tag), ({held_hash: told}, record[2]))
     with self.subTest(how="session_start"):
       turn, _other, c1, kid, held_in = blocked_turn("smaller_session_start")
@@ -28481,6 +28485,275 @@ class TestParityAndTranscript(unittest.TestCase):
       self.assertEqual(record[3], knew)
       self.assertEqual(self._conv_state(c1).get("held_marker_tag"), record[2])
 
+  def test_a_blocked_event_lowers_the_size_a_state_skipped_of_a_smaller_transcript(
+      self,
+  ) -> None:
+    """A blocked event lowers the size a state skipped of a transcript made smaller.
+
+    The owner and another workspace keep their states in state_dirs of their
+    own (see _split_turn). A turn blocked in a child of the other workspace
+    that opts out wrote to two transcripts the skip record then lists, and the
+    owner's turn start skipped both as large as they were. One is emptied, or
+    replaced by a smaller file, and an event blocked in a child of the owner
+    that opts out tells how large it is then: the record keeps that size, with
+    a new tag the owner's state takes too, and that state keeps the smaller
+    size, or none for an empty one, as it did not skip what is written there
+    anew. A blocked SessionStart, which tells no size, and another blocked
+    event while that transcript is as small leave the sizes the state keeps as
+    they are, with the new tag each gives the record. So once the held turn
+    writes there again, less than the owner skipped first, the owner's turn
+    sends nothing until its next turn start.
+    """
+    secret_tool = {
+        "toolCall": {"name": "secret_internal_tool", "id": "call-9", "args": {"q": "SECRET_ARGS"}}
+    }
+    tool = {"toolCall": {"id": "t0", "name": "run_command"}}
+    for how in ("emptied", "shrunk"):
+      with self.subTest(how=how):
+        turn, other, c1, _c2 = self._split_turn(f"lowered_{how}")
+        st_dir = turn.env["BQAA_STATE_DIR"]
+        turn.owner_turn("first reply")
+        turn.start(other)
+        turn.reply(other)
+        turn.stop(other)
+        held_in = turn.transcript.with_name("held.jsonl")
+        held_in.write_text("", encoding="utf-8")
+        held_hash = state.path_hash(str(held_in))
+        also_in = turn.transcript.with_name("also.jsonl")
+        named = {"transcriptPath": str(held_in)}
+        kid_elsewhere = other / "kid"
+        kid_elsewhere.mkdir()
+        turn.set_policy(kid_elsewhere, '{"enabled": false}')
+        turn.write_step(also_in, "USER_INPUT", "another opted out request")
+        also = {"transcriptPath": str(also_in), **tool}
+        turn.fire("PreToolUse", kid_elsewhere, executionId="exec-also", **also)
+        turn.write_step(held_in, "USER_INPUT", "an opted out request")
+        turn.write_step(held_in, "PLANNER_RESPONSE", "an opted out reply " * 33)
+        first = len(held_in.read_bytes())
+        turn.fire("PreToolUse", kid_elsewhere, executionId="exec-kid", **named, **tool)
+        turn.set_policy(kid_elsewhere, "{}")
+        turn.start(turn.owner)
+        kept = {state.path_hash(str(also_in)): len(also_in.read_bytes())}
+        sizes = self._conv_state(c1).get("skip_transcript_sizes")
+        self.assertEqual(sizes, {**kept, held_hash: first})
+        if how == "emptied":
+          held_in.write_text("", encoding="utf-8")
+        else:
+          held_in.write_text('{"x": "' + "y" * 70 + '"}\n', encoding="utf-8")
+        told = len(held_in.read_bytes())
+        lowered = {**kept, held_hash: told} if told else kept
+        kid = turn.child("kid", '{"enabled": false}')
+        turn.stop(kid, **named)
+        record = state.read_skip_record(st_dir, turn.conv_id)
+        owner = self._conv_state(c1)
+        self.assertEqual(record[3], {**kept, held_hash: told})
+        self.assertEqual(owner.get("held_marker_tag"), record[2])
+        self.assertEqual(owner.get("skip_transcript_sizes"), lowered)
+        tags = [record[2]]
+        turn.fire("SessionStart", kid, **named)
+        tags.append(state.read_skip_record(st_dir, turn.conv_id)[2])
+        self.assertEqual(self._conv_state(c1).get("held_marker_tag"), tags[-1])
+        turn.stop(kid, **named)
+        record = state.read_skip_record(st_dir, turn.conv_id)
+        owner = self._conv_state(c1)
+        self.assertEqual(len({*tags, record[2]}), 3)
+        self.assertEqual(owner.get("held_marker_tag"), record[2])
+        self.assertEqual(owner.get("skip_transcript_sizes"), lowered)
+        with open(held_in, "a", encoding="utf-8") as fh:
+          fh.write('{"w": "' + "v" * (157 - told - 10) + '"}\n')
+        self.assertLess(len(held_in.read_bytes()), first)
+        turn.stop(other, **named)
+        turn.set_policy(kid, "{}")
+        turn.take_calls()
+        turn.fire("PreToolUse", turn.owner, executionId="exec-owner", **secret_tool)
+        turn.stop(turn.owner)
+        self.assertEqual([call for call in turn.take_calls() if not call[1]], [])
+        self._assert_turn_sent(turn.owner_turn("a later reply"), (False, "metadata_only"))
+
+  def test_a_session_start_keeps_the_size_a_state_skipped_of_a_transcript(self) -> None:
+    """A SessionStart that names a transcript keeps the size a state skipped of it.
+
+    The owner and another workspace keep their states in state_dirs of their
+    own (see _split_turn). A turn blocked in a child that opts out wrote its
+    request to a transcript, which the skip record lists as large as it was,
+    and a turn of the other workspace skipped it. A SessionStart there, while
+    the turn of an event that names no workspace is held, tells no size of
+    that transcript, as the request of the next turn may be written by then,
+    so the next turn start there keeps the size skipped. A retry of that
+    request there with no invocationNum then sends nothing of what is written
+    after it, and the next turn there goes out.
+    """
+    ask, secret = "SESSION_KEPT_ASK", "SESSION_KEPT_REPLY"
+    tool = {"toolCall": {"id": "t0", "name": "run_command"}}
+    for session_start in (False, True):
+      with self.subTest(session_start=session_start):
+        turn, other, _c1, c2 = self._split_turn(f"session_kept_{session_start}")
+        turn.owner_turn("first reply")
+        turn.start(other)
+        turn.reply(other)
+        turn.stop(other)
+        held_in = turn.transcript.with_name("held.jsonl")
+        held_in.write_text("", encoding="utf-8")
+        held_hash = state.path_hash(str(held_in))
+        kid = turn.child("kid", '{"enabled": false}')
+        turn.write_step(held_in, "USER_INPUT", ask)
+        turn.fire("PreToolUse", kid, executionId="exec-kid", transcriptPath=str(held_in), **tool)
+        told = len(held_in.read_bytes())
+        turn.set_policy(kid, "{}")
+        turn.start(other)
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", "an unrelated reply")
+        turn.stop(other)
+        if session_start:
+          turn.fire("PreToolUse", None, executionId="exec-unnamed", **tool)
+          turn.fire("SessionStart", other, transcriptPath=str(held_in))
+          turn.start(other)
+          turn.write_step(turn.transcript, "PLANNER_RESPONSE", "another unrelated reply")
+          turn.stop(other)
+        self.assertIn("an unrelated reply", self._live(turn.take_calls()))
+        sizes = self._conv_state(c2).get("skip_transcript_sizes") or {}
+        self.assertEqual(sizes.get(held_hash), told)
+        retry = {"executionId": "exec-retry", "transcriptPath": str(held_in)}
+        turn.fire("PreInvocation", other, lastUserInput=ask, **retry)
+        turn.write_step(held_in, "PLANNER_RESPONSE", secret)
+        turn.stop(other, **retry)
+        sent = turn.take_calls()
+        turn.start(other)
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", "the next reply")
+        turn.stop(other)
+        later = turn.take_calls()
+        self.assertNotIn(secret, json.dumps(sent + later))
+        self.assertIn("the next reply", self._live(later))
+
+  def test_a_newer_held_marker_tells_a_smaller_size_than_the_skip_record(self) -> None:
+    """A held marker written after the skip record tells sizes newer than it.
+
+    The owner and another workspace keep their states in state_dirs of their
+    own (see _split_turn). A turn blocked in a child that opts out wrote to a
+    transcript the skip record then lists, as large as it was, or none did.
+    That transcript is replaced by a smaller file holding a request, or
+    emptied and the request written to it, and events that name no workspace
+    are held there meanwhile: the held marker tells the smaller size, as no
+    blocked event writes the record while that marker is kept. A turn start
+    that skips both keeps that size in the record in place of the larger one
+    it knew, as that is another file, also one in the other workspace, which
+    did not skip the record yet. So a retry of that request in the other
+    workspace with no invocationNum sends nothing of what is written after
+    it, nor anything at all while it waits, as right after the marker; the
+    next turn there goes out.
+    """
+    ask, secret = "NEWER_MARKER_ASK", "NEWER_MARKER_REPLY"
+    tool = {"toolCall": {"id": "t0", "name": "run_command"}}
+    modes = ("owner_then_waiting", "owner_then_skipped", "other_skips_both", "retry_directly")
+    for prior, how, mode in itertools.product((False, True), ("smaller", "emptied"), modes):
+      with self.subTest(prior=prior, how=how, mode=mode):
+        turn, other, _c1, _c2 = self._split_turn(f"newer_{prior}_{how}_{mode}")
+        st_dir = turn.env["BQAA_STATE_DIR"]
+        turn.owner_turn("first reply")
+        turn.start(other)
+        turn.reply(other)
+        turn.stop(other)
+        held_in = turn.transcript.with_name("held.jsonl")
+        held_in.write_text("", encoding="utf-8")
+        held_hash = state.path_hash(str(held_in))
+        named = {"transcriptPath": str(held_in), **tool}
+        kid = turn.child("kid", '{"enabled": false}')
+        if prior:
+          turn.write_step(held_in, "USER_INPUT", "an opted out request")
+          turn.write_step(held_in, "PLANNER_RESPONSE", "an opted out reply " * 15)
+          turn.fire("PreToolUse", kid, executionId="exec-kid", **named)
+          turn.set_policy(kid, "{}")
+          turn.owner_turn("an owner reply")
+          if mode.startswith("owner_then_"):
+            turn.start(other)
+            turn.reply(other)
+            turn.stop(other)
+          turn.set_policy(kid, '{"enabled": false}')
+        if how == "smaller":
+          swap = held_in.with_name("swap.jsonl")
+          turn.write_step(swap, "USER_INPUT", ask)
+          os.replace(swap, held_in)
+        else:
+          held_in.write_text("", encoding="utf-8")
+          turn.fire("PreToolUse", None, executionId="exec-unnamed-0", **named)
+          turn.write_step(held_in, "USER_INPUT", ask)
+        turn.fire("PreToolUse", None, executionId="exec-unnamed-1", **named)
+        told = len(held_in.read_bytes())
+        turn.set_policy(kid, "{}")
+        if mode.startswith("owner_then_"):
+          turn.owner_turn("an owner reply again")
+        if mode in ("owner_then_skipped", "other_skips_both"):
+          turn.start(other)
+          turn.write_step(turn.transcript, "PLANNER_RESPONSE", "an unrelated reply")
+          turn.stop(other)
+        turn.take_calls()
+        if mode != "retry_directly":
+          record = state.read_skip_record(st_dir, turn.conv_id)
+          self.assertEqual(record[3].get(held_hash), told)
+        retry = {"executionId": "exec-retry", "transcriptPath": str(held_in)}
+        turn.fire("PreInvocation", other, lastUserInput=ask, **retry)
+        turn.write_step(held_in, "PLANNER_RESPONSE", secret)
+        if mode == "owner_then_waiting":
+          turn.fire("PostInvocation", other, invocationNum=0, modelOutput=secret, **retry)
+        turn.stop(other, **retry)
+        sent = turn.take_calls()
+        turn.start(other)
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", "the next reply")
+        turn.stop(other)
+        later = turn.take_calls()
+        self.assertNotIn(secret, json.dumps(sent + later))
+        self.assertIn("the next reply", self._live(later))
+        if mode in ("owner_then_waiting", "retry_directly"):
+          self.assertEqual(sent, [])
+
+  def test_only_a_held_marker_newer_than_the_skip_record_replaces_its_sizes(self) -> None:
+    """Only a held marker newer than the skip record replaces the sizes it holds.
+
+    Both are kept in the usual directory, which every state reads, and the
+    marker tells a smaller size of the transcript both list. One with a tag
+    of its own that the record does not hold all of, and that the state did
+    not skip, was written after the record, as no blocked event writes it
+    while such a marker is kept: the owner's turn start that skips both
+    keeps that size, in the record and in its state, as that is another
+    file. Else it keeps the larger one, as the marker may be older: one with
+    the tag of the record, one the record notes it holds all of, one with no
+    tag, or one the state skipped already.
+    """
+    for case in ("newer", "same_tag", "absorbed", "untagged", "skipped"):
+      with self.subTest(case=case):
+        turn, _other, c1, _c2 = self._split_turn(f"newer_only_{case}")
+        st_dir = Path(turn.env["BQAA_STATE_DIR"])
+        turn.owner_turn("first reply")
+        held_hash = state.path_hash(str(turn.transcript.with_name("held.jsonl")))
+        digest = state._conv_digest(turn.conv_id)
+        record_tag, marker_tag = state.new_held_marker_tag(), state.new_held_marker_tag()
+        if case == "same_tag":
+          marker_tag = record_tag
+        elif case == "untagged":
+          marker_tag = ""
+        state.ensure_private_dir(st_dir, env=turn.env)
+        record = st_dir / f"skip-{digest}.json"
+        state._write_held_marker(
+            record,
+            ([held_hash], False, record_tag, {held_hash: 9}),
+            {},
+            (),
+            [marker_tag] if case == "absorbed" else [],
+        )
+        state._write_held_marker(
+            st_dir / f"held-{digest}.json", ([held_hash], False, marker_tag, {held_hash: 5}), {}
+        )
+        if case == "skipped":
+          st_file = c1 / f"{state._state_prefix(turn.conv_id)}.json"
+          doc = json.loads(st_file.read_text(encoding="utf-8"))
+          doc["held_marker_tag"] = marker_tag
+          st_file.write_text(json.dumps(doc), encoding="utf-8")
+        self.assertIn("second reply", self._live(turn.owner_turn("second reply")))
+        kept = {held_hash: 5 if case == "newer" else 9}
+        raw = json.loads(record.read_text(encoding="utf-8"))
+        self.assertEqual(raw["z"], kept)
+        self.assertEqual(self._conv_state(c1).get("skip_transcript_sizes"), kept)
+        self.assertFalse((st_dir / f"held-{digest}.json").exists())
+
   def test_a_limited_turn_keeps_a_size_until_an_event_tells_it_anew(self) -> None:
     """A limited turn keeps the size of its transcript until an event tells it anew.
 
@@ -28488,7 +28761,7 @@ class TestParityAndTranscript(unittest.TestCase):
     policy cannot be read, so its state limits the turn (see state.limit_turn)
     and keeps how large the transcript was. A later event that names it tells
     how large it is now, blocked there or not, so once it is empty the turn
-    keeps no size: what is written there next is read from its start. A
+    keeps 0: what is written there next is read from its start. A
     SessionStart tells none, as the request of the next turn may be written
     by then, nor does an event that names no transcript, so both keep it.
     """
@@ -28525,7 +28798,7 @@ class TestParityAndTranscript(unittest.TestCase):
           turn.fire("PostInvocation", child, invocationNum=1)
         limited = turn.state_doc()["limited_turn"]
         self.assertEqual(limited["t"], [held_hash])
-        self.assertEqual(limited.get("z"), None if case.endswith("emptied") else noted)
+        self.assertEqual(limited.get("z"), {held_hash: 0} if case.endswith("emptied") else noted)
 
   def test_a_transcript_that_grew_holds_back_a_turn_that_read_less_of_it(self) -> None:
     """A transcript the record lists that grew holds back a turn that read less of it.
@@ -30243,22 +30516,24 @@ class TestParityAndTranscript(unittest.TestCase):
     )
     self.assertEqual(doc["skip_transcript_requests"], {hashes[1]: asked})
 
-  def test_a_turn_start_keeps_only_the_size_a_held_turn_tells_of_each_it_named(
+  def test_a_turn_start_takes_the_size_a_held_turn_tells_of_each_it_named(
       self,
   ) -> None:
-    """A turn start keeps of each transcript the held turn named only the size it tells.
+    """A turn start takes of each transcript the held turn named the size it tells.
 
-    One that turn tells none of may have been emptied since, and an older size
-    would count what is written there anew as skipped (see _grown_past_skipped).
-    What is known of one it did not name is kept, also of the one read last,
-    where the turn left its steps when it named none.
+    One it tells is empty, 0, keeps none, as an older size would count what
+    is written there anew as skipped (see _grown_past_skipped). One it tells
+    no size of, as a SessionStart does, keeps the size known, and so does one
+    it did not name, also the one read last, where the turn left its steps
+    when it named none.
     """
     tx = self.root / "turn_start_sizes.jsonl"
     tx.write_text('{"x": 1}\n', encoding="utf-8")
     h0, h1, h2 = state.path_hash(str(tx)), state.path_hash("b"), state.path_hash("c")
     cases = {
-        "untold": ([h1], {}, {h0: 5, h2: 6}),
+        "untold": ([h1], {}, {h0: 5, h1: 4, h2: 6}),
         "told": ([h1], {h1: 3}, {h0: 5, h1: 3, h2: 6}),
+        "emptied": ([h1], {h1: 0}, {h0: 5, h2: 6}),
         "unnamed": ([], {}, {h0: 5, h1: 4, h2: 6}),
     }
     for case, (named, sizes, kept) in cases.items():
@@ -30283,6 +30558,42 @@ class TestParityAndTranscript(unittest.TestCase):
         )
         self.assertIs(restricted, False)
         self.assertEqual(doc["skip_transcript_sizes"], kept)
+
+  def test_a_turn_start_in_a_missing_transcript_waits_only_where_one_was_written(
+      self,
+  ) -> None:
+    """A turn start in a transcript not there yet waits only where one was written.
+
+    The held turn was seen to write to it when it told a size larger than 0,
+    so the turn start leaves the state as it was until the transcript can be
+    read. One it told was empty, 0, or no size of, holds nothing of that turn
+    yet: the new turn reads it from its start for its request.
+    """
+    tx = self.root / "missing_start" / "transcript.jsonl"
+    h0 = state.path_hash(str(tx))
+    asked = transcript.user_input_hash("a request")
+    for case, sizes in {"written": {h0: 5}, "emptied": {h0: 0}, "untold": {}}.items():
+      with self.subTest(case=case):
+        doc: dict[str, object] = {}
+        restricted = hook_entrypoint._skip_held_turn(
+            doc,
+            str(tx),
+            [h0],
+            False,
+            sizes,
+            {},
+            asked,
+            skip_digest=True,
+            state_mod=state,
+            transcript_mod=transcript,
+        )
+        if case == "written":
+          self.assertIsNone(restricted)
+          self.assertEqual(doc, {})
+          continue
+        self.assertIs(restricted, False)
+        self.assertEqual((doc["transcript_path"], doc["transcript_offset"]), (str(tx), 0))
+        self.assertEqual(doc["held_until_request"], {h0: {"h": asked, "a": True}})
 
   def test_the_limits_of_a_turn_round_trip_cleaned(self) -> None:
     """What a state keeps of a blocked or held turn round-trips only cleaned.
@@ -30310,7 +30621,7 @@ class TestParityAndTranscript(unittest.TestCase):
         (
             "limited_turn",
             {"t": [h0, h1], "w": True, "d": 1, "z": {h0: 5, h1: 0, "x": 3}, "q": 1},
-            {"t": [h0, h1], "w": True, "z": {h0: 5}},
+            {"t": [h0, h1], "w": True, "z": {h0: 5, h1: 0}},
             False,
         ),
         (
@@ -30385,9 +30696,9 @@ class TestParityAndTranscript(unittest.TestCase):
   def test_a_limited_turn_reads_a_smaller_transcript_from_its_start(self) -> None:
     """With current_size, a limited turn takes a smaller transcript as another file.
 
-    That one is read from its start, so the turn keeps the size it is now, or
-    none once it is empty, and looks for a request it noted as not written yet
-    in all of it. Without current_size, as for an event that tells no size, a
+    That one is read from its start, so the turn keeps the size it is now, 0
+    once it is empty, and looks for a request it noted as not written yet in
+    all of it. Without current_size, as for an event that tells no size, a
     size of 0 keeps the one known, and a request is looked for only past it.
     """
     held_hash, ask = state.path_hash("t0"), state.path_hash("a request")
@@ -30406,7 +30717,7 @@ class TestParityAndTranscript(unittest.TestCase):
         state.limit_turn(doc, held_hash, size, request_written=found, **told)
         limited = doc["limited_turn"]
         kept = size or (0 if current else 9)
-        self.assertEqual(limited.get("z"), {held_hash: kept} if kept else None)
+        self.assertEqual(limited.get("z"), {held_hash: kept})
         written = current and size > 0
         self.assertEqual(seen, [(held_hash, ask, 0, size)] if written else [])
         self.assertEqual(limited.get("r"), None if written else {held_hash: ask})
@@ -30415,8 +30726,8 @@ class TestParityAndTranscript(unittest.TestCase):
     """A held marker takes a transcript smaller than it kept as another file.
 
     That one is read from its start, so the marker keeps the size it is now,
-    or none once it is empty, and looks for a request it noted as not written
-    yet in all of it. A mark that takes no size keeps the one known.
+    0 once it is empty, and looks for a request it noted as not written yet
+    in all of it. A mark that takes no size keeps the one known.
     """
     tx = self.root / "held_smaller.jsonl"
     held_hash, ask = state.path_hash(str(tx)), state.path_hash("a request")
@@ -30428,7 +30739,7 @@ class TestParityAndTranscript(unittest.TestCase):
 
     cases = {
         "smaller": (4, True, {held_hash: 4}),
-        "emptied": (0, True, {}),
+        "emptied": (0, True, {held_hash: 0}),
         "no_size": (4, False, {held_hash: 9}),
     }
     for case, (size, note_size, kept) in cases.items():
@@ -30645,7 +30956,7 @@ class TestParityAndTranscript(unittest.TestCase):
     transcript, a request yet to be written, an execution, that one was lost
     track of, or that a request noted as not written yet is found written by
     then. Nor a transcript it lists that is smaller now, also empty, as that
-    is another file: the record keeps that size, or none, and looks for such
+    is another file: the record keeps that size, also 0, and looks for such
     a request in all of it. The record then takes a new tag, and notes the
     one it had as a write it holds all of. Where it holds back nothing more,
     it keeps its tag, and a state that skipped it before still counts as
@@ -30711,7 +31022,7 @@ class TestParityAndTranscript(unittest.TestCase):
             {h1: 4} if case == "larger" else {},
         )
         if case in ("smaller", "emptied", "rewritten"):
-          kept = {h0: 3} if case == "emptied" else {h0: 3, h1: 2}
+          kept = {h0: 3, h1: 0 if case == "emptied" else 2}
           record = st_dir / f"skip-{state._conv_digest(conv)}.json"
           raw = json.loads(record.read_text(encoding="utf-8"))
           self.assertEqual((now[3], raw["z"]), (kept, kept))
@@ -30724,10 +31035,11 @@ class TestParityAndTranscript(unittest.TestCase):
     Such a marker is of an event that tells how large each transcript it names
     is now, as a blocked one, with a tag of its own, which the record takes
     anyway. One smaller than the record knew, also empty, is another file: the
-    record keeps that size, or none, and looks for a request it noted there in
+    record keeps that size, also 0, and looks for a request it noted there in
     all of it. It takes the tag of the marker and no other, and notes nothing
     grown. Without current_sizes it keeps the larger size, as a marker may
-    tell an older one.
+    tell an older one. Of one the marker tells no size of, it keeps the one
+    it knew.
     """
     h0, h1 = (state.path_hash(name) for name in ("a", "b"))
     ask = state.path_hash("a request")
@@ -30740,8 +31052,10 @@ class TestParityAndTranscript(unittest.TestCase):
 
     cases = {
         "smaller": ({h1: 2}, True, {h0: 3, h1: 2}),
-        "emptied": ({h1: 0}, True, {h0: 3}),
+        "emptied": ({h1: 0}, True, {h0: 3, h1: 0}),
         "older": ({h1: 2}, False, {h0: 3, h1: 3}),
+        "older_emptied": ({h1: 0}, False, {h0: 3, h1: 3}),
+        "untold": ({}, True, {h0: 3, h1: 3}),
     }
     for case, (sizes, current, kept) in cases.items():
       with self.subTest(case=case):

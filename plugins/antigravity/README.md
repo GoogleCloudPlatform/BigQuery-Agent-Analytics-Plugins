@@ -641,8 +641,8 @@ tighten-only**:
   start too, and what is left of a turn in progress there is not sent. That
   recurs with each such event until a turn starts in the state it ran in. The
   record takes a new tag as well when a transcript it lists is smaller than it
-  knew, also empty, as that is another file, and keeps the smaller size, or
-  none for an empty one. A larger size keeps the tag, but the record notes it
+  knew, also empty, as that is another file, and keeps the smaller size, 0
+  for an empty one. A larger size keeps the tag, but the record notes it
   until it takes another: a state that skipped the record, but less of that
   transcript, waits for its next turn start as well, unless that is the one it
   reads now, and it read that file as far. It tells that by the path and
@@ -655,8 +655,17 @@ tighten-only**:
   large the transcript it names is then, also when empty, as a smaller size
   is that of another file there too; a `SessionStart` adds none, as the
   request of the next turn may be written by then. A state that skips the
-  record again keeps of each transcript it lists only the size the record
-  tells, if any, as one it knew may be of a file emptied since. Only sizes
+  record again takes of each transcript it lists the size the record tells,
+  none where that is 0, as what is written to an emptied file was not
+  skipped, and keeps the size it knew where the record tells none. The state
+  of a blocked event that takes the new tag of the record takes a smaller
+  size it tells too. A held marker with a tag of its own that the record
+  does not hold all of, and that the state did not skip, is taken as written
+  after the record where both are kept in the first directory, as no blocked
+  event writes the record while such a marker is kept. So a turn start that
+  adds the marker to the record keeps a smaller size the marker tells, as
+  that is another file, and a retry with no `invocationNum` right after the
+  marker tells by that size whether it is of the held turn. Only sizes
   that events tell count, so another file of the same size put in the
   place of a listed transcript is not told apart. When the first directory
   cannot take the record, as its lock is not free, it goes to the next one,

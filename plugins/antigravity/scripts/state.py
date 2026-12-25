@@ -789,7 +789,11 @@ def _sanitize_held_until(raw: Any) -> tuple[dict[str, dict[str, Any]], bool]:
 
 
 def _sanitize_sizes(raw: Any, hashes: Sequence[str]) -> dict[str, int]:
-  """The sizes ``raw`` holds for ``hashes``, each more than 0."""
+  """The sizes ``raw`` holds for ``hashes``, 0 for one that was empty.
+
+  One with none was not told: a SessionStart tells no size, as the request
+  of the next turn may be written by then.
+  """
   if not isinstance(raw, dict):
     return {}
   return {
@@ -797,7 +801,7 @@ def _sanitize_sizes(raw: Any, hashes: Sequence[str]) -> dict[str, int]:
       for h in hashes
       if isinstance(raw.get(h), int)
       and not isinstance(raw[h], bool)
-      and raw[h] > 0
+      and raw[h] >= 0
   }
 
 
@@ -1010,8 +1014,8 @@ def limit_turn(
   hash ``execution`` is of the one of this event (see execution_hash). With
   ``current_size``, as of an event that tells how large the transcript is
   now, a smaller ``size`` is another file, read from its start: ``z`` keeps
-  that size, or none for an empty one, and a request noted there is looked
-  for in all of it. Else a ``size`` of 0 keeps the one known.
+  that size, 0 for an empty one, and a request noted there is looked for in
+  all of it. Else a ``size`` of 0 keeps the one known.
   """
   raw = state.get("limited_turn")
   limited = dict(raw) if isinstance(raw, dict) else {}
@@ -1020,13 +1024,12 @@ def limit_turn(
   known_size = sizes.get(transcript_hash, 0)
   if current_size and size < known_size:
     known_size = 0
-    del sizes[transcript_hash]
   # A later event of the turn that is not blocked lists one only with room.
   if _is_hex_hash(transcript_hash) and (
       dry_run or without_text or len(hashes) < _MAX_HELD_TRANSCRIPTS
   ):
     hashes.append(transcript_hash)
-    if size > 0:
+    if size > 0 or current_size:
       sizes[transcript_hash] = size
   if len(hashes) > _MAX_HELD_TRANSCRIPTS:
     del hashes[: len(hashes) - _MAX_HELD_TRANSCRIPTS]
@@ -3199,7 +3202,8 @@ def _held_marker_lock(directory: Path, timeout_s: float) -> Iterator[bool]:
 
 
 # What a held marker holds (see read_held_marker_with_tag): the transcripts it
-# lists, whether it lost track of one, its tag, and the size of each listed.
+# lists, whether it lost track of one, its tag, and the size of each listed
+# that an event told (see _sanitize_sizes).
 _HeldMarker = tuple[list[str], bool, str, dict[str, int]]
 
 
@@ -3356,8 +3360,8 @@ def mark_transcript_held(
   transcript is as well, as a request found before that is one of the held
   turn, and the request that turn has yet to write (see note_held_request for
   ``request_hash``, ``ran_steps`` and ``request_written``). One smaller than
-  it kept is another file, read from its start, so it keeps that size, or none
-  for one emptied, and looks for such a request in all of it. It keeps the hash
+  it kept is another file, read from its start, so it keeps that size, 0 for
+  one emptied, and looks for such a request in all of it. It keeps the hash
   ``execution`` is of the execution of the event too, as later events of that
   one send nothing (see execution_hash). Rewriting it keeps it fresh for the
   sweep, and gives it a new random tag, so what was read of it before tells
@@ -3385,7 +3389,6 @@ def mark_transcript_held(
         known_size = sizes.get(held, 0)
         if note_size and size < known_size:
           known_size = 0
-          del sizes[held]
         note_held_request(
             requests,
             held,
@@ -3395,7 +3398,7 @@ def mark_transcript_held(
             known_size,
             request_written,
         )
-        if size > 0:
+        if note_size:
           sizes[held] = size
       _write_held_marker(
           path,
@@ -3595,11 +3598,13 @@ def add_to_skip_record(
   once it takes another tag, as no state skipped it with that one yet. With
   ``renew_tag``, as of an event that tells how large each is now, a smaller
   size of one it lists gives it a new tag too, as that is another file, read
-  from its start: the record keeps that size, or none for an empty one, and
-  looks for a request it noted there in all of it. So it does with
-  ``current_sizes``, for a ``marker`` of such an event with a new tag of its
-  own, as the record takes another tag then anyway. Else it keeps the larger
-  one, as a marker added may tell an older size.
+  from its start: the record keeps that size, 0 for an empty one, and looks
+  for a request it noted there in all of it. So it does with
+  ``current_sizes``, for a ``marker`` with a new tag of its own whose sizes
+  are newer than those of the record, as of such an event, or of a held
+  marker written since the record was: the record takes another tag then
+  anyway. Else it keeps the larger one, as a marker added may tell an older
+  size.
   Nothing is written while the lock of its directory cannot be taken within
   ``lock_timeout_s``: another hook may write the record meanwhile, and what
   either adds would be lost. The requests a held marker there says are not
@@ -3649,9 +3654,7 @@ def add_to_skip_record(
           [*(h for h in hashes if h not in marker[0]), *marker[0]],
           bool(over or marker[1]),
           tag or new_held_marker_tag(),
-          merge_held_sizes(
-              known, {h: s for h, s in marker[3].items() if s > 0}
-          ),
+          merge_held_sizes(known, marker[3]),
       )
       requests = dict(noted)
       for added in marker[0]:

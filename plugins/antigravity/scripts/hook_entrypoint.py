@@ -1219,10 +1219,10 @@ def _skip_held_transcripts(
   Each of ``hashes``, from a held marker (see state.mark_transcript_held), is
   from then on read only from where it ends whenever it would be read from
   its start (see _tail_transcript_into_state). ``sizes`` holds how large each
-  was when that turn last named it, where that is known, and ``requests`` what
-  that turn was asked (see state.note_held_request). When the marker lost
-  track of one, or more are listed than kept, the conversation stays dry-run
-  metadata_only for good. Returns whether it does.
+  was when that turn last named it, where that is known, 0 for an empty one,
+  and ``requests`` what that turn was asked (see state.note_held_request).
+  When the marker lost track of one, or more are listed than kept, the
+  conversation stays dry-run metadata_only for good. Returns whether it does.
   """
   raw = state.get("skip_transcript_hashes")
   skip = list(raw) if isinstance(raw, list) else []
@@ -1238,9 +1238,14 @@ def _skip_held_transcripts(
   known = state.get("skip_transcript_sizes")
   known = known if isinstance(known, dict) else {}
   if sizes or known:
-    # Only of those still listed, as one not kept is known no more.
+    # Only of those still listed, as one not kept is known no more. A size
+    # told replaces the one known, and none is kept for an empty one, as an
+    # older size would count what is written there anew as skipped (see
+    # _grown_past_skipped). One told none of, as by a SessionStart, keeps it.
     merged = {**known, **{h: sizes[h] for h in hashes if h in (sizes or {})}}
-    state["skip_transcript_sizes"] = {h: merged[h] for h in skip if h in merged}
+    state["skip_transcript_sizes"] = {
+        h: merged[h] for h in skip if merged.get(h)
+    }
   asked = state.get("skip_transcript_requests")
   asked = asked if isinstance(asked, dict) else {}
   if requests or asked:
@@ -1369,7 +1374,7 @@ def _skip_held_turn(
         skip_digest=skip_digest,
         request_hash=request_hash,
         held_size=sizes.get(cur_hash, 0),
-        may_be_missing=cur_hash not in sizes,
+        may_be_missing=not sizes.get(cur_hash),
         held_request=requests.get(cur_hash),
     ):
       return None
@@ -1416,15 +1421,6 @@ def _skip_held_turn(
         h: item
         for h, item in waiting.items()
         if h == starts_in or h not in listed
-    }
-  sized = state.get("skip_transcript_sizes")
-  if isinstance(sized, dict):
-    # Of each transcript that turn named, only the size it tells is known from
-    # then on: one it tells none of may have been emptied since, and an older
-    # size would count what is written there anew as skipped (see
-    # _grown_past_skipped).
-    state["skip_transcript_sizes"] = {
-        h: s for h, s in sized.items() if h not in hashes
     }
   return _skip_held_transcripts(
       state, listed, lost, state_mod=state_mod, sizes=sizes, requests=requests
@@ -4026,6 +4022,16 @@ def handle_hook(
       # too.
       return False
     state["held_marker_tag"] = tag
+    sized = state.get("skip_transcript_sizes")
+    if isinstance(sized, dict) and tx_hash in sizes:
+      if sizes[tx_hash] < sized.get(tx_hash, 0):
+        # The transcript is smaller now than this state skipped of it, so it
+        # is another file, which the record knows from here on: what is
+        # written there anew was not skipped (see _grown_past_skipped).
+        if sizes[tx_hash]:
+          sized[tx_hash] = sizes[tx_hash]
+        else:
+          del sized[tx_hash]
     return True
 
   def _limit_blocked_turn(
@@ -4083,7 +4089,8 @@ def handle_hook(
     # turn, or the next turn start: a record elsewhere would not hold all it
     # lists for every state, and one written since it was read would take a
     # new tag. The record that was skipped as well holds all a marker shared
-    # lists, which would else be shared again.
+    # lists, which would else be shared again. The record takes the size a
+    # marker newer than it tells, also a smaller one (see held_marker_newer).
     markers = dict(shared_markers)
     if held_marker_seen is not None:
       first = _record_dirs()[0]
@@ -4100,6 +4107,7 @@ def handle_hook(
           request_written=_request_written,
           absorbed=[seen_tag] if seen_tag else [],
           held_dir=held_marker_dir,
+          current_sizes=held_marker_newer,
       ):
         return
       markers[held_marker_dir] = held_marker_seen
@@ -4139,6 +4147,8 @@ def handle_hook(
   # The skip record it read, and where.
   skip_record_dir = ""
   skip_record: Any = None
+  # Whether that marker is newer than that record (see the turn start).
+  held_marker_newer = False
   # By directory, each marker of another one the skip record holds all of.
   shared_markers: dict[str, Any] = {}
   # The kinds of what another directory holds that could not be added to the
@@ -5612,6 +5622,41 @@ def handle_hook(
         held_marker_consumed = True
       elif skip_record is None and held_marker_seen is None:
         st.pop("held_marker_tag", None)
+      # The sizes a held marker tells are taken as newer than those of the
+      # skip record where both are kept in the first of _record_dirs, and the
+      # record does not hold all of the marker, which has a tag of its own
+      # this state did not skip: a blocked event does not write the record
+      # while such a marker is kept (see _record_blocked_transcript), nor does
+      # an event that waits for it (see _hold_while_waiting). One smaller then
+      # is another file, so it takes the place of the larger size the record
+      # holds (see _held_sizes). What another directory adds to the record
+      # (see _share_own_records) may be newer still.
+      held_marker_newer = bool(
+          held_marker_seen in waiting_for
+          and skip_record is not None
+          and held_marker_seen[2]
+          and held_marker_seen[2] != skip_record[2]
+          and held_marker_seen[2] not in skip_absorbed
+          and _same_dir(held_marker_dir, _record_dirs()[0])
+          and _same_dir(skip_record_dir, _record_dirs()[0])
+      )
+
+      def _held_sizes(
+          waiting: list[Any], limits: Mapping[str, Any]
+      ) -> dict[str, int]:
+        # How large each transcript was when the turn held or limited last
+        # named it, the largest known (see state.merge_held_sizes), but that
+        # the size a newer held marker tells replaces that of the skip record.
+        return state_mod.merge_held_sizes(
+            limits.get("z") or {},
+            *(
+                {**seen[3], **held_marker_seen[3]}
+                if held_marker_newer
+                else seen[3]
+                for seen in waiting
+            ),
+        )
+
       def _end_limited_turn() -> None:
         # The late events of that turn send nothing from then on (see
         # state.execution_hash).
@@ -5641,9 +5686,7 @@ def handle_hook(
         if start_num_known or not transcript_path:
           return False
         tx_hash = state_mod.path_hash(transcript_path)
-        held_size = state_mod.merge_held_sizes(
-            limits.get("z") or {}, *(seen[3] for seen in waiting)
-        ).get(tx_hash, 0)
+        held_size = _held_sizes(waiting, limits).get(tx_hash, 0)
         if held_size > state_mod.transcript_size(transcript_path):
           # One that is smaller now is no longer the file that turn wrote to.
           held_size = 0
@@ -5705,9 +5748,7 @@ def handle_hook(
           known: dict[str, Any] = dict.fromkeys(limited.get("t") or ())
           for seen in waiting_for:
             known.update(dict.fromkeys(seen[0]))
-          known_sizes = state_mod.merge_held_sizes(
-              limited.get("z") or {}, *(seen[3] for seen in waiting_for)
-          )
+          known_sizes = _held_sizes(waiting_for, limited)
           asked = state_mod.merge_held_requests(
               limited.get("r") or {},
               *(
