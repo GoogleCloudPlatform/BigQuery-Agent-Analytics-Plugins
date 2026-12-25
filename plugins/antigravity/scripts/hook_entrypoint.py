@@ -6173,7 +6173,7 @@ def handle_hook(
       # event id this report would take must have its outcome, and so must a
       # completed call that drops it as a repeat. After Stop, a call of another
       # outcome keeps the report in its turn. Without the module, as before.
-      # Where the report joins another turn below, its `inv` follows `inv_id`.
+      # Where the report joins another turn below, its `inv` is that turn's.
       hook_report = _guarded(
           lambda: _row_mod("llm_errors").report_facts(
               payload, inv=inv_id, cut=model_output_truncated,
@@ -8852,6 +8852,9 @@ def handle_hook(
 
       if is_delayed_prior_retry:
         if not (bool(matched_prior_turn_fb.get("dr")) and not cfg.dry_run) and not redelivered():
+          # The report is of that earlier turn, and so is the entry it keeps.
+          if hook_report:
+            hook_report["inv"] = str(matched_prior_turn_fb["i"])
           content_obj = {
               "content": model_output,
               "content_bytes": len(model_output.encode("utf-8", errors="replace")),
@@ -8886,6 +8889,9 @@ def handle_hook(
                   cfg=cfg,
               )
           )
+        else:
+          # A report that came again, or that the dry run holds, keeps no entry.
+          hook_report = None
       elif is_stopped_turn_retry:
         # As before, a report that matches a hook row of the turn repeats it.
         # After Stop, a retry of a call with a row of another outcome in the
@@ -8943,6 +8949,11 @@ def handle_hook(
                     cfg=cfg,
                 )
             )
+        elif not is_stopped_state:
+          # A retry that writes no row while a later turn runs keeps no entry:
+          # it would be one of that turn. After Stop, it keeps one, so that the
+          # report is known when it comes again.
+          hook_report = None
       elif matched_stopped_empty_tx and isinstance(last_stopped, Mapping):
         inv_id = str(last_stopped["i"])
         if hook_report:
@@ -9990,7 +10001,8 @@ def handle_hook(
         _follow_steps(late_steps)
       # For the steps of later hooks that name this report's hook row.
       _guarded(lambda: _row_mod("llm_links").remember_report(
-          st, hook_report, rows, privacy_mode=cfg.privacy_mode))
+          st, hook_report, rows, privacy_mode=cfg.privacy_mode,
+          transcript=incoming_tx_hash))
 
     elif event_name == "Stop":
       trace_id, inv_id, inv_span = _ensure_active_turn(

@@ -1056,9 +1056,9 @@ class TestRememberReport(unittest.TestCase):
   def _hook_row(event_id: Any = _HOOK_ROW, *, event_type: str = "LLM_RESPONSE", **attrs: Any) -> dict[str, Any]:
     return {"event_type": event_type, "event_id": event_id, "attributes": json.dumps({"source": "hook", "model": "pro", **attrs})}
 
-  def _remember(self, report: Any, rows: list[Any], st: dict[str, Any] | None = None, *, privacy_mode: str = "full") -> Any:
+  def _remember(self, report: Any, rows: list[Any], st: dict[str, Any] | None = None, *, privacy_mode: str = "full", **kwargs: Any) -> Any:
     st = {"transcript_path_hash": "a" * 64} if st is None else st
-    llm_links.remember_report(st, report, rows, privacy_mode=privacy_mode)
+    llm_links.remember_report(st, report, rows, privacy_mode=privacy_mode, **kwargs)
     return st.get("llm_reports")
 
   def test_entry_of_a_report(self) -> None:
@@ -1106,7 +1106,7 @@ class TestRememberReport(unittest.TestCase):
     self.assertFalse({"id", "ud", "md"} & set(entry))
 
   def test_report_that_comes_again_is_kept_only_with_a_hook_row(self) -> None:
-    """Without one, its entry would claim the step of its call against the first one's."""
+    """Without one, the entry of the first one tells when it comes again."""
 
     def facts(inv: str, **payload: Any) -> dict[str, Any]:
       return llm_errors.report_facts({"modelOutput": "Done.", "initialNumSteps": 1, "invocationNum": 0, **payload}, inv=inv, redact=_redact, model="pro")
@@ -1123,6 +1123,47 @@ class TestRememberReport(unittest.TestCase):
           after = self._remember(again, rows, st, privacy_mode=privacy_mode)
           self.assertEqual(after[:1], first)
           self.assertEqual(len(after), 2 if kept else 1)
+
+  def test_turn_of_the_entry_is_that_of_its_hook_row(self) -> None:
+    """A report that joins an earlier turn writes that turn's hook row. Without one such row, the turn is the report's."""
+    report = llm_errors.report_facts({"modelOutput": "Done."}, inv="inv-2")
+    of_turn_1 = {**self._hook_row(), "invocation_id": "inv-1"}
+    for name, rows, inv in (
+        ("a row of turn 1", [of_turn_1], "inv-1"),
+        ("a row of turn 1 and a step's", [{**of_turn_1, "attributes": json.dumps({"source": "hook", "step_type": "PLANNER_RESPONSE"}), "invocation_id": "inv-3"}, of_turn_1], "inv-1"),
+        ("a row without a turn", [self._hook_row()], "inv-2"),
+        ("a row with an empty turn", [{**of_turn_1, "invocation_id": ""}], "inv-2"),
+        ("two rows", [of_turn_1, {**of_turn_1, "event_id": _OTHER_HOOK_ROW}], "inv-2"),
+    ):
+      with self.subTest(name):
+        self.assertEqual([e["t"] for e in self._remember(report, rows)], [_sha(inv)])
+
+  def test_entry_without_a_hook_row_is_taken(self) -> None:
+    """No step can name such a report: its entry only tells when it comes again."""
+    report = llm_errors.report_facts({"modelOutput": "Done."}, inv="inv-1")
+    for name, rows, taken in (
+        ("one", [self._hook_row()], None),
+        ("none", [], True),
+        ("two", [self._hook_row(), self._hook_row(_OTHER_HOOK_ROW)], True),
+        ("one without an id", [self._hook_row(None)], True),
+    ):
+      with self.subTest(name):
+        self.assertEqual(self._remember(report, rows)[0].get("k"), taken)
+
+  def test_report_of_another_transcript_is_not_kept(self) -> None:
+    """The hook passes the hash of the report's path, of which the state keeps the first 16 digits. Without one, as before."""
+    report = llm_errors.report_facts({"modelOutput": "Done."}, inv="inv-1")
+    for name, transcript, want in (
+        ("the hook's", "a" * 24, [_saved()]),
+        ("the hook's, whole", "a" * 64, [_saved()]),
+        ("none", "", [_saved()]),
+        ("another", "b" * 24, None),
+        ("the same first 16 digits", "a" * 16 + "b" * 8, [_saved()]),
+    ):
+      with self.subTest(name):
+        self.assertEqual(self._remember(report, [self._hook_row()], transcript=transcript), want)
+    st = {"transcript_path_hash": "a" * 64, "llm_reports": [_saved(e=_OTHER_HOOK_ROW)]}
+    self.assertEqual(self._remember(report, [self._hook_row(_OTHER_HOOK_ROW)], st, transcript="b" * 24), [_saved(e=_OTHER_HOOK_ROW)])
 
   def test_reports_that_are_not_kept(self) -> None:
     good = llm_errors.report_facts({"modelOutput": "Done."}, inv="inv-1")
@@ -1166,7 +1207,7 @@ class TestRememberReport(unittest.TestCase):
     old = [_saved(n=i, e=f"{i:032x}") for i in range(llm_links.MAX_REPORTS + 3)]
     report = llm_errors.report_facts({"modelOutput": "Done."}, inv="inv-1")
     kept = self._remember(report, [], {"transcript_path_hash": "a" * 64, "llm_reports": old})
-    self.assertEqual(kept, [*old[-(llm_links.MAX_REPORTS - 1):], _saved(e=None)])
+    self.assertEqual(kept, [*old[-(llm_links.MAX_REPORTS - 1):], _saved(e=None, k=True)])
 
   def test_renumbered_transcript_keeps_no_step_positions(self) -> None:
     report = llm_errors.report_facts({"modelOutput": "Done.", "initialNumSteps": 3, "stepIdx": 4}, inv="inv-1", model="pro")

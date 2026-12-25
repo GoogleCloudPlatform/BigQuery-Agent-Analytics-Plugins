@@ -39,7 +39,8 @@ has the reply or says the error of just one of them, and that one is of an
 earlier hook. The step's row must be of the report's kind (an error for an
 error alone, else a reply), and the two must not name different models. Under
 `full`, the step at which the call of an error alone starts also becomes an
-error when it says that error.
+error when it says that error. The entry of a report that wrote no hook row
+claims no step.
 
 `is_redelivery` tells when a report comes again in a later turn, so that the
 hook writes no second row for it: an entry of an earlier turn in the same
@@ -428,6 +429,7 @@ def remember_report(
     rows: Sequence[Any],
     *,
     privacy_mode: str,
+    transcript: str = "",
 ) -> None:
   """Keeps the report of a PostInvocation hook for the steps of later batches.
 
@@ -436,17 +438,21 @@ def remember_report(
   where its call starts (`n`, `p`). From the report, it has the digests of its
   call (`id`), prompt (`ud`) and model (`md`), and only `full` keeps that of
   its reply (`o`) or of its error alone (`ed`). When the hook wrote one hook
-  row, it has that row's event id (`e`). The entry of a report that wrote the
-  same hook row is replaced, and this one is taken (`k`) or marked (`nc`) if
-  that one was. A report that comes again and wrote no row is not kept: its
-  entry would claim the step of its call against the first one's. At most
-  `MAX_REPORTS` are kept.
+  row, it has that row's event id (`e`), and its turn is that row's. The entry
+  of a report that wrote the same hook row is replaced, and this one is taken
+  (`k`) or marked (`nc`) if that one was. Without such a row, no step can name
+  the report, so its entry is taken from the start: it only tells when the
+  report comes again. A report that comes again and wrote no row is not kept.
+  Nor is a report of another transcript than the hook's, when the hook knows
+  it (`transcript`, the hash of its path). At most `MAX_REPORTS` are kept.
   """
   if not isinstance(report, Mapping) or report.get("stop"):
     return
   tx = str(st.get("transcript_path_hash") or "")[:16]
   er = report.get("er")
   if not tx or isinstance(er, bool) or er not in (0, 1, 2):
+    return
+  if transcript and str(transcript)[:16] != tx:
     return
   renumbered = _renumbered(st)
   entry: dict[str, Any] = {
@@ -469,10 +475,15 @@ def remember_report(
   for key in ("id", "ud", "md", *texts):
     if isinstance(report.get(key), str) and report[key]:
       entry[key] = report[key]
-  if len(hooks) == 1 and hooks[0].get("event_id"):
-    entry["e"] = str(hooks[0]["event_id"])
+  one = hooks[0] if len(hooks) == 1 else {}
+  if one.get("invocation_id"):
+    entry["t"] = _digest(str(one["invocation_id"]))
+  if one.get("event_id"):
+    entry["e"] = str(one["event_id"])
   elif is_redelivery(st, report, privacy_mode=privacy_mode):
     return
+  else:
+    entry["k"] = True
   saved = st.get("llm_reports")
   kept = [
       dict(x)
