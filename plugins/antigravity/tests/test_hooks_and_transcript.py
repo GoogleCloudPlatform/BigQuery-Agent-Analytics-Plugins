@@ -28147,15 +28147,27 @@ class TestParityAndTranscript(unittest.TestCase):
     there that reads on in that transcript, sends nothing of the owner's
     turn: also after a late event of a turn there in a child that opts out,
     which the record then holds with a new tag, or where it read on further,
-    but in a file since replaced by a smaller one. A request the record noted
-    as not written yet that is found written gives it a new tag. The next
-    turns of both go out, metadata_only in the other workspace after the
-    opt-out.
+    but in a file since replaced by one smaller than that. So does a retry
+    there where the owner's turn wrote to that transcript before the other
+    workspace skipped it, and it was then replaced by a smaller file, or
+    emptied: that is another file, so the record takes a new tag. A request
+    the record noted as not written yet that is found written gives it a new
+    tag too. The next turns of both go out, metadata_only in the other
+    workspace after the opt-out.
     """
     ask = "A_WAITING_ASK"
     secret = "A_WAITING_REPLY body"
     tool = {"toolCall": {"id": "t1", "name": "run_command"}, "executionId": "exec-dry"}
-    cases = ("retry", "read_on", "read_on_untold", "read_on_blocked", "replaced", "written")
+    cases = (
+        "retry",
+        "read_on",
+        "read_on_untold",
+        "read_on_blocked",
+        "replaced",
+        "written",
+        "shrunk",
+        "emptied",
+    )
     for case in cases:
       with self.subTest(case=case):
         turn, other, held_in, _skipped = self._skipped_elsewhere(f"grown_{case}")
@@ -28176,7 +28188,12 @@ class TestParityAndTranscript(unittest.TestCase):
               lastUserInput=ask,
               transcriptPath=str(wait_in) if case == "written" else "",
           )
-        if case in ("retry", "written"):
+        if case in ("shrunk", "emptied"):
+          # What it writes there first is all the other workspace skips.
+          turn.write_step(held_in, "USER_INPUT", "an earlier request")
+          turn.write_step(held_in, "PLANNER_RESPONSE", "an earlier reply " * 15)
+          turn.fire("PreToolUse", turn.owner, transcriptPath=str(held_in), **tool)
+        if case in ("retry", "written", "shrunk", "emptied"):
           turn.start(other)
           turn.write_step(turn.transcript, "PLANNER_RESPONSE", "another reply")
           turn.stop(other)
@@ -28193,11 +28210,18 @@ class TestParityAndTranscript(unittest.TestCase):
         before = state.read_skip_record(st_dir, turn.conv_id)
         if case == "written":
           wait_in.write_text("", encoding="utf-8")
-        if case == "replaced":
+        if case in ("replaced", "shrunk"):
           swap = held_in.with_name("swap.jsonl")
           turn.write_step(swap, "USER_INPUT", ask)
-          turn.write_step(swap, "PLANNER_RESPONSE", secret)
+          if case == "replaced":
+            turn.write_step(swap, "PLANNER_RESPONSE", secret)
           os.replace(swap, held_in)
+        elif case == "emptied":
+          # No event of the owner tells what it writes there since.
+          held_in.write_text("", encoding="utf-8")
+          turn.fire("PreToolUse", turn.owner, transcriptPath=str(held_in), **tool)
+          turn.write_step(held_in, "USER_INPUT", ask)
+          turn.write_step(held_in, "PLANNER_RESPONSE", secret)
         elif case == "read_on_untold":
           turn.write_step(held_in, "PLANNER_RESPONSE", secret)
         else:
@@ -28209,16 +28233,16 @@ class TestParityAndTranscript(unittest.TestCase):
           untold = {"transcriptPath": str(held_in)}
           turn.fire("PostInvocation", turn.owner, invocationNum=0, modelOutput=secret, **untold)
           turn.stop(turn.owner, lastAssistantMessage=secret, **untold)
-        else:
+        elif case != "emptied":
           turn.fire("PreToolUse", turn.owner, transcriptPath=str(wait_in), **tool)
           if case in ("read_on", "read_on_blocked"):
             own = {"executionId": "exec-dry", "transcriptPath": str(held_in)}
             turn.stop(turn.owner, lastAssistantMessage=secret, **own)
         now = state.read_skip_record(st_dir, turn.conv_id)
-        if case in ("retry", "replaced", "written"):
+        if case in ("retry", "replaced", "written", "shrunk", "emptied"):
           retry = {"executionId": "exec-retry", "transcriptPath": str(wait_in)}
           turn.fire("PreInvocation", other, lastUserInput=ask, **retry)
-          if case == "retry":
+          if case in ("retry", "shrunk"):
             turn.write_step(held_in, "PLANNER_RESPONSE", secret)
           turn.stop(other, **retry)
         else:
@@ -28264,7 +28288,7 @@ class TestParityAndTranscript(unittest.TestCase):
         self._assert_turn_sent(
             after, (False, "full") if case == "retry" else (True, "metadata_only")
         )
-        self.assertEqual(now[2] == before[2], case != "written")
+        self.assertEqual(now[2] == before[2], case not in ("written", "shrunk", "emptied"))
 
   def test_a_transcript_that_grew_holds_back_a_turn_that_read_less_of_it(self) -> None:
     """A transcript the record lists that grew holds back a turn that read less of it.
@@ -30269,12 +30293,14 @@ class TestParityAndTranscript(unittest.TestCase):
     A state that skipped the record did not skip what is added since: a
     transcript, a request yet to be written, an execution, that one was lost
     track of, or that a request noted as not written yet is found written by
-    then. The record then takes a new tag, and notes the one it had as a
-    write it holds all of. Where it holds back nothing more, it keeps its
-    tag, and a state that skipped it before still counts as having done so: a
-    size no larger than known, a transcript or execution it holds already,
-    also when that comes last now, or a larger size of a transcript it lists,
-    which the record notes (see read_skip_record_with_grown).
+    then. Nor a transcript it lists that is smaller now, also empty, as that
+    is another file: the record keeps that size, or none, and looks for such
+    a request in all of it. The record then takes a new tag, and notes the
+    one it had as a write it holds all of. Where it holds back nothing more,
+    it keeps its tag, and a state that skipped it before still counts as
+    having done so: the size known, a transcript or execution it holds
+    already, also when that comes last now, or a larger size of a transcript
+    it lists, which the record notes (see read_skip_record_with_grown).
     """
     h0, h1, h2 = (state.path_hash(name) for name in ("a", "b", "c"))
     ask = state.path_hash("a request")
@@ -30282,11 +30308,18 @@ class TestParityAndTranscript(unittest.TestCase):
     first = state.new_held_marker_tag()
     cases = {
         "nothing": (([h1], False, "", {h1: 3}), {}, False),
-        "smaller": (([h1], False, "", {h1: 2}), {}, False),
+        "smaller": (([h1], False, "", {h1: 2}), {}, True),
+        "emptied": (([h1], False, "", {h1: 0}), {}, True),
         "reordered": (([h0], False, "", {h0: 3}), {}, False),
         "rerun": (([], False, "", {}), {"executions": [ran]}, False),
         "larger": (([h1], False, "", {h1: 4}), {}, False),
         "written": (([h1], False, "", {h1: 4}), {"request_written": lambda *_: True}, True),
+        # Looked for in all of the smaller file.
+        "rewritten": (
+            ([h1], False, "", {h1: 2}),
+            {"request_written": lambda *seen: seen == (h1, ask, 0, 2)},
+            True,
+        ),
         "transcript": (([h2], False, "", {}), {}, True),
         "request": (([h1], False, "", {}), {"request_hash": ask}, True),
         "execution": (([], False, "", {}), {"executions": [new_run]}, True),
@@ -30304,8 +30337,8 @@ class TestParityAndTranscript(unittest.TestCase):
                 executions=[ran, ran_too],
             )
         )
-        if case == "written":
-          # A request noted as not written yet, which the larger size holds.
+        if case in ("written", "rewritten"):
+          # A request noted as not written yet, which the new size holds.
           self.assertTrue(
               state.add_to_skip_record(
                   st_dir,
@@ -30326,7 +30359,12 @@ class TestParityAndTranscript(unittest.TestCase):
             state.read_skip_record_with_grown(st_dir, conv)[2],
             {h1: 4} if case == "larger" else {},
         )
-        if case == "written":
+        if case in ("smaller", "emptied", "rewritten"):
+          kept = {h0: 3} if case == "emptied" else {h0: 3, h1: 2}
+          record = st_dir / f"skip-{state._conv_digest(conv)}.json"
+          raw = json.loads(record.read_text(encoding="utf-8"))
+          self.assertEqual((now[3], raw["z"]), (kept, kept))
+        if case in ("written", "rewritten"):
           self.assertEqual(state.read_held_requests(st_dir, conv), {})
 
   def test_a_skip_record_notes_what_its_transcripts_grew_to_while_it_keeps_its_tag(
@@ -30336,15 +30374,16 @@ class TestParityAndTranscript(unittest.TestCase):
 
     A state that keeps the tag skipped a transcript only as far as it was
     then (see read_skip_record_with_grown), so a larger size of one the record
-    lists is noted, but not a smaller one. Once the record takes another tag,
-    as when it adds a transcript, takes the tag of a held marker, or takes a
-    new one as it was written since it was read, it notes nothing until one
-    grows again; a marker with the tag it keeps adds to what it noted. It
-    notes only of the transcripts it lists. Where that makes no sense, the
-    record has no tag, so no state counts as having skipped it, and it takes
-    a new one, with nothing noted, when it is written again. A record copied
-    whole into another directory keeps both; one added to a record there
-    takes a new tag, with nothing noted.
+    lists is noted, but not the size known. Once the record takes another tag,
+    as when it adds a transcript, takes the tag of a held marker, takes a new
+    one as it was written since it was read, or as one it lists is smaller
+    now, which is another file, it notes nothing until one grows again; a
+    marker with the tag it keeps adds to what it noted. It notes only of the
+    transcripts it lists. Where that makes no sense, the record has no tag, so
+    no state counts as having skipped it, and it takes a new one, with nothing
+    noted, when it is written again. A record copied whole into another
+    directory keeps both; one added to a record there takes a new tag, with
+    nothing noted.
     """
     h0, h1, h2 = (state.path_hash(name) for name in ("a", "b", "c"))
     first, held_tag = state.new_held_marker_tag(), state.new_held_marker_tag()
@@ -30376,12 +30415,19 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(read(), (first, {}))
     self.assertEqual(add([h1], {h1: 5}), (first, {h1: 5}))
     self.assertEqual(add([h0], {h0: 4}), (first, {h0: 4, h1: 5}))
-    self.assertEqual(add([h1], {h1: 4}), (first, {h0: 4, h1: 5}))
+    self.assertEqual(add([h1], {h1: 5}), (first, {h0: 4, h1: 5}))
     self.assertEqual(add([h1], {h1: 6}), (first, {h0: 4, h1: 6}))
     renewed, grown = add([h2], {h2: 2})
     self.assertNotIn(renewed, (first, ""))
     self.assertEqual(grown, {})
     self.assertEqual(add([h2], {h2: 7}), (renewed, {h2: 7}))
+    smaller, grown = add([h2], {h2: 3})
+    self.assertNotIn(smaller, (first, renewed, ""))
+    self.assertEqual((grown, state.read_skip_record(st_dir, conv)[3][h2]), ({}, 3))
+    self.assertEqual(add([h2], {h2: 4}), (smaller, {h2: 4}))
+    # Without renew_tag, as for a marker added, a smaller size may be older.
+    self.assertTrue(state.add_to_skip_record(st_dir, conv, ([h2], False, "", {h2: 1}), None))
+    self.assertEqual(read(), (smaller, {h2: 4}))
     self.assertEqual(add([h1], {h1: 9}, held_tag), (held_tag, {}))
     self.assertEqual(add([h1], {h1: 10}, held_tag), (held_tag, {h1: 10}))
     stale = state.read_skip_record(st_dir, conv)

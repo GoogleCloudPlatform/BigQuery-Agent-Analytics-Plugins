@@ -4894,17 +4894,21 @@ def handle_hook(
       # not free, the turn is marked held, and else held by this state. A state
       # that skipped the record did not skip a transcript, request or execution
       # this adds, so the record then takes a new tag, and that state waits for
-      # its next turn start too. A larger size of a transcript the record lists
-      # keeps the tag, but the record notes it: a state that did not skip or
-      # read that transcript as far waits as well (see _grown_past_skipped).
+      # its next turn start too. So it does where a transcript the record lists
+      # is smaller now, also empty, as that is another file. A larger size keeps
+      # the tag, but the record notes it: a state that skipped less of it waits
+      # as well, unless it read that far in the one it reads now, while that is
+      # still the same file, which only the path and prefix digest it keeps
+      # tell, so not under metadata_only (see _grown_past_skipped).
       if not (transcript_path or ran_steps or event_execution):
         return
       tx_hash = state_mod.path_hash(transcript_path) if transcript_path else ""
-      # The request of the next turn may be written by then.
-      size = (
-          0
-          if event_name == "SessionStart"
-          else state_mod.transcript_size(transcript_path)
+      # A SessionStart tells no size, as the request of the next turn may be
+      # written by then. Another event does, also that of an empty one.
+      sizes = (
+          {tx_hash: state_mod.transcript_size(transcript_path)}
+          if tx_hash and event_name != "SessionStart"
+          else {}
       )
       if (
           marker not in waiting
@@ -4912,12 +4916,7 @@ def handle_hook(
           and state_mod.add_to_skip_record(
               record_dir,
               conversation_id,
-              (
-                  [tx_hash] if tx_hash else [],
-                  False,
-                  "",
-                  {tx_hash: size} if tx_hash and size else {},
-              ),
+              ([tx_hash] if tx_hash else [], False, "", sizes),
               record,
               env=env_map,
               lock_timeout_s=lock_timeout_s,
@@ -5582,8 +5581,10 @@ def handle_hook(
       # skipped as well a marker it holds all of, as one that could not be
       # removed (see state.read_skip_record_with_absorbed). A state that keeps
       # the tag of the record skipped what it held then, but not what a
-      # transcript it lists grew to since past where the state skipped or read
-      # it to, which holds the state back too (see _grown_past_skipped).
+      # transcript it lists grew to since, which holds the state back too,
+      # unless it skipped that far, or read that far in the one it reads now
+      # while that is still the same file. Only the path and prefix digest it
+      # keeps tell that, so not under metadata_only (see _grown_past_skipped).
       waiting_for = _not_skipped(
           skip_record, held_marker_seen, skip_absorbed, skip_grown
       )

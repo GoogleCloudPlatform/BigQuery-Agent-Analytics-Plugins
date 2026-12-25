@@ -3577,7 +3577,12 @@ def add_to_skip_record(
   the tag, but while it does, the record notes the size each grew to (see
   read_skip_record_with_grown): a state that skipped it before skipped that
   transcript only as far as it was then, or read it to since. That is gone
-  once it takes another tag, as no state skipped it with that one yet.
+  once it takes another tag, as no state skipped it with that one yet. With
+  ``renew_tag``, as of an event that tells how large each is now, a smaller
+  size of one it lists gives it a new tag too, as that is another file, read
+  from its start: the record keeps that size, or none for an empty one, and
+  looks for a request it noted there in all of it. Else it keeps the larger
+  one, as a marker added may tell an older size.
   Nothing is written while the lock of its directory cannot be taken within
   ``lock_timeout_s``: another hook may write the record meanwhile, and what
   either adds would be lost. The requests a held marker there says are not
@@ -3615,11 +3620,21 @@ def add_to_skip_record(
       hashes, over, tag, sizes = cur if cur is not None else ([], False, "", {})
       if marker[2]:
         tag = marker[2] if cur == seen else ""
+      # One smaller now than the record knew is another file, as a hook then
+      # reads it from its start: what was known of it is dropped.
+      shrunk = (
+          {h for h, s in marker[3].items() if s < sizes.get(h, 0)}
+          if renew_tag
+          else set()
+      )
+      known = {h: s for h, s in sizes.items() if h not in shrunk}
       merged = (
           [*(h for h in hashes if h not in marker[0]), *marker[0]],
           bool(over or marker[1]),
           tag or new_held_marker_tag(),
-          merge_held_sizes(sizes, marker[3]),
+          merge_held_sizes(
+              known, {h: s for h, s in marker[3].items() if s > 0}
+          ),
       )
       requests = dict(noted)
       for added in marker[0]:
@@ -3629,7 +3644,7 @@ def add_to_skip_record(
             request_hash,
             ran_steps,
             marker[3].get(added, 0),
-            sizes.get(added, 0),
+            known.get(added, 0),
             request_written,
         )
       held, held_requests, held_executions, _absorbed, _grown = _held_doc(
@@ -3646,7 +3661,8 @@ def add_to_skip_record(
           kept, list(executions), held_executions
       )
       if renew_tag and (
-          set(merged[0]) != set(hashes)
+          shrunk
+          or set(merged[0]) != set(hashes)
           or merged[1] != over
           or requests != noted
           or set(all_executions) != set(kept)

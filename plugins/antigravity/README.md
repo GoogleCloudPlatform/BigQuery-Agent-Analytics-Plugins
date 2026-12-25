@@ -639,13 +639,16 @@ tighten-only**:
   does not hold yet, or a request the record noted is found written by then,
   it takes a new tag, so a state that skipped it waits for its next turn
   start too, and what is left of a turn in progress there is not sent. That
-  recurs with each such event until a turn starts in the state it ran in. A
-  larger size of a transcript the record lists keeps the tag, but the record
-  notes it until it takes another: a state that skipped the record, but less
-  of that transcript, waits for its next turn start as well, unless that is
-  the one it reads now, and it read that file as far. An event blocked in a
-  child workspace, or by the
-  parent workspace's config, adds its transcript as well, or the one read last
+  recurs with each such event until a turn starts in the state it ran in. The
+  record takes a new tag as well when a transcript it lists is smaller than it
+  knew, also empty, as that is another file, and keeps the smaller size, or
+  none for an empty one. A larger size keeps the tag, but the record notes it
+  until it takes another: a state that skipped the record, but less of that
+  transcript, waits for its next turn start as well, unless that is the one it
+  reads now, and it read that file as far. It tells that by the path and
+  prefix digest it keeps of that file, so under `metadata_only`, which keeps
+  neither, it waits. An event blocked in a child workspace, or by the parent
+  workspace's config, adds its transcript as well, or the one read last
   when it names none, and its execution, as only the state it ran under holds
   its limits; with no transcript known, the record still holds back that
   execution, and every state that did not skip it. When the first directory
@@ -659,7 +662,7 @@ tighten-only**:
   left for a later event of the turn, or the next turn start. Nothing is added
   or removed either while the marker, read again then, is gone, written since
   or cannot be read, as what it holds would be left out of the record. The
-  record also keeps the largest size each was seen with, the request a held
+  record also keeps the size each was seen with (see above), the request a held
   turn has yet to write there, so a turn that may ask the same is held in
   every state, and the executions of the turns it holds. What a held turn left
   in another of the directories events look in, as the first one could not be
