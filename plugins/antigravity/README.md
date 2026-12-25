@@ -262,11 +262,11 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   the next call starts under `full`, so its call can count twice; after a
   replaced or renumbered transcript, the state forgets where calls start; a
   step that says the error without a lead that the report's error has
-  (`boom` for `API Error: boom`) does not say it; and a report whose call
-  wrote no step can be named by a step of another call of its turn that has
-  the same text: one of an earlier call written after the report, or one of
-  a later call whose `PreInvocation` hook came after the report or never
-  came.
+  (`boom` for `API Error: boom`), or after a label that ends past its first
+  200 characters, does not say it; and a report whose call wrote no step can
+  be named by a step of another call of its turn that has the same text: one
+  of an earlier call written after the report, or one of a later call whose
+  `PreInvocation` hook came after the report or never came.
 - **Reports that come again**: a `PostInvocation` report that comes again in
   a later turn writes no second hook row, so its call counts once. For this,
   the state also keeps digests of each report's `invocationNum`,

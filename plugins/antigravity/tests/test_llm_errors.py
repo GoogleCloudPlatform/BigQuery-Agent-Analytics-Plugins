@@ -26,8 +26,11 @@ import json
 from pathlib import Path
 import random
 import sys
+import time
+import tracemalloc
 from typing import Any
 import unittest
+from unittest import mock
 
 _SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -170,6 +173,22 @@ class TestGivesErrorAlone(unittest.TestCase):
     self.assertFalse(llm_errors.gives_error_alone("Upstream said boom", "boom"))
     self.assertFalse(llm_errors.gives_error_alone("Upstream\rsaid: boom", "boom"))
 
+  def test_error_of_only_wrapping_characters_is_given_by_a_blank_reply(self) -> None:
+    """An error like "{}" is not blank, but it has no text that a reply could say."""
+    for reply, error, want in (
+        ("", "{}", True),
+        ("{}", "{}", True),
+        ("", "[]", True),
+        ("  ", "...", True),
+        ("[]", "{}", True),
+        ("Error: {}", "{}", True),
+        ("x", "...", False),
+        ("{x}", "{}", False),
+        ("Request failed: {}", "{}", False),
+    ):
+      with self.subTest(reply=reply, error=error):
+        self.assertIs(llm_errors.gives_error_alone(reply, error), want)
+
 
 class TestOutcome(unittest.TestCase):
 
@@ -183,7 +202,13 @@ class TestOutcome(unittest.TestCase):
         # A reply that was cut short can have lost a real reply.
         ("boom", "boom", True, llm_errors.ERROR_WITH_REPLY),
         ("", "boom", True, llm_errors.ERROR_WITH_REPLY),
-        # An error that only has wrapping characters is no text to compare with.
+        # An error of only wrapping characters is not blank. A reply that is
+        # blank without them gives it alone; any other reply says more.
+        ("", "{}", False, llm_errors.ERROR_ALONE),
+        ("{}", "{}", False, llm_errors.ERROR_ALONE),
+        ("", "[]", False, llm_errors.ERROR_ALONE),
+        ("", "...", False, llm_errors.ERROR_ALONE),
+        ("{}", "{}", True, llm_errors.ERROR_WITH_REPLY),
         ("x", "...", False, llm_errors.ERROR_WITH_REPLY),
     ):
       with self.subTest(reply=reply, error=error, cut=cut):
@@ -210,6 +235,9 @@ class TestReportFacts(unittest.TestCase):
         ({"modelThinking": "Hmm", "error": "boom"}, False, 2, {**_ERROR_ROW, "error_message": "boom"}),
         ({"modelOutput": "Partial", "error": "boom"}, False, 1, _REPLY_ROW),
         ({"modelOutput": "boom", "error": "boom"}, True, 1, _REPLY_ROW),
+        # An error of only wrapping characters, given alone.
+        ({"error": "{}"}, False, 2, {**_ERROR_ROW, "error_message": "{}"}),
+        ({"modelOutput": "{}", "error": "{}"}, False, 2, {**_ERROR_ROW, "error_message": "{}"}),
     ):
       with self.subTest(payload=payload, cut=cut):
         self.assertEqual(
@@ -243,6 +271,8 @@ class TestReportFacts(unittest.TestCase):
         ({"error": "Boom."}, False, {"ed": _sha("boom")}),
         ({"modelOutput": _ECHO, "error": "boom"}, False, {"ed": _sha("boom")}),
         ({"error": "login with hunter2 failed"}, False, {}),
+        # An error of only wrapping characters has no text to hash.
+        ({"error": "{}"}, False, {}),
     ):
       with self.subTest(payload=payload, cut=cut):
         facts = llm_errors.report_facts(payload, inv="i", cut=cut, redact=_redact)
@@ -335,6 +365,35 @@ class TestDigestsOfRepliesAndErrors(unittest.TestCase):
     self.assertFalse(llm_errors.says_error("boom \ud800", _digest("boom"), _redact))
     self.assertIsInstance(llm_errors.reply_digest("Done \ud800", _redact), str)
     self.assertIsInstance(_digest("boom \ud800"), str)
+
+  def test_label_is_looked_for_only_near_the_start_of_the_first_line(self) -> None:
+    """So a text of one line with many ":" is hashed only a few times."""
+    ed = _digest("boom")
+    self.assertTrue(llm_errors.says_error("x" * 150 + ": boom", ed, _redact))
+    self.assertFalse(llm_errors.says_error("x" * 300 + ": boom", ed, _redact))
+    many = ": ".join(f"key{i}" for i in range(1_000))
+    for name, text, want in (("another error", many, False), ("its error after a label", "Request failed: boom", True)):
+      with self.subTest(name):
+        with mock.patch.object(llm_errors, "_digest", side_effect=llm_errors._digest) as digest:
+          self.assertIs(llm_errors.says_error(text, ed, _redact), want)
+        self.assertLessEqual(digest.call_count, 2 + llm_errors._LABEL_CHARS)
+
+  def test_long_text_of_one_line_takes_little_time_and_memory(self) -> None:
+    """Such as a reply of one long line of JSON, with a ":" in each of its items."""
+    text = json.dumps({f"key{i}": "value" for i in range(20_000)})
+    self.assertGreater(len(text), 350_000)
+    cases = ((text, _digest(text), True), ("Request failed: " + text, _digest(text), True), (text, _digest("boom"), False))
+    tracemalloc.start()
+    try:
+      start = time.perf_counter()
+      found = [llm_errors.says_error(line, ed, _redact) for line, ed, _ in cases]
+      took = time.perf_counter() - start
+      peak = tracemalloc.get_traced_memory()[1]
+    finally:
+      tracemalloc.stop()
+    self.assertEqual(found, [want for _, _, want in cases])
+    self.assertLess(took, 1.5)
+    self.assertLess(peak, 32 * 2**20)
 
 
 class TestRowKind(unittest.TestCase):
@@ -431,6 +490,17 @@ class TestPlanErrors(unittest.TestCase):
     ):
       with self.subTest(name):
         self.assertEqual(_plan(steps, **kwargs), {want: {"error": "boom"}})
+
+  def test_step_that_says_an_error_of_only_wrapping_characters(self) -> None:
+    """A step like "{}" says nothing but the error "{}"; a step that says more stays."""
+    for name, step, want in (
+        ("the error", _reply(1, "{}"), {1: {"error": "{}"}}),
+        ("other such characters", _reply(1, "[]"), {1: {"error": "{}"}}),
+        ("more", _reply(1, "Here is {}"), {}),
+    ):
+      for report in (_failed(n=1, err="{}"), _stop("{}")):
+        with self.subTest(name, stop="stop" in report):
+          self.assertEqual(_plan([_user(0), step], report=report), want)
 
   def test_no_step_is_the_reports_without_proof(self) -> None:
     echo = [_user(0), _reply(1, _ECHO)]

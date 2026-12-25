@@ -350,6 +350,43 @@ class TestFailedReportRows(latency_tests._LatencyTestCase):
           if path.is_file():
             self.assertNotIn("example_1", path.read_text(encoding="utf-8"), path.name)
 
+  def test_error_of_only_wrapping_characters_is_given_alone_by_a_blank_reply(self) -> None:
+    """An error like "{}" is the error_message of the hook row, or of its echo.
+
+    A reply that says more stays a reply.
+    """
+    for text, report, is_error in (
+        ("{}", {"error": "{}"}, True),
+        ("[]", {"error": "{}"}, True),
+        ("...", {"error": "..."}, True),
+        (None, {"error": "{}", "modelThinking": "Hmm"}, True),
+        ("x", {"error": "..."}, False),
+        ("Request failed: {}", {"error": "{}"}, False),
+    ):
+      for privacy in _MODES:
+        with self.subTest(text=text, report=report, privacy=privacy):
+          c = self._one_call(privacy, text, **report)
+          error = str(report["error"])
+          message = None
+          if is_error:
+            message = error if privacy == "full" else f"[REDACTED: {len(error)} bytes]"
+          want = ("LLM_ERROR", "ERROR") if is_error else ("LLM_RESPONSE", "OK")
+          self.assertEqual([r[:3] for r in _hook_rows(c)], [(*want, message)])
+          self.assertEqual([t for t, _ in c.view()], [want[0][4:]])
+    for step in ("{}", "[]"):
+      for privacy in _MODES:
+        with self.subTest("an echo", step=step, privacy=privacy):
+          c = self.conv(privacy)
+          c.user(0, "Q1", at=900)
+          c.pre(1_000, 0, n=1)
+          c.reply(1, step, at=1_200)
+          c.post(1_300, 0, n=1, stepIdx=1, error="{}")
+          c.stop(1_400)
+          row = _step_rows(c.rows)[1]
+          message = "{}" if privacy == "full" else "[REDACTED: 2 bytes]"
+          self.assertEqual((row["event_type"], row["status"], row["error_message"]), ("LLM_ERROR", "ERROR", message))
+          self.assertEqual(c.view(), [("ERROR", None)])
+
 
 class TestAttemptOutcomes(latency_tests._LatencyTestCase):
   """An attempt only takes the event id of an attempt with its outcome."""

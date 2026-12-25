@@ -71,6 +71,8 @@ _WRAP = " \t\r\n[](){}<>`'\"*."
 # A lead that names a text an error, like "Error:", "API error (503):" or
 # "error]". It is only ever used with `match`, so it is anchored at the start.
 _ERROR_LEAD_RE = re.compile(r"(?:api\s+)?error\b(?:\s*\(?\d{3}\)?)?[\s\])}>`'\"*]*:?")
+# How far into its first line `says_error` looks for the ":" of a label.
+_LABEL_CHARS = 200
 
 
 def _norm(text: str) -> str:
@@ -88,18 +90,24 @@ def gives_error_alone(reply: str, error: str) -> bool:
 
   That is when the reply is blank, equals the error, or is the error after a
   one-line label that ends in ":", like "Request failed: <error>". Case and the
-  characters that wrap a text are ignored. A blank error is never given.
+  characters that wrap a text are ignored. A blank error is never given, but
+  one of only such characters, like "{}", is given by a reply that is blank
+  without them.
 
   Args:
     reply: The reply of a report, or the text of a step.
     error: The error that the reply is compared with.
   """
-  error = _norm(error)
-  if not error:
+  if not error.strip():
     return False
   reply = _norm(reply)
   rest = _after_lead(reply)
-  if not rest or rest in (error, _after_lead(error)):
+  if not rest:
+    return True
+  error = _norm(error)
+  if not error:
+    return False
+  if rest in (error, _after_lead(error)):
     return True
   if not reply.endswith(error):
     return False
@@ -449,19 +457,21 @@ def says_error(text: str, ed: Any, redact: Callable[[str], str]) -> bool:
 
   As `gives_error_alone`, with an `error_digest` for the error: the text is the
   error, or the error after an error lead or after a one-line label that ends
-  in ":". A blank text, or one with a secret, says none.
+  in ":". A blank text, or one with a secret, says none. The label must end in
+  the first `_LABEL_CHARS` characters, so a long text of one line with many
+  ":" is hashed only a bounded number of times.
   """
   if not isinstance(ed, str) or not ed or not text.strip():
     return False
   if redact(text) != text:
     return False
   norm = _norm(text)
-  first = re.split(r"[\r\n]", norm, maxsplit=1)[0]
-  rests = {norm, _after_lead(norm)}
-  # The rest after each ":" of the first line, after a one-line label.
-  rests.update(
-      norm[i + 1 :].strip(_WRAP) for i, c in enumerate(first) if c == ":"
-  )
+  if any(rest and _digest(rest) == ed for rest in {norm, _after_lead(norm)}):
+    return True
+  # The rest after each ":" near the start of the first line, after a label.
+  first = re.split(r"[\r\n]", norm[:_LABEL_CHARS], maxsplit=1)[0]
+  ends = [i + 1 for i, c in enumerate(first) if c == ":"]
+  rests = (norm[i:].strip(_WRAP) for i in ends)
   return any(rest and _digest(rest) == ed for rest in rests)
 
 
