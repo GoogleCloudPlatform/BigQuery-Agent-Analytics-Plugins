@@ -4778,18 +4778,21 @@ def handle_hook(
         llm_timing.update(saved_gap)
 
       def _undo_drain() -> None:
+        # Each undo restores fresh copies: a drain after a first undo may
+        # change the values in place, and a second undo must still find the
+        # saved values as they were.
         st.update(saved_cursor)
         for k in turn_keys:
           if k in saved_turn:
-            st[k] = saved_turn[k]
+            st[k] = copy.deepcopy(saved_turn[k])
           else:
             st.pop(k, None)
         for now, before in zip(live, saved):
           if isinstance(now, list):
-            now[:] = before
+            now[:] = copy.deepcopy(before)
           else:
             now.clear()
-            now.update(before)
+            now.update(copy.deepcopy(before))
         _restore_gap()
 
       gaps: list[str] = []

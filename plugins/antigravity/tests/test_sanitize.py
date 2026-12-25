@@ -22715,10 +22715,11 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     in a Python repr, each item of a flow list there whatever its quotes, a
     `- ` list item that opens a JSON string, a key after a tab that a
     terminal escape splits or that a no-break space follows, the middle
-    column of a tab-separated line, and an escaped-quote `key=\\"value\\"`.
-    Each row surface masks them and a second pass changes nothing. Each
-    diagnostic surface gives the same text, with whitespace and terminal
-    escapes made single spaces."""
+    column of a tab-separated line, and an escaped-quote `key=\\"value\\"`,
+    whose escaped quotes stay around the marker. Each row surface masks
+    them and a second pass changes nothing. Each diagnostic surface gives
+    the same text, with whitespace and terminal escapes made single
+    spaces."""
     red = "[REDACTED]"
     cases = (
         (
@@ -22800,10 +22801,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             r'{"cfg": "prefix\tpassword: my_secret_999\tother: ok"}',
             r'{"cfg": "prefix\tpassword: ' + red + r'\tother: ok"}',
         ),
-        (r'api_key=\"env_secret_val_1\"', "api_key=" + red),
+        (r'api_key=\"env_secret_val_1\"', r'api_key=\"' + red + r'\"'),
         (
             r'{"msg": "api_key=\"env_secret_val_1\" next"}',
-            '{"msg": "api_key=' + red + ' next"}',
+            r'{"msg": "api_key=\"' + red + r'\" next"}',
         ),
     )
     prefixes = {"api_error": "HTTP 401: ", "api_error_json": "HTTP 403: "}
@@ -22847,6 +22848,739 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       for surface, out in self._mapping_diag_outputs(raw).items():
         with self.subTest(case=raw, surface=surface):
           self.assertEqual(out, prefixes.get(surface, "") + flat)
+
+  @staticmethod
+  def _json_in_json(value: str, **more: str) -> str:
+    """Returns `value` as the `cfg` string of a JSON object that is itself
+    the `tool_out` string of another JSON object."""
+    return json.dumps({"tool_out": json.dumps({"cfg": value, **more})})
+
+  def test_free_text_mapping_deep_json_escaped_quotes_and_first_tab_column(
+      self,
+  ) -> None:
+    """A secret value is masked on every surface when it sits in JSON that
+    is three levels deep, where three backslashes come before each quote,
+    and the text after it stays. The same is true for the whole value of an
+    escaped-quote `key=\\"value\\"` in a JSON string, across spaces, commas,
+    semicolons, deeper escaped quotes and deeper escaped line breaks, where
+    the escaped quotes stay around the marker, or up to the end of the
+    string, one or two JSON levels deep, when the value has no closing
+    quote. It is also true for the value of a secret key in the first column
+    of a tab-separated line, at the start of the text or after a raw or
+    escaped line break. A second pass changes nothing. Each diagnostic
+    surface gives the same text, with whitespace made single spaces."""
+    red = "[REDACTED]"
+    dumps = json.dumps
+    deep = self._json_in_json
+    cases = (
+        (deep('db_password: "my_secret_999"'), deep(f'db_password: "{red}"')),
+        (
+            deep(dumps({"db_password": "my_secret_999"})),
+            deep(dumps({"db_password": red})),
+        ),
+        (
+            deep(dumps({"db_password": "my_secret_999", "host": "ok"})),
+            deep(dumps({"db_password": red, "host": "ok"})),
+        ),
+        (
+            deep(dumps({"api_keys": ["my_secret_999", "s2_999"], "host": "ok"})),
+            deep(dumps({"api_keys": [red, red], "host": "ok"})),
+        ),
+        (
+            deep(dumps({"cfg": "db_password: my_secret_999", "host": "ok"})),
+            deep(dumps({"cfg": f"db_password: {red}", "host": "ok"})),
+        ),
+        (
+            deep('db_password: "my_secret_999', host="ok"),
+            deep(f'db_password: "{red}', host="ok"),
+        ),
+        (
+            deep('db_password: "my_secret_999" host: ok'),
+            deep(f'db_password: "{red}" host: ok'),
+        ),
+        (
+            dumps({"cmd": 'API_KEY="hello my_secret_999"'}),
+            dumps({"cmd": f'API_KEY="{red}"'}),
+        ),
+        (
+            dumps({"cmd": 'API_KEY="a,my_secret_999"'}),
+            dumps({"cmd": f'API_KEY="{red}"'}),
+        ),
+        (
+            dumps({"cmd": 'API_KEY="a;my_secret_999"'}),
+            dumps({"cmd": f'API_KEY="{red}"'}),
+        ),
+        (
+            dumps({"cmd": 'API_KEY="pre\\"my_secret_999"'}),
+            dumps({"cmd": f'API_KEY="{red}"'}),
+        ),
+        (
+            dumps({"msg": 'api_key="[REDACTED]\\"my_secret_999"'}),
+            dumps({"msg": f'api_key="{red}"'}),
+        ),
+        (
+            dumps({"cmd": 'API_KEY="abc my_secret_999'}),
+            dumps({"cmd": f"API_KEY={red}"}),
+        ),
+        (
+            dumps({"o": dumps({"cmd": 'API_KEY="my_secret_999 x'})}),
+            dumps({"o": dumps({"cmd": f"API_KEY={red}"})}),
+        ),
+        (
+            dumps({"o": dumps({"cmd": 'API_KEY="my_secret_999 x', "h": "db1"})}),
+            dumps({"o": dumps({"cmd": f"API_KEY={red}", "h": "db1"})}),
+        ),
+        (
+            dumps({"cmd": 'API_KEY="my_secret_999\\nxyz more" next=1'}),
+            dumps({"cmd": f'API_KEY="{red}" next=1'}),
+        ),
+        (
+            dumps({"cmd": 'API_KEY="hello my_secret_999" next=1'}),
+            dumps({"cmd": f'API_KEY="{red}" next=1'}),
+        ),
+        (
+            dumps({"cmd": "API_KEY='hello my_secret_999' next=1"}),
+            dumps({"cmd": f"API_KEY={red} next=1"}),
+        ),
+        (
+            "api_key: secret_col0_111\tpassword: secret_col1_222\tother: ok",
+            f"api_key: {red}\tpassword: {red}\tother: ok",
+        ),
+        ("password: secret_col0_999\tother: ok", f"password: {red}\tother: ok"),
+        (
+            dumps({"m": "password: secret_col0_999\tother: ok"}),
+            dumps({"m": f"password: {red}\tother: ok"}),
+        ),
+        (
+            "host: a\npassword: secret_col0_999\tother: ok",
+            f"host: a\npassword: {red}\tother: ok",
+        ),
+        (
+            "host: a\\npassword: secret_col0_999\tother: ok",
+            f"host: a\\npassword: {red}\tother: ok",
+        ),
+        (
+            "host: a\\rpassword: secret_col0_999\tother: ok",
+            f"host: a\\rpassword: {red}\tother: ok",
+        ),
+        (
+            "- password: secret_col0_999\tother: ok",
+            f"- password: {red}\tother: ok",
+        ),
+    )
+    prefixes = {"api_error": "HTTP 401: ", "api_error_json": "HTTP 403: "}
+    for raw, want in cases:
+      for surface, once in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, want)
+          self.assertEqual(self._mapping_row_outputs(once)[surface], once)
+      flat = " ".join(want.split())
+      for surface, once in self._mapping_diag_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, prefixes.get(surface, "") + flat)
+      with self.subTest(case=raw, surface="redact_diagnostic_twice"):
+        once = sanitize.redact_diagnostic(raw, max_chars=0)
+        self.assertEqual(sanitize.redact_diagnostic(once, max_chars=0), once)
+
+  def test_free_text_mapping_deep_json_and_first_tab_column_keep_metadata(
+      self,
+  ) -> None:
+    """In the same forms, metadata keys, plain words and values that are
+    already redacted stay verbatim on every row surface, and each
+    diagnostic surface gives the same text with whitespace made single
+    spaces. Prose after a secret word in the first tab-separated column
+    stays verbatim on every row surface and on the sanitize diagnostic
+    surface."""
+    deep = self._json_in_json
+    everywhere = (
+        "token_count: 5\tother: ok",
+        "password_policy: strict\tother: ok",
+        "token_type: Bearer\tother: ok",
+        "password: str\tother: ok",
+        "token: OK\tother: ok",
+        "password: [REDACTED]\tother: ok",
+        json.dumps({"msg": "tokens: 5\tother: ok"}),
+        deep(json.dumps({"token_type": "Bearer", "host": "ok"})),
+        deep(json.dumps({"db_password": "[REDACTED]", "host": "ok"})),
+        deep('db_password: "[REDACTED]" host: ok'),
+        deep('password_policy: "strict" host: ok'),
+    )
+    prose = (
+        "password: please reset\tnow",
+        "Password: please reset\tnow",
+        "Password: must be at least 12 characters\tnext",
+    )
+    prefixes = {"api_error": "HTTP 401: ", "api_error_json": "HTTP 403: "}
+    for raw in everywhere + prose:
+      for surface, out in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(out, raw)
+      flat = " ".join(raw.split())
+      with self.subTest(case=raw, surface="redact_diagnostic"):
+        self.assertEqual(sanitize.redact_diagnostic(raw, max_chars=0), flat)
+    for raw in everywhere:
+      flat = " ".join(raw.split())
+      for surface, out in self._mapping_diag_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(out, prefixes.get(surface, "") + flat)
+
+  def test_diag_tab_check_counts_only_keys_that_start_a_line(self) -> None:
+    """The diagnostic tab check counts a secret key whose one-word value
+    ends at a raw tab only when the key starts the text or a line, after a
+    raw or escaped CR or LF. A key in the middle of a line, a value that
+    runs on past an escaped line break, and a key that is no secret do not
+    count. Only keys that start a line are looked at, so the check stays
+    linear in the length of the text."""
+    for text in (
+        "password: s0_secret\tuser: bob",
+        "x\npassword: s0_secret\tuser: bob",
+        "x\\npassword: s0_secret\tuser: bob",
+        "x\\rpassword: s0_secret\tuser: bob",
+        "x\\n- password: s0_secret\tuser: bob",
+    ):
+      with self.subTest(text=text):
+        self.assertTrue(sanitize._has_diag_tab_secret_key(text))
+    for text in (
+        "x password: s0_secret\tuser: bob",
+        "x\\n y password: s0_secret\tuser: bob",
+        "x\\npassword: s0\\nmore\tuser: bob",
+        "x\\nhost: s0\tuser: bob",
+    ):
+      with self.subTest(text=text):
+        self.assertFalse(sanitize._has_diag_tab_secret_key(text))
+
+  def test_escaped_break_values_keep_later_text_and_second_pass_is_stable(
+      self,
+  ) -> None:
+    """A secret value in a JSON string that an escaped line break or tab
+    follows is masked on every surface, in plain or escaped quotes, one or
+    two JSON levels deep, and with or without its closing quote. The text
+    after the break stays when it starts a new entry, and is masked with
+    the value when it is glued to it. A secret key after the break has its
+    own value masked. JSON stays valid, the surfaces give the same text,
+    and a second pass over any output changes nothing."""
+    red = "[REDACTED]"
+    dumps = json.dumps
+    cases = (
+        (
+            dumps({"cmd": "API_KEY='v_secret_1'\nnext=1"}),
+            dumps({"cmd": f"API_KEY='{red}'\nnext=1"}),
+        ),
+        (
+            dumps({"cmd": "API_KEY='v_secret_1'\tnext=1"}),
+            dumps({"cmd": f"API_KEY='{red}'\tnext=1"}),
+        ),
+        (
+            dumps({"cmd": 'API_KEY="my_secret_999"\nnext=1'}),
+            dumps({"cmd": f'API_KEY="{red}"\nnext=1'}),
+        ),
+        (
+            dumps({"cmd": 'API_KEY="v_secret_1"\tnext=1'}),
+            dumps({"cmd": f'API_KEY="{red}"\tnext=1'}),
+        ),
+        (
+            dumps({"cmd": 'API_KEY="v_secret_1"\nnext=1', "b": "keep"}),
+            dumps({"cmd": f'API_KEY="{red}"\nnext=1', "b": "keep"}),
+        ),
+        (
+            dumps({"cmd": 'API_KEY="abcdef"\nnext=1', "b": "it's"}),
+            dumps({"cmd": f'API_KEY="{red}"\nnext=1', "b": "it's"}),
+        ),
+        (
+            dumps({"cmd": 'export API_KEY="abc123"\nexport HOST=db'}),
+            dumps({"cmd": f'export API_KEY="{red}"\nexport HOST=db'}),
+        ),
+        (
+            dumps({"cfg": 'api_key="my_secret_999\nhost: ok'}),
+            dumps({"cfg": f"api_key={red}\nhost: ok"}),
+        ),
+        (
+            dumps({"cmd": 'API_KEY="abc\nhost: ok'}),
+            dumps({"cmd": f"API_KEY={red}\nhost: ok"}),
+        ),
+        (
+            dumps({"cmd": 'API_KEY="abcdef\nhost: ok"'}),
+            dumps({"cmd": f'API_KEY={red}\nhost: ok"'}),
+        ),
+        (
+            dumps({"cmd": 'API_KEY="abc\nhost"'}),
+            dumps({"cmd": f'API_KEY="{red}"'}),
+        ),
+        (
+            dumps({"cmd": 'API_KEY="abcdef\nhost"'}),
+            dumps({"cmd": f'API_KEY="{red}"'}),
+        ),
+        (dumps({"o": 'API_KEY=\\"abcdef\\'}), dumps({"o": f"API_KEY={red}"})),
+        (
+            dumps({"o": dumps({"cmd": 'API_KEY="my_secret_999\nhost: ok'})}),
+            dumps({"o": dumps({"cmd": f"API_KEY={red}\nhost: ok"})}),
+        ),
+        (
+            dumps({"o": dumps({"cmd": 'API_KEY="my_secret_999"\nnext=1'})}),
+            dumps({"o": dumps({"cmd": f'API_KEY="{red}"\nnext=1'})}),
+        ),
+        (
+            dumps({"o": dumps({"cmd": 'API_KEY="abcdef\nhost"'})}),
+            dumps({"o": dumps({"cmd": f'API_KEY="{red}"'})}),
+        ),
+        (
+            dumps({"cmd": "API_KEY='v_secret_1'\nhost: ok"}),
+            dumps({"cmd": f"API_KEY={red}\nhost: ok"}),
+        ),
+        (
+            dumps({"cmd": 'API_KEY="my_secret_999\npassword=hunter22_x'}),
+            dumps({"cmd": f"API_KEY={red}\npassword={red}"}),
+        ),
+        (
+            dumps({"cmd": f"api_key={red}\nsecret_tail"}),
+            dumps({"cmd": f"api_key={red}"}),
+        ),
+        (
+            dumps({"o": dumps({"cfg": "password: hunter22_x\nhost: ok"})}),
+            dumps({"o": dumps({"cfg": f"password: {red}\nhost: ok"})}),
+        ),
+    )
+    prefixes = {"api_error": "HTTP 401: ", "api_error_json": "HTTP 403: "}
+    secrets = ("v_secret_1", "my_secret_999", "abc", "hunter22_x", "secret_tail")
+    for raw, want in cases:
+      json.loads(want)
+      for secret in secrets:
+        self.assertNotIn(secret, want)
+      for surface, once in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, want)
+          self.assertEqual(self._mapping_row_outputs(once)[surface], once)
+      for surface, once in self._mapping_diag_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, prefixes.get(surface, "") + want)
+          self.assertEqual(sanitize.redact_diagnostic(once, max_chars=0), once)
+          self.assertEqual(
+              bigquery_rest.redact_diagnostic(once, max_chars=0), once
+          )
+
+  def test_plain_text_escaped_quote_values_end_at_line_breaks(self) -> None:
+    """In plain text, a secret value after an escaped quote
+    (`key=\\"value`) ends at a raw line break, also when a backslash comes
+    before the break, and the next line stays. A word glued to an escaped
+    line break at the end of the text is masked with the value. A value in
+    its own quotes inside a quoted shell argument
+    (`echo "password: "value" ok"`) is masked between those quotes. Five
+    backslashes before a quote are no JSON escape, so they are masked with
+    the value. Each diagnostic surface gives the same text, with whitespace
+    made single spaces, and a second pass changes nothing."""
+    red = "[REDACTED]"
+    five = "\\" * 5
+    cases = (
+        ('api_key=\\"my_secret_999\nhost: ok', f"api_key={red}\nhost: ok"),
+        ('API_KEY=\\"my_secret_999\\\nhost: db', f"API_KEY={red}\nhost: db"),
+        ('API_KEY=\\"my_secret_999\\nsecret_tail', f"API_KEY={red}"),
+        ('echo "password: "hunter22_x" ok"', f'echo "password: "{red}" ok"'),
+        (
+            f'API_KEY={five}"my_secret_999 x{five}" next=1',
+            f"API_KEY={red} next=1",
+        ),
+    )
+    prefixes = {"api_error": "HTTP 401: ", "api_error_json": "HTTP 403: "}
+    for raw, want in cases:
+      for surface, once in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, want)
+          self.assertEqual(self._mapping_row_outputs(once)[surface], once)
+      flat = " ".join(want.split())
+      for surface, once in self._mapping_diag_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, prefixes.get(surface, "") + flat)
+          self.assertEqual(sanitize.redact_diagnostic(once, max_chars=0), once)
+
+  def test_empty_secret_values_in_strings_keep_json_valid(self) -> None:
+    """A secret key with no value at the end of a JSON string, a Python
+    repr string, or a list item (`password:`, `password=`, `--password`)
+    has nothing to mask, so every surface keeps the text as it is and JSON
+    stays valid: the quote after the key closes the string that holds the
+    key and is no value. That is true one, two and three JSON levels deep,
+    and when a brace or bracket of the JSON comes after that quote. A real
+    value in the same places is still masked."""
+    red = "[REDACTED]"
+    dumps = json.dumps
+    deep = self._json_in_json
+    empty = (
+        dumps({"cfg": "password:", "b": "keep"}),
+        dumps({"cfg": "token: ", "b": "keep"}),
+        dumps({"cfg": "db:\n  password:", "b": "keep"}),
+        dumps({"cfg": "password:", "b": "keep", "c": "token:"}),
+        dumps({"cfg": ["password:", "keep"]}),
+        dumps({"o": dumps({"cfg": "password:", "b": "keep"})}),
+        deep("db:\n  password:", b="keep"),
+        "{'cfg': 'password:', 'b': 'keep'}",
+        dumps({"cfg": "password=", "b": "keep"}),
+        dumps({"cfg": "password= ", "b": "keep"}),
+        dumps({"cfg": "export PASSWORD=", "b": "keep"}),
+        dumps({"cfg": "password=", "b": "keep", "c": "api_key="}),
+        dumps({"cfg": ["password=", "keep"]}),
+        dumps({"o": dumps({"cfg": "password=", "b": "keep"})}),
+        "{'cfg': 'password=', 'b': 'keep'}",
+        dumps({"cfg": "--password=", "b": "keep"}),
+        dumps({"cfg": "--password ", "b": "keep"}),
+        '[{"k": "token="}, {"x": "y"}]',
+        '[{"k": "token=" }, {"x": "y"}]',
+        dumps({"a": {"k": "password="}, "b": "keep"}),
+        dumps(["password=", {"b": "keep"}]),
+    )
+    prefixes = {"api_error": "HTTP 401: ", "api_error_json": "HTTP 403: "}
+    for raw in empty:
+      for surface, out in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(out, raw)
+      flat = " ".join(raw.split())
+      for surface, out in self._mapping_diag_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(out, prefixes.get(surface, "") + flat)
+    masked = (
+        (
+            dumps({"cfg": "password: abc_secret_999", "b": "keep"}),
+            dumps({"cfg": f"password: {red}", "b": "keep"}),
+        ),
+        (
+            dumps({"cfg": 'password: "abc_secret_999"', "b": "keep"}),
+            dumps({"cfg": f'password: "{red}"', "b": "keep"}),
+        ),
+        (
+            dumps({"cfg": 'password="abc_secret_999"', "b": "keep"}),
+            dumps({"cfg": f'password="{red}"', "b": "keep"}),
+        ),
+        (
+            dumps({"cfg": ["password=abc_secret_999", "keep"]}),
+            dumps({"cfg": [f"password={red}", "keep"]}),
+        ),
+        (
+            dumps({"o": dumps({"cfg": "password: abc_secret_999", "b": "keep"})}),
+            dumps({"o": dumps({"cfg": f"password: {red}", "b": "keep"})}),
+        ),
+        (
+            "{'cfg': 'password=abc_secret_999', 'b': 'keep'}",
+            f"{{'cfg': 'password={red}', 'b': 'keep'}}",
+        ),
+        (
+            dumps({"cfg": "--password abc_secret_999", "b": "keep"}),
+            dumps({"cfg": f"--password {red}", "b": "keep"}),
+        ),
+    )
+    for raw, want in masked:
+      outs = {**self._mapping_row_outputs(raw), **self._mapping_diag_outputs(raw)}
+      for surface, out in outs.items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(out, prefixes.get(surface, "") + want)
+
+  def test_mapping_values_end_at_escaped_breaks_of_any_depth(self) -> None:
+    """A plain secret value after `key:` ends at an escaped line break or
+    tab, whatever the number of backslashes before its `n`, `r` or `t`,
+    also one, two or three JSON levels deep. The value is masked, the run
+    of backslashes stays whole, and the text after the break stays. JSON
+    stays valid at every level, every row surface gives the same text, and
+    a second pass changes nothing. The diagnostic surfaces hide the value
+    too, and the sanitize one gives the same text with whitespace made
+    single spaces."""
+    red = "[REDACTED]"
+    dumps = json.dumps
+    deep = self._json_in_json
+    bs = "\\"
+    cases = (
+        # (raw text, output, JSON levels)
+        (
+            f'"password":v_secret_1{bs * 3}n host: ok',
+            f'"password":{red}{bs * 3}n host: ok',
+            0,
+        ),
+        (
+            f"client_secret: v_secret_1{bs * 4}ntail_word x",
+            f"client_secret: {red}{bs * 4}ntail_word x",
+            0,
+        ),
+        (
+            f"{{token: v_secret_1{bs * 3}ntoken: x",
+            f"{{token: {red}{bs * 3}ntoken: {red}",
+            0,
+        ),
+        (
+            f"api_key: v_secret_1{bs * 6}nnext: 1",
+            f"api_key: {red}{bs * 6}nnext: 1",
+            0,
+        ),
+        (
+            f"'API_KEY':v_secret_1{bs * 8}nnext: 1",
+            f"'API_KEY':{red}{bs * 8}nnext: 1",
+            0,
+        ),
+        (
+            f"- token: v_secret_1{bs * 3}rnext: 1",
+            f"- token: {red}{bs * 3}rnext: 1",
+            0,
+        ),
+        (
+            f"password: v_secret_1{bs * 5}tnext: 1",
+            f"password: {red}{bs * 5}tnext: 1",
+            0,
+        ),
+        (
+            f"- token: v_secret_1{bs * 12}rnext",
+            f"- token: {red}{bs * 12}rnext",
+            0,
+        ),
+        (
+            f"\tpassword: v_secret_1{bs * 4}tnext",
+            f"\tpassword: {red}{bs * 4}tnext",
+            0,
+        ),
+        (
+            f'{{\\"cfg\\": \\"password: v_secret_1{bs * 4}nhost: db\\"}}',
+            f'{{\\"cfg\\": \\"password: {red}{bs * 4}nhost: db\\"}}',
+            0,
+        ),
+        (
+            deep("password: v_secret_1\\\nhost: ok"),
+            deep(f"password: {red}\\\nhost: ok"),
+            2,
+        ),
+        (
+            deep("password: v_secret_1\thost: ok"),
+            deep(f"password: {red}\thost: ok"),
+            2,
+        ),
+        (
+            deep(dumps({"cfg": "password: v_secret_1\nhost: ok"})),
+            deep(dumps({"cfg": f"password: {red}\nhost: ok"})),
+            3,
+        ),
+        (
+            deep(dumps({"cfg": "- password: v_secret_1\n- host: ok"})),
+            deep(dumps({"cfg": f"- password: {red}\n- host: ok"})),
+            3,
+        ),
+    )
+    # The REST pattern takes an even run of backslashes as part of the
+    # value, so on the REST surfaces it masks the text after these breaks
+    # too.
+    rest_more = {
+        f"- token: v_secret_1{bs * 12}rnext": f"- token={red}",
+        f"\tpassword: v_secret_1{bs * 4}tnext": f"password={red}",
+    }
+    prefixes = {"api_error": "HTTP 401: ", "api_error_json": "HTTP 403: "}
+    for raw, want, levels in cases:
+      self.assertNotIn("v_secret_1", want)
+      text = want
+      for _ in range(levels):
+        text = next(iter(json.loads(text).values()))
+      for surface, once in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, want)
+          self.assertEqual(self._mapping_row_outputs(once)[surface], once)
+      flat = " ".join(want.split())
+      for surface, once in self._mapping_diag_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          if surface == "redact_diagnostic":
+            self.assertEqual(once, flat)
+            self.assertEqual(
+                sanitize.redact_diagnostic(once, max_chars=0), once
+            )
+          else:
+            rest = rest_more.get(raw, flat)
+            self.assertEqual(once, prefixes.get(surface, "") + rest)
+            self.assertEqual(
+                bigquery_rest.redact_diagnostic(once, max_chars=0), once
+            )
+
+  def test_mapping_values_yield_to_the_next_entry_after_quotes(self) -> None:
+    """A quoted secret value after `key:` that its own quote does not close
+    ends before the key of the next `key:` entry when a quote, `)`, `]`, `&`
+    or an escaped line break sets that key off, also in a JSON list and
+    after an escaped quote. Both values are masked and the text between them
+    stays. The `]` that ends a redaction marker does not set off a key, so
+    masked text stays as it is. Every row surface gives the same text, each
+    diagnostic surface gives it with whitespace made single spaces, and a
+    second pass changes nothing."""
+    red = "[REDACTED]"
+    cases = (
+        (
+            '\\"refresh_token:\\\\\\"v_secret_1)password:"v_secret_2"',
+            f'\\"refresh_token:\\\\\\"{red})password:"{red}"',
+        ),
+        # No quote closes the second value, so it is masked up to the end.
+        (
+            '\\"refresh_token:\\\\\\"v_secret_1)password:"v_secret_2\\"',
+            f'\\"refresh_token:\\\\\\"{red})password:"{red}',
+        ),
+        (
+            '{"api_keys": ["k1abc)password:"v_secret_2"], "host": "ok"}',
+            f'{{"api_keys": ["{red})password:"{red}"], "host": "ok"}}',
+        ),
+        (
+            'password: "v_secret_1)token: "v_secret_2"',
+            f'password: "{red})token: "{red}"',
+        ),
+        (
+            '{"password": "v_secret_1[1])token: "v_secret_2"}',
+            f'{{"password": "{red}])token: "{red}"}}',
+        ),
+        (
+            'password: "v_secret_1&token: "v_secret_2" host: ok',
+            f'password: "{red}&token: "{red}" host: ok',
+        ),
+        (
+            'password: "v_secret_1\\napikey: "v_secret_2"',
+            f'password: "{red}\\napikey: "{red}"',
+        ),
+    )
+    kept = (
+        'password: "[REDACTED])token: "[REDACTED]"',
+        '\\"refresh_token:\\\\\\"[REDACTED])password:"[REDACTED]',
+        '{"password": "[REDACTED])token: "[REDACTED]"}',
+        '{"api_keys": ["[REDACTED])password:"[REDACTED]"]}',
+    )
+    prefixes = {"api_error": "HTTP 401: ", "api_error_json": "HTTP 403: "}
+    for raw, want in cases + tuple((text, text) for text in kept):
+      for secret in ("v_secret_1", "v_secret_2", "k1abc"):
+        self.assertNotIn(secret, want)
+      for surface, once in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, want)
+          self.assertEqual(self._mapping_row_outputs(once)[surface], once)
+      flat = " ".join(want.split())
+      for surface, once in self._mapping_diag_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, prefixes.get(surface, "") + flat)
+          self.assertEqual(sanitize.redact_diagnostic(once, max_chars=0), once)
+          self.assertEqual(
+              bigquery_rest.redact_diagnostic(once, max_chars=0), once
+          )
+
+  def test_crlf_blank_lines_and_indents_count_as_one_escaped_break(
+      self,
+  ) -> None:
+    """A CRLF, a blank line, or tabs that indent the next line count as one
+    escaped line break in a secret value in a JSON string. A word glued to
+    the value after the whole break is masked with it on every surface, in
+    plain or escaped quotes or with none. A new entry, a list item, a
+    secret key, a marker, or a flag after the break stays, and so does the
+    text after two tabs, which may hold an empty column. A flag after a
+    line that holds only a backslash stays too. JSON stays valid, the
+    surfaces give the same text, and a second pass over any output changes
+    nothing."""
+    red = "[REDACTED]"
+    dumps = json.dumps
+    cases = []
+    for brk in ("\r\n", "\n\n", "\r\n\r\n", "\n\t", "\r\n\t\t"):
+      cases += [
+          (
+              dumps({"cmd": f'password="v_secret_1{brk}v_secret_2" host=db1'}),
+              dumps({"cmd": f'password="{red}" host=db1'}),
+          ),
+          (
+              dumps({"cmd": f"password=v_secret_1{brk}v_secret_2", "b": "keep"}),
+              dumps({"cmd": f"password={red}", "b": "keep"}),
+          ),
+          (
+              dumps({"cmd": f'API_KEY=\\"v_secret_1{brk}v_secret_2\\" next=1'}),
+              dumps({"cmd": f'API_KEY=\\"{red}\\" next=1'}),
+          ),
+      ]
+    cases += [
+        (
+            dumps({"cmd": 'password="v_secret_1\r\nhost: ok"'}),
+            dumps({"cmd": f'password={red}\r\nhost: ok"'}),
+        ),
+        (
+            dumps({"cmd": 'password="v_secret_1\n\n- item"'}),
+            dumps({"cmd": f'password={red}\n\n- item"'}),
+        ),
+        (
+            dumps({"cmd": "password=v_secret_1\r\nhost: ok"}),
+            dumps({"cmd": f"password={red}\r\nhost: ok"}),
+        ),
+        (
+            dumps({"cmd": "password=v_secret_1\n\t- item"}),
+            dumps({"cmd": f"password={red}\n\t- item"}),
+        ),
+        (
+            dumps({"cmd": "password=v_secret_1\t\tnext"}),
+            dumps({"cmd": f"password={red}\t\tnext"}),
+        ),
+        (
+            dumps({"cmd": "password=v_secret_1\r\npassword=v_secret_2"}),
+            dumps({"cmd": f"password={red}\r\npassword={red}"}),
+        ),
+        (
+            dumps({"cmd": "password=v_secret_1\r\n[REDACTED]"}),
+            dumps({"cmd": f"password={red}\r\n{red}"}),
+        ),
+        (
+            dumps({"cmd": "password=v_secret_1\r\n--flag x"}),
+            dumps({"cmd": f"password={red}\r\n--flag x"}),
+        ),
+        (
+            dumps({"cmd": 'password=v_secret_1\r\nhost="db1"'}),
+            dumps({"cmd": f'password={red}\r\nhost="db1"'}),
+        ),
+    ]
+    prefixes = {"api_error": "HTTP 401: ", "api_error_json": "HTTP 403: "}
+    for raw, want in cases:
+      json.loads(want)
+      self.assertNotIn("v_secret", want)
+      for surface, once in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, want)
+          self.assertEqual(self._mapping_row_outputs(once)[surface], once)
+      for surface, once in self._mapping_diag_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, prefixes.get(surface, "") + want)
+          self.assertEqual(sanitize.redact_diagnostic(once, max_chars=0), once)
+          self.assertEqual(
+              bigquery_rest.redact_diagnostic(once, max_chars=0), once
+          )
+    raw = dumps({"cmd": "password=v_secret_1\n\\\n--flag x"})
+    outs = {**self._mapping_row_outputs(raw), **self._mapping_diag_outputs(raw)}
+    for surface, once in outs.items():
+      with self.subTest(case=raw, surface=surface):
+        prefix = prefixes.get(surface, "")
+        self.assertTrue(once.startswith(prefix), once)
+        text = json.loads(once[len(prefix) :])["cmd"]
+        self.assertNotIn("v_secret", text)
+        self.assertTrue(text.endswith("\\\n--flag x"), text)
+        self.assertEqual(sanitize.redact_text(once), once)
+        self.assertEqual(sanitize.redact_diagnostic(once, max_chars=0), once)
+        self.assertEqual(
+            bigquery_rest.redact_diagnostic(once, max_chars=0), once
+        )
+
+  def test_escaped_break_units_are_read_once(self) -> None:
+    """A long run of escaped line breaks in a secret value counts as one
+    break, so the check for a word glued to the value runs once for the
+    whole run and not once for each break, in plain values and in escaped
+    quotes. This keeps each pass linear in the length of the text."""
+    red = "[REDACTED]"
+    dumps = json.dumps
+    unit = "\r\n" * 2000
+    cases = (
+        (
+            dumps({"cmd": f"password=v_secret_1{unit}v_secret_2"}),
+            dumps({"cmd": f"password={red}"}),
+        ),
+        (
+            dumps({"cmd": f'password="v_secret_1{unit}v_secret_2" host=db1'}),
+            dumps({"cmd": f'password="{red}" host=db1'}),
+        ),
+        (
+            dumps({"cmd": f'API_KEY=\\"v_secret_1{unit}v_secret_2\\" next=1'}),
+            dumps({"cmd": f'API_KEY=\\"{red}\\" next=1'}),
+        ),
+    )
+    check = sanitize._glued_after_escaped_break
+    for raw, want in cases:
+      with self.subTest(case=want):
+        with mock.patch.object(
+            sanitize, "_glued_after_escaped_break", wraps=check
+        ) as spy:
+          self.assertEqual(sanitize.redact_text(raw), want)
+        self.assertLess(spy.call_count, 50)
 
 
 if __name__ == "__main__":

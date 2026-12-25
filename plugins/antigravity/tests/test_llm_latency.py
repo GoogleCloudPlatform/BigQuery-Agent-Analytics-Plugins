@@ -5167,6 +5167,130 @@ class TestStopRowBudget(_LatencyTestCase):
         assert_skipped(c)
         self.assertEqual(self._turns(c), [[0, 1, 2, 3], [4]])
 
+  def test_second_undo_puts_back_values_that_a_failed_plain_read_changed(self) -> None:
+    """When both reads of the steps left on disk fail, each undo puts back
+    the values from before the reads, even when the plain read changed them
+    in place before it failed. The tool step left on disk keeps its tool's
+    time, the steps left keep the Stop's turn, and the tool data in the
+    state is as the Stop left it."""
+    real = hook_entrypoint._tail_transcript_into_state
+    changed: list[bool] = []
+
+    def read(*args: object, **kwargs: object) -> object:
+      if "stop_offset" not in kwargs:
+        return real(*args, **kwargs)
+      if not kwargs["stop_offset"]:
+        st = args[0]
+        meta = st["step_tool_meta"]["3"]
+        meta["tool_name"] = "changed"
+        meta["latency_ms"]["total_ms"] = 7
+        st["last_stopped_turn"]["i"] += "_changed"
+        changed.append(True)
+      raise RuntimeError("read failed")
+
+    for privacy in ("full", "metadata_only"):
+      for hook in ("start", "pre"):
+        with self.subTest(privacy=privacy, hook=hook):
+          changed.clear()
+          c = self.conv(privacy)
+          c.user(0, "Q1")
+          c.pre(1_000, 0, n=1)
+          c.reply(1, "r1", tool_calls=_RUN * 2)
+          c.post(1_500, 0, "r1", n=1, toolCalls=_RUN * 2)
+          c.tool(1_600, 1_700, 2, step=False)
+          c.tool(1_800, 1_900, 3, step=False)
+          c.step(2, "RUN_COMMAND", content="X" * 5_000)
+          c.step(3, "RUN_COMMAND", content="ok")
+          c.reply(4, "done1")
+          with self._budget(1):
+            c.stop(2_000)
+          before = c.state()
+          self.assertEqual(len(before["deferred_turns"]), 1)
+          self.assertIn("3", before["step_tool_meta"])
+          with mock.patch.object(
+              hook_entrypoint, "_tail_transcript_into_state", side_effect=read
+          ), mock.patch.object(state, "_MAX_DEFERRED_DRAIN_FAILS", 0):
+            if hook == "start":
+              c.fire("start", 2_100)
+            else:
+              c.user(5, "Q2")
+              c.pre(3_000, 0, user="Q2", n=6)
+          self.assertEqual(changed, [True])
+          log = (c.root / "state" / "errors.log").read_text(encoding="utf-8")
+          skipped = "Deferred transcript drain skipped (RuntimeError)"
+          left = "Deferred transcript steps left to this hook (RuntimeError)"
+          self.assertEqual((log.count(skipped), log.count(left)), (1, 1), log)
+          after = c.state()
+          self.assertEqual(after["deferred_turns"], [])
+          self.assertEqual(after["step_tool_meta"], before["step_tool_meta"])
+          self.assertEqual(_total_ms(self._by_step(c)[3]), 100)
+          want = [[0, 1, 2, 3, 4]] if hook == "start" else [[0, 1, 2, 3, 4], [5]]
+          self.assertEqual(self._turns(c), want)
+
+  def test_second_undo_puts_back_list_items_that_a_failed_plain_drain_changed(
+      self,
+  ) -> None:
+    """When the plain drain of the steps left on disk changes an item of a
+    saved list in place and then fails, the second undo still puts back the
+    item as it was before the drains: the calls of the last turn that the
+    Stop recorded are as it left them, and the steps left keep the Stop's
+    turn."""
+    real_read = hook_entrypoint._tail_transcript_into_state
+    real_record = hook_entrypoint._record_completed_turn_calls
+    seen: list[str] = []
+
+    def read(*args: object, **kwargs: object) -> object:
+      if "stop_offset" not in kwargs:
+        return real_read(*args, **kwargs)
+      if kwargs["stop_offset"]:
+        raise RuntimeError("read failed")
+      seen.append("plain")
+      return real_read(*args, **kwargs)
+
+    def record(
+        steps: object, meta: object, calls: list[dict[str, object]], **kwargs: object
+    ) -> object:
+      if seen == ["plain"]:
+        seen.append("changed")
+        calls[0]["tc"] = 99
+        raise RuntimeError("record failed")
+      return real_record(steps, meta, calls, **kwargs)
+
+    for privacy in ("full", "metadata_only"):
+      with self.subTest(privacy=privacy):
+        seen.clear()
+        c = self.conv(privacy)
+        c.user(0, "Q1")
+        c.pre(1_000, 0, n=1)
+        c.reply(1, "r1", tool_calls=_RUN * 2)
+        c.post(1_500, 0, "r1", n=1, toolCalls=_RUN * 2)
+        c.tool(1_600, 1_700, 2, step=False)
+        c.tool(1_800, 1_900, 3, step=False)
+        c.step(2, "RUN_COMMAND", content="X" * 5_000)
+        c.step(3, "RUN_COMMAND", content="ok")
+        c.reply(4, "done1")
+        with self._budget(1):
+          c.stop(2_000)
+        before = c.state()
+        self.assertEqual(len(before["deferred_turns"]), 1)
+        self.assertNotEqual(before["last_turn_completed_calls"][0].get("tc"), 99)
+        with mock.patch.object(
+            hook_entrypoint, "_tail_transcript_into_state", side_effect=read
+        ), mock.patch.object(
+            hook_entrypoint, "_record_completed_turn_calls", side_effect=record
+        ), mock.patch.object(state, "_MAX_DEFERRED_DRAIN_FAILS", 0):
+          c.fire("start", 2_100)
+        self.assertEqual(seen, ["plain", "changed"])
+        log = (c.root / "state" / "errors.log").read_text(encoding="utf-8")
+        skipped = "Deferred transcript drain skipped (RuntimeError)"
+        left = "Deferred transcript steps left to this hook (RuntimeError)"
+        self.assertEqual((log.count(skipped), log.count(left)), (1, 1), log)
+        after = c.state()
+        self.assertEqual(after["deferred_turns"], [])
+        calls = before["last_turn_completed_calls"]
+        self.assertEqual(after["last_turn_completed_calls"][: len(calls)], calls)
+        self.assertEqual(self._turns(c), [[0, 1, 2, 3, 4]])
+
   def _fail_drains(self, *, plain: bool = False):
     """Makes each read of steps left on disk fail; other reads still work.
 

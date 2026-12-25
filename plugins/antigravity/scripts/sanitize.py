@@ -469,6 +469,26 @@ _DIAG_TAB_KEY_RE = re.compile(
     rf"\t(?={_DIAG_HWS_NO_TAB_CLASS}*(?:-{_DIAG_HWS_NO_TAB_CLASS}+)?"
     rf"([\"']?)([A-Za-z_][A-Za-z0-9_.\-]{{0,63}})\1{_HORIZ_WS_RE_CLASS}*:)"
 )
+# A mapping key at the start of a line whose one-word value ends at a raw
+# tab ("password: x\tother: y"), the first column of a TSV row. The value
+# holds no whitespace, so each match stays on its line and the scan stays
+# linear.
+_DIAG_LINE_KEY_TAB_RE = re.compile(
+    rf"(?:^|(?<=[\r\n])){_DIAG_HWS_NO_TAB_CLASS}*"
+    rf"(?:-{_DIAG_HWS_NO_TAB_CLASS}+)?"
+    rf"([\"']?)([A-Za-z_][A-Za-z0-9_.\-]{{0,63}})\1"
+    rf"{_DIAG_HWS_NO_TAB_CLASS}*:{_DIAG_HWS_NO_TAB_CLASS}*\S+\t"
+)
+# The same first-column key after an escaped CR or LF ("a\\npassword: x\t").
+# Its value stops at the next escaped CR or LF, so each match stays inside
+# one escaped line and the scan stays linear.
+_DIAG_ESC_LINE_KEY_TAB_RE = re.compile(
+    rf"(?<=\\[rn]){_DIAG_HWS_NO_TAB_CLASS}*"
+    rf"(?:-{_DIAG_HWS_NO_TAB_CLASS}+)?"
+    rf"([\"']?)([A-Za-z_][A-Za-z0-9_.\-]{{0,63}})\1"
+    rf"{_DIAG_HWS_NO_TAB_CLASS}*:{_DIAG_HWS_NO_TAB_CLASS}*"
+    r"(?:[^\s\\]|\\(?![rn]))+\t"
+)
 # How far after a tab a key split by ANSI or control characters is looked
 # for ("\tclient_\x1b[31msecret: x").
 _DIAG_TAB_KEY_CTRL_WINDOW = 1024
@@ -752,6 +772,17 @@ def _matches_bs_quote_count(bs_cnt: int, bs_target: int) -> bool:
 def _quote_open_bs_level(bs_cnt: int) -> int:
   """Returns the effective JSON-escape backslash level (0, 1, 3, 7, ...) before an opening quote."""
   return ((bs_cnt + 1) & -(bs_cnt + 1)) - 1
+
+
+def _closes_shallower_quote(bs_cnt: int, depth: int) -> bool:
+  """True when `bs_cnt` backslashes and a quote close a string outside `depth`.
+
+  Quote depths are 0 (raw), 1 (one backslash), 3, and 7. A quote at a lower
+  depth than `depth` ends the string that holds a value at that depth.
+  """
+  return any(
+      _matches_bs_quote_count(bs_cnt, d) for d in (0, 1, 3, 7) if d < depth
+  )
 
 
 def _advance_quote_state(
@@ -16339,6 +16370,10 @@ def _scan_mapping_quoted_value(
       return val_start, q - escaped_bs, q + 1, True
     if same_outer and _matches_bs_quote_count(bs_cnt, 0):
       return val_start, q, q + 1, False
+    if escaped_bs >= 3 and _closes_shallower_quote(bs_cnt, escaped_bs):
+      # JSON in JSON: a quote at a lower depth ends the string that holds
+      # an unclosed value, so the fields after that string stay.
+      return val_start, bs_start, q + 1, False
     i = q + 1
   return val_start, stop, stop, False
 
@@ -16396,7 +16431,8 @@ def _match_mapping_val_opener(
   """Returns ``(quote_char, val_bs, quote_open)`` if a matching quote opens at ``pos``.
 
   Supports matching quote depths (JSON ``"k": "v"``, Python ``'k': 'v'``,
-  escaped ``\\"k\\": \\"v\\"``), mixed-escape ``repr()`` strings where key and
+  escaped ``\\"k\\": \\"v\\"``, and ``\\\\\\"v\\\\\\"`` of JSON in JSON at
+  ``escaped_bs`` 3), mixed-escape ``repr()`` strings where key and
   value use different quote characters (e.g. ``repr('{"X-Api-Key": \\'s\\'}')``
   or ``repr("{'X-Api-Key': \\"s\\"}")``), and Python bytes/string literal
   prefixes (``b``, ``B``, ``rb``, ``br``, ``r``, ``u``, ``f``, etc.).
@@ -16433,6 +16469,13 @@ def _match_mapping_val_opener(
     q = text[quote_pos + 1]
     if escaped_bs == 1 or (key_quote and q != key_quote):
       return q, 1, quote_pos
+  if (
+      escaped_bs == 3
+      and quote_pos + 3 < stop
+      and text.startswith("\\\\\\", quote_pos)
+      and text[quote_pos + 3] in ('"', "'")
+  ):
+    return text[quote_pos + 3], 3, quote_pos
   return None
 
 
@@ -16796,22 +16839,13 @@ _MAPPING_SCALAR_STOP_CHARS = frozenset(" \t\r\n\"'`,;)}]")
 _MAPPING_SCALAR_BAD_FIRST = frozenset("{[(|>\"'`&*!#%@,")
 _MAPPING_SCALAR_END_CHARS = frozenset("#,}];")
 _MAPPING_SCALAR_CLOSERS = {"(": ")", "[": "]", "{": "}"}
-_MAPPING_ESCAPE_STOPS = frozenset("rnt\"'")
 
 
-def _is_mapping_escape_stop(text: str, i: int, stop: int) -> bool:
-  """True when a backslash at ``i`` starts an escaped break, tab, or quote.
-
-  Accepts one (``\\n``) or two (``\\\\n``, JSON-in-JSON) backslashes.
-  """
-  if i + 1 >= stop:
-    return False
-  nxt = text[i + 1]
-  if nxt in _MAPPING_ESCAPE_STOPS:
-    return True
-  return (
-      nxt == "\\" and i + 2 < stop and text[i + 2] in _MAPPING_ESCAPE_STOPS
-  )
+def _backslash_run_end(text: str, pos: int, stop: int) -> int:
+  """Returns where the run of backslashes that starts at ``pos`` ends."""
+  while pos < stop and text[pos] == "\\":
+    pos += 1
+  return pos
 
 
 def _has_mapping_key_anchor(text: str, key_start: int, floor: int) -> bool:
@@ -16870,8 +16904,12 @@ def _scan_mapping_plain_scalar(text: str, start: int, stop: int) -> int:
   """Returns the end of a one-word unquoted scalar at ``start``, else -1.
 
   The scalar ends at whitespace, a quote, ``,``, ``;``, an unmatched closing
-  bracket, or an escaped break, tab, or quote. Brackets opened inside it must
-  close inside it, so code such as ``Optional[str]`` is never cut in half.
+  bracket, or an escaped break, tab, or quote. The run of backslashes of an
+  escaped break, tab, or quote stays whole after the scalar, however deep
+  the JSON in JSON (``\\n``, ``\\\\n``, ``\\\\\\\\n``, ``\\\\\\\\\\\\\\\"``), so
+  a scalar never holds part of the escape of a quote. Brackets opened
+  inside it must close inside it, so code such as ``Optional[str]`` is
+  never cut in half.
   """
   closers: list[str] = []
   i = start
@@ -16883,8 +16921,12 @@ def _scan_mapping_plain_scalar(text: str, start: int, stop: int) -> int:
         i += 1
         continue
       break
-    if ch == "\\" and _is_mapping_escape_stop(text, i, stop):
-      break
+    if ch == "\\":
+      j = _backslash_run_end(text, i, stop)
+      if j < stop and text[j] in "rnt\"'":
+        break
+      i = j
+      continue
     closer = _MAPPING_SCALAR_CLOSERS.get(ch)
     if closer is not None:
       closers.append(closer)
@@ -16912,6 +16954,28 @@ def _mapping_key_tab_anchored(text: str, key_start: int, floor: int) -> bool:
   return j >= 2 and text[j - 1] == "t" and text[j - 2] == "\\"
 
 
+def _mapping_key_line_start(text: str, key_start: int, floor: int) -> bool:
+  """True when a mapping key starts a line, as the first column of TSV.
+
+  Walks back like _has_mapping_key_anchor, over horizontal whitespace and
+  one optional YAML ``- `` marker, never past ``floor``. The key starts a
+  line at the start of the text or after a raw or escaped CR or LF.
+  """
+  j = key_start
+  while j > floor and _is_horiz_ws(text[j - 1]):
+    j -= 1
+  if j < key_start and j > floor and text[j - 1] == "-":
+    j -= 1
+    while j > floor and _is_horiz_ws(text[j - 1]):
+      j -= 1
+  if j == 0:
+    return True
+  ch = text[j - 1]
+  if ch in "\r\n":
+    return True
+  return ch in "rn" and j >= 2 and text[j - 2] == "\\"
+
+
 def _mapping_scalar_ends(
     text: str, end: int, stop: int, enclosing: str, tab_ends: bool = False
 ) -> bool:
@@ -16922,7 +16986,8 @@ def _mapping_scalar_ends(
   or close the string that encloses the mapping (``enclosing`` is the top
   quote frame there). Multi-word prose ("Password: please reset") fails.
   With ``tab_ends`` (a key set off by a tab), a raw or escaped tab ends the
-  scalar too, as the next column of a TSV line.
+  scalar too, as the next column of a TSV line. An escaped break or tab may
+  have a run of backslashes of any length.
   """
   i = end
   while i < stop:
@@ -16931,25 +16996,23 @@ def _mapping_scalar_ends(
       return True
     if _is_horiz_ws(ch):
       i += 1
-    elif ch == "\\" and i + 1 < stop and text[i + 1] == "t":
-      if tab_ends:
-        return True
-      i += 2
-    elif ch == "\\" and text.startswith("\\\\t", i, stop):
-      if tab_ends:
-        return True
-      i += 3
-    else:
+      continue
+    if ch != "\\":
       break
+    j = _backslash_run_end(text, i, stop)
+    if j >= stop or text[j] != "t":
+      break
+    if tab_ends:
+      return True
+    i = j + 1
   if i >= stop:
     return True
   ch = text[i]
   if ch in _MAPPING_SCALAR_END_CHARS:
     return True
   if ch == "\\":
-    if i + 1 < stop and text[i + 1] in "rn":
-      return True
-    if text.startswith("\\\\r", i, stop) or text.startswith("\\\\n", i, stop):
+    j = _backslash_run_end(text, i, stop)
+    if j < stop and text[j] in "rn":
       return True
   if not enclosing:
     return False
@@ -17030,6 +17093,26 @@ def _emit_mapping_secret_value(
   out_spans.append((val_start, val_end, REDACTED, 1, 2))
 
 
+def _next_entry_after_value(
+    text: str, val_start: int, val_end: int, next_pos: int, stop: int
+) -> tuple[int, int] | None:
+  """Finds the next entry at the quote that stopped a mapping value.
+
+  _scan_mapping_quoted_value stopped at a quote at ``next_pos - 1`` when
+  ``val_end < next_pos``: the value's own closing quote or the closing
+  quote of a string around it. When that quote opens the value of the next
+  entry instead (see _next_entry_before_quote), returns where the key of
+  that entry starts and where the value ends, else None.
+  """
+  if val_end >= next_pos:
+    return None
+  close_at = next_pos - 1
+  run_start = close_at
+  while run_start > val_start and text[run_start - 1] == "\\":
+    run_start -= 1
+  return _next_entry_before_quote(text, val_start, run_start, close_at, stop)
+
+
 def _collect_mapping_secret_spans(
     text: str,
     prior_intervals: list[tuple[int, int]] | None = None,
@@ -17097,16 +17180,17 @@ def _collect_mapping_secret_spans(
       continue
     last = text[key_close - 1]
     if last in ('"', "'"):
-      # Quoted key: "name", 'name', or escaped \"name\".
+      # Quoted key: "name", 'name', escaped \"name\", or \\\"name\\\" of
+      # JSON in JSON.
       close_q = key_close - 1
       escaped_bs = 0
       while (
-          escaped_bs < 2
+          escaped_bs < 4
           and close_q - escaped_bs > lo
           and text[close_q - escaped_bs - 1] == "\\"
       ):
         escaped_bs += 1
-      if escaped_bs > 1:
+      if escaped_bs not in (0, 1, 3):
         continue
       body_end = close_q - escaped_bs
       k = body_end
@@ -17119,13 +17203,16 @@ def _collect_mapping_secret_spans(
           or key_open < lo
           or text[k] not in _ENV_KEY_START_CHARS
           or text[k - 1] != last
-          or (escaped_bs and text[k - 2] != "\\")
+          or text[key_open : k - 1] != "\\" * escaped_bs
       ):
         continue
       b = k - 1
       while b > lo and text[b - 1] == "\\":
         b -= 1
-      if ((k - 1 - b) & 1) != escaped_bs:
+      if escaped_bs == 3:
+        if _quote_open_bs_level(k - 1 - b) != 3:
+          continue
+      elif ((k - 1 - b) & 1) != escaped_bs:
         continue
       key = text[k:body_end]
       key_quote = last
@@ -17234,6 +17321,21 @@ def _collect_mapping_secret_spans(
       pos = max(pos, val_open)
       continue
 
+    if not key_quote and quote_stack:
+      top = quote_stack[-1]
+      top_bs = 0 if top in ('"', "'", "`") else len(top) - 1
+      q_at = val_open + top_bs
+      if (
+          q_at < hdr_stop
+          and text[q_at] == top[-1]
+          and text.startswith("\\" * top_bs, val_open)
+          and _is_mapping_outer_closer(text, q_at, hdr_stop, top[-1])
+      ):
+        # The quote closes the string that holds the key, so the key has no
+        # value there ({"cfg": "password:", "b": 1}). It never opens one.
+        pos = max(pos, q_at + 1)
+        continue
+
     val_bs = escaped_bs
     inner_quote = key_quote
     if not key_quote:
@@ -17241,7 +17343,15 @@ def _collect_mapping_secret_spans(
       if ch in ('"', "'"):
         inner_quote = ch
       elif ch == "\\" and quote_stack:
-        val_bs = 1
+        # An escaped quote opens the value: \"v\" in a JSON string, or
+        # \\\"v\\\" in JSON in JSON.
+        val_bs = (
+            3
+            if text.startswith("\\\\\\", val_open)
+            and val_open + 3 < hdr_stop
+            and text[val_open + 3] in ('"', "'")
+            else 1
+        )
       elif ch in ("[", "(") and quote_stack:
         # A flow list inside a JSON string: api_keys: [\"k1\", \"k2\"].
         first = _skip_mapping_ws(text, val_open + 1, hdr_stop)
@@ -17294,6 +17404,14 @@ def _collect_mapping_secret_spans(
             outer_quote,
             raw_outer=raw_outer,
         )
+      entry = _next_entry_after_value(
+          text, val_start, val_end, next_pos, hdr_stop
+      )
+      if entry is not None:
+        # The quote opens the value of the next entry instead (password:
+        # "abc token: "xyz"), so this value ends before that entry, and the
+        # scan goes on from its key.
+        next_pos, val_end = entry
       _emit_mapping_secret_value(text, val_start, val_end, spans)
       pos = max(pos, next_pos)
       continue
@@ -17371,9 +17489,16 @@ def _collect_mapping_secret_spans(
                 in_list=True,
                 close_delim=close_delim,
             )
+          entry = _next_entry_after_value(
+              text, val_start, val_end, next_pos, elem_stop
+          )
+          if entry is not None:
+            # The item ends before the next entry ("k1)token:"xyz"), which
+            # ends the list, and the scan goes on from that entry's key.
+            next_pos, val_end = entry
           _emit_mapping_secret_value(text, val_start, val_end, spans)
           cur = next_pos
-          if not closed:
+          if not closed or entry is not None:
             break
         else:
           scalar_end = _scan_mapping_list_scalar(
@@ -17399,23 +17524,27 @@ def _collect_mapping_secret_spans(
       continue
     if text[val_open] in _MAPPING_SCALAR_BAD_FIRST:
       continue
-    if not (
-        _has_mapping_key_anchor(text, key_open, lo)
-        or _mapping_key_opens_string(
-            text, key_open, lo, quote_stack, quote_open_pos
-        )
-    ):
+    opens_string = _mapping_key_opens_string(
+        text, key_open, lo, quote_stack, quote_open_pos
+    )
+    if not (opens_string or _has_mapping_key_anchor(text, key_open, lo)):
       continue
     val_end = _scan_mapping_plain_scalar(text, val_open, hdr_stop)
     if val_end == -1:
       continue
     enclosing = quote_stack[-1] if quote_stack else ""
+    # A tab ends the value as the next TSV column when the key starts a
+    # line, a string, or a column.
     if not _mapping_scalar_ends(
         text,
         val_end,
         hdr_stop,
         enclosing,
-        tab_ends=_mapping_key_tab_anchored(text, key_open, lo),
+        tab_ends=(
+            opens_string
+            or _mapping_key_line_start(text, key_open, lo)
+            or _mapping_key_tab_anchored(text, key_open, lo)
+        ),
     ):
       continue
     val = text[val_open:val_end]
@@ -17557,11 +17686,18 @@ def _covering_interval(
 def _is_escaped_assign_break(
     text: str, after: int, stop_chars: frozenset[str]
 ) -> bool:
-  """Returns True when an escaped \\r/\\n/\\t inside an assignment ends the value."""
+  """Returns True when an escaped \\r/\\n/\\t inside an assignment ends the value.
+
+  A CRLF, a blank line, or an indent counts as one break, so the value
+  goes on after it only when a word glued to the value comes next (see
+  _glued_after_escaped_break).
+  """
   n = len(text)
   if after >= n or text[after] in stop_chars:
     return True
-  if text.startswith(("\\r", "\\n", "\\t", '\\"', "\\'", "--", "[REDACTED"), after):
+  if text.startswith(("\\r", "\\n", "\\t"), after):
+    return not _glued_after_escaped_break(text, after, n)
+  if text.startswith(('\\"', "\\'", "--", "[REDACTED"), after):
     return True
   if text.startswith(_ESCAPE_SECRET_PREFIXES, after) or (
       text[after : after + 17]
@@ -17572,13 +17708,296 @@ def _is_escaped_assign_break(
   return _SENSITIVE_HEADER_RE.match(text, after) is not None
 
 
+# A word after an escaped line break or tab in an assignment value, up to a
+# space, a quote, `,`, `;`, `}`, or a backslash.
+_GLUED_WORD_RE = re.compile(r"\w[^\s'\",;}\\]*")
+# Escaped line breaks right after another one, as in a CRLF or a blank line.
+_MORE_LINE_BREAKS_RE = re.compile(r"(?:\\+[rn])*")
+# Escaped tabs that indent a line.
+_INDENT_TABS_RE = re.compile(r"(?:\\+t)*")
+# A secret key that starts an entry of its own after an escaped line break
+# or tab (`\npassword=v`). These are the keys of the fallback pattern in
+# bigquery_rest.py, so both modules end values in the same places.
+_BREAK_SECRET_KEY_RE = re.compile(
+    r"(?i)(?:access_token|refresh_token|id_token|client_secret|api_key"
+    r"|apikey|password|passwd|token)\s*[:=]"
+)
+# Characters that a value in quotes may not start with. They follow the
+# closing quote of a string (`"token=", "b": 1`), so a quote before them
+# closes a string instead of opening a value.
+_QUOTED_VALUE_BAD_START = "'\",;:}]"
+# The characters of the key of an entry that may follow an unclosed value.
+_NEXT_ENTRY_KEY_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"
+)
+# Punctuation that may set off such a key from the value before it: any
+# ASCII punctuation except quotes, a backslash, ``=``, ``:``, and the ``.``,
+# ``-``, and ``_`` that a key may hold.
+_NEXT_ENTRY_GAP_CHARS = "!#$%&()*+,/;<>?@[]^`{|}~"
+# The gap, key, and separator of an entry right after a marker, as in
+# bigquery_rest._DIAG_ENTRY_RE.
+_ENTRY_AFTER_MARKER_RE = re.compile(
+    r"(?:[\s!#$%&()*+,/;<>?@\[\]^`{|}~'\"]|\\+[rnt]|(?:\\\\)*\\['\"])+"
+    r"[A-Za-z_][A-Za-z0-9_.-]{0,63}(?:[ \t]|\\+t)*[:=](?:[ \t]|\\+t)*"
+)
+
+
+def _opens_quoted_value(text: str, pos: int, stop: int) -> bool:
+  """True when a quote that could open a value starts at ``pos``.
+
+  Any run of backslashes may come before the quote. The character after
+  the quote must be able to start a value, as in
+  bigquery_rest._diag_quoted_value_ok.
+  """
+  q = pos
+  while q < stop and text[q] == "\\":
+    q += 1
+  return (
+      q + 1 < stop
+      and text[q] in "'\""
+      and not text[q + 1].isspace()
+      and text[q + 1] not in _QUOTED_VALUE_BAD_START
+  )
+
+
+def _escaped_break_end(text: str, pos: int, stop: int) -> int:
+  """Returns where the text after an escaped line break or tab starts.
+
+  ``pos`` is right after the ``r``, ``n``, or ``t`` of the break, and the
+  text after it is read up to ``stop``. More escaped line breaks right
+  after it are part of the same break (``\\r\\n`` or ``\\n\\n``), and so are
+  escaped tabs that indent the next line (``\\n\\t``). Tabs after a tab
+  alone are not, as they may hold an empty column of tab-separated values
+  (``\\t\\t``). This is bigquery_rest._diag_break_end.
+  """
+  end = _MORE_LINE_BREAKS_RE.match(text, pos, stop).end()
+  if end > pos or text[pos - 1] in "rn":
+    end = _INDENT_TABS_RE.match(text, end, stop).end()
+  return end
+
+
+def _glued_after_escaped_break(text: str, pos: int, stop: int) -> bool:
+  """True when the text at ``pos`` is glued to the value before it.
+
+  ``pos`` is right after an escaped line break or tab in an assignment
+  value. The text is checked after the whole break, so a CRLF, a blank
+  line, or an indent counts as one break (see _escaped_break_end). Glued
+  text is a word that runs to ``stop`` or into a quote, ``,``, ``;``,
+  ``}``, or a backslash (``\\nsecret_tail\\"``). A word before a space
+  starts the next line (``\\nhost: ok``), and so does text that does not
+  start with a letter, a digit, or ``_``. A secret key there starts a value
+  of its own (``\\npassword=v``), and so does a word that ends with ``=`` or
+  ``:`` before a quote that opens a value (``\\nhost=\\"db1\\"``). This is
+  the rule of bigquery_rest._diag_word_follows_break.
+  """
+  pos = _escaped_break_end(text, pos, stop)
+  word = _GLUED_WORD_RE.match(text, pos, stop)
+  if word is None or _BREAK_SECRET_KEY_RE.match(text, pos, stop) is not None:
+    return False
+  end = word.end()
+  if end >= stop:
+    return True
+  if text[end - 1] in "=:" and _opens_quoted_value(text, end, stop):
+    return False
+  return not text[end].isspace()
+
+
+def _escape_start_before(text: str, lo: int, pos: int) -> int:
+  """Returns where an escaped line break or tab that ends at ``pos`` starts.
+
+  The escape is a run of backslashes and then ``r``, ``n``, or ``t``, and
+  starts no earlier than ``lo``. Returns ``pos`` when no such escape ends
+  there.
+  """
+  if pos - 2 < lo or text[pos - 1] not in "rnt" or text[pos - 2] != "\\":
+    return pos
+  i = pos - 2
+  while i > lo and text[i - 1] == "\\":
+    i -= 1
+  return i
+
+
+def _entry_gap_start(text: str, lo: int, pos: int, tabs_only: bool) -> int:
+  """Returns where the gap that ends at ``pos`` starts, no earlier than ``lo``.
+
+  With ``tabs_only``, the gap holds spaces and tabs, raw or escaped.
+  Otherwise it holds whitespace, the punctuation in _NEXT_ENTRY_GAP_CHARS,
+  escaped line breaks and tabs, and quotes. An odd run of backslashes
+  before a quote escapes it and belongs to the gap. An even run is escaped
+  backslashes and stays with the text before the gap. The ``]`` that
+  closes a redaction marker is never part of the gap, so a second pass
+  keeps the whole marker (``[REDACTED])token: "[REDACTED]"``). This is
+  bigquery_rest._diag_gap_start.
+  """
+  i = pos
+  while i > lo:
+    ch = text[i - 1]
+    if ch == "]" and _ends_with_redacted_marker(text, lo, i):
+      break
+    if ch in " \t" or (
+        not tabs_only and (ch.isspace() or ch in _NEXT_ENTRY_GAP_CHARS)
+    ):
+      i -= 1
+      continue
+    if not tabs_only and ch in "'\"":
+      run = i - 1
+      while run > lo and text[run - 1] == "\\":
+        run -= 1
+      i = run if (i - 1 - run) % 2 == 1 else i - 1
+      continue
+    if tabs_only and ch != "t":
+      break
+    start = _escape_start_before(text, lo, i)
+    if start == i:
+      break
+    i = start
+  return i
+
+
+def _next_entry_before_quote(
+    text: str, lo: int, run_start: int, quote_at: int, stop: int
+) -> tuple[int, int] | None:
+  """Finds the key of the next entry right before a quote.
+
+  A value in quotes starts at ``lo``, and a quote that would end it is at
+  ``quote_at``, after the backslashes from ``run_start``. When that quote
+  could open a value (see _opens_quoted_value) and ``key=`` or ``key:``
+  comes right before it, after whitespace, punctuation such as ``,``,
+  ``&``, or a bracket, a quote, or an escaped line break or tab, the quote
+  opens the value of the next entry (``password="abc host="db1"``,
+  ``api_key=\\'abc"token='xyz'``). The value before it then has no closing
+  quote of its own. Returns where the key starts and where the value ends
+  before the gap ahead of the key, or None. Each walk stops at ``lo``, and
+  a key has at most 64 characters. This is bigquery_rest._diag_next_entry.
+  """
+  if quote_at - run_start not in (0, 1, 3, 7) or not _opens_quoted_value(
+      text, quote_at, stop
+  ):
+    return None
+  i = _entry_gap_start(text, lo, run_start, True)
+  if i <= lo or text[i - 1] not in "=:":
+    return None
+  key_end = _entry_gap_start(text, lo, i - 1, True)
+  i = key_end
+  floor = max(lo, key_end - 64)
+  while i > floor and text[i - 1] in _NEXT_ENTRY_KEY_CHARS:
+    i -= 1
+  if i < key_end and text[i] in "rnt" and i > lo and text[i - 1] == "\\":
+    # The letter belongs to an escaped line break or tab (`\nhost=`).
+    i += 1
+  if i >= key_end or not (text[i].isalpha() or text[i] == "_"):
+    return None
+  end = _entry_gap_start(text, lo, i, False)
+  if end == i or end <= lo:
+    return None
+  return i, end
+
+
+def _after_escaped_break(text: str, pos: int, stop: int) -> int:
+  """Returns where the text after an escaped line break or tab at ``pos``
+  starts, or -1 when none is there.
+
+  Any run of backslashes may come before the ``r``, ``n``, or ``t``, so the
+  break of JSON in JSON counts too.
+  """
+  j = pos
+  while j < stop and text[j] == "\\":
+    j += 1
+  return j + 1 if pos < j < stop and text[j] in "rnt" else -1
+
+
+def _marker_ends_at_escaped_break(text: str, pos: int, stop: int) -> bool:
+  """True when an escaped line break or tab ends a value after a marker.
+
+  ``pos`` is right after a redaction marker that starts an assignment
+  value. The marker is the whole value unless the text after the break is
+  glued to it (see _glued_after_escaped_break), so a second pass keeps the
+  text that the first pass kept after an escaped break.
+  """
+  after = _after_escaped_break(text, pos, stop)
+  return after != -1 and not _glued_after_escaped_break(text, after, stop)
+
+
+def _entry_follows_marker(text: str, pos: int, stop: int) -> bool:
+  """True when the next entry comes right after a marker that ends at
+  ``pos``.
+
+  The entry is a gap, ``key=`` or ``key:``, and then a quote that could
+  open a value (see _opens_quoted_value) or a marker. A first pass ends a
+  value before such an entry (see _next_entry_before_quote), so a second
+  pass keeps the marker as the whole value. This is
+  bigquery_rest._diag_entry_follows.
+  """
+  entry = _ENTRY_AFTER_MARKER_RE.match(text, pos, stop)
+  if entry is None:
+    return False
+  rest = entry.end()
+  q = rest
+  while q < stop and text[q] == "\\":
+    q += 1
+  if q < stop and text[q] in "'\"":
+    return q - rest in (0, 1, 3, 7) and _opens_quoted_value(text, rest, stop)
+  return _REDACTED_VALUE_RE.match(text, rest, stop) is not None
+
+
+def _assign_val_mask_span(
+    text: str, val_start: int, val_end: int
+) -> tuple[int, int]:
+  """Returns the part of an assignment value to mask.
+
+  A value in escaped quotes that its own quote closes (``key=\\"v\\"`` in a
+  JSON string) is masked inside its quotes. Both quotes stay, so JSON stays
+  valid and a second pass finds a value that is already redacted. A value
+  in plain quotes is masked inside them only when an escaped line break or
+  tab and text glued to the value come right after it (``key='v'\\nnext=1``
+  in a JSON string). Without the quotes, a second pass would mask that text
+  with the marker before it. Any other value is masked whole.
+  """
+  bs = 0
+  while val_start + bs < val_end and text[val_start + bs] == "\\":
+    bs += 1
+  body = val_start + bs + 1
+  close_at = val_end - 1 - bs
+  if bs not in (0, 1, 3, 7) or close_at <= body:
+    return val_start, val_end
+  quote = text[val_start + bs]
+  if quote not in ('"', "'") or text[val_end - 1] != quote:
+    return val_start, val_end
+  if bs == 0:
+    after = _after_escaped_break(text, val_end, len(text))
+    if after == -1 or not _glued_after_escaped_break(text, after, len(text)):
+      return val_start, val_end
+    return body, close_at
+  run_start = val_end - 1
+  while run_start > body and text[run_start - 1] == "\\":
+    run_start -= 1
+  if not _matches_bs_quote_count(val_end - 1 - run_start, bs):
+    return val_start, val_end
+  return body, close_at
+
+
+# The text between two strings of JSON or of a Python repr (`, ` in
+# `"a", "b"`): punctuation and whitespace only.
+_STRING_GAP_RE = re.compile(r"[\s,:;{}\[\]()]*")
+
+
 def _is_blank_or_redacted_assign_val(val: str) -> bool:
   """True for an empty or already redacted assignment value.
 
   The value may sit in quotes, escaped ones too (``key=\\"[REDACTED]\\"``
-  inside a JSON string), so such a value keeps both of its quotes.
+  inside a JSON string), so such a value keeps both of its quotes. A value
+  in quotes that holds only punctuation and whitespace is the gap between
+  two strings, as in ``{"k": "password=", "b": 1}``: its first quote closes
+  the string that holds the key, so there is no value to mask.
   """
   if val in ('""', "''") or _is_already_redacted_val(val):
+    return True
+  if (
+      len(val) >= 2
+      and val[0] in ('"', "'")
+      and val[-1] == val[0]
+      and _STRING_GAP_RE.fullmatch(val, 1, len(val) - 1) is not None
+  ):
     return True
   bs = len(val) - len(val.lstrip("\\"))
   if (
@@ -17590,7 +18009,10 @@ def _is_blank_or_redacted_assign_val(val: str) -> bool:
   ):
     return False
   inner = val[bs + 1 : len(val) - 1 - bs]
-  return not inner or _is_already_redacted_val(inner)
+  return (
+      _STRING_GAP_RE.fullmatch(inner) is not None
+      or _is_already_redacted_val(inner)
+  )
 
 
 def _find_unescaped_dq_cached(
@@ -17662,6 +18084,71 @@ def _advance_cli_quote_cursor(
   cursor[1] = dq_open
   cursor[2] = sq_open
   return dq_open, sq_open
+
+
+_ESCAPED_QUOTE_VAL_SCAN_RE = re.compile(r"[\\\r\n\"']")
+
+
+def _scan_escaped_quote_assign_end(
+    text: str, body: int, depth: int, quote: str, stop: int
+) -> int:
+  """Returns the end of an assignment value that opens with an escaped quote.
+
+  The value's text starts at ``body``, right after ``quote`` escaped at
+  ``depth`` (1 for ``key=\\"v\\"`` in a JSON string, 3 for JSON in JSON). It
+  runs to the matching quote, so spaces, ``,``, ``;``, and quotes escaped
+  more deeply stay inside it. A value with no matching quote ends before a
+  raw line break, before an escaped line break at its depth or a lower one,
+  or before a quote that closes an outer string, so the rest of the line
+  stays. Backslashes before such a quote that the quote does not need are
+  escaped ones and stay in the value. An escaped line break does not end
+  the value when the text after it is glued to the value (see
+  _glued_after_escaped_break), so that text is masked with the value. A
+  quote that would close the value or an outer string but opens the value
+  of the next entry instead (see _next_entry_before_quote) ends the value
+  before the gap ahead of that entry's key. Runs in O(end - body) time.
+  """
+  i = body
+  while i < stop:
+    m = _ESCAPED_QUOTE_VAL_SCAN_RE.search(text, i, stop)
+    if m is None:
+      return stop
+    k = m.start()
+    ch = text[k]
+    if ch == "\r" or ch == "\n":
+      return k
+    if ch != "\\":
+      if ch == quote:
+        # An unescaped quote closes the string that holds the value.
+        entry = _next_entry_before_quote(text, body, k, k, stop)
+        return k if entry is None else entry[1]
+      i = k + 1
+      continue
+    j = k + 1
+    while j < stop and text[j] == "\\":
+      j += 1
+    if j >= stop:
+      return stop
+    run = j - k
+    nxt = text[j]
+    if nxt == quote:
+      closes = _matches_bs_quote_count(run, depth)
+      if closes or _closes_shallower_quote(run, depth):
+        entry = _next_entry_before_quote(text, body, k, j, stop)
+        if entry is not None:
+          return entry[1]
+        return j + 1 if closes else j - _quote_open_bs_level(run)
+    elif nxt == "\r" or nxt == "\n":
+      return j
+    elif nxt in "rn" and run <= depth:
+      if not _glued_after_escaped_break(text, j + 1, stop):
+        return k
+      # The glued text is part of the value, and so is the rest of the
+      # break before it.
+      i = _escaped_break_end(text, j + 1, stop)
+      continue
+    i = j + 1
+  return stop
 
 
 def _scan_assign_val_end(
@@ -17845,11 +18332,12 @@ def _scan_assign_val_end(
       if val_start + 1 >= line_end:
         return val_start
       return line_end
-    return q_end + 1
+    # A quote that opens the value of the next entry does not close this one
+    # (password="abc host="db1"); the value ends before that entry's key.
+    entry = _next_entry_before_quote(text, val_start + 1, q_end, q_end, n)
+    return q_end + 1 if entry is None else entry[1]
 
   i = val_start
-  open_bs = 0
-  open_q = ""
   while i < n:
     ch = text[i]
     if ch == "[":
@@ -17858,10 +18346,14 @@ def _scan_assign_val_end(
         if (
             i == val_start
             and rm.end() < n
-            and _GLUED_ASSIGN_START_RE.match(
-                text, rm.end(), min(n, rm.end() + 68)
+            and (
+                _GLUED_ASSIGN_START_RE.match(
+                    text, rm.end(), min(n, rm.end() + 68)
+                )
+                is not None
+                or _marker_ends_at_escaped_break(text, rm.end(), n)
+                or _entry_follows_marker(text, rm.end(), n)
             )
-            is not None
         ):
           return rm.end()
         i = rm.end()
@@ -17878,18 +18370,22 @@ def _scan_assign_val_end(
           and j < n
           and text[j] in ("r", "n", "t")
           and _escaped_lead_bs_ok(text, j)
-          and _is_escaped_assign_break(text, j + 1, stop_chars)
       ):
-        return i
+        if _is_escaped_assign_break(text, j + 1, stop_chars):
+          return i
+        if text.startswith(("\\r", "\\n", "\\t"), j + 1):
+          # A glued word comes after the whole break, so the scan goes on
+          # there and reads each part of the break once.
+          i = _escaped_break_end(text, j + 1, n)
+          continue
       if (bs_cnt & 1) and j < n and text[j] in ('"', "'"):
         if i == val_start:
-          # The value opens with an escaped quote (key=\"v\" in JSON).
-          open_bs, open_q = bs_cnt, text[j]
-        elif text[j] == open_q and _matches_bs_quote_count(bs_cnt, open_bs):
-          # Its matching quote closes it, and belongs to it.
-          return j + 1
-        else:
-          return i
+          # The value opens with an escaped quote (key=\"v w\" in a JSON
+          # string) and runs to its matching quote.
+          return _scan_escaped_quote_assign_end(
+              text, j + 1, _quote_open_bs_level(bs_cnt), text[j], n
+          )
+        return i
       i = j + (1 if (bs_cnt & 1) and j < n and text[j] not in "\r\n" else 0)
       continue
     if ch == "=" and i > val_start:
@@ -18580,7 +19076,8 @@ def _collect_spans_once(
               or (val == "-" and val_end < f_end_eff)
           ):
             continue
-          spans.append((b, val_end, REDACTED, 1, 1))
+          mask_start, mask_end = _assign_val_mask_span(text, b, val_end)
+          spans.append((mask_start, mask_end, REDACTED, 1, 1))
           cli_pos = max(f_end_eff, val_end)
           handled_boundary = True
           break
@@ -18639,7 +19136,8 @@ def _collect_spans_once(
         ):
           cli_pos = val_end
           continue
-        spans.append((val_start, val_end, REDACTED, 1, 1))
+        mask_start, mask_end = _assign_val_mask_span(text, val_start, val_end)
+        spans.append((mask_start, mask_end, REDACTED, 1, 1))
         cli_pos = val_end
       else:
         cli_pos = dd if dd != -1 else f_end
@@ -18800,7 +19298,8 @@ def _collect_spans_once(
       if p_idx < n_prior and prior_starts[p_idx] <= val_start and prior_ends[p_idx] >= val_end:
         pos = val_end
         continue
-      spans.append((val_start, val_end, REDACTED, 1, 1))
+      mask_start, mask_end = _assign_val_mask_span(text, val_start, val_end)
+      spans.append((mask_start, mask_end, REDACTED, 1, 1))
       prev_env_end = val_end
       pos = val_end
 
@@ -19511,14 +20010,21 @@ def _normalize_diagnostic_uni_line_seps(text: str) -> str:
 def _has_diag_tab_secret_key(text: str) -> bool:
   """True when a raw tab in ``text`` sets off a secret mapping key.
 
-  A key that ANSI or control characters split ("\tclient_\x1b[31msecret:")
-  counts too: the part of the text after each tab, up to the next tab or
-  line break and at most _DIAG_TAB_KEY_CTRL_WINDOW characters, is matched
-  again without them. Those parts never overlap, so the scan is linear.
+  The tab may come before the key, or after the one-word value of a key
+  that starts a line after a raw or escaped CR or LF (the first column of a
+  TSV row). A key that ANSI or control characters split
+  ("\tclient_\x1b[31msecret:") counts too: the part of the text after each
+  tab, up to the next tab or line break and at most
+  _DIAG_TAB_KEY_CTRL_WINDOW characters, is matched again without them.
+  Those parts never overlap, so the scan is linear.
   """
   for m in _DIAG_TAB_KEY_RE.finditer(text):
     if _is_mapping_secret_key(m.group(2)):
       return True
+  for line_re in (_DIAG_LINE_KEY_TAB_RE, _DIAG_ESC_LINE_KEY_TAB_RE):
+    for m in line_re.finditer(text):
+      if _is_mapping_secret_key(m.group(2)):
+        return True
   if "\x1b" not in text and _INLINE_CONTROL_CHARS_RE.search(text) is None:
     return False
   n = len(text)
