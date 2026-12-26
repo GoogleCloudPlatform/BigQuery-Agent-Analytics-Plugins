@@ -989,6 +989,42 @@ class TestPlanRows(unittest.TestCase):
         st = {"transcript_path_hash": "a" * 64, "llm_reports": reports}
         self.assertEqual(self._plan(steps, st, emitted={0}, **kwargs).overrides, want)
 
+  def test_full_hook_names_no_report_whose_reply_or_error_the_step_has_not(self) -> None:
+    """A retry that starts at the step of a report can write the step before its own report comes.
+
+    Under `full`, the one report that claims the step is not named when the
+    step, not cut short, and the report each have a digest, and the step has
+    another reply or does not say the error alone. Before, the step named it
+    by its position alone. Under `metadata_only`, and without a digest of
+    either, the position still names it.
+    """
+    partial = _saved(n=1, er=1, o=_sha("Partial"))
+    done = _saved(p=1, o=_sha("Done."))
+    failed = _saved(n=1, er=2, ed=_digest("boom"))
+    run = [{"name": "run_command"}]
+    for name, steps, reports, kwargs, linked in (
+        ("another reply, of an error with a reply", [_reply(1, "Running tool.", tool_calls=run)], [partial], {}, False),
+        ("another reply, by its step index", [_reply(1, "Running tool.")], [done], {}, False),
+        ("another error", [_message(1, "Quota exceeded")], [failed], {}, False),
+        ("another error, as the content of its message", [{"step_index": 1, "type": "ERROR_MESSAGE", "content": "Quota exceeded"}], [failed], {}, False),
+        ("the same reply", [_reply(1, "  Partial\n")], [partial], {}, True),
+        ("the same reply, by its step index", [_reply(1, "Done.")], [done], {}, True),
+        ("the same error, after a label", [_message(1, "Request failed: boom")], [failed], {}, True),
+        ("metadata_only", [_reply(1, "Running tool.", tool_calls=run)], [partial], {"privacy_mode": "metadata_only"}, True),
+        ("metadata_only, another error", [_message(1, "Quota exceeded")], [failed], {"privacy_mode": "metadata_only"}, True),
+        ("a step cut short", [_reply(1, "Running tool.", truncated_fields=["content"])], [partial], {}, True),
+        ("a message cut short", [_message(1, "Quota exceeded", truncated_fields=["error"])], [failed], {}, True),
+        ("a step without text", [_reply(1, "", tool_calls=run)], [partial], {}, True),
+        ("a step with a secret", [_reply(1, "the key is hunter2")], [partial], {}, True),
+        ("a step that says it was cut short", [_reply(1, "Running [TRUNCATED]")], [partial], {}, True),
+        ("a message with a secret", [_message(1, "hunter2 failed")], [failed], {}, True),
+        ("a message of only wrapping characters", [_message(1, "{}")], [failed], {}, True),
+        ("a report without a digest", [_reply(1, "Running tool.")], [_saved(n=1, er=1)], {}, True),
+        ("an error alone without a digest", [_message(1, "Quota exceeded")], [_saved(n=1, er=2)], {}, True),
+    ):
+      with self.subTest(name):
+        self.assertEqual(self._links(steps, reports, **kwargs), {1: _HOOK_ROW} if linked else {})
+
   def test_full_hook_names_the_report_of_its_turn_by_its_reply_or_its_error(self) -> None:
     """For a report without its step index or count, the one step left that matches."""
     done = _saved(o=_sha("Done."))
@@ -1024,6 +1060,26 @@ class TestPlanRows(unittest.TestCase):
         self.assertEqual(self._links(steps, reports, **kwargs), want)
     # The other steps of the batch can still name it, by position.
     self.assertEqual(self._links([_reply(3, "Done."), _reply(4, "Done.")], [done, _saved(p=4, e=_OTHER_HOOK_ROW)]), {3: _HOOK_ROW, 4: _OTHER_HOOK_ROW})
+
+  def test_many_steps_and_reports_that_match_by_digest_take_little_time(self) -> None:
+    """500 steps that each have the reply, or say the error, of each of 16 reports of the turn.
+
+    So no step and no report is in just one pair, and no step names a hook
+    row. Each pair is counted once. Before, each pair counted all the pairs
+    again, which took seconds. One step with the reply of one report among
+    them still names it.
+    """
+    for name, step, facts in (
+        ("replies", lambda i: _reply(i, "Done."), {"o": _sha("Done.")}),
+        ("errors", lambda i: _message(i, "boom"), {"er": 2, "ed": _digest("boom")}),
+    ):
+      with self.subTest(name):
+        reports = [_saved(e=f"{j:032x}", **facts) for j in range(16)]
+        steps = [step(i) for i in range(1, 501)]
+        start = time.perf_counter()
+        self.assertEqual(self._links(steps, reports), {})
+        self.assertLess(time.perf_counter() - start, 0.5)
+        self.assertEqual(self._links([*steps, _reply(501, "Other.")], [*reports, _saved(o=_sha("Other."), e=_OTHER_HOOK_ROW)]), {501: _OTHER_HOOK_ROW})
 
   def test_call_start_of_an_earlier_report_parts_an_echo_from_a_message(self) -> None:
     steps = [_user(0), _reply(1, "Boom."), _message(2, "Boom.")]
@@ -1423,6 +1479,61 @@ class TestRedelivery(unittest.TestCase):
           self.assertEqual(held["llm_reports"], [{**plain["llm_reports"][0], "dr": True}])
           self.assertEqual(llm_links.is_redelivery(held, again, privacy_mode=privacy_mode), live)
           self.assertEqual(llm_links.is_redelivery(held, again, privacy_mode=privacy_mode, dry_run=True), llm_links.is_redelivery(plain, again, privacy_mode=privacy_mode))
+
+
+class TestReplay(unittest.TestCase):
+  """A report that is the one of a dry run's hook row once more, whose hook then writes no live row."""
+
+  def _replay(self, again: Any = None, first: Any = None, *, privacy_mode: str = "full", dry_run: bool = True, event_id: str = _HOOK_ROW, **st: Any) -> bool:
+    """Whether `again` is the report of the hook row that a hook of turn 1 kept `first` with, of a dry run if `dry_run`."""
+    state: dict[str, Any] = {"transcript_path_hash": "a" * 64}
+    first = TestRedelivery._facts("inv-1") if first is None else first
+    llm_links.remember_report(state, first, [TestRememberReport._hook_row()], privacy_mode=privacy_mode, dry_run=dry_run)
+    state.update(st)
+    again = TestRedelivery._facts("inv-1") if again is None else again
+    return llm_links.is_replay(state, again, event_id, privacy_mode=privacy_mode)
+
+  def test_same_report_of_the_hook_row_of_a_dry_run(self) -> None:
+    """Its turn, transcript, call, start, step, prompt, model and outcome, and under `full` its reply or error alone.
+
+    Under `metadata_only` no digest of either is kept, so another reply or
+    error alone counts too. A field that only one of them has counts as
+    different.
+    """
+    facts, alone, u1 = TestRedelivery._facts, TestRedelivery._ALONE, TestRedelivery._U1
+    for name, again, first, kwargs, want in (
+        ("the same report", None, None, {}, (True, True)),
+        ("the same error alone", facts("inv-1", **alone), facts("inv-1", **alone), {}, (True, True)),
+        ("the same step and prompt", facts("inv-1", stepIdx=2, ud=u1), facts("inv-1", stepIdx=2, ud=u1), {}, (True, True)),
+        ("no ids, no start and no model", facts("inv-1", n=None, invocationNum=None, executionId=None, model=""), facts("inv-1", n=None, invocationNum=None, executionId=None, model=""), {}, (True, True)),
+        ("another reply", facts("inv-1", modelOutput="Done!"), None, {}, (False, True)),
+        ("another error alone", facts("inv-1", **{**alone, "error": "bang"}), facts("inv-1", **alone), {}, (False, True)),
+        ("another outcome", facts("inv-1", error="boom"), None, {}, (False, False)),
+        ("another turn", facts("inv-2"), None, {}, (False, False)),
+        ("another call", facts("inv-1", invocationNum=1), None, {}, (False, False)),
+        ("another execution", facts("inv-1", executionId="e2"), None, {}, (False, False)),
+        ("another start", facts("inv-1", n=2), None, {}, (False, False)),
+        ("a start only in the first", facts("inv-1", n=None), None, {}, (False, False)),
+        ("a step only again", facts("inv-1", stepIdx=2), None, {}, (False, False)),
+        ("another model", facts("inv-1", model="flash"), None, {}, (False, False)),
+        ("a prompt only again", facts("inv-1", ud=u1), None, {}, (False, False)),
+        ("not of a dry run", None, None, {"dry_run": False}, (False, False)),
+        ("another hook row", None, None, {"event_id": _OTHER_HOOK_ROW}, (False, False)),
+        ("no hook row", None, None, {"event_id": ""}, (False, False)),
+        ("another transcript", None, None, {"transcript_path_hash": "b" * 64}, (False, False)),
+        ("no transcript", None, None, {"transcript_path_hash": ""}, (False, False)),
+        ("no reports", None, None, {"llm_reports": "junk"}, (False, False)),
+    ):
+      for privacy_mode, replay in zip(_MODES, want):
+        with self.subTest(name, privacy_mode=privacy_mode):
+          self.assertEqual(self._replay(again, first, privacy_mode=privacy_mode, **kwargs), replay)
+    state: dict[str, Any] = {"transcript_path_hash": "a" * 64}
+    llm_links.remember_report(state, TestRedelivery._facts("inv-1"), [TestRememberReport._hook_row()], privacy_mode="full", dry_run=True)
+    state["llm_reports"] = ["junk", None, 3, *state["llm_reports"]]
+    self.assertTrue(llm_links.is_replay(state, TestRedelivery._facts("inv-1"), _HOOK_ROW, privacy_mode="full"))
+    for report in (None, "junk", llm_errors.stop_facts({"error": "boom"}, inv="inv-1")):
+      with self.subTest(report=report):
+        self.assertFalse(llm_links.is_replay(state, report, _HOOK_ROW, privacy_mode="full"))
 
 
 class TestModuleImports(unittest.TestCase):

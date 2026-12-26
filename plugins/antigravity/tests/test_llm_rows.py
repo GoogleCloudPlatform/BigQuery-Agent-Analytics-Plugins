@@ -1416,6 +1416,40 @@ class TestStepsNameTheHookRowsOfTheirCalls(latency_tests._LatencyTestCase):
           self.assertEqual({i: _attrs(r).get("fallback_event_id") for i, r in _step_rows(c.rows).items()}, {1: None, 3: None})
           self.assertEqual((c.view(), c.query3()), ([("RESPONSE", None)] * 3, [None] * 3))
 
+  def test_step_of_a_retry_at_the_same_start_names_no_hook_row_of_the_first_attempt_under_full(self) -> None:
+    """Call 0's first attempt writes no step, so its retry starts at the same count of steps.
+
+    A tool hook reads the retry's step before the retry's report. Under
+    `full`, the step has another reply than the first attempt's report, so it
+    names no hook row, and the two attempts and call 1 count as three calls.
+    Before, the step named the first attempt's hook row by its position alone,
+    so they counted as two. Under `metadata_only`, when the step's reply is
+    cut short, or when it is the same reply, the step still names it.
+    """
+    for first in ({"error": ERR}, {}):
+      for privacy in _MODES:
+        for retry, fields in (("Running tool.", {}), ("Running tool.", {"truncated_fields": ["content"]}), ("Partial", {})):
+          with self.subTest(first=first, privacy=privacy, retry=retry, fields=fields):
+            told = privacy == "full" and retry != "Partial" and not fields
+            c = self.conv(privacy)
+            c.user(0, "Q1")
+            c.pre(1_000, 0, n=1)
+            c.post(1_300, 0, "Partial", n=1, **first)
+            c.pre(1_400, 0, n=1)
+            c.reply(1, retry, 0, tool_calls=latency_tests._RUN, **fields)
+            c.tool(1_500, 1_600, 2)
+            c.post(1_700, 0, retry, n=1)
+            c.pre(1_800, 1, n=3)
+            c.reply(3, "Done.", 1)
+            c.post(2_000, 1, "Done.", n=3)
+            c.stop(2_100)
+            hooks = _hook_rows(c)
+            self.assertEqual([h[:2] for h in hooks], [("LLM_RESPONSE", "OK")])
+            self.assertEqual({i: _attrs(r).get("fallback_event_id") for i, r in _step_rows(c.rows).items()}, {1: None if told else hooks[0][3], 3: None})
+            calls = 3 if told else 2
+            self.assertEqual((c.view(), c.query3()), ([("RESPONSE", None)] * calls, [None] * calls))
+            self.assertEqual([e.get("k") for e in c.state()["llm_reports"]], [None if told else True, True, True])
+
   def test_step_of_a_later_call_that_only_the_hooks_name_names_no_hook_row(self) -> None:
     """Turn 1's call 0 writes no step, so turn 2's call 1 starts at the same count of steps.
 
@@ -1869,6 +1903,71 @@ class TestReportsOfOtherTurns(latency_tests._LatencyTestCase):
         self.assertEqual([r for r in rows if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR")], [])
         self.assertEqual(c.state()["llm_reports"], kept)
 
+  def test_report_of_a_dry_run_that_comes_again_once_live_writes_no_row(self) -> None:
+    """Turn 1's failed call writes no step, and its report, without a step or an execution id, comes again once live.
+
+    It comes after the SessionStart that ends the dry run, and before a prompt
+    or a call, with the same start, thinking and error. So it is the report
+    of the dry run's hook row once more: it writes no row, keeps no entry,
+    and turn 1 stays stopped. A live turn 2 then writes its own rows. Before,
+    the report started turn 2 and wrote a live error row there, with its error
+    under `full`. After a prompt or a call, or with another start, other
+    thinking or other token usage, it writes its row in turn 2, as before, and
+    so it does, as a dry run's row, while the dry run goes on. Under
+    `metadata_only` no digest of the error is kept, so another error counts as
+    the same one.
+    """
+    err, think = "Internal project Apollo rejected the job", "Weighing the Apollo budget"
+    usage = {"inputTokens": 100, "outputTokens": 7}
+    kinds = ("LLM_RESPONSE", "LLM_ERROR", "AGENT_RESPONSE")
+    cases = (
+        # What comes before the report comes again, the fields that it has
+        # more in turn 1 and those that differ then, and whether it writes a
+        # row under `full` and `metadata_only`.
+        ("nothing", None, {}, {}, (False, False)),
+        ("no SessionStart", "dry", {}, {}, (True, True)),
+        ("a prompt", lambda c: c.user(1, "Q2"), {}, {}, (True, True)),
+        ("a call", lambda c: c.pre(1_350, 0, n=1), {}, {}, (True, True)),
+        ("another start", None, {}, {"n": 2}, (True, True)),
+        ("other thinking", None, {}, {"modelThinking": "Other thought"}, (True, True)),
+        ("another error", None, {}, {"error": "Other failure"}, (True, False)),
+        ("the same token usage", None, usage, {}, (False, False)),
+        ("other token usage", None, usage, {"inputTokens": 101}, (True, True)),
+    )
+    for name, between, first, again, writes in cases:
+      for privacy, written in zip(_MODES, writes):
+        for pre in (True, False):
+          with self.subTest(name, privacy=privacy, pre=pre):
+            c = self.conv(privacy)
+            c.env["BQAA_DRY_RUN"] = "true"
+            c.user(0, "Q1")
+            if pre:
+              c.pre(1_000, 0, n=1)
+            report = {"n": 1, "modelThinking": think, "error": err, **first}
+            c.post(1_100, 0, None, **report)
+            c.stop(1_200)
+            del c.env["BQAA_DRY_RUN"]
+            if between != "dry":
+              c.fire("start", 1_300)
+            if callable(between):
+              between(c)
+            kept = c.state()["llm_reports"]
+            rows = c.post(1_400, 0, None, **{**report, **again})
+            self.assertEqual([(r["invocation_id"], r["event_type"]) for r in rows if r["event_type"] in kinds], [("conv:inv-2", "LLM_ERROR")] if written else [])
+            if written:
+              self.assertEqual(bool(c.state().get("dry_run")), between == "dry")
+              continue
+            st = c.state()
+            self.assertEqual((st["turn_active"], st["invocation_id"], st["llm_reports"]), (False, "conv:inv-1", kept))
+            live = len(c.rows)
+            c.user(1, "Q2")
+            c.pre(2_000, 0, n=2, user="Q2")
+            c.reply(2, "Second", 0)
+            c.post(2_100, 0, "Second", n=2)
+            c.stop(2_200, 2)
+            got = [(r["invocation_id"], r["event_type"], _attrs(r).get("source")) for r in c.rows[live:] if r["event_type"] in kinds]
+            self.assertEqual(got, [("conv:inv-2", "LLM_RESPONSE", "MODEL"), ("conv:inv-2", "AGENT_RESPONSE", None)])
+
   def test_report_of_a_dry_run_turn_with_another_outcome_writes_no_live_row(self) -> None:
     """Turn 1's report comes again once live, with another outcome than in the dry run.
 
@@ -2194,6 +2293,41 @@ class TestReportsOfOtherTurns(latency_tests._LatencyTestCase):
               c.stop(1_600, **e1)
               got = [(r["invocation_id"], r["event_type"], _attrs(r).get("source"), _attrs(r).get("step_index")) for r in c.rows[live:] if r["event_type"] in kinds]
               self.assertEqual(got, [("conv:inv-2", "LLM_RESPONSE", "hook", named.get("stepIdx")), ("conv:inv-2", "LLM_ERROR", "MODEL", 5), ("conv:inv-2", "AGENT_RESPONSE", None, None)])
+
+  def test_late_report_at_a_step_that_an_earlier_turn_wrote_writes_no_row(self) -> None:
+    """Turn 1's call fails and writes its step, and the call's report, which names that step, comes after turn 2's Stop.
+
+    Turn 1's Stop wrote the step's row, which is the call's row, so the report
+    writes no row. That holds whether turn 1 ran live or as a dry run, and
+    whether its call had a PreInvocation hook. Before, the report wrote a live
+    error row in turn 2, with its error under `full`.
+    """
+    secret = "Internal project Apollo rejected the job"
+    kinds = ("LLM_RESPONSE", "LLM_ERROR", "AGENT_RESPONSE")
+    for privacy in _MODES:
+      for dry_run in (True, False):
+        for pre in (True, False):
+          with self.subTest(privacy=privacy, dry_run=dry_run, pre=pre):
+            c = self.conv(privacy)
+            if dry_run:
+              c.env["BQAA_DRY_RUN"] = "true"
+            c.user(0, "Q1")
+            if pre:
+              c.pre(1_000, 0, n=1)
+            c.reply(1, f"API Error: {secret}")
+            c.stop(1_200)
+            c.env.pop("BQAA_DRY_RUN", None)
+            c.fire("start", 1_300)
+            c.user(2, "Q2")
+            c.pre(2_000, 0, n=3, user="Q2")
+            c.post(2_100, 0, "A live reply", n=3)
+            c.stop(2_200, 2)
+            view = c.view()
+            rows = c.post(2_300, 0, f"API Error: {secret}", n=1, stepIdx=1, error=secret)
+            self.assertEqual([r for r in rows if r["event_type"] in kinds], [])
+            st = c.state()
+            self.assertEqual((st["turn_active"], st["invocation_id"]), (False, "conv:inv-2"))
+            self.assertEqual((len(view), c.view()), (2, view))
 
   def test_report_of_a_dry_run_turn_without_a_step_count_comes_again_by_its_prompt(self) -> None:
     """Under either mode, whatever its outcome or reply, once the hook is live.

@@ -7880,6 +7880,7 @@ def handle_hook(
           retries_kept_call = (
               bool(exec_fp)
               and str(retried_fb.get("x") or "") == exec_fp
+              and eff_call_idx is not None
               and eff_call_idx not in emitted_planner_call_indices
               and eff_call_idx not in stopped_step_calls
           )
@@ -8430,6 +8431,30 @@ def handle_hook(
               st["transcript_prefix_digest"] = pre_tail_digest
               st["prior_transcript_offsets"] = dict(pre_tail_prior_offsets)
               st.pop("_active_cursor_reset", None)
+          # Once live, the same report again of a dry run's hook row of the
+          # stopped turn, with no prompt or call since, is of that turn: the
+          # dry run holds, and it keeps no entry.
+          if (
+              not is_stopped_turn_retry
+              and not matched_stopped_empty_tx
+              and not has_turn_discriminator
+              and not has_unemitted_tx_steps
+              and not stop_tx_rotated
+              and not exec_num_contradicts
+              and not cfg.dry_run
+              and isinstance(matched_same_turn_fb, Mapping)
+              and matched_same_turn_fb.get("f") == fb_fp
+              and _telemetry_compatible(matched_same_turn_fb, cur_telemetry)
+              and _guarded(
+                  lambda: _row_mod("llm_links").is_replay(
+                      st, hook_report, str(matched_same_turn_fb.get("e") or ""),
+                      privacy_mode=cfg.privacy_mode,
+                  ),
+                  False,
+              )
+          ):
+            is_stopped_turn_retry = True
+            hook_report = None
       elif not is_delayed_prior_retry:
         turn_exec_id = str(st.get("turn_execution_id") or "")
         cur_baseline = int(st.get("pre_inv_step_baseline") or 0)
@@ -8974,9 +8999,15 @@ def handle_hook(
         # After Stop, a retry of a call with a row of another outcome in the
         # turn is a row of its own there, kept in the state as such rows are.
         # The dry run of its turn holds, also after a SessionStart ends it.
+        # A report at a planner step that the hook already wrote is not: that
+        # step is the row of its call, which can be of an earlier turn.
         retry_fb = matched_same_turn_fb or {}
         retry_id = str(retry_fb["e"]) if retry_fb else (
-            fallback_id() if retried_fb and is_stopped_state else ""
+            fallback_id()
+            if retried_fb
+            and is_stopped_state
+            and not (has_fb_step_idx and fb_step_idx in emitted_planner_steps)
+            else ""
         )
         lst_dr = isinstance(last_stopped, Mapping) and (
             last_stopped.get("i") == inv_id and bool(last_stopped.get("dr")))

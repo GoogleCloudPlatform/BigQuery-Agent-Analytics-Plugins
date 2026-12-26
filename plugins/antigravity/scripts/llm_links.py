@@ -36,13 +36,16 @@ A step names at most one report, and a report is named by at most one step. A
 step that two reports can claim names neither, unless, under `full`, each of
 them has a digest of its reply or its error alone, the step was not cut, it
 has the reply or says the error of just one of them, and that one is of an
-earlier hook. A step that names another call (the `call_index` that its row
-confirms) than a report's (`invocationNum`) is not of its call: two calls can
-start at one step. The step's row must be of the report's kind (an error for
-an error alone, else a reply), and the two must not name different models.
-Under `full`, the step at which the call of an error alone starts also becomes
-an error when it says that error. The entry of a report that wrote no hook row
-claims no step.
+earlier hook. Under `full`, a step that one report claims does not name it
+when the step was not cut, both have a digest of a reply, or of an error for
+an error alone, and the step has another reply or does not say the error: it
+can be the step of a retry that starts at the same step. A step that names
+another call (the `call_index` that its row confirms) than a report's
+(`invocationNum`) is not of its call: two calls can start at one step. The
+step's row must be of the report's kind (an error for an error alone, else a
+reply), and the two must not name different models. Under `full`, the step at
+which the call of an error alone starts also becomes an error when it says
+that error. The entry of a report that wrote no hook row claims no step.
 
 `is_redelivery` tells when a report comes again in a later turn, so that the
 hook writes no second row for it: an entry of an earlier turn in the same
@@ -54,6 +57,12 @@ same start that is only reported in a later turn also counts as one. Once the
 hook is live, a report of a call of a dry run's turn counts as one whatever
 its outcome or reply, so that no live row has its text: by its start, or,
 under either mode, by its prompt.
+
+`is_replay` tells when a report is the one of a dry run's hook row once more:
+the entry of that row is of a dry run, and has the report's turn, transcript,
+call, start, step, prompt, model and outcome, and, under `full`, its reply or
+error. Under `metadata_only` no text is kept, so another attempt of the call
+at the same start with the same outcome also counts as one.
 
 This module is pure and uses only the standard library. It never imports
 `llm_errors`, which the hook passes in, so a broken module only costs the plan.
@@ -219,14 +228,33 @@ def plan_rows(
     content = str(step.get("content") or "")
     return errors.reply_digest(content, redact) == e.get("o")
 
+  def other(i: int, e: Mapping[str, Any]) -> bool:
+    """Whether step `i`, not cut, has another reply or error than `e`.
+
+    It has when both have a digest, and the step has another reply than the
+    report's, or does not say its error alone.
+    """
+    step = by_index[i]
+    if step.get("truncated_fields"):
+      return False
+    if e.get("er") == errors.ERROR_ALONE:
+      text = str(step.get("error") or step.get("content") or "")
+      digest = errors.error_digest(text, redact)
+      return bool(e.get("ed") and digest) and not says(i, e)
+    digest = errors.reply_digest(str(step.get("content") or ""), redact)
+    return bool(e.get("o") and digest) and digest != e.get("o")
+
   def claimant(i: int, js: list[int | None]) -> int | None:
     """Returns the report of an earlier hook that step `i` is of, or None.
 
-    It is the one report that claims the step. Of more, under `full`, it is the
-    one whose reply or error the step has, if each has a digest of its own.
+    It is the one report that claims the step, unless, under `full`, the step
+    has another reply or error than the report (`other`). Of more, under
+    `full`, it is the one whose reply or error the step has, if each has a
+    digest of its own.
     """
     if len(js) == 1:
-      return js[0]
+      j = js[0]
+      return None if j is not None and full and other(i, open_reports[j]) else j
     if not full or by_index[i].get("truncated_fields"):
       return None
     of = {j: report if j is None else open_reports[j] for j in js}
@@ -313,8 +341,14 @@ def plan_rows(
         for j in loose
         if fits(i, open_reports[j]) and says(i, open_reports[j])
     ]
+    # A step and a report that are each in just one pair go together.
+    per_step: dict[int, int] = {}
+    per_report: dict[int, int] = {}
     for i, j in pairs:
-      if [a for a, _ in pairs].count(i) == [b for _, b in pairs].count(j) == 1:
+      per_step[i] = per_step.get(i, 0) + 1
+      per_report[j] = per_report.get(j, 0) + 1
+    for i, j in pairs:
+      if per_step[i] == per_report[j] == 1:
         links[i] = j
   for i, j in links.items():
     overrides[i] = {
@@ -444,6 +478,40 @@ def is_redelivery(
       if held or (full and report.get("o") and same(e, "o")):
         return True
   return False
+
+
+def is_replay(
+    st: Mapping[str, Any],
+    report: Any,
+    event_id: str,
+    *,
+    privacy_mode: str,
+) -> bool:
+  """Returns whether a report is the one of a dry run's hook row once more.
+
+  It is when the entry of hook row `event_id` in the same transcript is of a
+  dry run (`dr`) and of the report's turn, and has the same `c`, `id`, `md`,
+  `er`, `ud`, `n` and `p` as the report (a field that only one of them has
+  counts as different), and, under `full`, the same `o` and `ed`.
+  """
+  if not isinstance(report, Mapping) or report.get("stop") or not event_id:
+    return False
+  tx = str(st.get("transcript_path_hash") or "")[:16]
+  saved = st.get("llm_reports")
+  if not tx or not isinstance(saved, list):
+    return False
+  keys = ("c", "id", "md", "er", "ud", "n", "p")
+  keys += ("o", "ed") if privacy_mode == "full" else ()
+  turn = _digest(str(report.get("inv") or ""))
+  return any(
+      isinstance(e, Mapping)
+      and e.get("e") == event_id
+      and e.get("tx") == tx
+      and e.get("t") == turn
+      and e.get("dr") is True
+      and all(e.get(k) == report.get(k) for k in keys)
+      for e in saved
+  )
 
 
 def remember_report(

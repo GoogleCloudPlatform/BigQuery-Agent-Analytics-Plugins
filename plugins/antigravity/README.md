@@ -223,7 +223,10 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   of its own in that turn, also when the call has no step in the turn if the
   retry names the turn's `executionId` and has that row's reply (under
   `metadata_only`, its size) and token usage. The state keeps that row as it
-  keeps other hook rows. After its `Stop`, a dry run of a turn holds for a
+  keeps other hook rows. A retry that names the `stepIdx` of a model step that
+  the hook already wrote has no such row: that step's row, which can be of an
+  earlier turn, is its call's.
+  After its `Stop`, a dry run of a turn holds for a
   later report of one of its calls (the same `invocationNum`,
   `initialNumSteps` and model, and `executionId` if any), whatever its
   outcome, when the turn wrote no model step and no hook row, or read both the
@@ -231,7 +234,15 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   call's step that the turn read, or the one that the turn's report of the
   call named. It holds as well when the hook joins another report to the turn,
   such as one of the turn's last call that has the turn's `executionId` and no
-  step or report in it. All this holds also after a `SessionStart` that ends
+  step or report in it. Once the dry run has ended, it holds too for the
+  report of one of the turn's hook rows that comes again before a prompt, a
+  call, a new step or a replaced transcript, without `executionId` and
+  `stepIdx` but with an `invocationNum`, and with the same ids,
+  `initialNumSteps`, `lastUserInput`, model, outcome, reply and thinking
+  (under `metadata_only`, their sizes), no different token usage and, under
+  `full`, the same error alone; so under `metadata_only`, another attempt at
+  the same start with the same outcome and sizes counts as that report.
+  All this holds also after a `SessionStart` that ends
   the dry run, and an entry that the state keeps of such a report keeps the
   dry run's mark, so that it writes no live row when it comes again either,
   and the hook keeps no reply of it for a later `Stop`. The `SessionStart`
@@ -240,8 +251,10 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   its `executionId` or `stepIdx` ties to that turn's call, whatever its
   outcome. Limits: other reports after the `Stop` can start a turn of their
   own, and then, once the dry run has ended, write live rows, such as a retry
-  that names no `stepIdx` and whose reply (under `metadata_only`, its size) or
-  token usage differs from the first one's, a report that names another
+  that names no `stepIdx` and whose reply (under `metadata_only`, its size),
+  token usage or, under `full`, error alone differs from the first one's, the
+  report of one of the turn's hook rows that comes again after a prompt, a
+  call, a new step or a replaced transcript, a report that names another
   `stepIdx` than those above, and one without an `executionId` of a later call
   of the turn that has no step in it. A step of a dry run's turn that a hook
   first reads once the dry run has ended can be written live, and so can the
@@ -282,7 +295,11 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   different models nor different calls (the `call_index` that the step's row
   confirms and the report's `invocationNum`: two calls start at one step when
   the first writes none), and no other report, the hook's own included, can
-  claim the step.
+  claim the step. Under `full`, a step that just one report claims does not
+  name it either when the step, not cut short, and the report each have a
+  digest of a reply, or of an error for an error alone, and the step has
+  another reply or does not say the error: the step can be of a retry that
+  starts there.
   Under `full`, a step that two reports claim, such as two attempts
   of one call, still names the report of an earlier hook when each has a
   digest of its reply or its error alone and the step, not cut short, has the
@@ -300,7 +317,8 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   200 characters, does not say it; and a report whose call wrote no step can
   be named by a step of another call, unless the `call_index` that the step's
   row confirms and the report's `invocationNum` differ: one at the call's
-  start, or one of its turn
+  start (under `full`, one that has its reply or says its error alone, or that
+  no digest tells apart), or one of its turn
   that has the same text, of an earlier call written after the report or of a
   later call whose `PreInvocation` hook came after the report or never came.
 - **Reports that come again**: a `PostInvocation` report that comes again in
