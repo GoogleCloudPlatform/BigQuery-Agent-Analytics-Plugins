@@ -1076,6 +1076,9 @@ class _FallbackResolvedConfig:
     global_warning: str | None = None
     # True when tracing is off only because the workspace-local config opts out.
     workspace_opt_out: bool = False
+    # dry_run as the layers that can be read set it, before a config that cannot be
+    # read forced dry-run, as config.py keeps it (see drainer.queue_config).
+    readable_dry_run: bool = False
 
 
 def _parse_int(value: Any, *, minimum: int, maximum: int) -> int | None:
@@ -1794,6 +1797,7 @@ def _resolve_config(
     # Workspace-local config read above: a readable one applies under its guards,
     # and one that cannot be read safely fails closed (disabled, metadata_only,
     # dry_run=True), as does a workspace whose `~` could not be expanded.
+    readable_dry_run: bool | None = None
     if ws_unresolved:
         cfg.enabled = False
         cfg.privacy_mode = "metadata_only"
@@ -1814,6 +1818,7 @@ def _resolve_config(
                 enabled_overridden_by_project=enabled_overridden_by_project,
             )
         else:
+            readable_dry_run = cfg.dry_run
             cfg.enabled = False
             cfg.privacy_mode = "metadata_only"
             cfg.dry_run = True
@@ -1826,7 +1831,9 @@ def _resolve_config(
 
     # A global config that cannot be read may opt this workspace out or limit
     # it, so tracing stays off, metadata_only and dry-run until it can be read.
-    # Why is kept in global_warning only, as it names the file.
+    # Why is kept in global_warning only, as it names the file. What the layers
+    # that can be read set is kept (see readable_dry_run).
+    cfg.readable_dry_run = cfg.dry_run if readable_dry_run is None else readable_dry_run
     if cfg.global_refused:
         cfg.enabled = False
         cfg.privacy_mode = "metadata_only"

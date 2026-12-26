@@ -633,7 +633,8 @@ tighten-only**:
   `metadata_only` for good (see [Known Limitations](#known-limitations)).
 
   Once the conversation is traced, nothing goes out until its next turn starts,
-  and a transcript an event names until then is listed too. The workspaces such
+  and a transcript an event names until then is listed too, or the one its
+  state read last, with no size, for one that names none. The workspaces such
   an event names, and the `dry_run` or `metadata_only` it finds there, are saved
   all the same, so a turn that starts in a child workspace still goes out under
   the limits of its parent. An opt-out it finds is not kept as `metadata_only`
@@ -685,7 +686,8 @@ tighten-only**:
   starts there, which skips it. Such an event adds to the record what an event
   of the held turn holds: the transcript it names and how large that is, the
   request it has yet to write there, and its execution, also when it names no
-  transcript. When that adds a transcript, request or execution the record
+  transcript: then the one read last, with no size, as how large that is now
+  is not known. When that adds a transcript, request or execution the record
   does not hold yet, or a request the record noted is found written by then,
   it takes a new tag, so a state that skipped it waits for its next turn
   start too, and what is left of a turn in progress there is not sent. That
@@ -726,8 +728,17 @@ tighten-only**:
   that did not hold it yet. It is looked for once, from the size noted with it
   to the one that counts then, and from the start where a size told since is
   smaller than the one before it; where the transcript is now smaller than that,
-  it is another file, and the request stays noted. A clock set back may make a
-  size told since count as older. Only sizes that events tell count, so another
+  it is another file, and the request stays noted. An event that tells no size
+  where it notes a request, as one that names no transcript, which notes it in
+  the one read last, keeps when it noted it instead, as how large the
+  transcript was then is not known: a size told before, at once, or first
+  since tells nothing of it, and the request is looked for only from that
+  first one. So the next turn there whose request may be the same waits, and
+  an event of it tells the limited turn or record that noted it the size it
+  starts from; the turn after it, once its request is written, goes out. A
+  turn start that names no transcript skips the held turn only where each one
+  listed is the one read last. A clock set back may make a size told since
+  count as older. Only sizes that events tell count, so another
   file of the same size put in the place of a listed transcript is not told
   apart. When the first directory
   cannot take the record, as its lock is not free, it goes to the next one,
@@ -828,11 +839,15 @@ open part of item 3 in the
   longer names that directory. If the same conversation goes on, the hooks
   may then upload the prompts and replies of that turn. Keep the directory
   in the config while such a conversation goes on, or start a new one.
-- **A held turn whose events name no transcript notes no request**: Such a
-  turn cannot note the request it has yet to write (see **Held turns**
-  above). When it writes that request only after the next turn started, a
-  next turn that asks the same may take it for its own, and send the steps
-  of the held turn that follow it.
+- **A held turn whose events name no transcript may note no request**: Such a
+  turn notes the request it has yet to write in the transcript the
+  conversation's state read last (see **Held turns** above), but not where
+  none was read yet, nor where its event leaves a marker without opening that
+  state: where none is found, or the conversation keeps state in more than
+  one directory and the event names no workspace, or the lock of the state is
+  not free. When it writes that request only after the next turn started, a
+  next turn that asks the same may take it for its own, and send the steps of
+  the held turn that follow it.
 - **A full state directory holds back a conversation**: The hooks check that
   this user may write in a state directory before they keep a held turn
   there, but not that its disk has room, or what a Windows access control

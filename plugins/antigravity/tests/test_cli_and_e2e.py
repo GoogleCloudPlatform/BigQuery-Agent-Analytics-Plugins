@@ -8796,6 +8796,48 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual(self._sent_ids(server_b), ["evt-a1"])
         self.assertEqual(self._sent_ids(self.server), [])
 
+    def test_standalone_flush_keeps_the_readable_queue_while_the_global_config_cannot_be_read(
+        self,
+    ) -> None:
+        """Without config.py too, rows queued before the global config became unreadable
+        stay in their queue, with the reason: the standalone resolver keeps the dry_run
+        the settings that can be read set, as config.py does. A dry_run they set is still
+        a dry run, and so is the one a workspace-local config that cannot be read forces."""
+        import bqaa_agy  # noqa: PLC0415
+
+        (ws,) = self._workspaces("ws")
+        env = {
+            "BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "p-env", "BQAA_DATASET": "ds",
+            "BQAA_STATE_DIR": str(self.root / "state"), "BQAA_HTTP_ENDPOINT": self.server.base_url,
+        }
+        own = self._queue_sample_rows("p-env", "evt-e1")
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_bytes(b"[]")
+        local = ws / ".agents" / "bqaa.json"
+        local.parent.mkdir()
+        paths = {"HOME": str(self.home), "TMPDIR": str(self.root)}
+        for refused in (False, True):
+            if refused:
+                local.write_text("[]", encoding="utf-8")
+            for extra in ({}, {"BQAA_DRY_RUN": "true"}):
+                with self.subTest(local_refused=refused, **extra):
+                    resolved = []
+                    for fallback in (False, True):
+                        with self._resolver(fallback):
+                            cfg = bqaa_agy._resolve_config(
+                                ws, config_path=self.config_path, env={**paths, **env, **extra}
+                            )
+                        resolved.append((cfg.global_refused, cfg.refused, cfg.readable_dry_run))
+                    self.assertEqual(resolved, [(True, refused, bool(extra))] * 2)
+                    with self._resolver(True):
+                        rc, out, err = self._routed("flush", ws, "--json", env={**env, **extra})
+                    if refused or extra:
+                        self.assertEqual((rc, json.loads(out)["dry_run"]), (0, True), out + err)
+                    else:
+                        self.assertEqual(rc, 1, out + err)
+                        self._assert_held(out, own, "routing_unavailable")
+        self.assertEqual(self._sent_ids(self.server), [])
+
     def test_flush_sends_each_queue_with_a_token_command_for_its_endpoint(self) -> None:
         """A queue is sent with a config for its endpoint, token command included: this
         workspace's own when it is for that endpoint, as before, else one that writes

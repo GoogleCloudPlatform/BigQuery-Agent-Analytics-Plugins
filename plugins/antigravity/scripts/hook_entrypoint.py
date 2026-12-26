@@ -1347,8 +1347,9 @@ def _skip_held_turn(
   transcript is listed, that turn left its steps in the one read last. One
   that is not there yet holds nothing, unless that turn was seen to write to
   it. A new turn that names none starts only when no transcript is known
-  either: then the one read last, and the next one named, are skipped once
-  read (``held_unnamed``).
+  either, but the one read last, which an event of that turn that named
+  none lists (see state.mark_transcript_held): then that one, and the next
+  one named, are skipped once read (``held_unnamed``).
 
   Returns None, leaving ``state`` as it was, when the transcript cannot be
   read yet; else whether the conversation stays restricted for good (see
@@ -1395,7 +1396,7 @@ def _skip_held_turn(
           state_mod=state_mod,
       )
   else:
-    if listed or lost:
+    if lost or any(held != prev_hash for held in listed):
       return None
     cur_hash = prev_hash
     if prev_hash:
@@ -3881,7 +3882,9 @@ def handle_hook(
 
   def _mark_held() -> bool:
     # It goes to the first of _record_dirs that takes it, as events of every
-    # workspace look in each. That none could is told in the first.
+    # workspace look in each. That none could is told in the first. One that
+    # names no transcript marks the one the state read last, as it left its
+    # steps there (see ``read_last``).
     unwritten = _unwritten_request()
     for held_dir in _record_dirs():
       if state_mod.mark_transcript_held(
@@ -3896,6 +3899,7 @@ def handle_hook(
           ran_steps=ran_steps,
           execution=event_execution,
           request_written=_request_written,
+          transcript_hash=read_last,
       ):
         return True
     state_mod.append_error_log(
@@ -4192,6 +4196,9 @@ def handle_hook(
   # Where the transcript cursor was before a turn start skipped a held turn
   # (see _skip_held_turn), as that moves it to the transcript of the turn.
   held_skip_cursor: tuple[int, str, int] | None = None
+  # The hash of the transcript the state read last, once it is open: an
+  # event that names none left its steps there (see _mark_held).
+  read_last = ""
 
   skip_own_policy = False
   # Set when only the defaults turn this event off, as it names no workspace,
@@ -4361,6 +4368,7 @@ def handle_hook(
       write_back=False,
       env=env_map,
   ) as st:
+    read_last = str(st.get("transcript_path_hash") or "")
     pre_raw_bytes = state_mod.snapshot_raw_state_file(
         cfg.state_dir, conversation_id, env=env_map
     )
@@ -4950,25 +4958,32 @@ def handle_hook(
       # An event that waits for a held turn holds what an event of that turn
       # holds: the transcript it names and how large that is, the request it
       # has yet to write there, and its execution, also when it names no
-      # transcript. One that only the skip record holds is over elsewhere, so
-      # that is added to the record. While that cannot be, as when its lock is
-      # not free, the turn is marked held, and else held by this state. A state
-      # that skipped the record did not skip a transcript, request or execution
-      # this adds, so the record then takes a new tag, and that state waits for
-      # its next turn start too. So it does where a transcript the record lists
-      # is smaller now, also empty, as that is another file. A larger size keeps
-      # the tag, but the record notes it: a state that skipped less of it waits
-      # as well, unless it read that far in the one it reads now, while that is
-      # still the same file, which only the path and prefix digest it keeps
-      # tell, so not under metadata_only (see _grown_past_skipped).
+      # transcript: then the one read last, with no size, as how large that
+      # is now is not known. One that only the skip record holds is over
+      # elsewhere, so that is added to the record. While that cannot be, as
+      # when its lock is not free, the turn is marked held, and else held by
+      # this state. A state that skipped the record did not skip a transcript,
+      # request or execution this adds, so the record then takes a new tag,
+      # and that state waits for its next turn start too. So it does where a
+      # transcript the record lists is smaller now, also empty, as that is
+      # another file. A larger size keeps the tag, but the record notes it: a
+      # state that skipped less of it waits as well, unless it read that far
+      # in the one it reads now, while that is still the same file, which
+      # only the path and prefix digest it keeps tell, so not under
+      # metadata_only (see _grown_past_skipped).
       if not (transcript_path or ran_steps or event_execution):
         return
-      tx_hash = state_mod.path_hash(transcript_path) if transcript_path else ""
+      tx_hash = (
+          state_mod.path_hash(transcript_path)
+          if transcript_path
+          else read_last
+      )
       # A SessionStart tells no size, as the request of the next turn may be
-      # written by then. Another event does, also that of an empty one.
+      # written by then. Another event that names one does, also that of an
+      # empty one.
       sizes = (
           {tx_hash: state_mod.transcript_size(transcript_path)}
-          if tx_hash and event_name != "SessionStart"
+          if transcript_path and event_name != "SessionStart"
           else {}
       )
       if (
@@ -4991,6 +5006,51 @@ def handle_hook(
         return
       if not _mark_held():
         _hold_in_state()
+      elif (
+          sizes
+          and record is not None
+          and tx_hash
+          in state_mod.read_held_requests_with_stamps(
+              record_dir, conversation_id, env=env_map
+          )[1][3]
+      ):
+        # A request the skip record noted while no size was told is looked
+        # for only from a size told after that (see
+        # state.newest_held_requests), so the record is told the one of this
+        # event too: the held marker tells it only one size of each.
+        state_mod.add_to_skip_record(
+            record_dir,
+            conversation_id,
+            ([tx_hash], False, "", sizes),
+            record,
+            env=env_map,
+            lock_timeout_s=lock_timeout_s,
+            request_written=_request_written,
+            renew_tag=True,
+        )
+
+    def _settle_limited_turn() -> bool:
+      # A request the limited turn noted while no size was told is looked for
+      # only from a size told after that (see state.limit_turn), so an event
+      # that waits for a held turn tells it how large the transcript it names
+      # is now, as an event of that turn does. Returns whether it did.
+      limits = st.get("limited_turn")
+      if (
+          not transcript_path
+          or event_name == "SessionStart"
+          or not isinstance(limits, dict)
+      ):
+        return False
+      tx_hash = state_mod.path_hash(transcript_path)
+      if tx_hash not in state_mod.limited_turn_noted(limits):
+        return False
+      state_mod.limit_turn(
+          st,
+          tx_hash,
+          state_mod.transcript_size(transcript_path),
+          current_size=True,
+      )
+      return True
 
     def _join_held_turn() -> bool:
       # A turn held already ran in the transcript this event names as well, so
@@ -5011,18 +5071,24 @@ def handle_hook(
           and state_mod.path_hash(transcript_path) in seen[0]
       )
 
-    def _keep_policy_while_held() -> None:
+    def _keep_policy_while_held(changed: bool = False) -> None:
       # An event that sends nothing until the next turn starts still tells
       # where the conversation runs. Were the owner it names forgotten, a later
       # event in a child would take the child for the owner, and never read the
       # limits of the real one. So the state keeps the workspaces and limits
       # this event found, as if it had sent, but nothing of what is skipped,
-      # which only that turn start tells.
+      # which only that turn start tells. It is written as well where the
+      # event ``changed`` what else it keeps.
       if stored_dry_run and not none_read:
         # Steps left from before the held turn may still be read under it.
         st["dry_run"] = True
-      if "dry_run" in child_fail_closed or any(
-          st.get(key, _UNSET) != value for key, value in policy_before.items()
+      if (
+          changed
+          or "dry_run" in child_fail_closed
+          or any(
+              st.get(key, _UNSET) != value
+              for key, value in policy_before.items()
+          )
       ):
         state_mod.commit_locked_state(
             cfg.state_dir, conversation_id, st, unlink_replay=False, env=env_map
@@ -5687,18 +5753,23 @@ def handle_hook(
         return state_mod.newest_held_sizes(*_held_told(waiting, limits))[0]
 
       def _held_requests(
-          waiting: list[Any], limits: Mapping[str, Any]
+          waiting: list[Any],
+          limits: Mapping[str, Any],
+          unsized: dict[str, int] | None = None,
       ) -> dict[str, str]:
         # By transcript, the request the turn held or limited was noted to
         # have yet to write (see state.note_held_request). One counts as
         # written only before the size _held_sizes takes, and only by a size
         # it counts told after the note (see state.newest_held_requests): a
         # retry of that turn is told by its request written before that.
+        # ``unsized`` takes when one kept was noted by an event that told no
+        # size, as it is looked for only from a size told after that.
         return state_mod.newest_held_requests(
             (
                 limits.get("z") or {},
                 state_mod.limited_turn_stamps(limits),
                 limits.get("r") or {},
+                state_mod.limited_turn_noted(limits),
             ),
             *(
                 told
@@ -5710,6 +5781,7 @@ def handle_hook(
             ),
             written=_request_written,
             sized=_held_told(waiting, limits),
+            noted_out=unsized,
         )
 
       def _end_limited_turn() -> None:
@@ -5791,8 +5863,12 @@ def handle_hook(
           known: dict[str, Any] = dict.fromkeys(limited.get("t") or ())
           for seen in waiting_for:
             known.update(dict.fromkeys(seen[0]))
-          known_sizes = _held_sizes(waiting_for, limited)
-          asked = _held_requests(waiting_for, limited)
+          known_sizes, known_stamps = state_mod.newest_held_sizes(
+              *_held_told(waiting_for, limited)
+          )
+          # When each request asked was noted by an event that told no size.
+          unsized: dict[str, int] = {}
+          asked = _held_requests(waiting_for, limited, unsized)
           lost = any(seen[1] for seen in waiting_for) or (
               ends_limited and st.get("held_transcript_hashes_overflowed") is True
           )
@@ -5801,31 +5877,46 @@ def handle_hook(
               str(st.get("transcript_path_hash") or ""),
               int(st.get("transcript_offset") or 0),
           )
-          restricted = _skip_held_turn(
-              st,
-              transcript_path,
-              list(known),
-              lost,
-              known_sizes,
-              asked,
-              turn_request_hash,
-              # One that lost track of a transcript drops what a digest is
-              # kept for.
-              skip_digest=(
-                  cfg.privacy_mode == "metadata_only"
-                  or st.get("privacy_mode") == "metadata_only"
-                  or lost
-              ),
-              state_mod=state_mod,
-              transcript_mod=transcript_mod,
+          cur_hash = (
+              state_mod.path_hash(transcript_path) if transcript_path else ""
           )
+          # Whether the request asked there was noted while no size was told,
+          # and none was told since.
+          untold = unsized.get(cur_hash, 0) > known_stamps.get(cur_hash, 0)
+          if untold and _may_be_held_request(
+              turn_request_hash, asked.get(cur_hash)
+          ):
+            # It may still be written, whatever the transcript holds by now:
+            # the turn waits, as it does where nothing was written since a
+            # size told (see _skip_unverified_transcript_prefix).
+            restricted = None
+          else:
+            restricted = _skip_held_turn(
+                st,
+                transcript_path,
+                list(known),
+                lost,
+                known_sizes,
+                asked,
+                turn_request_hash,
+                # One that lost track of a transcript drops what a digest is
+                # kept for.
+                skip_digest=(
+                    cfg.privacy_mode == "metadata_only"
+                    or st.get("privacy_mode") == "metadata_only"
+                    or lost
+                ),
+                state_mod=state_mod,
+                transcript_mod=transcript_mod,
+            )
       if waiting_for and restricted is None:
         if limited_before:
           st["limited_turn"] = limited_before
+        settled = _settle_limited_turn()
         _hold_while_waiting(
             waiting_for, held_marker_seen, skip_record_dir, skip_record
         )
-        _keep_policy_while_held()
+        _keep_policy_while_held(settled)
         return response, []
       if waiting_for:
         # The skip record takes the tag this state keeps.
