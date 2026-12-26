@@ -1386,13 +1386,15 @@ class TestRedelivery(unittest.TestCase):
           self.assertEqual(got, want and privacy_mode == "full")
 
   def test_entry_of_a_dry_run_needs_no_outcome_once_live(self) -> None:
-    """Nor, with a start, the same reply or error alone: a call of that turn keeps its text out of live rows.
+    """Nor the same reply or error alone: a call of that turn keeps its text out of live rows.
 
-    Its ids, model, start and prompt still count, and a report without a start
-    still needs its reply. While the hook runs dry, the entry counts as any other.
+    Its ids, model, start and prompt still count. A report without a start
+    still needs a known prompt of this turn and another one of its own, and
+    then counts under either mode. While the hook runs dry, the entry counts
+    as any other.
     """
     u1, u2 = self._U1, self._U2
-    for name, again, first, live in (
+    for name, again, first, live, *ours in (
         ("the same report", None, None, True),
         ("another outcome", self._facts(error="boom"), None, True),
         ("an error alone", self._facts(**self._ALONE), None, True),
@@ -1402,8 +1404,14 @@ class TestRedelivery(unittest.TestCase):
         ("another start", self._facts(n=2), None, False),
         ("another prompt", self._facts(error="boom", ud=u2), self._facts("inv-1", ud=u1), False),
         ("the same turn", self._facts("inv-1", error="boom"), None, False),
-        ("no start, another outcome", self._facts(n=None, ud=u1, error="boom"), self._facts("inv-1", n=None, ud=u1), "full"),
-        ("no start, another reply", self._facts(n=None, ud=u1, modelOutput="Done!"), self._facts("inv-1", n=None, ud=u1), False),
+        ("no start, the same report", self._facts(n=None, ud=u1), self._facts("inv-1", n=None, ud=u1), True),
+        ("no start, another outcome", self._facts(n=None, ud=u1, error="boom"), self._facts("inv-1", n=None, ud=u1), True),
+        ("no start, another reply", self._facts(n=None, ud=u1, modelOutput="Done!"), self._facts("inv-1", n=None, ud=u1), True),
+        ("no start, an error alone", self._facts(n=None, ud=u1, **self._ALONE), self._facts("inv-1", n=None, ud=u1), True),
+        ("no start, this turn's prompt", self._facts(n=None, ud=u2, error="boom"), self._facts("inv-1", n=None, ud=u2), False),
+        ("no start, no prompt", self._facts(n=None, error="boom"), self._facts("inv-1", n=None), False),
+        ("no start, another prompt", self._facts(n=None, ud=u1, error="boom"), self._facts("inv-1", n=None, ud="3" * 24), False),
+        ("no start, no prompt of this turn", self._facts(n=None, ud=u1, error="boom"), self._facts("inv-1", n=None, ud=u1), False, ""),
     ):
       for privacy_mode in _MODES:
         with self.subTest(name, privacy_mode=privacy_mode):
@@ -1411,10 +1419,9 @@ class TestRedelivery(unittest.TestCase):
           held, plain = ({"transcript_path_hash": "a" * 64} for _ in range(2))
           for st, dry_run in ((held, True), (plain, False)):
             llm_links.remember_report(st, self._facts("inv-1") if first is None else first, [TestRememberReport._hook_row()], privacy_mode=privacy_mode, dry_run=dry_run)
-            st.update(pre_inv_step_baseline=3, turn_user_hash=u2)
+            st.update(pre_inv_step_baseline=3, turn_user_hash=ours[0] if ours else u2)
           self.assertEqual(held["llm_reports"], [{**plain["llm_reports"][0], "dr": True}])
-          want = privacy_mode == live if isinstance(live, str) else live
-          self.assertEqual(llm_links.is_redelivery(held, again, privacy_mode=privacy_mode), want)
+          self.assertEqual(llm_links.is_redelivery(held, again, privacy_mode=privacy_mode), live)
           self.assertEqual(llm_links.is_redelivery(held, again, privacy_mode=privacy_mode, dry_run=True), llm_links.is_redelivery(plain, again, privacy_mode=privacy_mode))
 
 

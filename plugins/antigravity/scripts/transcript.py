@@ -25,7 +25,7 @@ import os
 from pathlib import Path
 import re
 import stat
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping, Sequence
 
 _pkg = __package__ or ""
 schema_mod = importlib.import_module(f"{_pkg}.schema" if _pkg else "schema")
@@ -417,6 +417,83 @@ def _import_latency_ms(step: Mapping[str, Any]) -> dict[str, int] | None:
   return latency
 
 
+def _call_number(value: Any) -> int | None:
+  if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+    return value
+  return None
+
+
+def _planner_call(
+    step: Mapping[str, Any],
+    planner_call_indices: list[int | None] | None,
+    planner_call_inferred: list[bool] | None,
+    hook_context: Mapping[str, Any] | None,
+) -> tuple[int | None, bool]:
+  """Returns the call number of a planner step's row, and if it is inferred.
+
+  The step's own `call_index` comes first. Else, given `planner_call_indices`,
+  the step takes the next number of that list, and its flag from
+  `planner_call_inferred`; else the hook's `invocationNum`. A number that is
+  taken leaves its list, so the planner steps of a batch take them in order.
+  """
+  own = _call_number(step.get("call_index"))
+  if own is not None:
+    return own, False
+  if planner_call_indices is not None:
+    if not planner_call_indices:
+      return None, False
+    call = _call_number(planner_call_indices.pop(0))
+    inferred = (
+        bool(planner_call_inferred.pop(0)) if planner_call_inferred else False
+    )
+    return (call, inferred) if call is not None else (None, False)
+  if isinstance(hook_context, Mapping):
+    return _call_number(hook_context.get("invocationNum")), False
+  return None, False
+
+
+def planner_calls(
+    steps: Sequence[Any],
+    *,
+    emitted_steps: Collection[int] | None = None,
+    planner_call_indices: Sequence[int | None] | None = None,
+    planner_call_inferred: Sequence[bool] | None = None,
+    hook_context: Mapping[str, Any] | None = None,
+) -> list[int | None]:
+  """Returns the confirmed call number of the row of each step, by position.
+
+  It is the `call_index` that `steps_to_rows`, given these arguments, gives
+  the row of each planner step, unless it is inferred. Other steps, and steps
+  that it skips, get None. The arguments do not change.
+  """
+  emitted = set(emitted_steps) if emitted_steps is not None else None
+  indices = (
+      list(planner_call_indices) if planner_call_indices is not None else None
+  )
+  inferred = (
+      list(planner_call_inferred) if planner_call_inferred is not None else None
+  )
+  calls: list[int | None] = []
+  for step in steps:
+    call = None
+    if isinstance(step, Mapping):
+      idx = step.get("step_index")
+      has_idx = isinstance(idx, int) and not isinstance(idx, bool)
+      stype = str(step.get("type") or "").upper()
+      if not (has_idx and emitted is not None and idx in emitted):
+        if stype == "PLANNER_RESPONSE":
+          num, guessed = _planner_call(step, indices, inferred, hook_context)
+          call = None if guessed else num
+        # As in steps_to_rows: the steps that it writes count as written.
+        writes = stype in ("USER_INPUT", "PLANNER_RESPONSE", "ERROR_MESSAGE")
+        if has_idx and emitted is not None and (
+            writes or step_is_tool_step(step)
+        ):
+          emitted.add(idx)
+    calls.append(call)
+  return calls
+
+
 def steps_to_rows(
     steps: list[dict[str, Any]],
     cfg: Any,
@@ -573,38 +650,9 @@ def steps_to_rows(
     if stype == "PLANNER_RESPONSE":
       t_id, inv_id, p_span = _ensure_turn_ids(bump=False)
       planner_tool_queue.clear()
-      call_index_val: int | None = None
-      call_index_inferred = False
-      raw_step_call = step.get("call_index")
-      if (
-          isinstance(raw_step_call, int)
-          and not isinstance(raw_step_call, bool)
-          and raw_step_call >= 0
-      ):
-        call_index_val = raw_step_call
-      elif planner_call_indices is not None:
-        if planner_call_indices:
-          cand_call = planner_call_indices.pop(0)
-          cand_inferred = (
-              bool(planner_call_inferred.pop(0))
-              if planner_call_inferred
-              else False
-          )
-          if (
-              isinstance(cand_call, int)
-              and not isinstance(cand_call, bool)
-              and cand_call >= 0
-          ):
-            call_index_val = cand_call
-            call_index_inferred = cand_inferred
-      elif isinstance(hook_context, Mapping):
-        raw_ctx_call = hook_context.get("invocationNum")
-        if (
-            isinstance(raw_ctx_call, int)
-            and not isinstance(raw_ctx_call, bool)
-            and raw_ctx_call >= 0
-        ):
-          call_index_val = raw_ctx_call
+      call_index_val, call_index_inferred = _planner_call(
+          step, planner_call_indices, planner_call_inferred, hook_context
+      )
 
       err_str = str(step.get("error") or "")
       is_err = sstatus in ("ERROR", "INVALID") or bool(err_str)

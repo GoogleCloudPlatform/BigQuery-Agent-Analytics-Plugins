@@ -36,12 +36,12 @@ A step names at most one report, and a report is named by at most one step. A
 step that two reports can claim names neither, unless, under `full`, each of
 them has a digest of its reply or its error alone, the step was not cut, it
 has the reply or says the error of just one of them, and that one is of an
-earlier hook. A step that names another call (`call_index`) than a report's
-(`invocationNum`) is not of its call: two calls can start at one step. The
-step's row must be of the report's kind (an error for an error alone, else a
-reply), and the two must not name different models. Under
-`full`, the step at which the call of an error alone starts also becomes an
-error when it says that error. The entry of a report that wrote no hook row
+earlier hook. A step that names another call (the `call_index` that its row
+confirms) than a report's (`invocationNum`) is not of its call: two calls can
+start at one step. The step's row must be of the report's kind (an error for
+an error alone, else a reply), and the two must not name different models.
+Under `full`, the step at which the call of an error alone starts also becomes
+an error when it says that error. The entry of a report that wrote no hook row
 claims no step.
 
 `is_redelivery` tells when a report comes again in a later turn, so that the
@@ -52,7 +52,8 @@ same prompt and reply, where the prompt is not this turn's. Under
 `metadata_only` no reply is kept, so a second attempt of the same call at the
 same start that is only reported in a later turn also counts as one. Once the
 hook is live, a report of a call of a dry run's turn counts as one whatever
-its outcome or reply, so that no live row has its text.
+its outcome or reply, so that no live row has its text: by its start, or,
+under either mode, by its prompt.
 
 This module is pure and uses only the standard library. It never imports
 `llm_errors`, which the hook passes in, so a broken module only costs the plan.
@@ -137,7 +138,9 @@ def plan_rows(
   """Returns the plan of the rows of `steps`.
 
   Args:
-    steps: The batch, as `steps_to_rows` gets it.
+    steps: The batch, as `steps_to_rows` gets it. A planner step names the
+      call that its row confirms (`transcript.planner_calls`) in
+      `call_index`; a call that the row only infers is unknown here.
     st: The hook's state.
     errors: The `llm_errors` module.
     report: `report_facts` or `stop_facts` of this hook, or None.
@@ -402,8 +405,9 @@ def is_redelivery(
     - under `full` only, for a report without `n`: the same `ud` and `o`,
       which the report has, when this turn's prompt is known and another.
   Once the hook is live (not `dry_run`), the entry of a dry run (`dr`) needs
-  no `er` of the report, nor, by the first rule, its `o` and `ed`: a call of
-  that turn keeps its text out of live rows whatever its outcome.
+  no `er` of the report, nor its `o` and `ed`, and for a report without `n`
+  the second rule holds under either privacy mode: a call of that turn keeps
+  its text out of live rows whatever its outcome.
   """
   if not isinstance(report, Mapping) or report.get("stop"):
     return False
@@ -436,8 +440,8 @@ def is_redelivery(
           and (held or not full or same(e, "o", "ed"))
       ):
         return True
-    elif full and ud and ours and ud != ours and same(e, "ud"):
-      if report.get("o") and same(e, "o"):
+    elif ud and ours and ud != ours and same(e, "ud"):
+      if held or (full and report.get("o") and same(e, "o")):
         return True
   return False
 

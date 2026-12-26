@@ -4250,8 +4250,19 @@ def handle_hook(
     ) -> list[dict[str, Any]]:
       """`steps_to_rows` with the plan of the hook; `timed` steps stay replies."""
       ctx = kwargs.get("hook_context")
+
+      def named(steps: Any) -> list[Any]:
+        """The steps, with the confirmed call number that each row will get."""
+        calls = transcript_mod.planner_calls(
+            steps, emitted_steps=kwargs.get("emitted_steps"),
+            planner_call_indices=kwargs.get("planner_call_indices"),
+            planner_call_inferred=kwargs.get("planner_call_inferred"),
+            hook_context=ctx)
+        return [s if c is None else {**s, "call_index": c}
+                for s, c in zip(steps, calls)]
+
       plan = _guarded(lambda: _row_mod("llm_links").plan_rows(
-          args[0], st, _row_mod("llm_errors"), report=hook_report,
+          named(args[0]), st, _row_mod("llm_errors"), report=hook_report,
           inv=kwargs.get("invocation_id"), keep=set(timed or ()),
           emitted=kwargs.get("emitted_steps"), privacy_mode=cfg.privacy_mode,
           denied=transcript_mod._is_denied_tool_error,
@@ -6391,6 +6402,9 @@ def handle_hook(
       matched_consumed_transcript_retry = False
       matched_stopped_empty_tx = False
       last_stopped = st.get("last_stopped_turn")
+      # Whether the dry run of the turn that the report is of holds for it, so
+      # that its entry keeps `dr`, also once the dry run ended.
+      report_held = False
       pretailed_post_steps: list[dict[str, Any]] | None = None
       pre_peek_saved: tuple[str, str, int, int, str] | None = None
       pre_peek_prior_offsets: dict[str, Any] | None = None
@@ -8945,6 +8959,7 @@ def handle_hook(
         lst_dr = isinstance(last_stopped, Mapping) and (
             last_stopped.get("i") == inv_id and bool(last_stopped.get("dr")))
         retry_dr = bool(retry_fb.get("dr") or retried_fb.get("dr") or lst_dr)
+        report_held = retry_dr
         if (
             not matched_consumed_transcript_retry
             and retry_id
@@ -9003,6 +9018,7 @@ def handle_hook(
         inv_id = str(last_stopped["i"])
         if hook_report:
           hook_report["inv"] = inv_id
+        report_held = bool(last_stopped.get("dr"))
         trace_id = str(last_stopped["t"])
         inv_span = str(last_stopped["s"])
         if (model_output or model_thinking) and not redelivered():
@@ -9260,6 +9276,7 @@ def handle_hook(
             )
           keep_row(new_eid, matched_dry_run_fb, str(
               lst_mutable.get("uh") or raw_post_user_hash))
+          report_held = matched_dry_run_fb
           if not (matched_dry_run_fb and not cfg.dry_run):
             rows.append(
                 schema_mod.make_row(
@@ -9356,6 +9373,8 @@ def handle_hook(
           inv_span = str(last_stopped["s"])
           exec_call_key = attach_stopped_exec_key
           prev_stopped_post_backlog = {}
+          # A late report of a call of a dry run's turn: the dry run holds.
+          report_held = bool(last_stopped.get("dr"))
         elif is_post_stop_missing_preinv:
           inv_num = _alloc_invocation_num(st)
           trace_id = uuid.uuid4().hex
@@ -9937,7 +9956,7 @@ def handle_hook(
                   **fb_tel,
                   **er_kw,
               }
-              if cfg.dry_run:
+              if cfg.dry_run or report_held:
                 fb_rec["dr"] = True
               if exec_fp:
                 fb_rec["x"] = exec_fp
@@ -9973,26 +9992,27 @@ def handle_hook(
             }
             if has_fb_step_idx:
               fb_comp["p"] = fb_step_idx
-            if cfg.dry_run:
+            if cfg.dry_run or report_held:
               fb_comp["dr"] = True
             if fb_uh_val:
               fb_comp["uh"] = fb_uh_val
             if fb_comp not in last_turn_completed_calls:
               last_turn_completed_calls.append(fb_comp)
-          rows.append(
-              schema_mod.make_row(
-                  **hook_kw,
-                  session_id=conversation_id,
-                  invocation_id=inv_id,
-                  trace_id=trace_id,
-                  span_id=uuid.uuid4().hex[:16],
-                  parent_span_id=inv_span,
-                  content=content_obj,
-                  attributes=attrs,
-                  event_id=fallback_event_id,
-                  cfg=cfg,
-              )
-          )
+          if not (report_held and not cfg.dry_run):
+            rows.append(
+                schema_mod.make_row(
+                    **hook_kw,
+                    session_id=conversation_id,
+                    invocation_id=inv_id,
+                    trace_id=trace_id,
+                    span_id=uuid.uuid4().hex[:16],
+                    parent_span_id=inv_span,
+                    content=content_obj,
+                    attributes=attrs,
+                    event_id=fallback_event_id,
+                    cfg=cfg,
+                )
+            )
         if is_post_stop_attach_stopped_exec and isinstance(
             last_stopped, Mapping
         ):
@@ -10045,10 +10065,13 @@ def handle_hook(
       late_steps = _unfollowed([])
       if late_steps:
         _follow_steps(late_steps)
-      # For the steps of later hooks that name this report's hook row.
+      # For the steps of later hooks that name this report's hook row. A report
+      # that a dry run holds is kept as a dry run's, so that it writes no live
+      # row when it comes again. Then only an entry of its outcome tells that
+      # it came again, as while the hook runs dry.
       _guarded(lambda: _row_mod("llm_links").remember_report(
           st, hook_report, rows, privacy_mode=cfg.privacy_mode,
-          transcript=incoming_tx_hash, dry_run=cfg.dry_run))
+          transcript=incoming_tx_hash, dry_run=cfg.dry_run or report_held))
 
     elif event_name == "Stop":
       trace_id, inv_id, inv_span = _ensure_active_turn(

@@ -221,12 +221,26 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   when their outcomes agree. After a `Stop`, a report of the stopped turn's
   call with another outcome than the call's hook row is its retry, with a row
   of its own in that turn. The state keeps that row as it keeps other hook
-  rows, and a dry run of the turn holds for it, also after a `SessionStart`
-  that ends the dry run. The dry run of an earlier turn also holds for a later
-  report that its `executionId` or `stepIdx` ties to that turn's call,
-  whatever its outcome. Limit: as before, such a retry starts a turn of its
-  own when nothing ties it to the stopped turn: it names no `stepIdx`, and its
-  reply differs from the first one (under `metadata_only`, in size).
+  rows. After its `Stop`, a dry run of a turn holds for a later report of one
+  of its calls (the same `invocationNum`, `initialNumSteps` and model, and
+  `executionId` if any), whatever its outcome, when the turn wrote no model
+  step and no hook row, or read both the call's step and its report, or when
+  the report names the `stepIdx` of the call's step that the turn read, or
+  the one that the turn's report of the call named. It holds as well when
+  the hook joins another report to the turn, such as one of the turn's last
+  call that has the turn's `executionId` and no step or report in it. All
+  this holds also after a `SessionStart` that ends the dry run, and an entry
+  that the state keeps of such a report keeps the dry run's mark, so that it
+  writes no live row when it comes again either. The dry run of an earlier
+  turn also holds for a later report that its `executionId` or `stepIdx` ties
+  to that turn's call, whatever its outcome. Limits: other reports after the
+  `Stop` can start a turn of their own, and then, once the dry run has ended,
+  write live rows, such as a retry that names no `stepIdx` and whose reply
+  differs from the first one (under `metadata_only`, in size), a report that
+  names another `stepIdx` than those above, and one without an `executionId`
+  of a later call of the turn that has no step or report in it. A step of a
+  dry run's turn that a hook first reads once the dry run has ended can be
+  written live.
 
   A transcript step that only repeats a failed call's error (an echo, such as
   `API Error: <error>`, with no tool calls) is an `LLM_ERROR` with that error
@@ -258,9 +272,10 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   another call of the turn starts: a step of that call can have the same
   text. A step names a hook row only when its row is of the report's kind (an
   `LLM_ERROR` for an error alone, else an `LLM_RESPONSE`), the two name no
-  different models nor different calls (the step's `call_index` and the
-  report's `invocationNum`: two calls start at one step when the first writes
-  none), and no other report, the hook's own included, can claim the step.
+  different models nor different calls (the `call_index` that the step's row
+  confirms and the report's `invocationNum`: two calls start at one step when
+  the first writes none), and no other report, the hook's own included, can
+  claim the step.
   Under `full`, a step that two reports claim, such as two attempts
   of one call, still names the report of an earlier hook when each has a
   digest of its reply or its error alone and the step, not cut short, has the
@@ -276,8 +291,9 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   step that says the error without a lead that the report's error has
   (`boom` for `API Error: boom`), or after a label that ends past its first
   200 characters, does not say it; and a report whose call wrote no step can
-  be named by a step of another call, unless the step's `call_index` and the
-  report's `invocationNum` differ: one at the call's start, or one of its turn
+  be named by a step of another call, unless the `call_index` that the step's
+  row confirms and the report's `invocationNum` differ: one at the call's
+  start, or one of its turn
   that has the same text, of an earlier call written after the report or of a
   later call whose `PreInvocation` hook came after the report or never came.
 - **Reports that come again**: a `PostInvocation` report that comes again in
@@ -291,16 +307,18 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   one and, under `full`, the same reply or error alone; or, under `full` only
   and without `initialNumSteps`, the same `lastUserInput` and reply, while a
   turn with another known prompt runs. Once the hook is live, a report of a
-  turn that ran as a dry run needs neither the same outcome nor, with
-  `initialNumSteps`, the same reply to come again, so no live row has its
-  text, and the reply of a report that comes again is never kept for the
-  turn's `AGENT_RESPONSE`. Limits: under `metadata_only`, another attempt of
-  the same call at the same start that is only reported in a later turn
-  writes no row either, as under `full` when redaction changes the replies of
-  both; a report without `initialNumSteps` comes again only under `full`, and
-  not after a `Stop` or when the turn's prompt is unknown; and after a
-  replaced or renumbered transcript, a report with `initialNumSteps` writes
-  its row as before.
+  turn that ran as a dry run needs neither the same outcome nor the same
+  reply to come again, and without `initialNumSteps` it needs only the same
+  `lastUserInput`, under either mode, while a turn with another known prompt
+  runs. So no live row has its text, and the reply of a report that comes
+  again is never kept for the turn's `AGENT_RESPONSE`. Limits: under
+  `metadata_only`, another attempt of the same call at the same start that is
+  only reported in a later turn writes no row either, as under `full` when
+  redaction changes the replies of both; a report without `initialNumSteps`
+  comes again only under `full`, unless its turn ran as a dry run, and not
+  after a `Stop` or when the turn's prompt is unknown; and after a replaced or
+  renumbered transcript, a report with `initialNumSteps` writes its row as
+  before.
 - **Known limits of model call rows**: the plugin leaves these cases as they
   are, and the tests named with each one show what it does.
   - A text or an error that redaction changes is never saved, not even as a

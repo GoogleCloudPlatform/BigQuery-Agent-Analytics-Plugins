@@ -33,6 +33,7 @@ that show it.
 from __future__ import annotations
 
 import ast
+import copy
 import functools
 import json
 from pathlib import Path
@@ -1415,6 +1416,40 @@ class TestStepsNameTheHookRowsOfTheirCalls(latency_tests._LatencyTestCase):
           self.assertEqual({i: _attrs(r).get("fallback_event_id") for i, r in _step_rows(c.rows).items()}, {1: None, 3: None})
           self.assertEqual((c.view(), c.query3()), ([("RESPONSE", None)] * 3, [None] * 3))
 
+  def test_step_of_a_later_call_that_only_the_hooks_name_names_no_hook_row(self) -> None:
+    """Turn 1's call 0 writes no step, so turn 2's call 1 starts at the same count of steps.
+
+    The step does not say its call, but the hooks of turn 2 confirm that it is
+    call 1's, also when a tool hook reads it. So it names no hook row of call 0,
+    nor is it that call's error, and the two calls count as two.
+    """
+    run = {"tool_calls": latency_tests._RUN}
+    cases = (
+        # Call 0's report, call 1's step, whether a tool hook reads the step,
+        # and the type of call 0's hook row.
+        ("the same error", ("API Error: timeout", {"error": "timeout"}), ("API Error: timeout", {}), False, "LLM_ERROR"),
+        ("a reply", ("Partial", {}), ("Running tool.", run), False, "LLM_RESPONSE"),
+        ("a reply that a tool hook reads", ("Partial", {}), ("Running tool.", run), True, "LLM_RESPONSE"),
+    )
+    for name, (said, failed), (text, fields), tool, kind in cases:
+      for privacy in _MODES:
+        with self.subTest(name, privacy=privacy):
+          c = self.conv(privacy)
+          c.user(0, "Q1")
+          c.pre(1_000, 0, n=1)
+          c.post(1_300, 0, said, n=1, **failed)
+          c.stop(1_400)
+          c.pre(2_000, 1, n=1)
+          c.reply(1, text, **fields)
+          if tool:
+            c.tool(2_100, 2_200, 2)
+          c.stop(2_500, 2)
+          step = _step_rows(c.rows)[1]
+          self.assertEqual((step["event_type"], _attrs(step).get("call_index"), _attrs(step).get("call_index_inferred")), ("LLM_RESPONSE", 1, False))
+          self.assertIsNone(_attrs(step).get("fallback_event_id"))
+          self.assertEqual([e.get("k") for e in c.state()["llm_reports"]], [None])
+          self.assertEqual(_view_steps(c.rows), [(kind, None), ("LLM_RESPONSE", 1)])
+
 
 _Q1 = {"lastUserInput": "Q1"}
 
@@ -1860,6 +1895,125 @@ class TestReportsOfOtherTurns(latency_tests._LatencyTestCase):
               self.assertEqual([g[1:] for g in got], [g[1:] for g in turn_2] + [("LLM_RESPONSE", "hook")])
               self.assertNotIn(rows[-1]["event_id"], first)
 
+  def test_late_report_that_a_dry_run_holds_keeps_its_mark_once_live(self) -> None:
+    """A report of a dry run's turn that comes after its Stop, once the hook is live, writes no live row.
+
+    The turn wrote no model step, or the report has the reply of the turn's
+    step (which only `full` keeps a digest of) or its execution id, or it is a
+    retry of the turn's report with another outcome. Its entry keeps the dry
+    run's mark, also when it writes no row, as an error without a text, so
+    when the report comes again in turn 2 with another outcome, it writes no
+    live row either, and turn 2's answer is not its reply. Before, the entry
+    lost the mark.
+    """
+    kinds = ("LLM_RESPONSE", "LLM_ERROR", "AGENT_RESPONSE")
+    reply, cut, error = ("Done.", {}), ("Done.", {"error": "boom"}), (None, {"error": "boom"})
+    cases = (
+        # Whether turn 1 wrote its step and its report, the ids of its hooks,
+        # the late report and the one that comes again, and the modes.
+        ("no model step", False, False, {}, reply, cut, _MODES),
+        ("no model step, an error without a text", False, False, {}, error, reply, _MODES),
+        ("a step with its reply", True, False, {}, reply, cut, ("full",)),
+        ("a step and its execution id", True, False, {"executionId": "e1"}, reply, cut, _MODES),
+        ("a retry with another outcome", True, True, {}, cut, reply, _MODES),
+    )
+    for name, step, reported, ids, (late_text, late), (again_text, again), modes in cases:
+      for privacy in modes:
+        with self.subTest(name, privacy=privacy):
+          c = self.conv(privacy)
+          c.env["BQAA_DRY_RUN"] = "true"
+          c.user(0, "Q1")
+          c.pre(1_000, 0, n=1, **ids)
+          if step:
+            c.reply(1, "Done.")
+          if reported:
+            c.post(1_300, 0, "Done.", n=1, **ids)
+          c.stop(1_400)
+          del c.env["BQAA_DRY_RUN"]
+          c.fire("start", 1_500)
+          live = len(c.rows)
+          c.post(1_600, 0, late_text, n=1, **ids, **late)
+          self.assertEqual({e.get("dr") for e in c.state()["llm_reports"]}, {True})
+          c.user(2, "Q2")
+          c.pre(2_000, 0, n=3, user="Q2", **({"executionId": "e2"} if ids else {}))
+          c.post(2_100, 0, again_text, n=1, **ids, **again)
+          c.stop(2_500, 2)
+          self.assertEqual([r["event_type"] for r in c.rows[live:] if r["event_type"] in kinds], [])
+
+  def test_late_report_of_the_last_call_of_a_dry_run_turn_writes_no_live_row(self) -> None:
+    """Turn 1's call 1 starts and its turn stops before the call's report, which comes once the hook is live.
+
+    The report's execution id ties it to turn 1, whose dry run holds for it,
+    so it writes no row and its entries keep the dry run's mark. Turn 2 then
+    writes only its own rows. Before, the report wrote a live row.
+    """
+    e1 = {"executionId": "e1"}
+    kinds = ("LLM_RESPONSE", "LLM_ERROR", "AGENT_RESPONSE")
+    for privacy in _MODES:
+      with self.subTest(privacy=privacy):
+        c = self.conv(privacy)
+        c.env["BQAA_DRY_RUN"] = "true"
+        c.user(0, "Q1")
+        c.pre(1_000, 0, n=1, **e1)
+        c.reply(1, "Run", tool_calls=latency_tests._RUN)
+        c.post(1_100, 0, "Run", n=1, **e1)
+        c.tool(1_200, 1_300, 2)
+        c.pre(1_400, 1, n=3, **e1)
+        c.stop(1_500)
+        del c.env["BQAA_DRY_RUN"]
+        c.fire("start", 1_600)
+        live = len(c.rows)
+        self.assertEqual(c.post(1_700, 1, "Secret", n=3, **e1), [])
+        st = c.state()
+        self.assertEqual([st[k][-1].get("dr") for k in ("llm_reports", "recent_fallbacks", "last_turn_completed_calls")], [True] * 3)
+        c.user(4, "Q2")
+        c.pre(2_000, 0, n=5, user="Q2", executionId="e2")
+        c.reply(5, "Second")
+        c.post(2_100, 0, "Second", n=5, executionId="e2")
+        c.stop(2_200, 2)
+        got = [(r["invocation_id"], r["event_type"], _attrs(r).get("source")) for r in c.rows[live:] if r["event_type"] in kinds]
+        self.assertEqual(got, [("conv:inv-2", "LLM_RESPONSE", "MODEL"), ("conv:inv-2", "AGENT_RESPONSE", None)])
+
+  def test_report_of_a_dry_run_turn_without_a_step_count_comes_again_by_its_prompt(self) -> None:
+    """Under either mode, whatever its outcome or reply, once the hook is live.
+
+    Turn 1's report has no step count, and comes again with turn 1's prompt
+    while turn 2, with another prompt, runs. When turn 1 ran as a dry run, it
+    writes no live row, and turn 2's answer is not its reply. When turn 1 ran
+    live, it writes its row unless, under `full`, it has the same reply, as
+    before.
+    """
+    boom = ("API Error: boom", {"error": "boom"})
+    cases = (
+        # Turn 1's report, the one that comes again, and the type of its row.
+        ("an error alone, then a reply", boom, ("API Error: boom", {}), "LLM_RESPONSE"),
+        ("a reply, then an error alone", ("Secret one", {}), boom, "LLM_ERROR"),
+        ("another reply", ("Secret one", {}), ("Secret two", {}), "LLM_RESPONSE"),
+        ("the same reply", ("Secret one", {}), ("Secret one", {}), "LLM_RESPONSE"),
+    )
+    kinds = ("LLM_RESPONSE", "LLM_ERROR", "AGENT_RESPONSE")
+    for name, (text_1, fields_1), (text_2, fields_2), kind in cases:
+      for privacy in _MODES:
+        for dry_run in (True, False):
+          with self.subTest(name, privacy=privacy, dry_run=dry_run):
+            c = self.conv(privacy)
+            if dry_run:
+              c.env["BQAA_DRY_RUN"] = "true"
+            c.user(0, "Q1")
+            c.pre(1_000, 0, n=1)
+            c.post(1_300, 0, text_1, **_Q1, **fields_1)
+            c.stop(1_400)
+            c.env.pop("BQAA_DRY_RUN", None)
+            c.fire("start", 1_500)
+            live = len(c.rows)
+            c.user(2, "Q2")
+            c.pre(2_000, 0, n=3, user="Q2")
+            c.post(2_100, 0, text_2, **_Q1, **fields_2)
+            c.stop(2_500, 2)
+            got = [(r["event_type"], _attrs(r).get("source")) for r in c.rows[live:] if r["event_type"] in kinds]
+            again = dry_run or (privacy == "full" and (text_1, fields_1) == (text_2, fields_2))
+            self.assertEqual(got, [] if again else [(kind, "hook"), ("AGENT_RESPONSE", None)])
+
 
 class TestStateOfReports(unittest.TestCase):
   """What the state keeps of the reports that later steps name (see llm_links)."""
@@ -1952,6 +2106,63 @@ class TestStateOfReports(unittest.TestCase):
           if privacy == "metadata_only":
             entry, error = self._without(entry, "o"), self._without(error, "ed")
           self.assertEqual(written["llm_reports"], [entry, error])
+
+
+class TestPlannerCalls(unittest.TestCase):
+  """`transcript.planner_calls` gives each step the call that its row confirms.
+
+  That is the `call_index` that `steps_to_rows`, given the same arguments,
+  gives the row of a planner step, unless the row only infers it. The hook
+  gives these calls to its plan (see llm_links).
+  """
+
+  @staticmethod
+  def _step(idx: Any, kind: str = "PLANNER_RESPONSE", **fields: Any) -> dict[str, Any]:
+    return {"step_index": idx, "type": kind, "status": "DONE", "content": "Done.", **fields}
+
+  def test_calls_are_those_that_the_rows_confirm(self) -> None:
+    """Steps that the batch skips, and other steps, get none, and the arguments do not change."""
+    s = self._step
+    cases = (
+        # The steps, the arguments, and (step index, call) of each step whose
+        # row confirms its call.
+        ("own numbers", [s(1, call_index=3), s(2, call_index=0)], {}, [(1, 3), (2, 0)]),
+        ("an own number before the list", [s(1, call_index=5), s(2)], {"planner_call_indices": [7], "planner_call_inferred": [False]}, [(1, 5), (2, 7)]),
+        ("the list in order, with a guess", [s(1), s(2), s(3)], {"planner_call_indices": [1, 2, 3], "planner_call_inferred": [False, True, False]}, [(1, 1), (3, 3)]),
+        ("fewer flags than numbers", [s(1), s(2)], {"planner_call_indices": [1, 2], "planner_call_inferred": [True]}, [(2, 2)]),
+        ("an empty list", [s(1)], {"planner_call_indices": [], "hook_context": {"invocationNum": 4}}, []),
+        ("numbers that are no call", [s(1), s(2), s(3), s(4)], {"planner_call_indices": [None, -1, True, 2]}, [(4, 2)]),
+        ("a step written before", [s(1), s(2)], {"emitted_steps": {1}, "planner_call_indices": [1, 2]}, [(2, 1)]),
+        ("one step twice", [s(1), s(1)], {"emitted_steps": set(), "planner_call_indices": [1, 2]}, [(1, 1)]),
+        ("one step twice, without written steps", [s(1), s(1)], {"planner_call_indices": [1, 2]}, [(1, 1), (1, 2)]),
+        ("the hook's call", [s(1), s(2, call_index=0)], {"hook_context": {"invocationNum": 4}}, [(1, 4), (2, 0)]),
+        (
+            "steps of other types",
+            [
+                s(0, "USER_INPUT"), s(0),
+                s(2, "RUN_COMMAND"), s(2),
+                s(3, "ERROR_MESSAGE", error=ERR), s(3),
+                s(4, "CHECKPOINT"), s(4),
+                "junk", None, s(5),
+            ],
+            {"emitted_steps": set(), "planner_call_indices": [1, 2, 3]},
+            [(4, 1), (5, 2)],
+        ),
+    )
+    for name, steps, kwargs, want in cases:
+      with self.subTest(name):
+        before = copy.deepcopy(kwargs)
+        calls = transcript.planner_calls(steps, **kwargs)
+        self.assertEqual(kwargs, before)
+        self.assertEqual(len(calls), len(steps))
+        self.assertEqual([(step["step_index"], call) for step, call in zip(steps, calls) if call is not None], want)
+        rows = transcript.steps_to_rows(copy.deepcopy(steps), _cfg("full"), "conv", step_overrides={}, **copy.deepcopy(kwargs))
+        confirmed = [
+            (a["step_index"], a["call_index"])
+            for a in map(_attrs, rows)
+            if a.get("step_type") == "PLANNER_RESPONSE" and "call_index" in a and not a["call_index_inferred"]
+        ]
+        self.assertEqual(confirmed, want)
 
 
 class TestImportedRows(unittest.TestCase):
