@@ -739,16 +739,25 @@ tighten-only**:
   not known, and the steps it runs may be written after a size told since: a
   size told before, at once, or first since tells nothing of it, and the request
   is looked for only from that first one. Where it runs steps but names no
-  request, in an execution the marker, the limited turn or the record does not
-  hold back, as of a later turn, the request noted is then one that is not
-  known, as what that turn asked is not; one that carries no `executionId`
-  counts as of the held turn. So the next turn there whose request may be the
+  request, in an execution other than the one whose event noted the request,
+  as of a later turn, also where the transcript did not grow, the request
+  noted is then one that is not known, as what that turn asked is not; one
+  that carries no `executionId` counts as of the held turn. With the request,
+  the marker, the limited turn and the record keep the first 8 hex digits of
+  the hash of that execution, which an older version of the plugin reads as
+  a request that is not known. So the next turn there whose request may be the
   same waits, and an event of it tells the limited turn or record that noted it
   the size it starts from; the turn after it, once its request is written, goes
   out. A turn start that names no transcript reads none, so it skips the held
   turn only where each one listed is the one read last, no size of that one is
   known, and the request noted there, if any, is known and not the one it asks;
-  else it waits. A clock set back may make a size told since
+  else it waits. Once it skips the held turn, a transcript an event would read
+  from its start is listed too, and read only once a turn starts there, which
+  skips what it holds by then, until a turn start that names one skips a held
+  turn. A turn that starts in one listed of which no size is known, and whose
+  request may be the one noted there, waits as well, and looks for its request
+  only past what the transcript holds then.
+  A clock set back may make a size told since
   count as older. Only sizes that events tell count, so another
   file of the same size put in the place of a listed transcript is not told
   apart. When the first directory

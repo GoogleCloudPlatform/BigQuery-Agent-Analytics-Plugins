@@ -1279,6 +1279,17 @@ def _skip_record_tag(record: Any, marker: Any, *, state_mod: Any) -> str:
   return tag or state_mod.new_held_marker_tag()
 
 
+def _hash_read_last(state: Mapping[str, Any], *, state_mod: Any) -> str:
+  """The hash of the transcript ``state`` read last, empty for none.
+
+  Also of one a state saved before hashes were kept names by its path alone.
+  """
+  path = str(state.get("transcript_path") or "")
+  return str(state.get("transcript_path_hash") or "") or (
+      state_mod.path_hash(path) if path else ""
+  )
+
+
 def _grown_past_skipped(
     state: Mapping[str, Any], grown: Mapping[str, int], *, state_mod: Any
 ) -> bool:
@@ -1348,11 +1359,12 @@ def _skip_held_turn(
   that is not there yet holds nothing, unless that turn was seen to write to
   it. A new turn that names none starts only when no transcript is known
   either, but the one read last, which an event of that turn that named
-  none lists (see state.mark_transcript_held): then that one, and the next
-  one named, are skipped once read (``held_unnamed``). It reads nothing, so
-  it waits where a size of that one is known, as one that names it reads
-  from there, or the request noted there may be the one it asks (see
-  _may_be_held_request).
+  none lists (see state.mark_transcript_held): then that one, and each one
+  named after it, are skipped once read from their start, and read only once
+  a turn starts there, until a turn that names one skips a held turn
+  (``held_unnamed``). It reads nothing, so it waits where a size of that one
+  is known, as one that names it reads from there, or the request noted
+  there may be the one it asks (see _may_be_held_request).
 
   Returns None, leaving ``state`` as it was, when the transcript cannot be
   read yet; else whether the conversation stays restricted for good (see
@@ -1553,10 +1565,10 @@ def _tail_transcript_into_state(
       and skip_listed
       and request_hash is None
       and not _waiting_item(state, cur_path_hash).get("a")
-      and state.get("held_unnamed") is not True
   ):
     # The held turn may still write its request there, which would read as that
-    # of a later one. So it is read again only once a turn starts in it.
+    # of a later one. So it is read again only once a turn starts in it, also
+    # where a turn that named none skipped the held turn (``held_unnamed``).
     if switched_path:
       # The conversation has not left the one it is in.
       (state.get("prior_transcript_offsets") or {}).pop(leave_hash, None)
@@ -1581,8 +1593,25 @@ def _tail_transcript_into_state(
     # whatever it holds when read from its start is skipped. It stays listed,
     # so it is never read from its start, but for the request of a turn that
     # started while it was empty (see _hold_until_request).
-    held_size = int((state.get("skip_transcript_sizes") or {}).get(cur_path_hash, 0))
-    if not _skip_unverified_transcript_prefix(
+    sized = state.get("skip_transcript_sizes")
+    sized = sized if isinstance(sized, dict) else {}
+    held_size = int(sized.get(cur_path_hash, 0))
+    now_size = state_mod.transcript_size(transcript_path)
+    held_request = (state.get("skip_transcript_requests") or {}).get(
+        cur_path_hash
+    )
+    untold = (
+        cur_path_hash not in sized
+        and now_size > 0
+        and _may_be_held_request(request_hash, held_request)
+    )
+    if untold:
+      # How large it was when that turn ran there is not known, so all it
+      # holds may be of that turn, which may still write the same request:
+      # the turn waits, and that request is looked for only past what it
+      # holds now, as where that size was known.
+      state["skip_transcript_sizes"] = {**sized, cur_path_hash: now_size}
+    if untold or not _skip_unverified_transcript_prefix(
         state,
         transcript_path,
         state_mod=state_mod,
@@ -1590,14 +1619,8 @@ def _tail_transcript_into_state(
         skip_digest=True,
         request_hash=request_hash,
         # One that is smaller now is no longer the file that turn wrote to.
-        held_size=(
-            held_size
-            if held_size <= state_mod.transcript_size(transcript_path)
-            else 0
-        ),
-        held_request=(state.get("skip_transcript_requests") or {}).get(
-            cur_path_hash
-        ),
+        held_size=held_size if held_size <= now_size else 0,
+        held_request=held_request,
     ):
       if drained_out is not None:
         drained_out.append(False)
@@ -3950,7 +3973,7 @@ def handle_hook(
             write_back=False,
             env=env_map,
         ) as kept:
-          read.add(str(kept.get("transcript_path_hash") or ""))
+          read.add(_hash_read_last(kept, state_mod=state_mod))
     except (OSError, RuntimeError, ValueError):
       return ""
     return read.pop() if len(read) == 1 else ""
@@ -4417,7 +4440,7 @@ def handle_hook(
       write_back=False,
       env=env_map,
   ) as st:
-    read_last = str(st.get("transcript_path_hash") or "")
+    read_last = _hash_read_last(st, state_mod=state_mod)
     pre_raw_bytes = state_mod.snapshot_raw_state_file(
         cfg.state_dir, conversation_id, env=env_map
     )
@@ -5817,7 +5840,7 @@ def handle_hook(
             (
                 limits.get("z") or {},
                 state_mod.limited_turn_stamps(limits),
-                limits.get("r") or {},
+                state_mod.limited_turn_requests(limits),
                 state_mod.limited_turn_noted(limits),
             ),
             *(
