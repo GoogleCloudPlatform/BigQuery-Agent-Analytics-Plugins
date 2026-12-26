@@ -20,11 +20,12 @@ import errno
 import hashlib
 import importlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import stat
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping, Sequence
 
 _pkg = __package__ or ""
 schema_mod = importlib.import_module(f"{_pkg}.schema" if _pkg else "schema")
@@ -44,6 +45,11 @@ _COMMAND_TOOL_NAMES = frozenset({
     "execute_command",
     "command_status",
 })
+# A model call that takes longer gets no time. The live hooks use the same
+# bound (`llm_timing._MAX_CALL_MS`), which this module does not import.
+_MAX_CALL_MS = 3_600_000
+# The names that `latency_ms` of a step can give its first token's time by.
+_FIRST_TOKEN_KEYS = ("time_to_first_token_ms", "ttft_ms", "first_token_ms")
 _EXPLICIT_TOOL_DENIAL_PHRASES = (
     "rejected by hook",
     "blocked by hook",
@@ -359,6 +365,135 @@ def _safe_int(value: Any, default: int = 0) -> int:
   return int(value)
 
 
+def _call_ms(value: Any) -> int | None:
+  """Returns `value` as whole milliseconds from 0 to `_MAX_CALL_MS`, or None."""
+  if isinstance(value, bool) or not isinstance(value, (int, float)):
+    return None
+  if isinstance(value, float) and not math.isfinite(value):
+    return None
+  if value < 0:
+    return None
+  ms = int(round(value))
+  return ms if ms <= _MAX_CALL_MS else None
+
+
+def _import_latency_ms(step: Mapping[str, Any]) -> dict[str, int] | None:
+  """Returns the `latency_ms` that a step of an imported transcript gives.
+
+  An import has no hooks to time a call, so only the step can say how long it
+  took: the first of `latency_ms.total_ms` (or a number in `latency_ms`),
+  `duration_ms`, and `completed_at` minus `started_at` that the step gives.
+  `created_at` is when the step was written, not when its call started, so it
+  never counts. A first field that is no count of milliseconds from 0 to an
+  hour gives no time, and neither does a difference of times under 1 ms. The
+  time to the first token comes only from `latency_ms`, by the first of
+  `_FIRST_TOKEN_KEYS` that it gives, and is kept only within the total.
+  """
+  raw = step.get("latency_ms")
+  given = raw if isinstance(raw, Mapping) else {"total_ms": raw}
+  if given.get("total_ms") is not None:
+    total = _call_ms(given["total_ms"])
+  elif step.get("duration_ms") is not None:
+    total = _call_ms(step["duration_ms"])
+  else:
+    total = None
+    start, end = step.get("started_at"), step.get("completed_at")
+    if isinstance(start, str) and isinstance(end, str):
+      t0 = schema_mod.parse_iso_timestamp(start)
+      t1 = schema_mod.parse_iso_timestamp(end)
+      if t0 is not None and t1 is not None:
+        ms = (t1 - t0).total_seconds() * 1000.0
+        total = _call_ms(ms) if ms >= 1.0 else None
+  if total is None:
+    return None
+  latency = {"total_ms": total}
+  for key in _FIRST_TOKEN_KEYS:
+    if given.get(key) is not None:
+      first = _call_ms(given[key])
+      if first is None or first > total:
+        return None
+      latency["time_to_first_token_ms"] = first
+      break
+  return latency
+
+
+def _call_number(value: Any) -> int | None:
+  if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+    return value
+  return None
+
+
+def _planner_call(
+    step: Mapping[str, Any],
+    planner_call_indices: list[int | None] | None,
+    planner_call_inferred: list[bool] | None,
+    hook_context: Mapping[str, Any] | None,
+) -> tuple[int | None, bool]:
+  """Returns the call number of a planner step's row, and if it is inferred.
+
+  The step's own `call_index` comes first. Else, given `planner_call_indices`,
+  the step takes the next number of that list, and its flag from
+  `planner_call_inferred`; else the hook's `invocationNum`. A number that is
+  taken leaves its list, so the planner steps of a batch take them in order.
+  """
+  own = _call_number(step.get("call_index"))
+  if own is not None:
+    return own, False
+  if planner_call_indices is not None:
+    if not planner_call_indices:
+      return None, False
+    call = _call_number(planner_call_indices.pop(0))
+    inferred = (
+        bool(planner_call_inferred.pop(0)) if planner_call_inferred else False
+    )
+    return (call, inferred) if call is not None else (None, False)
+  if isinstance(hook_context, Mapping):
+    return _call_number(hook_context.get("invocationNum")), False
+  return None, False
+
+
+def planner_calls(
+    steps: Sequence[Any],
+    *,
+    emitted_steps: Collection[int] | None = None,
+    planner_call_indices: Sequence[int | None] | None = None,
+    planner_call_inferred: Sequence[bool] | None = None,
+    hook_context: Mapping[str, Any] | None = None,
+) -> list[int | None]:
+  """Returns the confirmed call number of the row of each step, by position.
+
+  It is the `call_index` that `steps_to_rows`, given these arguments, gives
+  the row of each planner step, unless it is inferred. Other steps, and steps
+  that it skips, get None. The arguments do not change.
+  """
+  emitted = set(emitted_steps) if emitted_steps is not None else None
+  indices = (
+      list(planner_call_indices) if planner_call_indices is not None else None
+  )
+  inferred = (
+      list(planner_call_inferred) if planner_call_inferred is not None else None
+  )
+  calls: list[int | None] = []
+  for step in steps:
+    call = None
+    if isinstance(step, Mapping):
+      idx = step.get("step_index")
+      has_idx = isinstance(idx, int) and not isinstance(idx, bool)
+      stype = str(step.get("type") or "").upper()
+      if not (has_idx and emitted is not None and idx in emitted):
+        if stype == "PLANNER_RESPONSE":
+          num, guessed = _planner_call(step, indices, inferred, hook_context)
+          call = None if guessed else num
+        # As in steps_to_rows: the steps that it writes count as written.
+        writes = stype in ("USER_INPUT", "PLANNER_RESPONSE", "ERROR_MESSAGE")
+        if has_idx and emitted is not None and (
+            writes or step_is_tool_step(step)
+        ):
+          emitted.add(idx)
+    calls.append(call)
+  return calls
+
+
 def steps_to_rows(
     steps: list[dict[str, Any]],
     cfg: Any,
@@ -380,9 +515,36 @@ def steps_to_rows(
     emitted_planner_meta: list[dict[str, int | None]] | None = None,
     hook_context: Mapping[str, Any] | None = None,
     writer_mode: str = "hook+transcript",
+    step_overrides: Mapping[int, Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-  """Converts parsed transcript steps into normalized 17-column BQAA rows."""
+  """Converts parsed transcript steps into normalized 17-column BQAA rows.
+
+  `step_overrides` is the complete plan of the batch by step index (see
+  `llm_links`). `{"error": text}` makes a planner step without an error of its
+  own an `LLM_ERROR` row with that error, which keeps its event id. `{"echo":
+  i}` gives an `ERROR_MESSAGE` row `attributes.error_of`, the event id of step
+  `i` if this call made it an error, and `{"error_of": event_id}` gives it that
+  one. `{"fallback_event_id": event_id}` gives a planner row, or an
+  `ERROR_MESSAGE` row that is not a denied tool call, the event id of the hook
+  row of the same call. Without a plan, `llm_errors.plan_errors` plans the
+  batch from its own steps; if that fails, no step becomes an error.
+
+  With `writer_mode="import"`, the `LLM_RESPONSE` row of a planner step takes
+  the time that the step gives (see `_import_latency_ms`), when the row still
+  fits `max_row_bytes` with it. Other planner rows get none here: the live
+  hooks time model calls themselves.
+  """
   rows: list[dict[str, Any]] = []
+  if isinstance(step_overrides, Mapping):
+    overrides: Mapping[Any, Any] = step_overrides
+  else:
+    try:
+      overrides = importlib.import_module(
+          f"{_pkg}.llm_errors" if _pkg else "llm_errors"
+      ).plan_errors(steps, emitted_steps or (), denied=_is_denied_tool_error)
+    except Exception:
+      overrides = {}  # As before: no step becomes an error.
+  relabeled: dict[int, str] = {}
   extra_1p = _extract_correlation_attrs(hook_context)
   fallback_model = (
       str(hook_context.get("modelName") or "")
@@ -488,42 +650,21 @@ def steps_to_rows(
     if stype == "PLANNER_RESPONSE":
       t_id, inv_id, p_span = _ensure_turn_ids(bump=False)
       planner_tool_queue.clear()
-      call_index_val: int | None = None
-      call_index_inferred = False
-      raw_step_call = step.get("call_index")
-      if (
-          isinstance(raw_step_call, int)
-          and not isinstance(raw_step_call, bool)
-          and raw_step_call >= 0
-      ):
-        call_index_val = raw_step_call
-      elif planner_call_indices is not None:
-        if planner_call_indices:
-          cand_call = planner_call_indices.pop(0)
-          cand_inferred = (
-              bool(planner_call_inferred.pop(0))
-              if planner_call_inferred
-              else False
-          )
-          if (
-              isinstance(cand_call, int)
-              and not isinstance(cand_call, bool)
-              and cand_call >= 0
-          ):
-            call_index_val = cand_call
-            call_index_inferred = cand_inferred
-      elif isinstance(hook_context, Mapping):
-        raw_ctx_call = hook_context.get("invocationNum")
-        if (
-            isinstance(raw_ctx_call, int)
-            and not isinstance(raw_ctx_call, bool)
-            and raw_ctx_call >= 0
-        ):
-          call_index_val = raw_ctx_call
+      call_index_val, call_index_inferred = _planner_call(
+          step, planner_call_indices, planner_call_inferred, hook_context
+      )
 
       err_str = str(step.get("error") or "")
       is_err = sstatus in ("ERROR", "INVALID") or bool(err_str)
-      event_type = "LLM_ERROR" if is_err else "LLM_RESPONSE"
+      # The event id keeps the type of the step's own error, so a step that the
+      # plan makes an error keeps its id.
+      id_type = event_type = "LLM_ERROR" if is_err else "LLM_RESPONSE"
+      planned = overrides.get(step_idx) if has_int_idx else None
+      if not isinstance(planned, Mapping):
+        planned = {}
+      echo_err = None if is_err else planned.get("error")
+      if isinstance(echo_err, str) and echo_err.strip():
+        event_type, err_str, is_err = "LLM_ERROR", echo_err, True
 
       in_tok = step.get("input_tokens")
       cache_tok = step.get("cache_read_tokens")
@@ -597,6 +738,15 @@ def steps_to_rows(
         attrs["error_code"] = step["error_code"]
       if step.get("media"):
         attrs["media"] = step["media"]
+      link = planned.get("fallback_event_id")
+      if isinstance(link, str) and link:
+        attrs["fallback_event_id"] = link
+      call_latency: dict[str, int] | None = None
+      if writer_mode == "import" and event_type == "LLM_RESPONSE":
+        try:
+          call_latency = _import_latency_ms(step)
+        except Exception:
+          call_latency = None  # A time never costs the row.
 
       row = schema_mod.make_row(
           event_type=event_type,
@@ -610,13 +760,21 @@ def steps_to_rows(
           status="ERROR" if is_err else "OK",
           error_message=err_str or None,
           event_id=schema_mod.deterministic_event_id(
-              conversation_id, event_type, skey, "planner"
+              conversation_id, id_type, skey, "planner"
           ),
           timestamp=created_at,
           writer_mode=writer_mode,
           is_truncated=bool(step.get("truncated_fields")),
           cfg=cfg,
       )
+      if call_latency:
+        # Only once the row fits, as the hooks add theirs: a time never cuts
+        # the row's other fields.
+        schema_mod.add_latency(
+            row, call_latency, getattr(cfg, "max_row_bytes", 512 * 1024)
+        )
+      if event_type != id_type:
+        relabeled[step_idx] = row["event_id"]
       if has_int_idx and emitted_steps is not None:
         emitted_steps.add(step_idx)
       if has_int_idx and emitted_planner_steps is not None:
@@ -652,6 +810,17 @@ def steps_to_rows(
           attrs["call_index"] = err_call_index
       if denied:
         attrs["denied"] = True
+      planned = overrides.get(step_idx) if has_int_idx and not denied else None
+      if isinstance(planned, Mapping):
+        # The message repeats the error of an echo, which counts the failure.
+        error_of = planned.get("error_of")
+        if isinstance(planned.get("echo"), int):
+          error_of = relabeled.get(planned["echo"])
+        if isinstance(error_of, str) and error_of:
+          attrs["error_of"] = error_of
+        link = planned.get("fallback_event_id")
+        if isinstance(link, str) and link:
+          attrs["fallback_event_id"] = link
       if step.get("error_code"):
         attrs["error_code"] = step["error_code"]
 
