@@ -273,13 +273,15 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   `ERROR_MESSAGE` step right after it, of the same call, has that error.
   Under `full`, a later hook also makes the step at which the call of such a
   report starts an echo when the step says that error, by a digest of the
-  error that the state keeps (see below), also when the report wrote no hook
-  row; its own text is then its error. The echo keeps its `event_id`, usage
-  and model, and that `ERROR_MESSAGE` row names it in `attributes.error_of`,
-  so `v_antigravity_events_dedup` and Sample Queries 5 and 7 count the
-  failure once. Under `full`, a message that a later
-  hook writes names its echo too: the state keeps the echo's id and position
-  and a digest of its error, never of a text that redaction changes. Under
+  error that the state keeps (see below); the step's own text is then its
+  error. It does so also when the report wrote no hook row, if the hook's own
+  report does not claim the step, and the step, not cut short, has another
+  reply or error than each report that does, by digests. The echo keeps its
+  `event_id`, usage and model, and that `ERROR_MESSAGE` row names it in
+  `attributes.error_of`, so `v_antigravity_events_dedup` and Sample Queries 5
+  and 7 count the failure once. Under `full`, a message that a later hook
+  writes names its echo too: the state keeps the echo's id and position and a
+  digest of its error, never of a text that redaction changes. Under
   `metadata_only` nothing of an error is kept, so such a failure counts twice.
   A step that the hook times is never an echo. After an upgrade, run
   `bqaa_agy.py init-views` again: a `v_antigravity_events_dedup` that an
@@ -298,8 +300,9 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   named by the one step of its own turn that has its reply or says its error
   alone, by digests that are never of a text that redaction changes, until
   another call of the turn starts: a step of that call can have the same
-  text, and an `ERROR_MESSAGE` step that repeats an echo that the same hook
-  reads is the echo's. A step names a hook row only when its row is of the
+  text, and an `ERROR_MESSAGE` step that repeats an echo is the echo's, both
+  when the same hook reads the echo and when the step names it in
+  `attributes.error_of`. A step names a hook row only when its row is of the
   report's kind (an `LLM_ERROR` for an error alone, else an `LLM_RESPONSE`),
   the two name no different models nor different calls (the `call_index` that
   the step's row confirms and the report's `invocationNum`: two calls start at

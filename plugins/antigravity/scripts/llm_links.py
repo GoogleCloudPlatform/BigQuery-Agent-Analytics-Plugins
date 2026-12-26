@@ -31,8 +31,9 @@ in `attributes.fallback_event_id`, so that the call counts once. That step is:
   - under `full` only, for a report with neither, the step of the same turn
     that has the report's reply or says its error alone, by digest, until
     another call of the turn starts (`call_started`): a step of that call can
-    have the same text. An `ERROR_MESSAGE` step that repeats an echo of the
-    batch is of the echo's failure, so it is never that step.
+    have the same text. An `ERROR_MESSAGE` step that repeats an echo, of the
+    batch or of an earlier one (`error_of`), is of the echo's failure, so it
+    is never that step.
 A step names at most one report, and a report is named by at most one step. A
 step that two reports can claim names neither, unless, under `full`, each of
 them has a digest of its reply or its error alone, the step was not cut, it
@@ -49,8 +50,9 @@ one step. The step's row must be of the report's kind (an error for an error
 alone, else a reply), and the two must not name different models. Under
 `full`, the step at which the call of an error alone starts also becomes an
 error when it says that error, also for a report that wrote no hook row when
-no report claims the step. The entry of a report that wrote no hook row claims
-no step.
+each report that claims the step is of an earlier hook and the step has
+another reply or error than it (`other`). The entry of a report that wrote no
+hook row claims no step.
 
 `is_redelivery` tells when a report comes again in a later turn, so that the
 hook writes no second row for it: an entry of an earlier turn in the same
@@ -299,13 +301,17 @@ def plan_rows(
       and open_reports[j].get("ed")
   }
   # A report that wrote no hook row claims no step, but the step that its call
-  # starts at, when no report claims it, still becomes an error by the report's
-  # digest when it says the report's error. Of two, the later one.
+  # starts at still becomes an error by the report's digest when it says the
+  # report's error, and each report that claims the step is of an earlier hook
+  # and has another reply or error than the step. Of two, the later one.
   for e in reports.values() if full else ():
     if e.get("e") or e.get("er") != errors.ERROR_ALONE or not e.get("ed"):
       continue
     i = claim(e)
-    if i is not None and i not in claims and says(i, e):
+    if i is None or not says(i, e):
+      continue
+    js = claims.get(i, ())
+    if all(j is not None and other(i, open_reports[j]) for j in js):
       earlier[i] = e["ed"]
   overrides = errors.plan_errors(
       steps,
@@ -366,11 +372,12 @@ def plan_rows(
         and _index(e.get("n")) is None
         and _index(e.get("p")) is None
     ]
-    # A message that repeats an echo of the batch is of the echo's failure.
+    # A message that repeats an echo, of the batch or of an earlier one, is of
+    # the echo's failure.
     pairs = [
         (i, j)
         for i in sorted(rowable - set(claims))
-        if "echo" not in overrides.get(i, {})
+        if not overrides.get(i, {}).keys() & {"echo", "error_of"}
         for j in loose
         if fits(i, open_reports[j]) and says(i, open_reports[j])
     ]

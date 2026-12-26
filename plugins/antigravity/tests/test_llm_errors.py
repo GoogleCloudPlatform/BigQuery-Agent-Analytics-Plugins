@@ -1039,6 +1039,43 @@ class TestPlanRows(unittest.TestCase):
         st = {"transcript_path_hash": "a" * 64, "llm_reports": reports}
         self.assertEqual(self._plan([_reply(1, _ECHO)], st, **{"emitted": {0}, **kwargs}).overrides, want)
 
+  def test_full_hook_makes_the_step_of_a_report_without_a_hook_row_an_error_when_each_claim_has_another_reply_or_error(self) -> None:
+    """An earlier attempt of the call wrote a hook row and claims the step that the call starts at, and a later attempt failed and wrote none.
+
+    Under `full`, when the step, not cut short, has another reply or error
+    than each report that claims it (`other`), and says the later attempt's
+    error, it still becomes an error by that attempt's digest. Before, any
+    claim kept it a reply, though the step named no hook row. A claim that the
+    step does not disprove, and one of the hook's own report, still keep it.
+    """
+    retry = _saved(n=1, er=2, ed=_digest("boom"), e=None, k=True)
+    partial = _saved(n=1, er=1, o=_sha("Partial"))
+    limit = _saved(n=1, er=2, ed=_digest("rate limit"))
+    echo = [_reply(1, _ECHO)]
+    error = {1: {"error": _ECHO, "ed": _digest("boom")}}
+    named = {1: {"fallback_event_id": _HOOK_ROW}}
+    own = llm_errors.report_facts({"modelOutput": "x", "initialNumSteps": 1}, inv="inv-1", redact=_redact)
+    for name, steps, reports, kwargs, want in (
+        ("a reply that an error cut short", echo, [partial, retry], {}, error),
+        ("another error alone", echo, [limit, retry], {}, error),
+        ("another error alone, of the same call", echo, [{**limit, "c": 0}, {**retry, "c": 0}], {}, error),
+        ("another error alone, of another call", echo, [{**limit, "c": 0}, {**retry, "c": 1}], {}, error),
+        ("a reply", echo, [_saved(n=1, o=_sha("Done.")), retry], {}, error),
+        ("the later attempt first", echo, [retry, partial], {}, error),
+        ("two claims", echo, [partial, _saved(p=1, er=2, ed=_digest("rate limit"), e=_OTHER_HOOK_ROW), retry], {}, error),
+        ("the same error", echo, [_saved(n=1, er=2, ed=_digest("boom")), retry], {}, {1: {**error[1], "fallback_event_id": _HOOK_ROW}}),
+        ("the same reply", echo, [_saved(n=1, o=_sha(_ECHO)), retry], {}, named),
+        ("a claim without a digest", echo, [_saved(n=1), retry], {}, named),
+        ("one of two claims without a digest", echo, [partial, _saved(p=1, e=_OTHER_HOOK_ROW), retry], {}, {}),
+        ("a step cut short", [_reply(1, _ECHO, truncated_fields=["content"])], [partial, retry], {}, named),
+        ("the hook's own report", echo, [partial, retry], {"report": own}, {}),
+        ("another error than the later attempt's", echo, [partial, {**retry, "ed": _digest("bang")}], {}, {}),
+        ("metadata_only", echo, [partial, retry], {"privacy_mode": "metadata_only"}, named),
+    ):
+      with self.subTest(name):
+        st = {"transcript_path_hash": "a" * 64, "llm_reports": reports}
+        self.assertEqual(self._plan(steps, st, **{"emitted": {0}, **kwargs}).overrides, want)
+
   def test_full_hook_tells_by_their_digests_which_of_two_reports_a_step_is_of(self) -> None:
     """Two attempts of a call can report the step that the call starts at.
 
@@ -1162,6 +1199,30 @@ class TestPlanRows(unittest.TestCase):
     ):
       with self.subTest(name):
         self.assertEqual(self._links(steps, [failed], **kwargs), want)
+
+  def test_full_hook_names_no_report_of_its_turn_by_the_message_of_an_echo_of_an_earlier_batch(self) -> None:
+    """An `ERROR_MESSAGE` step that names an echo of an earlier batch in `error_of` is of the echo's failure too.
+
+    So it never names the hook row of a report without its step index or count
+    that has the same error. Before, it named both, so the view left out the
+    message and that hook row, and two failures counted as one. A message that
+    names no echo still names the hook row.
+    """
+    failed = _saved(er=2, ed=_digest("boom"))
+    error_of = {2: {"error_of": _event_id(1)}}
+    named = {2: {"fallback_event_id": _HOOK_ROW}}
+    for name, echoes, steps, kwargs, want in (
+        ("the message of an echo", [_echo()], [_message(2, "boom")], {}, error_of),
+        ("of the same call", [_echo(ci=0)], [_message(2, "boom", call_index=0)], {}, error_of),
+        ("no echo", [], [_message(2, "boom")], {}, named),
+        ("an echo of another error", [_echo(error="bang")], [_message(2, "boom")], {}, named),
+        ("an echo of another transcript", [{**_echo(), "tx": "b" * 16}], [_message(2, "boom")], {}, named),
+        ("a message after a tool", [_echo()], [_tool(2), _message(3, "boom")], {}, {3: {"fallback_event_id": _HOOK_ROW}}),
+        ("metadata_only", [_echo()], [_message(2, "boom")], {"privacy_mode": "metadata_only"}, {}),
+    ):
+      with self.subTest(name):
+        st = {"transcript_path_hash": "a" * 64, "llm_reports": [failed], **({"error_echoes": echoes} if echoes else {})}
+        self.assertEqual(self._plan(steps, st, emitted={0, 1}, **kwargs).overrides, want)
 
   def test_many_steps_and_reports_that_match_by_digest_take_little_time(self) -> None:
     """500 steps that each have the reply, or say the error, of each of 16 reports of the turn.
