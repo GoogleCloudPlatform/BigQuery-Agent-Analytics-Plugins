@@ -216,16 +216,19 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   `LLM_ERROR` whose `error_message` is that error, and it keeps any thinking.
   A report with a real reply and an error, or whose reply is cut short, stays
   an `LLM_RESPONSE`, and a report with an error and nothing else writes no
-  hook row. The `event_id` of such a row differs from that of a reply row of
-  the same call, and a report reuses the `event_id` of an earlier attempt only
-  when their outcomes agree. After a `Stop`, a report of the stopped turn's
+  hook row. A text of only brackets, quotes and the like, such as the empty
+  JSON result `[]` or `{}`, is a real reply, also in a step, unless the error
+  too has only such characters. The `event_id` of an `LLM_ERROR` hook row
+  differs from that of a reply row of the same call, and a report reuses the
+  `event_id` of an earlier attempt only when their outcomes agree. After a
+  `Stop`, a report of the stopped turn's
   call with another outcome than the call's hook row is its retry, with a row
   of its own in that turn, also when the call has no step in the turn if the
   retry names the turn's `executionId` and has that row's reply (under
   `metadata_only`, its size) and token usage. The state keeps that row as it
   keeps other hook rows. A retry that names the `stepIdx` of a model step that
-  the hook already wrote has no such row: that step's row, which can be of an
-  earlier turn, is its call's.
+  the hook already wrote, one of the latest 64 that the state keeps, has no
+  such row: that step's row, which can be of an earlier turn, is its call's.
   After its `Stop`, a dry run of a turn holds for a
   later report of one of its calls (the same `invocationNum`,
   `initialNumSteps` and model, and `executionId` if any), whatever its
@@ -270,14 +273,19 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   `ERROR_MESSAGE` step right after it, of the same call, has that error.
   Under `full`, a later hook also makes the step at which the call of such a
   report starts an echo when the step says that error, by a digest of the
-  error that the state keeps (see below); its own text is then its error. The
-  echo keeps its `event_id`, usage and model, and that `ERROR_MESSAGE` row
-  names it in `attributes.error_of`, so `v_antigravity_events_dedup` and Sample
-  Queries 5 and 7 count the failure once. Under `full`, a message that a later
+  error that the state keeps (see below), also when the report wrote no hook
+  row; its own text is then its error. The echo keeps its `event_id`, usage
+  and model, and that `ERROR_MESSAGE` row names it in `attributes.error_of`,
+  so `v_antigravity_events_dedup` and Sample Queries 5 and 7 count the
+  failure once. Under `full`, a message that a later
   hook writes names its echo too: the state keeps the echo's id and position
   and a digest of its error, never of a text that redaction changes. Under
   `metadata_only` nothing of an error is kept, so such a failure counts twice.
-  A step that the hook times is never an echo.
+  A step that the hook times is never an echo. After an upgrade, run
+  `bqaa_agy.py init-views` again: a `v_antigravity_events_dedup` that an
+  older version made does not collapse the rows that name others in
+  `error_of` or `fallback_event_id` (see below), so it counts those failures
+  and calls twice.
 - **Steps name the hook rows of their calls**: for each `PostInvocation`
   report, the state keeps the `event_id` of the hook row that it wrote, a
   digest of the report's model, its call number (`invocationNum`), and where
@@ -290,16 +298,21 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   named by the one step of its own turn that has its reply or says its error
   alone, by digests that are never of a text that redaction changes, until
   another call of the turn starts: a step of that call can have the same
-  text. A step names a hook row only when its row is of the report's kind (an
-  `LLM_ERROR` for an error alone, else an `LLM_RESPONSE`), the two name no
-  different models nor different calls (the `call_index` that the step's row
-  confirms and the report's `invocationNum`: two calls start at one step when
-  the first writes none), and no other report, the hook's own included, can
-  claim the step. Under `full`, a step that just one report claims does not
-  name it either when the step, not cut short, and the report each have a
-  digest of a reply, or of an error for an error alone, and the step has
-  another reply or does not say the error: the step can be of a retry that
-  starts there.
+  text, and an `ERROR_MESSAGE` step that repeats an echo that the same hook
+  reads is the echo's. A step names a hook row only when its row is of the
+  report's kind (an `LLM_ERROR` for an error alone, else an `LLM_RESPONSE`),
+  the two name no different models nor different calls (the `call_index` that
+  the step's row confirms and the report's `invocationNum`: two calls start at
+  one step when the first writes none), and no other report, the hook's own
+  included, can claim the step. The same report again in its own turn is no
+  other report: with the same `invocationNum`, `executionNum`, `executionId`,
+  `stepIdx`, `initialNumSteps`, `lastUserInput`, model, outcome, error, reply
+  and thinking (under `metadata_only`, the outcome and the sizes of the reply
+  and thinking), it is the report of its first hook row. Under `full`, a step
+  that just one report claims does not name it either when the step, not cut
+  short, and the report each have a digest of a reply, or of an error for an
+  error alone, and the step has another reply or does not say the error: the
+  step can be of a retry that starts there.
   Under `full`, a step that two reports claim, such as two attempts
   of one call, still names the report of an earlier hook when each has a
   digest of its reply or its error alone and the step, not cut short, has the
@@ -396,6 +409,10 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   - A failed call whose report gives only its error, and that writes no
     step, has no row, so it is not counted
     (`test_late_messages_of_failed_reports`).
+  - If a call fails twice, and only the second failure writes a step, at the
+    call's `initialNumSteps`, that step names the first failure's hook row,
+    so the two failures count as one
+    (`test_second_failure_of_a_call_that_alone_writes_a_step_counts_once`).
   - A retry of a turn's first call starts another invocation, so an attempt
     whose reply was reported but never written counts as well
     (`test_retry_after_a_reply_that_is_never_written_leaves_the_reply_untimed`).
