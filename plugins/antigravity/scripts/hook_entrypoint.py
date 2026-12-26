@@ -3268,6 +3268,9 @@ def handle_hook(
     ):
       cfg = dataclasses.replace(cfg, dry_run=True)
       st["dry_run"] = True
+    elif stored_dry_run and not cfg.dry_run:
+      # The dry run ends here. A reply that it kept is no live answer.
+      _clear_reply_text(st)
     state_mod._drop_text_for_privacy_mode(st, cfg.privacy_mode, env=env_map)
     if st.pop("_unexpanded_tilde_root_scrubbed", False):
       scrubbed_unexpanded_root = True
@@ -7866,10 +7869,19 @@ def handle_hook(
 
           # The turn's last model step bounds neither the start nor the step
           # of a later call that has no step. So a retry of a call that the
-          # turn kept a hook row of, which names the call's executionId, can
-          # still match the call's completed call.
-          retries_kept_call = bool(exec_fp) and (
-              str(retried_fb.get("x") or "") == exec_fp
+          # turn kept a hook row of but read no step of, which names the
+          # call's executionId, can still match the call's completed call.
+          stopped_step_calls = (
+              last_stopped.get("ec")
+              if isinstance(last_stopped, Mapping)
+              and str(last_stopped.get("i") or "") == inv_id
+              else ()
+          ) or ()
+          retries_kept_call = (
+              bool(exec_fp)
+              and str(retried_fb.get("x") or "") == exec_fp
+              and eff_call_idx not in emitted_planner_call_indices
+              and eff_call_idx not in stopped_step_calls
           )
           if (
               not is_stopped_turn_retry
@@ -9612,9 +9624,9 @@ def handle_hook(
         prior_emitted_floor = (
             (max(emitted_planner_steps) + 1) if emitted_planner_steps else 0
         )
-        # A live Stop never answers with a reply of a turn that ran as a dry
-        # run: a report that the dry run holds keeps no reply.
-        keeps_reply = not (report_held and not cfg.dry_run)
+        # A report that the dry run of its stopped turn holds keeps no reply,
+        # so no later Stop answers with it.
+        keeps_reply = not report_held
         if keeps_reply:
           _update_last_assistant_from_steps(
               st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
