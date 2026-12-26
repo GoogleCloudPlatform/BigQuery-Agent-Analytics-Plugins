@@ -662,17 +662,24 @@ tighten-only**:
   of a blocked event that takes the new tag of the record takes a smaller
   size it tells too. Each size a held marker, a skip record or a limited
   turn keeps has a stamp of when an event told it, later than the one told
-  before it there. Wherever two are merged, as by a turn start, by a record
-  that takes a marker or the record of another directory, or to tell whether
-  a retry with no `invocationNum` is of the held turn, the size told last
-  counts, also a smaller one, as that is another file, so an older size kept
-  elsewhere does not hide it. Of two told at once, and of two with no stamp,
-  the larger counts, as a held turn may still write what it asked while a
-  transcript is no larger than that; one with no stamp counts as told before
-  any with one, as one kept before stamps were, or of where a read ended. A
-  clock set back may make a size told since count as older. Only sizes that
-  events tell count, so another file of the same size put in the place of a
-  listed transcript is not told apart. When the first directory
+  before it there, and than the one the marker or record next to it holds, as
+  both are written under one lock. Wherever two are merged, as by a turn start,
+  by a record that takes a marker or the record of another directory, or to tell
+  whether a retry with no `invocationNum` is of the held turn, the size told
+  last counts, also a smaller one, as that is another file, so an older size
+  kept elsewhere does not hide it. Of two told at once, and of two with no
+  stamp, the larger counts, as a held turn may still write what it asked while a
+  transcript is no larger than that; one with no stamp counts as told before any
+  with one, as one kept before stamps were, or of where a read ended. The
+  request a held turn has yet to write is found written only by a size told
+  after it was noted, as one told before, or at once, may be of a transcript
+  that did not hold it yet. It is looked for once, from the size noted with it
+  to the one that counts then, and from the start where a size told since is
+  smaller than the one before it; where the transcript is now smaller than that,
+  it is another file, and the request stays noted. A clock set back may make a
+  size told since count as older. Only sizes that events tell count, so another
+  file of the same size put in the place of a listed transcript is not told
+  apart. When the first directory
   cannot take the record, as its lock is not free, it goes to the next one,
   and the state of the blocked event then waits for a turn start too, as not
   every state reads that one; when none can, the turn is held (see above). A

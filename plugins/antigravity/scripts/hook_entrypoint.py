@@ -734,7 +734,8 @@ def _request_written_since(
   The request ``until`` is the hash of, or any if empty, in a line that ends
   past ``start`` and by ``end``: one begun before ``start`` was not written
   yet then. What else grew the transcript tells nothing (see
-  state.note_held_request). False when it cannot be read, or holds more than
+  state.note_held_request). False when it cannot be read, is smaller than
+  ``end`` now, as then it is another file, or holds more than
   _MAX_REQUEST_SCAN_BYTES between the two, so the request stays noted.
   """
   if end <= start or end - start > _MAX_REQUEST_SCAN_BYTES:
@@ -744,8 +745,7 @@ def _request_written_since(
   except (OSError, ValueError):
     return False
   try:
-    end = min(end, int(info.st_size))
-    if end <= start:
+    if int(info.st_size) < end:
       return False
     # Back to the start of the line that ``start`` falls in.
     begin = start
@@ -5632,15 +5632,13 @@ def handle_hook(
       elif skip_record is None and held_marker_seen is None:
         st.pop("held_marker_tag", None)
 
-      def _held_sizes(
+      def _held_told(
           waiting: list[Any], limits: Mapping[str, Any]
-      ) -> dict[str, int]:
-        # How large each transcript was when the turn held or limited last
-        # named it: of the sizes the state, the held marker and the skip
-        # record keep, the one told last (see state.newest_held_sizes), as
-        # one kept elsewhere, or before the turn held, may be older, and one
-        # smaller than told before is another file.
-        return state_mod.newest_held_sizes(
+      ) -> list[tuple[Mapping[str, int], Mapping[str, int]]]:
+        # The sizes the state, the held marker and the skip record keep of
+        # the transcripts the turn held or limited named, each with when it
+        # was told (see state.newest_held_sizes).
+        return [
             (limits.get("z") or {}, state_mod.limited_turn_stamps(limits)),
             *(
                 (
@@ -5649,7 +5647,43 @@ def handle_hook(
                 )
                 for seen in waiting
             ),
-        )[0]
+        ]
+
+      def _held_sizes(
+          waiting: list[Any], limits: Mapping[str, Any]
+      ) -> dict[str, int]:
+        # How large each transcript was when the turn held or limited last
+        # named it: of the sizes the state, the held marker and the skip
+        # record keep, the one told last (see state.newest_held_sizes), as
+        # one kept elsewhere, or before the turn held, may be older, and one
+        # smaller than told before is another file.
+        return state_mod.newest_held_sizes(*_held_told(waiting, limits))[0]
+
+      def _held_requests(
+          waiting: list[Any], limits: Mapping[str, Any]
+      ) -> dict[str, str]:
+        # By transcript, the request the turn held or limited was noted to
+        # have yet to write (see state.note_held_request). One counts as
+        # written only before the size _held_sizes takes, and only by a size
+        # it counts told after the note (see state.newest_held_requests): a
+        # retry of that turn is told by its request written before that.
+        return state_mod.newest_held_requests(
+            (
+                limits.get("z") or {},
+                state_mod.limited_turn_stamps(limits),
+                limits.get("r") or {},
+            ),
+            *(
+                told
+                for seen_dir in {held_marker_dir, skip_record_dir}
+                if seen_dir and waiting
+                for told in state_mod.read_held_requests_with_stamps(
+                    seen_dir, conversation_id, env=env_map
+                )
+            ),
+            written=_request_written,
+            sized=_held_told(waiting, limits),
+        )
 
       def _end_limited_turn() -> None:
         # The late events of that turn send nothing from then on (see
@@ -5691,19 +5725,7 @@ def handle_hook(
             held_size=held_size,
         ):
           return True
-        noted = state_mod.merge_held_requests(
-            limits.get("r") or {},
-            *(
-                state_mod.read_held_requests(
-                    seen_dir,
-                    conversation_id,
-                    env=env_map,
-                    request_written=_request_written,
-                )
-                for seen_dir in {held_marker_dir, skip_record_dir}
-                if seen_dir and waiting
-            ),
-        ).get(tx_hash)
+        noted = _held_requests(waiting, limits).get(tx_hash)
         return noted is not None and (
             not turn_request_hash or noted in ("", turn_request_hash)
         )
@@ -5743,19 +5765,7 @@ def handle_hook(
           for seen in waiting_for:
             known.update(dict.fromkeys(seen[0]))
           known_sizes = _held_sizes(waiting_for, limited)
-          asked = state_mod.merge_held_requests(
-              limited.get("r") or {},
-              *(
-                  state_mod.read_held_requests(
-                      seen_dir,
-                      conversation_id,
-                      env=env_map,
-                      request_written=_request_written,
-                  )
-                  for seen_dir in {held_marker_dir, skip_record_dir}
-                  if seen_dir and waiting_for
-              ),
-          )
+          asked = _held_requests(waiting_for, limited)
           lost = any(seen[1] for seen in waiting_for) or (
               ends_limited and st.get("held_transcript_hashes_overflowed") is True
           )
