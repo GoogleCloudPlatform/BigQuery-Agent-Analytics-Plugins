@@ -7863,6 +7863,14 @@ def handle_hook(
               ):
                 is_stopped_turn_retry = True
                 matched_consumed_transcript_retry = True
+
+          # The turn's last model step bounds neither the start nor the step
+          # of a later call that has no step. So a retry of a call that the
+          # turn kept a hook row of, which names the call's executionId, can
+          # still match the call's completed call.
+          retries_kept_call = bool(exec_fp) and (
+              str(retried_fb.get("x") or "") == exec_fp
+          )
           if (
               not is_stopped_turn_retry
               and not matched_stopped_empty_tx
@@ -7871,8 +7879,10 @@ def handle_hook(
               and not (stop_tx_rotated and has_unemitted_tx_steps)
               and not prompt_contradicts
               and not exec_num_contradicts
-              and not step_contradicts
-              and not lower_bound_contradicts
+              and (
+                  retries_kept_call
+                  or not (step_contradicts or lower_bound_contradicts)
+              )
           ):
             for comp in last_turn_completed_calls:
               comp_i = str(comp.get("i") or "")
@@ -9602,9 +9612,13 @@ def handle_hook(
         prior_emitted_floor = (
             (max(emitted_planner_steps) + 1) if emitted_planner_steps else 0
         )
-        _update_last_assistant_from_steps(
-            st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
-        )
+        # A live Stop never answers with a reply of a turn that ran as a dry
+        # run: a report that the dry run holds keeps no reply.
+        keeps_reply = not (report_held and not cfg.dry_run)
+        if keeps_reply:
+          _update_last_assistant_from_steps(
+              st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
+          )
 
         baseline = max(
             int(st.get("pre_inv_step_baseline") or 0),
@@ -9887,7 +9901,7 @@ def handle_hook(
           completed_exec_calls.append(exec_call_key)
 
         # The reply of a report that comes again is not this turn's.
-        if model_output and not redelivered():
+        if model_output and keeps_reply and not redelivered():
           state_mod.remember_reply_text(st, model_output, cfg.privacy_mode)
 
         if (

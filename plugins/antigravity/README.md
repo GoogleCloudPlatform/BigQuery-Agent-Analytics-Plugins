@@ -220,27 +220,32 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   the same call, and a report reuses the `event_id` of an earlier attempt only
   when their outcomes agree. After a `Stop`, a report of the stopped turn's
   call with another outcome than the call's hook row is its retry, with a row
-  of its own in that turn. The state keeps that row as it keeps other hook
-  rows. After its `Stop`, a dry run of a turn holds for a later report of one
-  of its calls (the same `invocationNum`, `initialNumSteps` and model, and
-  `executionId` if any), whatever its outcome, when the turn wrote no model
-  step and no hook row, or read both the call's step and its report, or when
-  the report names the `stepIdx` of the call's step that the turn read, or
-  the one that the turn's report of the call named. It holds as well when
-  the hook joins another report to the turn, such as one of the turn's last
-  call that has the turn's `executionId` and no step or report in it. All
-  this holds also after a `SessionStart` that ends the dry run, and an entry
-  that the state keeps of such a report keeps the dry run's mark, so that it
-  writes no live row when it comes again either. The dry run of an earlier
-  turn also holds for a later report that its `executionId` or `stepIdx` ties
-  to that turn's call, whatever its outcome. Limits: other reports after the
-  `Stop` can start a turn of their own, and then, once the dry run has ended,
-  write live rows, such as a retry that names no `stepIdx` and whose reply
-  differs from the first one (under `metadata_only`, in size), a report that
-  names another `stepIdx` than those above, and one without an `executionId`
-  of a later call of the turn that has no step or report in it. A step of a
-  dry run's turn that a hook first reads once the dry run has ended can be
-  written live.
+  of its own in that turn, also when the call has no step in the turn if the
+  retry names the turn's `executionId` and has that row's reply (under
+  `metadata_only`, its size) and token usage. The state keeps that row as it
+  keeps other hook rows. After its `Stop`, a dry run of a turn holds for a
+  later report of one of its calls (the same `invocationNum`,
+  `initialNumSteps` and model, and `executionId` if any), whatever its
+  outcome, when the turn wrote no model step and no hook row, or read both the
+  call's step and its report, or when the report names the `stepIdx` of the
+  call's step that the turn read, or the one that the turn's report of the
+  call named. It holds as well when the hook joins another report to the turn,
+  such as one of the turn's last call that has the turn's `executionId` and no
+  step or report in it. All this holds also after a `SessionStart` that ends
+  the dry run, and an entry that the state keeps of such a report keeps the
+  dry run's mark, so that it writes no live row when it comes again either,
+  and the hook keeps no reply of it for a later `Stop`. The dry run of an
+  earlier turn also holds for a later report that its `executionId` or
+  `stepIdx` ties to that turn's call, whatever its outcome. Limits: other
+  reports after the `Stop` can start a turn of their own, and then, once the
+  dry run has ended, write live rows, such as a retry that names no `stepIdx`
+  and whose reply (under `metadata_only`, its size) or token usage differs
+  from the first one's, a report that names another `stepIdx` than those
+  above, and one without an `executionId` of a later call of the turn that has
+  no step in it. A step of a dry run's turn that a hook first reads once the
+  dry run has ended can be written live, and so can the rows of a `Stop` of
+  that turn that comes again then, such as an `AGENT_RESPONSE` with its
+  `finalModelOutput`, and after it a first report of one of the turn's calls.
 
   A transcript step that only repeats a failed call's error (an echo, such as
   `API Error: <error>`, with no tool calls) is an `LLM_ERROR` with that error

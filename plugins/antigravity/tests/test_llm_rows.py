@@ -1643,6 +1643,31 @@ def _written_again(path: Path) -> None:
   new.replace(path)
 
 
+def _turn_1_with_later_calls(c, calls, *, reported, **tokens):
+  """Turn 1 up to its Stop, under execution id e1. Its first call writes its step and runs a tool.
+
+  Its later calls write no step, and the middle one of three runs a tool too.
+  Each call is reported, but the last one only if `reported`, with the token
+  usage in `tokens`. Returns the last call's step count.
+  """
+  e1 = {"executionId": "e1"}
+  c.user(0, "Q1")
+  c.pre(1_000, 0, n=1, **e1)
+  c.reply(1, "Run", tool_calls=latency_tests._RUN)
+  c.post(1_100, 0, "Run", n=1, **e1)
+  c.tool(1_200, 1_300, 2)
+  if calls == 3:
+    c.pre(1_400, 1, n=3, **e1)
+    c.post(1_450, 1, "Run2", n=3, **e1)
+    c.tool(1_460, 1_470, 4)
+  last = 2 * calls - 1
+  c.pre(1_480, calls - 1, n=last, **e1)
+  if reported:
+    c.post(1_490, calls - 1, "Secret", n=last, **e1, **tokens)
+  c.stop(1_500, **e1)
+  return last
+
+
 class TestReportsOfOtherTurns(latency_tests._LatencyTestCase):
   """A report that joins an earlier turn keeps that turn's entry. One that writes no row as a repeat keeps none while a later turn runs, nor after a Stop when it names another execution than the stopped turn's. Else its entry takes no step (see llm_links)."""
 
@@ -1973,6 +1998,117 @@ class TestReportsOfOtherTurns(latency_tests._LatencyTestCase):
         c.stop(2_200, 2)
         got = [(r["invocation_id"], r["event_type"], _attrs(r).get("source")) for r in c.rows[live:] if r["event_type"] in kinds]
         self.assertEqual(got, [("conv:inv-2", "LLM_RESPONSE", "MODEL"), ("conv:inv-2", "AGENT_RESPONSE", None)])
+
+  def test_late_report_that_a_dry_run_holds_keeps_no_reply_for_a_later_stop(self) -> None:
+    """Turn 1's dry run holds for the late report of its last call, so the report keeps no reply.
+
+    So a later Stop without a PreInvocation before it writes no live answer
+    with that reply: turn 1's Stop that comes again, or turn 2's Stop when the
+    user cancels turn 2 or after a tool. That holds also when the hook reads
+    the call's step with the report. Before, such a Stop wrote the reply live.
+    When turn 1 ran live, or the dry run goes on, the report keeps its reply,
+    as before.
+    """
+    held = ("turn 1's Stop again", "turn 2 cancelled", "turn 2 with a tool")
+    for privacy in _MODES:
+      for step in (False, True):
+        for then in (*held, "a live turn 1", "a dry run that goes on"):
+          with self.subTest(then, privacy=privacy, step=step):
+            c = self.conv(privacy)
+            if then != "a live turn 1":
+              c.env["BQAA_DRY_RUN"] = "true"
+            last = _turn_1_with_later_calls(c, 2, reported=False)
+            if then != "a dry run that goes on":
+              c.env.pop("BQAA_DRY_RUN", None)
+            c.fire("start", 1_600)
+            if step:
+              c.reply(last, "Secret")
+            c.post(1_700, 1, "Secret", n=last, executionId="e1")
+            st = c.state()
+            kept = ("Secret" if privacy == "full" else "", 6)
+            self.assertEqual((st["last_assistant_text"], st["last_assistant_text_bytes"]), ("", 0) if then in held else kept)
+            live = len(c.rows)
+            if then == "turn 1's Stop again":
+              c.stop(1_800, executionId="e1")
+            elif then in held:
+              c.user(last + 1, "Q2")
+              if then == "turn 2 cancelled":
+                c.fire("stop", 2_000, executionNum=2, terminationReason="USER_CANCELED", fullyIdle=True, executionId="e2")
+              else:
+                c.tool(1_900, 1_950, last + 2)
+                c.stop(2_000, 2, executionId="e2")
+            self.assertEqual([r for r in c.rows[live:] if r["event_type"] == "AGENT_RESPONSE"], [])
+
+  def test_retry_after_the_stop_of_a_later_call_of_a_dry_run_turn_writes_no_live_row(self) -> None:
+    """Turn 1's later call, which has no step, comes again with another outcome once the hook is live.
+
+    The retry names turn 1's execution id and has the reply and token usage of
+    the call's report, so it is a retry of that call in turn 1, though the
+    call started after turn 1's last model step. Whether turn 1 reported the
+    call before its Stop or after it, turn 1's dry run holds for the retry: it
+    writes no row, its entry keeps the dry run's mark, and turn 1 stays
+    stopped. Turn 2 then writes only its own rows. Before, the retry started a
+    turn and wrote a live row there. When turn 1 ran live, the retry writes a
+    row of its own in turn 1. A retry that gives no call number ties to no
+    hook row, and stays in turn 1 as before: it writes no row after the dry
+    run, and a row of its own after a live turn 1. With a sign of turn 2 (its
+    execution id, prompt or execution number, or its prompt in the
+    transcript), the retry starts turn 2 and writes its row there, as before.
+    """
+    kinds = ("LLM_RESPONSE", "LLM_ERROR", "AGENT_RESPONSE")
+    usage = {"inputTokens": 100, "outputTokens": 7}
+    # Turn 1's calls, whether it reported the last one before its Stop, the
+    # call that the retry is of, and the token usage of that call's reports.
+    cases = ((2, True, 1, {}), (2, False, 1, {}), (3, True, 1, {}), (3, True, 2, {}), (3, False, 2, {}), (2, True, 1, usage), (2, False, 1, usage))
+    for privacy in _MODES:
+      for calls, reported, call, tokens in cases:
+        for dry_run in (True, False):
+          with self.subTest(privacy=privacy, calls=calls, reported=reported, call=call, tokens=bool(tokens), dry_run=dry_run):
+            c = self.conv(privacy)
+            if dry_run:
+              c.env["BQAA_DRY_RUN"] = "true"
+            last = _turn_1_with_later_calls(c, calls, reported=reported, **tokens)
+            c.env.pop("BQAA_DRY_RUN", None)
+            c.fire("start", 1_600)
+            if not reported:
+              c.post(1_700, calls - 1, "Secret", n=last, executionId="e1", **tokens)
+            live = len(c.rows)
+            c.post(1_800, call, "Secret" if call == calls - 1 else "Run2", n=2 * call + 1, error="boom", executionId="e1", **tokens)
+            st = c.state()
+            self.assertEqual((st["turn_active"], st["invocation_id"]), (False, "conv:inv-1"))
+            self.assertEqual({e.get("dr") for e in st["llm_reports"]}, {True} if dry_run else {None})
+            c.user(last + 1, "Q2")
+            c.pre(2_000, 0, n=last + 2, user="Q2", executionId="e2")
+            c.reply(last + 2, "Second")
+            c.post(2_100, 0, "Second", n=last + 2, executionId="e2")
+            c.stop(2_200, 2, executionId="e2")
+            got = [(r["invocation_id"], r["event_type"], _attrs(r).get("source")) for r in c.rows[live:] if r["event_type"] in kinds]
+            retry = [] if dry_run else [("conv:inv-1", "LLM_RESPONSE", "hook")]
+            self.assertEqual(got, retry + [("conv:inv-2", "LLM_RESPONSE", "MODEL"), ("conv:inv-2", "AGENT_RESPONSE", None)])
+      for dry_run in (True, False):
+        with self.subTest("a retry without a call number", privacy=privacy, dry_run=dry_run):
+          c = self.conv(privacy)
+          if dry_run:
+            c.env["BQAA_DRY_RUN"] = "true"
+          last = _turn_1_with_later_calls(c, 2, reported=True)
+          c.env.pop("BQAA_DRY_RUN", None)
+          c.fire("start", 1_600)
+          rows = c.post(1_800, None, "Secret", n=last, error="boom", executionId="e1")
+          st = c.state()
+          self.assertEqual((st["turn_active"], st["invocation_id"]), (False, "conv:inv-1"))
+          retry = [] if dry_run else [("conv:inv-1", "LLM_RESPONSE")]
+          self.assertEqual([(r["invocation_id"], r["event_type"]) for r in rows if r["event_type"] in kinds], retry)
+      for sign in ({"executionId": "e2"}, {"lastUserInput": "Q2"}, {"executionNum": 2}, {}):
+        with self.subTest("a sign of turn 2", privacy=privacy, sign=sign):
+          c = self.conv(privacy)
+          c.env["BQAA_DRY_RUN"] = "true"
+          last = _turn_1_with_later_calls(c, 2, reported=True)
+          del c.env["BQAA_DRY_RUN"]
+          c.fire("start", 1_600)
+          if not sign:
+            c.user(last + 1, "Q2")
+          rows = c.post(1_800, 1, "Secret", n=last, error="boom", **{"executionId": "e1", **sign})
+          self.assertEqual([(r["invocation_id"], r["event_type"]) for r in rows if r["event_type"] in kinds], [("conv:inv-2", "LLM_RESPONSE")])
 
   def test_report_of_a_dry_run_turn_without_a_step_count_comes_again_by_its_prompt(self) -> None:
     """Under either mode, whatever its outcome or reply, once the hook is live.
