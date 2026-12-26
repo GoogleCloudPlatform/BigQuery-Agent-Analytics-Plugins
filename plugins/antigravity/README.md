@@ -634,11 +634,14 @@ tighten-only**:
 
   Once the conversation is traced, nothing goes out until its next turn starts,
   and a transcript an event names until then is listed too, or the one its
-  state read last, with no size, for one that names none. The workspaces such
-  an event names, and the `dry_run` or `metadata_only` it finds there, are saved
-  all the same, so a turn that starts in a child workspace still goes out under
-  the limits of its parent. An opt-out it finds is not kept as `metadata_only`
-  when every step the conversation left is one of a held turn. A turn starts at
+  state read last, with no size, for one that names none. One held before it
+  opens any state of the conversation looks in each one it finds, one at a
+  time, and lists the one read last only where each read the same one last.
+  The workspaces such an event names, and the `dry_run` or `metadata_only` it
+  finds there, are saved all the same, so a turn that starts in a child
+  workspace still goes out under the limits of its parent. An opt-out it finds
+  is not kept as `metadata_only` when every step the conversation left is one
+  of a held turn. A turn starts at
   a `PreInvocation` whose `invocationNum` is `0`, or that has none while its
   request is the last thing its transcript holds, as a late one of the held turn
   would else pass for a turn start. None starts in an execution the held turn
@@ -714,7 +717,7 @@ tighten-only**:
   of a blocked event that takes the new tag of the record takes a smaller
   size it tells too. Each size a held marker, a skip record or a limited
   turn keeps has a stamp of when an event told it, later than the one told
-  before it there, and than the one the marker or record next to it holds, as
+  before it there, and than each one the marker or record next to it holds, as
   both are written under one lock. Wherever two are merged, as by a turn start,
   by a record that takes a marker or the record of another directory, or to tell
   whether a retry with no `invocationNum` is of the held turn, the size told
@@ -729,15 +732,23 @@ tighten-only**:
   to the one that counts then, and from the start where a size told since is
   smaller than the one before it; where the transcript is now smaller than that,
   it is another file, and the request stays noted. An event that tells no size
-  where it notes a request, as one that names no transcript, which notes it in
-  the one read last, keeps when it noted it instead, as how large the
-  transcript was then is not known: a size told before, at once, or first
-  since tells nothing of it, and the request is looked for only from that
-  first one. So the next turn there whose request may be the same waits, and
-  an event of it tells the limited turn or record that noted it the size it
-  starts from; the turn after it, once its request is written, goes out. A
-  turn start that names no transcript skips the held turn only where each one
-  listed is the one read last. A clock set back may make a size told since
+  where it names a request or runs steps, as one that names no transcript, which
+  notes it in the one read last, keeps when it noted the request instead, also
+  where that was noted already, later than any size or note the marker or record
+  next to it holds of that transcript, as how large the transcript was then is
+  not known, and the steps it runs may be written after a size told since: a
+  size told before, at once, or first since tells nothing of it, and the request
+  is looked for only from that first one. Where it runs steps but names no
+  request, in an execution the marker, the limited turn or the record does not
+  hold back, as of a later turn, the request noted is then one that is not
+  known, as what that turn asked is not; one that carries no `executionId`
+  counts as of the held turn. So the next turn there whose request may be the
+  same waits, and an event of it tells the limited turn or record that noted it
+  the size it starts from; the turn after it, once its request is written, goes
+  out. A turn start that names no transcript reads none, so it skips the held
+  turn only where each one listed is the one read last, no size of that one is
+  known, and the request noted there, if any, is known and not the one it asks;
+  else it waits. A clock set back may make a size told since
   count as older. Only sizes that events tell count, so another
   file of the same size put in the place of a listed transcript is not told
   apart. When the first directory
@@ -825,7 +836,13 @@ open part of item 3 in the
   the turn in progress and sends what it carries itself, such as the reply,
   the result of a tool, or the request of that turn. A late first call of a
   held turn (`invocationNum` `0`) that carries none may also pass for the
-  start of the next turn.
+  start of the next turn. So may a retry with no `invocationNum`, in an
+  execution of its own, of a held turn that wrote its request only after a next
+  turn that asks another started. Before that, an event of a later turn whose
+  `PreInvocation` was not seen, which carries none, runs steps and names no
+  transcript, passes for one of the held turn, so the request noted stays the
+  one of the held turn (see **Held turns** above): a retry of that later turn
+  with no `invocationNum` may then pass for the start of the next turn as well.
 - **A `state_dir` that cannot be read holds back every conversation**: A
   `state_dir` the user-global config names that is a directory of this user
   but cannot be read (for example as nobody may list it, or on a network
@@ -841,13 +858,14 @@ open part of item 3 in the
   in the config while such a conversation goes on, or start a new one.
 - **A held turn whose events name no transcript may note no request**: Such a
   turn notes the request it has yet to write in the transcript the
-  conversation's state read last (see **Held turns** above), but not where
-  none was read yet, nor where its event leaves a marker without opening that
-  state: where none is found, or the conversation keeps state in more than
-  one directory and the event names no workspace, or the lock of the state is
-  not free. When it writes that request only after the next turn started, a
-  next turn that asks the same may take it for its own, and send the steps of
-  the held turn that follow it.
+  conversation's state read last (see **Held turns** above), but not where none
+  was read yet. An event of it held before it opens any state looks in each
+  state of the conversation it finds, and notes none where no state is found,
+  the lock of one is not free, or they read different ones last, or one read
+  none. A retry of that turn with no `invocationNum`, whatever it asks, may then
+  pass for the start of the next turn, and when the turn writes its request only
+  after the next turn started, a next turn that asks the same may take it for
+  its own: either sends the steps of the held turn that follow it.
 - **A full state directory holds back a conversation**: The hooks check that
   this user may write in a state directory before they keep a held turn
   there, but not that its disk has room, or what a Windows access control

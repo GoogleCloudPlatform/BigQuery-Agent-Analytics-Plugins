@@ -1349,7 +1349,10 @@ def _skip_held_turn(
   it. A new turn that names none starts only when no transcript is known
   either, but the one read last, which an event of that turn that named
   none lists (see state.mark_transcript_held): then that one, and the next
-  one named, are skipped once read (``held_unnamed``).
+  one named, are skipped once read (``held_unnamed``). It reads nothing, so
+  it waits where a size of that one is known, as one that names it reads
+  from there, or the request noted there may be the one it asks (see
+  _may_be_held_request).
 
   Returns None, leaving ``state`` as it was, when the transcript cannot be
   read yet; else whether the conversation stays restricted for good (see
@@ -1396,7 +1399,12 @@ def _skip_held_turn(
           state_mod=state_mod,
       )
   else:
-    if lost or any(held != prev_hash for held in listed):
+    if (
+        lost
+        or any(held != prev_hash for held in listed)
+        or prev_hash in sizes
+        or _may_be_held_request(request_hash, requests.get(prev_hash))
+    ):
       return None
     cur_hash = prev_hash
     if prev_hash:
@@ -3909,6 +3917,44 @@ def handle_hook(
     )
     return False
 
+  def _read_last_kept() -> str:
+    # The transcript each state of the conversation read last, by its hash,
+    # for an event that names none and is held before any state is open (see
+    # ``read_last``). Each state found in a directory the conversation may
+    # be kept in is read for it under its own lock, one at a time. Empty
+    # where none is found, the lock of one is not free, or they read
+    # different ones last, or one read none.
+    try:
+      named = config_mod.configured_state_dirs(config_path, env_map)
+    except (OSError, RuntimeError, ValueError):
+      named = []
+    read: set[str] = set()
+    try:
+      for kept_dir in dict.fromkeys(
+          (str(cfg.state_dir), config_mod.base_state_dir(env_map), *named)
+      ):
+        if not (
+            state_mod.conversation_state_exists(
+                kept_dir, conversation_id, env=env_map
+            )
+            or state_mod.replay_checkpoint_exists(
+                kept_dir, conversation_id, env=env_map
+            )
+        ):
+          continue
+        with state_mod.locked_conversation_state(
+            kept_dir,
+            conversation_id,
+            lock_timeout_s=lock_timeout_s,
+            privacy_mode=None,
+            write_back=False,
+            env=env_map,
+        ) as kept:
+          read.add(str(kept.get("transcript_path_hash") or ""))
+    except (OSError, RuntimeError, ValueError):
+      return ""
+    return read.pop() if len(read) == 1 else ""
+
   def _read_held_marker(
       uncovered_only: bool = False,
   ) -> tuple[str, Any, dict[str, int]]:
@@ -4196,8 +4242,9 @@ def handle_hook(
   # Where the transcript cursor was before a turn start skipped a held turn
   # (see _skip_held_turn), as that moves it to the transcript of the turn.
   held_skip_cursor: tuple[int, str, int] | None = None
-  # The hash of the transcript the state read last, once it is open: an
-  # event that names none left its steps there (see _mark_held).
+  # The hash of the transcript the state read last: an event that names none
+  # left its steps there (see _mark_held). It is read once the state is open,
+  # or, for one held before that, in each state found (see _read_last_kept).
   read_last = ""
 
   skip_own_policy = False
@@ -4254,6 +4301,8 @@ def handle_hook(
     elif not (applies and traced):
       if not kill_switch:
         _share_own_records()
+        if not payload.get("transcriptPath"):
+          read_last = _read_last_kept()
       if traced:
         kept_apart = len({os.path.realpath(kept_dir) for kept_dir in kept_in})
         if (

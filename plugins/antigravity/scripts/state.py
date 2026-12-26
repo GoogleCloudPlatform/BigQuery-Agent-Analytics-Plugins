@@ -1006,6 +1006,8 @@ def note_held_request(
     size: int,
     known_size: int,
     written: RequestWritten | None = None,
+    *,
+    of_held_turn: bool = False,
 ) -> None:
   """Notes in ``requests`` what a turn that may not be sent has yet to write.
 
@@ -1013,12 +1015,15 @@ def note_held_request(
   does not hold it, or empty when it is not known or there are several. Until
   it is written, only another request can tell the next turn from that one.
   ``request_hash`` is None for an event that starts no turn, or one whose
-  request is written; one that ``ran_steps`` in an empty transcript still
-  tells that a turn has. A ``size`` over ``known_size``, how large the
-  transcript was when last named, tells that the request was written since, as
-  it comes first. With ``written``, only once that finds it there: what else
-  may be written first, as a system message or a late reply of the turn
-  before, tells nothing.
+  request is written; one that ``ran_steps`` with a ``size`` of 0, as in an
+  empty transcript or where it tells no size, still tells that a turn has.
+  Where a request is noted already, that keeps it only ``of_held_turn``, as
+  an event of an execution the note holds, or of none: one of another may be
+  of another turn, whose request is not known. A ``size`` over
+  ``known_size``, how large the transcript was when last named, tells that the
+  request was written since, as it comes first. With ``written``, only once
+  that finds it there: what else may be written first, as a system message or
+  a late reply of the turn before, tells nothing.
   """
   if not transcript_hash:
     return
@@ -1037,7 +1042,7 @@ def note_held_request(
     requests[transcript_hash] = (
         request_hash if known in (None, request_hash) else ""
     )
-  elif ran_steps and known is None and size == 0:
+  elif ran_steps and size == 0 and (known is None or not of_held_turn):
     requests[transcript_hash] = ""
 
 
@@ -1265,11 +1270,13 @@ def limit_turn(
   in ``t``, the stamp of when each size was told (see newest_held_sizes):
   now with ``current_size``, else none, as of where a read ended, which
   counts as told before any size an event told. Where an event that tells
-  no size, with a ``size`` of 0 and no ``current_size``, notes a request,
-  or changes the one noted, ``s`` holds as well when, in a pair with that
-  stamp (see _listed_noted): how large the transcript was then is not
-  known, so the request is looked for only from the size told first after
-  that.
+  no size, with a ``size`` of 0 and no ``current_size``, names a request or
+  ran steps, ``s`` holds as well when it noted the request there, in a pair
+  with that stamp (see _listed_noted), also where that was noted already:
+  how large the transcript was then is not known, and steps it ran may be
+  written after a size told since, so the request is looked for only from
+  the size told first after that. One of an execution ``e`` does not hold
+  may be of another turn (see note_held_request).
   """
   raw = state.get("limited_turn")
   limited = dict(raw) if isinstance(raw, dict) else {}
@@ -1306,7 +1313,6 @@ def limit_turn(
   if sizes:
     out["z"] = sizes
   requests = dict(limited.get("r") or {})
-  before = requests.get(transcript_hash)
   note_held_request(
       requests,
       transcript_hash,
@@ -1315,9 +1321,13 @@ def limit_turn(
       size,
       known_size,
       request_written,
+      of_held_turn=(
+          not execution
+          or execution in merge_execution_hashes(limited.get("e"))
+      ),
   )
   if transcript_hash in requests and not current_size:
-    if not size and requests[transcript_hash] != before:
+    if not size and (request_hash is not None or ran_steps):
       noted[transcript_hash] = _new_stamp(
           max(unsized_at, stamps.get(transcript_hash, 0))
       )
@@ -3706,13 +3716,16 @@ def mark_transcript_held(
   the marker is removed is not lost: while that lock cannot be taken within
   ``lock_timeout_s`` nothing is written, and the caller keeps the turn
   elsewhere. A size it keeps has the stamp of when it was told (see
-  newest_held_sizes), later than the one it or the skip record next to it
-  holds of that transcript, as both are written under that lock. With no
-  ``transcript_path``, it lists the one ``transcript_hash`` is the hash of,
-  as an event that names none left its steps in the one read last, but
-  keeps no size of it: a request noted then, or changed, keeps when (see
-  _listed_noted), as only a size told after that tells it is written. Best
-  effort: nothing is raised. Returns whether it was written.
+  newest_held_sizes), later than the size or the note it or the skip record
+  next to it holds of that transcript, as both are written under that lock.
+  With no ``transcript_path``, it lists the one ``transcript_hash`` is the
+  hash of, as an event that names none left its steps in the one read last,
+  but keeps no size of it: where the event names a request or ran steps, the
+  request noted there keeps when it was noted, as late as that, also where
+  it was noted already (see _listed_noted), as only a size told after that
+  tells it is written. One of an execution the marker does not hold may be
+  of another turn (see note_held_request). Best effort: nothing is raised.
+  Returns whether it was written.
   """
   measured = note_size and bool(transcript_path)
   size = transcript_size(transcript_path) if measured else 0
@@ -3743,7 +3756,6 @@ def mark_transcript_held(
           known_size = size
         elif measured and size < known_size:
           known_size = 0
-        before = requests.get(held)
         note_held_request(
             requests,
             held,
@@ -3752,11 +3764,17 @@ def mark_transcript_held(
             size,
             known_size,
             request_written,
+            of_held_turn=not execution or execution in executions,
         )
-        changed = held in requests and requests[held] != before
-        if measured or changed:
-          beside = _held_doc_with_stamps(directory / f"skip-{digest}.json")[5]
-          told = max(stamps.get(held, 0), beside.get(held, 0), unsized_at)
+        notes = held in requests and (request_hash is not None or ran_steps)
+        if measured or notes:
+          beside = _held_doc_with_notes(directory / f"skip-{digest}.json")
+          told = max(
+              stamps.get(held, 0),
+              unsized_at,
+              beside[5].get(held, 0),
+              beside[6].get(held, 0),
+          )
           if measured:
             sizes[held] = size
             stamps[held] = _new_stamp(told)
@@ -4002,10 +4020,10 @@ def add_to_skip_record(
   newest_held_sizes): with ``renew_tag``, as of an event that tells how large
   each is now, or ``current_sizes``, as of a blocked event, whose new tag the
   record takes then anyway, the sizes of ``marker`` are told now, later than
-  the stamp the record or the held marker next to it holds of each, as both
-  are written under its lock; else ``stamps`` holds when each was told, as a
-  held marker keeps it. So a size a marker tells that was told before one
-  the record holds changes nothing.
+  the size or the note the record or the held marker next to it holds of
+  each, as both are written under its lock; else ``stamps`` holds when each
+  was told, as a held marker keeps it. So a size a marker tells that was told
+  before one the record holds changes nothing.
   A smaller one told after is another file, read from its start: the record
   keeps that size, 0 for an empty one, looks for a request it noted there in
   all of it, and takes a new tag where it would else keep its own.
@@ -4016,23 +4034,27 @@ def add_to_skip_record(
   ``request_hash``, ``ran_steps`` and ``request_written``). One the record or
   that held marker noted counts as written since only where a size of
   ``marker`` or the record told after it says so (see newest_held_requests).
-  Where the event notes one, or changes one, in a transcript ``marker``
-  tells no size of, the record keeps when, as it keeps that of each kept
+  Where the event names a request or ran steps, in a transcript ``marker``
+  tells no size of, the record keeps when it noted the request there, also
+  where that was noted already, later than what the record and the held
+  markers it reads hold of that transcript, as it keeps that of each kept
   that was noted so (see _listed_noted).
   The ``executions`` that marker holds back are kept too, and those of a
-  held marker there (see execution_hash). The record notes the tag it had
-  when it takes another, as it still holds all that was written with that
-  (see share_held_records), and each of ``absorbed`` a held marker there is
-  still written with: the tag of one ``marker`` holds all of, as what a turn
-  start skipped of it. The held marker meant is the one kept with the record,
-  or the one in ``held_dir`` when given, as one a turn start read in another
-  directory. That one is read again here, without its lock where it is kept
-  elsewhere, and may be gone, written since or not readable for now. So
-  nothing is written then unless it is still the write the caller read: one
-  with the tag of each of ``absorbed``, or, with none, one that can be read.
-  What it holds would else be left out, and the caller removes it only while
-  it has the tag it read (see unlink_held_marker). Best effort, as
-  mark_transcript_held is; returns whether it was written.
+  held marker there (see execution_hash). An event of one that neither
+  holds may be of another turn (see note_held_request). The record notes the
+  tag it had when it takes another, as it still holds all that was written
+  with that (see share_held_records), and each of ``absorbed`` a held marker
+  there is still written with: the tag of one ``marker`` holds all of, as
+  what a turn start skipped of it. The held marker meant is the one kept
+  with the record, or the one in ``held_dir`` when given, as one a turn
+  start read in another directory. That one is read again here, without its
+  lock where it is kept elsewhere, and may be gone, written since or not
+  readable for now. So nothing is written then unless it is still the write
+  the caller read: one with the tag of each of ``absorbed``, or, with none,
+  one that can be read. What it holds would else be left out, and the
+  caller removes it only while it has the tag it read (see
+  unlink_held_marker). Best effort, as mark_transcript_held is; returns
+  whether it was written.
   """
   try:
     directory = ensure_private_dir(state_dir, env=env)
@@ -4067,15 +4089,21 @@ def add_to_skip_record(
           or any(t != held[2] for t in absorbed)
       ):
         return False
+      # The sizes and notes of the held marker written under this lock.
+      beside_stamps, beside_noted = (
+          (held_stamps, held_noted)
+          if held_dir is None
+          else _held_doc_with_notes(directory / f"held-{digest}.json")[5:]
+      )
       if renew_tag or current_sizes:
-        beside = (
-            held_stamps
-            if held_dir is None
-            else _held_doc_with_stamps(directory / f"held-{digest}.json")[5]
-        )
         told = {
             h: _new_stamp(
-                max(cur_stamps.get(h, 0), cur_noted.get(h, 0), beside.get(h, 0))
+                max(
+                    cur_stamps.get(h, 0),
+                    cur_noted.get(h, 0),
+                    beside_stamps.get(h, 0),
+                    beside_noted.get(h, 0),
+                )
             )
             for h in marker[3]
         }
@@ -4104,20 +4132,35 @@ def add_to_skip_record(
           sized=measured,
           noted_out=unsized,
       )
+      # Whether the event is of an execution held back here, or of none.
+      of_held_turn = all(
+          not e or e in (*kept, *held_executions) for e in executions
+      )
       for added in marker[0]:
         size = marker[3].get(added, 0)
-        before = requests.get(added)
-        note_held_request(requests, added, request_hash, ran_steps, size, size)
+        note_held_request(
+            requests,
+            added,
+            request_hash,
+            ran_steps,
+            size,
+            size,
+            of_held_turn=of_held_turn,
+        )
         if (
             added not in marker[3]
             and added in requests
-            and requests[added] != before
+            and (request_hash is not None or ran_steps)
         ):
           unsized[added] = _new_stamp(
               max(
                   unsized.get(added, 0),
+                  cur_noted.get(added, 0),
                   new_stamps.get(added, 0),
                   held_stamps.get(added, 0),
+                  held_noted.get(added, 0),
+                  beside_stamps.get(added, 0),
+                  beside_noted.get(added, 0),
               )
           )
       requests = merge_held_requests(
