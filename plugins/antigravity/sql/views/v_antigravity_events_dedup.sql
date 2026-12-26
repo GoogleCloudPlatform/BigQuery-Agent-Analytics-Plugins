@@ -49,7 +49,9 @@
 --      no `usage_metadata`), first drop each one that a transcript
 --      `LLM_RESPONSE` or `LLM_ERROR` row of the same session names in
 --      `attributes.fallback_event_id`, in any invocation, when no other
---      transcript row names it and the two do not name different models;
+--      transcript row names it and the two do not name different models,
+--      nor different calls when the transcript row's `call_index` is
+--      confirmed (then the transcript row pairs below, as if it named none);
 --      the transcript row takes the hook row's model. `fallback_event_id`
 --      is read from every copy of the transcript row before step 1 picks
 --      one (copies that name different rows name none). A hook `LLM_ERROR`
@@ -847,7 +849,8 @@ indexed_events_counts_cte AS (
     ) AS _transcript_call_count,
     -- A hook row is in one window with the transcript rows of its session
     -- that name it in `fallback_event_id`. It is linked when exactly one of
-    -- them can pair with it and the two do not name different models. That
+    -- them can pair with it and the two do not name different models, nor
+    -- different calls by a confirmed `call_index` of the transcript row. That
     -- transcript row is linked too, and takes the model of the hook row. A
     -- hook `LLM_ERROR` row pairs only with a transcript `LLM_ERROR` row.
     MAX(IF(_is_hook_fallback, _model, NULL)) OVER (
@@ -867,12 +870,26 @@ indexed_events_counts_cte AS (
             PARTITION BY session_id, IF(_is_hook_fallback, event_id, _carried_fallback_event_id)
           ),
           TRUE
+        )
+        AND COALESCE(
+          _call_index = MAX(IF(_is_transcript_llm AND _call_index_confirmed, _call_index, NULL)) OVER (
+            PARTITION BY session_id, IF(_is_hook_fallback, event_id, _carried_fallback_event_id)
+          ),
+          TRUE
         ),
         COUNTIF(_is_transcript_llm AND event_type = 'LLM_ERROR') OVER (
           PARTITION BY session_id, IF(_is_hook_fallback, event_id, _carried_fallback_event_id)
         ) = 1
         AND COALESCE(
           _model = MAX(IF(_is_transcript_llm AND event_type = 'LLM_ERROR', _model, NULL)) OVER (
+            PARTITION BY session_id, IF(_is_hook_fallback, event_id, _carried_fallback_event_id)
+          ),
+          TRUE
+        )
+        AND COALESCE(
+          _call_index = MAX(
+            IF(_is_transcript_llm AND event_type = 'LLM_ERROR' AND _call_index_confirmed, _call_index, NULL)
+          ) OVER (
             PARTITION BY session_id, IF(_is_hook_fallback, event_id, _carried_fallback_event_id)
           ),
           TRUE
@@ -898,6 +915,13 @@ indexed_events_counts_cte AS (
       END
       AND COALESCE(
         _model = MAX(IF(_is_hook_fallback, _model, NULL)) OVER (
+          PARTITION BY session_id, IF(_is_hook_fallback, event_id, _carried_fallback_event_id)
+        ),
+        TRUE
+      )
+      AND COALESCE(
+        NOT _call_index_confirmed
+        OR _call_index = MAX(IF(_is_hook_fallback, _call_index, NULL)) OVER (
           PARTITION BY session_id, IF(_is_hook_fallback, event_id, _carried_fallback_event_id)
         ),
         TRUE

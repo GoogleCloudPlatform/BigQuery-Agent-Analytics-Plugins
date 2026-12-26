@@ -6195,7 +6195,8 @@ def handle_hook(
       # A report that comes again from an earlier turn writes no row (llm_links).
       def redelivered() -> bool:
         return bool(_guarded(lambda: _row_mod("llm_links").is_redelivery(
-            st, hook_report, privacy_mode=cfg.privacy_mode), False))
+            st, hook_report, privacy_mode=cfg.privacy_mode,
+            dry_run=cfg.dry_run), False))
 
       # The event id of a new hook row of this call. Once the call has another
       # row in the turn, the slot and a failure of the report set it apart.
@@ -6248,6 +6249,7 @@ def handle_hook(
 
       matched_same_turn_fb: dict[str, Any] | None = None
       matched_prior_turn_fb: dict[str, Any] | None = None
+      held_prior_fb: dict[str, Any] | None = None
       has_same_turn_other_fb = False
       retried_fb: dict[str, Any] = {}
       has_turn_discriminator = bool(exec_id_str) or has_fb_step_idx
@@ -6307,8 +6309,6 @@ def handle_hook(
               retried_fb = retried_fb or entry
           elif (
               has_turn_discriminator
-              and matched_prior_turn_fb is None
-              and same_er(entry)
               and not x_conflict
               and not p_conflict
               and not (
@@ -6330,13 +6330,27 @@ def handle_hook(
                   )
               )
           ):
-            matched_prior_turn_fb = entry
+            # Of an earlier turn. Only an entry with the report's outcome lends
+            # its event id, but the dry run of that turn holds either way.
+            if same_er(entry):
+              matched_prior_turn_fb = matched_prior_turn_fb or entry
+            elif entry.get("dr"):
+              held_prior_fb = held_prior_fb or entry
 
       exec_call_key = (
           f"{inv_id}|{exec_id_str}:{eff_call_idx}"
           if (exec_id_str and eff_call_idx is not None)
           else ""
       )
+      if (
+          matched_same_turn_fb is None
+          and matched_prior_turn_fb is None
+          and held_prior_fb
+          and not cfg.dry_run
+      ):
+        # A report of a dry run's turn with another outcome than its entry is
+        # still of that turn, so it goes as one with that outcome: no live row.
+        matched_prior_turn_fb = held_prior_fb
       is_delayed_prior_retry = (
           matched_same_turn_fb is None and matched_prior_turn_fb is not None
       )
@@ -8949,10 +8963,14 @@ def handle_hook(
                     cfg=cfg,
                 )
             )
-        elif not is_stopped_state:
+        elif not is_stopped_state or (
+            exec_fp and exec_fp != lst_x and (lst_x or has_prior_exec_record)
+        ):
           # A retry that writes no row while a later turn runs keeps no entry:
           # it would be one of that turn. After Stop, it keeps one, so that the
-          # report is known when it comes again.
+          # report is known when it comes again. But one that names another
+          # execution than the stopped turn, or one of an earlier turn, keeps
+          # none: it is not of that turn.
           hook_report = None
       elif matched_stopped_empty_tx and isinstance(last_stopped, Mapping):
         inv_id = str(last_stopped["i"])
@@ -9822,7 +9840,8 @@ def handle_hook(
         if saw_planner and exec_call_key and exec_call_key not in completed_exec_calls:
           completed_exec_calls.append(exec_call_key)
 
-        if model_output:
+        # The reply of a report that comes again is not this turn's.
+        if model_output and not redelivered():
           state_mod.remember_reply_text(st, model_output, cfg.privacy_mode)
 
         if (
@@ -10002,7 +10021,7 @@ def handle_hook(
       # For the steps of later hooks that name this report's hook row.
       _guarded(lambda: _row_mod("llm_links").remember_report(
           st, hook_report, rows, privacy_mode=cfg.privacy_mode,
-          transcript=incoming_tx_hash))
+          transcript=incoming_tx_hash, dry_run=cfg.dry_run))
 
     elif event_name == "Stop":
       trace_id, inv_id, inv_span = _ensure_active_turn(

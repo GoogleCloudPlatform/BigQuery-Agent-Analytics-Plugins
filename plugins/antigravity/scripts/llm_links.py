@@ -36,8 +36,10 @@ A step names at most one report, and a report is named by at most one step. A
 step that two reports can claim names neither, unless, under `full`, each of
 them has a digest of its reply or its error alone, the step was not cut, it
 has the reply or says the error of just one of them, and that one is of an
-earlier hook. The step's row must be of the report's kind (an error for an
-error alone, else a reply), and the two must not name different models. Under
+earlier hook. A step that names another call (`call_index`) than a report's
+(`invocationNum`) is not of its call: two calls can start at one step. The
+step's row must be of the report's kind (an error for an error alone, else a
+reply), and the two must not name different models. Under
 `full`, the step at which the call of an error alone starts also becomes an
 error when it says that error. The entry of a report that wrote no hook row
 claims no step.
@@ -48,7 +50,9 @@ transcript has the same call, model and outcome, and either the same start,
 from before the start of this turn's latest call, or, under `full` only, the
 same prompt and reply, where the prompt is not this turn's. Under
 `metadata_only` no reply is kept, so a second attempt of the same call at the
-same start that is only reported in a later turn also counts as one.
+same start that is only reported in a later turn also counts as one. Once the
+hook is live, a report of a call of a dry run's turn counts as one whatever
+its outcome or reply, so that no live row has its text.
 
 This module is pure and uses only the standard library. It never imports
 `llm_errors`, which the hook passes in, so a broken module only costs the plan.
@@ -176,12 +180,17 @@ def plan_rows(
   by_index = errors.steps_by_index(steps)
   rowable = {i for i in by_index if i not in emitted}
 
+  def other_call(i: int, e: Mapping[str, Any]) -> bool:
+    """Whether step `i` names another call than report `e`."""
+    c, ci = _index(e.get("c")), _index(by_index[i].get("call_index"))
+    return c is not None and ci is not None and c != ci
+
   def claim(e: Mapping[str, Any]) -> int | None:
     """Returns the step of the batch at which a report's call starts."""
     p, first = _index(e.get("p")), _index(e.get("n"))
     if p is None and first is not None:
       p = errors.first_at(first, steps, emitted, starts - {first})
-    return p if p in rowable else None
+    return p if p in rowable and not other_call(p, e) else None
 
   # Which reports claim each step: those of earlier hooks that no step took,
   # and this hook's report, which is None here.
@@ -265,7 +274,9 @@ def plan_rows(
       overrides.setdefault(m, link)
 
   def fits(i: int, e: Mapping[str, Any]) -> bool:
-    """Whether step `i` becomes a row of the kind and model of report `e`."""
+    """Whether step `i` becomes a row of the kind, model and call of `e`."""
+    if other_call(i, e):
+      return False
     step = by_index[i]
     kind = errors.row_kind(step, overrides.get(i), denied)
     if kind != ("error" if e.get("er") == errors.ERROR_ALONE else "reply"):
@@ -374,7 +385,11 @@ def call_started(st: MutableMapping[str, Any], inv: str | None) -> None:
 
 
 def is_redelivery(
-    st: Mapping[str, Any], report: Any, *, privacy_mode: str
+    st: Mapping[str, Any],
+    report: Any,
+    *,
+    privacy_mode: str,
+    dry_run: bool = False,
 ) -> bool:
   """Returns whether a PostInvocation report comes again from an earlier turn.
 
@@ -386,6 +401,9 @@ def is_redelivery(
       under `full`, the same `o` and `ed`; or
     - under `full` only, for a report without `n`: the same `ud` and `o`,
       which the report has, when this turn's prompt is known and another.
+  Once the hook is live (not `dry_run`), the entry of a dry run (`dr`) needs
+  no `er` of the report, nor, by the first rule, its `o` and `ed`: a call of
+  that turn keeps its text out of live rows whatever its outcome.
   """
   if not isinstance(report, Mapping) or report.get("stop"):
     return False
@@ -407,14 +425,15 @@ def is_redelivery(
   for e in saved:
     if not isinstance(e, Mapping) or e.get("tx") != tx or e.get("t") == turn:
       continue
-    if not same(e, "id", "md", "er"):
+    held = e.get("dr") is True and not dry_run
+    if not same(e, "id", "md") or not (held or same(e, "er")):
       continue
     if n is not None:
       if (
           earlier
           and _index(e.get("n")) == n
           and not (ud and e.get("ud") and e.get("ud") != ud)
-          and (not full or same(e, "o", "ed"))
+          and (held or not full or same(e, "o", "ed"))
       ):
         return True
     elif full and ud and ours and ud != ours and same(e, "ud"):
@@ -430,21 +449,24 @@ def remember_report(
     *,
     privacy_mode: str,
     transcript: str = "",
+    dry_run: bool = False,
 ) -> None:
   """Keeps the report of a PostInvocation hook for the steps of later batches.
 
   Its entry in `llm_reports` has digests of its turn (`t`) and transcript
   (`tx`), its outcome (`er`), and, while the transcript's step indexes hold,
-  where its call starts (`n`, `p`). From the report, it has the digests of its
-  call (`id`), prompt (`ud`) and model (`md`), and only `full` keeps that of
-  its reply (`o`) or of its error alone (`ed`). When the hook wrote one hook
-  row, it has that row's event id (`e`), and its turn is that row's. The entry
-  of a report that wrote the same hook row is replaced, and this one is taken
-  (`k`) or marked (`nc`) if that one was. Without such a row, no step can name
-  the report, so its entry is taken from the start: it only tells when the
-  report comes again. A report that comes again and wrote no row is not kept.
-  Nor is a report of another transcript than the hook's, when the hook knows
-  it (`transcript`, the hash of its path). At most `MAX_REPORTS` are kept.
+  where its call starts (`n`, `p`). From the report, it has its call number
+  (`c`), the digests of its call (`id`), prompt (`ud`) and model (`md`), and
+  only `full` keeps that of its reply (`o`) or of its error alone (`ed`).
+  When the hook wrote one hook row, it has that row's event id (`e`), and its
+  turn is that row's. The entry of a report that wrote the same hook row is
+  replaced, and this one is taken (`k`) or marked (`nc`) if that one was.
+  Without such a row, no step can name the report, so its entry is taken from
+  the start: it only tells when the report comes again. A report that comes
+  again and wrote no row is not kept. Nor is a report of another transcript
+  than the hook's, when the hook knows it (`transcript`, the hash of its
+  path). The entry of a report of a dry run (`dry_run`) has `dr`. At most
+  `MAX_REPORTS` are kept.
   """
   if not isinstance(report, Mapping) or report.get("stop"):
     return
@@ -460,9 +482,13 @@ def remember_report(
       "tx": tx,
       "er": er,
   }
+  if dry_run:
+    entry["dr"] = True
   for key in ("n", "p") if not renumbered else ():
     if _index(report.get(key)) is not None:
       entry[key] = report[key]
+  if _index(report.get("c")) is not None:
+    entry["c"] = report["c"]  # A call number holds when step indexes do not.
   hooks = [
       r
       for r in rows
@@ -480,7 +506,7 @@ def remember_report(
     entry["t"] = _digest(str(one["invocation_id"]))
   if one.get("event_id"):
     entry["e"] = str(one["event_id"])
-  elif is_redelivery(st, report, privacy_mode=privacy_mode):
+  elif is_redelivery(st, report, privacy_mode=privacy_mode, dry_run=dry_run):
     return
   else:
     entry["k"] = True

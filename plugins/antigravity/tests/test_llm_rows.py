@@ -1044,6 +1044,29 @@ class TestEchoAndMessageInTwoBatches(latency_tests._LatencyTestCase):
         self.assertEqual(_attrs(rows[2]).get("error_of"), echo_id if privacy == "full" else None)
         self.assertEqual(c.view(), [("ERROR", None)] * (1 if privacy == "full" else 2))
 
+  def test_echo_that_a_later_hook_reads_pairs_with_its_message(self) -> None:
+    """The echo is written after its report, so the Stop hook makes it the report's error.
+
+    The echo says the error after a label, so it keeps the digest of the
+    report's error, which its message says; the failed call counts once.
+    """
+    for privacy in _MODES:
+      with self.subTest(privacy=privacy):
+        full = privacy == "full"
+        c = self.conv(privacy)
+        c.user(0, "Q1")
+        c.pre(1_000, 0, n=1)
+        c.post(1_300, 0, TEXT, n=1, error=ERR)
+        c.reply(1, TEXT)
+        c.stop(1_400)
+        c.error(2, ERR)
+        c.fire("start", 2_000)
+        rows = _step_rows(c.rows)
+        self.assertEqual([rows[i]["event_type"] for i in (1, 2)], ["LLM_ERROR" if full else "LLM_RESPONSE", "LLM_ERROR"])
+        self.assertEqual(_attrs(rows[1]).get("fallback_event_id"), _hook_row_of_turn(c, 1)["event_id"] if full else None)
+        self.assertEqual(_attrs(rows[2]).get("error_of"), rows[1]["event_id"] if full else None)
+        self.assertEqual(c.view(), [("ERROR", None)] if full else [("ERROR", None), ("RESPONSE", None), ("ERROR", None)])
+
   def test_echo_of_an_error_with_a_secret_is_never_kept(self) -> None:
     """Not even as a digest, so its message in a later batch names no echo."""
     secret = "password=example_1 rejected"
@@ -1367,6 +1390,31 @@ class TestStepsNameTheHookRowsOfTheirCalls(latency_tests._LatencyTestCase):
           self.assertEqual((c.view(), c.query3()), ([("RESPONSE", None)] * calls, [None] * calls))
           self.assertEqual([e.get("k") for e in c.state()["llm_reports"]], [True, None, True if full else None, True])
 
+  def test_step_of_the_next_call_at_the_same_start_names_no_hook_row(self) -> None:
+    """Call 0 writes no step, so call 1 starts at the same count of steps.
+
+    A tool hook reads call 1's step before call 1's report. The step names
+    call 1, so it names no hook row of call 0, and the three calls count as three.
+    """
+    for first in ({"error": ERR}, {}):
+      for privacy in _MODES:
+        with self.subTest(first=first, privacy=privacy):
+          c = self.conv(privacy)
+          c.user(0, "Q1")
+          c.pre(1_000, 0, n=1)
+          c.post(1_300, 0, "Partial", n=1, **first)
+          c.pre(1_400, 1, n=1)
+          c.reply(1, "Running tool.", 1, tool_calls=latency_tests._RUN)
+          c.tool(1_500, 1_600, 2)
+          c.post(1_700, 1, "Running tool.", n=1)
+          c.pre(1_800, 2, n=3)
+          c.reply(3, "Done.", 2)
+          c.post(2_000, 2, "Done.", n=3)
+          c.stop(2_100)
+          self.assertEqual([h[:2] for h in _hook_rows(c)], [("LLM_RESPONSE", "OK")])
+          self.assertEqual({i: _attrs(r).get("fallback_event_id") for i, r in _step_rows(c.rows).items()}, {1: None, 3: None})
+          self.assertEqual((c.view(), c.query3()), ([("RESPONSE", None)] * 3, [None] * 3))
+
 
 _Q1 = {"lastUserInput": "Q1"}
 
@@ -1561,7 +1609,7 @@ def _written_again(path: Path) -> None:
 
 
 class TestReportsOfOtherTurns(latency_tests._LatencyTestCase):
-  """A report that joins an earlier turn keeps that turn's entry. One that writes no row as a repeat keeps none while a later turn runs, and takes no step after a Stop (see llm_links)."""
+  """A report that joins an earlier turn keeps that turn's entry. One that writes no row as a repeat keeps none while a later turn runs, nor after a Stop when it names another execution than the stopped turn's. Else its entry takes no step (see llm_links)."""
 
   def test_report_of_turn_1_in_turn_2_keeps_the_entry_of_turn_1(self) -> None:
     """Its hook row is turn 1's, and so is its entry, with or without a Stop between.
@@ -1635,10 +1683,10 @@ class TestReportsOfOtherTurns(latency_tests._LatencyTestCase):
   def test_report_after_a_stop_that_writes_no_row_as_a_repeat_takes_no_step(self) -> None:
     """The same failed report, after turn 2's Stop, without a prompt.
 
-    The hook writes no row for it. If it names turn 1's transcript, it keeps no
-    entry. If it names this one, its entry only tells when it comes again.
-    Before, that entry took step 1 here, so under `full` the reply of turn 3 at
-    that step became an error.
+    The hook writes no row for it, and it names another execution than turn
+    2's, so it keeps no entry, whichever transcript it names. Before, an entry
+    of it took step 1 here, so under `full` the reply of turn 3 at that step
+    became an error.
     """
     for privacy in _MODES:
       for stale in (True, False):
@@ -1646,39 +1694,90 @@ class TestReportsOfOtherTurns(latency_tests._LatencyTestCase):
           with self.subTest(privacy=privacy, stale=stale, reported=reported):
             c = self.conv(privacy)
             first = _turn_2_stopped_on_another_transcript(c, reported=reported)
-            kept = c.state().get("llm_reports") or []
+            kept = c.state().get("llm_reports")
             where = {"transcriptPath": str(first)} if stale else {}
             rows = c.post(380, 0, "API Error: boom", n=1, stepIdx=1, executionId="ex-1", error="boom", **where)
             self.assertEqual([r for r in rows if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR")], [])
-            reports = c.state().get("llm_reports") or []
-            self.assertEqual(reports[:len(kept)], kept)
-            self.assertEqual([e.get("k") for e in reports[len(kept):]], [] if stale else [True])
+            self.assertEqual(c.state().get("llm_reports"), kept)
             c.pre(400, 0, n=1, user="Q3", executionId="ex-3")
             c.reply(1, "Result: boom")
             step = _step_rows(c.stop(500, 3))[1]
             self.assertEqual((step["event_type"], step["status"]), ("LLM_RESPONSE", "OK"))
 
+  def test_late_report_after_a_stop_puts_no_call_start_in_the_next_turn(self) -> None:
+    """Turn 1's call is at step 2, and its failed report comes after turn 2's Stop.
+
+    Turn 2 ran on another transcript, or on the first one written again in its
+    place, which the report names. It names turn 1's execution, which the state
+    knows, so it keeps no entry, also when turn 2 has no execution id. Turn 3
+    there has the rows it has without it: an echo at step 1 that the message at
+    step 2 names, or an echo at step 2, after a system message, that turn 3's
+    report makes an error. Before, its entry put a call start at step 2, so the
+    message counted a second failed call, or the echo stayed a reply.
+    """
+    llm = ("LLM_RESPONSE", "LLM_ERROR")
+    for privacy in _MODES:
+      for rewritten, message, turn_2_ex in ((False, True, "ex-2"), (False, False, "ex-2"), (True, True, "ex-2"), (False, True, None)):
+        with self.subTest(privacy=privacy, rewritten=rewritten, message=message, turn_2_ex=turn_2_ex):
+          c = self.conv(privacy)
+          c.user(0, "Q1")
+          c.step(1, "RUN_COMMAND", content="ok")
+          c.reply(2, "Ans1")
+          c.pre(100, 0, n=2, executionId="ex-1")
+          c.post(150, 0, "Ans1", n=2, executionId="ex-1")
+          c.stop(200)
+          if rewritten:
+            c.tx.unlink()
+          else:
+            c.tx = c.root / "tx2.jsonl"
+          c.user(0, "Q2")
+          c.pre(300, 0, user="Q2", **({"executionId": turn_2_ex} if turn_2_ex else {}))
+          c.stop(350, 2)
+          kept = c.state().get("llm_reports")
+          rows = c.post(380, 0, "API Error: boom", n=2, stepIdx=2, executionId="ex-1", error="boom")
+          self.assertEqual([r for r in rows if r["event_type"] in llm], [])
+          self.assertEqual(c.state().get("llm_reports"), kept)
+          c.pre(400, 0, n=1, user="Q3", executionId="ex-3")
+          if message:
+            c.reply(1, "API Error: timeout")
+            c.error(2, "timeout")
+            steps = _step_rows(c.stop(500, 3))
+            self.assertEqual(steps[1]["event_type"], "LLM_ERROR")
+            self.assertEqual(_attrs(steps[2])["error_of"], steps[1]["event_id"])
+            self.assertEqual(_view_steps(c.rows), [("LLM_ERROR", 1), ("LLM_RESPONSE", 2)])
+          else:
+            c.step(1, "SYSTEM_MESSAGE", content="note")
+            c.reply(2, "API Error: timeout")
+            rows = c.post(450, 0, "API Error: timeout", n=1, executionId="ex-3", error="timeout") + c.stop(500, 3)
+            self.assertEqual([(r["event_type"], _attrs(r).get("step_index")) for r in rows if r["event_type"] in llm], [("LLM_ERROR", 2)])
+
   def test_report_after_a_stop_that_writes_no_row_is_known_when_it_comes_again(self) -> None:
     """Turn 1's Stop wrote the step of its call, so the report after it writes no row, but keeps an entry.
 
-    So when the report comes again while turn 2 runs, without an execution id,
-    the hook writes no second row for the call.
+    So when the report comes again while turn 2 runs, the hook writes no second
+    row for the call. That holds when neither the turn nor the report has an
+    execution id, when only the turn has one, and when both have the same; and
+    under `full`, which knows the step by its reply, when only the report has
+    one: nothing ties that execution to another turn.
     """
     turn_1 = llm_links._digest("conv:inv-1")
     for privacy in _MODES:
-      with self.subTest(privacy=privacy):
-        c = self.conv(privacy)
-        c.user(0, "Q1")
-        c.pre(1_000, 0, n=1)
-        c.reply(1, "A1")
-        c.stop(1_500)
-        llm = ("LLM_RESPONSE", "LLM_ERROR")
-        self.assertEqual([r for r in c.post(1_600, 0, "A1", n=1, **_Q1) if r["event_type"] in llm], [])
-        self.assertEqual([e["t"] for e in c.state()["llm_reports"]], [turn_1])
-        c.user(2, "Q2")
-        c.pre(2_000, 0, n=3, user="Q2", executionId="e2")
-        self.assertEqual([r for r in c.post(2_100, 0, "A1", n=1, **_Q1) if r["event_type"] in llm], [])
-        self.assertEqual(_view_steps(c.rows), [("LLM_RESPONSE", 1)])
+      only_report = ((None, "e1"),) if privacy == "full" else ()
+      for turn_ex, report_ex in ((None, None), ("e1", None), ("e1", "e1"), *only_report):
+        with self.subTest(privacy=privacy, turn_ex=turn_ex, report_ex=report_ex):
+          c = self.conv(privacy)
+          c.user(0, "Q1")
+          c.pre(1_000, 0, n=1, **({"executionId": turn_ex} if turn_ex else {}))
+          c.reply(1, "A1")
+          c.stop(1_500)
+          llm = ("LLM_RESPONSE", "LLM_ERROR")
+          report = {"n": 1, **_Q1, **({"executionId": report_ex} if report_ex else {})}
+          self.assertEqual([r for r in c.post(1_600, 0, "A1", **report) if r["event_type"] in llm], [])
+          self.assertEqual([e["t"] for e in c.state()["llm_reports"]], [turn_1])
+          c.user(2, "Q2")
+          c.pre(2_000, 0, n=3, user="Q2", executionId="e2")
+          self.assertEqual([r for r in c.post(2_100, 0, "A1", **report) if r["event_type"] in llm], [])
+          self.assertEqual(_view_steps(c.rows), [("LLM_RESPONSE", 1)])
 
   def test_report_of_turn_1_that_its_dry_run_holds_keeps_no_entry(self) -> None:
     """After a SessionStart that ends the dry run, it writes no live row, and keeps no entry of turn 2."""
@@ -1698,11 +1797,74 @@ class TestReportsOfOtherTurns(latency_tests._LatencyTestCase):
         self.assertEqual([r for r in rows if r["event_type"] in ("LLM_RESPONSE", "LLM_ERROR")], [])
         self.assertEqual(c.state()["llm_reports"], kept)
 
+  def test_report_of_a_dry_run_turn_with_another_outcome_writes_no_live_row(self) -> None:
+    """Turn 1's report comes again once live, with another outcome than in the dry run.
+
+    An execution id, a step index or nothing ties it to turn 1, also when the
+    report has no step count. Whether it comes after turn 2's Stop, while turn
+    2 runs, or in a turn 2 that writes no reply, it writes no live row and
+    keeps no entry, and turn 2's answer is not its reply. Before, the other
+    outcome made it a call of turn 2. When turn 1 ran live, the report writes a
+    row of its own, as before.
+    """
+    err = "stream reset"
+    echo = f"API Error: {err}"
+    x = ({"executionId": "e1"}, {"executionId": "e1"}, {"executionId": "e2"})
+    cases = (
+        # How the report is tied to turn 1 (ids of turn 1's PreInvocation and
+        # report, and of turn 2's hooks), when it comes again, and its text
+        # and fields in turn 1 and then. The report's step count is 1 unless
+        # it has none (n=None).
+        ("an execution id", x, "after Stop", ("Done.", {}), ("Done.", {"error": err}), (True, False)),
+        ("an execution id, without a step count", (x[0], {**x[1], "n": None}, x[2]), "after Stop", ("Done.", {}), ("Done.", {"error": err}), (True, False)),
+        ("a step index", ({}, {"stepIdx": 1}, {}), "in turn 2", (echo, {"error": err}), (echo, {}), (True,)),
+        ("nothing", ({}, {}, {}), "in turn 2", (echo, {"error": err}), ("Here it is.", {}), (True,)),
+        ("nothing", ({}, {}, {}), "in turn 2 without a reply", (err, {}), (err, {"error": err}), (True,)),
+    )
+    kinds = ("LLM_RESPONSE", "LLM_ERROR", "AGENT_RESPONSE")
+    for privacy in _MODES:
+      for name, (pre, report, named), when, (text_1, fields_1), (text_2, fields_2), dry_runs in cases:
+        for dry_run in dry_runs:
+          with self.subTest(name, privacy=privacy, when=when, dry_run=dry_run):
+            c = self.conv(privacy)
+            if dry_run:
+              c.env["BQAA_DRY_RUN"] = "true"
+            c.user(0, "Q1")
+            c.pre(1_000, 0, n=1, **pre)
+            c.post(1_300, 0, text_1, **{"n": 1, **report}, **fields_1)
+            c.stop(1_400)
+            c.env.pop("BQAA_DRY_RUN", None)
+            c.fire("start", 1_500)
+            first = [r["event_id"] for r in c.rows if r["event_type"] in kinds]
+            live = len(c.rows)
+            c.user(2, "Q2")
+            c.pre(2_000, 0, n=3, user="Q2", **named)
+            if when != "after Stop":
+              kept = c.state()["llm_reports"]
+              c.post(2_100, 0, text_2, **{"n": 1, **report}, **fields_2)
+              self.assertEqual(c.state()["llm_reports"], kept)
+            if when != "in turn 2 without a reply":
+              c.reply(3, "Second", 0)
+              c.post(2_400, 0, "Second", n=3, **named)
+            c.stop(2_500, 2)
+            if when == "after Stop":
+              kept = c.state()["llm_reports"]
+              c.post(3_000, 0, text_2, **{"n": 1, **report}, **fields_2)
+              self.assertEqual(c.state()["llm_reports"] == kept, dry_run)
+            rows = [r for r in c.rows[live:] if r["event_type"] in kinds]
+            got = [(r["invocation_id"], r["event_type"], _attrs(r).get("source")) for r in rows]
+            turn_2 = [] if "without" in when else [("conv:inv-2", "LLM_RESPONSE", "MODEL"), ("conv:inv-2", "AGENT_RESPONSE", None)]
+            if dry_run:
+              self.assertEqual(got, turn_2)
+            else:
+              self.assertEqual([g[1:] for g in got], [g[1:] for g in turn_2] + [("LLM_RESPONSE", "hook")])
+              self.assertNotIn(rows[-1]["event_id"], first)
+
 
 class TestStateOfReports(unittest.TestCase):
   """What the state keeps of the reports that later steps name (see llm_links)."""
 
-  _ENTRY = {"t": "a" * 16, "tx": "b" * 16, "er": 0, "n": 3, "p": 4, "e": "c" * 32, "md": "d" * 16, "id": "1" * 16, "ud": "2" * 24, "o": "e" * 16, "k": True, "nc": True}
+  _ENTRY = {"t": "a" * 16, "tx": "b" * 16, "er": 0, "n": 3, "p": 4, "c": 1, "e": "c" * 32, "md": "d" * 16, "id": "1" * 16, "ud": "2" * 24, "o": "e" * 16, "k": True, "nc": True, "dr": True}
   _ERROR = {"t": "a" * 16, "tx": "b" * 16, "er": 2, "e": "f" * 32, "ed": "9" * 16}
 
   @staticmethod
@@ -1729,9 +1891,9 @@ class TestStateOfReports(unittest.TestCase):
       with self.subTest(item=item):
         self.assertEqual(clean([item, entry]), [entry])
     fields = [
-        *((k, v) for k in ("n", "p") for v in (-1, True, "3", 3.0, None)),
+        *((k, v) for k in ("n", "p", "c") for v in (-1, True, "3", 3.0, None)),
         *((k, v) for k in ("e", "md", "id", "ud", "o", "ed") for v in ("not hex", 12, "", "a" * 65)),
-        *((k, v) for k in ("k", "nc") for v in (False, 1, "yes", None)),
+        *((k, v) for k in ("k", "nc", "dr") for v in (False, 1, "yes", None)),
     ]
     for key, bad in fields:
       with self.subTest(key=key, bad=bad):
@@ -2046,6 +2208,31 @@ class TestImportedLatency(latency_tests._LatencyTestCase):
         with mock.patch.object(transcript, "_import_latency_ms", side_effect=RuntimeError("boom")):
           got = self._rows(privacy)
         self.assertEqual(got, [{**r, "latency_ms": None} for r in want])
+
+  def test_row_without_room_for_its_time_keeps_its_other_fields(self) -> None:
+    """As with the hooks' times, a row near `max_row_bytes` takes its time only if the time fits, so nothing else is cut for it."""
+    at = "2026-12-02T10:00:01.000000Z"
+    steps = [
+        {"step_index": 0, "type": "USER_INPUT", "content": "Q1", "created_at": at},
+        {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Hi", "call_index": 0, "duration_ms": 880, "created_at": at},
+    ]
+    for privacy in _MODES:
+      with self.subTest(privacy=privacy):
+
+        def reply(max_row_bytes: int) -> dict[str, Any]:
+          cfg = _cfg(privacy)
+          cfg.max_row_bytes = max_row_bytes
+          rows = transcript.steps_to_rows([dict(s) for s in steps], cfg, "conv", writer_mode="import")
+          (row,) = [r for r in rows if r["event_type"] == "LLM_RESPONSE"]
+          return row
+
+        timed = reply(512 * 1024)
+        self.assertEqual(json.loads(str(timed["latency_ms"])), {"total_ms": 880})
+        size = len(json.dumps(timed, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        self.assertEqual(reply(size), timed)
+        untimed = reply(size - 1)
+        self.assertEqual(untimed, {**timed, "latency_ms": None})
+        self.assertEqual((_attrs(untimed)["step_index"], _attrs(untimed)["call_index"]), (1, 0))
 
   def test_bound_is_that_of_the_hooks(self) -> None:
     self.assertEqual(transcript._MAX_CALL_MS, llm_timing._MAX_CALL_MS)

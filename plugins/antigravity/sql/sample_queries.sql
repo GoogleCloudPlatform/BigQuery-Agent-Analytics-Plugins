@@ -100,7 +100,8 @@ ORDER BY sum_total_tokens DESC;
 -- an error wins a same-timestamp tie. A hook row without a time is then left out
 -- when exactly one transcript row of its session names it in
 -- `attributes.fallback_event_id` (read from every copy) and the two name no
--- different models. Of the other rows, a hook row without a time is left out when
+-- different models, nor different calls when the transcript row's `call_index` is
+-- confirmed. Of the other rows, a hook row without a time is left out when
 -- exactly one transcript row of its turn can replace it and it can replace no
 -- other: the two share a valid `step_index`, or the hook row has none and they share
 -- a confirmed `call_index`. A transcript `LLM_RESPONSE` row never replaces a hook
@@ -379,7 +380,8 @@ latency_llm_degrees_cte AS (
     ) OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply) AS step_call_rows,
     -- A hook row is in one window with the step rows of its session that
     -- name it in `fallback_event_id`. It is linked when exactly one of them
-    -- can pair with it and the two do not name different models. That step
+    -- can pair with it and the two do not name different models, nor
+    -- different calls by a confirmed `call_index` of the step row. That step
     -- row is linked too.
     IF(
       is_hook_row = 1
@@ -392,12 +394,23 @@ latency_llm_degrees_cte AS (
           event_model = MAX(IF(is_step_row = 1, event_model, NULL))
             OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
           TRUE
+        )
+        AND COALESCE(
+          call_ref = MAX(IF(is_step_row = 1 AND event_call_confirmed = 1, call_ref, NULL))
+            OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
+          TRUE
         ),
         SUM(IF(is_step_row = 1 AND event_type = 'LLM_ERROR', 1, 0))
           OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)) = 1
         AND COALESCE(
           event_model = MAX(IF(is_step_row = 1 AND event_type = 'LLM_ERROR', event_model, NULL))
             OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
+          TRUE
+        )
+        AND COALESCE(
+          call_ref = MAX(
+            IF(is_step_row = 1 AND event_type = 'LLM_ERROR' AND event_call_confirmed = 1, call_ref, NULL)
+          ) OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
           TRUE
         )
       ),
@@ -420,6 +433,12 @@ latency_llm_degrees_cte AS (
       END
       AND COALESCE(
         event_model = MAX(IF(is_hook_row = 1, event_model, NULL))
+          OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
+        TRUE
+      )
+      AND COALESCE(
+        event_call_confirmed = 0
+        OR call_ref = MAX(IF(is_hook_row = 1, call_ref, NULL))
           OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
         TRUE
       ),
@@ -833,7 +852,8 @@ turn_llm_degrees_cte AS (
     ) OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply) AS step_call_rows,
     -- A hook row is in one window with the step rows of its session that
     -- name it in `fallback_event_id`. It is linked when exactly one of them
-    -- can pair with it and the two do not name different models. That step
+    -- can pair with it and the two do not name different models, nor
+    -- different calls by a confirmed `call_index` of the step row. That step
     -- row is linked too.
     IF(
       is_hook_row = 1
@@ -846,12 +866,23 @@ turn_llm_degrees_cte AS (
           event_model = MAX(IF(is_step_row = 1, event_model, NULL))
             OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
           TRUE
+        )
+        AND COALESCE(
+          call_ref = MAX(IF(is_step_row = 1 AND event_call_confirmed = 1, call_ref, NULL))
+            OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
+          TRUE
         ),
         SUM(IF(is_step_row = 1 AND event_type = 'LLM_ERROR', 1, 0))
           OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)) = 1
         AND COALESCE(
           event_model = MAX(IF(is_step_row = 1 AND event_type = 'LLM_ERROR', event_model, NULL))
             OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
+          TRUE
+        )
+        AND COALESCE(
+          call_ref = MAX(
+            IF(is_step_row = 1 AND event_type = 'LLM_ERROR' AND event_call_confirmed = 1, call_ref, NULL)
+          ) OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
           TRUE
         )
       ),
@@ -874,6 +905,12 @@ turn_llm_degrees_cte AS (
       END
       AND COALESCE(
         event_model = MAX(IF(is_hook_row = 1, event_model, NULL))
+          OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
+        TRUE
+      )
+      AND COALESCE(
+        event_call_confirmed = 0
+        OR call_ref = MAX(IF(is_hook_row = 1, call_ref, NULL))
           OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
         TRUE
       ),
@@ -1362,7 +1399,8 @@ daily_llm_degrees_cte AS (
     ) OVER (PARTITION BY session_id, invocation_id, call_ref ORDER BY is_reply) AS step_call_rows,
     -- A hook row is in one window with the step rows of its session that
     -- name it in `fallback_event_id`. It is linked when exactly one of them
-    -- can pair with it and the two do not name different models. That step
+    -- can pair with it and the two do not name different models, nor
+    -- different calls by a confirmed `call_index` of the step row. That step
     -- row is linked too.
     IF(
       is_hook_row = 1
@@ -1375,12 +1413,23 @@ daily_llm_degrees_cte AS (
           event_model = MAX(IF(is_step_row = 1, event_model, NULL))
             OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
           TRUE
+        )
+        AND COALESCE(
+          call_ref = MAX(IF(is_step_row = 1 AND event_call_confirmed = 1, call_ref, NULL))
+            OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
+          TRUE
         ),
         SUM(IF(is_step_row = 1 AND event_type = 'LLM_ERROR', 1, 0))
           OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)) = 1
         AND COALESCE(
           event_model = MAX(IF(is_step_row = 1 AND event_type = 'LLM_ERROR', event_model, NULL))
             OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
+          TRUE
+        )
+        AND COALESCE(
+          call_ref = MAX(
+            IF(is_step_row = 1 AND event_type = 'LLM_ERROR' AND event_call_confirmed = 1, call_ref, NULL)
+          ) OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
           TRUE
         )
       ),
@@ -1403,6 +1452,12 @@ daily_llm_degrees_cte AS (
       END
       AND COALESCE(
         event_model = MAX(IF(is_hook_row = 1, event_model, NULL))
+          OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
+        TRUE
+      )
+      AND COALESCE(
+        event_call_confirmed = 0
+        OR call_ref = MAX(IF(is_hook_row = 1, call_ref, NULL))
           OVER (PARTITION BY session_id, IF(is_hook_row = 1, event_id, event_link)),
         TRUE
       ),

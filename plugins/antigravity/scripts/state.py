@@ -759,11 +759,11 @@ def _sanitize_llm_reports(
   """Returns the saved reports of model calls (see llm_links).
 
   Each has `t`, `tx` and `er`: digests of its turn and transcript, and its
-  outcome; and, if known, `n` and `p`, where its call starts, `e`, the event
-  id of its hook row, `id`, `ud` and `md`, digests of its call, prompt and
-  model, `k`, whether a step took it, and `nc`, whether another call of its
-  turn started after it. Only `full` keeps `o` and `ed`, digests of its reply
-  or error.
+  outcome; and, if known, `n` and `p`, where its call starts, `c`, its call
+  number, `e`, the event id of its hook row, `id`, `ud` and `md`, digests of
+  its call, prompt and model, `k`, whether a step took it, `nc`, whether
+  another call of its turn started after it, and `dr`, whether a dry run kept
+  it. Only `full` keeps `o` and `ed`, digests of its reply or error.
   """
   if not isinstance(raw, list):
     return []
@@ -781,10 +781,12 @@ def _sanitize_llm_reports(
     for k in ("n", "p"):
       if _sanitize_step_index(item.get(k)) is not None:
         entry[k] = item[k]
+    if _sanitize_call_index(item.get("c")) is not None:
+      entry["c"] = item["c"]
     for k in digests:
       if _is_hex_hash(item.get(k)):
         entry[k] = item[k]
-    for k in ("k", "nc"):
+    for k in ("k", "nc", "dr"):
       if item.get(k) is True:
         entry[k] = True
     out.append(entry)

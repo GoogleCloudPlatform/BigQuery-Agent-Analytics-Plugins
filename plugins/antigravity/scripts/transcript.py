@@ -453,8 +453,9 @@ def steps_to_rows(
   batch from its own steps; if that fails, no step becomes an error.
 
   With `writer_mode="import"`, the `LLM_RESPONSE` row of a planner step takes
-  the time that the step gives (see `_import_latency_ms`). Other planner rows
-  get none here: the live hooks time model calls themselves.
+  the time that the step gives (see `_import_latency_ms`), when the row still
+  fits `max_row_bytes` with it. Other planner rows get none here: the live
+  hooks time model calls themselves.
   """
   rows: list[dict[str, Any]] = []
   if isinstance(step_overrides, Mapping):
@@ -708,7 +709,6 @@ def steps_to_rows(
           parent_span_id=p_span,
           content=content_obj,
           attributes=attrs,
-          latency_ms=call_latency,
           status="ERROR" if is_err else "OK",
           error_message=err_str or None,
           event_id=schema_mod.deterministic_event_id(
@@ -719,6 +719,12 @@ def steps_to_rows(
           is_truncated=bool(step.get("truncated_fields")),
           cfg=cfg,
       )
+      if call_latency:
+        # Only once the row fits, as the hooks add theirs: a time never cuts
+        # the row's other fields.
+        schema_mod.add_latency(
+            row, call_latency, getattr(cfg, "max_row_bytes", 512 * 1024)
+        )
       if event_type != id_type:
         relabeled[step_idx] = row["event_id"]
       if has_int_idx and emitted_steps is not None:

@@ -159,9 +159,10 @@ def report_facts(
   Returns:
     `inv`; `err`, the error text, which is never saved; `er`, the outcome;
     `row`, the `make_row` keywords of the report's hook row; when they are
-    valid, `n` (`initialNumSteps`) and `p` (`stepIdx`); when the report gives
-    any of them, `id`, a digest of its `invocationNum`, `executionNum` and
-    `executionId`; `ud`, when given; `md`, a digest of a known model; and,
+    valid, `n` (`initialNumSteps`), `p` (`stepIdx`) and `c`, its call number
+    (`invocationNum`); when the report gives any of them, `id`, a digest of
+    its `invocationNum`, `executionNum` and `executionId`; `ud`, when given;
+    `md`, a digest of a known model; and,
     with `redact`, when there is one, `ed`, the `error_digest` of an error
     alone, or `o`, the `reply_digest` of any other reply that was not cut
     short.
@@ -170,7 +171,9 @@ def report_facts(
   reply = str(payload.get("modelOutput") or "")
   er = outcome(reply, err, cut=cut)
   facts = {"inv": inv, "err": err, "er": er, "row": hook_row_kwargs(er, err)}
-  for key, field in (("n", "initialNumSteps"), ("p", "stepIdx")):
+  for key, field in (
+      ("n", "initialNumSteps"), ("p", "stepIdx"), ("c", "invocationNum")
+  ):
     if _index(payload.get(field)) is not None:
       facts[key] = payload[field]
   call = (
@@ -342,13 +345,14 @@ def plan_errors(
   failed call:
     - of the hook's own report, when the report gives its error alone: its
       `stepIdx`, or the first step at its `initialNumSteps` (`first_at`), unless
-      the transcript was replaced or renumbered (`renumbered`);
+      the transcript was replaced or renumbered (`renumbered`), or that step
+      names another call than the report (`c`);
     - of a failed `Stop`: the batch's last live step that is not an
       `ERROR_MESSAGE`, when it is a planner step;
     - of an earlier report that gives its error alone, at the step at which
       its call starts (`earlier`), when the step's text says the error that
       the report's digest names (`says_error`). Then the step's own text is
-      its error;
+      its error, and the report's digest stays its `ed`;
     - of the `ERROR_MESSAGE` step right after it, when it is written as an LLM
       error, their call numbers agree, and no known call starts in between.
   A step of `keep`, which the hook may time, is never one.
@@ -368,6 +372,7 @@ def plan_errors(
   Returns:
     `{i: {"error": err}}` for each echo `i`, and `{m: {"echo": i}}` for each
     `ERROR_MESSAGE` step `m` right after echo `i` whose error `i` says alone.
+    An echo of an earlier report also has `"ed"`, the report's digest.
   """
   emitted = {j for j in emitted if _index(j) is not None}
   starts = {j for j in starts if _index(j) is not None}
@@ -396,6 +401,10 @@ def plan_errors(
       p, n = _index(report.get("p")), _index(report.get("n"))
       if p is None and n is not None:
         p = first_at(n, steps, emitted, starts - {n})
+      if p in by_index and not _same_call(
+          by_index[p], {"call_index": report.get("c")}
+      ):
+        p = None
       relabel(p, err)
   if redact is not None and not renumbered:
     for key, ed in (earlier or {}).items():
@@ -404,7 +413,7 @@ def plan_errors(
         continue
       text = _echo_text(by_index[i]) if i in by_index else ""
       if text and says_error(text, ed, redact):
-        relabels[i] = {"error": text.strip()}
+        relabels[i] = {"error": text.strip(), "ed": ed}
   for a, b in zip(live, live[1:]):
     i, m = _index(a.get("step_index")), _index(b.get("step_index"))
     msg = _message_text(b, denied)
@@ -531,7 +540,10 @@ def remember_echoes(
   An echo is kept until a batch reads a later step of its transcript, since
   its message can only be the first such step. The last live step of the
   batch is added if it is an echo whose row was written and whose error has a
-  digest, with its call number if it has one. At most `MAX_ECHOES` are kept.
+  digest, with its call number if it has one. That digest is the plan's `ed`
+  if it has one: the digest of the report's error, which the message of the
+  echo says, while the echo's own text can also have a label. At most
+  `MAX_ECHOES` are kept.
   """
   live = _live(steps)
   read = [_index(s.get("step_index")) for s in live]
@@ -546,9 +558,12 @@ def remember_echoes(
       and (top is None or e["pi"] >= top)
   ]
   last = read[-1] if read else None
-  err = overrides.get(last, {}).get("error") if last is not None else None
+  planned = overrides.get(last, {}) if last is not None else {}
+  err = planned.get("error")
   if err is not None and event_id(last) in written:
-    ed = error_digest(str(err), redact)
+    ed = planned.get("ed")
+    if not isinstance(ed, str) or not ed:
+      ed = error_digest(str(err), redact)
     if ed and tx:
       kept = [e for e in kept if e["pi"] != last]
       echo = {"pe": event_id(last), "pi": last, "tx": tx, "ed": ed}

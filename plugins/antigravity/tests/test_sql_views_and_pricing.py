@@ -11085,6 +11085,41 @@ class TestRowsThatNameTheirHookRow(unittest.TestCase):
       self.assertEqual(self._view(rows), [("t1", _MODEL)])
       self.assertEqual(self._counts(rows), (1, 1, 1))
 
+  def test_row_of_another_call_than_the_hook_row_that_it_names_keeps_its_pair(self) -> None:
+    """Two calls can start at one step, so a row whose confirmed `call_index` is another names none.
+
+    It then pairs with the hook row of its own call, as if it named none. A row whose `call_index` is
+    only inferred still names it, so a hook row of its step stays.
+    """
+
+    def named(event_type: str, call: int | None, **attrs: object) -> dict[str, object]:
+      row = _q_step_row("t1", "2026-12-03T10:00:06Z", 1, call=call, event_type=event_type)
+      return _with_attrs(row, fallback_event_id="h0", **attrs)
+
+    for event_type in ("LLM_RESPONSE", "LLM_ERROR"):
+      hook = _q_hook_row("h0", "2026-12-03T10:00:05Z", call=0, event_type=event_type)
+      own = _q_hook_row("h1", "2026-12-03T10:00:07Z", step=1, call=1, event_type=event_type)
+      cases = {
+          "another call": ([hook, named(event_type, 1)], ["h0", "t1"]),
+          "another call, with a hook row of its own": ([hook, named(event_type, 1), own], ["h0", "t1"]),
+          "the same call": ([hook, named(event_type, 0)], ["t1"]),
+          "an inferred call number": ([hook, named(event_type, 1, call_index_inferred=True)], ["t1"]),
+          "an inferred call number, with a hook row of its step": (
+              [hook, named(event_type, 1, call_index_inferred=True), own],
+              ["h1", "t1"],
+          ),
+          "no call number": ([hook, named(event_type, None)], ["t1"]),
+          "a hook row without a call number": (
+              [_q_hook_row("h0", "2026-12-03T10:00:05Z", event_type=event_type), named(event_type, 1)],
+              ["t1"],
+          ),
+      }
+      for name, (rows, kept) in cases.items():
+        with self.subTest(name, event_type=event_type):
+          self.assertEqual([event_id for event_id, _ in self._view(rows)], kept)
+          replies = len(kept) if event_type == "LLM_RESPONSE" else 0
+          self.assertEqual(self._counts(rows), (replies, len(kept), len(kept)))
+
   def test_every_copy_of_a_row_is_read_for_the_hook_row_that_it_names(self) -> None:
     """A copy that names none, as an import's, leaves the others' name; copies that disagree name none."""
     hooks = [self._HOOK, _q_hook_row("h2", "2026-12-03T10:00:05Z", invocation="s-q:inv-3")]

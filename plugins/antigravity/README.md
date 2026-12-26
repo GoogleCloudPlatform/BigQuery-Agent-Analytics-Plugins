@@ -181,7 +181,9 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   than 1 ms after `started_at`, or if the time to the first token is over the
   total, the row has no time, and error rows never have one. Antigravity's own
   transcripts give none of these fields today, so their `import` rows have no
-  time. When a copy of the row with the same `event_id` was not written by
+  time. As with the hooks' times, a row takes one only when it has room for it
+  under `max_row_bytes`, so a time never cuts a row's other fields. When a
+  copy of the row with the same `event_id` was not written by
   `import`, `v_antigravity_events_dedup` and Sample Query 3 drop the time of the
   `import` copy, even if that other copy has none. Copies share a time only at
   the same `timestamp`, so a row whose `import` copy is older than its other
@@ -195,7 +197,8 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   more often, so the percentiles can lean toward shorter replies. Sample Queries
   3, 5 and 7 leave out a hook row without a time that exactly one transcript row
   of its session names in `attributes.fallback_event_id` (see below), unless the
-  two name different models. Of the other rows, they leave out a hook row
+  two name different models, or different calls when the transcript row's
+  `call_index` is confirmed. Of the other rows, they leave out a hook row
   without a time when exactly one transcript row of its turn can replace it and
   it can replace no other: the two share a valid `step_index`, or the hook row
   has none and they share a confirmed `call_index`. `v_antigravity_events_dedup`
@@ -219,7 +222,9 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   call with another outcome than the call's hook row is its retry, with a row
   of its own in that turn. The state keeps that row as it keeps other hook
   rows, and a dry run of the turn holds for it, also after a `SessionStart`
-  that ends the dry run. Limit: as before, such a retry starts a turn of its
+  that ends the dry run. The dry run of an earlier turn also holds for a later
+  report that its `executionId` or `stepIdx` ties to that turn's call,
+  whatever its outcome. Limit: as before, such a retry starts a turn of its
   own when nothing ties it to the stopped turn: it names no `stepIdx`, and its
   reply differs from the first one (under `metadata_only`, in size).
 
@@ -241,9 +246,10 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   A step that the hook times is never an echo.
 - **Steps name the hook rows of their calls**: for each `PostInvocation`
   report, the state keeps the `event_id` of the hook row that it wrote, a
-  digest of the report's model, and where its call starts in the transcript:
-  its `stepIdx`, or else the first step at its `initialNumSteps`. The hook
-  that later writes the row of that step, in any turn, gives it
+  digest of the report's model, its call number (`invocationNum`), and where
+  its call starts in the transcript: its `stepIdx`, or else the first step at
+  its `initialNumSteps`.
+  The hook that later writes the row of that step, in any turn, gives it
   `attributes.fallback_event_id`, the hook row's `event_id`, so
   `v_antigravity_events_dedup` and Sample Queries 3, 5 and 7 leave the hook
   row out and the call counts once. Under `full`, a report with neither is
@@ -252,15 +258,17 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   another call of the turn starts: a step of that call can have the same
   text. A step names a hook row only when its row is of the report's kind (an
   `LLM_ERROR` for an error alone, else an `LLM_RESPONSE`), the two name no
-  different models, and no other report, the hook's own included, can claim
-  the step. Under `full`, a step that two reports claim, such as two attempts
+  different models nor different calls (the step's `call_index` and the
+  report's `invocationNum`: two calls start at one step when the first writes
+  none), and no other report, the hook's own included, can claim the step.
+  Under `full`, a step that two reports claim, such as two attempts
   of one call, still names the report of an earlier hook when each has a
   digest of its reply or its error alone and the step, not cut short, has the
   reply or says the error of just that report. Each report is named once at
   most. The view leaves the hook row out only when no other transcript row of
-  the session names it, their models do not differ, and the hook row is not
-  an `LLM_ERROR` named by an `LLM_RESPONSE` step; the step then takes the hook
-  row's model.
+  the session names it, their models do not differ, nor their calls when the
+  step's `call_index` is confirmed, and the hook row is not an `LLM_ERROR`
+  named by an `LLM_RESPONSE` step; the step then takes the hook row's model.
   Limits: a report without `stepIdx` and `initialNumSteps` is never named
   under `metadata_only`, nor by a step of a later turn or one written after
   the next call starts under `full`, so its call can count twice; after a
@@ -268,9 +276,10 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   step that says the error without a lead that the report's error has
   (`boom` for `API Error: boom`), or after a label that ends past its first
   200 characters, does not say it; and a report whose call wrote no step can
-  be named by a step of another call of its turn that has the same text: one
-  of an earlier call written after the report, or one of a later call whose
-  `PreInvocation` hook came after the report or never came.
+  be named by a step of another call, unless the step's `call_index` and the
+  report's `invocationNum` differ: one at the call's start, or one of its turn
+  that has the same text, of an earlier call written after the report or of a
+  later call whose `PreInvocation` hook came after the report or never came.
 - **Reports that come again**: a `PostInvocation` report that comes again in
   a later turn writes no second hook row, so its call counts once. For this,
   the state also keeps digests of each report's `invocationNum`,
@@ -281,13 +290,17 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   of this turn's latest call, with the same `lastUserInput` when both give
   one and, under `full`, the same reply or error alone; or, under `full` only
   and without `initialNumSteps`, the same `lastUserInput` and reply, while a
-  turn with another known prompt runs. Limits: under `metadata_only`, another
-  attempt of the same call at the same start that is only reported in a later
-  turn writes no row either, as under `full` when redaction changes the
-  replies of both; a report without `initialNumSteps` comes again only under
-  `full`, and not after a `Stop` or when the turn's prompt is unknown; and
-  after a replaced or renumbered transcript, a report with `initialNumSteps`
-  writes its row as before.
+  turn with another known prompt runs. Once the hook is live, a report of a
+  turn that ran as a dry run needs neither the same outcome nor, with
+  `initialNumSteps`, the same reply to come again, so no live row has its
+  text, and the reply of a report that comes again is never kept for the
+  turn's `AGENT_RESPONSE`. Limits: under `metadata_only`, another attempt of
+  the same call at the same start that is only reported in a later turn
+  writes no row either, as under `full` when redaction changes the replies of
+  both; a report without `initialNumSteps` comes again only under `full`, and
+  not after a `Stop` or when the turn's prompt is unknown; and after a
+  replaced or renumbered transcript, a report with `initialNumSteps` writes
+  its row as before.
 - **Known limits of model call rows**: the plugin leaves these cases as they
   are, and the tests named with each one show what it does.
   - A text or an error that redaction changes is never saved, not even as a
