@@ -53,6 +53,11 @@ DRY_RUN_DIRNAME = "dry-run"
 STATUS_FILENAME = ".drain_status.json"
 STATUS_LOCK_FILENAME = ".drain_status.lock"
 LOCK_FILENAME = ".drainer.lock"
+# The folder a host gives this plugin's data (plugin.json "name"). It repeats
+# PLUGIN_NAME in schema.py rather than import it, so that loading spool.py never
+# loads schema.py and, through it, sanitize.py; tests/test_plugin_data_discovery.py
+# holds them equal.
+PLUGIN_DATA_NAME = "bigquery-agent-analytics-antigravity"
 
 
 class SpoolSecurityError(OSError):
@@ -404,6 +409,46 @@ def _find_plugin_base_dir(path: Path) -> Path | None:
         except OSError:
             pass
     return None
+
+
+def _lstat_dir_owned(path: Path, euid: int | None) -> os.stat_result | None:
+    """Returns lstat for a real (non-symlink) directory owned by euid, else None."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return None
+    if euid is not None and getattr(st, "st_uid", euid) != euid:
+        return None
+    return st
+
+
+def host_plugin_data_dirs(home: Path) -> list[Path]:
+    """The plugin data directories that hosts made for this plugin, by name.
+
+    Hosts place per-plugin data at `~/.gemini/<app-data-dir>/plugin_data/<plugin>`
+    (`home` is `~`). Only one directory level under `~/.gemini` is scanned. Every
+    traversed component must be a real directory (not a symlink) owned by the
+    current user, matching the symlink rules used for spool and state directories.
+    """
+    gemini_dir = home / ".gemini"
+    getuid = getattr(os, "geteuid", None)
+    euid = int(getuid()) if getuid is not None else None
+    # The search root itself must also be a real directory owned by the user.
+    if _lstat_dir_owned(gemini_dir, euid) is None:
+        return []
+    found: list[Path] = []
+    try:
+        children = sorted(gemini_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for child in children:
+        plugin_data = child / "plugin_data"
+        candidate = plugin_data / PLUGIN_DATA_NAME
+        if all(_lstat_dir_owned(p, euid) is not None for p in (child, plugin_data, candidate)):
+            found.append(candidate)
+    return found
 
 
 def _validate_dir_no_symlink(path: Path) -> os.stat_result:

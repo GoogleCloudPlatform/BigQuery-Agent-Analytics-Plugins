@@ -4479,6 +4479,75 @@ class TestConfigResolution(unittest.TestCase):
     for res in _resolve_both(ws, cfg_path=cfg_ep_ok, env=self.base_env):
       self.assertEqual(res.http_endpoint, "https://bq.example.test")
 
+  def test_routing_configs_match_resolve_config_for_each_project_rule(self) -> None:
+    """routing_configs gives what each project rule resolves to, as resolve_config does.
+
+    First for a workspace that no rule applies to, then, in sorted key order,
+    for a workspace that one rule applies to and that has no workspace-local
+    config. Keys that name no directory, and entries that are not rules, are
+    skipped, as resolve_config skips them. BQAA_TRACE_ENABLED applies after
+    the rule, turning tracing on or off.
+    """
+    rules = {
+        str(self.root / "a"): {
+            "enabled": True,
+            "gcp_project": "p-a",
+            "http_endpoint": "https://a.example.test",
+            "access_token_command": ["tok-a"],
+        },
+        str(self.root / "b"): {"dataset": "ds_b", "tags": {"team": "b"}},
+        str(self.root / "c"): {
+            "enabled": False,
+            "dry_run": True,
+            "allow_workspace_destination_override": True,
+        },
+        "~/d": {"privacy_mode": "metadata_only", "batch_size": 7, "spool_dir": "~/spool-d"},
+    }
+    skipped = {
+        "": {"enabled": True},
+        "   ": {"enabled": True},
+        "~nosuchuser_bqaa/x": {"enabled": True},
+        str(self.root / "e"): "not a rule",
+    }
+    fields = (
+        "enabled", "dry_run", "gcp_project", "dataset", "table", "location", "http_endpoint",
+        "access_token_command", "allow_workspace_destination_override", "privacy_mode",
+        "tags", "batch_size", "spool_dir", "spool_dir_source", "state_dir", "http_timeout_s",
+        "source_chain",
+    )
+    cfg_path = str(self.root / "routing.json")
+    workspaces = [
+        config._expand_path(key, self.base_env) / "ws" for key in sorted(rules)
+    ]
+    for ws in workspaces:
+      ws.mkdir(parents=True)
+    for defaults in ({}, {"defaults": {"gcp_project": "p-def", "dataset": "ds"}}):
+      doc = {**defaults, "projects": {**rules, **skipped}}
+      for env_extra in (
+          {},
+          {"BQAA_TRACE_ENABLED": "true"},
+          {"BQAA_TRACE_ENABLED": "false"},
+          {"BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "p-env"},
+          {"BQAA_HTTP_ENDPOINT": "https://env.example.test"},
+      ):
+        env = {**self.base_env, **env_extra}
+        with self.subTest(defaults=bool(defaults), env=env_extra):
+          got = config.routing_configs(doc, env=env, config_path=cfg_path)
+          want = [config.resolve_config(env=env, config_path=cfg_path, global_config=doc)]
+          want.extend(
+              config.resolve_config(
+                  workspace_paths=[str(ws)], env=env, config_path=cfg_path, global_config=doc
+              )
+              for ws in workspaces
+          )
+          self.assertEqual(
+              [{f: getattr(c, f) for f in fields} for c in got],
+              [{f: getattr(c, f) for f in fields} for c in want],
+          )
+    self.assertEqual(
+        len(config.routing_configs({"projects": ["not", "a", "mapping"]}, env=self.base_env)), 1
+    )
+
 
 if __name__ == "__main__":
   unittest.main()

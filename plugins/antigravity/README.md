@@ -329,16 +329,59 @@ precedence (highest priority first):
    `"metadata_only"`, `false`, and `false`) is copied and a copy never loosens
    a key. `notices` names each copied setting and each setting the keys
    disagree on.
+   When `enable` or `disable` adds the first key for a workspace that the rule
+   of a parent folder applied to, the new rule replaces that one, so it starts
+   as a copy of it: every setting but `enabled` and `agy_project`, such as
+   `dry_run`, `privacy_mode`, the destination, `http_endpoint`, and
+   `access_token_command`, and `notices` names them. The flags given then
+   change the copy, and a later `enable` of a rule that `disable` added keeps
+   them. Of several keys for the parent folder, the one that applied is copied.
+   A fail-closed value that another of them gives for a safety setting the copy
+   leaves out is copied too, so the new rule is never looser than both, and
+   `notices` names the settings of those keys that were left out.
 4. **Environment variables**: `BQAA_PROJECT_ID` (`GCP_PROJECT_ID`,
    `GOOGLE_CLOUD_PROJECT`), `BQAA_DATASET` (`BQ_DATASET`), `BQAA_TABLE`
    (`BQ_TABLE`), `BQAA_AGY_PROJECT`, `BQAA_PRIVACY_MODE`, `BQAA_DRY_RUN`,
    `BQAA_AUTO_CREATE_TABLE`, `BQAA_PARTITION_EXPIRATION_DAYS`, `BQAA_USER_ID`,
-   `BQAA_ACCESS_TOKEN`, `BQAA_ACCESS_TOKEN_COMMAND`, `BQAA_SPOOL_DIR`.
+   `BQAA_ACCESS_TOKEN`, `BQAA_ACCESS_TOKEN_COMMAND`, `BQAA_SPOOL_DIR`,
+   `BQAA_STATE_DIR`, `BQAA_HTTP_ENDPOINT`. `PLUGIN_DATA` is not one of them: it
+   only moves the spool and state directories that no setting names (see
+   [Local Data Directories](#local-data-directories)). Nor is
+   `BQAA_BIGQUERY_API_BASE`: it sends every BigQuery request to one base URL,
+   over any `http_endpoint`, so queues are not routed by endpoint while it is
+   set.
 5. **Global `"defaults"`** in `~/.gemini/config/bqaa.json`.
 6. **Built-in defaults**: `enabled: false`, `dataset: "agent_analytics"`,
    `table: "agent_events"`, `location: "US"`, `privacy_mode: "full"`,
    `auto_create_table: true`, `access_token_command: []` (the built-in
    credential chain above).
+
+### Local Data Directories
+
+The hooks queue rows in a spool directory until they are uploaded, and keep each
+conversation's progress, such as how far its transcript has been read, in a
+state directory. Each directory is the first of these that is set:
+
+1. `spool_dir` or `state_dir` in the project rule for the workspace in
+   `~/.gemini/config/bqaa.json`.
+2. `BQAA_SPOOL_DIR` or `BQAA_STATE_DIR`.
+3. `spool_dir` or `state_dir` in the global `"defaults"`.
+4. `<PLUGIN_DATA>/spool` or `<PLUGIN_DATA>/state`. Antigravity sets
+   `PLUGIN_DATA` for the hooks; `bqaa_agy.py` takes it from `--plugin-data`,
+   then `PLUGIN_DATA`, then looks for the hooks' directory under `~/.gemini`
+   (see [TESTING.md](TESTING.md#6-live-bigquery-end-to-end-verification)).
+5. `<temp>/bqaa-antigravity-<uid>/spool` or `.../state`. `<temp>` is the first
+   of `TMPDIR`, `TEMP`, and `TMP` that is set, else the system temp directory
+   (such as `/tmp`, or on Windows the user's temp folder), and `<uid>` is your
+   numeric user ID (on Windows, your user name).
+
+The directories are created owner-only (`0700`). A temp directory can be emptied
+on reboot, which loses the rows still queued, including uploads that are retried
+for up to `max_retry_age_s` (24 hours by default), and each conversation's
+progress. To keep them, set `spool_dir` and `state_dir` in the global config, or
+`BQAA_SPOOL_DIR` and `BQAA_STATE_DIR`, to a directory that persists.
+Workspace-local configs cannot set either (see the
+[security boundary](#workspace-security-boundary-safe-by-default-tighten-only)).
 
 ### Example Global Config (`~/.gemini/config/bqaa.json`)
 
@@ -418,6 +461,11 @@ tighten-only**:
   (`"dry_run": true`), plus set `agy_project`, `tags`, and `auto_create_table`.
   They **cannot** turn tracing ON when trusted config/env layers have it OFF,
   weaken `metadata_only` back to `full`, or disable `dry_run` once enabled.
+  `auto_create_table` is not tighten-only: a workspace-local `true` applies even
+  when the global config or `BQAA_AUTO_CREATE_TABLE` sets `false`. To keep
+  writers from creating the table, leave `bigquery.tables.create` out of their
+  BigQuery IAM role
+  ([Recipe A](examples/README.md#recipe-a-strict-write-only-ingestion-pre-created-table-recommended-for-teams)).
 - **Forbidden in workspace-local files**: `access_token_command`, `spool_dir`,
   `state_dir`, `user_id`, `record_hostname`, and `http_endpoint` are always
   ignored with a local warning.
@@ -479,6 +527,22 @@ The third is the open part of item 3 in the
   before redaction, which may then not recognize a credential in it. Keep
   secrets out of labels and tags, and out of the name of the workspace folder,
   which is the label when none is set.
+- **Queues go by the configs of the time they are sent**: Queued rows do not
+  record the `http_endpoint` or `spool_dir` they were queued for, so `flush`,
+  `drain`, `import --flush`, `backfill`, and the hooks before they start a
+  drainer route a queue by the environment and global config of that moment.
+  After a change to either, rows queued before it go to the endpoint the
+  configs give now, or stay queued. A drainer that is already running keeps
+  sending until its queue is empty or its `--deadline` (600 s by default)
+  passes. While a queue would be left, or the global config cannot be read, the
+  hooks start no drainer, and its rows wait for `flush`. `scripts/drainer.py`
+  without `scripts/config.py` keeps every queue while a project rule sets an
+  `http_endpoint`.
+- **A shell's `BQAA_ACCESS_TOKEN` goes to every endpoint**: That token comes
+  before the `access_token_command` of every config, so `flush`, `drain`,
+  `import --flush`, and `backfill` run where it is set send it with every
+  queue they send, whatever `http_endpoint` the configs of the queue give.
+  Unset it to send each queue with the token command of its config.
 
 ## Privacy, Secret Redaction, and `privacy_mode`
 
@@ -629,6 +693,22 @@ UTF-8 cannot encode (a lone surrogate such as `"\ud800"`), before they write
 anything. With `--json`, the `entry` that `enable --local` prints holds all
 settings of the file, with secrets redacted.
 
+`enable --local` writes `--gcp-project` (or `--project`), `--dataset`,
+`--table`, and `--location` only when the global config turns
+`allow_workspace_destination_override` on for the workspace: with `true` in
+the project rule that applies to it or, when that rule does not set it, at the
+top level or in `"defaults"`. A workspace-local config sets no destination
+otherwise, so without it `enable --local` refuses these flags: it exits `1`,
+changes no file, and gives the same command without `--local`, which saves the
+destination and the other settings given in the workspace's project rule.
+While the global config cannot be read, whether it turns the override on is
+unknown, so `enable --local` refuses these flags without a command, as
+`enable` without `--local` would replace that file: fix the file first (see
+the `warnings` of `bqaa_agy.py status --json`). In every scope, `enable`
+refuses a destination flag with a blank value, such as `--dataset "$DATASET"`
+with `DATASET` unset, and asks for a non-empty value or no flag, so a missing
+value never falls back to the default destination unnoticed.
+
 Config files larger than 1 MiB are not read. A change that takes a file over that
 size is saved all the same, and a note says so. Files are saved indented, and the
 global one with non-ASCII text as `\u` escapes, so a compact file can grow past
@@ -647,13 +727,15 @@ line of its own, shown whole with its exact spacing however long. It has a
 `--config` whenever `--config` was given, so that it changes the same config. A
 path may be private, so the placeholders `<workspace>` and `<config>` stand for
 the files; only a message that names the workspace anyway (a missing destination
-in `import`, and the notes of `enable --local`) has its path in the command.
-When that path holds a secret, a character that is not shown or that a copy may
-lose (a control, zero-width, bidi, or joining character, as in some emoji), or
-on Windows a `%`, `$`, backquote, or curly quote, the message says what to do
-instead of giving a command. The path is quoted for the shell: with POSIX
-quoting, or on Windows with double quotes if it holds whitespace or a `cmd.exe`
-special character such as `&` or `^`.
+in `import`, and the notes and the destination refusal of `enable --local`) has
+its path in the command. When that path, or a value the command repeats, holds a
+secret, a character that is not shown or that a copy may lose (a control,
+zero-width, bidi, or joining character, as in some emoji), or on Windows a `%`,
+`$`, backquote, or curly quote, the message says what to do instead of giving a
+command. Paths and values are quoted for the shell: with POSIX quoting, or on
+Windows with double quotes if they hold whitespace or a `cmd.exe` special
+character such as `&` or `^`. A value that starts with `-` follows its option
+after `=` (as in `--tag=-k=v`), so it is not read as another option.
 
 Messages are redacted both with and without control characters and characters
 that show as nothing, so none can split a secret or hide where it starts, and
@@ -754,6 +836,82 @@ one budget shared by every lock wait and drain, across all destinations with
   50 ms, and an insert already in flight can finish shortly after the deadline.
   Where `fcntl.flock` is unavailable (for example, on Windows) there is no lock
   to wait for, so `--wait` never blocks on one.
+
+The queue of a BigQuery table holds the rows of every workspace that writes to
+it, and the `http_endpoint` they are for depends on the workspace: a project
+rule can set one, and other workspaces use `"defaults"` or
+`BQAA_HTTP_ENDPOINT`. So every command that sends queued rows (`flush`, with
+or without `--all`, `drain`, `import --flush`, and `backfill`) sends each queue
+with a config that writes to its table, out of the global config's project
+rules, the config of a workspace that no rule applies to, and the one of the
+current workspace, each with the current environment. Only the configs that
+queue rows in the queue's spool directory count: a config whose `spool_dir` is
+another directory, once links are resolved, never wrote there, but one whose `~`
+cannot be expanded may have. A config whose spool directory is not set (no
+`spool_dir` of its own or in `"defaults"`, and no `BQAA_SPOOL_DIR`) counts in
+the `spool` folder of every host plugin data directory
+(`~/.gemini/*/plugin_data/bigquery-agent-analytics-antigravity`) and in the
+one in the temp directory, as the hooks queue rows under the `PLUGIN_DATA` of
+the host that runs them. The hooks may also run without the shell's
+`BQAA_SPOOL_DIR`, so the configs count as they are without it too. A project
+rule writes to the table it names even
+while it is off, as it may have queued rows before; another config does while
+its tracing is on. `BQAA_TRACE_ENABLED=false` stops new rows, not the ones
+queued before, so the configs count as they would without it. When none of them
+names a table, its rows are from before, and every config that names it counts.
+Where they all use one `http_endpoint`, or `BQAA_BIGQUERY_API_BASE` sends every
+request to one place, every queue is sent as before. Otherwise a queue goes to
+the `http_endpoint` of the configs that write to its table, with the current
+workspace's config (its token command included) when that is for the same
+endpoint, as before, or else with one of theirs, one whose tracing is on when
+there is one, as the token command of a rule that is off may be out of use.
+It is left as it is instead, and when it holds rows it reports
+`outcome: "error"`, the command exits `1`, and the text output counts it on a
+`Left queued:` line, when:
+
+- configs with different `http_endpoint` values write to its table, or may.
+  `last_error` starts with `endpoint_conflict:` and says which case it is:
+  - configs that are on disagree. Give them one `http_endpoint`, or separate
+    tables. A workspace that `BQAA_TRACE_ENABLED=false` or its workspace-local
+    config turns off counts as on while its project rule is on, as either stops
+    new rows, not the ones queued before.
+  - the configs that are on agree, but a project rule that is off names the
+    table with another `http_endpoint`. It may have queued rows there before,
+    and rows do not record their endpoint, so they could reach one that their
+    owner never chose, such as a private or regional endpoint. Give the configs
+    one `http_endpoint`, or remove the rule that is off; the rows it queued
+    then go to the other endpoint.
+  - a config with another `http_endpoint` turns
+    `allow_workspace_destination_override` on, which lets a workspace choose
+    its table, so it counts for every table in its spool directory when it is
+    a project rule or its tracing is on, or while `BQAA_TRACE_ENABLED=true` is
+    set. Give the configs one `http_endpoint`, give that config a `spool_dir`
+    of its own, or turn the override off in it.
+- no config names its table in its spool directory, while the configs use more
+  than one `http_endpoint`: `endpoint_unknown:`. Flush it from the workspace
+  that queued it (`flush --workspace <dir>`).
+- the global config cannot be read, so the rules that may set an endpoint are
+  unknown, or `scripts/config.py` is missing while a rule sets one:
+  `routing_unavailable:`.
+
+The hooks check a queue this way, with their own environment, before they start
+a background drainer for it, and start none for a queue that would be left, or
+while the global config cannot be read: its rows wait for a `flush` that can
+send them. They pass `--routed` to a drainer they start, which then skips the
+check, as the endpoint and table it is given would hide a conflict. When the
+check stops them, they write the table, the reason, and what to do to
+`errors.log` in the state directory, with no path, at most once an hour for
+each table and reason. `status` shows the same as `upload held`
+(`upload_held` in `--json`, `null` while nothing is held), and `doctor` fails
+`queue_routing`, or warns while the workspace does not trace; both check with
+the shell's environment, which may differ from the hooks'. Both skip the check
+for a workspace without a destination, as the hooks queue nothing for it, and
+without `scripts/config.py`, which the hooks need; `status` also skips it
+while it cannot read the spool. `scripts/drainer.py` run by hand checks its
+queue unless `--routed` is given, and prints the
+`Left queued:` line to stderr. When it sends the queue with another config, its
+`--batch-size`, `--max-batch-bytes`, `--max-retry-age`, `--http-timeout`, and
+`--partition-expiration-days` apply to that config too.
 
 `bqaa_agy.py import` writes rows only for a workspace whose tracing is on, as
 the hooks do. For a workspace that was never enabled or opted out, one whose

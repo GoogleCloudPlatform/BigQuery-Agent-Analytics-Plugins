@@ -1053,7 +1053,15 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         )
         self.assertEqual(d_types.http_timeout_s, 15.0)
         self.assertEqual(d_types.max_retry_age_s, 86_400)
-        self.assertEqual(d_types.http_endpoint, "https://bq-base.example.test")
+        # As in config.py, BQAA_BIGQUERY_API_BASE sets no endpoint: the client puts
+        # it above the endpoint.
+        self.assertEqual(d_types.http_endpoint, "")
+        self.assertEqual(
+            bigquery_rest.BigQueryRestClient.from_config(
+                d_types, env={"BQAA_BIGQUERY_API_BASE": "https://bq-base.example.test///"}
+            ).api_base,
+            "https://bq-base.example.test/bigquery/v2",
+        )
 
         # bigquery_rest.resolve_api_base ignores slash-only env vars and falls through to cfg.
         cfg_ep_obj = types.SimpleNamespace(http_endpoint="https://cfg.example.test///")
@@ -1091,6 +1099,201 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
                 max_batch_bytes=None,
             )
         self.assertEqual(d_nan.http_timeout_s, 15.0)
+
+    def test_project_rule_http_endpoint_beats_bqaa_http_endpoint(self) -> None:
+        """BQAA_HTTP_ENDPOINT does not override a project rule's http_endpoint.
+
+        The config resolves http_endpoint from a project rule before the
+        variable, and the client keeps that order. BQAA_BIGQUERY_API_BASE and
+        an explicit api_base still win, and the variable applies when the
+        config has no endpoint.
+        """
+        root = Path(self.tmp.name)
+        ws = root / "routed_ws"
+        ws.mkdir()
+        cfg_path = root / "bqaa_endpoint_rule.json"
+        cfg_path.write_text(
+            json.dumps({
+                "defaults": {"http_endpoint": "https://defaults.example.test"},
+                "projects": {str(ws): {"http_endpoint": "https://proj.example.test/"}},
+            }),
+            encoding="utf-8",
+        )
+        env = {
+            "HOME": str(root),
+            "TMPDIR": str(root),
+            "BQAA_HTTP_ENDPOINT": "https://env.example.test",
+        }
+        cfg = config.resolve_config(
+            workspace_paths=[str(ws)], config_path=str(cfg_path), env=env
+        )
+        self.assertEqual(cfg.http_endpoint, "https://proj.example.test")
+        self.assertEqual(
+            bigquery_rest.BigQueryRestClient.from_config(cfg, env=env).api_base,
+            "https://proj.example.test/bigquery/v2",
+        )
+        # Without a project rule, the variable is above "defaults" in the config.
+        unrouted = config.resolve_config(
+            workspace_paths=[str(root / "unrouted_ws")], config_path=str(cfg_path), env=env
+        )
+        self.assertEqual(
+            bigquery_rest.BigQueryRestClient.from_config(unrouted, env=env).api_base,
+            "https://env.example.test/bigquery/v2",
+        )
+        with_base = {**env, "BQAA_BIGQUERY_API_BASE": "https://base.example.test"}
+        self.assertEqual(
+            bigquery_rest.BigQueryRestClient.from_config(cfg, env=with_base).api_base,
+            "https://base.example.test/bigquery/v2",
+        )
+
+        resolve = bigquery_rest.resolve_api_base
+        project = types.SimpleNamespace(http_endpoint="https://proj.example.test")
+        env_only = {"BQAA_HTTP_ENDPOINT": "https://env.example.test"}
+        self.assertEqual(
+            resolve(project, env=env_only), "https://proj.example.test/bigquery/v2"
+        )
+        self.assertEqual(
+            resolve(
+                types.SimpleNamespace(http_endpoint="https://bigquery.googleapis.com"),
+                env={**env_only, "BQAA_BIGQUERY_API_BASE": "https://base.example.test"},
+            ),
+            "https://base.example.test/bigquery/v2",
+        )
+        self.assertEqual(
+            resolve(project, api_base="https://explicit.example.test", env=with_base),
+            "https://explicit.example.test/bigquery/v2",
+        )
+        blank_env = {"BQAA_HTTP_ENDPOINT": " /// ", "BQAA_BIGQUERY_API_BASE": "///"}
+        for no_endpoint in (
+            None,
+            types.SimpleNamespace(),
+            types.SimpleNamespace(http_endpoint=None),
+            types.SimpleNamespace(http_endpoint=""),
+            types.SimpleNamespace(http_endpoint="///"),
+        ):
+            with self.subTest(cfg=no_endpoint):
+                self.assertEqual(
+                    resolve(no_endpoint, env=env_only), "https://env.example.test/bigquery/v2"
+                )
+                self.assertEqual(
+                    resolve(no_endpoint, api_base=" / ", env=blank_env),
+                    bigquery_rest.DEFAULT_API_BASE,
+                )
+                self.assertEqual(resolve(no_endpoint, env={}), bigquery_rest.DEFAULT_API_BASE)
+
+    def test_resolve_api_base_skips_values_that_are_not_strings(self) -> None:
+        """An api_base or variable that is not a string is skipped, as a blank one is."""
+        resolve = bigquery_rest.resolve_api_base
+        cfg = types.SimpleNamespace(http_endpoint="https://cfg.example.test")
+        env_only = {"BQAA_HTTP_ENDPOINT": "https://env.example.test"}
+        for bad in (None, 123, True, b"https://bytes.example.test", ["https://list.example.test"]):
+            with self.subTest(bad=bad):
+                try:
+                    via_api_base = resolve(cfg, api_base=bad, env={})
+                    via_base_variable = resolve(cfg, env={"BQAA_BIGQUERY_API_BASE": bad})
+                    via_endpoint_variable = resolve(None, env={"BQAA_HTTP_ENDPOINT": bad})
+                    client = bigquery_rest.BigQueryRestClient(api_base=bad, env=env_only)
+                except (AttributeError, TypeError) as exc:
+                    self.fail(f"{bad!r} raised {exc!r}")
+                self.assertEqual(via_api_base, "https://cfg.example.test/bigquery/v2")
+                self.assertEqual(via_base_variable, "https://cfg.example.test/bigquery/v2")
+                self.assertEqual(via_endpoint_variable, bigquery_rest.DEFAULT_API_BASE)
+                self.assertEqual(client.api_base, "https://env.example.test/bigquery/v2")
+
+    def test_detached_drainer_resolves_the_api_base_its_caller_does(self) -> None:
+        """The drainer that ensure_drainer starts sends rows where its caller would.
+
+        It resolves config without a workspace, so a project rule's http_endpoint
+        reaches it only through what ensure_drainer passes on. There too,
+        BQAA_BIGQUERY_API_BASE must beat that endpoint, and the endpoint must beat
+        BQAA_HTTP_ENDPOINT, as in the caller's client, with or without config.py.
+        """
+        root = Path(self.tmp.name)
+        ws = root / "parity_ws"
+        ws.mkdir()
+        orig_import = drainer._import_sibling
+        ambient_envs = (
+            {},
+            {"BQAA_HTTP_ENDPOINT": "https://ambient-env.example.test"},
+            {"BQAA_BIGQUERY_API_BASE": "https://api-base.example.test"},
+            {
+                "BQAA_HTTP_ENDPOINT": "https://ambient-env.example.test",
+                "BQAA_BIGQUERY_API_BASE": "https://api-base.example.test",
+            },
+        )
+
+        def check(label: str, caller_cfg: Any, env: dict[str, str]) -> None:
+            with self.subTest(label):
+                with mock.patch.dict(os.environ, env, clear=True):
+                    expected = bigquery_rest.BigQueryRestClient.from_config(caller_cfg).api_base
+                captured: dict[str, Any] = {}
+
+                def _fake_popen(cmd: list[str], **kwargs: Any) -> mock.MagicMock:
+                    captured["argv"] = list(cmd[2:])
+                    captured["env"] = dict(kwargs.get("env") or {})
+                    return mock.MagicMock()
+
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                    drainer.subprocess, "Popen", side_effect=_fake_popen
+                ):
+                    self.assertTrue(drainer.ensure_drainer(caller_cfg))
+                child_env = captured["env"]
+                self.assertEqual(
+                    child_env.get("BQAA_BIGQUERY_API_BASE"), env.get("BQAA_BIGQUERY_API_BASE")
+                )
+                for without_config in (False, True):
+                    seen: dict[str, str] = {}
+
+                    def _import(name: str, without_config: bool = without_config) -> Any:
+                        return None if without_config and name == "config" else orig_import(name)
+
+                    def _fake_drain(dest_dir: Any, cfg: Any, **kwargs: Any) -> dict[str, Any]:
+                        # As drain_destination builds its client.
+                        seen["api_base"] = bigquery_rest.BigQueryRestClient.from_config(
+                            cfg
+                        ).api_base
+                        return {"outcome": "ok"}
+
+                    with mock.patch.dict(os.environ, child_env, clear=True), mock.patch.object(
+                        drainer, "_import_sibling", side_effect=_import
+                    ), mock.patch.object(drainer, "drain_destination", side_effect=_fake_drain):
+                        self.assertEqual(drainer.main(captured["argv"]), 0)
+                    self.assertEqual(seen["api_base"], expected, f"without config.py: {without_config}")
+
+        # The project rule names the default endpoint, another one, or none, for a
+        # table of its own: ensure_drainer starts no drainer for a table that
+        # configs with different endpoints share (see drainer.route_queues).
+        for index, rule_ep in enumerate(
+            ("https://bigquery.googleapis.com", "https://proj.example.test/", None)
+        ):
+            cfg_path = root / f"bqaa_parity_{index}.json"
+            rule = {"dataset": "ws_ds"}
+            if rule_ep is not None:
+                rule["http_endpoint"] = rule_ep
+            cfg_path.write_text(
+                json.dumps({
+                    "defaults": {
+                        "enabled": True,
+                        "gcp_project": "demo-gcp",
+                        "dataset": "agent_analytics",
+                        "spool_dir": str(self.spool_root),
+                        "http_endpoint": "https://defaults.example.test",
+                    },
+                    "projects": {str(ws): rule},
+                }),
+                encoding="utf-8",
+            )
+            for ambient in ambient_envs:
+                env = {"HOME": str(root), "TMPDIR": str(root), **ambient}
+                caller_cfg = config.resolve_config(
+                    workspace_paths=[str(ws)], config_path=str(cfg_path), env=env
+                )
+                check(f"rule={rule_ep!r} env={sorted(ambient)}", caller_cfg, env)
+        # An endpoint of only slashes is none, so the variables pass on unchanged.
+        for ambient in ambient_envs:
+            env = {"HOME": str(root), "TMPDIR": str(root), **ambient}
+            slashes = FakeConfig(spool_dir=str(self.spool_root), http_endpoint="///")
+            check(f"http_endpoint='///' env={sorted(ambient)}", slashes, env)
 
     def test_ensure_drainer_fails_closed_on_malformed_access_token_command(
         self,
@@ -2247,10 +2450,11 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         self.assertEqual(persisted["outcome"], "timeout")
         self.assertEqual(persisted["last_error"], "drain_timeout")
 
-        # Verify drainer.main also exits 1 on partial-progress timeout.
+        # Verify drainer.main also exits 1 on partial-progress timeout (as started
+        # by ensure_drainer, which has checked the queue's endpoint).
         with mock.patch.object(drainer, "drain_destination", return_value=res):
             with mock.patch.object(drainer, "_load_drainer_config", return_value=self.cfg):
-                rc = drainer.main(["--dest-dir", str(dest)])
+                rc = drainer.main(["--dest-dir", str(dest), "--routed"])
         self.assertEqual(rc, 1)
 
         # Even if an earlier envelope recorded a non-timeout error, hitting the
@@ -5241,6 +5445,91 @@ class FlushWaitDrainerTests(unittest.TestCase):
                 wait_for_lock=True,
                 client=self.client,
             )
+
+    def test_skipped_destination_result_counts_the_queue_without_draining_it(self) -> None:
+        """A queue that ``flush`` or ``drain`` leaves for a reason is only counted.
+
+        No lock, request, or drain status: queued rows give an error naming the
+        reason, an empty or missing queue is idle, and a queue that cannot be
+        listed is an error with an incomplete count.
+        """
+        _, dest = self._queue("ds_held", 2)
+        empty = self.spool_root / "dest-0000000000000000"
+        empty.mkdir(mode=0o700)
+        missing = self.spool_root / "dest-1111111111111111"
+        reason = "endpoint_conflict: held in a test"
+        with mock.patch.object(
+            drainer, "acquire_dest_lock", side_effect=AssertionError("lock touched")
+        ):
+            for wait in (False, True):
+                with self.subTest(wait=wait):
+                    keys = self.BASE_KEYS | (
+                        {"lock_wait_s", "lock_wait_timed_out"} if wait else set()
+                    )
+                    held = drainer.skipped_destination_result(dest, reason, wait_for_lock=wait)
+                    self.assertEqual(set(held), keys)
+                    self.assertEqual(
+                        [held[k] for k in ("outcome", "last_error", "pending_remaining", "dest_dir")],
+                        ["error", reason, 2, str(dest)],
+                    )
+                    self.assertIs(held["pending_count_complete"], True)
+                    if wait:
+                        self.assertEqual(
+                            (held["lock_wait_s"], held["lock_wait_timed_out"]), (0.0, False)
+                        )
+                    for idle_dir in (empty, missing):
+                        idle = drainer.skipped_destination_result(
+                            idle_dir, reason, wait_for_lock=wait
+                        )
+                        self.assertEqual(set(idle), keys)
+                        self.assertEqual(
+                            [idle[k] for k in ("outcome", "last_error", "pending_remaining")],
+                            ["idle", None, 0],
+                        )
+            with mock.patch.object(
+                drainer._spool, "list_pending_files",
+                side_effect=PermissionError(13, "Permission denied"),
+            ):
+                unreadable = drainer.skipped_destination_result(dest, reason)
+        self.assertEqual(unreadable["outcome"], "error")
+        self.assertIs(unreadable["pending_count_complete"], False)
+        self.assertTrue(
+            unreadable["last_error"].startswith(f"{reason}; queue_dir_unreadable: "), unreadable
+        )
+        self.assertEqual(len(spool.list_pending_files(dest)), 2)
+        self.assertFalse(spool.status_file(dest).exists())
+        self.assertFalse(missing.exists())
+        self.assertEqual(self.server.requests, [])
+
+    def test_wait_drains_each_destination_with_the_config_given_for_it(self) -> None:
+        """A queue in ``cfg_by_dest`` is sent with that config, to its http_endpoint."""
+        server_b = MockBigQueryServer()
+        self.addCleanup(server_b.close)
+        cfg_a, dest_a = self._queue("ds_route_a", 1)
+        cfg_b, dest_b = self._queue("ds_route_b", 1)
+        cfg_b.http_endpoint = server_b.base_url
+        env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("BQAA_BIGQUERY_API_BASE", "BQAA_HTTP_ENDPOINT")
+        }
+        env["BQAA_ACCESS_TOKEN"] = "tok-route"
+        with mock.patch.dict(os.environ, env, clear=True):
+            results = drainer.drain_destinations_with_wait(
+                [dest_a, dest_b], cfg_a, timeout_s=30, cfg_by_dest={dest_b: cfg_b}
+            )
+        self.assertEqual([r["outcome"] for r in results], ["ok", "ok"])
+
+        def insert_paths(server: MockBigQueryServer) -> list[str]:
+            return [
+                req["path"] for req in server.requests
+                if req["method"] == "POST" and req["path"].endswith("/insertAll")
+            ]
+
+        (path_a,) = insert_paths(self.server)
+        (path_b,) = insert_paths(server_b)
+        self.assertIn("/datasets/ds_route_a/", path_a)
+        self.assertIn("/datasets/ds_route_b/", path_b)
+        self.assertEqual(spool.list_pending_files(dest_a) + spool.list_pending_files(dest_b), [])
 
     def test_validate_wait_timeout_accepts_finite_non_negative_seconds_only(self) -> None:
         for value, expected in (

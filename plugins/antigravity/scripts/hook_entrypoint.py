@@ -2515,6 +2515,28 @@ def _rotated_steps_match_live_turn(
   return False
 
 
+def _log_held_queue(
+    cfg: Any,
+    reason: str,
+    env_map: Mapping[str, str],
+    *,
+    state_mod: Any,
+    drainer_mod: Any,
+) -> None:
+  """Logs, at most once an hour, that no drainer starts for a queue flush keeps.
+
+  The line names the table and why (see drainer.describe_hold), not a path.
+  """
+  state_mod.append_error_log(
+      cfg.state_dir,
+      f"Background upload to {cfg.gcp_project}.{cfg.dataset}.{cfg.table} is "
+      f"held: {drainer_mod.describe_hold(reason)} Its rows stay queued (see "
+      "status).",
+      env=env_map,
+      once_per_s=3600.0,
+  )
+
+
 def _spawn_drainer(
     cfg: Any,
     rows: list[dict[str, Any]],
@@ -2538,7 +2560,12 @@ def _spawn_drainer(
       drainer_mod = importlib.import_module(
           f"{pkg}.drainer" if pkg else "drainer"
       )
-      drainer_mod.ensure_drainer(cfg)
+      drainer_mod.ensure_drainer(
+          cfg,
+          on_held=lambda reason: _log_held_queue(
+              cfg, reason, env_map, state_mod=state_mod, drainer_mod=drainer_mod
+          ),
+      )
     except Exception as exc:
       state_mod.append_error_log(
           cfg.state_dir,

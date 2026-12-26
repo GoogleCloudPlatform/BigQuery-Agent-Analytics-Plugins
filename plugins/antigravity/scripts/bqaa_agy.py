@@ -381,19 +381,6 @@ def _expand_user_path(raw: str, env: Mapping[str, str]) -> str:
     return raw
 
 
-def _lstat_dir_owned(path: Path, euid: int | None) -> os.stat_result | None:
-    """Returns lstat for a real (non-symlink) directory owned by euid, else None."""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return None
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        return None
-    if euid is not None and getattr(st, "st_uid", euid) != euid:
-        return None
-    return st
-
-
 def _candidate_activity_mtime(path: Path) -> float:
     """Most recent activity time for a host plugin data dir (bounded, no symlinks).
 
@@ -451,31 +438,15 @@ def _candidate_activity_mtime(path: Path) -> float:
 def _discover_plugin_data_dirs(env: Mapping[str, str] | None = None) -> list[Path]:
     """Returns host plugin data dirs for this plugin, most recently active first.
 
-    Hosts place per-plugin data at `~/.gemini/<app-data-dir>/plugin_data/<plugin>`.
-    Only one directory level under `~/.gemini` is scanned. Every traversed
-    component must be a real directory (not a symlink) owned by the current user,
-    matching the symlink rules used for spool and state directories.
+    The directories are those of spool.host_plugin_data_dirs: hosts place
+    per-plugin data at `~/.gemini/<app-data-dir>/plugin_data/<plugin>`, and
+    every component must be a real directory owned by the current user.
     """
     active_env = env if env is not None else os.environ
     home = Path(_expand_user_path("~", active_env))
     if _has_unexpanded_tilde(home):
         return []
-    gemini_dir = home / ".gemini"
-    getuid = getattr(os, "geteuid", None)
-    euid = int(getuid()) if getuid is not None else None
-    # The search root itself must also be a real directory owned by the user.
-    if _lstat_dir_owned(gemini_dir, euid) is None:
-        return []
-    found: list[Path] = []
-    try:
-        children = sorted(gemini_dir.iterdir(), key=lambda p: p.name)
-    except OSError:
-        return []
-    for child in children:
-        plugin_data = child / "plugin_data"
-        candidate = plugin_data / _PLUGIN_NAME
-        if all(_lstat_dir_owned(p, euid) is not None for p in (child, plugin_data, candidate)):
-            found.append(candidate)
+    found = _spool.host_plugin_data_dirs(home)
     # Most recent activity first; ties broken deterministically by path.
     found.sort(key=lambda p: (-_candidate_activity_mtime(p), str(p)))
     return found
@@ -1797,7 +1768,8 @@ def _resolve_config(
         base_workspace_override=cfg.allow_workspace_destination_override,
         workspace_gcp_project=ws_project,
     )
-    best_prefix = winner[1] if winner is not None else ""
+    # The rule's own key, as config.py records it: `enable` and `disable` look it up.
+    best_prefix = winner[0] if winner is not None else ""
     best_rule: Mapping[str, Any] | None = winner[2] if winner is not None else None
     enabled_overridden_by_project = False
     if best_rule is not None:
@@ -2006,9 +1978,11 @@ def _reconcile_project_rules(projects: Mapping[str, Any], keys: Sequence[str]) -
     routing setting missing from that key would silently fall back to
     ``defaults``. A key that leaves out a safety setting (``enabled``,
     ``dry_run``, ``privacy_mode``, ``record_hostname``,
-    ``allow_workspace_destination_override``) inherits it from ``defaults`` and
-    environment variables instead, which can be stricter than any key, so only a
-    fail-closed value is copied and the result is never looser than before.
+    ``allow_workspace_destination_override``), or gives one a value the resolver
+    ignores (such as null), inherits it from ``defaults`` and environment
+    variables instead, which can be stricter than any key, so only a fail-closed
+    value is copied, over such a value too, and the result is never looser than
+    before.
     Values the keys disagree on stay as written. Returns notices naming every
     copied setting and every disagreement, including a safety setting that one
     key loosens and another leaves to be inherited.
@@ -2033,7 +2007,7 @@ def _reconcile_project_rules(projects: Mapping[str, Any], keys: Sequence[str]) -
             }
             if True in states.values():
                 for k in order:
-                    if field not in projects[k]:
+                    if states[k] is None:
                         projects[k][field] = _FAIL_CLOSED_RULE_VALUES[field]
                         copied[k].append(field)
                         states[k] = True
@@ -2198,10 +2172,11 @@ def _command_target(workspace: Path, config_arg: str | None) -> str | None:
     return args if _shown_exactly(str(workspace), args) else None
 
 
-# Said instead of a command that _command_target rules out.
+# Said instead of a command that _command_target or _local_destination_refusal
+# rules out.
 _NO_COMMAND_NOTE = (
-    "(No command to copy is given, as a path in it holds a secret or a character "
-    "that may not be shown or copied exactly.)"
+    "(No command to copy is given, as a path or value in it holds a secret or a "
+    "character that may not be shown or copied exactly.)"
 )
 
 
@@ -2220,13 +2195,107 @@ def _with_exact_commands(message: str) -> str:
     )
 
 
-def _enable_notice(text: str, target_args: str | None, options: str = "") -> str:
+def _enable_notice(text: str, target_args: str | None) -> str:
     """`text`, then the project-scope `enable` command if it is shown exactly."""
     if target_args is not None:
-        command = f"bqaa_agy.py enable{target_args}{options}"
+        command = f"bqaa_agy.py enable{target_args}"
         if _redact_display_line(f"{text} {command}").endswith(f" {command}"):
             return f"{text} {command}"
     return f"{text} enable without the workspace-local scope. {_NO_COMMAND_NOTE}"
+
+
+def _option_arg(flag: str, value: str) -> str:
+    """` flag value` for a suggested command, with `value` quoted for the shell.
+
+    A value that starts with "-" is joined to its flag with "=", as argparse
+    would take it for another option otherwise.
+    """
+    if value.startswith("-"):
+        return f" {flag}={_shell_arg(value)}"
+    return f" {flag} {_shell_arg(value)}"
+
+
+def _local_destination_refusal(
+    args: argparse.Namespace, workspace: Path, target_args: str | None, cfg_path: Path
+) -> str | None:
+    """Why `enable --local` refuses its destination flags, or None when it takes them.
+
+    A workspace-local config ignores the destination unless the global config
+    sets allow_workspace_destination_override for the workspace (at the top
+    level, in defaults, or in the project rule that applies), so only then is it
+    written there. Otherwise the error suggests the same command without --local,
+    which sets it in the workspace's project rule, when that command would be
+    shown exactly: it repeats each value given, which is checked as a path is
+    (see _command_target). While the global config cannot be read, whether it
+    sets the override is unknown, and no command is given: `enable` without
+    --local would replace that file. Each line of an error is cut on its own
+    (see _ERROR_MAX_LINE_CHARS), so the workspace path, which can be long, ends
+    the first line, and what to do next is on a later line that holds no path
+    or warning.
+    """
+    destination = [
+        (flag, value)
+        for flag, value in (
+            ("--gcp-project", args.gcp_project),
+            ("--dataset", args.dataset),
+            ("--table", args.table),
+            ("--location", args.location),
+        )
+        if value is not None
+    ]
+    if not destination:
+        return None
+    data, warning = _read_global_config_file(cfg_path)
+    if warning is None:
+        resolved = _resolve_config(workspace, config_path=cfg_path, global_config=data or {})
+        if getattr(resolved, "allow_workspace_destination_override", False) is True:
+            return None
+    options = [
+        *destination,
+        *(
+            (flag, value)
+            for flag, value in (
+                ("--agy-project", args.agy_project),
+                ("--privacy-mode", args.privacy_mode),
+            )
+            if value is not None
+        ),
+        *(("--tag", tag) for tag in args.tag or ()),
+    ]
+    switches = [
+        flag
+        for flag, on in (
+            ("--no-auto-create-table", args.no_auto_create_table),
+            ("--dry-run", args.dry_run),
+        )
+        if on
+    ]
+    text = (
+        "Refusing enable --local with destination flag(s) "
+        f"({', '.join(flag for flag, _ in destination)}) for workspace {workspace}:\n"
+        "workspace-local configs ignore destination keys unless "
+        "\"allow_workspace_destination_override\": true is set in the global config."
+    )
+    if warning is not None:
+        return (
+            f"{text}\nThe global config cannot be read ({warning}), so whether it is "
+            "set is unknown.\nNothing was changed. Fix that file (see status), then "
+            "run this command again."
+        )
+    text += (
+        " Nothing was changed. To route this workspace to a BigQuery destination, "
+        "run the same command without --local"
+    )
+    args_shown = [_option_arg(flag, value) for flag, value in options]
+    if target_args is None or not all(
+        _shown_exactly(value, shown) for (_, value), shown in zip(options, args_shown)
+    ):
+        return f"{text}.\n{_NO_COMMAND_NOTE}"
+    command = "".join(["enable", target_args, *args_shown, *(f" {s}" for s in switches)])
+    message = f"{text}:\n{_suggested_command(command)}"
+    if _with_exact_commands(message) != message:
+        return f"{text}.\n{_NO_COMMAND_NOTE}"
+    return message
 
 
 def _names_a_credential(key: str) -> bool:
@@ -2266,7 +2335,136 @@ def _scrub_settings(value: Any, depth: int = 0) -> Any:
     return _redact_display_line(value) if isinstance(value, str) else value
 
 
+def _masked_userinfo(value: Any) -> Any:
+    """The URL `value` with the user name and password in it masked, if any.
+
+    As in https://[REDACTED]@host/path: what comes before the last @ of the host
+    part is masked. The host part follows the scheme and its ://, or a leading //
+    when there is no scheme, and ends at the first /, ?, or #. A scheme holds none
+    of /?#@, so a :// in a path, query, or fragment does not end one. A value
+    that is not text is returned as it is.
+    """
+    if not isinstance(value, str):
+        return value
+    scheme, sep, rest = value.partition("://")
+    if not sep or any(c in scheme for c in "/?#@"):
+        scheme, sep, rest = "", "", value
+        if rest.startswith("//"):
+            sep, rest = "//", rest[2:]
+    end = min([len(rest)] + [i for i in map(rest.find, "/?#") if i != -1])
+    host = rest[:end]
+    if "@" not in host:
+        return value
+    return f"{scheme}{sep}[REDACTED]@{host.rpartition('@')[2]}{rest[end:]}"
+
+
+def _copy_parent_rule(
+    data: Mapping[str, Any],
+    projects: dict[str, Any],
+    new_key: str,
+    workspace: Path,
+    cfg_path: Path,
+) -> list[str]:
+    """Starts the new rule ``projects[new_key]`` as a copy of a parent folder's rule.
+
+    The rule that applied to ``workspace`` until now is replaced by the new one,
+    so without a copy its dry_run, privacy_mode, destination, endpoint, token
+    command, and other settings would silently stop applying. Every setting is
+    copied but ``enabled``, which `enable` and `disable` set, and
+    ``agy_project``, which `enable` sets for the workspace.
+
+    Both resolvers name the rule that applied by its own key. Another key for the
+    same folder (``~/proj``, a trailing separator, a symlink) did not apply, and
+    its settings are not copied, but a fail-closed safety setting it gives that
+    the rule that applied leaves to be inherited (leaves out, or gives a value
+    the resolver ignores, such as null) is, as _reconcile_project_rules copies
+    one between such keys, so the new rule is never looser than both.
+    Returns notices naming the settings copied and the ones left out.
+    """
+    before = {k: v for k, v in projects.items() if k != new_key}
+    prior = _resolve_config(
+        workspace, config_path=cfg_path, global_config={**data, "projects": before}
+    )
+    label = "global:project:"
+    parent_key = next(
+        (
+            str(source)[len(label):]
+            for source in getattr(prior, "source_chain", None) or ()
+            if str(source).startswith(label)
+        ),
+        None,
+    )
+    if parent_key is None or not isinstance(before.get(parent_key), dict):
+        return []
+    inherited = {
+        k: copy.deepcopy(v)
+        for k, v in before[parent_key].items()
+        if k not in ("enabled", "agy_project")
+    }
+    folder = Path(_expand_user_path(parent_key, os.environ))
+    others = [] if _has_unexpanded_tilde(folder) else sorted(
+        k
+        for k in {str(folder), *_equivalent_project_keys(before, folder)}
+        if k != parent_key and isinstance(before.get(k), dict)
+    )
+    final = dict(inherited)
+    taken: dict[str, list[str]] = {k: [] for k in others}
+    for field, closed in _FAIL_CLOSED_RULE_VALUES.items():
+        # A value the resolver ignores leaves the setting to be inherited, as
+        # leaving it out does.
+        if field == "enabled" or (
+            field in inherited and _is_fail_closed_value(field, inherited[field]) is not None
+        ):
+            continue
+        for k in others:
+            if field in before[k] and _is_fail_closed_value(field, before[k][field]) is True:
+                final[field] = closed
+                taken[k].append(field)
+    replaced = {field for names in taken.values() for field in names}
+    kept = sorted(field for field in inherited if field not in replaced)
+    notices: list[str] = []
+    if kept:
+        notices.append(
+            f"Copied {', '.join(kept)} from the project rule for {parent_key}, "
+            "which applied to this workspace until now: a project rule replaces the one "
+            "of a parent folder"
+        )
+    missing = object()
+    for k in others:
+        left = sorted(
+            field
+            for field, value in before[k].items()
+            if field not in ("enabled", "agy_project", *taken[k])
+            and final.get(field, missing) != value
+        )
+        parts = [f"copied its fail-closed {', '.join(taken[k])}"] if taken[k] else []
+        if left:
+            parts.append(f"left out its {', '.join(left)}")
+        if parts:
+            notices.append(
+                f"The project rule for {k} names the same folder as {parent_key} but did "
+                f"not apply: {', and '.join(parts)}"
+            )
+    projects[new_key].update(final)
+    return notices
+
+
 def _cmd_enable(args: argparse.Namespace) -> int:
+    blank = [
+        flag
+        for flag, value in (
+            ("--gcp-project", args.gcp_project),
+            ("--dataset", args.dataset),
+            ("--table", args.table),
+            ("--location", args.location),
+        )
+        if value is not None and not value.strip()
+    ]
+    if blank:
+        raise ValueError(
+            f"Refusing enable with a blank value for {', '.join(blank)}: give a "
+            "non-empty value, or leave the flag out. Nothing was changed."
+        )
     workspace = _require_resolved_workspace(args.workspace)
     cfg_path = _require_resolved_config_path(args.config)
     target_args = _command_target(workspace, args.config)
@@ -2295,6 +2493,9 @@ def _cmd_enable(args: argparse.Namespace) -> int:
     notices: list[str] = []
 
     if args.local:
+        refusal = _local_destination_refusal(args, workspace, target_args, cfg_path)
+        if refusal is not None:
+            raise ValueError(refusal)
         local_rel = _WORKSPACE_LOCAL_CANDIDATES[0]
         target = workspace / local_rel
         existing = _read_workspace_local_config(workspace, local_rel)
@@ -2319,14 +2520,6 @@ def _cmd_enable(args: argparse.Namespace) -> int:
         scope = "local"
         written_path = str(target)
         entry = existing
-        if any((args.gcp_project, args.dataset, args.table, args.location)):
-            notices.append(_enable_notice(
-                "Workspace-local destination overrides (gcp_project/dataset/table/location) "
-                "require \"allow_workspace_destination_override\": true in the global "
-                "config. For per-project routing, prefer:",
-                target_args,
-                " --gcp-project ... --dataset ...",
-            ))
     else:
         data = _load_global_config(cfg_path)
         if args.is_global:
@@ -2346,11 +2539,16 @@ def _cmd_enable(args: argparse.Namespace) -> int:
             if not isinstance(projects, dict):
                 projects = {}
                 data["projects"] = projects
+            had_rule = isinstance(projects.get(str(workspace)), dict)
             # Keys naming the same directory under another spelling (`~/proj`, a
             # trailing separator, a symlink) tie on specificity. Update them all in
             # place and keep their settings in step, so no spelling can mask the
             # update or resolve without the routing another one carries.
             project_key, aliases_updated = _project_keys_for_write(projects, workspace)
+            if not had_rule and project_key == str(workspace):
+                notices.extend(
+                    _copy_parent_rule(data, projects, project_key, workspace, cfg_path)
+                )
             target_keys = [project_key, *aliases_updated]
             for target_key in target_keys:
                 target = projects[target_key]
@@ -2381,10 +2579,13 @@ def _cmd_enable(args: argparse.Namespace) -> int:
     # Notices and text name paths, which may hold a secret, so they are redacted
     # as errors are. JSON fields that hold a path keep it as given, as in `status`.
     notices = [_redact_display_line(notice) for notice in notices]
-    # Print the token command the way `status` and `projects` do, with secrets masked.
+    # Print the token command the way `status` and `projects` do, with secrets masked,
+    # and the endpoint without a user name or password in its URL.
     entry_out = dict(entry)
     if "access_token_command" in entry_out:
         entry_out["access_token_command"] = _redacted_command(entry_out["access_token_command"])
+    if "http_endpoint" in entry_out:
+        entry_out["http_endpoint"] = _masked_userinfo(entry_out["http_endpoint"])
     effective = {
         "enabled": bool(getattr(resolved, "enabled", False)),
         "dry_run": bool(getattr(resolved, "dry_run", False)),
@@ -2480,10 +2681,17 @@ def _cmd_disable(args: argparse.Namespace) -> int:
             if not isinstance(projects, dict):
                 projects = {}
                 data["projects"] = projects
+            had_rule = isinstance(projects.get(str(workspace)), dict)
             # Opt out every key naming the same directory, in place, so an enabling
             # alias such as `~/proj` cannot survive the disable and a later enable
             # finds the alias's settings where they were.
             project_key, aliases_updated = _project_keys_for_write(projects, workspace)
+            if not had_rule and project_key == str(workspace):
+                # As enable does: a later enable updates this rule in place, and
+                # keeps the settings that applied before it then.
+                notices.extend(
+                    _copy_parent_rule(data, projects, project_key, workspace, cfg_path)
+                )
             target_keys = [project_key, *aliases_updated]
             for target_key in target_keys:
                 projects[target_key]["enabled"] = False
@@ -2588,6 +2796,8 @@ def _cmd_projects(args: argparse.Namespace) -> int:
         defaults_out["access_token_command"] = _redacted_command(
             defaults_out["access_token_command"]
         )
+    if "http_endpoint" in defaults_out:
+        defaults_out["http_endpoint"] = _masked_userinfo(defaults_out["http_endpoint"])
     # A warning may name a project key, which may hold a secret, so it is
     # redacted as an error is, the same for --json as for the text output.
     warnings = [_redact_display_line(w) for w in warnings]
@@ -3233,6 +3443,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
     state_dir_raw = str(getattr(cfg, "state_dir", "") or "").strip()
     if _state is not None and state_dir_raw:
         outbox_stats = _state.outbox_status(state_dir_raw)
+    # A spool that cannot be read is the error to fix first.
+    held = None if spool_error else _upload_hold(cfg, cfg_path)
 
     payload: dict[str, Any] = {
         "ok": not bool(spool_error),
@@ -3259,6 +3471,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         },
         "spool": stats,
         "outbox": outbox_stats,
+        "upload_held": held,
     }
     if spool_error:
         payload["error"] = spool_error
@@ -3293,6 +3506,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
         f"  spool pending : {stats['pending_files']} file(s), {stats['pending_rows']} row(s), {stats['pending_bytes']} bytes",
         f"  dead-letter   : {stats['dead_letter_files']} file(s), {stats['dead_letter_rows']} row(s)",
     ]
+    if held is not None:
+        lines.append(f"  upload held   : {_drainer.describe_hold(held)}")
     if outbox_stats["pending_files"] > 0 or outbox_stats["quarantined_files"] > 0:
         lines.append(
             f"  outbox        : {outbox_stats['pending_files']} pending, {outbox_stats['quarantined_files']} quarantined"
@@ -3504,6 +3719,18 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         )
         _record("state_permissions", st_ok, f"{state_dir_raw}: {st_msg}")
 
+    if _upload_hold_checked(cfg):
+        held = _upload_hold(cfg, cfg_path)
+        _record(
+            "queue_routing",
+            held is None,
+            "flush and the hooks send this table's queue"
+            if held is None
+            else "flush and the hooks leave this table's queue unsent: "
+            + _drainer.describe_hold(held),
+            advisory=not cfg_enabled,
+        )
+
     if args.live:
         if not gcp_project or not dataset:
             _record(
@@ -3581,6 +3808,58 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         lines.append(f"  [{marker}] {c['name']}: {c['detail']}")
     _emit(payload, as_json=bool(args.json), text_lines=lines)
     return 0 if overall_ok else 1
+
+
+def _drain_configs(cfg: Any, cfg_path: Path, targets: Sequence[Path]) -> dict[Path, Any]:
+    """The config to drain each queue in `targets` with, or why it stays queued (a str).
+
+    See drainer.route_queues; the global config is read as the resolver here reads it.
+    """
+    return _drainer.route_queues(
+        cfg,
+        targets,
+        config_mod=_import_sibling("config"),
+        config_path=cfg_path,
+        read_config=_read_global_config_file,
+    )
+
+
+def _upload_hold_checked(cfg: Any) -> bool:
+    """Whether `status` and `doctor` check why the queue of `cfg` may stay unsent.
+
+    Not for a dry run, which sends nothing, nor for a config without a
+    destination, as the hooks queue no rows for it, nor without config.py, which
+    the hooks need. Without it every queue stays while a project rule sets an
+    http_endpoint, and `status` gives no warning about a global config that
+    cannot be read, so the reason would point to what it does not show.
+    """
+    return (
+        not bool(getattr(cfg, "dry_run", False))
+        and all(getattr(cfg, key, "") for key in ("gcp_project", "dataset", "table"))
+        and _import_sibling("config") is not None
+    )
+
+
+def _upload_hold(cfg: Any, cfg_path: Path) -> str | None:
+    """Why `flush` and the hooks leave the queue of `cfg` unsent, or None.
+
+    See drainer.route_queues. It is checked with this shell's environment, which
+    may differ from the one the hooks run with, and only where
+    _upload_hold_checked says so.
+    """
+    if not _upload_hold_checked(cfg):
+        return None
+    dest = _spool.destination_dir(cfg)
+    plan = _drain_configs(cfg, cfg_path, [dest])[dest]
+    return plan if isinstance(plan, str) else None
+
+
+def _drain_routed(cfg: Any, cfg_path: Path, dest: Path, **kwargs: Any) -> dict[str, Any]:
+    """Drains `dest` as `flush` does: with the config for its endpoint, or not at all."""
+    drain_cfg = _drain_configs(cfg, cfg_path, [dest])[dest]
+    if isinstance(drain_cfg, str):
+        return _drainer.skipped_destination_result(dest, drain_cfg)
+    return _drainer.drain_destination(dest, drain_cfg, **kwargs)
 
 
 def _cmd_flush(args: argparse.Namespace) -> int:
@@ -3690,22 +3969,37 @@ def _cmd_flush(args: argparse.Namespace) -> int:
     else:
         targets.append(_spool.destination_dir(cfg))
 
-    results: list[dict[str, Any]] = []
+    # Each queue goes to the endpoint of the configs that write to it, or stays.
+    plan = _drain_configs(cfg, cfg_path, targets)
+    drainable = [dest for dest in targets if not isinstance(plan[dest], str)]
+    drained: list[dict[str, Any]] = []
     if wait:
         # One budget for every lock wait and drain, across --all destinations.
-        results = _drainer.drain_destinations_with_wait(
-            targets, cfg, timeout_s=wait_timeout_s, ignore_backoff=True
+        drained = _drainer.drain_destinations_with_wait(
+            drainable,
+            cfg,
+            timeout_s=wait_timeout_s,
+            ignore_backoff=True,
+            cfg_by_dest={dest: plan[dest] for dest in drainable},
         )
     else:
-        for dest in targets:
+        for dest in drainable:
             res = _drainer.drain_destination(
                 dest,
-                cfg,
+                plan[dest],
                 once=True,
                 ignore_backoff=True,
                 deadline_s=float(args.timeout),
             )
-            results.append(res)
+            drained.append(res)
+    # The queues left are counted after the drains, in the order of the targets.
+    drained_results = iter(drained)
+    results: list[dict[str, Any]] = [
+        _drainer.skipped_destination_result(dest, plan[dest], wait_for_lock=wait)
+        if isinstance(plan[dest], str)
+        else next(drained_results)
+        for dest in targets
+    ]
 
     total_sent = sum(r["rows_sent"] for r in results)
     total_dead = sum(r["rows_dead_lettered"] for r in results)
@@ -3758,6 +4052,7 @@ def _cmd_flush(args: argparse.Namespace) -> int:
                 f"{wait_info['locked_destinations']} destination(s); "
                 "retry with a larger --timeout"
             )
+    text_lines.extend(_drainer.held_queue_lines(results))
     if payload.get("error"):
         text_lines.append(f"Outbox error: {payload['error']}")
     _emit(
@@ -3842,9 +4137,11 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
         and not bool(getattr(cfg, "dry_run", False))
         and (replayed["replayed_files"] > 0 or outbox_res["recovered_files"] > 0)
     ):
-        drain_res = _drainer.drain_destination(
-            dest,
+        # As `flush`: the queue goes to the endpoint of the configs that write to it, or stays.
+        drain_res = _drain_routed(
             cfg,
+            cfg_path,
+            dest,
             once=True,
             ignore_backoff=True,
             deadline_s=float(args.timeout),
@@ -3897,6 +4194,7 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
             f"Drain result: outcome={drain_res['outcome']} sent={drain_res['rows_sent']} "
             f"dead_lettered={drain_res['rows_dead_lettered']} pending={drain_res['pending_remaining']}"
         )
+        lines.extend(_drainer.held_queue_lines([drain_res]))
     if err_parts:
         lines.append(f"Backfill error: {payload['error']}")
     _emit(payload, as_json=bool(args.json), text_lines=lines)
@@ -4198,9 +4496,10 @@ def _import_refusal(cfg: Any, workspace: Path, *, config_given: bool) -> tuple[s
     does not turn tracing off; its rows go to the local dry-run spool.
 
     Neither text names a path, as `import` prints none otherwise. The remedy keeps
-    the limits that apply. A new project rule replaces the one of a parent folder,
-    with its dry_run and privacy_mode, so `enable` is not suggested where a parent
-    folder's rule applies, or where removing a workspace-local opt-out is enough.
+    the limits that apply: where a parent folder's rule applies, it asks for a rule
+    for this workspace that repeats them, as a new project rule replaces that one,
+    and where removing a workspace-local opt-out is enough, it says so instead of
+    suggesting `enable`.
     """
     global_refused = getattr(cfg, "global_refused", False) is True
     if getattr(cfg, "enabled", False) is True and not global_refused:
@@ -4352,9 +4651,11 @@ def _cmd_import(args: argparse.Namespace) -> int:
         enqueued_files = [str(p) for p in written]
         if args.flush and not dry_run:
             dest = _spool.destination_dir(cfg)
-            drain_res = _drainer.drain_destination(
-                dest,
+            # As `flush`: the queue goes to the endpoint of the configs that write to it, or stays.
+            drain_res = _drain_routed(
                 cfg,
+                cfg_path,
+                dest,
                 once=True,
                 ignore_backoff=True,
                 deadline_s=float(args.timeout),
@@ -4402,6 +4703,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
             f"Flush result: outcome={drain_res['outcome']} sent={drain_res['rows_sent']} "
             f"dead_lettered={drain_res['rows_dead_lettered']}"
         )
+        lines.extend(_drainer.held_queue_lines([drain_res]))
     lines.extend(f"  warning: {warning}" for warning in warnings)
     lines.extend(f"  note: {note}" for note in notes)
     _emit(payload, as_json=bool(args.json), text_lines=lines)
@@ -4592,9 +4894,12 @@ def _cmd_drain(args: argparse.Namespace) -> int:
         )
         return 0
     try:
-        res = _drainer.drain_destination(
-            dest,
+        # As in `flush`: the queue goes to the endpoint of the configs that write
+        # to it (--dest-dir can name another workspace's queue), or stays.
+        res = _drain_routed(
             cfg,
+            cfg_path,
+            dest,
             once=bool(args.once),
             ignore_backoff=bool(args.ignore_backoff),
             deadline_s=float(args.timeout),
@@ -4653,7 +4958,8 @@ def _cmd_drain(args: argparse.Namespace) -> int:
         as_json=bool(args.json),
         text_lines=[
             f"Drain finished: outcome={payload['outcome']} sent={payload['rows_sent']} "
-            f"dead_lettered={payload['rows_dead_lettered']} pending={payload['pending_remaining']}"
+            f"dead_lettered={payload['rows_dead_lettered']} pending={payload['pending_remaining']}",
+            *_drainer.held_queue_lines([payload]),
         ],
     )
     return 1 if payload.get("outcome") in ("error", "timeout", "locked") else 0
