@@ -156,7 +156,9 @@ _TOKEN_PATTERN_SPECS: tuple[
         True,
     ),
     (
-        re.compile(r"\bAIza[0-9A-Za-z_-]{35}"),
+        # A Google API key has a fixed length, so it needs no word boundary: one
+        # glued to the word before it ("key_AIza...") is masked too.
+        re.compile(r"AIza[0-9A-Za-z_-]{35}"),
         re.compile(r"AIza[0-9A-Za-z_-]{35}"),
         re.compile(r"AIza"),
         "[REDACTED:google-api-key]",
@@ -16653,8 +16655,9 @@ def _collect_boundary_token_spans(
     if pm is None:
       break
     ks = pm.start()
-    has_start = _is_word_boundary_start(text, ks, boundaries) or (
-        replacement == "[REDACTED:google-api-key]" and ks == emitted_end
+    # A Google API key starts anywhere (see _TOKEN_PATTERN_SPECS).
+    has_start = replacement == "[REDACTED:google-api-key]" or (
+        _is_word_boundary_start(text, ks, boundaries)
     )
     if not has_start:
       pos = ks + 1
@@ -17400,17 +17403,23 @@ def _collect_spans_once(
         nul_bounds=nul_bounds,
     )
   else:
-    for pat_b, pat_no_b, _, replacement, _ in _TOKEN_PATTERN_SPECS:
+    for pat_b, pat_no_b, prefix_re, replacement, _ in _TOKEN_PATTERN_SPECS:
+      if replacement == "[REDACTED:google-api-key]":
+        # Try a key at each prefix, as one can start inside another
+        # ("AIza1234AIza..."), where finditer would skip the later one. Each
+        # try reads a fixed length, so the scan stays linear.
+        pos = 0
+        while True:
+          pm = prefix_re.search(text, pos)
+          if pm is None:
+            break
+          km = pat_no_b.match(text, pm.start())
+          if km is not None:
+            spans.append((km.start(), km.end(), replacement, 1, 0))
+          pos = pm.start() + 1
+        continue
       for m in pat_b.finditer(text):
         spans.append((m.start(), m.end(), replacement, 1, 0))
-        if replacement == "[REDACTED:google-api-key]":
-          cur_end = m.end()
-          while True:
-            km = pat_no_b.match(text, cur_end)
-            if km is None:
-              break
-            spans.append((cur_end, km.end(), replacement, 1, 0))
-            cur_end = km.end()
     for m in _SK_GENERIC_RE.finditer(text):
       if any(ch.isdigit() for ch in m.group(0)):
         spans.append((m.start(), m.end(), "[REDACTED:api-key]", 1, 0))

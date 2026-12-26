@@ -35,6 +35,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path, PureWindowsPath
 from typing import Any
@@ -71,15 +72,74 @@ def _patch_passwd_home(pw_dir: Any) -> Any:
     return mock.patch.object(pwd, "getpwuid", return_value=entry)
 
 
+def _windows_command_words(command: str) -> list[str]:
+    """Splits ``command`` into the arguments a Windows program gets (its argv).
+
+    These are the C runtime rules, which CommandLineToArgvW and
+    subprocess.list2cmdline follow too: a space or tab outside double quotes
+    ends an argument; 2n backslashes before a double quote give n backslashes,
+    and the quote opens or closes a quoted part; 2n+1 give n backslashes and a
+    literal quote; other backslashes are literal; inside a quoted part, two
+    double quotes give a literal one. A quoted part can be empty, or be part of
+    a longer argument.
+    """
+    words: list[str] = []
+    word: list[str] = []
+    started = quoted = False
+    i = 0
+    while i < len(command):
+        char = command[i]
+        if char == "\\":
+            end = i
+            while end < len(command) and command[end] == "\\":
+                end += 1
+            count = end - i
+            if end < len(command) and command[end] == '"':
+                word.append("\\" * (count // 2))
+                if count % 2:
+                    word.append('"')
+                    end += 1
+            else:
+                word.append("\\" * count)
+            started = True
+            i = end
+        elif char == '"':
+            started = True
+            if quoted and command[i + 1:i + 2] == '"':
+                word.append('"')
+                i += 2
+            else:
+                quoted = not quoted
+                i += 1
+        elif char in " \t" and not quoted:
+            if started:
+                words.append("".join(word))
+                word, started = [], False
+            i += 1
+        else:
+            word.append(char)
+            started = True
+            i += 1
+    if started:
+        words.append("".join(word))
+    return words
+
+
 class LoopbackBQServer:
     """Minimal loopback BigQuery REST v2 server for CLI E2E tests."""
 
     def __init__(self) -> None:
         self.inserted_rows: list[dict[str, Any]] = []
+        # The Authorization header of each insertAll request.
+        self.authorizations: list[str | None] = []
         self.insert_status = 200
         self.insert_body: Any = {}
         self.dataset_status = 200
         self.table_status = 200
+        # How many insertAll requests still find no table, and the body of each
+        # tables.insert request.
+        self.missing_table_inserts = 0
+        self.created_tables: list[Any] = []
         self._lock = threading.Lock()
         self._server = http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), self._make_handler()
@@ -124,6 +184,14 @@ class LoopbackBQServer:
                 with parent._lock:
                     status = parent.insert_status
                     resp_body = parent.insert_body
+                    if self.path.endswith("/insertAll"):
+                        parent.authorizations.append(self.headers.get("Authorization"))
+                        if parent.missing_table_inserts > 0:
+                            parent.missing_table_inserts -= 1
+                            status = 404
+                            resp_body = {"error": {"code": 404, "message": "Not found: Table p:ds.t"}}
+                    elif self.path.endswith("/tables"):
+                        parent.created_tables.append(parsed)
                     if status == 200 and self.path.endswith("/insertAll"):
                         for item in parsed.get("rows") or []:
                             if isinstance(item, dict) and isinstance(item.get("json"), dict):
@@ -269,6 +337,20 @@ class CliAndE2ETests(unittest.TestCase):
             with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
                 rc = bqaa_agy.main(list(argv))
         return rc, out.getvalue(), err.getvalue()
+
+    @staticmethod
+    def _command_words(command: str) -> list[str]:
+        """The arguments a shell passes for a suggested command line.
+
+        A hint quoted for Windows (bqaa_agy._shell_arg follows the Windows rules)
+        is split as a Windows program splits its command line, so a quoted path
+        with a space, such as C:\\Temp Files\\ws, stays one argument.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        if bqaa_agy._windows_rules():
+            return _windows_command_words(command)
+        return shlex.split(command)
 
     @staticmethod
     @contextlib.contextmanager
@@ -972,8 +1054,9 @@ class CliAndE2ETests(unittest.TestCase):
             ],
         )
 
-        # A fail-closed spelling is copied as its canonical value, a loosening value is
-        # only reported, and a value the resolver ignores is kept and reported.
+        # A fail-closed spelling is copied as its canonical value, also over a value
+        # the resolver ignores, while a loosening value is only reported, and so is
+        # an ignored value when no key fails closed.
         projects = {
             "a": {
                 "record_hostname": True,
@@ -995,7 +1078,7 @@ class CliAndE2ETests(unittest.TestCase):
                     "privacy_mode": "metadata_only",
                 },
                 "b": {
-                    "privacy_mode": "bogus",
+                    "privacy_mode": "metadata_only",
                     "dry_run": "yes",
                     "record_hostname": "sometimes",
                     "allow_workspace_destination_override": False,
@@ -1013,11 +1096,27 @@ class CliAndE2ETests(unittest.TestCase):
             notices,
             [
                 "Copied dry_run, privacy_mode into a" + suffix,
-                "Copied allow_workspace_destination_override, enabled into b" + suffix,
+                "Copied allow_workspace_destination_override, enabled, privacy_mode into b" + suffix,
                 "Copied allow_workspace_destination_override, dry_run, enabled into c" + suffix,
-                conflict.format("privacy_mode, record_hostname"),
+                conflict.format("record_hostname"),
             ],
         )
+
+        # Null leaves a setting to be inherited too, so a fail-closed value replaces it.
+        closed = {
+            "privacy_mode": "metadata_only",
+            "record_hostname": False,
+            "allow_workspace_destination_override": False,
+        }
+        projects = {"a": {"enabled": True, **dict.fromkeys(closed)}, "b": {"enabled": True, **closed}}
+        self.assertEqual(
+            bqaa_agy._reconcile_project_rules(projects, ["a", "b"]),
+            [
+                "Copied allow_workspace_destination_override, privacy_mode, record_hostname into a"
+                + suffix
+            ],
+        )
+        self.assertEqual(projects["a"], {"enabled": True, **closed})
 
         # Keys that all inherit a safety setting agree, whether they leave it out or
         # give it a value the resolver ignores.
@@ -1996,8 +2095,9 @@ class CliAndE2ETests(unittest.TestCase):
         """
         import bqaa_agy  # noqa: PLC0415
 
-        # Spaces need quoting in a POSIX shell, and two in a row must stay two;
-        # Windows hints are not split here.
+        # Spaces need quoting in a POSIX shell, and two in a row must stay two. A
+        # Windows path with a space is replayed in
+        # test_enable_local_refusal_command_replays_a_windows_path_with_a_space.
         gap = "_" if os.name == "nt" else "  "
         custom = self.root / f"custom{gap}cfg" / "bqaa.json"
         custom.parent.mkdir(parents=True)
@@ -2027,7 +2127,7 @@ class CliAndE2ETests(unittest.TestCase):
                 line[len(prefix):] for line in message.splitlines() if line.startswith(prefix)
             ]
             self.assertTrue(found, message)
-            return [text.split() if os.name == "nt" else shlex.split(text) for text in found]
+            return [self._command_words(text) for text in found]
 
         destination = ["--gcp-project", "<project>", "--dataset", "<dataset>"]
 
@@ -2107,18 +2207,39 @@ class CliAndE2ETests(unittest.TestCase):
                 )
                 if not with_config:
                     self.assertNotIn("--config", message)
-            with self.subTest(hint="enable --local notices", with_config=with_config):
+            with self.subTest(hint="enable --local refusal", with_config=with_config):
                 cfg_file.write_text(json.dumps({"defaults": {"dataset": "ds"}}), encoding="utf-8")
                 rc, message = run([
                     "enable", "--local", "--workspace", str(off), "--gcp-project", "demo-gcp",
                     *config_args,
                 ])
+                self.assertEqual(rc, 1, message)
+                self.assertIn('"allow_workspace_destination_override": true', message)
+                # The output does not name the global config file, so the error does not.
+                self.assertNotIn(str(cfg_file), message)
+                self.assertFalse((off / ".agents").exists())
+                (cmd,) = suggested(message)
+                self.assertEqual(
+                    cmd,
+                    ["enable", "--workspace", str(off), *config_hint, "--gcp-project", "demo-gcp"],
+                )
+                if not with_config:
+                    self.assertNotIn("--config", message)
+                # As suggested, it routes the workspace in its project rule instead.
+                rc, message = run(filled(cmd, off))
+                self.assertEqual(rc, 0, message)
+                rules = json.loads(cfg_file.read_text(encoding="utf-8"))["projects"]
+                self.assertEqual([r.get("gcp_project") for r in rules.values()], ["demo-gcp"])
+                self.assertFalse((off / ".agents").exists())
+                if with_config:
+                    self.assertFalse(self.config_path.exists())
+            with self.subTest(hint="enable --local notice", with_config=with_config):
+                cfg_file.write_text(json.dumps({"defaults": {"dataset": "ds"}}), encoding="utf-8")
+                rc, message = run(["enable", "--local", "--workspace", str(off), *config_args])
                 self.assertEqual(rc, 0, message)
                 enable_cmd = f"bqaa_agy.py enable --workspace {quoted(off)}{hint_tail}"
                 # The output does not name the global config file, so no notice does.
-                self.assertIn("true in the global config. For per-project routing", message)
                 self.assertNotIn(str(cfg_file), message)
-                self.assertIn(f"prefer: {enable_cmd} --gcp-project", message)
                 self.assertTrue(message.endswith(f"with: {enable_cmd}"), message)
                 if not with_config:
                     self.assertNotIn("--config", message)
@@ -2143,7 +2264,7 @@ class CliAndE2ETests(unittest.TestCase):
             "conv-secret-ws", self._sample_transcript_lines(), trailing_newline=True
         )
         common = ["--workspace", str(ws), "--config", str(self.config_path)]
-        enable = ["enable", "--local", *common, "--gcp-project", "demo-gcp"]
+        enable = ["enable", "--local", *common]
         for fallback in (False, True):
             with self.subTest(fallback=fallback, command="import"):
                 with self._resolver(fallback):
@@ -2174,6 +2295,26 @@ class CliAndE2ETests(unittest.TestCase):
                 (note,) = json.loads(out)["notes"]
                 self.assertTrue(note.startswith("import would not enqueue these rows: "), note)
                 self.assertNotIn(str(ws.parent), note)
+            for flags in ([], ["--json"]):
+                with self.subTest(fallback=fallback, command="enable --local refusal", flags=flags):
+                    with self._resolver(fallback):
+                        rc, out, err = self._main_in_process(
+                            [*enable, "--gcp-project", "demo-gcp", *flags]
+                        )
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertNotIn(secret, out + err)
+                    error = json.loads(out)["error"] if flags else err
+                    prefix = "" if flags else "error: "
+                    self.assertTrue(
+                        error.startswith(
+                            f"{prefix}Refusing enable --local with destination flag(s) (--gcp-project)"
+                        ),
+                        error,
+                    )
+                    self.assertIn("[REDACTED", error)
+                    self.assertNotIn("bqaa_agy.py", error)
+                    self.assertIn("No command to copy is given", error)
+                    self.assertFalse((ws / ".agents").exists())
             with self.subTest(fallback=fallback, command="enable --local"):
                 with self._resolver(fallback):
                     rc, out, err = self._main_in_process(enable)
@@ -2188,7 +2329,7 @@ class CliAndE2ETests(unittest.TestCase):
                 self.assertEqual(rc, 0, out + err)
                 payload = json.loads(out)
                 self.assertEqual(payload["workspace"], str(ws))
-                self.assertEqual(len(payload["notices"]), 2, payload["notices"])
+                self.assertEqual(len(payload["notices"]), 1, payload["notices"])
                 for notice in payload["notices"]:
                     self.assertNotIn(secret, notice)
                     self.assertNotIn("bqaa_agy.py", notice)
@@ -3125,7 +3266,8 @@ class CliAndE2ETests(unittest.TestCase):
             ("opted out", {"defaults": self._TRACED}, local_off, ["import", str(tfile)], None, False),
             ("destination", {"defaults": {"enabled": True}}, None, ["import", str(tfile)], None, True),
             ("preview", off, None, ["import", str(tfile), "--dry-run"], None, False),
-            ("notices", off, None, ["enable", "--local", "--dataset", "d"], None, True),
+            ("notices", off, None, ["enable", "--local"], None, True),
+            ("local refusal", off, None, ["enable", "--local", "--dataset", "d"], None, True),
             ("failed local save", off, None, ["disable", "--local"], no_writes, False),
             ("failed save", off, None, ["disable"], "save", False),
         )
@@ -3575,8 +3717,9 @@ class CliAndE2ETests(unittest.TestCase):
             ("disable --local", off, ["disable", "--local"], no_writes),
             ("import refusal", off, ["import", str(tfile)], contextlib.nullcontext()),
             ("import destination", on, ["import", str(tfile)], contextlib.nullcontext()),
+            ("enable --local", off, ["enable", "--local"], contextlib.nullcontext()),
             (
-                "enable --local", off, ["enable", "--local", "--gcp-project", "demo-gcp"],
+                "enable --local refusal", off, ["enable", "--local", "--gcp-project", "demo-gcp"],
                 contextlib.nullcontext(),
             ),
         ):
@@ -3621,6 +3764,7 @@ class CliAndE2ETests(unittest.TestCase):
             "import refusal": (),
             "import destination": ("workspace",),
             "enable --local": ("workspace",),
+            "enable --local refusal": ("workspace",),
         }
         # Shown exactly in a command of its own, but not in every message.
         either = ("Cookie: ", "Authorization: Bearer x", "password= y")
@@ -3644,9 +3788,7 @@ class CliAndE2ETests(unittest.TestCase):
                             self.assertIn("No command to copy is given", text)
                             continue
                         if name in exact or where not in shows:
-                            self.assertEqual(
-                                len(commands), 2 if label.startswith("enable") else 1, text
-                            )
+                            self.assertEqual(len(commands), 1, text)
                         for command in commands:
                             words = shlex.split(re.sub(r"<(\w+)>", r"{\1}", command))
                             for flag, path in (("workspace", ws), ("config", cfg_file)):
@@ -4723,9 +4865,10 @@ class CliAndE2ETests(unittest.TestCase):
                     )
 
     def test_d7_local_dry_run_warnings_and_hostile_workspace_guard(self) -> None:
-        # (a) enable --local --dry-run sets dry_run=true in status --json,
-        #     and passing --gcp-project/--dataset emits the D7 override notice.
-        r_local = self._run_cli([
+        # (a) enable --local refuses --gcp-project/--dataset, which a workspace-local
+        #     config ignores without the global override, and writes nothing.
+        #     Without them, enable --local --dry-run sets dry_run=true in status --json.
+        r_refused = self._run_cli([
             "enable",
             "--local",
             "--dry-run",
@@ -4735,12 +4878,21 @@ class CliAndE2ETests(unittest.TestCase):
             "--config", str(self.config_path),
             "--json",
         ])
+        self.assertEqual(r_refused.returncode, 1, r_refused.stdout + r_refused.stderr)
+        refused = json.loads(r_refused.stdout)
+        self.assertIs(refused["ok"], False)
+        self.assertIn("allow_workspace_destination_override", refused["error"])
+        self.assertFalse((self.workspace / ".agents").exists())
+        r_local = self._run_cli([
+            "enable",
+            "--local",
+            "--dry-run",
+            "--workspace", str(self.workspace),
+            "--config", str(self.config_path),
+            "--json",
+        ])
         self.assertEqual(r_local.returncode, 0, r_local.stderr)
         local_out = json.loads(r_local.stdout)
-        self.assertTrue(
-            any("allow_workspace_destination_override" in n for n in local_out.get("notices", [])),
-            f"Expected D7 destination override reminder notice, got: {local_out}",
-        )
         self.assertFalse(local_out["effective"]["enabled"])
         self.assertTrue(local_out["effective"]["dry_run"])
 
@@ -4792,6 +4944,889 @@ class CliAndE2ETests(unittest.TestCase):
         joined_warnings = " ".join(hst["warnings"])
         self.assertIn("access_token_command", joined_warnings)
         self.assertIn("spool_dir", joined_warnings)
+
+    def test_enable_local_refuses_destination_flags_and_changes_nothing(self) -> None:
+        """`enable --local` with a destination flag exits 1 before it writes anything.
+
+        A workspace-local destination is ignored unless the global config sets
+        allow_workspace_destination_override, so the error names the flags and
+        suggests the same command without --local, which routes the workspace in
+        its project rule. A workspace-local file already there keeps its bytes.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        ws = self.root / "work" / "dest-ws"
+        ws.mkdir(parents=True)
+        cfg = self.root / "dest-cfg" / "bqaa.json"
+        cfg.parent.mkdir()
+        cfg_bytes = json.dumps({"defaults": {"dataset": "ds"}}).encode("utf-8")
+        cfg.write_bytes(cfg_bytes)
+        local = ws / ".agents" / "bqaa.json"
+        local_bytes = json.dumps({"agy_project": "kept", "dry_run": True}).encode("utf-8")
+        target = f" --workspace {bqaa_agy._shell_arg(str(ws))} --config <config>"
+        # (flags given, flags the error names, what the suggested command repeats)
+        cases = (
+            (["--gcp-project", "p"], "--gcp-project", " --gcp-project p"),
+            (["--project", "p"], "--gcp-project", " --gcp-project p"),
+            (["--dataset", "d"], "--dataset", " --dataset d"),
+            (["--table", "t"], "--table", " --table t"),
+            (["--location", "EU"], "--location", " --location EU"),
+            (
+                ["--location", "EU", "--table", "t", "--dataset", "d", "--project", "p"],
+                "--gcp-project, --dataset, --table, --location",
+                " --gcp-project p --dataset d --table t --location EU",
+            ),
+        )
+        for given, named, repeated in cases:
+            for existing in (False, True):
+                for flags in ([], ["--json"]):
+                    with self.subTest(given=given, existing=existing, flags=flags):
+                        shutil.rmtree(ws / ".agents", ignore_errors=True)
+                        if existing:
+                            local.parent.mkdir()
+                            local.write_bytes(local_bytes)
+                        rc, out, err = self._main_in_process([
+                            "enable", "--local", "--workspace", str(ws), "--config", str(cfg),
+                            *given, *flags,
+                        ])
+                        self.assertEqual(rc, 1, out + err)
+                        if flags:
+                            payload = json.loads(out)
+                            self.assertIs(payload["ok"], False)
+                            message = payload["error"]
+                            self.assertEqual(err, "")
+                        else:
+                            self.assertEqual(out, "")
+                            self.assertTrue(err.startswith("error: "), err)
+                            message = err[len("error: "):]
+                        self.assertTrue(
+                            message.startswith(
+                                f"Refusing enable --local with destination flag(s) ({named}) "
+                            ),
+                            message,
+                        )
+                        self.assertIn(
+                            '"allow_workspace_destination_override": true is set in the global '
+                            "config. Nothing was changed.",
+                            message,
+                        )
+                        self.assertEqual(
+                            [ln for ln in message.splitlines() if ln.startswith("  bqaa_agy.py ")],
+                            [f"  bqaa_agy.py enable{target}{repeated}"],
+                        )
+                        self.assertEqual(cfg.read_bytes(), cfg_bytes)
+                        if existing:
+                            self.assertEqual(os.listdir(local.parent), ["bqaa.json"])
+                            self.assertEqual(local.read_bytes(), local_bytes)
+                        else:
+                            self.assertFalse((ws / ".agents").exists())
+        self.assertEqual(self._spool_files(self.spool_dir), [])
+
+    def test_enable_local_refusal_suggests_the_same_settings_without_local(self) -> None:
+        """The command the refusal suggests repeats every other setting given.
+
+        Run as suggested, it routes the workspace in its project rule with them,
+        so --dry-run and metadata_only are not lost on the way.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        ws = self.root / "work" / "carry-ws"
+        ws.mkdir(parents=True)
+        cfg = self.root / "carry-cfg" / "bqaa.json"
+        cfg.parent.mkdir()
+        cfg.write_text(json.dumps({"defaults": {"dataset": "ds"}}), encoding="utf-8")
+        rc, out, err = self._main_in_process([
+            "enable", "--local", "--dry-run", "--tag", "env=dev", "--no-auto-create-table",
+            "--privacy-mode", "metadata_only", "--dataset", "d", "--agy-project", "svc",
+            "--tag", "team=a", "--gcp-project", "p", "--workspace", str(ws), "--config", str(cfg),
+        ])
+        self.assertEqual(rc, 1, out + err)
+        self.assertFalse((ws / ".agents").exists())
+        (command,) = [ln for ln in err.splitlines() if ln.startswith("  bqaa_agy.py ")]
+        arg = bqaa_agy._shell_arg  # On Windows, a value with "=" is double-quoted.
+        self.assertEqual(
+            command,
+            f"  bqaa_agy.py enable --workspace {arg(str(ws))} --config <config>"
+            " --gcp-project p --dataset d --agy-project svc --privacy-mode metadata_only"
+            f" --tag {arg('env=dev')} --tag {arg('team=a')} --no-auto-create-table --dry-run",
+        )
+        words = self._command_words(command)
+        rc, out, err = self._main_in_process(
+            [str(cfg) if word == "<config>" else word for word in words[1:]]
+        )
+        self.assertEqual(rc, 0, out + err)
+        (rule,) = json.loads(cfg.read_text(encoding="utf-8"))["projects"].values()
+        self.assertEqual(
+            rule,
+            {
+                "enabled": True,
+                "gcp_project": "p",
+                "dataset": "d",
+                "agy_project": "svc",
+                "privacy_mode": "metadata_only",
+                "auto_create_table": False,
+                "dry_run": True,
+                "tags": {"env": "dev", "team": "a"},
+            },
+        )
+        self.assertFalse((ws / ".agents").exists())
+
+    def test_enable_local_refusal_repeats_only_values_shown_exactly(self) -> None:
+        """A value is quoted for the shell in the suggested command, or none is given.
+
+        A copied command must set the value that was given, so a value with a
+        character that is not shown or may not be copied, or with a secret, which
+        is redacted, gets the note instead.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        ws = self.root / "work" / "value-ws"
+        ws.mkdir(parents=True)
+        cfg = self.root / "value-cfg" / "bqaa.json"
+        cfg.parent.mkdir()
+        cfg.write_text(json.dumps({"defaults": {"dataset": "ds"}}), encoding="utf-8")
+        secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        for value, shown in (
+            ("my  ds", True),
+            ("a\u200bb", False),
+            ("tab\tx", False),
+            ("bell\x07", False),
+            (secret, False),
+        ):
+            for flags in ([], ["--json"]):
+                with self.subTest(value=ascii(value), flags=flags):
+                    rc, out, err = self._main_in_process([
+                        "enable", "--local", "--workspace", str(ws), "--config", str(cfg),
+                        "--dataset", value, *flags,
+                    ])
+                    self.assertEqual(rc, 1, out + err)
+                    message = json.loads(out)["error"] if flags else err
+                    self.assertIn("destination flag(s) (--dataset)", message)
+                    self.assertIn("Nothing was changed.", message)
+                    self.assertNotIn(secret, out + err)
+                    self.assertFalse((ws / ".agents").exists())
+                    commands = [ln for ln in message.splitlines() if ln.startswith("  bqaa_agy.py ")]
+                    if not shown:
+                        self.assertEqual(commands, [])
+                        self.assertNotIn("bqaa_agy.py", message)
+                        self.assertIn("No command to copy is given", message)
+                        continue
+                    (command,) = commands
+                    self.assertTrue(
+                        command.endswith(f" --dataset {bqaa_agy._shell_arg(value)}"), command
+                    )
+                    if os.name != "nt":
+                        self.assertEqual(shlex.split(command)[-2:], ["--dataset", value])
+
+    def test_enable_refuses_blank_destination_values_in_every_scope(self) -> None:
+        """A destination flag given a blank value is refused, with --local or without.
+
+        `--gcp-project "$PROJECT"` with PROJECT unset would save no usable value
+        in any config, so nothing is written, even where the global config lets
+        the workspace-local one set the destination, and the error asks for a
+        value instead of suggesting another command.
+        """
+        ws = self.root / "work" / "blank-ws"
+        ws.mkdir(parents=True)
+        cfg = self.root / "blank-cfg" / "bqaa.json"
+        cfg.parent.mkdir()
+        local = ws / ".agents" / "bqaa.json"
+        local_bytes = json.dumps({"agy_project": "kept"}).encode("utf-8")
+        # (flags given, the blank ones the error names)
+        cases = (
+            (["--gcp-project", ""], "--gcp-project"),
+            (["--project", "   "], "--gcp-project"),
+            (["--gcp-project", "p", "--dataset", ""], "--dataset"),
+            (["--table", "t", "--location", " "], "--location"),
+            (["--dataset", "\t", "--table", ""], "--dataset, --table"),
+        )
+        for override in (False, True):
+            doc: dict[str, Any] = {"defaults": {"dataset": "ds"}}
+            if override:
+                doc["allow_workspace_destination_override"] = True
+            cfg_bytes = json.dumps(doc).encode("utf-8")
+            cfg.write_bytes(cfg_bytes)
+            for scope in (["--local"], [], ["--global"]):
+                for given, named in cases:
+                    for existing in (False, True):
+                        for flags in ([], ["--json"]):
+                            with self.subTest(
+                                override=override, scope=scope, given=given,
+                                existing=existing, flags=flags,
+                            ):
+                                shutil.rmtree(ws / ".agents", ignore_errors=True)
+                                if existing:
+                                    local.parent.mkdir()
+                                    local.write_bytes(local_bytes)
+                                rc, out, err = self._main_in_process([
+                                    "enable", *scope, "--workspace", str(ws),
+                                    "--config", str(cfg), *given, *flags,
+                                ])
+                                self.assertEqual(rc, 1, out + err)
+                                expected = (
+                                    f"Refusing enable with a blank value for {named}: give "
+                                    "a non-empty value, or leave the flag out. Nothing was "
+                                    "changed."
+                                )
+                                if flags:
+                                    self.assertEqual(json.loads(out)["error"], expected)
+                                else:
+                                    self.assertEqual(out, "")
+                                    self.assertTrue(err.startswith(f"error: {expected}\n"), err)
+                                self.assertNotIn("without --local", out + err)
+                                self.assertNotIn("bqaa_agy.py", out + err)
+                                self.assertEqual(cfg.read_bytes(), cfg_bytes)
+                                if existing:
+                                    self.assertEqual(os.listdir(local.parent), ["bqaa.json"])
+                                    self.assertEqual(local.read_bytes(), local_bytes)
+                                else:
+                                    self.assertFalse((ws / ".agents").exists())
+        self.assertEqual(self._spool_files(self.spool_dir), [])
+
+    def test_enable_local_writes_destination_when_the_global_config_allows_it(self) -> None:
+        """With allow_workspace_destination_override, enable --local saves the destination.
+
+        The workspace-local config then routes the workspace, so the flags are
+        written there wherever the global config sets it for the workspace: at
+        the top level, in defaults, or in the project rule that applies. Without
+        it they are refused as before. While the global config cannot be read,
+        whether it is set is unknown: nothing is written, and no command is
+        given, as `enable` without --local would replace that file.
+        """
+        ws = self.root / "work" / "override-ws"
+        ws.mkdir(parents=True)
+        cfg = self.root / "override-cfg" / "bqaa.json"
+        cfg.parent.mkdir()
+        base = {"enabled": True, "gcp_project": "base-p", "dataset": "ds"}
+        flags = [
+            "--gcp-project", "ws-p", "--dataset", "ws_ds", "--table", "t", "--location", "EU",
+        ]
+        argv = ["enable", "--local", "--workspace", str(ws), "--config", str(cfg), *flags]
+        named = "destination flag(s) (--gcp-project, --dataset, --table, --location)"
+        allowed = {
+            "top level": {"allow_workspace_destination_override": True, "defaults": base},
+            "defaults": {"defaults": {**base, "allow_workspace_destination_override": True}},
+            "project rule": {
+                "defaults": base,
+                "projects": {str(ws): {"allow_workspace_destination_override": True}},
+            },
+            "string": {"allow_workspace_destination_override": "true", "defaults": base},
+        }
+        refused = {
+            "absent": {"defaults": base},
+            "false": {"allow_workspace_destination_override": False, "defaults": base},
+            "int": {"allow_workspace_destination_override": 1, "defaults": base},
+            "other string": {"allow_workspace_destination_override": "maybe", "defaults": base},
+        }
+        for label, doc in allowed.items():
+            for fallback in (False, True) if label == "top level" else (False,):
+                with self.subTest(allowed=label, fallback=fallback):
+                    shutil.rmtree(ws / ".agents", ignore_errors=True)
+                    cfg_bytes = json.dumps(doc).encode("utf-8")
+                    cfg.write_bytes(cfg_bytes)
+                    with self._resolver(fallback):
+                        rc, out, err = self._main_in_process([*argv, "--json"])
+                    self.assertEqual(rc, 0, out + err)
+                    payload = json.loads(out)
+                    self.assertEqual(payload["scope"], "local")
+                    self.assertEqual(
+                        json.loads((ws / ".agents" / "bqaa.json").read_text(encoding="utf-8")),
+                        {
+                            "gcp_project": "ws-p",
+                            "dataset": "ws_ds",
+                            "table": "t",
+                            "location": "EU",
+                            "agy_project": "override-ws",
+                        },
+                    )
+                    self.assertEqual(
+                        [payload["effective"][k] for k in ("enabled", "gcp_project", "dataset", "table")],
+                        [True, "ws-p", "ws_ds", "t"],
+                    )
+                    self.assertEqual(cfg.read_bytes(), cfg_bytes)
+        for label, doc in refused.items():
+            with self.subTest(refused=label):
+                shutil.rmtree(ws / ".agents", ignore_errors=True)
+                cfg.write_text(json.dumps(doc), encoding="utf-8")
+                rc, out, err = self._main_in_process(argv)
+                self.assertEqual(rc, 1, out + err)
+                self.assertIn(named, err)
+                self.assertIn("Nothing was changed.", err)
+                self.assertIn("run the same command without --local", err)
+                self.assertIn("\n  bqaa_agy.py enable --workspace ", err)
+                self.assertFalse((ws / ".agents").exists())
+        for label, raw in (("truncated", b'{"allow_workspace_destination_override": true'), ("list", b"[]")):
+            for json_flag in ([], ["--json"]):
+                with self.subTest(unreadable=label, flags=json_flag):
+                    shutil.rmtree(ws / ".agents", ignore_errors=True)
+                    cfg.write_bytes(raw)
+                    rc, out, err = self._main_in_process([*argv, *json_flag])
+                    self.assertEqual(rc, 1, out + err)
+                    message = json.loads(out)["error"] if json_flag else err
+                    self.assertIn(named, message)
+                    self.assertIn("The global config cannot be read (", message)
+                    self.assertIn(
+                        "so whether it is set is unknown.\nNothing was changed. Fix that file "
+                        "(see status), then run this command again.",
+                        message,
+                    )
+                    self.assertNotIn("bqaa_agy.py", out + err)
+                    self.assertNotIn("without --local", out + err)
+                    self.assertEqual(cfg.read_bytes(), raw)
+                    self.assertFalse((ws / ".agents").exists())
+
+    def test_enable_local_refusal_keeps_its_advice_for_a_long_workspace_path(self) -> None:
+        """A long workspace path never cuts off what the refusal says to do next.
+
+        Each line of an error is cut on its own at 500 characters, so the path
+        ends the line that names it: shown whole when that line fits, and cut
+        there alone when it does not. The path too long for its line is tried
+        outside Windows only, where a path that long may not be usable.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        cfg = self.root / "long-cfg" / "bqaa.json"
+        cfg.parent.mkdir()
+        flags = ["--gcp-project", "p", "--dataset", "d", "--table", "t", "--location", "EU"]
+        fits = self.root / "work" / ("w" * 150)
+        for ws in (fits,) if os.name == "nt" else (fits, fits / ("w" * 200) / ("w" * 200)):
+            ws.mkdir(parents=True, exist_ok=True)
+            command = (
+                f"\n  bqaa_agy.py enable --workspace {bqaa_agy._shell_arg(str(ws))} "
+                "--config <config> --gcp-project p --dataset d --table t --location EU"
+            )
+            for label, raw in (
+                ("refused", b'{"defaults": {"dataset": "ds"}}'), ("unreadable", b"[]"),
+            ):
+                for json_flag in ([], ["--json"]):
+                    with self.subTest(length=len(str(ws)), config=label, flags=json_flag):
+                        cfg.write_bytes(raw)
+                        rc, out, err = self._main_in_process([
+                            "enable", "--local", "--workspace", str(ws), "--config", str(cfg),
+                            *flags, *json_flag,
+                        ])
+                        self.assertEqual(rc, 1, out + err)
+                        message = json.loads(out)["error"] if json_flag else err
+                        first = message.splitlines()[0]
+                        self.assertIn(
+                            "Refusing enable --local with destination flag(s) (--gcp-project, "
+                            "--dataset, --table, --location) for workspace ",
+                            first,
+                        )
+                        self.assertEqual(first.endswith(f" {ws}:"), ws == fits, first)
+                        if label == "refused":
+                            self.assertIn(
+                                f"run the same command without --local:{command}", message
+                            )
+                        else:
+                            self.assertIn("\nThe global config cannot be read (", message)
+                            self.assertIn(
+                                "\nNothing was changed. Fix that file (see status), then run "
+                                "this command again.",
+                                message,
+                            )
+                        self.assertFalse((ws / ".agents").exists())
+
+    def test_windows_command_words_split_as_the_c_runtime_does(self) -> None:
+        """The test helper splits a Windows command line as a Windows program would.
+
+        The cases with backslashes and quotes are those of the C runtime's
+        documentation; a line quoted by bqaa_agy._shell_arg for Windows, or by
+        subprocess.list2cmdline, gives back the values it was made from.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        for command, words in (
+            ('"C:\\Temp Files\\ws" x', ["C:\\Temp Files\\ws", "x"]),
+            ('"abc" d e', ["abc", "d", "e"]),
+            ('a\\\\b d"e f"g h', ["a\\\\b", "de fg", "h"]),
+            ('a\\\\\\"b c d', ['a\\"b', "c", "d"]),
+            ('a\\\\\\\\"b c" d e', ["a\\\\b c", "d", "e"]),
+            ('a"b"" c d', ['ab" c d']),
+            ('"" x', ["", "x"]),
+            ("  a\t b  ", ["a", "b"]),
+            ('"a b', ["a b"]),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(_windows_command_words(command), words)
+        values = (
+            "C:\\Temp Files\\ws", 'a"b', "trailing\\", "", "x y", 'a\\"b', "C:\\a b\\",
+            "x\\\\y z\\\\", "env=dev",
+        )
+        with mock.patch.object(bqaa_agy, "_IS_WINDOWS", True):
+            for value in values:
+                with self.subTest(value=value):
+                    for line in (
+                        f"{bqaa_agy._shell_arg(value)} x",
+                        subprocess.list2cmdline([value, "x"]),
+                    ):
+                        self.assertEqual(_windows_command_words(line), [value, "x"], line)
+
+    def test_enable_local_refusal_command_replays_a_windows_path_with_a_space(self) -> None:
+        """A suggested command quoted for Windows gives back a path with a space.
+
+        A Windows program splits its own command line (the C runtime rules), so
+        `--workspace "C:\\Temp Files\\ws"` must come back as one argument, and
+        the command, run as given, routes that workspace.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        ws = self.root / "work" / "Temp Files" / "ws"
+        ws.mkdir(parents=True)
+        cfg = self.root / "space-cfg" / "bqaa.json"
+        cfg.parent.mkdir()
+        cfg.write_text(json.dumps({"defaults": {"dataset": "ds"}}), encoding="utf-8")
+        with mock.patch.object(bqaa_agy, "_IS_WINDOWS", True):
+            rc, out, err = self._main_in_process([
+                "enable", "--local", "--workspace", str(ws), "--config", str(cfg),
+                "--gcp-project", "p", "--dataset", "my ds",
+            ])
+        self.assertEqual(rc, 1, out + err)
+        (command,) = [ln for ln in err.splitlines() if ln.startswith("  bqaa_agy.py ")]
+        self.assertIn(f' --workspace "{ws}" ', command)
+        with mock.patch.object(os, "name", "nt"):
+            words = self._command_words(command)
+        self.assertEqual(
+            words,
+            [
+                "bqaa_agy.py", "enable", "--workspace", str(ws), "--config", "<config>",
+                "--gcp-project", "p", "--dataset", "my ds",
+            ],
+        )
+        rc, out, err = self._main_in_process(
+            [str(cfg) if word == "<config>" else word for word in words[1:]]
+        )
+        self.assertEqual(rc, 0, out + err)
+        rules = json.loads(cfg.read_text(encoding="utf-8"))["projects"]
+        self.assertEqual(list(rules), [str(ws)])
+        self.assertEqual(
+            (rules[str(ws)]["gcp_project"], rules[str(ws)]["dataset"]), ("p", "my ds")
+        )
+        self.assertFalse((ws / ".agents").exists())
+
+    def _write_global_config(self, doc: dict[str, Any]) -> None:
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(json.dumps(doc), encoding="utf-8")
+
+    def test_enable_copies_the_parent_rule_into_a_new_child_rule(self) -> None:
+        """A new project rule starts with the settings of the parent folder's rule.
+
+        The new rule replaces the parent's for this workspace, so without them
+        its dry_run, privacy_mode, destination, endpoint, and token command would
+        silently stop applying. `enable` copies all of them but enabled and
+        agy_project, says so, and does so run directly, run as the command an
+        `enable --local` refusal suggests, or run for a symlink to the workspace.
+        `disable` copies them when it adds the rule, so a later `enable` of that
+        rule keeps them too.
+        """
+        parent = self.root / "work" / "parent"
+        child = parent / "child"
+        child.mkdir(parents=True)
+        link = self.root / "work" / "child-link"
+        parent_rule = {
+            "enabled": True,
+            "dry_run": True,
+            "privacy_mode": "metadata_only",
+            "gcp_project": "p-parent",
+            "dataset": "parent_ds",
+            "http_endpoint": "https://bq.example.test",
+            "access_token_command": [sys.executable, "-c", "print('tok')"],
+            "agy_project": "parent-label",
+            "tags": {"team": "a"},
+        }
+        copied = {k: v for k, v in parent_rule.items() if k not in ("enabled", "agy_project")}
+        notice = (
+            "Copied access_token_command, dataset, dry_run, gcp_project, http_endpoint, "
+            f"privacy_mode, tags from the project rule for {parent}, which applied to this "
+            "workspace until now: a project rule replaces the one of a parent folder"
+        )
+        for how in ("direct", "replayed", "symlink", "text", "after disable"):
+            with self.subTest(how=how):
+                self._write_global_config({"projects": {str(parent): dict(parent_rule)}})
+                ws = child
+                if how == "symlink":
+                    self._symlink_or_skip(child, link)
+                    ws = link
+                argv = [
+                    "enable", "--workspace", str(ws), "--config", str(self.config_path),
+                    "--dataset", "ds", "--tag", "env=dev",
+                ]
+                if how == "after disable":
+                    rc, out, err = self._main_in_process([
+                        "disable", "--workspace", str(ws), "--config", str(self.config_path),
+                        "--json",
+                    ])
+                    self.assertEqual(rc, 0, out + err)
+                    self.assertEqual(
+                        self._saved_project_rules()[str(ws)], {**copied, "enabled": False}
+                    )
+                    self.assertIn(notice, json.loads(out)["notices"])
+                if how == "replayed":
+                    rc, out, err = self._main_in_process([*argv, "--local"])
+                    self.assertEqual(rc, 1, out + err)
+                    (line,) = [ln for ln in err.splitlines() if ln.startswith("  bqaa_agy.py ")]
+                    argv = [
+                        str(self.config_path) if word == "<config>" else word
+                        for word in self._command_words(line)[1:]
+                    ]
+                rc, out, err = self._main_in_process(argv if how == "text" else [*argv, "--json"])
+                self.assertEqual(rc, 0, out + err)
+                rules = self._saved_project_rules()
+                self.assertEqual(rules, {str(parent): parent_rule, str(ws): rules[str(ws)]})
+                self.assertEqual(
+                    rules[str(ws)],
+                    {
+                        **copied,
+                        "enabled": True,
+                        "dataset": "ds",
+                        "agy_project": ws.name,
+                        "tags": {"team": "a", "env": "dev"},
+                    },
+                )
+                if how == "text":
+                    self.assertIn(f"  note        : {notice}\n", out)
+                    continue
+                payload = json.loads(out)
+                if how == "after disable":
+                    # Copied by disable: enable updates that rule in place.
+                    self.assertNotIn(notice, payload["notices"])
+                else:
+                    self.assertIn(notice, payload["notices"])
+                self.assertEqual(
+                    [payload["effective"][k] for k in ("enabled", "dry_run", "privacy_mode", "gcp_project", "dataset")],
+                    [True, True, "metadata_only", "p-parent", "ds"],
+                )
+
+    def test_enable_copies_nothing_without_a_parent_rule_it_replaces(self) -> None:
+        """No settings are copied when no parent rule applies, when it only sets
+        enabled and agy_project, or when the workspace already has its own rule,
+        under any spelling of its path, by `enable` or by `disable`."""
+        parent = self.root / "work" / "parent"
+        child = parent / "child"
+        child.mkdir(parents=True)
+        alias = str(child) + os.sep
+        own = {"enabled": False, "dataset": "old"}
+        enabled_rule = {"enabled": True, "dataset": "ds", "agy_project": "child", "tags": {"env": "dev"}}
+        # (label, project rules, the key that enable and disable update)
+        cases = (
+            ("no parent rule", {}, str(child)),
+            ("parent sets only enabled and agy_project", {str(parent): {"enabled": True, "agy_project": "p"}}, str(child)),
+            ("own rule", {str(parent): {"enabled": True, "dry_run": True}, str(child): own}, str(child)),
+            ("own rule under another spelling", {str(parent): {"enabled": True, "dry_run": True}, alias: own}, alias),
+        )
+        for label, projects, key in cases:
+            for command, rule in (
+                (["enable", "--dataset", "ds", "--tag", "env=dev"], enabled_rule),
+                (["disable"], {**(own if key in projects else {}), "enabled": False}),
+            ):
+                with self.subTest(label, command=command[0]):
+                    self._write_global_config({"projects": projects})
+                    rc, out, err = self._main_in_process([
+                        command[0], "--workspace", str(child), "--config", str(self.config_path),
+                        *command[1:], "--json",
+                    ])
+                    self.assertEqual(rc, 0, out + err)
+                    self.assertEqual(self._saved_project_rules()[key], rule)
+                    self.assertEqual(
+                        [n for n in json.loads(out)["notices"] if "project rule for" in n], []
+                    )
+
+    def test_enable_copies_the_parent_rule_without_config_py(self) -> None:
+        """Without config.py, a parent rule is found under its key and copied.
+
+        The standalone resolver names a rule by its own key, as config.py does,
+        so a key that spells the folder another way (`~/work/parent`) is found;
+        when two keys name that folder, the one that applied is copied.
+        """
+        hparent = self.home / "work" / "parent"
+        hchild = hparent / "child"
+        hchild.mkdir(parents=True)
+        rule = {"enabled": True, "dry_run": True, "gcp_project": "p-parent"}
+        argv = [
+            "enable", "--workspace", str(hchild), "--config", str(self.config_path),
+            "--dataset", "ds", "--json",
+        ]
+        with self._resolver(True):
+            self._write_global_config({"projects": {"~/work/parent": dict(rule)}})
+            rc, out, err = self._main_in_process(argv)
+            self.assertEqual(rc, 0, out + err)
+            self.assertEqual(
+                self._saved_project_rules()[str(hchild)],
+                {"dry_run": True, "gcp_project": "p-parent", "enabled": True, "dataset": "ds", "agy_project": "child"},
+            )
+            self.assertIn(
+                "Copied dry_run, gcp_project from the project rule for ~/work/parent, which "
+                "applied to this workspace until now: a project rule replaces the one of a "
+                "parent folder",
+                json.loads(out)["notices"],
+            )
+            self._write_global_config(
+                {"projects": {"~/work/parent": dict(rule), "~/work/parent/": dict(rule)}}
+            )
+            rc, out, err = self._main_in_process(argv)
+            self.assertEqual(rc, 0, out + err)
+            self.assertEqual(
+                self._saved_project_rules()[str(hchild)],
+                {"dry_run": True, "gcp_project": "p-parent", "enabled": True, "dataset": "ds", "agy_project": "child"},
+            )
+            self.assertEqual(
+                [n for n in json.loads(out)["notices"] if "project rule for" in n],
+                [
+                    "Copied dry_run, gcp_project from the project rule for ~/work/parent, which "
+                    "applied to this workspace until now: a project rule replaces the one of a "
+                    "parent folder"
+                ],
+            )
+
+    def test_enable_copies_the_parent_rule_that_applied_among_its_spellings(self) -> None:
+        """Of two keys for the parent folder, `enable` copies the rule that applied.
+
+        The other key did not apply, so its settings are left out, and the notice
+        names them, but a fail-closed safety setting it gives that the rule that
+        applied leaves to be inherited (leaves out or null) is copied, so the new
+        rule is never looser than both. Under either resolver, by `enable` or by
+        `disable`.
+        """
+        parent = self.root / "work" / "parent"
+        (parent / "child").mkdir(parents=True)
+        strict = {
+            "enabled": True,
+            "dry_run": True,
+            "privacy_mode": "metadata_only",
+            "gcp_project": "p-strict",
+            "dataset": "ds_strict",
+            "http_endpoint": "http://127.0.0.1:9050",
+        }
+        other = f"The project rule for {parent} names the same folder as {parent}{os.sep} but did not apply: "
+        # (label, what the rule that applied adds to `strict`, the rule of the other
+        # key, what the new rule takes from it, its notice)
+        cases = (
+            ("looser", {}, {"enabled": True, "privacy_mode": "full"}, {}, "left out its privacy_mode"),
+            (
+                "fail-closed settings",
+                {},
+                {
+                    "enabled": True,
+                    "privacy_mode": "full",
+                    "record_hostname": False,
+                    "allow_workspace_destination_override": False,
+                },
+                {"record_hostname": False, "allow_workspace_destination_override": False},
+                "copied its fail-closed allow_workspace_destination_override, record_hostname, "
+                "and left out its privacy_mode",
+            ),
+            (
+                "loosening settings",
+                {},
+                {"enabled": True, "record_hostname": True, "agy_project": "x"},
+                {},
+                "left out its record_hostname",
+            ),
+            (
+                "a setting the rule that applied gives",
+                {"record_hostname": True},
+                {"enabled": True, "record_hostname": False},
+                {},
+                "left out its record_hostname",
+            ),
+            (
+                "settings the rule that applied leaves null",
+                {"record_hostname": None, "allow_workspace_destination_override": None},
+                {"enabled": True, "record_hostname": False, "allow_workspace_destination_override": False},
+                {"record_hostname": False, "allow_workspace_destination_override": False},
+                "copied its fail-closed allow_workspace_destination_override, record_hostname",
+            ),
+            (
+                "both off",
+                {"enabled": False},
+                {"enabled": False, "privacy_mode": "full"},
+                {},
+                "left out its privacy_mode",
+            ),
+        )
+        for fallback in (False, True):
+            for label, applied_extra, loose, taken, said in cases:
+                applied = {**strict, **applied_extra}
+                copied = {k: v for k, v in applied.items() if k != "enabled"}
+                # A setting taken from the other key is not named as copied from this one.
+                kept = sorted(set(copied) - set(taken))
+                notice = (
+                    f"Copied {', '.join(kept)} from the project rule for {parent}{os.sep}, "
+                    "which applied to this workspace until now: a project rule replaces the one "
+                    "of a parent folder"
+                )
+                for command, enabled in (("enable", True), ("disable", False)):
+                    with self.subTest(label, command=command, fallback=fallback), self._resolver(fallback):
+                        self._write_global_config(
+                            {"projects": {str(parent): dict(loose), str(parent) + os.sep: dict(applied)}}
+                        )
+                        rc, out, err = self._main_in_process([
+                            command, "--workspace", str(parent / "child"), "--config",
+                            str(self.config_path), "--json",
+                        ])
+                        self.assertEqual(rc, 0, out + err)
+                        rule = {**copied, **taken, "enabled": enabled}
+                        if command == "enable":
+                            rule["agy_project"] = "child"
+                        self.assertEqual(self._saved_project_rules()[str(parent / "child")], rule)
+                        payload = json.loads(out)
+                        self.assertEqual(
+                            [n for n in payload["notices"] if "project rule for" in n],
+                            [notice, other + said],
+                        )
+                        if command == "enable":
+                            self.assertEqual(
+                                [payload["effective"][k] for k in ("enabled", "dry_run", "privacy_mode", "gcp_project")],
+                                [True, True, "metadata_only", "p-strict"],
+                            )
+
+    def test_enable_puts_a_fail_closed_setting_of_another_key_over_null(self) -> None:
+        """Null leaves a safety setting to be inherited, so a fail-closed value replaces it.
+
+        The key for a folder that applied until now gives null where the other key
+        for it fails closed. The new rule that `enable` adds for a subfolder takes
+        the fail-closed value, and so does that key when `enable` runs for the
+        folder, so the hooks never fall back to the looser `defaults`.
+        """
+        import config  # noqa: PLC0415
+
+        parent = self.root / "work" / "parent"
+        child = parent / "child"
+        child.mkdir(parents=True)
+        dest = {"gcp_project": "p-strict", "dataset": "ds"}
+        closed = {"record_hostname": False, "allow_workspace_destination_override": False}
+        # (workspace, `enabled` of the key that gives null; that key applies either way)
+        for ws, enabled in ((child, False), (parent, True)):
+            with self.subTest(workspace=ws.name):
+                self._write_global_config({
+                    "defaults": {"record_hostname": True, "allow_workspace_destination_override": True},
+                    "projects": {
+                        str(parent): {"enabled": enabled, **dest, **dict.fromkeys(closed)},
+                        str(parent) + os.sep: {"enabled": True, **dest, **closed},
+                    },
+                })
+                rc, out, err = self._main_in_process([
+                    "enable", "--workspace", str(ws), "--config", str(self.config_path), "--json",
+                ])
+                self.assertEqual(rc, 0, out + err)
+                saved = self._saved_project_rules()[str(ws)]
+                self.assertEqual({field: saved[field] for field in closed}, closed)
+                cfg = config.resolve_config(
+                    [str(ws)], env={"HOME": str(self.home)}, config_path=str(self.config_path)
+                )
+                self.assertEqual(
+                    (cfg.enabled, cfg.record_hostname, cfg.allow_workspace_destination_override),
+                    (True, False, False),
+                )
+
+    def test_enable_local_refusal_command_parses_values_starting_with_a_dash(self) -> None:
+        """The suggested command joins a value that starts with "-" to its option.
+
+        As `--agy-project -svc`, argparse would take -svc for an option and the
+        copied command would fail. A blank label is repeated as given: `enable`
+        skips it with --local or without.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        ws = self.root / "work" / "dash-ws"
+        ws.mkdir(parents=True)
+        cfg = self.root / "dash-cfg" / "bqaa.json"
+        cfg.parent.mkdir()
+        arg = bqaa_agy._shell_arg
+        label = bqaa_agy._sanitize_project_name(ws.name)
+        # (flags given, what the command repeats, the project rule it saves)
+        cases = (
+            (
+                ["--gcp-project", "p", "--dataset=-d", "--agy-project=-svc", "--tag=-k=v"],
+                f" --gcp-project p --dataset=-d --agy-project=-svc --tag={arg('-k=v')}",
+                {
+                    "enabled": True,
+                    "gcp_project": "p",
+                    "dataset": "-d",
+                    "agy_project": "-svc",
+                    "tags": {"-k": "v"},
+                },
+            ),
+            (
+                ["--table=--json", "--agy-project", ""],
+                f" --table=--json --agy-project {arg('')}",
+                {"enabled": True, "table": "--json", "agy_project": label},
+            ),
+        )
+        for given, repeated, rule in cases:
+            with self.subTest(given=given):
+                cfg.write_text(json.dumps({"defaults": {"dataset": "ds"}}), encoding="utf-8")
+                rc, out, err = self._main_in_process([
+                    "enable", "--local", "--workspace", str(ws), "--config", str(cfg), *given,
+                ])
+                self.assertEqual(rc, 1, out + err)
+                (command,) = [ln for ln in err.splitlines() if ln.startswith("  bqaa_agy.py ")]
+                self.assertEqual(
+                    command,
+                    f"  bqaa_agy.py enable --workspace {arg(str(ws))} --config <config>{repeated}",
+                )
+                words = self._command_words(command)
+                rc, out, err = self._main_in_process(
+                    [str(cfg) if word == "<config>" else word for word in words[1:]]
+                )
+                self.assertEqual(rc, 0, out + err)
+                (saved,) = json.loads(cfg.read_text(encoding="utf-8"))["projects"].values()
+                self.assertEqual(saved, rule)
+                self.assertFalse((ws / ".agents").exists())
+
+    def test_enable_local_refusal_drops_its_colon_with_a_command_redacted_whole(self) -> None:
+        """Values that only hold a secret together leave no colon before the note.
+
+        Each one is shown exactly on its own, but the command that repeats them
+        both would be redacted, so it is left out, and the text ends as it does
+        whenever no command is given.
+        """
+        ws = self.root / "work" / "joint-ws"
+        ws.mkdir(parents=True)
+        cfg = self.root / "joint-cfg" / "bqaa.json"
+        cfg.parent.mkdir()
+        cfg.write_text(json.dumps({"defaults": {"dataset": "ds"}}), encoding="utf-8")
+        for flags in ([], ["--json"]):
+            with self.subTest(flags=flags):
+                rc, out, err = self._main_in_process([
+                    "enable", "--local", "--workspace", str(ws), "--config", str(cfg),
+                    "--dataset", "Cookie:", "--table", "sid=123456", *flags,
+                ])
+                self.assertEqual(rc, 1, out + err)
+                message = json.loads(out)["error"] if flags else err
+                self.assertNotIn("123456", out + err)
+                self.assertNotIn("bqaa_agy.py enable", message)
+                self.assertIn(
+                    "run the same command without --local.\n(No command to copy is given, "
+                    "as a path or value in it holds a secret",
+                    message,
+                )
+                self.assertFalse((ws / ".agents").exists())
+
+    def test_enable_local_without_destination_flags_still_writes_local_settings(self) -> None:
+        """Tighten-only settings, the label, and tags still go to .agents/bqaa.json."""
+        ws = self.root / "work" / "control-ws"
+        ws.mkdir(parents=True)
+        cfg = self.root / "control-cfg" / "bqaa.json"
+        cfg.parent.mkdir()
+        cfg.write_text(json.dumps({"defaults": {"dataset": "ds"}}), encoding="utf-8")
+        rc, out, err = self._main_in_process([
+            "enable", "--local", "--workspace", str(ws), "--config", str(cfg),
+            "--agy-project", "foo", "--privacy-mode", "metadata_only", "--dry-run",
+            "--no-auto-create-table", "--tag", "env=dev", "--json",
+        ])
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(json.loads(out)["scope"], "local")
+        self.assertEqual(
+            json.loads((ws / ".agents" / "bqaa.json").read_text(encoding="utf-8")),
+            {
+                "agy_project": "foo",
+                "privacy_mode": "metadata_only",
+                "dry_run": True,
+                "auto_create_table": False,
+                "tags": {"env": "dev"},
+            },
+        )
 
     def test_enable_local_refuses_symlinked_agents_dir_and_leaves_target_untouched(self) -> None:
         outside = self.root / "outside-enable"
@@ -7203,6 +8238,1615 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual(dest.parent.name, "dry-run")
         self.assertEqual(len(spool.list_pending_files(dest)), 1)
         self.assertEqual(self.server.inserted_rows, [])
+
+    def _queue_sample_rows(
+        self, gcp_project: str, *event_ids: str, spool_dir: Path | None = None
+    ) -> Path:
+        """Queues one envelope for `gcp_project`.ds.agent_events; returns its queue."""
+        rows = [
+            {
+                "timestamp": "2026-12-01T08:00:00.000000Z",
+                "event_id": event_id,
+                "event_type": "LLM_RESPONSE",
+                "agent": "routing",
+                "session_id": "conv-routing",
+                "invocation_id": "inv-1",
+                "user_id": "dev",
+                "trace_id": "a" * 32,
+                "span_id": "b" * 16,
+                "parent_span_id": "c" * 16,
+                "content": json.dumps({"text": "hello"}),
+                "content_parts": [],
+                "attributes": json.dumps({"agy_project": "routing"}),
+                "latency_ms": json.dumps({"total_ms": 1}),
+                "status": "OK",
+                "error_message": None,
+                "is_truncated": False,
+            }
+            for event_id in event_ids
+        ]
+        (envelope,) = spool.enqueue_rows(
+            types.SimpleNamespace(
+                gcp_project=gcp_project,
+                dataset="ds",
+                table="agent_events",
+                location="US",
+                auto_create_table=True,
+                dry_run=False,
+                spool_dir=str(spool_dir or self.spool_dir),
+            ),
+            rows,
+        )
+        return envelope.parent
+
+    def _routed(
+        self, command: str, workspace: Path, *flags: str, env: dict[str, str] | None = None
+    ) -> tuple[int, str, str]:
+        """Runs `command` for `workspace` without BQAA_BIGQUERY_API_BASE, so queues are routed."""
+        return self._main_in_process(
+            [command, "--workspace", str(workspace), "--config", str(self.config_path), *flags],
+            extra_env={"BQAA_BIGQUERY_API_BASE": "", **(env or {})},
+        )
+
+    @staticmethod
+    def _sent_ids(server: LoopbackBQServer) -> list[str]:
+        return sorted(str(row.get("event_id")) for row in server.inserted_rows)
+
+    def _second_server(self) -> LoopbackBQServer:
+        server = LoopbackBQServer()
+        self.addCleanup(server.close)
+        return server
+
+    def _workspaces(self, *names: str) -> list[Path]:
+        paths = [self.root / "work" / name for name in names]
+        for path in paths:
+            path.mkdir(parents=True)
+        return paths
+
+    # The text `flush` and `drain` print after the number of queues left for each reason.
+    _CONFLICT_LINE = (
+        " destination(s) that configs with different http_endpoint values write to. Give "
+        "them one http_endpoint, or separate tables, then try again."
+    )
+    _OFF_RULE_LINE = (
+        " destination(s) whose table a project rule that is off names with another "
+        "http_endpoint, as it may have queued rows there before. Give the configs one "
+        "http_endpoint, or remove the rule that is off (rows it queued then go to the other "
+        "endpoint), then try again."
+    )
+    _ANY_TABLE_LINE = (
+        " destination(s) in a spool directory where a config with another http_endpoint "
+        "lets workspaces choose their table (allow_workspace_destination_override). Give the "
+        "configs one http_endpoint, give that config a spool_dir of its own, or turn "
+        "allow_workspace_destination_override off in it, then try again."
+    )
+    _UNKNOWN_LINE = (
+        " destination(s) whose table no config names in their spool directory, while the "
+        "configs use more than one http_endpoint. Flush from the workspace that queued them "
+        "(flush --workspace DIR)."
+    )
+    _UNAVAILABLE_LINE = (
+        " destination(s) whose http_endpoint cannot be found, as the global config cannot be "
+        "read or config.py is missing. Fix that (see status), then try again."
+    )
+
+    def _assert_held(self, out: str, queue: Path, code: str) -> None:
+        """Asserts that a `flush --json` run left `queue` alone, for the reason `code`.
+
+        `code` is the whole reason, or the part of it before the colon.
+        """
+        payload = json.loads(out)
+        (result,) = [r for r in payload["destinations"] if r["dest_dir"] == str(queue)]
+        self.assertEqual(result["outcome"], "error", result)
+        reason = str(result["last_error"])
+        self.assertTrue(reason == code or reason.startswith(f"{code}: "), result)
+        self.assertEqual((result["pending_remaining"], result["rows_sent"]), (1, 0), result)
+        if "wait" in payload:
+            # Like every destination of `flush --wait`, though it waits for no lock.
+            self.assertEqual(
+                (result["lock_wait_s"], result["lock_wait_timed_out"]), (0.0, False), result
+            )
+        self.assertFalse(payload["ok"])
+        self.assertEqual(len(spool.list_pending_files(queue)), 1)
+
+    def test_flush_all_sends_each_queue_to_the_endpoint_of_the_workspace_that_queued_it(
+        self,
+    ) -> None:
+        """`flush --all` from a workspace with its own http_endpoint sends no other queue there.
+
+        Workspace A's project rule sets http_endpoint; workspace B uses
+        BQAA_HTTP_ENDPOINT, by its own rule or by BQAA_TRACE_ENABLED. Each queue
+        goes to the endpoint of the configs that write to it, with --wait too.
+        """
+        server_b = self._second_server()
+        ws_a, ws_b = self._workspaces("ws-a", "ws-b")
+        rule_a = {
+            "enabled": True, "gcp_project": "p-a", "dataset": "ds",
+            "http_endpoint": self.server.base_url,
+        }
+        variants = (
+            ("rule", {str(ws_b): {"enabled": True, "gcp_project": "p-b", "dataset": "ds"}}, {}),
+            (
+                "env trace",
+                {},
+                {"BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "p-b", "BQAA_DATASET": "ds"},
+            ),
+        )
+        for label, rules_b, env_b in variants:
+            for flags in ([], ["--wait", "--timeout", "30"]):
+                with self.subTest(b=label, flags=flags):
+                    self.server.inserted_rows.clear()
+                    server_b.inserted_rows.clear()
+                    self._write_global_config({"projects": {str(ws_a): rule_a, **rules_b}})
+                    queue_a = self._queue_sample_rows("p-a", "evt-a1")
+                    queue_b = self._queue_sample_rows("p-b", "evt-b1", "evt-b2")
+                    rc, out, err = self._routed(
+                        "flush", ws_a, "--all", "--json", *flags,
+                        env={"BQAA_HTTP_ENDPOINT": server_b.base_url, **env_b},
+                    )
+                    self.assertEqual(rc, 0, out + err)
+                    self.assertEqual(json.loads(out)["rows_sent"], 3)
+                    self.assertEqual(self._sent_ids(self.server), ["evt-a1"])
+                    self.assertEqual(self._sent_ids(server_b), ["evt-b1", "evt-b2"])
+                    self.assertEqual(spool.list_pending_files(queue_a), [])
+                    self.assertEqual(spool.list_pending_files(queue_b), [])
+
+    def test_flush_keeps_a_queue_that_configs_with_different_endpoints_share(self) -> None:
+        """A table written to for two http_endpoint values stays queued, with the reason.
+
+        Its rows cannot be told apart, so neither workspace's flush, with or
+        without --all or --wait, sends them; a queue for one endpoint still goes
+        out. With BQAA_BIGQUERY_API_BASE set, every request goes there, so all do.
+        """
+        import drainer  # noqa: PLC0415
+
+        server_b = self._second_server()
+        ws_a, ws_b, ws_c = self._workspaces("ws-a", "ws-b", "ws-c")
+        self._write_global_config({"projects": {
+            str(ws_a): {
+                "enabled": True, "gcp_project": "p-shared", "dataset": "ds",
+                "http_endpoint": self.server.base_url,
+            },
+            str(ws_b): {"enabled": True, "gcp_project": "p-shared", "dataset": "ds"},
+            str(ws_c): {
+                "enabled": True, "gcp_project": "p-c", "dataset": "ds",
+                "http_endpoint": self.server.base_url,
+            },
+        }})
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
+        shared = self._queue_sample_rows("p-shared", "evt-s1")
+        (envelope,) = spool.list_pending_files(shared)
+        envelope_bytes = envelope.read_bytes()
+        for ws in (ws_a, ws_b):
+            for flags in ([], ["--wait", "--timeout", "30"]):
+                with self.subTest(ws=ws.name, flags=flags):
+                    rc, out, err = self._routed("flush", ws, "--json", *flags, env=env)
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertEqual(len(json.loads(out)["destinations"]), 1)
+                    self._assert_held(out, shared, drainer.ENDPOINT_CONFLICT)
+                    self.assertEqual(envelope.read_bytes(), envelope_bytes)
+                    rc, out, err = self._routed("flush", ws, *flags, env=env)
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertIn(f"\nLeft queued: 1{self._CONFLICT_LINE}\n", out)
+        for flags in ([], ["--wait", "--timeout", "30"]):
+            with self.subTest(all=True, flags=flags):
+                queue_c = self._queue_sample_rows("p-c", "evt-c1")
+                rc, out, err = self._routed("flush", ws_a, "--all", "--json", *flags, env=env)
+                self.assertEqual(rc, 1, out + err)
+                self._assert_held(out, shared, drainer.ENDPOINT_CONFLICT)
+                self.assertEqual(spool.list_pending_files(queue_c), [])
+        self.assertEqual(self._sent_ids(self.server), ["evt-c1", "evt-c1"])
+        self.assertEqual(self._sent_ids(server_b), [])
+        self.assertEqual(envelope.read_bytes(), envelope_bytes)
+        rc, out, err = self._routed(
+            "flush", ws_b, "--all", "--json",
+            env={**env, "BQAA_BIGQUERY_API_BASE": self.server.base_url},
+        )
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self._sent_ids(self.server), ["evt-c1", "evt-c1", "evt-s1"])
+        self.assertEqual(spool.list_pending_files(shared), [])
+
+    def test_flush_keeps_queues_whose_endpoint_cannot_be_known(self) -> None:
+        """A queue whose table no config names, or any queue while the global config
+        cannot be read, stays queued when configs can use more than one http_endpoint,
+        unless BQAA_BIGQUERY_API_BASE sends every request to one place."""
+        server_b = self._second_server()
+        (ws_a,) = self._workspaces("ws-a")
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
+        rule_a = {"enabled": True, "gcp_project": "p-a", "dataset": "ds"}
+        gone = self._queue_sample_rows("p-gone", "evt-g1")
+        self._write_global_config(
+            {"projects": {str(ws_a): {**rule_a, "http_endpoint": self.server.base_url}}}
+        )
+        for flags in ([], ["--wait", "--timeout", "30"]):
+            with self.subTest(unknown=True, flags=flags):
+                rc, out, err = self._routed("flush", ws_a, "--all", "--json", *flags, env=env)
+                self.assertEqual(rc, 1, out + err)
+                self._assert_held(out, gone, "endpoint_unknown")
+                rc, out, err = self._routed("flush", ws_a, "--all", *flags, env=env)
+                self.assertEqual(rc, 1, out + err)
+                self.assertIn(f"\nLeft queued: 1{self._UNKNOWN_LINE}\n", out)
+        # With one endpoint for every config, the queue goes there.
+        self._write_global_config({"projects": {str(ws_a): rule_a}})
+        rc, out, err = self._routed("flush", ws_a, "--all", "--json", env=env)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self._sent_ids(server_b), ["evt-g1"])
+        self.assertEqual(self._sent_ids(self.server), [])
+
+        trace_env = {
+            **env, "BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "p-env", "BQAA_DATASET": "ds",
+        }
+        own = self._queue_sample_rows("p-env", "evt-e1")
+        for label, raw in (("truncated", b'{"projects": {'), ("list", b"[]")):
+            with self.subTest(unreadable=label):
+                self.config_path.write_bytes(raw)
+                rc, out, err = self._routed("flush", ws_a, "--json", env=trace_env)
+                self.assertEqual(rc, 1, out + err)
+                self._assert_held(out, own, "routing_unavailable")
+                rc, out, err = self._routed("flush", ws_a, env=trace_env)
+                self.assertEqual(rc, 1, out + err)
+                self.assertIn(f"\nLeft queued: 1{self._UNAVAILABLE_LINE}\n", out)
+        self.assertEqual(self._sent_ids(server_b), ["evt-g1"])
+        rc, out, err = self._routed(
+            "flush", ws_a, "--json",
+            env={**trace_env, "BQAA_BIGQUERY_API_BASE": server_b.base_url},
+        )
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self._sent_ids(server_b), ["evt-e1", "evt-g1"])
+
+    def test_flush_routes_no_queue_unless_both_reads_of_the_global_config_work(self) -> None:
+        """No queue is routed when the global config could not be read, for this
+        workspace's config or for the rules read after it, as when the file changes."""
+        import bqaa_agy  # noqa: PLC0415
+
+        server_b = self._second_server()
+        (ws_a,) = self._workspaces("ws-a")
+        doc = {"projects": {str(ws_a): {
+            "enabled": True, "gcp_project": "p-a", "dataset": "ds",
+            "http_endpoint": self.server.base_url,
+        }}}
+        queue = self._queue_sample_rows("p-a", "evt-a1")
+        self._write_global_config(doc)
+        readable = self.config_path.read_bytes()
+        unreadable = (None, "Ignoring non-object JSON in config file: bqaa.json")
+        for label, first, then in (("first", b"[]", (doc, None)), ("then", readable, unreadable)):
+            with self.subTest(unreadable=label):
+                self.config_path.write_bytes(first)
+                with mock.patch.object(bqaa_agy, "_read_global_config_file", return_value=then):
+                    rc, out, err = self._routed(
+                        "flush", ws_a, "--all", "--json",
+                        env={"BQAA_HTTP_ENDPOINT": server_b.base_url},
+                    )
+                self.assertEqual(rc, 1, out + err)
+                self._assert_held(out, queue, "routing_unavailable")
+        self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), ([], []))
+
+    def test_flush_routes_by_the_configs_that_can_queue_rows(self) -> None:
+        """Only a config that can queue rows decides a queue's endpoint.
+
+        Workspaces without a project rule queue nothing while tracing is off, so
+        defaults that name the same table as a rule with an endpoint do not hold
+        the queue, until defaults enable tracing, or BQAA_TRACE_ENABLED=true does.
+        A rule that lets workspaces choose their table can write to any queue, so
+        its endpoint counts for all.
+        """
+        import drainer  # noqa: PLC0415
+
+        server_b = self._second_server()
+        ws_a, ws_none, ws_w = self._workspaces("ws-a", "ws-none", "ws-w")
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
+        rule_a = {"enabled": True, "http_endpoint": self.server.base_url}
+        for ws in (ws_a, ws_none):
+            with self.subTest(defaults="off", ws=ws.name):
+                self._write_global_config({
+                    "defaults": {"gcp_project": "p-def", "dataset": "ds"},
+                    "projects": {str(ws_a): rule_a},
+                })
+                self.server.inserted_rows.clear()
+                queue = self._queue_sample_rows("p-def", "evt-d1")
+                rc, out, err = self._routed("flush", ws, "--json", env=env)
+                self.assertEqual(rc, 0, out + err)
+                self.assertEqual(self._sent_ids(self.server), ["evt-d1"])
+                self.assertEqual(spool.list_pending_files(queue), [])
+        for label, enabled, trace in (
+            ("on", {"enabled": True}, {}),
+            ("off, BQAA_TRACE_ENABLED=true", {}, {"BQAA_TRACE_ENABLED": "true"}),
+        ):
+            with self.subTest(defaults=label):
+                self._write_global_config({
+                    "defaults": {**enabled, "gcp_project": "p-def", "dataset": "ds"},
+                    "projects": {str(ws_a): rule_a},
+                })
+                queue = self._queue_sample_rows("p-def", "evt-d2")
+                rc, out, err = self._routed("flush", ws_a, "--json", env={**env, **trace})
+                self.assertEqual(rc, 1, out + err)
+                self._assert_held(out, queue, drainer.ENDPOINT_CONFLICT)
+                spool.list_pending_files(queue)[0].unlink()
+        rule_w = {"enabled": True, "gcp_project": "p-w", "dataset": "ds"}
+        for override in (True, False):
+            with self.subTest(override=override):
+                self._write_global_config({"projects": {
+                    str(ws_a): {**rule_a, "gcp_project": "p-a", "dataset": "ds"},
+                    str(ws_w): {**rule_w, "allow_workspace_destination_override": override},
+                }})
+                self.server.inserted_rows.clear()
+                queue = self._queue_sample_rows("p-a", "evt-a1")
+                rc, out, err = self._routed("flush", ws_a, "--json", env=env)
+                if override:
+                    self.assertEqual(rc, 1, out + err)
+                    self._assert_held(out, queue, drainer.ENDPOINT_CONFLICT_ANY_TABLE)
+                    rc, out, err = self._routed("flush", ws_a, env=env)
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertEqual(
+                        [ln for ln in out.splitlines() if ln.startswith("Left queued:")],
+                        [f"Left queued: 1{self._ANY_TABLE_LINE}"],
+                        out,
+                    )
+                    spool.list_pending_files(queue)[0].unlink()
+                else:
+                    self.assertEqual(rc, 0, out + err)
+                    self.assertEqual(self._sent_ids(self.server), ["evt-a1"])
+        self.assertEqual(self._sent_ids(server_b), [])
+
+    def test_flush_routes_rows_that_configs_queued_before(self) -> None:
+        """Rows queued before a config changed go by the configs that name their table.
+
+        A project rule that is off now may have queued rows before, so its
+        endpoint still counts against a config that writes to the same table. A
+        table that no config can queue rows for now goes by the ones that name it.
+        """
+        import drainer  # noqa: PLC0415
+
+        server_b = self._second_server()
+        ws_a, ws_none = self._workspaces("ws-a", "ws-none")
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
+        rule_a = {"gcp_project": "p-a", "dataset": "ds", "http_endpoint": self.server.base_url}
+        with self.subTest(rule="off", defaults="on, same table"):
+            self._write_global_config({
+                "defaults": {"enabled": True, "gcp_project": "p-a", "dataset": "ds"},
+                "projects": {str(ws_a): {**rule_a, "enabled": False}},
+            })
+            queue = self._queue_sample_rows("p-a", "evt-a1")
+            rc, out, err = self._routed("flush", ws_none, "--json", env=env)
+            self.assertEqual(rc, 1, out + err)
+            self._assert_held(out, queue, drainer.ENDPOINT_CONFLICT_OFF_RULE)
+            rc, out, err = self._routed("flush", ws_none, env=env)
+            self.assertEqual(rc, 1, out + err)
+            self.assertEqual(
+                [ln for ln in out.splitlines() if ln.startswith("Left queued:")],
+                [f"Left queued: 1{self._OFF_RULE_LINE}"],
+                out,
+            )
+            spool.list_pending_files(queue)[0].unlink()
+        with self.subTest(rule="on", defaults="off"):
+            self._write_global_config({
+                "defaults": {"gcp_project": "p-def", "dataset": "ds"},
+                "projects": {str(ws_a): {**rule_a, "enabled": True}},
+            })
+            queue = self._queue_sample_rows("p-def", "evt-d1")
+            rc, out, err = self._routed("flush", ws_a, "--all", "--json", env=env)
+            self.assertEqual(rc, 0, out + err)
+            self.assertEqual(spool.list_pending_files(queue), [])
+        self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), ([], ["evt-d1"]))
+
+    def test_flush_counts_a_table_choosing_config_only_while_it_can_queue_rows(self) -> None:
+        """allow_workspace_destination_override in defaults counts for every queue only
+        while a workspace without a rule can trace, as BQAA_TRACE_ENABLED=true lets it."""
+        import drainer  # noqa: PLC0415
+
+        server_b = self._second_server()
+        (ws_a,) = self._workspaces("ws-a")
+        self._write_global_config({
+            "defaults": {"allow_workspace_destination_override": True},
+            "projects": {str(ws_a): {
+                "enabled": True, "gcp_project": "p-a", "dataset": "ds",
+                "http_endpoint": self.server.base_url,
+            }},
+        })
+        queue = self._queue_sample_rows("p-a", "evt-a1")
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
+        rc, out, err = self._routed(
+            "flush", ws_a, "--json", env={**env, "BQAA_TRACE_ENABLED": "true"}
+        )
+        self.assertEqual(rc, 1, out + err)
+        self._assert_held(out, queue, drainer.ENDPOINT_CONFLICT_ANY_TABLE)
+        rc, out, err = self._routed("flush", ws_a, "--json", env=env)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), (["evt-a1"], []))
+
+    def test_flush_without_config_py_keeps_queues_while_a_rule_sets_an_endpoint(self) -> None:
+        """The standalone resolver cannot list what each rule resolves to, so a rule's
+        http_endpoint holds every queue; without one, all go to the shared endpoint."""
+        server_b = self._second_server()
+        (ws_a,) = self._workspaces("ws-a")
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
+        rule_a = {"enabled": True, "gcp_project": "p-a", "dataset": "ds"}
+        queue = self._queue_sample_rows("p-a", "evt-a1")
+        with self._resolver(True):
+            # The file --config names is read, though no file is at the default path.
+            custom = self.root / "custom.json"
+            custom.write_text(
+                json.dumps({"projects": {str(ws_a): {**rule_a, "http_endpoint": self.server.base_url}}}),
+                encoding="utf-8",
+            )
+            rc, out, err = self._main_in_process(
+                ["flush", "--workspace", str(ws_a), "--config", str(custom), "--json"],
+                extra_env={"BQAA_BIGQUERY_API_BASE": "", **env},
+            )
+            self.assertEqual(rc, 1, out + err)
+            self._assert_held(out, queue, "routing_unavailable")
+            self._write_global_config(
+                {"projects": {str(ws_a): {**rule_a, "http_endpoint": self.server.base_url}}}
+            )
+            rc, out, err = self._routed("flush", ws_a, "--json", env=env)
+            self.assertEqual(rc, 1, out + err)
+            self._assert_held(out, queue, "routing_unavailable")
+            rc, out, err = self._routed("flush", ws_a, env=env)
+            self.assertEqual(rc, 1, out + err)
+            self.assertIn(f"\nLeft queued: 1{self._UNAVAILABLE_LINE}\n", out)
+            self._write_global_config({"projects": {str(ws_a): rule_a}})
+            rc, out, err = self._routed("flush", ws_a, "--json", env=env)
+            self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self._sent_ids(server_b), ["evt-a1"])
+        self.assertEqual(self._sent_ids(self.server), [])
+
+    def test_flush_sends_each_queue_with_a_token_command_for_its_endpoint(self) -> None:
+        """A queue is sent with a config for its endpoint, token command included: this
+        workspace's own when it is for that endpoint, as before, else one that writes
+        to the queue."""
+        server_b = self._second_server()
+        ws_a, ws_b, ws_c = self._workspaces("ws-a", "ws-b", "ws-c")
+
+        def token(value: str) -> list[str]:
+            return [sys.executable, "-c", f"print({value!r})"]
+
+        self._write_global_config({"projects": {
+            str(ws_a): {
+                "enabled": True, "gcp_project": "p-a", "dataset": "ds",
+                "http_endpoint": self.server.base_url, "access_token_command": token("tok-a"),
+            },
+            str(ws_b): {
+                "enabled": True, "gcp_project": "p-b", "dataset": "ds",
+                "access_token_command": token("tok-b"),
+            },
+            str(ws_c): {
+                "enabled": True, "gcp_project": "p-c", "dataset": "ds",
+                "http_endpoint": self.server.base_url, "access_token_command": token("tok-c"),
+            },
+        }})
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url, "BQAA_ACCESS_TOKEN": ""}
+        # C's queue is for the endpoint of A's config, so a flush from A sends it with that.
+        for ws, tokens in ((ws_a, {"Bearer tok-a"}), (ws_b, {"Bearer tok-a", "Bearer tok-c"})):
+            with self.subTest(ws=ws.name):
+                for server in (self.server, server_b):
+                    server.inserted_rows.clear()
+                    server.authorizations.clear()
+                for project in ("p-a", "p-b", "p-c"):
+                    self._queue_sample_rows(project, f"evt-{project[-1]}1")
+                rc, out, err = self._routed("flush", ws, "--all", "--json", env=env)
+                self.assertEqual(rc, 0, out + err)
+                self.assertEqual(
+                    (self._sent_ids(self.server), self._sent_ids(server_b)),
+                    (["evt-a1", "evt-c1"], ["evt-b1"]),
+                )
+                self.assertEqual(set(self.server.authorizations), tokens)
+                self.assertEqual(set(server_b.authorizations), {"Bearer tok-b"})
+
+    def test_drain_routes_its_queue_as_flush_does(self) -> None:
+        """`drain` sends a queue (its own, or another one by --dest-dir) as `flush` would."""
+        server_b = self._second_server()
+        ws_a, ws_b, ws_d = self._workspaces("ws-a", "ws-b", "ws-d")
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
+        projects = {
+            str(ws_a): {
+                "enabled": True, "gcp_project": "p-a", "dataset": "ds",
+                "http_endpoint": self.server.base_url,
+            },
+            str(ws_b): {"enabled": True, "gcp_project": "p-b", "dataset": "ds"},
+        }
+        self._write_global_config({"projects": projects})
+        queue_b = self._queue_sample_rows("p-b", "evt-b1")
+        rc, out, err = self._routed(
+            "drain", ws_a, "--dest-dir", str(queue_b), "--once", "--json", env=env
+        )
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self._sent_ids(server_b), ["evt-b1"])
+        self.assertEqual(self._sent_ids(self.server), [])
+        # A rule for another workspace now writes to A's table for the other endpoint.
+        projects[str(ws_d)] = {"enabled": True, "gcp_project": "p-a", "dataset": "ds"}
+        self._write_global_config({"projects": projects})
+        queue_a = self._queue_sample_rows("p-a", "evt-a1")
+        rc, out, err = self._routed("drain", ws_a, "--once", "--json", env=env)
+        self.assertEqual(rc, 1, out + err)
+        payload = json.loads(out)
+        self.assertEqual((payload["outcome"], payload["pending_remaining"]), ("error", 1))
+        self.assertTrue(payload["last_error"].startswith("endpoint_conflict: "), payload)
+        rc, out, err = self._routed("drain", ws_a, "--once", env=env)
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn(f"\nLeft queued: 1{self._CONFLICT_LINE}\n", out)
+        self.assertEqual(len(spool.list_pending_files(queue_a)), 1)
+        self.assertEqual(self._sent_ids(self.server), [])
+
+    def _assert_drain_held(self, out: str, code: str) -> None:
+        """Asserts that a `drain --json` run left its one queued envelope, for the reason `code`.
+
+        `code` is the whole reason, or the part of it before the colon.
+        """
+        payload = json.loads(out)
+        self.assertEqual(
+            (payload["outcome"], payload["pending_remaining"], payload["rows_sent"]),
+            ("error", 1, 0),
+            payload,
+        )
+        reason = payload["last_error"]
+        self.assertTrue(reason == code or reason.startswith(f"{code}: "), payload)
+
+    def test_flush_and_drain_keep_rows_queued_before_the_kill_switch(self) -> None:
+        """BQAA_TRACE_ENABLED=false stops new rows, not the ones queued before it.
+
+        The defaults section queued rows for the table that a project rule with
+        another http_endpoint writes to, or may write to (defaults allow
+        allow_workspace_destination_override). With the kill switch set, `flush`,
+        `flush --all`, and `drain` keep that queue all the same.
+        """
+        import drainer  # noqa: PLC0415
+
+        server_b = self._second_server()
+        (ws_a,) = self._workspaces("ws-a")
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url, "BQAA_TRACE_ENABLED": "false"}
+        rule_a = {"enabled": True, "dataset": "ds", "http_endpoint": self.server.base_url}
+        cases = (
+            (
+                "same table",
+                {"enabled": True, "gcp_project": "p-shared", "dataset": "ds"},
+                "p-shared",
+                drainer.ENDPOINT_CONFLICT,
+            ),
+            (
+                "chosen table",
+                {"enabled": True, "allow_workspace_destination_override": True},
+                "p-a",
+                drainer.ENDPOINT_CONFLICT_ANY_TABLE,
+            ),
+        )
+        for label, defaults, project, reason in cases:
+            self._write_global_config(
+                {"defaults": defaults, "projects": {str(ws_a): {**rule_a, "gcp_project": project}}}
+            )
+            queue = self._queue_sample_rows(project, "evt-1")
+            for command in (["flush"], ["flush", "--all"], ["drain", "--once"]):
+                with self.subTest(label, command=command):
+                    rc, out, err = self._routed(
+                        command[0], ws_a, *command[1:], "--json", env=env
+                    )
+                    self.assertEqual(rc, 1, out + err)
+                    if command[0] == "flush":
+                        self._assert_held(out, queue, reason)
+                    else:
+                        self._assert_drain_held(out, reason)
+            spool.list_pending_files(queue)[0].unlink()
+        self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), ([], []))
+
+    def test_flush_and_drain_route_each_queue_by_the_configs_of_its_spool_dir(self) -> None:
+        """Only the configs that queue rows in a queue's spool directory decide its endpoint.
+
+        A project rule with its own spool_dir never wrote to the shared directory,
+        so a queue there for its table is not sent to its endpoint. Rules whose
+        spool_dir values differ hold no queue of each other, for one table or for
+        another one that a workspace may choose. A queue in a directory that no
+        config uses stays, while the configs use more than one endpoint. A rule
+        whose spool_dir links to the directory, or names a ~ that cannot be
+        expanded, may have queued rows there.
+        """
+        server_b = self._second_server()
+        ws_a, ws_b, ws_prod, ws_emu = self._workspaces("ws-a", "ws-b", "ws-prod", "ws-emu")
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
+        prod, emu = self.root / "prod", self.root / "emu"
+        self._write_global_config({"projects": {
+            str(ws_a): {
+                "enabled": True, "spool_dir": str(self.root / "iso-a"), "gcp_project": "p-target",
+                "dataset": "ds", "http_endpoint": self.server.base_url,
+            },
+            str(ws_b): {"enabled": True, "gcp_project": "p-other", "dataset": "ds"},
+        }})
+        shared = self._queue_sample_rows("p-target", "evt-t1")
+        with self.subTest("isolated rule", command="flush --all"):
+            rc, out, err = self._routed("flush", ws_b, "--all", "--json", env=env)
+            self.assertEqual(rc, 1, out + err)
+            self._assert_held(out, shared, "endpoint_unknown")
+            rc, out, err = self._routed("flush", ws_b, "--all", env=env)
+            self.assertEqual(rc, 1, out + err)
+            self.assertIn(f"\nLeft queued: 1{self._UNKNOWN_LINE}\n", out)
+        with self.subTest("isolated rule", command="drain --dest-dir"):
+            rc, out, err = self._routed(
+                "drain", ws_b, "--once", "--dest-dir", str(shared), "--json", env=env
+            )
+            self.assertEqual(rc, 1, out + err)
+            self._assert_drain_held(out, "endpoint_unknown")
+        prod_rule = {"enabled": True, "spool_dir": str(prod), "gcp_project": "p-x", "dataset": "ds"}
+        emu_rule = {"enabled": True, "spool_dir": str(emu), "http_endpoint": self.server.base_url}
+        for label, emu_table in (
+            ("same table", {"gcp_project": "p-x", "dataset": "ds"}),
+            (
+                "chosen table",
+                {"gcp_project": "p-emu", "dataset": "ds", "allow_workspace_destination_override": True},
+            ),
+        ):
+            self._write_global_config({"projects": {
+                str(ws_prod): prod_rule, str(ws_emu): {**emu_rule, **emu_table},
+            }})
+            for command in (["flush"], ["drain", "--once"]):
+                with self.subTest(label, command=command[0]):
+                    server_b.inserted_rows.clear()
+                    queue = self._queue_sample_rows("p-x", "evt-x1", spool_dir=prod)
+                    rc, out, err = self._routed(
+                        command[0], ws_prod, *command[1:], "--json", env=env
+                    )
+                    self.assertEqual(rc, 0, out + err)
+                    self.assertEqual(self._sent_ids(server_b), ["evt-x1"])
+                    self.assertEqual(spool.list_pending_files(queue), [])
+        with self.subTest("directory no config uses"):
+            self._write_global_config({"projects": {
+                str(ws_prod): prod_rule,
+                str(ws_emu): {**emu_rule, "gcp_project": "p-emu", "dataset": "ds"},
+            }})
+            elsewhere = self._queue_sample_rows("p-x", "evt-e1", spool_dir=self.root / "elsewhere")
+            rc, out, err = self._routed(
+                "drain", ws_prod, "--once", "--dest-dir", str(elsewhere), "--json", env=env
+            )
+            self.assertEqual(rc, 1, out + err)
+            self._assert_drain_held(out, "endpoint_unknown")
+        link = self.root / "spool-link"
+        for label, rule_spool_dir, extra_env in (
+            ("spool_dir links to the directory", link, {}),
+            ("spool_dir has a ~ that cannot be expanded", "~/spool-a", {"HOME": ""}),
+        ):
+            with self.subTest(label):
+                if rule_spool_dir is link:
+                    self._symlink_or_skip(self.spool_dir, link)
+                self._write_global_config({"projects": {
+                    str(ws_a): {
+                        "enabled": True, "spool_dir": str(rule_spool_dir), "gcp_project": "p-target",
+                        "dataset": "ds", "http_endpoint": self.server.base_url,
+                    },
+                    str(ws_b): {"enabled": True, "gcp_project": "p-target", "dataset": "ds"},
+                }})
+                rc, out, err = self._routed("flush", ws_b, "--json", env={**env, **extra_env})
+                self.assertEqual(rc, 1, out + err)
+                self._assert_held(out, shared, "endpoint_conflict")
+        self.assertEqual(len(spool.list_pending_files(shared)), 1)
+        self.assertEqual(self._sent_ids(self.server), [])
+
+    def test_flush_and_drain_take_a_queue_named_through_a_link_from_where_it_leads(
+        self,
+    ) -> None:
+        """A queue named through a link to its spool dir counts the configs of that dir.
+
+        B's BQAA_SPOOL_DIR, or drain --dest-dir, may name the spool that A's rule
+        sets through a link. The queue's folder is taken with links resolved, so
+        A's endpoint counts, and the queue stays.
+        """
+        import drainer  # noqa: PLC0415
+
+        server_b = self._second_server()
+        ws_a, ws_b = self._workspaces("ws-a", "ws-b")
+        queue = self._queue_sample_rows("p-target", "evt-t1")
+        link = self.root / "spool-link"
+        self._symlink_or_skip(self.spool_dir, link)
+        linked = link / queue.name
+        self.assertEqual(
+            drainer._queue_dir_parts(linked),
+            (drainer._spool_dir_key(self.spool_dir), queue.name),
+        )
+        self._write_global_config({"projects": {
+            str(ws_a): {
+                "enabled": True, "spool_dir": str(self.spool_dir), "gcp_project": "p-target",
+                "dataset": "ds", "http_endpoint": self.server.base_url,
+            },
+            str(ws_b): {"enabled": True, "gcp_project": "p-target", "dataset": "ds"},
+        }})
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
+        rc, out, err = self._routed("flush", ws_b, "--json", env={**env, "BQAA_SPOOL_DIR": str(link)})
+        self.assertEqual(rc, 1, out + err)
+        self._assert_held(out, linked, drainer.ENDPOINT_CONFLICT)
+        rc, out, err = self._routed(
+            "drain", ws_b, "--once", "--dest-dir", str(linked), "--json", env=env
+        )
+        self.assertEqual(rc, 1, out + err)
+        self._assert_drain_held(out, drainer.ENDPOINT_CONFLICT)
+        self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), ([], []))
+
+    def test_import_flush_and_backfill_route_their_queue_as_flush_does(self) -> None:
+        """`import --flush` and `backfill` send their queue as `flush` would, or keep it.
+
+        Workspaces A and B write to one table for different http_endpoint values,
+        so B's `import --flush` and `backfill` leave that queue, A's rows included,
+        and exit 1 with the reason. `backfill` also keeps a queue while the global
+        config cannot be read.
+        """
+        server_b = self._second_server()
+        ws_a, ws_b = self._workspaces("ws-a", "ws-b")
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
+        self._write_global_config({"projects": {
+            str(ws_a): {
+                "enabled": True, "gcp_project": "p-shared", "dataset": "ds",
+                "http_endpoint": self.server.base_url,
+            },
+            str(ws_b): {"enabled": True, "gcp_project": "p-shared", "dataset": "ds"},
+        }})
+        queue = self._queue_sample_rows("p-shared", "evt-a1")
+        tfile = self._write_transcript(
+            "conv-routing", self._sample_transcript_lines(), trailing_newline=True
+        )
+
+        def bury_one(dest: Path) -> None:
+            # As a rejected envelope is moved: into dead-letter/, for backfill to replay.
+            dead = spool.dead_letter_dir(dest)
+            dead.mkdir(mode=0o700, exist_ok=True)
+            envelope = spool.list_pending_files(dest)[0]
+            os.replace(envelope, dead / envelope.name)
+
+        for command, flags, result in (
+            ("import", [str(tfile), "--flush"], "Flush result"),
+            ("backfill", [], "Drain result"),
+        ):
+            for as_json in (True, False):
+                with self.subTest(command, json=as_json):
+                    if command == "backfill":
+                        bury_one(queue)
+                    pending = len(spool.list_pending_files(queue))
+                    rc, out, err = self._routed(
+                        command, ws_b, *flags, *(["--json"] if as_json else []), env=env
+                    )
+                    self.assertEqual(rc, 1, out + err)
+                    if as_json:
+                        payload = json.loads(out)
+                        self.assertFalse(payload["ok"])
+                        drain = payload["drain"]
+                        self.assertEqual((drain["outcome"], drain["rows_sent"]), ("error", 0))
+                        self.assertTrue(
+                            drain["last_error"].startswith("endpoint_conflict: "), drain
+                        )
+                        self.assertEqual(
+                            drain["pending_remaining"], len(spool.list_pending_files(queue))
+                        )
+                    else:
+                        self.assertIn("\n" + result + ": outcome=error sent=0 ", out)
+                        self.assertIn(f"\nLeft queued: 1{self._CONFLICT_LINE}\n", out)
+                    if command == "import":
+                        self.assertGreater(len(spool.list_pending_files(queue)), pending)
+                    else:
+                        self.assertEqual(len(spool.list_pending_files(queue)), pending + 1)
+        trace_env = {
+            **env, "BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "p-env", "BQAA_DATASET": "ds",
+        }
+        own = self._queue_sample_rows("p-env", "evt-e1")
+        bury_one(own)
+        self.config_path.write_bytes(b"[]")
+        with self.subTest("backfill", global_config="unreadable"):
+            rc, out, err = self._routed("backfill", ws_b, "--json", env=trace_env)
+            self.assertEqual(rc, 1, out + err)
+            payload = json.loads(out)
+            self.assertEqual(payload["replayed"]["replayed_files"], 1)
+            self.assertTrue(
+                payload["drain"]["last_error"].startswith("routing_unavailable: "), payload
+            )
+            self.assertEqual(len(spool.list_pending_files(own)), 1)
+        self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), ([], []))
+
+    def _run_drainer(self, argv: list[str], env: dict[str, str]) -> tuple[int, str]:
+        """Runs drainer.main in this process with `env` added; returns rc and stderr."""
+        import drainer  # noqa: PLC0415
+
+        full_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(self.home),
+            "TMPDIR": str(self.root / "tmp"),
+            "BQAA_SPOOL_DIR": str(self.spool_dir),
+            "BQAA_ACCESS_TOKEN": "test-loopback-token",
+        }
+        for key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"):
+            if key in os.environ:
+                full_env[key] = os.environ[key]
+        full_env.update(env)
+        (self.root / "tmp").mkdir(exist_ok=True)
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, full_env, clear=True), mock.patch("sys.stderr", err):
+            rc = drainer.main(list(argv))
+        return rc, err.getvalue()
+
+    def test_drainer_routes_its_queue_unless_ensure_drainer_did(self) -> None:
+        """drainer.py run by hand keeps a queue that `flush` would keep, with the reason.
+
+        It reads the global config that --config names, or the default one. A
+        --dest-dir whose ~ cannot be expanded fails as before, unchecked.
+        ensure_drainer checks the queue before it starts a drainer, and passes
+        --routed so the drainer does not check it again with the endpoint and
+        table it is given. Without config.py the drainer keeps every queue while
+        a project rule sets http_endpoint, or while the global config cannot be read.
+        """
+        import drainer  # noqa: PLC0415
+
+        server_b = self._second_server()
+        ws_a, ws_b = self._workspaces("ws-a", "ws-b")
+        rule_a = {"enabled": True, "gcp_project": "p-shared", "dataset": "ds"}
+        projects = {
+            str(ws_a): {**rule_a, "http_endpoint": self.server.base_url},
+            str(ws_b): dict(rule_a),
+        }
+        queue = self._queue_sample_rows("p-shared", "evt-a1")
+        argv = ["--dest-dir", str(queue), "--once", "--ignore-backoff"]
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
+        custom = self.root / "custom.json"
+        custom.write_text(json.dumps({"projects": projects}), encoding="utf-8")
+        # (flags, the file at the default path): with --config, that file is not read.
+        for flags, default_file in (([], {"projects": projects}), (["--config", str(custom)], {})):
+            with self.subTest(flags=flags):
+                self._write_global_config(default_file)
+                rc, err = self._run_drainer([*argv, *flags], env)
+                self.assertEqual(rc, 1, err)
+                self.assertIn(f"Left queued: 1{self._CONFLICT_LINE}\n", err)
+                self.assertEqual(len(spool.list_pending_files(queue)), 1)
+        with self.subTest("--dest-dir with a ~ that cannot be expanded"):
+            rc, err = self._run_drainer(
+                ["--dest-dir", f"~/spool/{queue.name}", "--once", "--config", str(custom)],
+                {**env, "HOME": ""},
+            )
+            self.assertEqual(rc, 1, err)
+            self.assertTrue(err.startswith("error: "), err)
+            self.assertNotIn("Left queued:", err)
+        argv.extend(["--config", str(self.config_path)])
+        orig_import = drainer._import_sibling
+        no_config = mock.patch.object(
+            drainer, "_import_sibling", side_effect=lambda n: None if n == "config" else orig_import(n)
+        )
+        for label, raw in (("rule sets an endpoint", json.dumps({"projects": projects})), ("list", "[]")):
+            with self.subTest("without config.py", global_config=label), no_config:
+                self.config_path.write_text(raw, encoding="utf-8")
+                rc, err = self._run_drainer(argv, env)
+                self.assertEqual(rc, 1, err)
+                self.assertIn(f"Left queued: 1{self._UNAVAILABLE_LINE}\n", err)
+        with self.subTest("without config.py", global_config="~ that cannot be expanded"), no_config:
+            rc, err = self._run_drainer([*argv[:-1], "~/bqaa.json"], {**env, "HOME": ""})
+            self.assertEqual(rc, 1, err)
+            self.assertIn(f"Left queued: 1{self._UNAVAILABLE_LINE}\n", err)
+        self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), ([], []))
+        with self.subTest("without config.py", global_config="no endpoint"), no_config:
+            self._write_global_config({"projects": {str(ws_a): rule_a, str(ws_b): rule_a}})
+            rc, err = self._run_drainer(argv, env)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(self._sent_ids(server_b), ["evt-a1"])
+        with self.subTest("--routed"):
+            self._write_global_config({"projects": projects})
+            self._queue_sample_rows("p-shared", "evt-a2")
+            rc, err = self._run_drainer([*argv, "--routed"], env)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(self._sent_ids(server_b), ["evt-a1", "evt-a2"])
+        self.assertEqual(self._sent_ids(self.server), [])
+
+    def _host_spool(self, host: str) -> Path:
+        """Makes the spool of a host's plugin data directory for this plugin; returns it."""
+        path = self.home / ".gemini" / host / "plugin_data" / "bigquery-agent-analytics-antigravity"
+        (path / "spool").mkdir(parents=True)
+        return path / "spool"
+
+    def test_drainer_and_drain_route_a_queue_in_the_spool_of_any_host(self) -> None:
+        """A config whose spool_dir is not set counts in the spool of every host.
+
+        The hooks queue rows under the PLUGIN_DATA of the host that runs them,
+        which drainer.py run by hand does not have and `drain` may set to another
+        host's directory (with --plugin-data, or the most recently active of
+        several), so such a config counts in the spool of every host plugin data
+        directory and in the one in the temp directory, also without the
+        BQAA_SPOOL_DIR of the shell, which the hooks may not have. It counts in no
+        other directory. A spool_dir that a project rule, `defaults`, or
+        BQAA_SPOOL_DIR sets counts only there.
+        """
+        import config  # noqa: PLC0415
+
+        server_b = self._second_server()
+        ws_a, ws_b = self._workspaces("ws-a", "ws-b")
+        host = self._host_spool("host-a")
+        other = self._host_spool("host-b").parent
+        # Without an euid (on Windows), USERNAME names the temp directory's spool.
+        user = {"USERNAME": "dev"}
+        temp = config._default_base_data_dir({"TMPDIR": str(self.root / "tmp"), **user}) / "spool"
+        elsewhere = str(self.root / "elsewhere")
+        env = {"BQAA_SPOOL_DIR": "", "BQAA_HTTP_ENDPOINT": server_b.base_url, **user}
+        shell = {"BQAA_SPOOL_DIR": str(self.spool_dir)}
+        conflict, unknown = "endpoint_conflict", "endpoint_unknown"
+        lines = {conflict: self._CONFLICT_LINE, unknown: self._UNKNOWN_LINE}
+        # (label, defaults, what B's rule adds, the spool of the queue, more env, the
+        # server that gets the queue, or why it stays)
+        cases = (
+            ("tables of their own", {}, {"gcp_project": "p-b"}, host, {}, self.server),
+            ("B's spool_dir is that spool", {}, {"spool_dir": str(host)}, host, {}, conflict),
+            ("and the shell sets BQAA_SPOOL_DIR", {}, {"spool_dir": str(host)}, host, shell, conflict),
+            ("B's spool_dir is another", {}, {"spool_dir": elsewhere}, host, {}, self.server),
+            ("defaults set A's spool_dir", {"spool_dir": elsewhere}, {"spool_dir": str(host)}, host, {}, server_b),
+            ("and the shell sets one", {"spool_dir": elsewhere}, {"spool_dir": str(host)}, host, shell, server_b),
+            ("the temp directory's spool", {}, {"gcp_project": "p-b"}, temp, {"PLUGIN_DATA": str(other)}, self.server),
+            ("a directory no config uses", {}, {"gcp_project": "p-b"}, Path(elsewhere), {}, unknown),
+        )
+        for i, (label, defaults, rule_b, spool_dir, extra_env, receiver) in enumerate(cases):
+            # A table for each case, so that no case finds rows another one left.
+            rule = {"enabled": True, "gcp_project": f"p-shared-{i}", "dataset": "ds"}
+            self._write_global_config({"defaults": defaults, "projects": {
+                str(ws_a): {**rule, "http_endpoint": self.server.base_url},
+                str(ws_b): {**rule, **rule_b},
+            }})
+            for command in ("drainer", "drain"):
+                with self.subTest(label, command=command):
+                    event = f"evt-{i}-{command}"
+                    queue = self._queue_sample_rows(rule["gcp_project"], event, spool_dir=spool_dir)
+                    if command == "drainer":
+                        out = ""
+                        rc, err = self._run_drainer(
+                            ["--dest-dir", str(queue), "--once", "--ignore-backoff"],
+                            {**env, **extra_env},
+                        )
+                    else:
+                        rc, out, err = self._routed(
+                            "drain", ws_a, "--once", "--plugin-data", str(other),
+                            "--dest-dir", str(queue), "--json", env={**env, **extra_env},
+                        )
+                    left = spool.list_pending_files(queue)
+                    for envelope in left:
+                        envelope.unlink()
+                    if isinstance(receiver, str):
+                        self.assertEqual(rc, 1, out + err)
+                        if command == "drainer":
+                            self.assertIn(f"Left queued: 1{lines[receiver]}\n", err)
+                        else:
+                            self._assert_drain_held(out, receiver)
+                        self.assertEqual(len(left), 1)
+                    else:
+                        self.assertEqual(rc, 0, out + err)
+                        self.assertEqual(left, [])
+                    for server in (self.server, server_b):
+                        self.assertEqual(event in self._sent_ids(server), server is receiver)
+
+    def test_drainer_flags_apply_to_the_config_its_queue_goes_out_with(self) -> None:
+        """drainer.py flags apply when its queue goes out with a project rule's config.
+
+        As they do with the drainer's own config: --batch-size, --max-batch-bytes,
+        --max-retry-age, --http-timeout, and --partition-expiration-days, which a
+        table the drainer creates gets.
+        """
+        import drainer  # noqa: PLC0415
+
+        server_b = self._second_server()
+        (ws_a,) = self._workspaces("ws-a")
+        self._write_global_config({
+            "defaults": {"batch_size": 500, "partition_expiration_days": 30},
+            "projects": {str(ws_a): {
+                "enabled": True, "gcp_project": "p-a", "dataset": "ds",
+                "http_endpoint": self.server.base_url,
+            }},
+        })
+        queue = self._queue_sample_rows("p-a", "evt-1", "evt-2", "evt-3")
+        self.server.missing_table_inserts = 1
+        with mock.patch.object(
+            drainer, "drain_destination", wraps=drainer.drain_destination
+        ) as drain:
+            rc, err = self._run_drainer(
+                [
+                    "--dest-dir", str(queue), "--once", "--ignore-backoff", "--batch-size", "1",
+                    "--max-batch-bytes", "65536", "--max-retry-age", "3600",
+                    "--http-timeout", "2.5", "--partition-expiration-days", "90",
+                ],
+                {"BQAA_HTTP_ENDPOINT": server_b.base_url},
+            )
+        self.assertEqual(rc, 0, err)
+        cfg = drain.call_args.args[1]
+        self.assertEqual(
+            (
+                cfg.http_endpoint, cfg.batch_size, cfg.max_batch_bytes, cfg.max_retry_age_s,
+                cfg.http_timeout_s, cfg.partition_expiration_days,
+            ),
+            (self.server.base_url, 1, 65536, 3600, 2.5, 90),
+        )
+        self.assertEqual(self._sent_ids(self.server), ["evt-1", "evt-2", "evt-3"])
+        # The insert that found no table, then one for each row.
+        self.assertEqual(len(self.server.authorizations), 4)
+        (table,) = self.server.created_tables
+        self.assertEqual(table["timePartitioning"]["expirationMs"], str(90 * 86_400_000))
+
+    def test_flush_sends_a_queue_with_a_rule_that_is_on_before_one_that_is_off(self) -> None:
+        """A queue for another endpoint goes out with the config of a rule that is on.
+
+        A rule that is off may have queued rows for the same table and endpoint
+        before, but its token command may be out of use.
+        """
+        server_b = self._second_server()
+        ws_off, ws_on, ws_b = self._workspaces("ws-a1-off", "ws-a2-on", "ws-b")
+        rule = {"gcp_project": "p-a", "dataset": "ds", "http_endpoint": self.server.base_url}
+        self._write_global_config({"projects": {
+            str(ws_off): {
+                **rule, "enabled": False,
+                "access_token_command": [sys.executable, "-c", "import sys; sys.exit(1)"],
+            },
+            str(ws_on): {
+                **rule, "enabled": True,
+                "access_token_command": [sys.executable, "-c", "print('tok-on')"],
+            },
+            str(ws_b): {
+                "enabled": True, "gcp_project": "p-b", "dataset": "ds",
+                "http_endpoint": server_b.base_url,
+            },
+        }})
+        queue = self._queue_sample_rows("p-a", "evt-a1")
+        rc, out, err = self._routed("flush", ws_b, "--all", "--json", env={"BQAA_ACCESS_TOKEN": ""})
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self._sent_ids(self.server), ["evt-a1"])
+        self.assertEqual(self.server.authorizations, ["Bearer tok-on"])
+        self.assertEqual(spool.list_pending_files(queue), [])
+
+    def test_drain_and_drainer_route_a_dest_dir_that_ends_in_a_dot(self) -> None:
+        """A --dest-dir of "." or ".." is routed as the queue it names once resolved."""
+        import drainer  # noqa: PLC0415
+
+        server_b = self._second_server()
+        ws_a, ws_b = self._workspaces("ws-a", "ws-b")
+        self._write_global_config({"projects": {
+            str(ws_a): {
+                "enabled": True, "gcp_project": "p-a", "dataset": "ds",
+                "http_endpoint": self.server.base_url,
+            },
+            str(ws_b): {"enabled": True, "gcp_project": "p-b", "dataset": "ds"},
+        }})
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
+        here = os.getcwd()
+        for command in ("drain", "drainer"):
+            for dest in (".", ".."):
+                with self.subTest(command, dest_dir=dest):
+                    event = f"evt-{command}-{len(dest)}"
+                    queue = self._queue_sample_rows("p-a", event)
+                    below = spool.dead_letter_dir(queue)
+                    below.mkdir(mode=0o700, exist_ok=True)
+                    os.chdir(queue if dest == "." else below)
+                    try:
+                        if command == "drain":
+                            rc, out, err = self._routed(
+                                "drain", ws_b, "--once", "--dest-dir", dest, "--json", env=env
+                            )
+                        else:
+                            out = ""
+                            rc, err = self._run_drainer(
+                                ["--dest-dir", dest, "--once", "--ignore-backoff"], env
+                            )
+                    finally:
+                        os.chdir(here)
+                    left = spool.list_pending_files(queue)
+                    for envelope in left:
+                        envelope.unlink()
+                    self.assertEqual(rc, 0, out + err)
+                    self.assertEqual(left, [])
+                    self.assertIn(event, self._sent_ids(self.server))
+        # After a link, ".." is taken as the system takes it when the drainer opens
+        # the path: from where the link leads on POSIX, but from the folder of the
+        # link on Windows, which drops "link\.." before it follows a link (and so
+        # does os.path.realpath there). The path is routed as the folder opened.
+        with self.subTest("drainer", dest_dir="link/.."):
+            queue = self._queue_sample_rows("p-a", "evt-link")
+            below = spool.dead_letter_dir(queue)
+            below.mkdir(mode=0o700, exist_ok=True)
+            link = self.root / "elsewhere" / "link"
+            link.parent.mkdir()
+            self._symlink_or_skip(below, link)
+            dest = os.path.join(link, os.pardir)
+            routed = os.path.join(*drainer._queue_dir_parts(Path(dest)))
+            self.assertTrue(os.path.samefile(dest, routed), routed)
+            opens_queue = os.path.samefile(dest, queue)
+            self.assertEqual(opens_queue, os.name != "nt")
+            rc, err = self._run_drainer(["--dest-dir", dest, "--once", "--ignore-backoff"], env)
+            left = spool.list_pending_files(queue)
+            for envelope in left:
+                envelope.unlink()
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(len(left), 0 if opens_queue else 1)
+            self.assertEqual("evt-link" in self._sent_ids(self.server), opens_queue)
+        self.assertEqual(self._sent_ids(server_b), [])
+
+    def test_drainer_reads_the_global_config_as_config_py_does(self) -> None:
+        """Without config.py the drainer reads the global config as config.py does.
+
+        The same content, and a warning for the same files: one over 1 MiB, not
+        UTF-8, not JSON, not an object, not a regular file, that cannot be
+        opened, or missing because it or a folder above it links to nothing.
+        """
+        import config  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+
+        def check(path: Path, warned: bool) -> None:
+            data, warning = drainer._read_global_config(path, None)
+            want_data, want_warning = config._read_json_dict(path)
+            self.assertEqual((data, warning is not None), (want_data, want_warning is not None))
+            self.assertEqual(warning is not None, warned, warning)
+
+        def unreadable(path: Path) -> None:
+            path.write_bytes(b"{}")
+            path.chmod(0)
+
+        # (label, the bytes of the file, or a function that makes it, or None for
+        # no file; whether it gives a warning)
+        cases: list[tuple[str, Any, bool]] = [
+            ("object", b'{"projects": {"/w": {"dataset": "ds"}}}', False),
+            ("missing", None, False),
+            ("1 MiB", b"{}" + b" " * (1024 * 1024 - 2), False),
+            ("over 1 MiB", b"{}" + b" " * (1024 * 1024 - 1), True),
+            ("not UTF-8", b'{"a": "\xe9"}', True),
+            ("byte order mark", b"\xef\xbb\xbf{}", True),
+            ("empty", b"", True),
+            ("not JSON", b"{", True),
+            ("list", b"[]", True),
+            ("directory", os.mkdir, True),
+        ]
+        if hasattr(os, "mkfifo"):
+            cases.append(("FIFO", os.mkfifo, True))
+        if os.name != "nt" and os.geteuid() != 0:
+            cases.append(("no read permission", unreadable, True))
+        for i, (label, make, warned) in enumerate(cases):
+            with self.subTest(label):
+                path = self.root / "configs" / str(i) / "bqaa.json"
+                path.parent.mkdir(parents=True)
+                if isinstance(make, bytes):
+                    path.write_bytes(make)
+                elif make is not None:
+                    make(path)
+                check(path, warned)
+        with self.subTest("link to nothing"):
+            path = self.root / "configs" / "link" / "bqaa.json"
+            path.parent.mkdir()
+            self._symlink_or_skip(self.root / "configs" / "gone.json", path)
+            check(path, True)
+        with self.subTest("folder that links to nothing"):
+            folder = self.root / "configs" / "folder-link"
+            self._symlink_or_skip(self.root / "configs" / "gone", folder)
+            check(folder / "bqaa.json", True)
+
+    def test_ensure_drainer_starts_no_drainer_for_a_queue_flush_would_keep(self) -> None:
+        """The hooks start a drainer only for a queue that `flush` would send.
+
+        ensure_drainer checks the queue as `flush` does, with its caller's
+        environment, and starts none while the global config cannot be read. A
+        drainer it starts gets --routed. With BQAA_BIGQUERY_API_BASE set, every
+        queue goes there. on_held gets the reason a queue stays, and nothing when
+        no drainer starts for another reason, as in a dry run.
+        """
+        import config  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+
+        server_b = self._second_server()
+        ws_a, ws_b, ws_c = self._workspaces("ws-a", "ws-b", "ws-c")
+        self._write_global_config({"projects": {
+            str(ws_a): {
+                "enabled": True, "gcp_project": "p-shared", "dataset": "ds",
+                "http_endpoint": self.server.base_url,
+            },
+            str(ws_b): {"enabled": True, "gcp_project": "p-shared", "dataset": "ds"},
+            str(ws_c): {"enabled": True, "gcp_project": "p-c", "dataset": "ds"},
+        }})
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(self.home),
+            "TMPDIR": str(self.root / "tmp"),
+            "BQAA_SPOOL_DIR": str(self.spool_dir),
+            "BQAA_ACCESS_TOKEN": "test-loopback-token",
+            "BQAA_HTTP_ENDPOINT": server_b.base_url,
+        }
+        for key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        (self.root / "tmp").mkdir(exist_ok=True)
+
+        def started(ws: Path, held: tuple[str, ...] = (), **extra: str) -> list[list[str]]:
+            calls: list[list[str]] = []
+            reasons: list[str] = []
+            with mock.patch.dict(os.environ, {**env, **extra}, clear=True), mock.patch.object(
+                drainer.subprocess, "Popen", side_effect=lambda cmd, **kwargs: calls.append(list(cmd))
+            ):
+                cfg = config.resolve_config(
+                    workspace_paths=[str(ws)], config_path=str(self.config_path)
+                )
+                self.assertEqual(
+                    drainer.ensure_drainer(cfg, on_held=reasons.append), bool(calls)
+                )
+            self.assertEqual(reasons, list(held))
+            return calls
+
+        for ws in (ws_a, ws_b):
+            with self.subTest(ws=ws.name):
+                self.assertEqual(started(ws, (drainer.ENDPOINT_CONFLICT,)), [])
+        self.assertEqual(started(ws_b, BQAA_DRY_RUN="true"), [])
+        (cmd,) = started(ws_c)
+        self.assertIn("--routed", cmd)
+        self.assertEqual(len(started(ws_b, BQAA_BIGQUERY_API_BASE=server_b.base_url)), 1)
+        self.config_path.write_bytes(b"[]")
+        trace = {"BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "p-env", "BQAA_DATASET": "ds"}
+        self.assertEqual(started(ws_c, (drainer.ROUTING_UNAVAILABLE,), **trace), [])
+
+    def test_status_and_doctor_show_a_queue_that_flush_and_the_hooks_keep(self) -> None:
+        """`status` and `doctor` say why `flush` and the hooks leave a queue unsent.
+
+        `status` gives the reason and what to do, in its text and as upload_held
+        in --json, and still exits 0. `doctor` fails queue_routing, or warns
+        while the workspace does not trace. Nothing is held with one endpoint for
+        all, and a dry run, which sends nothing, shows no hold.
+        """
+        import drainer  # noqa: PLC0415
+
+        # What status and doctor say about a queue that is held: why, then what to do.
+        self.assertEqual(
+            drainer.describe_hold(drainer.ENDPOINT_CONFLICT),
+            "endpoint_conflict: configs with different http_endpoint values write to this "
+            "table. Give them one http_endpoint, or separate tables, then try again.",
+        )
+        server_b = self._second_server()
+        ws_a, ws_b = self._workspaces("ws-a", "ws-b")
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
+        rule_a = {
+            "enabled": True, "gcp_project": "p-shared", "dataset": "ds",
+            "http_endpoint": self.server.base_url,
+        }
+        rule_b = {"enabled": True, "gcp_project": "p-shared", "dataset": "ds"}
+        a_off = {**rule_a, "enabled": False}
+        a_any = {**rule_a, "gcp_project": "p-a", "allow_workspace_destination_override": True}
+        # (label, A's rule, B's rule, the workspace checked, why its queue stays)
+        cases = (
+            ("rules on", rule_a, rule_b, ws_b, drainer.ENDPOINT_CONFLICT),
+            ("A's rule off", a_off, rule_b, ws_b, drainer.ENDPOINT_CONFLICT_OFF_RULE),
+            ("A's rule off, from A", a_off, rule_b, ws_a, drainer.ENDPOINT_CONFLICT_OFF_RULE),
+            ("A chooses tables", a_any, rule_b, ws_b, drainer.ENDPOINT_CONFLICT_ANY_TABLE),
+            ("both rules off", a_off, {**rule_b, "enabled": False}, ws_b, drainer.ENDPOINT_CONFLICT),
+            ("one endpoint", {**rule_a, "http_endpoint": server_b.base_url}, rule_b, ws_b, None),
+            ("dry run", rule_a, {**rule_b, "dry_run": True}, ws_b, None),
+        )
+        for label, a, b, ws, reason in cases:
+            with self.subTest(label):
+                self._write_global_config({"projects": {str(ws_a): a, str(ws_b): b}})
+                rc, out, err = self._routed("status", ws, "--json", env=env)
+                self.assertEqual((rc, json.loads(out)["upload_held"]), (0, reason), out + err)
+                rc, out, err = self._routed("status", ws, env=env)
+                self.assertEqual(rc, 0, out + err)
+                self.assertEqual(
+                    [line for line in out.splitlines() if line.startswith("  upload held")],
+                    [] if reason is None else [f"  upload held   : {drainer.describe_hold(reason)}"],
+                    out,
+                )
+                rc, out, err = self._routed("doctor", ws, "--json", env=env)
+                payload = json.loads(out)
+                checks = {c["name"]: c for c in payload["checks"]}
+                if label == "dry run":
+                    self.assertNotIn("queue_routing", checks)
+                    continue
+                if reason is None:
+                    self.assertEqual(rc, 0, out + err)
+                    self.assertEqual(
+                        checks["queue_routing"],
+                        {
+                            "name": "queue_routing", "ok": True, "advisory": False,
+                            "detail": "flush and the hooks send this table's queue",
+                        },
+                    )
+                    continue
+                detail = (
+                    "flush and the hooks leave this table's queue unsent: "
+                    + drainer.describe_hold(reason)
+                )
+                traces = (a if ws is ws_a else b)["enabled"] is True
+                self.assertEqual(
+                    checks["queue_routing"],
+                    {"name": "queue_routing", "ok": False, "advisory": not traces, "detail": detail},
+                )
+                if traces:
+                    self.assertEqual((rc, payload["ok"]), (1, False), out + err)
+                rc, out, err = self._routed("doctor", ws, env=env)
+                marker = "FAIL" if traces else "WARN"
+                self.assertIn(f"\n  [{marker}] queue_routing: {detail}\n", out)
+        self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), ([], []))
+
+    def test_status_and_doctor_show_no_hold_where_the_hooks_queue_nothing(self) -> None:
+        """`status` and `doctor` check no queue that the hooks do not fill.
+
+        The hooks queue nothing for a workspace without a destination, and do not
+        run without config.py. Without it, `status` gives no warning about a
+        global config that cannot be read, so a hold would name a cause that it
+        does not show. `status` shows no hold either while it cannot read the
+        spool. A workspace with a destination still shows why its queue stays.
+        """
+        import bqaa_agy  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+
+        server_b = self._second_server()
+        ws_a, ws_none = self._workspaces("ws-a", "ws-none")
+        env = {"BQAA_BIGQUERY_API_BASE": "", "BQAA_HTTP_ENDPOINT": server_b.base_url}
+        destination = {"BQAA_PROJECT_ID": "p-b", "BQAA_DATASET": "ds"}
+        rule_a = {
+            "enabled": True, "gcp_project": "p-a", "dataset": "ds",
+            "http_endpoint": self.server.base_url,
+        }
+
+        def check(
+            config: Path, extra: dict[str, str], held: str | None, *, standalone: bool = False
+        ) -> dict[str, Any]:
+            """Checks `status` and `doctor` for ws_none; returns what `status --json` printed."""
+            where = ["--workspace", str(ws_none), "--config", str(config)]
+            run_env = {**env, **extra}
+            with self._resolver(standalone):
+                rc, out, err = self._main_in_process(["status", *where, "--json"], extra_env=run_env)
+                payload = json.loads(out)
+                self.assertEqual((rc, payload["upload_held"]), (0, held), out + err)
+                if standalone:
+                    self.assertEqual(payload["warnings"], [], out)
+                rc, out, err = self._main_in_process(["status", *where], extra_env=run_env)
+                self.assertEqual(rc, 0, out + err)
+                self.assertEqual(
+                    [line for line in out.splitlines() if line.startswith("  upload held")],
+                    [] if held is None else [f"  upload held   : {drainer.describe_hold(held)}"],
+                    out,
+                )
+                rc, out, err = self._main_in_process(["doctor", *where, "--json"], extra_env=run_env)
+            checks = {c["name"]: c for c in json.loads(out)["checks"]}
+            if held is None:
+                self.assertNotIn("queue_routing", checks, out)
+            else:
+                self.assertEqual(
+                    checks["queue_routing"]["detail"],
+                    "flush and the hooks leave this table's queue unsent: "
+                    + drainer.describe_hold(held),
+                )
+            return payload
+
+        # A's rule, for another endpoint, lets workspaces choose their table.
+        self._write_global_config(
+            {"projects": {str(ws_a): {**rule_a, "allow_workspace_destination_override": True}}}
+        )
+        with self.subTest("no destination, a rule that lets workspaces choose"):
+            check(self.config_path, {}, None)
+        with self.subTest("a destination, a rule that lets workspaces choose"):
+            payload = check(self.config_path, destination, drainer.ENDPOINT_CONFLICT_ANY_TABLE)
+        with self.subTest("a destination, a spool that cannot be read"):
+            dest = Path(payload["spool"]["dest_dir"])
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text("", encoding="utf-8")
+            try:
+                rc, out, err = self._routed("status", ws_none, "--json", env={**env, **destination})
+                rc_text, text, _ = self._routed("status", ws_none, env={**env, **destination})
+            finally:
+                dest.unlink()
+            payload = json.loads(out)
+            self.assertEqual((rc, payload["upload_held"]), (1, None), out + err)
+            self.assertTrue(payload["error"].startswith("spool_stats_error: "), out)
+            self.assertEqual(rc_text, 1, text)
+            self.assertNotIn("  upload held", text)
+        self.config_path.write_text("[]", encoding="utf-8")
+        with self.subTest("no destination, a global config that cannot be read"):
+            check(self.config_path, {}, None)
+        with self.subTest("a destination, a global config that cannot be read"):
+            check(self.config_path, destination, drainer.ROUTING_UNAVAILABLE)
+        self._write_global_config({"projects": {str(ws_none): rule_a}})
+        with self.subTest("without config.py, a rule that sets an endpoint"):
+            check(self.config_path, {}, None, standalone=True)
+        with self.subTest("without config.py, a global config that links to nothing"):
+            broken = self.config_path.parent / "broken.json"
+            self._symlink_or_skip(self.root / "missing.json", broken)
+            check(broken, {}, None, standalone=True)
+            check(broken, destination, None, standalone=True)
+        for blank in ("gcp_project", "dataset", "table"):
+            cfg = types.SimpleNamespace(dry_run=False, gcp_project="p", dataset="ds", table="t")
+            self.assertTrue(bqaa_agy._upload_hold_checked(cfg))
+            setattr(cfg, blank, "")
+            self.assertFalse(bqaa_agy._upload_hold_checked(cfg), blank)
+        self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), ([], []))
+
+    def test_a_workspace_turned_off_counts_as_on_while_its_project_rule_is_on(self) -> None:
+        """A project rule that is on is never named as the one that is off.
+
+        BQAA_TRACE_ENABLED=false and a workspace-local opt-out stop new rows, not
+        the ones queued before, so the workspace checked counts as on while its
+        project rule is on. A rule that is off is still named, with or without
+        the kill switch.
+        """
+        import drainer  # noqa: PLC0415
+
+        conflict, off_rule = drainer.ENDPOINT_CONFLICT, drainer.ENDPOINT_CONFLICT_OFF_RULE
+        server_b = self._second_server()
+        ws_a, ws_b = self._workspaces("ws-a", "ws-b")
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
+        killed = {**env, "BQAA_TRACE_ENABLED": "false"}
+        # A's rule, for another endpoint, lets A's workspace-local config choose B's table.
+        rule_a = {
+            "enabled": True, "gcp_project": "p-a", "dataset": "ds",
+            "http_endpoint": self.server.base_url, "allow_workspace_destination_override": True,
+        }
+        rule_b = {"enabled": True, "gcp_project": "p-shared", "dataset": "ds"}
+        a_off, b_off = {**rule_a, "enabled": False}, {**rule_b, "enabled": False}
+        local = ws_a / ".agents" / "bqaa.json"
+        local.parent.mkdir()
+        shared = {"gcp_project": "p-shared"}
+        opt_out = {**shared, "enabled": False}
+        # (label, A's rule, B's rule, A's local config, environment, why A's queue stays)
+        cases = (
+            ("rules on", rule_a, rule_b, shared, env, conflict),
+            ("kill switch", rule_a, rule_b, shared, killed, conflict),
+            ("A opts out", rule_a, rule_b, opt_out, env, conflict),
+            ("A's rule off", a_off, rule_b, shared, env, off_rule),
+            ("A's rule off, kill switch", a_off, rule_b, shared, killed, off_rule),
+            ("B's rule off, kill switch", rule_a, b_off, shared, killed, off_rule),
+        )
+        for label, a, b, ws_cfg, run_env, reason in cases:
+            with self.subTest(label):
+                self._write_global_config({"projects": {str(ws_a): a, str(ws_b): b}})
+                local.write_text(json.dumps(ws_cfg), encoding="utf-8")
+                rc, out, err = self._routed("status", ws_a, "--json", env=run_env)
+                payload = json.loads(out)
+                self.assertEqual(payload["gcp_project"], "p-shared", out)
+                self.assertEqual((rc, payload["upload_held"]), (0, reason), out + err)
+                rc, out, err = self._routed("doctor", ws_a, "--json", env=run_env)
+                checks = {c["name"]: c for c in json.loads(out)["checks"]}
+                self.assertEqual(
+                    checks["queue_routing"]["detail"],
+                    "flush and the hooks leave this table's queue unsent: "
+                    + drainer.describe_hold(reason),
+                )
+        # `flush` keeps the queue for the same reason.
+        self._write_global_config({"projects": {str(ws_a): rule_a, str(ws_b): rule_b}})
+        local.write_text(json.dumps(shared), encoding="utf-8")
+        queue = self._queue_sample_rows("p-shared", "evt-s1")
+        rc, out, err = self._routed("flush", ws_a, "--json", env=killed)
+        self.assertEqual(rc, 1, out + err)
+        self._assert_held(out, queue, conflict)
+        rc, out, err = self._routed("flush", ws_a, env=killed)
+        self.assertEqual(rc, 1, out + err)
+        self.assertEqual(
+            [line for line in out.splitlines() if line.startswith("Left queued:")],
+            [f"Left queued: 1{self._CONFLICT_LINE}"],
+            out,
+        )
+        self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), ([], []))
+
+    def test_hooks_log_why_they_start_no_drainer_once_an_hour(self) -> None:
+        """The hooks log why they start no drainer for a queue that `flush` would keep.
+
+        errors.log gets the table, the reason, and what to do, and no path. The
+        same line is logged again only after an hour, or at once when the one
+        logged has a time still to come, and another line at once.
+        """
+        import datetime  # noqa: PLC0415
+
+        import config  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+        import hook_entrypoint  # noqa: PLC0415
+        import schema  # noqa: PLC0415
+        import state  # noqa: PLC0415
+
+        server_b = self._second_server()
+        ws_a, ws_b = self._workspaces("ws-a", "ws-b")
+        rule_a = {
+            "enabled": True, "gcp_project": "p-shared", "dataset": "ds",
+            "http_endpoint": self.server.base_url,
+        }
+        rule_b = {"enabled": True, "gcp_project": "p-shared", "dataset": "ds"}
+        state_dir = self.root / "state"
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(self.home),
+            "TMPDIR": str(self.root / "tmp"),
+            "BQAA_SPOOL_DIR": str(self.spool_dir),
+            "BQAA_STATE_DIR": str(state_dir),
+            "BQAA_HTTP_ENDPOINT": server_b.base_url,
+        }
+        for key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        (self.root / "tmp").mkdir(exist_ok=True)
+        log = state_dir / "errors.log"
+
+        def hook_event() -> list[str]:
+            """Runs the hooks' drainer step for B; returns what errors.log says, by line."""
+            calls: list[list[str]] = []
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                drainer.subprocess, "Popen", side_effect=lambda cmd, **kwargs: calls.append(list(cmd))
+            ):
+                cfg = config.resolve_config(
+                    workspace_paths=[str(ws_b)], config_path=str(self.config_path)
+                )
+                hook_entrypoint._spawn_drainer(cfg, [{}], os.environ, state_mod=state)
+            self.assertEqual(calls, [])
+            lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+            return [line.split("] ", 1)[1] for line in lines]
+
+        def logged(reason: str) -> str:
+            return (
+                "Background upload to p-shared.ds.agent_events is held: "
+                f"{drainer.describe_hold(reason)} Its rows stay queued (see status)."
+            )
+
+        self._write_global_config({"projects": {str(ws_a): rule_a, str(ws_b): rule_b}})
+        conflict = logged(drainer.ENDPOINT_CONFLICT)
+        self.assertEqual(hook_event(), [conflict])
+        self.assertEqual(hook_event(), [conflict])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        for stamp in (
+            now - datetime.timedelta(hours=1, seconds=1), now + datetime.timedelta(days=1)
+        ):
+            log.write_text(f"[{schema.iso_timestamp(stamp)}] {conflict}\n", encoding="utf-8")
+            self.assertEqual(hook_event(), [conflict, conflict])
+        self._write_global_config({"projects": {
+            str(ws_a): {**rule_a, "enabled": False}, str(ws_b): rule_b,
+        }})
+        off_rule = logged(drainer.ENDPOINT_CONFLICT_OFF_RULE)
+        self.assertEqual(hook_event(), [conflict, conflict, off_rule])
+        self.assertEqual(hook_event(), [conflict, conflict, off_rule])
+
+    def test_enable_and_projects_json_mask_the_user_name_and_password_of_http_endpoint(
+        self,
+    ) -> None:
+        """`enable --json` and `projects --json` print http_endpoint without its userinfo.
+
+        As they mask the token command; the config file keeps the URL as given.
+        The host part follows the scheme, or a leading // without one, and ends
+        at the first /, ?, or #. A scheme holds none of /?#@, so a :// in the
+        query or fragment of a URL without one does not start the host part.
+        """
+        for given, shown in (
+            ("https://user:" + "FAKE_PASS_31337@bq.example/x", "https://[REDACTED]@bq.example/x"),
+            ("https://FAKE_" + "TOKEN_31337@bq.example", "https://[REDACTED]@bq.example"),
+            ("https://user:FAKE@" + "PASS_31337@bq.example", "https://[REDACTED]@bq.example"),
+            ("user:FAKE_" + "PASS_31337@bq.example/x", "[REDACTED]@bq.example/x"),
+            ("https://bq.example/a@b", "https://bq.example/a@b"),
+            ("https://user:FAKE_" + "PASS_31337@[::1]:8443/x", "https://[REDACTED]@[::1]:8443/x"),
+            ("//user:FAKE_" + "PASS_31337@bq.example/v2", "//[REDACTED]@bq.example/v2"),
+            (
+                "user:FAKE_" + "PASS_31337@bq.example/v2?next=https://other.example",
+                "[REDACTED]@bq.example/v2?next=https://other.example",
+            ),
+            (
+                "user:FAKE_" + "PASS_31337@bq.example/v2#https://alice@other.example",
+                "[REDACTED]@bq.example/v2#https://alice@other.example",
+            ),
+        ):
+            with self.subTest(given):
+                rule = {"gcp_project": "p", "dataset": "ds", "http_endpoint": given}
+                self._write_global_config({
+                    "defaults": {"http_endpoint": given},
+                    "projects": {str(self.workspace): rule},
+                })
+                for scope in (["--global"], []):
+                    proc = self._run_cli([
+                        "enable", *scope, "--json",
+                        "--config", str(self.config_path), "--workspace", str(self.workspace),
+                    ])
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(json.loads(proc.stdout)["entry"]["http_endpoint"], shown)
+                proc = self._run_cli(["projects", "--json", "--config", str(self.config_path)])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(json.loads(proc.stdout)["defaults"]["http_endpoint"], shown)
+                saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["defaults"]["http_endpoint"], given)
+                self.assertEqual(saved["projects"][str(self.workspace)]["http_endpoint"], given)
+        import bqaa_agy  # noqa: PLC0415
+
+        secret = "FAKE_" + "PASS_31337"
+        for given, shown in (
+            (f"//user:{secret}@[::1]:8443/x", "//[REDACTED]@[::1]:8443/x"),
+            (f"user:{secret}@bq.example://x", "[REDACTED]@bq.example://x"),
+            (f"ab:cd://user:{secret}@bq.example/x", "ab:cd://[REDACTED]@bq.example/x"),
+            ("https://@bq.example/x", "https://[REDACTED]@bq.example/x"),
+        ):
+            with self.subTest(given):
+                self.assertEqual(bqaa_agy._masked_userinfo(given), shown)
+        for kept in (
+            "bq.example/v2/https://alice@other.example",
+            "bq.example?next=https://alice@other.example",
+            "bq.example#https://alice@other.example",
+            "//bq.example/a@b",
+            "///a@b",
+            None,
+        ):
+            with self.subTest(kept=kept):
+                self.assertEqual(bqaa_agy._masked_userinfo(kept), kept)
 
     def test_projects_and_status_never_print_token_command_unredacted(self) -> None:
         secret = "FAKE_CMD_" + "SECRET_31337"

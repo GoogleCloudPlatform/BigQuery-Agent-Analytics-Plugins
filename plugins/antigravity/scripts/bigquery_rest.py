@@ -234,7 +234,9 @@ _FALLBACK_AGENT_EVENTS_TABLE_SCHEMA: dict[str, Any] = {
 _DIAG_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}"),
     re.compile(r"\bya29\.[0-9A-Za-z._-]{10,}"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    # A Google API key has a fixed length, so it needs no word boundary, and
+    # one can start inside another (see _sub_overlapping).
+    re.compile(r"AIza[0-9A-Za-z_-]{35}"),
     re.compile(r"\b(?:sk-ant-|sk-)[A-Za-z0-9_-]{12,}"),
     re.compile(r"\b(?:ghp|gho|ghs|ghu|github_pat|glpat)_[A-Za-z0-9_-]{12,}"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}"),
@@ -245,6 +247,33 @@ _DIAG_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 # Status prefix kept when sanitize.py is present but fails on an input.
 _HTTP_STATUS_PREFIX_RE = re.compile(r"HTTP [0-9]{3}: ")
+
+
+def _sub_overlapping(pat: re.Pattern[str], repl: str, text: str) -> str:
+    """`pat.sub(repl, text)`, where a match may start inside the one before it.
+
+    A match is tried at every start, and overlapping matches are replaced as one.
+    Only for a pattern whose matches have a bounded length, so it stays linear.
+    """
+    spans: list[list[int]] = []
+    m = pat.search(text)
+    while m is not None:
+        start, end = m.span()
+        if spans and start < spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], end)
+        else:
+            spans.append([start, end])
+        m = pat.search(text, start + 1)
+    if not spans:
+        return text
+    parts: list[str] = []
+    last = 0
+    for start, end in spans:
+        parts.append(text[last:start])
+        parts.append(repl)
+        last = end
+    parts.append(text[last:])
+    return "".join(parts)
 
 
 def _import_sibling(module_name: str) -> Any | None:
@@ -325,6 +354,8 @@ def redact_diagnostic(
     for idx, pat in enumerate(_DIAG_SECRET_PATTERNS):
         if idx == 0:
             cleaned = pat.sub(r"\1 [REDACTED]", cleaned)
+        elif idx == 2:
+            cleaned = _sub_overlapping(pat, "[REDACTED]", cleaned)
         elif idx == 6:
             cleaned = pat.sub(r"\1[REDACTED]:[REDACTED]@", cleaned)
         elif idx == 7:
@@ -1347,23 +1378,37 @@ def _normalize_api_base(raw: str) -> str:
     return f"{cleaned}/bigquery/v2"
 
 
+def _endpoint_text(value: Any) -> str:
+    """`value` without surrounding whitespace and trailing slashes, or "" if not a str."""
+    return value.strip().rstrip("/") if isinstance(value, str) else ""
+
+
 def resolve_api_base(
     cfg: Any = None,
     *,
     api_base: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> str:
-    """Resolve the BigQuery REST v2 base URL."""
-    if api_base and api_base.strip().rstrip("/"):
+    """Resolve the BigQuery REST v2 base URL.
+
+    `api_base` wins, then BQAA_BIGQUERY_API_BASE, then the config's
+    http_endpoint, then BQAA_HTTP_ENDPOINT. The config resolves http_endpoint
+    from a project rule before BQAA_HTTP_ENDPOINT, so the variable must not
+    override it here; it only applies to a caller without that setting. A blank
+    value, or one that is not a string, is skipped.
+    """
+    if _endpoint_text(api_base):
         return _normalize_api_base(api_base)
     active_env = env if env is not None else os.environ
-    for env_key in ("BQAA_BIGQUERY_API_BASE", "BQAA_HTTP_ENDPOINT"):
-        env_ep = active_env.get(env_key, "").strip().rstrip("/")
-        if env_ep:
-            return _normalize_api_base(env_ep)
+    env_api_base = _endpoint_text(active_env.get("BQAA_BIGQUERY_API_BASE"))
+    if env_api_base:
+        return _normalize_api_base(env_api_base)
     cfg_ep = getattr(cfg, "http_endpoint", None) if cfg is not None else None
-    if isinstance(cfg_ep, str) and cfg_ep.strip().rstrip("/"):
+    if _endpoint_text(cfg_ep):
         return _normalize_api_base(cfg_ep)
+    env_ep = _endpoint_text(active_env.get("BQAA_HTTP_ENDPOINT"))
+    if env_ep:
+        return _normalize_api_base(env_ep)
     return DEFAULT_API_BASE
 
 
