@@ -3838,14 +3838,15 @@ def _drain_configs(cfg: Any, cfg_path: Path, targets: Sequence[Path]) -> dict[Pa
 def _upload_hold_checked(cfg: Any) -> bool:
     """Whether `status` and `doctor` check why the queue of `cfg` may stay unsent.
 
-    Not for a dry run, which sends nothing, nor for a config without a
-    destination, as the hooks queue no rows for it, nor without config.py, which
-    the hooks need. Without it every queue stays while a project rule sets an
-    http_endpoint, and `status` gives no warning about a global config that
-    cannot be read, so the reason would point to what it does not show.
+    Not for a dry run (as `flush` takes it, see drainer.queue_config), which
+    sends nothing, nor for a config without a destination, as the hooks queue
+    no rows for it, nor without config.py, which the hooks need. Without it
+    every queue stays while a project rule sets an http_endpoint, and `status`
+    gives no warning about a global config that cannot be read, so the reason
+    would point to what it does not show.
     """
     return (
-        not bool(getattr(cfg, "dry_run", False))
+        not bool(getattr(_drainer.queue_config(cfg), "dry_run", False))
         and all(getattr(cfg, key, "") for key in ("gcp_project", "dataset", "table"))
         and _import_sibling("config") is not None
     )
@@ -3858,6 +3859,7 @@ def _upload_hold(cfg: Any, cfg_path: Path) -> str | None:
     may differ from the one the hooks run with, and only where
     _upload_hold_checked says so.
     """
+    cfg = _drainer.queue_config(cfg)
     if not _upload_hold_checked(cfg):
         return None
     dest = _spool.destination_dir(cfg)
@@ -3886,7 +3888,9 @@ def _cmd_flush(args: argparse.Namespace) -> int:
             ) from None
     workspace = _require_resolved_workspace(args.workspace)
     cfg_path = _require_resolved_config_path(args.config)
-    cfg = _get_resolved_config(args, workspace, cfg_path)
+    # While the global config cannot be read, the queue is where the settings
+    # that can be read put it (see drainer.queue_config), and it stays there.
+    cfg = _drainer.queue_config(_get_resolved_config(args, workspace, cfg_path))
 
     spool_root = _spool._spool_root(cfg)
     if _has_unexpanded_tilde(spool_root):
@@ -3950,7 +3954,13 @@ def _cmd_flush(args: argparse.Namespace) -> int:
     }
     outbox_err = ""
     state_dir_raw = str(getattr(cfg, "state_dir", "") or "").strip()
-    if _state is not None and state_dir_raw:
+    # Outbox rows get the privacy_mode in force as they are queued, which a
+    # global config that cannot be read may limit, so they wait meanwhile.
+    if (
+        _state is not None
+        and state_dir_raw
+        and getattr(cfg, "global_refused", False) is not True
+    ):
         try:
             outbox_res = _state.drain_pending_outbox(
                 state_dir_raw,
@@ -4077,7 +4087,8 @@ def _cmd_flush(args: argparse.Namespace) -> int:
 def _cmd_backfill(args: argparse.Namespace) -> int:
     workspace = _require_resolved_workspace(args.workspace)
     cfg_path = _require_resolved_config_path(args.config)
-    cfg = _get_resolved_config(args, workspace, cfg_path)
+    # As in `flush`, see drainer.queue_config.
+    cfg = _drainer.queue_config(_get_resolved_config(args, workspace, cfg_path))
     spool_root = _spool._spool_root(cfg)
     if _has_unexpanded_tilde(spool_root):
         raise ValueError(
@@ -4129,7 +4140,12 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
     }
     outbox_err = ""
     state_dir_raw = str(getattr(cfg, "state_dir", "") or "").strip()
-    if _state is not None and state_dir_raw:
+    # As in `flush`: outbox rows wait while the global config cannot be read.
+    if (
+        _state is not None
+        and state_dir_raw
+        and getattr(cfg, "global_refused", False) is not True
+    ):
         try:
             outbox_res = _state.drain_pending_outbox(
                 state_dir_raw,
@@ -4840,7 +4856,8 @@ def _cmd_drain(args: argparse.Namespace) -> int:
     """
     workspace = _require_resolved_workspace(args.workspace)
     cfg_path = _require_resolved_config_path(args.config)
-    cfg = _get_resolved_config(args, workspace, cfg_path)
+    # As in `flush`, see drainer.queue_config.
+    cfg = _drainer.queue_config(_get_resolved_config(args, workspace, cfg_path))
     if args.dest_dir:
         # Keep the expanded argument for directory I/O so paths traversing a
         # symlink with `..` (e.g. shell/active/../queue) follow OS semantics

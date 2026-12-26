@@ -8454,9 +8454,10 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual(spool.list_pending_files(shared), [])
 
     def test_flush_keeps_queues_whose_endpoint_cannot_be_known(self) -> None:
-        """A queue whose table no config names, or any queue while the global config
-        cannot be read, stays queued when configs can use more than one http_endpoint,
-        unless BQAA_BIGQUERY_API_BASE sends every request to one place."""
+        """A queue whose table no config names stays queued when configs can use more
+        than one http_endpoint, unless BQAA_BIGQUERY_API_BASE sends every request to
+        one place. Any queue stays while the global config cannot be read, even then,
+        as that file may also turn tracing off or set dry_run."""
         server_b = self._second_server()
         (ws_a,) = self._workspaces("ws-a")
         env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
@@ -8494,10 +8495,16 @@ class CliAndE2ETests(unittest.TestCase):
                 self.assertEqual(rc, 1, out + err)
                 self.assertIn(f"\nLeft queued: 1{self._UNAVAILABLE_LINE}\n", out)
         self.assertEqual(self._sent_ids(server_b), ["evt-g1"])
-        rc, out, err = self._routed(
-            "flush", ws_a, "--json",
-            env={**trace_env, "BQAA_BIGQUERY_API_BASE": server_b.base_url},
-        )
+        api_base = {**trace_env, "BQAA_BIGQUERY_API_BASE": server_b.base_url}
+        for flags in ([], ["--wait", "--timeout", "30"]):
+            with self.subTest(unreadable="list", api_base=True, flags=flags):
+                rc, out, err = self._routed("flush", ws_a, "--json", *flags, env=api_base)
+                self.assertEqual(rc, 1, out + err)
+                self._assert_held(out, own, "routing_unavailable")
+        self.assertEqual(self._sent_ids(server_b), ["evt-g1"])
+        # Once the file can be read, the queue goes there.
+        self._write_global_config({})
+        rc, out, err = self._routed("flush", ws_a, "--json", env=api_base)
         self.assertEqual(rc, 0, out + err)
         self.assertEqual(self._sent_ids(server_b), ["evt-e1", "evt-g1"])
 
@@ -8527,6 +8534,98 @@ class CliAndE2ETests(unittest.TestCase):
                 self.assertEqual(rc, 1, out + err)
                 self._assert_held(out, queue, "routing_unavailable")
         self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), ([], []))
+
+    def test_queue_commands_keep_the_readable_queue_while_the_global_config_cannot_be_read(
+        self,
+    ) -> None:
+        """Rows queued before the global config became unreadable stay where they are.
+
+        The resolver turns tracing off and forces dry_run meanwhile, so the hooks
+        queue nothing, but those rows are in the queue that the settings that can
+        be read give. `flush`, `drain`, `backfill`, and `status` find it there and
+        keep it, with the reason. A dry_run those settings set is still a dry run,
+        and so is the one that a workspace-local config that cannot be read forces.
+        Outbox rows get the privacy_mode in force as they are queued, so they wait
+        too, and go out as they were written once the file can be read.
+        """
+        import drainer  # noqa: PLC0415
+        import state  # noqa: PLC0415
+
+        (ws,) = self._workspaces("ws")
+        state_dir = self.root / "state"
+        env = {
+            "BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "p-env", "BQAA_DATASET": "ds",
+            "BQAA_STATE_DIR": str(state_dir), "BQAA_HTTP_ENDPOINT": self.server.base_url,
+        }
+        own = self._queue_sample_rows("p-env", "evt-e1")
+        (envelope,) = spool.list_pending_files(own)
+        row = {
+            **spool.read_envelope(envelope)["rows"][0],
+            "event_id": "evt-o1",
+            "content": json.dumps({"text": "kept in the outbox"}),
+        }
+        outbox = state.promote_inflight_outbox_to_pending(state.stage_inflight_outbox(
+            state_dir, "conv-outbox", [row],
+            cfg=types.SimpleNamespace(
+                gcp_project="p-env", dataset="ds", table="agent_events", location="US",
+                auto_create_table=True, privacy_mode="full", dry_run=False,
+                spool_dir=str(self.spool_dir),
+            ),
+        ))
+        outbox_bytes = outbox.read_bytes()
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_bytes(b"[]")
+        local = ws / ".agents" / "bqaa.json"
+        for label, extra in (("dry_run", {"BQAA_DRY_RUN": "true"}), ("local refused", {})):
+            with self.subTest(label):
+                if not extra:
+                    local.parent.mkdir()
+                    local.write_text("[]", encoding="utf-8")
+                rc, out, err = self._routed("flush", ws, "--json", env={**env, **extra})
+                self.assertEqual(rc, 0, out + err)
+                payload = json.loads(out)
+                self.assertTrue(payload["dry_run"], payload)
+                self.assertEqual(Path(payload["spool"]["dest_dir"]).parent.name, "dry-run")
+                rc, out, err = self._routed("drain", ws, "--json", env={**env, **extra})
+                self.assertEqual((rc, json.loads(out)["dry_run"]), (0, True), out + err)
+                rc, out, err = self._routed("status", ws, "--json", env={**env, **extra})
+                self.assertEqual((rc, json.loads(out)["upload_held"]), (0, None), out + err)
+        local.unlink()
+        reason = drainer.ROUTING_UNAVAILABLE
+        rc, out, err = self._routed("flush", ws, "--json", env=env)
+        self.assertEqual(rc, 1, out + err)
+        self._assert_held(out, own, "routing_unavailable")
+        self.assertEqual(json.loads(out)["outbox"]["recovered_files"], 0)
+        rc, out, err = self._routed("drain", ws, "--json", env=env)
+        self.assertEqual(rc, 1, out + err)
+        self._assert_drain_held(out, "routing_unavailable")
+        rc, out, err = self._routed("status", ws, "--json", env=env)
+        self.assertEqual((rc, json.loads(out)["upload_held"]), (0, reason), out + err)
+        dead = spool.dead_letter_dir(own)
+        dead.mkdir(mode=0o700)
+        os.replace(envelope, dead / envelope.name)
+        rc, out, err = self._routed("backfill", ws, "--json", env=env)
+        self.assertEqual(rc, 1, out + err)
+        payload = json.loads(out)
+        self.assertEqual(
+            (payload["replayed"]["replayed_files"], payload["outbox"]["recovered_files"]), (1, 0)
+        )
+        self.assertEqual(payload["drain"]["last_error"], reason)
+        (replayed,) = spool.list_pending_files(own)
+        self.assertEqual(
+            [r["event_id"] for r in spool.read_envelope(replayed)["rows"]], ["evt-e1"]
+        )
+        self.assertEqual(outbox.read_bytes(), outbox_bytes)
+        self.assertEqual(self._sent_ids(self.server), [])
+        # Once the file can be read, both go out, the outbox row as it was written.
+        self._write_global_config({})
+        rc, out, err = self._routed("flush", ws, "--json", env=env)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(json.loads(out)["outbox"]["recovered_files"], 1)
+        self.assertEqual(self._sent_ids(self.server), ["evt-e1", "evt-o1"])
+        (sent,) = [r for r in self.server.inserted_rows if r.get("event_id") == "evt-o1"]
+        self.assertEqual(sent["content"], row["content"])
+        self.assertFalse(outbox.exists())
 
     def test_flush_routes_by_the_configs_that_can_queue_rows(self) -> None:
         """Only a config that can queue rows decides a queue's endpoint.
@@ -9418,8 +9517,9 @@ class CliAndE2ETests(unittest.TestCase):
         ensure_drainer checks the queue as `flush` does, with its caller's
         environment, and starts none while the global config cannot be read. A
         drainer it starts gets --routed. With BQAA_BIGQUERY_API_BASE set, every
-        queue goes there. on_held gets the reason a queue stays, and nothing when
-        no drainer starts for another reason, as in a dry run.
+        queue goes there, unless the global config cannot be read. on_held gets
+        the reason a queue stays, and nothing when no drainer starts for another
+        reason, as in a dry run, or for a workspace without a destination.
         """
         import config  # noqa: PLC0415
         import drainer  # noqa: PLC0415
@@ -9472,6 +9572,10 @@ class CliAndE2ETests(unittest.TestCase):
         self.config_path.write_bytes(b"[]")
         trace = {"BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "p-env", "BQAA_DATASET": "ds"}
         self.assertEqual(started(ws_c, (drainer.ROUTING_UNAVAILABLE,), **trace), [])
+        api_base = {"BQAA_BIGQUERY_API_BASE": server_b.base_url}
+        self.assertEqual(started(ws_c, (drainer.ROUTING_UNAVAILABLE,), **api_base, **trace), [])
+        self.assertEqual(started(ws_c, BQAA_DRY_RUN="true", **trace), [])
+        self.assertEqual(started(ws_c, **api_base), [])
 
     def test_status_and_doctor_show_a_queue_that_flush_and_the_hooks_keep(self) -> None:
         """`status` and `doctor` say why `flush` and the hooks leave a queue unsent.

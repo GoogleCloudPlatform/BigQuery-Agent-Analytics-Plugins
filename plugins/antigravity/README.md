@@ -508,10 +508,12 @@ tighten-only**:
   example with `HOME` unset), may hold an opt-out or limits for any workspace.
   Until it can be read, tracing is off for every workspace, in `dry_run` and
   `metadata_only`, even with `BQAA_TRACE_ENABLED=true`, and `import` refuses;
-  `bqaa_agy.py status` lists the file under `warnings`. A missing file is no
-  refusal. A turn that runs in the parent workspace meanwhile is never sent,
-  unless the conversation, or a config that can be read, is in `dry_run` or
-  `metadata_only`: then it goes out later under those limits.
+  `bqaa_agy.py status` lists the file under `warnings`. `flush`, `drain`, and
+  `backfill` send no queued rows meanwhile (`routing_unavailable:`), and leave
+  the outbox as it is. A missing file is no refusal. A turn that runs in the
+  parent workspace meanwhile is never sent, unless the conversation, or a
+  config that can be read, is in `dry_run` or `metadata_only`: then it goes out
+  later under those limits.
 - **Child workspaces checked again**: Under `metadata_only` the conversation
   keeps no path of a child workspace, only hashes of each directory from the
   parent workspace down to it (up to 32 levels), and an event in the parent
@@ -1197,11 +1199,12 @@ its tracing is on. `BQAA_TRACE_ENABLED=false` stops new rows, not the ones
 queued before, so the configs count as they would without it. When none of them
 names a table, its rows are from before, and every config that names it counts.
 Where they all use one `http_endpoint`, or `BQAA_BIGQUERY_API_BASE` sends every
-request to one place, every queue is sent as before. Otherwise a queue goes to
-the `http_endpoint` of the configs that write to its table, with the current
-workspace's config (its token command included) when that is for the same
-endpoint, as before, or else with one of theirs, one whose tracing is on when
-there is one, as the token command of a rule that is off may be out of use.
+request to one place, every queue is sent as before, unless the global config
+cannot be read (see below). Otherwise a queue goes to the `http_endpoint` of
+the configs that write to its table, with the current workspace's config (its
+token command included) when that is for the same endpoint, as before, or else
+with one of theirs, one whose tracing is on when there is one, as the token
+command of a rule that is off may be out of use.
 It is left as it is instead, and when it holds rows it reports
 `outcome: "error"`, the command exits `1`, and the text output counts it on a
 `Left queued:` line, when:
@@ -1229,7 +1232,13 @@ It is left as it is instead, and when it holds rows it reports
   that queued it (`flush --workspace <dir>`).
 - the global config cannot be read, so the rules that may set an endpoint are
   unknown, or `scripts/config.py` is missing while a rule sets one:
-  `routing_unavailable:`.
+  `routing_unavailable:`. An unreadable global config holds every queue even
+  with `BQAA_BIGQUERY_API_BASE`, as the file may also turn tracing off or set
+  `dry_run`. `flush`, `drain`, and `backfill` then look for the queue where the
+  settings that can be read put it: a `dry_run` they set, or a workspace-local
+  config that cannot be read, still makes the command a dry run, which sends
+  nothing. `flush` and `backfill` also leave the outbox as it is until the file
+  can be read, as its rows get the `privacy_mode` in force as they are queued.
 
 The hooks check a queue this way, with their own environment, before they start
 a background drainer for it, and start none for a queue that would be left, or
