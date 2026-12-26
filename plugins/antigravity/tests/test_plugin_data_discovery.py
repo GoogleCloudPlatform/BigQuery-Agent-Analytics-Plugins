@@ -240,6 +240,20 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         self.assertEqual(shell_view["spool"]["dest_dir"], hook_view["spool"]["dest_dir"])
         self.assertTrue(shell_view["spool"]["dest_dir"].startswith(str(host)))
 
+    def test_every_script_names_the_plugin_data_folder_alike(self) -> None:
+        """The scripts name the folder a host gives this plugin's data as plugin.json does.
+
+        spool.py repeats the name rather than import schema.py, which loads
+        sanitize.py.
+        """
+        import bqaa_agy  # noqa: PLC0415
+        import schema  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+
+        manifest = json.loads((_PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))
+        names = {spool.PLUGIN_DATA_NAME, schema.PLUGIN_NAME, bqaa_agy._PLUGIN_NAME, manifest["name"]}
+        self.assertEqual(names, {_PLUGIN_NAME})
+
     def test_flag_overrides_env_and_discovery(self) -> None:
         self._host_dir("app-data")
         explicit = self.root / "explicit"
@@ -452,6 +466,18 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         self.assertEqual(out["plugin_data"]["source"], "discovered")
         self.assertEqual(out["plugin_data"]["path"], str(real))
         self.assertFalse(any("Multiple host plugin data" in w for w in out["warnings"]))
+
+        # With ~/.gemini itself a symlink, nothing under it is found, by the CLI or
+        # by the drainer, which counts the spools of these directories.
+        import spool  # noqa: PLC0415
+
+        moved = self.root / "gemini-real"
+        os.rename(self.home / ".gemini", moved)
+        (self.home / ".gemini").symlink_to(moved, target_is_directory=True)
+        self.assertEqual(spool.host_plugin_data_dirs(self.home), [])
+        out = self._status()
+        self.assertEqual(out["plugin_data"]["source"], "unset")
+        self.assertIsNone(out["plugin_data"]["path"])
 
     # ------------------------------------------------------ drain dry-run
 
@@ -1191,7 +1217,8 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                 self.assertTrue(persisted["scan_timed_out"])
 
         # Direct drainer.main() exit-code contract: non-zero on timeout/error/locked,
-        # zero on ok/idle.
+        # zero on ok/idle. --routed, as ensure_drainer passes it, skips the
+        # endpoint check, which reads the global config of this process's HOME.
         for outcome_val, expected_rc in (
             ("timeout", 1),
             ("error", 1),
@@ -1206,7 +1233,7 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                     return_value={"outcome": outcome_val, "pending_remaining": 0},
                 ):
                     self.assertEqual(
-                        drainer.main(["--dest-dir", str(dest), "--once"]),
+                        drainer.main(["--dest-dir", str(dest), "--once", "--routed"]),
                         expected_rc,
                     )
 
