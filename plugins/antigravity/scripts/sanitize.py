@@ -18263,20 +18263,29 @@ def _glued_after_quote(text: str, pos: int) -> bool:
 
 # What ends the text after an escaped apostrophe: a quote or the line.
 _APOSTROPHE_STOP_RE = re.compile(r"['\"\r\n]")
-# A word glued to an escaped apostrophe, which may start with any symbol, also
-# one that JSON escapes (`\u00a3`), and the `=` or `:` after it when it ends in
-# a key.
-_APOSTROPHE_WORD_RE = re.compile(
-    r"((?:[^\s'\",;}\\]|\\+u[0-9a-fA-F]{4})+)(?:\s*[:=])?"
-)
-# A flag or a scheme at the end of such a word: its value comes after a space.
+# A flag or a scheme at the end of a word glued to an escaped apostrophe: its
+# value comes after a space.
 _APOSTROPHE_FLAG_RE = re.compile(
     r"(?:--[A-Za-z0-9]\w*(?:-\w+)*|(?i:bearer|basic))$"
 )
-# Shell operators that end such a word.
-_WORD_END_RE = re.compile(r"[&|<>]")
+# What follows a value inside such a word: the next parameter (`&host='db1'`)
+# or shell command (`&&login --user bob`).
+_APOSTROPHE_NEXT_RE = re.compile(r"&[A-Za-z_][\w.-]*=$|&&|\|\|")
 # What may come between a key's separator and the first character of its value.
 _VALUE_GAP_RE = re.compile(r"(?:\s|\\+[rnt])*(\\*['\"])?")
+
+
+def _apostrophe_word_re(run: int) -> re.Pattern[str]:
+  """Returns the pattern of a word glued to an apostrophe that ``run``
+  backslashes escape, and the ``=`` or ``:`` after it when it ends in a key.
+
+  The word may start with any symbol. At that level of escaping, twice as many
+  backslashes are one of its characters. Any other backslashes end it before a
+  quote, ``n``, ``r``, or ``t``, but not in ``\\u00a3`` or ``\\/``.
+  """
+  return re.compile(
+      rf"((?:[^\s'\",;}}\\]|\\{{{2 * run}}}|\\+(?![\\nrt'\"]|$))+)(?:\s*[:=])?"
+  )
 
 
 def _apostrophe_tail_end(
@@ -18299,7 +18308,8 @@ def _apostrophe_tail_end(
   cut, the word glued to the first one may still belong to the secret, unless
   it starts with a secret key or flag, or holds one whose value starts at none
   of the offsets in ``masked`` (``'abc\\'||token: v``): bigquery_rest may mask
-  that value, but only while it can see the key.
+  that value, but only while it can see the key. The next parameter, or a shell
+  command after ``&&`` or ``||``, ends the word when more text follows it.
 
   This only guesses, so callers mask this text but still scan it for other
   secrets.
@@ -18315,7 +18325,11 @@ def _apostrophe_tail_end(
   nb_idx = bisect_right(nul_bounds, quote_at)
   stop = nul_bounds[nb_idx] if nb_idx < len(nul_bounds) else len(text)
   after = _backslash_run_end(text, val_end, stop)
-  if text[after : after + 1] != "'" and not _glued_after_quote(text, val_end):
+  if (
+      text[after : after + 1] != "'"
+      and (after == val_end or (after - val_end) % (2 * run))
+      and not _glued_after_quote(text, val_end)
+  ):
     return val_end
   m = _APOSTROPHE_STOP_RE.search(text, val_end, stop)
   while m is not None and m.group() == "'":
@@ -18331,7 +18345,7 @@ def _apostrophe_tail_end(
         return m.end()
       break
     m = _APOSTROPHE_STOP_RE.search(text, m.end(), stop)
-  word = _APOSTROPHE_WORD_RE.match(text, val_end, stop)
+  word = _apostrophe_word_re(run).match(text, val_end, stop)
   if word is None:
     return val_end
   keys = list(_GLUED_ASSIGN_START_RE.finditer(text, val_end, word.end()))
@@ -18341,9 +18355,17 @@ def _apostrophe_tail_end(
     if name.lower() in ("bearer", "basic") or is_sensitive_key(name):
       gap = _VALUE_GAP_RE.match(text, key.end(), stop)
       if key.start() == val_end or masked.isdisjoint((gap.start(1), gap.end())):
-        return val_end
-  op = _WORD_END_RE.search(text, val_end, word.end(1))
-  return word.end(1) if op is None else op.start()
+        # An escaped line break or tab before the key still ends the secret.
+        at = text.rfind("\\", val_end, key.start())
+        if at == -1 or text[at + 1] not in "nrt":
+          return val_end
+        return at + 1 - _leading_backslashes(text, at + 1)
+  end = word.end(1)
+  if text[end : end + 1] == "'" or text[end : end + 1].isspace():
+    following = _APOSTROPHE_NEXT_RE.search(text, val_end, end)
+    if following is not None:
+      return following.start()
+  return end
 
 
 def _assign_val_mask_span(

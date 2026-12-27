@@ -24633,16 +24633,20 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertEqual(bigquery_rest.redact_diagnostic(once, 0), once)
 
   def test_symbol_after_an_escaped_apostrophe_is_masked(self) -> None:
-    """The rest of a secret may start with a symbol after an escaped apostrophe.
-    It is masked too when no quote closes the value, as in text that was cut,
-    or when a double quote comes first, as in a `repr()`."""
+    """The rest of a secret may start with a symbol after an escaped apostrophe,
+    also a shell operator or an escaped backslash. It is masked too when no
+    quote closes the value, as in text that was cut, or when a double quote
+    comes first, as in a `repr()`."""
     red = "[REDACTED]"
-    for sym in "-!@$#.%^*+/~?([{=:\u00a3":
+    for sym in (*"-!@$#.%^*+/~?([{=:\u00a3&|<>", "x&", "-|", "&&", r"\\", r"\\n", r"x\\t", r"\/"):
       for text, want in (
           (rf"connect(password='v_secret\'{sym}v_secret_2", f"connect(password={red}"),
           (rf"""Config(password='v_secret\'{sym}v_secret_2"', host='db1')""", f"""Config(password={red}"', host='db1')"""),
           (rf"--password 'v_secret\'{sym}v_secret_2 run", f"--password {red} run"),
+          (rf"password='v_secret\'{sym}v_secret_2 host='db1'", f"password={red} host='db1'"),
       ):
+        if sym == "&&" and not text.startswith(("connect", "Config")):
+          continue  # A shell command may follow, so it stays.
         for raw, out in (
             (text, want),
             (json.dumps({"error": text}), json.dumps({"error": want})),
@@ -24651,6 +24655,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             self.assertEqual(sanitize.redact_text(raw), out)
             self.assertEqual(sanitize.redact_diagnostic(raw, max_chars=0), out)
             self.assertEqual(bigquery_rest.redact_diagnostic(raw, 0), out)
+
+    # An escaped line break before the next key still ends the first secret.
+    for entry in ("#token: v_secret_3", "API_KEY=\tv_secret_3", "#password=\n'v_secret_3'"):
+      raw = rf"password='v_secret\'v_secret_2\\n{entry}"
+      with self.subTest(case=raw):
+        self.assertNotIn("v_secret", bigquery_rest.redact_diagnostic(raw, 0))
 
   def test_secret_after_a_quoted_secret_that_ends_in_a_backslash_is_masked(
       self,
