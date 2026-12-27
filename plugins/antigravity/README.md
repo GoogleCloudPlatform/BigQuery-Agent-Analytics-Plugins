@@ -982,7 +982,13 @@ tighten-only**:
   request, in an execution other than the one whose event noted the request,
   as of a later turn, also where the transcript did not grow, the request
   noted is then one that is not known, as what that turn asked is not; one
-  that carries no `executionId` counts as of the held turn. With the request,
+  that carries no `executionId` counts as of the held turn. So it is where
+  the request is noted only in another file than the one the event adds to:
+  a held marker or a skip record, wherever it is kept, or the limited turn
+  of the state the event opened. What the event adds then says that the
+  request is not known, as the two are merged. A note kept only in a state
+  the event does not open is not seen, nor one another event writes in
+  another directory while this one runs. With the request,
   the marker, the limited turn and the record keep the first 8 hex digits of
   the hash of that execution, which an older version of the plugin reads as
   a request that is not known. So the next turn there whose request may be the
@@ -1115,6 +1121,14 @@ open part of item 3 in the
   pass for the start of the next turn, and when the turn writes its request only
   after the next turn started, a next turn that asks the same may take it for
   its own: either sends the steps of the held turn that follow it.
+- **A held turn whose start was not seen is taken to have written its
+  request**: Where no `PreInvocation` of a held turn was seen, and its
+  transcript was not empty when an event of it was held, the hooks take its
+  request to be written already, before the size they kept, unless another
+  execution noted one there (see **Held turns** above). They would else hold
+  back every later turn there. When that turn writes its request only later,
+  a retry of it with no `invocationNum` may pass for the start of the next
+  turn, and send what it asks and the steps that follow.
 - **A full state directory holds back a conversation**: The hooks check that
   this user may write in a state directory before they keep a held turn
   there, but not that its disk has room, or what a Windows access control

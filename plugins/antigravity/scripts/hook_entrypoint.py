@@ -3891,7 +3891,10 @@ def handle_hook(
 
   def _unwritten_request() -> str | None:
     # What the turn this event starts was asked, while its transcript does not
-    # hold that yet (see state.note_held_request); None otherwise.
+    # hold that yet (see state.note_held_request); None otherwise. Empty for
+    # one that starts none, or whose request is written, where another
+    # execution was noted to have a request yet to write there (see
+    # _noted_by_another): what it notes then says the request is not known.
     if (
         turn_request_hash is None
         or start_request_written
@@ -3901,8 +3904,54 @@ def handle_hook(
             transcript_mod=transcript_mod,
         )
     ):
-      return None
+      return "" if _noted_by_another() else None
     return turn_request_hash
+
+  # By transcript, what _noted_by_another found.
+  noted_elsewhere: dict[str, bool] = {}
+
+  def _noted_by_another() -> bool:
+    # Whether a request is noted, in the transcript this event ran steps in,
+    # that an event of another execution than this one noted (see
+    # state.noted_by_another): in the limited turn of the state open, or in a
+    # held marker or skip record of the conversation, wherever kept. Its
+    # steps may then be of another turn, whose request is not known, and
+    # where this event writes no such note, that one would count. Found once,
+    # before this event noted anything. One that names no transcript ran in
+    # the one read last.
+    named = str(payload.get("transcriptPath") or "")
+    tx_hash = state_mod.path_hash(named) if named else read_last
+    if not (ran_steps and event_execution and tx_hash):
+      return False
+    if tx_hash not in noted_elsewhere:
+      limits = open_state.get("limited_turn")
+      limits = limits if isinstance(limits, dict) else {}
+      noters: dict[str, str] = {}
+      told = [
+          (
+              limits.get("z") or {},
+              state_mod.limited_turn_stamps(limits),
+              state_mod.limited_turn_requests(limits, noters),
+              state_mod.limited_turn_noted(limits),
+              noters,
+          ),
+          *(
+              kept
+              for held_dir in _record_dirs()
+              for kept in state_mod.read_held_requests_with_stamps(
+                  held_dir, conversation_id, env=env_map
+              )
+          ),
+      ]
+      noted_elsewhere[tx_hash] = state_mod.noted_by_another(
+          told,
+          tx_hash,
+          [event_execution],
+          # How large the one it names is now.
+          size=state_mod.transcript_size(named) if named else None,
+          written=_request_written,
+      )
+    return noted_elsewhere[tx_hash]
 
   def _request_written(held: str, noted: str, start: int, end: int) -> bool:
     # Whether a request noted as not written yet is by now (see
@@ -4274,6 +4323,8 @@ def handle_hook(
   # left its steps there (see _mark_held). It is read once the state is open,
   # or, for one held before that, in each state found (see _read_last_kept).
   read_last = ""
+  # The state this event opened, once it has (see _noted_by_another).
+  open_state: Mapping[str, Any] = {}
 
   skip_own_policy = False
   # Set when only the defaults turn this event off, as it names no workspace,
@@ -4446,6 +4497,7 @@ def handle_hook(
       env=env_map,
   ) as st:
     read_last = _hash_read_last(st, state_mod=state_mod)
+    open_state = st
     pre_raw_bytes = state_mod.snapshot_raw_state_file(
         cfg.state_dir, conversation_id, env=env_map
     )
@@ -5159,6 +5211,9 @@ def handle_hook(
       if stored_dry_run and not none_read:
         # Steps left from before the held turn may still be read under it.
         st["dry_run"] = True
+      elif ends_dry_run:
+        # The dry run ends here. A reply that it kept is no live answer.
+        _clear_reply_text(st)
       if (
           changed
           or "dry_run" in child_fail_closed
@@ -5582,6 +5637,10 @@ def handle_hook(
     if stored_pm == "metadata_only" and cfg.privacy_mode != "metadata_only":
       cfg = dataclasses.replace(cfg, privacy_mode="metadata_only")
       st["privacy_mode"] = "metadata_only"
+    # Whether the dry run ends with this event. A reply that it kept is then
+    # no live answer, but only where the state is kept so: an event that
+    # sends nothing may keep it on (see below and _keep_policy_while_held).
+    ends_dry_run = False
     if (
         stored_dry_run
         and not cfg.dry_run
@@ -5597,8 +5656,7 @@ def handle_hook(
       cfg = dataclasses.replace(cfg, dry_run=True)
       st["dry_run"] = True
     elif stored_dry_run and not cfg.dry_run:
-      # The dry run ends here. A reply that it kept is no live answer.
-      _clear_reply_text(st)
+      ends_dry_run = True
     if skip_own_policy or (not cfg.enabled and refusal_hits):
       # This event sends nothing: its own policy is off, or a policy that cannot
       # be read, or a child it cannot find to check, blocks it. The steps it ran
@@ -6053,6 +6111,9 @@ def handle_hook(
           conversation_privacy_mode = cfg.privacy_mode
           cfg = dataclasses.replace(cfg, privacy_mode="metadata_only")
           state_mod._drop_reply_text(st)
+    if ends_dry_run:
+      # The dry run ends here. A reply that it kept is no live answer.
+      _clear_reply_text(st)
     emitted_steps: set[int] = {
         int(x) for x in st.get("emitted_steps", []) if isinstance(x, int)
     }

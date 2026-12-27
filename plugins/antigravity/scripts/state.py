@@ -1273,6 +1273,50 @@ def newest_held_requests(
   return out
 
 
+def noted_by_another(
+    told: Sequence[tuple[Any, ...]],
+    transcript_hash: str,
+    executions: Sequence[str],
+    *,
+    size: int | None = None,
+    written: RequestWritten | None = None,
+) -> bool:
+  """Whether ``told`` notes a request no one of ``executions`` noted.
+
+  Each of ``told`` holds what newest_held_requests takes of a held marker, a
+  skip record or a limited turn, and then what is kept of the noter of each
+  request known (see _split_request). An event that ran steps in the
+  transcript ``transcript_hash`` is the hash of, while one of them notes
+  there a request known that an event of another execution, or of none,
+  noted, may be of another turn, whose request is not known (see
+  note_held_request). So what that event notes says so, also where nothing
+  was noted, as else the request would count where the two are merged.
+  ``executions`` are those of the event, by their hashes (see
+  execution_hash): one of none notes nothing so. A request found written
+  since counts neither (see newest_held_requests for ``written``), also by
+  ``size``, how large the transcript is now, where that is known, as told
+  after all ``told`` holds.
+  """
+  ran_in = sorted({held for held in executions if held})
+  if not transcript_hash or not ran_in:
+    return False
+  # What is kept of the execution of the event: none where it has several.
+  mine = _noter(ran_in[0]) if len(ran_in) == 1 else ""
+  sized = [(known[0], known[1]) for known in told]
+  if size is not None:
+    sized.append(({transcript_hash: size}, {transcript_hash: _MAX_STAMP}))
+  # By request known, what is kept of each execution that noted it.
+  noted_by: dict[str, set[str]] = {}
+  for known in told:
+    request = newest_held_requests(
+        known[:4], written=written, sized=sized
+    ).get(transcript_hash)
+    if request:
+      noters = known[4] if len(known) > 4 else {}
+      noted_by.setdefault(request, set()).add(noters.get(transcript_hash, ""))
+  return any(not mine or mine not in by for by in noted_by.values())
+
+
 def limited_turn_stamps(limited: Mapping[str, Any]) -> dict[str, int]:
   """When each size ``limited`` holds was told (see limit_turn)."""
   sizes = limited.get("z")
@@ -3740,6 +3784,14 @@ def _held_marker_lock(directory: Path, timeout_s: float) -> Iterator[bool]:
 # lists, whether it lost track of one, its tag, and the size of each listed
 # that an event told (see _sanitize_sizes).
 _HeldMarker = tuple[list[str], bool, str, dict[str, int]]
+# What a held marker or skip record holds for noted_by_another.
+_HeldNotes = tuple[
+    dict[str, int],
+    dict[str, int],
+    dict[str, str],
+    dict[str, int],
+    dict[str, str],
+]
 
 
 def _held_doc(
@@ -3983,8 +4035,12 @@ def mark_transcript_held(
   it was noted already (see _listed_noted), as only a size told after that
   tells it is written. A request it notes keeps what is kept of the
   execution whose event noted it, as one of another may be of another turn
-  (see note_held_request). Best effort: nothing is raised. Returns whether
-  it was written.
+  (see note_held_request). So where the event ran steps but notes nothing,
+  while the skip record next to it notes there a request an event of
+  another execution noted, the marker notes that the request is not known,
+  as the two are merged (see noted_by_another); the caller tells that of
+  what is kept elsewhere by ``request_hash``. Best effort: nothing is
+  raised. Returns whether it was written.
   """
   measured = note_size and bool(transcript_path)
   size = transcript_size(transcript_path) if measured else 0
@@ -4027,9 +4083,33 @@ def mark_transcript_held(
             noters=noters,
             executions=[execution] if execution else [],
         )
+        # The skip record next to it, written under this lock as well.
+        beside_noters: dict[str, str] = {}
+        beside = _held_doc_with_notes(
+            directory / f"skip-{digest}.json", noters_out=beside_noters
+        )
+        if (
+            request_hash is None
+            and ran_steps
+            and held not in requests
+            and noted_by_another(
+                [(
+                    beside[0][3] if beside[0] is not None else {},
+                    beside[5],
+                    beside[1],
+                    beside[6],
+                    beside_noters,
+                )],
+                held,
+                [execution] if execution else [],
+                size=size if measured else None,
+                written=request_written,
+            )
+        ):
+          # The record notes there what another execution was asked.
+          requests[held] = ""
         notes = held in requests and (request_hash is not None or ran_steps)
         if measured or notes:
-          beside = _held_doc_with_notes(directory / f"skip-{digest}.json")
           told = max(
               stamps.get(held, 0),
               unsized_at,
@@ -4187,27 +4267,30 @@ def read_held_requests_with_stamps(
     conversation_id: str,
     *,
     env: Mapping[str, str] | None = None,
-) -> list[
-    tuple[dict[str, int], dict[str, int], dict[str, str], dict[str, int]]
-]:
+) -> list[_HeldNotes]:
   """What the held marker and skip record there hold for newest_held_requests.
 
   Of each, the sizes it holds, when each was told, the requests it notes,
-  and when each was noted by an event that told no size (see
-  _listed_noted), as of one read.
+  when each was noted by an event that told no size (see _listed_noted),
+  and what is kept of the noter of each known (see noted_by_another), as of
+  one read.
   """
-  told: list[
-      tuple[dict[str, int], dict[str, int], dict[str, str], dict[str, int]]
-  ] = []
+  told: list[_HeldNotes] = []
   for kind in ("held", "skip"):
+    noters: dict[str, str] = {}
     marker, requests, _executions, _absorbed, _grown, stamps, noted = (
         _held_doc_with_notes(
-            _existing_state_path(state_dir, kind, conversation_id, env=env)
+            _existing_state_path(state_dir, kind, conversation_id, env=env),
+            noters_out=noters,
         )
     )
-    told.append(
-        (marker[3] if marker is not None else {}, stamps, requests, noted)
-    )
+    told.append((
+        marker[3] if marker is not None else {},
+        stamps,
+        requests,
+        noted,
+        noters,
+    ))
   return told
 
 
@@ -4305,7 +4388,11 @@ def add_to_skip_record(
   held marker there (see execution_hash). A request kept keeps what is kept
   of the execution whose event noted it, where the record or that held
   marker keeps that, as an event of another may be of another turn, whose
-  request is not known (see note_held_request). The record notes the
+  request is not known (see note_held_request). So where the event ran
+  steps but notes nothing in a transcript, while the held marker read notes
+  there a request an event of another execution noted, the record notes
+  that the request is not known, as it would else take that one from the
+  marker (see noted_by_another). The record notes the
   tag it had when it takes another, as it still holds all that was written
   with that (see share_held_records), and each of ``absorbed`` a held marker
   there is still written with: the tag of one ``marker`` holds all of, as
@@ -4415,6 +4502,31 @@ def add_to_skip_record(
             noters=noters,
             executions=executions,
         )
+        if (
+            request_hash is None
+            and ran_steps
+            and added not in requests
+            and noted_by_another(
+                [(
+                    held[3] if held is not None else {},
+                    held_stamps,
+                    held_requests,
+                    held_noted,
+                    held_noters,
+                )],
+                added,
+                executions,
+                size=(
+                    marker[3].get(added)
+                    if renew_tag or current_sizes
+                    else None
+                ),
+                written=request_written,
+            )
+        ):
+          # The held marker notes there what another execution was asked,
+          # which the record would else take from it (see below).
+          requests[added] = ""
         if (
             added not in marker[3]
             and added in requests
