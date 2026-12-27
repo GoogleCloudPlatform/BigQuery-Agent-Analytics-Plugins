@@ -30,6 +30,7 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+import time
 from typing import Callable
 import unittest
 from unittest import mock
@@ -5756,6 +5757,242 @@ class TestStopRowBudget(_LatencyTestCase):
     self.assertEqual(turn_2_calls, [("hook", 0)])
     self.assertEqual(c.state()["deferred_turns"], [])
 
+  def test_error_message_cut_from_the_reply_that_repeats_it_still_names_it(self) -> None:
+    """A row budget can fall between a reply that only repeats an error and the
+    message with that error. Both are still error rows, and the message names
+    the reply's row, as when one hook writes them, whether or not a report of
+    the call gave the error."""
+    for reported in (True, False):
+      with self.subTest(reported=reported):
+        ref, c = self.conv(), self.conv()
+        for x in (ref, c):
+          x.user(0, "Q1")
+          for call, text in enumerate(("boom", "bang")):
+            x.pre(1_000 * (call + 1), call)
+            x.post(1_000 * (call + 1) + 500, call, **({"error": text} if reported else {}))
+            x.reply(2 * call + 1, f"API Error: {text}", call)
+            x.error(2 * call + 2, text)
+        ref.stop(9_000)
+        with self._budget(1), mock.patch.object(hook_entrypoint, "_BACKLOG_ROWS_MAX_BYTES", 1):
+          c.stop(9_000)
+          for k in range(4):
+            c.fire("start", 9_100 + k)
+        got, want = self._by_step(c), self._by_step(ref)
+        self.assertEqual((sorted(got), sorted(want)), ([0, 1, 2, 3, 4], [0, 1, 2, 3, 4]))
+        for i in got:
+          self.assertEqual([got[i][k] for k in self._SAME], [want[i][k] for k in self._SAME], i)
+          self.assertEqual(self._attrs(got[i]).get("error_of"), self._attrs(want[i]).get("error_of"), i)
+        self.assertEqual([got[i]["event_type"] for i in (1, 2, 3, 4)], ["LLM_ERROR"] * 4)
+        self.assertEqual([self._attrs(got[i])["error_of"] for i in (2, 4)], [got[i]["event_id"] for i in (1, 3)])
+
+  @staticmethod
+  def _long_turn(c: _Conversation, *, said_before: bool, at: int = 0, ms: int = 0, num: int = 1, **fields: object) -> int:
+    """Runs a turn too long for one Stop to read (with `_read_cap`) up to its Stop. Returns its last step's index."""
+    c.user(at, f"Q{num}")
+    c.pre(ms + 1_000, 0, user=f"Q{num}", n=at + 1, **fields)
+    i = at + 1
+    if said_before:
+      c.reply(i, f"Checking part {num}.", tool_calls=_RUN)
+      c.post(ms + 1_500, 0, f"Checking part {num}.", n=at + 1, toolCalls=_RUN, **fields)
+      i += 1
+    for i in range(i, i + 3):
+      c.step(i, "RUN_COMMAND", content="x" * 200_000)
+    c.reply(i + 1, f"Fixed {num}: password=hunter{num}{num}.")
+    return i + 1
+
+  @staticmethod
+  def _read_cap():
+    return mock.patch.object(hook_entrypoint, "_STOP_DRAIN_MAX_BYTES", 1)
+
+  @staticmethod
+  def _answer_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [r for r in rows if r["event_type"] == "AGENT_RESPONSE"]
+
+  # The columns of an answer row that do not depend on random IDs.
+  _ANSWER = ("event_id", "session_id", "invocation_id", "agent", "user_id", "content", "attributes", "status", "is_truncated")
+
+  def test_stop_that_did_not_read_the_last_reply_leaves_its_answer_to_the_hook_that_does(self) -> None:
+    ctx = {"executionId": "exec-1", "agentName": "helper"}
+    for privacy in ("full", "metadata_only"):
+      for said_before in (True, False):
+        with self.subTest(privacy=privacy, said_before=said_before):
+          ref, c = self.conv(privacy), self.conv(privacy)
+          for x in (ref, c):
+            last = self._long_turn(x, said_before=said_before, **ctx)
+          ref.stop(9_000, **ctx)
+          (want,) = self._answer_rows(ref.rows)
+          with self._read_cap():
+            rows = c.stop(9_000, **ctx)
+          self.assertEqual(self._answer_rows(rows), [], "the Stop never read the last reply")
+          self.assertEqual([r["event_type"] for r in rows].count("INVOCATION_COMPLETED"), 1)
+          saved = c.state_path().read_text(encoding="utf-8")
+          self.assertNotIn("hunter11", saved)
+          self.assertEqual("Checking part" in saved, said_before and privacy == "full")
+          c.user(last + 1, "Q2")
+          (got,) = self._answer_rows(c.pre(20_000, 0, user="Q2", n=last + 2, executionId="exec-2"))
+          self.assertEqual({k: got[k] for k in self._ANSWER}, {k: want[k] for k in self._ANSWER})
+          step = self._by_step(c)[last]
+          for k in ("trace_id", "parent_span_id"):
+            self.assertEqual(got[k], step[k], k)
+          self.assertEqual(got["timestamp"], schema.iso_timestamp(datetime.fromtimestamp(1_760_000_009, tz=timezone.utc)))
+          # Its turn is over: no later hook writes it again.
+          c.reply(last + 2, "Fine.")
+          c.post(21_000, 0, "Fine.", n=last + 2, executionId="exec-2")
+          c.stop(22_000, 2, executionId="exec-2")
+          self.assertEqual(len(self._answer_rows(c.rows)), 2)
+          self.assertEqual(c.state()["deferred_turns"], [])
+
+  def test_stop_that_is_given_the_last_reply_writes_its_answer_itself(self) -> None:
+    c = self.conv()
+    last = self._long_turn(c, said_before=True)
+    with self._read_cap():
+      c.stop(9_000, finalModelOutput="Fixed it.")
+    self.assertEqual(c.answers(), ["Fixed it."])
+    self.assertEqual(len(c.state()["deferred_turns"]), 1)
+    c.user(last + 1, "Q2")
+    c.pre(20_000, 0, user="Q2", n=last + 2)
+    self.assertEqual(self._turns(c), [list(range(last + 1)), [last + 1]])
+    self.assertEqual(c.answers(), ["Fixed it."])
+
+  def test_answers_of_turns_written_in_parts_come_with_their_last_steps(self) -> None:
+    """Two turns wait on disk, and each hook writes one step of them."""
+    c = self.conv()
+    with self._read_cap(), mock.patch.object(hook_entrypoint, "_BACKLOG_ROWS_MAX_BYTES", 1):
+      last_1 = self._long_turn(c, said_before=True)
+      c.stop(9_000)
+      last_2 = self._long_turn(c, said_before=False, at=last_1 + 1, ms=10_000, num=2)
+      c.stop(19_000, 2)
+      self.assertEqual(len(c.state()["deferred_turns"]), 2)
+      for k in range(12):
+        rows = c.fire("start", 20_000 + k)
+        steps = [self._attrs(r).get("step_index") for r in rows]
+        for last, num in ((last_1, 1), (last_2, 2)):
+          answers = [json.loads(str(r["content"]))["response"] for r in self._answer_rows(rows)]
+          self.assertEqual(last in steps, any(f"Fixed {num}" in a for a in answers))
+    self.assertEqual(c.answers(), ["Fixed 1: password=[REDACTED]", "Fixed 2: password=[REDACTED]"])
+    self.assertEqual(len({r["event_id"] for r in self._answer_rows(c.rows)}), 2)
+    # The prompt of turn 2 has the row that its hook made.
+    self.assertEqual(self._turns(c), [list(range(last_1 + 1)), list(range(last_1 + 2, last_2 + 1))])
+
+  def test_answer_of_a_turn_whose_steps_are_gone_is_the_last_reply_known(self) -> None:
+    for said_before, want in ((True, ["Checking part 1."]), (False, [])):
+      with self.subTest(said_before=said_before):
+        c = self.conv()
+        self._long_turn(c, said_before=said_before)
+        with self._read_cap():
+          c.stop(9_000)
+        self.assertEqual(c.answers(), [])
+        other = c.root / "other.jsonl"
+        other.write_text("", encoding="utf-8")
+        for k in range(2):
+          c.pre(20_000 + k, 0, user="Q2", n=1, transcriptPath=str(other))
+        self.assertEqual(c.answers(), want)
+
+  def test_what_a_dry_run_left_on_disk_is_not_written_live(self) -> None:
+    c = self.conv()
+    c.env["BQAA_DRY_RUN"] = "true"
+    last = self._long_turn(c, said_before=True)
+    with self._read_cap():
+      c.stop(9_000)
+    self.assertEqual(len(c.state()["deferred_turns"]), 1)
+    del c.env["BQAA_DRY_RUN"]
+    live: list[bool] = []
+    send = hook_entrypoint._dispatch_to_spool_and_drainer
+
+    def spy(cfg: object, *args: object, **kwargs: object) -> object:
+      live.append(not cfg.dry_run)
+      return send(cfg, *args, **kwargs)
+
+    with mock.patch.object(hook_entrypoint, "_dispatch_to_spool_and_drainer", spy):
+      c.fire("start", 20_000)
+      self.assertEqual(self._turns(c), [list(range(last + 1))])
+      self.assertEqual(c.answers(), ["Fixed 1: password=[REDACTED]"])
+      self.assertEqual(live, [False])
+      # Nothing of the dry run is left: the next session goes live.
+      c.fire("start", 30_000)
+      self.assertEqual(live, [False, True])
+
+  def _slow_rows(self, on_row: object):
+    """Calls `on_row` for each transcript row that a hook makes."""
+    make_row = transcript.schema_mod.make_row
+
+    def slow(**kwargs: object) -> dict[str, object]:
+      on_row()
+      return make_row(**kwargs)
+
+    return mock.patch.object(transcript.schema_mod, "make_row", slow)
+
+  def _backlog(self, c: _Conversation, tools: int) -> int:
+    """Leaves a turn's steps on disk at its Stop, and starts the next prompt. Returns that step's index."""
+    self._tool_turn(c, tools)
+    with self._budget(1):
+      c.stop(2_000)
+    c.user(tools + 2, "Q2")
+    return tools + 2
+
+  def test_steps_left_on_disk_take_a_later_hook_a_bounded_time(self) -> None:
+    """Hooks are killed after 5 s. When rows are slow to make, a hook stops
+    after a while and leaves the rest for the next ones."""
+    c = self.conv()
+    prompt = self._backlog(c, 24)
+    clock = [1_000.0]
+
+    def on_row() -> None:
+      clock[0] += 0.25
+
+    with self._slow_rows(on_row), mock.patch.object(time, "monotonic", lambda: clock[0]):
+      hooks = 0
+      while hooks < 20 and c.state()["deferred_turns"]:
+        before = clock[0]
+        c.pre(3_000 + hooks, 0, user="Q2", n=prompt + 1)
+        hooks += 1
+        self.assertLess(clock[0] - before, 4.0, "the hook would be killed")
+    # 24 steps, about 8 a hook.
+    self.assertIn(hooks, (3, 4))
+    self.assertEqual(self._turns(c), [list(range(prompt))])
+
+  def test_hooks_killed_while_they_write_steps_left_on_disk_try_fewer(self) -> None:
+    """A killed hook saves nothing it did. The next one must not repeat the
+    same work, or the conversation would write no row again."""
+    class Killed(BaseException):
+      pass
+
+    c = self.conv()
+    self._tool_turn(c, 12, size=30_000)
+    with self._budget(1):
+      c.stop(2_000)
+    c.user(14, "Q2")
+    made = [0]
+
+    def on_row() -> None:
+      made[0] += 1
+      if made[0] > 6:
+        raise Killed
+
+    killed = 0
+    with self._slow_rows(on_row), mock.patch.object(hook_entrypoint, "_BACKLOG_ROWS_MAX_BYTES", 1024 * 1024):
+      for k in range(12):
+        made[0] = 0
+        try:
+          c.pre(3_000 + k, 0, user="Q2", n=15)
+        except Killed:
+          killed += 1
+    self.assertEqual(c.state()["deferred_turns"], [])
+    self.assertEqual(self._turns(c), [list(range(14))])
+    self.assertIn(killed, (1, 2))
+
+  def test_steps_that_no_hook_can_write_in_time_go_back_to_the_normal_read(self) -> None:
+    c = self.conv()
+    prompt = self._backlog(c, 3)
+    saved = c.state()
+    saved["deferred_turns"][0]["k"] = state._MAX_DEFERRED_DRAIN_KILLS + 1
+    c.state_path().write_text(json.dumps(saved), encoding="utf-8")
+    c.pre(3_000, 0, user="Q2", n=prompt + 1)
+    self.assertEqual(self._turns(c), [list(range(prompt)), [prompt]])
+    self.assertEqual(c.state()["deferred_turns"], [])
+    log = (c.root / "state" / "errors.log").read_text(encoding="utf-8")
+    self.assertIn("Deferred transcript steps left to this hook", log)
+
   def test_saved_deferred_turns_keep_only_well_formed_entries(self) -> None:
     good = {
         "i": "inv-1", "t": "a" * 32, "s": "b" * 16, "tx": "c" * 64, "ino": 7, "e": 100,
@@ -5793,6 +6030,25 @@ class TestStopRowBudget(_LatencyTestCase):
     saved = json.loads(path.read_text(encoding="utf-8"))
     self.assertNotIn("_tx_hold", saved)
     self.assertEqual(saved["deferred_turns"], out)
+
+  def test_saved_deferred_turns_keep_a_checked_answer_and_count_of_killed_hooks(self) -> None:
+    good = {"i": "inv-1", "t": "a" * 32, "s": "b" * 16, "tx": "c" * 64, "ino": 7, "e": 100, "pc": [], "pi": []}
+    answer = {"n": 2, "at": 1_760_000_000_000, "text": "Set password=hunter22", "bytes": 21, "truncated": False, "x": 1}
+    bare = {"n": 2, "at": 1_760_000_000_000}
+    for privacy, text in ((None, "Set password=[REDACTED]"), ("metadata_only", "")):
+      with self.subTest(privacy=privacy):
+        (got,) = state._sanitize_deferred_turns([dict(good, ar=answer, k=3)], privacy_mode=privacy)
+        self.assertEqual(got["ar"], {**bare, "text": text, "bytes": 21, "truncated": False})
+        self.assertEqual(got["k"], 3)
+    # A Stop that knew no reply still leaves an answer to write.
+    (got,) = state._sanitize_deferred_turns([dict(good, ar=dict(bare, text="", bytes=0))])
+    self.assertEqual(got["ar"], bare)
+    for bad in ("text", [], {}, dict(answer, n=-1), dict(answer, n=True), dict(answer, at=None), dict(answer, at=10**18)):
+      self.assertNotIn("ar", state._sanitize_deferred_turns([dict(good, ar=bad)])[0], bad)
+    for bad in (0, -1, True, "1", 1.5):
+      self.assertNotIn("k", state._sanitize_deferred_turns([dict(good, k=bad)])[0], bad)
+    (got,) = state._sanitize_deferred_turns([dict(good, k=99)])
+    self.assertEqual(got["k"], state._MAX_DEFERRED_DRAIN_KILLS + 1)
 
   def test_saved_deferred_turns_keep_pending_calls_and_no_secrets(self) -> None:
     good = {

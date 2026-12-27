@@ -70,6 +70,11 @@ _DEFERRED_CTX_KEYS = (
 _MAX_INV_ID_CHARS = 544
 # Failed drains after which a later hook still writes a deferred turn's steps.
 _MAX_DEFERRED_DRAIN_FAILS = 2
+# Drains cut off with their hook (the hook timeout), each followed by one with a
+# quarter of its limits, after which a later hook no longer drains.
+_MAX_DEFERRED_DRAIN_KILLS = 4
+# The last millisecond of the year 9999, the last that a `datetime` can have.
+_MAX_TIME_MS = 253_402_300_799_999
 # The start of a path that row path stripping leaves, such as "x-/home/a":
 # a slash or backslash that no letter or digit comes right before.
 _DEFERRED_PATH_LEFT_RE = re.compile(r"(?<![A-Za-z0-9])[/\\][A-Za-z0-9._~+-]")
@@ -730,8 +735,11 @@ def _sanitize_deferred_turns(
   its unwritten replies in their order (None for no call), and `pi` whether
   each was inferred. Steps whose line ends after `r` still need theirs: they
   come from `pp`, the calls that were still pending, with their step bounds
-  in `pb`. `f` counts the drains that failed. `uh`, `x` (or its fingerprint
-  `xf`) and `ctx` are the turn's prompt hash, execution ID and hook fields.
+  in `pb`. `f` counts the drains that failed, and `k` those cut off with their
+  hook (see mark_deferred_drain). `uh`, `x` (or its fingerprint `xf`) and `ctx`
+  are the turn's prompt hash, execution ID and hook fields. `ar` is there when
+  the turn's answer is still to be written: the number (`n`) and time in ms
+  (`at`) of its Stop, and the last reply known, as in `stop_retry_replies`.
   The oldest comes first and each one ends after the one before.
   """
   if not isinstance(raw, list):
@@ -812,6 +820,29 @@ def _sanitize_deferred_turns(
         and 1 <= raw_fails <= _MAX_DEFERRED_DRAIN_FAILS
     ):
       clean["f"] = raw_fails
+    raw_kills = entry.get("k")
+    if (
+        isinstance(raw_kills, int)
+        and not isinstance(raw_kills, bool)
+        and raw_kills >= 1
+    ):
+      clean["k"] = min(raw_kills, _MAX_DEFERRED_DRAIN_KILLS + 1)
+    answer = entry.get("ar")
+    if isinstance(answer, Mapping) and all(
+        isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= cap
+        for v, cap in (
+            (answer.get("n"), _MAX_INT64),
+            (answer.get("at"), _MAX_TIME_MS),
+        )
+    ):
+      known = _sanitize_stop_retry_replies(
+          {"ar": dict(answer)}, privacy_mode=privacy_mode
+      ).get("ar", {})
+      clean["ar"] = {
+          "n": answer["n"],
+          "at": answer["at"],
+          **{k: known[k] for k in ("text", "bytes", "truncated") if k in known},
+      }
     if _is_hex_hash(entry.get("uh")):
       clean["uh"] = str(entry["uh"])
     _set_deferred_hook_fields(
@@ -2667,6 +2698,30 @@ def commit_locked_state(
   if unlink_replay:
     unlink_replay_if_present(state_dir, conversation_id, env=env)
   return written
+
+
+def mark_deferred_drain(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    kills: int,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> None:
+  """Saves `kills` as the `k` of the oldest deferred turn, and nothing else.
+
+  A hook does this before it drains `deferred_turns`, with one more than it
+  found, while it holds the conversation lock. What it saves at its end puts
+  the count back, so only a hook that was killed before leaves the higher one,
+  and the next hook tries less.
+  """
+  raw = snapshot_raw_state_file(state_dir, conversation_id, env=env)
+  doc = json.loads(raw) if raw else None
+  turns = doc.get("deferred_turns") if isinstance(doc, dict) else None
+  if isinstance(turns, list) and turns and isinstance(turns[0], dict):
+    turns[0]["k"] = kills
+    digest = _conv_digest(conversation_id or "default")
+    path = ensure_private_dir(state_dir, env=env) / f"conv-{digest}.json"
+    _write_json_atomic(path, doc)
 
 
 def _sanitize_rollback_bytes(

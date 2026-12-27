@@ -407,7 +407,7 @@ def _diag_next_value_starts(text: str, pos: int) -> bool:
 
 
 def _diag_next_entry(
-    text: str, lo: int, start: int, stop: int
+    text: str, lo: int, start: int, stop: int, *, outer: bool = False
 ) -> tuple[int, int] | None:
     """Finds the key of the next entry right before a quote.
 
@@ -420,14 +420,21 @@ def _diag_next_entry(
     (`password="abc host="db1"`, `api_key=\\'abc"token='xyz'`). The value
     before it then has no closing quote of its own. A single quote may also
     come after an even run of backslashes, a shell escape in a JSON string
-    (`password=\\\\'abc token=\\\\'v\\\\'`). Returns where the key starts
-    and where the value ends before the gap ahead of the key, or None. Each
-    walk stops at `lo`, and a key has at most 64 characters.
+    (`password=\\\\'abc token=\\\\'v\\\\'`). With `outer`, the quote is a
+    double quote that would close the string around a single-quoted value,
+    and the value after a secret key may start with any character that
+    _diag_quoted_value_ok allows (`token=\\\\'abc password="$v"`). Returns
+    where the key starts and where the value ends before the gap ahead of
+    the key, or None. Each walk stops at `lo`, and a key has at most 64
+    characters.
     """
     run = stop - start
     shell = run in (2, 4, 6, 8) and text[stop] == "'"
-    if not (run in (0, 1, 3, 7) or shell) or not _diag_next_value_starts(
-        text, stop + 1
+    if not (run in (0, 1, 3, 7) or shell):
+        return None
+    starts = _diag_next_value_starts(text, stop + 1)
+    if not starts and not (
+        outer and _diag_quoted_value_ok(text[stop + 1 : stop + 2])
     ):
         return None
     i = _diag_gap_start(text, lo, start, True)
@@ -442,6 +449,8 @@ def _diag_next_entry(
         # The letter belongs to an escaped line break or tab (`\nhost=`).
         i += 1
     if i >= key_end or not (text[i].isalpha() or text[i] == "_"):
+        return None
+    if not starts and _DIAG_SECRET_PATTERNS[-1].match(text, i) is None:
         return None
     end = _diag_gap_start(text, lo, i, False)
     if end == i or end <= lo:
@@ -593,6 +602,9 @@ def _diag_quote_end(
         elif char == '"' and quote == "'":
             outer = _diag_double_quote_level(run, depth, opened)
             if outer != -1:
+                entry = _diag_next_entry(text, pos, start, stop, outer=True)
+                if entry is not None:
+                    return entry[0], entry[1], False
                 return start, stop - outer, False
         i = stop + 1
 

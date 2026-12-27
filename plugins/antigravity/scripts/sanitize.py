@@ -17763,13 +17763,16 @@ def _is_escaped_assign_break(
 
   A CRLF, a blank line, or an indent counts as one break, so the value
   goes on after it only when a word glued to the value comes next (see
-  _glued_after_escaped_break).
+  _glued_after_escaped_break). An entry with a secret key of its own ends the
+  value after any break (see _secret_entry_starts).
   """
   n = len(text)
   if after >= n or text[after] in stop_chars:
     return True
   if text.startswith(("\\r", "\\n", "\\t"), after):
-    return not _glued_after_escaped_break(text, after, n)
+    return not _glued_after_escaped_break(text, after, n) or (
+        _secret_entry_starts(text, _escaped_break_end(text, after, n), n)
+    )
   if text.startswith(('\\"', "\\'", "--", "[REDACTED"), after):
     return True
   if text.startswith(_ESCAPE_SECRET_PREFIXES, after) or (
@@ -17778,7 +17781,30 @@ def _is_escaped_assign_break(
       .startswith(_ESCAPE_SECRET_LOWER_PREFIXES)
   ):
     return True
-  return _SENSITIVE_HEADER_RE.match(text, after) is not None
+  return _SENSITIVE_HEADER_RE.match(
+      text, after
+  ) is not None or _secret_entry_starts(text, after, n)
+
+
+# The key and separator of an entry that starts a line. A colon needs a space
+# or a quote after it, as in the scan for `key: value` secrets.
+_BREAK_ENTRY_RE = re.compile(
+    r"([A-Za-z_][A-Za-z0-9_.-]{0,63})[ \t]*(=|:(?=[ \t]|\\*['\"]))"
+)
+
+
+def _secret_entry_starts(text: str, pos: int, stop: int) -> bool:
+  """True when an entry with a secret key of its own starts at ``pos``.
+
+  The key counts only if the scan for its separator masks its value too
+  (``DB_PASSWORD='v'``, ``db_password: 'v'``), so a value that ends before it
+  never leaves that one bare.
+  """
+  m = _BREAK_ENTRY_RE.match(text, pos, stop)
+  if m is None:
+    return False
+  check = is_sensitive_key if m.group(2) == "=" else _is_mapping_secret_key
+  return check(m.group(1))
 
 
 # A word after an escaped line break or tab in an assignment value, up to a
@@ -17957,7 +17983,13 @@ def _entry_gap_start(text: str, lo: int, pos: int, tabs_only: bool) -> int:
 
 
 def _next_entry_before_quote(
-    text: str, lo: int, run_start: int, quote_at: int, stop: int
+    text: str,
+    lo: int,
+    run_start: int,
+    quote_at: int,
+    stop: int,
+    *,
+    outer: bool = False,
 ) -> tuple[int, int] | None:
   """Finds the key of the next entry right before a quote.
 
@@ -17971,16 +18003,21 @@ def _next_entry_before_quote(
   ``api_key=\\'abc"token='xyz'``). The value before it then has no closing
   quote of its own. A single quote may also come after an even run of
   backslashes, a shell escape in a JSON string
-  (``password=\\\\'abc token=\\\\'v\\\\'``). Returns where the key starts and
-  where the value ends before the gap ahead of the key, or None. Each walk
-  stops at ``lo``, and a key has at most 64 characters. This is
-  bigquery_rest._diag_next_entry.
+  (``password=\\\\'abc token=\\\\'v\\\\'``). With ``outer``, the quote is a
+  double quote that would close the string around a single-quoted value, and
+  the value after a secret key may start with any character that
+  _opens_quoted_value allows (``token=\\\\'abc password="$v"``). Returns where
+  the key starts and where the value ends before the gap ahead of the key, or
+  None. Each walk stops at ``lo``, and a key has at most 64 characters. This
+  is bigquery_rest._diag_next_entry.
   """
   run = quote_at - run_start
-  if (
-      run not in (0, 1, 3, 7)
-      and not (run in (2, 4, 6, 8) and text[quote_at] == "'")
-  ) or not _opens_next_entry_value(text, quote_at, stop):
+  if run not in (0, 1, 3, 7) and not (
+      run in (2, 4, 6, 8) and text[quote_at] == "'"
+  ):
+    return None
+  starts = _opens_next_entry_value(text, quote_at, stop)
+  if not starts and not (outer and _opens_quoted_value(text, quote_at, stop)):
     return None
   i = _entry_gap_start(text, lo, run_start, True)
   if i <= lo or text[i - 1] not in "=:":
@@ -17994,6 +18031,8 @@ def _next_entry_before_quote(
     # The letter belongs to an escaped line break or tab (`\nhost=`).
     i += 1
   if i >= key_end or not (text[i].isalpha() or text[i] == "_"):
+    return None
+  if not starts and not is_sensitive_key(text[i:key_end]):
     return None
   end = _entry_gap_start(text, lo, i, False)
   if end == i or end <= lo:
@@ -18335,7 +18374,8 @@ def _scan_escaped_quote_assign_end(
           and quote == "'"
           and _double_quote_ends_single(0, depth, open_levels)
       ):
-        return k
+        entry = _next_entry_before_quote(text, body, k, k, stop, outer=True)
+        return k if entry is None else entry[1]
       i = k + 1
       continue
     j = k + 1
@@ -18359,9 +18399,10 @@ def _scan_escaped_quote_assign_end(
         and quote == "'"
         and _double_quote_ends_single(run, depth, open_levels)
     ):
+      entry = _next_entry_before_quote(text, body, k, j, stop, outer=True)
       # The backslashes that the quote does not need are escaped ones in the
       # value.
-      return j - _quote_open_bs_level(run)
+      return j - _quote_open_bs_level(run) if entry is None else entry[1]
     elif nxt in "rn" and run <= depth:
       if not _glued_after_escaped_break(text, j + 1, stop):
         return k

@@ -554,6 +554,7 @@ def steps_to_rows(
     writer_mode: str = "hook+transcript",
     max_total_bytes: int | None = None,
     budget_stopped_out: dict[str, int] | None = None,
+    stop_before: Callable[[int], bool] | None = None,
     step_overrides: Mapping[int, Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
   """Converts parsed transcript steps into normalized 17-column BQAA rows.
@@ -565,7 +566,8 @@ def steps_to_rows(
   out) and the counts behind it. The steps left out change none of the passed
   sets, lists or queues, so a later call on `steps[processed_steps:]` with the
   same ones, and the same trace and invocation IDs, carries on as if both had
-  been one call.
+  been one call. Conversion also stops, in the same way, before the first step
+  whose index `stop_before` is true for.
 
   `step_overrides` is the complete plan of the batch by step index (see
   `llm_links`). `{"error": text}` makes a planner step without an error of its
@@ -1054,7 +1056,9 @@ def steps_to_rows(
   for step_pos, step in enumerate(steps):
     if not isinstance(step, Mapping):
       continue
-    if budget and rows and acc_bytes >= budget:
+    if (budget and rows and acc_bytes >= budget) or (
+        stop_before is not None and stop_before(step_pos)
+    ):
       stop_pos = step_pos
       break
     try:

@@ -20,6 +20,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
+import contextlib
 import dataclasses
 import errno
 import http.server
@@ -5146,6 +5147,33 @@ class RedactDiagnosticTests(unittest.TestCase):
             ),
         ]
         self._assert_diag_cases(cases, ("my_secret_999", "abcd_pw"))
+
+    def test_redact_diagnostic_masks_a_value_that_an_outer_quote_opens(
+        self,
+    ) -> None:
+        """A secret value in shell-escaped single quotes with no closing
+        quote, in a double-quoted string: when the double quote that would
+        end it opens the value of the next entry instead, the value ends
+        before that entry and the next value is masked too, with or without
+        sanitize.py."""
+        for sep in ("=", ": "):
+            for raw in (
+                rf"""msg="token{sep}\\'v_secret_1 api_key="v_secret_2" end""",
+                rf"""msg="token{sep}\\'v_secret_1 api_key="$v_secret_2" end""",
+                rf"""x="\"token{sep}\\\\'v_secret_1 api_key=\"v_secret_2\" tail" """,
+            ):
+                for mode in ("sanitize", "fallback"):
+                    patch = (
+                        mock.patch.object(
+                            bigquery_rest, "_import_sibling", return_value=None
+                        )
+                        if mode == "fallback"
+                        else contextlib.nullcontext()
+                    )
+                    with self.subTest(mode=mode, case=raw), patch:
+                        for once in self._diag_outputs(raw):
+                            self.assertNotIn("v_secret", once)
+                            self.assertRegex(once, r"token\W+\[REDACTED\]")
 
     def test_redact_diagnostic_masks_colon_mapped_shell_escaped_values(
         self,

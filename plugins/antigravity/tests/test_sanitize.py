@@ -24435,6 +24435,74 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertEqual(sanitize.redact_text(raw), want)
         self.assertLess(spy.call_count, 50)
 
+  def test_secret_entry_after_an_escaped_break_is_masked_on_its_own(
+      self,
+  ) -> None:
+    """The lines of an env file in a JSON string: a quoted secret with a key
+    such as ``DB_PASSWORD`` is masked when it follows an unquoted secret, after
+    any line break and with other entries in between. The unquoted value ends
+    before that key, so it never takes the key and leaves the value bare."""
+    red = "[REDACTED]"
+    prefixes = {"api_error": "HTTP 401: ", "api_error_json": "HTTP 403: "}
+    entries = (
+        "DB_PASSWORD='v_secret_2'",
+        'DB_PASSWORD="v_secret_2"',
+        "DB_PASSWORD='$v_secret_2'",
+        "DB_PASSWORD = 'v_secret_2'",
+        "AWS_SECRET_ACCESS_KEY='v_secret_2'",
+        "db_password: 'v_secret_2'",
+        "db_password: v_secret_2",
+    )
+    for brk in ("\n", "\n\n", "\r\n", "\r\n\r\n", "\n\t"):
+      for between in ("", "HOST=db1\n", "HOST=db1\r\nPORT=1\r\n"):
+        for entry in entries:
+          text = f"API_KEY=v_secret_1{brk}{between}{entry}"
+          raw = json.dumps({"content": text, "k": 1})
+          outs = {
+              **self._mapping_row_outputs(raw),
+              **self._mapping_diag_outputs(raw),
+          }
+          for surface, once in outs.items():
+            with self.subTest(case=raw, surface=surface):
+              self.assertNotIn("v_secret", once)
+              kept = json.loads(once[len(prefixes.get(surface, "")) :])
+              self.assertEqual(kept["k"], 1)
+              self.assertTrue(kept["content"].startswith(f"API_KEY={red}"))
+              self.assertIn(red, kept["content"].split(entry[:11])[1])
+              self.assertEqual(sanitize.redact_text(once), once)
+    # Not masked on its own, so the value before it still takes it.
+    glued = json.dumps({"content": "API_KEY=v_secret_1\nDB_PASSWORD:v_secret_2"})
+    self.assertEqual(
+        sanitize.redact_text(glued), json.dumps({"content": f"API_KEY={red}"})
+    )
+
+  def test_double_quote_that_opens_the_next_value_does_not_close_the_last(
+      self,
+  ) -> None:
+    """A shell-escaped single-quoted secret with no closing quote, in a
+    double-quoted string: when the double quote that would end it opens the
+    value of the next entry instead, the secret ends before that entry, so its
+    value is masked too. Rows keep the key of that entry."""
+    cases = []
+    for sep in ("=", ": "):
+      cases += [
+          rf"""msg="prefix token{sep}\\'v_secret_1 api_key="v_secret_2" """,
+          rf"""x="\"token{sep}\\\\'v_secret_1 api_key=\"v_secret_2\" tail" """,
+          rf"""msg="prefix token{sep}\\'v_secret_1 api_key="$v_secret_2" """,
+      ]
+    for raw in cases:
+      raw = raw.strip()
+      in_rows = self._mapping_row_outputs(raw)
+      for surface, once in {**in_rows, **self._mapping_diag_outputs(raw)}.items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertNotIn("v_secret", once)
+          if "token=" in raw:
+            self.assertEqual(sanitize.redact_text(once), once)
+          if surface in in_rows:
+            self.assertRegex(
+                once, r'\[REDACTED\] api_key=(?:\\?")?\[REDACTED\]'
+            )
+
 
 if __name__ == "__main__":
   unittest.main()

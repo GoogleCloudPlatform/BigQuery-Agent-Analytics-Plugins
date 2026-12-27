@@ -22,6 +22,7 @@ sys.dont_write_bytecode = True
 
 import copy
 import dataclasses
+from datetime import datetime, timezone
 import hashlib
 import importlib
 import json
@@ -72,6 +73,9 @@ _STOP_ROWS_MAX_BYTES = 4 * 1024 * 1024
 # write before anything else.
 _BACKLOG_DRAIN_MAX_BYTES = 4 * 1024 * 1024
 _BACKLOG_ROWS_MAX_BYTES = 4 * 1024 * 1024
+# A hook takes about this long to write them at most. Hooks are killed after 5 s
+# (hooks.json), and a killed hook saves nothing.
+_BACKLOG_MAX_SECONDS = 2.0
 # State that the plan of a batch of rows changes (llm_links.Plan.commit).
 _ROW_PLAN_KEYS = ("error_echoes", "llm_reports")
 # errors.log gets at most one line per this many seconds about skipped
@@ -3433,6 +3437,7 @@ def handle_hook(
             or bool(st.get("turn_active", False))
             or bool(st.get("turn_preseeded", False))
             or bool(st.get("stop_retry_replies"))
+            or bool(st.get("deferred_turns"))
             or not has_explicit_ws_paths
         )
     ):
@@ -4589,6 +4594,58 @@ def handle_hook(
             k: dict(v) for k, v in llm_call_bounds.items() if k in wanted
         }
 
+    def _answer_row(
+        inv: str,
+        trace: str,
+        parent_span: str,
+        exec_num: int,
+        text: str,
+        text_bytes: int,
+        truncated: bool,
+        attributes: Mapping[str, Any],
+        timestamp: datetime | None = None,
+    ) -> dict[str, Any]:
+      """Returns the AGENT_RESPONSE row of a turn's Stop."""
+      return schema_mod.make_row(
+          event_type="AGENT_RESPONSE",
+          session_id=conversation_id,
+          invocation_id=inv,
+          trace_id=trace,
+          span_id=uuid.uuid4().hex[:16],
+          parent_span_id=parent_span,
+          content={"response": text, "response_bytes": text_bytes},
+          attributes={**attributes},
+          status="OK",
+          event_id=schema_mod.deterministic_event_id(
+              conversation_id,
+              "AGENT_RESPONSE",
+              f"{inv}:exec-{exec_num}",
+              "stop",
+          ),
+          timestamp=timestamp,
+          is_truncated=truncated,
+          cfg=cfg,
+      )
+
+    def _deferred_answer(owner: Mapping[str, Any]) -> list[dict[str, Any]]:
+      """Returns the AGENT_RESPONSE row that a turn's Stop left to write."""
+      answer = owner.get("ar") or {}
+      if not answer.get("bytes"):
+        return []
+      return [
+          _answer_row(
+              owner["i"],
+              owner["t"],
+              owner["s"],
+              answer["n"],
+              answer["text"],
+              answer["bytes"],
+              answer["truncated"],
+              _extract_correlation_attrs(owner.get("ctx") or {}),
+              datetime.fromtimestamp(answer["at"] / 1000, tz=timezone.utc),
+          )
+      ]
+
     def _drain_deferred_steps(
         gaps: list[str],
         plain: bool = False,
@@ -4598,8 +4655,11 @@ def handle_hook(
       Returns the rows, the steps read, their line ends and how many of them
       have rows, or None if the file is not the one that the Stops saw. A
       `plain` drain reads as far as this hook's own read would, and has no
-      row budget: it writes all steps read up to the entries' ends.
+      row budget: it writes all steps read up to the entries' ends. Each hook
+      that was killed while it drained cuts the limits of the next to a quarter.
       """
+      deadline = time.monotonic() + _BACKLOG_MAX_SECONDS
+      shrink = 2 * int(deferred_turns[0].get("k") or 0)
       ends: list[int] = []
       cut: list[bool] = []
       tx_ino = int(st.get("transcript_inode") or 0)
@@ -4612,7 +4672,7 @@ def handle_hook(
           drain_all=True,
           privacy_mode=cfg.privacy_mode,
           env=env_map,
-          max_drain_bytes=_BACKLOG_DRAIN_MAX_BYTES,
+          max_drain_bytes=max(1, _BACKLOG_DRAIN_MAX_BYTES >> shrink),
           step_end_offsets_out=ends,
           drain_incomplete_out=cut,
           stop_offset=0 if plain else deferred_turns[-1]["e"],
@@ -4627,7 +4687,7 @@ def handle_hook(
         return None
       drain_rows: list[dict[str, Any]] = []
       # A budget of 0 is none.
-      rows_left = 0 if plain else _BACKLOG_ROWS_MAX_BYTES
+      rows_left = 0 if plain else max(1, _BACKLOG_ROWS_MAX_BYTES >> shrink)
       written = 0
       while deferred_turns and (plain or rows_left > 0):
         owner = deferred_turns[0]
@@ -4676,7 +4736,16 @@ def handle_hook(
             owner: dict[str, Any] = owner,
             ctx: Mapping[str, Any] = ctx,
             meta: list[dict[str, int | None]] = meta,
+            line_ends: list[int] = part_ends,
         ) -> list[dict[str, Any]]:
+          def _out_of_time(i: int) -> bool:
+            # A cursor can only stop between two lines, after at least one.
+            return (
+                0 < i < len(line_ends)
+                and line_ends[i] != line_ends[i - 1]
+                and time.monotonic() >= deadline
+            )
+
           return _rows_for(
               c_steps,
               cfg,
@@ -4697,6 +4766,7 @@ def handle_hook(
               hook_context=ctx,
               max_total_bytes=max_bytes or None,
               budget_stopped_out=budget_out,
+              stop_before=None if budget_out is None else _out_of_time,
               ahead=ahead,
           )
 
@@ -4707,6 +4777,19 @@ def handle_hook(
         )
         drain_rows.extend(part_rows)
         written += keep
+        if "ar" in owner:
+          said: dict[str, Any] = {}
+          _update_last_assistant_from_steps(
+              said,
+              part[:keep],
+              state_mod=state_mod,
+              privacy_mode=cfg.privacy_mode,
+          )
+          if said.get("last_assistant_text_bytes"):
+            for k in ("text", "bytes", "truncated"):
+              owner["ar"][k] = said[
+                  "last_assistant_text" + ("" if k == "text" else f"_{k}")
+              ]
         drained_replies = [
             m["step_index"]
             for m in meta
@@ -4774,6 +4857,7 @@ def handle_hook(
             st["last_stopped_turn"] = lst_upd
           break
         deferred_turns.pop(0)
+        drain_rows.extend(_deferred_answer(owner))
         # As at the end of its Stop.
         pending_planner_tool_names.clear()
         if lst_upd is not None:
@@ -4783,6 +4867,8 @@ def handle_hook(
           st["last_stopped_turn"] = lst_upd
         if not plain and deferred_turns and part_end < len(steps):
           rows_left -= sum(transcript_mod._row_json_bytes(r) for r in part_rows)
+          if time.monotonic() >= deadline:
+            rows_left = 0
       return drain_rows, steps, ends, written
 
     def _stopped_turn_of(owner: Mapping[str, Any]) -> dict[str, Any]:
@@ -4827,9 +4913,9 @@ def handle_hook(
       reading the steps after them. A drain that fails changes nothing, and
       the entries wait for a later hook unless the oldest one already failed
       `_MAX_DEFERRED_DRAIN_FAILS` times. Then this hook reads the steps itself
-      and still writes them under their own turns. Only if that fails too, or
-      the file is no longer the same, does it take them as steps that the last
-      Stop left on disk.
+      and still writes them under their own turns. Only if that fails too, the
+      file is no longer the same, or hooks kept being killed over them, does it
+      take them as steps that the last Stop left on disk.
       """
       st.pop("_tx_hold", None)
       if not deferred_turns or not transcript_path:
@@ -4842,8 +4928,18 @@ def handle_hook(
           or _transcript_size(transcript_path, tx_ino) <= 0
       ):
         # This hook reads another file than the one with the steps left.
+        for owner in deferred_turns:
+          rows.extend(_deferred_answer(owner))
         deferred_turns.clear()
         return
+      kills = int(deferred_turns[0].get("k") or 0)
+      if kills <= state_mod._MAX_DEFERRED_DRAIN_KILLS:
+        try:
+          state_mod.mark_deferred_drain(
+              cfg.state_dir, conversation_id, kills + 1, env=env_map
+          )
+        except (OSError, ValueError):
+          pass  # Then only a killed hook is not counted.
       saved_cursor = {
           k: st.get(k)
           for k in (
@@ -4899,15 +4995,22 @@ def handle_hook(
 
       gaps: list[str] = []
       failed = False
+      drained = None
       try:
-        drained = _drain_deferred_steps(gaps)
+        if kills <= state_mod._MAX_DEFERRED_DRAIN_KILLS:
+          drained = _drain_deferred_steps(gaps)
+        else:
+          state_mod.append_error_log(
+              cfg.state_dir,
+              "Deferred transcript steps left to this hook (hooks were killed)",
+              env=env_map,
+          )
       except Exception as exc:
         state_mod.append_error_log(
             cfg.state_dir,
             f"Deferred transcript drain skipped ({type(exc).__name__})",
             env=env_map,
         )
-        drained = None
         failed = True
       if drained is None:
         _undo_drain()
@@ -4940,6 +5043,8 @@ def handle_hook(
         # cleared that Stop's record: it comes from the newest entry.
         if not st.get("last_stopped_turn"):
           st["last_stopped_turn"] = _stopped_turn_of(deferred_turns[-1])
+        for owner in deferred_turns:
+          rows.extend(_deferred_answer(owner))
         deferred_turns.clear()
         return
       drain_rows, steps, ends, written = drained
@@ -4968,6 +5073,8 @@ def handle_hook(
       rows.extend(drain_rows)
       if deferred_turns:
         st["_tx_hold"] = True
+        if kills:
+          deferred_turns[0]["k"] = kills
 
     if not disabled_by_owner and event_name != "PreToolUse":
       _drain_deferred_turns()
@@ -11226,6 +11333,13 @@ def handle_hook(
               err_call_floor=_err_call_floor_cap(inv_id),
           )
 
+        # Whether this turn's last reply can be among the steps that this Stop
+        # left unread. Then the hook that reads the last one writes the answer.
+        stop_reply_unread = (
+            not final_text
+            and bool(stop_tx_size)
+            and (bool(stop_drain_cut) or bool(st.get("_tx_hold")))
+        )
         if final_text:
           final_bytes = len(final_text.encode("utf-8", errors="replace"))
           state_mod.remember_reply_text(st, final_text, cfg.privacy_mode)
@@ -11264,26 +11378,26 @@ def handle_hook(
           backup_text = ""
           backup_bytes = 0
           backup_truncated = False
+        if stop_reply_unread:
+          stop_owner["ar"] = {
+              "n": stop_exec_num,
+              "at": now_ms,
+              "text": final_text,
+              "bytes": final_bytes,
+              "truncated": final_truncated,
+          }
+          final_text, final_bytes, final_truncated = "", 0, False
       if final_text or final_bytes > 0:
         rows.append(
-            schema_mod.make_row(
-                event_type="AGENT_RESPONSE",
-                session_id=conversation_id,
-                invocation_id=inv_id,
-                trace_id=trace_id,
-                span_id=uuid.uuid4().hex[:16],
-                parent_span_id=inv_span,
-                content={"response": final_text, "response_bytes": final_bytes},
-                attributes={**extra_1p},
-                status="OK",
-                event_id=schema_mod.deterministic_event_id(
-                    conversation_id,
-                    "AGENT_RESPONSE",
-                    f"{inv_id}:exec-{stop_exec_num}",
-                    "stop",
-                ),
-                is_truncated=final_truncated,
-                cfg=cfg,
+            _answer_row(
+                inv_id,
+                trace_id,
+                inv_span,
+                stop_exec_num,
+                final_text,
+                final_bytes,
+                final_truncated,
+                extra_1p,
             )
         )
 
