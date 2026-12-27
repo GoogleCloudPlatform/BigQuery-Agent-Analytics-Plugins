@@ -974,7 +974,10 @@ tighten-only**:
   another one's request holds back no later turn once that one is written. A
   `PreInvocation` that is blocked before its transcript holds its request may
   start a turn also when it has no `invocationNum`, so that request counts as
-  one yet to be written. When another file takes a listed
+  one yet to be written, unless it is a later call of the turn in progress. One
+  that names no `executionId` either counts as a turn of its own each time, so
+  each such call of a held turn may hold back one more turn that asks the same
+  (up to 8 are kept). When another file takes a listed
   transcript's place while it is read, what was read before still goes out. A
   transcript that is a link is never read, on Windows either.
 
@@ -1167,6 +1170,10 @@ open part of item 3 in the
   transcript, passes for one of the held turn, so the request noted stays the
   one of the held turn (see **Held turns** above): a retry of that later turn
   with no `invocationNum` may then pass for the start of the next turn as well.
+  The first call of a held turn that carries neither field passes for a later
+  call of the turn in progress, where that one names no `executionId` either
+  and no `Stop` of it was seen, if it asks the same or does not tell what it
+  asks: a next turn that asks the same may then send the reply of the held one.
 - **A turn whose start cannot be told waits**: After a held turn, a turn whose
   `PreInvocation` names no transcript, or has no `invocationNum`, and comes
   before its transcript holds its request does not pass for the start of a turn,

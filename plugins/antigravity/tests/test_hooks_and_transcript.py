@@ -29970,6 +29970,71 @@ class TestParityAndTranscript(unittest.TestCase):
         written(*(f"{_CHILD_SECRET} before {i}" for i in range(earlier)))
         self._assert_held_text_waits(turn)
 
+  def test_a_held_start_with_no_number_counts_for_a_request_of_its_own(self) -> None:
+    """A held turn that asks what one before asked waits for its own request.
+
+    Its start has no invocationNum, as may that of the first, and names
+    another execution, or neither names one. The first writes its request and
+    reply, which does not tell that the second wrote its own.
+    """
+    for held_by, number, ran_in, told in itertools.product(
+        ("child", "owner", "global"), (0, None), (True, False), (True, False)
+    ):
+      with self.subTest(held_by=held_by, number=number, ran_in=ran_in, told=told):
+        turn, gpath, good = self._traced_turn(f"no_number_{held_by}_{number}_{ran_in}_{told}")
+        where = self._break_policy(turn, gpath, held_by)
+        for i, start in enumerate(({"invocationNum": number}, {})):
+          fields = {**start, "executionId": f"exec-held-{i}" if ran_in else None}
+          if told or i == 0:
+            fields["lastUserInput"] = "continue"
+          turn.fire(
+              "PreInvocation", where, **{k: v for k, v in fields.items() if v is not None}
+          )
+        gpath.write_text(good, encoding="utf-8")
+        turn.set_policy(turn.owner, "{}")
+        self.assertEqual(turn.take_calls(), [])
+        turn.write_step(turn.transcript, "USER_INPUT", "continue")
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} first")
+        self._assert_held_text_waits(turn)
+
+  def test_a_held_start_in_another_execution_is_no_later_call(self) -> None:
+    """A held start with no invocationNum may ask what the turn in progress did.
+
+    No Stop of that turn was seen. The start names another execution, or only
+    one of the two names any, so it is no later call of that turn, and what it
+    has yet to write is waited for.
+    """
+    ask = {"lastUserInput": "continue"}
+    for held_by, (first, second), written in itertools.product(
+        ("child", "owner", "global"),
+        (("exec-1", "exec-2"), ("exec-1", ""), ("", "exec-2")),
+        (True, False),
+    ):
+      with self.subTest(held_by=held_by, first=first, second=second, written=written):
+        turn, gpath, good = self._traced_turn(
+            f"no_later_call_{held_by}_{first}_{second}_{written}"
+        )
+        if written:
+          turn.write_step(turn.transcript, "USER_INPUT", "continue")
+        turn.fire(
+            "PreInvocation",
+            turn.owner,
+            **ask,
+            **({"executionId": first} if first else {}),
+        )
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", "a reply")
+        where = self._break_policy(turn, gpath, held_by)
+        turn.fire(
+            "PreInvocation", where, **ask, **({"executionId": second} if second else {})
+        )
+        gpath.write_text(good, encoding="utf-8")
+        turn.set_policy(turn.owner, "{}")
+        turn.take_calls()
+        if not written:
+          turn.write_step(turn.transcript, "USER_INPUT", "continue")
+          turn.write_step(turn.transcript, "PLANNER_RESPONSE", "a late reply")
+        self._assert_held_text_waits(turn)
+
   def test_a_turn_held_before_any_state_is_open_tells_a_request_of_another(self) -> None:
     """What a turn before asked is told as well where no state is open.
 
@@ -32234,6 +32299,36 @@ class TestParityAndTranscript(unittest.TestCase):
           self.assertEqual((now[3], raw["z"]), (kept, kept))
         if case in ("written", "rewritten"):
           self.assertEqual(state.read_held_requests(st_dir, conv), {})
+
+  def test_a_skip_record_that_notes_another_turn_gets_a_tag_of_its_own(self) -> None:
+    """A turn added to a request noted renews the tag, as a request added does.
+
+    A state that skipped the record under the tag it had would else not read
+    what the turn has yet to write. A turn that is noted already changes none.
+    """
+    ask = state.path_hash("a request")
+    held = state.path_hash("a transcript")
+    first, second = (state.execution_hash(f"exec-{i}")[:8] for i in range(2))
+    for known in (f"{ask}:{first}", f"?{ask}:{first}?"):
+      with self.subTest(known=known):
+        st_dir, conv = self.root / f"tag_{len(known)}", "conv-turn-tag"
+
+        def add(request: str) -> str:
+          seen = state.read_skip_record(st_dir, conv)
+          marker = ([held], False, None, {held: 3})
+          self.assertTrue(
+              state.add_to_skip_record(
+                  st_dir, conv, marker, seen, request_hash=request, renew_tag=True
+              )
+          )
+          return state.read_skip_record(st_dir, conv)[2]
+
+        tag = add(known)
+        self.assertEqual(add(f"{ask}:{first}"), tag)
+        renewed = add(f"{ask}:{second}")
+        self.assertNotEqual(renewed, tag)
+        self.assertIn(tag, state.read_skip_record_with_absorbed(st_dir, conv)[1])
+        self.assertEqual(add(f"{ask}:{second}"), renewed)
 
   def test_a_skip_record_takes_a_smaller_size_of_an_event_with_current_sizes(self) -> None:
     """With current_sizes, a record takes a smaller size a marker tells as another file.
@@ -36319,6 +36414,45 @@ class TestParityAndTranscript(unittest.TestCase):
     ):
       with self.subTest(noted_as=noted_as):
         self.assertEqual(state.may_be_held_request(ask, noted_as), held_back)
+
+  def test_a_held_turn_that_is_not_known_is_kept_next_to_others(self) -> None:
+    """A request not known, of no turn listed, is of a held turn as well.
+
+    One that only waited for it does not stand for it, whichever is read
+    first, and a line counts for one of it and a turn held after it.
+    """
+    held = state.path_hash("a transcript")
+    ask, other = state.path_hash("a request"), state.path_hash("another")
+    one, two = (state.execution_hash(f"exec-{i}") for i in range(2))
+    waited = f"{ask}:{two[:8]}~"
+    for files in (({held: ""}, {held: waited}), ({held: waited}, {held: ""})):
+      with self.subTest(files=files):
+        merged = state.merge_held_asks(*files)[held]
+        self.assertEqual(set(state.held_turns(merged)), {("", ""), (ask, f"{two[:8]}~")})
+        for asked in (ask, other):
+          self.assertTrue(state.may_be_held_request(asked, merged))
+
+    requests, noters = {held: ""}, {}
+
+    def note(request: str | None, *written: str) -> None:
+      state.note_held_request(
+          requests,
+          held,
+          request,
+          True,
+          9,
+          5 if written else 9,
+          lambda _held, noted, _start, _end: sum(noted in ("", line) for line in written),
+          noters=noters,
+          executions=[one],
+          keep_asks=True,
+      )
+
+    note(f"{ask}:{one[:8]}")
+    note(None, ask)
+    self.assertEqual(len(state.held_turns(requests[held] or noters[held])), 1)
+    note(None, ask)
+    self.assertEqual((requests, noters), ({}, {}))
 
   def test_a_full_marker_that_keeps_what_each_turn_was_asked_is_read_back(self) -> None:
     """A held marker that holds as much as it may is read back whole.

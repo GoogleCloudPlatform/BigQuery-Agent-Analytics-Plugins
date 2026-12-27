@@ -1157,12 +1157,15 @@ def _merge_note(
   """
   if held_hash in requests:
     known = requests[held_hash]
-    turns = held_turns(
-        _joined_asks(
-            joined_request(request, kept),
-            joined_request(known, noters.get(held_hash, "")),
-        )
-    )
+    told = [
+        joined_request(request, kept),
+        joined_request(known, noters.get(held_hash, "")),
+    ]
+    listed = [turn for one in told for _request, turn in held_turns(one)]
+    if listed and all(has_waited(turn) for turn in listed):
+      # What is not known is of a held turn, which neither lists.
+      told = [one or "?" for one in told]
+    turns = held_turns(_joined_asks(*told))
     request = request if request == known else ""
     kept = _kept_turns(request, turns)
   requests[held_hash] = request
@@ -1315,7 +1318,7 @@ def note_held_request(
     ]
     texts = {ask for ask, _turn in asked}
     request = texts.pop() if len(texts) == 1 else ""
-    if known == "" and not turns and any(has_waited(turn) for _, turn in asked):
+    if known == "" and not turns and asked:
       # What is not known is of a turn before, which was held.
       turns = [("", "")]
     requests[transcript_hash] = request if known in (None, request) else ""
@@ -4859,6 +4862,7 @@ def add_to_skip_record(
           or set(merged[0]) != set(hashes)
           or merged[1] != over
           or requests != noted
+          or noters != cur_noters
           or set(all_executions) != set(kept)
       ):
         merged = (merged[0], merged[1], new_held_marker_tag(), merged[3])
