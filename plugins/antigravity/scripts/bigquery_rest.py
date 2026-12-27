@@ -315,6 +315,22 @@ _DIAG_ENTRY_LEAD_RE = re.compile(
 )
 
 
+# Escaped line breaks and tabs, and raw whitespace after them, before a quote
+# or a value that an earlier pass masked.
+_DIAG_ESCAPED_SPACE_RE = re.compile(
+    r"(?:\\+[rnt]\s*)+(?=\\*['\"]|\[REDACTED\])"
+)
+# How a value in quotes starts when it starts with punctuation. `,`, `;`, `:`,
+# `}`, and `]` often follow the closing quote of a JSON string instead, so a
+# word must come after those.
+_DIAG_PUNCTUATION_START_RE = re.compile(
+    r"[^A-Za-z0-9_\s'\",;:}\]\\]|\\+[^\\rnt'\"\s]"
+    r"|[,;:}\]]+(?!(?:true|false|null)\b)[A-Za-z_]\w{2}"
+)
+# Text glued to such a quote when no quote closes it, as in text that was cut.
+_DIAG_GLUED_TAIL_RE = re.compile(r"[^\s'\"]{4}")
+
+
 def _diag_backslashes_end(text: str, pos: int) -> int:
     """Returns where the run of backslashes at `pos` ends."""
     run = _DIAG_BACKSLASHES_RE.match(text, pos)
@@ -327,7 +343,8 @@ def _diag_value_start(text: str, pos: int) -> int:
     The match of the pattern already holds the raw whitespace after the
     separator. An escaped line break or tab there, after an odd run of
     backslashes, is skipped in the same way, with the raw whitespace after
-    it (`password=\\tabcd` in a JSON string).
+    it (`password=\\tabcd` in a JSON string). After an even run, as in JSON
+    inside JSON, it is skipped only before a quote.
     """
     n = len(text)
     i = pos
@@ -338,7 +355,8 @@ def _diag_value_start(text: str, pos: int) -> int:
         i = stop + 1
         while i < n and text[i].isspace():
             i += 1
-    return i
+    escaped = _DIAG_ESCAPED_SPACE_RE.match(text, i)
+    return i if escaped is None else escaped.end()
 
 
 def _diag_escape_start(text: str, lo: int, pos: int) -> int:
@@ -417,6 +435,35 @@ def _diag_next_value_starts(text: str, pos: int) -> bool:
     )
 
 
+def _diag_opens_punctuation_value(text: str, quote_at: int, run: int) -> bool:
+    """True when the quote at `quote_at`, after `run` backslashes, opens a
+    value that starts with punctuation (`'$v'`).
+
+    The same quote then closes the value on its line, or none does and text
+    is glued to it (`'$v` in text that was cut). A later quote that opens a
+    value of its own (`") g(password="v"`) closes nothing.
+    """
+    body = quote_at + 1
+    if _DIAG_PUNCTUATION_START_RE.match(text, body) is None:
+        return False
+    i = body
+    while True:
+        found = _DIAG_QUOTE_SCAN_RE.search(text, i)
+        start = len(text) if found is None else found.start()
+        stop = _diag_backslashes_end(text, start)
+        char = text[stop : stop + 1]
+        if char in ("", "\r", "\n") or (stop > start and char in "rn"):
+            return _DIAG_GLUED_TAIL_RE.match(text, body, start) is not None
+        if char == text[quote_at] and stop - start == run:
+            after = text[stop + 1 : stop + 2]
+            return not (
+                (text[start - 1] in "=:([{," or text[start - 1].isspace())
+                and _diag_quoted_value_ok(after)
+                and after not in ")&|.>"
+            )
+        i = stop + 1
+
+
 def _diag_next_entry(
     text: str, lo: int, start: int, stop: int, *, outer: bool = False
 ) -> tuple[int, int] | None:
@@ -431,9 +478,10 @@ def _diag_next_entry(
     (`password="abc host="db1"`, `api_key=\\'abc"token='xyz'`). The value
     before it then has no closing quote of its own. A single quote may also
     come after an even run of backslashes, a shell escape in a JSON string
-    (`password=\\\\'abc token=\\\\'v\\\\'`). With `outer`, the quote is a
-    double quote that would close the string around a single-quoted value,
-    and after a secret key any character may follow it
+    (`password=\\\\'abc token=\\\\'v\\\\'`). After a secret key, the value
+    may also start with punctuation (see _diag_opens_punctuation_value). With
+    `outer`, the quote is a double quote that would close the string around a
+    single-quoted value, and after a secret key any character may follow it
     (`token=\\\\'abc password=":v"`): the scan of that key then tells a value
     from the end of a JSON string. Returns where the key starts and where
     the value ends before the gap ahead of the key, or None. Each walk stops
@@ -443,10 +491,10 @@ def _diag_next_entry(
     shell = run in (2, 4, 6, 8) and text[stop] == "'"
     if not (run in (0, 1, 3, 7) or shell):
         return None
-    starts = _diag_next_value_starts(text, stop + 1)
-    if not starts and not outer:
-        return None
     i = _diag_gap_start(text, lo, start, True)
+    # Escaped line breaks may come there too (see _diag_value_start).
+    while (space := _diag_escape_start(text, lo, i)) != i:
+        i = _diag_gap_start(text, lo, space, True)
     if i <= lo or text[i - 1] not in "=:":
         return None
     key_end = _diag_gap_start(text, lo, i - 1, True)
@@ -459,7 +507,10 @@ def _diag_next_entry(
         i += 1
     if i >= key_end or not (text[i].isalpha() or text[i] == "_"):
         return None
-    if not starts and _DIAG_SECRET_PATTERNS[-1].match(text, i) is None:
+    if not _diag_next_value_starts(text, stop + 1) and not (
+        _DIAG_SECRET_PATTERNS[-1].match(text, i) is not None
+        and (outer or _diag_opens_punctuation_value(text, stop, run))
+    ):
         return None
     end = _diag_gap_start(text, lo, i, False)
     if end == i or end <= lo:
@@ -678,11 +729,12 @@ def _diag_bare_entry_starts(text: str, pos: int) -> bool:
     entry = _DIAG_SECRET_PATTERNS[7].match(text, key_at)
     if entry is None:
         return False
-    quote_at = _diag_backslashes_end(text, entry.end())
+    start = _diag_value_start(text, entry.end())
+    quote_at = _diag_backslashes_end(text, start)
     return (
         entry.end() - entry.end(1) > 1
         or text[quote_at : quote_at + 1] in ("'", '"')
-        or _DIAG_MARKER_RE.match(text, entry.end()) is not None
+        or _DIAG_MARKER_RE.match(text, start) is not None
     )
 
 

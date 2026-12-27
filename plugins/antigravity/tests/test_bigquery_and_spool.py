@@ -4829,7 +4829,7 @@ class RedactDiagnosticTests(unittest.TestCase):
                     )
                 self.assertLess(spy.call_count, 50)
 
-    def _check_nested(self, raw: str, depth: int, mode: str) -> None:
+    def _check_masked(self, raw: str, depth: int, mode: str) -> None:
         """Checks that no secret of `raw` is left, that each of its `depth`
         JSON levels is still valid, and that a second pass changes nothing."""
         patch = (
@@ -4882,7 +4882,7 @@ class RedactDiagnosticTests(unittest.TestCase):
                         # still takes the next key there.
                         without = depth < 4 and (depth > 1 or lead[-1] != "=")
                         for mode in ("sanitize", "fallback")[: 1 + without]:
-                            self._check_nested(raw, depth, mode)
+                            self._check_masked(raw, depth, mode)
         # A value that is too short to be masked on its own stays hidden.
         raw = json.dumps({"o": json.dumps({"c": "api_key=v_secret_1\npassword=xyz"})})
         with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
@@ -4896,6 +4896,44 @@ class RedactDiagnosticTests(unittest.TestCase):
                     bigquery_rest.redact_diagnostic(raw, max_chars=0),
                     json.dumps({"c": "password=[REDACTED]", "k": 1}),
                 )
+
+    def test_redact_diagnostic_masks_a_next_value_that_starts_with_punctuation(
+        self,
+    ) -> None:
+        """A secret in quotes that never close, before an entry in the same
+        quotes whose secret value starts with punctuation: both are masked,
+        with or without sanitize.py, also when the text is cut before the last
+        quote. A quote that closes the first secret still closes it."""
+        for opener, quote in (("'", "'"), (r"\'", "'"), (r"\\'", "'"), (r"\'", r"\'"), ('"', '"')):
+            for key in ("password=", "password: "):
+                for start in (*"$#@!%&*+-./<=>?[^({|~`", r"\$", r"\u00e9"):
+                    for end in (quote, ""):
+                        text = f"token={opener}v_secret_1 {key}{quote}{start}v_secret_2{end}"
+                        for depth, raw in enumerate((text, json.dumps({"c": text, "k": 1}))):
+                            for mode in ("sanitize", "fallback"):
+                                self._check_masked(raw, depth, mode)
+        raw = 'f(password="my token=") g(password="v_secret_2")'
+        with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+            self.assertEqual(
+                bigquery_rest.redact_diagnostic(raw, max_chars=0),
+                'f(password="[REDACTED]") g(password="[REDACTED]")',
+            )
+
+    def test_redact_diagnostic_masks_quoted_values_after_nested_whitespace(
+        self,
+    ) -> None:
+        """A secret in quotes after an escaped tab or line break of JSON in
+        JSON is masked, alone and after an unquoted secret that a nested line
+        break ends, with or without sanitize.py."""
+        for lead in ("", "api_key=v_secret_1\\\\n", "api_key=v_secret_1\n", "x\\\\n"):
+            for key in ("password=", "password: "):
+                for gap in ("\t", "\n", "\r\n", "\t "):
+                    for quote in "'\"":
+                        raw = f"{lead}{key}{gap}{quote}v_secret_2{quote}"
+                        for depth in (1, 2, 3):
+                            raw = json.dumps({"c": raw, "k": 1})
+                            for mode in ("sanitize", "fallback"):
+                                self._check_masked(raw, depth, mode)
 
     def test_redact_diagnostic_reads_nested_breaks_once(self) -> None:
         """A long run of nested line breaks in a secret value is searched for

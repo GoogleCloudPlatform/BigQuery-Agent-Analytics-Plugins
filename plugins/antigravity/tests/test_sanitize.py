@@ -24550,6 +24550,122 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self.assertEqual(json.loads(json.loads(once)), {"c": "password=[REDACTED]"})
     self.assertLess(spy.call_count, 50)
 
+  def test_next_value_after_the_same_quote_may_start_with_punctuation(
+      self,
+  ) -> None:
+    """A secret in quotes that never close, before an entry in the same quotes
+    whose secret value starts with punctuation: the quote after that key opens
+    its value, so both secrets are masked, also when the text is cut before the
+    last quote. A quote that closes the first secret still closes it."""
+    red = "[REDACTED]"
+    for opener, quote in (("'", "'"), (r"\'", "'"), (r"\\'", "'"), (r"\'", r"\'"), ('"', '"')):
+      for start in (*"$#@!%&*+-./<=>?[^({|~`,;:)}]", r"\$", "\u00e9", r"\u00e9"):
+        # Text cut after one of these may also be a string that ends there.
+        closer = start[0] in ",;:)}]"
+        for key in ("DB_PASSWORD=", "password=", "password: "):
+          if key == "password: " and (closer or quote == r"\'"):
+            continue
+          for value in (f"{start}v_secret_2", f"{start}v_secret_2 v_secret_3"):
+            cut = " " not in value and not closer and start[0] != "\\"
+            for end in (quote, "") if cut else (quote,):
+              text = f"token={opener}v_secret_1 {key}{quote}{value}{end}"
+              for raw in (text, json.dumps({"c": text, "k": 1}, ensure_ascii=False)):
+                outs = {
+                    **self._mapping_row_outputs(raw),
+                    **self._mapping_diag_outputs(raw),
+                }
+                for surface, once in outs.items():
+                  with self.subTest(case=raw, surface=surface):
+                    self.assertNotIn("v_secret", once)
+                    self.assertEqual(sanitize.redact_text(once), once)
+    for raw, want in (
+        ('f(password="my token=") g(password="v_secret_2")', f"f(password={red}) g(password={red})"),
+        ('f(password="my token=")&g(password="v_secret_2")', f"f(password={red})&g(password={red})"),
+        ('{"password": "my token=", 5, "b": 1}', f'{{"password": "{red}", 5, "b": 1}}'),
+        ('{"password": "my token=", "b": "x"}', f'{{"password": "{red}", "b": "x"}}'),
+        (
+            json.dumps({"c": 'password="my token=")\nx "y"', "k": "z"}),
+            json.dumps({"c": f'password="{red}")\nx "y"', "k": "z"}),
+        ),
+    ):
+      with self.subTest(case=raw):
+        self.assertEqual(sanitize.redact_text(raw), want)
+
+  def test_escaped_apostrophe_does_not_end_a_single_quoted_secret(self) -> None:
+    """Text glued to an escaped apostrophe is part of the secret when a later
+    quote closes it on the same line, as in Python source and in JSON strings
+    that hold it. A shell value that ends with a backslash still ends there."""
+    red = "[REDACTED]"
+    for text, want in (
+        (r"password='v_secret\'v_secret_2'", f"password={red}"),
+        (r"connect(password='v_secret\'v_secret_2')", f"connect(password={red})"),
+        (r"password='v_secret\'v_secret_2 v_secret_3' host='db1'", f"password={red} host='db1'"),
+        (r"password='v_secret\'s v\'v_secret_2' x", f"password={red} x"),
+        (r"password='v_secret\'\'v_secret_2'", f"password={red}"),
+        (r"password='v_secret\'v_secret_2&host='db1'", f"password={red}&host='db1'"),
+        (r"password='v_secret\'&token='$v_secret_2'", f"password='{red}'&token={red}"),
+        (r"--password 'v_secret\'v_secret_2' run", f"--password {red} run"),
+        (r"password='v_secret\'", f"password={red}"),
+        (r"password='v_secret\' host='db1'", f"password={red} host='db1'"),
+        (r"password='v_secret\'&host='db1'", f"password='{red}'&host='db1'"),
+        (r"password='v_secret\')", f"password={red})"),
+        (r"password='v_secret\', 'x'", f"password={red}, 'x'"),
+    ):
+      for raw, out in (
+          (text, want),
+          (json.dumps({"c": text, "k": "it's"}), json.dumps({"c": want, "k": "it's"})),
+          (
+              json.dumps({"o": json.dumps({"c": text, "k": "it's"})}),
+              json.dumps({"o": json.dumps({"c": want, "k": "it's"})}),
+          ),
+      ):
+        with self.subTest(case=raw):
+          self.assertEqual(sanitize.redact_text(raw), out)
+          self.assertEqual(sanitize.redact_text(out), out)
+          once = bigquery_rest.redact_diagnostic(raw, 0)
+          self.assertNotIn("v_secret", once)
+          self.assertEqual(bigquery_rest.redact_diagnostic(once, 0), once)
+
+  def test_quoted_value_after_an_escaped_tab_or_line_break_is_masked(
+      self,
+  ) -> None:
+    """A secret in quotes after an escaped tab or line break is masked at any
+    JSON depth, alone, after an unquoted secret that a nested line break
+    ends, and after a secret in single quotes that never close. The escape and
+    the quotes stay. A quote that closes a JSON string there opens nothing."""
+    red = "[REDACTED]"
+    for lead in ("", "API_KEY=v_secret_1\\\\n", "API_KEY=v_secret_1\n", "API_KEY=\\\\n", "x\\\\n", "token='v_secret_1 "):
+      for key in ("password=", "DB_PASSWORD=", "secret_name="):
+        for gap in ("\t", "\n", "\r\n", "\t\t", "\t "):
+          for quote in "'\"" if "'" not in lead else "'":
+            for start in ("", "$"):
+              raw = f"{lead}{key}{gap}{quote}{start}v_secret_2{quote}"
+              for depth in (1, 2, 3):
+                raw = json.dumps({"c": raw, "k": 1})
+                for once in (
+                    sanitize.redact_text(raw),
+                    sanitize.redact_diagnostic(raw, max_chars=0),
+                    bigquery_rest.redact_diagnostic(raw, 0),
+                ):
+                  with self.subTest(depth=depth, case=raw):
+                    self.assertNotIn("v_secret", once)
+                    kept = once
+                    for _ in range(depth):
+                      kept = json.loads(kept)
+                      self.assertEqual(kept["k"], 1)
+                      kept = kept["c"]
+                    self.assertEqual(sanitize.redact_text(once), once)
+    for raw, want in (
+        (r"""API_KEY=a\\npassword=\\t\\\"b\\\"""", rf"""API_KEY={red}\\npassword=\\t\\\"{red}\\\""""),
+        (r'''API_KEY=a\\npassword=\t"b"''', rf'''API_KEY={red}\\npassword=\t"{red}"'''),
+        (r'{"c": "password=\n", "k": "x"}', r'{"c": "password=\n", "k": "x"}'),
+        (r'["password=\t"]', r'["password=\t"]'),
+        (r'{"c": "say \"password=\t\" then \"x\""}', r'{"c": "say \"password=\t\" then \"x\""}'),
+    ):
+      with self.subTest(case=raw):
+        self.assertEqual(sanitize.redact_text(raw), want)
+        self.assertEqual(bigquery_rest.redact_diagnostic(raw, 0), want)
+
   def test_row_that_takes_too_long_to_redact_is_cut_and_marked(self) -> None:
     """Hooks are killed after 5 s and then save nothing, so one row of many
     values may only take part of that. An import has no such limit."""
