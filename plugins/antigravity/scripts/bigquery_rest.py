@@ -273,6 +273,12 @@ _DIAG_DQ_OR_BREAK_RE = re.compile(r'["\r\n]')
 # closing quote of a JSON string (`"token=", "b": 1`), so a quote before them
 # closes a string instead of opening a value.
 _DIAG_QUOTED_BAD_START = "'\",;:}]"
+# The start of a secret value in quotes that starts with one of them after all:
+# a word follows, which is no literal between two JSON strings (`"token=",true`).
+_DIAG_PUNCTUATION_VALUE_RE = re.compile(
+    r"[:\]][^\s'\",;}]{3}"
+    r"|[,;}][,;:}\]]*(?!(?:true|false|null)\b|[-0-9])[^\s'\",;}]{4}"
+)
 # The characters that the value of the next entry may start with right after
 # its opening quote (see _diag_next_value_starts). A quote before any other
 # character closes the value before it instead.
@@ -300,7 +306,7 @@ _DIAG_KEY_GAP_CHARS = "!#$%&()*+,/;<>?@[]^`{|}~"
 # backslashes or an odd run of them.
 _DIAG_ENTRY_RE = re.compile(
     r"(?:[\s!#$%&()*+,/;<>?@\[\]^`{|}~'\"]|\\+[rnt]|(?:\\\\)*\\['\"])+"
-    r"[A-Za-z_][A-Za-z0-9_.-]{0,63}(?:[ \t]|\\+t)*[:=](?:[ \t]|\\+t)*"
+    r"([A-Za-z_][A-Za-z0-9_.-]{0,63})(?:[ \t]|\\+t)*[:=](?:[ \t]|\\+t)*"
 )
 
 
@@ -422,20 +428,18 @@ def _diag_next_entry(
     come after an even run of backslashes, a shell escape in a JSON string
     (`password=\\\\'abc token=\\\\'v\\\\'`). With `outer`, the quote is a
     double quote that would close the string around a single-quoted value,
-    and the value after a secret key may start with any character that
-    _diag_quoted_value_ok allows (`token=\\\\'abc password="$v"`). Returns
-    where the key starts and where the value ends before the gap ahead of
-    the key, or None. Each walk stops at `lo`, and a key has at most 64
-    characters.
+    and after a secret key any character may follow it
+    (`token=\\\\'abc password=":v"`): the scan of that key then tells a value
+    from the end of a JSON string. Returns where the key starts and where
+    the value ends before the gap ahead of the key, or None. Each walk stops
+    at `lo`, and a key has at most 64 characters.
     """
     run = stop - start
     shell = run in (2, 4, 6, 8) and text[stop] == "'"
     if not (run in (0, 1, 3, 7) or shell):
         return None
     starts = _diag_next_value_starts(text, stop + 1)
-    if not starts and not (
-        outer and _diag_quoted_value_ok(text[stop + 1 : stop + 2])
-    ):
+    if not starts and not outer:
         return None
     i = _diag_gap_start(text, lo, start, True)
     if i <= lo or text[i - 1] not in "=:":
@@ -719,7 +723,8 @@ def _diag_entry_follows(text: str, pos: int) -> bool:
 
     The entry is a gap, `key=` or `key:`, and then a quote that could open a
     value (see _diag_quoted_value_ok) or a marker
-    (`[REDACTED]&host=\\'db1\\'`, `[REDACTED])token=[REDACTED]`). As in
+    (`[REDACTED]&host=\\'db1\\'`, `[REDACTED])token=[REDACTED]`). After a
+    secret key, any double quote could (`[REDACTED]&token=":v"`). As in
     _diag_next_entry, a single quote may come after an even run of
     backslashes (`[REDACTED]&token=\\\\'[REDACTED]\\\\'`). A first pass ends a
     value before such an entry when its value starts as _diag_next_entry
@@ -733,8 +738,13 @@ def _diag_entry_follows(text: str, pos: int) -> bool:
     if quote_at < len(text) and text[quote_at] in "'\"":
         run = quote_at - rest
         shell = run in (2, 4, 6, 8) and text[quote_at] == "'"
-        return (run in (0, 1, 3, 7) or shell) and _diag_quoted_value_ok(
-            text[quote_at + 1 : quote_at + 2]
+        return (run in (0, 1, 3, 7) or shell) and (
+            _diag_quoted_value_ok(text[quote_at + 1 : quote_at + 2])
+            or (
+                text[quote_at] == '"'
+                and _DIAG_SECRET_PATTERNS[-1].match(text, entry.start(1))
+                is not None
+            )
         )
     return _DIAG_MARKER_RE.match(text, rest) is not None
 
@@ -804,7 +814,10 @@ def _diag_secret_value(
         if closed:
             close_at = end - 1 - depth
             content = text[body:close_at]
-            if end - 1 - body < 4 or not _diag_quoted_value_ok(content):
+            if end - 1 - body < 4 or not (
+                _diag_quoted_value_ok(content)
+                or _DIAG_PUNCTUATION_VALUE_RE.match(content)
+            ):
                 return None
             if _DIAG_MARKER_RE.fullmatch(content) is not None:
                 return end, text[match.start() : end]
@@ -814,7 +827,10 @@ def _diag_secret_value(
         # when it finds one there (`end < event`).
         if depth > 0 or end < event:
             content = text[body:end]
-            if end - body < 4 or not _diag_quoted_value_ok(content):
+            if end - body < 4 or not (
+                _diag_quoted_value_ok(content)
+                or _DIAG_PUNCTUATION_VALUE_RE.match(content)
+            ):
                 return None
             if _DIAG_MARKER_RE.fullmatch(content) is not None:
                 return end, text[match.start() : end]

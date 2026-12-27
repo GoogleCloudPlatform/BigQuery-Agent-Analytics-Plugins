@@ -29,6 +29,7 @@ import importlib
 import json
 import math
 import re
+import time
 from typing import Any, Mapping
 import uuid
 
@@ -173,6 +174,9 @@ AGENT_EVENTS_TABLE_SCHEMA: dict[str, Any] = {
 # in local state for a later row uses the same cap.
 MAX_FIELD_CHARS = 32_768
 _ERROR_MESSAGE_MAX_CHARS = 4096
+# Hooks are killed after 5 s (hooks.json), so one row of many values may take
+# only about this long to redact. What is left of its nested values is cut.
+_ROW_MAX_SECONDS = 1.5
 _ISO_DATE_OR_DATETIME_RE = re.compile(
     r"^(\d{4})-(\d{2})-(\d{2})"
     r"(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?"
@@ -337,6 +341,8 @@ def make_row(
   )
 
   stats = sanitize_mod.SanitizeStats()
+  if writer_mode != "import":
+    stats.deadline = time.monotonic() + _ROW_MAX_SECONDS
   clean_content = (
       None
       if filtered_content is None

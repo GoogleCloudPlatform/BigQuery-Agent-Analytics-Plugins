@@ -24476,6 +24476,77 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         sanitize.redact_text(glued), json.dumps({"content": f"API_KEY={red}"})
     )
 
+  def test_row_that_takes_too_long_to_redact_is_cut_and_marked(self) -> None:
+    """Hooks are killed after 5 s and then save nothing, so one row of many
+    values may only take part of that. An import has no such limit."""
+    table = [["ok"] * 20] * 20
+    content = {"content": "Saving.", "tool_calls": [{"name": "save_table", "args": {"rows": table}}] * 2}
+    clock = [1_000.0]
+    redact = sanitize.sanitize_string
+
+    def slow(*args: object, **kwargs: object) -> str:
+      clock[0] += 0.01
+      return redact(*args, **kwargs)
+
+    rows = {}
+    with mock.patch.object(sanitize, "sanitize_string", slow), mock.patch.object(time, "monotonic", lambda: clock[0]):
+      for mode in ("hook+transcript", "import"):
+        before = clock[0]
+        rows[mode] = schema.make_row(
+            event_type="LLM_RESPONSE", content=content, attributes={"step_index": 7}, writer_mode=mode
+        )
+        if mode != "import":
+          self.assertLess(clock[0] - before, 2.0)
+    self.assertEqual([rows[m]["is_truncated"] for m in rows], [True, False])
+    got, full = (json.loads(str(rows[m]["content"])) for m in rows)
+    self.assertEqual(full, content)
+    self.assertEqual(got["content"], "Saving.")
+    self.assertEqual(got["tool_calls"][0]["name"], "save_table")
+    self.assertEqual(json.loads(str(rows["hook+transcript"]["attributes"]))["step_index"], 7)
+
+  def test_next_value_after_an_outer_quote_may_start_with_punctuation(
+      self,
+  ) -> None:
+    """The double quote after a secret key opens that key's value whatever
+    character comes next, so an unclosed shell-escaped secret before it never
+    takes the key and leaves the value bare. When that quote closes a JSON
+    string instead, the JSON stays valid and keeps what follows."""
+    for sep in ("=", ": "):
+      for start in (*":,;}]'.)&=#-*%@~", " "):
+        for gap in (" ", "&"):
+          for raw in (
+              rf"""msg="prefix token{sep}\\'v_secret_1{gap}password="{start}v_secret_2" """,
+              rf"""x="\"token{sep}\\\\'v_secret_1{gap}password=\"{start}v_secret_2\" tail" """,
+          ):
+            raw = raw.strip()
+            outs = {
+                **self._mapping_row_outputs(raw),
+                **self._mapping_diag_outputs(raw),
+            }
+            for surface, once in outs.items():
+              with self.subTest(case=raw, surface=surface):
+                self.assertNotIn("v_secret", once)
+    # A second pass keeps the key that the first one kept.
+    once = '{"c": "token=[REDACTED]&password=", "k": 1}'
+    self.assertEqual(sanitize.redact_text(once), once)
+    self.assertEqual(bigquery_rest.redact_diagnostic(once, 0), once)
+    for key in ("password=", "db_password: "):
+      text = rf"token=\'v_secret_1 {key}"
+      for doc in (
+          {"c": text, "k": 1},
+          {"k": 1, "c": text},
+          {"k": 1, "c": [text]},
+          {"k": 1, "c": [text, "x"]},
+          {"k": 1, "o": json.dumps({"c": text, "d": "x"})},
+          *([{"k": 1, text: "x"}] if key == "password=" else []),
+      ):
+        raw = json.dumps(doc)
+        with self.subTest(case=raw):
+          once = sanitize.redact_text(raw)
+          self.assertNotIn("v_secret", once)
+          self.assertEqual(json.loads(once)["k"], 1)
+          self.assertEqual(sanitize.redact_text(once), once)
+
   def test_double_quote_that_opens_the_next_value_does_not_close_the_last(
       self,
   ) -> None:

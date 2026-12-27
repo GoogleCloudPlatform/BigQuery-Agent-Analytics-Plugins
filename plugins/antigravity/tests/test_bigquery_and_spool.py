@@ -5148,6 +5148,49 @@ class RedactDiagnosticTests(unittest.TestCase):
         ]
         self._assert_diag_cases(cases, ("my_secret_999", "abcd_pw"))
 
+    def test_redact_diagnostic_masks_a_quoted_value_that_starts_with_punctuation(
+        self,
+    ) -> None:
+        """A quoted secret may start with punctuation, alone or after a secret
+        in shell-escaped single quotes with no closing quote, with or without
+        sanitize.py. A quote that closes a JSON string before a comma or a
+        bracket still closes it."""
+        for start in ":,;}]":
+            for raw in (
+                f'msg="x password="{start}v_secret_2" end"',
+                f'password="{start}v_secret_2"',
+                f'password=\\"{start}v_secret_2\\"',
+                rf"""msg="token=\\'v_secret_1 password="{start}v_secret_2" end" """,
+                rf"""x="\"token=\\\\'v_secret_1 password=\"{start}v_secret_2\" tail" """,
+            ):
+                for mode in ("sanitize", "fallback"):
+                    patch = (
+                        mock.patch.object(
+                            bigquery_rest, "_import_sibling", return_value=None
+                        )
+                        if mode == "fallback"
+                        else contextlib.nullcontext()
+                    )
+                    with self.subTest(mode=mode, case=raw), patch:
+                        for once in self._diag_outputs(raw):
+                            self.assertNotIn("v_secret", once)
+        text = r"token=\'v_secret_1 password="
+        for doc in (
+            {"c": text, "k": 1},
+            {"k": 1, "c": [text, True, "x"]},
+            {"k": 1, "o": [{"c": [text]}], "d": None, "e": "x"},
+        ):
+            raw = json.dumps(doc)
+            with self.subTest(case=raw), mock.patch.object(
+                bigquery_rest, "_import_sibling", return_value=None
+            ):
+                once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                self.assertNotIn("v_secret", once)
+                self.assertEqual(json.loads(once)["k"], 1)
+                self.assertEqual(
+                    bigquery_rest.redact_diagnostic(once, max_chars=0), once
+                )
+
     def test_redact_diagnostic_masks_a_value_that_an_outer_quote_opens(
         self,
     ) -> None:

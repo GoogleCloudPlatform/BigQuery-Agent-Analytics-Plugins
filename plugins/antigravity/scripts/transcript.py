@@ -31,6 +31,8 @@ _pkg = __package__ or ""
 schema_mod = importlib.import_module(f"{_pkg}.schema" if _pkg else "schema")
 
 _MAX_SINGLE_LINE_BYTES = 4 * 1024 * 1024
+# How much of each text cut_step keeps.
+_CUT_FIELD_CHARS = 2_048
 _UTF8_BOM = b"\xef\xbb\xbf"
 _CMD_EXIT_LINE_RE = re.compile(r"^Command exited with code (\d+)\.\s*$")
 _CMD_TIMESTAMP_HDR_RE = re.compile(r"^(?:Created|Completed)\s+At:\s+")
@@ -330,6 +332,46 @@ def extract_tool_exit_code(
   return None
 
 
+def cut_step(step: Mapping[str, Any]) -> dict[str, Any]:
+  """Returns a planner or tool step cut down to what makes a row quickly.
+
+  Long texts are redacted and cut, tool calls keep only their names, and other
+  lists and objects are left out. `truncated_fields` names all of these, so the
+  row is marked as truncated. The exit code of a command is kept. Steps of
+  other types stay as they are.
+  """
+  out = dict(step)
+  if str(step.get("type") or "").upper() != "PLANNER_RESPONSE" and (
+      not step_is_tool_step(step)
+  ):
+    return out
+  known = step.get("truncated_fields")
+  cut = [f for f in known if isinstance(f, str)] if isinstance(known, list) else []
+  exit_code = extract_tool_exit_code(step, tool_name="run_command")
+  if exit_code is not None:
+    out["exit_code"] = exit_code
+  for key, value in step.items():
+    if isinstance(value, str) and len(value) > _CUT_FIELD_CHARS:
+      out[key] = schema_mod.sanitize_mod.sanitize_string(
+          value, max_chars=_CUT_FIELD_CHARS
+      )
+    elif key == "tool_calls" and isinstance(value, list) and value:
+      out[key] = [
+          {"name": str(call["name"])}
+          for call in value
+          if isinstance(call, Mapping) and call.get("name")
+      ]
+    elif key != "truncated_fields" and isinstance(value, (list, dict)) and value:
+      del out[key]
+    else:
+      continue
+    if key not in cut:
+      cut.append(key)
+  if cut:
+    out["truncated_fields"] = cut[:32]
+  return out
+
+
 def user_input_hash(text: str) -> str:
   """Returns a stable short hash for deduplicating user input messages."""
   normalized = extract_user_request_text(text)
@@ -567,7 +609,8 @@ def steps_to_rows(
   sets, lists or queues, so a later call on `steps[processed_steps:]` with the
   same ones, and the same trace and invocation IDs, carries on as if both had
   been one call. Conversion also stops, in the same way, before the first step
-  whose index `stop_before` is true for.
+  whose index `stop_before` is true for. It never stops between a step that
+  became an error and the `ERROR_MESSAGE` that names its row (`echo` below).
 
   `step_overrides` is the complete plan of the batch by step index (see
   `llm_links`). `{"error": text}` makes a planner step without an error of its
@@ -1053,11 +1096,19 @@ def steps_to_rows(
 
   acc_bytes = 0
   stop_pos = -1
+  messages = {
+      o["echo"]: m
+      for m, o in overrides.items()
+      if isinstance(o, Mapping) and isinstance(o.get("echo"), int)
+  }
+  awaited: int | None = None  # The message that names the last error row.
   for step_pos, step in enumerate(steps):
     if not isinstance(step, Mapping):
       continue
-    if (budget and rows and acc_bytes >= budget) or (
-        stop_before is not None and stop_before(step_pos)
+    may_stop = awaited is None
+    if may_stop and (
+        (budget and rows and acc_bytes >= budget)
+        or (stop_before is not None and stop_before(step_pos))
     ):
       stop_pos = step_pos
       break
@@ -1067,16 +1118,19 @@ def steps_to_rows(
       # Never let one malformed step poison-pill subsequent steps or cursor. Its
       # changes made before the error stand, as they do without a budget.
       _apply_pending()
+      awaited = None
       continue
     if row is not None and budget:
       row_bytes = _row_json_bytes(row)
-      if rows and acc_bytes + row_bytes > budget:
+      if may_stop and rows and acc_bytes + row_bytes > budget:
         stop_pos = step_pos
         break
       acc_bytes += row_bytes
     _apply_pending()
     if row is not None:
       rows.append(row)
+      index = _call_number(step.get("step_index"))
+      awaited = messages.get(index) if index in relabeled else None
 
   if stop_pos >= 0 and budget_stopped_out is not None:
     budget_stopped_out.update({

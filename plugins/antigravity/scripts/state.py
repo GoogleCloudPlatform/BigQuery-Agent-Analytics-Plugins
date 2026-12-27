@@ -740,6 +740,8 @@ def _sanitize_deferred_turns(
   are the turn's prompt hash, execution ID and hook fields. `ar` is there when
   the turn's answer is still to be written: the number (`n`) and time in ms
   (`at`) of its Stop, and the last reply known, as in `stop_retry_replies`.
+  `fe` is the index of the reply that only repeats the error of a failed Stop,
+  and `ed` the digest of that error (llm_errors.error_digest), under `full` only.
   The oldest comes first and each one ends after the one before.
   """
   if not isinstance(raw, list):
@@ -843,6 +845,12 @@ def _sanitize_deferred_turns(
           "at": answer["at"],
           **{k: known[k] for k in ("text", "bytes", "truncated") if k in known},
       }
+    echo = entry.get("fe")
+    if isinstance(echo, int) and not isinstance(echo, bool) and 0 <= echo <= _MAX_INT64:
+      clean["fe"] = echo
+      digest = entry.get("ed")
+      if privacy_mode != "metadata_only" and _is_hex_hash(digest):
+        clean["ed"] = digest
     if _is_hex_hash(entry.get("uh")):
       clean["uh"] = str(entry["uh"])
     _set_deferred_hook_fields(

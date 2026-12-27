@@ -42,6 +42,10 @@ def _configure_sys_path() -> None:
   sys.path[:] = [scripts_dir] + cleaned
 
 
+class _TranscriptUnreadError(Exception):
+  """A read of the transcript failed, so a later hook has to try it again."""
+
+
 def _load_siblings() -> tuple[Any, Any, Any, Any]:
   """Loads sibling plugin modules lazily so import faults stay inside fail-open."""
   pkg = __package__ or ""
@@ -76,6 +80,11 @@ _BACKLOG_ROWS_MAX_BYTES = 4 * 1024 * 1024
 # A hook takes about this long to write them at most. Hooks are killed after 5 s
 # (hooks.json), and a killed hook saves nothing.
 _BACKLOG_MAX_SECONDS = 2.0
+# Once hooks kept being killed over those steps, a step whose line is longer
+# than this is written cut short, one a hook.
+_SLOW_LINE_BYTES = 16 * 1024
+# How much a hook reads at the end of a turn's steps only to look at them.
+_LAST_STEPS_BYTES = 4 * 1024 * 1024
 # State that the plan of a batch of rows changes (llm_links.Plan.commit).
 _ROW_PLAN_KEYS = ("error_echoes", "llm_reports")
 # errors.log gets at most one line per this many seconds about skipped
@@ -441,8 +450,13 @@ def _validate_saved_transcript_offset(
     saved_offset: int,
     saved_inode: int = 0,
     saved_digest: str = "",
+    failed_out: list[str] | None = None,
 ) -> int | None:
-  """Verifies a saved prior transcript offset still aligns to the same file and a valid line boundary."""
+  """Verifies a saved prior transcript offset still aligns to the same file and a valid line boundary.
+
+  `failed_out` gets "failed" when the file could not be read, which says
+  nothing about the offset.
+  """
   if saved_offset <= 0:
     return None
   flags = (
@@ -455,6 +469,8 @@ def _validate_saved_transcript_offset(
   try:
     fd = os.open(tpath, flags)
   except OSError:
+    if failed_out is not None:
+      failed_out.append("failed")
     return None
   try:
     info = os.fstat(fd)
@@ -489,6 +505,8 @@ def _validate_saved_transcript_offset(
         return None
     return cur_ino
   except OSError:
+    if failed_out is not None:
+      failed_out.append("failed")
     return None
   finally:
     try:
@@ -658,7 +676,8 @@ def _tail_transcript_into_state(
   offset goes to `step_end_offsets_out`, which is left shorter than the steps
   when the file changed under the drain. A drain that stops at a limit (reads,
   time or bytes) with data left after the cursor appends True to
-  `drain_incomplete_out`. What the reads left out goes to `gaps_out`. Lines
+  `drain_incomplete_out`. What the reads left out goes to `gaps_out`, and
+  "failed" when a read failed, which can be over by the next hook. Lines
   skipped as oversized get one rate-limited errors.log line. While the state
   has `_tx_hold`, steps of stopped turns are still to be written first, and
   nothing is read.
@@ -752,6 +771,7 @@ def _tail_transcript_into_state(
           cur_offset,
           saved_inode=cur_inode,
           saved_digest=cur_digest,
+          failed_out=gaps_out,
       )
       if validated_ino is None:
         cur_offset = 0
@@ -783,7 +803,7 @@ def _tail_transcript_into_state(
           step_end_offsets_out=iter_ends,
       )
     except Exception as exc:
-      gaps.append("unread")
+      gaps.extend(("unread", "failed"))
       state_mod.append_error_log(
           state_dir,
           f"Transcript tail skipped ({type(exc).__name__}): {exc}",
@@ -4438,12 +4458,14 @@ def handle_hook(
         *args: Any,
         timed: Mapping[int, Any] | None = None,
         ahead: list[dict[str, Any]] | None = None,
+        report: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
       """`steps_to_rows` with the plan of the hook; `timed` steps stay replies.
 
       The plan also sees the steps `ahead`, which come after these. Like the
       steps that a row budget leaves out, they are planned again once written.
+      `report` is the report that the rows are of, if not this hook's.
       """
       ctx = kwargs.get("hook_context")
 
@@ -4459,7 +4481,7 @@ def handle_hook(
 
       plan = _guarded(lambda: _row_mod("llm_links").plan_rows(
           named([*args[0], *(ahead or ())]), st, _row_mod("llm_errors"),
-          report=hook_report,
+          report=report or hook_report,
           inv=kwargs.get("invocation_id"), keep=set(timed or ()),
           emitted=kwargs.get("emitted_steps"), privacy_mode=cfg.privacy_mode,
           denied=transcript_mod._is_denied_tool_error,
@@ -4507,6 +4529,22 @@ def handle_hook(
       followed[0] = _cursor()
       return chain if found else fallback
 
+    def _steps_to_write(
+        steps: list[dict[str, Any]], step_ends: list[int], cut: bool
+    ) -> int:
+      """Returns how many of the steps read can get rows in this hook.
+
+      After a read that was cut short, the next step can be the message with the
+      error that the last reply only repeats. Such a reply waits for it, unless
+      it is on the first line: then a hook would write nothing.
+      """
+      last = (
+          _guarded(lambda: _row_mod("llm_errors").last_echo(steps))
+          if cut and len(step_ends) == len(steps)
+          else None
+      )
+      return len(steps) if last is None else _stop_kept_steps(step_ends, last)
+
     def _rows_in_budget(
         steps: list[dict[str, Any]],
         step_ends: list[int],
@@ -4514,6 +4552,7 @@ def handle_hook(
         budget: int,
         convert: Callable[..., list[dict[str, Any]]],
         meta: list[dict[str, int | None]],
+        limit: int,
     ) -> tuple[list[dict[str, Any]], int]:
       """Returns the rows of the steps that fit in `budget` bytes, and how many.
 
@@ -4522,9 +4561,12 @@ def handle_hook(
       rows with the model calls in `plan` and fills `meta`; `ahead` has the
       steps read after `steps`. The calls of the steps left out stay in `plan`,
       in their order. Without the line end of each step, all steps are kept.
+      Only the first `limit` steps get rows at all.
       """
+      steps, waiting = steps[:limit], steps[limit:]
+      step_ends = step_ends[:limit]
       if budget <= 0 or len(step_ends) != len(steps):
-        return convert(steps, plan[0], plan[1], 0, None, []), len(steps)
+        return convert(steps, plan[0], plan[1], 0, None, waiting), len(steps)
       saved = (
           set(emitted_steps),
           set(emitted_planner_steps),
@@ -4536,14 +4578,15 @@ def handle_hook(
       )
       saved_plan = {k: copy.deepcopy(st[k]) for k in _ROW_PLAN_KEYS if k in st}
       budget_out: dict[str, int] = {}
-      out = convert(steps, plan[0], plan[1], budget, budget_out, [])
+      out = convert(steps, plan[0], plan[1], budget, budget_out, waiting)
       if not budget_out:
         return out, len(steps)
       done = int(budget_out.get("processed_steps") or 0)
       keep = _stop_kept_steps(step_ends, done)
       if keep > done:
         # The cut fell inside the first line: write the rest of its steps.
-        out += convert(steps[done:keep], plan[0], plan[1], 0, None, steps[keep:])
+        rest = steps[keep:] + waiting
+        out += convert(steps[done:keep], plan[0], plan[1], 0, None, rest)
       elif keep < done:
         # The cut fell inside a line: write only the lines before it, from the
         # state before these steps.
@@ -4560,7 +4603,8 @@ def handle_hook(
           st.pop(k, None)
         st.update(saved_plan)
         meta.clear()
-        out = convert(steps[:keep], plan[0], plan[1], 0, None, steps[keep:])
+        rest = steps[keep:] + waiting
+        out = convert(steps[:keep], plan[0], plan[1], 0, None, rest)
       return out, keep
 
     def _keep_deferred_rest(
@@ -4627,6 +4671,44 @@ def handle_hook(
           cfg=cfg,
       )
 
+    def _update_deferred_answer(
+        owner: dict[str, Any], steps: list[dict[str, Any]]
+    ) -> None:
+      """Makes the last reply of `steps`, if any, the answer that `owner` waits for."""
+      if "ar" not in owner:
+        return
+      said: dict[str, Any] = {}
+      _update_last_assistant_from_steps(
+          said, steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
+      )
+      if said.get("last_assistant_text_bytes"):
+        for k in ("text", "bytes", "truncated"):
+          owner["ar"][k] = said[
+              "last_assistant_text" + ("" if k == "text" else f"_{k}")
+          ]
+
+    def _last_steps(start: int, end: int) -> list[dict[str, Any]]:
+      """Returns the last steps between two offsets of the transcript.
+
+      This only looks at them: neither the cursor nor any row changes.
+      """
+      ino = int(st.get("transcript_inode") or 0)
+      # A read that starts inside a line leaves the rest of that line out.
+      offset = max(start, end - _LAST_STEPS_BYTES)
+      steps: list[dict[str, Any]] = []
+      ends: list[int] = []
+      while offset < end:
+        got, next_offset, got_ino = transcript_mod.iter_transcript_steps(
+            str(st.get("transcript_path") or transcript_path),
+            offset=offset,
+            step_end_offsets_out=ends,
+        )
+        if got_ino != ino or next_offset <= offset:
+          break
+        steps.extend(got)
+        offset = next_offset
+      return [step for step, step_end in zip(steps, ends) if step_end <= end]
+
     def _deferred_answer(owner: Mapping[str, Any]) -> list[dict[str, Any]]:
       """Returns the AGENT_RESPONSE row that a turn's Stop left to write."""
       answer = owner.get("ar") or {}
@@ -4657,9 +4739,15 @@ def handle_hook(
       `plain` drain reads as far as this hook's own read would, and has no
       row budget: it writes all steps read up to the entries' ends. Each hook
       that was killed while it drained cuts the limits of the next to a quarter.
+      After `_MAX_DEFERRED_DRAIN_KILLS` of them, what takes too long is a single
+      step: the first one then gets a row cut short if its line is long, and
+      the drain ends before the next long line.
       """
       deadline = time.monotonic() + _BACKLOG_MAX_SECONDS
-      shrink = 2 * int(deferred_turns[0].get("k") or 0)
+      kills = int(deferred_turns[0].get("k") or 0)
+      cut_long = kills > state_mod._MAX_DEFERRED_DRAIN_KILLS
+      shrink = 2 * min(kills, state_mod._MAX_DEFERRED_DRAIN_KILLS)
+      read_start = int(st.get("transcript_offset") or 0)
       ends: list[int] = []
       cut: list[bool] = []
       tx_ino = int(st.get("transcript_inode") or 0)
@@ -4679,12 +4767,32 @@ def handle_hook(
           gaps_out=gaps,
       )
       read_end = int(st.get("transcript_offset") or 0)
+      reset = bool(st.pop("_active_cursor_reset", None))
+      if "failed" in gaps and (reset or not steps):
+        raise _TranscriptUnreadError()
       if (
-          st.pop("_active_cursor_reset", None)
+          reset
           or int(st.get("transcript_inode") or 0) != tx_ino
           or len(ends) != len(steps)
       ):
         return None
+      usable = len(steps)
+      if cut_long and steps:
+        first = _stop_kept_steps(ends, 0)
+        if ends[0] - read_start > _SLOW_LINE_BYTES:
+          steps[:first] = map(transcript_mod.cut_step, steps[:first])
+          state_mod.append_error_log(
+              cfg.state_dir,
+              f"Deferred transcript step(s) cut short after {kills} killed "
+              f"hooks (offset={read_start}, bytes={ends[0] - read_start})",
+              env=env_map,
+          )
+        for i in range(first, len(steps)):
+          if ends[i] - ends[i - 1] > _SLOW_LINE_BYTES:
+            # Even a look at that step can take too long.
+            usable, read_end = i, ends[i - 1]
+            cut.append(True)
+            break
       drain_rows: list[dict[str, Any]] = []
       # A budget of 0 is none.
       rows_left = 0 if plain else max(1, _BACKLOG_ROWS_MAX_BYTES >> shrink)
@@ -4692,7 +4800,7 @@ def handle_hook(
       while deferred_turns and (plain or rows_left > 0):
         owner = deferred_turns[0]
         part_end = written
-        while part_end < len(steps) and ends[part_end] <= owner["e"]:
+        while part_end < usable and ends[part_end] <= owner["e"]:
           part_end += 1
         part = steps[written:part_end]
         part_ends = ends[written:part_end]
@@ -4768,28 +4876,40 @@ def handle_hook(
               budget_stopped_out=budget_out,
               stop_before=None if budget_out is None else _out_of_time,
               ahead=ahead,
+              report=(
+                  {
+                      "inv": owner["i"],
+                      "stop": True,
+                      "echo": owner["fe"],
+                      "ed": owner.get("ed"),
+                  }
+                  if "fe" in owner
+                  else None
+              ),
           )
 
+        # Whether this turn has steps after those read.
+        unread = (
+            (bool(cut) or "failed" in gaps)
+            and read_end < owner["e"]
+            and part_end >= usable
+        )
         part_rows, keep = (
-            _rows_in_budget(part, part_ends, plan, rows_left, _owner_rows, meta)
+            _rows_in_budget(
+                part,
+                part_ends,
+                plan,
+                rows_left,
+                _owner_rows,
+                meta,
+                _steps_to_write(part, part_ends, unread),
+            )
             if part
             else ([], 0)
         )
         drain_rows.extend(part_rows)
         written += keep
-        if "ar" in owner:
-          said: dict[str, Any] = {}
-          _update_last_assistant_from_steps(
-              said,
-              part[:keep],
-              state_mod=state_mod,
-              privacy_mode=cfg.privacy_mode,
-          )
-          if said.get("last_assistant_text_bytes"):
-            for k in ("text", "bytes", "truncated"):
-              owner["ar"][k] = said[
-                  "last_assistant_text" + ("" if k == "text" else f"_{k}")
-              ]
+        _update_deferred_answer(owner, part[:keep])
         drained_replies = [
             m["step_index"]
             for m in meta
@@ -4848,9 +4968,7 @@ def handle_hook(
           if any(not m.get("is_error") for m in meta):
             lst_upd["empty_tx"] = False
           _update_last_stopped_et_ec(lst_upd, meta)
-        if keep < len(part) or (
-            cut and read_end < owner["e"] and part_end >= len(steps)
-        ):
+        if keep < len(part) or unread:
           # The budget or the read ended inside this turn's steps.
           _keep_deferred_rest(owner, plan, planned_to)
           if lst_upd is not None:
@@ -4867,7 +4985,7 @@ def handle_hook(
           st["last_stopped_turn"] = lst_upd
         if not plain and deferred_turns and part_end < len(steps):
           rows_left -= sum(transcript_mod._row_json_bytes(r) for r in part_rows)
-          if time.monotonic() >= deadline:
+          if cut_long or time.monotonic() >= deadline:
             rows_left = 0
       return drain_rows, steps, ends, written
 
@@ -4913,9 +5031,10 @@ def handle_hook(
       reading the steps after them. A drain that fails changes nothing, and
       the entries wait for a later hook unless the oldest one already failed
       `_MAX_DEFERRED_DRAIN_FAILS` times. Then this hook reads the steps itself
-      and still writes them under their own turns. Only if that fails too, the
-      file is no longer the same, or hooks kept being killed over them, does it
-      take them as steps that the last Stop left on disk.
+      and still writes them under their own turns. Only if that fails too, or
+      the file is no longer the same, does it take them as steps that the last
+      Stop left on disk. A read that fails is none of these: the entries, with
+      the answers that they have still to write, wait until one works.
       """
       st.pop("_tx_hold", None)
       if not deferred_turns or not transcript_path:
@@ -4993,18 +5112,18 @@ def handle_hook(
             now.update(copy.deepcopy(before))
         _restore_gap()
 
+      def _wait_for_read() -> None:
+        _undo_drain()
+        st["_tx_hold"] = True
+
       gaps: list[str] = []
       failed = False
       drained = None
       try:
-        if kills <= state_mod._MAX_DEFERRED_DRAIN_KILLS:
-          drained = _drain_deferred_steps(gaps)
-        else:
-          state_mod.append_error_log(
-              cfg.state_dir,
-              "Deferred transcript steps left to this hook (hooks were killed)",
-              env=env_map,
-          )
+        drained = _drain_deferred_steps(gaps)
+      except _TranscriptUnreadError:
+        _wait_for_read()
+        return
       except Exception as exc:
         state_mod.append_error_log(
             cfg.state_dir,
@@ -5028,6 +5147,9 @@ def handle_hook(
           gaps.clear()
           try:
             drained = _drain_deferred_steps(gaps, plain=True)
+          except _TranscriptUnreadError:
+            _wait_for_read()
+            return
           except Exception as exc:
             state_mod.append_error_log(
                 cfg.state_dir,
@@ -5037,6 +5159,16 @@ def handle_hook(
             drained = None
           if drained is None:
             _undo_drain()
+            # The answers below come before the rows of their turns' steps, so
+            # look for the last replies among those now.
+            try:
+              start = int(st.get("transcript_offset") or 0)
+              for owner in deferred_turns:
+                _update_deferred_answer(owner, _last_steps(start, owner["e"]))
+                start = owner["e"]
+            except Exception:
+              _wait_for_read()
+              return
       if drained is None:
         # This hook then takes those steps as steps that the last Stop left on
         # disk, so none of them may count as written. A newer turn's start
@@ -5074,7 +5206,8 @@ def handle_hook(
       if deferred_turns:
         st["_tx_hold"] = True
         if kills:
-          deferred_turns[0]["k"] = kills
+          # A step that was cut short is written now: the next gets its whole row.
+          deferred_turns[0]["k"] = min(kills, state_mod._MAX_DEFERRED_DRAIN_KILLS)
 
     if not disabled_by_owner and event_name != "PreToolUse":
       _drain_deferred_turns()
@@ -11208,6 +11341,9 @@ def handle_hook(
                 ahead=ahead,
             )
 
+          stop_limit = _steps_to_write(
+              new_steps, stop_step_ends, bool(stop_drain_cut)
+          )
           stop_tx_rows, stop_keep = _rows_in_budget(
               new_steps,
               stop_step_ends,
@@ -11215,6 +11351,7 @@ def handle_hook(
               _STOP_ROWS_MAX_BYTES,
               _stop_rows,
               stop_planner_meta,
+              stop_limit,
           )
           stop_admitted = new_steps[:stop_keep]
           if stop_keep < len(new_steps):
@@ -11234,6 +11371,7 @@ def handle_hook(
             llm_timing.clear()
             llm_timing.update(stop_timing_snap)
             _follow_steps(stop_admitted, final=stop_said, cut=True)
+          if stop_keep < stop_limit:
             stop_row_bytes = sum(
                 transcript_mod._row_json_bytes(r) for r in stop_tx_rows
             )
@@ -11297,6 +11435,28 @@ def handle_hook(
               if st.get("_tx_hold")
               else (stop_read_end if stop_drain_cut and stop_plan_clean else None),
           )
+          stop_error = str(payload.get("error") or "")
+
+          def _failed_reply() -> dict[str, Any]:
+            """Returns which step left only repeats the error of this Stop.
+
+            The hook that writes that step no longer has the error.
+            """
+            errors = _row_mod("llm_errors")
+            start = max(
+                [int(st.get("transcript_offset") or 0)]
+                + [o["e"] for o in deferred_turns]
+            )
+            echo = errors.stop_echo(_last_steps(start, stop_tx_size), stop_error)
+            if echo is None:
+              return {}
+            if cfg.privacy_mode != "full":
+              return {"fe": echo}
+            redact = state_mod.sanitize_mod.redact_text
+            return {"fe": echo, "ed": errors.error_digest(stop_error, redact)}
+
+          if stop_error.strip():
+            stop_owner.update(_guarded(_failed_reply, {}))
           stop_owner_uh = str(st.get("turn_user_hash") or "")
           if state_mod._is_hex_hash(stop_owner_uh):
             stop_owner["uh"] = stop_owner_uh

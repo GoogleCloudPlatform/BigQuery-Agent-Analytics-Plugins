@@ -21,6 +21,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 import json
 import re
+import time
 from typing import Any, Mapping
 
 REDACTED = "[REDACTED]"
@@ -580,6 +581,11 @@ class SanitizeStats:
   redactions: int = 0
   truncated: bool = False
   dropped_chars: int = 0
+  # The time.monotonic() after which sanitize_value leaves out nested values.
+  deadline: float | None = None
+
+  def out_of_time(self) -> bool:
+    return self.deadline is not None and time.monotonic() >= self.deadline
 
 
 _SENSITIVE_KEY_CACHE: dict[str, bool] = {}
@@ -17843,7 +17849,7 @@ _NEXT_ENTRY_GAP_CHARS = "!#$%&()*+,/;<>?@[]^`{|}~"
 # bigquery_rest._DIAG_ENTRY_RE.
 _ENTRY_AFTER_MARKER_RE = re.compile(
     r"(?:[\s!#$%&()*+,/;<>?@\[\]^`{|}~'\"]|\\+[rnt]|(?:\\\\)*\\['\"])+"
-    r"[A-Za-z_][A-Za-z0-9_.-]{0,63}(?:[ \t]|\\+t)*[:=](?:[ \t]|\\+t)*"
+    r"([A-Za-z_][A-Za-z0-9_.-]{0,63})(?:[ \t]|\\+t)*[:=](?:[ \t]|\\+t)*"
 )
 
 
@@ -18005,11 +18011,12 @@ def _next_entry_before_quote(
   backslashes, a shell escape in a JSON string
   (``password=\\\\'abc token=\\\\'v\\\\'``). With ``outer``, the quote is a
   double quote that would close the string around a single-quoted value, and
-  the value after a secret key may start with any character that
-  _opens_quoted_value allows (``token=\\\\'abc password="$v"``). Returns where
-  the key starts and where the value ends before the gap ahead of the key, or
-  None. Each walk stops at ``lo``, and a key has at most 64 characters. This
-  is bigquery_rest._diag_next_entry.
+  after a secret key any character may follow it
+  (``token=\\\\'abc password=":v"``): the scan of that key then tells a value
+  from the end of a JSON string. Returns where the key starts and where the
+  value ends before the gap ahead of the key, or None. Each walk stops at
+  ``lo``, and a key has at most 64 characters. This is
+  bigquery_rest._diag_next_entry.
   """
   run = quote_at - run_start
   if run not in (0, 1, 3, 7) and not (
@@ -18017,7 +18024,7 @@ def _next_entry_before_quote(
   ):
     return None
   starts = _opens_next_entry_value(text, quote_at, stop)
-  if not starts and not (outer and _opens_quoted_value(text, quote_at, stop)):
+  if not starts and not outer:
     return None
   i = _entry_gap_start(text, lo, run_start, True)
   if i <= lo or text[i - 1] not in "=:":
@@ -18070,10 +18077,10 @@ def _entry_follows_marker(text: str, pos: int, stop: int) -> bool:
   ``pos``.
 
   The entry is a gap, ``key=`` or ``key:``, and then a quote that could
-  open a value (see _opens_quoted_value) or a marker. A first pass ends a
-  value before such an entry when its value starts as
-  _next_entry_before_quote needs, so a second pass keeps the marker as the
-  whole value. This is bigquery_rest._diag_entry_follows.
+  open a value (see _opens_quoted_value) or a marker. After a secret key, any
+  double quote could. A first pass ends a value before such an entry when its
+  value starts as _next_entry_before_quote needs, so a second pass keeps the
+  marker as the whole value. This is bigquery_rest._diag_entry_follows.
   """
   entry = _ENTRY_AFTER_MARKER_RE.match(text, pos, stop)
   if entry is None:
@@ -18086,7 +18093,10 @@ def _entry_follows_marker(text: str, pos: int, stop: int) -> bool:
     run = q - rest
     return (
         run in (0, 1, 3, 7) or (run in (2, 4, 6, 8) and text[q] == "'")
-    ) and _opens_quoted_value(text, rest, stop)
+    ) and (
+        _opens_quoted_value(text, rest, stop)
+        or (text[q] == '"' and is_sensitive_key(entry.group(1)))
+    )
   return _REDACTED_VALUE_RE.match(text, rest, stop) is not None
 
 
@@ -20459,7 +20469,11 @@ def sanitize_value(
     stats: SanitizeStats | None = None,
     _depth: int = 0,
 ) -> Any:
-  """Recursively scrubs sensitive keys, redacts free text, and enforces bounds."""
+  """Recursively scrubs sensitive keys, redacts free text, and enforces bounds.
+
+  Past the `deadline` of `stats`, what is left inside nested values is left out,
+  as past `max_keys` and `max_items`. The top-level keys are always there.
+  """
   st = stats if stats is not None else SanitizeStats()
   if value is None or isinstance(value, (bool, int, float)):
     return value
@@ -20471,7 +20485,7 @@ def sanitize_value(
   if isinstance(value, Mapping):
     out: dict[str, Any] = {}
     for idx, (k, v) in enumerate(value.items()):
-      if idx >= max_keys:
+      if idx >= max_keys or (_depth and st.out_of_time()):
         st.truncated = True
         break
       ks = str(k)
@@ -20492,7 +20506,7 @@ def sanitize_value(
   if isinstance(value, (list, tuple, set)):
     out_list: list[Any] = []
     for idx, item in enumerate(value):
-      if idx >= max_items:
+      if idx >= max_items or (_depth and st.out_of_time()):
         st.truncated = True
         break
       out_list.append(
