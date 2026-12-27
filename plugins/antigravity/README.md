@@ -292,55 +292,59 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   report, the state keeps the `event_id` of the hook row that it wrote, a
   digest of the report's model, its call number (`invocationNum`), and where
   its call starts in the transcript: its `stepIdx`, or else the first step at
-  its `initialNumSteps`.
-  The hook that later writes the row of that step, in any turn, gives it
-  `attributes.fallback_event_id`, the hook row's `event_id`, so
-  `v_antigravity_events_dedup` and Sample Queries 3, 5 and 7 leave the hook
-  row out and the call counts once. Under `full`, a report with neither is
-  named by the one step of its own turn that has its reply or says its error
-  alone, by digests that are never of a text that redaction changes, until
-  another call of the turn starts: a step of that call can have the same
-  text, and an `ERROR_MESSAGE` step that repeats an echo is the echo's, both
-  when the same hook reads the echo and when the step names it in
-  `attributes.error_of`. The step at which the call of an earlier report
-  starts is that report's when it says the error that the report gives
-  alone, by its digest, also when the report wrote no hook row.
-  A step names a hook row only when its row is of the
-  report's kind (an `LLM_ERROR` for an error alone, else an `LLM_RESPONSE`),
-  the two name no different models nor different calls (the `call_index` that
-  the step's row confirms and the report's `invocationNum`: two calls start at
-  one step when the first writes none), and no other report, the hook's own
-  included, can claim the step. The same report again in its own turn is no
-  other report: with the same `invocationNum`, `executionNum`, `executionId`,
-  `stepIdx`, `initialNumSteps`, `lastUserInput`, model, outcome, error, reply
-  and thinking (under `metadata_only`, the outcome and the sizes of the reply
-  and thinking), it is the report of its first hook row. Under `full`, a step
-  that just one report claims does not name it either when the step, not cut
-  short, and the report each have a digest of a reply, or of an error for an
-  error alone, and the step has another reply or does not say the error: the
-  step can be of a retry that starts there.
-  Under `full`, a step that two reports claim, such as two attempts
-  of one call, still names the report of an earlier hook when each has a
-  digest of its reply or its error alone and the step, not cut short, has the
-  reply or says the error of just that report. Each report is named once at
-  most. The view leaves the hook row out only when no other transcript row of
-  the session names it, their models do not differ, nor their calls when the
-  step's `call_index` is confirmed, and the hook row is not an `LLM_ERROR`
-  named by an `LLM_RESPONSE` step; the step then takes the hook row's model.
-  Limits: a report without `stepIdx` and `initialNumSteps` is never named
-  under `metadata_only`, nor by a step of a later turn or one written after
-  the next call starts under `full`, so its call can count twice; after a
-  replaced or renumbered transcript, the state forgets where calls start; a
-  step that says the error without a lead that the report's error has
-  (`boom`, or `Error: boom`, for `API Error: boom`), or after a label that
-  ends past its first 200 characters, does not say it; and a report whose
-  call wrote no step can
-  be named by a step of another call, unless the `call_index` that the step's
-  row confirms and the report's `invocationNum` differ: one at the call's
-  start (under `full`, one that has its reply or says its error alone, or that
-  no digest tells apart), or one of its turn
-  that has the same text, of an earlier call written after the report or of a
-  later call whose `PreInvocation` hook came after the report or never came.
+  its `initialNumSteps`. The hook that later writes the row of that step, in
+  any turn, gives it `attributes.fallback_event_id`, the hook row's
+  `event_id`, so `v_antigravity_events_dedup` and Sample Queries 3, 5 and 7
+  leave the hook row out and the call counts once. Under `full`, a report with
+  neither is named by the one step of its own turn that has its reply or says
+  its error alone, by digests that are never of a text that redaction changes,
+  until another call of the turn starts: a step of that call can have the same
+  text. The hook takes such a report to be of the call whose `PreInvocation`
+  came last before it, and the state keeps the start that it knew for that
+  call (the later of the call's `initialNumSteps` and the step after the last
+  model step written before that hook), so no step before that start is the
+  report's. Nor is an `ERROR_MESSAGE` step that repeats an echo, both when the
+  same hook reads the echo and when the step names it in
+  `attributes.error_of`: it is the echo's. Nor is the step at which the call
+  of an earlier report starts when it says the error that the report gives
+  alone, by its digest: it is that report's, also when that report wrote no
+  hook row. A step names a hook row only when its row is of the report's kind
+  (an `LLM_ERROR` for an error alone, else an `LLM_RESPONSE`), the two name no
+  different models nor different calls (the `call_index` that the step's row
+  confirms and the report's `invocationNum`: two calls start at one step when
+  the first writes none), and no other report, the hook's own included, can
+  claim the step. The same report again in its own turn is no other report:
+  with the same `invocationNum`, `executionNum`, `executionId`, `stepIdx`,
+  `initialNumSteps`, `lastUserInput`, model, outcome, error, reply and
+  thinking (under `metadata_only`, the outcome and the sizes of the reply and
+  thinking), it is the report of its first hook row. Under `full`, a step that
+  just one report claims does not name it either when the step, not cut short,
+  and the report each have a digest of a reply, or of an error for an error
+  alone, and the step has another reply or does not say the error: the step
+  can be of a retry that starts there. Under `full`, a step that two reports
+  claim, such as two attempts of one call, still names the report of an
+  earlier hook when each has a digest of its reply or its error alone and the
+  step, not cut short, has the reply or says the error of just that report.
+  Each report is named once at most. The view leaves the hook row out only
+  when no other transcript row of the session names it, their models do not
+  differ, nor their calls when the step's `call_index` is confirmed, and the
+  hook row is not an `LLM_ERROR` named by an `LLM_RESPONSE` step; the step
+  then takes the hook row's model. Limits: a report without `stepIdx` and
+  `initialNumSteps` is never named under `metadata_only`, nor by a step of a
+  later turn or one written after the next call starts under `full`, so its
+  call can count twice; after a replaced or renumbered transcript, the state
+  forgets where calls start; a step that says the error without a lead that
+  the report's error has, or with another lead (`boom` or `Error: boom` for
+  `API Error: boom`, and `API Error: boom` for `Error: boom`), or after a
+  label that ends past its first 200 characters, does not say it; and a report
+  whose call wrote no step can be named by a step of another call, unless the
+  `call_index` that the step's row confirms and the report's `invocationNum`
+  differ: one at the call's start (under `full`, one that has its reply or
+  says its error alone, or that no digest tells apart), or one of its turn
+  that has the same text, of an earlier call written after the report, at or
+  past the start that the hook knew for the report's call if it knew one (see
+  the known limits below), or of a later call whose `PreInvocation` hook came
+  after the report or never came.
 - **Reports that come again**: a `PostInvocation` report that comes again in
   a later turn writes no second hook row, so its call counts once. For this,
   the state also keeps digests of each report's `invocationNum`,
@@ -397,6 +401,18 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
     falls between an echo and its `ERROR_MESSAGE` step, the message is not
     paired with the echo, so the failure counts twice
     (`test_echo_and_message_count_twice_when_a_call_starts_between`).
+  - Under `full`, when the `PreInvocation` hook of a call gives no
+    `initialNumSteps` before any model step is written, the hook knows no
+    start for that call. If the call's report then has neither `stepIdx` nor
+    `initialNumSteps`, a late echo of an earlier failure with the same error,
+    whose report gave neither and wrote no hook row, names the call's hook row
+    when it is the one step that says the error: the view leaves out the hook
+    row and the echo's message, so two failures count as one. With two earlier
+    failures of that error that wrote no hook rows, of which only the first
+    gave where its call starts, the first echo is that failure's, so the
+    second names the hook row, and three count as two. When the call's own
+    echo is read too, no step names the hook row, so the call counts twice
+    (`test_late_echo_names_the_report_of_a_call_whose_start_is_unknown`).
   - Under `metadata_only`, another attempt of a call at the same start that
     is reported only in a later turn, and never written to the transcript,
     has no row: no digest of a reply tells it from the report before it

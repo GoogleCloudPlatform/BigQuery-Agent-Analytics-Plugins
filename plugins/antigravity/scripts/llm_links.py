@@ -31,11 +31,13 @@ in `attributes.fallback_event_id`, so that the call counts once. That step is:
   - under `full` only, for a report with neither, the step of the same turn
     that has the report's reply or says its error alone, by digest, until
     another call of the turn starts (`call_started`): a step of that call can
-    have the same text. An `ERROR_MESSAGE` step that repeats an echo, of the
-    batch or of an earlier one (`error_of`), is of the echo's failure, and
-    the step at which the call of an earlier error alone starts is of that
-    failure when it says the error, also for a report that wrote no hook
-    row, so neither is ever that step.
+    have the same text. The report is taken to be of the call whose
+    `PreInvocation` came last before it, so a step before the start that the
+    hook knew for that call (`b`) is not that step. An `ERROR_MESSAGE` step
+    that repeats an echo, of the batch or of an earlier one (`error_of`), is
+    of the echo's failure, and the step at which the call of an earlier
+    error alone starts is of that failure when it says the error, also for a
+    report that wrote no hook row, so neither is ever that step.
 A step names at most one report, and a report is named by at most one step. A
 step that two reports can claim names neither, unless, under `full`, each of
 them has a digest of its reply or its error alone, the step was not cut, it
@@ -377,13 +379,16 @@ def plan_rows(
     # A message that repeats an echo, of the batch or of an earlier one, is of
     # the echo's failure, and the step at which the call of an earlier report
     # starts is that report's when it says the report's error (`earlier`),
-    # also when the report wrote no hook row.
+    # also when the report wrote no hook row. Nor is a step before the start
+    # that the hook knew for the call of a report (`b`) that report's.
     pairs = [
         (i, j)
         for i in sorted(rowable - set(claims) - set(earlier))
         if not overrides.get(i, {}).keys() & {"echo", "error_of"}
         for j in loose
-        if fits(i, open_reports[j]) and says(i, open_reports[j])
+        if i >= (_index(open_reports[j].get("b")) or 0)
+        and fits(i, open_reports[j])
+        and says(i, open_reports[j])
     ]
     # A step and a report that are each in just one pair go together.
     per_step: dict[int, int] = {}
@@ -447,6 +452,7 @@ def plan_rows(
       if renumbered:
         entry.pop("n", None)
         entry.pop("p", None)
+        entry.pop("b", None)
     return errs
 
   return Plan(overrides, commit)
@@ -575,14 +581,23 @@ def remember_report(
   (`c`), the digests of its call (`id`), prompt (`ud`) and model (`md`), and
   only `full` keeps that of its reply (`o`) or of its error alone (`ed`).
   When the hook wrote one hook row, it has that row's event id (`e`), and its
-  turn is that row's. The entry of a report that wrote the same hook row is
-  replaced, and this one is taken (`k`) or marked (`nc`) if that one was.
-  Without such a row, no step can name the report, so its entry is taken from
-  the start: it only tells when the report comes again. A report that comes
-  again and wrote no row is not kept. Nor is a report of another transcript
-  than the hook's, when the hook knows it (`transcript`, the hash of its
-  path). The entry of a report of a dry run (`dry_run`) has `dr`. At most
-  `MAX_REPORTS` are kept.
+  turn is that row's. Such an entry of a report with neither `n` nor `p` also
+  has the start that the hook knows for its latest call, if above 0 and while
+  the step indexes hold (`b`, from `pre_inv_step_baseline`): the report is
+  taken to be of that call, so no step before that start is the report's.
+  The entry of a report that wrote the same hook row is replaced, and this
+  one is taken (`k`) or marked (`nc`) if that one was. Without such a row, no
+  step can name the report, so its entry is taken from the start. It still
+  tells when the report comes again (`is_redelivery`), and its `n` is a known
+  call start, which parts an echo from a message. Under `full`, the step at
+  which its call starts, by `n` or `p`, still becomes an error by the
+  report's digest when the step says the report's error alone, unless the
+  hook's own report or another that claims the step can be the step's (see
+  `plan_rows`); then no report without either position takes that step.
+  A report that comes again and wrote no row is not kept. Nor is a report of
+  another transcript than the hook's, when the hook knows it (`transcript`,
+  the hash of its path). The entry of a report of a dry run (`dry_run`) has
+  `dr`. At most `MAX_REPORTS` are kept.
   """
   if not isinstance(report, Mapping) or report.get("stop"):
     return
@@ -622,6 +637,9 @@ def remember_report(
     entry["t"] = _digest(str(one["invocation_id"]))
   if one.get("event_id"):
     entry["e"] = str(one["event_id"])
+    start = _index(st.get("pre_inv_step_baseline"))
+    if start and not renumbered and not entry.keys() & {"n", "p"}:
+      entry["b"] = start
   elif is_redelivery(st, report, privacy_mode=privacy_mode, dry_run=dry_run):
     return
   else:
@@ -635,6 +653,7 @@ def remember_report(
   for old in kept if renumbered else ():
     old.pop("n", None)
     old.pop("p", None)
+    old.pop("b", None)
   if "e" in entry:
     for key in ("k", "nc"):
       if any(x.get("e") == entry["e"] and x.get(key) is True for x in kept):

@@ -759,11 +759,12 @@ def _sanitize_llm_reports(
   """Returns the saved reports of model calls (see llm_links).
 
   Each has `t`, `tx` and `er`: digests of its turn and transcript, and its
-  outcome; and, if known, `n` and `p`, where its call starts, `c`, its call
-  number, `e`, the event id of its hook row, `id`, `ud` and `md`, digests of
-  its call, prompt and model, `k`, whether a step took it, `nc`, whether
-  another call of its turn started after it, and `dr`, whether a dry run kept
-  it. Only `full` keeps `o` and `ed`, digests of its reply or error.
+  outcome; and, if known, `n` and `p`, where its call starts, `b`, the start
+  that the hook knew for its call when it has neither, `c`, its call number,
+  `e`, the event id of its hook row, `id`, `ud` and `md`, digests of its
+  call, prompt and model, `k`, whether a step took it, `nc`, whether another
+  call of its turn started after it, and `dr`, whether a dry run kept it.
+  Only `full` keeps `o` and `ed`, digests of its reply or error.
   """
   if not isinstance(raw, list):
     return []
@@ -778,7 +779,7 @@ def _sanitize_llm_reports(
     if not (_is_hex_hash(item.get("t")) and _is_hex_hash(item.get("tx"))):
       continue
     entry = {"t": item["t"], "tx": item["tx"], "er": item["er"]}
-    for k in ("n", "p"):
+    for k in ("n", "p", "b"):
       if _sanitize_step_index(item.get(k)) is not None:
         entry[k] = item[k]
     if _sanitize_call_index(item.get("c")) is not None:
@@ -2291,6 +2292,7 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
       if isinstance(report, dict):
         report.pop("n", None)
         report.pop("p", None)
+        report.pop("b", None)
   state.pop("_active_cursor_reset", None)
   state.pop("_unexpanded_tilde_root_scrubbed", None)
   save_privacy_mode = _sanitize_privacy_mode(state.get("privacy_mode"))
