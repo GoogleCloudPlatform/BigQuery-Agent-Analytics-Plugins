@@ -715,8 +715,9 @@ def _owner_root_of(roots: Sequence[str], owner_hash: str) -> str:
 # The most transcripts a conversation keeps track of as holding steps that wait
 # for limits, or a held turn it must skip, before it fails closed for good.
 _MAX_HELD_TRANSCRIPTS = 16
-# The largest held marker read (see read_held_marker).
-_MAX_HELD_MARKER_BYTES = 4096
+# The largest held marker read (see read_held_marker): one that holds as much
+# as it may, with _MAX_NOTED_ASKS of each transcript, is smaller.
+_MAX_HELD_MARKER_BYTES = 8192
 # The most executions a held marker, skip record, limited turn, or state holds
 # back (see execution_hash).
 _MAX_HELD_EXECUTIONS = 8
@@ -729,6 +730,9 @@ _MAX_STAMP = 10**13 - 1
 # How many hex digits a request noted keeps of the hash of the execution whose
 # event noted it (see _split_request).
 _NOTER_DIGITS = 8
+# The most of what turns were asked that is kept of one transcript while more
+# than one, or one that is not told, has yet to be written (see held_asks).
+_MAX_NOTED_ASKS = 8
 
 
 def _is_held_marker_tag(value: Any) -> bool:
@@ -943,10 +947,18 @@ def _split_request(value: Any) -> tuple[str, str]:
   and the first _NOTER_DIGITS of the hash of that execution (see
   execution_hash), and one noted by an event of none as its hash alone (see
   note_held_request). Anything else is a request that is not known, which
-  keeps none: so an older version reads one with a noter.
+  keeps none: so an older version reads one with a noter. Where turns were
+  asked several, or one that is not told, what was asked takes the place of
+  the noter (see held_asks).
   """
   if not isinstance(value, str):
     return "", ""
+  if value.startswith("?"):
+    asks = held_asks(value)
+    valid = len(asks) <= _MAX_NOTED_ASKS and all(
+        not ask or _is_hex_hash(ask) for ask in asks
+    )
+    return "", value if valid else ""
   request, colon, noter = value.partition(":")
   if not _is_hex_hash(request):
     return "", ""
@@ -957,13 +969,39 @@ def _split_request(value: Any) -> tuple[str, str]:
   return request, noter
 
 
+def held_asks(noted: str) -> list[str]:
+  """What the turns that ``noted`` tells of were asked, by its hashes.
+
+  A request noted that is known is one; where several turns were asked
+  different ones, or a turn start did not tell its own, each follows a ``?``,
+  empty for one not told. None for a request noted by a step alone, as that
+  tells nothing of what its turn was asked (see note_held_request).
+  """
+  if noted.startswith("?"):
+    return noted[1:].split("?")
+  return [noted] if noted else []
+
+
+def _joined_asks(*noted: str) -> str:
+  """All that the turns each of ``noted`` tells of were asked (see held_asks).
+
+  The last _MAX_NOTED_ASKS; empty for none.
+  """
+  asks = list(dict.fromkeys(ask for one in noted for ask in held_asks(one)))
+  return "".join(f"?{ask}" for ask in asks[-_MAX_NOTED_ASKS:])
+
+
 def _sanitize_requests(
-    raw: Any, hashes: Sequence[str], noters_out: dict[str, str] | None = None
+    raw: Any,
+    hashes: Sequence[str],
+    noters_out: dict[str, str] | None = None,
+    keep_asks: bool = False,
 ) -> dict[str, str]:
   """The request ``raw`` holds for each of ``hashes`` (see note_held_request).
 
   ``noters_out`` takes what is kept of the noter of each that is known, where
-  it has one (see _split_request).
+  it has one (see _split_request), and with ``keep_asks`` what was asked of
+  each that is not (see held_asks).
   """
   if not isinstance(raw, dict):
     return {}
@@ -971,7 +1009,11 @@ def _sanitize_requests(
   for held_hash in hashes:
     if held_hash in raw:
       out[held_hash], noter = _split_request(raw[held_hash])
-      if noter and noters_out is not None:
+      if (
+          noter
+          and noters_out is not None
+          and (keep_asks or not noter.startswith("?"))
+      ):
         noters_out[held_hash] = noter
   return out
 
@@ -979,12 +1021,15 @@ def _sanitize_requests(
 def _encode_requests(
     requests: Mapping[str, str], noters: Mapping[str, str]
 ) -> dict[str, str]:
-  """What ``r`` holds of ``requests``, each known one with its noter."""
+  """What ``r`` holds of ``requests``, each known one with its noter.
+
+  One not known holds what is kept of what was asked (see held_asks).
+  """
   return {
       held_hash: (
           f"{request}:{noters[held_hash]}"
           if request and noters.get(held_hash)
-          else request
+          else request or noters.get(held_hash, "")
       )
       for held_hash, request in requests.items()
   }
@@ -1085,6 +1130,7 @@ def note_held_request(
     *,
     noters: dict[str, str] | None = None,
     executions: Sequence[str] = (),
+    keep_asks: bool = False,
 ) -> None:
   """Notes in ``requests`` what a turn that may not be sent has yet to write.
 
@@ -1104,20 +1150,27 @@ def note_held_request(
   tells that the request was written since, as it comes first. With
   ``written``, only once that finds it there: what else may be written first,
   as a system message or a late reply of the turn before, tells nothing.
+  With ``keep_asks``, ``noters`` keeps of a request that is not known what
+  each turn start noted was asked, until that one is written (see held_asks).
+  A ``request_hash`` of ``?`` is that of a turn start that does not tell it.
   """
   if not transcript_hash:
     return
   kept_by = {} if noters is None else noters
   noted = requests.get(transcript_hash)
-  if (
-      size > known_size
-      and noted is not None
-      and (
-          written is None
-          or written(transcript_hash, noted, known_size, size)
-      )
-  ):
-    requests.pop(transcript_hash, None)
+  asks = held_asks(noted or kept_by.get(transcript_hash, ""))
+  if size > known_size and noted is not None:
+    left = [
+        ask
+        for ask in asks or [""]
+        if written is not None
+        and not written(transcript_hash, ask, known_size, size)
+    ]
+    if not left:
+      requests.pop(transcript_hash, None)
+      if not noted:
+        kept_by.pop(transcript_hash, None)
+    asks = left if asks else []
   known = requests.get(transcript_hash)
   ran_in = sorted({held for held in executions if held})
   # What is kept of the execution of the event: none where it has several.
@@ -1125,18 +1178,21 @@ def note_held_request(
   # Whether the event is of the execution that noted what is known, or none.
   of_noter = not ran_in or bool(mine and mine == kept_by.get(transcript_hash))
   if request_hash is not None:
-    if known in (None, request_hash):
+    if known in (None, request_hash) and not request_hash.startswith("?"):
       requests[transcript_hash] = request_hash
       if mine:
         kept_by[transcript_hash] = mine
     else:
       requests[transcript_hash] = ""
+      asks += held_asks(request_hash)
   elif ran_steps and (
       (known is None and size == 0) or (known and not of_noter)
   ):
     requests[transcript_hash] = ""
   if not requests.get(transcript_hash):
     kept_by.pop(transcript_hash, None)
+    if keep_asks and asks and transcript_hash in requests:
+      kept_by[transcript_hash] = _joined_asks(*(f"?{ask}" for ask in asks))
 
 
 def merge_held_requests(*noted: Mapping[str, str]) -> dict[str, str]:
@@ -1145,6 +1201,22 @@ def merge_held_requests(*noted: Mapping[str, str]) -> dict[str, str]:
   for requests in noted:
     for held_hash, request in requests.items():
       out[held_hash] = request if out.get(held_hash, request) == request else ""
+  return out
+
+
+def merge_held_asks(*noted: Mapping[str, str]) -> dict[str, str]:
+  """What merge_held_requests does, but with what was asked where they differ.
+
+  Each of ``noted``, and what is returned, holds that in place of a request
+  not known (see held_asks).
+  """
+  out: dict[str, str] = {}
+  for requests in noted:
+    for held_hash, request in requests.items():
+      known = out.get(held_hash, request)
+      out[held_hash] = (
+          request if known == request else _joined_asks(known, request)
+      )
   return out
 
 
@@ -1214,6 +1286,7 @@ def newest_held_requests(
     written: RequestWritten | None = None,
     sized: Sequence[tuple[Mapping[str, int], Mapping[str, int]]] | None = None,
     noted_out: dict[str, int] | None = None,
+    asks_out: dict[str, str] | None = None,
 ) -> dict[str, str]:
   """What the requests noted in ``told`` say together (see note_held_request).
 
@@ -1234,14 +1307,17 @@ def newest_held_requests(
   each with its stamp, tell that: those a turn start takes that size from.
   Where what is noted differs, the request is not known. ``noted_out``
   takes, by transcript, the latest stamp of when a request kept was noted
-  while no size was told.
+  while no size was told, and ``asks_out`` what was asked of one not known,
+  where each of ``told`` holds as well what is kept of that (see held_asks).
   """
   measured = (
       [(known[0], known[1]) for known in told] if sized is None else sized
   )
   out: dict[str, str] = {}
+  asks = {} if asks_out is None else asks_out
   for sizes, stamps, requests, *rest in told:
     unsized = rest[0] if rest else {}
+    noters = rest[1] if len(rest) > 1 else {}
     for held_hash, request in requests.items():
       noted_at = stamps.get(held_hash, 0)
       unsized_at = unsized.get(held_hash, 0)
@@ -1259,17 +1335,33 @@ def newest_held_requests(
       else:
         known_size = last = sizes.get(held_hash, 0)
       noted = {held_hash: request}
+      kept = {held_hash: noters.get(held_hash, "")}
       if order:
         for stamp in order:
           if later[stamp] < last:
             known_size = 0
           last = later[stamp]
         note_held_request(
-            noted, held_hash, None, False, last, known_size, written
+            noted,
+            held_hash,
+            None,
+            False,
+            last,
+            known_size,
+            written,
+            noters=kept,
+            keep_asks=True,
         )
       if noted_out is not None and unsized_at and held_hash in noted:
         noted_out[held_hash] = max(unsized_at, noted_out.get(held_hash, 0))
-      out = merge_held_requests(out, noted)
+      if held_hash in noted:
+        joined = _joined_asks(
+            out.get(held_hash) or asks.pop(held_hash, ""),
+            noted[held_hash] or kept.get(held_hash, ""),
+        )
+        out = merge_held_requests(out, noted)
+        if joined and not out[held_hash]:
+          asks[held_hash] = joined
   return out
 
 
@@ -1328,18 +1420,21 @@ def limited_turn_stamps(limited: Mapping[str, Any]) -> dict[str, int]:
 
 
 def limited_turn_requests(
-    limited: Mapping[str, Any], noters_out: dict[str, str] | None = None
+    limited: Mapping[str, Any],
+    noters_out: dict[str, str] | None = None,
+    keep_asks: bool = False,
 ) -> dict[str, str]:
   """The requests ``limited`` notes (see limit_turn and note_held_request).
 
   ``noters_out`` takes what is kept of the noter of each that is known,
-  where it has one (see _split_request).
+  where it has one, and with ``keep_asks`` what was asked of each that is not
+  (see _sanitize_requests).
   """
   raw = limited.get("r")
   if not isinstance(raw, dict):
     return {}
   return _sanitize_requests(
-      raw, [h for h in raw if _is_hex_hash(h)], noters_out
+      raw, [h for h in raw if _is_hex_hash(h)], noters_out, keep_asks
   )
 
 
@@ -1370,7 +1465,7 @@ def _sanitize_limited_turn(raw: Any) -> tuple[dict[str, Any], bool]:
   out: dict[str, Any] = {"t": hashes, **limits}
   sizes = _sanitize_sizes(raw.get("z"), hashes)
   noters: dict[str, str] = {}
-  requests = _sanitize_requests(raw.get("r"), hashes, noters)
+  requests = _sanitize_requests(raw.get("r"), hashes, noters, True)
   stamps = _listed_stamps(raw.get("s"), raw.get("t"), sizes)
   told = _listed_told(
       hashes,
@@ -1391,6 +1486,17 @@ def _sanitize_limited_turn(raw: Any) -> tuple[dict[str, Any], bool]:
   return out, lost
 
 
+def _first_told_from(size: int, read_to: int | None) -> int:
+  """Where a request noted with no size told is looked for from.
+
+  ``size`` is the first told since: what is before it may be of a turn before
+  the one noted, so none is looked for there. Where that is the only one held
+  since the transcript was read, ``read_to`` tells how far it was read: what
+  follows is of that turn.
+  """
+  return size if read_to is None else min(size, read_to)
+
+
 def limit_turn(
     state: dict[str, Any],
     transcript_hash: str = "",
@@ -1403,6 +1509,7 @@ def limit_turn(
     execution: str = "",
     request_written: RequestWritten | None = None,
     current_size: bool = False,
+    read_to: int | None = None,
 ) -> None:
   """Notes in ``state`` that the turn in progress ran steps under limits.
 
@@ -1442,8 +1549,13 @@ def limit_turn(
   sizes = dict(limited.get("z") or {})
   known_size = sizes.get(transcript_hash, 0)
   if unsized_at:
-    # The first size told since the note is where it is looked for from.
-    known_size = size
+    # The first size told since the note is where it is looked for from, but
+    # where only one turn may be noted since the transcript was read.
+    alone = (
+        transcript_hash not in sizes
+        and len({*(limited.get("e") or ()), execution} - {""}) < 2
+    )
+    known_size = _first_told_from(size, read_to if alone else None)
   elif current_size and size < known_size:
     known_size = 0
   # A later event of the turn that is not blocked lists one only with room.
@@ -1468,7 +1580,7 @@ def limit_turn(
   if sizes:
     out["z"] = sizes
   noters: dict[str, str] = {}
-  requests = limited_turn_requests(limited, noters)
+  requests = limited_turn_requests(limited, noters, True)
   note_held_request(
       requests,
       transcript_hash,
@@ -1479,6 +1591,7 @@ def limit_turn(
       request_written,
       noters=noters,
       executions=[execution] if execution else [],
+      keep_asks=True,
   )
   if transcript_hash in requests and not current_size:
     if not size and (request_hash is not None or ran_steps):
@@ -1501,6 +1614,18 @@ def limit_turn(
   state["limited_turn"] = out
 
 
+def _sanitize_unwritten(raw: Any) -> dict[str, Any]:
+  """The valid ``turn_request_unwritten`` (see _put_held_transcripts)."""
+  if not isinstance(raw, dict):
+    return {}
+  request, held_hash, size = raw.get("h"), raw.get("t"), raw.get("z")
+  return {
+      "h": request if _is_hex_hash(request) else "",
+      "t": held_hash if _is_hex_hash(held_hash) else "",
+      "z": size if type(size) is int and size > 0 else 0,
+  }
+
+
 def _put_held_transcripts(
     target: dict[str, Any], source: Mapping[str, Any]
 ) -> None:
@@ -1518,11 +1643,14 @@ def _put_held_transcripts(
   (see _sanitize_held_until), ``skip_transcript_sizes`` how large each of
   ``skip_transcript_hashes`` was when that turn last named it, and
   ``skip_transcript_requests`` the request it had yet to write (see
-  note_held_request). ``held_unnamed`` records that none was known when it was
+  note_held_request and held_asks). ``held_unnamed`` records that none was known when it was
   skipped, so the next one named is skipped as well. ``limited_turn`` holds the
   limits of the turn in progress (see limit_turn).
   ``blocked_execution_hashes`` lists the executions of turns that ended held or
   blocked, whose late events send nothing (see execution_hash).
+  ``turn_request_unwritten`` holds what the turn in progress was asked, while
+  its transcript did not hold that as it started, that transcript, and how
+  large it was then (see handle_hook).
   """
   held, held_over = _sanitize_transcript_hashes(
       source.get("held_transcript_hashes")
@@ -1532,6 +1660,10 @@ def _put_held_transcripts(
   )
   until, until_over = _sanitize_held_until(source.get("held_until_request"))
   limited, limited_over = _sanitize_limited_turn(source.get("limited_turn"))
+  asks: dict[str, str] = {}
+  requests = _sanitize_requests(
+      source.get("skip_transcript_requests"), skip, asks, True
+  )
   overflowed = (
       source.get("held_transcript_hashes_overflowed") is True
       or held_over
@@ -1552,7 +1684,7 @@ def _put_held_transcripts(
       ),
       (
           "skip_transcript_requests",
-          _sanitize_requests(source.get("skip_transcript_requests"), skip),
+          {h: request or asks.get(h, "") for h, request in requests.items()},
       ),
       ("held_unnamed", source.get("held_unnamed") is True),
       ("held_until_request", until),
@@ -1561,6 +1693,10 @@ def _put_held_transcripts(
       (
           "blocked_execution_hashes",
           merge_execution_hashes(source.get("blocked_execution_hashes")),
+      ),
+      (
+          "turn_request_unwritten",
+          _sanitize_unwritten(source.get("turn_request_unwritten")),
       ),
   ):
     if value:
@@ -3829,6 +3965,7 @@ def _held_doc_with_notes(
     path: Path | None,
     *,
     noters_out: dict[str, str] | None = None,
+    keep_asks: bool = False,
 ) -> tuple[
     _HeldMarker | None,
     dict[str, str],
@@ -3851,7 +3988,8 @@ def _held_doc_with_notes(
   state then counts as having skipped it, and it takes a new tag when it is
   written again. Two reads could each see another write of it.
   ``noters_out`` takes what is kept of the noter of each request known that
-  has one (see _split_request).
+  has one, and with ``keep_asks`` what was asked of each that is not (see
+  _sanitize_requests).
   """
   lost: _HeldMarker = ([], True, "", {})
   if path is None:
@@ -3876,6 +4014,7 @@ def _held_doc_with_notes(
           raw_requests,
           [h for h in raw_requests if _is_hex_hash(h)],
           noters_out,
+          keep_asks,
       )
       if isinstance(raw_requests, dict)
       else {}
@@ -4001,6 +4140,7 @@ def mark_transcript_held(
     execution: str = "",
     request_written: RequestWritten | None = None,
     transcript_hash: str = "",
+    read_to: int | None = None,
 ) -> bool:
   """Records that a conversation ran steps no policy allowed.
 
@@ -4055,7 +4195,7 @@ def mark_transcript_held(
         return False
       noters: dict[str, str] = {}
       seen, requests, executions, _absorbed, _grown, stamps, noted = (
-          _held_doc_with_notes(path, noters_out=noters)
+          _held_doc_with_notes(path, noters_out=noters, keep_asks=True)
       )
       hashes, over, _, sizes = seen if seen is not None else ([], False, "", {})
       if transcript_path:
@@ -4066,12 +4206,25 @@ def mark_transcript_held(
         if held in hashes:
           hashes.remove(held)
         hashes.append(held)
+        # The skip record next to it, written under this lock as well.
+        beside_noters: dict[str, str] = {}
+        beside = _held_doc_with_notes(
+            directory / f"skip-{digest}.json",
+            noters_out=beside_noters,
+            keep_asks=True,
+        )
         unsized_at = noted.pop(held, 0)
         known_size = sizes.get(held, 0)
         if unsized_at and measured:
           # The first size told since the note is where it is looked for
-          # from (see newest_held_requests).
-          known_size = size
+          # from (see newest_held_requests), but where the turn noted is the
+          # only one held since the transcript was read.
+          alone = (
+              held not in sizes
+              and held not in (beside[0][3] if beside[0] is not None else {})
+              and len({*executions, execution} - {""}) < 2
+          )
+          known_size = _first_told_from(size, read_to if alone else None)
         elif measured and size < known_size:
           known_size = 0
         note_held_request(
@@ -4084,11 +4237,7 @@ def mark_transcript_held(
             request_written,
             noters=noters,
             executions=[execution] if execution else [],
-        )
-        # The skip record next to it, written under this lock as well.
-        beside_noters: dict[str, str] = {}
-        beside = _held_doc_with_notes(
-            directory / f"skip-{digest}.json", noters_out=beside_noters
+            keep_asks=True,
         )
         if (
             request_hash is None
@@ -4284,6 +4433,7 @@ def read_held_requests_with_stamps(
         _held_doc_with_notes(
             _existing_state_path(state_dir, kind, conversation_id, env=env),
             noters_out=noters,
+            keep_asks=True,
         )
     )
     told.append((
@@ -4423,7 +4573,7 @@ def add_to_skip_record(
         return False
       cur_noters: dict[str, str] = {}
       cur, noted, kept, had, grown, cur_stamps, cur_noted = (
-          _held_doc_with_notes(path, noters_out=cur_noters)
+          _held_doc_with_notes(path, noters_out=cur_noters, keep_asks=True)
       )
       hashes, over, tag, sizes = cur if cur is not None else ([], False, "", {})
       if marker[2]:
@@ -4437,7 +4587,9 @@ def add_to_skip_record(
           _grown,
           held_stamps,
           held_noted,
-      ) = _held_doc_with_notes(held_path, noters_out=held_noters)
+      ) = _held_doc_with_notes(
+          held_path, noters_out=held_noters, keep_asks=True
+      )
       if held_dir is not None and (
           held is None
           or held == ([], True, "", {})
@@ -4481,17 +4633,20 @@ def add_to_skip_record(
       measured = ((sizes, cur_stamps), (marker[3], told))
       # When each request kept was noted by an event that told no size.
       unsized: dict[str, int] = {}
+      asks: dict[str, str] = {}
       requests = newest_held_requests(
-          (sizes, cur_stamps, noted, cur_noted),
+          (sizes, cur_stamps, noted, cur_noted, cur_noters),
           written=request_written,
           sized=measured,
           noted_out=unsized,
+          asks_out=asks,
       )
       # What is kept of the execution whose event noted each request kept:
       # the record's, or the held marker's where that noted the same.
       noters = _kept_noters(
           requests, (held_requests, held_noters), (noted, cur_noters)
       )
+      noters.update(asks)
       for added in marker[0]:
         size = marker[3].get(added, 0)
         note_held_request(
@@ -4503,6 +4658,7 @@ def add_to_skip_record(
             size,
             noters=noters,
             executions=executions,
+            keep_asks=True,
         )
         if (
             request_hash is None
@@ -4545,23 +4701,33 @@ def add_to_skip_record(
                   beside_noted.get(added, 0),
               )
           )
-      merged_requests = merge_held_requests(
-          requests,
-          newest_held_requests(
-              (
-                  held[3] if held is not None else {},
-                  held_stamps,
-                  held_requests,
-                  held_noted,
-              ),
-              written=request_written,
-              sized=measured,
-              noted_out=unsized,
+      asks = {}
+      beside_requests = newest_held_requests(
+          (
+              held[3] if held is not None else {},
+              held_stamps,
+              held_requests,
+              held_noted,
+              held_noters,
           ),
+          written=request_written,
+          sized=measured,
+          noted_out=unsized,
+          asks_out=asks,
       )
+      merged_requests = merge_held_requests(requests, beside_requests)
+      joined = {
+          h: _joined_asks(
+              requests.get(h) or noters.get(h, ""),
+              beside_requests.get(h) or asks.get(h, ""),
+          )
+          for h, request in merged_requests.items()
+          if not request
+      }
       noters = _kept_noters(
           merged_requests, (held_requests, held_noters), (requests, noters)
       )
+      noters.update({h: asked for h, asked in joined.items() if asked})
       requests = merged_requests
       unsized = {
           h: at
@@ -4677,7 +4843,7 @@ def share_held_records(
     except (OSError, ValueError):
       continue
     seen_noters: dict[str, str] = {}
-    seen = _held_doc_with_notes(path, noters_out=seen_noters)
+    seen = _held_doc_with_notes(path, noters_out=seen_noters, keep_asks=True)
     (
         marker,
         held_requests,
@@ -4700,7 +4866,9 @@ def share_held_records(
       with _held_marker_lock(directory, lock_timeout_s) as to_locked:
         cur_noters: dict[str, str] = {}
         cur, noted, kept, had, cur_grown, cur_stamps, cur_noted = (
-            _held_doc_with_notes(to_path, noters_out=cur_noters)
+            _held_doc_with_notes(
+                to_path, noters_out=cur_noters, keep_asks=True
+            )
         )
         taken = bool(
             marker[2]
@@ -4709,22 +4877,32 @@ def share_held_records(
         )
         # When each request kept was noted by an event that told no size.
         unsized: dict[str, int] = {}
+        asks: dict[str, str] = {}
         requests = newest_held_requests(
-            (cur[3] if cur is not None else {}, cur_stamps, noted, cur_noted),
+            (
+                cur[3] if cur is not None else {},
+                cur_stamps,
+                noted,
+                cur_noted,
+                cur_noters,
+            ),
             (
                 marker[3],
                 held_stamps,
                 {} if taken else held_requests,
                 held_noted,
+                seen_noters,
             ),
             written=request_written,
             noted_out=unsized,
+            asks_out=asks,
         )
         noters = _kept_noters(
             requests,
             ({} if taken else held_requests, seen_noters),
             (noted, cur_noters),
         )
+        noters.update(asks)
         executions = merge_execution_hashes(kept, held_executions)
         merged = marker
         merged_stamps = held_stamps
@@ -4805,7 +4983,8 @@ def share_held_records(
         again: dict[str, str] = {}
         if (
             from_locked
-            and _held_doc_with_notes(path, noters_out=again) == seen
+            and _held_doc_with_notes(path, noters_out=again, keep_asks=True)
+            == seen
             and again == seen_noters
         ):
           os.unlink(path)

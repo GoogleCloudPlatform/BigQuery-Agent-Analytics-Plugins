@@ -29778,17 +29778,21 @@ class TestParityAndTranscript(unittest.TestCase):
     would pass for its steps, also when the request of that one is the last
     thing written by then, so it sends no text of either, and the turn after
     it goes out. Once more of the held turn follows its request, that tells
-    it from the one of the next turn, which goes out.
+    it from the one of the next turn, which goes out. That a turn asked the
+    same before the held one, and was sent, tells nothing.
     """
     cases = itertools.product(
         ("owner", "global", "opted_out"),
         ("nothing", "request", "reply"),
         (True, False),
+        (False, True),
     )
-    for held_by, written, told in cases:
-      with self.subTest(held_by=held_by, written=written, told=told):
-        turn, gpath, good = self._traced_turn(f"told_{held_by}_{written}_{told}")
+    for held_by, written, told, earlier in cases:
+      with self.subTest(held_by=held_by, written=written, told=told, earlier=earlier):
+        turn, gpath, good = self._traced_turn(f"told_{held_by}_{written}_{told}_{earlier}")
         held_in = turn.transcript
+        if earlier:
+          self.assertIn("earlier reply", self._live(self._asked_turn(turn, "earlier reply")))
         child = turn.child("child", "{}")
         if held_by == "global":
           gpath.write_text('{"projects":', encoding="utf-8")
@@ -29824,6 +29828,290 @@ class TestParityAndTranscript(unittest.TestCase):
         self.assertEqual("next reply" in self._live(sent), written == "reply")
         self.assertIn("later reply", self._live(later))
 
+  @staticmethod
+  def _asked_turn(
+      turn: _ChildTurn, reply: str, ask: str = "continue", **start: object
+  ) -> list[tuple[str, bool, str, list[dict[str, object]]]]:
+    """Runs a turn in the owner that asks ``ask``; returns what it sent.
+
+    ``start`` holds what else its PreInvocation names, or None for what it
+    does not, and its executionId is one of each of its events.
+    """
+    execution = {k: v for k, v in start.items() if k == "executionId"}
+    fields = {"invocationNum": 0, "lastUserInput": ask, **start}
+    turn.write_step(turn.transcript, "USER_INPUT", ask)
+    turn.fire(
+        "PreInvocation", turn.owner, **{k: v for k, v in fields.items() if v is not None}
+    )
+    turn.write_step(turn.transcript, "PLANNER_RESPONSE", reply)
+    turn.fire("PostInvocation", turn.owner, invocationNum=0, modelOutput=reply, **execution)
+    turn.stop(turn.owner, **execution)
+    return turn.take_calls()
+
+  def _break_policy(self, turn: _ChildTurn, gpath: Path, held_by: str) -> Path:
+    """Breaks the policy ``held_by`` names; returns where the turn then runs."""
+    if held_by == "global":
+      gpath.write_text('{"projects":', encoding="utf-8")
+    else:
+      turn.set_policy(turn.owner, '{"enabled":')
+    return turn.owner if held_by != "child" else turn.child("child", "{}")
+
+  def _assert_held_text_waits(
+      self, turn: _ChildTurn, ask: str | None = "continue", execution: str = "exec-next"
+  ) -> None:
+    """Runs a turn that asks ``ask`` while a held one has yet to write that.
+
+    The held turn writes its request, and its reply only once the turn has
+    started. Nothing of it goes out, and the turn after goes out.
+    """
+    held = {"executionId": execution}
+    turn.write_step(turn.transcript, "SYSTEM_MESSAGE", "unrelated growth")
+    turn.write_step(turn.transcript, "USER_INPUT", "continue")
+    asked = {} if ask is None else {"lastUserInput": ask}
+    turn.fire("PreInvocation", turn.owner, invocationNum=0, **asked, **held)
+    turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} held")
+    turn.write_step(turn.transcript, "USER_INPUT", "continue")
+    turn.write_step(turn.transcript, "PLANNER_RESPONSE", "next reply")
+    turn.fire("PostInvocation", turn.owner, invocationNum=0, **held)
+    turn.stop(turn.owner, **held)
+    sent = turn.take_calls()
+    later = turn.owner_turn("later reply")
+    self.assertNotIn(_CHILD_SECRET, self._live(sent + later))
+    self.assertIn("later reply", self._live(later))
+
+  def test_a_turn_waits_for_each_request_held_turns_were_asked(self) -> None:
+    """A turn waits for a held request, also where others make it not known.
+
+    The held turn does not tell what it asks, or a turn held after it asks
+    another, whose request and reply are written, or runs a step in another
+    execution. What the next turn asks may be the request still to be
+    written, which is the last thing its transcript holds as it starts.
+    """
+    tool = {"toolCall": {"id": "t1", "name": "run_command"}}
+    for held_by, case in itertools.product(
+        ("child", "owner", "global"), ("untold", "asked_two", "ran_another")
+    ):
+      with self.subTest(held_by=held_by, case=case):
+        turn, gpath, good = self._traced_turn(f"each_ask_{held_by}_{case}")
+        where = self._break_policy(turn, gpath, held_by)
+        asked = {} if case == "untold" else {"lastUserInput": "continue"}
+        turn.fire("PreInvocation", where, invocationNum=0, executionId="exec-1", **asked)
+        if case == "asked_two":
+          turn.fire(
+              "PreInvocation",
+              where,
+              invocationNum=0,
+              executionId="exec-2",
+              lastUserInput="another request",
+          )
+          turn.write_step(turn.transcript, "USER_INPUT", "another request")
+          turn.write_step(turn.transcript, "PLANNER_RESPONSE", "another held reply")
+        elif case == "ran_another":
+          turn.fire("PreToolUse", where, executionId="exec-2", **tool)
+        self.assertEqual(turn.take_calls(), [])
+        gpath.write_text(good, encoding="utf-8")
+        turn.set_policy(turn.owner, "{}")
+        self._assert_held_text_waits(turn)
+
+  def test_a_turn_waits_for_each_held_request_of_a_transcript_left_before(self) -> None:
+    """A turn waits for a held request also where another turn started elsewhere.
+
+    The next turn starts in another transcript than the held ones ran in, so
+    the state keeps what those have yet to write there. A turn that starts
+    there later, and may ask the same, waits for it.
+    """
+    for held_by, case in itertools.product(
+        ("child", "owner", "global"), ("told", "untold", "asked_two")
+    ):
+      with self.subTest(held_by=held_by, case=case):
+        turn, gpath, good = self._traced_turn(f"left_before_{held_by}_{case}")
+        first = turn.transcript
+        turn.transcript = held_in = first.with_name("held.jsonl")
+        self.assertIn("held file reply", self._live(self._asked_turn(turn, "held file reply")))
+        where = self._break_policy(turn, gpath, held_by)
+        asked = {} if case == "untold" else {"lastUserInput": "continue"}
+        turn.fire("PreInvocation", where, invocationNum=0, executionId="exec-1", **asked)
+        if case == "asked_two":
+          turn.fire(
+              "PreInvocation",
+              where,
+              invocationNum=0,
+              executionId="exec-2",
+              lastUserInput="another request",
+          )
+        self.assertEqual(turn.take_calls(), [])
+        gpath.write_text(good, encoding="utf-8")
+        turn.set_policy(turn.owner, "{}")
+        turn.transcript = first
+        self.assertIn(
+            "elsewhere reply", self._live(self._asked_turn(turn, "elsewhere reply", "a public ask"))
+        )
+        turn.transcript = held_in
+        self._assert_held_text_waits(turn)
+
+  def test_a_turn_start_with_no_number_keeps_the_request_it_has_yet_to_write(self) -> None:
+    """A blocked PreInvocation with no invocationNum may start a turn.
+
+    Its request is not the last thing its transcript holds, so it is not told
+    to start one, but what it asks is noted all the same: a turn before may
+    have asked that too. A later call of a turn whose request is written
+    notes none, so the next turn that asks the same goes out.
+    """
+    for held_by, told in itertools.product(("child", "owner", "global"), (True, False)):
+      with self.subTest(held_by=held_by, told=told):
+        turn, gpath, good = self._traced_turn(f"no_number_{held_by}_{told}")
+        self._asked_turn(turn, "earlier reply")
+        where = self._break_policy(turn, gpath, held_by)
+        asked = {"lastUserInput": "continue"} if told else {}
+        turn.fire("PreInvocation", where, **asked)
+        gpath.write_text(good, encoding="utf-8")
+        turn.set_policy(turn.owner, "{}")
+        self.assertEqual(turn.take_calls(), [])
+        self._assert_held_text_waits(turn)
+      with self.subTest(held_by=held_by, told=told, case="later_call"):
+        turn, gpath, good = self._traced_turn(f"no_number_later_{held_by}_{told}")
+        turn.write_step(turn.transcript, "USER_INPUT", "continue")
+        turn.fire("PreInvocation", turn.owner, lastUserInput="continue")
+        turn.write_step(turn.transcript, "RUN_COMMAND", "a tool result")
+        where = self._break_policy(turn, gpath, held_by)
+        turn.fire("PreInvocation", where, **asked)
+        gpath.write_text(good, encoding="utf-8")
+        turn.set_policy(turn.owner, "{}")
+        turn.take_calls()
+        self.assertIn("next reply", self._live(self._asked_turn(turn, "next reply")))
+
+  def test_a_turn_blocked_before_its_request_is_written_waits_for_it(self) -> None:
+    """A turn blocked only once it runs has its request noted while unwritten.
+
+    Its PreInvocation is sent, before its transcript holds what it asks. A
+    later event of it is blocked, or a SessionStart that finds it in progress.
+    So the next turn that asks the same waits, as after a blocked start.
+    """
+    tool = {"toolCall": {"id": "t1", "name": "run_command"}}
+    events = {
+        "Stop": {},
+        "SessionStart": {},
+        "PostInvocation": {"invocationNum": 0},
+        "PreToolUse": tool,
+    }
+    for held_by, event, named in itertools.product(
+        ("child", "owner", "global"), events, (True, False)
+    ):
+      with self.subTest(held_by=held_by, event=event, named=named):
+        turn, gpath, good = self._traced_turn(f"late_block_{held_by}_{event}_{named}")
+        self._asked_turn(turn, "earlier reply")
+        turn.fire(
+            "PreInvocation",
+            turn.owner,
+            invocationNum=0,
+            lastUserInput="continue",
+            executionId="exec-1",
+        )
+        turn.take_calls()
+        where = self._break_policy(turn, gpath, held_by)
+        fields = {**events[event], **({} if named else {"transcriptPath": ""})}
+        turn.fire(event, where, executionId="exec-1", **fields)
+        gpath.write_text(good, encoding="utf-8")
+        turn.set_policy(turn.owner, "{}")
+        self.assertEqual(turn.take_calls(), [])
+        self._assert_held_text_waits(turn)
+
+  def test_a_late_event_of_a_turn_blocked_by_an_event_of_no_step_sends_nothing(self) -> None:
+    """A blocked Stop or SessionStart holds back the turn in progress.
+
+    The Stop names no execution, or the SessionStart one of its own, so what
+    is held back is the execution the turn in progress runs in. A late event
+    of that carries what it ran inline, and sends nothing once the next turn
+    has started.
+    """
+    events = {"Stop": {}, "SessionStart": {"executionId": "exec-resume"}}
+    for held_by, event in itertools.product(("child", "owner", "global"), events):
+      with self.subTest(held_by=held_by, event=event):
+        turn, gpath, good = self._traced_turn(f"late_inline_{held_by}_{event}")
+        turn.write_step(turn.transcript, "USER_INPUT", "continue")
+        ran_in = {"executionId": "exec-1"}
+        turn.fire(
+            "PreInvocation", turn.owner, invocationNum=0, lastUserInput="continue", **ran_in
+        )
+        where = self._break_policy(turn, gpath, held_by)
+        turn.fire(event, where, **events[event])
+        gpath.write_text(good, encoding="utf-8")
+        turn.set_policy(turn.owner, "{}")
+        turn.take_calls()
+        turn.write_step(turn.transcript, "USER_INPUT", "a public request")
+        next_in = {"executionId": "exec-2"}
+        turn.fire(
+            "PreInvocation",
+            turn.owner,
+            invocationNum=0,
+            lastUserInput="a public request",
+            **next_in,
+        )
+        turn.fire(
+            "PostInvocation",
+            where,
+            invocationNum=0,
+            modelOutput=f"{_CHILD_SECRET} late",
+            **ran_in,
+        )
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", "a public reply")
+        turn.stop(turn.owner, **next_in)
+        live = self._live(turn.take_calls())
+        self.assertNotIn(_CHILD_SECRET, live)
+        self.assertIn("a public reply", live)
+
+  def test_turns_after_a_blocked_one_go_out_whatever_their_starts_name(self) -> None:
+    """Turns go out again once the policy that blocked one can be read.
+
+    A SessionStart names the execution each turn then runs in, or the
+    PreInvocation of each names no transcript, which its later events do, or
+    no invocationNum as well. No more than two of them wait for the blocked
+    turn, one where each names its number.
+    """
+    starts: dict[str, dict[str, object]] = {
+        "session": {},
+        "no_transcript": {"transcriptPath": ""},
+        "no_transcript_nor_number": {"transcriptPath": "", "invocationNum": None},
+    }
+    cases = itertools.product(
+        ("child", "owner", "global"),
+        ("PreInvocation", "unwritten", "Stop"),
+        starts,
+        ("continue", "another request"),
+    )
+    for held_by, blocked, start, ask in cases:
+      with self.subTest(held_by=held_by, blocked=blocked, start=start, ask=ask):
+        turn, gpath, good = self._traced_turn(f"go_on_{held_by}_{blocked}_{start}_{ask[:3]}")
+        if blocked != "unwritten":
+          turn.write_step(turn.transcript, "USER_INPUT", "continue")
+        held = {"executionId": "exec-held"}
+        asked = {"invocationNum": 0, "lastUserInput": "continue", **held}
+        if blocked == "Stop":
+          turn.fire("PreInvocation", turn.owner, **asked)
+          turn.take_calls()
+        where = self._break_policy(turn, gpath, held_by)
+        if blocked != "Stop":
+          turn.fire("PreInvocation", where, **asked)
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} held")
+        turn.stop(where, **held)
+        gpath.write_text(good, encoding="utf-8")
+        turn.set_policy(turn.owner, "{}")
+        self.assertEqual(turn.take_calls(), [])
+        live = []
+        for num in range(5):
+          ran_in = f"exec-{num}"
+          if start == "session":
+            turn.fire("SessionStart", turn.owner, executionId=ran_in)
+          sent = self._live(
+              self._asked_turn(
+                  turn, f"reply {num}", ask, executionId=ran_in, **starts[start]
+              )
+          )
+          self.assertNotIn(_CHILD_SECRET, sent)
+          live.append(f"reply {num}" in sent)
+        waited = 1 if start != "no_transcript_nor_number" else 2
+        self.assertTrue(all(live[waited:]), live)
+
   def test_a_held_request_is_looked_for_in_the_last_of_a_large_growth(self) -> None:
     """A transcript that grew by more than is looked in does not wait for good."""
     path = self.root / "large_growth.jsonl"
@@ -29839,14 +30127,14 @@ class TestParityAndTranscript(unittest.TestCase):
       size = add("SYSTEM_MESSAGE", "x" * 2_048)
       passed = [
           hook_entrypoint._held_request_passed(
-              str(path), start, size, held, held, transcript_mod=transcript
+              str(path), start, size, held, held, state_mod=state, transcript_mod=transcript
           )
       ]
       for kind, content in (("USER_INPUT", "continue"), ("PLANNER_RESPONSE", "a reply")):
         size = add(kind, content)
         passed.append(
             hook_entrypoint._held_request_passed(
-                str(path), start, size, held, held, transcript_mod=transcript
+                str(path), start, size, held, held, state_mod=state, transcript_mod=transcript
             )
         )
     self.assertEqual(passed, [False, False, True])
@@ -35679,6 +35967,152 @@ class TestParityAndTranscript(unittest.TestCase):
     state.note_held_request(requests, held, None, False, 5, 5, not_found)
     state.note_held_request({}, held, None, False, 9, 5, not_found)
     self.assertEqual((asked, requests), ([], {held: ask}))
+
+  def test_a_request_not_known_keeps_what_each_turn_was_asked(self) -> None:
+    """What each held turn was asked is kept where the request is not known.
+
+    A held marker, a skip record and a limited turn each keep it, as does
+    what they say together, until that one is written. A step alone adds
+    none, and what makes no sense is a request that is not known.
+    """
+    held = state.path_hash("a transcript")
+    ask, other = state.path_hash("a request"), state.path_hash("another")
+    first, second = state.execution_hash("exec-1"), state.execution_hash("exec-2")
+
+    def note(
+        requests: dict[str, str], noters: dict[str, str], request: str | None, *written: str
+    ) -> list[str]:
+      state.note_held_request(
+          requests,
+          held,
+          request,
+          True,
+          9,
+          5 if written else 9,
+          lambda _held, noted, _start, _end: noted in written,
+          noters=noters,
+          executions=[second],
+          keep_asks=True,
+      )
+      return state.held_asks(requests[held] or noters.get(held, "")) if requests else []
+
+    requests, noters = {held: ask}, {held: first[: state._NOTER_DIGITS]}
+    self.assertEqual(note(requests, noters, None), [ask])
+    self.assertEqual(requests, {held: ""})
+    self.assertEqual(note(requests, noters, other), [ask, other])
+    self.assertEqual(note(requests, noters, "?"), [ask, other, ""])
+    self.assertEqual(note(requests, noters, None, ask), [other, ""])
+    self.assertEqual(note(requests, noters, None, other, ""), [])
+    self.assertEqual((requests, noters), ({}, {}))
+
+    for value, asks in (
+        (f"?{ask}?{other}", [ask, other]),
+        ("?", [""]),
+        (f"?{ask}?nope", []),
+        ("?" * (state._MAX_NOTED_ASKS + 1), []),
+        ("", []),
+    ):
+      with self.subTest(value=value):
+        kept: dict[str, str] = {}
+        self.assertEqual(
+            state._sanitize_requests({held: value}, [held], kept, True), {held: ""}
+        )
+        self.assertEqual(state.held_asks(kept.get(held, "")), asks)
+        self.assertEqual(state._encode_requests({held: ""}, kept), {held: value if asks else ""})
+
+    st_dir, conv, tx = self.root / "each_ask_kept", "conv-asks", self.root / "asks.jsonl"
+    tx.write_text("{}\n", encoding="utf-8")
+    held = state.path_hash(str(tx))
+    doc: dict[str, object] = {}
+    for request, execution in ((ask, first), (other, second)):
+      state.mark_transcript_held(
+          st_dir, conv, str(tx), request_hash=request, execution=execution
+      )
+      state.limit_turn(doc, held, 3, request_hash=request, execution=execution, current_size=True)
+    marker, stamps = state.read_held_marker_with_stamps(st_dir, conv)
+    self.assertTrue(state.add_to_skip_record(st_dir, conv, marker, None, stamps=stamps))
+    limited, _lost = state._sanitize_limited_turn({**doc["limited_turn"], "w": True})
+    noters = {}
+    self.assertEqual(state.limited_turn_requests(limited, noters, True), {held: ""})
+    self.assertEqual(state.held_asks(noters[held]), [ask, other])
+    kept = {}
+    told = state.read_held_requests_with_stamps(st_dir, conv)
+    self.assertEqual(state.newest_held_requests(*told, asks_out=kept), {held: ""})
+    self.assertEqual(state.held_asks(kept[held]), [ask, other])
+
+  def test_a_full_marker_that_keeps_what_each_turn_was_asked_is_read_back(self) -> None:
+    """A held marker that holds as much as it may is read back whole.
+
+    One larger than is read would count as one that lost track of what it
+    lists, which restricts the conversation for good.
+    """
+    st_dir, conv = self.root / "full_asks", "conv-full-asks"
+    hashes = [state.path_hash(f"tx{i}") for i in range(state._MAX_HELD_TRANSCRIPTS)]
+    asks = [state.path_hash(f"ask {i}") for i in range(state._MAX_NOTED_ASKS + 1)]
+    largest = dict.fromkeys(hashes, (1 << 63) - 1)
+    state.mark_transcript_held(st_dir, conv)
+    (path,) = st_dir.glob("held-*.json")
+    state._write_held_marker(
+        path,
+        (hashes, True, state.new_held_marker_tag(), largest),
+        dict.fromkeys(hashes, ""),
+        [state.execution_hash(f"e{i}") for i in range(state._MAX_HELD_EXECUTIONS)],
+        [state.new_held_marker_tag() for _ in range(state._MAX_ABSORBED_TAGS)],
+        largest,
+        dict.fromkeys(hashes, state._MAX_STAMP - 1),
+        dict.fromkeys(hashes, state._MAX_STAMP),
+        noters=dict.fromkeys(hashes, state._joined_asks(*asks)),
+    )
+    noters: dict[str, str] = {}
+    kept = state._held_doc_with_notes(path, noters_out=noters, keep_asks=True)
+    self.assertLess(path.stat().st_size, state._MAX_HELD_MARKER_BYTES)
+    self.assertEqual(kept[0][0], hashes)
+    self.assertEqual([state.held_asks(noters[h]) for h in hashes], [asks[1:]] * len(hashes))
+
+  def test_a_request_noted_with_no_size_is_looked_for_from_where_it_was_read(self) -> None:
+    """A size first told looks for a request from where the transcript was read.
+
+    The turn held is the only one since then, so what follows is of that
+    turn. With no such place told, a size told before, or another execution
+    held as well, a request found may be one of a turn before it.
+    """
+    ask = transcript.user_input_hash("a held request")
+    tx = self.root / "read_to.jsonl"
+    tx.write_text(
+        json.dumps({"type": "USER_INPUT", "content": "a held request"}) + "\n", encoding="utf-8"
+    )
+    held, size = state.path_hash(str(tx)), tx.stat().st_size
+
+    def written(_held: str, noted: str, start: int, end: int) -> bool:
+      return hook_entrypoint._request_written_since(
+          str(tx), start, end, noted, transcript_mod=transcript
+      )
+
+    for case, read_to, executions, found in (
+        ("read", 0, ["exec-1"], True),
+        ("read_past", size, ["exec-1"], False),
+        ("not_known", None, ["exec-1"], False),
+        ("another_held", 0, ["exec-1", "exec-2"], False),
+        ("sized", 0, ["exec-1"], False),
+    ):
+      with self.subTest(case=case):
+        st_dir, conv = self.root / f"read_to_{case}", "conv-read-to"
+        doc: dict[str, object] = {}
+        runs = [state.execution_hash(execution) for execution in executions]
+        if case == "sized":
+          state.mark_transcript_held(st_dir, conv, str(tx))
+          state.limit_turn(doc, held, size, current_size=True)
+        for run in runs:
+          state.mark_transcript_held(
+              st_dir, conv, transcript_hash=held, request_hash=ask, execution=run
+          )
+          state.limit_turn(doc, held, request_hash=ask, execution=run)
+        told = {"request_written": written, "read_to": read_to, "execution": runs[0]}
+        state.mark_transcript_held(st_dir, conv, str(tx), **told)
+        state.limit_turn(doc, held, size, current_size=True, **told)
+        want = {} if found else {held: ask}
+        self.assertEqual(state.read_held_requests(st_dir, conv), want)
+        self.assertEqual(state.limited_turn_requests(doc["limited_turn"]), want)
 
   def test_a_request_is_found_written_only_in_lines_ended_since(self) -> None:
     """A request counts as written only in a line that ends between two sizes.

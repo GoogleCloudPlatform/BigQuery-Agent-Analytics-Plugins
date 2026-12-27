@@ -786,9 +786,10 @@ tighten-only**:
   no transcript and none was read before: the limits then hold for the one a
   later event names. So it is with a turn blocked only at its `Stop`, or at a
   `SessionStart` while it is still open, as what it wrote may not be read by
-  then. The next turn starts as one does after a held turn (see
-  below), so it sends nothing the turn before left, nor does a late event of
-  that turn.
+  then, or its request not be written yet. The next turn starts as one does
+  after a held turn (see below), so it sends nothing the turn before left, nor
+  does a late event of that turn, also when the event it was blocked at names
+  no execution, or, as a `SessionStart` may, that of the next turn.
 - **An unreadable user-global config fails closed too**: A user-global config
   that exists but is refused or cannot be read (anything but a regular file,
   larger than 1 MiB, unreadable, empty, not valid JSON, or not a JSON object),
@@ -898,8 +899,10 @@ tighten-only**:
   names the transcript finds it in a line written there since (what else is
   written first, such as a system message or a late reply of the turn before,
   does not count, and the hash stays when more than 16 MiB were written since),
-  the executions its events ran in (the last 8, by a hash of their
-  `executionId`), and a new random tag each time it is written. One that lists
+  or of each held turn that asked another (the last 8), the executions its
+  events ran in (the last 8, by a hash of their `executionId`, but none a
+  `SessionStart` names, as the next turn may run in that), and a new random tag
+  each time it is written. One that lists
   no transcript still holds back those executions, and each transcript a later
   event of the turn names (see below). It is kept in the state directory the
   environment gives (`BQAA_STATE_DIR`, or the default one), the usual one,
@@ -961,9 +964,12 @@ tighten-only**:
   be the same (the same text, or either is not known) is held too, as the steps
   of the two could not be told apart. Only that request tells that it is
   written, not what else the transcript grew by. Where it is the last one there,
-  it may as well be that of the new turn, which is then held too, unless only
-  the text of the new turn is known, or the transcript held the same text when a
-  held event last named it. When another file takes a listed
+  it may as well be that of the new turn, which is then held too, also when a
+  turn before the held one asked the same, unless no held turn known to have a
+  request yet to write asked that or did not tell what it asked. A
+  `PreInvocation` that is blocked before its transcript holds its request may
+  start a turn also when it has no `invocationNum`, so that request counts as
+  one yet to be written. When another file takes a listed
   transcript's place while it is read, what was read before still goes out. A
   transcript that is a link is never read, on Windows either.
 
@@ -1031,9 +1037,11 @@ tighten-only**:
   next to it holds of that transcript, as how large the transcript was then is
   not known, and the steps it runs may be written after a size told since: a
   size told before, at once, or first since tells nothing of it, and the request
-  is looked for only from that first one. Where it runs steps but names no
-  request, in an execution other than the one whose event noted the request,
-  as of a later turn, also where the transcript did not grow, the request
+  is looked for only from that first one, or, where that turn is the only one
+  held since the state last read the transcript, from where it read to. Where it
+  runs steps but names no request, in an execution other than the one whose
+  event noted the request, as of a later turn, also where the transcript did not
+  grow, the request
   noted is then one that is not known, as what that turn asked is not; one
   that carries no `executionId` counts as of the held turn. So it is where
   the request is noted only in another file than the one the event adds to:
@@ -1050,8 +1058,11 @@ tighten-only**:
   out. A turn start that names no transcript reads none, so it skips the held
   turn only where each one listed is the one read last, no size of that one is
   known, and the request noted there, if any, is known and not the one it asks;
-  else it waits. Once it skips the held turn, a transcript an event would read
-  from its start is listed too, and read only once a turn starts there, which
+  else it waits, unless a request was written to the one read last since a held
+  event told how large it was, or the turn before was only blocked: it then
+  starts there, as one that names it. Once it skips the held turn, a transcript
+  an event would read from its start is listed too, and read only once a turn
+  starts there, which
   skips what it holds by then, until a turn start that names one skips a held
   turn. A turn that starts in one listed of which no size is known, and whose
   request may be the one noted there, waits as well, and looks for its request
@@ -1151,6 +1162,13 @@ open part of item 3 in the
   transcript, passes for one of the held turn, so the request noted stays the
   one of the held turn (see **Held turns** above): a retry of that later turn
   with no `invocationNum` may then pass for the start of the next turn as well.
+- **A turn whose start cannot be told waits**: After a held turn, a turn whose
+  `PreInvocation` names no transcript, or has no `invocationNum`, and comes
+  before its transcript holds its request does not pass for the start of a turn,
+  as a retry of the held one looks the same. If every turn of the conversation
+  starts so, none goes out after a held one, nor its text, where it has no
+  `invocationNum`, after one that was only blocked. Start a new conversation
+  then.
 - **A `state_dir` that cannot be read holds back every conversation**: A
   `state_dir` the user-global config names that is a directory of this user
   but cannot be read (for example as nobody may list it, or on a network
