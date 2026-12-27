@@ -189,6 +189,19 @@ class TestGivesErrorAlone(unittest.TestCase):
       with self.subTest(reply=reply, error=error):
         self.assertIs(llm_errors.gives_error_alone(reply, error), want)
 
+  def test_reply_of_only_wrapping_characters_is_no_blank_reply(self) -> None:
+    """Such as the empty JSON result "[]" or "{}": it gives only an error of such characters.
+
+    Before, it gave any error alone. A blank reply or a bare error lead still does.
+    """
+    for reply in ("[]", "{}", "[ ]", "{\n}", '""', "``", "...", "**", "()", "<>", "```\n```"):
+      with self.subTest(reply=reply):
+        self.assertFalse(llm_errors.gives_error_alone(reply, "stream reset"))
+        self.assertTrue(llm_errors.gives_error_alone(reply, "{}"))
+    for reply in ("", " \n", "Error:", "[Error]", "Error: []"):
+      with self.subTest(reply=reply):
+        self.assertTrue(llm_errors.gives_error_alone(reply, "stream reset"))
+
 
 class TestOutcome(unittest.TestCase):
 
@@ -210,6 +223,10 @@ class TestOutcome(unittest.TestCase):
         ("", "...", False, llm_errors.ERROR_ALONE),
         ("{}", "{}", True, llm_errors.ERROR_WITH_REPLY),
         ("x", "...", False, llm_errors.ERROR_WITH_REPLY),
+        # A reply of only such characters, like the empty JSON result, is a
+        # reply, unless the error too is only such characters.
+        ("[]", "boom", False, llm_errors.ERROR_WITH_REPLY),
+        ("{}", "boom", False, llm_errors.ERROR_WITH_REPLY),
     ):
       with self.subTest(reply=reply, error=error, cut=cut):
         self.assertEqual(llm_errors.outcome(reply, error, cut=cut), want)
@@ -347,8 +364,10 @@ class TestDigestsOfRepliesAndErrors(unittest.TestCase):
     for text in ("bang", "boom!", "see error: boom below", "x\ny: boom", "Request failed: boom\nmore", "Done. boom", "API Error:", "Request failed:", "", "  "):
       with self.subTest(text=text):
         self.assertFalse(llm_errors.says_error(text, ed, _redact))
-    # A lead that is part of the error is not dropped from it.
+    # A lead that is part of the error is not dropped from it, and a step
+    # with another lead does not say it either.
     self.assertFalse(llm_errors.says_error("boom", _digest("API Error: boom"), _redact))
+    self.assertFalse(llm_errors.says_error("API Error: boom", _digest("Error: boom"), _redact))
 
   def test_no_digest_or_a_secret_says_none(self) -> None:
     for ed in (None, "", 5, ["x"]):
@@ -533,6 +552,8 @@ class TestPlanErrors(unittest.TestCase):
         ("failed", _reply(1, _ECHO, status="ERROR")),
         ("is invalid", _reply(1, _ECHO, status="INVALID")),
         ("is blank", _reply(1, "  ")),
+        ("is the empty JSON result", _reply(1, "[]")),
+        ("is only wrapping characters", _reply(1, "{ }")),
         ("is a message", _message(1, "boom")),
         ("is a tool", _tool(1)),
     ):
@@ -573,6 +594,7 @@ class TestPlanErrors(unittest.TestCase):
         ("a blank message", steps(message=_message(2, " ")), {}, {}),
         ("a tool between", [_user(0), _reply(1, "Boom."), _tool(2), _message(3, "Boom.")], {}, {}),
         ("a reply", steps(_reply(1, "Here is the answer.")), {}, {}),
+        ("the empty JSON result", steps(_reply(1, "[]")), {}, {}),
     ):
       with self.subTest(name):
         self.assertEqual(_plan(batch, **kwargs), want)
@@ -866,8 +888,43 @@ class TestPlanRows(unittest.TestCase):
     # A Stop claims no step.
     self.assertEqual(self._links(done, [_saved(n=1)], report=_stop()), {1: _HOOK_ROW})
 
+  def test_hooks_own_report_once_more_is_no_other_report(self) -> None:
+    """The hook gives its report the event id of an entry's hook row (`e`) when it is that entry's report once more.
+
+    Then the step that the two claim names that hook row, if the two have the
+    same turn and facts. Before, the step named neither, so a failed report
+    that came twice, with its step read between the two, counted twice.
+    """
+    failed = _saved(n=1, er=2, ed=_digest("boom"))
+
+    def once_more(**payload: Any) -> dict[str, Any]:
+      facts = llm_errors.report_facts({"initialNumSteps": 1, **payload}, inv="inv-1", redact=_redact)
+      return {**facts, "e": _HOOK_ROW}
+
+    boom = once_more(error="boom")
+    for name, steps, entry, report, kwargs, linked in (
+        ("its message", [_message(1, "boom")], failed, boom, {}, True),
+        ("its echo", [_reply(1, _ECHO)], failed, boom, {}, True),
+        ("its reply", [_reply(1, "Done.")], _saved(n=1, o=_sha("Done.")), once_more(modelOutput="Done."), {}, True),
+        ("metadata_only", [_message(1, "boom")], _saved(n=1, er=2), boom, {"privacy_mode": "metadata_only"}, True),
+        ("no hook row named", [_message(1, "boom")], failed, {k: v for k, v in boom.items() if k != "e"}, {}, False),
+        ("another hook row", [_message(1, "boom")], failed, {**boom, "e": _OTHER_HOOK_ROW}, {}, False),
+        ("an entry of another turn", [_message(1, "boom")], {**failed, "t": _sha("inv-0")}, boom, {}, False),
+        ("another call number", [_message(1, "boom")], {**failed, "c": 0}, boom, {}, False),
+        ("another call", [_message(1, "boom")], {**failed, "id": _sha("exec-1")}, boom, {}, False),
+        ("another model", [_message(1, "boom")], {**failed, "md": _sha("pro")}, boom, {}, False),
+        ("another prompt", [_message(1, "boom")], {**failed, "ud": _sha("Q0")}, boom, {}, False),
+        ("another step count", [_message(1, "boom")], {**failed, "n": 0, "p": 1}, once_more(error="boom", stepIdx=1), {}, False),
+        ("another step index", [_message(1, "boom")], {**failed, "p": 1}, boom, {}, False),
+        ("another outcome", [_reply(1, "Done.")], _saved(n=1), boom, {"privacy_mode": "metadata_only"}, False),
+        # A text that redaction changes has no digest.
+        ("another reply", [_reply(1, "Done.")], _saved(n=1, o=_sha("Done.")), once_more(modelOutput="the key is hunter2"), {}, False),
+        ("another error", [_message(1, "boom")], failed, once_more(error="hunter2 failed"), {}, False),
+    ):
+      with self.subTest(name):
+        self.assertEqual(self._links(steps, [entry], report=report, **kwargs), {1: _HOOK_ROW} if linked else {})
+
   def test_no_step_names_a_report_without_proof(self) -> None:
-    run = _reply(1, "Run", tool_calls=[{"name": "run_command"}])
     for name, steps, reports, kwargs in (
         ("taken", [_reply(1, "Done.")], [_saved(n=1, k=True)], {}),
         ("another transcript", [_reply(1, "Done.")], [_saved(n=1, tx="b" * 16)], {}),
@@ -953,6 +1010,73 @@ class TestPlanRows(unittest.TestCase):
     self.assertEqual(st["error_echoes"], [_echo()])
     later = self._plan([_message(2, "boom")], st, emitted={0, 1})
     self.assertEqual(later.overrides, {2: {"error_of": _event_id(1)}})
+
+  def test_full_hook_makes_the_step_of_an_earlier_failed_report_without_a_hook_row_an_error(self) -> None:
+    """A report that gives its error and nothing else writes no hook row, so its entry claims no step.
+
+    Under `full`, the step at which its call starts still becomes an error
+    when no report claims the step and the step says the report's error, of
+    the later report if two do. Its own text is then its error. Before, the
+    step stayed a reply when a later hook read it.
+    """
+    failed = _saved(n=1, er=2, ed=_digest("boom"), e=None, k=True)
+    bang = {**failed, "ed": _digest("bang")}
+    error = {1: {"error": _ECHO, "ed": _digest("boom")}}
+    for name, reports, kwargs, want in (
+        ("its step count", [failed], {}, error),
+        ("its step index", [_saved(p=1, er=2, ed=_digest("boom"), e=None, k=True)], {}, error),
+        ("of an earlier turn", [{**failed, "t": _sha("inv-0")}], {}, error),
+        ("the one whose error the step says", [failed, bang], {}, error),
+        ("the later of two whose errors the step says", [{**failed, "ed": _digest(_ECHO)}, failed], {}, error),
+        ("metadata_only", [failed], {"privacy_mode": "metadata_only"}, {}),
+        ("another error", [bang], {}, {}),
+        ("no digest", [_saved(n=1, er=2, e=None, k=True)], {}, {}),
+        ("an error with a reply", [{**failed, "er": 1}], {}, {}),
+        ("another transcript", [{**failed, "tx": "b" * 16}], {}, {}),
+        ("written before", [failed], {"emitted": {0, 1}}, {}),
+        ("a step that another report claims", [failed, _saved(p=1)], {}, {1: {"fallback_event_id": _HOOK_ROW}}),
+        ("a report with a hook row", [{**failed, "e": _HOOK_ROW}], {}, {}),
+    ):
+      with self.subTest(name):
+        st = {"transcript_path_hash": "a" * 64, "llm_reports": reports}
+        self.assertEqual(self._plan([_reply(1, _ECHO)], st, **{"emitted": {0}, **kwargs}).overrides, want)
+
+  def test_full_hook_makes_the_step_of_a_report_without_a_hook_row_an_error_when_each_claim_has_another_reply_or_error(self) -> None:
+    """An earlier attempt of the call wrote a hook row and claims the step that the call starts at, and a later attempt failed and wrote none.
+
+    Under `full`, when the step, not cut short, has another reply or error
+    than each report that claims it (`other`), and says the later attempt's
+    error, it still becomes an error by that attempt's digest. Before, any
+    claim kept it a reply, though the step named no hook row. A claim that the
+    step does not disprove, and one of the hook's own report, still keep it.
+    """
+    retry = _saved(n=1, er=2, ed=_digest("boom"), e=None, k=True)
+    partial = _saved(n=1, er=1, o=_sha("Partial"))
+    limit = _saved(n=1, er=2, ed=_digest("rate limit"))
+    echo = [_reply(1, _ECHO)]
+    error = {1: {"error": _ECHO, "ed": _digest("boom")}}
+    named = {1: {"fallback_event_id": _HOOK_ROW}}
+    own = llm_errors.report_facts({"modelOutput": "x", "initialNumSteps": 1}, inv="inv-1", redact=_redact)
+    for name, steps, reports, kwargs, want in (
+        ("a reply that an error cut short", echo, [partial, retry], {}, error),
+        ("another error alone", echo, [limit, retry], {}, error),
+        ("another error alone, of the same call", echo, [{**limit, "c": 0}, {**retry, "c": 0}], {}, error),
+        ("another error alone, of another call", echo, [{**limit, "c": 0}, {**retry, "c": 1}], {}, error),
+        ("a reply", echo, [_saved(n=1, o=_sha("Done.")), retry], {}, error),
+        ("the later attempt first", echo, [retry, partial], {}, error),
+        ("two claims", echo, [partial, _saved(p=1, er=2, ed=_digest("rate limit"), e=_OTHER_HOOK_ROW), retry], {}, error),
+        ("the same error", echo, [_saved(n=1, er=2, ed=_digest("boom")), retry], {}, {1: {**error[1], "fallback_event_id": _HOOK_ROW}}),
+        ("the same reply", echo, [_saved(n=1, o=_sha(_ECHO)), retry], {}, named),
+        ("a claim without a digest", echo, [_saved(n=1), retry], {}, named),
+        ("one of two claims without a digest", echo, [partial, _saved(p=1, e=_OTHER_HOOK_ROW), retry], {}, {}),
+        ("a step cut short", [_reply(1, _ECHO, truncated_fields=["content"])], [partial, retry], {}, named),
+        ("the hook's own report", echo, [partial, retry], {"report": own}, {}),
+        ("another error than the later attempt's", echo, [partial, {**retry, "ed": _digest("bang")}], {}, {}),
+        ("metadata_only", echo, [partial, retry], {"privacy_mode": "metadata_only"}, named),
+    ):
+      with self.subTest(name):
+        st = {"transcript_path_hash": "a" * 64, "llm_reports": reports}
+        self.assertEqual(self._plan(steps, st, **{"emitted": {0}, **kwargs}).overrides, want)
 
   def test_full_hook_tells_by_their_digests_which_of_two_reports_a_step_is_of(self) -> None:
     """Two attempts of a call can report the step that the call starts at.
@@ -1061,6 +1185,121 @@ class TestPlanRows(unittest.TestCase):
     # The other steps of the batch can still name it, by position.
     self.assertEqual(self._links([_reply(3, "Done."), _reply(4, "Done.")], [done, _saved(p=4, e=_OTHER_HOOK_ROW)]), {3: _HOOK_ROW, 4: _OTHER_HOOK_ROW})
 
+  def test_full_hook_names_the_report_of_its_turn_by_its_echo_and_not_by_the_echos_message(self) -> None:
+    """An `ERROR_MESSAGE` step that repeats an echo of the batch is of the echo's failure.
+
+    So for a report without its step index or count, the echo is the one step
+    left that says its error, and it names the report's hook row. Before, the
+    message said the error too, so neither step named the hook row, and the
+    failure counted twice. A message that repeats no echo still names it.
+    """
+    failed = _saved(er=2, ed=_digest("boom"))
+    for name, steps, kwargs, want in (
+        ("an echo and its message", [_reply(1, _ECHO), _message(2, "boom")], {}, {1: _HOOK_ROW}),
+        ("a message after a tool", [_reply(1, _ECHO), _tool(2), _message(3, "boom")], {}, {3: _HOOK_ROW}),
+        ("metadata_only", [_reply(1, _ECHO), _message(2, "boom")], {"privacy_mode": "metadata_only"}, {}),
+    ):
+      with self.subTest(name):
+        self.assertEqual(self._links(steps, [failed], **kwargs), want)
+
+  def test_full_hook_names_no_report_of_its_turn_by_the_message_of_an_echo_of_an_earlier_batch(self) -> None:
+    """An `ERROR_MESSAGE` step that names an echo of an earlier batch in `error_of` is of the echo's failure too.
+
+    So it never names the hook row of a report without its step index or count
+    that has the same error. Before, it named both, so the view left out the
+    message and that hook row, and two failures counted as one. A message that
+    names no echo still names the hook row.
+    """
+    failed = _saved(er=2, ed=_digest("boom"))
+    error_of = {2: {"error_of": _event_id(1)}}
+    named = {2: {"fallback_event_id": _HOOK_ROW}}
+    for name, echoes, steps, kwargs, want in (
+        ("the message of an echo", [_echo()], [_message(2, "boom")], {}, error_of),
+        ("of the same call", [_echo(ci=0)], [_message(2, "boom", call_index=0)], {}, error_of),
+        ("no echo", [], [_message(2, "boom")], {}, named),
+        ("an echo of another error", [_echo(error="bang")], [_message(2, "boom")], {}, named),
+        ("an echo of another transcript", [{**_echo(), "tx": "b" * 16}], [_message(2, "boom")], {}, named),
+        ("a message after a tool", [_echo()], [_tool(2), _message(3, "boom")], {}, {3: {"fallback_event_id": _HOOK_ROW}}),
+        ("metadata_only", [_echo()], [_message(2, "boom")], {"privacy_mode": "metadata_only"}, {}),
+    ):
+      with self.subTest(name):
+        st = {"transcript_path_hash": "a" * 64, "llm_reports": [failed], **({"error_echoes": echoes} if echoes else {})}
+        self.assertEqual(self._plan(steps, st, emitted={0, 1}, **kwargs).overrides, want)
+
+  def test_full_hook_names_no_report_of_its_turn_by_the_step_of_an_earlier_report_without_a_hook_row(self) -> None:
+    """A failed report of an earlier turn wrote no hook row, and the echo at which its call starts says its error.
+
+    The echo is of that report's failure, and its message of the echo's, so
+    neither names the hook row of a report of this turn without its step
+    index or count that has the same error. Before, the echo named that hook
+    row, so the view left out the hook row and the message, and two failures
+    counted as one. A later step that says the error still names the hook
+    row, and so does the echo when the earlier report has another error. A
+    message alone at that start is of the earlier failure too, so it names
+    the hook row only when that report is not kept.
+    """
+    boom = _digest("boom")
+    earlier = _saved(p=1, er=2, ed=boom, e=None, k=True, inv="inv-0")
+    failed = _saved(er=2, ed=boom)
+    echo, message = _reply(1, _ECHO), _message(2, "boom")
+    error, paired, named = {"error": _ECHO, "ed": boom}, {2: {"echo": 1}}, {"fallback_event_id": _HOOK_ROW}
+    for name, steps, reports, kwargs, want in (
+        ("an echo and its message", [echo, message], [earlier], {}, {1: error, **paired}),
+        ("an echo alone", [echo], [earlier], {}, {1: error}),
+        ("by its step count", [echo, message], [_saved(n=1, er=2, ed=boom, e=None, k=True, inv="inv-0")], {}, {1: error, **paired}),
+        ("of this turn", [echo, message], [_saved(p=1, er=2, ed=boom, e=None, k=True)], {}, {1: error, **paired}),
+        ("a later step that says the error", [echo, message, _user(3), _message(4, "boom")], [earlier], {}, {1: error, **paired, 4: named}),
+        ("no earlier report", [echo, message], [], {}, {1: {"error": "boom", **named}, **paired}),
+        ("an earlier report with a hook row", [echo, message], [_saved(p=1, er=2, ed=boom, e=_OTHER_HOOK_ROW, inv="inv-0")], {}, {1: {**error, "fallback_event_id": _OTHER_HOOK_ROW}, **paired}),
+        ("an earlier report of another error", [echo, message], [{**earlier, "ed": _digest("bang")}], {}, {1: {"error": "boom", **named}, **paired}),
+        ("metadata_only", [echo, message], [earlier], {"privacy_mode": "metadata_only"}, {1: {"error": "boom"}, **paired}),
+        ("a message alone at that start", [_message(1, "boom")], [earlier], {}, {}),
+        ("a message alone, no earlier report", [_message(1, "boom")], [], {}, {1: named}),
+    ):
+      with self.subTest(name):
+        st = {"transcript_path_hash": "a" * 64, "llm_reports": [*reports, failed]}
+        self.assertEqual(self._plan(steps, st, emitted={0}, **kwargs).overrides, want)
+
+  def test_full_hook_names_no_report_of_its_turn_by_a_step_before_the_start_of_its_call(self) -> None:
+    """A report of this turn without its step index or count wrote a hook row, and the hook knew where its call starts (`b`).
+
+    A late echo of an earlier failure before that start says the report's
+    error, but it is not of the report's call, so neither it nor its message
+    names the hook row, also when the earlier report gave neither position
+    or is not kept. Before, the echo named it, so the view left out the hook
+    row and the message, and two failures counted as one. The same holds for
+    a reply. The report's own echo or reply, at the start, still names it,
+    and so does the late echo when no start is known or the start is at the
+    echo (see the README). Under `metadata_only` no step names such a report.
+    """
+    boom = _digest("boom")
+    earlier = _saved(er=2, ed=boom, e=None, k=True, inv="inv-0")
+    first = _saved(p=1, er=2, ed=boom, e=None, k=True, inv="inv-0")
+
+    def failed(**fields: Any) -> dict[str, Any]:
+      return _saved(er=2, ed=boom, **fields)
+
+    late = [_reply(1, _ECHO), _message(2, "boom"), _user(3)]
+    own = [*late, _reply(4, _ECHO), _message(5, "boom")]
+    two = [_reply(1, _ECHO), _message(2, "boom"), _reply(3, _ECHO), _message(4, "boom"), _user(5)]
+    done = _saved(o=_sha("Done."), b=3)
+    for name, steps, reports, kwargs, want in (
+        ("an echo and its message", late, [earlier, failed(b=4)], {}, {}),
+        ("no earlier report", late, [failed(b=4)], {}, {}),
+        ("its own echo", own, [earlier, failed(b=4)], {}, {4: _HOOK_ROW}),
+        ("a start right after an echo", own, [earlier, failed(b=5)], {}, {}),
+        ("two earlier failures", two, [first, earlier, failed(b=6)], {}, {}),
+        ("a reply before the start", [_reply(1, "Done."), _user(2)], [done], {}, {}),
+        ("its own reply", [_reply(1, "Done."), _user(2), _reply(3, "Done.")], [done], {}, {3: _HOOK_ROW}),
+        ("no start", late, [earlier, failed()], {}, {1: _HOOK_ROW}),
+        ("a start at the echo", late, [earlier, failed(b=1)], {}, {1: _HOOK_ROW}),
+        ("a start that is no step index", late, [earlier, failed(b=True)], {}, {1: _HOOK_ROW}),
+        ("two earlier failures, no start", two, [first, earlier, failed()], {}, {3: _HOOK_ROW}),
+        ("metadata_only", own, [earlier, failed(b=4)], {"privacy_mode": "metadata_only"}, {}),
+    ):
+      with self.subTest(name):
+        self.assertEqual(self._links(steps, reports, **kwargs), want)
+
   def test_many_steps_and_reports_that_match_by_digest_take_little_time(self) -> None:
     """500 steps that each have the reply, or say the error, of each of 16 reports of the turn.
 
@@ -1127,11 +1366,11 @@ class TestPlanRows(unittest.TestCase):
   def test_commit_forgets_where_calls_start_once_the_transcript_is_renumbered(self) -> None:
     for flag in ("turn_transcript_rotated", "_active_cursor_reset"):
       with self.subTest(flag=flag):
-        st = {"transcript_path_hash": "a" * 64, flag: True, "llm_reports": [_saved(n=1, p=2, c=0), "junk"]}
+        st = {"transcript_path_hash": "a" * 64, flag: True, "llm_reports": [_saved(n=1, p=2, c=0), _saved(b=3, e=_OTHER_HOOK_ROW), "junk"]}
         plan = self._plan([_reply(2, "Done.")], st, emitted={0})
         self.assertEqual(plan.overrides, {})
         plan.commit(st, [])
-        self.assertEqual(st["llm_reports"], [_saved(c=0), "junk"])
+        self.assertEqual(st["llm_reports"], [_saved(c=0), _saved(e=_OTHER_HOOK_ROW), "junk"])
 
   def test_commit_returns_only_the_ids_of_written_error_rows(self) -> None:
     steps = [_user(0), _reply(1, "Boom."), _message(2, "Boom."), _reply(3, _ECHO)]
@@ -1246,7 +1485,7 @@ class TestRememberReport(unittest.TestCase):
   def test_report_of_another_transcript_is_not_kept(self) -> None:
     """The hook passes the hash of the report's path, of which the state keeps the first 16 digits. Without one, as before."""
     report = llm_errors.report_facts({"modelOutput": "Done."}, inv="inv-1")
-    for name, transcript, want in (
+    for name, path_hash, want in (
         ("the hook's", "a" * 24, [_saved()]),
         ("the hook's, whole", "a" * 64, [_saved()]),
         ("none", "", [_saved()]),
@@ -1254,7 +1493,7 @@ class TestRememberReport(unittest.TestCase):
         ("the same first 16 digits", "a" * 16 + "b" * 8, [_saved()]),
     ):
       with self.subTest(name):
-        self.assertEqual(self._remember(report, [self._hook_row()], transcript=transcript), want)
+        self.assertEqual(self._remember(report, [self._hook_row()], transcript=path_hash), want)
     st = {"transcript_path_hash": "a" * 64, "llm_reports": [_saved(e=_OTHER_HOOK_ROW)]}
     self.assertEqual(self._remember(report, [self._hook_row(_OTHER_HOOK_ROW)], st, transcript="b" * 24), [_saved(e=_OTHER_HOOK_ROW)])
 
@@ -1323,8 +1562,30 @@ class TestRememberReport(unittest.TestCase):
     report = llm_errors.report_facts({"modelOutput": "Done.", "initialNumSteps": 3, "stepIdx": 4}, inv="inv-1", model="pro")
     for flag in ("turn_transcript_rotated", "_active_cursor_reset"):
       with self.subTest(flag=flag):
-        st = {"transcript_path_hash": "a" * 64, flag: True, "llm_reports": [_saved(n=1, p=2, e=_OTHER_HOOK_ROW)]}
-        self.assertEqual(self._remember(report, [self._hook_row()], st), [_saved(e=_OTHER_HOOK_ROW), _saved(md=_sha("pro"))])
+        st = {"transcript_path_hash": "a" * 64, flag: True, "llm_reports": [_saved(n=1, p=2, e=_OTHER_HOOK_ROW), _saved(b=3, e="c" * 32)]}
+        self.assertEqual(self._remember(report, [self._hook_row()], st), [_saved(e=_OTHER_HOOK_ROW), _saved(e="c" * 32), _saved(md=_sha("pro"))])
+
+  def test_entry_of_a_report_without_its_position_keeps_the_start_of_the_latest_call(self) -> None:
+    """In both modes, only with a hook row and while step indexes hold: no step before that start is the report's (`b`)."""
+    failed, done = {"error": "boom"}, {"modelOutput": "Done."}
+    error_row, reply_row = [self._hook_row(event_type="LLM_ERROR")], [self._hook_row()]
+    for privacy_mode in _MODES:
+      for name, payload, rows, flags, want in (
+          ("an error alone", failed, error_row, {"pre_inv_step_baseline": 4}, 4),
+          ("a reply", done, reply_row, {"pre_inv_step_baseline": 4}, 4),
+          ("no hook row", failed, [], {"pre_inv_step_baseline": 4}, None),
+          ("a step count", {**failed, "initialNumSteps": 3}, error_row, {"pre_inv_step_baseline": 4}, None),
+          ("a step index", {**failed, "stepIdx": 5}, error_row, {"pre_inv_step_baseline": 4}, None),
+          ("a start at 0", failed, error_row, {"pre_inv_step_baseline": 0}, None),
+          ("no start", failed, error_row, {}, None),
+          ("a start that is no step index", failed, error_row, {"pre_inv_step_baseline": True}, None),
+          ("turn_transcript_rotated", failed, error_row, {"pre_inv_step_baseline": 4, "turn_transcript_rotated": True}, None),
+          ("_active_cursor_reset", failed, error_row, {"pre_inv_step_baseline": 4, "_active_cursor_reset": True}, None),
+      ):
+        with self.subTest(name, privacy_mode=privacy_mode):
+          report = llm_errors.report_facts(payload, inv="inv-1", redact=_redact)
+          entry = self._remember(report, rows, {"transcript_path_hash": "a" * 64, **flags}, privacy_mode=privacy_mode)[-1]
+          self.assertEqual(entry.get("b"), want)
 
 
 class TestRedelivery(unittest.TestCase):

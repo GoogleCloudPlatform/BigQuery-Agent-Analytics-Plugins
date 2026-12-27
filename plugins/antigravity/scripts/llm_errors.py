@@ -18,7 +18,9 @@ A PostInvocation hook reports one model call. The report of a failed call gives
 its `error`, and it can still give a reply in `modelOutput`. The report gives the
 error alone when its reply is blank, is only its error, or is its error after a
 one-line label, like "Request failed: <error>". Thinking is never a reply, and a
-reply that was cut short is never taken for the error alone.
+reply that was cut short is never taken for the error alone. Nor is a reply of
+only brackets, quotes and the like, such as the empty JSON result "[]" or "{}",
+unless the error too is only such characters.
 
 `outcome` sorts a report into one of three:
 
@@ -90,9 +92,9 @@ def gives_error_alone(reply: str, error: str) -> bool:
 
   That is when the reply is blank, equals the error, or is the error after a
   one-line label that ends in ":", like "Request failed: <error>". Case and the
-  characters that wrap a text are ignored. A blank error is never given, but
-  one of only such characters, like "{}", is given by a reply that is blank
-  without them.
+  characters that wrap a text are ignored. A reply of only such characters,
+  such as the empty JSON result "[]" or "{}", is not blank: it only gives an
+  error of only such characters, like "{}". A blank error is never given.
 
   Args:
     reply: The reply of a report, or the text of a step.
@@ -100,11 +102,14 @@ def gives_error_alone(reply: str, error: str) -> bool:
   """
   if not error.strip():
     return False
-  reply = _norm(reply)
+  if not reply.strip():
+    return True
+  reply, error = _norm(reply), _norm(error)
+  if not reply:
+    return not error
   rest = _after_lead(reply)
   if not rest:
     return True
-  error = _norm(error)
   if not error:
     return False
   if rest in (error, _after_lead(error)):
