@@ -18262,14 +18262,16 @@ def _glued_after_quote(text: str, pos: int) -> bool:
 
 
 def _apostrophe_value_end(text: str, quote_at: int, stop: int) -> int:
-  """Returns the quote that closes a value in plain single quotes.
+  """Returns where the last character of a value in plain single quotes is.
 
   ``quote_at`` is the first single quote after the opening one. After
   backslashes, a shell closes the value there (``'abc\\'``), but Python source
   and a JSON string that holds it escape an apostrophe (``'it\\'s'``). Text
   glued to that quote and a later quote that is not escaped, before ``stop``,
   tell the second from the first. A double quote between the two may end a
-  string around the value, so the value then ends at the first.
+  string around the value, so that later quote does not count. Without one, as
+  in text that was cut, the value still holds the word glued to the first, up
+  to an ``&``, unless that is a secret key.
   """
   run = _leading_backslashes(text, quote_at)
   if not run:
@@ -18284,9 +18286,14 @@ def _apostrophe_value_end(text: str, quote_at: int, stop: int) -> int:
   # run is the one that escapes the quote.
   while end != -1 and _leading_backslashes(text, end) & run & -run:
     end = text.find("'", end + 1, stop)
-  if end == -1 or text.find('"', quote_at, end) != -1:
+  if end != -1 and text.find('"', quote_at, end) == -1:
+    return end
+  word = _GLUED_WORD_RE.match(text, quote_at + 1, stop)
+  key = _GLUED_ASSIGN_START_RE.match(text, quote_at + 1, stop)
+  if word is None or key and is_sensitive_key(key.group()[:-1].rstrip()):
     return quote_at
-  return end
+  amp = text.find("&", quote_at, word.end())
+  return (word.end() if amp == -1 else amp) - 1
 
 
 def _assign_val_mask_span(
@@ -18769,6 +18776,8 @@ def _scan_assign_val_end(
     entry = _next_entry_before_quote(text, val_start + 1, q_end, q_end, n)
     if entry is None and first == "'":
       close_at = _apostrophe_value_end(text, q_end, line_end)
+      if text[close_at] != "'":
+        return close_at + 1
       if close_at != q_end:
         entry = _next_entry_before_quote(
             text, val_start + 1, close_at, close_at, n

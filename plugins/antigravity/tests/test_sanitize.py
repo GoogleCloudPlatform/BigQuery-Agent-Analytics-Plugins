@@ -24594,7 +24594,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
   def test_escaped_apostrophe_does_not_end_a_single_quoted_secret(self) -> None:
     """Text glued to an escaped apostrophe is part of the secret when a later
     quote closes it on the same line, as in Python source and in JSON strings
-    that hold it. A shell value that ends with a backslash still ends there."""
+    that hold it. When none does, as in text that was cut, the glued word is. A
+    shell value that ends with a backslash still ends there."""
     red = "[REDACTED]"
     for text, want in (
         (r"password='v_secret\'v_secret_2'", f"password={red}"),
@@ -24605,6 +24606,11 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (r"password='v_secret\'v_secret_2&host='db1'", f"password={red}&host='db1'"),
         (r"password='v_secret\'&token='$v_secret_2'", f"password='{red}'&token={red}"),
         (r"--password 'v_secret\'v_secret_2' run", f"--password {red} run"),
+        (r"password='v_secret\'v_secret_2", f"password={red}"),
+        (r"password='v_secret\'v_secret_2$x host=db1", f"password={red} host=db1"),
+        (r"password='v_secret\'v_secret_2&API_KEY= $v_secret_3", f"password={red}&API_KEY= {red}"),
+        (r"f(password='v_secret\'v_secret_2, host=db1)", f"f(password={red}, host=db1)"),
+        (r"password='v_secret\'DB_PASSWORD= $v_secret_2", f"password='{red}'DB_PASSWORD= {red}"),
         (r"password='v_secret\'", f"password={red}"),
         (r"password='v_secret\' host='db1'", f"password={red} host='db1'"),
         (r"password='v_secret\'&host='db1'", f"password='{red}'&host='db1'"),

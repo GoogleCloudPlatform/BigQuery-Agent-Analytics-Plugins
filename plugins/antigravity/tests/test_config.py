@@ -1581,6 +1581,22 @@ class TestConfigResolution(unittest.TestCase):
     self.assertEqual(config._expand_path("~\\\\x", self.base_env), self.home / "x")
     self.assertEqual(config._expand_path("~//", self.base_env), self.home)
 
+  def test_no_script_defines_a_top_level_name_twice(self) -> None:
+    """A second definition silently replaces the first for the whole module,
+    so a new helper that reuses a name changes the code that had it."""
+    scripts_dir = Path(config.__file__).resolve().parent
+    for path in sorted(scripts_dir.glob("*.py")):
+      names: list[str] = []
+      for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+          names.append(node.name)
+        elif isinstance(node, ast.Assign):
+          names += [t.id for t in node.targets if isinstance(t, ast.Name)]
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+          names.append(ast.unparse(node.target))
+      with self.subTest(script=path.name):
+        self.assertEqual(sorted({n for n in names if names.count(n) > 1}), [])
+
   def test_escape_unquoted_windows_paths_ast_parity_and_linear_time(self) -> None:
     import bqaa_agy  # noqa: PLC0415
     import drainer  # noqa: PLC0415
