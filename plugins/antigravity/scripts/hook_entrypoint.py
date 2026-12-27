@@ -9700,6 +9700,14 @@ def handle_hook(
               explicit_call_output_truncated=model_output_truncated,
               explicit_call_thinking_truncated=model_thinking_truncated,
           )
+          # The same report again in its turn is of the hook row of its first
+          # delivery, which the step of its call names (llm_links).
+          if (
+              hook_report
+              and matched_same_turn_fb is not None
+              and matched_same_turn_fb.get("f") == fb_fp
+          ):
+            hook_report["e"] = str(matched_same_turn_fb.get("e") or "")
           emitted_rows = _rows_for(
               new_steps,
               cfg,
