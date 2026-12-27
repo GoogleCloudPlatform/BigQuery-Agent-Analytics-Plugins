@@ -28339,7 +28339,7 @@ class TestParityAndTranscript(unittest.TestCase):
         turn.write_step(turn.transcript, "PLANNER_RESPONSE", "another reply")
         turn.stop(other)
         # A smaller file is another one, even of what was there before.
-        held_in.write_text("" if how == "emptied" else '{"x": 1}\n', encoding="utf-8")
+        held_in.write_bytes(b"" if how == "emptied" else b'{"x": 1}\n')
         turn.fire(
             "PostInvocation",
             turn.owner,
@@ -29769,6 +29769,88 @@ class TestParityAndTranscript(unittest.TestCase):
           self.assertIn("later reply", self._live(later))
           self.assertNotIn(_CHILD_SECRET, self._live(sent + later))
 
+  def test_a_turn_waits_until_a_held_request_is_told_from_its_own(self) -> None:
+    """A turn waits while a held one may still write the request it asks.
+
+    Only the first event of the held turn is seen, before its transcript holds
+    the request. That grows by a system message, and the next turn asks the
+    same, or does not tell what it asks. What the held turn writes only then
+    would pass for its steps, also when the request of that one is the last
+    thing written by then, so it sends no text of either, and the turn after
+    it goes out. Once more of the held turn follows its request, that tells
+    it from the one of the next turn, which goes out.
+    """
+    cases = itertools.product(
+        ("owner", "global", "opted_out"),
+        ("nothing", "request", "reply"),
+        (True, False),
+    )
+    for held_by, written, told in cases:
+      with self.subTest(held_by=held_by, written=written, told=told):
+        turn, gpath, good = self._traced_turn(f"told_{held_by}_{written}_{told}")
+        held_in = turn.transcript
+        child = turn.child("child", "{}")
+        if held_by == "global":
+          gpath.write_text('{"projects":', encoding="utf-8")
+        elif held_by == "owner":
+          turn.set_policy(turn.owner, '{"enabled":')
+        else:
+          turn.set_policy(turn.owner, '{"enabled": false}')
+        ask = "continue" if told else f"{_CHILD_SECRET} prompt"
+        where = child if held_by == "owner" else turn.owner
+        turn.fire("PreInvocation", where, invocationNum=0, lastUserInput=ask)
+        self.assertEqual(turn.take_calls(), [])
+        gpath.write_text(good, encoding="utf-8")
+        turn.set_policy(turn.owner, "{}")
+        held = [
+            ("USER_INPUT", ask),
+            ("PLANNER_RESPONSE", f"{_CHILD_SECRET} held"),
+        ]
+        by_then = ("nothing", "request", "reply").index(written)
+        turn.write_step(held_in, "SYSTEM_MESSAGE", "unrelated growth")
+        for kind, text in held[:by_then]:
+          turn.write_step(held_in, kind, text)
+        asked = {"lastUserInput": "continue"} if told else {}
+        turn.fire("PreInvocation", turn.owner, invocationNum=0, **asked)
+        for kind, text in held[by_then:]:
+          turn.write_step(held_in, kind, text)
+        turn.write_step(held_in, "USER_INPUT", "continue")
+        turn.write_step(held_in, "PLANNER_RESPONSE", "next reply")
+        turn.fire("PostInvocation", turn.owner, invocationNum=0)
+        turn.stop(turn.owner)
+        sent = turn.take_calls()
+        later = turn.owner_turn("later reply")
+        self.assertNotIn(_CHILD_SECRET, json.dumps(sent + later))
+        self.assertEqual("next reply" in self._live(sent), written == "reply")
+        self.assertIn("later reply", self._live(later))
+
+  def test_a_held_request_is_looked_for_in_the_last_of_a_large_growth(self) -> None:
+    """A transcript that grew by more than is looked in does not wait for good."""
+    path = self.root / "large_growth.jsonl"
+    held = transcript.user_input_hash("continue")
+
+    def add(kind: str, content: str) -> int:
+      with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": kind, "content": content}) + "\n")
+      return path.stat().st_size
+
+    start = add("USER_INPUT", "an earlier request")
+    with mock.patch.object(hook_entrypoint, "_MAX_REQUEST_SCAN_BYTES", 512):
+      size = add("SYSTEM_MESSAGE", "x" * 2_048)
+      passed = [
+          hook_entrypoint._held_request_passed(
+              str(path), start, size, held, held, transcript_mod=transcript
+          )
+      ]
+      for kind, content in (("USER_INPUT", "continue"), ("PLANNER_RESPONSE", "a reply")):
+        size = add(kind, content)
+        passed.append(
+            hook_entrypoint._held_request_passed(
+                str(path), start, size, held, held, transcript_mod=transcript
+            )
+        )
+    self.assertEqual(passed, [False, False, True])
+
   def test_a_request_a_held_turn_has_yet_to_write_stays_noted_when_shared(
       self,
   ) -> None:
@@ -29869,6 +29951,63 @@ class TestParityAndTranscript(unittest.TestCase):
           self.assertNotIn("privacy_mode", doc)
         else:
           self.assertEqual(doc.get("privacy_mode"), "full")
+
+  def test_what_a_turn_wrote_by_a_blocked_stop_never_goes_out_live(self) -> None:
+    """What a turn blocked only at its Stop left unread sends no text later.
+
+    The turn runs in a child under no limit, and its reply is written before
+    its Stop, or just after, while a config the Stop needs cannot be read.
+    Once that reads again, the next turn starts in the owner and does not send
+    that reply. So it is with a SessionStart that finds the turn still open.
+    """
+    cases = itertools.product(
+        ("Stop", "SessionStart"), ("owner", "global", "child"), (True, False)
+    )
+    for event, broken, before in cases:
+      with self.subTest(event=event, broken=broken, before=before):
+        turn, gpath, good = self._traced_turn(f"at_{event}_{broken}_{before}")
+        child = turn.child("child", "{}")
+        turn.start(child)
+        self.assertTrue(turn.take_calls())
+        secret = f"{_CHILD_SECRET} reply"
+        if before:
+          turn.write_step(turn.transcript, "PLANNER_RESPONSE", secret)
+        if broken == "global":
+          gpath.write_text('{"projects":', encoding="utf-8")
+        else:
+          turn.set_policy(child if broken == "child" else turn.owner, '{"enabled":')
+        if event == "Stop":
+          turn.stop(child)
+        else:
+          turn.fire(event, child)
+        self.assertEqual(turn.take_calls(), [])
+        if not before:
+          turn.write_step(turn.transcript, "PLANNER_RESPONSE", secret)
+        gpath.write_text(good, encoding="utf-8")
+        turn.set_policy(turn.owner, "{}")
+        turn.set_policy(child, "{}")
+        sent = turn.owner_turn("next reply")
+        self.assertNotIn(_CHILD_SECRET, json.dumps(sent))
+        self._assert_turn_sent(sent, (False, "full"))
+        self.assertIn("next reply", self._live(sent))
+
+  def test_a_blocked_session_start_with_no_turn_open_limits_none(self) -> None:
+    """A blocked SessionStart limits no turn when none is open.
+
+    The turn before ended with its Stop. The next one goes out with its text,
+    also in the execution the SessionStart ran in.
+    """
+    turn, _gpath, _good = self._traced_turn("idle_session_start")
+    execution = {"executionId": "exec-resumed"}
+    turn.set_policy(turn.owner, '{"enabled":')
+    turn.fire("SessionStart", turn.owner, **execution)
+    self.assertEqual(turn.take_calls(), [])
+    self.assertNotIn("limited_turn", turn.state_doc())
+    turn.set_policy(turn.owner, "{}")
+    turn.start(turn.owner, **execution)
+    turn.write_step(turn.transcript, "PLANNER_RESPONSE", "next reply")
+    turn.stop(turn.owner, **execution)
+    self.assertIn("next reply", self._live(turn.take_calls()))
 
   def test_a_turn_blocked_by_a_refusal_never_sends_its_text(self) -> None:
     """A turn a config that could not be read blocked goes out without its text.
@@ -31409,7 +31548,7 @@ class TestParityAndTranscript(unittest.TestCase):
     held_dir = self.root / "held_elsewhere"
     conv = "conv-held-elsewhere"
     tx = self.root / "held_elsewhere.jsonl"
-    tx.write_text("{}\n", encoding="utf-8")
+    tx.write_bytes(b"{}\n")
     held_hash, ask = state.path_hash(str(tx)), state.path_hash("a request")
     ran = state.execution_hash("exec-held")
     self.assertTrue(

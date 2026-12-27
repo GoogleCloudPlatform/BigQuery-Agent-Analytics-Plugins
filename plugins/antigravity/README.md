@@ -784,7 +784,9 @@ tighten-only**:
   the steps it writes late, those read again once its transcript is replaced,
   and what its later events carry, also when the event it was blocked at names
   no transcript and none was read before: the limits then hold for the one a
-  later event names. The next turn starts as one does after a held turn (see
+  later event names. So it is with a turn blocked only at its `Stop`, or at a
+  `SessionStart` while it is still open, as what it wrote may not be read by
+  then. The next turn starts as one does after a held turn (see
   below), so it sends nothing the turn before left, nor does a late event of
   that turn.
 - **An unreadable user-global config fails closed too**: A user-global config
@@ -957,7 +959,11 @@ tighten-only**:
   as empty unless a held event found something in it. While the held turn has
   not written its request there, a turn that starts there and whose request may
   be the same (the same text, or either is not known) is held too, as the steps
-  of the two could not be told apart. When another file takes a listed
+  of the two could not be told apart. Only that request tells that it is
+  written, not what else the transcript grew by. Where it is the last one there,
+  it may as well be that of the new turn, which is then held too, unless only
+  the text of the new turn is known, or the transcript held the same text when a
+  held event last named it. When another file takes a listed
   transcript's place while it is read, what was read before still goes out. A
   transcript that is a link is never read, on Windows either.
 

@@ -933,7 +933,7 @@ class TestLatencyOfTranscriptSteps(_LatencyTestCase):
     for left_out in (True, False):
       with self.subTest(left_out=left_out):
         tx = self.root / f"held-{left_out}.jsonl"
-        tx.write_text(step(0), encoding="utf-8")
+        tx.write_bytes(step(0).encode("utf-8"))
         st: dict[str, object] = {}
         how = {"state_mod": state, "transcript_mod": transcript, "drain_all": True}
         read = hook_entrypoint._tail_transcript_into_state(st, str(tx), str(self.root), **how)
@@ -941,8 +941,8 @@ class TestLatencyOfTranscriptSteps(_LatencyTestCase):
         st["skip_transcript_hashes"] = [state.path_hash(str(tx))]
         st["llm_timing"] = {"gap": False}
         first_part = ("{not a step}\n" if left_out else "") + step(1)
-        with tx.open("a", encoding="utf-8") as fh:
-          fh.write(first_part + step(2))
+        with tx.open("ab") as fh:
+          fh.write((first_part + step(2)).encode("utf-8"))
         reads: list[int] = []
 
         def replaced_after_a_part(path: object, offset: int = 0, max_bytes: int = 262_144, **kwargs: object) -> object:
@@ -951,7 +951,7 @@ class TestLatencyOfTranscriptSteps(_LatencyTestCase):
           reads.append(offset)
           part = real_read(path, offset, len(first_part.encode("utf-8")), **kwargs)
           other = tx.with_name(f"other-{left_out}.jsonl")
-          other.write_text(step(0) + step(1), encoding="utf-8")
+          other.write_bytes((step(0) + step(1)).encode("utf-8"))
           other.replace(tx)
           return part
 

@@ -728,13 +728,16 @@ def _request_written_since(
     until: str,
     *,
     transcript_mod: Any,
+    passed: bool = False,
 ) -> bool:
   """Whether a transcript got a request between two sizes it had.
 
   The request ``until`` is the hash of, or any if empty, in a line that ends
   past ``start`` and by ``end``: one begun before ``start`` was not written
   yet then. What else grew the transcript tells nothing (see
-  state.note_held_request). False when it cannot be read, is smaller than
+  state.note_held_request). With ``passed``, only one that a step of a model
+  call, or another request, follows by then: the last request there may be
+  that of a turn that starts. False when it cannot be read, is smaller than
   ``end`` now, as then it is another file, or holds more than
   _MAX_REQUEST_SCAN_BYTES between the two, so the request stays noted.
   """
@@ -775,20 +778,65 @@ def _request_written_since(
       pass
   if data is None:
     return False
+  found = False
   # Only lines that end by then; the last may still be written.
   for line in data[: data.rfind(b"\n") + 1].split(b"\n"):
     # No step but one that names its type so can be a request.
-    if b"user_input" not in line.lower():
+    if not found and b"user_input" not in line.lower():
       continue
     try:
       step = json.loads(line.decode("utf-8", errors="replace"))
     except (ValueError, RecursionError):
       continue
-    if isinstance(step, dict) and _is_request_step(
-        step, until, transcript_mod=transcript_mod
-    ):
-      return True
+    if not isinstance(step, dict):
+      continue
+    if found:
+      if str(step.get("type") or "").upper() not in _STEPS_AFTER_REQUEST:
+        return True
+    elif _is_request_step(step, until, transcript_mod=transcript_mod):
+      if not passed:
+        return True
+      found = True
   return False
+
+
+def _held_request_passed(
+    transcript_path: str,
+    held_size: int,
+    size: int,
+    request_hash: str,
+    held_request: str,
+    *,
+    transcript_mod: Any,
+) -> bool:
+  """Whether a held turn wrote its request, for a turn that may ask the same.
+
+  Both hashes are empty for a request that is not known. What else grew the
+  transcript from ``held_size``, how large the held turn left it, to ``size``
+  does not tell, only that request does. Where it is the last one there, it
+  may as well be that of the turn that starts, so more has to follow it,
+  unless its text tells it is of that turn, as when only that is known, or
+  the held turn may have written it by ``held_size``, as one says the same
+  there. Only the last _MAX_REQUEST_SCAN_BYTES of each part are looked in.
+  """
+  if held_request:
+    either = not _request_written_since(
+        transcript_path,
+        max(0, held_size - _MAX_REQUEST_SCAN_BYTES),
+        held_size,
+        held_request,
+        transcript_mod=transcript_mod,
+    )
+  else:
+    either = not request_hash
+  return _request_written_since(
+      transcript_path,
+      max(held_size, size - _MAX_REQUEST_SCAN_BYTES),
+      size,
+      held_request,
+      transcript_mod=transcript_mod,
+      passed=either,
+  )
 
 
 def _hold_until_request(
@@ -907,7 +955,8 @@ def _skip_unverified_transcript_prefix(
   ``state`` as it was, when the transcript is not a regular file that can be
   read, or holds data but no complete line yet. So it does when the held turn
   may still write the same request there (see _may_be_held_request for
-  ``held_request``), as its steps would then be read as those of this turn.
+  ``held_request``), as its steps would then be read as those of this turn (see
+  _held_request_passed).
   """
   fd = -1
   inode = size = end = 0
@@ -921,7 +970,16 @@ def _skip_unverified_transcript_prefix(
   except (OSError, ValueError):
     return False
   try:
-    if size <= held_size and _may_be_held_request(request_hash, held_request):
+    if _may_be_held_request(request_hash, held_request) and not (
+        _held_request_passed(
+            transcript_path,
+            held_size,
+            size,
+            request_hash or "",
+            held_request or "",
+            transcript_mod=transcript_mod,
+        )
+    ):
       return False
     pos = size
     while pos > 0:
@@ -5727,10 +5785,12 @@ def handle_hook(
         keep_changes = True
       # The steps of this turn keep them for good, also those it writes late
       # and those read again; one a policy that cannot be read blocked sends
-      # no text (see state.limit_turn).
+      # no text (see state.limit_turn). A Stop runs no step, but what its turn
+      # wrote may be unread by then, or written late. So may that of a turn a
+      # SessionStart finds still open; with none open, it limits none.
       limit_dry_run = bool(st.get("held_steps") is True and st.get("dry_run") is True)
-      limit_text = ran_steps and bool(
-          refusal_hits or _policy_unreadable(own_cfg)
+      limit_text = bool(refusal_hits or _policy_unreadable(own_cfg)) and (
+          event_name != "SessionStart" or st.get("turn_active") is True
       )
       if (
           owner_event
