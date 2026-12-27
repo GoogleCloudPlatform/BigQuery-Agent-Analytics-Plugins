@@ -24632,6 +24632,53 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertNotIn("v_secret", once)
           self.assertEqual(bigquery_rest.redact_diagnostic(once, 0), once)
 
+  def test_secret_after_a_quoted_secret_that_ends_in_a_backslash_is_masked(
+      self,
+  ) -> None:
+    """In a shell, `'abc\'` is a whole value. A later quote may then open the
+    value of the next flag or key, so it must not end the first value: that
+    secret stayed visible. This holds for any text glued to the first one."""
+    red = "[REDACTED]"
+    for text, want in (
+        (
+            r"--password 'v_secret_1\'&&curl --token 'v_secret_2'",
+            f"--password '{red}'&&curl --token {red}",
+        ),
+        (
+            r"login --password='v_secret_1\'||login --password='v_secret_2'",
+            f"login --password='{red}'||login --password={red}",
+        ),
+    ):
+      for raw, out in (
+          (text, want),
+          (json.dumps({"c": text, "k": 1}), json.dumps({"c": want, "k": 1})),
+      ):
+        with self.subTest(case=raw):
+          self.assertEqual(sanitize.redact_text(raw), out)
+          self.assertEqual(sanitize.redact_diagnostic(raw, max_chars=0), out)
+          self.assertEqual(bigquery_rest.redact_diagnostic(raw, 0), out)
+    for key in ("--password ", "--password=", "DB_PASSWORD="):
+      for glue in ("&&", "||", ";", "|", ")&&", "&&curl -s ", "; login ", "x", "x||", "x ", "$x ", ""):
+        for flag in ("--token ", "--token=", "--password=", "TOKEN= "):
+          for value in ("'v_secret_2'", "'$v_secret_2'", "' v_secret_2'", "'v_secret_2", "v_secret_2"):
+            text = f"{key}'v_secret_1\\'{glue}{flag}{value}"
+            for raw in (text, json.dumps({"c": text, "k": 1})):
+              outs = {
+                  **self._mapping_row_outputs(raw),
+                  **self._mapping_diag_outputs(raw),
+              }
+              for surface, once in outs.items():
+                with self.subTest(case=raw, surface=surface):
+                  self.assertNotIn("v_secret", once)
+    # Only bigquery_rest masks these values. It needs the key before them, so no
+    # marker may hide that key, or sit right before it without quotes.
+    for key in ("--password ", "password="):
+      for glue in ("x||", "xf(", "x&", "x'||", "x'&&", "\\'x'&", "||"):
+        for entry in ("token: v_secret_2", "token : v_secret_2", "token: ',v_secret_2'", "token:v_secret_2", "API_KEY=\\n']v_secret_2'", "API_KEY =\\n]v_secret_2"):
+          raw = f"{key}'v_secret_1\\'{glue}{entry}"
+          with self.subTest(case=raw):
+            self.assertNotIn("v_secret", bigquery_rest.redact_diagnostic(raw, 0))
+
   def test_quoted_value_after_an_escaped_tab_or_line_break_is_masked(
       self,
   ) -> None:

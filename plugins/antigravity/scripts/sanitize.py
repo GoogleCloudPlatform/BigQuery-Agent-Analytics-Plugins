@@ -18261,39 +18261,79 @@ def _glued_after_quote(text: str, pos: int) -> bool:
   return not _bare_marker_ends_at(text, pos)
 
 
-def _apostrophe_value_end(text: str, quote_at: int, stop: int) -> int:
-  """Returns where the last character of a value in plain single quotes is.
+# What ends the text after an escaped apostrophe: a quote or the line.
+_APOSTROPHE_STOP_RE = re.compile(r"['\"\r\n]")
+# Shell operators that end a word glued to an escaped apostrophe.
+_WORD_END_RE = re.compile(r"[&|<>]")
+# That word, with the `=` or `:` after it when it ends in a key.
+_GLUED_WORD_SEP_RE = re.compile(_GLUED_WORD_RE.pattern + r"(?:\s*[:=])?")
+# What may come between a key's separator and the first character of its value.
+_VALUE_GAP_RE = re.compile(r"(?:\s|\\+[rnt])*(\\*['\"])?")
 
-  ``quote_at`` is the first single quote after the opening one. After
-  backslashes, a shell closes the value there (``'abc\\'``), but Python source
-  and a JSON string that holds it escape an apostrophe (``'it\\'s'``). Text
-  glued to that quote and a later quote that is not escaped, before ``stop``,
-  tell the second from the first. A double quote between the two may end a
-  string around the value, so that later quote does not count. Without one, as
-  in text that was cut, the value still holds the word glued to the first, up
-  to an ``&``, unless that is a secret key.
+
+def _apostrophe_tail_end(
+    text: str,
+    val_start: int,
+    val_end: int,
+    nul_bounds: tuple[int, ...],
+    masked: set[int],
+) -> int:
+  """Returns where the text ends that may belong to a value in plain single
+  quotes after an escaped apostrophe, or ``val_end`` when none may.
+
+  After backslashes, a shell closes the value at the first quote (``'abc\\'``),
+  but Python source and a JSON string that holds it escape an apostrophe
+  (``'it\\'s'``). Text glued to that quote may then be the rest of the secret,
+  up to a later quote on the line that is not escaped. A quote after a space,
+  ``=``, ``:``, or an opening bracket opens another value instead
+  (``'abc\\'&&login --token 'v'``), and one after a double quote may be outside
+  the string around the value. Without a closing quote, as in text that was
+  cut, the word glued to the first one may still belong to the secret, unless
+  it starts with a secret key, or holds one whose value starts at none of the
+  offsets in ``masked`` (``'abc\\'||token: v``): bigquery_rest may mask that
+  value, but only while it can see the key.
+
+  This only guesses, so callers mask this text but still scan it for other
+  secrets.
   """
+  quote_at = val_end - 1
   run = _leading_backslashes(text, quote_at)
-  if not run:
-    return quote_at
-  after = _backslash_run_end(text, quote_at + 1, stop)
-  if text[after : after + 1] != "'" and not _glued_after_quote(
-      text, quote_at + 1
+  if (
+      text[val_start] != "'"
+      or text[quote_at] != "'"
+      or not 0 < run < quote_at - val_start
   ):
-    return quote_at
-  end = text.find("'", quote_at + 1, stop)
-  # In JSON, the backslashes double at each level, so the lowest bit of the
-  # run is the one that escapes the quote.
-  while end != -1 and _leading_backslashes(text, end) & run & -run:
-    end = text.find("'", end + 1, stop)
-  if end != -1 and text.find('"', quote_at, end) == -1:
-    return end
-  word = _GLUED_WORD_RE.match(text, quote_at + 1, stop)
-  key = _GLUED_ASSIGN_START_RE.match(text, quote_at + 1, stop)
-  if word is None or key and is_sensitive_key(key.group()[:-1].rstrip()):
-    return quote_at
-  amp = text.find("&", quote_at, word.end())
-  return (word.end() if amp == -1 else amp) - 1
+    return val_end
+  nb_idx = bisect_right(nul_bounds, quote_at)
+  stop = nul_bounds[nb_idx] if nb_idx < len(nul_bounds) else len(text)
+  after = _backslash_run_end(text, val_end, stop)
+  if text[after : after + 1] != "'" and not _glued_after_quote(text, val_end):
+    return val_end
+  m = _APOSTROPHE_STOP_RE.search(text, val_end, stop)
+  while m is not None and m.group() == "'":
+    start = m.start() - _leading_backslashes(text, m.start())
+    # In JSON, the backslashes double at each level, so the lowest bit of the
+    # run is the one that escapes the quote.
+    if not (m.start() - start) & run & -run:
+      if (
+          text[start - 1] not in "=:([{,"
+          and not text[start - 1].isspace()
+          and _escape_start_before(text, val_end, start) == start
+      ):
+        return m.end()
+      break
+    m = _APOSTROPHE_STOP_RE.search(text, m.end(), stop)
+  word = _GLUED_WORD_RE.match(text, val_end, stop)
+  if word is None:
+    return val_end
+  keys_end = _GLUED_WORD_SEP_RE.match(text, val_end, stop).end()
+  for key in _GLUED_ASSIGN_START_RE.finditer(text, val_end, keys_end):
+    if is_sensitive_key(key.group()[:-1].rstrip()):
+      gap = _VALUE_GAP_RE.match(text, key.end(), stop)
+      if key.start() == val_end or masked.isdisjoint((gap.start(1), gap.end())):
+        return val_end
+  op = _WORD_END_RE.search(text, val_end, word.end())
+  return word.end() if op is None else op.start()
 
 
 def _assign_val_mask_span(
@@ -18774,16 +18814,6 @@ def _scan_assign_val_end(
     # A quote that opens the value of the next entry does not close this one
     # (password="abc host="db1"); the value ends before that entry's key.
     entry = _next_entry_before_quote(text, val_start + 1, q_end, q_end, n)
-    if entry is None and first == "'":
-      close_at = _apostrophe_value_end(text, q_end, line_end)
-      if text[close_at] != "'":
-        return close_at + 1
-      if close_at != q_end:
-        entry = _next_entry_before_quote(
-            text, val_start + 1, close_at, close_at, n
-        )
-        # The first quote does close a value right before the next entry.
-        return close_at + 1 if entry is None else max(entry[1], q_end + 1)
     return q_end + 1 if entry is None else entry[1]
 
   i = val_start
@@ -19174,6 +19204,7 @@ def _collect_spans_once(
   glue_bounds = _collect_safe_telemetry_glue_bounds(text)
   tok_bounds = boundaries | glue_bounds if glue_bounds else boundaries
   spans, truncated, dropped = _collect_private_key_spans(text)
+  assign_vals: list[tuple[int, int, int, bool]] = []
 
   if tok_bounds:
     for _, pat_no_b, prefix_re, replacement, needs_end_b in _TOKEN_PATTERN_SPECS:
@@ -19552,6 +19583,7 @@ def _collect_spans_once(
               or (val == "-" and val_end < f_end_eff)
           ):
             continue
+          assign_vals.append((len(spans), b, val_end, False))
           mask_start, mask_end = _assign_val_mask_span(text, b, val_end)
           spans.append((mask_start, mask_end, REDACTED, 1, 1))
           cli_pos = max(f_end_eff, val_end)
@@ -19612,6 +19644,7 @@ def _collect_spans_once(
         ):
           cli_pos = val_end
           continue
+        assign_vals.append((len(spans), val_start, val_end, False))
         mask_start, mask_end = _assign_val_mask_span(text, val_start, val_end)
         spans.append((mask_start, mask_end, REDACTED, 1, 1))
         cli_pos = val_end
@@ -19778,6 +19811,7 @@ def _collect_spans_once(
       if p_idx < n_prior and prior_starts[p_idx] <= val_start and prior_ends[p_idx] >= val_end:
         pos = val_end
         continue
+      assign_vals.append((len(spans), val_start, val_end, val_start > sep_end))
       # The quotes stay after an escaped break, as in bigquery_rest.
       mask_start, mask_end = _assign_val_mask_span(
           text, val_start, val_end, val_start > sep_end
@@ -19785,6 +19819,18 @@ def _collect_spans_once(
       spans.append((mask_start, mask_end, REDACTED, 1, 1))
       prev_env_end = val_end
       pos = val_end
+
+  # These masks grow last, so no pass above skips a secret in the added text.
+  masked = {span[0] for span in spans} if assign_vals else set()
+  for i, val_start, val_end, keep_quotes in assign_vals:
+    tail_end = _apostrophe_tail_end(
+        text, val_start, val_end, nul_bounds, masked
+    )
+    if tail_end > val_end:
+      mask_start, mask_end = _assign_val_mask_span(
+          text, val_start, tail_end, keep_quotes
+      )
+      spans[i] = (mask_start, mask_end, REDACTED, 1, 1)
 
   if priority_offset:
     spans = [
