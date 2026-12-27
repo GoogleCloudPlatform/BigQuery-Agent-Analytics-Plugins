@@ -72,6 +72,8 @@ _STOP_ROWS_MAX_BYTES = 4 * 1024 * 1024
 # write before anything else.
 _BACKLOG_DRAIN_MAX_BYTES = 4 * 1024 * 1024
 _BACKLOG_ROWS_MAX_BYTES = 4 * 1024 * 1024
+# State that the plan of a batch of rows changes (llm_links.Plan.commit).
+_ROW_PLAN_KEYS = ("error_echoes", "llm_reports")
 # errors.log gets at most one line per this many seconds about skipped
 # oversized transcript lines; the rest are counted in the next one.
 _OVERSIZED_WARN_COOLDOWN_S = 60.0
@@ -2196,8 +2198,13 @@ def _content_sigs(
     out_b = len(output_text.encode("utf-8", errors="replace"))
     think_b = len(thinking_text.encode("utf-8", errors="replace"))
     return f"bytes:{out_b}:{think_b}", f"bytes:{out_b}:0"
-  red_out = sanitize_mod.redact_text(output_text)
-  red_think = sanitize_mod.redact_text(thinking_text)
+  return _redacted_sigs(
+      sanitize_mod.redact_text(output_text), sanitize_mod.redact_text(thinking_text)
+  )
+
+
+def _redacted_sigs(red_out: str, red_think: str) -> tuple[str, str]:
+  """Returns (full_sig, output_only_sig) of a reply that is already redacted."""
   full_sig = hashlib.sha256(
       f"{red_out}\0{red_think}".encode("utf-8", errors="replace")
   ).hexdigest()[:16]
@@ -2683,6 +2690,28 @@ def _rotated_steps_match_live_turn(
   return False
 
 
+def _log_held_queue(
+    cfg: Any,
+    reason: str,
+    env_map: Mapping[str, str],
+    *,
+    state_mod: Any,
+    drainer_mod: Any,
+) -> None:
+  """Logs, at most once an hour, that no drainer starts for a queue flush keeps.
+
+  The line names the table and why (see drainer.describe_hold), not a path.
+  """
+  state_mod.append_error_log(
+      cfg.state_dir,
+      f"Background upload to {cfg.gcp_project}.{cfg.dataset}.{cfg.table} is "
+      f"held: {drainer_mod.describe_hold(reason)} Its rows stay queued (see "
+      "status).",
+      env=env_map,
+      once_per_s=3600.0,
+  )
+
+
 def _spawn_drainer(
     cfg: Any,
     rows: list[dict[str, Any]],
@@ -2706,7 +2735,12 @@ def _spawn_drainer(
       drainer_mod = importlib.import_module(
           f"{pkg}.drainer" if pkg else "drainer"
       )
-      drainer_mod.ensure_drainer(cfg)
+      drainer_mod.ensure_drainer(
+          cfg,
+          on_held=lambda reason: _log_held_queue(
+              cfg, reason, env_map, state_mod=state_mod, drainer_mod=drainer_mod
+          ),
+      )
     except Exception as exc:
       state_mod.append_error_log(
           cfg.state_dir,
@@ -3404,6 +3438,9 @@ def handle_hook(
     ):
       cfg = dataclasses.replace(cfg, dry_run=True)
       st["dry_run"] = True
+    elif stored_dry_run and not cfg.dry_run:
+      # The dry run ends here. A reply that it kept is no live answer.
+      _clear_reply_text(st)
     state_mod._drop_text_for_privacy_mode(st, cfg.privacy_mode, env=env_map)
     if st.pop("_unexpanded_tilde_root_scrubbed", False):
       scrubbed_unexpanded_root = True
@@ -4172,7 +4209,7 @@ def handle_hook(
           else []
       )
       prior_rows = (
-          transcript_mod.steps_to_rows(
+          _rows_for(
               steps_for_rows,
               cfg,
               conversation_id,
@@ -4326,9 +4363,7 @@ def handle_hook(
       redact = state_mod.sanitize_mod.redact_text
       if redact(output) != output or redact(thinking) != thinking:
         return None
-      return _content_sigs(
-          output, thinking, privacy_mode="full", sanitize_mod=state_mod.sanitize_mod
-      )[0]
+      return _redacted_sigs(output, thinking)[0]
 
     def _follow_steps(
         steps: list[dict[str, Any]],
@@ -4372,6 +4407,67 @@ def handle_hook(
         )
         if latency:
           schema_mod.add_latency(row, latency, cfg.max_row_bytes)
+
+    # Which LLM rows are errors. A report's facts, its error text too, are only
+    # held in memory, for this hook.
+    hook_report: dict[str, Any] | None = None
+    row_plan_faults: list[str] = []
+    relabeled_ids: set[str] = set()  # LLM rows that the plan made errors
+
+    def _guarded(work: Callable[[], Any], default: Any = None) -> Any:
+      """Returns `work()`. An error only costs the error refinements of LLM rows."""
+      try:
+        return work()
+      except Exception as exc:
+        if not row_plan_faults:  # Logged once per hook.
+          state_mod.append_error_log(
+              cfg.state_dir, f"LLM row plan skipped ({type(exc).__name__})", env=env_map
+          )
+        row_plan_faults.append(type(exc).__name__)
+        return default
+
+    def _row_mod(name: str) -> Any:
+      return importlib.import_module(f"{__package__}.{name}" if __package__ else name)
+
+    def _rows_for(
+        *args: Any,
+        timed: Mapping[int, Any] | None = None,
+        ahead: list[dict[str, Any]] | None = None,
+        **kwargs: Any,
+    ) -> list[dict[str, Any]]:
+      """`steps_to_rows` with the plan of the hook; `timed` steps stay replies.
+
+      The plan also sees the steps `ahead`, which come after these. Like the
+      steps that a row budget leaves out, they are planned again once written.
+      """
+      ctx = kwargs.get("hook_context")
+
+      def named(steps: Any) -> list[Any]:
+        """The steps, with the confirmed call number that each row will get."""
+        calls = transcript_mod.planner_calls(
+            steps, emitted_steps=kwargs.get("emitted_steps"),
+            planner_call_indices=kwargs.get("planner_call_indices"),
+            planner_call_inferred=kwargs.get("planner_call_inferred"),
+            hook_context=ctx)
+        return [s if c is None else {**s, "call_index": c}
+                for s, c in zip(steps, calls)]
+
+      plan = _guarded(lambda: _row_mod("llm_links").plan_rows(
+          named([*args[0], *(ahead or ())]), st, _row_mod("llm_errors"),
+          report=hook_report,
+          inv=kwargs.get("invocation_id"), keep=set(timed or ()),
+          emitted=kwargs.get("emitted_steps"), privacy_mode=cfg.privacy_mode,
+          denied=transcript_mod._is_denied_tool_error,
+          redact=state_mod.sanitize_mod.redact_text,
+          model=ctx.get("modelName") if isinstance(ctx, Mapping) else None,
+          event_id=lambda i: schema_mod.deterministic_event_id(
+              args[2], "LLM_RESPONSE", i, "planner")))
+      overrides = plan.overrides if plan else {}
+      rows = transcript_mod.steps_to_rows(*args, step_overrides=overrides, **kwargs)
+      done = (kwargs.get("budget_stopped_out") or {}).get("processed_steps", len(args[0]))
+      relabeled_ids.update(
+          _guarded(lambda: plan.commit(st, rows, done), set()) if plan else ())
+      return rows
 
     def _cursor() -> tuple[str, int, int]:
       return (
@@ -4417,13 +4513,13 @@ def handle_hook(
       """Returns the rows of the steps that fit in `budget` bytes, and how many.
 
       The steps kept end a line, so that a cursor can stop after them.
-      `convert(steps, calls, inferred, max_bytes, budget_out)` makes the rows
-      with the model calls in `plan` and fills `meta`. The calls of the steps
-      left out stay in `plan`, in their order. Without the line end of each
-      step, all steps are kept.
+      `convert(steps, calls, inferred, max_bytes, budget_out, ahead)` makes the
+      rows with the model calls in `plan` and fills `meta`; `ahead` has the
+      steps read after `steps`. The calls of the steps left out stay in `plan`,
+      in their order. Without the line end of each step, all steps are kept.
       """
       if budget <= 0 or len(step_ends) != len(steps):
-        return convert(steps, plan[0], plan[1], 0, None), len(steps)
+        return convert(steps, plan[0], plan[1], 0, None, []), len(steps)
       saved = (
           set(emitted_steps),
           set(emitted_planner_steps),
@@ -4433,15 +4529,16 @@ def handle_hook(
           list(plan[0]),
           list(plan[1]),
       )
+      saved_plan = {k: copy.deepcopy(st[k]) for k in _ROW_PLAN_KEYS if k in st}
       budget_out: dict[str, int] = {}
-      out = convert(steps, plan[0], plan[1], budget, budget_out)
+      out = convert(steps, plan[0], plan[1], budget, budget_out, [])
       if not budget_out:
         return out, len(steps)
       done = int(budget_out.get("processed_steps") or 0)
       keep = _stop_kept_steps(step_ends, done)
       if keep > done:
         # The cut fell inside the first line: write the rest of its steps.
-        out += convert(steps[done:keep], plan[0], plan[1], 0, None)
+        out += convert(steps[done:keep], plan[0], plan[1], 0, None, steps[keep:])
       elif keep < done:
         # The cut fell inside a line: write only the lines before it, from the
         # state before these steps.
@@ -4454,8 +4551,11 @@ def handle_hook(
         pending_planner_tool_names[:] = saved[4]
         plan[0][:] = saved[5]
         plan[1][:] = saved[6]
+        for k in _ROW_PLAN_KEYS:
+          st.pop(k, None)
+        st.update(saved_plan)
         meta.clear()
-        out = convert(steps[:keep], plan[0], plan[1], 0, None)
+        out = convert(steps[:keep], plan[0], plan[1], 0, None, steps[keep:])
       return out, keep
 
     def _keep_deferred_rest(
@@ -4572,11 +4672,12 @@ def handle_hook(
             inferred: list[bool],
             max_bytes: int,
             budget_out: dict[str, int] | None,
+            ahead: list[dict[str, Any]],
             owner: dict[str, Any] = owner,
             ctx: Mapping[str, Any] = ctx,
             meta: list[dict[str, int | None]] = meta,
         ) -> list[dict[str, Any]]:
-          return transcript_mod.steps_to_rows(
+          return _rows_for(
               c_steps,
               cfg,
               conversation_id,
@@ -4596,6 +4697,7 @@ def handle_hook(
               hook_context=ctx,
               max_total_bytes=max_bytes or None,
               budget_stopped_out=budget_out,
+              ahead=ahead,
           )
 
         part_rows, keep = (
@@ -4770,7 +4872,7 @@ def handle_hook(
           deferred_turns,
       )
       saved = copy.deepcopy(live)
-      turn_keys = ("last_stopped_turn", "pre_inv_step_baseline")
+      turn_keys = ("last_stopped_turn", "pre_inv_step_baseline", *_ROW_PLAN_KEYS)
       saved_turn = {k: copy.deepcopy(st[k]) for k in turn_keys if k in st}
 
       def _restore_gap() -> None:
@@ -4974,7 +5076,7 @@ def handle_hook(
           seg_planner_meta: list[dict[str, int | None]] = (
               planner_meta_out if planner_meta_out is not None else []
           )
-          seg_rows = transcript_mod.steps_to_rows(
+          seg_rows = _rows_for(
               seg_steps,
               cfg,
               conversation_id,
@@ -5210,6 +5312,7 @@ def handle_hook(
                 )
               if any(
                   r.get("event_type") in ("LLM_RESPONSE", "USER_MESSAGE_RECEIVED")
+                  or r.get("event_id") in relabeled_ids
                   for r in seg_rows
               ):
                 st["last_stopped_turn"] = {}
@@ -5254,6 +5357,7 @@ def handle_hook(
               )
             if any(
                 r.get("event_type") in ("LLM_RESPONSE", "USER_MESSAGE_RECEIVED")
+                or r.get("event_id") in relabeled_ids
                 for r in seg_rows
             ):
               st["last_stopped_turn"] = {}
@@ -5933,7 +6037,7 @@ def handle_hook(
               emitted_planner_call_indices=emitted_planner_call_indices,
               inferred_out=pre_call_inferred,
           )
-          emitted_pre_rows = transcript_mod.steps_to_rows(
+          emitted_pre_rows = _rows_for(
               new_steps,
               cfg,
               conversation_id,
@@ -6164,7 +6268,7 @@ def handle_hook(
               emitted_planner_call_indices=emitted_planner_call_indices,
               inferred_out=pre_adopt_inferred,
           )
-          emitted_pre_rows = transcript_mod.steps_to_rows(
+          emitted_pre_rows = _rows_for(
               new_steps,
               cfg,
               conversation_id,
@@ -6296,6 +6400,7 @@ def handle_hook(
             (max(emitted_planner_steps) + 1) if emitted_planner_steps else 0,
         )
       _timed(lambda t: t.call_started(llm_timing, llm_named, now_ms))
+      _guarded(lambda: _row_mod("llm_links").call_started(st, inv_id))
 
     elif event_name == "PreToolUse":
       _timed(lambda t: t.tool_began(llm_timing, llm_named.get("p")))
@@ -6517,7 +6622,7 @@ def handle_hook(
             strict_ambiguous=True,
             inferred_out=pt_call_inferred,
         )
-        emitted_other_rows = transcript_mod.steps_to_rows(
+        emitted_other_rows = _rows_for(
             other_steps,
             cfg,
             conversation_id,
@@ -6766,9 +6871,89 @@ def handle_hook(
           if isinstance(raw_post_user, str) and raw_post_user.strip()
           else ""
       )
+      # A failed attempt and its retry never share a hook row: an entry whose
+      # event id this report would take must have its outcome, and so must a
+      # completed call that drops it as a repeat. After Stop, a call of another
+      # outcome keeps the report in its turn. Without the module, as before.
+      # Where the report joins another turn below, its `inv` is that turn's.
+      hook_report = _guarded(
+          lambda: _row_mod("llm_errors").report_facts(
+              payload, inv=inv_id, cut=model_output_truncated,
+              redact=state_mod.sanitize_mod.redact_text,
+              ud=raw_post_user_hash, model=model_name,
+          )
+      )
+      report_er = hook_report["er"] if hook_report else None
+      hook_kw = (
+          hook_report["row"]
+          if hook_report
+          else {"event_type": "LLM_RESPONSE", "status": "OK"}
+      )
+      er_kw = {} if report_er is None else {"er": report_er}
+
+      def same_er(entry: Any) -> bool:
+        return not hook_report or _row_mod("llm_errors").same_outcome(report_er, entry)
+
+      # A report that comes again from an earlier turn writes no row (llm_links).
+      def redelivered() -> bool:
+        return bool(_guarded(lambda: _row_mod("llm_links").is_redelivery(
+            st, hook_report, privacy_mode=cfg.privacy_mode,
+            dry_run=cfg.dry_run), False))
+
+      # The event id of a new hook row of this call. Once the call has another
+      # row in the turn, the slot and a failure of the report set it apart.
+      def fallback_id() -> str:
+        key = f"{inv_id}:call-{model_call_num}"
+        if has_same_turn_other_fb:
+          slot = f"s-{fb_step_idx}" if has_fb_step_idx else fb_fp
+          key += f":x-{exec_fp}" if exec_fp else f":{slot}"
+          key += f":er-{report_er}" if report_er else ""
+        return schema_mod.deterministic_event_id(
+            conversation_id, hook_kw["event_type"], key, "hook_fallback"
+        )
+
+      # Keeps a new hook row of this call in the state, where later steps and
+      # reports look for it: its entry, given its event id, and the completed
+      # call of a report that names an execution.
+      def keep_row(eid: str, dr: bool, uh: str) -> None:
+        pm = payload.get("modelName")
+        tel = _extract_call_telemetry(
+            payload, fallback_model=pm if isinstance(pm, str) else model_name
+        )
+        more: dict[str, Any] = {"dr": True} if dr else {}
+        if has_fb_step_idx:
+          more["p"] = fb_step_idx
+        if uh:
+          more["uh"] = uh
+        if eid:
+          rec = {
+              "c": model_call_num, "i": inv_id, "t": trace_id, "s": inv_span,
+              "f": fb_fp, "e": eid, **tel, **er_kw, **more,
+          }
+          if exec_fp:
+            rec["x"] = exec_fp
+          if fb_out_sig and cfg.privacy_mode != "metadata_only":
+            rec["o"] = fb_out_sig
+          recent_fallbacks.append(rec)
+        if exec_fp:
+          full, out = _content_sigs(
+              model_output,
+              model_thinking,
+              privacy_mode=cfg.privacy_mode,
+              sanitize_mod=state_mod.sanitize_mod,
+          )
+          comp = {
+              "i": inv_id, "c": -1 if eff_call_idx is None else eff_call_idx,
+              "x": exec_fp, "f": full, "o": out, **tel, **er_kw, **more,
+          }
+          if comp not in last_turn_completed_calls:
+            last_turn_completed_calls.append(comp)
+
       matched_same_turn_fb: dict[str, Any] | None = None
       matched_prior_turn_fb: dict[str, Any] | None = None
+      held_prior_fb: dict[str, Any] | None = None
       has_same_turn_other_fb = False
+      retried_fb: dict[str, Any] = {}
       has_turn_discriminator = bool(exec_id_str) or has_fb_step_idx
       if (model_output or model_thinking) and model_call_num is not None:
         content_sig, fb_out_sig = _content_sigs(
@@ -6810,17 +6995,22 @@ def handle_hook(
               and entry.get("o") == fb_out_sig
           )
           if entry.get("i") == inv_id:
-            if stable_id_match or (
-                not x_conflict
-                and not p_conflict
-                and (entry.get("f") == fb_fp or output_only_match)
+            if same_er(entry) and (
+                stable_id_match
+                or (
+                    not x_conflict
+                    and not p_conflict
+                    and (entry.get("f") == fb_fp or output_only_match)
+                )
             ):
               matched_same_turn_fb = entry
               break
             has_same_turn_other_fb = True
+            # Another outcome in the same slot: this report can be its retry.
+            if not (same_er(entry) or x_conflict or p_conflict):
+              retried_fb = retried_fb or entry
           elif (
               has_turn_discriminator
-              and matched_prior_turn_fb is None
               and not x_conflict
               and not p_conflict
               and not (
@@ -6842,13 +7032,27 @@ def handle_hook(
                   )
               )
           ):
-            matched_prior_turn_fb = entry
+            # Of an earlier turn. Only an entry with the report's outcome lends
+            # its event id, but the dry run of that turn holds either way.
+            if same_er(entry):
+              matched_prior_turn_fb = matched_prior_turn_fb or entry
+            elif entry.get("dr"):
+              held_prior_fb = held_prior_fb or entry
 
       exec_call_key = (
           f"{inv_id}|{exec_id_str}:{eff_call_idx}"
           if (exec_id_str and eff_call_idx is not None)
           else ""
       )
+      if (
+          matched_same_turn_fb is None
+          and matched_prior_turn_fb is None
+          and held_prior_fb
+          and not cfg.dry_run
+      ):
+        # A report of a dry run's turn with another outcome than its entry is
+        # still of that turn, so it goes as one with that outcome: no live row.
+        matched_prior_turn_fb = held_prior_fb
       is_delayed_prior_retry = (
           matched_same_turn_fb is None and matched_prior_turn_fb is not None
       )
@@ -6862,6 +7066,9 @@ def handle_hook(
       matched_consumed_transcript_retry = False
       matched_stopped_empty_tx = False
       last_stopped = st.get("last_stopped_turn")
+      # Whether the dry run of the turn that the report is of holds for it, so
+      # that its entry keeps `dr`, also once the dry run ended.
+      report_held = False
       pretailed_post_steps: list[dict[str, Any]] | None = None
       pre_peek_saved: tuple[str, str, int, int, str] | None = None
       pre_peek_prior_offsets: dict[str, Any] | None = None
@@ -7726,7 +7933,7 @@ def handle_hook(
                   break
               if late_planner_match:
                 late_meta: list[dict[str, int | None]] = []
-                late_rows = transcript_mod.steps_to_rows(
+                late_rows = _rows_for(
                     pretailed_post_steps,
                     cfg,
                     conversation_id,
@@ -7986,6 +8193,8 @@ def handle_hook(
                     continue
                   if not _telemetry_compatible(comp, cur_telemetry):
                     continue
+                  if not same_er(comp):  # The loop below keeps the turn.
+                    continue
                   comp_f = str(comp.get("f") or "")
                   if cfg.privacy_mode == "metadata_only" and (
                       model_output or model_thinking
@@ -8087,6 +8296,10 @@ def handle_hook(
                   else None
               )
               turn_candidate_steps = pretailed_post_steps
+              # A completed call of another outcome drops only a report of the
+              # turn before; the loop below keeps a report of this turn in it.
+              kept_comps = [c for c in last_turn_completed_calls
+                            if has_new_turn_user or same_er(c)]
               if first_new_user_idx is None and pretailed_post_steps:
                 for pos, step_item in enumerate(pretailed_post_steps):
                   if _is_unemitted_user_input(step_item, eff_emitted_stop):
@@ -8143,7 +8356,7 @@ def handle_hook(
                   and (
                       matched_same_turn_fb_content
                       or _matches_prior_completed_call(
-                          last_turn_completed_calls,
+                          kept_comps,
                           cur_inv_id=inv_id,
                           exec_fp=exec_fp,
                           eff_call_idx=eff_call_idx,
@@ -8307,13 +8520,31 @@ def handle_hook(
                                       )
                                   )
                               )
-                              for comp in last_turn_completed_calls
+                              for comp in kept_comps
                           )
                       )
                   )
               ):
                 is_stopped_turn_retry = True
                 matched_consumed_transcript_retry = True
+
+          # The turn's last model step bounds neither the start nor the step
+          # of a later call that has no step. So a retry of a call that the
+          # turn kept a hook row of but read no step of, which names the
+          # call's executionId, can still match the call's completed call.
+          stopped_step_calls = (
+              last_stopped.get("ec")
+              if isinstance(last_stopped, Mapping)
+              and str(last_stopped.get("i") or "") == inv_id
+              else ()
+          ) or ()
+          retries_kept_call = (
+              bool(exec_fp)
+              and str(retried_fb.get("x") or "") == exec_fp
+              and eff_call_idx is not None
+              and eff_call_idx not in emitted_planner_call_indices
+              and eff_call_idx not in stopped_step_calls
+          )
           if (
               not is_stopped_turn_retry
               and not matched_stopped_empty_tx
@@ -8322,8 +8553,10 @@ def handle_hook(
               and not (stop_tx_rotated and has_unemitted_tx_steps)
               and not prompt_contradicts
               and not exec_num_contradicts
-              and not step_contradicts
-              and not lower_bound_contradicts
+              and (
+                  retries_kept_call
+                  or not (step_contradicts or lower_bound_contradicts)
+              )
           ):
             for comp in last_turn_completed_calls:
               comp_i = str(comp.get("i") or "")
@@ -8459,9 +8692,12 @@ def handle_hook(
                   and not model_thinking
                   and comp.get("o") == cur_out_sig
               ):
+                # A completed call of another outcome keeps the report in this
+                # turn, and does not drop it.
                 is_stopped_turn_retry = True
-                matched_consumed_transcript_retry = True
-                break
+                matched_consumed_transcript_retry = same_er(comp)
+                if matched_consumed_transcript_retry:
+                  break
           if (
               (is_stopped_turn_retry or matched_stopped_empty_tx)
               and not emitted_pretailed_late
@@ -8560,7 +8796,7 @@ def handle_hook(
                       else []
                   )
                   late_stop_rows = (
-                      transcript_mod.steps_to_rows(
+                      _rows_for(
                           flush_steps_to_emit,
                           cfg,
                           conversation_id,
@@ -8765,7 +9001,7 @@ def handle_hook(
                   else []
               )
               sc_rows = (
-                  transcript_mod.steps_to_rows(
+                  _rows_for(
                       sc_steps_to_emit,
                       cfg,
                       conversation_id,
@@ -8856,6 +9092,30 @@ def handle_hook(
               st["transcript_prefix_digest"] = pre_tail_digest
               st["prior_transcript_offsets"] = dict(pre_tail_prior_offsets)
               st.pop("_active_cursor_reset", None)
+          # Once live, the same report again of a dry run's hook row of the
+          # stopped turn, with no prompt or call since, is of that turn: the
+          # dry run holds, and it keeps no entry.
+          if (
+              not is_stopped_turn_retry
+              and not matched_stopped_empty_tx
+              and not has_turn_discriminator
+              and not has_unemitted_tx_steps
+              and not stop_tx_rotated
+              and not exec_num_contradicts
+              and not cfg.dry_run
+              and isinstance(matched_same_turn_fb, Mapping)
+              and matched_same_turn_fb.get("f") == fb_fp
+              and _telemetry_compatible(matched_same_turn_fb, cur_telemetry)
+              and _guarded(
+                  lambda: _row_mod("llm_links").is_replay(
+                      st, hook_report, str(matched_same_turn_fb.get("e") or ""),
+                      privacy_mode=cfg.privacy_mode,
+                  ),
+                  False,
+              )
+          ):
+            is_stopped_turn_retry = True
+            hook_report = None
       elif not is_delayed_prior_retry:
         turn_exec_id = str(st.get("turn_execution_id") or "")
         cur_baseline = int(st.get("pre_inv_step_baseline") or 0)
@@ -9354,7 +9614,10 @@ def handle_hook(
           st.pop("_active_cursor_reset", None)
 
       if is_delayed_prior_retry:
-        if not (bool(matched_prior_turn_fb.get("dr")) and not cfg.dry_run):
+        if not (bool(matched_prior_turn_fb.get("dr")) and not cfg.dry_run) and not redelivered():
+          # The report is of that earlier turn, and so is the entry it keeps.
+          if hook_report:
+            hook_report["inv"] = str(matched_prior_turn_fb["i"])
           content_obj = {
               "content": model_output,
               "content_bytes": len(model_output.encode("utf-8", errors="replace")),
@@ -9377,7 +9640,7 @@ def handle_hook(
             attrs["call_index"] = eff_call_idx
           rows.append(
               schema_mod.make_row(
-                  event_type="LLM_RESPONSE",
+                  **hook_kw,
                   session_id=conversation_id,
                   invocation_id=str(matched_prior_turn_fb["i"]),
                   trace_id=str(matched_prior_turn_fb["t"]),
@@ -9385,19 +9648,42 @@ def handle_hook(
                   parent_span_id=str(matched_prior_turn_fb["s"]),
                   content=content_obj,
                   attributes=attrs,
-                  status="OK",
                   event_id=str(matched_prior_turn_fb["e"]),
                   cfg=cfg,
               )
           )
+        else:
+          # A report that came again, or that the dry run holds, keeps no entry.
+          hook_report = None
       elif is_stopped_turn_retry:
+        # As before, a report that matches a hook row of the turn repeats it.
+        # After Stop, a retry of a call with a row of another outcome in the
+        # turn is a row of its own there, kept in the state as such rows are.
+        # The dry run of its turn holds, also after a SessionStart ends it.
+        # A report at a planner step that the hook already wrote is not: that
+        # step is the row of its call, which can be of an earlier turn.
+        retry_fb = matched_same_turn_fb or {}
+        retry_id = str(retry_fb["e"]) if retry_fb else (
+            fallback_id()
+            if retried_fb
+            and is_stopped_state
+            and not (has_fb_step_idx and fb_step_idx in emitted_planner_steps)
+            else ""
+        )
+        lst_dr = isinstance(last_stopped, Mapping) and (
+            last_stopped.get("i") == inv_id and bool(last_stopped.get("dr")))
+        retry_dr = bool(retry_fb.get("dr") or retried_fb.get("dr") or lst_dr)
+        report_held = retry_dr
         if (
             not matched_consumed_transcript_retry
-            and matched_same_turn_fb is not None
+            and retry_id
             and eff_call_idx not in emitted_planner_call_indices
             and (model_output or model_thinking)
-            and not (bool(matched_same_turn_fb.get("dr")) and not cfg.dry_run)
+            and not redelivered()
         ):
+          if not retry_fb:
+            keep_row(retry_id, retry_dr or cfg.dry_run, str(
+                retried_fb.get("uh") or lst_uh or raw_post_user_hash))
           content_obj = {
               "content": model_output,
               "content_bytes": len(model_output.encode("utf-8", errors="replace")),
@@ -9418,26 +9704,38 @@ def handle_hook(
             attrs["step_index"] = fb_step_idx
           if eff_call_idx is not None:
             attrs["call_index"] = eff_call_idx
-          rows.append(
-              schema_mod.make_row(
-                  event_type="LLM_RESPONSE",
-                  session_id=conversation_id,
-                  invocation_id=inv_id,
-                  trace_id=trace_id,
-                  span_id=uuid.uuid4().hex[:16],
-                  parent_span_id=inv_span,
-                  content=content_obj,
-                  attributes=attrs,
-                  status="OK",
-                  event_id=str(matched_same_turn_fb["e"]),
-                  cfg=cfg,
-              )
-          )
+          if not (retry_dr and not cfg.dry_run):
+            rows.append(
+                schema_mod.make_row(
+                    **hook_kw,
+                    session_id=conversation_id,
+                    invocation_id=inv_id,
+                    trace_id=trace_id,
+                    span_id=uuid.uuid4().hex[:16],
+                    parent_span_id=inv_span,
+                    content=content_obj,
+                    attributes=attrs,
+                    event_id=retry_id,
+                    cfg=cfg,
+                )
+            )
+        elif not is_stopped_state or (
+            exec_fp and exec_fp != lst_x and (lst_x or has_prior_exec_record)
+        ):
+          # A retry that writes no row while a later turn runs keeps no entry:
+          # it would be one of that turn. After Stop, it keeps one, so that the
+          # report is known when it comes again. But one that names another
+          # execution than the stopped turn, or one of an earlier turn, keeps
+          # none: it is not of that turn.
+          hook_report = None
       elif matched_stopped_empty_tx and isinstance(last_stopped, Mapping):
         inv_id = str(last_stopped["i"])
+        if hook_report:
+          hook_report["inv"] = inv_id
+        report_held = bool(last_stopped.get("dr"))
         trace_id = str(last_stopped["t"])
         inv_span = str(last_stopped["s"])
-        if model_output or model_thinking:
+        if (model_output or model_thinking) and not redelivered():
           content_obj = {
               "content": model_output,
               "content_bytes": len(model_output.encode("utf-8", errors="replace")),
@@ -9465,55 +9763,15 @@ def handle_hook(
               fallback_model=raw_pm_att if isinstance(raw_pm_att, str) else model_name,
           )
           matched_dry_run_fb = bool(lst_mutable.get("dr"))
+          new_eid = ""
           if matched_same_turn_fb is not None:
             attach_event_id = str(matched_same_turn_fb["e"])
             matched_dry_run_fb = bool(
                 matched_same_turn_fb.get("dr") or lst_mutable.get("dr")
             )
           elif model_call_num is not None:
-            disambig_fp = (
-                f"x-{exec_fp}"
-                if exec_fp
-                else (f"s-{fb_step_idx}" if has_fb_step_idx else fb_fp)
-            )
-            fallback_step_key = (
-                f"{inv_id}:call-{model_call_num}:{disambig_fp}"
-                if has_same_turn_other_fb
-                else f"{inv_id}:call-{model_call_num}"
-            )
-            attach_event_id = schema_mod.deterministic_event_id(
-                conversation_id,
-                "LLM_RESPONSE",
-                fallback_step_key,
-                "hook_fallback",
-            )
-            fb_rec = {
-                "c": model_call_num,
-                "i": inv_id,
-                "t": trace_id,
-                "s": inv_span,
-                "f": fb_fp,
-                "e": attach_event_id,
-                **attach_tel,
-            }
-            is_dr_idx = bool(cfg.dry_run or matched_dry_run_fb)
-            if is_dr_idx:
-              fb_rec["dr"] = True
-            matched_dry_run_fb = is_dr_idx
-            if exec_fp:
-              fb_rec["x"] = exec_fp
-            if has_fb_step_idx:
-              fb_rec["p"] = fb_step_idx
-            if fb_out_sig and cfg.privacy_mode != "metadata_only":
-              fb_rec["o"] = fb_out_sig
-            attach_uh = str(
-                (lst_mutable.get("uh") if isinstance(lst_mutable, Mapping) else "")
-                or raw_post_user_hash
-                or ""
-            )
-            if attach_uh:
-              fb_rec["uh"] = attach_uh
-            recent_fallbacks.append(fb_rec)
+            attach_event_id = new_eid = fallback_id()
+            matched_dry_run_fb = bool(cfg.dry_run or matched_dry_run_fb)
           else:
             unidx_sig, unidx_out_sig = _content_sigs(
                 model_output,
@@ -9539,7 +9797,7 @@ def handle_hook(
                   has_fb_step_idx and u_p != fb_step_idx
               ):
                 continue
-              if not _telemetry_compatible(u_entry, attach_tel):
+              if not (_telemetry_compatible(u_entry, attach_tel) and same_er(u_entry)):
                 continue
               u_rh = str(u_entry.get("rh") or "")
               u_rb = int(u_entry.get("rb") or 0)
@@ -9595,7 +9853,7 @@ def handle_hook(
                 )
                 if has_fb_step_idx and has_fb_p and fb_p != fb_step_idx:
                   continue
-                if not _telemetry_compatible(fb, attach_tel):
+                if not (_telemetry_compatible(fb, attach_tel) and same_er(fb)):
                   continue
                 if (
                     cfg.privacy_mode != "metadata_only"
@@ -9626,7 +9884,7 @@ def handle_hook(
                   and attach_tel.get(uk) == lst_mutable.get(uk)
                   for uk in ("in", "out", "th", "ca")
               )
-              if prior_usage_ok and (
+              if prior_usage_ok and same_er(lst_mutable) and (
                   (bool(prior_rh) and prior_rh == unidx_sig)
                   or (
                       (
@@ -9653,7 +9911,7 @@ def handle_hook(
               )
               attach_event_id = schema_mod.deterministic_event_id(
                   conversation_id,
-                  "LLM_RESPONSE",
+                  hook_kw["event_type"],
                   post_stop_step_key,
                   "hook_fallback",
               )
@@ -9662,6 +9920,7 @@ def handle_hook(
                   "rb": unidx_bytes,
                   "e": attach_event_id,
                   **attach_tel,
+                  **er_kw,
               }
               if has_fb_step_idx:
                 new_unidx_entry["p"] = fb_step_idx
@@ -9673,6 +9932,8 @@ def handle_hook(
               matched_dry_run_fb = is_dr_unidx
           lst_mutable["emitted_fb"] = True
           lst_mutable["fb_event_id"] = attach_event_id
+          lst_mutable.pop("er", None)
+          lst_mutable.update(er_kw)
           if model_output or model_thinking:
             attach_full_sig_rec, _ = _content_sigs(
                 model_output,
@@ -9727,36 +9988,13 @@ def handle_hook(
                     "step_index": fb_step_idx if has_fb_step_idx else None,
                 }],
             )
-            attach_full_sig, attach_out_sig = _content_sigs(
-                model_output,
-                model_thinking,
-                privacy_mode=cfg.privacy_mode,
-                sanitize_mod=state_mod.sanitize_mod,
-            )
-            attach_comp: dict[str, Any] = {
-                "i": inv_id,
-                "c": eff_call_idx if eff_call_idx is not None else -1,
-                "x": exec_fp,
-                "f": attach_full_sig,
-                "o": attach_out_sig,
-                **attach_tel,
-            }
-            if has_fb_step_idx:
-              attach_comp["p"] = fb_step_idx
-            if matched_dry_run_fb:
-              attach_comp["dr"] = True
-            attach_comp_uh = str(
-                (lst_mutable.get("uh") if isinstance(lst_mutable, Mapping) else "")
-                or raw_post_user_hash
-                or ""
-            )
-            if attach_comp_uh:
-              attach_comp["uh"] = attach_comp_uh
-            last_turn_completed_calls.append(attach_comp)
+          keep_row(new_eid, matched_dry_run_fb, str(
+              lst_mutable.get("uh") or raw_post_user_hash))
+          report_held = matched_dry_run_fb
           if not (matched_dry_run_fb and not cfg.dry_run):
             rows.append(
                 schema_mod.make_row(
-                    event_type="LLM_RESPONSE",
+                    **hook_kw,
                     session_id=conversation_id,
                     invocation_id=inv_id,
                     trace_id=trace_id,
@@ -9764,7 +10002,6 @@ def handle_hook(
                     parent_span_id=inv_span,
                     content=content_obj,
                     attributes=attrs,
-                    status="OK",
                     event_id=attach_event_id,
                     cfg=cfg,
                 )
@@ -9844,14 +10081,20 @@ def handle_hook(
         )
         if is_post_stop_attach_stopped_exec and isinstance(last_stopped, Mapping):
           inv_id = attach_stopped_inv_id
+          if hook_report:
+            hook_report["inv"] = inv_id
           trace_id = str(last_stopped["t"])
           inv_span = str(last_stopped["s"])
           exec_call_key = attach_stopped_exec_key
           prev_stopped_post_backlog = {}
+          # A late report of a call of a dry run's turn: the dry run holds.
+          report_held = bool(last_stopped.get("dr"))
         elif is_post_stop_missing_preinv:
           inv_num = _alloc_invocation_num(st)
           trace_id = uuid.uuid4().hex
           inv_id = f"{conversation_id}:inv-{inv_num}"
+          if hook_report:
+            hook_report["inv"] = inv_id
           inv_span = uuid.uuid4().hex[:16]
           st["invocation_num"] = inv_num
           st["trace_id"] = trace_id
@@ -10073,9 +10316,13 @@ def handle_hook(
         prior_emitted_floor = (
             (max(emitted_planner_steps) + 1) if emitted_planner_steps else 0
         )
-        _update_last_assistant_from_steps(
-            st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
-        )
+        # A report that the dry run of its stopped turn holds keeps no reply,
+        # so no later Stop answers with it.
+        keeps_reply = not report_held
+        if keeps_reply:
+          _update_last_assistant_from_steps(
+              st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
+          )
 
         baseline = max(
             int(st.get("pre_inv_step_baseline") or 0),
@@ -10114,7 +10361,15 @@ def handle_hook(
               explicit_call_output_truncated=model_output_truncated,
               explicit_call_thinking_truncated=model_thinking_truncated,
           )
-          emitted_rows = transcript_mod.steps_to_rows(
+          # The same report again in its turn is of the hook row of its first
+          # delivery, which the step of its call names (llm_links).
+          if (
+              hook_report
+              and matched_same_turn_fb is not None
+              and matched_same_turn_fb.get("f") == fb_fp
+          ):
+            hook_report["e"] = str(matched_same_turn_fb.get("e") or "")
+          emitted_rows = _rows_for(
               new_steps,
               cfg,
               conversation_id,
@@ -10131,6 +10386,7 @@ def handle_hook(
               planner_call_inferred=post_call_inferred,
               emitted_planner_meta=post_planner_meta,
               hook_context=payload,
+              timed=post_timed_calls,
           )
           _add_latencies(emitted_rows, post_timed_calls)
           _record_emitted_planner_calls(
@@ -10356,7 +10612,8 @@ def handle_hook(
         if saw_planner and exec_call_key and exec_call_key not in completed_exec_calls:
           completed_exec_calls.append(exec_call_key)
 
-        if model_output:
+        # The reply of a report that comes again is not this turn's.
+        if model_output and keeps_reply and not redelivered():
           state_mod.remember_reply_text(st, model_output, cfg.privacy_mode)
 
         if (
@@ -10376,6 +10633,7 @@ def handle_hook(
             _record_llm_call_bound(
                 llm_call_bounds, eff_call_idx, text_fallback=True
             )
+        if not saw_planner and (model_output or model_thinking) and not redelivered():
           content_obj = {
               "content": model_output,
               "content_bytes": len(model_output.encode("utf-8", errors="replace")),
@@ -10413,22 +10671,7 @@ def handle_hook(
             if matched_same_turn_fb is not None:
               fallback_event_id = str(matched_same_turn_fb["e"])
             else:
-              disambig_fp = (
-                  f"x-{exec_fp}"
-                  if exec_fp
-                  else (f"s-{fb_step_idx}" if has_fb_step_idx else fb_fp)
-              )
-              fallback_step_key = (
-                  f"{inv_id}:call-{model_call_num}:{disambig_fp}"
-                  if has_same_turn_other_fb
-                  else f"{inv_id}:call-{model_call_num}"
-              )
-              fallback_event_id = schema_mod.deterministic_event_id(
-                  conversation_id,
-                  "LLM_RESPONSE",
-                  fallback_step_key,
-                  "hook_fallback",
-              )
+              fallback_event_id = fallback_id()
               fb_rec: dict[str, Any] = {
                   "c": model_call_num,
                   "i": inv_id,
@@ -10437,8 +10680,9 @@ def handle_hook(
                   "f": fb_fp,
                   "e": fallback_event_id,
                   **fb_tel,
+                  **er_kw,
               }
-              if cfg.dry_run:
+              if cfg.dry_run or report_held:
                 fb_rec["dr"] = True
               if exec_fp:
                 fb_rec["x"] = exec_fp
@@ -10454,7 +10698,7 @@ def handle_hook(
             st["fallback_seq"] = fallback_seq
             fallback_step_key = f"{inv_id}:baseline-{baseline}:seq-{fallback_seq}"
             fallback_event_id = schema_mod.deterministic_event_id(
-                conversation_id, "LLM_RESPONSE", fallback_step_key, "hook_fallback"
+                conversation_id, hook_kw["event_type"], fallback_step_key, "hook_fallback"
             )
           if exec_fp:
             fb_full_sig, fb_comp_out_sig = _content_sigs(
@@ -10470,30 +10714,31 @@ def handle_hook(
                 "f": fb_full_sig,
                 "o": fb_comp_out_sig,
                 **fb_tel,
+                **er_kw,
             }
             if has_fb_step_idx:
               fb_comp["p"] = fb_step_idx
-            if cfg.dry_run:
+            if cfg.dry_run or report_held:
               fb_comp["dr"] = True
             if fb_uh_val:
               fb_comp["uh"] = fb_uh_val
             if fb_comp not in last_turn_completed_calls:
               last_turn_completed_calls.append(fb_comp)
-          rows.append(
-              schema_mod.make_row(
-                  event_type="LLM_RESPONSE",
-                  session_id=conversation_id,
-                  invocation_id=inv_id,
-                  trace_id=trace_id,
-                  span_id=uuid.uuid4().hex[:16],
-                  parent_span_id=inv_span,
-                  content=content_obj,
-                  attributes=attrs,
-                  status="OK",
-                  event_id=fallback_event_id,
-                  cfg=cfg,
-              )
-          )
+          if not (report_held and not cfg.dry_run):
+            rows.append(
+                schema_mod.make_row(
+                    **hook_kw,
+                    session_id=conversation_id,
+                    invocation_id=inv_id,
+                    trace_id=trace_id,
+                    span_id=uuid.uuid4().hex[:16],
+                    parent_span_id=inv_span,
+                    content=content_obj,
+                    attributes=attrs,
+                    event_id=fallback_event_id,
+                    cfg=cfg,
+                )
+            )
         if is_post_stop_attach_stopped_exec and isinstance(
             last_stopped, Mapping
         ):
@@ -10546,6 +10791,13 @@ def handle_hook(
       late_steps = _unfollowed([])
       if late_steps:
         _follow_steps(late_steps)
+      # For the steps of later hooks that name this report's hook row. A report
+      # that a dry run holds is kept as a dry run's, so that it writes no live
+      # row when it comes again. Then only an entry of its outcome tells that
+      # it came again, as while the hook runs dry.
+      _guarded(lambda: _row_mod("llm_links").remember_report(
+          st, hook_report, rows, privacy_mode=cfg.privacy_mode,
+          transcript=incoming_tx_hash, dry_run=cfg.dry_run or report_held))
 
     elif event_name == "Stop":
       trace_id, inv_id, inv_span = _ensure_active_turn(
@@ -10789,6 +11041,12 @@ def handle_hook(
         )
         stop_rest: tuple[list[int | None], list[bool]] = ([], [])
         stop_plan_clean = True
+        if not stop_deferred:
+          # After a read cut short, the last step read is not the turn's last,
+          # which the error of a failed Stop is of.
+          hook_report = _guarded(
+              lambda: _row_mod("llm_errors").stop_facts(payload, inv=inv_id)
+          )
         if new_steps:
           # The rows of one Stop have a byte budget. Steps past it stay on disk:
           # the cursor goes back to the end of the last line written, and the
@@ -10818,8 +11076,9 @@ def handle_hook(
               call_inferred: list[bool],
               max_bytes: int,
               budget_out: dict[str, int] | None,
+              ahead: list[dict[str, Any]],
           ) -> list[dict[str, Any]]:
-            return transcript_mod.steps_to_rows(
+            return _rows_for(
                 steps,
                 cfg,
                 conversation_id,
@@ -10838,6 +11097,8 @@ def handle_hook(
                 hook_context=payload,
                 max_total_bytes=max_bytes or None,
                 budget_stopped_out=budget_out,
+                timed=stop_timed_calls,
+                ahead=ahead,
             )
 
           stop_tx_rows, stop_keep = _rows_in_budget(

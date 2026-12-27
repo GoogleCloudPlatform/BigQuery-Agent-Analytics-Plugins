@@ -44,7 +44,7 @@ jobs:
   test:
     name: Antigravity plugin tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -422,7 +422,7 @@ jobs:
   test-windows:
     name: Antigravity plugin tests (Windows)
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh

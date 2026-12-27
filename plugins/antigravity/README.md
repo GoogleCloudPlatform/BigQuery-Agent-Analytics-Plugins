@@ -69,12 +69,13 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   with `model`, `content`, `thinking`, `tool_calls`, and tool/command
   `exit_code` (including generic tool steps and `"Command exited with code <N>."`
   diagnostics).
-- **Model call latency (live hooks only)**: `latency_ms.total_ms` of an
-  `LLM_RESPONSE` row is the wall time from the call's `PreInvocation` hook to
-  its `PostInvocation` hook. Only the row of a reply's transcript step can have
-  it, never a hook row, so a call has it at most once. A row is written either
-  way, and nothing else in it depends on the latency. An error in the timing
-  code leaves latencies empty and is noted in `errors.log`.
+- **Model call latency**: `latency_ms.total_ms` of an `LLM_RESPONSE` row is the
+  wall time from the call's `PreInvocation` hook to its `PostInvocation` hook
+  (for rows from `import`, which have no hooks, see below). Only the row of a
+  reply's transcript step can have it, never a hook row, so a call has it at
+  most once. A row is written either way, and nothing else in it depends on the
+  latency. An error in the timing code leaves latencies empty and is noted in
+  `errors.log`.
 
   A written row is not corrected, so a time is only given when everything known
   by then speaks for it. In practice these calls have one: **the last call of a
@@ -163,18 +164,304 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
 
   `v_antigravity_events_dedup` and Sample Query 3 leave a time out when copies
   of its row name different models, or when the timed copy names none while
-  another does. Sample Query 3 reads each raw row's own `attributes.model` (or
-  that of a copy with its `event_id`), while the dedup view also gives a step
-  that names no model the one of its hook row. So a timed step without a model
-  counts under a `NULL` model in Sample Query 3. Rows from `import` have no
-  model call latency.
+  another does, and Sample Query 3 then leaves out the time to the first token
+  too. Sample Query 3 reads each raw row's own `attributes.model` (or that of a
+  copy with its `event_id`), while the dedup view also gives a step that names
+  no model the one of its hook row. So a timed step without a model counts under
+  a `NULL` model in Sample Query 3.
+
+  Rows from `import` (`attributes.writer.mode` is `import`) are written without
+  hooks, so a reply's row there has only the time that its own step gives: the
+  first of `latency_ms.total_ms` (or a number in `latency_ms`), `duration_ms`,
+  and `completed_at` minus `started_at` that the step has, never its
+  `created_at`, which is when the step was written. `time_to_first_token_ms` in
+  `latency_ms` (or `ttft_ms` or `first_token_ms`) comes with it as
+  `time_to_first_token_ms`. If that first field, or the time to the first token,
+  is not a number of milliseconds from 0 to one hour, if `completed_at` is less
+  than 1 ms after `started_at`, or if the time to the first token is over the
+  total, the row has no time, and error rows never have one. Antigravity's own
+  transcripts give none of these fields today, so their `import` rows have no
+  time. As with the hooks' times, a row takes one only when it has room for it
+  under `max_row_bytes`, so a time never cuts a row's other fields. When a
+  copy of the row with the same `event_id` was not written by
+  `import`, `v_antigravity_events_dedup` and Sample Query 3 drop the time of the
+  `import` copy, even if that other copy has none. Copies share a time only at
+  the same `timestamp`, so a row whose `import` copy is older than its other
+  copy has no time; both normally carry the step's `created_at`. Sample Query 3
+  sees the other copy only between `@start` and `@end`, and Sample Queries 1 and
+  6 show the time of the copy that they keep, which can be an `import` copy's.
+
+  Sample Query 3 counts `LLM_RESPONSE` rows in `requests` and the ones with a
+  time in `timed_requests`. A reply that is cut short (`[TRUNCATED]` or
+  `truncated_fields`) has no time from the hooks, and long replies are cut short
+  more often, so the percentiles can lean toward shorter replies. Sample Queries
+  3, 5 and 7 leave out a hook row without a time that exactly one transcript row
+  of its session names in `attributes.fallback_event_id` (see below), unless the
+  two name different models, or different calls when the transcript row's
+  `call_index` is confirmed. Of the other rows, they leave out a hook row
+  without a time when exactly one transcript row of its turn can replace it and
+  it can replace no other: the two share a valid `step_index`, or the hook row
+  has none and they share a confirmed `call_index`. `v_antigravity_events_dedup`
+  collapses these pairs too, and more. In the queries and the view, a
+  transcript `LLM_RESPONSE` row can never replace an `LLM_ERROR` hook row, by
+  name or by index: a failed attempt and the reply of its retry are two calls.
+  As before, a transcript `LLM_ERROR` row can replace a hook row of either
+  type. The queries leave out nothing in a session where copies of a row
+  disagree, and they read only rows between `@start` and `@end`, so for a
+  session that crosses either bound, the hook rows they leave out can differ
+  from the view's.
+- **Failed model calls**: when a call's `PostInvocation` report has an error
+  and its text is only that error, maybe after a one-line label such as
+  `API Error:`, or it has no text but a thinking, its hook row is an
+  `LLM_ERROR` whose `error_message` is that error, and it keeps any thinking.
+  A report with a real reply and an error, or whose reply is cut short, stays
+  an `LLM_RESPONSE`, and a report with an error and nothing else writes no
+  hook row. A text of only brackets, quotes and the like, such as the empty
+  JSON result `[]` or `{}`, is a real reply, also in a step, unless the error
+  too has only such characters. The `event_id` of an `LLM_ERROR` hook row
+  differs from that of a reply row of the same call, and a report reuses the
+  `event_id` of an earlier attempt only when their outcomes agree. After a
+  `Stop`, a report of the stopped turn's
+  call with another outcome than the call's hook row is its retry, with a row
+  of its own in that turn, also when the call has no step in the turn if the
+  retry names the turn's `executionId` and has that row's reply (under
+  `metadata_only`, its size) and token usage. The state keeps that row as it
+  keeps other hook rows. A retry that names the `stepIdx` of a model step that
+  the hook already wrote, one of the latest 64 that the state keeps, has no
+  such row: that step's row, which can be of an earlier turn, is its call's.
+  After its `Stop`, a dry run of a turn holds for a
+  later report of one of its calls (the same `invocationNum`,
+  `initialNumSteps` and model, and `executionId` if any), whatever its
+  outcome, when the turn wrote no model step and no hook row, or read both the
+  call's step and its report, or when the report names the `stepIdx` of the
+  call's step that the turn read, or the one that the turn's report of the
+  call named. It holds as well when the hook joins another report to the turn,
+  such as one of the turn's last call that has the turn's `executionId` and no
+  step or report in it. Once the dry run has ended, it holds too for the
+  report of one of the turn's hook rows that comes again before a prompt, a
+  call, a new step or a replaced transcript, without `executionId` and
+  `stepIdx` but with an `invocationNum`, and with the same ids,
+  `initialNumSteps`, `lastUserInput`, model, outcome, reply and thinking
+  (under `metadata_only`, their sizes), no different token usage and, under
+  `full`, the same error alone; so under `metadata_only`, another attempt at
+  the same start with the same outcome and sizes counts as that report.
+  All this holds also after a `SessionStart` that ends
+  the dry run, and an entry that the state keeps of such a report keeps the
+  dry run's mark, so that it writes no live row when it comes again either,
+  and the hook keeps no reply of it for a later `Stop`. The `SessionStart`
+  that ends a dry run drops any reply that the dry run kept for a later
+  `Stop`. The dry run of an earlier turn also holds for a later report that
+  its `executionId` or `stepIdx` ties to that turn's call, whatever its
+  outcome. Limits: other reports after the `Stop` can start a turn of their
+  own, and then, once the dry run has ended, write live rows, such as a retry
+  that names no `stepIdx` and whose reply (under `metadata_only`, its size),
+  token usage or, under `full`, error alone differs from the first one's, the
+  report of one of the turn's hook rows that comes again after a prompt, a
+  call, a new step or a replaced transcript, a report that names another
+  `stepIdx` than those above, and one without an `executionId` of a later call
+  of the turn that has no step in it. A step of a dry run's turn that a hook
+  first reads once the dry run has ended can be written live, and so can the
+  rows of a `Stop` of that turn that comes again then, such as an
+  `AGENT_RESPONSE` with its `finalModelOutput`, and after it a first report of
+  one of the turn's calls.
+
+  A transcript step that only repeats a failed call's error (an echo, such as
+  `API Error: <error>`, with no tool calls) is an `LLM_ERROR` with that error
+  when the hook that writes it sees the failure: the call's own report gives
+  that error alone and names the step by `stepIdx` or `initialNumSteps`, a
+  `Stop` with that error reads the step as the turn's last reply, or the
+  `ERROR_MESSAGE` step right after it, of the same call, has that error.
+  Under `full`, a later hook also makes the step at which the call of such a
+  report starts an echo when the step says that error, by a digest of the
+  error that the state keeps (see below); the step's own text is then its
+  error. It does so also when the report wrote no hook row, if the hook's own
+  report does not claim the step, and the step, not cut short, has another
+  reply or error than each report that does, by digests. The echo keeps its
+  `event_id`, usage and model, and that `ERROR_MESSAGE` row names it in
+  `attributes.error_of`, so `v_antigravity_events_dedup` and Sample Queries 5
+  and 7 count the failure once. Under `full`, a message that a later hook
+  writes names its echo too: the state keeps the echo's id and position and a
+  digest of its error, never of a text that redaction changes. Under
+  `metadata_only` nothing of an error is kept, so such a failure counts twice.
+  A step that the hook times is never an echo. After an upgrade, run
+  `bqaa_agy.py init-views` again: a `v_antigravity_events_dedup` that an
+  older version made does not collapse the rows that name others in
+  `error_of` or `fallback_event_id` (see below), so it counts those failures
+  and calls twice.
+- **Steps name the hook rows of their calls**: for each `PostInvocation`
+  report, the state keeps the `event_id` of the hook row that it wrote, a
+  digest of the report's model, its call number (`invocationNum`), and where
+  its call starts in the transcript: its `stepIdx`, or else the first step at
+  its `initialNumSteps`. The hook that later writes the row of that step, in
+  any turn, gives it `attributes.fallback_event_id`, the hook row's
+  `event_id`, so `v_antigravity_events_dedup` and Sample Queries 3, 5 and 7
+  leave the hook row out and the call counts once. Under `full`, a report with
+  neither is named by the one step of its own turn that has its reply or says
+  its error alone, by digests that are never of a text that redaction changes,
+  until another call of the turn starts: a step of that call can have the same
+  text. The hook takes such a report to be of the call whose `PreInvocation`
+  came last before it, and the state keeps the start that it knew for that
+  call (the later of the call's `initialNumSteps` and the step after the last
+  model step written before that hook), so no step before that start is the
+  report's. Nor is an `ERROR_MESSAGE` step that repeats an echo, both when the
+  same hook reads the echo and when the step names it in
+  `attributes.error_of`: it is the echo's. Nor is the step at which the call
+  of an earlier report starts when it says the error that the report gives
+  alone, by its digest: it is that report's, also when that report wrote no
+  hook row. A step names a hook row only when its row is of the report's kind
+  (an `LLM_ERROR` for an error alone, else an `LLM_RESPONSE`), the two name no
+  different models nor different calls (the `call_index` that the step's row
+  confirms and the report's `invocationNum`: two calls start at one step when
+  the first writes none), and no other report, the hook's own included, can
+  claim the step. The same report again in its own turn is no other report:
+  with the same `invocationNum`, `executionNum`, `executionId`, `stepIdx`,
+  `initialNumSteps`, `lastUserInput`, model, outcome, error, reply and
+  thinking (under `metadata_only`, the outcome and the sizes of the reply and
+  thinking), it is the report of its first hook row. Under `full`, a step that
+  just one report claims does not name it either when the step, not cut short,
+  and the report each have a digest of a reply, or of an error for an error
+  alone, and the step has another reply or does not say the error: the step
+  can be of a retry that starts there. Under `full`, a step that two reports
+  claim, such as two attempts of one call, still names the report of an
+  earlier hook when each has a digest of its reply or its error alone and the
+  step, not cut short, has the reply or says the error of just that report.
+  Each report is named once at most. The view leaves the hook row out only
+  when no other transcript row of the session names it, their models do not
+  differ, nor their calls when the step's `call_index` is confirmed, and the
+  hook row is not an `LLM_ERROR` named by an `LLM_RESPONSE` step; the step
+  then takes the hook row's model. Limits: a report without `stepIdx` and
+  `initialNumSteps` is never named under `metadata_only`, nor by a step of a
+  later turn or one written after the next call starts under `full`, so its
+  call can count twice; after a replaced or renumbered transcript, the state
+  forgets where calls start; a step that says the error without a lead that
+  the report's error has, or with another lead (`boom` or `Error: boom` for
+  `API Error: boom`, and `API Error: boom` for `Error: boom`), or after a
+  label that ends past its first 200 characters, does not say it; and a report
+  whose call wrote no step can be named by a step of another call, unless the
+  `call_index` that the step's row confirms and the report's `invocationNum`
+  differ: one at the call's start (under `full`, one that has its reply or
+  says its error alone, or that no digest tells apart), or one of its turn
+  that has the same text, of an earlier call written after the report, at or
+  past the start that the hook knew for the report's call if it knew one (see
+  the known limits below), or of a later call whose `PreInvocation` hook came
+  after the report or never came.
+- **Reports that come again**: a `PostInvocation` report that comes again in
+  a later turn writes no second hook row, so its call counts once. For this,
+  the state also keeps digests of each report's `invocationNum`,
+  `executionNum` and `executionId` together and of its `lastUserInput`, and,
+  under `full` only, of its reply or its error alone. A report comes again
+  when one of an earlier turn in the same transcript has the same ids, model
+  and outcome, and either the same `initialNumSteps`, from before the start
+  of this turn's latest call, with the same `lastUserInput` when both give
+  one and, under `full`, the same reply or error alone; or, under `full` only
+  and without `initialNumSteps`, the same `lastUserInput` and reply, while a
+  turn with another known prompt runs. Once the hook is live, a report of a
+  turn that ran as a dry run needs neither the same outcome nor the same
+  reply to come again, and without `initialNumSteps` it needs only the same
+  `lastUserInput`, under either mode, while a turn with another known prompt
+  runs. So no live row has its text, and the reply of a report that comes
+  again is never kept for the turn's `AGENT_RESPONSE`. Limits: under
+  `metadata_only`, another attempt of the same call at the same start that is
+  only reported in a later turn writes no row either, as under `full` when
+  redaction changes the replies of both; a report without `initialNumSteps`
+  comes again only under `full`, unless its turn ran as a dry run, and not
+  after a `Stop` or when the turn's prompt is unknown; and after a replaced or
+  renumbered transcript, a report with `initialNumSteps` writes its row as
+  before.
+- **Known limits of model call rows**: the plugin leaves these cases as they
+  are, and the tests named with each one show what it does.
+  - A text or an error that redaction changes is never saved, not even as a
+    digest, and proves nothing: a message that a later hook reads names no
+    echo of such an error, and a reply with such a text has no time
+    (`test_echo_of_an_error_with_a_secret_is_never_kept`,
+    `test_replies_that_differ_only_in_a_secret_are_not_the_same`).
+  - If the report of one attempt and the start of its retry are both lost,
+    and both attempts name the same `initialNumSteps`, the rest looks like one
+    call, and the retry's reply gets the time since the first start
+    (`test_lost_report_and_retry_start_time_the_retry_from_the_first_start`).
+  - When the live copy of a row shows its call failed and its `import` copy,
+    at the same `timestamp`, does not, the view and the sample queries keep
+    the live copy, so the call's usage is lost if `max_row_bytes` cut it from
+    that copy (`test_a_call_that_one_copy_shows_failed_counts_as_failed`).
+  - A failed call whose report has neither `stepIdx` nor `initialNumSteps`
+    counts twice, as the hook's `LLM_ERROR` and as its step's: under
+    `metadata_only`, and under `full` when the step is written after the next
+    call starts
+    (`test_message_of_a_failed_call_names_its_hook_row_until_the_next_call_starts`).
+  - Under `metadata_only`, nothing of an error is kept, so an echo is an
+    `LLM_ERROR` only when a hook that holds the error reads it: that of its
+    failed report, a failed `Stop`, or its `ERROR_MESSAGE` step right after
+    it. A message that a later hook reads names no echo, so the failure counts
+    twice (`test_full_hook_pairs_them_by_a_digest_of_the_error`), and an echo
+    that a later hook reads without its message stays a reply, so the call
+    counts as a reply and as the report's `LLM_ERROR`
+    (`test_echo_in_the_next_turn`).
+  - A call whose `PreInvocation` has no `initialNumSteps` is taken to start
+    after the last model step written so far. Under `full`, when that start
+    falls between an echo and its `ERROR_MESSAGE` step, the message is not
+    paired with the echo, so the failure counts twice
+    (`test_echo_and_message_count_twice_when_a_call_starts_between`).
+  - Under `full`, when the `PreInvocation` hook of a call gives no
+    `initialNumSteps` before any model step is written, the hook knows no
+    start for that call. If the call's report then has neither `stepIdx` nor
+    `initialNumSteps`, a late echo of an earlier failure with the same error,
+    whose report gave neither and wrote no hook row, names the call's hook row
+    when it is the one step that says the error: the view leaves out the hook
+    row and the echo's message, so two failures count as one. With two earlier
+    failures of that error that wrote no hook rows, of which only the first
+    gave where its call starts, the first echo is that failure's, so the
+    second names the hook row, and three count as two. When the call's own
+    echo is read too, no step names the hook row, so the call counts twice
+    (`test_late_echo_names_the_report_of_a_call_whose_start_is_unknown`).
+  - Under `metadata_only`, another attempt of a call at the same start that
+    is reported only in a later turn, and never written to the transcript,
+    has no row: no digest of a reply tells it from the report before it
+    (`test_another_reply_tells_another_attempt_only_under_full`).
+  - A step that the hook times stays an `LLM_RESPONSE`, even if a later step
+    repeats its text as an error
+    (`test_step_that_the_hook_times_is_never_made_an_error`).
+  - The sample queries read only rows between `@start` and `@end`, so
+    Queries 3, 5 and 7 count a call whose hook row and step's row fall on two
+    sides of a bound in both windows, while the view counts it once
+    (`test_queries_read_only_rows_between_their_bounds`).
+  - `import` rows have only the time that their steps give, and Antigravity's
+    own transcripts give none today
+    (`test_step_without_a_good_first_field_gives_no_time`).
+  - A report that says its error only in its text, without an `error` field,
+    stays an `LLM_RESPONSE`, so with its `ERROR_MESSAGE` step the failure
+    counts twice
+    (`test_retry_after_an_error_reply_counts_the_failure_once_only_with_its_error`).
+  - A report that comes twice without `invocationNum` writes two hook rows
+    with different `event_id`s, so its reply counts three times
+    (`test_call_reported_twice_counts_once_only_with_its_number`).
+  - A failed call whose report gives only its error, and that writes no
+    step, has no row, so it is not counted
+    (`test_late_messages_of_failed_reports`).
+  - If a call fails twice, and only the second failure writes a step, at the
+    call's `initialNumSteps`, that step names the first failure's hook row
+    when the two have the same error, or under `metadata_only`, so the two
+    failures count as one
+    (`test_second_failure_of_a_call_that_alone_writes_a_step_counts_once`,
+    `test_second_failure_with_another_error_counts_apart_under_full`).
+  - A retry of a turn's first call starts another invocation, so an attempt
+    whose reply was reported but never written counts as well
+    (`test_retry_after_a_reply_that_is_never_written_leaves_the_reply_untimed`).
+    An attempt whose reply an error cuts short is an `LLM_RESPONSE`, so a
+    failed step of its retry takes the place of its hook row, and the attempt
+    is not counted
+    (`test_failed_attempt_and_the_reply_of_its_retry_count_as_two_calls`).
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication
   within a short window; for strict analytics accuracy, deduplicate at query
-  time with `QUALIFY ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1`
+  time with `QUALIFY ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC, IF(event_type = 'LLM_ERROR', 0, 1) ASC) = 1`
   (or `COUNT(DISTINCT event_id)`), and avoid running offline `import` on
-  conversations already captured live.
+  conversations already captured live. The second key lets a copy that shows
+  a call as failed (`LLM_ERROR`) win a same-timestamp tie, as in the sample
+  queries and `v_antigravity_events_dedup`. Sample Query 2 deduplicates
+  `LLM_RESPONSE` and `LLM_ERROR` rows together and keeps `LLM_RESPONSE` rows
+  only after that, so it leaves out the tokens of failed calls, which the
+  daily usage views count.
 - **Large-transcript prefix & retry cap (8 MiB)**: To keep hook latency bounded,
   full-prefix rewrite digests (`v2:`) and ephemeral in-memory consumed-step
   retry verification read at most **8 MiB** of the already-tailed transcript
@@ -329,16 +616,59 @@ precedence (highest priority first):
    `"metadata_only"`, `false`, and `false`) is copied and a copy never loosens
    a key. `notices` names each copied setting and each setting the keys
    disagree on.
+   When `enable` or `disable` adds the first key for a workspace that the rule
+   of a parent folder applied to, the new rule replaces that one, so it starts
+   as a copy of it: every setting but `enabled` and `agy_project`, such as
+   `dry_run`, `privacy_mode`, the destination, `http_endpoint`, and
+   `access_token_command`, and `notices` names them. The flags given then
+   change the copy, and a later `enable` of a rule that `disable` added keeps
+   them. Of several keys for the parent folder, the one that applied is copied.
+   A fail-closed value that another of them gives for a safety setting the copy
+   leaves out is copied too, so the new rule is never looser than both, and
+   `notices` names the settings of those keys that were left out.
 4. **Environment variables**: `BQAA_PROJECT_ID` (`GCP_PROJECT_ID`,
    `GOOGLE_CLOUD_PROJECT`), `BQAA_DATASET` (`BQ_DATASET`), `BQAA_TABLE`
    (`BQ_TABLE`), `BQAA_AGY_PROJECT`, `BQAA_PRIVACY_MODE`, `BQAA_DRY_RUN`,
    `BQAA_AUTO_CREATE_TABLE`, `BQAA_PARTITION_EXPIRATION_DAYS`, `BQAA_USER_ID`,
-   `BQAA_ACCESS_TOKEN`, `BQAA_ACCESS_TOKEN_COMMAND`, `BQAA_SPOOL_DIR`.
+   `BQAA_ACCESS_TOKEN`, `BQAA_ACCESS_TOKEN_COMMAND`, `BQAA_SPOOL_DIR`,
+   `BQAA_STATE_DIR`, `BQAA_HTTP_ENDPOINT`. `PLUGIN_DATA` is not one of them: it
+   only moves the spool and state directories that no setting names (see
+   [Local Data Directories](#local-data-directories)). Nor is
+   `BQAA_BIGQUERY_API_BASE`: it sends every BigQuery request to one base URL,
+   over any `http_endpoint`, so queues are not routed by endpoint while it is
+   set.
 5. **Global `"defaults"`** in `~/.gemini/config/bqaa.json`.
 6. **Built-in defaults**: `enabled: false`, `dataset: "agent_analytics"`,
    `table: "agent_events"`, `location: "US"`, `privacy_mode: "full"`,
    `auto_create_table: true`, `access_token_command: []` (the built-in
    credential chain above).
+
+### Local Data Directories
+
+The hooks queue rows in a spool directory until they are uploaded, and keep each
+conversation's progress, such as how far its transcript has been read, in a
+state directory. Each directory is the first of these that is set:
+
+1. `spool_dir` or `state_dir` in the project rule for the workspace in
+   `~/.gemini/config/bqaa.json`.
+2. `BQAA_SPOOL_DIR` or `BQAA_STATE_DIR`.
+3. `spool_dir` or `state_dir` in the global `"defaults"`.
+4. `<PLUGIN_DATA>/spool` or `<PLUGIN_DATA>/state`. Antigravity sets
+   `PLUGIN_DATA` for the hooks; `bqaa_agy.py` takes it from `--plugin-data`,
+   then `PLUGIN_DATA`, then looks for the hooks' directory under `~/.gemini`
+   (see [TESTING.md](TESTING.md#6-live-bigquery-end-to-end-verification)).
+5. `<temp>/bqaa-antigravity-<uid>/spool` or `.../state`. `<temp>` is the first
+   of `TMPDIR`, `TEMP`, and `TMP` that is set, else the system temp directory
+   (such as `/tmp`, or on Windows the user's temp folder), and `<uid>` is your
+   numeric user ID (on Windows, your user name).
+
+The directories are created owner-only (`0700`). A temp directory can be emptied
+on reboot, which loses the rows still queued, including uploads that are retried
+for up to `max_retry_age_s` (24 hours by default), and each conversation's
+progress. To keep them, set `spool_dir` and `state_dir` in the global config, or
+`BQAA_SPOOL_DIR` and `BQAA_STATE_DIR`, to a directory that persists.
+Workspace-local configs cannot set either (see the
+[security boundary](#workspace-security-boundary-safe-by-default-tighten-only)).
 
 ### Example Global Config (`~/.gemini/config/bqaa.json`)
 
@@ -418,6 +748,11 @@ tighten-only**:
   (`"dry_run": true`), plus set `agy_project`, `tags`, and `auto_create_table`.
   They **cannot** turn tracing ON when trusted config/env layers have it OFF,
   weaken `metadata_only` back to `full`, or disable `dry_run` once enabled.
+  `auto_create_table` is not tighten-only: a workspace-local `true` applies even
+  when the global config or `BQAA_AUTO_CREATE_TABLE` sets `false`. To keep
+  writers from creating the table, leave `bigquery.tables.create` out of their
+  BigQuery IAM role
+  ([Recipe A](examples/README.md#recipe-a-strict-write-only-ingestion-pre-created-table-recommended-for-teams)).
 - **Forbidden in workspace-local files**: `access_token_command`, `spool_dir`,
   `state_dir`, `user_id`, `record_hostname`, and `http_endpoint` are always
   ignored with a local warning.
@@ -479,6 +814,22 @@ The third is the open part of item 3 in the
   before redaction, which may then not recognize a credential in it. Keep
   secrets out of labels and tags, and out of the name of the workspace folder,
   which is the label when none is set.
+- **Queues go by the configs of the time they are sent**: Queued rows do not
+  record the `http_endpoint` or `spool_dir` they were queued for, so `flush`,
+  `drain`, `import --flush`, `backfill`, and the hooks before they start a
+  drainer route a queue by the environment and global config of that moment.
+  After a change to either, rows queued before it go to the endpoint the
+  configs give now, or stay queued. A drainer that is already running keeps
+  sending until its queue is empty or its `--deadline` (600 s by default)
+  passes. While a queue would be left, or the global config cannot be read, the
+  hooks start no drainer, and its rows wait for `flush`. `scripts/drainer.py`
+  without `scripts/config.py` keeps every queue while a project rule sets an
+  `http_endpoint`.
+- **A shell's `BQAA_ACCESS_TOKEN` goes to every endpoint**: That token comes
+  before the `access_token_command` of every config, so `flush`, `drain`,
+  `import --flush`, and `backfill` run where it is set send it with every
+  queue they send, whatever `http_endpoint` the configs of the queue give.
+  Unset it to send each queue with the token command of its config.
 
 ## Privacy, Secret Redaction, and `privacy_mode`
 
@@ -629,6 +980,22 @@ UTF-8 cannot encode (a lone surrogate such as `"\ud800"`), before they write
 anything. With `--json`, the `entry` that `enable --local` prints holds all
 settings of the file, with secrets redacted.
 
+`enable --local` writes `--gcp-project` (or `--project`), `--dataset`,
+`--table`, and `--location` only when the global config turns
+`allow_workspace_destination_override` on for the workspace: with `true` in
+the project rule that applies to it or, when that rule does not set it, at the
+top level or in `"defaults"`. A workspace-local config sets no destination
+otherwise, so without it `enable --local` refuses these flags: it exits `1`,
+changes no file, and gives the same command without `--local`, which saves the
+destination and the other settings given in the workspace's project rule.
+While the global config cannot be read, whether it turns the override on is
+unknown, so `enable --local` refuses these flags without a command, as
+`enable` without `--local` would replace that file: fix the file first (see
+the `warnings` of `bqaa_agy.py status --json`). In every scope, `enable`
+refuses a destination flag with a blank value, such as `--dataset "$DATASET"`
+with `DATASET` unset, and asks for a non-empty value or no flag, so a missing
+value never falls back to the default destination unnoticed.
+
 Config files larger than 1 MiB are not read. A change that takes a file over that
 size is saved all the same, and a note says so. Files are saved indented, and the
 global one with non-ASCII text as `\u` escapes, so a compact file can grow past
@@ -647,13 +1014,15 @@ line of its own, shown whole with its exact spacing however long. It has a
 `--config` whenever `--config` was given, so that it changes the same config. A
 path may be private, so the placeholders `<workspace>` and `<config>` stand for
 the files; only a message that names the workspace anyway (a missing destination
-in `import`, and the notes of `enable --local`) has its path in the command.
-When that path holds a secret, a character that is not shown or that a copy may
-lose (a control, zero-width, bidi, or joining character, as in some emoji), or
-on Windows a `%`, `$`, backquote, or curly quote, the message says what to do
-instead of giving a command. The path is quoted for the shell: with POSIX
-quoting, or on Windows with double quotes if it holds whitespace or a `cmd.exe`
-special character such as `&` or `^`.
+in `import`, and the notes and the destination refusal of `enable --local`) has
+its path in the command. When that path, or a value the command repeats, holds a
+secret, a character that is not shown or that a copy may lose (a control,
+zero-width, bidi, or joining character, as in some emoji), or on Windows a `%`,
+`$`, backquote, or curly quote, the message says what to do instead of giving a
+command. Paths and values are quoted for the shell: with POSIX quoting, or on
+Windows with double quotes if they hold whitespace or a `cmd.exe` special
+character such as `&` or `^`. A value that starts with `-` follows its option
+after `=` (as in `--tag=-k=v`), so it is not read as another option.
 
 Messages are redacted both with and without control characters and characters
 that show as nothing, so none can split a secret or hide where it starts, and
@@ -755,6 +1124,82 @@ one budget shared by every lock wait and drain, across all destinations with
   Where `fcntl.flock` is unavailable (for example, on Windows) there is no lock
   to wait for, so `--wait` never blocks on one.
 
+The queue of a BigQuery table holds the rows of every workspace that writes to
+it, and the `http_endpoint` they are for depends on the workspace: a project
+rule can set one, and other workspaces use `"defaults"` or
+`BQAA_HTTP_ENDPOINT`. So every command that sends queued rows (`flush`, with
+or without `--all`, `drain`, `import --flush`, and `backfill`) sends each queue
+with a config that writes to its table, out of the global config's project
+rules, the config of a workspace that no rule applies to, and the one of the
+current workspace, each with the current environment. Only the configs that
+queue rows in the queue's spool directory count: a config whose `spool_dir` is
+another directory, once links are resolved, never wrote there, but one whose `~`
+cannot be expanded may have. A config whose spool directory is not set (no
+`spool_dir` of its own or in `"defaults"`, and no `BQAA_SPOOL_DIR`) counts in
+the `spool` folder of every host plugin data directory
+(`~/.gemini/*/plugin_data/bigquery-agent-analytics-antigravity`) and in the
+one in the temp directory, as the hooks queue rows under the `PLUGIN_DATA` of
+the host that runs them. The hooks may also run without the shell's
+`BQAA_SPOOL_DIR`, so the configs count as they are without it too. A project
+rule writes to the table it names even
+while it is off, as it may have queued rows before; another config does while
+its tracing is on. `BQAA_TRACE_ENABLED=false` stops new rows, not the ones
+queued before, so the configs count as they would without it. When none of them
+names a table, its rows are from before, and every config that names it counts.
+Where they all use one `http_endpoint`, or `BQAA_BIGQUERY_API_BASE` sends every
+request to one place, every queue is sent as before. Otherwise a queue goes to
+the `http_endpoint` of the configs that write to its table, with the current
+workspace's config (its token command included) when that is for the same
+endpoint, as before, or else with one of theirs, one whose tracing is on when
+there is one, as the token command of a rule that is off may be out of use.
+It is left as it is instead, and when it holds rows it reports
+`outcome: "error"`, the command exits `1`, and the text output counts it on a
+`Left queued:` line, when:
+
+- configs with different `http_endpoint` values write to its table, or may.
+  `last_error` starts with `endpoint_conflict:` and says which case it is:
+  - configs that are on disagree. Give them one `http_endpoint`, or separate
+    tables. A workspace that `BQAA_TRACE_ENABLED=false` or its workspace-local
+    config turns off counts as on while its project rule is on, as either stops
+    new rows, not the ones queued before.
+  - the configs that are on agree, but a project rule that is off names the
+    table with another `http_endpoint`. It may have queued rows there before,
+    and rows do not record their endpoint, so they could reach one that their
+    owner never chose, such as a private or regional endpoint. Give the configs
+    one `http_endpoint`, or remove the rule that is off; the rows it queued
+    then go to the other endpoint.
+  - a config with another `http_endpoint` turns
+    `allow_workspace_destination_override` on, which lets a workspace choose
+    its table, so it counts for every table in its spool directory when it is
+    a project rule or its tracing is on, or while `BQAA_TRACE_ENABLED=true` is
+    set. Give the configs one `http_endpoint`, give that config a `spool_dir`
+    of its own, or turn the override off in it.
+- no config names its table in its spool directory, while the configs use more
+  than one `http_endpoint`: `endpoint_unknown:`. Flush it from the workspace
+  that queued it (`flush --workspace <dir>`).
+- the global config cannot be read, so the rules that may set an endpoint are
+  unknown, or `scripts/config.py` is missing while a rule sets one:
+  `routing_unavailable:`.
+
+The hooks check a queue this way, with their own environment, before they start
+a background drainer for it, and start none for a queue that would be left, or
+while the global config cannot be read: its rows wait for a `flush` that can
+send them. They pass `--routed` to a drainer they start, which then skips the
+check, as the endpoint and table it is given would hide a conflict. When the
+check stops them, they write the table, the reason, and what to do to
+`errors.log` in the state directory, with no path, at most once an hour for
+each table and reason. `status` shows the same as `upload held`
+(`upload_held` in `--json`, `null` while nothing is held), and `doctor` fails
+`queue_routing`, or warns while the workspace does not trace; both check with
+the shell's environment, which may differ from the hooks'. Both skip the check
+for a workspace without a destination, as the hooks queue nothing for it, and
+without `scripts/config.py`, which the hooks need; `status` also skips it
+while it cannot read the spool. `scripts/drainer.py` run by hand checks its
+queue unless `--routed` is given, and prints the
+`Left queued:` line to stderr. When it sends the queue with another config, its
+`--batch-size`, `--max-batch-bytes`, `--max-retry-age`, `--http-timeout`, and
+`--partition-expiration-days` apply to that config too.
+
 `bqaa_agy.py import` writes rows only for a workspace whose tracing is on, as
 the hooks do. For a workspace that was never enabled or opted out, one whose
 workspace-local config is refused or cannot be read, or under the
@@ -798,8 +1243,8 @@ state), else its pending rows. Once a session has gone live, its older dry-run
 rows stay hidden even when no live rows are left to show; a warning then says so
 (`--source dry-run` still shows them). Rows rebuilt for a live session come with
 a warning that their trace, span, and invocation ids can differ from the rows
-the plugin sends to BigQuery, and that model calls have no `latency_ms`. Choose
-with `--source dry-run|spool|state`,
+the plugin sends to BigQuery, and that a model call has a `latency_ms` only when
+its transcript step gives one. Choose with `--source dry-run|spool|state`,
 `--session <id>`, or `--transcript <file>` (a transcript or one spool envelope
 `.json`). Each event shows its `event_type`, `trace_id`, token and cache counts,
 tool, exit code, latency, and a preview of its payload. The preview masks the
@@ -891,7 +1336,8 @@ WITH deduped_by_event_id AS (
   WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 24 HOUR)
     AND event_type = 'TOOL_COMPLETED'
     AND JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
-  QUALIFY event_id IS NULL OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1
+  QUALIFY event_id IS NULL
+    OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC, IF(event_type = 'LLM_ERROR', 0, 1) ASC) = 1
 ),
 canonical_tool_completions AS (
   SELECT *

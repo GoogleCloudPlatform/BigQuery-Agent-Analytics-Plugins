@@ -75,6 +75,8 @@ _MAX_DEFERRED_DRAIN_FAILS = 2
 _DEFERRED_PATH_LEFT_RE = re.compile(r"(?<![A-Za-z0-9])[/\\][A-Za-z0-9._~+-]")
 # Counters kept in state stop here instead of growing without bound.
 _MAX_INT64 = (1 << 63) - 1
+_MAX_ERROR_ECHOES = 4
+_MAX_LLM_REPORTS = 16
 _CALL_TRACKING_SCHEMA_KEYS = (
     "pending_llm_call_indices",
     "llm_call_bounds",
@@ -616,6 +618,8 @@ def _sanitize_last_stopped_turn(
         clean_unidx_entry["p"] = u_p
       if entry.get("dr") is True:
         clean_unidx_entry["dr"] = True
+      if _sanitize_outcome(entry.get("er")) is not None:
+        clean_unidx_entry["er"] = entry["er"]
       u_m = entry.get("m")
       if isinstance(u_m, str) and u_m.strip():
         clean_unidx_entry["m"] = u_m.strip()[:64]
@@ -642,6 +646,8 @@ def _sanitize_last_stopped_turn(
     clean_lst["dr"] = True
   if raw.get("df") is True:
     clean_lst["df"] = True
+  if _sanitize_outcome(raw.get("er")) is not None:
+    clean_lst["er"] = raw["er"]
   if "du" in raw and isinstance(raw.get("du"), bool):
     clean_lst["du"] = bool(raw.get("du"))
   raw_uh = raw.get("uh")
@@ -915,6 +921,77 @@ def _sanitize_completed_tool_spans(raw: Any) -> dict[str, dict[str, Any]]:
   return out
 
 
+def _sanitize_outcome(raw: Any) -> int | None:
+  """Returns a saved report outcome `er`: 0, 1 or 2 (see llm_errors), else None."""
+  if isinstance(raw, int) and not isinstance(raw, bool) and 0 <= raw <= 2:
+    return raw
+  return None
+
+
+def _sanitize_error_echoes(
+    raw: Any, *, privacy_mode: str | None = None
+) -> list[dict[str, Any]]:
+  """Returns the saved echoes of failed calls (see llm_links), `full` only.
+
+  Each is `{pe, pi, tx, ed}`: the echo's event id, its step index, its
+  transcript and the digest of its error, and `ci`, its call number, if known.
+  """
+  if privacy_mode == "metadata_only" or not isinstance(raw, list):
+    return []
+  out: list[dict[str, Any]] = []
+  for item in raw:
+    pi = item.get("pi") if isinstance(item, Mapping) else None
+    if _sanitize_step_index(pi) is None:
+      continue
+    if all(_is_hex_hash(item.get(k)) for k in ("pe", "tx", "ed")):
+      echo = {k: item[k] for k in ("pe", "pi", "tx", "ed")}
+      if _sanitize_call_index(item.get("ci")) is not None:
+        echo["ci"] = item["ci"]
+      out.append(echo)
+  return out[-_MAX_ERROR_ECHOES:]
+
+
+def _sanitize_llm_reports(
+    raw: Any, *, privacy_mode: str | None = None
+) -> list[dict[str, Any]]:
+  """Returns the saved reports of model calls (see llm_links).
+
+  Each has `t`, `tx` and `er`: digests of its turn and transcript, and its
+  outcome; and, if known, `n` and `p`, where its call starts, `b`, the start
+  that the hook knew for its call when it has neither, `c`, its call number,
+  `e`, the event id of its hook row, `id`, `ud` and `md`, digests of its
+  call, prompt and model, `k`, whether a step took it, `nc`, whether another
+  call of its turn started after it, and `dr`, whether a dry run kept it.
+  Only `full` keeps `o` and `ed`, digests of its reply or error.
+  """
+  if not isinstance(raw, list):
+    return []
+  digests = ("e", "md", "id", "ud")
+  if privacy_mode != "metadata_only":
+    digests += ("o", "ed")
+  out: list[dict[str, Any]] = []
+  for item in raw:
+    er = item.get("er") if isinstance(item, Mapping) else None
+    if _sanitize_outcome(er) is None:
+      continue
+    if not (_is_hex_hash(item.get("t")) and _is_hex_hash(item.get("tx"))):
+      continue
+    entry = {"t": item["t"], "tx": item["tx"], "er": item["er"]}
+    for k in ("n", "p", "b"):
+      if _sanitize_step_index(item.get(k)) is not None:
+        entry[k] = item[k]
+    if _sanitize_call_index(item.get("c")) is not None:
+      entry["c"] = item["c"]
+    for k in digests:
+      if _is_hex_hash(item.get(k)):
+        entry[k] = item[k]
+    for k in ("k", "nc", "dr"):
+      if item.get(k) is True:
+        entry[k] = True
+    out.append(entry)
+  return out[-_MAX_LLM_REPORTS:]
+
+
 def _sanitize_call_index(raw: Any) -> int | None:
   if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
     return raw
@@ -1139,6 +1216,8 @@ def _sanitize_recent_fallbacks(raw: Any) -> list[dict[str, Any]]:
         clean_fb["o"] = raw_o
       if item.get("dr") is True:
         clean_fb["dr"] = True
+      if _sanitize_outcome(item.get("er")) is not None:
+        clean_fb["er"] = item["er"]
       raw_m = item.get("m")
       if isinstance(raw_m, str) and raw_m.strip():
         clean_fb["m"] = raw_m.strip()[:64]
@@ -1335,6 +1414,8 @@ def _sanitize_completed_turn_calls(raw: Any) -> list[dict[str, Any]]:
           clean[tk] = tv
       if item.get("dr") is True:
         clean["dr"] = True
+      if _sanitize_outcome(item.get("er")) is not None:
+        clean["er"] = item["er"]
       out.append(clean)
   return out
 
@@ -2002,6 +2083,16 @@ def _read_state_file(
       merged.get("emitted_planner_step_records"),
       privacy_mode=eff_pm_load,
   )
+  error_echoes = _sanitize_error_echoes(
+      merged.pop("error_echoes", None), privacy_mode=eff_pm_load
+  )
+  if error_echoes:
+    merged["error_echoes"] = error_echoes
+  llm_reports = _sanitize_llm_reports(
+      merged.pop("llm_reports", None), privacy_mode=eff_pm_load
+  )
+  if llm_reports:
+    merged["llm_reports"] = llm_reports
   merged["current_call_index"] = _sanitize_call_index(
       merged.get("current_call_index")
   )
@@ -2212,6 +2303,50 @@ def _drop_text_for_privacy_mode(
         if isinstance(entry, dict):
           entry["text"] = ""
           entry["truncated"] = False
+    _drop_reply_digests(state)
+
+
+def _drop_reply_digests(state: dict[str, Any]) -> None:
+  """Replaces what a `full` hook kept of reply text, which only `full` may keep.
+
+  `llm_timing` goes through its own sanitizer, which starts over from one that
+  was saved under `full`. A fallback entry or completed call that a `full` hook
+  saved keeps its ids, so a retry still finds the row that it repeats, but its
+  reply digests become digests of those ids. This mode compares byte counts,
+  which such a digest never equals, and two such entries only match when their
+  ids agree. The echoes of failed calls, digests of their errors, are dropped,
+  and so are the digests of the replies and errors of saved reports.
+  """
+  state.pop("error_echoes", None)
+  reports = state.get("llm_reports")
+  for report in reports if isinstance(reports, list) else ():
+    if isinstance(report, dict):
+      report.pop("o", None)
+      report.pop("ed", None)
+  timing = state.get("llm_timing")
+  if isinstance(timing, Mapping) and timing and timing.get("new") is not True:
+    try:
+      state["llm_timing"] = importlib.import_module(
+          f"{_pkg}.llm_timing" if _pkg else "llm_timing"
+      ).sanitize(timing, "metadata_only")
+    except Exception:
+      # Then earlier calls are unknown, as after any lost state.
+      state["llm_timing"] = {}
+  # Only `full` saves `o` on a fallback entry; its `f` is a digest in both modes.
+  for key, marks, sizes in (
+      ("recent_fallbacks", ("o",), {"f": 12}),
+      ("last_turn_completed_calls", ("f", "o"), {"f": 16, "o": 16}),
+  ):
+    entries = state.get(key)
+    for entry in entries if isinstance(entries, list) else ():
+      if not isinstance(entry, dict) or all(
+          str(entry.get(k) or "bytes:").startswith("bytes:") for k in marks
+      ):
+        continue
+      ids = repr([entry.get(k) for k in ("c", "i", "x", "p", "e")])
+      entry.pop("o", None)
+      for k, size in sizes.items():
+        entry[k] = hashlib.sha256(f"{k}\0{ids}".encode("utf-8")).hexdigest()[:size]
 
 
 def _fsync_dir(target_dir: Path) -> None:
@@ -2359,6 +2494,14 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
         -_MAX_PRIOR_TRANSCRIPT_PATH_HASHES:
     ]
 
+  if state.get("turn_transcript_rotated") or state.get("_active_cursor_reset"):
+    # Where the calls of saved reports start no longer holds (llm_links).
+    reports = state.get("llm_reports")
+    for report in reports if isinstance(reports, list) else ():
+      if isinstance(report, dict):
+        report.pop("n", None)
+        report.pop("p", None)
+        report.pop("b", None)
   state.pop("_active_cursor_reset", None)
   state.pop("_unexpanded_tilde_root_scrubbed", None)
   state.pop("_tx_hold", None)
@@ -4084,18 +4227,73 @@ def locked_conversation_state(
         pass
 
 
+def _logged_since(log_path: Path, message: str, since: float) -> bool:
+  """Whether the end of errors.log at `log_path` has `message` from `since` on.
+
+  Only the last 64 KiB are read, and a line stamped with a time still to come
+  does not count.
+  """
+  flags = (
+      os.O_RDONLY
+      | getattr(os, "O_NOFOLLOW", 0)
+      | getattr(os, "O_CLOEXEC", 0)
+      | getattr(os, "O_NONBLOCK", 0)
+  )
+  try:
+    fd = os.open(log_path, flags)
+  except OSError:
+    return False
+  chunks: list[bytes] = []
+  try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+      return False
+    os.lseek(fd, max(0, st.st_size - 65_536), os.SEEK_SET)
+    left = 65_536
+    while left > 0:
+      chunk = os.read(fd, left)
+      if not chunk:
+        break
+      chunks.append(chunk)
+      left -= len(chunk)
+  except OSError:
+    return False
+  finally:
+    os.close(fd)
+  now = time.time()
+  for raw in b"".join(chunks).decode("utf-8", "replace").splitlines():
+    stamp, sep, text = raw[1:].partition("] ")
+    if not raw.startswith("[") or not sep or text != message:
+      continue
+    when = schema_mod.parse_iso_timestamp(stamp)
+    if when is not None and since <= when.timestamp() <= now:
+      return True
+  return False
+
+
 def append_error_log(
     state_dir: str | os.PathLike[str],
     message: str,
     *,
     max_bytes: int = 262_144,
     env: Mapping[str, str] | None = None,
+    once_per_s: float = 0.0,
 ) -> None:
-  """Appends a single redacted diagnostic line to <state_dir>/errors.log."""
+  """Appends a single redacted diagnostic line to <state_dir>/errors.log.
+
+  With `once_per_s`, the line is left out when the same line was logged less
+  than that many seconds ago, so a check that fails on every hook event does
+  not fill the log.
+  """
   try:
     directory = ensure_private_dir(state_dir, env=env)
     log_path = directory / "errors.log"
     if os.path.islink(log_path):
+      return
+    clean_msg = sanitize_mod.redact_diagnostic(str(message), max_chars=2048)
+    if once_per_s > 0 and _logged_since(
+        log_path, clean_msg, time.time() - once_per_s
+    ):
       return
     try:
       st = os.lstat(log_path)
@@ -4106,7 +4304,6 @@ def append_error_log(
     except FileNotFoundError:
       pass
 
-    clean_msg = sanitize_mod.redact_diagnostic(str(message), max_chars=2048)
     line = f"[{schema_mod.iso_timestamp()}] {clean_msg}\n"
     flags = (
         os.O_WRONLY
@@ -4574,9 +4771,20 @@ def _build_replay_checkpoint(
   )
   call_tracking_v2 = _has_call_tracking_schema(raw_state)
   raw_conv_id = raw_state.get("conversation_id")
+  recent_fallbacks = _sanitize_recent_fallbacks(
+      raw_state.get("recent_fallbacks")
+  )
+  completed_turn_calls = _sanitize_completed_turn_calls(
+      raw_state.get("last_turn_completed_calls")
+  )
+  if effective_privacy_mode == "metadata_only":
+    # Their digests come from the ids, so this goes before the scrub of "i".
+    _drop_reply_digests({
+        "recent_fallbacks": recent_fallbacks,
+        "last_turn_completed_calls": completed_turn_calls,
+    })
   recent_fallbacks = [
-      _scrub_inv_field_for_checkpoint(fb, key="i")
-      for fb in _sanitize_recent_fallbacks(raw_state.get("recent_fallbacks"))
+      _scrub_inv_field_for_checkpoint(fb, key="i") for fb in recent_fallbacks
   ]
   completed_exec_calls = [
       _scrub_completed_exec_entry(entry, conv_id=raw_conv_id)
@@ -4599,9 +4807,7 @@ def _build_replay_checkpoint(
   )
   completed_turn_calls = [
       _scrub_inv_field_for_checkpoint(c_item, key="i")
-      for c_item in _sanitize_completed_turn_calls(
-          raw_state.get("last_turn_completed_calls")
-      )
+      for c_item in completed_turn_calls
   ]
   stop_retry_replies = {
       _scrub_stop_retry_key(k, raw_conv_id): v
