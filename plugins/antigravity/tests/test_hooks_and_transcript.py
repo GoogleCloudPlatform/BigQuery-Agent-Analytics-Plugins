@@ -30035,6 +30035,140 @@ class TestParityAndTranscript(unittest.TestCase):
           turn.write_step(turn.transcript, "PLANNER_RESPONSE", "a late reply")
         self._assert_held_text_waits(turn)
 
+  def test_what_another_held_turn_asked_is_not_of_one_that_did_not_tell(self) -> None:
+    """The request of a held turn does not count for one held after it.
+
+    The second does not tell what it asks. The first wrote its request, which
+    is not what the next turn asks, before that one starts: the second has
+    yet to write its own, which may be the same.
+    """
+    for held_by, number, ran_in, late in itertools.product(
+        ("child", "owner", "global", "opted_out"), (0, None), (True, False), (True, False)
+    ):
+      with self.subTest(held_by=held_by, number=number, ran_in=ran_in, late=late):
+        turn, gpath, good = self._traced_turn(f"not_told_{held_by}_{number}_{ran_in}_{late}")
+        where = self._break_policy(turn, gpath, held_by)
+        if held_by == "opted_out":
+          turn.set_policy(turn.owner, '{"enabled": false}')
+        for i, asked in enumerate(({"lastUserInput": "another request"}, {})):
+          fields = {
+              "invocationNum": number, "executionId": f"exec-held-{i}" if ran_in else None
+          }
+          turn.fire(
+              "PreInvocation",
+              where,
+              **asked,
+              **{k: v for k, v in fields.items() if v is not None},
+          )
+        gpath.write_text(good, encoding="utf-8")
+        turn.set_policy(turn.owner, "{}")
+        self.assertEqual(turn.take_calls(), [])
+        turn.write_step(turn.transcript, "USER_INPUT", "another request")
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} first")
+        if late:
+          # The next turn starts before the second held one wrote anything.
+          turn.fire(
+              "PreInvocation",
+              turn.owner,
+              invocationNum=0,
+              executionId="exec-early",
+              lastUserInput="continue",
+          )
+          turn.write_step(turn.transcript, "USER_INPUT", "continue")
+          turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} second")
+          turn.fire("PostInvocation", turn.owner, invocationNum=0, executionId="exec-early")
+          turn.stop(turn.owner, executionId="exec-early")
+          self.assertNotIn(_CHILD_SECRET, self._live(turn.take_calls()))
+        else:
+          self._assert_held_text_waits(turn)
+
+  def test_a_line_there_is_not_of_a_held_turn_not_known_and_of_the_next(self) -> None:
+    """One line does not tell that two turns wrote their request.
+
+    The first held turn is only seen to run a step, so what it asks is not
+    known, in a transcript that is empty or that the step does not name. Once
+    one request is written the next turn starts, held as well, or blocked
+    only after it started. It may have yet to write its own.
+    """
+    tool = {"toolCall": {"id": "t1", "name": "run_command"}}
+    for held_by, named, number, told, then in itertools.product(
+        ("child", "owner", "global"),
+        (True, False),
+        (0, None),
+        (True, False),
+        ("held", "PostInvocation", "Stop"),
+    ):
+      if then != "held" and (number is None or not named):
+        # Not told from a late call of the first, or which of the two wrote.
+        continue
+      case = {"held_by": held_by, "named": named, "number": number, "told": told, "then": then}
+      with self.subTest(**case):
+        turn, gpath, good = self._traced_turn("one_line_" + "_".join(map(str, case.values())))
+        if named:
+          turn.transcript = turn.transcript.with_name("next.jsonl")
+          turn.transcript.touch()
+        where = self._break_policy(turn, gpath, held_by)
+        unnamed = {} if named else {"transcriptPath": ""}
+        turn.fire("PreToolUse", where, executionId="exec-1", **tool, **unnamed)
+        turn.write_step(turn.transcript, "USER_INPUT", "continue")
+        second = {"executionId": "exec-2"}
+        start = dict(second) if number is None else {"invocationNum": number, **second}
+        if told:
+          start["lastUserInput"] = "continue"
+        if then == "held":
+          turn.fire("PreInvocation", where, **start)
+        else:
+          gpath.write_text(good, encoding="utf-8")
+          turn.set_policy(turn.owner, "{}")
+          turn.fire("PreInvocation", turn.owner, **start)
+          if held_by == "global":
+            gpath.write_text('{"projects":', encoding="utf-8")
+          else:
+            turn.set_policy(turn.owner, '{"enabled":')
+          turn.fire(then, where, **second)
+        gpath.write_text(good, encoding="utf-8")
+        turn.set_policy(turn.owner, "{}")
+        turn.take_calls()
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} first")
+        self._assert_held_text_waits(turn)
+
+  def test_calls_of_one_held_turn_do_not_drop_what_others_asked(self) -> None:
+    """Many calls that may each start a turn leave what other held turns ask.
+
+    They name no execution and no number, so each counts as a turn of its own,
+    and only so many are kept. The next turn asks what a held turn before
+    them has yet to write, once another one wrote its request.
+    """
+    for held_by, calls in itertools.product(("child", "owner", "global"), (8, 12)):
+      with self.subTest(held_by=held_by, calls=calls):
+        turn, gpath, good = self._traced_turn(f"many_calls_{held_by}_{calls}")
+        where = self._break_policy(turn, gpath, held_by)
+        for i, ask in enumerate(("another request", "continue")):
+          turn.fire(
+              "PreInvocation",
+              where,
+              invocationNum=0,
+              executionId=f"exec-{i}",
+              lastUserInput=ask,
+          )
+        for _ in range(calls):
+          turn.fire("PreInvocation", where, lastUserInput="a third request")
+        gpath.write_text(good, encoding="utf-8")
+        turn.set_policy(turn.owner, "{}")
+        self.assertEqual(turn.take_calls(), [])
+        turn.write_step(turn.transcript, "USER_INPUT", "another request")
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} first")
+        run = {"executionId": "exec-next"}
+        turn.fire(
+            "PreInvocation", turn.owner, invocationNum=0, lastUserInput="continue", **run
+        )
+        for ask in ("continue", "a third request"):
+          turn.write_step(turn.transcript, "USER_INPUT", ask)
+          turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} {ask}")
+        turn.fire("PostInvocation", turn.owner, invocationNum=0, **run)
+        turn.stop(turn.owner, **run)
+        self.assertNotIn(_CHILD_SECRET, self._live(turn.take_calls()))
+
   def test_a_turn_held_before_any_state_is_open_tells_a_request_of_another(self) -> None:
     """What a turn before asked is told as well where no state is open.
 
@@ -36402,6 +36536,8 @@ class TestParityAndTranscript(unittest.TestCase):
     noted = [(ask, f"{i:08x}") for i in range(8, 8 + state._MAX_NOTED_ASKS)]
     self.assertEqual(state._merge_turns(waited, noted), noted)
     self.assertEqual(state._merge_turns(noted, [(ask, one)]), [*noted[1:], (ask, one)])
+    # Nor do many of one request drop another, whichever was noted first.
+    self.assertEqual(state._merge_turns([(other, two), *noted], []), [(other, two), *noted[1:]])
 
     for noted_as, held_back in (
         (None, False),

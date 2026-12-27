@@ -1028,7 +1028,8 @@ def _merge_turns(
   One that either tells was held or blocked was. One of ``more`` with no
   execution is one ``known`` holds that was asked the same, where there is
   one. Past _MAX_NOTED_ASKS those that only waited are dropped first, and
-  then the oldest.
+  then the oldest of those asked what most were: each call of one held turn
+  may count as a turn, and would else drop the others.
   """
 
   def place(asked: tuple[str, str]) -> int | None:
@@ -1050,7 +1051,8 @@ def _merge_turns(
       out[at] = (asked[0], out[at][1].removesuffix(_WAITED))
   while len(out) > _MAX_NOTED_ASKS:
     waited = (i for i, (_request, turn) in enumerate(out) if _WAITED in turn)
-    del out[next(waited, 0)]
+    asks = [request for request, _turn in out]
+    del out[next(waited, asks.index(max(asks, key=asks.count)))]
   return out
 
 

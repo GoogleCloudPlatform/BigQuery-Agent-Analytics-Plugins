@@ -836,12 +836,14 @@ def _held_request_passed(
   follow it, unless its text tells it is of that turn: no held turn known was
   asked that. Only the last _MAX_REQUEST_SCAN_BYTES are looked in.
   """
-  turns = [
-      (ask, turn)
-      for ask, turn in state_mod.held_turns(held_request)
-      if not request_hash or ask in ("", request_hash)
-  ]
-  known = any(not state_mod.has_waited(turn) for _ask, turn in turns)
+  turns = state_mod.held_turns(held_request)
+
+  def _blocks(ask: str, turn: str) -> bool:
+    return not state_mod.has_waited(turn) and (
+        not request_hash or ask in ("", request_hash)
+    )
+
+  known = any(_blocks(*held) for held in turns)
   left = state_mod.turns_left(
       turns if known else [("", "")],
       lambda ask: _requests_since(
@@ -853,7 +855,7 @@ def _held_request_passed(
           passed=known or not request_hash,
       ),
   )
-  return all(state_mod.has_waited(turn) for _ask, turn in left)
+  return not any(_blocks(*held) for held in left)
 
 
 def _hold_until_request(
@@ -3972,7 +3974,7 @@ def handle_hook(
   # What _unwritten_request and _asked_by_now found, before this event noted
   # anything.
   unwritten_found: dict[Any, str | None] = {}
-  asked_found: dict[Any, tuple[list[tuple[str, str]], bool, int]] = {}
+  asked_found: dict[Any, tuple[list[tuple[str, str]], bool, int, bool]] = {}
 
   def _unwritten_request() -> str | None:
     # What the turn this event starts was asked, while its transcript does not
@@ -4007,8 +4009,11 @@ def handle_hook(
     # What _asked_by_now found, as noted (see state.held_turns). The turn of
     # this event is one no policy held where it only waits for a held turn,
     # but where no turn before was asked the same, it holds back the next one
-    # that is, as that may be a retry of it.
-    asked, after_another, _size = _asked_by_now()
+    # that is, as that may be a retry of it. Where its request may be there, it
+    # notes none, as the turn after it would else wait for one more.
+    asked, after_another, _size, unsure = _asked_by_now()
+    if turn_waits and unsure:
+      return None
     return _as_noted(asked, turn_waits and after_another) if asked else None
 
   def _as_noted(asked: list[tuple[str, str]], waited: bool) -> str:
@@ -4063,12 +4068,13 @@ def handle_hook(
         tx_hash in noted,
     )
 
-  def _asked_by_now() -> tuple[list[tuple[str, str]], bool, int]:
+  def _asked_by_now() -> tuple[list[tuple[str, str]], bool, int, bool]:
     # For a PreInvocation that may start a turn, the turns that have yet to
     # write what it asks, or may, with its own last, none once its transcript
     # holds its own; whether one before had yet to write that when last looked
-    # for; and how large the transcript is. A request there is its own
-    # only where it was written since the state read there last, or a held
+    # for; how large the transcript is; and whether its request is there, but
+    # may be the one of a turn before that is not known. A request there is its
+    # own only where it was written since the state read there last, or a held
     # turn told how large it was, and no turn before has yet to write the
     # same: that one writes its own first.
     named = str(payload.get("transcriptPath") or "")
@@ -4087,7 +4093,8 @@ def handle_hook(
 
     turns, told, any_noted = _turns_noted(named)
     before = _alike(turns)
-    after_another = bool(before) or (any_noted and not turns)
+    # What is noted with no turn listed is of a held one that is not known.
+    ahead = len(before) or int(any_noted and not turns)
     read_to = _read_to(named)
     if open_state.get("turn_preseeded") is True and ask == str(
         open_state.get("turn_user_hash") or ""
@@ -4124,12 +4131,17 @@ def handle_hook(
         )
     )
     asked_from = since if told is None else told
-    if written and (not before or _asked_since(asked_from) > len(before)):
+    unsure = False
+    if written and (not ahead or _asked_since(asked_from) > ahead):
       found: list[tuple[str, str]] = []
     else:
-      left = _alike(_turns_noted(named, size)[0]) if named else before
-      found = [*left, (ask, event_turn)]
-    asked_found[named, untold_start] = found, after_another, size
+      left, _told, any_left = (
+          _turns_noted(named, size) if named else (before, told, any_noted)
+      )
+      found = [*_alike(left), (ask, event_turn)]
+      # With no size told, the line there may be of either of the two.
+      unsure = written and not before and any_left
+    asked_found[named, untold_start] = found, ahead > 0, size, unsure
     return asked_found[named, untold_start]
 
   def _read_to(named: str) -> int | None:
@@ -6360,7 +6372,7 @@ def handle_hook(
       turn_waits = not cfg.dry_run
       if turn_request_hash is not None or untold_start:
         # Before what is noted of held turns is skipped (see below).
-        start_asked, _after_another, start_size = _asked_by_now()
+        start_asked, _after, start_size, _unsure = _asked_by_now()
       if (
           turn_request_hash is not None
           and not limited.get("d")
