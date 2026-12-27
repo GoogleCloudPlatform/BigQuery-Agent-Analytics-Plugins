@@ -728,28 +728,44 @@ def _request_written_since(
     until: str,
     *,
     transcript_mod: Any,
-    passed: bool = False,
 ) -> bool:
-  """Whether a transcript got a request between two sizes it had.
+  """Whether _requests_since finds any."""
+  return bool(
+      _requests_since(
+          transcript_path, start, end, until, transcript_mod=transcript_mod
+      )
+  )
+
+
+def _requests_since(
+    transcript_path: str,
+    start: int,
+    end: int,
+    until: str,
+    *,
+    transcript_mod: Any,
+    passed: bool = False,
+) -> int:
+  """How many times a transcript got a request between two sizes it had.
 
   The request ``until`` is the hash of, or any if empty, in a line that ends
   past ``start`` and by ``end``: one begun before ``start`` was not written
   yet then. What else grew the transcript tells nothing (see
-  state.note_held_request). With ``passed``, only one that a step of a model
+  state.note_held_request). With ``passed``, only those that a step of a model
   call, or another request, follows by then: the last request there may be
-  that of a turn that starts. False when it cannot be read, is smaller than
+  that of a turn that starts. Zero when it cannot be read, is smaller than
   ``end`` now, as then it is another file, or holds more than
   _MAX_REQUEST_SCAN_BYTES between the two, so the request stays noted.
   """
   if end <= start or end - start > _MAX_REQUEST_SCAN_BYTES:
-    return False
+    return 0
   try:
     fd, info = _open_transcript_nofollow(transcript_path)
   except (OSError, ValueError):
-    return False
+    return 0
   try:
     if int(info.st_size) < end:
-      return False
+      return 0
     # Back to the start of the line that ``start`` falls in.
     begin = start
     limit = max(0, start - int(transcript_mod._MAX_SINGLE_LINE_BYTES))
@@ -758,7 +774,7 @@ def _request_written_since(
       os.lseek(fd, back, os.SEEK_SET)
       chunk = _read_exact_fd(fd, begin - back)
       if chunk is None:
-        return False
+        return 0
       newline = chunk.rfind(b"\n")
       if newline >= 0:
         begin = back + newline + 1
@@ -766,23 +782,24 @@ def _request_written_since(
       begin = back
     else:
       if begin > 0:
-        return False
+        return 0
     os.lseek(fd, begin, os.SEEK_SET)
     data = _read_exact_fd(fd, end - begin)
   except OSError:
-    return False
+    return 0
   finally:
     try:
       os.close(fd)
     except OSError:
       pass
   if data is None:
-    return False
-  found = False
+    return 0
+  # Those that count, and the last one while nothing that follows it does.
+  found = last = 0
   # Only lines that end by then; the last may still be written.
   for line in data[: data.rfind(b"\n") + 1].split(b"\n"):
     # No step but one that names its type so can be a request.
-    if not found and b"user_input" not in line.lower():
+    if not last and b"user_input" not in line.lower():
       continue
     try:
       step = json.loads(line.decode("utf-8", errors="replace"))
@@ -790,14 +807,12 @@ def _request_written_since(
       continue
     if not isinstance(step, dict):
       continue
-    if found:
-      if str(step.get("type") or "").upper() not in _STEPS_AFTER_REQUEST:
-        return True
-    elif _is_request_step(step, until, transcript_mod=transcript_mod):
-      if not passed:
-        return True
-      found = True
-  return False
+    if str(step.get("type") or "").upper() not in _STEPS_AFTER_REQUEST:
+      found += last
+      last = 0
+    if _is_request_step(step, until, transcript_mod=transcript_mod):
+      last = 1
+  return found if passed else found + last
 
 
 def _held_request_passed(
@@ -814,29 +829,31 @@ def _held_request_passed(
 
   ``request_hash`` is empty for a request that is not known, and
   ``held_request`` what is noted of that of the held turn (see
-  state.held_asks). What else grew the transcript from ``held_size``, how
+  state.held_turns). What else grew the transcript from ``held_size``, how
   large the held turn left it, to ``size`` does not tell, only that request
-  does. Where it is the last one there, it may as well be that of the turn
-  that starts, so more has to follow it, unless its text tells it is of that
-  turn: no held turn known was asked that. Only the last
-  _MAX_REQUEST_SCAN_BYTES are looked in.
+  does, once for each turn held that may have asked it. Where it is the last
+  one there, it may as well be that of the turn that starts, so more has to
+  follow it, unless its text tells it is of that turn: no held turn known was
+  asked that. Only the last _MAX_REQUEST_SCAN_BYTES are looked in.
   """
-  asks = [
-      ask
-      for ask in state_mod.held_asks(held_request)
+  turns = [
+      (ask, turn)
+      for ask, turn in state_mod.held_turns(held_request)
       if not request_hash or ask in ("", request_hash)
   ]
-  return all(
-      _request_written_since(
+  known = any(not state_mod.has_waited(turn) for _ask, turn in turns)
+  left = state_mod.turns_left(
+      turns if known else [("", "")],
+      lambda ask: _requests_since(
           transcript_path,
           max(held_size, size - _MAX_REQUEST_SCAN_BYTES),
           size,
           ask,
           transcript_mod=transcript_mod,
-          passed=bool(asks) or not request_hash,
-      )
-      for ask in asks or [""]
+          passed=known or not request_hash,
+      ),
   )
+  return all(state_mod.has_waited(turn) for _ask, turn in left)
 
 
 def _hold_until_request(
@@ -911,26 +928,6 @@ def _next_line_start(tpath: Path, offset: int) -> int | None:
       pass
 
 
-def _may_be_held_request(
-    request_hash: str | None, held_request: str | None
-) -> bool:
-  """Whether a request may be one a held turn has still to write there.
-
-  ``held_request`` is what is noted of that one (see state.note_held_request):
-  None when there is none, and empty, or what each of several turns was asked
-  (see state.held_asks), when it is not known.
-  """
-  return (
-      request_hash is not None
-      and held_request is not None
-      and (
-          not request_hash
-          or held_request in ("", request_hash)
-          or held_request.startswith("?")
-      )
-  )
-
-
 def _skip_unverified_transcript_prefix(
     state: dict[str, Any],
     transcript_path: str,
@@ -959,7 +956,7 @@ def _skip_unverified_transcript_prefix(
   for that request once something is written to it. Returns False, leaving
   ``state`` as it was, when the transcript is not a regular file that can be
   read, or holds data but no complete line yet. So it does when the held turn
-  may still write the same request there (see _may_be_held_request for
+  may still write the same request there (see state.may_be_held_request for
   ``held_request``), as its steps would then be read as those of this turn (see
   _held_request_passed).
   """
@@ -975,7 +972,7 @@ def _skip_unverified_transcript_prefix(
   except (OSError, ValueError):
     return False
   try:
-    if _may_be_held_request(request_hash, held_request) and not (
+    if state_mod.may_be_held_request(request_hash, held_request) and not (
         _held_request_passed(
             transcript_path,
             held_size,
@@ -1080,7 +1077,7 @@ def _drop_steps_before_request(
       request_hash is not None
       and "e" not in item
       and wanted[0]
-      and not _may_be_held_request(
+      and not state_mod.may_be_held_request(
           request_hash, held_requests.get(path_hash_val)
       )
   ):
@@ -1428,7 +1425,7 @@ def _skip_held_turn(
   a turn starts there, until a turn that names one skips a held turn
   (``held_unnamed``). It reads nothing, so it waits where a size of that one
   is known, as one that names it reads from there, or the request noted
-  there may be the one it asks (see _may_be_held_request).
+  there may be the one it asks (see state.may_be_held_request).
 
   Returns None, leaving ``state`` as it was, when the transcript cannot be
   read yet; else whether the conversation stays restricted for good (see
@@ -1479,7 +1476,7 @@ def _skip_held_turn(
         lost
         or any(held != prev_hash for held in listed)
         or prev_hash in sizes
-        or _may_be_held_request(request_hash, requests.get(prev_hash))
+        or state_mod.may_be_held_request(request_hash, requests.get(prev_hash))
     ):
       return None
     cur_hash = prev_hash
@@ -1667,7 +1664,7 @@ def _tail_transcript_into_state(
     untold = (
         cur_path_hash not in sized
         and now_size > 0
-        and _may_be_held_request(request_hash, held_request)
+        and state_mod.may_be_held_request(request_hash, held_request)
     )
     if untold:
       # How large it was when that turn ran there is not known, so all it
@@ -3870,6 +3867,16 @@ def handle_hook(
   # The one it holds back where its turn is held or blocked. A SessionStart
   # runs none, and may name that of the next turn.
   held_execution = event_execution if event_name != "SessionStart" else ""
+  # Its turn, as kept with what that was asked (see state.held_turns): one that
+  # starts in no execution is told by an id of its own.
+  event_turn = state_mod.turn_id(event_execution) or (
+      state_mod.turn_id(state_mod.new_held_marker_tag())
+      if turn_request_hash is not None
+      else ""
+  )
+  # Whether it only waits for a held turn: no policy holds or blocks it, nor
+  # makes it dry-run, as a later turn may go out live.
+  turn_waits = False
   # Whether this event tells that its turn ran steps.
   ran_steps = event_name not in ("SessionStart", "Stop")
   # A conversation already traced in an owner workspace can run steps in a
@@ -3962,6 +3969,11 @@ def handle_hook(
       ]
     return record_dirs[own_dir]
 
+  # What _unwritten_request and _asked_by_now found, before this event noted
+  # anything.
+  unwritten_found: dict[Any, str | None] = {}
+  asked_found: dict[Any, tuple[list[tuple[str, str]], bool, int]] = {}
+
   def _unwritten_request() -> str | None:
     # What the turn this event starts was asked, while its transcript does not
     # hold that yet (see state.note_held_request); None otherwise. For one
@@ -3970,18 +3982,147 @@ def handle_hook(
     # is written, where another execution was noted to have a request yet to
     # write there (see _noted_by_another): what it notes then says the
     # request is not known.
-    if turn_request_hash is None:
-      return "" if _noted_by_another() else _open_turn_request()
-    if (
-        start_request_written
-        or _transcript_ends_with_request(
-            str(payload.get("transcriptPath") or ""),
-            turn_request_hash,
-            transcript_mod=transcript_mod,
-        )
+    key = (payload.get("transcriptPath"), turn_request_hash, turn_waits)
+    if key not in unwritten_found:
+      if turn_request_hash is None or (
+          event_execution
+          and event_execution == _open_execution(open_state)
+          and turn_request_hash == str(open_state.get("turn_user_hash") or "")
+      ):
+        # The second is a retry of the turn in progress.
+        found = "" if _noted_by_another() else _open_turn_request()
+      else:
+        found = _own_request()
+        if found is None and _noted_by_another():
+          found = ""
+      unwritten_found[key] = found
+    return unwritten_found[key]
+
+  def _own_request() -> str | None:
+    # What _asked_by_now found, as noted (see state.held_turns). The turn of
+    # this event is one no policy held where it only waits for a held turn,
+    # but where no turn before was asked the same, it holds back the next one
+    # that is, as that may be a retry of it.
+    asked, after_another, _size = _asked_by_now()
+    return _as_noted(asked, turn_waits and after_another) if asked else None
+
+  def _as_noted(asked: list[tuple[str, str]], waited: bool) -> str:
+    # ``asked`` with the last as the turn of this event, which a policy held
+    # or blocked, or which only ``waited`` (see state.held_turns).
+    *before, (ask, turn) = asked
+    noter = turn.removesuffix(state_mod._WAITED)
+    return state_mod.noted_turns(
+        [*before, (ask, f"{noter}{state_mod._WAITED if waited else ''}")]
+    )
+
+  def _turns_noted(
+      named: str, now: int | None = None
+  ) -> tuple[list[tuple[str, str]], int | None]:
+    # The turns that have yet to write their request in the transcript
+    # ``named``, or the one read last, and how large that was told to be last:
+    # by what is noted of held turns, what the state skipped of them, and what
+    # it noted as its turn in progress, or the last one, started. With
+    # ``now``, how large it is now, those that did not write it by then.
+    tx_hash = state_mod.path_hash(named) if named else read_last
+    skipped: dict[str, str] = {}
+    skip_requests = state_mod._sanitize_requests(
+        open_state.get("skip_transcript_requests"), [tx_hash], skipped, True
+    )
+    skip_sizes = open_state.get("skip_transcript_sizes") or {}
+    told = [
+        *_told_notes(),
+        (skip_sizes, {}, skip_requests, {}, skipped),
+        *_told_in_state(),
+    ]
+    sized = [(known[0], known[1]) for known in told]
+    size = state_mod.newest_held_sizes(*sized)[0].get(tx_hash)
+    if now is not None:
+      sized.append(({tx_hash: now}, {tx_hash: state_mod._MAX_STAMP}))
+    kept: dict[str, str] = {}
+    noted = state_mod.newest_held_requests(
+        *told,
+        written=lambda _held, ask, start, end: _requests_since(
+            named, start, end, ask, transcript_mod=transcript_mod
+        ),
+        sized=sized,
+        asks_out=kept,
+    )
+    return (
+        state_mod.held_turns(
+            state_mod.joined_request(
+                noted.get(tx_hash, ""), kept.get(tx_hash, "")
+            )
+        ),
+        size,
+    )
+
+  def _asked_by_now() -> tuple[list[tuple[str, str]], bool, int]:
+    # For a PreInvocation that may start a turn, the turns that have yet to
+    # write what it asks, or may, with its own last, none once its transcript
+    # holds its own; whether one before had yet to write that when last looked
+    # for; and how large the transcript is. A request there is its own
+    # only where it was written since the state read there last, or a held
+    # turn told how large it was, and no turn before has yet to write the
+    # same: that one writes its own first.
+    named = str(payload.get("transcriptPath") or "")
+    if (named, untold_start) in asked_found:
+      return asked_found[named, untold_start]
+    ask = start_request_hash
+    size = state_mod.transcript_size(named)
+
+    def _alike(turns: list[tuple[str, str]]) -> list[tuple[str, str]]:
+      return [
+          (other, turn)
+          for other, turn in turns
+          if (not ask or other in ("", ask))
+          and not (event_turn and turn.startswith(event_turn))
+      ]
+
+    turns, told = _turns_noted(named)
+    before = _alike(turns)
+    read_to = _read_to(named)
+    if open_state.get("turn_preseeded") is True and ask == str(
+        open_state.get("turn_user_hash") or ""
     ):
-      return "" if _noted_by_another() else None
-    return turn_request_hash or "?"
+      # It was read ahead of its turn, as by a SessionStart.
+      read_to = None
+    if (
+        read_unknown
+        and _requests_since(named, 0, size, "", transcript_mod=transcript_mod)
+        > 1
+    ):
+      # An earlier turn asked something there, so the last may be of one too.
+      read_to = size
+    known = [at for at in (told, read_to) if at is not None]
+    since = max(known, default=size if untold_start else 0)
+    if since > size:
+      # It is another file.
+      since = told = 0
+
+    def _asked_since(start: int) -> int:
+      return _requests_since(
+          named,
+          max(start, size - _MAX_REQUEST_SCAN_BYTES),
+          size,
+          ask,
+          transcript_mod=transcript_mod,
+      )
+
+    written = (
+        _asked_since(since) > 0
+        if untold_start
+        else _transcript_ends_with_request(
+            named, ask, transcript_mod=transcript_mod, held_size=since
+        )
+    )
+    asked_from = since if told is None else told
+    if written and (not before or _asked_since(asked_from) > len(before)):
+      found: list[tuple[str, str]] = []
+    else:
+      left = _alike(_turns_noted(named, size)[0]) if named else before
+      found = [*left, (ask, event_turn)]
+    asked_found[named, untold_start] = found, bool(before), size
+    return asked_found[named, untold_start]
 
   def _read_to(named: str) -> int | None:
     # How far the state open read the transcript ``named``, 0 for one it did
@@ -4002,42 +4143,43 @@ def handle_hook(
   def _open_turn_request() -> str | None:
     # What the turn the state open has in progress was asked, while its
     # transcript does not hold that yet, as when a policy blocks it only at
-    # its Stop. For a PreInvocation that has no invocationNum and is not told
-    # to start a turn, what that was asked, unless it is a later call of the
-    # turn in progress: it may be the start of one that is held. Only what
-    # was written since the turn started, or the state last read there, tells
-    # that the transcript holds it: an earlier turn may have asked the same.
-    named = str(
-        payload.get("transcriptPath") or open_state.get("transcript_path") or ""
-    )
+    # its Stop, or that of one that waited for a held turn until it is
+    # blocked itself. For a PreInvocation that has no invocationNum and is
+    # not told to start a turn, what that was asked, unless it is a later
+    # call of the turn in progress: it may be the start of one that is held.
     current = str(open_state.get("turn_user_hash") or "")
     in_progress = open_state.get("turn_active") is True and (
         not ran_steps
         or not event_execution
         or _open_execution(open_state) in ("", event_execution)
     )
-    waits = open_state.get("turn_request_unwritten") if in_progress else None
     if untold_start and not (
         in_progress and start_request_hash in ("", current)
     ):
-      asked = start_request_hash
-      read_to = _read_to(named)
-      start = state_mod.transcript_size(named) if read_to is None else read_to
-    elif isinstance(waits, Mapping) and waits.get("h") == current:
-      asked = current
-      same = bool(named) and waits.get("t") == state_mod.path_hash(named)
-      start = int(waits.get("z") or 0) if same else 0
-    else:
+      return _own_request()
+    if turn_waits:
       return None
-    size = state_mod.transcript_size(named)
-    written = _request_written_since(
-        named,
-        max(start, size - _MAX_REQUEST_SCAN_BYTES),
-        size,
-        asked,
-        transcript_mod=transcript_mod,
+    named = str(
+        payload.get("transcriptPath") or open_state.get("transcript_path") or ""
     )
-    return None if written else asked or "?"
+    turns, _told = _turns_noted(
+        named, state_mod.transcript_size(named) if named else None
+    )
+    # Those no policy held so far that this event may be of: the one of its
+    # execution, or the last where it tells none, and the one in progress.
+    waited = [turn for _ask, turn in turns if state_mod.has_waited(turn)]
+    mine = state_mod.turn_id(held_execution)
+    own = [turn for turn in waited if mine and turn.startswith(mine)]
+    if not mine:
+      own += waited[-1:]
+    waits = open_state.get("turn_request_unwritten")
+    if in_progress and isinstance(waits, Mapping):
+      own.append(state_mod.held_turns(waits["a"])[-1][1])
+    for i, (ask, turn) in reversed(list(enumerate(turns))):
+      if turn in own and turn in waited:
+        before = [t for t in turns[:i] if not ask or t[0] in ("", ask)]
+        return _as_noted([*before, (ask, turn)], False)
+    return None
 
   def _open_execution(state: Mapping[str, Any]) -> str:
     # The execution of the turn ``state`` has in progress (see
@@ -4054,41 +4196,57 @@ def handle_hook(
   # By transcript, what _noted_by_another found.
   noted_elsewhere: dict[str, bool] = {}
 
+  def _told_in_state() -> list[tuple[Any, ...]]:
+    # What the state open noted as its turn in progress, or the last one,
+    # started, as _told_notes tells it. One that named no transcript, with
+    # none read before, ran in the one this event names.
+    waits = open_state.get("turn_request_unwritten")
+    if not isinstance(waits, Mapping):
+      return []
+    named = str(payload.get("transcriptPath") or "")
+    held = waits["t"] or (state_mod.path_hash(named) if named else read_last)
+    request, turns = state_mod._split_request(waits["a"])
+    kept = (waits["z"], waits["s"], request, None, turns)
+    return [tuple({held: one} if one is not None else {} for one in kept)]
+
+  def _told_notes() -> list[tuple[Any, ...]]:
+    # What the limited turn of the state open, and each held marker and skip
+    # record of the conversation, wherever kept, hold of what turns were asked
+    # (see state.newest_held_requests).
+    limits = open_state.get("limited_turn")
+    limits = limits if isinstance(limits, dict) else {}
+    noters: dict[str, str] = {}
+    return [
+        (
+            limits.get("z") or {},
+            state_mod.limited_turn_stamps(limits),
+            state_mod.limited_turn_requests(limits, noters, True),
+            state_mod.limited_turn_noted(limits),
+            noters,
+        ),
+        *(
+            kept
+            for held_dir in _record_dirs()
+            for kept in state_mod.read_held_requests_with_stamps(
+                held_dir, conversation_id, env=env_map
+            )
+        ),
+    ]
+
   def _noted_by_another() -> bool:
     # Whether a request is noted, in the transcript this event ran steps in,
     # that an event of another execution than this one noted (see
-    # state.noted_by_another): in the limited turn of the state open, or in a
-    # held marker or skip record of the conversation, wherever kept. Its
-    # steps may then be of another turn, whose request is not known, and
-    # where this event writes no such note, that one would count. Found once,
-    # before this event noted anything. One that names no transcript ran in
-    # the one read last.
+    # state.noted_by_another and _told_notes). Its steps may then be of
+    # another turn, whose request is not known, and where this event writes
+    # no such note, that one would count. Found once, before this event noted
+    # anything. One that names no transcript ran in the one read last.
     named = str(payload.get("transcriptPath") or "")
     tx_hash = state_mod.path_hash(named) if named else read_last
     if not (ran_steps and event_execution and tx_hash):
       return False
     if tx_hash not in noted_elsewhere:
-      limits = open_state.get("limited_turn")
-      limits = limits if isinstance(limits, dict) else {}
-      noters: dict[str, str] = {}
-      told = [
-          (
-              limits.get("z") or {},
-              state_mod.limited_turn_stamps(limits),
-              state_mod.limited_turn_requests(limits, noters, True),
-              state_mod.limited_turn_noted(limits),
-              noters,
-          ),
-          *(
-              kept
-              for held_dir in _record_dirs()
-              for kept in state_mod.read_held_requests_with_stamps(
-                  held_dir, conversation_id, env=env_map
-              )
-          ),
-      ]
       noted_elsewhere[tx_hash] = state_mod.noted_by_another(
-          told,
+          _told_notes(),
           tx_hash,
           [event_execution],
           # How large the one it names is now.
@@ -4097,15 +4255,15 @@ def handle_hook(
       )
     return noted_elsewhere[tx_hash]
 
-  def _request_written(held: str, noted: str, start: int, end: int) -> bool:
-    # Whether a request noted as not written yet is by now (see
+  def _request_written(held: str, noted: str, start: int, end: int) -> int:
+    # How many lines hold a request noted as not written yet by now (see
     # state.note_held_request). Only the transcript this event names can be
     # read for it, so the note is kept for another one: what that grew by,
     # as a system message, is not known.
     named = str(payload.get("transcriptPath") or "")
     if not named or held != state_mod.path_hash(named):
-      return False
-    return _request_written_since(
+      return 0
+    return _requests_since(
         named, start, end, noted, transcript_mod=transcript_mod
     )
 
@@ -4139,18 +4297,17 @@ def handle_hook(
     )
     return False
 
-  def _read_last_kept() -> str:
-    # The transcript each state of the conversation read last, by its hash,
-    # for an event that names none and is held before any state is open (see
-    # ``read_last``). Each state found in a directory the conversation may
-    # be kept in is read for it under its own lock, one at a time. Empty
-    # where none is found, the lock of one is not free, or they read
-    # different ones last, or one read none.
+  def _states_kept() -> list[dict[str, Any]] | None:
+    # Each state of the conversation, for an event held before any is open.
+    # Each found in a directory the conversation may be kept in is read under
+    # its own lock, one at a time. None where one cannot be read, as when its
+    # lock is not free, or where none is found while the global config, which
+    # may name where it is, cannot be read.
     try:
       named = config_mod.configured_state_dirs(config_path, env_map)
     except (OSError, RuntimeError, ValueError):
       named = []
-    read: set[str] = set()
+    found: list[dict[str, Any]] = []
     try:
       for kept_dir in dict.fromkeys(
           (str(cfg.state_dir), config_mod.base_state_dir(env_map), *named)
@@ -4172,10 +4329,12 @@ def handle_hook(
             write_back=False,
             env=env_map,
         ) as kept:
-          read.add(_hash_read_last(kept, state_mod=state_mod))
+          found.append(dict(kept))
     except (OSError, RuntimeError, ValueError):
-      return ""
-    return read.pop() if len(read) == 1 else ""
+      return None
+    if not found and getattr(cfg, "global_refused", False):
+      return None
+    return found
 
   def _read_held_marker(
       uncovered_only: bool = False,
@@ -4467,10 +4626,16 @@ def handle_hook(
   held_skip_cursor: tuple[int, str, int] | None = None
   # The hash of the transcript the state read last: an event that names none
   # left its steps there (see _mark_held). It is read once the state is open,
-  # or, for one held before that, in each state found (see _read_last_kept).
+  # or, for one held before that, in each state found (see _states_kept).
   read_last = ""
-  # The state this event opened, once it has (see _noted_by_another).
+  # The state this event opened, once it has, or the one found where it is held
+  # before that (see _states_kept).
   open_state: Mapping[str, Any] = {}
+  # Whether that is not known, so a state may have read all there is.
+  read_unknown = False
+  # What a PreInvocation that may start a turn found (see _asked_by_now).
+  start_asked: list[tuple[str, str]] = []
+  start_size = 0
 
   skip_own_policy = False
   # Set when only the defaults turn this event off, as it names no workspace,
@@ -4526,8 +4691,14 @@ def handle_hook(
     elif not (applies and traced):
       if not kill_switch:
         _share_own_records()
-        if not payload.get("transcriptPath"):
-          read_last = _read_last_kept()
+        states = _states_kept()
+        read = {
+            _hash_read_last(kept, state_mod=state_mod) for kept in states or ()
+        }
+        read_last = read.pop() if len(read) == 1 else ""
+        if states and len(states) == 1:
+          open_state = states[0]
+        read_unknown = states is None or len(states) > 1
       if traced:
         kept_apart = len({os.path.realpath(kept_dir) for kept_dir in kept_in})
         if (
@@ -6052,10 +6223,10 @@ def handle_hook(
         # retry of that turn is told by its request written before that.
         # ``unsized`` takes when one kept was noted by an event that told no
         # size, as it is looked for only from a size told after that.
-        # Where it is not known, what each turn was asked is told instead
-        # (see state.held_asks).
+        # Each is told with the turns that were asked it (see
+        # state.held_turns).
         noters: dict[str, str] = {}
-        asks: dict[str, str] = {}
+        turns: dict[str, str] = {}
         found = state_mod.newest_held_requests(
             (
                 limits.get("z") or {},
@@ -6072,12 +6243,13 @@ def handle_hook(
                     seen_dir, conversation_id, env=env_map
                 )
             ),
+            *_told_in_state(),
             written=_request_written,
             sized=_held_told(waiting, limits),
             noted_out=unsized,
-            asks_out=asks,
+            asks_out=turns,
         )
-        return {**found, **asks}
+        return state_mod._encode_requests(found, turns)
 
       def _end_limited_turn() -> None:
         # The late events of that turn send nothing from then on (see
@@ -6119,7 +6291,7 @@ def handle_hook(
             held_size=held_size,
         ):
           return True
-        return _may_be_held_request(
+        return state_mod.may_be_held_request(
             turn_request_hash, _held_requests(waiting, limits).get(tx_hash)
         )
 
@@ -6173,6 +6345,11 @@ def handle_hook(
         # the turn was asked, and let the later events of its execution
         # through. It is an event of that turn instead.
         turn_request_hash = None
+      # From here on no policy holds or blocks this event, only a turn before.
+      turn_waits = not cfg.dry_run
+      if turn_request_hash is not None or untold_start:
+        # Before what is noted of held turns is skipped (see below).
+        start_asked, _after_another, start_size = _asked_by_now()
       if (
           turn_request_hash is not None
           and not limited.get("d")
@@ -6212,7 +6389,7 @@ def handle_hook(
           # Whether the request asked there was noted while no size was told,
           # and none was told since.
           untold = unsized.get(cur_hash, 0) > known_stamps.get(cur_hash, 0)
-          if untold and _may_be_held_request(
+          if untold and state_mod.may_be_held_request(
               turn_request_hash, asked.get(cur_hash)
           ):
             # It may still be written, whatever the transcript holds by now:
@@ -8544,14 +8721,10 @@ def handle_hook(
         )
         st["turn_execution_id"] = str(extra_1p.get("execution_id") or "")[:128]
         # What its transcript does not hold yet (see _open_turn_request).
-        start_size = state_mod.transcript_size(transcript_path)
-        if _transcript_ends_with_request(
-            transcript_path, start_request_hash, transcript_mod=transcript_mod
-        ):
-          st.pop("turn_request_unwritten", None)
-        else:
+        st.pop("turn_request_unwritten", None)
+        if start_asked:
           st["turn_request_unwritten"] = {
-              "h": start_request_hash,
+              "a": _as_noted(start_asked, True),
               "t": (
                   state_mod.path_hash(transcript_path)
                   if transcript_path
@@ -8562,6 +8735,7 @@ def handle_hook(
                   if transcript_path
                   else int(st.get("transcript_offset") or 0)
               ),
+              "s": state_mod._new_stamp(),
           }
         prev_stopped_for_backlog = (
             dict(st.get("last_stopped_turn"))

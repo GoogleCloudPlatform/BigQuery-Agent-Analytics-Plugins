@@ -899,13 +899,13 @@ tighten-only**:
   names the transcript finds it in a line written there since (what else is
   written first, such as a system message or a late reply of the turn before,
   does not count, and the hash stays when more than 16 MiB were written since),
-  or of each held turn that asked another (the last 8), the executions its
-  events ran in (the last 8, by a hash of their `executionId`, but none a
-  `SessionStart` names, as the next turn may run in that), and a new random tag
-  each time it is written. One that lists
-  no transcript still holds back those executions, and each transcript a later
-  event of the turn names (see below). It is kept in the state directory the
-  environment gives (`BQAA_STATE_DIR`, or the default one), the usual one,
+  or of each turn that has yet to write its own (the last 8, each with the start
+  of a hash of its `executionId`), the executions its events ran in (the last
+  8, by a hash of their `executionId`, but none a `SessionStart` names, as the
+  next turn may run in that), and a new random tag each time it is written. One
+  that lists no transcript still holds back those executions, and each transcript
+  a later event of the turn names (see below). It is kept in the state directory
+  the environment gives (`BQAA_STATE_DIR`, or the default one), the usual one,
   whatever `state_dir` a config names, so it is found once that config reads
   again and from any workspace. When the usual one cannot be used, as this user
   cannot write there (for example as it is read-only) or it is no directory of
@@ -963,10 +963,15 @@ tighten-only**:
   not written its request there, a turn that starts there and whose request may
   be the same (the same text, or either is not known) is held too, as the steps
   of the two could not be told apart. Only that request tells that it is
-  written, not what else the transcript grew by. Where it is the last one there,
-  it may as well be that of the new turn, which is then held too, also when a
-  turn before the held one asked the same, unless no held turn known to have a
-  request yet to write asked that or did not tell what it asked. A
+  written, not what else the transcript grew by. Each line that holds it counts
+  for one turn, the first of those that asked the same and have yet to write
+  it, whether held or not: so the request of a turn before the held one, which
+  may have had no reply or be written late, does not count for the held one.
+  Nor does one that was there when the conversation last read the transcript.
+  Where it is the last one there, it may as well be that of the new turn, which
+  is then held too, unless no held turn known to have a request yet to write
+  asked that or did not tell what it asked. A turn held only as it waits for
+  another one's request holds back no later turn once that one is written. A
   `PreInvocation` that is blocked before its transcript holds its request may
   start a turn also when it has no `invocationNum`, so that request counts as
   one yet to be written. When another file takes a listed
