@@ -1105,6 +1105,8 @@ def _sensitive_env_val_end_at_eq(
       key_start += 1
       if key_end - key_start < 2:
         return -1
+  elif _key_after_nested_break(text, key_start, key_end):
+    key_start += 1
   if _is_safe_telemetry_key(text[key_start:key_end]):
     return -1
   matched_key = False
@@ -2039,6 +2041,17 @@ def _is_windows_drive_prefix(text: str, bs_start: int) -> bool:
 
 
 _ENV_BEARER_AT_EQ_RE = re.compile(rf"(?i)(?:Bearer|Basic){_HORIZ_WS_RE_CLASS}+")
+
+
+def _key_after_nested_break(text: str, start: int, end: int) -> bool:
+  """True when the key at ``start`` is secret only without its first letter,
+  which belongs to a line break or tab of JSON in JSON (``\\\\nsecret_name``)."""
+  return (
+      text[start : start + 1] in ("r", "n", "t")
+      and text.endswith("\\\\", 0, start)
+      and not is_sensitive_key(text[start:end])
+      and is_sensitive_key(text[start + 1 : end])
+  )
 
 
 def _escaped_lead_bs_ok(text: str, bs_end: int) -> bool:
@@ -17797,6 +17810,34 @@ def _is_escaped_assign_break(
 _BREAK_ENTRY_RE = re.compile(
     r"([A-Za-z_][A-Za-z0-9_.-]{0,63})[ \t]*(=|:(?=[ \t]|\\*['\"]))"
 )
+# The parts of an entry that starts a line (see _bare_secret_entry_starts):
+# punctuation such as the `#` of a comment or the `--` of a flag, the key, the
+# space after it, the separator, and what starts a value in quotes, after a
+# space, or that an earlier pass masked.
+_BARE_ENTRY_RE = re.compile(
+    r"([!#$%&()*+,/;<>?@\[\]^`{|}~-]*)([A-Za-z_][A-Za-z0-9_.-]{0,63})"
+    r"([ \t]*)([=:]?)(?=([ \t]|\\*['\"]|\[REDACTED)?)"
+)
+
+
+def _bare_secret_entry_starts(text: str, pos: int, stop: int) -> bool:
+  """True when an entry with a secret key of its own starts at ``pos`` and an
+  unquoted value that goes on there would take only its key.
+
+  Such a value ends at a space or a quote, so it leaves the value of
+  ``password="v"``, ``password = v``, and ``--password v`` bare. It takes
+  ``password=v`` whole. A redaction marker counts as a value in quotes, so a
+  second pass keeps the entry that the first one kept.
+  """
+  m = _BARE_ENTRY_RE.match(text, pos, stop)
+  if m is None:
+    return False
+  lead, key, space, sep, opener = m.groups()
+  if not sep:
+    return bool(space) and lead.endswith("--") and is_sensitive_key(key)
+  if not space and not opener:
+    return False
+  return is_sensitive_key(key) if sep == "=" else _is_mapping_secret_key(key)
 
 
 def _secret_entry_starts(text: str, pos: int, stop: int) -> bool:
@@ -17808,7 +17849,7 @@ def _secret_entry_starts(text: str, pos: int, stop: int) -> bool:
   """
   m = _BREAK_ENTRY_RE.match(text, pos, stop)
   if m is None:
-    return False
+    return _bare_secret_entry_starts(text, pos, stop)
   check = is_sensitive_key if m.group(2) == "=" else _is_mapping_secret_key
   return check(m.group(1))
 
@@ -18611,6 +18652,7 @@ def _scan_assign_val_end(
     return q_end + 1 if entry is None else entry[1]
 
   i = val_start
+  nested_end = 0
   while i < n:
     ch = text[i]
     if ch == "[":
@@ -18651,6 +18693,13 @@ def _scan_assign_val_end(
           # there and reads each part of the break once.
           i = _escaped_break_end(text, j + 1, n)
           continue
+      if not bs_cnt & 1 and nested_end <= j < n and text[j] in "rnt":
+        # A line break or tab of JSON in JSON (`\\n`), or a backslash that the
+        # value holds (`C:\\new`). The value ends there only when it would
+        # leave a secret after it bare. The whole break is read once.
+        nested_end = _escaped_break_end(text, j + 1, n)
+        if _bare_secret_entry_starts(text, nested_end, n):
+          return i
       if (bs_cnt & 1) and j < n and text[j] in ('"', "'"):
         if i == val_start:
           # The value opens with an escaped quote (key=\"v w\" in a JSON
@@ -19530,6 +19579,8 @@ def _collect_spans_once(
           if key_end - key_start < 2:
             pos = eq + 1
             continue
+      elif _key_after_nested_break(text, key_start, key_end):
+        key_start += 1
       if _is_safe_telemetry_key(text[key_start:key_end]):
         pos = eq + 1
         continue

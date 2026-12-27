@@ -4829,6 +4829,86 @@ class RedactDiagnosticTests(unittest.TestCase):
                     )
                 self.assertLess(spy.call_count, 50)
 
+    def _check_nested(self, raw: str, depth: int, mode: str) -> None:
+        """Checks that no secret of `raw` is left, that each of its `depth`
+        JSON levels is still valid, and that a second pass changes nothing."""
+        patch = (
+            mock.patch.object(bigquery_rest, "_import_sibling", return_value=None)
+            if mode == "fallback"
+            else contextlib.nullcontext()
+        )
+        with self.subTest(mode=mode, depth=depth, case=raw), patch:
+            for once in self._diag_outputs(raw):
+                self.assertNotIn("v_secret", once)
+            kept = once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+            for _ in range(depth):
+                kept = json.loads(kept)
+                self.assertEqual(kept["k"], 1)
+                kept = kept["c"]
+            self.assertEqual(bigquery_rest.redact_diagnostic(once, max_chars=0), once)
+
+    def test_redact_diagnostic_ends_values_at_nested_breaks_before_a_secret(
+        self,
+    ) -> None:
+        """In JSON inside JSON, a line break has an even run of backslashes
+        before its letter. An unquoted secret ends there too when the next
+        entry has a secret key, with or without sanitize.py, so the value of
+        that entry is masked as well. In any other text, such an escape is a
+        backslash that the secret itself holds, and stays part of it."""
+        raw = (
+            r"""{"last-applied-configuration":"{\"data\":{\"env\":\"API_KEY=v_secret_1"""
+            r"""\\nDB_PASSWORD=\\\"v_secret_2\\\"\"}}"}"""
+        )
+        with self.subTest(mode="sanitize", case=raw):
+            for once in self._diag_outputs(raw):
+                self.assertNotIn("v_secret", once)
+        entries = (
+            'password="v_secret_2"',
+            "password='v_secret_2'",
+            "password = v_secret_2",
+            "password: v_secret_2",
+            '#password="v_secret_2"',
+            '--password="v_secret_2"',
+            'db.password="v_secret_2"',
+        )
+        for lead in ("api_key=v_secret_1", "api_key="):
+            for brk in ("\n", "\n\n", "\r\n", "\n\t", "\t"):
+                for entry in entries:
+                    raw = f"{lead}{brk}{entry}"
+                    for depth in (1, 2, 3, 4):
+                        raw = json.dumps({"c": raw, "k": 1})
+                        # The fallback never reads an opening quote after more
+                        # than 8 backslashes, and at depth 1 an empty value
+                        # still takes the next key there.
+                        without = depth < 4 and (depth > 1 or lead[-1] != "=")
+                        for mode in ("sanitize", "fallback")[: 1 + without]:
+                            self._check_nested(raw, depth, mode)
+        # A value that is too short to be masked on its own stays hidden.
+        raw = json.dumps({"o": json.dumps({"c": "api_key=v_secret_1\npassword=xyz"})})
+        with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+            self.assertNotIn("xyz", bigquery_rest.redact_diagnostic(raw, max_chars=0))
+        for value in (r"v_secret\new\table", r"v_secret\npart=v_secret"):
+            raw = json.dumps({"c": f"password={value}", "k": 1})
+            with self.subTest(mode="fallback", case=raw), mock.patch.object(
+                bigquery_rest, "_import_sibling", return_value=None
+            ):
+                self.assertEqual(
+                    bigquery_rest.redact_diagnostic(raw, max_chars=0),
+                    json.dumps({"c": "password=[REDACTED]", "k": 1}),
+                )
+
+    def test_redact_diagnostic_reads_nested_breaks_once(self) -> None:
+        """A long run of nested line breaks in a secret value is searched for
+        the next entry once, which keeps the pass linear."""
+        text = json.dumps(json.dumps({"c": "password=v_secret_1" + "\n" * 4000 + "v_secret_2"}))
+        check = bigquery_rest._diag_break_end
+        with mock.patch.object(
+            bigquery_rest, "_import_sibling", return_value=None
+        ), mock.patch.object(bigquery_rest, "_diag_break_end", wraps=check) as spy:
+            once = bigquery_rest.redact_diagnostic(text, max_chars=0)
+        self.assertEqual(json.loads(json.loads(once)), {"c": "password=[REDACTED]"})
+        self.assertLess(spy.call_count, 50)
+
     def test_redact_diagnostic_masks_long_values_of_split_first_column_keys(
         self,
     ) -> None:

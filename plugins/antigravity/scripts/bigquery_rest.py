@@ -308,6 +308,11 @@ _DIAG_ENTRY_RE = re.compile(
     r"(?:[\s!#$%&()*+,/;<>?@\[\]^`{|}~'\"]|\\+[rnt]|(?:\\\\)*\\['\"])+"
     r"([A-Za-z_][A-Za-z0-9_.-]{0,63})(?:[ \t]|\\+t)*[:=](?:[ \t]|\\+t)*"
 )
+# What may come before the secret key of an entry that starts a line: the `#` of
+# a comment, the `--` of a flag, or the first parts of the key (`db.password`).
+_DIAG_ENTRY_LEAD_RE = re.compile(
+    r"[!#$%&()*+,/;<>?@\[\]^`{|}~-]*(?:[A-Za-z0-9_]+[.-])*"
+)
 
 
 def _diag_backslashes_end(text: str, pos: int) -> int:
@@ -660,11 +665,34 @@ def _diag_word_follows_break(text: str, pos: int) -> bool:
     return not text[end].isspace()
 
 
+def _diag_bare_entry_starts(text: str, pos: int) -> bool:
+    """True when an entry with a secret key starts at `pos` and a value that
+    is not in quotes and goes on there would take only its key.
+
+    Such a value ends at a space or a quote, so it leaves the value of
+    `password="v"` and `password = v` bare. It takes `password=v` whole. A
+    redaction marker counts as a value in quotes, so a second pass keeps the
+    entry that the first one kept.
+    """
+    key_at = _DIAG_ENTRY_LEAD_RE.match(text, pos).end()
+    entry = _DIAG_SECRET_PATTERNS[7].match(text, key_at)
+    if entry is None:
+        return False
+    quote_at = _diag_backslashes_end(text, entry.end())
+    return (
+        entry.end() - entry.end(1) > 1
+        or text[quote_at : quote_at + 1] in ("'", '"')
+        or _DIAG_MARKER_RE.match(text, entry.end()) is not None
+    )
+
+
 def _scan_diag_plain_value(text: str, pos: int) -> int:
     """Returns where a secret value that is not in quotes ends.
 
     The value ends at a space, a quote, `,`, `;`, or `}`. An even run of
-    backslashes is part of it, and so is the character after an odd run,
+    backslashes is part of it, unless it starts a line break or tab of JSON
+    in JSON (`\\\\n`) before an entry that would be left without its key
+    (see _diag_bare_entry_starts). So is the character after an odd run,
     except an escaped quote or space, which ends the value before the run.
     So does an escaped line break or tab, unless the text after it is glued
     to the value (see _diag_word_follows_break). An odd run at the end of
@@ -672,6 +700,7 @@ def _scan_diag_plain_value(text: str, pos: int) -> int:
     """
     n = len(text)
     i = pos
+    nested_end = 0
     while True:
         found = _DIAG_PLAIN_STOP_RE.search(text, i)
         if found is None:
@@ -681,6 +710,11 @@ def _scan_diag_plain_value(text: str, pos: int) -> int:
             return start
         stop = _diag_backslashes_end(text, start)
         if (stop - start) % 2 == 0 or stop >= n:
+            if nested_end <= stop < n and text[stop] in "rnt":
+                # The whole break is read once.
+                nested_end = _diag_break_end(text, stop + 1)
+                if _diag_bare_entry_starts(text, nested_end):
+                    return start
             i = stop
             continue
         char = text[stop]

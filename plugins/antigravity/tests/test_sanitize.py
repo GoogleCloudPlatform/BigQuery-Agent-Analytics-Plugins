@@ -24476,6 +24476,80 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         sanitize.redact_text(glued), json.dumps({"content": f"API_KEY={red}"})
     )
 
+  def test_secret_entry_after_a_nested_escaped_break_is_masked_on_its_own(
+      self,
+  ) -> None:
+    """In JSON inside JSON, a line break has an even run of backslashes before
+    its letter. An unquoted secret ends there too when an entry with a secret
+    key comes next, so it never takes that key and leaves the value bare. In
+    any other text, such an escape is a backslash that the secret itself
+    holds, and stays part of it."""
+    red = "[REDACTED]"
+    raw = (
+        r"""{"last-applied-configuration":"{\"data\":{\"env\":\"API_KEY=v_secret_1"""
+        r"""\\nDB_PASSWORD=\\\"v_secret_2\\\"\"}}"}"""
+    )
+    self.assertEqual(
+        json.loads(json.loads(raw)["last-applied-configuration"]),
+        {"data": {"env": 'API_KEY=v_secret_1\nDB_PASSWORD="v_secret_2"'}},
+    )
+    want = raw.replace("v_secret_1", red).replace("v_secret_2", red)
+    with self.subTest(case=raw):
+      self.assertEqual(sanitize.redact_text(raw), want)
+    prefixes = {"api_error": "HTTP 401: ", "api_error_json": "HTTP 403: "}
+    entries = (
+        'DB_PASSWORD="v_secret_2"',
+        "DB_PASSWORD='v_secret_2'",
+        "DB_PASSWORD = v_secret_2",
+        '#DB_PASSWORD="v_secret_2"',
+        "db_password: v_secret_2",
+        "DB_PASSWORD =v_secret_2",
+        "secret_name='v_secret_2'",
+        "pwd = v_secret_2",
+        "--password v_secret_2",
+    )
+    for lead in ("API_KEY=v_secret_1", "API_KEY=", "--token v_secret_1"):
+      for brk in ("\n", "\n\n", "\r\n", "\n\t", "\t"):
+        for entry in entries:
+          raw = f"{lead}{brk}{entry}"
+          for depth in (1, 2, 3, 4):
+            raw = json.dumps({"c": raw, "k": 1})
+            outs = {
+                **self._mapping_row_outputs(raw),
+                **self._mapping_diag_outputs(raw),
+            }
+            for surface, once in outs.items():
+              with self.subTest(depth=depth, case=raw, surface=surface):
+                self.assertNotIn("v_secret", once)
+                kept = once[len(prefixes.get(surface, "")) :]
+                for _ in range(depth):
+                  kept = json.loads(kept)
+                  self.assertEqual(kept["k"], 1)
+                  kept = kept["c"]
+                self.assertEqual(sanitize.redact_text(once), once)
+    # The scan of the next entry would not mask such a value, so the secret
+    # before it still takes the entry whole.
+    raw = json.dumps({"o": json.dumps({"c": "--token v_secret_1\nDB_PASSWORD=,v_secret_2"})})
+    self.assertNotIn("v_secret", sanitize.redact_text(raw))
+    for value in (r"v_secret\new\table", r"v_secret\npart=v_secret", r"v_secret\nhost: ok"):
+      raw = json.dumps({"c": f"password={value}", "k": 1})
+      with self.subTest(case=raw):
+        end = value.find(" ") if " " in value else len(value)
+        self.assertEqual(
+            sanitize.redact_text(raw),
+            json.dumps({"c": f"password={red}{value[end:]}", "k": 1}),
+        )
+
+  def test_nested_escaped_breaks_are_read_once(self) -> None:
+    """A long run of nested line breaks in a secret value is searched for the
+    next entry once, which keeps the pass linear."""
+    text = json.dumps(json.dumps({"c": "password=v_secret_1" + "\n" * 4000 + "v_secret_2"}))
+    check = sanitize._escaped_break_end
+    with mock.patch.object(sanitize, "_escaped_break_end", wraps=check) as spy:
+      once = sanitize.redact_text(text)
+    self.assertEqual(json.loads(json.loads(once)), {"c": "password=[REDACTED]"})
+    self.assertLess(spy.call_count, 50)
+
   def test_row_that_takes_too_long_to_redact_is_cut_and_marked(self) -> None:
     """Hooks are killed after 5 s and then save nothing, so one row of many
     values may only take part of that. An import has no such limit."""
