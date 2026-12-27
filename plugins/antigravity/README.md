@@ -302,7 +302,10 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   another call of the turn starts: a step of that call can have the same
   text, and an `ERROR_MESSAGE` step that repeats an echo is the echo's, both
   when the same hook reads the echo and when the step names it in
-  `attributes.error_of`. A step names a hook row only when its row is of the
+  `attributes.error_of`. The step at which the call of an earlier report
+  starts is that report's when it says the error that the report gives
+  alone, by its digest, also when the report wrote no hook row.
+  A step names a hook row only when its row is of the
   report's kind (an `LLM_ERROR` for an error alone, else an `LLM_RESPONSE`),
   the two name no different models nor different calls (the `call_index` that
   the step's row confirms and the report's `invocationNum`: two calls start at
@@ -329,8 +332,9 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   the next call starts under `full`, so its call can count twice; after a
   replaced or renumbered transcript, the state forgets where calls start; a
   step that says the error without a lead that the report's error has
-  (`boom` for `API Error: boom`), or after a label that ends past its first
-  200 characters, does not say it; and a report whose call wrote no step can
+  (`boom`, or `Error: boom`, for `API Error: boom`), or after a label that
+  ends past its first 200 characters, does not say it; and a report whose
+  call wrote no step can
   be named by a step of another call, unless the `call_index` that the step's
   row confirms and the report's `invocationNum` differ: one at the call's
   start (under `full`, one that has its reply or says its error alone, or that
@@ -388,6 +392,11 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
     that a later hook reads without its message stays a reply, so the call
     counts as a reply and as the report's `LLM_ERROR`
     (`test_echo_in_the_next_turn`).
+  - A call whose `PreInvocation` has no `initialNumSteps` is taken to start
+    after the last model step written so far. Under `full`, when that start
+    falls between an echo and its `ERROR_MESSAGE` step, the message is not
+    paired with the echo, so the failure counts twice
+    (`test_echo_and_message_count_twice_when_a_call_starts_between`).
   - Under `metadata_only`, another attempt of a call at the same start that
     is reported only in a later turn, and never written to the transcript,
     has no row: no digest of a reply tells it from the report before it
@@ -413,9 +422,11 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
     step, has no row, so it is not counted
     (`test_late_messages_of_failed_reports`).
   - If a call fails twice, and only the second failure writes a step, at the
-    call's `initialNumSteps`, that step names the first failure's hook row,
-    so the two failures count as one
-    (`test_second_failure_of_a_call_that_alone_writes_a_step_counts_once`).
+    call's `initialNumSteps`, that step names the first failure's hook row
+    when the two have the same error, or under `metadata_only`, so the two
+    failures count as one
+    (`test_second_failure_of_a_call_that_alone_writes_a_step_counts_once`,
+    `test_second_failure_with_another_error_counts_apart_under_full`).
   - A retry of a turn's first call starts another invocation, so an attempt
     whose reply was reported but never written counts as well
     (`test_retry_after_a_reply_that_is_never_written_leaves_the_reply_untimed`).

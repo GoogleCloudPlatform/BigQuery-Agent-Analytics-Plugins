@@ -1259,6 +1259,32 @@ class TestEchoAndMessageInTwoBatches(latency_tests._LatencyTestCase):
     self.assertIsNone(_attrs(_step_rows(c.rows)[message]).get("error_of"))
     self.assertEqual(c.view(), [("ERROR", None), ("ERROR", None)])
 
+  def test_echo_and_message_count_twice_when_a_call_starts_between(self) -> None:
+    """Under `full`, call 1's `PreInvocation` has no `initialNumSteps`, so call 1 is taken to start after call 0's echo.
+
+    So the echo's `ERROR_MESSAGE` step, read after that start, names no echo,
+    and the failure counts twice, with or without a hook row (see the
+    README). When call 1's step count puts its start after the message, the
+    message names the echo, and the failure counts once.
+    """
+    for thinking in ({"modelThinking": "Hmm"}, {}):
+      for n in (None, 3):
+        with self.subTest(thinking=thinking, n=n):
+          c = self.conv("full")
+          c.user(0, "Q1")
+          c.pre(1_000, 0, n=1)
+          c.post(1_300, 0, None, n=1, error=ERR, **thinking)
+          c.reply(1, TEXT)
+          c.pre(1_700, 1, n=n)
+          self.assertEqual(c.state()["pre_inv_step_baseline"], 2 if n is None else 3)
+          c.error(2, ERR)
+          c.reply(3, "Done.")
+          c.post(2_000, 1, "Done.", n=n)
+          c.stop(2_200)
+          rows = _step_rows(c.rows)
+          self.assertEqual(_attrs(rows[2]).get("error_of"), None if n is None else rows[1]["event_id"])
+          self.assertEqual(_view_steps(c.rows), [("LLM_ERROR", 1), *([("LLM_ERROR", 2)] if n is None else []), ("LLM_RESPONSE", 3)])
+
   def test_message_after_a_reply_names_nothing(self) -> None:
     """A step written as a reply stays one, and the message after it is an error of its own."""
     for privacy in _MODES:
@@ -1707,6 +1733,56 @@ class TestStepsNameTheHookRowsOfTheirCalls(latency_tests._LatencyTestCase):
           (day,) = latency_tests.sql_tests._eval_sample_query_rows(7, c.rows)
           self.assertEqual((turn["error_rows"], day["error_rows"]), (2, 2) if full else (3, 3))
 
+  def test_late_echo_of_an_earlier_turn_names_no_report_of_the_next_without_its_position(self) -> None:
+    """Turn 1's call fails at step 1 and writes no hook row; turn 2's call fails with the same error, and its report gives no step index nor count.
+
+    Turn 2's `Stop` reads the echo at step 1 and its `ERROR_MESSAGE` step.
+    The echo is of turn 1's failure, and its message of the echo's, so
+    neither names turn 2's hook row, and the view and Sample Queries 5 and 7
+    count two errors. Before, under `full`, the echo named that hook row, so
+    the view left out the hook row and the message, and they counted one.
+    The echo names no hook row without its message either. Under `full`,
+    turn 2's own echo names it. Under `metadata_only` that echo names
+    nothing, so without call numbers turn 2's failure counts twice, and an
+    echo read without its message stays a reply (see the README).
+    """
+    for call in (None, 0):
+      for steps in ("message", "echo alone", "turn 2's echo"):
+        for privacy in _MODES:
+          with self.subTest(call=call, steps=steps, privacy=privacy):
+            full = privacy == "full"
+            c = self.conv(privacy)
+            c.user(0, "Q1")
+            c.pre(1_000, call, n=1)
+            c.post(1_300, call, None, n=1, stepIdx=1, error=ERR)
+            c.stop(1_400)
+            c.pre(2_000, call, n=4, user="Q2")
+            c.post(2_300, call, None, error=ERR, modelThinking="Hmm")
+            c.reply(1, TEXT)
+            if steps != "echo alone":
+              c.error(2, ERR)
+            c.user(3, "Q2")
+            if steps == "turn 2's echo":
+              c.reply(4, TEXT)
+              c.error(5, ERR)
+            c.stop(2_500, 2)
+            view = {
+                "message": [("LLM_ERROR", None), ("LLM_ERROR", 1)],
+                "echo alone": [("LLM_ERROR", None), ("LLM_ERROR" if full else "LLM_RESPONSE", 1)],
+                "turn 2's echo": [*([] if full or call == 0 else [("LLM_ERROR", None)]), ("LLM_ERROR", 1), ("LLM_ERROR", 4)],
+            }[steps]
+            errors = sum(t == "LLM_ERROR" for t, _ in view)
+            turns = latency_tests.sql_tests._eval_sample_query_rows(5, c.rows)
+            days = latency_tests.sql_tests._eval_sample_query_rows(7, c.rows)
+            found = sum(t == "LLM_ERROR" for t, _ in _view_steps(c.rows))
+            self.assertEqual((found, sum(t["error_rows"] for t in turns), sum(d["error_rows"] for d in days)), (errors,) * 3)
+            self.assertEqual(_view_steps(c.rows), view)
+            (hook,) = _hook_rows(c)
+            rows = _step_rows(c.rows)
+            self.assertIsNone(_attrs(rows[1]).get("fallback_event_id"))
+            if steps == "turn 2's echo":
+              self.assertEqual(_attrs(rows[4]).get("fallback_event_id"), hook[3] if full else None)
+
   def test_second_failure_of_a_call_that_alone_writes_a_step_counts_once(self) -> None:
     """Call 1 fails twice: the first failure writes a hook row, and only the second writes a step.
 
@@ -1730,6 +1806,32 @@ class TestStepsNameTheHookRowsOfTheirCalls(latency_tests._LatencyTestCase):
         self.assertEqual(hook[0], "LLM_ERROR")
         self.assertEqual(_attrs(_step_rows(c.rows)[2]).get("fallback_event_id"), hook[3])
         self.assertEqual(_view_steps(c.rows), [("LLM_ERROR", 2), ("LLM_RESPONSE", 1)])
+
+  def test_second_failure_with_another_error_counts_apart_under_full(self) -> None:
+    """Call 1 fails twice with two errors: the first failure writes a hook row, and only the second writes a step.
+
+    Under `full`, the step at the call's step count says another error than
+    the first failure, so it names no hook row, and the two failures count
+    as two. Under `metadata_only` no error is kept, so the step names the
+    first failure's hook row, and they count as one (see the README).
+    """
+    for privacy in _MODES:
+      with self.subTest(privacy=privacy):
+        full = privacy == "full"
+        c = self.conv(privacy)
+        c.user(0, "Q1")
+        c.pre(1_000, 0, n=1)
+        c.reply(1, "Here it is.")
+        c.post(1_300, 0, "Here it is.", n=1)
+        c.pre(1_500, 1, n=2)
+        c.post(1_800, 1, None, n=2, error="rate limit", modelThinking="Hmm")
+        c.pre(1_900, 1, n=2)
+        c.post(2_100, 1, None, n=2, error=ERR)
+        c.error(2, ERR)
+        c.stop(2_200)
+        (hook,) = _hook_rows(c)
+        self.assertEqual(_attrs(_step_rows(c.rows)[2]).get("fallback_event_id"), None if full else hook[3])
+        self.assertEqual(_view_steps(c.rows), [*([("LLM_ERROR", None)] if full else []), ("LLM_ERROR", 2), ("LLM_RESPONSE", 1)])
 
 
 _Q1 = {"lastUserInput": "Q1"}
@@ -4035,7 +4137,7 @@ class TestKnownLimits(unittest.TestCase):
     readme = (Path(_TESTS_DIR).parent / "README.md").read_text(encoding="utf-8")
     start = readme.index("- **Known limits of model call rows**")
     items = readme[start : readme.index("\n- **", start)].split("\n  - ")[1:]
-    self.assertEqual(len(items), 14)
+    self.assertEqual(len(items), 15)
     defined: set[str] = set()
     for path in Path(_TESTS_DIR).glob("test_*.py"):
       defined |= set(re.findall(r"^ *def (test_\w+)\(", path.read_text(encoding="utf-8"), re.M))

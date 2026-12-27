@@ -1224,6 +1224,36 @@ class TestPlanRows(unittest.TestCase):
         st = {"transcript_path_hash": "a" * 64, "llm_reports": [failed], **({"error_echoes": echoes} if echoes else {})}
         self.assertEqual(self._plan(steps, st, emitted={0, 1}, **kwargs).overrides, want)
 
+  def test_full_hook_names_no_report_of_its_turn_by_the_step_of_an_earlier_report_without_a_hook_row(self) -> None:
+    """A failed report of an earlier turn wrote no hook row, and the echo at which its call starts says its error.
+
+    The echo is of that report's failure, and its message of the echo's, so
+    neither names the hook row of a report of this turn without its step
+    index or count that has the same error. Before, the echo named that hook
+    row, so the view left out the hook row and the message, and two failures
+    counted as one. A later step that says the error still names the hook
+    row, and so does the echo when the earlier report has another error.
+    """
+    boom = _digest("boom")
+    earlier = _saved(p=1, er=2, ed=boom, e=None, k=True, inv="inv-0")
+    failed = _saved(er=2, ed=boom)
+    echo, message = _reply(1, _ECHO), _message(2, "boom")
+    error, paired, named = {"error": _ECHO, "ed": boom}, {2: {"echo": 1}}, {"fallback_event_id": _HOOK_ROW}
+    for name, steps, reports, kwargs, want in (
+        ("an echo and its message", [echo, message], [earlier], {}, {1: error, **paired}),
+        ("an echo alone", [echo], [earlier], {}, {1: error}),
+        ("by its step count", [echo, message], [_saved(n=1, er=2, ed=boom, e=None, k=True, inv="inv-0")], {}, {1: error, **paired}),
+        ("of this turn", [echo, message], [_saved(p=1, er=2, ed=boom, e=None, k=True)], {}, {1: error, **paired}),
+        ("a later step that says the error", [echo, message, _user(3), _message(4, "boom")], [earlier], {}, {1: error, **paired, 4: named}),
+        ("no earlier report", [echo, message], [], {}, {1: {"error": "boom", **named}, **paired}),
+        ("an earlier report with a hook row", [echo, message], [_saved(p=1, er=2, ed=boom, e=_OTHER_HOOK_ROW, inv="inv-0")], {}, {1: {**error, "fallback_event_id": _OTHER_HOOK_ROW}, **paired}),
+        ("an earlier report of another error", [echo, message], [{**earlier, "ed": _digest("bang")}], {}, {1: {"error": "boom", **named}, **paired}),
+        ("metadata_only", [echo, message], [earlier], {"privacy_mode": "metadata_only"}, {1: {"error": "boom"}, **paired}),
+    ):
+      with self.subTest(name):
+        st = {"transcript_path_hash": "a" * 64, "llm_reports": [*reports, failed]}
+        self.assertEqual(self._plan(steps, st, emitted={0}, **kwargs).overrides, want)
+
   def test_many_steps_and_reports_that_match_by_digest_take_little_time(self) -> None:
     """500 steps that each have the reply, or say the error, of each of 16 reports of the turn.
 

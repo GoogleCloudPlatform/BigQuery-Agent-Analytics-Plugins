@@ -32,8 +32,10 @@ in `attributes.fallback_event_id`, so that the call counts once. That step is:
     that has the report's reply or says its error alone, by digest, until
     another call of the turn starts (`call_started`): a step of that call can
     have the same text. An `ERROR_MESSAGE` step that repeats an echo, of the
-    batch or of an earlier one (`error_of`), is of the echo's failure, so it
-    is never that step.
+    batch or of an earlier one (`error_of`), is of the echo's failure, and
+    the step at which the call of an earlier error alone starts is of that
+    failure when it says the error, also for a report that wrote no hook
+    row, so neither is ever that step.
 A step names at most one report, and a report is named by at most one step. A
 step that two reports can claim names neither, unless, under `full`, each of
 them has a digest of its reply or its error alone, the step was not cut, it
@@ -373,10 +375,12 @@ def plan_rows(
         and _index(e.get("p")) is None
     ]
     # A message that repeats an echo, of the batch or of an earlier one, is of
-    # the echo's failure.
+    # the echo's failure, and the step at which the call of an earlier report
+    # starts is that report's when it says the report's error (`earlier`),
+    # also when the report wrote no hook row.
     pairs = [
         (i, j)
-        for i in sorted(rowable - set(claims))
+        for i in sorted(rowable - set(claims) - set(earlier))
         if not overrides.get(i, {}).keys() & {"echo", "error_of"}
         for j in loose
         if fits(i, open_reports[j]) and says(i, open_reports[j])
