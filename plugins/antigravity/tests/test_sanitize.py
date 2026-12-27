@@ -24632,6 +24632,26 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertNotIn("v_secret", once)
           self.assertEqual(bigquery_rest.redact_diagnostic(once, 0), once)
 
+  def test_symbol_after_an_escaped_apostrophe_is_masked(self) -> None:
+    """The rest of a secret may start with a symbol after an escaped apostrophe.
+    It is masked too when no quote closes the value, as in text that was cut,
+    or when a double quote comes first, as in a `repr()`."""
+    red = "[REDACTED]"
+    for sym in "-!@$#.%^*+/~?([{=:\u00a3":
+      for text, want in (
+          (rf"connect(password='v_secret\'{sym}v_secret_2", f"connect(password={red}"),
+          (rf"""Config(password='v_secret\'{sym}v_secret_2"', host='db1')""", f"""Config(password={red}"', host='db1')"""),
+          (rf"--password 'v_secret\'{sym}v_secret_2 run", f"--password {red} run"),
+      ):
+        for raw, out in (
+            (text, want),
+            (json.dumps({"error": text}), json.dumps({"error": want})),
+        ):
+          with self.subTest(case=raw):
+            self.assertEqual(sanitize.redact_text(raw), out)
+            self.assertEqual(sanitize.redact_diagnostic(raw, max_chars=0), out)
+            self.assertEqual(bigquery_rest.redact_diagnostic(raw, 0), out)
+
   def test_secret_after_a_quoted_secret_that_ends_in_a_backslash_is_masked(
       self,
   ) -> None:
@@ -24674,7 +24694,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     # marker may hide that key, or sit right before it without quotes.
     for key in ("--password ", "password="):
       for glue in ("x||", "xf(", "x&", "x'||", "x'&&", "\\'x'&", "||"):
-        for entry in ("token: v_secret_2", "token : v_secret_2", "token: ',v_secret_2'", "token:v_secret_2", "API_KEY=\\n']v_secret_2'", "API_KEY =\\n]v_secret_2"):
+        for entry in ("token: v_secret_2", "token : v_secret_2", "token: ',v_secret_2'", "token:v_secret_2", "API_KEY=\\n']v_secret_2'", "API_KEY =\\n]v_secret_2", "--token\n'v_secret_2'", "--api-key\nv_secret_2", "Bearer\nv_secret_2"):
           raw = f"{key}'v_secret_1\\'{glue}{entry}"
           with self.subTest(case=raw):
             self.assertNotIn("v_secret", bigquery_rest.redact_diagnostic(raw, 0))

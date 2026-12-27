@@ -18263,10 +18263,18 @@ def _glued_after_quote(text: str, pos: int) -> bool:
 
 # What ends the text after an escaped apostrophe: a quote or the line.
 _APOSTROPHE_STOP_RE = re.compile(r"['\"\r\n]")
-# Shell operators that end a word glued to an escaped apostrophe.
+# A word glued to an escaped apostrophe, which may start with any symbol, also
+# one that JSON escapes (`\u00a3`), and the `=` or `:` after it when it ends in
+# a key.
+_APOSTROPHE_WORD_RE = re.compile(
+    r"((?:[^\s'\",;}\\]|\\+u[0-9a-fA-F]{4})+)(?:\s*[:=])?"
+)
+# A flag or a scheme at the end of such a word: its value comes after a space.
+_APOSTROPHE_FLAG_RE = re.compile(
+    r"(?:--[A-Za-z0-9]\w*(?:-\w+)*|(?i:bearer|basic))$"
+)
+# Shell operators that end such a word.
 _WORD_END_RE = re.compile(r"[&|<>]")
-# That word, with the `=` or `:` after it when it ends in a key.
-_GLUED_WORD_SEP_RE = re.compile(_GLUED_WORD_RE.pattern + r"(?:\s*[:=])?")
 # What may come between a key's separator and the first character of its value.
 _VALUE_GAP_RE = re.compile(r"(?:\s|\\+[rnt])*(\\*['\"])?")
 
@@ -18289,9 +18297,9 @@ def _apostrophe_tail_end(
   (``'abc\\'&&login --token 'v'``), and one after a double quote may be outside
   the string around the value. Without a closing quote, as in text that was
   cut, the word glued to the first one may still belong to the secret, unless
-  it starts with a secret key, or holds one whose value starts at none of the
-  offsets in ``masked`` (``'abc\\'||token: v``): bigquery_rest may mask that
-  value, but only while it can see the key.
+  it starts with a secret key or flag, or holds one whose value starts at none
+  of the offsets in ``masked`` (``'abc\\'||token: v``): bigquery_rest may mask
+  that value, but only while it can see the key.
 
   This only guesses, so callers mask this text but still scan it for other
   secrets.
@@ -18323,17 +18331,19 @@ def _apostrophe_tail_end(
         return m.end()
       break
     m = _APOSTROPHE_STOP_RE.search(text, m.end(), stop)
-  word = _GLUED_WORD_RE.match(text, val_end, stop)
+  word = _APOSTROPHE_WORD_RE.match(text, val_end, stop)
   if word is None:
     return val_end
-  keys_end = _GLUED_WORD_SEP_RE.match(text, val_end, stop).end()
-  for key in _GLUED_ASSIGN_START_RE.finditer(text, val_end, keys_end):
-    if is_sensitive_key(key.group()[:-1].rstrip()):
+  keys = list(_GLUED_ASSIGN_START_RE.finditer(text, val_end, word.end()))
+  keys.extend(_APOSTROPHE_FLAG_RE.finditer(text, val_end, word.end(1)))
+  for key in keys:
+    name = key.group().rstrip("=:").rstrip().lstrip("-")
+    if name.lower() in ("bearer", "basic") or is_sensitive_key(name):
       gap = _VALUE_GAP_RE.match(text, key.end(), stop)
       if key.start() == val_end or masked.isdisjoint((gap.start(1), gap.end())):
         return val_end
-  op = _WORD_END_RE.search(text, val_end, word.end())
-  return word.end() if op is None else op.start()
+  op = _WORD_END_RE.search(text, val_end, word.end(1))
+  return word.end(1) if op is None else op.start()
 
 
 def _assign_val_mask_span(
