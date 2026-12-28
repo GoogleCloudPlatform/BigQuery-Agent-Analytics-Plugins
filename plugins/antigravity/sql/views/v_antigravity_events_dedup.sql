@@ -34,12 +34,12 @@
 --      copy of its `event_id` was not written by `import`, whatever their
 --      timestamps: the time that the hooks measured, or their choice to give
 --      none, wins over a time that a transcript gives. A kept `LLM_RESPONSE`
---      row without a `latency_ms.total_ms` takes the `latency_ms` of a copy
---      with the same `event_id` and `timestamp` that has one: a re-import of a
---      transcript times a model call only when its step gives a time. If the
---      copies name different models, or a timed copy names none while another
---      names one, the row has no `latency_ms`: the time can be of another
---      model than the one shown.
+--      or `LLM_ERROR` row without a `latency_ms.total_ms` takes the `latency_ms`
+--      of a copy with the same `event_id`, `timestamp` and `event_type` that has
+--      one: a re-import of a transcript times a model call only when its step
+--      gives a time, and never one that failed. If the copies name different
+--      models, or a timed copy names none while another names one, the row has
+--      no `latency_ms`: the time can be of another model than the one shown.
 --   2. For `TOOL_COMPLETED` rows with a non-null `attributes.step_index`,
 --      collapse provisional `transcript_pending = true` rows against the
 --      authoritative transcript row per `(session_id, event_type, step_index)`
@@ -416,10 +416,10 @@ event_id_carried_cte AS (
     ) AS _carried_confirmed_invocation_id,
     IF(
       NULLIF(event_id, '') IS NOT NULL
-      AND event_type = 'LLM_RESPONSE'
+      AND event_type IN ('LLM_RESPONSE', 'LLM_ERROR')
       AND SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NULL,
       FIRST_VALUE(latency_ms) OVER (
-        PARTITION BY event_id, timestamp
+        PARTITION BY event_id, timestamp, event_type
         ORDER BY
           IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 0, 1) ASC,
           IF(latency_ms IS NOT NULL, 0, 1) ASC,
@@ -429,7 +429,7 @@ event_id_carried_cte AS (
       latency_ms
     ) AS _carried_latency_ms,
     NULLIF(event_id, '') IS NOT NULL
-    AND event_type = 'LLM_RESPONSE'
+    AND event_type IN ('LLM_RESPONSE', 'LLM_ERROR')
     AND MIN(
       COALESCE(
         NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)'),
