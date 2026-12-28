@@ -758,12 +758,25 @@ def _diag_opens_value(
         level = 1
         while level <= quote_at and text[quote_at - level] == "\\":
             level += 1
-        return not opened & level
-    before = text.rfind("'", 0, key_at)
-    between = text[before + 1 : key_at]
-    if before == -1 or "\n" in between or "\r" in between:
-        return True
-    return bool(_diag_quote_opens(text, quote_at, opened, memo, end)[0])
+        if not opened & level:
+            return True
+        # The string that seems to be open may start at a stray quote.
+        opened &= level - 1
+    else:
+        before = text.rfind("'", 0, key_at)
+        between = text[before + 1 : key_at]
+        if before == -1 or "\n" in between or "\r" in between:
+            return True
+    opens, end, closed = _diag_quote_opens(text, quote_at, opened, memo, end)
+    if opens is None:
+        # A string in double quotes that is open before the last such quote on its
+        # line ends there.
+        opens = (
+            _DIAG_AFTER_STRING_RE.match(text, end) is not None
+            if closed
+            else text[quote_at] == "'"
+        )
+    return opens
 
 
 def _diag_closes_before_secret_key(text: str, stop: int) -> bool:
@@ -847,31 +860,32 @@ def _diag_next_entry(
     """Finds the key of the next entry right before a quote.
 
     A value in quotes starts at `lo`, and a quote that would end it is at
-    `stop`, after the backslashes from `start`. When the value of an entry
-    may start right after that quote (see _diag_next_value_starts) and
-    `key=` or `key:` comes right before it, after whitespace, punctuation
-    such as `,`, `&`, or a bracket, a quote, or an escaped line break or
-    tab, the quote opens the value of the next entry
-    (`password="abc host="db1"`, `api_key=\\'abc"token='xyz'`). The value
-    before it then has no closing quote of its own. A single quote may also
-    come after an even run of backslashes, a shell escape in a JSON string
-    (`password=\\\\'abc token=\\\\'v\\\\'`). After a secret key, the value
-    may also start with punctuation, when the other quotes on the line show that
-    this one opens it (see _diag_quote_opens), or, when they do not tell, the text
-    up to the next one does (see _diag_opens_punctuation_value). With `outer`,
-    the quote is a double quote that would close the string around a
-    single-quoted value, and after a secret key any character may follow it
-    (`token=\\\\'abc password=":v"`): the scan of that key then tells a value
-    from the end of a JSON string. A flag with a secret name may have a space
-    before its value instead (`token=\\'abc --password 'v'`).
+    `stop`, after the backslashes from `start`. When the value of an entry may
+    start right after that quote (see _diag_next_value_starts) and `key=` or
+    `key:` comes right before it, after whitespace, punctuation such as `,`,
+    `&`, or a bracket, a quote, or an escaped line break or tab, the quote opens
+    the value of the next entry (`password="abc host="db1"`,
+    `api_key=\\'abc"token='xyz'`). The value before it then has no closing quote
+    of its own. A single quote may also come after an even run of backslashes, a
+    shell escape in a JSON string (`password=\\\\'abc token=\\\\'v\\\\'`). After
+    a secret key, the value may also start with punctuation, when the other
+    quotes on the line show that this one opens it (see _diag_quote_opens), or,
+    when they do not tell, the text up to the next one or right after it does
+    (see _diag_opens_punctuation_value and _DIAG_AFTER_STRING_RE). With `outer`,
+    the quote is a double quote that would close the string around a single-quoted
+    value, and after a secret key any character may follow it (`token=\\\\'abc
+    password=":v"`): the scan of that key then tells a value from the end of a
+    JSON string. A flag with a secret name may have a space before its value
+    instead (`token=\\'abc --password 'v'`).
 
     Returns where the key starts and where the value ends, or None. The value
     ends before the gap ahead of the key, unless that word may be a part of the
     secret. It may be one in text that was cut, as the quote may close the value
-    too, when nothing comes before it (`password="b_token="v"`), or when it comes
-    after `=` or `:` and is no plain key (`password="a=b_token="v"`). The value
-    then ends where that of the next entry does. Each walk stops at `lo`, and a
-    key has at most 64 characters. `opened` and `memo` are those of
+    too, when nothing comes before it (`password="b_token="v"`), or when it
+    comes after `=` or `:` and is no plain key (`password="a=b_token="v"`). The
+    value then ends where that of the next entry does, and so does one that only
+    holds a gap (`token=" & password="v"`). Each walk stops at `lo`, and a key
+    has at most 64 characters. `opened` and `memo` are those of
     _diag_quotes_pair_up.
     """
     if start - 1 > lo and text[start - 1] in "'\"":
@@ -897,18 +911,13 @@ def _diag_next_entry(
     string_end = -1
     one = False
     if secret and not outer:
-        if (
-            not opens
-            and _DIAG_PUNCTUATION_START_RE.match(text, stop + 1) is None
-            and _DIAG_NOT_AFTER_STRING_RE.match(text, stop + 1) is None
-        ):
-            return None
         tells, string_end, closed = _diag_quote_opens(text, stop, opened, memo)
         opens = opens or tells
         one = opens is None and not closed
         if opens is False or (
             opens is None
             and not _diag_opens_punctuation_value(text, lo, stop, run)
+            and not (closed and _DIAG_AFTER_STRING_RE.match(text, string_end))
         ):
             return None
     if i <= lo:
@@ -921,10 +930,11 @@ def _diag_next_entry(
             end -= 1
             one = one or not plain
     end = _diag_gap_start(text, lo, end, False)
-    if end == i or end <= lo:
+    if end == i or end <= lo and string_end == -1:
         return None
     if secret and not outer and _diag_closes_before_secret_key(text, stop):
         return None
+    one = one or end <= lo
     return i, string_end if one and string_end != -1 else end
 
 
@@ -979,9 +989,13 @@ def _diag_secret_key_at_end(
             return None
         quote_at = _diag_backslashes_end(text, start)
         if text[quote_at : quote_at + 1] in ("'", '"'):
-            opens, *_ = _diag_quote_opens(text, quote_at, opened, memo)
+            opens, string_end, closed = _diag_quote_opens(
+                text, quote_at, opened, memo
+            )
             if opens is None:
-                opens = _diag_next_value_starts(text, quote_at + 1)
+                opens = _diag_next_value_starts(text, quote_at + 1) or (
+                    closed and _DIAG_AFTER_STRING_RE.match(text, string_end)
+                )
             if not opens:
                 return None
         elif _DIAG_MARKER_RE.match(text, start) is None and (
@@ -1120,6 +1134,9 @@ def _diag_quote_end(
     # Backslashes before a quote in plain single quotes escape an apostrophe.
     plain = quote == "'" and not depth
     escaped = False
+    if quote == '"':
+        # A string that seems to be open at the level of this quote is not.
+        opened &= depth
     while True:
         found = _DIAG_QUOTE_SCAN_RE.search(text, i)
         if found is None:
@@ -1162,7 +1179,8 @@ def _diag_quote_end(
             continue
         elif char == '"' and quote == "'":
             outer = _diag_double_quote_level(run, depth, opened)
-            if outer != -1:
+            # No word comes right after the end of a string.
+            if outer != -1 and not _diag_is_word_char(text, stop + 1):
                 entry = _diag_next_entry(
                     text, pos, start, stop, opened, memo, outer=True
                 )

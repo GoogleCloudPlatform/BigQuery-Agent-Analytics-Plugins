@@ -4282,6 +4282,67 @@ class RedactDiagnosticTests(unittest.TestCase):
                     bigquery_rest.redact_diagnostic(want, max_chars=0), want
                 )
 
+    def test_redact_diagnostic_masks_secret_after_quotes_without_a_pair(
+        self,
+    ) -> None:
+        """With or without sanitize.py, a secret is masked when the value before
+        it lost its closing quote and holds only spaces and separators, and when
+        the string before or after it was cut. The text after it stays, JSON
+        stays valid and a second pass changes nothing."""
+        cases = (
+            ('token="   token="v_secret"', "token=[REDACTED]"),
+            ('token=" & password="v_secret"', "token=[REDACTED]"),
+            ("token=' password='v_secret'", "token=[REDACTED]"),
+            ('token=" & password="=v_secret" x', "token=[REDACTED] x"),
+            (
+                "token=' & password='v_secret', host='db1'",
+                "token=[REDACTED], host='db1'",
+            ),
+            (
+                "x='a' password=' v_secret' err=\"cut",
+                "x='a' password='[REDACTED]' err=\"cut",
+            ),
+            (
+                "x='a' password=' v_secret' err='don't'",
+                "x='a' password='[REDACTED]' err='don't'",
+            ),
+            (
+                "x='a' password='\"v_secret' err='cut",
+                "x='a' password='[REDACTED]' err='cut",
+            ),
+            (
+                'err="cut password=" v_secret" host=db1',
+                'err="cut password="[REDACTED]" host=db1',
+            ),
+        )
+        for text, masked in cases:
+            after = masked.partition("[REDACTED]")[2].lstrip("'\"")
+            for raw, want, kept in (
+                (text, masked, after),
+                (
+                    json.dumps({"a": text}),
+                    json.dumps({"a": masked}),
+                    json.dumps(after)[1:-1],
+                ),
+            ):
+                with mock.patch.object(
+                    bigquery_rest, "_import_sibling", return_value=None
+                ):
+                    with self.subTest(mode="fallback", case=raw):
+                        self.assertEqual(self._diag_outputs(raw), (want, want, want))
+                        self.assertEqual(
+                            bigquery_rest.redact_diagnostic(want, max_chars=0), want
+                        )
+                for out in self._diag_outputs(raw):
+                    with self.subTest(mode="sanitize", case=raw):
+                        self.assertNotIn("v_secret", out)
+                        self.assertIn(kept, out)
+                        if raw.startswith("{"):
+                            json.loads(out)
+                        self.assertEqual(
+                            bigquery_rest.redact_diagnostic(out, max_chars=0), out
+                        )
+
     def test_redact_diagnostic_keeps_json_valid_around_deep_and_listed_values(
         self,
     ) -> None:
