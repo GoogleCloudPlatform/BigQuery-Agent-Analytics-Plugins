@@ -26,13 +26,18 @@ each upload leaves. That gives two guarantees:
 
 * a job id is used for one payload only, and a new id is minted only after the
   old one was seen to fail, so a crash, a lost reply or a ``jobs.get`` 404
-  never loads a sealed batch twice. The one exception: when ``jobs.get`` keeps
-  answering 404 and a listed file has changed or gone, the manifest is dropped
-  after ``GET_MISS_LIMIT`` misses over ``GET_MISS_GRACE_S`` seconds, and the
-  rows of the other files may load twice;
+  never loads a sealed batch twice. A refused upload goes back to ``sealed``
+  only when no earlier upload of its id can have made the job: one sent again
+  after a ``jobs.get`` 404 stays ``submitted``. The one exception: when
+  ``jobs.get`` keeps answering 404 for a job that no 409 reply has shown to
+  exist, and a listed file has changed or gone, the manifest is dropped after
+  ``GET_MISS_LIMIT`` misses over ``GET_MISS_GRACE_S`` seconds, and the rows of
+  the other files may load twice;
 * an envelope is removed only when its bytes, read again at that moment, are
   the bytes the batch was sealed from, and only after the job ended without an
-  error or the envelope's rows are in dead-letter.
+  error or the envelope's rows are in dead-letter. A listed file that cannot be
+  read for a reason that may pass (no file descriptor left, no permission)
+  keeps the batch as it is until a later call reads it.
 
 The caller holds the drainer lock, which must exclude other drainers
 (``fcntl``). This module never imports ``drainer``, ``schema``, ``sanitize``
@@ -43,6 +48,7 @@ the first time it redacts a message.
 from __future__ import annotations
 
 import dataclasses
+import errno
 import hashlib
 import importlib
 import json
@@ -92,6 +98,10 @@ MAX_BACKOFF_S = 300.0
 QUOTA_BACKOFF_S = 600.0
 MAX_QUOTA_BACKOFF_S = 3600.0
 NEXT_BATCH_MIN_LEFT_S = 30.0
+# An upload is sent only with this much time left before the deadline (the default
+# timeout of one request, bigquery_rest.DEFAULT_HTTP_TIMEOUT_S); its timeout is cut to
+# the time left.
+MIN_UPLOAD_BUDGET_S = 15.0
 GET_MISS_LIMIT = 3
 GET_MISS_GRACE_S = 600.0
 _POLL_STEPS_S = (1.0, 2.0, 3.0, 5.0)  # the last step repeats
@@ -115,6 +125,15 @@ _EXCLUSIVE_LOCK = fcntl is not None
 _MEMORY_BACKOFF: dict[str, tuple[int, float]] = {}
 
 _LEFT_ALONE = object()
+_UNREADABLE = object()  # a listed file could not be read, for a reason that may pass
+
+# Errors of opening a listed file that show another kind of file took its name:
+# a symlink (ELOOP; EMLINK on FreeBSD), or a socket or a device node (ENXIO).
+_REPLACED_ERRNOS = frozenset(
+    code
+    for code in (getattr(errno, name, None) for name in ("ELOOP", "EMLINK", "ENXIO"))
+    if code is not None
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -222,6 +241,23 @@ def _safe_name(name: Any) -> bool:
 
 def _vanished(exc: BaseException) -> bool:
     return isinstance(exc, FileNotFoundError) or isinstance(exc.__cause__, FileNotFoundError)
+
+
+def _read_failure(exc: OSError) -> str:
+    """Why a listed file could not be read: "gone", "changed" or "unreadable".
+
+    "changed": another kind of file holds the name and spool refuses it (a
+    symlink, a FIFO, a directory, a file of another user), so it is not the
+    sealed file. "unreadable": any other error (no file descriptor left,
+    EACCES, EIO), which may pass; nothing is decided from it.
+    """
+    if _vanished(exc):
+        return "gone"
+    cause = exc.__cause__
+    if isinstance(exc, _spool.SpoolSecurityError) and cause is None:
+        return "changed"
+    code = cause.errno if isinstance(cause, OSError) else exc.errno
+    return "changed" if code in _REPLACED_ERRNOS else "unreadable"
 
 
 def _parse_object(raw: bytes) -> dict[str, Any] | None:
@@ -547,6 +583,8 @@ def _manifest_problem(m: Any) -> str:
         return "job_project"
     if not isinstance(m.get("table_ensured"), bool):
         return "table_ensured"
+    if not isinstance(m.get("conflict_seen"), bool):
+        return "conflict_seen"
     files = m.get("files")
     if not isinstance(files, list) or not files:
         return "files"
@@ -841,15 +879,35 @@ class _Run:
         return True
 
     def _upload_timeout(self, m: Mapping[str, Any]) -> float:
+        """By the payload's size, cut to the time left before the deadline."""
         http_timeout = float(getattr(self.client, "http_timeout_s", 0.0) or 0.0)
-        return min(300.0, max(http_timeout, 30.0 + m["payload_bytes"] / 65536.0))
+        by_size = min(300.0, max(http_timeout, 30.0 + m["payload_bytes"] / 65536.0))
+        return min(by_size, self.deadline - self.monotonic())
 
-    def _read_listed(self, name: str) -> tuple[bytes | None, bool]:
-        """The bytes of a file the manifest lists, or (None, whether it is gone)."""
+    def _short_of_time(self) -> bool:
+        """Whether too little time is left to upload; if so, wait for the next call."""
+        if self.deadline - self.monotonic() >= MIN_UPLOAD_BUDGET_S:
+            return False
+        self._wait(self.deadline, waiting=True)
+        return True
+
+    def _read_listed(self, m: Mapping[str, Any], name: str) -> Any:
+        """The bytes of a file the manifest lists.
+
+        None when it is gone (it joins ``gone``) or another file took its name;
+        ``_UNREADABLE`` when reading failed in a way that may pass: the batch then
+        waits, and the destination backs off as after other local errors.
+        """
         try:
-            return _spool._open_regular_nofollow_read(self.dest / name), False
+            return _spool._open_regular_nofollow_read(self.dest / name)
         except OSError as exc:
-            return None, _vanished(exc)
+            failure = _read_failure(exc)
+            if failure == "unreadable":
+                self._set_gate(f"load_job_read_error: {exc}", len(m["files"]))
+                return _UNREADABLE
+            if failure == "gone":
+                self.gone.add(name)
+            return None
 
     def _marker_set(self) -> bool:
         try:
@@ -924,6 +982,7 @@ class _Run:
             return None
         mono = self.monotonic()
         if after_batch and self.deadline - mono < NEXT_BATCH_MIN_LEFT_S:
+            self._wait(self.deadline, waiting=True)  # the next call takes them
             return None
         now = self.now()
         total = 0
@@ -953,6 +1012,8 @@ class _Run:
             if not age_due:
                 delay = min(float(self.interval), max(0.0, oldest + self.interval - now))
                 self._wait(mono + delay, waiting=True)
+            else:  # due by age after a batch: one such batch per call, the next one now
+                self._wait(mono, waiting=True)
             return None
         if not self._preflight(len(candidates)):
             return None
@@ -1081,6 +1142,7 @@ class _Run:
             "next_attempt_at": 0.0,
             "get_misses": 0,
             "first_miss_at": 0.0,
+            "conflict_seen": False,
             "failure_reason": "",
             "last_error": "",
         }
@@ -1177,15 +1239,16 @@ class _Run:
         self._wait(self.monotonic() + delay, waiting=False)
         return True
 
-    def _rebuild(self, m: Mapping[str, Any]) -> bytes | None:
-        """The payload again, if every listed file still has its sealed bytes."""
+    def _rebuild(self, m: Mapping[str, Any]) -> Any:
+        """The payload again, if every listed file still has its sealed bytes.
+
+        None when one does not; ``_UNREADABLE`` when one could not be read.
+        """
         parts = []
         for entry in m["files"]:
-            raw, vanished = self._read_listed(entry["name"])
-            if raw is None:
-                if vanished:
-                    self.gone.add(entry["name"])
-                return None
+            raw = self._read_listed(m, entry["name"])
+            if raw is None or raw is _UNREADABLE:
+                return raw
             if hashlib.sha256(raw).hexdigest() != entry["sha256"]:
                 return None
             envelope = _parse_object(raw)
@@ -1205,6 +1268,8 @@ class _Run:
 
     def _step_sealed(self, m: dict[str, Any]) -> str:
         payload = self._rebuild(m)
+        if payload is _UNREADABLE:
+            return "wait"
         if payload is None:
             return self._drop(m)  # sealed: no job exists under this id
         if (
@@ -1218,19 +1283,24 @@ class _Run:
         files = len(m["files"])
         if not self._origin_ok(files):
             return "wait"
-        if self.deadline - self.monotonic() < self._upload_timeout(m):
-            self._wait(self.deadline, waiting=True)
-            return "wait"
         token = self._token(files)
-        if token is None:
+        if token is None or self._short_of_time():
             return "wait"
         m["state"] = "submitted"  # write-ahead: on disk before the request leaves
         m["attempts_total"] += 1
+        m["next_attempt_at"] = 0.0  # also when an ignore_backoff call sends it early
         _save_manifest(self.dest, m)
         self.did_work = True
         return self._post(m, payload, token)
 
-    def _post(self, m: dict[str, Any], payload: bytes, token: str) -> str:
+    def _post(
+        self, m: dict[str, Any], payload: bytes, token: str, *, repost: bool = False
+    ) -> str:
+        """Upload the batch under its job id.
+
+        ``repost``: an earlier upload of this id may have made the job, so a
+        refusal leaves the batch ``submitted``.
+        """
         destination = m["destination"]
         job = job_resource(
             job_id=m["job_id"],
@@ -1243,15 +1313,21 @@ class _Run:
         boundary = _boundary(m["seal_id"])
         url = upload_url(self.client.api_base, m["job_project"])
         body = multipart_body(job, payload, boundary)
-        timeout = self._upload_timeout(m)
         self.polls = 0
         for auth_try in range(2):
+            if auth_try and self.deadline - self.monotonic() < MIN_UPLOAD_BUDGET_S:
+                return self._refused(
+                    m,
+                    "load_job_upload_deferred: too little time left after a token refresh",
+                    quota=False,
+                    repost=repost,
+                )
             try:
                 resp = _http_post(
                     url,
                     headers=_upload_headers(token, boundary),
                     body=body,
-                    timeout_s=timeout,
+                    timeout_s=self._upload_timeout(m),
                     client=self.client,
                 )
             except _bq_rest.TransportError as exc:
@@ -1263,20 +1339,25 @@ class _Run:
                 self.client.token_provider.invalidate()
                 token = self.client.token_provider.get_token(force_refresh=True)
             except _bq_rest.TokenError as exc:
-                return self._refused(m, f"load_job_token_error: {exc}", quota=False)
+                return self._refused(
+                    m, f"load_job_token_error: {exc}", quota=False, repost=repost
+                )
         if outcome.kind == "accepted":
-            m["next_attempt_at"] = 0.0
-            m["retries"] = 0
             return self._on_job(m, classify_job(resp.status, resp.text, m["job_id"]))
-        if outcome.kind == "conflict":  # the job exists: follow it
-            m["next_attempt_at"] = 0.0
-            m["retries"] = 0
+        if outcome.kind == "conflict":
+            # The job exists: follow it, and send no upload of this id again.
+            if not m["conflict_seen"]:
+                m["conflict_seen"] = True
+                _save_manifest(self.dest, m)
             return "again"
         if outcome.kind in ("auth", "quota"):
-            return self._refused(m, outcome.message, quota=outcome.kind == "quota")
+            quota = outcome.kind == "quota"
+            return self._refused(m, outcome.message, quota=quota, repost=repost)
         if outcome.kind == "not_found" and self._may_create_table(m, outcome):
-            return self._ensure_table(m, after_job=False)
+            return self._ensure_table(m, after_job=False, repost=repost)
         if outcome.kind in ("rejected", "not_found"):
+            if repost and not self._missed_for_long(m, self.now()):
+                return self._backoff(m, outcome.message)  # the first upload may have made it
             return self._fail(m, outcome.message)
         return self._backoff(m, f"load_job_upload_unknown: {outcome.message}")
 
@@ -1300,6 +1381,8 @@ class _Run:
         return self._on_job(m, outcome)
 
     def _on_job(self, m: dict[str, Any], outcome: JobOutcome) -> str:
+        if outcome.kind in ("running", "done"):
+            self._progress(m)
         if outcome.kind == "running":
             return self._poll()
         if outcome.kind == "done":
@@ -1324,6 +1407,13 @@ class _Run:
             return self._fail(m, outcome.message)
         return self._backoff(m, f"load_job_status_unknown: {outcome.message}")
 
+    def _progress(self, m: dict[str, Any]) -> None:
+        """The job was seen: no back-off is left to wait for."""
+        if m["next_attempt_at"] or m["retries"]:
+            m["next_attempt_at"] = 0.0
+            m["retries"] = 0
+            _save_manifest(self.dest, m)
+
     def _poll(self) -> str:
         step = _POLL_STEPS_S[min(self.polls, len(_POLL_STEPS_S) - 1)]
         self.polls += 1
@@ -1336,21 +1426,28 @@ class _Run:
 
     def _on_missing(self, m: dict[str, Any], token: str) -> str:
         """``jobs.get`` 404: the upload never arrived, or the job is not visible yet."""
+        if m["conflict_seen"]:
+            # A 409 showed the job exists: wait until jobs.get sees it too.
+            return self._backoff(m, "load_job_status_unknown: jobs.get answered 404")
         payload = self._rebuild(m)
-        if payload is not None:
-            if self.reposted:
-                return self._backoff(m, "load_job_status_unknown: jobs.get answered 404")
-            if self.deadline - self.monotonic() < self._upload_timeout(m):
-                self._wait(self.deadline, waiting=True)
-                return "wait"
-            self.reposted = True  # same id, same bytes: a second upload is a 409
-            m["attempts_total"] += 1
-            return self._post(m, payload, token)
+        if payload is _UNREADABLE:
+            return "wait"
+        if payload is not None and not self.reposted and self._short_of_time():
+            return "wait"
         now = self.now()
         if m["get_misses"] == 0:
             m["first_miss_at"] = now
         m["get_misses"] += 1
-        if m["get_misses"] >= GET_MISS_LIMIT and now - m["first_miss_at"] >= GET_MISS_GRACE_S:
+        if payload is not None:
+            if self.reposted:
+                return self._backoff(m, "load_job_status_unknown: jobs.get answered 404")
+            self.reposted = True  # same id, same bytes: a second upload is a 409
+            m["attempts_total"] += 1
+            m["next_attempt_at"] = 0.0
+            _save_manifest(self.dest, m)
+            self.did_work = True
+            return self._post(m, payload, token, repost=True)
+        if self._missed_for_long(m, now):
             return self._drop(
                 m,
                 "load_job_manifest_dropped: the job was never found and a listed file "
@@ -1360,12 +1457,17 @@ class _Run:
             m, "load_job_status_unknown: jobs.get answered 404 and a listed file changed"
         )
 
+    @staticmethod
+    def _missed_for_long(m: Mapping[str, Any], now: float) -> bool:
+        """``jobs.get`` missed the job ``GET_MISS_LIMIT`` times over ``GET_MISS_GRACE_S``."""
+        return m["get_misses"] >= GET_MISS_LIMIT and now - m["first_miss_at"] >= GET_MISS_GRACE_S
+
     def _may_create_table(self, m: Mapping[str, Any], outcome: JobOutcome) -> bool:
         return bool(
             m["auto_create_table"] and not m["table_ensured"] and not outcome.dataset_missing
         )
 
-    def _ensure_table(self, m: dict[str, Any], *, after_job: bool) -> str:
+    def _ensure_table(self, m: dict[str, Any], *, after_job: bool, repost: bool = False) -> str:
         destination = m["destination"]
         try:
             outcome = self.client.ensure_table(
@@ -1378,18 +1480,20 @@ class _Run:
             return self._fail(m, f"load_job_table_create_failed: {exc}")
         kind = getattr(outcome, "kind", "")
         message = str(getattr(outcome, "message", "") or "")
+        # A refused first upload made no job; after a repost, the first may have.
+        back_to_sealed = not after_job and not repost
         if kind == "ok":
             m["table_ensured"] = True
             if after_job:
                 self._next_attempt(m)
-            else:
-                m["state"] = "sealed"  # the upload was refused: no job exists
+            elif back_to_sealed:
+                m["state"] = "sealed"
             m["next_attempt_at"] = 0.0
             _save_manifest(self.dest, m)
             self.did_work = True
             return "again"
         if kind == "retry":
-            if not after_job:
+            if back_to_sealed:
                 m["state"] = "sealed"
             return self._backoff(m, message or "load_job_table_create_retry")
         return self._fail(m, message or "load_job_table_create_failed")
@@ -1400,10 +1504,12 @@ class _Run:
         m["state"] = "sealed"
         m["get_misses"] = 0
         m["first_miss_at"] = 0.0
+        m["conflict_seen"] = False
         self.reposted = False
 
-    def _refused(self, m: dict[str, Any], message: str, *, quota: bool) -> str:
-        m["state"] = "sealed"  # a refused upload created no job: same id next time
+    def _refused(self, m: dict[str, Any], message: str, *, quota: bool, repost: bool) -> str:
+        if not repost:
+            m["state"] = "sealed"  # a refused first upload made no job: same id next time
         return self._backoff(m, message, quota=quota)
 
     def _backoff(self, m: dict[str, Any], message: str, *, quota: bool = False) -> str:
@@ -1436,10 +1542,10 @@ class _Run:
         reason = m["failure_reason"] or "load_job_failed"
         for entry in m["files"]:
             name = entry["name"]
-            raw, vanished = self._read_listed(name)
+            raw = self._read_listed(m, name)
+            if raw is _UNREADABLE:
+                return "wait"  # still failed: the file is read again on a later call
             if raw is None:
-                if vanished:
-                    self.gone.add(name)
                 continue
             if hashlib.sha256(raw).hexdigest() != entry["sha256"]:
                 continue  # rewritten since sealing: its new rows were never sent
@@ -1456,6 +1562,7 @@ class _Run:
             except FileNotFoundError:
                 pass
             self.gone.add(name)
+            self.did_work = True
             self._count("rows_dead_lettered", len(rows))
             self._count("files_dead_lettered", 1)
         _drop_manifest(self.dest)
@@ -1465,12 +1572,14 @@ class _Run:
 
     def _complete(self, m: Mapping[str, Any]) -> str:
         unlinked = 0
+        unreadable = False
         for entry in m["files"]:
             name = entry["name"]
-            raw, vanished = self._read_listed(name)
+            raw = self._read_listed(m, name)
+            if raw is _UNREADABLE:
+                unreadable = True
+                break
             if raw is None:
-                if vanished:
-                    self.gone.add(name)
                 continue
             if hashlib.sha256(raw).hexdigest() != entry["sha256"]:
                 continue  # rewritten since sealing: its new bytes stay pending
@@ -1482,8 +1591,12 @@ class _Run:
             self.gone.add(name)
             unlinked += 1
         _spool._fsync_dir(self.dest)
+        self._count("files_drained", unlinked)
+        if unreadable:
+            # The job is done; the manifest stays until every file is read again.
+            self.did_work = self.did_work or unlinked > 0
+            return "wait"
         _drop_manifest(self.dest)
         self._count("rows_sent", m["row_count"])
-        self._count("files_drained", unlinked)
         self.did_work = True
         return "done"
