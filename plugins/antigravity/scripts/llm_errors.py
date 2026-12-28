@@ -316,6 +316,31 @@ def _echo_text(step: Mapping[str, Any]) -> str:
   return text if text.strip() else ""
 
 
+def last_echo(steps: Sequence[Any]) -> int | None:
+  """Returns the position of the last live step if it can be an echo, or None.
+
+  After a read that was cut short, the message that it repeats can be the next
+  step.
+  """
+  for pos in range(len(steps) - 1, -1, -1):
+    if _live(steps[pos : pos + 1]):
+      return pos if _echo_text(steps[pos]) else None
+  return None
+
+
+def stop_echo(steps: Iterable[Any], err: str) -> int | None:
+  """Returns the index of the step that is an echo of a failed `Stop`, or None.
+
+  That is the last live step that is not an `ERROR_MESSAGE`, when it is a
+  planner step whose text says the error alone.
+  """
+  rest = [s for s in _live(steps) if _kind(s) != "ERROR_MESSAGE"]
+  text = _echo_text(rest[-1]) if rest else ""
+  if not text or not err.strip() or not gives_error_alone(text, err):
+    return None
+  return _index(rest[-1].get("step_index"))
+
+
 def _message_text(
     step: Mapping[str, Any], denied: Callable[[Mapping[str, Any]], bool]
 ) -> str:
@@ -352,8 +377,9 @@ def plan_errors(
       `stepIdx`, or the first step at its `initialNumSteps` (`first_at`), unless
       the transcript was replaced or renumbered (`renumbered`), or that step
       names another call than the report (`c`);
-    - of a failed `Stop`: the batch's last live step that is not an
-      `ERROR_MESSAGE`, when it is a planner step;
+    - of a failed `Stop`: `stop_echo` of the batch, or, when a later hook
+      writes the steps, the step that the Stop found (`echo`). Then the step's
+      own text is its error, and the digest of the Stop's stays its `ed`;
     - of an earlier report that gives its error alone, at the step at which
       its call starts (`earlier`), when the step's text says the error that
       the report's digest names (`says_error`). Then the step's own text is
@@ -377,7 +403,7 @@ def plan_errors(
   Returns:
     `{i: {"error": err}}` for each echo `i`, and `{m: {"echo": i}}` for each
     `ERROR_MESSAGE` step `m` right after echo `i` whose error `i` says alone.
-    An echo of an earlier report also has `"ed"`, the report's digest.
+    An echo of an earlier report or Stop also has `"ed"`, its digest.
   """
   emitted = {j for j in emitted if _index(j) is not None}
   starts = {j for j in starts if _index(j) is not None}
@@ -397,12 +423,15 @@ def plan_errors(
       relabels[i] = {"error": err}
 
   err = str(report.get("err") or "") if report else ""
-  if report and err.strip():
-    if report.get("stop"):
-      rest = [s for s in live if _kind(s) != "ERROR_MESSAGE"]
-      if rest and _kind(rest[-1]) == "PLANNER_RESPONSE":
-        relabel(_index(rest[-1].get("step_index")), err)
-    elif report.get("er") == ERROR_ALONE and not renumbered:
+  if report and report.get("stop"):
+    relabel(stop_echo(live, err), err)
+    i = _index(report.get("echo"))
+    if i in by_index:
+      relabel(i, _echo_text(by_index[i]).strip())
+      if i in relabels and report.get("ed"):
+        relabels[i]["ed"] = report["ed"]
+  elif report and err.strip():
+    if report.get("er") == ERROR_ALONE and not renumbered:
       p, n = _index(report.get("p")), _index(report.get("n"))
       if p is None and n is not None:
         p = first_at(n, steps, emitted, starts - {n})

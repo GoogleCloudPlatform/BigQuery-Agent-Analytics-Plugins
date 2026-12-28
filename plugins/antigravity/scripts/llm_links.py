@@ -101,9 +101,7 @@ class Plan(NamedTuple):
   """The plan of a batch: `steps_to_rows` overrides, and what to save after."""
 
   overrides: dict[int, dict[str, Any]]
-  commit: Callable[
-      [MutableMapping[str, Any], Sequence[Mapping[str, Any]]], set[str]
-  ]
+  commit: Callable[..., set[str]]
 
 
 def _index(value: Any) -> int | None:
@@ -406,12 +404,15 @@ def plan_rows(
     }
 
   def commit(
-      state: MutableMapping[str, Any], rows: Sequence[Mapping[str, Any]]
+      state: MutableMapping[str, Any],
+      rows: Sequence[Mapping[str, Any]],
+      done: int | None = None,
   ) -> set[str]:
     """Saves the echoes for later batches; returns the ids of new error rows.
 
     A report is taken by a step whose row names its hook row, or whose row
-    became an error by its digest.
+    became an error by its digest. With `done`, only that many steps of the
+    batch were written: a later batch has the rest.
     """
     written = {
         str(r.get("event_id") or "") for r in rows if isinstance(r, Mapping)
@@ -421,7 +422,7 @@ def plan_rows(
     kept = (
         errors.remember_echoes(
             saved if isinstance(saved, list) else [],
-            steps,
+            steps[:done],
             overrides,
             written,
             tx=tx,

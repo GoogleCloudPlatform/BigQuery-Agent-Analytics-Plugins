@@ -25,12 +25,14 @@ import os
 from pathlib import Path
 import re
 import stat
-from typing import Any, Collection, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 _pkg = __package__ or ""
 schema_mod = importlib.import_module(f"{_pkg}.schema" if _pkg else "schema")
 
 _MAX_SINGLE_LINE_BYTES = 4 * 1024 * 1024
+# How much of each text cut_step keeps.
+_CUT_FIELD_CHARS = 2_048
 _UTF8_BOM = b"\xef\xbb\xbf"
 _CMD_EXIT_LINE_RE = re.compile(r"^Command exited with code (\d+)\.\s*$")
 _CMD_TIMESTAMP_HDR_RE = re.compile(r"^(?:Created|Completed)\s+At:\s+")
@@ -71,6 +73,8 @@ def iter_transcript_steps(
     prev_inode: int | None = None,
     include_unterminated_eof: bool = False,
     gaps: list[str] | None = None,
+    skipped_out: list[dict[str, int]] | None = None,
+    step_end_offsets_out: list[int] | None = None,
 ) -> tuple[list[dict[str, Any]], int, int]:
   """Tails complete JSONL lines from a regular non-symlink transcript file.
 
@@ -87,6 +91,14 @@ def iter_transcript_steps(
     gaps: Optional list that gets a note for what the returned steps leave out:
       "skipped" for a line that no later read returns either, and "unread" for
       data after the returned offset.
+    skipped_out: Optional list that gets one record of integers for a line
+      skipped as longer than the single-line cap: its inode, start offset, size
+      in bytes and the cap. It never holds line content or paths. A line that is
+      still unterminated at end-of-file is not skipped, so it gets no record.
+    step_end_offsets_out: Optional list that gets, for each returned step, the
+      file offset just past the newline that ends its line (the end of the file
+      for a final line read without one). A cursor saved at any of them starts
+      at a line boundary.
 
   Returns:
     Tuple of (parsed_steps, new_offset, file_inode).
@@ -184,6 +196,13 @@ def iter_transcript_steps(
     gaps.append("skipped")
     if skipped_oversized_offset < file_size:
       gaps.append("unread")
+    if skipped_out is not None:
+      skipped_out.append({
+          "inode": inode,
+          "offset": eff_offset,
+          "bytes": skipped_oversized_offset - eff_offset,
+          "limit": max(max_bytes, _MAX_SINGLE_LINE_BYTES),
+      })
     return [], skipped_oversized_offset, inode
 
   if not raw:
@@ -205,18 +224,30 @@ def iter_transcript_steps(
   new_offset = eff_offset + last_nl + 1
 
   steps: list[dict[str, Any]] = []
-  for raw_line in complete.splitlines():
-    stripped = raw_line.strip()
-    if not stripped:
-      continue
-    try:
-      obj = json.loads(stripped.decode("utf-8", errors="replace"))
-    except (ValueError, RecursionError):
-      obj = None
-    if isinstance(obj, dict):
-      steps.append(obj)
-    else:
-      gaps.append("skipped")
+  step_ends: list[int] = []
+  # Lines end at each newline, so every step's end offset is just past one. A
+  # bare carriage return inside a line still splits it as before, but its parts
+  # share the end of that line: a cursor saved there never starts mid-line.
+  scan = 0
+  while scan < len(complete):
+    nl = complete.find(b"\n", scan)
+    if nl < 0:
+      break
+    line_end = eff_offset + parse_start + nl + 1
+    for raw_line in complete[scan:nl].splitlines():
+      stripped = raw_line.strip()
+      if not stripped:
+        continue
+      try:
+        obj = json.loads(stripped.decode("utf-8", errors="replace"))
+      except (ValueError, RecursionError):
+        obj = None
+      if isinstance(obj, dict):
+        steps.append(obj)
+        step_ends.append(line_end)
+      else:
+        gaps.append("skipped")
+    scan = nl + 1
   if at_eof:
     # A JSON object is self-delimiting, so one that parses whole at end-of-file
     # is a finished step even without its newline. Anything else (cut-off or
@@ -229,8 +260,11 @@ def iter_transcript_steps(
     if isinstance(obj, dict):
       steps.append(obj)
       new_offset = eff_offset + len(raw)
+      step_ends.append(new_offset)
   if new_offset < file_size:
     gaps.append("unread")
+  if step_end_offsets_out is not None:
+    step_end_offsets_out.extend(step_ends)
   return steps, new_offset, inode
 
 
@@ -296,6 +330,46 @@ def extract_tool_exit_code(
     if m_last is not None:
       return int(m_last.group(1))
   return None
+
+
+def cut_step(step: Mapping[str, Any]) -> dict[str, Any]:
+  """Returns a planner or tool step cut down to what makes a row quickly.
+
+  Long texts are redacted and cut, tool calls keep only their names, and other
+  lists and objects are left out. `truncated_fields` names all of these, so the
+  row is marked as truncated. The exit code of a command is kept. Steps of
+  other types stay as they are.
+  """
+  out = dict(step)
+  if str(step.get("type") or "").upper() != "PLANNER_RESPONSE" and (
+      not step_is_tool_step(step)
+  ):
+    return out
+  known = step.get("truncated_fields")
+  cut = [f for f in known if isinstance(f, str)] if isinstance(known, list) else []
+  exit_code = extract_tool_exit_code(step, tool_name="run_command")
+  if exit_code is not None:
+    out["exit_code"] = exit_code
+  for key, value in step.items():
+    if isinstance(value, str) and len(value) > _CUT_FIELD_CHARS:
+      out[key] = schema_mod.sanitize_mod.sanitize_string(
+          value, max_chars=_CUT_FIELD_CHARS
+      )
+    elif key == "tool_calls" and isinstance(value, list) and value:
+      out[key] = [
+          {"name": str(call["name"])}
+          for call in value
+          if isinstance(call, Mapping) and call.get("name")
+      ]
+    elif key != "truncated_fields" and isinstance(value, (list, dict)) and value:
+      del out[key]
+    else:
+      continue
+    if key not in cut:
+      cut.append(key)
+  if cut:
+    out["truncated_fields"] = cut[:32]
+  return out
 
 
 def user_input_hash(text: str) -> str:
@@ -428,6 +502,7 @@ def _planner_call(
     planner_call_indices: list[int | None] | None,
     planner_call_inferred: list[bool] | None,
     hook_context: Mapping[str, Any] | None,
+    do: Callable[..., None] | None = None,
 ) -> tuple[int | None, bool]:
   """Returns the call number of a planner step's row, and if it is inferred.
 
@@ -435,6 +510,7 @@ def _planner_call(
   the step takes the next number of that list, and its flag from
   `planner_call_inferred`; else the hook's `invocationNum`. A number that is
   taken leaves its list, so the planner steps of a batch take them in order.
+  With `do`, it leaves through `do(pop, 0)`, which can put that off.
   """
   own = _call_number(step.get("call_index"))
   if own is not None:
@@ -442,10 +518,13 @@ def _planner_call(
   if planner_call_indices is not None:
     if not planner_call_indices:
       return None, False
-    call = _call_number(planner_call_indices.pop(0))
-    inferred = (
-        bool(planner_call_inferred.pop(0)) if planner_call_inferred else False
-    )
+    call = _call_number(planner_call_indices[0])
+    inferred = bool(planner_call_inferred[0]) if planner_call_inferred else False
+    for taken in (planner_call_indices, planner_call_inferred):
+      if taken and do is not None:
+        do(taken.pop, 0)
+      elif taken:
+        taken.pop(0)
     return (call, inferred) if call is not None else (None, False)
   if isinstance(hook_context, Mapping):
     return _call_number(hook_context.get("invocationNum")), False
@@ -515,9 +594,23 @@ def steps_to_rows(
     emitted_planner_meta: list[dict[str, int | None]] | None = None,
     hook_context: Mapping[str, Any] | None = None,
     writer_mode: str = "hook+transcript",
+    max_total_bytes: int | None = None,
+    budget_stopped_out: dict[str, int] | None = None,
+    stop_before: Callable[[int], bool] | None = None,
     step_overrides: Mapping[int, Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
   """Converts parsed transcript steps into normalized 17-column BQAA rows.
+
+  With `max_total_bytes` > 0 the rows' serialized size is capped: conversion
+  stops before the first step whose row would pass the cap, though the first
+  row is always kept so a caller always moves forward. A stop fills
+  `budget_stopped_out` with `processed_steps` (the index of the first step left
+  out) and the counts behind it. The steps left out change none of the passed
+  sets, lists or queues, so a later call on `steps[processed_steps:]` with the
+  same ones, and the same trace and invocation IDs, carries on as if both had
+  been one call. Conversion also stops, in the same way, before the first step
+  whose index `stop_before` is true for. It never stops between a step that
+  became an error and the `ERROR_MESSAGE` that names its row (`echo` below).
 
   `step_overrides` is the complete plan of the batch by step index (see
   `llm_links`). `{"error": text}` makes a planner step without an error of its
@@ -535,6 +628,29 @@ def steps_to_rows(
   hooks time model calls themselves.
   """
   rows: list[dict[str, Any]] = []
+  budget = (
+      max_total_bytes
+      if isinstance(max_total_bytes, int)
+      and not isinstance(max_total_bytes, bool)
+      and max_total_bytes > 0
+      else 0
+  )
+  # Under a budget, a step's changes to the caller's collections wait until its
+  # row is admitted, so a step left out changes nothing.
+  pending_ops: list[tuple[Any, tuple[Any, ...]]] | None = [] if budget else None
+
+  def _do(fn: Any, *args: Any) -> None:
+    if pending_ops is None:
+      fn(*args)
+    else:
+      pending_ops.append((fn, args))
+
+  def _apply_pending() -> None:
+    if pending_ops:
+      for fn, args in pending_ops:
+        fn(*args)
+      pending_ops.clear()
+
   if isinstance(step_overrides, Mapping):
     overrides: Mapping[Any, Any] = step_overrides
   else:
@@ -593,15 +709,15 @@ def steps_to_rows(
     )
 
     if stype == "USER_INPUT":
-      planner_tool_queue.clear()
+      _do(planner_tool_queue.clear)
       t_id, inv_id, p_span = _ensure_turn_ids(bump=True)
       text = extract_user_request_text(str(step.get("content") or ""))
       uhash = user_input_hash(text) if text else ""
       if uhash and pending_user_input_hashes is not None:
         if uhash in pending_user_input_hashes:
-          pending_user_input_hashes.remove(uhash)
+          _do(pending_user_input_hashes.remove, uhash)
           if has_int_idx and emitted_steps is not None:
-            emitted_steps.add(step_idx)
+            _do(emitted_steps.add, step_idx)
           return None
       elif (
           uhash
@@ -609,14 +725,14 @@ def steps_to_rows(
           and uhash in emitted_user_input_hashes
       ):
         if has_int_idx and emitted_steps is not None:
-          emitted_steps.add(step_idx)
+          _do(emitted_steps.add, step_idx)
         return None
       if uhash and turn_emitted_user_hashes is not None:
-        turn_emitted_user_hashes.add(uhash)
+        _do(turn_emitted_user_hashes.add, uhash)
       if uhash and transcript_emitted_user_hashes is not None:
-        transcript_emitted_user_hashes.append(uhash)
+        _do(transcript_emitted_user_hashes.append, uhash)
       if uhash and emitted_user_input_hashes is not None:
-        emitted_user_input_hashes.add(uhash)
+        _do(emitted_user_input_hashes.add, uhash)
       attrs: dict[str, Any] = {
           "step_type": stype,
           "source": step.get("source") or "USER_EXPLICIT",
@@ -644,14 +760,14 @@ def steps_to_rows(
           cfg=cfg,
       )
       if has_int_idx and emitted_steps is not None:
-        emitted_steps.add(step_idx)
+        _do(emitted_steps.add, step_idx)
       return row
 
     if stype == "PLANNER_RESPONSE":
       t_id, inv_id, p_span = _ensure_turn_ids(bump=False)
-      planner_tool_queue.clear()
+      _do(planner_tool_queue.clear)
       call_index_val, call_index_inferred = _planner_call(
-          step, planner_call_indices, planner_call_inferred, hook_context
+          step, planner_call_indices, planner_call_inferred, hook_context, do=_do
       )
 
       err_str = str(step.get("error") or "")
@@ -713,7 +829,7 @@ def steps_to_rows(
         if isinstance(planner_tcalls, list):
           for tc in planner_tcalls:
             if isinstance(tc, Mapping) and tc.get("name"):
-              planner_tool_queue.append(str(tc["name"]))
+              _do(planner_tool_queue.append, str(tc["name"]))
       if step.get("truncated_fields"):
         content_obj["truncated_fields"] = step["truncated_fields"]
 
@@ -776,14 +892,17 @@ def steps_to_rows(
       if event_type != id_type:
         relabeled[step_idx] = row["event_id"]
       if has_int_idx and emitted_steps is not None:
-        emitted_steps.add(step_idx)
+        _do(emitted_steps.add, step_idx)
       if has_int_idx and emitted_planner_steps is not None:
-        emitted_planner_steps.add(step_idx)
+        _do(emitted_planner_steps.add, step_idx)
       if emitted_planner_meta is not None:
-        emitted_planner_meta.append({
-            "step_index": step_idx if has_int_idx else None,
-            "call_index": call_index_val,
-        })
+        _do(
+            emitted_planner_meta.append,
+            {
+                "step_index": step_idx if has_int_idx else None,
+                "call_index": call_index_val,
+            },
+        )
       return row
 
     if stype == "ERROR_MESSAGE":
@@ -847,16 +966,19 @@ def steps_to_rows(
           cfg=cfg,
       )
       if has_int_idx and emitted_steps is not None:
-        emitted_steps.add(step_idx)
+        _do(emitted_steps.add, step_idx)
       if not denied:
         if has_int_idx and emitted_planner_steps is not None:
-          emitted_planner_steps.add(step_idx)
+          _do(emitted_planner_steps.add, step_idx)
         if emitted_planner_meta is not None:
-          emitted_planner_meta.append({
-              "step_index": step_idx if has_int_idx else None,
-              "call_index": err_call_index,
-              "is_error": 1,
-          })
+          _do(
+              emitted_planner_meta.append,
+              {
+                  "step_index": step_idx if has_int_idx else None,
+                  "call_index": err_call_index,
+                  "is_error": 1,
+              },
+          )
       return row
 
     if step_is_tool_step(step):
@@ -881,17 +1003,18 @@ def steps_to_rows(
       if explicit_name:
         tool_name = explicit_name
         if planner_tool_queue and planner_tool_queue[0] == explicit_name:
-          planner_tool_queue.pop(0)
+          _do(planner_tool_queue.pop, 0)
       elif stype == "GENERIC":
         if meta and meta.get("tool_name"):
           tool_name = str(meta["tool_name"])
           if planner_tool_queue and planner_tool_queue[0] == tool_name:
-            planner_tool_queue.pop(0)
+            _do(planner_tool_queue.pop, 0)
         elif planner_tool_queue:
-          tool_name = planner_tool_queue.pop(0)
+          tool_name = planner_tool_queue[0]
+          _do(planner_tool_queue.pop, 0)
       else:
         if planner_tool_queue and planner_tool_queue[0] == tool_name:
-          planner_tool_queue.pop(0)
+          _do(planner_tool_queue.pop, 0)
 
       exit_code = extract_tool_exit_code(step, tool_name=tool_name)
       err_str = str(step.get("error") or "")
@@ -966,20 +1089,66 @@ def steps_to_rows(
           cfg=cfg,
       )
       if has_int_idx and emitted_steps is not None:
-        emitted_steps.add(step_idx)
+        _do(emitted_steps.add, step_idx)
       return row
 
     return None
 
-  for step in steps:
+  acc_bytes = 0
+  stop_pos = -1
+  messages = {
+      o["echo"]: m
+      for m, o in overrides.items()
+      if isinstance(o, Mapping) and isinstance(o.get("echo"), int)
+  }
+  awaited: int | None = None  # The message that names the last error row.
+  for step_pos, step in enumerate(steps):
     if not isinstance(step, Mapping):
       continue
+    may_stop = awaited is None
+    if may_stop and (
+        (budget and rows and acc_bytes >= budget)
+        or (stop_before is not None and stop_before(step_pos))
+    ):
+      stop_pos = step_pos
+      break
     try:
       row = _convert_step(step)
-      if row is not None:
-        rows.append(row)
     except Exception:
-      # Never let one malformed step poison-pill subsequent steps or cursor.
+      # Never let one malformed step poison-pill subsequent steps or cursor. Its
+      # changes made before the error stand, as they do without a budget.
+      _apply_pending()
+      awaited = None
       continue
+    if row is not None and budget:
+      row_bytes = _row_json_bytes(row)
+      if may_stop and rows and acc_bytes + row_bytes > budget:
+        stop_pos = step_pos
+        break
+      acc_bytes += row_bytes
+    _apply_pending()
+    if row is not None:
+      rows.append(row)
+      index = _call_number(step.get("step_index"))
+      awaited = messages.get(index) if index in relabeled else None
 
+  if stop_pos >= 0 and budget_stopped_out is not None:
+    budget_stopped_out.update({
+        "processed_steps": stop_pos,
+        "total_steps": len(steps),
+        "emitted_rows": len(rows),
+        "emitted_bytes": acc_bytes,
+        "budget_bytes": budget,
+    })
   return rows
+
+
+def _row_json_bytes(row: Mapping[str, Any]) -> int:
+  """Returns the UTF-8 size of a row as compact JSON, or 0 if it cannot."""
+  try:
+    text = json.dumps(
+        row, ensure_ascii=False, separators=(",", ":"), default=str
+    )
+  except (TypeError, ValueError, RecursionError):
+    return 0
+  return len(text.encode("utf-8", errors="replace"))
