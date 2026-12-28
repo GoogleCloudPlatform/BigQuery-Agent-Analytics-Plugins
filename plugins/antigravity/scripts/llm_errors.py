@@ -350,6 +350,66 @@ def _message_text(
   return str(step.get("error") or step.get("content") or "")
 
 
+def is_cut(text: str) -> bool:
+  """Returns whether a text ends with the mark of one that was cut short.
+
+  What wraps a text can follow the mark, as in '{"error": "boom [TRUNCATED]"}'.
+  """
+  return text.rstrip(_WRAP).upper().endswith("[TRUNCATED")
+
+
+def whole_error(payload: Mapping[str, Any], *, cut: bool = False) -> str:
+  """Returns the error of a report or a `Stop`, or '' if it was cut short.
+
+  Two errors that start alike can be cut to the same text, so such a text does
+  not tell which step says it. It still makes an error row.
+
+  Args:
+    payload: The hook's payload.
+    cut: Whether the fields that the payload names as cut can include the error.
+  """
+  error = str(payload.get("error") or "")
+  return "" if cut or payload.get("errorTruncated") or is_cut(error) else error
+
+
+def says_failure(
+    step: Mapping[str, Any],
+    err: str,
+    ed: str | None,
+    *,
+    denied: Callable[[Mapping[str, Any]], bool],
+    redact: Callable[[str], str],
+) -> bool:
+  """Returns whether a step says only the error of a failed call.
+
+  It is an echo, a planner step with an error of its own, or an `ERROR_MESSAGE`
+  that is not a denied tool call. Nothing of it was cut or has a secret, and each
+  of its texts gives the error alone. A bare error lead, like "API Error:", names
+  no error, so it says none here.
+
+  Args:
+    step: A transcript step.
+    err: The call's `whole_error`, if this hook has it. It then counts, not `ed`.
+    ed: The `error_digest` of the call's error, if the state has it.
+    denied: Whether an `ERROR_MESSAGE` step is a denied tool call.
+    redact: The redaction of row text.
+  """
+  if step.get("truncated_fields"):
+    return False
+  if _kind(step) == "PLANNER_RESPONSE":
+    texts = [str(step.get(k) or "") for k in ("error", "content")]
+  else:
+    texts = [_message_text(step, denied)]
+  texts = [t for t in texts if t.strip()]
+  if not texts or any(
+      not _after_lead(_norm(t)) or is_cut(t) or redact(t) != t for t in texts
+  ):
+    return False
+  if err.strip():
+    return all(gives_error_alone(t, err) for t in texts)
+  return all(says_error(t, ed, redact) for t in texts)
+
+
 def _same_call(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
   """Returns whether two steps can be of one call: their call numbers agree."""
   x, y = _index(a.get("call_index")), _index(b.get("call_index"))
