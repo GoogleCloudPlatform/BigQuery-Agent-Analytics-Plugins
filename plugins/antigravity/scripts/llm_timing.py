@@ -99,7 +99,7 @@ def _new_call(first_step: int) -> dict[str, Any]:
   redacted, or a text of which nothing may be saved.
 
   `failed` says that its report gave an error alone. `error` is then the digest
-  of that error, only under `full`; without one, the call is `unsaved` too. `echo`
+  of that error under `full`; under `metadata_only` the call is `unsaved`. `echo`
   says that its step only repeats the error, and that the ERROR_MESSAGE step of
   the same failure can still come. The call after a failed one has `proof` (its
   reply needs a text in its report), `late` if the failed call's message can
@@ -339,7 +339,8 @@ def call_reported(
     failed: Whether the report gives an error: 0 if not, 1 if it gives a reply
       too or that is not clear, 2 if it gives the error alone.
     asks: How many tools the report names, None if that is not clear.
-    error: The digest of an error alone, None if it has none.
+    error: The digest of an error alone. None if it has none, as for one that was
+      cut short or has a secret: nothing then tells the step that says it.
 
   Returns:
     Whether the report can be the last call's. If not, it changes nothing for it.
@@ -362,6 +363,7 @@ def call_reported(
   if (
       not timing["running"]
       or failed not in (0, _ERROR_ALONE)
+      or (failed and not error)
       # Nothing tells a step of this failure from a late one of the failure before.
       or (failed and call.get("again"))
       or asks is None
@@ -389,7 +391,7 @@ def call_reported(
     call["odd"] = True
   if failed:
     call["failed"] = True
-    if error and timing["privacy_mode"] == "full":
+    if timing["privacy_mode"] == "full":
       call["error"] = error
     else:
       call["unsaved"] = True
@@ -652,7 +654,7 @@ def read_steps(
         # It was there before the report.
         call["odd"] = True
     elif (
-        kind == "error"
+        str(step.get("type") or "").upper() == "ERROR_MESSAGE"
         and call.get("echo")
         and not _names_other_call(call, step)
         and says_failure is not None

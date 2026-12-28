@@ -143,14 +143,21 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   time under the same conditions, but in the `LLM_ERROR` row of the step that
   says so: the first step of the call's part must be an echo of the error, an
   `ERROR_MESSAGE` that is not a denied tool call, or a failed planner step, and
-  give the error alone, not cut short and without a secret. The `Stop` right
-  after the report can read it too, also one with an error. An `ERROR_MESSAGE`
-  step after the echo is of the same failure and has no time. A late step of
-  the failed call can stand where the next call's own step belongs, so the
-  reply of that call has a time only if its own report gives the text. If the
-  next call fails too, it has no time if it starts at the same
-  `initialNumSteps`, nor does its `ERROR_MESSAGE` step if the failed call wrote
-  only an echo.
+  give the error alone. A label without an error, such as `API Error:`, does
+  not. The `Stop` right after the report can read it too, also one with an
+  error. An `ERROR_MESSAGE` step after the echo is of the same failure and has
+  no time. A failed planner step there is of another attempt, so then the echo
+  has none either, unless its row is written already. The call also has no time
+  if the error in the report or in the step has a secret, is only brackets,
+  quotes and the like, or is cut short: it ends in `[TRUNCATED]`, the report has
+  `errorTruncated` or names `error` in `truncatedFields`, or the step has
+  `truncated_fields`.
+
+  A late step of the failed call can stand where the next call's own step
+  belongs, so the reply of that call has a time only if its own report gives the
+  text. If the next call fails too, it has no time if it starts at the same
+  `initialNumSteps`, nor does its `ERROR_MESSAGE` or failed planner step if the
+  failed call wrote only an echo.
 
   Two kinds of reports are known not to be the running call's, and leave it its
   time: one that comes again from an earlier turn (see "Reports that come
@@ -163,10 +170,11 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   Under `metadata_only`, nothing about a reply's text or an error is saved, and
   an equal byte count proves nothing. So a reply that only the `Stop` reads has
   no time there if the report had a text, and a failed call's step that only
-  the `Stop` reads has one only if the `Stop` gives the error too. The call after
-  a reply that a tool's hooks read before its report has none either if that
-  report has a text or a thinking, nor has the call after a failed one whose
-  step is read by a hook that does not have its error.
+  the `Stop` reads has one only if the `Stop` gives the error too and cut none
+  of its fields. The call after a reply that a tool's hooks read before its
+  report has none either if that report has a text or a thinking, nor has the
+  call after a failed one whose step is read by a hook that does not have its
+  error.
 
   These have no time either, for example: calls whose hooks give no
   `initialNumSteps`; a call whose report gives an error and also a reply, or a
@@ -193,7 +201,10 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   - a reply of another call that stands exactly where the call's own reply
     belongs is taken for it, unless its text, model, `call_index` or
     `created_at` says otherwise. `created_at` often has only whole seconds, and
-    not every report has a text.
+    not every report has a text;
+  - under `metadata_only`, if the report of a failed call and the `Stop` right
+    after it give different errors, and only the `Stop` reads the step, a step
+    that says the `Stop`'s error gets the call's time.
 
   `v_antigravity_events_dedup` and Sample Query 3 leave a time out when copies
   of its row name different models, or when the timed copy names none while

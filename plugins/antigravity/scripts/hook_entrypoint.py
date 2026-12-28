@@ -7688,12 +7688,15 @@ def handle_hook(
     ) -> dict[int, dict[str, Any]]:
       """Returns the timed calls by the index of their reply's step.
 
-      `error` is the error text of the last call's own report or of its Stop. The
-      one of a Stop only counts when the state has no digest of the report's.
+      `error` is the error text of the last call's own report or of its Stop, if
+      it was not cut short. The one of a Stop only counts when the state may not
+      keep a digest of the report's.
       """
 
       def says_failure(step: Mapping[str, Any], digest: str | None, is_last: bool) -> bool:
-        in_memory = is_last and (reported is not None or not digest)
+        in_memory = is_last and (
+            reported is not None or (not digest and cfg.privacy_mode != "full")
+        )
         return _row_mod("llm_errors").says_failure(
             step,
             error if in_memory else "",
@@ -13784,6 +13787,10 @@ def handle_hook(
             or len({len(tools) for tools in post_tools}) > 1
             else max((len(tools) for tools in post_tools), default=0)
         )
+        post_error = _guarded(
+            lambda: _row_mod("llm_errors").whole_error(payload, cut="error" in hook_trunc_set),
+            "",
+        )
         # A report that comes again from an earlier turn is not the running call's.
         comes_again = redelivered()
         is_own_report = not comes_again and _timed(
@@ -13795,7 +13802,7 @@ def handle_hook(
                 # Without its outcome, an error can have come with a reply.
                 failed=(report_er or 1) if payload.get("error") else 0,
                 asks=post_asks,
-                error=hook_report.get("ed") if hook_report else None,
+                error=hook_report.get("ed") if hook_report and post_error else None,
             ),
             False,
         )
@@ -13941,7 +13948,7 @@ def handle_hook(
         post_timed_calls = _follow_steps(
             _unfollowed(read_post_steps),
             reported=reported if is_own_report else {},
-            error=hook_report["err"] if is_own_report and hook_report else "",
+            error=post_error if is_own_report else "",
         )
         if new_steps:
           prev_emitted_before_post = set(emitted_steps)
@@ -14628,14 +14635,16 @@ def handle_hook(
         stop_said = _timed(
             lambda t: t.text_hashes(final_text, "", stop_cut, _reply_hash)
         )
-        stop_error = str(payload.get("error") or "")
+        whole_stop_error = _guarded(
+            lambda: _row_mod("llm_errors").whole_error(payload, cut=stop_cut), ""
+        )
         if _timed(lambda t: t.is_other_execution(llm_timing, llm_named), True):
           # A late Stop of an earlier turn. The turn of the last call goes on, so
           # the rest of that call's part can still come.
-          stop_error = ""
+          whole_stop_error = ""
           _timed(lambda t: t.turn_ended(llm_timing))
         elif (
-            stop_error
+            payload.get("error")
             or stop_reason in _ERROR_TERMINATION_REASONS
             or "CANCEL" in stop_reason
             or stop_said is None
@@ -14650,7 +14659,7 @@ def handle_hook(
         # which saw every step read. A read cut short ends at its limit.
         stop_timing_snap = copy.deepcopy(llm_timing)
         stop_timed_calls = _follow_steps(
-            new_steps, final=stop_said, cut=stop_deferred, error=stop_error
+            new_steps, final=stop_said, cut=stop_deferred, error=whole_stop_error
         )
         stop_rest: tuple[list[int | None], list[bool]] = ([], [])
         stop_plan_clean = True
@@ -14746,7 +14755,7 @@ def handle_hook(
             )
             llm_timing.clear()
             llm_timing.update(stop_timing_snap)
-            _follow_steps(stop_admitted, final=stop_said, cut=True, error=stop_error)
+            _follow_steps(stop_admitted, final=stop_said, cut=True, error=whole_stop_error)
           if stop_keep < stop_limit:
             stop_row_bytes = sum(
                 transcript_mod._row_json_bytes(r) for r in stop_tx_rows

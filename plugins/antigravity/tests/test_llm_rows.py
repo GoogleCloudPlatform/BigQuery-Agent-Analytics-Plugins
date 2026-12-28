@@ -357,6 +357,7 @@ class TestFailedReportRows(latency_tests._LatencyTestCase):
   def test_error_of_only_wrapping_characters_is_given_alone_by_a_blank_reply(self) -> None:
     """An error like "{}" is the error_message of the hook row, or of its echo.
 
+    The echo has no time, as such an error cannot be compared: "[]" gives it too.
     A reply that says more stays a reply.
     """
     for text, report, is_error in (
@@ -389,7 +390,7 @@ class TestFailedReportRows(latency_tests._LatencyTestCase):
           row = _step_rows(c.rows)[1]
           message = "{}" if privacy == "full" else "[REDACTED: 2 bytes]"
           self.assertEqual((row["event_type"], row["status"], row["error_message"]), ("LLM_ERROR", "ERROR", message))
-          self.assertEqual(c.view(), [("ERROR", 300)])
+          self.assertEqual(c.view(), [("ERROR", None)])
 
   def test_reply_of_only_wrapping_characters_is_a_reply(self) -> None:
     """A report with an error and a reply like the empty JSON result "[]" or "{}" writes an `LLM_RESPONSE`.
@@ -4017,7 +4018,7 @@ class TestRetriedCallRows(_RowsTestCase):
         )
 
   def test_report_that_comes_again_in_the_next_turn_leaves_both_replies_untimed(self) -> None:
-    """Turn 1's reply is never written; its two reports write hook rows with one event id; the third, in turn 2, writes no row and names another first step, which spoils turn 2's running call."""
+    """Turn 1's reply is reported twice and never written, so the part before turn 2's reply is not ordinary; the two reports write hook rows with one event id; the third, in turn 2, writes no row and costs no time."""
     self._check_rows(_report_again_in_the_next_turn, [_hook("Reply 1"), _hook("Reply 1"), _step("Reply 2")], [_REPLY, _REPLY])
 
   def test_retry_after_a_lost_report_leaves_the_reply_untimed(self) -> None:
@@ -4065,7 +4066,7 @@ class TestRetriedCallRows(_RowsTestCase):
     )
 
   def test_retry_after_a_failed_step_is_a_reply_without_a_time(self) -> None:
-    """The retry follows its call's failed step; errors have no time; a reply that holds the error, or that the error holds, stays a reply."""
+    """The retry follows its call's failed step, which has no time as no report gives an error; a reply that holds the error, or that the error holds, stays a reply."""
     for error, reply in (("TOKEN_LIMIT_EXCEEDED", "OK"), ("timeout", "Fixed the timeout issue in client.py.")):
       with self.subTest(error=error):
         self._check_rows(
@@ -4075,7 +4076,7 @@ class TestRetriedCallRows(_RowsTestCase):
         )
 
   def test_error_reply_and_its_failed_step_count_once_without_a_time(self) -> None:
-    """Errors have no time; the next call follows a part that is not ordinary; the report that says the error and its failed step count once."""
+    """The report says the error only in its reply, so the failed step has no time; the next call follows a part that is not ordinary; the report and the failed step count once."""
     said = _hook("Error: rate limit exceeded")
     for run, rows, view in (
         (_error_reply_then_retry, [said, _failed(None), _step("Retried OK")], [_ERROR, _REPLY]),

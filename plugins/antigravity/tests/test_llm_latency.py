@@ -969,6 +969,119 @@ class TestLatencyOfFailedCalls(_LatencyTestCase):
             c.stop(1_500, error=error)
             self.assertEqual([ms for _, writer, _, ms in c.llm() if writer == "step"], [None])
 
+  def test_report_whose_error_cannot_be_compared_times_no_step(self) -> None:
+    """An error with a secret, or of only brackets, has no digest in either mode. The Stop's error can be another one."""
+    secret = "auth failed Bearer sk-secret-token-1234567890"
+    self.assertNotEqual(state.sanitize_mod.redact_text(secret), secret)
+    for error in (secret, "{}"):
+      for privacy in ("full", "metadata_only"):
+        for at_report in (True, False):
+          with self.subTest(error=error, privacy=privacy, at_report=at_report):
+            c = self.conv(privacy)
+            c.user(0, "Q1")
+            c.pre(1_000, 0, n=1)
+            if at_report:
+              self._failure(c, 1, "message", "503 unavailable")
+            c.post(1_500, 0, n=1, error=error)
+            if not at_report:
+              self._failure(c, 1, "message", "503 unavailable")
+            c.stop(1_600, error="503 unavailable")
+            self.assertEqual([ms for _, writer, _, ms in c.llm() if writer == "step"], [None])
+            self.assertEqual({ms for _, ms in c.view()}, {None})
+
+  def test_error_that_was_cut_short_times_no_step(self) -> None:
+    """Another error can be cut to the same text. The rows stay, and an echo and its message still count once.
+
+    A report's whole error, by its digest under full, tells the step also at a Stop
+    that cut its own.
+    """
+    cut = "503 unavailable [TRUNCATED]"
+    whole = {"error": "503 unavailable"}
+    for name, report, stop, times in (
+        ("nothing is cut", whole, whole, (500, 500)),
+        ("each text is cut", {"error": cut}, {"error": cut}, (None, None)),
+        ("the report names it", {**whole, "truncatedFields": ["error"]}, whole, (None, None)),
+        ("the report names it, the old way", {**whole, "truncated_fields": "error"}, whole, (None, None)),
+        ("the report has a flag", {**whole, "errorTruncated": True}, whole, (None, None)),
+        ("the report names another field", {**whole, "truncatedFields": ["lastUserInput"]}, whole, (500, 500)),
+        ("the Stop's text is cut", whole, {"error": cut}, (500, None)),
+        ("the Stop names it", whole, {**whole, "truncatedFields": ["error"]}, (500, None)),
+        ("the Stop has a flag", whole, {**whole, "errorTruncated": True}, (500, None)),
+        ("the Stop cut a field", whole, {**whole, "finalModelOutputTruncated": True}, (500, None)),
+    ):
+      for privacy, at_stop in zip(("full", "metadata_only"), times):
+        for at_report in (True, False):
+          with self.subTest(name, privacy=privacy, at_report=at_report):
+            c = self.conv(privacy)
+            c.user(0, "Q1")
+            c.pre(1_000, 0, n=1)
+            for index in (1, 2):
+              if index == (2 if at_report else 1):
+                c.post(1_500, 0, n=1, **report)
+              self._failure(c, index, self._KINDS[index - 1], str(report["error"]))
+            c.stop(1_600, **stop)
+            # The report's hook has the whole error, whatever the Stop's is.
+            want = times[0] if at_report else at_stop
+            steps = [ms for _, writer, _, ms in c.llm() if writer == "step"]
+            self.assertEqual(steps, [want, None])
+            if privacy == "full":
+              self.assertEqual(c.view(), [("ERROR", want)])
+
+  def test_step_that_names_no_error_has_no_time(self) -> None:
+    """A label alone can be of any failure, whichever hook reads it."""
+    for text in ("API Error:", "Error:"):
+      for privacy in ("full", "metadata_only"):
+        for at_report in (True, False):
+          with self.subTest(text=text, privacy=privacy, at_report=at_report):
+            c = self.conv(privacy)
+            c.user(0, "Q1")
+            c.pre(1_000, 0, n=1)
+            if at_report:
+              c.reply(1, text)
+            c.post(1_500, 0, n=1, error="503 unavailable")
+            if not at_report:
+              c.reply(1, text)
+            c.stop(1_600, error="503 unavailable")
+            self.assertEqual({ms for _, _, _, ms in c.llm()}, {None})
+
+  def test_second_failed_step_after_an_echo_leaves_both_and_the_next_call_untimed(self) -> None:
+    """Only an ERROR_MESSAGE repeats an echo. A failed planner step is of another attempt, maybe one without hooks."""
+    for kind, want in (("message", [500, None, 400]), ("planner step", [None, None, None])):
+      for privacy in ("full", "metadata_only"):
+        with self.subTest(kind=kind, privacy=privacy):
+          c = self.conv(privacy)
+          c.user(0, "Q1")
+          c.pre(1_000, 0, n=1)
+          self._failure(c, 1, "echo", "503 unavailable")
+          self._failure(c, 2, kind, "503 unavailable")
+          c.post(1_500, 0, n=1, error="503 unavailable")
+          c.pre(2_000, 1, n=3)
+          c.reply(3, "Fine.")
+          c.post(2_400, 1, "Fine.", n=3)
+          c.stop(2_500)
+          self.assertEqual([ms for _, writer, _, ms in c.llm() if writer == "step"], want)
+    # A row that is written is not corrected.
+    c = self.conv()
+    c.user(0, "Q1")
+    c.pre(1_000, 0, n=1)
+    self._failure(c, 1, "echo", "503 unavailable")
+    c.post(1_500, 0, n=1, error="503 unavailable")
+    self._failure(c, 2, "planner step", "503 unavailable")
+    c.stop(1_600, error="503 unavailable")
+    self.assertEqual(self._times(c), [("ERROR", "step", 500), ("ERROR", "step", None)])
+
+  def test_stop_with_another_error_than_the_report_is_only_noticed_under_full(self) -> None:
+    """A known limit: under metadata_only the state keeps nothing of the report's error."""
+    for privacy, want in (("full", None), ("metadata_only", 500)):
+      with self.subTest(privacy=privacy):
+        c = self.conv(privacy)
+        c.user(0, "Q1")
+        c.pre(1_000, 0, n=1)
+        c.post(1_500, 0, n=1, error="429 rate limit")
+        self._failure(c, 1, "message", "503 unavailable")
+        c.stop(1_600, error="503 unavailable")
+        self.assertEqual([ms for _, writer, _, ms in c.llm() if writer == "step"], [want])
+
   def test_reply_of_the_call_after_a_failed_one_needs_its_own_text(self) -> None:
     """A late step of the failed call can stand where that reply belongs, and only a text tells them apart."""
     for privacy in ("full", "metadata_only"):
@@ -2873,6 +2986,7 @@ class TestLatencyIsGivenOutOnlyOnceProven(_LatencyTestCase):
     for how in (
         *({"terminationReason": reason} for reason in ("ERROR", "FAILED", "INTERNAL_ERROR", "ABORTED", "CANCELLED_ERROR", "CANCELLED", "USER_CANCELED")),
         {"terminationReason": "COMPLETED", "error": "stream reset"},
+        {"terminationReason": "COMPLETED", "error": "stream res", "errorTruncated": True},
         # The turn's last reply is another one, or cannot be compared with it.
         {"terminationReason": "COMPLETED", "finalModelOutput": "Bravo"},
         {"terminationReason": "COMPLETED", "finalModelOutput": "password=example_two"},

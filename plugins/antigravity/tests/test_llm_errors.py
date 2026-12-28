@@ -439,6 +439,9 @@ class TestSaysFailure(unittest.TestCase):
         ("a failed step without a text", failed, False),
         ("a cut step", _reply(1, _ECHO, truncated_fields=["content"]), False),
         ("a cut message", _message(1, "boom", truncated_fields=["error"]), False),
+        ("a bare error lead", _reply(1, "API Error:"), False),
+        ("a bare error lead with an error of its own", {**failed, "content": "Error:", "error": "boom"}, False),
+        ("only brackets", _reply(1, "[]"), False),
         ("another step", {**_tool(1), "error": "boom"}, False),
     ):
       for given in ({"err": "boom"}, {"ed": _digest("boom")}):
@@ -456,6 +459,29 @@ class TestSaysFailure(unittest.TestCase):
       with self.subTest(step=step):
         self.assertFalse(self._says(step, "hunter2"))
         self.assertFalse(self._says(step, ed=_sha("hunter2")))
+
+  def test_text_that_was_cut_short_says_nothing(self) -> None:
+    """Two errors that start alike can be cut to the same text."""
+    for cut in ("boom [TRUNCATED]", "boom...[TRUNCATED]", "boom [truncated].\n", '{"error": "boom [TRUNCATED]"}'):
+      with self.subTest(cut=cut):
+        for step in (_reply(1, cut), _message(1, cut), _message(1, f"API Error: {cut}")):
+          self.assertFalse(self._says(step, cut))
+          self.assertFalse(self._says(step, ed=llm_errors.error_digest(cut, _redact)))
+        self.assertFalse(self._says(_message(1, "boom"), cut))
+    self.assertTrue(self._says(_message(1, "[TRUNCATED] boom"), "[TRUNCATED] boom"))
+
+  def test_error_that_was_cut_short_is_not_whole(self) -> None:
+    for payload, cut, want in (
+        ({"error": "boom"}, False, "boom"),
+        ({"error": "boom"}, True, ""),
+        ({"error": "boom", "errorTruncated": True}, False, ""),
+        ({"error": "boom", "errorTruncated": False}, False, "boom"),
+        ({"error": "boom [TRUNCATED]"}, False, ""),
+        ({"error": None}, False, ""),
+        ({}, False, ""),
+    ):
+      with self.subTest(payload=payload, cut=cut):
+        self.assertEqual(llm_errors.whole_error(payload, cut=cut), want)
 
   def test_error_of_this_hook_counts_before_the_saved_one(self) -> None:
     self.assertTrue(self._says(_reply(1, _ECHO), "boom", _digest("bang")))
