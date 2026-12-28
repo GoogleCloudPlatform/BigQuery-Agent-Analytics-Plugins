@@ -1105,17 +1105,21 @@ class TestReleaseModWorkflow(unittest.TestCase):
     # PATH, so a command the workflow starts to use fails there instead of
     # running for real.
     _HANDOFF_TOOLS = ("cp", "jq", "mktemp", "rm", "sed", "tr")
+    # In the job summary before the handoff step runs: it shows whether the
+    # step added to the summary, replaced it or left it alone.
+    _EARLIER_SUMMARY = "existing summary line\n"
     # Stands in for gcloud: records each call's arguments and the
-    # CLOUDSDK_CORE_PROJECT it sees, and copies every file or directory an
-    # argument names, instead of calling Google Cloud. The call numbered
-    # GCLOUD_FAILING_CALL, from 0, fails.
+    # CLOUDSDK_CORE_PROJECT it sees (nothing when the variable is unset, and
+    # `set:` before its value otherwise, so that an empty value shows), and
+    # copies every file or directory an argument names, instead of calling
+    # Google Cloud. The call numbered GCLOUD_FAILING_CALL, from 0, fails.
     _GCLOUD_STAND_IN = r"""
 gcloud() {
   local call arg path i=0 n=0
   while [[ -e "${GCLOUD_CALLS_DIR}/${n}.argv" ]]; do n=$((n + 1)); done
   call="${GCLOUD_CALLS_DIR}/${n}"
   printf '%s\0' "$@" > "${call}.argv"
-  printf '%s' "${CLOUDSDK_CORE_PROJECT-}" > "${call}.project"
+  printf '%s' "${CLOUDSDK_CORE_PROJECT+set:${CLOUDSDK_CORE_PROJECT}}" > "${call}.project"
   for arg in "$@"; do
     path="${arg#--*=}"
     if [[ -d "${path}" || -f "${path}" ]]; then
@@ -1231,12 +1235,19 @@ gcloud() {
             raise AssertionError(
                 f"unsupported YAML merge key '<<:' in {context}: {stripped!r}"
             )
+        if re.match(r"\?(?:[ \t]|$)", stripped):
+            raise AssertionError(
+                f"unsupported YAML explicit key '?' in {context}: {stripped!r}"
+            )
 
     @classmethod
-    def _match_mapping_key(cls, stripped: str, key: str) -> str | None:
+    def _match_mapping_key(
+        cls, stripped: str, key: str, any_case: bool = False
+    ) -> str | None:
         """Matches an unquoted or single/double-quoted YAML mapping key.
 
         Returns the text after the `:` separator (or `None` when not matched).
+        With `any_case`, the key matches whatever its case.
         """
         if not stripped:
             return None
@@ -1273,10 +1284,16 @@ gcloud() {
             parsed_key, ok = cls._parse_yaml_scalar_checked(
                 stripped[: close_idx + 1]
             )
+            if any_case:
+                parsed_key, key = parsed_key.lower(), key.lower()
             if not ok or parsed_key != key:
                 return None
             return rest
-        m_key = re.match(rf"^{re.escape(key)}[ \t]*:(.*)$", stripped)
+        m_key = re.match(
+            rf"^{re.escape(key)}[ \t]*:(.*)$",
+            stripped,
+            re.IGNORECASE if any_case else 0,
+        )
         if m_key is not None:
             rest = m_key.group(1)
             if not rest or rest[0] in (" ", "\t"):
@@ -1880,15 +1897,20 @@ gcloud() {
         )
 
     @classmethod
-    def _mapping_entries(cls, lines: list[str], key: str) -> list[list[str]]:
+    def _mapping_entries(
+        cls, lines: list[str], key: str
+    ) -> list[tuple[str, list[tuple[int, str]]]]:
         """Returns every `key` that the mapping in `lines` itself sets.
 
-        Each entry is the text after `key:` followed by the lines nested under
-        it, without comments, blank lines or indentation.
+        Each entry is the text after `key:` on its line, then the lines nested
+        under it, each with its indentation. All of it is as written, comments
+        included; only blank lines and comment lines are left out. The key may
+        be quoted. In another case it fails, rather than be read as `key` or
+        as some other key.
         """
-        entries: list[list[str]] = []
+        entries: list[tuple[str, list[tuple[int, str]]]] = []
         key_indent: int | None = None
-        current: list[str] | None = None
+        nested: list[tuple[int, str]] | None = None
         for line in lines:
             raw_after_spaces = line.lstrip(" ")
             stripped = raw_after_spaces.lstrip(" \t")
@@ -1898,28 +1920,48 @@ gcloud() {
             if key_indent is None:
                 key_indent = indent
             if indent > key_indent:
-                if current is not None:
-                    current.append(re.sub(r"\s+#.*$", "", stripped).strip())
+                if nested is not None:
+                    nested.append((indent, line))
                 continue
-            current = None
-            rest = cls._match_mapping_key(stripped, key)
+            context = f"a mapping that may set {key}"
+            cls._assert_no_tab_indent(raw_after_spaces, line, context)
+            cls._assert_no_unsupported_step_line(stripped, context)
+            nested = None
+            rest = cls._match_mapping_key(stripped, key, any_case=True)
             if rest is not None:
-                current = [re.sub(r"\s+#.*$", "", rest).strip()]
-                entries.append(current)
+                if cls._match_mapping_key(stripped, key) is None:
+                    raise AssertionError(
+                        f"unsupported case of the key {key} in a mapping: "
+                        f"{stripped!r}"
+                    )
+                nested = []
+                entries.append((rest, nested))
         return entries
+
+    @classmethod
+    def _mapping_entry_texts(cls, lines: list[str], key: str) -> list[list[str]]:
+        """Returns `_mapping_entries` as text, less comments and indentation."""
+
+        def text(written: str) -> str:
+            return re.sub(r"\s+#.*$", "", written).strip()
+
+        return [
+            [text(rest), *(text(line) for _, line in nested)]
+            for rest, nested in cls._mapping_entries(lines, key)
+        ]
 
     def _assert_release_job_repository_and_permissions(
         self, text: str | None = None
     ) -> None:
         job_lines = self._release_job_lines(text)
         self.assertEqual(
-            self._mapping_entries(job_lines, "if"),
+            self._mapping_entry_texts(job_lines, "if"),
             [[f"github.repository == '{self._RELEASE_REPOSITORY}'"]],
             "the release job must run only in the repository that OSS Exit "
             "Gate is set up for",
         )
         self.assertEqual(
-            self._mapping_entries(job_lines, "permissions"),
+            self._mapping_entry_texts(job_lines, "permissions"),
             [["", "id-token: write"]],
             "the release job needs id-token: write to authenticate to Google "
             "Cloud and no other permission: OSS Exit Gate creates the release, "
@@ -1928,19 +1970,43 @@ gcloud() {
 
     @classmethod
     def _env_block(cls, lines: list[str]) -> dict[str, str]:
-        """Returns what the mapping in `lines` sets under `env:`, as written."""
+        """Returns what the mapping in `lines` sets under `env:`, as written.
+
+        Reads a block of `NAME: value` lines, all at one indentation, each
+        value a scalar on that line. Anything else fails, rather than be read
+        as something other than what GitHub makes of it.
+        """
         env: dict[str, str] = {}
-        for entry in cls._mapping_entries(lines, "env"):
-            # An entry starts with what follows `env:` on its line: nothing,
-            # when the block is written one variable to a line.
-            for line in filter(None, entry):
-                match = re.fullmatch(r"(\w+):(?:\s+(.*))?", line)
+        for rest, nested in cls._mapping_entries(lines, "env"):
+            on_env_line = rest.strip()
+            if on_env_line and not on_env_line.startswith("#"):
+                cls._assert_no_unsupported_yaml_syntax(on_env_line, "env")
+                raise AssertionError(
+                    f"unsupported text on an env: line: {on_env_line!r}"
+                )
+            for indent, line in nested:
+                cls._assert_no_tab_indent(line.lstrip(" "), line, "env")
+                if indent != nested[0][0]:
+                    raise AssertionError(
+                        f"unsupported indentation in an env block: {line!r}"
+                    )
+                stripped = line.strip()
+                cls._assert_no_unsupported_step_line(stripped, "env")
+                match = re.fullmatch(r"(\w+):(?:\s+(.*))?", stripped)
                 if match is None:
                     raise AssertionError(
-                        f"unsupported line in an env block: {line!r}"
+                        f"unsupported line in an env block: {stripped!r}"
+                    )
+                # The value keeps its comment: the scalar parser knows a `#`
+                # inside quotes from one that starts a comment.
+                value = match.group(2) or ""
+                cls._assert_no_unsupported_yaml_syntax(value, "env value")
+                if value.startswith(("|", ">")):
+                    raise AssertionError(
+                        f"unsupported block scalar in an env block: {stripped!r}"
                     )
                 env[match.group(1)] = cls._parse_closed_yaml_scalar(
-                    match.group(2) or "", "env value"
+                    value, "env value"
                 )
         return env
 
@@ -1951,7 +2017,7 @@ gcloud() {
         """Returns the script and environment of the job's only `run:` step.
 
         The environment is the job's `env:` with the step's own over it, each
-        value as the workflow writes it.
+        value as the workflow writes it. The step may not have an `if:`.
         """
         steps = [
             step for step in cls._parse_release_steps(text) if step["run"].strip()
@@ -1961,8 +2027,14 @@ gcloud() {
                 "expected the release job to have exactly one run: step, the "
                 f"OSS Exit Gate handoff, found {len(steps)}"
             )
+        step_lines = steps[0]["text"].split("\n")
+        if cls._mapping_entries(step_lines, "if"):
+            raise AssertionError(
+                "the handoff step must not have an if: of its own: GitHub "
+                "could then skip it, or run it after a step that failed"
+            )
         env = cls._env_block(cls._release_job_lines(text))
-        env.update(cls._env_block(steps[0]["text"].split("\n")))
+        env.update(cls._env_block(step_lines))
         return steps[0]["run"], env
 
     @classmethod
@@ -2008,9 +2080,9 @@ gcloud() {
 
         The step gets the environment the workflow gives it. It must succeed,
         or, when the stand-in fails the gcloud call numbered `failing_call`
-        from 0, stop there and fail. Either way, it must remove its temporary
-        files. Returns each gcloud call's arguments and the directory the
-        step ran in.
+        from 0, stop there, fail and leave the job summary as it was. Either
+        way, it must remove its temporary files. Returns each gcloud call's
+        arguments and the directory the step ran in.
         """
         run_script, step_env = self._release_handoff_step(text)
         work = Path(tempfile.mkdtemp(prefix="mod_handoff_test_"))
@@ -2024,7 +2096,7 @@ gcloud() {
         for name, data in {**self._BUILT, **stale}.items():
             (work / "out" / name).write_bytes(data)
         # GitHub creates the summary file before the step runs.
-        (work / "summary.md").touch()
+        (work / "summary.md").write_text(self._EARLIER_SUMMARY, encoding="utf-8")
         env = {
             name: self._evaluate_expressions(value)
             for name, value in step_env.items()
@@ -2053,6 +2125,15 @@ gcloud() {
             raw = (work / "gcloud-calls" / f"{len(calls)}.argv").read_bytes()
             calls.append(raw.decode("utf-8").split("\0")[:-1])
         output = f"{proc.stdout}{proc.stderr}"
+        # bash's exit status does not show this everywhere: when `set -u` stops
+        # a script that has an EXIT trap, bash 3.2, which macOS ships, ends
+        # with the trap's status, 0 for this step.
+        self.assertNotIn(
+            "unbound variable",
+            proc.stderr,
+            "the workflow must set every variable that the handoff step "
+            f"reads:\n{output}",
+        )
         if failing_call is None:
             self.assertEqual(
                 proc.returncode,
@@ -2066,6 +2147,13 @@ gcloud() {
                 {"failed": True, "gcloud calls": failing_call + 1},
                 "the handoff step must stop and fail when gcloud call "
                 f"{failing_call + 1} fails:\n{output}",
+            )
+            self.assertEqual(
+                (work / "summary.md").read_text(encoding="utf-8"),
+                self._EARLIER_SUMMARY,
+                f"a handoff step that fails at gcloud call {failing_call + 1} "
+                "must leave the job summary as it was: the summary reports a "
+                "handoff that happened",
             )
         self.assertEqual(
             sorted(path.name for path in (work / "runner-temp").iterdir()),
@@ -2176,10 +2264,15 @@ gcloud() {
         self.assertEqual(
             (work / "gcloud-calls" / "1.project").read_text(encoding="utf-8"),
             "",
-            "the step must clear CLOUDSDK_CORE_PROJECT before it uploads the "
-            "manifest",
+            "the step must unset CLOUDSDK_CORE_PROJECT before it uploads the "
+            "manifest: an empty value is still a value",
         )
         summary = (work / "summary.md").read_text(encoding="utf-8")
+        self.assertEqual(
+            summary[: len(self._EARLIER_SUMMARY)],
+            self._EARLIER_SUMMARY,
+            "the step must add to the job summary, not replace it",
+        )
         for named in ("mod-v0.2.0", staged_version, manifest_uri):
             self.assertIn(
                 named,
@@ -2192,11 +2285,15 @@ gcloud() {
         self, tools: dict[str, str], text: str | None = None
     ) -> None:
         """Checks that a failed gcloud call fails the step, the job and the run."""
+        # The job's own keys, then those of each of its steps.
+        mappings = [self._release_job_lines(text)]
+        for step in self._parse_release_steps(text):
+            mappings.append(step["text"].split("\n"))
         self.assertEqual(
             [
-                line.strip()
-                for line in self._release_job_lines(text)
-                if "continue-on-error" in line and not line.lstrip().startswith("#")
+                entry
+                for lines in mappings
+                for entry in self._mapping_entries(lines, "continue-on-error")
             ],
             [],
             "nothing in the release job may use continue-on-error: a failed "
@@ -2371,6 +2468,11 @@ gcloud() {
                     "          AR_LOCATION: us  # multi-region",
                     '          TAG_NAME: "${{ github.ref_name }}"',
                     "          EMPTY:",
+                    "          EMPTY_TOO:  # nothing but a comment",
+                    # A # starts a comment after a space, outside quotes.
+                    '          NOTE: "stage #1"  # the first',
+                    "          OWNER: 'it''s # ours'",
+                    "          ISSUE: release#200",
                 )
             ),
             (
@@ -2380,25 +2482,133 @@ gcloud() {
                     "AR_LOCATION": "us",
                     "TAG_NAME": "${{ github.ref_name }}",
                     "EMPTY": "",
+                    "EMPTY_TOO": "",
+                    "NOTE": "stage #1",
+                    "OWNER": "it's # ours",
+                    "ISSUE": "release#200",
                 },
             ),
         )
-        for label, env_lines in (
-            ("flow_mapping", ["        env: {TAG_NAME: mod-v0.2.0}"]),
+
+        env = "        env:"
+        tag = "          TAG_NAME: mod-v0.2.0"
+        syntax = "unsupported flow/anchor/tag/alias YAML syntax in env"
+        on_env_line = "unsupported text on an env: line"
+        block_scalar = "unsupported block scalar in an env block"
+        indentation = "unsupported indentation in an env block"
+        line = "unsupported line in an env block"
+        # Read one variable to a line, each of these would say something other
+        # than what it means to GitHub.
+        for label, env_lines, expected_err_re in (
+            ("flow_mapping", [f"{env} {{TAG_NAME: mod-v0.2.0}}"], f"{syntax}: "),
+            ("anchor_on_the_env_line", [f"{env} &shared", tag], f"{syntax}: "),
+            ("alias_on_the_env_line", [f"{env} *shared"], f"{syntax}: "),
+            ("block_scalar_on_the_env_line", [f"{env} |", tag], on_env_line),
+            ("text_on_the_env_line", [f"{env} TAG_NAME", tag], on_env_line),
+            (
+                "literal_block_scalar",
+                [env, "          NOTE: |", f"  {tag}"],
+                block_scalar,
+            ),
+            (
+                "folded_block_scalar",
+                [env, "          NOTE: >-  # folded", f"  {tag}"],
+                block_scalar,
+            ),
             (
                 "value_continued_on_the_next_line",
-                [
-                    "        env:",
-                    "          TAG_NAME: mod-v0.2.0",
-                    "            and:more",
-                ],
+                [env, tag, "            and more"],
+                indentation,
             ),
+            (
+                "continuation_that_reads_as_a_variable",
+                [env, tag, "            AR_LOCATION: eu"],
+                indentation,
+            ),
+            (
+                "variable_indented_less_than_the_first",
+                [env, f"  {tag}", "          AR_LOCATION: eu"],
+                indentation,
+            ),
+            (
+                "tab_in_the_indentation",
+                [env, "          \tTAG_NAME: mod-v0.2.0"],
+                "unsupported tab indentation in env: ",
+            ),
+            (
+                "merge_key",
+                [env, "          <<: *shared"],
+                "unsupported YAML merge key '<<:' in env: ",
+            ),
+            (
+                "explicit_key",
+                [env, "          ? TAG_NAME", "          : mod-v0.2.0"],
+                r"unsupported YAML explicit key '\?' in env: ",
+            ),
+            (
+                "anchored_value",
+                [env, "          TAG_NAME: &tag mod-v0.2.0"],
+                f"{syntax} value: ",
+            ),
+            ("aliased_value", [env, "          TAG_NAME: *tag"], f"{syntax} value: "),
+            (
+                "tagged_value",
+                [env, "          TAG_NAME: !!str mod-v0.2.0"],
+                f"{syntax} value: ",
+            ),
+            (
+                "unclosed_quote",
+                [env, '          NOTE: "stage #1'],
+                "malformed or unclosed quoted env value",
+            ),
+            ("quoted_name", [env, '          "TAG_NAME": mod-v0.2.0'], line),
+            ("no_space_after_the_colon", [env, "          TAG_NAME:mod-v0.2.0"], line),
         ):
             with self.subTest(rejected=label):
-                with self.assertRaisesRegex(
-                    AssertionError, "unsupported line in an env block"
-                ):
+                with self.assertRaisesRegex(AssertionError, expected_err_re):
                     self._release_handoff_step(workflow(*env_lines))
+
+    def test_mapping_entries_are_as_written_for_a_key_quoted_or_not(self):
+        self.assertEqual(
+            self._mapping_entries(
+                [
+                    "  env:  # on the key's line",
+                    "    A: 1  # as written",
+                    "",
+                    "      # a comment line",
+                    "      deeper",
+                    "  other:",
+                    "    env: another mapping's",
+                    '  "e\\x6ev": quoted',
+                ],
+                "env",
+            ),
+            [
+                (
+                    "  # on the key's line",
+                    [(4, "    A: 1  # as written"), (6, "      deeper")],
+                ),
+                (" quoted", []),
+            ],
+        )
+        self.assertEqual(
+            self._mapping_entry_texts(
+                ["if: always()  # even then", "  # and", "  more  # so"], "if"
+            ),
+            [["always()", "more"]],
+        )
+        # A line that may set the key in a way that is not read fails.
+        for label, key_line, expected_err_re in (
+            ("tab", "  \tenv:", "unsupported tab indentation in a mapping"),
+            ("merge_key", "  <<: *shared", "unsupported YAML merge key"),
+            ("explicit_key", "  ? env", "unsupported YAML explicit key"),
+            ("alias", "  *shared", "unsupported flow/anchor/tag/alias YAML syntax"),
+            ("another_case", "  Env:", "unsupported case of the key env"),
+            ("another_case_quoted", '  "ENV":', "unsupported case of the key env"),
+        ):
+            with self.subTest(rejected=label):
+                with self.assertRaisesRegex(AssertionError, expected_err_re):
+                    self._mapping_entries(["  name: handoff", key_line], "env")
 
     def test_exit_gate_handoff_stages_release_files_then_create_only_manifest(self):
         self._assert_exit_gate_handoff(self._require_handoff_tools())
@@ -2407,15 +2617,48 @@ gcloud() {
         self._assert_failed_upload_fails_the_run(self._require_handoff_tools())
 
     def test_exit_gate_handoff_checks_catch_contract_breaks(self):
-        for label, steps in (
-            ("no_run_step", ["      - uses: actions/checkout@" + "a" * 40]),
-            ("second_run_step", ["      - run: echo one", "      - run: echo two"]),
+        checkout = "      - uses: actions/checkout@" + "a" * 40
+        one_run_step = "exactly one run: step"
+        no_if = "must not have an if: of its own"
+
+        def release_job(*steps: str) -> str:
+            return "\n".join(["jobs:", "  release:", "    steps:", *steps])
+
+        # Only the handoff step's own if: counts.
+        self.assertEqual(
+            self._release_handoff_step(
+                release_job(
+                    checkout,
+                    "        if: always()",
+                    "      - run: echo one",
+                    "        env:",
+                    "          if: false",
+                )
+            ),
+            ("echo one", {"if": "false"}),
+        )
+        for label, steps, expected_err_re in (
+            ("no_run_step", [checkout], one_run_step),
+            (
+                "second_run_step",
+                ["      - run: echo one", "      - run: echo two"],
+                one_run_step,
+            ),
+            ("step_skipped", ["      - run: echo one", "        if: false"], no_if),
+            (
+                "step_run_after_a_failure",
+                ["      - if: always()", "        run: echo one"],
+                no_if,
+            ),
+            (
+                "if_quoted_in_capitals",
+                ["      - run: echo one", '        "IF": false'],
+                "unsupported case of the key if",
+            ),
         ):
             with self.subTest(rejected=label):
-                with self.assertRaisesRegex(AssertionError, "exactly one run: step"):
-                    self._release_handoff_step(
-                        "\n".join(["jobs:", "  release:", "    steps:", *steps])
-                    )
+                with self.assertRaisesRegex(AssertionError, expected_err_re):
+                    self._release_handoff_step(release_job(*steps))
 
         tools = self._require_handoff_tools()
         workflow = self._WORKFLOW_PATH.read_text(encoding="utf-8")
@@ -2429,6 +2672,20 @@ gcloud() {
         manifest = "draft pre-release of exactly the staged package version"
         temporary_files = "must remove its temporary files"
         continue_on_error = "may use continue-on-error"
+        unset_project = "must unset CLOUDSDK_CORE_PROJECT"
+        # The end of the step: it uploads the manifest, then reports.
+        upload_from = "          unset CLOUDSDK_CORE_PROJECT\n"
+        report_from = '          echo "Staged version: '
+        for start in (upload_from, report_from):
+            self.assertEqual(
+                workflow.count(start),
+                1,
+                f"{start!r} must occur once in the workflow",
+            )
+        upload_at, report_at = workflow.index(upload_from), workflow.index(report_from)
+        manifest_upload = workflow[upload_at:report_at]
+        report = workflow[report_at:]
+        to_summary = '>> "${GITHUB_STEP_SUMMARY}"'
         # Each edit changes one place in the workflow. One of the two checks
         # must then fail, with the message given.
         for label, old, new, expected_err_re in (
@@ -2513,7 +2770,32 @@ gcloud() {
                 "project_kept_for_the_manifest_upload",
                 "unset CLOUDSDK_CORE_PROJECT\n",
                 "",
-                "must clear CLOUDSDK_CORE_PROJECT",
+                unset_project,
+            ),
+            (
+                "project_emptied_for_the_manifest_upload",
+                "unset CLOUDSDK_CORE_PROJECT\n",
+                'export CLOUDSDK_CORE_PROJECT=""\n',
+                unset_project,
+            ),
+            (
+                "summary_replaced",
+                f"}} {to_summary}",
+                f"}} {to_summary[1:]}",
+                "must add to the job summary, not replace it",
+            ),
+            (
+                "reported_before_staging",
+                "gcloud artifacts generic upload \\\n",
+                f'echo "- Staging" {to_summary}\n'
+                "          gcloud artifacts generic upload \\\n",
+                "fails at gcloud call 1 must leave the job summary as it was",
+            ),
+            (
+                "reported_before_the_manifest_upload",
+                manifest_upload + report,
+                report + manifest_upload,
+                "fails at gcloud call 2 must leave the job summary as it was",
             ),
             (
                 "summary_without_the_manifest_uri",
@@ -2552,6 +2834,37 @@ gcloud() {
                 "    needs: [verify, build]\n    continue-on-error: true\n",
                 continue_on_error,
             ),
+            (
+                "job_continues_on_error_in_capitals",
+                "    needs: [verify, build]\n",
+                "    needs: [verify, build]\n    Continue-On-Error: true\n",
+                "unsupported case of the key continue-on-error",
+            ),
+            (
+                "job_continues_on_error_under_an_explicit_key",
+                "    needs: [verify, build]\n",
+                "    needs: [verify, build]\n    ? continue-on-error\n    : true\n",
+                "unsupported YAML explicit key",
+            ),
+            (
+                "step_continues_on_error_under_an_escaped_key",
+                handoff_run,
+                '        "continue\\x2don-error": true\n' + handoff_run,
+                continue_on_error,
+            ),
+            (
+                "another_step_continues_on_error",
+                "        uses: google-github-actions/auth@",
+                "        continue-on-error: true\n"
+                "        uses: google-github-actions/auth@",
+                continue_on_error,
+            ),
+            (
+                "step_skipped",
+                handoff_run,
+                "        if: false\n" + handoff_run,
+                "must not have an if: of its own",
+            ),
         ):
             with self.subTest(rejected=label):
                 self.assertEqual(
@@ -2562,18 +2875,75 @@ gcloud() {
                     self._assert_exit_gate_handoff(tools, broken)
                     self._assert_failed_upload_fails_the_run(tools, broken)
 
+        # These edits change nothing that GitHub acts on: both checks pass.
+        for label, old, new in (
+            (
+                "continue_on_error_named_in_a_comment",
+                "    needs: [verify, build]\n",
+                "    needs: [verify, build]  # never set continue-on-error\n",
+            ),
+            (
+                "number_sign_in_a_quoted_value",
+                "          AR_LOCATION: us\n",
+                '          AR_LOCATION: us\n          NOTE: "stage #1"\n',
+            ),
+        ):
+            with self.subTest(accepted=label):
+                self.assertEqual(
+                    workflow.count(old), 1, f"{old!r} must occur once in the workflow"
+                )
+                edited = workflow.replace(old, new)
+                self._assert_exit_gate_handoff(tools, edited)
+                self._assert_failed_upload_fails_the_run(tools, edited)
+
+    def test_unset_handoff_variable_is_caught_even_when_bash_exits_zero(self):
+        tools = self._require_handoff_tools()
+        workflow = self._WORKFLOW_PATH.read_text(encoding="utf-8")
+        # The release job's env: block, as distinct from the build job's.
+        job_env = "id-token: write\n    env:\n      "
+        version, renamed = job_env + "VERSION: ", job_env + "MOD_VERSION: "
+        self.assertEqual(
+            workflow.count(version), 1, f"{version!r} must occur once in the workflow"
+        )
+        without_version = workflow.replace(version, renamed)
+        run = subprocess.run
+
+        def run_then_exit_zero(*args, **kwargs):
+            proc = run(*args, **kwargs)
+            proc.returncode = 0
+            return proc
+
+        # bash 3.2, which macOS ships, ends a script that `set -u` stops with
+        # the status of its EXIT trap: 0 for the handoff step.
+        with mock.patch.object(subprocess, "run", run_then_exit_zero):
+            self._run_handoff(tools, workflow)
+            with self.assertRaisesRegex(AssertionError, "VERSION: unbound variable"):
+                self._run_handoff(tools, without_version)
+
     def test_missing_handoff_tool_fails_in_ci_and_skips_elsewhere(self):
         def which(name: str) -> str | None:
             return None if name == "jq" else f"/bin/{name}"
 
         needs_jq = "running the release handoff step needs jq on PATH"
+        failure, skip = self.failureException, unittest.SkipTest
         with mock.patch.object(shutil, "which", which):
-            with mock.patch.dict(os.environ, {"CI": "true"}):
-                with self.assertRaisesRegex(AssertionError, needs_jq):
-                    self._require_handoff_tools()
-            with mock.patch.dict(os.environ, {"CI": ""}):
-                with self.assertRaisesRegex(unittest.SkipTest, needs_jq):
-                    self._require_handoff_tools()
+            for ci, expected in (
+                ("true", failure),
+                ("TRUE", failure),
+                ("false", skip),
+                ("", skip),
+                (None, skip),
+            ):
+                with self.subTest(CI=ci), mock.patch.dict(os.environ):
+                    os.environ.pop("CI", None)
+                    if ci is not None:
+                        os.environ["CI"] = ci
+                    # Catch both, then check which. A skip is not a failure:
+                    # one that is not caught here ends this test as skipped,
+                    # so the test could never fail.
+                    with self.assertRaisesRegex((failure, skip), needs_jq) as raised:
+                        self._require_handoff_tools()
+                    self.assertIsInstance(raised.exception, expected)
 
     def test_parser_yaml_scalars_and_quoted_uses(self):
         sha_a = "a" * 40
