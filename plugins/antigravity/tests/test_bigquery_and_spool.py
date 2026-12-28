@@ -5096,6 +5096,182 @@ class RedactDiagnosticTests(unittest.TestCase):
                         self.assertEqual(once.replace("'[REDACTED]'", "[REDACTED]"), want)
                 raw, want = (json.dumps({"c": text, "k": 1}) for text in (raw, want))
 
+    def test_redact_diagnostic_without_sanitize_masks_what_starts_with_punctuation(
+        self,
+    ) -> None:
+        """Without sanitize.py, a secret in single quotes may start with a
+        character that often follows a closing quote. The quotes after it tell
+        that its quote opens a value, in plain text as in JSON."""
+        cases = [
+            (f"connect(password='{value}')", "connect(password=[REDACTED])")
+            for value in (
+                r""";3PM"\'%}Ht{9aI!-x=""",
+                r":z\'Ycx[Vs24#s\']b<=",
+                r""""CG4C\',LC"=""",
+                r"""}]\'=m>)/]%*U">=""",
+                r""""Y*U+)/8\'PdrD6d/k4BLr=""",
+                r" ; v_secret\' v_secret",
+                " v_secret v_secret",
+                ": v_secret",
+            )
+        ]
+        cases += [
+            ('password=" v_secret v_secret" x', 'password="[REDACTED]" x'),
+            ("password=' v_secret' x 'y", "password=[REDACTED] x 'y"),
+            (
+                "api_key=' v_secret token='v_secret' x",
+                "api_key=[REDACTED] token=[REDACTED] x",
+            ),
+        ]
+        # The quote after the key closes a string here, or only a separator is in
+        # the quotes.
+        cases += [
+            (text, text)
+            for text in (
+                'password=", " and "b c d"',
+                "f('password=', 'b c d')",
+                "{'k': 'token=', 'b': 'c d'}",
+                "f('token=', ' b c d', x)",
+                'say "password=" and "b c d"',
+            )
+        ]
+        with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+            for raw, want in cases:
+                for depth in range(4):
+                    with self.subTest(depth=depth, case=raw):
+                        once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                        self.assertEqual(once.replace("'[REDACTED]'", "[REDACTED]"), want)
+                        self.assertEqual(
+                            bigquery_rest.redact_diagnostic(once, max_chars=0), once
+                        )
+                    raw, want = (json.dumps({"c": t, "k": 1}) for t in (raw, want))
+
+    def test_redact_diagnostic_without_sanitize_masks_a_value_after_two_keys(
+        self,
+    ) -> None:
+        """Without sanitize.py, the value of a key may be another key and its value,
+        and `x_token=` after an escaped line break may be the end of a secret or the
+        key of the next one. All of it is masked, and a second pass keeps that."""
+        cases = [
+            ("db_password=password= v_secret x", "db_password=password=[REDACTED] x"),
+            ("password=ab_token='v_secret'.strip()", "password='[REDACTED]'.strip()"),
+            (
+                r"--password \'v_secret x.password='Pd\'&v_secret'.strip()",
+                "--password [REDACTED] x.password='[REDACTED]'.strip()",
+            ),
+        ]
+        plain = (r"db_password=password=\nv_secret x", "db_password=password=[REDACTED] x")
+        nested = [
+            (rf"password=abcd\nv_secret_token{value}", f"password=[REDACTED] {rest}")
+            for value, rest in (
+                ("= v_secret x", "x"),
+                (" = v_secret x", "x"),
+                ('= "v_secret" x', "x"),
+                ("= host=db1 x", "host=db1 x"),
+                ("= && ls", "&& ls"),
+            )
+        ] + [
+            # The value of `token` is read again when the first value ends at it.
+            (
+                r"password=a&token=\n.password: v_secret x",
+                "password=[REDACTED]&token=[REDACTED] x",
+            )
+        ]
+        with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+            for depth in range(4):
+                for raw, want in [*cases, *(nested if depth else [plain])]:
+                    for _ in range(depth):
+                        raw, want = (json.dumps({"c": t, "k": 1}) for t in (raw, want))
+                    with self.subTest(depth=depth, case=raw):
+                        once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                        self.assertEqual(once, want)
+                        self.assertEqual(
+                            bigquery_rest.redact_diagnostic(once, max_chars=0), once
+                        )
+
+    def test_redact_diagnostic_without_sanitize_ends_each_secret_at_its_quote(
+        self,
+    ) -> None:
+        """Without sanitize.py, the text after a secret stays, also when the quotes
+        around it differ or have no pair, and a second pass changes nothing."""
+        cases = [
+            # The quote after an escaped apostrophe closes the secret.
+            (r"""password='Pd\'",v_secret,'" x""", """password='[REDACTED]'" x"""),
+            # A word comes between the two quotes, so the first one opens a value.
+            (
+                """password="v_secret token="x_token="v_secret" x""",
+                "password=[REDACTED] token=[REDACTED] x",
+            ),
+            (r"""password='Pd\',v_secret\\" x""", """password=[REDACTED]" x"""),
+            # Separators in quotes are no value.
+            ("password=': : : token='v_secret' x", "password=': : : token='[REDACTED]' x"),
+            # The next entry comes after an escaped line break or a marker.
+            (
+                r"password=v_secret\nDB_PASSWORD=':v_secret' x",
+                r"password=[REDACTED]\nDB_PASSWORD='[REDACTED]' x",
+            ),
+            (
+                "password=[REDACTED]&x_token=':v_secret' x",
+                "password=[REDACTED]&x_token='[REDACTED]' x",
+            ),
+            # The marker is in quotes when more text is glued to it.
+            ("""api_key="v_secret_token="v_secret"-x""", "api_key='[REDACTED]'-x"),
+        ]
+        # In JSON, the quote after the apostrophe opens a string or a value.
+        nested = [
+            (r"password='v_secret\' x '-y 'z", "password='[REDACTED]' x '-y 'z"),
+            (
+                r"password='v_secret\' x --token='v_secret",
+                "password='[REDACTED]' x --token=[REDACTED]",
+            ),
+        ]
+        with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+            for depth in range(4):
+                for raw, want in [*cases, *(nested if depth else [])]:
+                    for _ in range(depth):
+                        raw, want = (json.dumps({"c": t, "k": 1}) for t in (raw, want))
+                    with self.subTest(depth=depth, case=raw):
+                        once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                        self.assertEqual(once, want)
+                        self.assertEqual(
+                            bigquery_rest.redact_diagnostic(once, max_chars=0), once
+                        )
+
+    def test_redact_diagnostic_does_not_take_a_comparison_for_a_key(self) -> None:
+        """No key ends before `!=`, or before a symbol that comes right ahead of
+        the quote, so the quote there closes the secret before it, and the text
+        after that quote stays."""
+        cases = (
+            ("if password!='v' and token!='v': run()", None),
+            ("password='v_secret token!='#v' x", "password=[REDACTED]#v' x"),
+            ("password='v_secret token=!'#v' x", "password=[REDACTED]#v' x"),
+            (r"password='v_secret token=!\t'#v' x", "password=[REDACTED]#v' x"),
+            (r"password='v_secret token=!\n'#v' x", "password=[REDACTED]#v' x"),
+        )
+        for raw, want in cases:
+            for depth in range(3):
+                for mode in ("sanitize", "fallback"):
+                    patch = (
+                        mock.patch.object(
+                            bigquery_rest, "_import_sibling", return_value=None
+                        )
+                        if mode == "fallback"
+                        else contextlib.nullcontext()
+                    )
+                    with self.subTest(mode=mode, depth=depth, case=raw), patch:
+                        once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                        self.assertEqual(
+                            once.replace("'[REDACTED]'", "[REDACTED]"),
+                            raw if want is None else want,
+                        )
+                raw = json.dumps({"c": raw, "k": 1})
+                want = want and json.dumps({"c": want, "k": 1})
+        with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+            self.assertEqual(
+                bigquery_rest.redact_diagnostic("password='v_secret host!='db1' x"),
+                "password='[REDACTED]'db1' x",
+            )
+
     def test_redact_diagnostic_reads_quotes_and_lines_of_the_string_around(self) -> None:
         """A double quote that ends no string around a secret is part of it, and
         one that does ends it, as an escaped line break does. That is so with or
@@ -5168,6 +5344,14 @@ class RedactDiagnosticTests(unittest.TestCase):
             "a long name": lambda n: json.dumps(r"password='a\'" + "b" * (9 * n) + ".token: c"),
             "line breaks": lambda n: json.dumps(r"password='a\'b" + r"\n" * (9 * n) + "cdef"),
             "backslashes": lambda n: json.dumps(r"password='a\'b" + "\\" * (6 * n) + "=')"),
+            "strings after a secret": lambda n: r"f(password='a\'b=', ' AND 1=1') " * n,
+            "a line of strings": lambda n: r"password='a\'b='" + ", ' b'" * (3 * n) + ", 'c",
+            "secrets that end in a flag": lambda n: r"f(password='a\' b --token ', x='c') " * n,
+            "unquoted secrets that end in a key": lambda n: "password=!a_token= b=c " * n,
+            "one secret of many values": lambda n: "password=" + "a_token = " * (2 * n) + "b",
+            "values that end in a marker": lambda n: "&token=[REDACTED].x" * n,
+            "quotes without a pair": lambda n: r"""password='a\'b=" c' """ * n,
+            "secrets that start with a space": lambda n: "password=' ab cd' " * n,
         }
 
         def cost(text: str) -> float:
