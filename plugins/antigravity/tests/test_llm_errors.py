@@ -415,6 +415,55 @@ class TestDigestsOfRepliesAndErrors(unittest.TestCase):
     self.assertLess(peak, 32 * 2**20)
 
 
+class TestSaysFailure(unittest.TestCase):
+  """A step of a failed call has a latency only if it says the call's error and nothing else."""
+
+  def _says(self, step: dict[str, Any], err: str = "", ed: str | None = None) -> bool:
+    return llm_errors.says_failure(step, err, ed, denied=_DENIED, redact=_redact)
+
+  def test_step_that_says_only_the_error(self) -> None:
+    failed = {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "ERROR"}
+    for name, step, want in (
+        ("an echo", _reply(1, _ECHO), True),
+        ("the error as the text", _reply(1, "boom"), True),
+        ("a message", _message(1, "boom"), True),
+        ("a message in the content", {"step_index": 1, "type": "ERROR_MESSAGE", "content": _ECHO}, True),
+        ("an error of its own", {**failed, "error": "boom"}, True),
+        ("an echo with an error of its own", {**failed, "content": _ECHO, "error": "boom"}, True),
+        ("a reply", _reply(1, "Done."), False),
+        ("a reply with the error in it", _reply(1, "Done.\nboom"), False),
+        ("a reply with an error of its own", {**failed, "content": "Partial", "error": "boom"}, False),
+        ("another error", _message(1, "bang"), False),
+        ("an echo with another error of its own", {**failed, "content": _ECHO, "error": "bang"}, False),
+        ("no text", _reply(1, " \n"), False),
+        ("a failed step without a text", failed, False),
+        ("a cut step", _reply(1, _ECHO, truncated_fields=["content"]), False),
+        ("a cut message", _message(1, "boom", truncated_fields=["error"]), False),
+        ("another step", {**_tool(1), "error": "boom"}, False),
+    ):
+      for given in ({"err": "boom"}, {"ed": _digest("boom")}):
+        with self.subTest(name, given=given):
+          self.assertIs(self._says(step, **given), want)
+
+  def test_denied_tool_is_no_failure_of_a_call(self) -> None:
+    denied = "tool call denied by hook: Denied by policy"
+    self.assertFalse(self._says(_message(1, denied), denied))
+    self.assertFalse(self._says(_message(1, denied), ed=_digest(denied)))
+    self.assertTrue(self._says(_reply(1, denied), denied))
+
+  def test_text_with_a_secret_says_nothing(self) -> None:
+    for step in (_reply(1, "hunter2"), _message(1, "API Error: hunter2")):
+      with self.subTest(step=step):
+        self.assertFalse(self._says(step, "hunter2"))
+        self.assertFalse(self._says(step, ed=_sha("hunter2")))
+
+  def test_error_of_this_hook_counts_before_the_saved_one(self) -> None:
+    self.assertTrue(self._says(_reply(1, _ECHO), "boom", _digest("bang")))
+    self.assertFalse(self._says(_reply(1, _ECHO), "bang", _digest("boom")))
+    self.assertTrue(self._says(_reply(1, _ECHO), " ", _digest("boom")))
+    self.assertFalse(self._says(_reply(1, _ECHO)))
+
+
 class TestRowKind(unittest.TestCase):
   """The LLM row that a step becomes, which must be of the kind of a report."""
 
@@ -1293,7 +1342,7 @@ class TestPlanRows(unittest.TestCase):
         ("its own reply", [_reply(1, "Done."), _user(2), _reply(3, "Done.")], [done], {}, {3: _HOOK_ROW}),
         ("no start", late, [earlier, failed()], {}, {1: _HOOK_ROW}),
         ("a start at the echo", late, [earlier, failed(b=1)], {}, {1: _HOOK_ROW}),
-        ("a start that is no step index", late, [earlier, failed(b=True)], {}, {1: _HOOK_ROW}),
+        ("a start that is no step index", late, [earlier, failed(b="4")], {}, {1: _HOOK_ROW}),
         ("two earlier failures, no start", two, [first, earlier, failed()], {}, {3: _HOOK_ROW}),
         ("metadata_only", own, [earlier, failed(b=4)], {"privacy_mode": "metadata_only"}, {}),
     ):

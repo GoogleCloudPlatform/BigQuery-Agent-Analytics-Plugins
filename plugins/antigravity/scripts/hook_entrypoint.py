@@ -7684,8 +7684,24 @@ def handle_hook(
         renumbered: bool = False,
         final: Mapping[str, str] | None = None,
         cut: bool = False,
+        error: str = "",
     ) -> dict[int, dict[str, Any]]:
-      """Returns the timed calls by the index of their reply's step."""
+      """Returns the timed calls by the index of their reply's step.
+
+      `error` is the error text of the last call's own report or of its Stop. The
+      one of a Stop only counts when the state has no digest of the report's.
+      """
+
+      def says_failure(step: Mapping[str, Any], digest: str | None, is_last: bool) -> bool:
+        in_memory = is_last and (reported is not None or not digest)
+        return _row_mod("llm_errors").says_failure(
+            step,
+            error if in_memory else "",
+            digest,
+            denied=transcript_mod._is_denied_tool_error,
+            redact=state_mod.sanitize_mod.redact_text,
+        )
+
       return _timed(
           lambda t: t.read_steps(
               llm_timing,
@@ -7698,6 +7714,7 @@ def handle_hook(
               or bool(st.get("_active_cursor_reset")),
               final=final,
               cut=cut,
+              says_failure=says_failure,
           ),
           {},
       )
@@ -7707,7 +7724,7 @@ def handle_hook(
     ) -> None:
       """Fills `latency_ms` of finished rows whose own labels fit the timed call."""
       for row in new_rows if timed_calls else ():
-        if row.get("event_type") != "LLM_RESPONSE":
+        if row.get("event_type") not in ("LLM_RESPONSE", "LLM_ERROR"):
           continue
         try:
           attributes = json.loads(row.get("attributes"))
@@ -7715,7 +7732,7 @@ def handle_hook(
           # A row cut down to fit its size limit can have none.
           continue
         latency = isinstance(attributes, dict) and _timed(
-            lambda t: t.row_latency(timed_calls, attributes)
+            lambda t: t.row_latency(timed_calls, attributes, row["event_type"])
         )
         if latency:
           schema_mod.add_latency(row, latency, cfg.max_row_bytes)
@@ -7748,7 +7765,7 @@ def handle_hook(
         report: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
-      """`steps_to_rows` with the plan of the hook; `timed` steps stay replies.
+      """`steps_to_rows` with the plan of the hook; `timed` replies stay replies.
 
       The plan also sees the steps `ahead`, which come after these. Like the
       steps that a row budget leaves out, they are planned again once written.
@@ -7769,7 +7786,8 @@ def handle_hook(
       plan = _guarded(lambda: _row_mod("llm_links").plan_rows(
           named([*args[0], *(ahead or ())]), st, _row_mod("llm_errors"),
           report=report or hook_report,
-          inv=kwargs.get("invocation_id"), keep=set(timed or ()),
+          inv=kwargs.get("invocation_id"),
+          keep={i for i, call in (timed or {}).items() if not call.get("failed")},
           emitted=kwargs.get("emitted_steps"), privacy_mode=cfg.privacy_mode,
           denied=transcript_mod._is_denied_tool_error,
           redact=state_mod.sanitize_mod.redact_text,
@@ -13766,17 +13784,22 @@ def handle_hook(
             or len({len(tools) for tools in post_tools}) > 1
             else max((len(tools) for tools in post_tools), default=0)
         )
-        _timed(
+        # A report that comes again from an earlier turn is not the running call's.
+        comes_again = redelivered()
+        is_own_report = not comes_again and _timed(
             lambda t: t.call_reported(
                 llm_timing,
                 llm_named,
                 now_ms,
                 reported,
-                failed=bool(payload.get("error")),
+                # Without its outcome, an error can have come with a reply.
+                failed=(report_er or 1) if payload.get("error") else 0,
                 asks=post_asks,
-            )
+                error=hook_report.get("ed") if hook_report else None,
+            ),
+            False,
         )
-        if model_name and "model" not in llm_named:
+        if model_name and "model" not in llm_named and not comes_again:
           # The hook rows of the call name the model of an earlier one, and the
           # dedup view can give that model to its reply.
           _timed(lambda t: t.turn_ended(llm_timing))
@@ -13916,7 +13939,9 @@ def handle_hook(
         post_planner_meta: list[dict[str, int | None]] = []
         # This takes all steps that were read, also those of an earlier turn.
         post_timed_calls = _follow_steps(
-            _unfollowed(read_post_steps), reported=reported
+            _unfollowed(read_post_steps),
+            reported=reported if is_own_report else {},
+            error=hook_report["err"] if is_own_report and hook_report else "",
         )
         if new_steps:
           prev_emitted_before_post = set(emitted_steps)
@@ -14603,22 +14628,29 @@ def handle_hook(
         stop_said = _timed(
             lambda t: t.text_hashes(final_text, "", stop_cut, _reply_hash)
         )
-        if (
-            payload.get("error")
+        stop_error = str(payload.get("error") or "")
+        if _timed(lambda t: t.is_other_execution(llm_timing, llm_named), True):
+          # A late Stop of an earlier turn. The turn of the last call goes on, so
+          # the rest of that call's part can still come.
+          stop_error = ""
+          _timed(lambda t: t.turn_ended(llm_timing))
+        elif (
+            stop_error
             or stop_reason in _ERROR_TERMINATION_REASONS
             or "CANCEL" in stop_reason
             or stop_said is None
         ):
           # A reply that comes only now can be one that was cut off. Nor can it be
           # told apart from another one by a final output that is cut or redacted.
-          _timed(lambda t: t.turn_ended(llm_timing))
+          # The step of a call that failed before can be neither.
+          _timed(lambda t: t.turn_ended(llm_timing, keep_failed=True))
         # Steps that this Stop leaves on disk are followed by the hook that
         # writes them. Then the timing goes back here to follow only the steps
         # that this Stop writes, and their rows keep the times of this follow,
         # which saw every step read. A read cut short ends at its limit.
         stop_timing_snap = copy.deepcopy(llm_timing)
         stop_timed_calls = _follow_steps(
-            new_steps, final=stop_said, cut=stop_deferred
+            new_steps, final=stop_said, cut=stop_deferred, error=stop_error
         )
         stop_rest: tuple[list[int | None], list[bool]] = ([], [])
         stop_plan_clean = True
@@ -14714,7 +14746,7 @@ def handle_hook(
             )
             llm_timing.clear()
             llm_timing.update(stop_timing_snap)
-            _follow_steps(stop_admitted, final=stop_said, cut=True)
+            _follow_steps(stop_admitted, final=stop_said, cut=True, error=stop_error)
           if stop_keep < stop_limit:
             stop_row_bytes = sum(
                 transcript_mod._row_json_bytes(r) for r in stop_tx_rows

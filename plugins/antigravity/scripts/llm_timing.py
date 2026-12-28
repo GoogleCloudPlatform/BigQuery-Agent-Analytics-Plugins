@@ -20,8 +20,9 @@ so a time is only given out when everything known by then speaks for it:
 
 * The call is the last one of its turn so far. A reply is timed when it is read
   by the call's own PostInvocation, or by the Stop right after that. Any other
-  hook in between ends it. At the PostInvocation, the rest of the call's part
-  can still come, like the next reply of a retry, so the report needs a text.
+  hook in between ends it, except the report of a call that is known to be
+  another one. At a PostInvocation, the rest of the call's part can still come,
+  like the next reply of a retry, so the call's own report needs a text.
 * The reply asks for no tools, neither in its step nor in its report. A tool can
   run before the PostInvocation, and its hooks and its step can be missing or
   come later.
@@ -34,6 +35,12 @@ so a time is only given out when everything known by then speaks for it:
 * Nothing disagrees: not the two hooks of the call, not the step, not the
   finished row. Text, call number, model and timestamps never make a match, they
   only rule one out. A byte count does not even do that.
+
+A call whose report gives an error and no reply has failed. The first step of its
+part that says only that error is then its reply, and gets its time under the same
+conditions, but only in an `LLM_ERROR` row. The reply of the call after it needs a
+text in its own report, since a late step of the failed call can stand there. A
+report with an error and also a reply, or a part of one, gives no time.
 
 `timing` is the `llm_timing` dict of the conversation state:
 
@@ -63,6 +70,11 @@ _MAX_CALLS = 16
 _MAX_TOOLS = 64
 _MAX_CALL_MS = 3_600_000
 _QUIET_STEPS = ("SYSTEM_MESSAGE", "CHECKPOINT", "EPHEMERAL_MESSAGE")
+_FLAGS = (
+    "odd", "after_ordinary", "closed", "unsaved", "failed", "echo", "proof", "late", "again",
+)
+# What `failed` is for a report that gives its error alone, as in `llm_errors`.
+_ERROR_ALONE = 2
 
 
 def _index(value: Any) -> int | None:
@@ -85,6 +97,14 @@ def _new_call(first_step: int) -> dict[str, Any]:
   report, or under `full` a reply that was read before its report. `unsaved`
   says that its report had a reply that cannot be compared: one cut short or
   redacted, or a text of which nothing may be saved.
+
+  `failed` says that its report gave an error alone. `error` is then the digest
+  of that error, only under `full`; without one, the call is `unsaved` too. `echo`
+  says that its step only repeats the error, and that the ERROR_MESSAGE step of
+  the same failure can still come. The call after a failed one has `proof` (its
+  reply needs a text in its report), `late` if the failed call's message can
+  stand in its part, and `again` if it starts where the failed call did. `proof`
+  is also set by the report of another execution while the call runs.
   """
   return {
       "n": first_step,
@@ -108,14 +128,14 @@ def _valid_call(raw: Any) -> bool:
   if not isinstance(raw, Mapping) or not set(_new_call(0)) <= set(raw):
     return False
   for key, value in raw.items():
-    if key in ("odd", "after_ordinary", "closed", "unsaved"):
+    if key in _FLAGS:
       ok = isinstance(value, bool)
-    elif key in ("who", "model", "user", "text", "thought"):
+    elif key in ("who", "exec", "model", "user", "text", "thought", "error"):
       ok = isinstance(value, str)
     elif key in ("n", "reply"):
       ok = _index(value) is not None or value == -1 or (key, value) == ("reply", None)
     else:
-      ok = key in ("t", "ms", "c", "p", "asks", "done") and _index(value) is not None
+      ok = key in ("t", "ms", "c", "num", "p", "asks", "done") and _index(value) is not None
       ok = ok and not (key == "ms" and value > _MAX_CALL_MS)
     if not ok:
       return False
@@ -154,8 +174,8 @@ def sanitize(raw: Any, privacy_mode: str) -> dict[str, Any]:
       or not all(isinstance(v, list) for v in (calls, tools, still_open))
       or not 0 < len(calls) <= _MAX_CALLS
       or not all(_valid_call(c) for c in calls)
-      # Only `full` keeps hashes of a reply.
-      or (privacy_mode != "full" and any({"text", "thought"} & set(c) for c in calls))
+      # Only `full` keeps hashes of a reply or of an error.
+      or (privacy_mode != "full" and any({"text", "thought", "error"} & set(c) for c in calls))
       or any(a["n"] >= b["n"] for a, b in zip(calls, calls[1:]))
       or (raw["running"] and "who" not in calls[-1])
       or max(len(tools), len(still_open)) > _MAX_TOOLS
@@ -175,9 +195,13 @@ def identity(
     prompt_text: Returns the user's own words of a prompt.
   """
   numbers = [_index(payload.get(k)) for k in ("invocationNum", "executionNum")]
-  out: dict[str, Any] = {"who": _digest(repr([*numbers, str(payload.get("executionId") or "")]))}
+  execution = str(payload.get("executionId") or "")
+  out: dict[str, Any] = {"who": _digest(repr([*numbers, execution]))}
+  if execution:
+    out["exec"] = _digest(execution)
   first_step, own_step = (_index(payload.get(k)) for k in ("initialNumSteps", "stepIdx"))
-  out.update({k: v for k, v in (("n", first_step), ("p", own_step), ("c", numbers[0])) if v is not None})
+  named = (("n", first_step), ("p", own_step), ("c", numbers[0]), ("num", numbers[1]))
+  out.update({k: v for k, v in named if v is not None})
   model, prompt = payload.get("modelName"), payload.get("lastUserInput")
   if isinstance(model, str) and model.strip():
     out["model"] = _digest(model.strip())
@@ -192,12 +216,29 @@ def _spoil(timing: dict[str, Any]) -> None:
   timing["running"] = False
 
 
-def turn_ended(timing: dict[str, Any]) -> None:
-  """No time for a call that still runs, nor for a reply that was not read yet."""
+def turn_ended(timing: dict[str, Any], *, keep_failed: bool = False) -> None:
+  """No time for a call that still runs, nor for a reply that was not read yet.
+
+  With `keep_failed`, a failed call keeps its time for a step that is read next.
+  """
   if timing["running"]:
     _spoil(timing)
   for call in timing["calls"]:
-    call.pop("ms", None)
+    if not (keep_failed and call.get("failed")):
+      call.pop("ms", None)
+
+
+def is_other_execution(timing: Mapping[str, Any], named: Mapping[str, Any]) -> bool:
+  """Whether a Stop is known to be of another execution than the last call.
+
+  Then it can come late, in the middle of the turn of that call. `executionNum`
+  only counts when one of the two gives no `executionId`.
+  """
+  call = timing["calls"][-1]
+  for key in ("exec", "num"):
+    if key in call and key in named:
+      return call[key] != named[key]
+  return False
 
 
 def session_started(timing: dict[str, Any], transcript_found: bool) -> None:
@@ -233,15 +274,27 @@ def call_started(timing: dict[str, Any], named: Mapping[str, Any], now_ms: int) 
     # There was a call before the first known one.
     _spoil(timing)
   timing["top"] = first_step if top is None else max(first_step, top)
-  if first_step <= calls[-1]["n"]:
-    for call in calls:
-      call["odd"] = True
+  before, call = calls[-1], {**_new_call(first_step), **{k: v for k, v in named.items() if k != "p"}}
+  again = (
+      first_step == before["n"]
+      and first_step == top
+      and before.get("failed", False)
+      and before["reply"] is None
+      and not before["odd"]
+  )
+  if again:
+    # The failed call wrote no step, so its retry starts where it did and takes
+    # its place. A late step of the failed call can still come.
+    call.update(after_ordinary=before["after_ordinary"], proof=True, again=True)
+    calls = calls[:-1]
+  elif first_step <= before["n"]:
+    for other in calls:
+      other["odd"] = True
     return
   # A retry can name the same index as the attempt before it, and a step that is
   # there already is another call's.
-  is_new = None not in (top, timing["last"]) and first_step > max(top, timing["last"])
-  call = {**_new_call(first_step), **{k: v for k, v in named.items() if k != "p"}}
-  if is_new and tools_ended:
+  is_new = None not in (top, timing["last"]) and first_step > timing["last"]
+  if is_new and tools_ended and (again or first_step > top):
     call["t"] = now_ms
   timing["calls"] = [*calls, call] if len(calls) < _MAX_CALLS else [*_unknown_past(), call]
   timing["running"] = True
@@ -272,9 +325,10 @@ def call_reported(
     now_ms: int,
     reported: Mapping[str, str] | None,
     *,
-    failed: bool,
+    failed: int,
     asks: int | None = 0,
-) -> None:
+    error: str | None = None,
+) -> bool:
   """PostInvocation: the running call ends now, if the report is its own.
 
   Args:
@@ -282,16 +336,34 @@ def call_reported(
     named: `identity` of the hook.
     now_ms: The hook's time.
     reported: `text_hashes` of the reported reply.
-    failed: Whether the report gives an error.
+    failed: Whether the report gives an error: 0 if not, 1 if it gives a reply
+      too or that is not clear, 2 if it gives the error alone.
     asks: How many tools the report names, None if that is not clear.
+    error: The digest of an error alone, None if it has none.
+
+  Returns:
+    Whether the report can be the last call's. If not, it changes nothing for it.
   """
   call = timing["calls"][-1]
   first_step, own_step = named.get("n"), named.get("p")
+  if (
+      None not in (named.get("exec"), call.get("exec"), first_step)
+      and named["exec"] != call["exec"]
+      and max(first_step, -1 if own_step is None else own_step) < call["n"]
+      and named.get("model") == call.get("model")
+  ):
+    # An earlier call of another execution. Its hook row can only give a step the
+    # model that the last call has too. A late step of it can stand where the
+    # last call's reply belongs, so that reply now needs a text in its own report.
+    call["proof"] = True
+    return False
   if first_step is not None and timing["top"] is not None:
     timing["top"] = max(first_step, timing["top"])
   if (
       not timing["running"]
-      or failed
+      or failed not in (0, _ERROR_ALONE)
+      # Nothing tells a step of this failure from a late one of the failure before.
+      or (failed and call.get("again"))
       or asks is None
       or first_step != call["n"]
       or named["who"] != call["who"]
@@ -300,7 +372,7 @@ def call_reported(
       or (own_step is not None and call["reply"] not in (None, own_step))
   ):
     _spoil(timing)
-    return
+    return True
   timing["running"] = False
   if own_step is not None:
     call["p"] = own_step
@@ -309,13 +381,19 @@ def call_reported(
     call["asks"] = max(call.get("asks", 0), asks)
   kept = {k: call[k] for k in ("text", "thought") if k in call}
   if call["reply"] is not None and (
-      reported is None or (reported and not _agree(kept, reported))
+      failed or reported is None or (reported and not _agree(kept, reported))
   ):
     # A tool's hook read the reply before this report, which does not show it.
     # Nothing of that reply is kept under metadata_only, so a report with a text
     # or a thinking cannot show it there.
     call["odd"] = True
-  if reported is None or (reported and timing["privacy_mode"] == "metadata_only"):
+  if failed:
+    call["failed"] = True
+    if error and timing["privacy_mode"] == "full":
+      call["error"] = error
+    else:
+      call["unsaved"] = True
+  elif reported is None or (reported and timing["privacy_mode"] == "metadata_only"):
     call["unsaved"] = True
   else:
     call.update(reported)
@@ -326,6 +404,7 @@ def call_reported(
       and 0 <= now_ms - call["t"] <= _MAX_CALL_MS
   ):
     call["ms"] = now_ms - call["t"]
+  return True
 
 
 def text_hashes(
@@ -393,17 +472,17 @@ def _tools_asked(step: Mapping[str, Any]) -> int | None:
   return len(asked)
 
 
-def _fits(
-    call: Mapping[str, Any],
-    step: Mapping[str, Any],
-    reported: Mapping[str, str] | None,
-    text_hash: Callable[[str, str], str | None],
-    parse_time: Callable[[str], Any],
-) -> bool | None:
-  """Whether a step can be the reply of this call, None if that cannot be told."""
+def _names_other_call(call: Mapping[str, Any], step: Mapping[str, Any]) -> bool:
+  return "c" in call and step.get("call_index") not in (None, call["c"])
+
+
+def _can_be(
+    call: Mapping[str, Any], step: Mapping[str, Any], parse_time: Callable[[str], Any]
+) -> bool:
+  """Whether the index, call, model and time of a step let it be this call's reply."""
   if call.get("p", step["step_index"]) != step["step_index"]:
     return False
-  if "c" in call and step.get("call_index") not in (None, call["c"]):
+  if _names_other_call(call, step):
     return False
   model = str(step.get("model") or "").strip()
   if model and "model" in call and _digest(model) != call["model"]:
@@ -412,6 +491,19 @@ def _fits(
     until = call["t"] + call["ms"] if "ms" in call else None
     if not _was_created(step, call["t"], until, parse_time):
       return False
+  return True
+
+
+def _fits(
+    call: Mapping[str, Any],
+    step: Mapping[str, Any],
+    reported: Mapping[str, str] | None,
+    text_hash: Callable[[str, str], str | None],
+    parse_time: Callable[[str], Any],
+) -> bool | None:
+  """Whether a step can be the reply of this call, None if that cannot be told."""
+  if not _can_be(call, step, parse_time):
+    return False
   own = _step_said(step, text_hash)
   if own is None:
     # A reply cut short or changed by redaction can be the start of another one,
@@ -463,6 +555,7 @@ def read_steps(
     renumbered: bool,
     final: Mapping[str, str] | None = None,
     cut: bool = False,
+    says_failure: Callable[[Mapping[str, Any], str | None, bool], bool] | None = None,
 ) -> dict[int, dict[str, Any]]:
   """Follows the transcript and returns the timed calls by their reply's index.
 
@@ -471,15 +564,20 @@ def read_steps(
     steps: All transcript steps that this hook read, in their order.
     text_hash: Returns the hash of an output or of a thinking text.
     parse_time: Returns the datetime of a timestamp, or None.
-    reported: `text_hashes` of this hook's own report, if it is one. A report
-      without a text times no reply.
+    reported: `text_hashes` of this hook's own report, if it is one; empty if
+      the report is known to be another call's. A PostInvocation only times a
+      reply whose text the call's report gave.
     renumbered: Whether the transcript is not the file that was read before.
     final: `text_hashes` of the reply that a Stop gives as its turn's last. It
-      can rule out the last call's reply, never prove it.
+      can rule out the last call's reply, never prove it. A failed call has no
+      reply that it could be.
     cut: Whether the steps end where a read limit put them, not where the
       transcript ended. The steps after them are read later, in order, so the
       part read last is not taken for one that the transcript is behind on.
       Its call gets no time from these steps: the rest can still make it odd.
+    says_failure: Whether a step says only the error of a failed call, given the
+      `error` that the call has and whether it is the last call. Without it, no
+      step is a failed call's.
   """
   steps = list(steps)
   index = [_index(s.get("step_index")) for s in steps]
@@ -505,15 +603,31 @@ def read_steps(
           and over.get("done", 0) >= over.get("asks", 0)
       )
       timing["doubt"] = timing["doubt"] or not calls[0]["after_ordinary"]
+      if over.get("failed"):
+        # A late step of the failed call can still stand in this part.
+        calls[0]["proof"] = True
+        if over.get("echo"):
+          calls[0]["late"] = True
     call, kind = calls[0], _kind(step)
-    if kind == "reply" and call["reply"] is None:
-      asks, is_last = _tools_asked(step), call is calls[-1]
+    is_last, failed = call is calls[-1], call.get("failed", False)
+    if call["reply"] is None and (kind == "reply" or (failed and kind == "error")):
+      asks = _tools_asked(step)
       # The report can name tools that the step does not.
       call["reply"] = at
       call["asks"] = max(call.get("asks", 0), 1 if asks is None else asks)
-      fits = _fits(call, step, reported if is_last else None, text_hash, parse_time)
-      if fits and final and is_last:
-        fits = _says(step, final, text_hash)
+      if failed:
+        call["echo"] = kind == "reply"
+        fits = (
+            _can_be(call, step, parse_time)
+            and says_failure is not None
+            and says_failure(step, call.get("error"), is_last)
+            # This can be the message of the failure before, with the same error.
+            and not (kind == "error" and call.get("late"))
+        )
+      else:
+        fits = _fits(call, step, reported if is_last else None, text_hash, parse_time)
+        if fits and final and is_last:
+          fits = _says(step, final, text_hash)
       if is_last and timing["running"] and timing["privacy_mode"] == "full":
         # Its report is still to come, and has to agree with it.
         call.update(_step_said(step, text_hash) or {})
@@ -522,7 +636,11 @@ def read_steps(
         call["odd"] = True
       elif (
           not call["asks"]
-          and (reported is None or "text" in reported)
+          and (
+              failed
+              or (reported is None and not call.get("proof"))
+              or "text" in (reported or call)
+          )
           and (step.get("created_at") or not timing["doubt"])
       ):
         # Doubt as of this reply is enough: a later part of these steps is a later
@@ -533,6 +651,15 @@ def read_steps(
       if "ms" in call and not _was_created(step, call["t"] + call["ms"], None, parse_time):
         # It was there before the report.
         call["odd"] = True
+    elif (
+        kind == "error"
+        and call.get("echo")
+        and not _names_other_call(call, step)
+        and says_failure is not None
+        and says_failure(step, call.get("error"), is_last)
+    ):
+      # The message of the same failure, which has one row with a time.
+      call["echo"] = False
     elif kind != "quiet" and not (kind == "user" and call["reply"] is not None):
       # An error, a second reply, a tool without its hook, or a step that comes
       # before the call's reply.
@@ -557,15 +684,20 @@ def read_steps(
 
 
 def row_latency(
-    timed: Mapping[int, Mapping[str, Any]], attributes: Mapping[str, Any]
+    timed: Mapping[int, Mapping[str, Any]],
+    attributes: Mapping[str, Any],
+    event_type: str = "LLM_RESPONSE",
 ) -> dict[str, int] | None:
   """Returns the `latency_ms` of a finished row.
 
   Its call number and model can come from another hook than the call's own. Then
-  the row says something else than what was timed, and gets no time.
+  the row says something else than what was timed, and gets no time. Nor does the
+  reply row of a failed call, or the error row of another one.
   """
   call = timed.get(attributes.get("step_index"))
   if call is None or attributes.get("call_index") not in (None, call.get("c")):
+    return None
+  if event_type != ("LLM_ERROR" if call.get("failed") else "LLM_RESPONSE"):
     return None
   model = str(attributes.get("model") or "").strip()
   if model and _digest(model) != call.get("model"):
