@@ -810,7 +810,10 @@ class TestMetadataOnlyKeepsNoReplyDigest(latency_tests._LatencyTestCase):
       )
     # Different calls keep different digests, so neither starts to match the other.
     self.assertEqual(len({e["f"] for e in after["last_turn_completed_calls"]}), 2)
-    self.assertEqual(after["llm_timing"], llm_timing.sanitize({}, "metadata_only"))
+    # Saved under `full`, the timing is cleared where it is (see
+    # state._drop_reply_signatures). The next hook takes it for a lost state
+    # and starts over, as it does from llm_timing.sanitize({}, "metadata_only").
+    self.assertEqual(after["llm_timing"], {})
     self.assertNotIn("error_echoes", after)  # Nor the digests of errors.
 
   def test_switch_to_metadata_only_drops_reply_digests_and_keeps_ids(self) -> None:

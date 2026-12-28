@@ -102,6 +102,7 @@ _MAX_OUTBOX_BYTES = 16 * 1024 * 1024
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 _CONV_STATE_FILE_RE = re.compile(r"^conv-([0-9a-f]{24})\.(json|lock)$")
 _REPLAY_STATE_FILE_RE = re.compile(r"^replay-([0-9a-f]{24})\.json$")
+_HELD_FILE_RE = re.compile(r"^(?:held|skip)-([0-9a-f]{24})\.json$")
 _OUTBOX_PENDING_FILE_RE = re.compile(
     r"^outbox-([0-9a-f]{24})-([0-9]+-[0-9a-f]{8})\.json$"
 )
@@ -367,6 +368,53 @@ def ensure_private_dir(
   return directory
 
 
+def may_be_private_dir(
+    path: str | os.PathLike[str], *, env: Mapping[str, str] | None = None
+) -> bool:
+  """Whether ensure_private_dir may ever have accepted ``path``; changes nothing.
+
+  Not one that is there but is no directory of this user, so that no file in
+  it is one of this module's. A missing one may be created later.
+  """
+  try:
+    directory = _expand_home_path(os.fspath(path), env=env)
+    if _has_unexpanded_tilde(directory):
+      return False
+    _check_private_dir_stat(os.lstat(directory), directory)
+  except FileNotFoundError:
+    return True
+  except (OSError, RuntimeError, ValueError):
+    return False
+  return True
+
+
+def may_be_writable_dir(
+    path: str | os.PathLike[str], *, env: Mapping[str, str] | None = None
+) -> bool:
+  """Whether a file may be written in ``path`` now; changes nothing.
+
+  As may_be_private_dir, and this user may write there: in it, or where it
+  would be created while it is not there. Not one that is read-only, or on a
+  file system mounted read-only. A full disk is not told.
+  """
+  try:
+    directory = _expand_home_path(os.fspath(path), env=env)
+    if _has_unexpanded_tilde(directory):
+      return False
+    found = directory
+    while not os.path.lexists(found):
+      if found.parent == found:
+        return False
+      found = found.parent
+    if found == directory:
+      _check_private_dir_stat(os.lstat(directory), directory)
+    elif not os.path.isdir(found):
+      return False
+    return os.access(found, os.W_OK | os.X_OK)
+  except (OSError, RuntimeError, ValueError):
+    return False
+
+
 def _conv_digest(conversation_id: str) -> str:
   return hashlib.sha256(conversation_id.encode("utf-8")).hexdigest()[:24]
 
@@ -398,6 +446,1441 @@ def _sanitize_privacy_mode(raw: Any) -> str | None:
   return cleaned if cleaned in _ALLOWED_PRIVACY_MODES else None
 
 
+# The most child workspaces a conversation lists, and the most directory levels
+# below its owner workspace one may lie at to be found again by hashes alone.
+_MAX_CHILD_ROOTS = 32
+_MAX_CHILD_CHAIN = 32
+
+
+def _sanitize_child_roots(
+    raw: Any, *, privacy_mode: str | None = None
+) -> list[dict[str, Any]]:
+  """Returns the valid ``child_workspace_roots`` entries, oldest first.
+
+  Each entry names a child workspace the conversation ran steps in: ``h`` is
+  the hash of its path; ``r`` the path itself, never kept under metadata_only;
+  ``c`` the hashes of each directory from just below the owner workspace down
+  to it; ``o`` the hash of that owner, kept without ``c`` for a child kept
+  only by the hash of its own path, which is searched for below the owner;
+  ``b`` whether its policy could not be read when last checked; ``p``
+  whether an event that sent nothing ran since its policy was last read, so
+  steps run in it may wait for that policy; and ``d``, kept only when set,
+  whether a Stop read every step left since an event last ran in it. Only
+  the last entry for a child is kept.
+  """
+  if not isinstance(raw, list):
+    return []
+  out: dict[str, dict[str, Any]] = {}
+  for item in raw[-_MAX_CHILD_ROOTS:]:
+    if not isinstance(item, Mapping) or not _is_hex_hash(item.get("h")):
+      continue
+    h = str(item["h"])
+    r = item.get("r")
+    keep_r = (
+        privacy_mode != "metadata_only"
+        and isinstance(r, str)
+        and bool(r.strip())
+        and len(r) <= 1024
+        and "\x00" not in r
+        and os.path.isabs(r)
+    )
+    raw_c = item.get("c")
+    c = (
+        [str(x) for x in raw_c]
+        if isinstance(raw_c, list)
+        and len(raw_c) <= _MAX_CHILD_CHAIN
+        and all(_is_hex_hash(x) for x in raw_c)
+        else []
+    )
+    o = item.get("o")
+    out.pop(h, None)
+    out[h] = {
+        "h": h,
+        "r": r if keep_r else "",
+        "c": c,
+        "o": str(o) if _is_hex_hash(o) else "",
+        "b": item.get("b") is True,
+        "p": item.get("p") is True,
+    }
+    if item.get("d") is True:
+      out[h]["d"] = True
+  return list(out.values())
+
+
+def _same_below_owner(owner_real: str, path_abs: str, path_real: str) -> bool:
+  """Whether a path resolves to where it lies below the owner workspace.
+
+  The owner is the first directory on the way down ``path_abs`` that
+  resolves to ``owner_real``. ``path_real``, what ``path_abs`` resolves to,
+  must lie below ``owner_real`` as ``path_abs`` lies below that directory.
+  So a link above the owner, or to it, is followed as the owner is, while no
+  link from the owner down to the path may lead elsewhere. False when the
+  owner is not known, or the path does not lie below it.
+  """
+  if not owner_real or not path_abs:
+    return False
+  try:
+    parts = Path(path_abs).parts
+    for depth in range(1, len(parts) + 1):
+      anchor = os.path.join(*parts[:depth])
+      if os.path.normpath(os.path.realpath(anchor)) != owner_real:
+        continue
+      rel = os.path.relpath(path_abs, anchor)
+      return os.path.normpath(os.path.join(owner_real, rel)) == path_real
+  except (OSError, ValueError):
+    return False
+  return False
+
+
+def _child_dir_hashes(
+    owner: str, child: str, hash_fn: Callable[[str], str], max_depth: int
+) -> list[str]:
+  """Hashes of each directory from just below ``owner`` down to ``child``.
+
+  Empty when ``child`` is not strictly under ``owner`` or lies more than
+  ``max_depth`` levels below it.
+  """
+  try:
+    rel = os.path.relpath(child, owner)
+  except ValueError:
+    return []
+  parts = Path(rel).parts
+  if (
+      not parts
+      or rel == os.curdir
+      or parts[0] == os.pardir
+      or len(parts) > max_depth
+      or os.path.join(owner, *parts) != child
+  ):
+    return []
+  hashes: list[str] = []
+  cur = owner
+  try:
+    for part in parts:
+      cur = os.path.join(cur, part)
+      hashes.append(hash_fn(cur))
+  except UnicodeError:
+    return []
+  return hashes
+
+
+# How many directory entries finding one child workspace again from the hashes
+# of its path may read in all (see _find_child_dir and _scan_for_child_dir).
+_MAX_CHILD_SCAN = 4096
+
+
+def _missing_below_directories(path: str) -> bool:
+  """Whether the nearest thing that exists above a missing ``path`` is a directory.
+
+  Only then was ``path`` removed. Below anything else, such as a file put in
+  the place of a directory above it, what became of it cannot be told. Windows
+  reports both the same way, so the directories above are looked at.
+  """
+  for above in Path(path).parents:
+    try:
+      return stat.S_ISDIR(os.lstat(above).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+      continue
+    except (OSError, ValueError):
+      return False
+  return False
+
+
+def _find_child_dir(
+    owner: str,
+    hashes: Sequence[str],
+    hash_fn: Callable[[str], str],
+    *,
+    is_link: Callable[[str], bool],
+    scan_cap: int = _MAX_CHILD_SCAN,
+) -> tuple[str, str]:
+  """Finds the directory below ``owner`` whose path hashes to ``hashes``.
+
+  Returns ("found", path); ("gone", "") when no such directory is there; or
+  ("lost", "") when that cannot be told: a link or junction on the way, or
+  anything else that is no directory above the last one, a directory that
+  cannot be listed, or more than ``scan_cap`` entries read.
+  """
+  cur = owner
+  scanned = 0
+  for depth, want in enumerate(hashes, start=1):
+    match = ""
+    try:
+      with os.scandir(cur) as entries:
+        for entry in entries:
+          scanned += 1
+          if scanned > scan_cap:
+            return "lost", ""
+          try:
+            if hash_fn(os.path.join(cur, entry.name)) == want:
+              match = os.path.join(cur, entry.name)
+              break
+          except UnicodeError:
+            continue
+    except FileNotFoundError:
+      return ("gone" if _missing_below_directories(cur) else "lost"), ""
+    except OSError:
+      return "lost", ""
+    if not match:
+      return "gone", ""
+    try:
+      if is_link(match):
+        return "lost", ""
+      if not stat.S_ISDIR(os.lstat(match).st_mode):
+        return ("gone" if depth == len(hashes) else "lost"), ""
+    except FileNotFoundError:
+      return "gone", ""
+    except OSError:
+      return "lost", ""
+    cur = match
+  return "found", cur
+
+
+def _scan_for_child_dir(
+    owner: str,
+    want: str,
+    hash_fn: Callable[[str], str],
+    *,
+    is_link: Callable[[str], bool],
+    scan_cap: int = _MAX_CHILD_SCAN,
+    max_depth: int = _MAX_CHILD_CHAIN,
+) -> str:
+  """Searches below ``owner`` for the directory whose path hashes to ``want``.
+
+  For a child kept only by the hash of its own path. The search goes level by
+  level, at most ``max_depth`` levels down, reads at most ``scan_cap``
+  entries in all, and never enters a link or junction. Returns its path, or
+  "" when it is not found that way, or the entry that matches is no plain
+  directory.
+  """
+  queue: list[tuple[str, int]] = [(owner, 0)]
+  scanned = 0
+  idx = 0
+  while idx < len(queue):
+    cur, depth = queue[idx]
+    idx += 1
+    try:
+      with os.scandir(cur) as entries:
+        for entry in entries:
+          scanned += 1
+          if scanned > scan_cap:
+            return ""
+          path = os.path.join(cur, entry.name)
+          try:
+            hit = hash_fn(path) == want
+          except UnicodeError:
+            continue
+          try:
+            is_dir = entry.is_dir(follow_symlinks=False) and not is_link(path)
+          except OSError:
+            is_dir = False
+          if hit:
+            return path if is_dir else ""
+          if is_dir and depth + 1 < max_depth:
+            queue.append((path, depth + 1))
+    except OSError:
+      # A directory that cannot be listed is not searched.
+      continue
+  return ""
+
+
+def _find_listed_child(
+    owner: str,
+    entry: Mapping[str, Any],
+    hash_fn: Callable[[str], str],
+    *,
+    is_link: Callable[[str], bool],
+) -> tuple[str, str]:
+  """Finds a child that ``entry`` keeps only by hashes, below ``owner``.
+
+  Returns what _find_child_dir does, or ("unknown", "") when ``owner`` is not
+  known, so the child cannot be looked for. One listed below another owner,
+  or by no hash to find it with, is lost. One kept by the hash of its own
+  path alone is searched for (see _scan_for_child_dir); not found that way,
+  it is lost too, as it cannot be told whether it is gone.
+  """
+  if not entry["c"] and not entry["o"]:
+    return "lost", ""
+  if not owner:
+    return "unknown", ""
+  try:
+    if entry["o"] != hash_fn(owner):
+      return "lost", ""
+    if entry["c"]:
+      where, path = _find_child_dir(owner, entry["c"], hash_fn, is_link=is_link)
+    else:
+      path = _scan_for_child_dir(owner, entry["h"], hash_fn, is_link=is_link)
+      where = "found" if path else "lost"
+    if where == "found" and hash_fn(path) != entry["h"]:
+      return "lost", ""
+  except UnicodeError:
+    return "lost", ""
+  return where, path
+
+
+def _owner_root_of(roots: Sequence[str], owner_hash: str) -> str:
+  """The owner workspace among ``roots``, or above one of them, by its hash.
+
+  Under metadata_only no path of the owner is kept, so it is found only as a
+  workspace found on disk otherwise whose path, or that of a directory above
+  it, hashes to ``owner_hash``. "" when none does.
+  """
+  if not owner_hash:
+    return ""
+  for root in roots:
+    if path_hash(root) == owner_hash:
+      return root
+  for root in roots:
+    for above in Path(root).parents:
+      if path_hash(str(above)) == owner_hash:
+        return str(above)
+  return ""
+
+
+# The most transcripts a conversation keeps track of as holding steps that wait
+# for limits, or a held turn it must skip, before it fails closed for good.
+_MAX_HELD_TRANSCRIPTS = 16
+# The largest held marker read (see read_held_marker): one that holds as much
+# as it may, with _MAX_NOTED_ASKS of each transcript, is smaller.
+_MAX_HELD_MARKER_BYTES = 8192
+# The most executions a held marker, skip record, limited turn, or state holds
+# back (see execution_hash).
+_MAX_HELD_EXECUTIONS = 8
+# The most writes of other held markers and skip records a skip record keeps
+# the tags of, as taken in whole (see share_held_records).
+_MAX_ABSORBED_TAGS = 8
+# The largest stamp that is read, of when a size was told or a request was
+# noted with no size (see _new_stamp).
+_MAX_STAMP = 10**13 - 1
+# How many hex digits a request noted keeps of the hash of the execution whose
+# event noted it (see _split_request).
+_NOTER_DIGITS = 8
+# The most turns whose requests are kept of one transcript while they have yet
+# to be written (see held_turns).
+_MAX_NOTED_ASKS = 8
+# What follows a turn kept that no policy held or blocked (see held_turns).
+_WAITED = "~"
+
+
+def _is_held_marker_tag(value: Any) -> bool:
+  """Whether ``value`` is a tag a held marker is written with: 32 hex digits."""
+  return (
+      isinstance(value, str)
+      and len(value) == 32
+      and all(c in "0123456789abcdef" for c in value)
+  )
+
+
+def _sanitize_transcript_hashes(raw: Any) -> tuple[list[str], bool]:
+  """The valid transcript path hashes ``raw`` holds, and whether one is lost.
+
+  At most ``_MAX_HELD_TRANSCRIPTS`` of the last are kept, each once. A value
+  that is no list, an entry that is no hash, or more entries than kept counts
+  as lost: a transcript it stood for is no longer known.
+  """
+  if raw is None:
+    return [], False
+  if not isinstance(raw, list):
+    return [], True
+  over = len(raw) > _MAX_HELD_TRANSCRIPTS
+  out: list[str] = []
+  for item in raw[-_MAX_HELD_TRANSCRIPTS:]:
+    if not _is_hex_hash(item):
+      over = True
+      continue
+    if item in out:
+      out.remove(item)
+    out.append(str(item))
+  return out, over
+
+
+def _sanitize_held_until(raw: Any) -> tuple[dict[str, dict[str, Any]], bool]:
+  """The valid ``held_until_request`` entries, and whether one is lost.
+
+  Each names, by the hash of its path, a transcript whose steps are dropped up
+  to a request: the one ``h`` is the hash of, or any when that is empty. Once
+  a read found it, ``e`` is where that read ended, so one that starts there or
+  later drops nothing. With ``a`` it held nothing when the turn started, so it
+  is read from its start until that request is found. ``p`` is where a line
+  starts that the held turn had begun, which is no request of a later one. An
+  entry that makes no sense, or more of them than are kept, counts as lost.
+  """
+  if raw is None:
+    return {}, False
+  if not isinstance(raw, dict):
+    return {}, True
+  lost = len(raw) > _MAX_HELD_TRANSCRIPTS
+  out: dict[str, dict[str, Any]] = {}
+  for key, item in list(raw.items())[-_MAX_HELD_TRANSCRIPTS:]:
+    until = item.get("h") if isinstance(item, dict) else None
+    if not _is_hex_hash(key) or not (until == "" or _is_hex_hash(until)):
+      lost = True
+      continue
+    entry: dict[str, Any] = {"h": until}
+    for name in ("e", "p"):
+      offset = item.get(name)
+      if isinstance(offset, int) and not isinstance(offset, bool) and offset >= 0:
+        entry[name] = offset
+    if item.get("a") is True:
+      entry["a"] = True
+    out[key] = entry
+  return out, lost
+
+
+def _sanitize_sizes(
+    raw: Any, hashes: Sequence[str], *, allow_zero: bool = True
+) -> dict[str, int]:
+  """The sizes ``raw`` holds for ``hashes``, 0 for one that was empty.
+
+  One with none was not told: a SessionStart tells no size, as the request
+  of the next turn may be written by then. Without ``allow_zero`` one of 0
+  is left out as well, as a state skipped nothing of an empty transcript.
+  """
+  if not isinstance(raw, dict):
+    return {}
+  return {
+      h: raw[h]
+      for h in hashes
+      if isinstance(raw.get(h), int)
+      and not isinstance(raw[h], bool)
+      and raw[h] >= (0 if allow_zero else 1)
+  }
+
+
+def _is_stamp(value: Any) -> bool:
+  """Whether ``value`` is a stamp that is read: over 0, up to _MAX_STAMP."""
+  return (
+      isinstance(value, int)
+      and not isinstance(value, bool)
+      and 0 < value <= _MAX_STAMP
+  )
+
+
+def _listed_stamps(
+    raw: Any, listed: Any, sizes: Mapping[str, int]
+) -> dict[str, int]:
+  """When each of ``sizes`` was told, by the stamps ``raw`` holds.
+
+  ``raw`` holds, by place, the stamp of each transcript ``listed`` holds (see
+  _new_stamp), 0 for one with none, or a pair of that and when a request was
+  noted there since (see _listed_noted). Only one over 0, and no larger than
+  _MAX_STAMP, of a transcript with a size counts, the last where one is
+  listed twice. None does where the two are no lists of one length, as which
+  goes with which is then not known.
+  """
+  if (
+      not isinstance(raw, list)
+      or not isinstance(listed, list)
+      or len(raw) != len(listed)
+  ):
+    return {}
+  out: dict[str, int] = {}
+  for held_hash, stamp in zip(listed, raw):
+    if not _is_hex_hash(held_hash) or held_hash not in sizes:
+      continue
+    if isinstance(stamp, list) and len(stamp) == 2:
+      stamp = stamp[0]
+    if _is_stamp(stamp):
+      out[held_hash] = stamp
+    else:
+      out.pop(held_hash, None)
+  return out
+
+
+def _listed_noted(
+    raw: Any,
+    listed: Any,
+    requests: Mapping[str, str],
+    stamps: Mapping[str, int],
+) -> dict[str, int]:
+  """When each of ``requests`` was noted by an event that told no size.
+
+  ``raw`` holds that, by place in ``listed``, after the stamp of the size in
+  a pair (see _listed_stamps). How large the transcript was then is not
+  known, so only a size told since tells that the request was written (see
+  newest_held_requests). Only one later than the stamp in ``stamps`` counts,
+  as one told since is where it is looked for from, and no larger than
+  _MAX_STAMP; the last where one is listed twice. None does where the two
+  are no lists of one length.
+  """
+  if (
+      not isinstance(raw, list)
+      or not isinstance(listed, list)
+      or len(raw) != len(listed)
+  ):
+    return {}
+  out: dict[str, int] = {}
+  for held_hash, stamp in zip(listed, raw):
+    if not _is_hex_hash(held_hash) or held_hash not in requests:
+      continue
+    noted = stamp[1] if isinstance(stamp, list) and len(stamp) == 2 else 0
+    if _is_stamp(noted) and noted > stamps.get(held_hash, 0):
+      out[held_hash] = noted
+    else:
+      out.pop(held_hash, None)
+  return out
+
+
+def _listed_told(
+    hashes: Sequence[str],
+    sizes: Mapping[str, int],
+    stamps: Mapping[str, int],
+    requests: Mapping[str, str],
+    noted: Mapping[str, int],
+) -> list[Any]:
+  """What ``s`` holds, by place in ``hashes`` (see _listed_stamps).
+
+  Of each, the stamp of its size, 0 for none, or, where ``noted`` holds when
+  its request was noted later by an event that told no size, a pair of the
+  two (see _listed_noted).
+  """
+  told: list[Any] = []
+  for held_hash in hashes:
+    stamp = stamps.get(held_hash, 0) if held_hash in sizes else 0
+    noted_at = noted.get(held_hash, 0) if held_hash in requests else 0
+    told.append([stamp, noted_at] if noted_at > stamp else stamp)
+  return told
+
+
+def _sanitize_grown(
+    raw: Any, sizes: Mapping[str, int]
+) -> dict[str, int] | None:
+  """The sizes ``raw`` holds that transcripts grew to (see add_to_skip_record).
+
+  Each is more than 0, and no more than ``sizes`` holds for it, so of a
+  transcript the record lists, as only those have one there. None for
+  anything else, as what grew is then not known.
+  """
+  if raw is None:
+    return {}
+  if not isinstance(raw, dict):
+    return None
+  out: dict[str, int] = {}
+  for held_hash, size in raw.items():
+    if (
+        not isinstance(size, int)
+        or isinstance(size, bool)
+        or not 0 < size <= sizes.get(held_hash, 0)
+    ):
+      return None
+    out[held_hash] = size
+  return out
+
+
+def _split_request(value: Any) -> tuple[str, str]:
+  """The request a value of ``r`` holds, and what it keeps of its turns.
+
+  A request noted is kept as its hash, a colon and what is kept of each turn
+  that was asked it (see held_turns), or as its hash alone for one noted by an
+  event of no execution. Anything else is a request that is not known, which
+  keeps none: so an older version reads one of several turns. Where turns were
+  asked several, or one that is not told, what each was asked takes the place
+  of the turns.
+  """
+  turns = held_turns(value) if isinstance(value, str) else []
+  if not 0 < len(turns) <= _MAX_NOTED_ASKS:
+    return "", ""
+  for request, turn in turns:
+    noter = turn.removesuffix(_WAITED)
+    if (request and not _is_hex_hash(request)) or (
+        noter and (len(noter) != _NOTER_DIGITS or not _is_hex_hash(noter))
+    ):
+      return "", ""
+  if value.startswith("?"):
+    return "", value
+  request, _colon, kept = value.partition(":")
+  return request, kept
+
+
+def joined_request(request: str, kept: str) -> str:
+  """The value of ``r`` that _split_request splits into the two."""
+  return f"{request}:{kept}" if request and kept else request or kept
+
+
+def held_turns(noted: str) -> list[tuple[str, str]]:
+  """Each turn ``noted`` tells of: the hash of what it was asked, and the turn.
+
+  The turn asked first comes first, as it writes its request first: each line
+  that holds that request is of one turn (see turns_left). A turn is kept as
+  the first _NOTER_DIGITS of the hash of its execution (see execution_hash),
+  or of its own where it tells none; empty where neither is known. With a
+  ``~`` after it, no policy held or blocked it, as one that only waited for a
+  held turn. A request noted that is known has each turn after a colon; where
+  several turns were asked different ones, or a turn start did not tell its
+  own, each request follows a ``?``, empty for one not told, with its turn
+  after a colon. None for a request noted by a step alone, as that tells
+  nothing of what its turn was asked (see note_held_request).
+  """
+  if noted.startswith("?"):
+    asks = [ask.partition(":") for ask in noted[1:].split("?")]
+    return [(request, turn) for request, _colon, turn in asks]
+  request, _colon, kept = noted.partition(":")
+  return [(request, turn) for turn in kept.split(":")] if request else []
+
+
+def held_asks(noted: str) -> list[str]:
+  """What each turn ``noted`` tells of was asked (see held_turns)."""
+  return [request for request, _turn in held_turns(noted)]
+
+
+def joined_turns(turns: Sequence[tuple[str, str]]) -> str:
+  """What held_turns reads ``turns`` from, of a request that is not known."""
+  return "".join(
+      f"?{request}:{turn}" if turn else f"?{request}" for request, turn in turns
+  )
+
+
+def noted_turns(turns: Sequence[tuple[str, str]]) -> str:
+  """What held_turns reads ``turns`` from, known where all were asked one."""
+  requests = {request for request, _turn in turns}
+  request = requests.pop() if len(requests) == 1 else ""
+  return joined_request(request, _kept_turns(request, turns))
+
+
+def _joined_asks(*noted: str) -> str:
+  """All the turns each of ``noted`` tells of (see held_turns)."""
+  turns: list[tuple[str, str]] = []
+  for one in noted:
+    turns = _merge_turns(turns, held_turns(one))
+  return joined_turns(turns)
+
+
+def _merge_turns(
+    known: Sequence[tuple[str, str]], more: Sequence[tuple[str, str]]
+) -> list[tuple[str, str]]:
+  """The turns of both (see held_turns), each once, in the order of each.
+
+  One that either tells was held or blocked was. One of ``more`` with no
+  execution is one ``known`` holds that was asked the same, where there is
+  one. Past _MAX_NOTED_ASKS those that only waited are dropped first, and
+  then the oldest of those asked what most were: each call of one held turn
+  may count as a turn, and would else drop the others.
+  """
+
+  def place(asked: tuple[str, str]) -> int | None:
+    request, turn = asked
+    noter = turn.removesuffix(_WAITED)
+    for i, (other, other_turn) in enumerate(out):
+      if other == request and noter in ("", other_turn.removesuffix(_WAITED)):
+        return i
+    return None
+
+  out = list(known)
+  for i, asked in enumerate(more):
+    at = place(asked)
+    if at is None:
+      # Before the next one both hold.
+      later = (place(other) for other in more[i + 1 :])
+      out.insert(next((j for j in later if j is not None), len(out)), asked)
+    elif _WAITED not in asked[1]:
+      out[at] = (asked[0], out[at][1].removesuffix(_WAITED))
+  while len(out) > _MAX_NOTED_ASKS:
+    waited = (i for i, (_request, turn) in enumerate(out) if _WAITED in turn)
+    asks = [request for request, _turn in out]
+    del out[next(waited, asks.index(max(asks, key=asks.count)))]
+  return out
+
+
+def turns_left(
+    turns: Sequence[tuple[str, str]], written: Callable[[str], int]
+) -> list[tuple[str, str]]:
+  """Those of ``turns`` that have yet to write their request (see held_turns).
+
+  ``written`` tells how many lines hold the request a hash is of, or any when
+  that is empty. Each line is of one turn: the first that was asked that, or
+  that does not tell what it was asked.
+  """
+  lines = {request: 0 for request, _turn in turns}
+  for request in lines:
+    lines[request] = int(written(request))
+  if "" in lines:
+    told = sum(count for request, count in lines.items() if request)
+    lines[""] = max(lines[""], told)
+  left: list[tuple[str, str]] = []
+  for request, turn in turns:
+    if min(lines[request], lines.get("", lines[request])) <= 0:
+      left.append((request, turn))
+      continue
+    lines[request] -= 1
+    if request and "" in lines:
+      lines[""] -= 1
+  return left
+
+
+def has_waited(turn: str) -> bool:
+  """Whether no policy held or blocked a turn kept (see held_turns)."""
+  return turn.endswith(_WAITED)
+
+
+def may_be_held_request(request_hash: str | None, noted: str | None) -> bool:
+  """Whether a request may be one a held turn has still to write.
+
+  ``noted`` is what is noted of that one (see held_turns): None when there is
+  none, and empty when it is not known. A turn that only waited for a held
+  one holds back none, else no later one would start once a held turn never
+  writes its request.
+  """
+  if request_hash is None or noted is None:
+    return False
+  turns = held_turns(noted)
+  if turns and all(has_waited(turn) for _request, turn in turns):
+    return False
+  return not (request_hash and turns) or noted.startswith("?") or (
+      turns[0][0] == request_hash
+  )
+
+
+def _sanitize_requests(
+    raw: Any,
+    hashes: Sequence[str],
+    noters_out: dict[str, str] | None = None,
+    keep_asks: bool = False,
+) -> dict[str, str]:
+  """The request ``raw`` holds for each of ``hashes`` (see note_held_request).
+
+  ``noters_out`` takes what is kept of the noter of each that is known, where
+  it has one: the last turn that was asked it, or with ``keep_asks`` what is
+  kept of each turn, also of a request that is not known (see held_turns).
+  """
+  if not isinstance(raw, dict):
+    return {}
+  out: dict[str, str] = {}
+  for held_hash in hashes:
+    if held_hash in raw:
+      out[held_hash], kept = _split_request(raw[held_hash])
+      if not keep_asks:
+        kept = _last_noter(out[held_hash], kept)
+      if kept and noters_out is not None:
+        noters_out[held_hash] = kept
+  return out
+
+
+def _last_noter(request: str, kept: str) -> str:
+  """The noter of a request known, of the turns kept of it (see held_turns)."""
+  return kept.split(":")[-1].removesuffix(_WAITED) if request else ""
+
+
+def _encode_requests(
+    requests: Mapping[str, str], noters: Mapping[str, str]
+) -> dict[str, str]:
+  """What ``r`` holds of ``requests``, each with its turns (see held_turns)."""
+  return {
+      held_hash: joined_request(request, noters.get(held_hash, ""))
+      for held_hash, request in requests.items()
+  }
+
+
+def _merge_note(
+    requests: dict[str, str],
+    noters: dict[str, str],
+    held_hash: str,
+    request: str,
+    kept: str,
+) -> None:
+  """Adds to ``requests`` and ``noters`` what else is noted of a transcript.
+
+  A request is known only where both know the same. The turns of both are
+  kept, those of what is added first (see _merge_turns).
+  """
+  if held_hash in requests:
+    known = requests[held_hash]
+    told = [
+        joined_request(request, kept),
+        joined_request(known, noters.get(held_hash, "")),
+    ]
+    listed = [turn for one in told for _request, turn in held_turns(one)]
+    if listed and all(has_waited(turn) for turn in listed):
+      # What is not known is of a held turn, which neither lists.
+      told = [one or "?" for one in told]
+    turns = held_turns(_joined_asks(*told))
+    request = request if request == known else ""
+    kept = _kept_turns(request, turns)
+  requests[held_hash] = request
+  if kept:
+    noters[held_hash] = kept
+  else:
+    noters.pop(held_hash, None)
+
+
+def _kept_turns(request: str, turns: Sequence[tuple[str, str]]) -> str:
+  """What is kept of ``turns`` with a request, empty where it is not known."""
+  if not request:
+    return joined_turns(turns)
+  return ":".join(turn for _request, turn in turns)
+
+
+def execution_hash(execution_id: str) -> str:
+  """What is kept of the executionId of an event a policy held or blocked.
+
+  Events of that execution may still come once a later turn has started, and
+  carry its text inline (see handle_hook). Only a hash is kept, of as much of
+  the id as a state keeps; empty for none.
+  """
+  text = str(execution_id or "")[:128]
+  if not text:
+    return ""
+  return hashlib.sha256(
+      text.encode("utf-8", errors="surrogatepass")
+  ).hexdigest()[:24]
+
+
+def turn_id(execution: str) -> str:
+  """What a request noted keeps of an execution's hash (see held_turns)."""
+  if len(execution) < _NOTER_DIGITS or not _is_hex_hash(execution):
+    return ""
+  return execution[:_NOTER_DIGITS]
+
+
+def _merge_tags(*known: Any) -> list[str]:
+  """The held marker tags the lists in ``known`` hold, the last kept.
+
+  Each is kept once, at its last place; past _MAX_ABSORBED_TAGS the oldest
+  are dropped. What is no list, or no tag, is left out.
+  """
+  out: list[str] = []
+  for tags in known:
+    if not isinstance(tags, (list, tuple)):
+      continue
+    for tag in tags:
+      if _is_held_marker_tag(tag):
+        if tag in out:
+          out.remove(tag)
+        out.append(tag)
+  return out[-_MAX_ABSORBED_TAGS:]
+
+
+def merge_execution_hashes(*known: Any) -> list[str]:
+  """The execution hashes the lists in ``known`` hold, the last kept.
+
+  Each is kept once, at its last place; past _MAX_HELD_EXECUTIONS the oldest
+  are dropped. What is no list, or no hash, is left out.
+  """
+  out: list[str] = []
+  for hashes in known:
+    if not isinstance(hashes, (list, tuple)):
+      continue
+    for held in hashes:
+      if _is_hex_hash(held):
+        if held in out:
+          out.remove(held)
+        out.append(held)
+  return out[-_MAX_HELD_EXECUTIONS:]
+
+
+# How many lines of a transcript, by the hash of its path, hold a request a
+# held turn was noted to have yet to write (see note_held_request): the one the
+# hash given is of, or any when that is empty, in a line that starts from the
+# first size given on, and ends before the second.
+RequestWritten = Callable[[str, str, int, int], int]
+
+
+def note_held_request(
+    requests: dict[str, str],
+    transcript_hash: str,
+    request_hash: str | None,
+    ran_steps: bool,
+    size: int,
+    known_size: int,
+    written: RequestWritten | None = None,
+    *,
+    noters: dict[str, str] | None = None,
+    executions: Sequence[str] = (),
+    keep_asks: bool = False,
+) -> None:
+  """Notes in ``requests`` what a turn that may not be sent has yet to write.
+
+  By transcript, the hash of the request of that turn while the transcript
+  does not hold it, or empty when it is not known or there are several. Until
+  it is written, only another request can tell the next turn from that one.
+  ``request_hash`` is None for an event that starts no turn, or one whose
+  request is written; one that ``ran_steps`` with a ``size`` of 0, as in an
+  empty transcript or where it tells no size, still tells that a turn has.
+  ``noters`` keeps, by transcript, what is kept of the execution whose event
+  noted the request known there (see _split_request), and ``executions`` are
+  those of the event, by their hashes (see execution_hash). Only one of that
+  execution, or of none, keeps that request where it ran steps: one of
+  another may be of another turn, whose request is not known, also where the
+  transcript grew since. One that notes it anew is kept as its noter. A
+  ``size`` over ``known_size``, how large the transcript was when last named,
+  tells that the request was written since, as it comes first. With
+  ``written``, only once that finds it there: what else may be written first,
+  as a system message or a late reply of the turn before, tells nothing.
+  With ``keep_asks``, ``noters`` keeps each turn that was asked a request,
+  known or not, until that turn has written it (see held_turns): two may be
+  asked the same. ``request_hash`` then tells the turns that asked, as
+  held_turns reads them, in the order they start; one with no execution is of
+  that of the event. ``?`` is that of a turn start that does not tell it.
+  """
+  if not transcript_hash:
+    return
+  kept_by = {} if noters is None else noters
+  noted = requests.get(transcript_hash)
+  turns = held_turns(
+      joined_request(noted or "", kept_by.pop(transcript_hash, ""))
+  )
+  if size > known_size and noted is not None:
+    left = (
+        turns_left(
+            turns or [("", "")],
+            lambda ask: written(transcript_hash, ask, known_size, size),
+        )
+        if written is not None
+        else []
+    )
+    if not left:
+      requests.pop(transcript_hash)
+    turns = left if turns else []
+  known = requests.get(transcript_hash)
+  ran_in = sorted({held for held in executions if held})
+  # What is kept of the execution of the event: none where it has several.
+  mine = turn_id(ran_in[0]) if len(ran_in) == 1 else ""
+  # Whether the event is of the execution that noted what is known, or none.
+  of_noter = not ran_in or bool(
+      mine and mine in (turn.removesuffix(_WAITED) for _request, turn in turns)
+  )
+  if request_hash is not None:
+    asked = [
+        (ask, mine + turn if turn[:1] in ("", _WAITED) else turn)
+        for ask, turn in held_turns(request_hash)
+    ]
+    texts = {ask for ask, _turn in asked}
+    request = texts.pop() if len(texts) == 1 else ""
+    if known == "" and not turns and asked:
+      # What is not known is of a turn before, which was held.
+      turns = [("", "")]
+    requests[transcript_hash] = request if known in (None, request) else ""
+    turns = _merge_turns(turns, asked)
+  elif ran_steps and (
+      (known is None and size == 0) or (known and not of_noter)
+  ):
+    requests[transcript_hash] = ""
+  if transcript_hash in requests:
+    request = requests[transcript_hash]
+    kept = _kept_turns(request, turns)
+    if not keep_asks:
+      kept = _last_noter(request, kept)
+    if kept:
+      kept_by[transcript_hash] = kept
+
+
+def merge_held_asks(*noted: Mapping[str, str]) -> dict[str, str]:
+  """All that ``noted`` say (see note_held_request), with each turn asked.
+
+  Each of ``noted``, and what is returned, holds a request with its turns, as
+  held_turns reads them.
+  """
+  out: dict[str, str] = {}
+  noters: dict[str, str] = {}
+  for requests in noted:
+    for held_hash, value in requests.items():
+      _merge_note(out, noters, held_hash, *_split_request(value))
+  return _encode_requests(out, noters)
+
+
+def merge_held_sizes(*known: Mapping[str, int]) -> dict[str, int]:
+  """The largest size each transcript was known to have.
+
+  As what each grew to while a skip record kept its tag (see
+  add_to_skip_record).
+  """
+  out: dict[str, int] = {}
+  for sizes in known:
+    for held_hash, size in sizes.items():
+      out[held_hash] = max(size, out.get(held_hash, 0))
+  return out
+
+
+# The last stamp this process gave (see _new_stamp).
+_last_stamp = 0
+
+
+def _new_stamp(known: int = 0) -> int:
+  """A stamp of when a size is told now: milliseconds since the epoch.
+
+  It takes the time, later than the time it took before in this process,
+  and is later than ``known`` too: the stamp the file it goes to holds of
+  that transcript, and the held marker or skip record next to it, as those
+  are written under one lock, in the order their sizes were told. Each file
+  keeps, with each size, its stamp, so where they are merged the one told
+  last counts (see newest_held_sizes). None is larger than _MAX_STAMP, so
+  one after a stamp that large is no later.
+  """
+  global _last_stamp
+  _last_stamp = max(time.time_ns() // 1_000_000, _last_stamp + 1)
+  return min(max(_last_stamp, known + 1), _MAX_STAMP)
+
+
+def newest_held_sizes(
+    *told: tuple[Mapping[str, int], Mapping[str, int]],
+) -> tuple[dict[str, int], dict[str, int]]:
+  """The size each transcript was told to have last, and its stamp.
+
+  Each of ``told`` holds sizes, and the stamp of when each was told (see
+  _new_stamp), as a held marker, a skip record or a limited turn keeps them.
+  Of each transcript the size told last counts, as one smaller than told
+  before is another file in its place, and what was seen last need not be
+  merged last: one kept in another directory may be older. Of two told at
+  once, or with no stamp, the larger counts, as a held turn may still write
+  what it asked while a transcript is no larger than that; one with no stamp
+  counts as told before any with one.
+  """
+  sizes: dict[str, int] = {}
+  stamps: dict[str, int] = {}
+  for known, known_stamps in told:
+    for held_hash, size in known.items():
+      stamp = known_stamps.get(held_hash, 0)
+      if held_hash not in sizes or (stamp, size) > (
+          stamps[held_hash],
+          sizes[held_hash],
+      ):
+        sizes[held_hash] = size
+        stamps[held_hash] = stamp
+  return sizes, {h: s for h, s in stamps.items() if s}
+
+
+def newest_held_requests(
+    *told: tuple[Any, ...],
+    written: RequestWritten | None = None,
+    sized: Sequence[tuple[Mapping[str, int], Mapping[str, int]]] | None = None,
+    noted_out: dict[str, int] | None = None,
+    asks_out: dict[str, str] | None = None,
+) -> dict[str, str]:
+  """What the requests noted in ``told`` say together (see note_held_request).
+
+  Each of ``told`` holds sizes, the stamp of when each was told (see
+  newest_held_sizes), and the requests noted with them, as a held marker, a
+  skip record or a limited turn keeps them, and may hold as well when each
+  request was noted by an event that told no size (see _listed_noted). A
+  request noted is found written since only by a size told later: one told
+  before, or at once, may be of a transcript that did not hold it yet. It is
+  looked for once, from the size noted with it to the size told last, as a
+  turn start tells a retry of the held turn by a request written before that
+  (see ``written``); from the start where a size told since is smaller than
+  the one told before it, as that is another file. One noted while no size
+  was told is looked for only from the first size told after that, as how
+  large the transcript was then is not known, so a request written before
+  it may be one written before the note. Of two told at once, the larger
+  counts, as in newest_held_sizes. With ``sized``, only the sizes it holds,
+  each with its stamp, tell that: those a turn start takes that size from.
+  Where what is noted differs, the request is not known. ``noted_out``
+  takes, by transcript, the latest stamp of when a request kept was noted
+  while no size was told, and ``asks_out`` what is kept of the turns that were
+  asked each, where each of ``told`` holds that as well (see held_turns).
+  """
+  measured = (
+      [(known[0], known[1]) for known in told] if sized is None else sized
+  )
+  out: dict[str, str] = {}
+  asks = {} if asks_out is None else asks_out
+  for sizes, stamps, requests, *rest in told:
+    unsized = rest[0] if rest else {}
+    noters = rest[1] if len(rest) > 1 else {}
+    for held_hash, request in requests.items():
+      noted_at = stamps.get(held_hash, 0)
+      unsized_at = unsized.get(held_hash, 0)
+      if unsized_at <= noted_at:
+        unsized_at = 0
+      # By stamp, the largest size told after the note.
+      later: dict[int, int] = {}
+      for known, known_stamps in measured:
+        stamp = known_stamps.get(held_hash, 0)
+        if held_hash in known and stamp > max(noted_at, unsized_at):
+          later[stamp] = max(known[held_hash], later.get(stamp, 0))
+      order = sorted(later)
+      if unsized_at and order:
+        known_size = last = later[order.pop(0)]
+      else:
+        known_size = last = sizes.get(held_hash, 0)
+      noted = {held_hash: request}
+      kept = {held_hash: noters.get(held_hash, "")}
+      if order:
+        for stamp in order:
+          if later[stamp] < last:
+            known_size = 0
+          last = later[stamp]
+        note_held_request(
+            noted,
+            held_hash,
+            None,
+            False,
+            last,
+            known_size,
+            written,
+            noters=kept,
+            keep_asks=True,
+        )
+      if noted_out is not None and unsized_at and held_hash in noted:
+        noted_out[held_hash] = max(unsized_at, noted_out.get(held_hash, 0))
+      if held_hash in noted:
+        kept_of = kept.get(held_hash, "")
+        _merge_note(out, asks, held_hash, noted[held_hash], kept_of)
+  return out
+
+
+def noted_by_another(
+    told: Sequence[tuple[Any, ...]],
+    transcript_hash: str,
+    executions: Sequence[str],
+    *,
+    size: int | None = None,
+    written: RequestWritten | None = None,
+) -> bool:
+  """Whether ``told`` notes a request no one of ``executions`` noted.
+
+  Each of ``told`` holds what newest_held_requests takes of a held marker, a
+  skip record or a limited turn, and then what is kept of the noter of each
+  request known (see held_turns). An event that ran steps in the
+  transcript ``transcript_hash`` is the hash of, while one of them notes
+  there a request known that an event of another execution, or of none,
+  noted, may be of another turn, whose request is not known (see
+  note_held_request). So what that event notes says so, also where nothing
+  was noted, as else the request would count where the two are merged.
+  ``executions`` are those of the event, by their hashes (see
+  execution_hash): one of none notes nothing so. A request found written
+  since counts neither (see newest_held_requests for ``written``), also by
+  ``size``, how large the transcript is now, where that is known, as told
+  after all ``told`` holds.
+  """
+  ran_in = sorted({held for held in executions if held})
+  if not transcript_hash or not ran_in:
+    return False
+  # What is kept of the execution of the event: none where it has several.
+  mine = turn_id(ran_in[0]) if len(ran_in) == 1 else ""
+  sized = [(known[0], known[1]) for known in told]
+  if size is not None:
+    sized.append(({transcript_hash: size}, {transcript_hash: _MAX_STAMP}))
+  # By request known, what is kept of each execution that noted it. One only
+  # turns that waited were asked is of no held turn.
+  noted_by: dict[str, set[str]] = {}
+  for known in told:
+    kept: dict[str, str] = {}
+    request = newest_held_requests(
+        known, written=written, sized=sized, asks_out=kept
+    ).get(transcript_hash)
+    turns = kept.get(transcript_hash, "").split(":")
+    if request and not all(has_waited(turn) for turn in turns):
+      noted_by.setdefault(request, set()).update(
+          turn.removesuffix(_WAITED) for turn in turns
+      )
+  return any(not mine or mine not in by for by in noted_by.values())
+
+
+def limited_turn_stamps(limited: Mapping[str, Any]) -> dict[str, int]:
+  """When each size ``limited`` holds was told (see limit_turn)."""
+  sizes = limited.get("z")
+  return _listed_stamps(
+      limited.get("s"),
+      limited.get("t"),
+      sizes if isinstance(sizes, dict) else {},
+  )
+
+
+def limited_turn_requests(
+    limited: Mapping[str, Any],
+    noters_out: dict[str, str] | None = None,
+    keep_asks: bool = False,
+) -> dict[str, str]:
+  """The requests ``limited`` notes (see limit_turn and note_held_request).
+
+  ``noters_out`` takes what is kept of the noter of each that is known,
+  where it has one, and with ``keep_asks`` what was asked of each that is not
+  (see _sanitize_requests).
+  """
+  raw = limited.get("r")
+  if not isinstance(raw, dict):
+    return {}
+  return _sanitize_requests(
+      raw, [h for h in raw if _is_hex_hash(h)], noters_out, keep_asks
+  )
+
+
+def limited_turn_noted(limited: Mapping[str, Any]) -> dict[str, int]:
+  """When each request ``limited`` holds was noted while no size was told.
+
+  See limit_turn and _listed_noted.
+  """
+  requests = limited.get("r")
+  return _listed_noted(
+      limited.get("s"),
+      limited.get("t"),
+      requests if isinstance(requests, dict) else {},
+      limited_turn_stamps(limited),
+  )
+
+
+def _sanitize_limited_turn(raw: Any) -> tuple[dict[str, Any], bool]:
+  """The valid ``limited_turn`` (see limit_turn), and whether part is lost."""
+  if raw is None:
+    return {}, False
+  if not isinstance(raw, dict):
+    return {}, True
+  hashes, lost = _sanitize_transcript_hashes(raw.get("t"))
+  limits = {key: True for key in ("d", "w") if raw.get(key) is True}
+  if not limits:
+    return {}, True
+  out: dict[str, Any] = {"t": hashes, **limits}
+  sizes = _sanitize_sizes(raw.get("z"), hashes)
+  noters: dict[str, str] = {}
+  requests = _sanitize_requests(raw.get("r"), hashes, noters, True)
+  stamps = _listed_stamps(raw.get("s"), raw.get("t"), sizes)
+  told = _listed_told(
+      hashes,
+      sizes,
+      stamps,
+      requests,
+      _listed_noted(raw.get("s"), raw.get("t"), requests, stamps),
+  )
+  if sizes:
+    out["z"] = sizes
+  if any(told):
+    out["s"] = told
+  if requests:
+    out["r"] = _encode_requests(requests, noters)
+  executions = merge_execution_hashes(raw.get("e"))
+  if executions:
+    out["e"] = executions
+  return out, lost
+
+
+def _first_told_from(size: int, read_to: int | None) -> int:
+  """Where a request noted with no size told is looked for from.
+
+  ``size`` is the first told since: what is before it may be of a turn before
+  the one noted, so none is looked for there. Where that is the only one held
+  since the transcript was read, ``read_to`` tells how far it was read: what
+  follows is of that turn.
+  """
+  return size if read_to is None else min(size, read_to)
+
+
+def limit_turn(
+    state: dict[str, Any],
+    transcript_hash: str = "",
+    size: int = 0,
+    *,
+    dry_run: bool = False,
+    without_text: bool = False,
+    request_hash: str | None = None,
+    ran_steps: bool = False,
+    execution: str = "",
+    request_written: RequestWritten | None = None,
+    current_size: bool = False,
+    read_to: int | None = None,
+) -> None:
+  """Notes in ``state`` that the turn in progress ran steps under limits.
+
+  An event that a policy blocks leaves the steps of its turn for a later one.
+  What the turn ran then keeps its limits whatever the conversation is later
+  under, also what it writes late or what is read of it again: ``limited_turn``
+  holds them until the next turn starts, which skips what this one left (see
+  handle_hook). With ``dry_run`` (``d``) its events are dry-run; else, with
+  ``without_text`` (``w``), as for one a policy that could not be read blocked,
+  they send no text. Those set before stay. ``t`` lists the transcripts its
+  events named, ``z`` how large each was then, where that is known, ``r`` the
+  request the turn has yet to write (see note_held_request for
+  ``request_written``), and ``e`` the executions its events ran in, by the
+  hash ``execution`` is of the one of this event (see execution_hash). With
+  ``current_size``, as of an event that tells how large the transcript is
+  now, a smaller ``size`` is another file, read from its start: ``z`` keeps
+  that size, 0 for an empty one, and a request noted there is looked for in
+  all of it. Else a ``size`` of 0 keeps the one known. ``s`` holds, by place
+  in ``t``, the stamp of when each size was told (see newest_held_sizes):
+  now with ``current_size``, else none, as of where a read ended, which
+  counts as told before any size an event told. Where an event that tells
+  no size, with a ``size`` of 0 and no ``current_size``, names a request or
+  ran steps, ``s`` holds as well when it noted the request there, in a pair
+  with that stamp (see _listed_noted), also where that was noted already:
+  how large the transcript was then is not known, and steps it ran may be
+  written after a size told since, so the request is looked for only from
+  the size told first after that. ``r`` keeps with a request known what is
+  kept of the execution whose event noted it (see _split_request), as one of
+  another may be of another turn (see note_held_request).
+  """
+  raw = state.get("limited_turn")
+  limited = dict(raw) if isinstance(raw, dict) else {}
+  stamps = limited_turn_stamps(limited)
+  noted = limited_turn_noted(limited)
+  unsized_at = noted.pop(transcript_hash, 0)
+  hashes = [h for h in limited.get("t") or [] if h != transcript_hash]
+  sizes = dict(limited.get("z") or {})
+  known_size = sizes.get(transcript_hash, 0)
+  if unsized_at:
+    # The first size told since the note is where it is looked for from, but
+    # where only one turn may be noted since the transcript was read.
+    alone = (
+        transcript_hash not in sizes
+        and len({*(limited.get("e") or ()), execution} - {""}) < 2
+    )
+    known_size = _first_told_from(size, read_to if alone else None)
+  elif current_size and size < known_size:
+    known_size = 0
+  # A later event of the turn that is not blocked lists one only with room.
+  if _is_hex_hash(transcript_hash) and (
+      dry_run or without_text or len(hashes) < _MAX_HELD_TRANSCRIPTS
+  ):
+    hashes.append(transcript_hash)
+    if size > 0 or current_size:
+      sizes[transcript_hash] = size
+      known_stamp = stamps.pop(transcript_hash, 0)
+      if current_size:
+        stamps[transcript_hash] = _new_stamp(max(known_stamp, unsized_at))
+  if len(hashes) > _MAX_HELD_TRANSCRIPTS:
+    del hashes[: len(hashes) - _MAX_HELD_TRANSCRIPTS]
+    state["held_transcript_hashes_overflowed"] = True
+  out: dict[str, Any] = {"t": hashes}
+  if dry_run or limited.get("d"):
+    out["d"] = True
+  if without_text or limited.get("w"):
+    out["w"] = True
+  sizes = _sanitize_sizes(sizes, hashes)
+  if sizes:
+    out["z"] = sizes
+  noters: dict[str, str] = {}
+  requests = limited_turn_requests(limited, noters, True)
+  note_held_request(
+      requests,
+      transcript_hash,
+      request_hash,
+      ran_steps,
+      size,
+      known_size,
+      request_written,
+      noters=noters,
+      executions=[execution] if execution else [],
+      keep_asks=True,
+  )
+  if transcript_hash in requests and not current_size:
+    if not size and (request_hash is not None or ran_steps):
+      noted[transcript_hash] = _new_stamp(
+          max(unsized_at, stamps.get(transcript_hash, 0))
+      )
+    elif unsized_at:
+      noted[transcript_hash] = unsized_at
+  requests = _sanitize_requests(requests, hashes)
+  told = _listed_told(hashes, sizes, stamps, requests, noted)
+  if any(told):
+    out["s"] = told
+  if requests:
+    out["r"] = _encode_requests(requests, noters)
+  executions = merge_execution_hashes(
+      limited.get("e"), [execution] if execution else []
+  )
+  if executions:
+    out["e"] = executions
+  state["limited_turn"] = out
+
+
+def _sanitize_unwritten(raw: Any) -> dict[str, Any]:
+  """The valid ``turn_request_unwritten`` (see _put_held_transcripts)."""
+  if not isinstance(raw, dict):
+    return {}
+  asked = joined_request(*_split_request(raw.get("a")))
+  held_hash, size, stamp = raw.get("t"), raw.get("z"), raw.get("s")
+  if not asked or not _is_stamp(stamp):
+    return {}
+  return {
+      "a": asked,
+      "t": held_hash if _is_hex_hash(held_hash) else "",
+      "z": size if type(size) is int and size > 0 else 0,
+      "s": stamp,
+  }
+
+
+def _put_held_transcripts(
+    target: dict[str, Any], source: Mapping[str, Any]
+) -> None:
+  """Copies the transcripts ``source`` keeps track of into ``target``, cleaned.
+
+  ``held_transcript_hashes`` lists transcripts that hold steps a blocked event
+  left, which keep their limits until each is read to its end.
+  ``skip_transcript_hashes`` lists transcripts a held turn ran in before the
+  conversation had state; each is read only from where it ends when first
+  read. ``held_transcript_hashes_overflowed`` records that one was lost track
+  of, so the conversation stays restricted for good. ``held_marker_tag`` is
+  the tag of the held marker the last turn start skipped such a turn for
+  (see read_held_marker_with_tag). ``held_until_request`` lists transcripts
+  such a turn may still write steps to, dropped up to the next turn's request
+  (see _sanitize_held_until), ``skip_transcript_sizes`` how large each of
+  ``skip_transcript_hashes`` was when that turn last named it, and
+  ``skip_transcript_requests`` the request it had yet to write (see
+  note_held_request and held_asks). ``held_unnamed`` records that none was known when it was
+  skipped, so the next one named is skipped as well. ``limited_turn`` holds the
+  limits of the turn in progress (see limit_turn).
+  ``blocked_execution_hashes`` lists the executions of turns that ended held or
+  blocked, whose late events send nothing (see execution_hash).
+  ``turn_request_unwritten`` holds what the turn in progress was asked (``a``,
+  see held_turns), while its transcript did not hold that as it started, after
+  each turn before that had yet to write the same, that transcript, how large
+  it was then, and the stamp of when (see handle_hook).
+  """
+  held, held_over = _sanitize_transcript_hashes(
+      source.get("held_transcript_hashes")
+  )
+  skip, skip_over = _sanitize_transcript_hashes(
+      source.get("skip_transcript_hashes")
+  )
+  until, until_over = _sanitize_held_until(source.get("held_until_request"))
+  limited, limited_over = _sanitize_limited_turn(source.get("limited_turn"))
+  asks: dict[str, str] = {}
+  requests = _sanitize_requests(
+      source.get("skip_transcript_requests"), skip, asks, True
+  )
+  overflowed = (
+      source.get("held_transcript_hashes_overflowed") is True
+      or held_over
+      or skip_over
+      or until_over
+      or limited_over
+  )
+  tag = source.get("held_marker_tag")
+  for key, value in (
+      ("held_transcript_hashes", held),
+      ("held_transcript_hashes_overflowed", overflowed),
+      ("skip_transcript_hashes", skip),
+      (
+          "skip_transcript_sizes",
+          _sanitize_sizes(
+              source.get("skip_transcript_sizes"), skip, allow_zero=False
+          ),
+      ),
+      (
+          "skip_transcript_requests",
+          _encode_requests(requests, asks),
+      ),
+      ("held_unnamed", source.get("held_unnamed") is True),
+      ("held_until_request", until),
+      ("limited_turn", limited),
+      ("held_marker_tag", tag if _is_held_marker_tag(tag) else ""),
+      (
+          "blocked_execution_hashes",
+          merge_execution_hashes(source.get("blocked_execution_hashes")),
+      ),
+      (
+          "turn_request_unwritten",
+          _sanitize_unwritten(source.get("turn_request_unwritten")),
+      ),
+  ):
+    if value:
+      target[key] = value
+    else:
+      target.pop(key, None)
+
+
+def _note_legacy_child_roots(
+    merged: dict[str, Any], parsed: Mapping[str, Any]
+) -> None:
+  """Marks ``merged`` as loaded from a file saved before children were listed.
+
+  Such a file names only the last child workspace the conversation ran in,
+  and under metadata_only only by the hash of its path, so the hook searches
+  for it (see handle_hook). The mark is never saved.
+  """
+  if "child_workspace_roots" in parsed:
+    merged.pop("_legacy_child_roots", None)
+  else:
+    merged["_legacy_child_roots"] = True
+
+
 def _has_call_tracking_schema(parsed: Mapping[str, Any]) -> bool:
   raw_flag = parsed.get("call_tracking_v2")
   if raw_flag is True:
@@ -416,6 +1899,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "workspace_root_hash": "",
       "effective_workspace_root": "",
       "effective_workspace_root_hash": "",
+      "child_workspace_roots": [],
       "owner_destination_key": "",
       "config_path": "",
       "updated_at": 0.0,
@@ -1825,6 +3309,9 @@ def _read_replay_file(
     merged["privacy_mode"] = replay_pm
   if parsed.get("dry_run") is True:
     merged["dry_run"] = True
+  if parsed.get("held_steps") is True:
+    merged["held_steps"] = True
+  _put_held_transcripts(merged, parsed)
   replay_ws_hash = parsed.get("workspace_root_hash")
   if _is_hex_hash(replay_ws_hash):
     merged["workspace_root_hash"] = str(replay_ws_hash)
@@ -1859,6 +3346,10 @@ def _read_replay_file(
     replay_cfg_path = parsed.get("config_path")
     if isinstance(replay_cfg_path, str) and replay_cfg_path.strip():
       merged["config_path"] = replay_cfg_path.strip()[:1024]
+  merged["child_workspace_roots"] = _sanitize_child_roots(
+      parsed.get("child_workspace_roots"), privacy_mode=effective_replay_pm
+  )
+  _note_legacy_child_roots(merged, parsed)
   raw_stop_retries = parsed.get("stop_retry_replies")
   expanded_stop_retries = (
       {
@@ -2021,6 +3512,9 @@ def _read_state_file(
   )
   merged["privacy_mode"] = _sanitize_privacy_mode(merged.get("privacy_mode")) or ""
   merged["dry_run"] = bool(merged.get("dry_run") is True)
+  if merged.get("held_steps") is not True:
+    merged.pop("held_steps", None)
+  _put_held_transcripts(merged, merged)
   raw_ws_root = merged.get("workspace_root")
   merged["workspace_root"] = (
       raw_ws_root[:1024]
@@ -2213,6 +3707,10 @@ def _read_state_file(
   merged["stop_retry_destinations"] = _sanitize_stop_retry_destinations(
       merged.get("stop_retry_destinations")
   )
+  merged["child_workspace_roots"] = _sanitize_child_roots(
+      merged.get("child_workspace_roots"), privacy_mode=effective_load_pm
+  )
+  _note_legacy_child_roots(merged, parsed)
   if effective_load_pm == "metadata_only":
     _drop_text_for_privacy_mode(merged, "metadata_only", env=env)
   else:
@@ -2290,8 +3788,8 @@ def _drop_text_for_privacy_mode(
   # metadata_only keeps only byte counts and opaque hashes — never plaintext
   # reply text or filesystem paths on disk.
   if privacy_mode == "metadata_only":
-    state["last_assistant_text"] = ""
-    state["last_assistant_text_truncated"] = False
+    raw_owner = state.get("workspace_root")
+    owner_named = raw_owner.strip() if isinstance(raw_owner, str) else ""
     for path_key, hash_key in (
         ("workspace_root", "workspace_root_hash"),
         ("effective_workspace_root", "effective_workspace_root_hash"),
@@ -2309,6 +3807,19 @@ def _drop_text_for_privacy_mode(
           )
           if _has_unexpanded_tilde(exp_val):
             state["_unexpanded_tilde_root_scrubbed"] = True
+            saved_h = state.get(hash_key)
+            if (
+                path_key == "effective_workspace_root"
+                and cleaned_val != owner_named
+                and not (
+                    _is_hex_hash(saved_h)
+                    and saved_h == state.get("workspace_root_hash")
+                )
+            ):
+              # A last workspace other than the owner whose ~ cannot be
+              # expanded is a child no path of which is known, so the hook
+              # fails closed on it (see handle_hook). The mark is never saved.
+              state["_unexpanded_tilde_child_scrubbed"] = True
           if not _is_hex_hash(state.get(hash_key)):
             canon_h = _canonical_root_hash(cleaned_val, env=env)
             if canon_h:
@@ -2318,6 +3829,10 @@ def _drop_text_for_privacy_mode(
       state[path_key] = ""
     state["config_path"] = ""
     state["transcript_prefix_digest"] = ""
+    if "child_workspace_roots" in state:
+      state["child_workspace_roots"] = _sanitize_child_roots(
+          state.get("child_workspace_roots"), privacy_mode="metadata_only"
+      )
     prior_offsets = state.get("prior_transcript_offsets")
     if isinstance(prior_offsets, dict):
       state["prior_transcript_offsets"] = _sanitize_prior_transcript_offsets(
@@ -2336,13 +3851,46 @@ def _drop_text_for_privacy_mode(
       state["emitted_planner_step_records"] = _sanitize_planner_step_records(
           step_recs_drop, privacy_mode="metadata_only"
       )
-    retries = state.get("stop_retry_replies")
-    if isinstance(retries, dict):
-      for entry in retries.values():
-        if isinstance(entry, dict):
-          entry["text"] = ""
-          entry["truncated"] = False
+    _drop_reply_signatures(state)
+    _drop_reply_text(state)
     _drop_reply_digests(state)
+
+
+def _drop_reply_signatures(state: dict[str, Any]) -> None:
+  """Drops what the latencies of LLM calls keep that is no metadata_only.
+
+  Only full keeps signatures of a reply there, and what was kept under another
+  mode is not read under this one (see llm_timing.sanitize), so all of it
+  goes. It is cleared where it is, as a hook may go on with it. What tells
+  that a conversation is new tells nothing of a reply, and stays.
+  """
+  timing = state.get("llm_timing")
+  if not isinstance(timing, dict):
+    if "llm_timing" in state:
+      state["llm_timing"] = {}
+    return
+  calls = timing.get("calls")
+  if set(timing) - {"new"} and (
+      timing.get("privacy_mode") != "metadata_only"
+      or not isinstance(calls, list)
+      or any(
+          not isinstance(call, dict) or {"text", "thought"} & set(call)
+          for call in calls
+      )
+  ):
+    timing.clear()
+
+
+def _drop_reply_text(state: dict[str, Any]) -> None:
+  """Drops the reply text kept for a later event, but not how long it was."""
+  state["last_assistant_text"] = ""
+  state["last_assistant_text_truncated"] = False
+  retries = state.get("stop_retry_replies")
+  if isinstance(retries, dict):
+    for entry in retries.values():
+      if isinstance(entry, dict):
+        entry["text"] = ""
+        entry["truncated"] = False
 
 
 def _drop_reply_digests(state: dict[str, Any]) -> None:
@@ -2455,6 +4003,7 @@ def _write_json_atomic(path: Path, doc: dict[str, Any]) -> bytes:
 
 def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   # Enforce bounded growth before persisting.
+  _put_held_transcripts(state, state)
   emitted = state.get("emitted_steps")
   if isinstance(emitted, list) and len(emitted) > _MAX_EMITTED_STEPS:
     state["emitted_steps"] = emitted[-_MAX_EMITTED_STEPS:]
@@ -2544,6 +4093,8 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   state.pop("_active_cursor_reset", None)
   state.pop("_unexpanded_tilde_root_scrubbed", None)
   state.pop("_tx_hold", None)
+  state.pop("_unexpanded_tilde_child_scrubbed", None)
+  state.pop("_legacy_child_roots", None)
   save_privacy_mode = _sanitize_privacy_mode(state.get("privacy_mode"))
   if save_privacy_mode == "metadata_only":
     state["transcript_prefix_digest"] = ""
@@ -2657,6 +4208,1230 @@ def snapshot_raw_state_file(
         pass
 
 
+def conversation_state_exists(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+  """Returns True when ``conv-<digest>.json`` is a regular file.
+
+  Unlike the helpers that read or write state, this never creates or repairs
+  the state directory, so asking leaves nothing on disk.
+  """
+  path = _existing_state_path(state_dir, "conv", conversation_id, env=env)
+  try:
+    return path is not None and stat.S_ISREG(os.lstat(path).st_mode)
+  except (OSError, ValueError):
+    return False
+
+
+def _existing_state_path(
+    state_dir: str | os.PathLike[str],
+    kind: str,
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+  """Returns ``<kind>-<digest>.json`` in ``state_dir``, creating nothing.
+
+  None when the directory keeps a `~` whose home directory cannot be found.
+  """
+  try:
+    directory = (
+        state_dir
+        if isinstance(state_dir, Path) and not _has_unexpanded_tilde(state_dir)
+        else _expand_home_path(os.fspath(state_dir), env=env)
+    )
+    if _has_unexpanded_tilde(directory):
+      return None
+    digest = _conv_digest(conversation_id or "default")
+  except (OSError, RuntimeError, ValueError):
+    return None
+  return directory / f"{kind}-{digest}.json"
+
+
+def replay_checkpoint_exists(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+  """Returns True when ``replay-<digest>.json`` is a regular file of a JSON object.
+
+  Like conversation_state_exists, this creates and repairs nothing.
+  """
+  path = _existing_state_path(state_dir, "replay", conversation_id, env=env)
+  try:
+    return (
+        path is not None
+        and stat.S_ISREG(os.lstat(path).st_mode)
+        and _read_json_nofollow(path) is not None
+    )
+  except Exception:
+    return False
+
+
+@contextlib.contextmanager
+def _held_marker_lock(directory: Path, timeout_s: float) -> Iterator[bool]:
+  """Keeps held markers in ``directory`` from changing meanwhile; best effort.
+
+  The lock is taken on the directory itself, never through a link, so it
+  leaves no file. Yields whether it is held: not when it cannot be taken
+  within ``timeout_s``. Where files cannot be locked there is nothing to wait
+  for.
+  """
+  if fcntl is None:
+    yield True
+    return
+  fd = -1
+  held = False
+  try:
+    fd = os.open(
+        directory,
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0),
+    )
+    held = _acquire_flock_bounded(fd, timeout_s=timeout_s)
+  except OSError:
+    held = False
+  try:
+    yield held
+  finally:
+    if fd >= 0:
+      if held:
+        try:
+          fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+          pass
+      try:
+        os.close(fd)
+      except OSError:
+        pass
+
+
+# What a held marker holds (see read_held_marker_with_tag): the transcripts it
+# lists, whether it lost track of one, its tag, and the size of each listed
+# that an event told (see _sanitize_sizes).
+_HeldMarker = tuple[list[str], bool, str, dict[str, int]]
+# What a held marker or skip record holds for noted_by_another.
+_HeldNotes = tuple[
+    dict[str, int],
+    dict[str, int],
+    dict[str, str],
+    dict[str, int],
+    dict[str, str],
+    str,
+]
+
+
+def _held_doc(
+    path: Path | None,
+) -> tuple[
+    _HeldMarker | None, dict[str, str], list[str], list[str], dict[str, int]
+]:
+  """What _held_doc_with_stamps returns, but the stamps."""
+  marker, requests, executions, absorbed, grown, _stamps = (
+      _held_doc_with_stamps(path)
+  )
+  return marker, requests, executions, absorbed, grown
+
+
+def _held_doc_with_stamps(
+    path: Path | None,
+) -> tuple[
+    _HeldMarker | None,
+    dict[str, str],
+    list[str],
+    list[str],
+    dict[str, int],
+    dict[str, int],
+]:
+  """What _held_doc_with_notes returns, but when each request was noted."""
+  marker, requests, executions, absorbed, grown, stamps, _noted = (
+      _held_doc_with_notes(path)
+  )
+  return marker, requests, executions, absorbed, grown, stamps
+
+
+def _held_doc_with_notes(
+    path: Path | None,
+    *,
+    noters_out: dict[str, str] | None = None,
+    keep_asks: bool = False,
+) -> tuple[
+    _HeldMarker | None,
+    dict[str, str],
+    list[str],
+    list[str],
+    dict[str, int],
+    dict[str, int],
+    dict[str, int],
+]:
+  """What the held marker or skip record at ``path`` holds, read at once.
+
+  Its marker (see read_held_marker_with_tag), the requests it notes (see
+  note_held_request), the executions it holds back (see execution_hash), the
+  tags of the writes it holds all of (see share_held_records), what the
+  transcripts it lists grew to since it took its tag (see
+  read_skip_record_with_grown), none for one that makes no sense, the stamp
+  of when each size it holds was told (see newest_held_sizes), and when each
+  request it notes was noted by an event that told no size (see
+  _listed_noted). Where what grew makes no sense, the marker has no tag: no
+  state then counts as having skipped it, and it takes a new tag when it is
+  written again. Two reads could each see another write of it.
+  ``noters_out`` takes what is kept of the noter of each request known that
+  has one, and with ``keep_asks`` what was asked of each that is not (see
+  _sanitize_requests).
+  """
+  lost: _HeldMarker = ([], True, "", {})
+  if path is None:
+    return None, {}, [], [], {}, {}, {}
+  try:
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+      return None, {}, [], [], {}, {}, {}
+  except FileNotFoundError:
+    return None, {}, [], [], {}, {}, {}
+  except (OSError, ValueError):
+    return lost, {}, [], [], {}, {}, {}
+  try:
+    doc = _read_json_nofollow(path, max_bytes=_MAX_HELD_MARKER_BYTES)
+  except (OSError, ValueError):
+    # It went away, or something else took its place, while it was read.
+    return None, {}, [], [], {}, {}, {}
+  if doc is None:
+    return lost, {}, [], [], {}, {}, {}
+  raw_requests = doc.get("r")
+  requests = (
+      _sanitize_requests(
+          raw_requests,
+          [h for h in raw_requests if _is_hex_hash(h)],
+          noters_out,
+          keep_asks,
+      )
+      if isinstance(raw_requests, dict)
+      else {}
+  )
+  executions = merge_execution_hashes(doc.get("e"))
+  version = doc.get("version")
+  raw = doc.get("t")
+  if (
+      not isinstance(version, int)
+      or isinstance(version, bool)
+      or version != 1
+      or not isinstance(raw, list)
+  ):
+    return lost, requests, executions, [], {}, {}, {}
+  hashes, over = _sanitize_transcript_hashes(raw)
+  tag = doc.get("n")
+  sizes = _sanitize_sizes(doc.get("z"), hashes)
+  grown = _sanitize_grown(doc.get("g"), sizes)
+  marker: _HeldMarker = (
+      hashes,
+      over or doc.get("x", False) is not False,
+      tag if _is_held_marker_tag(tag) and grown is not None else "",
+      sizes,
+  )
+  stamps = _listed_stamps(doc.get("s"), raw, sizes)
+  return (
+      marker,
+      requests,
+      executions,
+      _merge_tags(doc.get("a")),
+      grown or {},
+      stamps,
+      _listed_noted(doc.get("s"), raw, requests, stamps),
+  )
+
+
+def _held_marker_doc(path: Path | None) -> _HeldMarker | None:
+  """Reads the held marker at ``path`` (see read_held_marker_with_tag)."""
+  return _held_doc(path)[0]
+
+
+def _held_requests_doc(path: Path | None) -> dict[str, str]:
+  """What a held marker or skip record holds of note_held_request."""
+  return _held_doc(path)[1]
+
+
+def _write_held_marker(
+    path: Path,
+    marker: _HeldMarker,
+    requests: Mapping[str, str],
+    executions: Sequence[str] = (),
+    absorbed: Sequence[str] = (),
+    grown: Mapping[str, int] | None = None,
+    stamps: Mapping[str, int] | None = None,
+    noted: Mapping[str, int] | None = None,
+    *,
+    noters: Mapping[str, str] | None = None,
+) -> None:
+  """Writes what _held_doc_with_notes reads, the last transcripts it lists.
+
+  ``s`` holds, by place in ``t``, the stamp of when each size was told, 0
+  for one with none, or a pair of that and when ``noted`` holds its request
+  was noted, where that is later (see _listed_told), and is left out when
+  none has either. ``r`` holds each request known with what ``noters`` keeps
+  of its noter, where it has one (see _split_request).
+  """
+  hashes, over, tag, sizes = marker
+  over = over or len(hashes) > _MAX_HELD_TRANSCRIPTS
+  hashes = hashes[-_MAX_HELD_TRANSCRIPTS:]
+  doc: dict[str, Any] = {"version": 1, "t": hashes}
+  if over:
+    doc["x"] = True
+  kept_sizes = {h: sizes[h] for h in hashes if h in sizes}
+  if kept_sizes:
+    doc["z"] = kept_sizes
+  kept_requests = {h: requests[h] for h in hashes if h in requests}
+  told = _listed_told(
+      hashes, kept_sizes, stamps or {}, kept_requests, noted or {}
+  )
+  if any(told):
+    doc["s"] = told
+  kept_grown = {h: grown[h] for h in hashes if h in (grown or {})}
+  if kept_grown:
+    doc["g"] = kept_grown
+  if kept_requests:
+    doc["r"] = _encode_requests(kept_requests, noters or {})
+  kept_executions = merge_execution_hashes(list(executions))
+  if kept_executions:
+    doc["e"] = kept_executions
+  kept_absorbed = _merge_tags([t for t in absorbed if t != tag])
+  if kept_absorbed:
+    doc["a"] = kept_absorbed
+  doc["n"] = tag
+  _write_json_atomic(path, doc)
+
+
+def new_held_marker_tag() -> str:
+  """A random tag for a held marker or skip record written now."""
+  return os.urandom(16).hex()
+
+
+def transcript_size(transcript_path: str) -> int:
+  """How large a transcript is; 0 when it is no regular file."""
+  if not transcript_path:
+    return 0
+  try:
+    info = os.lstat(transcript_path)
+  except (OSError, ValueError):
+    return 0
+  return int(info.st_size) if stat.S_ISREG(info.st_mode) else 0
+
+
+def mark_transcript_held(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    transcript_path: str = "",
+    *,
+    env: Mapping[str, str] | None = None,
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+    note_size: bool = True,
+    request_hash: str | None = None,
+    ran_steps: bool = False,
+    execution: str = "",
+    request_written: RequestWritten | None = None,
+    transcript_hash: str = "",
+    read_to: int | None = None,
+) -> bool:
+  """Records that a conversation ran steps no policy allowed.
+
+  An event that sends nothing because a policy it needs cannot be read, or
+  because its workspace opted out, leaves its steps in its transcript, and a
+  later event that is traced would read them there: from its start in a
+  conversation with no state. With this marker the events left of that turn
+  send nothing, and the next turn's start skips what its transcript holds by
+  then, and what is still written to it before its request. Each transcript
+  the marker lists, but that one when it was empty, is then read only from
+  where it ends whenever it would be read from its start. The marker lists
+  the hash of each transcript such an event names, the last
+  _MAX_HELD_TRANSCRIPTS of them; past that it records that one was lost track
+  of (see read_held_marker). With ``note_size`` it keeps how large the
+  transcript is as well, as a request found before that is one of the held
+  turn, and the request that turn has yet to write (see note_held_request for
+  ``request_hash``, ``ran_steps`` and ``request_written``). One smaller than
+  it kept is another file, read from its start, so it keeps that size, 0 for
+  one emptied, and looks for such a request in all of it. It keeps the hash
+  ``execution`` is of the execution of the event too, as later events of that
+  one send nothing (see execution_hash). Rewriting it keeps it fresh for the
+  sweep, and gives it a new random tag, so what was read of it before tells
+  whether it was written since (see read_held_marker_with_tag). It is written
+  only under a lock that unlink_held_marker takes too, so what is marked while
+  the marker is removed is not lost: while that lock cannot be taken within
+  ``lock_timeout_s`` nothing is written, and the caller keeps the turn
+  elsewhere. A size it keeps has the stamp of when it was told (see
+  newest_held_sizes), later than the size or the note it or the skip record
+  next to it holds of that transcript, as both are written under that lock.
+  With no ``transcript_path``, it lists the one ``transcript_hash`` is the
+  hash of, as an event that names none left its steps in the one read last,
+  but keeps no size of it: where the event names a request or ran steps, the
+  request noted there keeps when it was noted, as late as that, also where
+  it was noted already (see _listed_noted), as only a size told after that
+  tells it is written. A request it notes keeps what is kept of the
+  execution whose event noted it, as one of another may be of another turn
+  (see note_held_request). So where the event ran steps but notes nothing,
+  while the skip record next to it notes there a request an event of
+  another execution noted, the marker notes that the request is not known,
+  as the two are merged (see noted_by_another); the caller tells that of
+  what is kept elsewhere by ``request_hash``. Best effort: nothing is
+  raised. Returns whether it was written.
+  """
+  measured = note_size and bool(transcript_path)
+  size = transcript_size(transcript_path) if measured else 0
+  try:
+    directory = ensure_private_dir(state_dir, env=env)
+    digest = _conv_digest(conversation_id or "default")
+    path = directory / f"held-{digest}.json"
+    with _held_marker_lock(directory, lock_timeout_s) as locked:
+      if not locked:
+        return False
+      noters: dict[str, str] = {}
+      seen, requests, executions, _absorbed, _grown, stamps, noted = (
+          _held_doc_with_notes(path, noters_out=noters, keep_asks=True)
+      )
+      hashes, over, _, sizes = seen if seen is not None else ([], False, "", {})
+      if transcript_path:
+        held = path_hash(transcript_path)
+      else:
+        held = transcript_hash if _is_hex_hash(transcript_hash) else ""
+      if held:
+        if held in hashes:
+          hashes.remove(held)
+        hashes.append(held)
+        # The skip record next to it, written under this lock as well.
+        beside_noters: dict[str, str] = {}
+        beside = _held_doc_with_notes(
+            directory / f"skip-{digest}.json",
+            noters_out=beside_noters,
+            keep_asks=True,
+        )
+        unsized_at = noted.pop(held, 0)
+        known_size = sizes.get(held, 0)
+        if unsized_at and measured:
+          # The first size told since the note is where it is looked for
+          # from (see newest_held_requests), but where the turn noted is the
+          # only one held since the transcript was read.
+          alone = (
+              held not in sizes
+              and held not in (beside[0][3] if beside[0] is not None else {})
+              and len({*executions, execution} - {""}) < 2
+          )
+          known_size = _first_told_from(size, read_to if alone else None)
+        elif measured and size < known_size:
+          known_size = 0
+        note_held_request(
+            requests,
+            held,
+            request_hash,
+            ran_steps,
+            size,
+            known_size,
+            request_written,
+            noters=noters,
+            executions=[execution] if execution else [],
+            keep_asks=True,
+        )
+        if (
+            request_hash is None
+            and ran_steps
+            and held not in requests
+            and noted_by_another(
+                [(
+                    beside[0][3] if beside[0] is not None else {},
+                    beside[5],
+                    beside[1],
+                    beside[6],
+                    beside_noters,
+                )],
+                held,
+                [execution] if execution else [],
+                size=size if measured else None,
+                written=request_written,
+            )
+        ):
+          # The record notes there what another execution was asked.
+          requests[held] = ""
+        notes = held in requests and (request_hash is not None or ran_steps)
+        if measured or notes:
+          told = max(
+              stamps.get(held, 0),
+              unsized_at,
+              beside[5].get(held, 0),
+              beside[6].get(held, 0),
+          )
+          if measured:
+            sizes[held] = size
+            stamps[held] = _new_stamp(told)
+          else:
+            noted[held] = _new_stamp(told)
+        elif unsized_at and held in requests:
+          noted[held] = unsized_at
+      _write_held_marker(
+          path,
+          (hashes, over, new_held_marker_tag(), sizes),
+          requests,
+          merge_execution_hashes(executions, [execution] if execution else []),
+          stamps=stamps,
+          noted=noted,
+          noters=noters,
+      )
+      return True
+  except (OSError, RuntimeError, ValueError):
+    return False
+
+
+def read_held_marker(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[list[str], bool] | None:
+  """The transcripts ``held-<digest>.json`` lists, and whether it lost one.
+
+  None when there is no marker: nothing, a link, or anything but a regular
+  file in its place. A marker that cannot be read or makes no sense lists no
+  transcript and counts as having lost track of one. Creates nothing.
+  """
+  seen = read_held_marker_with_tag(state_dir, conversation_id, env=env)
+  return None if seen is None else (seen[0], seen[1])
+
+
+def read_held_marker_with_tag(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> _HeldMarker | None:
+  """What read_held_marker returns, the marker's tag, and transcript sizes.
+
+  Each write gives the marker a new random tag, so two reads that return the
+  same tag read the same write. A marker with no such tag, as one that cannot
+  be read, returns an empty one. The sizes are, by transcript, how large each
+  was when the last event of the held turn named it, where that is known.
+  """
+  return _held_marker_doc(
+      _existing_state_path(state_dir, "held", conversation_id, env=env)
+  )
+
+
+def read_skip_record(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> _HeldMarker | None:
+  """What ``skip-<digest>.json`` holds, as read_held_marker_with_tag does.
+
+  A turn start skips a held turn only in the state its own config names. A
+  conversation may have, or start, another one elsewhere, which knows nothing
+  of that turn, once an event names no workspace or a config names another
+  state_dir. So this record of what was skipped outlives the held marker, and
+  holds such a state back as the marker does, until a turn starts there. One
+  that keeps the tag of the record skipped it already. Creates nothing.
+  """
+  return _held_marker_doc(
+      _existing_state_path(state_dir, "skip", conversation_id, env=env)
+  )
+
+
+def read_skip_record_with_absorbed(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[_HeldMarker | None, list[str]]:
+  """What read_skip_record returns, and the tags of the writes it holds all of.
+
+  A held marker or record written with one of those holds nothing the record
+  does not (see share_held_records), so a state that skipped the record
+  skipped that too. Both are of one read.
+  """
+  doc = _held_doc(_existing_state_path(state_dir, "skip", conversation_id, env=env))
+  return doc[0], doc[3]
+
+
+def read_skip_record_with_grown(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[_HeldMarker | None, list[str], dict[str, int]]:
+  """What read_skip_record_with_absorbed returns, and what transcripts grew to.
+
+  That is the size each transcript the record lists grew to while it kept
+  its tag, where that is more than the record knew when it took it (see
+  add_to_skip_record). A state that keeps the tag skipped a transcript only
+  as far as it was when a turn started there, or read it to since, so one
+  that grew past that holds such a state back as the record holds back one
+  that did not skip it. All are of one read.
+  """
+  doc = _held_doc(
+      _existing_state_path(state_dir, "skip", conversation_id, env=env)
+  )
+  return doc[0], doc[3], doc[4]
+
+
+def read_skip_record_with_stamps(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[_HeldMarker | None, list[str], dict[str, int], dict[str, int]]:
+  """What read_skip_record_with_grown returns, and when each size was told.
+
+  That is the stamp of each size the record holds (see newest_held_sizes).
+  All are of one read.
+  """
+  doc = _held_doc_with_stamps(
+      _existing_state_path(state_dir, "skip", conversation_id, env=env)
+  )
+  return doc[0], doc[3], doc[4], doc[5]
+
+
+def read_held_marker_with_stamps(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[_HeldMarker | None, dict[str, int]]:
+  """What read_held_marker_with_tag returns, and when each size was told.
+
+  That is the stamp of each size the marker holds (see newest_held_sizes).
+  Both are of one read.
+  """
+  doc = _held_doc_with_stamps(
+      _existing_state_path(state_dir, "held", conversation_id, env=env)
+  )
+  return doc[0], doc[5]
+
+
+def read_held_requests_with_stamps(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> list[_HeldNotes]:
+  """What the held marker and skip record there hold for newest_held_requests.
+
+  Of each, the sizes it holds, when each was told, the requests it notes,
+  when each was noted by an event that told no size (see _listed_noted),
+  what is kept of the noter of each known (see noted_by_another), and its
+  tag, empty for none, as of one read.
+  """
+  told: list[_HeldNotes] = []
+  for kind in ("held", "skip"):
+    noters: dict[str, str] = {}
+    marker, requests, _executions, _absorbed, _grown, stamps, noted = (
+        _held_doc_with_notes(
+            _existing_state_path(state_dir, kind, conversation_id, env=env),
+            noters_out=noters,
+            keep_asks=True,
+        )
+    )
+    told.append((
+        marker[3] if marker is not None else {},
+        stamps,
+        requests,
+        noted,
+        noters,
+        marker[2] if marker is not None else "",
+    ))
+  return told
+
+
+def read_held_requests(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    request_written: RequestWritten | None = None,
+) -> dict[str, str]:
+  """What the held marker and skip record there hold of note_held_request.
+
+  A request either notes is written since only where a size the other told
+  later says so (see newest_held_requests).
+  """
+  return newest_held_requests(
+      *read_held_requests_with_stamps(state_dir, conversation_id, env=env),
+      written=request_written,
+  )
+
+
+def read_held_executions(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+  """The executions the skip record and held marker there hold back."""
+  return merge_execution_hashes(
+      *(
+          _held_doc(
+              _existing_state_path(state_dir, kind, conversation_id, env=env)
+          )[2]
+          for kind in ("skip", "held")
+      )
+  )
+
+
+def add_to_skip_record(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    marker: _HeldMarker,
+    seen: _HeldMarker | None,
+    *,
+    env: Mapping[str, str] | None = None,
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+    request_hash: str | None = None,
+    ran_steps: bool = False,
+    executions: Sequence[str] = (),
+    request_written: RequestWritten | None = None,
+    absorbed: Sequence[str] = (),
+    held_dir: str | os.PathLike[str] | None = None,
+    renew_tag: bool = False,
+    current_sizes: bool = False,
+    stamps: Mapping[str, int] | None = None,
+) -> bool:
+  """Adds what ``marker`` lists to the skip record (see read_skip_record).
+
+  ``seen`` is the record as the caller read it. The record takes the tag of
+  ``marker``, or a new one when it was written since, as the state that keeps
+  that tag did not skip what was added; with no tag it keeps its own, so a
+  state that skipped it before still counts as having done so. With
+  ``renew_tag`` it does so only where this adds to it no transcript, request
+  or execution, nor that one was lost track of, and a request it noted is
+  not found written since: else it takes a new tag, as a state that skipped
+  it before did not skip that. A larger size of a transcript it lists keeps
+  the tag, but while it does, the record notes the size each grew to (see
+  read_skip_record_with_grown): a state that skipped it before skipped that
+  transcript only as far as it was then, or read it to since. That is gone
+  once it takes another tag, as no state skipped it with that one yet. Of
+  each transcript the record keeps the size told last (see
+  newest_held_sizes): with ``renew_tag``, as of an event that tells how large
+  each is now, or ``current_sizes``, as of a blocked event, whose new tag the
+  record takes then anyway, the sizes of ``marker`` are told now, later than
+  the size or the note the record or the held marker next to it holds of
+  each, as both are written under its lock; else ``stamps`` holds when each
+  was told, as a held marker keeps it. So a size a marker tells that was told
+  before one the record holds changes nothing.
+  A smaller one told after is another file, read from its start: the record
+  keeps that size, 0 for an empty one, looks for a request it noted there in
+  all of it, and takes a new tag where it would else keep its own.
+  Nothing is written while the lock of its directory cannot be taken within
+  ``lock_timeout_s``: another hook may write the record meanwhile, and what
+  either adds would be lost. The requests a held marker there says are not
+  written yet are kept too, and that of the event (see note_held_request for
+  ``request_hash``, ``ran_steps`` and ``request_written``). One the record or
+  that held marker noted counts as written since only where a size of
+  ``marker`` or the record told after it says so (see newest_held_requests).
+  Where the event names a request or ran steps, in a transcript ``marker``
+  tells no size of, the record keeps when it noted the request there, also
+  where that was noted already, later than what the record and the held
+  markers it reads hold of that transcript, as it keeps that of each kept
+  that was noted so (see _listed_noted).
+  The ``executions`` that marker holds back are kept too, and those of a
+  held marker there (see execution_hash). A request kept keeps what is kept
+  of the execution whose event noted it, where the record or that held
+  marker keeps that, as an event of another may be of another turn, whose
+  request is not known (see note_held_request). So where the event ran
+  steps but notes nothing in a transcript, while the held marker read notes
+  there a request an event of another execution noted, the record notes
+  that the request is not known, as it would else take that one from the
+  marker (see noted_by_another). The record notes the
+  tag it had when it takes another, as it still holds all that was written
+  with that (see share_held_records), and each of ``absorbed`` a held marker
+  there is still written with: the tag of one ``marker`` holds all of, as
+  what a turn start skipped of it. The held marker meant is the one kept
+  with the record, or the one in ``held_dir`` when given, as one a turn
+  start read in another directory. That one is read again here, without its
+  lock where it is kept elsewhere, and may be gone, written since or not
+  readable for now. So nothing is written then unless it is still the write
+  the caller read: one with the tag of each of ``absorbed``, or, with none,
+  one that can be read. What it holds would else be left out, and the
+  caller removes it only while it has the tag it read (see
+  unlink_held_marker). Best effort, as mark_transcript_held is; returns
+  whether it was written.
+  """
+  try:
+    directory = ensure_private_dir(state_dir, env=env)
+    digest = _conv_digest(conversation_id or "default")
+    path = directory / f"skip-{digest}.json"
+    held_path = (
+        directory / f"held-{digest}.json"
+        if held_dir is None
+        else _existing_state_path(held_dir, "held", conversation_id, env=env)
+    )
+    with _held_marker_lock(directory, lock_timeout_s) as locked:
+      if not locked:
+        return False
+      cur_noters: dict[str, str] = {}
+      cur, noted, kept, had, grown, cur_stamps, cur_noted = (
+          _held_doc_with_notes(path, noters_out=cur_noters, keep_asks=True)
+      )
+      hashes, over, tag, sizes = cur if cur is not None else ([], False, "", {})
+      if marker[2]:
+        tag = marker[2] if cur == seen else ""
+      held_noters: dict[str, str] = {}
+      (
+          held,
+          held_requests,
+          held_executions,
+          _absorbed,
+          _grown,
+          held_stamps,
+          held_noted,
+      ) = _held_doc_with_notes(
+          held_path, noters_out=held_noters, keep_asks=True
+      )
+      if held_dir is not None and (
+          held is None
+          or held == ([], True, "", {})
+          or any(t != held[2] for t in absorbed)
+      ):
+        return False
+      # The sizes and notes of the held marker written under this lock.
+      beside_stamps, beside_noted = (
+          (held_stamps, held_noted)
+          if held_dir is None
+          else _held_doc_with_notes(directory / f"held-{digest}.json")[5:]
+      )
+      if renew_tag or current_sizes:
+        told = {
+            h: _new_stamp(
+                max(
+                    cur_stamps.get(h, 0),
+                    cur_noted.get(h, 0),
+                    beside_stamps.get(h, 0),
+                    beside_noted.get(h, 0),
+                )
+            )
+            for h in marker[3]
+        }
+      else:
+        told = dict(stamps or {})
+      new_sizes, new_stamps = newest_held_sizes(
+          (sizes, cur_stamps), (marker[3], told)
+      )
+      # One smaller than the record knew is another file, as a hook then
+      # reads it from its start: what was known of it is dropped.
+      shrunk = {h for h, s in new_sizes.items() if s < sizes.get(h, 0)}
+      merged = (
+          [*(h for h in hashes if h not in marker[0]), *marker[0]],
+          bool(over or marker[1]),
+          tag or new_held_marker_tag(),
+          new_sizes,
+      )
+      # Only a size the record takes its own from tells that a request noted
+      # is written since, and only one told after it.
+      measured = ((sizes, cur_stamps), (marker[3], told))
+      # When each request kept was noted by an event that told no size.
+      unsized: dict[str, int] = {}
+      noters: dict[str, str] = {}
+      requests = newest_held_requests(
+          (sizes, cur_stamps, noted, cur_noted, cur_noters),
+          written=request_written,
+          sized=measured,
+          noted_out=unsized,
+          asks_out=noters,
+      )
+      beside_noters: dict[str, str] = {}
+      beside_requests = newest_held_requests(
+          (
+              held[3] if held is not None else {},
+              held_stamps,
+              held_requests,
+              held_noted,
+              held_noters,
+          ),
+          written=request_written,
+          sized=measured,
+          noted_out=unsized,
+          asks_out=beside_noters,
+      )
+      for h, request in beside_requests.items():
+        if request and requests.get(h) == request and not noters.get(h):
+          # Those the held marker keeps noted it in the record as well.
+          _merge_note(requests, noters, h, request, beside_noters.get(h, ""))
+      for added in marker[0]:
+        size = marker[3].get(added, 0)
+        note_held_request(
+            requests,
+            added,
+            request_hash,
+            ran_steps,
+            size,
+            size,
+            noters=noters,
+            executions=executions,
+            keep_asks=True,
+        )
+        if (
+            request_hash is None
+            and ran_steps
+            and added not in requests
+            and noted_by_another(
+                [(
+                    held[3] if held is not None else {},
+                    held_stamps,
+                    held_requests,
+                    held_noted,
+                    held_noters,
+                )],
+                added,
+                executions,
+                size=(
+                    marker[3].get(added)
+                    if renew_tag or current_sizes
+                    else None
+                ),
+                written=request_written,
+            )
+        ):
+          # The held marker notes there what another execution was asked,
+          # which the record would else take from it (see below).
+          requests[added] = ""
+        if (
+            added not in marker[3]
+            and added in requests
+            and (request_hash is not None or ran_steps)
+        ):
+          unsized[added] = _new_stamp(
+              max(
+                  unsized.get(added, 0),
+                  cur_noted.get(added, 0),
+                  new_stamps.get(added, 0),
+                  held_stamps.get(added, 0),
+                  held_noted.get(added, 0),
+                  beside_stamps.get(added, 0),
+                  beside_noted.get(added, 0),
+              )
+          )
+      for h, request in beside_requests.items():
+        _merge_note(requests, noters, h, request, beside_noters.get(h, ""))
+      unsized = {
+          h: at
+          for h, at in unsized.items()
+          if h in requests and at > new_stamps.get(h, 0)
+      }
+      all_executions = merge_execution_hashes(
+          kept, list(executions), held_executions
+      )
+      if renew_tag and (
+          shrunk
+          or set(merged[0]) != set(hashes)
+          or merged[1] != over
+          or requests != noted
+          or noters != cur_noters
+          or set(all_executions) != set(kept)
+      ):
+        merged = (merged[0], merged[1], new_held_marker_tag(), merged[3])
+      elif shrunk and cur is not None and merged[2] == cur[2]:
+        # A state that skipped the record skipped what was in that file, but
+        # nothing written to the one in its place.
+        merged = (merged[0], merged[1], new_held_marker_tag(), merged[3])
+      if cur is not None and merged[2] == cur[2]:
+        grown = merge_held_sizes(
+            grown, {h: s for h, s in merged[3].items() if s > sizes.get(h, 0)}
+        )
+      else:
+        grown = {}
+      taken = [
+          t
+          for t in _merge_tags(
+              had,
+              [cur[2]] if cur is not None else [],
+              [t for t in absorbed if held is not None and t == held[2]],
+          )
+          if t != merged[2]
+      ]
+      if (
+          merged != cur
+          or requests != noted
+          or noters != cur_noters
+          or all_executions != kept
+          or set(taken) != set(had)
+          or new_stamps != cur_stamps
+          or unsized != cur_noted
+      ):
+        _write_held_marker(
+            path,
+            merged,
+            requests,
+            all_executions,
+            taken,
+            grown,
+            new_stamps,
+            unsized,
+            noters=noters,
+        )
+      return True
+  except (OSError, RuntimeError, ValueError):
+    return False
+
+
+def share_held_records(
+    from_dir: str | os.PathLike[str],
+    to_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+    request_written: RequestWritten | None = None,
+    remove: bool = True,
+    unshared: list[str] | None = None,
+) -> _HeldMarker | None:
+  """Adds what is held in ``from_dir`` to the skip record in ``to_dir``.
+
+  The states of a conversation look in more than one directory, and keep what
+  a held turn left in the first of them they can write to, ``to_dir``. What
+  another one holds, as kept there while that could not be written, is added
+  to the record there, which tells them (see read_skip_record), with the
+  requests noted (see note_held_request) and the size of each transcript
+  told last. The record takes a new tag when a held marker or record it did
+  not take yet is added, even when that adds nothing it does not hold: a state
+  that keeps its tag did not skip a turn held since. With none, it takes the
+  tag of what is added. It notes the tags of the writes it holds all of, its
+  own before too (see read_skip_record_with_absorbed). The requests of one it
+  took already are not added again: a turn start may have found them written
+  since. The executions either holds back are added too (see execution_hash),
+  and ``request_written`` tells which request noted is written by then. The
+  marker in ``from_dir`` stays for the state there; the record is removed if
+  not written since, but only with ``remove``: as once ``to_dir`` is the one
+  directory every state reads. Returns that marker when the record in
+  ``to_dir`` holds all of it. Best effort: what cannot be written there stays
+  where it is, and its kind is added to ``unshared``. So does what the record
+  does not hold yet while the lock of ``to_dir`` is not free: it is not written
+  then, as another hook may write it meanwhile and what it adds would be lost.
+  Nothing is done when both name the same directory. Only a file is added:
+  where ``from_dir`` cannot be looked in, as when a file took its place, the
+  states that read it hold back what it may hold meanwhile (see _held_doc),
+  which the record would else keep for good. A record copied whole keeps
+  what it notes its transcripts grew to as well, as it keeps its tag (see
+  read_skip_record_with_grown). Each size keeps the stamp of when it was
+  told last (see newest_held_sizes): where only that is later, the record
+  takes it, and keeps all else, its tag too. A request either noted counts
+  as written since only where a size the other told after it says so (see
+  newest_held_requests). One an event that told no size noted keeps when
+  (see _listed_noted).
+  """
+  shared: _HeldMarker | None = None
+  for kind in ("held", "skip"):
+    path = _existing_state_path(from_dir, kind, conversation_id, env=env)
+    try:
+      if path is None or not stat.S_ISREG(os.lstat(path).st_mode):
+        continue
+    except (OSError, ValueError):
+      continue
+    seen_noters: dict[str, str] = {}
+    seen = _held_doc_with_notes(path, noters_out=seen_noters, keep_asks=True)
+    (
+        marker,
+        held_requests,
+        held_executions,
+        held_absorbed,
+        held_grown,
+        held_stamps,
+        held_noted,
+    ) = seen
+    if marker is None:
+      continue
+    # Whether the record in to_dir holds all of it by now.
+    complete = False
+    try:
+      directory = ensure_private_dir(to_dir, env=env)
+      if same_directory(path.parent, directory):
+        # Another name of it: the record would be removed as shared.
+        break
+      to_path = directory / f"skip-{_conv_digest(conversation_id or 'default')}.json"
+      with _held_marker_lock(directory, lock_timeout_s) as to_locked:
+        cur_noters: dict[str, str] = {}
+        cur, noted, kept, had, cur_grown, cur_stamps, cur_noted = (
+            _held_doc_with_notes(
+                to_path, noters_out=cur_noters, keep_asks=True
+            )
+        )
+        taken = bool(
+            marker[2]
+            and cur is not None
+            and (marker[2] == cur[2] or marker[2] in had)
+        )
+        # When each request kept was noted by an event that told no size.
+        unsized: dict[str, int] = {}
+        noters: dict[str, str] = {}
+        requests = newest_held_requests(
+            (
+                cur[3] if cur is not None else {},
+                cur_stamps,
+                noted,
+                cur_noted,
+                cur_noters,
+            ),
+            (
+                marker[3],
+                held_stamps,
+                {} if taken else held_requests,
+                held_noted,
+                seen_noters,
+            ),
+            written=request_written,
+            noted_out=unsized,
+            asks_out=noters,
+        )
+        executions = merge_execution_hashes(kept, held_executions)
+        merged = marker
+        merged_stamps = held_stamps
+        absorbed: list[str] = []
+        if cur is not None:
+          sizes, merged_stamps = newest_held_sizes(
+              (cur[3], cur_stamps), (marker[3], held_stamps)
+          )
+          merged = (
+              [*(h for h in cur[0] if h not in marker[0]), *marker[0]],
+              cur[1] or marker[1],
+              "",
+              sizes,
+          )
+          absorbed = [*had, cur[2]]
+        unsized = {
+            h: at
+            for h, at in unsized.items()
+            if h in requests and at > merged_stamps.get(h, 0)
+        }
+        if (
+            cur is None
+            or (marker[2] and not taken)
+            or set(merged[0]) != set(cur[0])
+            or (merged[1], merged[3], requests, noters, executions)
+            != (cur[1], cur[3], noted, cur_noters, kept)
+        ):
+          # Only under the lock: another hook may write the record meanwhile,
+          # and what either adds would be lost.
+          if to_locked:
+            absorbed += [*(held_absorbed if kind == "skip" else ()), marker[2]]
+            tag = merged[2] or new_held_marker_tag()
+            _write_held_marker(
+                to_path,
+                (merged[0], merged[1], tag, merged[3]),
+                requests,
+                executions,
+                absorbed,
+                held_grown if merged[2] else {},
+                merged_stamps,
+                unsized,
+                noters=noters,
+            )
+            complete = True
+        elif cur is not None and (merged_stamps, unsized) != (
+            cur_stamps,
+            cur_noted,
+        ):
+          # It holds all of it, but a size it holds was told again since, or
+          # a request it notes was noted since by an event that told no size:
+          # it takes that stamp, and keeps all else, its tag too, as a size
+          # told between the two would else count as told last.
+          if to_locked:
+            _write_held_marker(
+                to_path,
+                cur,
+                noted,
+                kept,
+                had,
+                cur_grown,
+                merged_stamps,
+                unsized,
+                noters=cur_noters,
+            )
+            complete = True
+        else:
+          complete = True
+      if not complete and unshared is not None:
+        unshared.append(kind)
+      if not to_locked:
+        continue
+      if kind == "held":
+        shared = marker
+        continue
+      if not remove:
+        continue
+      with _held_marker_lock(path.parent, lock_timeout_s) as from_locked:
+        again: dict[str, str] = {}
+        if (
+            from_locked
+            and _held_doc_with_notes(path, noters_out=again, keep_asks=True)
+            == seen
+            and again == seen_noters
+        ):
+          os.unlink(path)
+    except (OSError, RuntimeError, ValueError):
+      if not complete and unshared is not None:
+        unshared.append(kind)
+  return shared
+
+
+def same_directory(
+    first: str | os.PathLike[str], second: str | os.PathLike[str]
+) -> bool:
+  """Whether two paths name one directory, as through ``..`` or a link.
+
+  Where either is not there, whether both lead to the same place.
+  """
+  try:
+    return os.path.samefile(first, second)
+  except (OSError, ValueError):
+    pass
+  try:
+    return os.path.realpath(first) == os.path.realpath(second)
+  except (OSError, ValueError):
+    return False
+
+
+def unlink_held_marker(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    seen: tuple[Sequence[str], bool] | _HeldMarker | None = None,
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+) -> None:
+  """Removes ``held-<digest>.json`` when it is a regular file; best effort.
+
+  With ``seen``, what read_held_marker or read_held_marker_with_tag returned
+  earlier, it is removed only while it was not written since, so a
+  transcript marked held since then is not forgotten: while it has the tag
+  that was read, when one was; else while it lists nothing more than was
+  read, and, when that was read with its tag, has none. That is checked
+  under the lock mark_transcript_held rewrites it under; one that cannot be
+  taken within ``lock_timeout_s`` leaves the marker.
+  """
+  path = _existing_state_path(state_dir, "held", conversation_id, env=env)
+  if path is None:
+    return
+  try:
+    with _held_marker_lock(path.parent, lock_timeout_s) as held:
+      if not held or not stat.S_ISREG(os.lstat(path).st_mode):
+        return
+      if seen is not None:
+        now = _held_marker_doc(path)
+        if now is None:
+          return
+        seen_tag = seen[2] if len(seen) > 2 else None
+        if seen_tag:
+          if now[2] != seen_tag:
+            return
+        elif (
+            (seen_tag is not None and now[2])
+            or not set(now[0]) <= set(seen[0])
+            or (now[1] and not seen[1])
+        ):
+          return
+      os.unlink(path)
+  except (OSError, ValueError):
+    pass
+
+
 def unlink_replay_if_present(
     state_dir: str | os.PathLike[str],
     conversation_id: str,
@@ -2764,6 +5539,7 @@ def _sanitize_rollback_bytes(
     for transient_key in (
         "_active_cursor_reset",
         "_unexpanded_tilde_root_scrubbed",
+        "_unexpanded_tilde_child_scrubbed",
         "_tx_hold",
     ):
       parsed.pop(transient_key, None)
@@ -4487,8 +7263,28 @@ def _resolve_state_current_policy(
     *,
     env: Mapping[str, str] | None = None,
     config_path: str | None = None,
+    refused_out: set[str] | None = None,
+    resolved_out: dict[str, str] | None = None,
+    scanned_out: dict[str, str] | None = None,
+    pending_out: set[str] | None = None,
+    child_dry_run_out: list[bool] | None = None,
 ) -> tuple[str | None, bool]:
-  """Re-resolves current disk privacy_mode & dry_run for a paused conversation."""
+  """Re-resolves current disk privacy_mode & dry_run for a paused conversation.
+
+  With ``refused_out``, a workspace whose own config cannot be read adds the
+  hash of its path there and counts only with what the layers that could be
+  read set, so the caller can have its policy checked again later. Without
+  it, such a workspace counts as metadata_only and dry-run. With
+  ``resolved_out``, each workspace path found on disk is added there under
+  the hash of that path. With ``scanned_out``, a child the conversation kept
+  only as the last one it ran in, found by a search below the owner, is added
+  there under the hash of its path, so the caller can list it. With
+  ``pending_out``, such a child that cannot be searched for, as the owner
+  cannot be found, adds that hash there instead of failing closed, so the
+  caller can list it to be checked by a later event that finds the owner.
+  With ``child_dry_run_out``, True is added there when a workspace other than
+  the owner forces dry_run, or a child fails closed to it.
+  """
   owner_root = raw_state.get("workspace_root")
   child_root = raw_state.get("effective_workspace_root")
   saved_cfg = raw_state.get("config_path")
@@ -4516,8 +7312,53 @@ def _resolve_state_current_policy(
   has_symlink_root = False
   raw_owner_hash = raw_state.get("workspace_root_hash")
   raw_eff_hash = raw_state.get("effective_workspace_root_hash")
+  child_entries = _sanitize_child_roots(raw_state.get("child_workspace_roots"))
+  # A child whose policy could not be read when last checked, and whose path
+  # is kept but cannot be checked again here, fails closed. One kept only by
+  # the hashes of its path is looked for further down.
+  blocked_child_unchecked = False
+  for entry in child_entries:
+    child_r = entry["r"]
+    if entry["b"] and child_r:
+      try:
+        checkable = (
+            not os.path.islink(child_r)
+            and os.path.isdir(child_r)
+            and os.path.normpath(os.path.realpath(child_r))
+            == os.path.normpath(child_r)
+        )
+      except (OSError, ValueError):
+        checkable = False
+      if not checkable:
+        blocked_child_unchecked = True
+  stored_dry_run = bool(raw_state.get("dry_run") is True)
+  # A state saved before children were listed keeps only the last workspace
+  # the conversation ran in. Unless that is the owner, it is a child whose
+  # steps may not be sent yet, as is each child listed with its path; one of
+  # them reached through a link cannot be checked, so the conversation fails
+  # closed. So does a last workspace below the owner named by a ~ that cannot
+  # be expanded, listed or not: no path of it is known to list. The owner
+  # reached through a link, or a last workspace the list stands for, only
+  # counts as metadata_only. A path kept without its hash that resolves
+  # elsewhere than where it lies below the owner is reached through a link.
+  legacy_list = "child_workspace_roots" not in raw_state
+  eff_below_owner = bool(
+      isinstance(child_root, str)
+      and child_root.strip()
+      and child_root.strip()
+      != (owner_root.strip() if isinstance(owner_root, str) else "")
+      and not (_is_hex_hash(raw_eff_hash) and raw_eff_hash == raw_owner_hash)
+  )
+  eff_is_child = legacy_list and eff_below_owner
   covered_hashes: set[str] = set()
-  for raw_r, saved_h in ((owner_root, raw_owner_hash), (child_root, raw_eff_hash)):
+  owner_real = ""
+  for role, raw_r, saved_h in (
+      ("owner", owner_root, raw_owner_hash),
+      ("last", child_root, raw_eff_hash),
+      *(("child", e["r"], e["h"]) for e in child_entries if e["r"]),
+  ):
+    is_child = role == "child" or (role == "last" and eff_is_child)
+    below_owner = role == "child" or (role == "last" and eff_below_owner)
     if isinstance(raw_r, str) and raw_r.strip():
       cleaned = raw_r.strip()
       exp_cleaned = (
@@ -4527,27 +7368,50 @@ def _resolve_state_current_policy(
       )
       if _has_unexpanded_tilde(exp_cleaned):
         has_symlink_root = True
+        blocked_child_unchecked = blocked_child_unchecked or below_owner
         continue
       abs_cleaned = os.path.normpath(os.path.abspath(exp_cleaned))
       real_cleaned = os.path.normpath(os.path.realpath(abs_cleaned))
-      if os.path.islink(abs_cleaned) or os.path.islink(real_cleaned):
+      saved_h_str = saved_h.strip() if isinstance(saved_h, str) else ""
+      if (
+          os.path.islink(abs_cleaned)
+          or os.path.islink(real_cleaned)
+          or (
+              real_cleaned != abs_cleaned
+              and (
+                  path_hash(real_cleaned) != saved_h_str
+                  if saved_h_str
+                  else (
+                      below_owner
+                      and not _same_below_owner(
+                          owner_real, abs_cleaned, real_cleaned
+                      )
+                  )
+              )
+          )
+      ):
         has_symlink_root = True
-      elif real_cleaned != abs_cleaned:
-        saved_h_str = saved_h.strip() if isinstance(saved_h, str) else ""
-        if saved_h_str and path_hash(real_cleaned) != saved_h_str:
-          has_symlink_root = True
-        else:
-          covered_hashes.add(path_hash(abs_cleaned))
-          if real_cleaned not in roots:
-            roots.append(real_cleaned)
-      else:
-        covered_hashes.add(path_hash(abs_cleaned))
-        if abs_cleaned not in roots:
-          roots.append(abs_cleaned)
+        blocked_child_unchecked = blocked_child_unchecked or is_child
+        continue
+      if role == "owner":
+        owner_real = real_cleaned
+      covered_hashes.add(path_hash(abs_cleaned))
+      if real_cleaned not in roots:
+        roots.append(real_cleaned)
+  child_dry_run = False
+
+  def note_child_dry_run() -> None:
+    nonlocal child_dry_run
+    child_dry_run = True
+    if child_dry_run_out is not None and not child_dry_run_out:
+      child_dry_run_out.append(True)
+
   try:
     config_mod = importlib.import_module(f"{_pkg}.config" if _pkg else "config")
   except Exception:
-    return "metadata_only", bool(raw_state.get("dry_run") is True)
+    if blocked_child_unchecked or any(not e["r"] for e in child_entries):
+      note_child_dry_run()
+    return "metadata_only", bool(stored_dry_run or child_dry_run)
   live_pm: str | None = "metadata_only" if has_symlink_root else None
   live_dry_run = False
   gpath = (
@@ -4555,18 +7419,20 @@ def _resolve_state_current_policy(
       if eff_cfg_path is not None
       else config_mod.default_global_config_path(clean_env)
   )
-  if _has_unexpanded_tilde(gpath):
-    return "metadata_only", bool(raw_state.get("dry_run") is True)
-  has_global_cfg = os.path.lexists(gpath)
+  # A global config that cannot be read (a link to nothing included), or whose
+  # home-relative path cannot be resolved, may hold an opt-out or limits: the
+  # conversation stays metadata_only with its stored dry_run, and no global
+  # project rule is matched. The workspace configs are still read below, so a
+  # dry_run one of them sets is kept. A missing file is no refusal.
+  global_unreadable = _has_unexpanded_tilde(gpath)
   global_cfg: dict[str, Any] | None = None
   global_explicitly_disabled = False
-  if has_global_cfg:
-    global_cfg, _global_warn = config_mod._read_json_dict(
+  if not global_unreadable:
+    global_cfg, global_warn = config_mod._read_json_dict(
         gpath, reject_symlink=False
     )
-    if global_cfg is None:
-      # Fail closed on malformed/unreadable global config file.
-      return "metadata_only", bool(raw_state.get("dry_run") is True)
+    global_unreadable = global_cfg is None and bool(global_warn)
+  if global_cfg is not None:
     defaults_sec = global_cfg.get("defaults")
     defaults_enabled = (
         config_mod._parse_bool(defaults_sec.get("enabled"))
@@ -4584,7 +7450,7 @@ def _resolve_state_current_policy(
   covered_hashes.update(path_hash(r) for r in roots)
   uncovered_hashes = {
       str(h)
-      for h in (raw_owner_hash, raw_eff_hash)
+      for h in (raw_owner_hash, raw_eff_hash, *(e["h"] for e in child_entries))
       if _is_hex_hash(h) and str(h) not in covered_hashes
   }
   if uncovered_hashes and global_cfg is not None:
@@ -4608,10 +7474,89 @@ def _resolve_state_current_policy(
         )
     ):
       live_pm = "metadata_only"
+  # A child kept only by the hashes of its path, as under metadata_only, is
+  # found again below the owner, itself found as a workspace found above or
+  # its own directory, so its policy is checked. A child kept only as the last
+  # one the conversation ran in, by a state saved before children were
+  # listed, is searched for below the owner; once they are listed, the list
+  # holds each child that may still matter, and one it no longer lists was
+  # forgotten. Steps run in one that cannot be found may still wait to be
+  # sent, so the conversation fails closed; one known to be gone is
+  # forgotten, unless its policy could not be read when last checked. While
+  # the owner cannot be found, as when the global config cannot be read,
+  # nothing about a child is told, so none of what it fails closed to is
+  # kept: the child stays listed, and a later event checks it (see
+  # handle_hook).
+  found_hashes = covered_hashes | {path_hash(r) for r in roots}
+  owner_hash = (
+      str(raw_owner_hash)
+      if _is_hex_hash(raw_owner_hash)
+      else _canonical_root_hash(owner_root, env=clean_env)
+  )
+  owner_path = _owner_root_of(roots, owner_hash)
+  if owner_path and owner_path not in roots:
+    roots.append(owner_path)
+    found_hashes.add(owner_hash)
+
+  def is_link(path: str) -> bool:
+    return bool(config_mod._is_symlink_or_junction(Path(path))[0])
+
+  for entry in child_entries:
+    if entry["r"] or entry["h"] in found_hashes:
+      continue
+    where, path = _find_listed_child(
+        owner_path, entry, path_hash, is_link=is_link
+    )
+    if where == "found":
+      roots.append(path)
+      found_hashes.add(entry["h"])
+    elif where == "lost" or (where == "gone" and entry["b"]):
+      live_pm = "metadata_only"
+      live_dry_run = True
+      note_child_dry_run()
+  eff_hash = str(raw_eff_hash) if _is_hex_hash(raw_eff_hash) else ""
+  if (
+      legacy_list
+      and eff_hash
+      and eff_hash != owner_hash
+      and eff_hash not in found_hashes
+      and eff_hash not in {e["h"] for e in child_entries}
+      and not (isinstance(child_root, str) and child_root.strip())
+  ):
+    scanned = (
+        _scan_for_child_dir(owner_path, eff_hash, path_hash, is_link=is_link)
+        if owner_path
+        else ""
+    )
+    if scanned:
+      roots.append(scanned)
+      found_hashes.add(eff_hash)
+      if scanned_out is not None:
+        scanned_out[eff_hash] = scanned
+    elif not owner_path and pending_out is not None:
+      pending_out.add(eff_hash)
+    else:
+      live_pm = "metadata_only"
+      live_dry_run = True
+      note_child_dry_run()
+  if resolved_out is not None:
+    for r in roots:
+      resolved_out.setdefault(path_hash(r), r)
+  if global_unreadable:
+    live_pm = "metadata_only"
+    if stored_dry_run:
+      live_dry_run = True
   probe_env = dict(clean_env)
   if not global_explicitly_disabled:
     probe_env["BQAA_TRACE_ENABLED"] = "true"
   probe_env.setdefault("BQAA_PROJECT_ID", "probe-project")
+  owner_roots = {r for r in (owner_real, owner_path) if r}
+
+  def is_owner_root(path: str) -> bool:
+    return path in owner_roots or bool(
+        owner_hash and path_hash(path) == owner_hash
+    )
+
   resolve_targets: list[list[str] | None] = [[r] for r in roots] if roots else [None]
   for ws_arg in resolve_targets:
     try:
@@ -4621,16 +7566,43 @@ def _resolve_state_current_policy(
     except Exception:
       live_pm = "metadata_only"
       continue
+    refused = bool(getattr(rcfg, "refused", False))
+    if refused and ws_arg is not None and refused_out is not None:
+      # What a config that cannot be read fails closed to is no policy: kept,
+      # it would hold after the file is fixed.
+      refused_out.add(path_hash(ws_arg[0]))
+      readable_pm = getattr(rcfg, "readable_privacy_mode", "metadata_only")
+      if readable_pm == "metadata_only":
+        live_pm = "metadata_only"
+      elif live_pm is None:
+        live_pm = _sanitize_privacy_mode(readable_pm)
+      if getattr(rcfg, "readable_dry_run", True):
+        live_dry_run = True
+        if not is_owner_root(ws_arg[0]):
+          note_child_dry_run()
+      continue
     if rcfg.privacy_mode == "metadata_only" or not rcfg.enabled:
       live_pm = "metadata_only"
     elif live_pm is None and ws_arg is not None:
       live_pm = _sanitize_privacy_mode(rcfg.privacy_mode)
-    if rcfg.dry_run:
+    # A dry_run that only a global config it cannot read forced is not kept:
+    # that file may set none once it can be read again.
+    if (
+        rcfg.dry_run
+        if refused
+        else getattr(rcfg, "readable_dry_run", rcfg.dry_run)
+    ):
       live_dry_run = True
+      if ws_arg is not None and not is_owner_root(ws_arg[0]):
+        note_child_dry_run()
   if not roots:
     # Legacy owner-less state has no verifiable owner workspace on disk; fail
     # closed to metadata_only so an upgraded tightened workspace never leaks.
     live_pm = "metadata_only"
+  if blocked_child_unchecked:
+    live_pm = "metadata_only"
+    live_dry_run = True
+    note_child_dry_run()
   return live_pm, live_dry_run
 
 
@@ -4754,9 +7726,49 @@ def _build_replay_checkpoint(
   sweeper_owner_hash = (
       str(owner_workspace_hash) if _is_hex_hash(owner_workspace_hash) else ""
   )
+  refused_hashes: set[str] = set()
+  resolved_roots: dict[str, str] = {}
+  scanned_roots: dict[str, str] = {}
+  pending_roots: set[str] = set()
+  child_dry_flag: list[bool] = []
   live_pm, live_dry_run = _resolve_state_current_policy(
-      raw_state, env=env, config_path=config_path
+      raw_state,
+      env=env,
+      config_path=config_path,
+      refused_out=refused_hashes,
+      resolved_out=resolved_roots,
+      scanned_out=scanned_roots,
+      pending_out=pending_roots,
+      child_dry_run_out=child_dry_flag,
   )
+  # A workspace whose own config cannot be read now is listed as a child whose
+  # policy waits to be checked again, as a blocked event lists it, instead of
+  # what that config fails closed to being kept, with the hashes of its path
+  # below the owner so it is found again under metadata_only, which keeps no
+  # path. So is a child kept only as the last one the conversation ran in that
+  # a search found, or that could not be searched for, as the owner could not
+  # be found: that one is listed by the hash of its path, to be searched for
+  # by a later event. With no room left to list it, the conversation fails
+  # closed.
+  listed_hashes = {
+      e["h"] for e in _sanitize_child_roots(raw_state.get("child_workspace_roots"))
+  }
+  add_eff_root = bool(
+      saved_eff_hash
+      and (
+          saved_eff_hash in refused_hashes
+          or saved_eff_hash in scanned_roots
+          or saved_eff_hash in pending_roots
+      )
+      and saved_eff_hash != saved_owner_hash
+      and saved_eff_hash not in listed_hashes
+  )
+  if add_eff_root and len(listed_hashes) >= _MAX_CHILD_ROOTS:
+    add_eff_root = False
+    live_pm = "metadata_only"
+    live_dry_run = True
+    child_dry_flag.append(True)
+  child_dry_run = bool(child_dry_flag)
   if owner_privacy_mode == "metadata_only":
     effective_privacy_mode: str | None = "metadata_only"
   elif live_pm == "metadata_only":
@@ -4777,6 +7789,39 @@ def _build_replay_checkpoint(
   else:
     effective_privacy_mode = sweeper_pm
   effective_dry_run = bool(raw_state.get("dry_run") is True) or live_dry_run
+  held_steps = raw_state.get("held_steps") is True
+  held_keys: dict[str, Any] = {}
+  _put_held_transcripts(held_keys, raw_state)
+  child_roots = _sanitize_child_roots(
+      raw_state.get("child_workspace_roots"),
+      privacy_mode=effective_privacy_mode,
+  )
+  if add_eff_root:
+    owner_path = resolved_roots.get(saved_owner_hash, "")
+    eff_path = resolved_roots.get(saved_eff_hash, "")
+    chain = (
+        _child_dir_hashes(owner_path, eff_path, path_hash, _MAX_CHILD_CHAIN)
+        if owner_path and eff_path
+        else []
+    )
+    pending = saved_eff_hash in pending_roots
+    child_roots = _sanitize_child_roots(
+        [
+            *child_roots,
+            {
+                "h": saved_eff_hash,
+                "r": raw_eff_root,
+                "c": chain,
+                "o": saved_owner_hash if chain or pending else "",
+                "b": saved_eff_hash in refused_hashes,
+                "p": pending,
+            },
+        ],
+        privacy_mode=effective_privacy_mode,
+    )
+  for entry in child_roots:
+    if entry["h"] in refused_hashes:
+      entry["b"] = True
   raw_ver = raw_state.get("version")
   is_legacy_src = (
       not isinstance(raw_ver, int)
@@ -4953,6 +7998,54 @@ def _build_replay_checkpoint(
           privacy_mode=effective_privacy_mode,
       )
   )
+  if live_dry_run and (
+      raw_state.get("dry_run") is not True or held_steps or child_dry_run
+  ):
+    # A dry_run set here holds, as one a blocked event sets does, until the
+    # steps left unread are read: those in the transcript read last, and in
+    # each the conversation left before it was read to its end. An idle
+    # SessionStart must not lift it before then, nor may the conversation
+    # start over with no state, which reads its transcript from the start
+    # under no such limit. One already kept until held steps are read binds
+    # these too, as they may hold steps run where it is set now. An idle
+    # SessionStart lifts one kept otherwise, so one a child forces is held
+    # even then; one only the owner's own policy sets is checked again by
+    # each event.
+    held_steps = True
+    held = list(held_keys.get("held_transcript_hashes") or [])
+    for unread in (*prior_tx_offsets, tpath_hash):
+      if unread and unread not in held:
+        held.append(unread)
+    if len(held) > _MAX_HELD_TRANSCRIPTS:
+      del held[: len(held) - _MAX_HELD_TRANSCRIPTS]
+      held_keys["held_transcript_hashes_overflowed"] = True
+    if held:
+      held_keys["held_transcript_hashes"] = held
+    # What the turn wrote last keeps it as well, also what it writes late.
+    limit_turn(held_keys, tpath_hash, offset, dry_run=True)
+  # Starting over reads the transcript from its start under no limits. So a
+  # conversation that keeps dry_run or metadata_only, or names a last
+  # workspace other than the owner in a state saved before children were
+  # listed, keeps a checkpoint even before any of its transcript was read.
+  eff_named = raw_eff_root.strip() if isinstance(raw_eff_root, str) else ""
+  owner_named = (
+      raw_owner_root.strip() if isinstance(raw_owner_root, str) else ""
+  )
+  legacy_child = bool(
+      "child_workspace_roots" not in raw_state
+      and (eff_named or saved_eff_hash)
+      and not (saved_eff_hash and saved_eff_hash == saved_owner_hash)
+      and not (eff_named and eff_named == owner_named)
+  )
+  keeps_limits = bool(
+      effective_dry_run
+      or owner_privacy_mode == "metadata_only"
+      or (
+          effective_privacy_mode == "metadata_only"
+          and (saved_owner_hash or saved_eff_hash)
+      )
+      or legacy_child
+  )
   if (
       offset == 0
       and inv_num == 0
@@ -4991,6 +8084,10 @@ def _build_replay_checkpoint(
       and not open_spans
       and not completed_spans
       and not tool_meta
+      and not child_roots
+      and not held_steps
+      and not held_keys
+      and not keeps_limits
   ):
     return None
   ckpt: dict[str, Any] = {
@@ -5059,10 +8156,17 @@ def _build_replay_checkpoint(
     ckpt["privacy_mode"] = ckpt_pm
   if effective_dry_run:
     ckpt["dry_run"] = True
+  if held_steps:
+    ckpt["held_steps"] = True
+  ckpt.update(held_keys)
   if saved_owner_hash:
     ckpt["workspace_root_hash"] = saved_owner_hash
   if saved_eff_hash:
     ckpt["effective_workspace_root_hash"] = saved_eff_hash
+  if child_roots or "child_workspace_roots" in raw_state:
+    # Kept even when empty, so the state it is loaded into is not taken for
+    # one saved before children were listed (see _note_legacy_child_roots).
+    ckpt["child_workspace_roots"] = child_roots
   raw_owner_dest = raw_state.get("owner_destination_key")
   if _is_dest_key(raw_owner_dest):
     ckpt["owner_destination_key"] = str(raw_owner_dest)
@@ -5132,6 +8236,91 @@ def _unlink_lock_if_same_inode(
   return False
 
 
+def _remove_unneeded_held_markers(
+    directory: Path,
+    held_files: Sequence[tuple[str, Path]],
+    cutoff: float,
+    state_dirs: Sequence[Path],
+) -> int:
+  """Removes the held markers among ``held_files`` that are not needed.
+
+  That is one (see mark_transcript_held) not written since ``cutoff`` of a
+  conversation that has nothing saved in ``state_dirs``. It is removed under
+  the lock it is rewritten under, and only while that still holds then, so
+  one marked again meanwhile is kept. Returns how many were removed.
+  """
+
+  def _unneeded(digest: str, hpath: Path) -> bool:
+    try:
+      cur_st = os.lstat(hpath)
+    except OSError:
+      return False
+    return (
+        stat.S_ISREG(cur_st.st_mode)
+        and cur_st.st_mtime < cutoff
+        and not any(
+            os.path.lexists(state_dir / name)
+            for state_dir in state_dirs
+            for name in (
+                f"conv-{digest}.json",
+                f"conv-{digest}.lock",
+                f"replay-{digest}.json",
+            )
+        )
+    )
+
+  unneeded = [held for held in held_files if _unneeded(*held)]
+  if not unneeded:
+    return 0
+  removed = 0
+  with _held_marker_lock(directory, DEFAULT_LOCK_TIMEOUT_S) as locked:
+    for digest, hpath in unneeded if locked else ():
+      if not _unneeded(digest, hpath):
+        continue
+      try:
+        os.unlink(hpath)
+        removed += 1
+      except OSError:
+        continue
+  return removed
+
+
+def cleanup_held_markers(
+    held_dir: str | os.PathLike[str],
+    state_dir: str | os.PathLike[str] = "",
+    *,
+    ttl_s: int = _DEFAULT_REPLAY_TTL_S,
+    env: Mapping[str, str] | None = None,
+) -> int:
+  """Removes held markers in ``held_dir`` past ``ttl_s`` that are not needed.
+
+  For a directory cleanup_stale_states does not sweep: held markers are kept
+  apart from the state in ``state_dir`` when a config names that, and an
+  event that sends nothing sweeps no state (see mark_transcript_held).
+  Creates nothing; returns how many were removed.
+  """
+  try:
+    directory = _expand_home_path(os.fspath(held_dir), env=env)
+    if _has_unexpanded_tilde(directory) or not stat.S_ISDIR(
+        os.lstat(directory).st_mode
+    ):
+      return 0
+    state_dirs = [directory]
+    if state_dir:
+      state_dirs.append(_expand_home_path(os.fspath(state_dir), env=env))
+    held_files = [
+        (hm.group(1), directory / entry)
+        for entry in os.listdir(directory)
+        for hm in (_HELD_FILE_RE.match(entry),)
+        if hm is not None
+    ]
+    return _remove_unneeded_held_markers(
+        directory, held_files, time.time() - ttl_s, state_dirs
+    )
+  except (OSError, RuntimeError, ValueError):
+    return 0
+
+
 def cleanup_stale_states(
     state_dir: str | os.PathLike[str],
     ttl_s: int = 7 * 86_400,
@@ -5154,8 +8343,13 @@ def cleanup_stale_states(
     replay_cutoff = now - max(ttl_s, replay_ttl_s)
     groups: dict[str, dict[str, tuple[Path, os.stat_result]]] = {}
     replay_files: list[tuple[str, Path, os.stat_result]] = []
+    held_files: list[tuple[str, Path]] = []
     for entry in os.listdir(directory):
       rm = _REPLAY_STATE_FILE_RE.match(entry)
+      hm = _HELD_FILE_RE.match(entry)
+      if hm is not None:
+        held_files.append((hm.group(1), directory / entry))
+        continue
       if rm is not None:
         full = directory / entry
         try:
@@ -5334,6 +8528,10 @@ def cleanup_stale_states(
           removed += 1
       except OSError:
         continue
+
+    removed += _remove_unneeded_held_markers(
+        directory, held_files, replay_cutoff, (directory,)
+    )
 
     for entry in os.listdir(directory):
       if (

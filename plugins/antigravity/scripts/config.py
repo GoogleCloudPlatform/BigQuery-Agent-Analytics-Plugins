@@ -29,7 +29,7 @@ import re
 import shlex
 import stat
 import tempfile
-from typing import Any, Literal, Mapping
+from typing import Any, Iterable, Literal, Mapping
 import uuid
 
 DEFAULT_DATASET = "agent_analytics"
@@ -127,14 +127,21 @@ class ResolvedConfig:
   refused: bool = False
   # True when the user-global config exists but cannot be read, or its home
   # relative path cannot be resolved, so none of its settings or project rules
-  # applied. `bqaa_agy.py import` then refuses, as the file may opt a workspace
-  # out. It changes no other field: were tracing turned off here, a later event in
-  # another workspace would send the steps left with that workspace's limits, not
-  # with the dry_run or metadata_only of the one they ran in.
+  # applied and tracing is off, metadata_only and dry-run.
   global_refused: bool = False
   # True when tracing is off only because the workspace-local config opts out, so
   # that removing its `enabled` is enough to turn it on again.
   workspace_opt_out: bool = False
+  # True when a readable workspace-local config turns tracing off (enabled:
+  # false), whatever the layers before it set. The hooks keep it as an opt-out.
+  workspace_enabled_false: bool = False
+  # privacy_mode and dry_run as the layers that could be read set them, before
+  # a config that cannot be read forced metadata_only and dry-run; otherwise
+  # the same as privacy_mode and dry_run. When a workspace-local config cannot
+  # be read and the layers before it left tracing off, privacy_mode here is
+  # metadata_only, as an opt-out is kept.
+  readable_privacy_mode: Literal["full", "metadata_only"] = "full"
+  readable_dry_run: bool = False
 
 
 def _get_env_map(env: Mapping[str, str] | None) -> Mapping[str, str]:
@@ -525,6 +532,23 @@ def _default_base_data_dir(env: Mapping[str, str]) -> Path:
   # Never probe the temp dir here: see _system_temp_dir().
   temp_dir = _safe_temp_dir(env, probe=False)
   return temp_dir / f"bqaa-antigravity-{_default_uid_suffix(env)}"
+
+
+def base_state_dir(env: Mapping[str, str] | None = None) -> str:
+  """The state directory of an environment, whatever any config file says.
+
+  ``state_dir`` in a config file or project rule can put state elsewhere, but
+  not once that file cannot be read. What a later event must find even then,
+  or in a workspace another rule is for, is kept here.
+  """
+  env_map = os.environ if env is None else env
+  env_state = (env_map.get("BQAA_STATE_DIR") or "").strip()
+  if env_state:
+    return _stored_path_text(env_state, _expand_path(env_state, env_map))
+  plugin_data = (env_map.get("PLUGIN_DATA") or "").strip()
+  return _stored_path_text(
+      plugin_data, _default_base_data_dir(env_map), "state"
+  )
 
 
 def _sanitize_agy_project(raw: str) -> str:
@@ -1073,6 +1097,53 @@ def load_global_config(
     return {}
   data, _ = _read_json_dict(path, reject_symlink=False)
   return data if data is not None else {}
+
+
+def _named_state_dirs(
+    layers: Iterable[Any], env_map: Mapping[str, str]
+) -> list[str]:
+  """The state directories ``layers`` of a global config name, each once."""
+  raw_dirs = [
+      layer["state_dir"].strip()
+      for layer in layers
+      if isinstance(layer, Mapping)
+      and isinstance(layer.get("state_dir"), str)
+  ]
+  return list(
+      dict.fromkeys(
+          _stored_path_text(raw, _expand_path(raw, env_map))
+          for raw in raw_dirs
+          if raw
+      )
+  )
+
+
+def project_state_dirs(
+    config_path: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+  """The state directories the project rules of the global config name."""
+  env_map = _get_env_map(env)
+  projects = load_global_config(config_path, env_map).get("projects")
+  rules = projects.values() if isinstance(projects, Mapping) else ()
+  return _named_state_dirs(rules, env_map)
+
+
+def configured_state_dirs(
+    config_path: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+  """Every state directory the global config names: defaults, then rules.
+
+  An event finds what a turn left in one of them while it reads another
+  one, as when the usual directory could not be used. Empty while the file
+  cannot be read.
+  """
+  env_map = _get_env_map(env)
+  data = load_global_config(config_path, env_map)
+  projects = data.get("projects")
+  rules = projects.values() if isinstance(projects, Mapping) else ()
+  return _named_state_dirs([data.get("defaults"), *rules], env_map)
 
 
 def save_global_config(
@@ -1944,12 +2015,15 @@ def resolve_config(
         enabled_overridden_by_project = True
       cfg.source_chain.append(f"global:project:{matched_prefix}")
 
-  # Apply trusted env BQAA_TRACE_ENABLED=true before workspace-local narrowing.
-  if env_trace_true and not enabled_overridden_by_project:
+  # Apply trusted env BQAA_TRACE_ENABLED=true before workspace-local narrowing,
+  # but never past a global config that cannot be read: it may opt out.
+  env_may_enable = env_trace_true and not cfg.global_refused
+  if env_may_enable and not enabled_overridden_by_project:
     if cfg.gcp_project and cfg.dataset:
       cfg.enabled = True
 
   # Layer 2: Workspace-local config (first existing file in strict order).
+  readable: tuple[str, bool] | None = None
   if ws_unresolved:
     # Fail closed: the workspace policy cannot be found, so it may be an opt-out.
     cfg.enabled = False
@@ -1964,16 +2038,24 @@ def resolve_config(
     if ws_warn:
       cfg.warnings.append(ws_warn)
     if ws_cfg is not None:
-      _apply_workspace_layer(
+      cfg.workspace_enabled_false = _apply_workspace_layer(
           cfg,
           ws_cfg,
-          env_trace_true=env_trace_true,
+          env_trace_true=env_may_enable,
           enabled_overridden_by_project=enabled_overridden_by_project,
       )
       cfg.source_chain.append(f"workspace:{rel_candidate}")
     else:
       # Fail closed when an existing workspace policy cannot be read safely
       # so an opted-out or restricted workspace never reverts to full capture.
+      # What the layers before it set is kept for the hooks (see
+      # readable_dry_run), with tracing they left off kept as metadata_only.
+      readable = (
+          "metadata_only"
+          if not cfg.enabled and not cfg.global_refused
+          else cfg.privacy_mode,
+          cfg.dry_run,
+      )
       cfg.enabled = False
       cfg.privacy_mode = "metadata_only"
       cfg.dry_run = True
@@ -1983,6 +2065,20 @@ def resolve_config(
           f" config {rel_candidate}"
       )
       cfg.source_chain.append(f"workspace:{rel_candidate}:disabled")
+
+  # A global config that cannot be read may opt this workspace out or limit
+  # it, so tracing stays off, metadata_only and dry-run, until it can be read.
+  # What the readable layers set is kept for the hooks (see readable_dry_run).
+  if readable is None:
+    readable = (cfg.privacy_mode, cfg.dry_run)
+  cfg.readable_privacy_mode, cfg.readable_dry_run = readable
+  if cfg.global_refused:
+    cfg.enabled = False
+    cfg.privacy_mode = "metadata_only"
+    cfg.dry_run = True
+    cfg.warnings.append(
+        "Disabled telemetry: the global config cannot be read safely"
+    )
 
   # Layer 1: Emergency kill switch unconditionally disables telemetry.
   if env_kill_switch:
@@ -1996,7 +2092,7 @@ def resolve_config(
       cfg.spool_dir = _stored_path_text(plugin_data, base_data, "spool")
       cfg.spool_dir_source = "plugin_data" if plugin_data else "tmpdir"
     if not cfg.state_dir:
-      cfg.state_dir = _stored_path_text(plugin_data, base_data, "state")
+      cfg.state_dir = base_state_dir(env_map)
 
   return cfg
 

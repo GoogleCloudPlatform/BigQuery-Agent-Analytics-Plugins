@@ -922,6 +922,50 @@ class TestLatencyOfTranscriptSteps(_LatencyTestCase):
           c.stop(1_400)
           self.assertEqual([ms for _, writer, got, ms in c.llm() if (writer, got) == ("step", "Hi")], [None])
 
+  def test_a_line_left_out_before_a_held_transcript_is_replaced_still_counts(self) -> None:
+    """A line left out of a held turn's transcript counts, also once that is replaced.
+
+    The read stops when another file takes the place of a transcript a held
+    turn ran in, and returns the steps it read before. The call they belong to
+    may lack the line left out, so its time is not known. A read that left out
+    no line leaves nothing in doubt.
+    """
+    real_read = transcript.iter_transcript_steps
+
+    def step(index: int) -> str:
+      return json.dumps({"step_index": index, "type": "PLANNER_RESPONSE", "status": "DONE", "content": f"reply {index}"}) + "\n"
+
+    for left_out in (True, False):
+      with self.subTest(left_out=left_out):
+        tx = self.root / f"held-{left_out}.jsonl"
+        tx.write_bytes(step(0).encode("utf-8"))
+        st: dict[str, object] = {}
+        how = {"state_mod": state, "transcript_mod": transcript, "drain_all": True}
+        read = hook_entrypoint._tail_transcript_into_state(st, str(tx), str(self.root), **how)
+        self.assertEqual([s["step_index"] for s in read], [0])
+        st["skip_transcript_hashes"] = [state.path_hash(str(tx))]
+        st["llm_timing"] = {"gap": False}
+        first_part = ("{not a step}\n" if left_out else "") + step(1)
+        with tx.open("ab") as fh:
+          fh.write((first_part + step(2)).encode("utf-8"))
+        reads: list[int] = []
+
+        def replaced_after_a_part(path: object, offset: int = 0, max_bytes: int = 262_144, **kwargs: object) -> object:
+          if reads:
+            return real_read(path, offset, max_bytes, **kwargs)
+          reads.append(offset)
+          part = real_read(path, offset, len(first_part.encode("utf-8")), **kwargs)
+          other = tx.with_name(f"other-{left_out}.jsonl")
+          other.write_bytes((step(0) + step(1)).encode("utf-8"))
+          other.replace(tx)
+          return part
+
+        with mock.patch.object(transcript, "iter_transcript_steps", replaced_after_a_part):
+          read = hook_entrypoint._tail_transcript_into_state(st, str(tx), str(self.root), **how)
+        self.assertEqual([s["step_index"] for s in read], [1])
+        self.assertIs(st.get("_active_cursor_reset"), True)
+        self.assertIs(st["llm_timing"]["gap"], left_out)
+
 
 class TestLatencyIsLeftOutInDoubt(_LatencyTestCase):
   """A call whose reply, start or end is not certain has no latency, while the calls around it keep theirs."""
@@ -3289,6 +3333,58 @@ class TestLatencyState(_LatencyTestCase):
             differing = {k for k in {**a, **b} if a.get(k) != b.get(k)}
             self.assertEqual(differing, {"text", "thought"} & {*a} if privacy == "full" else set())
             self.assertLessEqual(max((len(str(v)) for v in a.values()), default=0), 16)
+
+  def test_no_signature_of_a_reply_is_saved_once_the_conversation_sends_no_text(self) -> None:
+    """The latency state keeps no signature of a reply once no text may be sent.
+
+    Only full keeps them (see llm_timing.sanitize). A conversation that turns
+    metadata_only, as a child workspace may tell it to, can save its state
+    before the latencies are read again under that mode: what is saved then,
+    and what an event puts back, holds nothing of them. What metadata_only
+    keeps itself stays, and so does what tells that a conversation is new.
+    What cannot be told apart from a signature goes as well.
+    """
+    c = self.conv()
+    c.pre(1_000, 0, n=1)
+    c.post(1_300, 0, "A private reply", n=1, modelThinking="A private plan")
+    raw = c.state_path().read_bytes()
+    full = json.loads(raw)["llm_timing"]
+    self.assertEqual(full["privacy_mode"], "full")
+    self.assertTrue(any({"text", "thought"} <= set(call) for call in full["calls"]))
+    for how in ("dropped", "committed", "put_back"):
+      with self.subTest(how=how):
+        doc = json.loads(raw)
+        if how == "dropped":
+          timing = doc["llm_timing"]
+          state._drop_text_for_privacy_mode(doc, "metadata_only")
+          # Where the hook still holds it, it holds nothing of them either.
+          self.assertIs(doc["llm_timing"], timing)
+        elif how == "committed":
+          doc["privacy_mode"] = "metadata_only"
+          st_dir = self.root / "restricted"
+          state.commit_locked_state(st_dir, "conv", doc, unlink_replay=False, env=c.env)
+          doc = json.loads(next(st_dir.glob("conv-*.json")).read_text(encoding="utf-8"))
+        else:
+          put_back = state._sanitize_rollback_bytes(raw, privacy_mode="metadata_only", env=c.env)
+          assert put_back is not None
+          doc = json.loads(put_back)
+        self.assertEqual(doc["llm_timing"], {})
+    restricted = self.conv("metadata_only")
+    restricted.pre(1_000, 0, n=1)
+    restricted.post(1_300, 0, "A private reply", n=1, modelThinking="A private plan")
+    own = restricted.state()["llm_timing"]
+    self.assertEqual(own["privacy_mode"], "metadata_only")
+    for kept in (own, {"new": True}, {}):
+      with self.subTest(kept=kept):
+        doc = {"llm_timing": json.loads(json.dumps(kept))}
+        state._drop_text_for_privacy_mode(doc, "metadata_only")
+        self.assertEqual(doc["llm_timing"], kept)
+    signed = full["calls"][-1]
+    for damaged in ([signed], {**full, "calls": []}, {**own, "calls": [signed]}, {**own, "calls": signed}, {**own, "calls": ["text"]}):
+      with self.subTest(damaged=damaged):
+        doc = {"llm_timing": json.loads(json.dumps(damaged))}
+        state._drop_text_for_privacy_mode(doc, "metadata_only")
+        self.assertEqual(doc["llm_timing"], {})
 
   def test_state_stays_small(self) -> None:
     c = self.conv()

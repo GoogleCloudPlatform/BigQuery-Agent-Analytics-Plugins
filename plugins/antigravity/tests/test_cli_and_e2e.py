@@ -1810,8 +1810,8 @@ class CliAndE2ETests(unittest.TestCase):
     def test_import_refuses_while_the_global_config_cannot_be_read(self) -> None:
         """import enqueues nothing while the global config cannot be read safely.
 
-        That file may opt the workspace out or limit it, so import goes by no
-        BQAA_TRACE_ENABLED=true meanwhile. The error names the global config, not
+        That file may opt the workspace out or limit it, so BQAA_TRACE_ENABLED=true
+        does not turn tracing on meanwhile. The error names the global config, not
         the workspace, and a dry-run import only previews the rows.
         """
         tfile = self._write_transcript(
@@ -1856,7 +1856,7 @@ class CliAndE2ETests(unittest.TestCase):
                         self.assertNotIn("disabled for this workspace", payload["error"])
                         self.assertIs(payload["enabled"], False)
                         self.assertIs(payload["refused"], False)
-                        self.assertIs(payload["dry_run"], False)
+                        self.assertIs(payload["dry_run"], True)
                         self.assertEqual(payload["rows_enqueued"], 0)
                         # Only the standard file name is given: another may be private.
                         self.assertTrue(
@@ -2787,16 +2787,18 @@ class CliAndE2ETests(unittest.TestCase):
         return len(rows), prompt in json.dumps(rows)
 
     _TRACED = {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"}
-    # Turns tracing on while the global config cannot be read.
+    # Turns tracing on from the environment, but not while the global config cannot
+    # be read.
     _TRACE_ENV = {
         "BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "demo-gcp", "BQAA_DATASET": "ds",
     }
 
     def _global_config_shapes(self) -> dict[str, tuple[Any, dict[str, str]]]:
-        """Global configs with which tracing is on: how to make each, and the environment.
+        """Global configs: how to make each, and the environment of the hooks.
 
-        The hooks read the first ones, of one without its project rules. They
-        ignore the others, so the environment keeps tracing on.
+        The hooks read the first ones, of one without its project rules, and trace
+        with them. They cannot read the others, which keep tracing off even with the
+        environment that turns it on.
         """
         traced = json.dumps(self._TRACED)
 
@@ -2847,10 +2849,11 @@ class CliAndE2ETests(unittest.TestCase):
         self.config_path.parent.mkdir(parents=True)
 
     def test_disable_stops_the_next_hook_whatever_the_global_config_holds(self) -> None:
-        """A `disable` of a traced workspace always takes effect: nothing stops it.
+        """A `disable` always takes effect: nothing stops it.
 
-        A config that the hooks read is edited. One that they ignore while the
-        environment keeps tracing on is replaced. No copy of either is left.
+        A config that the hooks read, and trace with, is edited. One that they cannot
+        read, which keeps tracing off even with the environment, is replaced. No copy
+        of either is left.
         """
         ws = self.workspace
         for shape, (make, env) in self._global_config_shapes().items():
@@ -2859,7 +2862,8 @@ class CliAndE2ETests(unittest.TestCase):
                 with self.subTest(shape=shape, flags=flags):
                     self._reset_config_dir()
                     make(self.config_path)
-                    self.assertGreater(self._live_after(ws, f"{label}-before", **env)[0], 0)
+                    before = self._live_after(ws, f"{label}-before", **env)[0]
+                    self.assertEqual(before > 0, not env)
                     rc, out, err = self._main_in_process(
                         ["disable", "--workspace", str(ws), "--config", str(self.config_path),
                          *flags],
@@ -3410,7 +3414,12 @@ class CliAndE2ETests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "needs unprivileged symlinks")
     def test_a_broken_global_config_link_is_not_named_in_the_hooks_log(self) -> None:
-        """The log says the config is a broken link, not what the user called the file."""
+        """Neither the hooks' log nor `import` names what the user called the file.
+
+        The link may lead to a config that opts out, so the hooks trace nothing even
+        with the environment that turns tracing on, and `import` says it is a broken
+        link.
+        """
         body = "_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
         ws = self.root / "work" / "broken-link"
         ws.mkdir()
@@ -3428,11 +3437,9 @@ class CliAndE2ETests(unittest.TestCase):
                     ws, self.root / f"broken-data-{n}", BQAA_CONFIG_PATH=str(link),
                     BQAA_TRACE_ENABLED="true", BQAA_PROJECT_ID="demo-gcp", BQAA_DATASET="ds",
                 )
-                self.assertEqual(len(rows), 2)
-                self.assertIn("broken symlink", log)
+                self.assertEqual(rows, [])
                 named = name == "bqaa.json"
-                self.assertEqual(name in log, named)
-                self.assertEqual("(custom path)" in log, not named)
+                self.assertNotIn(name, log)
                 self.assertNotIn(body, log)
                 for fallback in (False, True):
                     with self._resolver(fallback):
@@ -4608,8 +4615,8 @@ class CliAndE2ETests(unittest.TestCase):
     def test_disable_applies_on_a_file_system_without_fsync(self) -> None:
         """The built-in writer then saves the config, without escaping its text.
 
-        Escapes would take this one over 1 MiB, and the hooks ignore a file that
-        large, opt-outs included, while the environment turns tracing on.
+        Escapes would take this one over 1 MiB, a size the hooks do not read, so
+        tracing would stay off for every workspace until it is smaller.
         """
         ws = str(self.workspace)
         rules = {f"/srv/{chr(0xe9) * 40}/{i:04d}": self._TRACED for i in range(3_200)}
@@ -8486,9 +8493,10 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual(spool.list_pending_files(shared), [])
 
     def test_flush_keeps_queues_whose_endpoint_cannot_be_known(self) -> None:
-        """A queue whose table no config names, or any queue while the global config
-        cannot be read, stays queued when configs can use more than one http_endpoint,
-        unless BQAA_BIGQUERY_API_BASE sends every request to one place."""
+        """A queue whose table no config names stays queued when configs can use more
+        than one http_endpoint, unless BQAA_BIGQUERY_API_BASE sends every request to
+        one place. Any queue stays while the global config cannot be read, even then,
+        as that file may also turn tracing off or set dry_run."""
         server_b = self._second_server()
         (ws_a,) = self._workspaces("ws-a")
         env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
@@ -8526,10 +8534,16 @@ class CliAndE2ETests(unittest.TestCase):
                 self.assertEqual(rc, 1, out + err)
                 self.assertIn(f"\nLeft queued: 1{self._UNAVAILABLE_LINE}\n", out)
         self.assertEqual(self._sent_ids(server_b), ["evt-g1"])
-        rc, out, err = self._routed(
-            "flush", ws_a, "--json",
-            env={**trace_env, "BQAA_BIGQUERY_API_BASE": server_b.base_url},
-        )
+        api_base = {**trace_env, "BQAA_BIGQUERY_API_BASE": server_b.base_url}
+        for flags in ([], ["--wait", "--timeout", "30"]):
+            with self.subTest(unreadable="list", api_base=True, flags=flags):
+                rc, out, err = self._routed("flush", ws_a, "--json", *flags, env=api_base)
+                self.assertEqual(rc, 1, out + err)
+                self._assert_held(out, own, "routing_unavailable")
+        self.assertEqual(self._sent_ids(server_b), ["evt-g1"])
+        # Once the file can be read, the queue goes there.
+        self._write_global_config({})
+        rc, out, err = self._routed("flush", ws_a, "--json", env=api_base)
         self.assertEqual(rc, 0, out + err)
         self.assertEqual(self._sent_ids(server_b), ["evt-e1", "evt-g1"])
 
@@ -8559,6 +8573,98 @@ class CliAndE2ETests(unittest.TestCase):
                 self.assertEqual(rc, 1, out + err)
                 self._assert_held(out, queue, "routing_unavailable")
         self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), ([], []))
+
+    def test_queue_commands_keep_the_readable_queue_while_the_global_config_cannot_be_read(
+        self,
+    ) -> None:
+        """Rows queued before the global config became unreadable stay where they are.
+
+        The resolver turns tracing off and forces dry_run meanwhile, so the hooks
+        queue nothing, but those rows are in the queue that the settings that can
+        be read give. `flush`, `drain`, `backfill`, and `status` find it there and
+        keep it, with the reason. A dry_run those settings set is still a dry run,
+        and so is the one that a workspace-local config that cannot be read forces.
+        Outbox rows get the privacy_mode in force as they are queued, so they wait
+        too, and go out as they were written once the file can be read.
+        """
+        import drainer  # noqa: PLC0415
+        import state  # noqa: PLC0415
+
+        (ws,) = self._workspaces("ws")
+        state_dir = self.root / "state"
+        env = {
+            "BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "p-env", "BQAA_DATASET": "ds",
+            "BQAA_STATE_DIR": str(state_dir), "BQAA_HTTP_ENDPOINT": self.server.base_url,
+        }
+        own = self._queue_sample_rows("p-env", "evt-e1")
+        (envelope,) = spool.list_pending_files(own)
+        row = {
+            **spool.read_envelope(envelope)["rows"][0],
+            "event_id": "evt-o1",
+            "content": json.dumps({"text": "kept in the outbox"}),
+        }
+        outbox = state.promote_inflight_outbox_to_pending(state.stage_inflight_outbox(
+            state_dir, "conv-outbox", [row],
+            cfg=types.SimpleNamespace(
+                gcp_project="p-env", dataset="ds", table="agent_events", location="US",
+                auto_create_table=True, privacy_mode="full", dry_run=False,
+                spool_dir=str(self.spool_dir),
+            ),
+        ))
+        outbox_bytes = outbox.read_bytes()
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_bytes(b"[]")
+        local = ws / ".agents" / "bqaa.json"
+        for label, extra in (("dry_run", {"BQAA_DRY_RUN": "true"}), ("local refused", {})):
+            with self.subTest(label):
+                if not extra:
+                    local.parent.mkdir()
+                    local.write_text("[]", encoding="utf-8")
+                rc, out, err = self._routed("flush", ws, "--json", env={**env, **extra})
+                self.assertEqual(rc, 0, out + err)
+                payload = json.loads(out)
+                self.assertTrue(payload["dry_run"], payload)
+                self.assertEqual(Path(payload["spool"]["dest_dir"]).parent.name, "dry-run")
+                rc, out, err = self._routed("drain", ws, "--json", env={**env, **extra})
+                self.assertEqual((rc, json.loads(out)["dry_run"]), (0, True), out + err)
+                rc, out, err = self._routed("status", ws, "--json", env={**env, **extra})
+                self.assertEqual((rc, json.loads(out)["upload_held"]), (0, None), out + err)
+        local.unlink()
+        reason = drainer.ROUTING_UNAVAILABLE
+        rc, out, err = self._routed("flush", ws, "--json", env=env)
+        self.assertEqual(rc, 1, out + err)
+        self._assert_held(out, own, "routing_unavailable")
+        self.assertEqual(json.loads(out)["outbox"]["recovered_files"], 0)
+        rc, out, err = self._routed("drain", ws, "--json", env=env)
+        self.assertEqual(rc, 1, out + err)
+        self._assert_drain_held(out, "routing_unavailable")
+        rc, out, err = self._routed("status", ws, "--json", env=env)
+        self.assertEqual((rc, json.loads(out)["upload_held"]), (0, reason), out + err)
+        dead = spool.dead_letter_dir(own)
+        dead.mkdir(mode=0o700)
+        os.replace(envelope, dead / envelope.name)
+        rc, out, err = self._routed("backfill", ws, "--json", env=env)
+        self.assertEqual(rc, 1, out + err)
+        payload = json.loads(out)
+        self.assertEqual(
+            (payload["replayed"]["replayed_files"], payload["outbox"]["recovered_files"]), (1, 0)
+        )
+        self.assertEqual(payload["drain"]["last_error"], reason)
+        (replayed,) = spool.list_pending_files(own)
+        self.assertEqual(
+            [r["event_id"] for r in spool.read_envelope(replayed)["rows"]], ["evt-e1"]
+        )
+        self.assertEqual(outbox.read_bytes(), outbox_bytes)
+        self.assertEqual(self._sent_ids(self.server), [])
+        # Once the file can be read, both go out, the outbox row as it was written.
+        self._write_global_config({})
+        rc, out, err = self._routed("flush", ws, "--json", env=env)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(json.loads(out)["outbox"]["recovered_files"], 1)
+        self.assertEqual(self._sent_ids(self.server), ["evt-e1", "evt-o1"])
+        (sent,) = [r for r in self.server.inserted_rows if r.get("event_id") == "evt-o1"]
+        self.assertEqual(sent["content"], row["content"])
+        self.assertFalse(outbox.exists())
 
     def test_flush_routes_by_the_configs_that_can_queue_rows(self) -> None:
         """Only a config that can queue rows decides a queue's endpoint.
@@ -8727,6 +8833,48 @@ class CliAndE2ETests(unittest.TestCase):
             rc, out, err = self._routed("flush", ws_a, "--json", env=env)
             self.assertEqual(rc, 0, out + err)
         self.assertEqual(self._sent_ids(server_b), ["evt-a1"])
+        self.assertEqual(self._sent_ids(self.server), [])
+
+    def test_standalone_flush_keeps_the_readable_queue_while_the_global_config_cannot_be_read(
+        self,
+    ) -> None:
+        """Without config.py too, rows queued before the global config became unreadable
+        stay in their queue, with the reason: the standalone resolver keeps the dry_run
+        the settings that can be read set, as config.py does. A dry_run they set is still
+        a dry run, and so is the one a workspace-local config that cannot be read forces."""
+        import bqaa_agy  # noqa: PLC0415
+
+        (ws,) = self._workspaces("ws")
+        env = {
+            "BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "p-env", "BQAA_DATASET": "ds",
+            "BQAA_STATE_DIR": str(self.root / "state"), "BQAA_HTTP_ENDPOINT": self.server.base_url,
+        }
+        own = self._queue_sample_rows("p-env", "evt-e1")
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_bytes(b"[]")
+        local = ws / ".agents" / "bqaa.json"
+        local.parent.mkdir()
+        paths = {"HOME": str(self.home), "TMPDIR": str(self.root)}
+        for refused in (False, True):
+            if refused:
+                local.write_text("[]", encoding="utf-8")
+            for extra in ({}, {"BQAA_DRY_RUN": "true"}):
+                with self.subTest(local_refused=refused, **extra):
+                    resolved = []
+                    for fallback in (False, True):
+                        with self._resolver(fallback):
+                            cfg = bqaa_agy._resolve_config(
+                                ws, config_path=self.config_path, env={**paths, **env, **extra}
+                            )
+                        resolved.append((cfg.global_refused, cfg.refused, cfg.readable_dry_run))
+                    self.assertEqual(resolved, [(True, refused, bool(extra))] * 2)
+                    with self._resolver(True):
+                        rc, out, err = self._routed("flush", ws, "--json", env={**env, **extra})
+                    if refused or extra:
+                        self.assertEqual((rc, json.loads(out)["dry_run"]), (0, True), out + err)
+                    else:
+                        self.assertEqual(rc, 1, out + err)
+                        self._assert_held(out, own, "routing_unavailable")
         self.assertEqual(self._sent_ids(self.server), [])
 
     def test_flush_sends_each_queue_with_a_token_command_for_its_endpoint(self) -> None:
@@ -9450,8 +9598,9 @@ class CliAndE2ETests(unittest.TestCase):
         ensure_drainer checks the queue as `flush` does, with its caller's
         environment, and starts none while the global config cannot be read. A
         drainer it starts gets --routed. With BQAA_BIGQUERY_API_BASE set, every
-        queue goes there. on_held gets the reason a queue stays, and nothing when
-        no drainer starts for another reason, as in a dry run.
+        queue goes there, unless the global config cannot be read. on_held gets
+        the reason a queue stays, and nothing when no drainer starts for another
+        reason, as in a dry run, or for a workspace without a destination.
         """
         import config  # noqa: PLC0415
         import drainer  # noqa: PLC0415
@@ -9504,6 +9653,10 @@ class CliAndE2ETests(unittest.TestCase):
         self.config_path.write_bytes(b"[]")
         trace = {"BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "p-env", "BQAA_DATASET": "ds"}
         self.assertEqual(started(ws_c, (drainer.ROUTING_UNAVAILABLE,), **trace), [])
+        api_base = {"BQAA_BIGQUERY_API_BASE": server_b.base_url}
+        self.assertEqual(started(ws_c, (drainer.ROUTING_UNAVAILABLE,), **api_base, **trace), [])
+        self.assertEqual(started(ws_c, BQAA_DRY_RUN="true", **trace), [])
+        self.assertEqual(started(ws_c, **api_base), [])
 
     def test_status_and_doctor_show_a_queue_that_flush_and_the_hooks_keep(self) -> None:
         """`status` and `doctor` say why `flush` and the hooks leave a queue unsent.

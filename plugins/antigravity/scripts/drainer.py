@@ -812,7 +812,19 @@ def ensure_drainer(cfg: Any, *, on_held: Callable[[str], Any] | None = None) -> 
     is already holding ``.drainer.lock``, or `flush` would leave the queue
     unsent (see route_queues): its rows then wait for a `flush` that can send
     them, and `on_held`, when given, gets the reason (see describe_hold).
+    While the global config cannot be read, it starts none, and `on_held` gets
+    ROUTING_UNAVAILABLE for a destination whose queue is not a dry run there
+    (see queue_config), as `flush` keeps it.
     """
+    if getattr(cfg, "global_refused", False) is True:
+        if (
+            on_held is not None
+            and not bool(getattr(queue_config(cfg), "dry_run", False))
+            and getattr(cfg, "gcp_project", "")
+            and getattr(cfg, "dataset", "")
+        ):
+            on_held(ROUTING_UNAVAILABLE)
+        return False
     if bool(getattr(cfg, "dry_run", False)):
         return False
     if not bool(getattr(cfg, "enabled", True)):
@@ -1985,6 +1997,30 @@ def _queue_dir_parts(dest: Path) -> tuple[str, str]:
     return _spool_dir_key(path.parent), path.name
 
 
+def queue_config(cfg: Any) -> Any:
+    """`cfg` as the commands that send queued rows take it.
+
+    While the global config cannot be read, the resolver turns tracing off and
+    forces metadata_only and dry_run, so the hooks queue nothing meanwhile. Rows
+    queued before are in the queue that the layers that can be read give, so a
+    copy of `cfg` with their dry_run (readable_dry_run) is returned: a dry_run
+    they set still holds, and so does the one that a workspace-local config
+    that cannot be read forces. route_queues keeps every queue then. Otherwise
+    `cfg` itself is returned.
+    """
+    if getattr(cfg, "global_refused", False) is not True:
+        return cfg
+    readable = getattr(cfg, "readable_dry_run", None)
+    if not isinstance(readable, bool):
+        return cfg
+    dry_run = readable or getattr(cfg, "refused", False) is True
+    if dry_run == getattr(cfg, "dry_run", None):
+        return cfg
+    taken = copy.copy(cfg)
+    taken.dry_run = dry_run
+    return taken
+
+
 def route_queues(
     cfg: Any,
     dest_dirs: Iterable[Path],
@@ -1996,8 +2032,9 @@ def route_queues(
     """The config to send each queue in `dest_dirs` with, or why it stays queued (a str).
 
     Every way of sending queued rows asks this first: `flush`, `drain`, `import
-    --flush`, `backfill` (for `cfg`, the config of the workspace that runs them),
-    and ensure_drainer, which starts no drainer for a queue that stays.
+    --flush`, `backfill` (for `cfg`, the config of the workspace that runs them,
+    as queue_config takes it), and ensure_drainer, which starts no drainer for a
+    queue that stays.
 
     A queue is named by its table alone, but the http_endpoint its rows are for
     depends on the workspace that queued them: a project rule can set one, and
@@ -2032,7 +2069,9 @@ def route_queues(
     record theirs), or a config that lets workspaces choose their table does.
     `cfg` counts as on while its project rule is on, as BQAA_TRACE_ENABLED=false
     or a workspace-local config that turns it off stops new rows only. With
-    BQAA_BIGQUERY_API_BASE set, or one endpoint for all, `cfg` sends every queue.
+    BQAA_BIGQUERY_API_BASE set, or one endpoint for all, `cfg` sends each queue,
+    unless the global config could not be read when `cfg` was resolved: that
+    file may also turn tracing off or set dry_run, so every queue stays then.
     When `cfg` is for another endpoint, a config that is on now goes first, as
     the token command of a rule that is off may be out of use.
 
@@ -2041,12 +2080,12 @@ def route_queues(
     """
     targets = list(dest_dirs)
     same = dict.fromkeys(targets, cfg)
-    if _bq_rest is None or (os.environ.get("BQAA_BIGQUERY_API_BASE") or "").strip().rstrip("/"):
-        # Every request goes to the same place then (see bigquery_rest.resolve_api_base).
-        return same
     unavailable = dict.fromkeys(targets, ROUTING_UNAVAILABLE)
     if getattr(cfg, "global_refused", False) is True:
         return unavailable
+    if _bq_rest is None or (os.environ.get("BQAA_BIGQUERY_API_BASE") or "").strip().rstrip("/"):
+        # Every request goes to the same place then (see bigquery_rest.resolve_api_base).
+        return same
     raw_path = str(getattr(cfg, "config_path", "") or "").strip()
     default_path = getattr(config_mod, "default_global_config_path", None)
     if config_path is not None:

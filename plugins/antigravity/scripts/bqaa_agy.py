@@ -641,7 +641,8 @@ def _load_global_config(config_path: Path) -> dict[str, Any]:
 def _too_large_notices(path: Path, *, local: bool = False) -> list[str]:
     """A notice when the config file just saved is too large to be read.
 
-    The global one is then ignored, and a workspace-local one fails closed.
+    Either then fails closed: a global one for every workspace, and a
+    workspace-local one for its workspace.
     """
     try:
         size = os.stat(path).st_size
@@ -656,8 +657,8 @@ def _too_large_notices(path: Path, *, local: bool = False) -> list[str]:
             "it is smaller"
         ]
     return [
-        f"{over}, so all of it is ignored, opt-outs included, until it is smaller. "
-        "Tracing is then on only where BQAA_TRACE_ENABLED=true turns it on"
+        f"{over}, so all of it is ignored until it is smaller, and tracing stays off "
+        "for every workspace meanwhile, even with BQAA_TRACE_ENABLED=true"
     ]
 
 
@@ -1067,14 +1068,17 @@ class _FallbackResolvedConfig:
     # this resolution failed closed. The values it forced are not a saved policy.
     refused: bool = False
     # True when the global config exists but cannot be read safely, or its `~`
-    # cannot be expanded, so none of it applied. It changes no other field;
-    # `import` refuses, as the file may opt a workspace out.
+    # cannot be expanded: it may hold an opt-out or limits, so tracing is off,
+    # metadata_only and dry-run, whatever BQAA_TRACE_ENABLED says.
     global_refused: bool = False
     # Why, for `import` and `init-views` only. It names the file, so it is not in
     # `warnings`, which other commands print.
     global_warning: str | None = None
     # True when tracing is off only because the workspace-local config opts out.
     workspace_opt_out: bool = False
+    # dry_run as the layers that can be read set it, before a config that cannot be
+    # read forced dry-run, as config.py keeps it (see drainer.queue_config).
+    readable_dry_run: bool = False
 
 
 def _parse_int(value: Any, *, minimum: int, maximum: int) -> int | None:
@@ -1778,9 +1782,11 @@ def _resolve_config(
         _apply_layer(best_rule, f"global:project:{best_prefix}")
 
     # Apply BQAA_TRACE_ENABLED=true before workspace-local narrowing so a
-    # workspace refusal, opt-out, or global project rule cannot be overridden.
+    # workspace refusal, opt-out, or global project rule cannot be overridden,
+    # but never past a global config that cannot be read: it may opt out.
+    env_may_enable = trace_env is True and not cfg.global_refused
     if (
-        trace_env is True
+        env_may_enable
         and not enabled_overridden_by_project
         and cfg.gcp_project
         and cfg.dataset
@@ -1791,6 +1797,7 @@ def _resolve_config(
     # Workspace-local config read above: a readable one applies under its guards,
     # and one that cannot be read safely fails closed (disabled, metadata_only,
     # dry_run=True), as does a workspace whose `~` could not be expanded.
+    readable_dry_run: bool | None = None
     if ws_unresolved:
         cfg.enabled = False
         cfg.privacy_mode = "metadata_only"
@@ -1807,10 +1814,11 @@ def _resolve_config(
                 ws_layer,
                 f"workspace:{cand}",
                 workspace_local=True,
-                env_trace_true=(trace_env is True),
+                env_trace_true=env_may_enable,
                 enabled_overridden_by_project=enabled_overridden_by_project,
             )
         else:
+            readable_dry_run = cfg.dry_run
             cfg.enabled = False
             cfg.privacy_mode = "metadata_only"
             cfg.dry_run = True
@@ -1820,6 +1828,16 @@ def _resolve_config(
                 f"{rel_cand}"
             )
             cfg.source_chain.append(f"workspace:{cand}:disabled")
+
+    # A global config that cannot be read may opt this workspace out or limit
+    # it, so tracing stays off, metadata_only and dry-run until it can be read.
+    # Why is kept in global_warning only, as it names the file. What the layers
+    # that can be read set is kept (see readable_dry_run).
+    cfg.readable_dry_run = cfg.dry_run if readable_dry_run is None else readable_dry_run
+    if cfg.global_refused:
+        cfg.enabled = False
+        cfg.privacy_mode = "metadata_only"
+        cfg.dry_run = True
 
     # Trace emergency kill switch
     if trace_env is False:
@@ -3827,14 +3845,15 @@ def _drain_configs(cfg: Any, cfg_path: Path, targets: Sequence[Path]) -> dict[Pa
 def _upload_hold_checked(cfg: Any) -> bool:
     """Whether `status` and `doctor` check why the queue of `cfg` may stay unsent.
 
-    Not for a dry run, which sends nothing, nor for a config without a
-    destination, as the hooks queue no rows for it, nor without config.py, which
-    the hooks need. Without it every queue stays while a project rule sets an
-    http_endpoint, and `status` gives no warning about a global config that
-    cannot be read, so the reason would point to what it does not show.
+    Not for a dry run (as `flush` takes it, see drainer.queue_config), which
+    sends nothing, nor for a config without a destination, as the hooks queue
+    no rows for it, nor without config.py, which the hooks need. Without it
+    every queue stays while a project rule sets an http_endpoint, and `status`
+    gives no warning about a global config that cannot be read, so the reason
+    would point to what it does not show.
     """
     return (
-        not bool(getattr(cfg, "dry_run", False))
+        not bool(getattr(_drainer.queue_config(cfg), "dry_run", False))
         and all(getattr(cfg, key, "") for key in ("gcp_project", "dataset", "table"))
         and _import_sibling("config") is not None
     )
@@ -3847,6 +3866,7 @@ def _upload_hold(cfg: Any, cfg_path: Path) -> str | None:
     may differ from the one the hooks run with, and only where
     _upload_hold_checked says so.
     """
+    cfg = _drainer.queue_config(cfg)
     if not _upload_hold_checked(cfg):
         return None
     dest = _spool.destination_dir(cfg)
@@ -3875,7 +3895,9 @@ def _cmd_flush(args: argparse.Namespace) -> int:
             ) from None
     workspace = _require_resolved_workspace(args.workspace)
     cfg_path = _require_resolved_config_path(args.config)
-    cfg = _get_resolved_config(args, workspace, cfg_path)
+    # While the global config cannot be read, the queue is where the settings
+    # that can be read put it (see drainer.queue_config), and it stays there.
+    cfg = _drainer.queue_config(_get_resolved_config(args, workspace, cfg_path))
 
     spool_root = _spool._spool_root(cfg)
     if _has_unexpanded_tilde(spool_root):
@@ -3939,7 +3961,13 @@ def _cmd_flush(args: argparse.Namespace) -> int:
     }
     outbox_err = ""
     state_dir_raw = str(getattr(cfg, "state_dir", "") or "").strip()
-    if _state is not None and state_dir_raw:
+    # Outbox rows get the privacy_mode in force as they are queued, which a
+    # global config that cannot be read may limit, so they wait meanwhile.
+    if (
+        _state is not None
+        and state_dir_raw
+        and getattr(cfg, "global_refused", False) is not True
+    ):
         try:
             outbox_res = _state.drain_pending_outbox(
                 state_dir_raw,
@@ -4066,7 +4094,8 @@ def _cmd_flush(args: argparse.Namespace) -> int:
 def _cmd_backfill(args: argparse.Namespace) -> int:
     workspace = _require_resolved_workspace(args.workspace)
     cfg_path = _require_resolved_config_path(args.config)
-    cfg = _get_resolved_config(args, workspace, cfg_path)
+    # As in `flush`, see drainer.queue_config.
+    cfg = _drainer.queue_config(_get_resolved_config(args, workspace, cfg_path))
     spool_root = _spool._spool_root(cfg)
     if _has_unexpanded_tilde(spool_root):
         raise ValueError(
@@ -4118,7 +4147,12 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
     }
     outbox_err = ""
     state_dir_raw = str(getattr(cfg, "state_dir", "") or "").strip()
-    if _state is not None and state_dir_raw:
+    # As in `flush`: outbox rows wait while the global config cannot be read.
+    if (
+        _state is not None
+        and state_dir_raw
+        and getattr(cfg, "global_refused", False) is not True
+    ):
         try:
             outbox_res = _state.drain_pending_outbox(
                 state_dir_raw,
@@ -4507,11 +4541,11 @@ def _import_refusal(cfg: Any, workspace: Path, *, config_given: bool) -> tuple[s
 
     `import` follows the switch the hooks follow: no rows for a workspace that was
     never enabled or opted out, one whose workspace-local config cannot be read
-    safely (the resolver failed closed), or one under the BQAA_TRACE_ENABLED kill
-    switch. It is stricter than the hooks while the global config cannot be read
-    safely or its `~` cannot be expanded: that file may opt the workspace out, so
-    no workspace gets rows, even with BQAA_TRACE_ENABLED=true. A dry-run config
-    does not turn tracing off; its rows go to the local dry-run spool.
+    safely (the resolver failed closed), any workspace while the global config
+    cannot be read safely or its `~` cannot be expanded (it may opt the workspace
+    out, so BQAA_TRACE_ENABLED=true does not count), or one under the
+    BQAA_TRACE_ENABLED kill switch. A dry-run config does not turn tracing off;
+    its rows go to the local dry-run spool.
 
     Neither text names a path, as `import` prints none otherwise. The remedy keeps
     the limits that apply: where a parent folder's rule applies, it asks for a rule
@@ -4847,7 +4881,8 @@ def _cmd_drain(args: argparse.Namespace) -> int:
     """
     workspace = _require_resolved_workspace(args.workspace)
     cfg_path = _require_resolved_config_path(args.config)
-    cfg = _get_resolved_config(args, workspace, cfg_path)
+    # As in `flush`, see drainer.queue_config.
+    cfg = _drainer.queue_config(_get_resolved_config(args, workspace, cfg_path))
     if args.dest_dir:
         # Keep the expanded argument for directory I/O so paths traversing a
         # symlink with `..` (e.g. shell/active/../queue) follow OS semantics
