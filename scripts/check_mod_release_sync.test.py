@@ -16,7 +16,9 @@
 """Unit and local-HTTP tests for scripts/check_mod_release_sync.py.
 
 Uses only the Python standard library so it runs hermetically without pip
-installs or network access outside loopback.
+installs or network access outside loopback. The release-workflow tests also
+run the workflow's handoff step in bash against a stand-in gcloud. They need
+jq, which the CI runner image carries; outside CI they are skipped without it.
 """
 
 from __future__ import annotations
@@ -1082,6 +1084,28 @@ class TestReleaseModWorkflow(unittest.TestCase):
         "P": "\u2029",
     }
     _HEX_ESCAPE_WIDTHS = {"x": 2, "u": 4, "U": 8}
+    _RELEASE_REPOSITORY = "GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins"
+    # External commands the handoff step runs. The tests put only these on
+    # PATH, so a command the workflow starts to use fails there instead of
+    # running for real.
+    _HANDOFF_TOOLS = ("cp", "jq", "mktemp", "rm", "sed", "tr")
+    # Stands in for gcloud: records each call's arguments and copies every
+    # file or directory an argument names, instead of calling Google Cloud.
+    _GCLOUD_STAND_IN = r"""
+gcloud() {
+  local call arg path i=0 n=0
+  while [[ -e "${GCLOUD_CALLS_DIR}/${n}.argv" ]]; do n=$((n + 1)); done
+  call="${GCLOUD_CALLS_DIR}/${n}"
+  printf '%s\0' "$@" > "${call}.argv"
+  for arg in "$@"; do
+    path="${arg#--*=}"
+    if [[ -d "${path}" || -f "${path}" ]]; then
+      cp -R "${path}" "${call}.arg${i}"
+    fi
+    i=$((i + 1))
+  done
+}
+"""
 
     @classmethod
     def _parse_yaml_scalar_checked(cls, raw: str) -> tuple[str, bool]:
@@ -1833,6 +1857,233 @@ class TestReleaseModWorkflow(unittest.TestCase):
             f"setup-gcloud version must be pinned to an explicit release, got {sdk_version!r}",
         )
 
+    @classmethod
+    def _release_job_entries(
+        cls, key: str, text: str | None = None
+    ) -> list[list[str]]:
+        """Returns every `key` that the release job itself sets.
+
+        Each entry is the text after `key:` followed by the lines nested under
+        it, without comments, blank lines or indentation.
+        """
+        entries: list[list[str]] = []
+        job_child_indent: int | None = None
+        current: list[str] | None = None
+        for line in cls._release_job_lines(text):
+            raw_after_spaces = line.lstrip(" ")
+            stripped = raw_after_spaces.lstrip(" \t")
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(line) - len(raw_after_spaces)
+            if job_child_indent is None:
+                job_child_indent = indent
+            if indent > job_child_indent:
+                if current is not None:
+                    current.append(re.sub(r"\s+#.*$", "", stripped).strip())
+                continue
+            current = None
+            rest = cls._match_mapping_key(stripped, key)
+            if rest is not None:
+                current = [re.sub(r"\s+#.*$", "", rest).strip()]
+                entries.append(current)
+        return entries
+
+    def _assert_release_job_repository_and_permissions(
+        self, text: str | None = None
+    ) -> None:
+        self.assertEqual(
+            self._release_job_entries("if", text),
+            [[f"github.repository == '{self._RELEASE_REPOSITORY}'"]],
+            "the release job must run only in the repository that OSS Exit "
+            "Gate is set up for",
+        )
+        self.assertEqual(
+            self._release_job_entries("permissions", text),
+            [["", "id-token: write"]],
+            "the release job needs id-token: write to authenticate to Google "
+            "Cloud and no other permission: OSS Exit Gate creates the release, "
+            "not this job's token",
+        )
+
+    @classmethod
+    def _release_handoff_script(cls, text: str | None = None) -> str:
+        """Returns the script of the release job's only `run:` step."""
+        scripts = [
+            step["run"]
+            for step in cls._parse_release_steps(text)
+            if step["run"].strip()
+        ]
+        if len(scripts) != 1:
+            raise AssertionError(
+                "expected the release job to have exactly one run: step, the "
+                f"OSS Exit Gate handoff, found {len(scripts)}"
+            )
+        return scripts[0]
+
+    def _require_handoff_tools(self) -> dict[str, str]:
+        """Returns the paths of bash and of the handoff step's tools.
+
+        Without one of them the test is skipped, except in CI, where it fails:
+        the runner image carries every tool the release itself uses.
+        """
+        found = {
+            name: shutil.which(name) for name in ("bash", *self._HANDOFF_TOOLS)
+        }
+        missing = sorted(name for name, path in found.items() if path is None)
+        if missing:
+            message = (
+                "running the release handoff step needs "
+                f"{', '.join(missing)} on PATH"
+            )
+            if os.environ.get("CI", "").lower() == "true":
+                self.fail(message)
+            self.skipTest(message)
+        return {name: os.path.abspath(path) for name, path in found.items() if path}
+
+    def _assert_exit_gate_handoff(
+        self, run_script: str, tools: dict[str, str]
+    ) -> None:
+        """Runs a handoff script offline and checks what it hands to Exit Gate."""
+        work = Path(tempfile.mkdtemp(prefix="mod_handoff_test_"))
+        self.addCleanup(shutil.rmtree, work, True)
+        for name in ("bin", "gcloud-calls", "out", "runner-temp"):
+            (work / name).mkdir()
+        for name in self._HANDOFF_TOOLS:
+            os.symlink(tools[name], work / "bin" / name)
+        archive = "bigquery-agent-analytics-mod-0.2.0.tar.gz"
+        built = {
+            archive: b"sample archive\n",
+            "SHA256SUMS": f"{'0' * 64}  {archive}\n".encode("ascii"),
+        }
+        # Another version's archive in out/ must not be staged.
+        stale = {"bigquery-agent-analytics-mod-0.1.0.tar.gz": b"old\n"}
+        for name, data in {**built, **stale}.items():
+            (work / "out" / name).write_bytes(data)
+        # GitHub runs a step that sets no shell with `bash -e`.
+        proc = subprocess.run(
+            [tools["bash"], "-e", "-c", self._GCLOUD_STAND_IN + run_script],
+            cwd=work,
+            env={
+                "PATH": str(work / "bin"),
+                "GCLOUD_CALLS_DIR": str(work / "gcloud-calls"),
+                "RUNNER_TEMP": str(work / "runner-temp"),
+                "GITHUB_STEP_SUMMARY": str(work / "summary.md"),
+                "VERSION": "0.2.0",
+                "TAG_NAME": "mod-v0.2.0",
+                "RUN_ID": "123456",
+                "RUN_ATTEMPT": "2",
+                "AR_PROJECT": "sample-project",
+                "AR_LOCATION": "sample-location",
+                "AR_REPO": "sample-repository",
+                "PACKAGE_NAME": "sample-package",
+                "MANIFEST_BUCKET": "gs://sample-bucket/manifests",
+            },
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            "the handoff step failed with only _HANDOFF_TOOLS and a stand-in "
+            f"gcloud on PATH:\n{proc.stdout}{proc.stderr}",
+        )
+
+        calls: list[list[str]] = []
+        while (work / "gcloud-calls" / f"{len(calls)}.argv").is_file():
+            raw = (work / "gcloud-calls" / f"{len(calls)}.argv").read_bytes()
+            calls.append(raw.decode("utf-8").split("\0")[:-1])
+        self.assertEqual(
+            [argv[:2] for argv in calls],
+            [["artifacts", "generic"], ["storage", "cp"]],
+            "the step must call gcloud twice: stage the release files in "
+            "Artifact Registry, then upload the manifest that starts the release",
+        )
+        upload, trigger = calls
+        # The staging directory has a random name: keep only its flag.
+        self.assertEqual(
+            upload[:-1] + [upload[-1].partition("=")[0]],
+            [
+                "artifacts",
+                "generic",
+                "upload",
+                "--project=sample-project",
+                "--location=sample-location",
+                "--repository=sample-repository",
+                "--package=sample-package",
+                "--version=0.2.0-r123456-2",
+                "--source-directory",
+            ],
+            "the Artifact Registry upload must stage one directory as the "
+            "configured package at the run-scoped staging version",
+        )
+        staged_dir = work / "gcloud-calls" / f"0.arg{len(upload) - 1}"
+        staged = {
+            path.relative_to(staged_dir).as_posix(): (
+                path.read_bytes() if path.is_file() else None
+            )
+            for path in staged_dir.rglob("*")
+        }
+        # OSS Exit Gate publishes every staged file as a release asset, except
+        # EXIT_GATE_CHANGELOG, which it reads as the release notes. Only a real
+        # release can show that; README.md lists it among the post-tag checks.
+        notes = staged.pop("EXIT_GATE_CHANGELOG", None)
+        self.assertEqual(
+            staged,
+            built,
+            "the release assets must be the versioned archive and SHA256SUMS, "
+            "as built, and nothing else",
+        )
+        self.assertTrue(
+            notes and notes.strip(),
+            "EXIT_GATE_CHANGELOG must be staged with the release notes",
+        )
+
+        # Everything but the local manifest file, which is read below.
+        self.assertEqual(
+            trigger[:-2] + trigger[-1:],
+            [
+                "storage",
+                "cp",
+                "--if-generation-match=0",
+                "gs://sample-bucket/manifests/manifest-123456-2.json",
+            ],
+            "the manifest upload must be create-only (--if-generation-match=0) "
+            "to a run-scoped object, so it never overwrites an earlier manifest",
+        )
+        manifest_copy = work / "gcloud-calls" / f"1.arg{len(trigger) - 2}"
+        expected_manifest = {
+            "publish_all": False,
+            "publishing_groups": [
+                {
+                    "packages": [
+                        {"name": "sample-package", "version": "0.2.0-r123456-2"}
+                    ]
+                }
+            ],
+            "registry_config": {
+                "github_releases": {
+                    "name": "Coding-agent mod 0.2.0",
+                    "tag": "mod-v0.2.0",
+                    "is_draft": True,
+                    "is_prerelease": True,
+                    "is_latest": False,
+                }
+            },
+        }
+        # Compared as JSON text, because in Python 1 == True.
+        self.assertEqual(
+            json.dumps(
+                json.loads(manifest_copy.read_text(encoding="utf-8")),
+                indent=2,
+                sort_keys=True,
+            ),
+            json.dumps(expected_manifest, indent=2, sort_keys=True),
+            "the release manifest must ask OSS Exit Gate for a draft "
+            "pre-release of exactly the staged package version",
+        )
+
     def test_setup_gcloud_pinned_precedes_auth(self):
         self._assert_setup_gcloud_pinned_precedes_auth(self._parse_release_steps())
 
@@ -1887,6 +2138,165 @@ class TestReleaseModWorkflow(unittest.TestCase):
                 self.assertEqual(out_staging, f"{expected_base}-r123456-1")
                 self.assertNotIn("_", out_staging)
                 self.assertRegex(out_staging, self._AR_GENERIC_VER_RE)
+
+    def test_release_job_runs_only_in_this_repository_with_id_token_only(self):
+        self._assert_release_job_repository_and_permissions()
+
+    def test_release_job_repository_and_permission_checks_catch_contract_breaks(self):
+        guard = f"    if: github.repository == '{self._RELEASE_REPOSITORY}'"
+        permissions = ("    permissions:", "      id-token: write")
+
+        def workflow(*release_job_lines: str) -> str:
+            # Another job and a step also carry the guard and the permission:
+            # only what the release job itself sets may count.
+            return "\n".join(
+                [
+                    "jobs:",
+                    "  verify:",
+                    guard,
+                    *permissions,
+                    "    steps:",
+                    "      - run: echo verify",
+                    "  release:",
+                    *release_job_lines,
+                    "    steps:",
+                    f"      - {guard.strip()}",
+                    "        run: echo release",
+                ]
+            )
+
+        self._assert_release_job_repository_and_permissions(
+            workflow(guard, *permissions)
+        )
+        self._assert_release_job_repository_and_permissions(
+            workflow(
+                f"{guard}  # forks must not hand off",
+                "    env:",
+                "      if: always()",
+                "      permissions: write-all",
+                "    permissions:  # least privilege",
+                "",
+                "      # OIDC token for Workload Identity Federation",
+                "      id-token: write  # and nothing else",
+            )
+        )
+
+        only_here = "must run only in the repository"
+        least_privilege = "and no other permission"
+        for label, job_lines, expected_err_re in (
+            ("no_if", permissions, only_here),
+            (
+                "other_repository",
+                ("    if: github.repository == 'fork/repository'", *permissions),
+                only_here,
+            ),
+            ("widened", (f"{guard} || always()", *permissions), only_here),
+            ("second_if", (guard, '    "if": always()', *permissions), only_here),
+            ("no_permissions", (guard,), least_privilege),
+            ("write_all", (guard, "    permissions: write-all"), least_privilege),
+            (
+                "extra_write_scope",
+                (guard, *permissions, "      contents: write"),
+                least_privilege,
+            ),
+            (
+                "id_token_not_write",
+                (guard, "    permissions:", "      id-token: read"),
+                least_privilege,
+            ),
+            (
+                "second_permissions",
+                (guard, *permissions, "    'permissions': write-all"),
+                least_privilege,
+            ),
+        ):
+            with self.subTest(rejected=label):
+                with self.assertRaisesRegex(AssertionError, expected_err_re):
+                    self._assert_release_job_repository_and_permissions(
+                        workflow(*job_lines)
+                    )
+
+    def test_exit_gate_handoff_stages_release_files_then_create_only_manifest(self):
+        self._assert_exit_gate_handoff(
+            self._release_handoff_script(), self._require_handoff_tools()
+        )
+
+    def test_exit_gate_handoff_checks_catch_contract_breaks(self):
+        for label, steps in (
+            ("no_run_step", ["      - uses: actions/checkout@" + "a" * 40]),
+            ("second_run_step", ["      - run: echo one", "      - run: echo two"]),
+        ):
+            with self.subTest(rejected=label):
+                with self.assertRaisesRegex(AssertionError, "exactly one run: step"):
+                    self._release_handoff_script(
+                        "\n".join(["jobs:", "  release:", "    steps:", *steps])
+                    )
+
+        tools = self._require_handoff_tools()
+        live = self._release_handoff_script()
+        notes_file = '> "${stage_dir}/EXIT_GATE_CHANGELOG"'
+        assets = "as built, and nothing else"
+        create_only = "must be create-only"
+        manifest = "draft pre-release of exactly the staged package version"
+        for label, old, new, expected_err_re in (
+            (
+                "unlisted_command_blocked",
+                "umask 077\n",
+                "umask 077\nls\n",
+                "ls: command not found",
+            ),
+            (
+                "nothing_staged",
+                "gcloud artifacts generic upload \\\n",
+                "true \\\n",
+                "must call gcloud twice",
+            ),
+            (
+                "staged_version_not_run_scoped",
+                '--version="${staging_version}"',
+                '--version="${base_ver}"',
+                "at the run-scoped staging version",
+            ),
+            (
+                "every_built_archive_staged",
+                '"out/bigquery-agent-analytics-mod-${VERSION}.tar.gz"',
+                "out/*.tar.gz",
+                assets,
+            ),
+            (
+                "checksums_altered_while_staging",
+                '\nbase_ver="$(',
+                '\nprintf x >> "${stage_dir}/SHA256SUMS"\nbase_ver="$(',
+                assets,
+            ),
+            (
+                "notes_staged_as_an_asset",
+                notes_file,
+                '> "${stage_dir}/CHANGELOG.md"',
+                assets,
+            ),
+            (
+                "notes_blank",
+                notes_file,
+                f"> /dev/null; echo {notes_file}",
+                "must be staged with the release notes",
+            ),
+            ("manifest_may_overwrite", "--if-generation-match=0 ", "", create_only),
+            (
+                "manifest_object_not_run_scoped",
+                '"${MANIFEST_BUCKET}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"',
+                '"${MANIFEST_BUCKET}/manifest.json"',
+                create_only,
+            ),
+            ("publish_all_true", "publish_all: false", "publish_all: true", manifest),
+            ("draft_flag_not_boolean", "is_draft: true", "is_draft: 1", manifest),
+        ):
+            with self.subTest(rejected=label):
+                self.assertEqual(
+                    live.count(old), 1, f"{old!r} must occur once in the step"
+                )
+                with self.assertRaisesRegex(AssertionError, expected_err_re):
+                    self._assert_exit_gate_handoff(live.replace(old, new), tools)
 
     def test_parser_yaml_scalars_and_quoted_uses(self):
         sha_a = "a" * 40

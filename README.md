@@ -211,15 +211,33 @@ package lives in the SDK repository; offline parity and hook tests run here in
   [`release-mod.yml`](.github/workflows/release-mod.yml) workflow verifies it
   and hands the staged archive (`bigquery-agent-analytics-mod-X.Y.Z.tar.gz`)
   and `SHA256SUMS` off to OSS Exit Gate to create an asynchronous draft
-  pre-release on GitHub. Check the workflow's job summary for the staged
-  version and manifest URI, confirm the asynchronous draft pre-release and its
-  assets before publishing, and once published (for example `mod-v0.1.0`,
-  published as Latest), sync the served copy from that archive with
+  pre-release on GitHub. Run the
+  [post-tag checks](#post-tag-checks-for-a-mod-release) before publishing the
+  draft, and once published (for example `mod-v0.1.0`, published as Latest),
+  sync the served copy from that archive with
   `plugins/claude_code_mod/sync_dist.sh` and tag the merge commit
   `mod-dist-vX.Y.Z`, the ref for organizations that register this repository as
   their marketplace.
 - **Tracing plugin**: released from the SDK repository as `tracing-vX.Y.Z`; its
   built copy is committed here after each release.
+
+### Post-tag checks for a mod release
+
+[`scripts/check_mod_release_sync.test.py`](scripts/check_mod_release_sync.test.py)
+runs the workflow's handoff step offline against a stand-in `gcloud`, but only
+a real tag reaches OSS Exit Gate. After each `mod-vX.Y.Z` tag, and before
+publishing the draft, confirm that:
+
+1. The `Draft the release` job passed and its job summary names the staged
+   version and the manifest URI. That means the release manifest was uploaded;
+   the upload is create-only, so it fails rather than overwrite a manifest.
+2. The draft pre-release that OSS Exit Gate then creates has exactly two
+   uploaded assets, `bigquery-agent-analytics-mod-X.Y.Z.tar.gz` and
+   `SHA256SUMS` (the source archives GitHub lists itself do not count).
+3. The staged `EXIT_GATE_CHANGELOG` text is the draft's release notes, and
+   `EXIT_GATE_CHANGELOG` is not attached as a third asset.
+
+If a check fails, leave the release as a draft and open an issue.
 
 ## Contributing
 

@@ -108,6 +108,10 @@ verifies that:
 So while the source moves ahead between releases, the copy users install
 is still checked against its own release.
 
+Publish a `mod-vX.Y.Z` draft only after the
+[post-tag checks](../../README.md#post-tag-checks-for-a-mod-release) in the
+root README pass.
+
 After each `mod-vX.Y.Z` release is published, sync this copy from its
 archive, then bump the mod's `version` in `.claude-plugin/marketplace.json`
 and PR:
