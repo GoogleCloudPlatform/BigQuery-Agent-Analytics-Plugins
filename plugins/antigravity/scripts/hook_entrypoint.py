@@ -4040,8 +4040,19 @@ def handle_hook(
         open_state.get("skip_transcript_requests"), [tx_hash], skipped, True
     )
     skip_sizes = open_state.get("skip_transcript_sizes") or {}
+    state_tag = open_state.get("held_marker_tag")
     told = [
-        *_told_notes(),
+        *(
+            # A state that skipped a record keeps what that notes itself. One
+            # noted there with no size would never be found written, as no
+            # event tells the record one any more, so only its sizes count.
+            (*kept[:2], {}, {}, {})
+            if state_tag
+            and kept[5] == state_tag
+            and kept[3].get(tx_hash, 0) > kept[1].get(tx_hash, 0)
+            else kept
+            for kept in _told_notes()
+        ),
         (skip_sizes, {}, skip_requests, {}, skipped),
         *_told_in_state(),
     ]
@@ -4246,6 +4257,7 @@ def handle_hook(
             state_mod.limited_turn_requests(limits, noters, True),
             state_mod.limited_turn_noted(limits),
             noters,
+            "",
         ),
         *(
             kept

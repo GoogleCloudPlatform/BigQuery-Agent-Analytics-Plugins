@@ -30169,6 +30169,86 @@ class TestParityAndTranscript(unittest.TestCase):
         turn.stop(turn.owner, **run)
         self.assertNotIn(_CHILD_SECRET, self._live(turn.take_calls()))
 
+  def test_turns_blocked_with_no_transcript_do_not_hold_back_all_later_ones(self) -> None:
+    """Later turns go out again once a config can be read, if not at once.
+
+    It could not be read from the middle of a turn on, and while one or two
+    more ran, whose events name no transcript, so what they note tells no
+    size. Nothing of the turns blocked goes out, also where they write late.
+    """
+    unnamed = {"transcriptPath": ""}
+    for held_by, more, late in itertools.product(
+        ("child", "owner", "global"), (1, 2), (True, False)
+    ):
+      with self.subTest(held_by=held_by, more=more, late=late):
+        turn, gpath, good = self._traced_turn(f"unnamed_blocked_{held_by}_{more}_{late}")
+        ask = {"invocationNum": 0, "executionId": "exec-0", "lastUserInput": "continue"}
+        turn.fire("PreInvocation", turn.owner, **ask)
+        turn.write_step(turn.transcript, "USER_INPUT", "continue")
+        where = self._break_policy(turn, gpath, held_by)
+        turn.take_calls()
+        turn.write_step(turn.transcript, "PLANNER_RESPONSE", f"{_CHILD_SECRET} 0")
+        run = {"executionId": "exec-0", **unnamed}
+        turn.fire("PostInvocation", where, invocationNum=0, **run)
+        turn.stop(where, **run)
+        steps = []
+        for i in range(1, more + 1):
+          run = {"executionId": f"exec-{i}", **unnamed}
+          steps += [("USER_INPUT", f"again {i}"), ("PLANNER_RESPONSE", f"{_CHILD_SECRET} {i}")]
+          while steps and not late:
+            turn.write_step(turn.transcript, *steps.pop(0))
+          turn.fire("PreInvocation", where, invocationNum=0, lastUserInput=f"again {i}", **run)
+          turn.stop(where, **run)
+        gpath.write_text(good, encoding="utf-8")
+        turn.set_policy(turn.owner, "{}")
+        for step in steps:
+          turn.write_step(turn.transcript, *step)
+        sent = turn.take_calls()
+        live = []
+        for i in range(8):
+          reply = self._asked_turn(turn, f"reply {i}", f"ask {i}", executionId=f"exec-later-{i}")
+          sent += reply
+          live.append(f"reply {i}" in self._live(reply))
+        self.assertTrue(all(live[-2:]), live)
+        self.assertNotIn(_CHILD_SECRET, self._live(sent))
+
+  def test_a_turn_blocked_after_a_held_one_does_not_make_that_forgotten(self) -> None:
+    """What a held turn asked is still told once a state skipped its record.
+
+    The next turn asks another, so it goes out, and is blocked after it
+    started. The turn after asks what the held one has yet to write.
+    """
+    for held_by in ("child", "owner", "global"):
+      with self.subTest(held_by=held_by):
+        turn, gpath, good = self._traced_turn(f"blocked_after_{held_by}")
+        where = self._break_policy(turn, gpath, held_by)
+        ask = {"invocationNum": 0, "lastUserInput": "continue"}
+        turn.fire("PreInvocation", where, executionId="exec-held", **ask)
+        gpath.write_text(good, encoding="utf-8")
+        turn.set_policy(turn.owner, "{}")
+        other = {"invocationNum": 0, "executionId": "exec-other"}
+        turn.fire("PreInvocation", turn.owner, lastUserInput="another request", **other)
+        if held_by == "global":
+          gpath.write_text('{"projects":', encoding="utf-8")
+        else:
+          turn.set_policy(turn.owner, '{"enabled":')
+        turn.fire("PostInvocation", where, **other)
+        gpath.write_text(good, encoding="utf-8")
+        turn.set_policy(turn.owner, "{}")
+        turn.stop(turn.owner, executionId="exec-other")
+        turn.take_calls()
+        turn.fire("PreInvocation", turn.owner, executionId="exec-next", **ask)
+        for request, reply in (
+            ("continue", f"{_CHILD_SECRET} held"),
+            ("another request", "another reply"),
+            ("continue", "next reply"),
+        ):
+          turn.write_step(turn.transcript, "USER_INPUT", request)
+          turn.write_step(turn.transcript, "PLANNER_RESPONSE", reply)
+        turn.fire("PostInvocation", turn.owner, invocationNum=0, executionId="exec-next")
+        turn.stop(turn.owner, executionId="exec-next")
+        self.assertNotIn(_CHILD_SECRET, self._live(turn.take_calls()))
+
   def test_a_turn_held_before_any_state_is_open_tells_a_request_of_another(self) -> None:
     """What a turn before asked is told as well where no state is open.
 

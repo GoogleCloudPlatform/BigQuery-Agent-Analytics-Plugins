@@ -4065,6 +4065,7 @@ _HeldNotes = tuple[
     dict[str, str],
     dict[str, int],
     dict[str, str],
+    str,
 ]
 
 
@@ -4559,8 +4560,8 @@ def read_held_requests_with_stamps(
 
   Of each, the sizes it holds, when each was told, the requests it notes,
   when each was noted by an event that told no size (see _listed_noted),
-  and what is kept of the noter of each known (see noted_by_another), as of
-  one read.
+  what is kept of the noter of each known (see noted_by_another), and its
+  tag, empty for none, as of one read.
   """
   told: list[_HeldNotes] = []
   for kind in ("held", "skip"):
@@ -4578,6 +4579,7 @@ def read_held_requests_with_stamps(
         requests,
         noted,
         noters,
+        marker[2] if marker is not None else "",
     ))
   return told
 
