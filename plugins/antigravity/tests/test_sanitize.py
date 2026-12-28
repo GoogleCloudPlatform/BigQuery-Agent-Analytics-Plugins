@@ -20,12 +20,15 @@ import ast
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shlex
+import string
 import sys
 import tempfile
 import textwrap
 import time
+from typing import Callable
 import unittest
 from unittest import mock
 
@@ -24616,6 +24619,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (r"password='v_secret\'&host='db1'", f"password='{red}'&host='db1'"),
         (r"password='v_secret\')", f"password={red})"),
         (r"password='v_secret\', 'x'", f"password={red}, 'x'"),
+        (r"""password='v_secret\'s"v_secret_2' x""", f"password={red} x"),
+        (r"""password='v_secret\'s"v_secret_2"v_secret_3' x""", f"password={red} x"),
     ):
       for raw, out in (
           (text, want),
@@ -24631,6 +24636,11 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           once = bigquery_rest.redact_diagnostic(raw, 0)
           self.assertNotIn("v_secret", once)
           self.assertEqual(bigquery_rest.redact_diagnostic(once, 0), once)
+    text = r"password=\'v_secret\'s-v_secret_2\' x"
+    for raw in (text, json.dumps({"c": text})):
+      with self.subTest(case=raw):
+        self.assertNotIn("v_secret", sanitize.redact_text(raw))
+        self.assertNotIn("v_secret", bigquery_rest.redact_diagnostic(raw, 0))
 
   def test_symbol_after_an_escaped_apostrophe_is_masked(self) -> None:
     """The rest of a secret may start with a symbol after an escaped apostrophe,
@@ -24721,7 +24731,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       for key in ("password=", "DB_PASSWORD=", "secret_name="):
         for gap in ("\t", "\n", "\r\n", "\t\t", "\t "):
           for quote in "'\"" if "'" not in lead else "'":
-            for start in ("", "$"):
+            for start in ("", "$", ":"):
               raw = f"{lead}{key}{gap}{quote}{start}v_secret_2{quote}"
               for depth in (1, 2, 3):
                 raw = json.dumps({"c": raw, "k": 1})
@@ -24846,6 +24856,629 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             self.assertRegex(
                 once, r'\[REDACTED\] api_key=(?:\\?")?\[REDACTED\]'
             )
+
+  def _check_secret_cases(self, raws: list[str]) -> None:
+    """Checks each text alone and in one and two levels of JSON: no surface has
+    a secret, and rows and diagnostics stay valid JSON."""
+    for raw in raws:
+      for depth in range(3):
+        text = raw
+        for _ in range(depth):
+          text = json.dumps({"c": text, "k": 1})
+        with self.subTest(case=raw, depth=depth):
+          for surface, once in {
+              **self._mapping_row_outputs(text),
+              **self._mapping_diag_outputs(text),
+          }.items():
+            self.assertNotIn("v_secret", once, surface)
+          for redact in (
+              sanitize.redact_text,
+              lambda t: bigquery_rest.redact_diagnostic(t, 0),
+          ):
+            kept = redact(text)
+            for _ in range(depth):
+              kept = json.loads(kept)
+              self.assertEqual(kept["k"], 1)
+              kept = kept["c"]
+
+  def test_unquoted_secret_ends_before_the_next_secret_key(self) -> None:
+    """An unquoted secret stops at a quote or a space. When a secret key comes
+    right before that, also at the end of a URL or a form or after a digit, the
+    secret ends before the key, so that the value after it is masked too."""
+    words = (
+        "URL=https://api.example.com?token",
+        "user=alice&password",
+        "https://example.com/v1?api_key",
+        "app/password",
+        "db:password",
+        "a|password",
+        "2fa_token",
+        "1PASSWORD_TOKEN",
+    )
+    raws = [
+        f"API_KEY=v_secret_1{brk}{word}={quote}v_secret_2{quote}"
+        for brk in ("\n\n", "\n\nHOST=db1\n", "&", r"\n", r"\n\nHOST=db1\n")
+        for word in words
+        for quote in ("'", '"', r"\"")
+    ]
+    raws += [
+        r"API_KEY=v_secret_1\nuser=alice&password = v_secret_2",
+        r"API_KEY=v_secret_1\nuser=alice&password=\t'v_secret_2'",
+        "api_key=password='v_secret_1'",
+        "api_key=v_secret_token=",
+    ]
+    self._check_secret_cases(raws)
+    raw = '{"c": "api_key=hunter2&password=", "d": "db1"}'
+    self.assertEqual(
+        sanitize.redact_text(raw), raw.replace("hunter2", "[REDACTED]")
+    )
+
+  def test_unclosed_secret_ends_before_the_next_secret_key(self) -> None:
+    """A secret whose quote nothing closes ends before the next secret key. That
+    key may start with a digit or come after a colon, and its value may be short
+    or start with a quote. Text after an escaped apostrophe is still part of the
+    secret."""
+    self._check_secret_cases([
+        *(
+            f"token={quote}v_secret_1 {key}={value}"
+            for quote in ("'", r"\'", r"\\'")
+            for key in ("password", "DB_PASSWORD", "2fa_token", "db:password")
+            for value in ("'v_secret_2'", "':v_secret_2'", "\"'v_secret_2'\" x")
+        ),
+        'token="v_secret_1 db:password="v_secret_2"',
+        r"password='it\'v_secret_1",
+        r"password='it\'v_secret_1 x",
+        r"""connect(password='p\'v_secret_1&token="v_secret_2")""",
+        r"""password='it\'v_secret_1 token="it's-v_secret_2" x""",
+        r"""password='it\'DB_PASSWORD="v_secret_1" x""",
+    ])
+    for quote in ("'", r"\'"):
+      for value in ("':v2'", "',12345'", "';12345'", "'}12345'", "\"'v2'\""):
+        raw = f"token={quote}v1 password={value}"
+        with self.subTest(case=raw):
+          want = "token=[REDACTED] password=[REDACTED]"
+          self.assertEqual(sanitize.redact_text(raw), want)
+          self.assertEqual(bigquery_rest.redact_diagnostic(raw, 0), want)
+
+  def test_quoted_value_after_a_colon_and_an_escaped_tab_is_masked(self) -> None:
+    """Escaped tabs and line breaks may come between `password:` and the quote
+    that opens its value, as they may after `password=`."""
+    self._check_secret_cases([
+        f"{lead}{key}:{space}{quote}v_secret_1{quote}"
+        for lead in ("", r"API_KEY=v_secret_2\n")
+        for key in ("password", "DB_PASSWORD")
+        for space in (" \t", r" \t", r"\t", r" \n\t", r" \\t")
+        for quote in "'\""
+    ])
+    for raw in (
+        r'API_KEY=ab\npassword: \t\"v_secret_1\"',
+        r'API_KEY=ab\\npassword: \\t\\\"v_secret_1\\\"',
+    ):
+      with self.subTest(case=raw):
+        self.assertNotIn("v_secret", sanitize.redact_text(raw))
+        self.assertNotIn("v_secret", bigquery_rest.redact_diagnostic(raw, 0))
+    for raw in (r'{"c": "password:\t", "k": 1}', r'["token: \n", "db1"]'):
+      with self.subTest(case=raw):
+        self.assertEqual(sanitize.redact_text(raw), raw)
+        self.assertEqual(bigquery_rest.redact_diagnostic(raw, 0), raw)
+
+  def test_secret_of_the_next_command_or_flag_is_masked(self) -> None:
+    """A secret in single quotes that ends with a backslash ends there when a
+    shell operator follows, and one that opens with an escaped quote and never
+    closes ends before the next secret flag. The next secret is masked too."""
+    red = "[REDACTED]"
+    for text, want in (
+        (r"--password 'v_secret_1\'&&curl --token 'v_secret_2'", f"--password '{red}'&&curl --token {red}"),
+        (r"login --password='v_secret_1\'||login --password='v_secret_2'", f"login --password='{red}'||login --password={red}"),
+        (r"--password 'v_secret_1\'; curl --token 'v_secret_2' x", f"--password {red}; curl --token {red} x"),
+        (r"--password 'v_secret_1\'| curl --token 'v_secret_2'", f"--password '{red}'| curl --token {red}"),
+        (r"--password 'v_secret_1\'> out --token 'v_secret_2'", f"--password '{red}'> out --token {red}"),
+        # One operator before a word may be part of the first secret.
+        (r"--password 'v_secret_1\'|curl --token 'v_secret_2'", f"--password {red} --token {red}"),
+        (r"--password 'v_secret_1\'>out --token 'v_secret_2'", f"--password {red} --token {red}"),
+        (r"--password 'v_secret_1\'&&PGPASSWORD='v_secret_2' psql", f"--password '{red}'&&PGPASSWORD={red} psql"),
+        (r"--token \'v_secret_1 --password 'v_secret_2'", f"--token {red} --password {red}"),
+        (r"--token \'v_secret_1 --password '$v_secret_2' --host db1", f"--token {red} --password {red} --host db1"),
+        (r"--token=\'v_secret_1 --password='v_secret_2'", f"--token={red} --password={red}"),
+        (r"--token 'v_secret_1 --password 'v_secret_2'", f"--token {red} --password {red}"),
+    ):
+      self._check_masked_as(text, want)
+
+  def test_punctuation_after_an_escaped_apostrophe_is_part_of_the_secret(self) -> None:
+    """A long word after `,`, `;`, or a closing bracket is still the rest of a
+    secret that holds an apostrophe, and a double quote inside a word does not
+    end it, in text that was cut and in a repr."""
+    red = "[REDACTED]"
+    for symbol in ",;)}]":
+      self._check_masked_as(rf"connect(password='v\'{symbol}C1tdv_secret", f"connect(password={red}")
+      self._check_masked_as(
+          rf"connect(password='v\'{symbol}C1tdv_secret', host='db1')", f"connect(password={red}, host='db1')"
+      )
+    for symbol in "-.!@#%^*+/~?`_$":
+      self._check_masked_as(rf"""connect(password='v\'C1{symbol}"v_secret""", f"connect(password={red}")
+      self._check_masked_as(
+          rf"""connect(password='v\'C1{symbol}"v_secret', host='db1')""", f"connect(password={red}, host='db1')"
+      )
+      self._check_masked_as(
+          rf"""connect(password='v\'C1{symbol}"v_secret"', host='db1')""", f"""connect(password={red}"', host='db1')"""
+      )
+
+  def test_shell_operator_after_an_escaped_apostrophe_is_part_of_the_secret(
+      self,
+  ) -> None:
+    """A `&`, `|`, `<`, `>`, or backslash after an escaped apostrophe belongs to
+    the secret, on every surface. `&&` and `||` before more text, and `&` before
+    another entry or a space, still end a shell value there."""
+    red = "[REDACTED]"
+    cases = [
+        (r"--password 'v_secret_1\'&&curl --token 'v_secret_2'", f"--password '{red}'&&curl --token {red}"),
+        (r"login --password='v_secret_1\'||login --password='v_secret_2'", f"login --password='{red}'||login --password={red}"),
+        (r"password='v_secret_1\'&token='v_secret_2'", f"password='{red}'&token={red}"),
+        (r"password='v_secret_1\'|--token 'v_secret_2'", f"password='{red}'|--token {red}"),
+        (r"password='v_secret_1\'&C1tdv_secret&token='v_secret_2'", f"password={red}&token={red}"),
+        (r"--password 'v_secret_1\'& ls", f"--password '{red}'& ls"),
+        (r"--password 'v_secret_1\'&& ls", f"--password '{red}'&& ls"),
+        # A word after an escaped line break that a space ends is on the next line.
+        (r"password='v_secret\'\nERROR: refused", rf"password={red}\nERROR: refused"),
+    ]
+    for symbol in ("&", "|", "<", ">", "&&", "||", "\\", "\\\\", "\\\\t", "\\t", "\\'", "-C1&", "-C1\\\\n"):
+      cases += [
+          (rf"connect(password='Pd\'{symbol}C1tdv_secret", f"connect(password={red}"),
+          (rf"""Config(password='Pd\'{symbol}C1tdv_secret"', host='db1')""", f"""Config(password={red}"', host='db1')"""),
+      ]
+      if symbol not in ("\\t", "&&", "||"):
+        cases += [
+            (rf"password='Pd\'{symbol}C1tdv_secret host='db1'", f"password={red} host='db1'"),
+            (rf"--password 'Pd\'{symbol}C1tdv_secret run", f"--password {red} run"),
+        ]
+    for text, want in cases:
+      self._check_masked_as(text, want)
+      for raw in (text, json.dumps({"c": text, "k": 1})):
+        outs = {
+            **self._mapping_row_outputs(raw),
+            **self._mapping_diag_outputs(raw),
+            "fallback": bigquery_rest._apply_diag_patterns(raw),
+        }
+        for surface, once in outs.items():
+          with self.subTest(case=raw, surface=surface):
+            self.assertNotIn("v_secret", once)
+    # Only diagnostics mask this second value, so its key must stay in sight.
+    for sep in ("|", r"\\n#"):
+      text = rf"password='v_secret\'C1tdv_secret{sep}token: v_secret_2"
+      for raw in (text, json.dumps({"c": text})):
+        with self.subTest(case=raw):
+          self.assertNotIn("C1td", sanitize.redact_text(raw))
+          self.assertNotIn("v_secret", bigquery_rest.redact_diagnostic(raw, 0))
+
+  def test_secret_with_an_apostrophe_ends_at_its_closing_quote(self) -> None:
+    """A secret that holds an escaped apostrophe runs up to its closing quote,
+    also when it ends in `=`, as padded Base64 does, or in another character
+    after which a quote often opens a value. Any text may come after the
+    apostrophe. The text after the closing quote stays."""
+    red = "[REDACTED]"
+    for text in (
+        r"connect(password='Pd\'&C1tdr0bBZio=')",
+        r"connect(password='Pd\'||C1tdr0bBZio=')",
+        r"connect(password='Pd\'x&&C1tdr0bBZio:')",
+        r"connect(password='Pd\')C1tdr0bBZio=')",
+    ):
+      self._check_masked_as(text, f"connect(password={red})")
+    # The last word may look like a secret key.
+    raw = r"connect(password='Pd\'v_secretPwd=')"
+    for depth in range(3):
+      for surface, once in {
+          **self._mapping_row_outputs(raw),
+          **self._mapping_diag_outputs(raw),
+      }.items():
+        with self.subTest(case=raw, depth=depth, surface=surface):
+          self.assertNotIn("v_secret", once)
+      raw = json.dumps({"c": raw, "k": 1})
+    ends = ("=", "==", ":", "(", "[", "{", ",", " ", r"\n", "x")
+    for symbol in ("&x", "&", "&&", "||", "<", "x&&", "x|", ",", ";", " ", ")", "]", "}", "), ", "x; "):
+      for end in ends:
+        value = rf"'Pd\'{symbol}C1tdr0bBZio{end}'"
+        for pre, post in (
+            ("connect(password=", ")"),
+            ("connect(password=", ", host='db1')"),
+            ("Config(DB_PASSWORD=", " host='db1')"),
+            ("--password ", " run"),
+        ):
+          self._check_masked_as(f"{pre}{value}{post}", f"{pre}{red}{post}")
+    for end in ends:
+      value = rf"'Pd\'&&C1tdr0bBZio{end}'"
+      for post in ("&host=db1", "&&run", "|tee", ">out", ".encode()", "` x"):
+        self._check_masked_as(f"password={value}{post}", f"password='{red}'{post}")
+
+  def test_repr_of_a_secret_with_both_quotes_is_masked(self) -> None:
+    """`repr()` escapes an apostrophe only in a text that also has a double
+    quote. That quote ends no string around the secret, so the secret goes on
+    after it. A double quote that ends such a string ends the secret too."""
+    red = "[REDACTED]"
+    for middle in ('"', '",', '" ', ' "x" ', '="', '&"', '|"', '", "', 'x"y'):
+      for end in ("=", ":", ",", " ", "x"):
+        secret = f"Pd'{middle}C1tdr0bBZio{end}"
+        self._check_masked_as(f"Config(password={secret!r}, host='db1')", f"Config(password={red}, host='db1')")
+        self._check_masked_as(f"Config(password={secret!r} host='db1')", f"Config(password={red} host='db1')")
+    for text in (
+        r"""{"c": "password='v_secret\\'x", "k": "the users', x"}""",
+        r"""{"c": "password='v_secret\\'&x=", "k": "the users', x"}""",
+        r"""log("password='v_secret\'x", 'the users', "y")""",
+    ):
+      with self.subTest(case=text):
+        once = sanitize.redact_text(text)
+        self.assertNotIn("v_secret", once)
+        self.assertTrue(once.endswith(text[text.index('", ') :]), once)
+
+  def test_code_after_a_secret_that_ends_in_a_backslash_is_kept(self) -> None:
+    """`'v\\'` may also be a whole value. A later quote that opens another value
+    then closes nothing, also when that value is only a separator."""
+    red = "[REDACTED]"
+    for text, want in (
+        ("f(password='v_secret'), g(x)", f"f(password={red}), g(x)"),
+        (r"f(password='v_secret\'), g(x)", f"f(password={red}), g(x)"),
+        (r"f(password='v_secret\'),g(x='y')", f"f(password={red}),g(x='y')"),
+        (r"f(password='v_secret\'),g(x=',')", f"f(password={red}),g(x=',')"),
+        (r"f(password='v_secret\', sep=', ', end='')", f"f(password={red}, sep=', ', end='')"),
+        (r"f(password='v_secret\', ',', 'x')", f"f(password={red}, ',', 'x')"),
+        (r"DB_PASSWORD='v_secret\'; cut -d ',' f | tr ',' '|'", f"DB_PASSWORD={red}; cut -d ',' f | tr ',' '|'"),
+        (r"--password 'v_secret\'&&cut -d ',' f", f"--password '{red}'&&cut -d ',' f"),
+        (r"--password 'v_secret\'||run --sep ') x' f", f"--password '{red}'||run --sep ') x' f"),
+        (r"password='v_secret\'&token=',v_secret_2' x", f"password='{red}'&token={red} x"),
+        (r"password='v_secret\', it's fine", f"password={red}, it's fine"),
+        (r"""--password 'v_secret\'x "it's" fine""", f"""--password {red} "it's" fine"""),
+    ):
+      self._check_masked_as(text, want)
+
+  def test_secret_ends_before_a_key_that_only_diagnostics_mask(self) -> None:
+    """Rows keep the value of `x)token: v`, and bigquery_rest masks it while it
+    sees the key. A secret in text that was cut ends right before such a key, so
+    that no surface shows either of them."""
+    red = "[REDACTED]"
+    for symbol, kept in (
+        ("||", f"'{red}'||"),
+        ("|", f"'{red}'|"),
+        ("&", f"'{red}'&"),
+        ("(", f"'{red}'("),
+        (".", f"'{red}'."),
+        ("-", f"'{red}'-"),
+        ("#", f"'{red}'#"),
+        ("&$", f"'{red}'"),
+        ("%||", f"'{red}'||"),
+        # Without quotes, a value also ends at a closing bracket or a line break.
+        (")", f"{red})"),
+        ("$)", f"{red})"),
+        (r"\n#", rf"{red}\n#"),
+        (r"\\n#", rf"{red}\\n#"),
+    ):
+      text = rf"password='Pd\'C1tdv_secret{symbol}token: v_secret_2"
+      row = f"password={kept}token: v_secret_2"
+      diag = row.replace("token: v_secret_2", f"token={red}")
+      for depth in range(3):
+        with self.subTest(case=text, depth=depth):
+          self.assertEqual(sanitize.redact_text(text), row)
+          self.assertEqual(sanitize.redact_text(row), row)
+          for raw in (text, row, diag):
+            self.assertEqual(bigquery_rest.redact_diagnostic(raw, 0), diag)
+        text, row, diag = (json.dumps({"c": t, "k": 1}) for t in (text, row, diag))
+    for text, want in (
+        (r"password='Pd\'C1tdr0bBZio||token: v2", f"password='{red}'||token: v2"),
+        (r"password='Pd\'C1tdr0bBZio_token: v2", f"password='{red}'token: v2"),
+        (r"password='Pd\'token: v2", f"password='{red}'token: v2"),
+    ):
+      self._check_masked_as(text, want)
+
+  def test_backslashes_after_an_apostrophe_double_in_each_json_string(self) -> None:
+    """Each JSON string around a secret doubles its backslashes. When n of them
+    escape an apostrophe, 2n are a backslash that the secret holds, n start an
+    escape in it, and fewer, also after 2n, a line break of the text around it."""
+    red = "[REDACTED]"
+    for text, want in (
+        # 2n: a backslash and a letter, whatever comes after them.
+        (r"connect(password='Pd\'x\\nC1tdv_secret", f"connect(password={red}"),
+        (r"--password 'Pd\'x\\nC1tdv_secret run", f"--password {red} run"),
+        (r"--password 'Pd\'\\tC1tdv_secret run", f"--password {red} run"),
+        (r"connect(password='Pd\'x\\nC1tdr0bBZio=')", f"connect(password={red})"),
+        # n: a line break in the secret, unless the next line starts there.
+        (r"connect(password='Pd\'x\nC1tdv_secret", f"connect(password={red}"),
+        (r"connect(password='Pd\'x\r\n\t\tC1tdv_secret", f"connect(password={red}"),
+        (r"connect(password='Pd\'x\nC1tdr0bBZio=')", f"connect(password={red})"),
+        (r"connect(password='Pd\' x\n C1tdr0bBZio=')", f"connect(password={red})"),
+        (r"password='v_secret\'x\nhost: ok", rf"password={red}\nhost: ok"),
+        # Fewer: the next line of the text.
+        ("password='v_secret\\'v_secret_2\nhost: ok", f"password={red}\nhost: ok"),
+        ("password='v_secret\\'v_secret_2\nhost_ok", f"password={red}\nhost_ok"),
+        ("password='v_secret\\'v_secret_2\nhost='", f"password={red}\nhost='"),
+        ("password='v_secret\\', x\nhost='", f"password={red}, x\nhost='"),
+        ("password='v_secret\\', x\\\\\nhost='", f"password={red}, x\\\\\nhost='"),
+        ("password='Pd\\'x||C1tdv_secret\\\\\nhost: ok", f"password={red}\nhost: ok"),
+        # Another escaped apostrophe, and a secret that holds backslashes before
+        # one or at its end.
+        (r"connect(password='Pd\'x\'C1tdr0bBZio=')", f"connect(password={red})"),
+        (r"connect(password='Pd\', \\\'C1tdr0bBZio=')", f"connect(password={red})"),
+        (r"connect(password='Pd\\\'x\nC1tdr0bBZio=')", f"connect(password={red})"),
+        (r"--password 'Pd\\\'\\nC1tdv_secret run", f"--password {red} run"),
+        (r"connect(password='Pd\'C1tdv_secret\\')", f"connect(password={red})"),
+        (r"password='Pd\'C1tdv_secret\\\' host='db1'", rf"password={red}\' host='db1'"),
+    ):
+      for depth in range(4):
+        with self.subTest(case=text, depth=depth):
+          self.assertEqual(sanitize.redact_text(text), want)
+          once = bigquery_rest.redact_diagnostic(text, 0)
+          self.assertNotIn("v_secret", once)
+          self.assertNotIn("C1td", once)
+        text, want = (json.dumps({"c": t, "k": 1}) for t in (text, want))
+
+  def test_operator_before_a_quote_in_a_cut_secret_is_masked(self) -> None:
+    """In text that was cut, an operator or `&name=` before a quote is part of the
+    secret, also in a longer word, unless the quotes hold the value of another
+    entry."""
+    red = "[REDACTED]"
+    for text, want in (
+        (r"""connect(password='Pd\'x&"C1""", f"""connect(password={red}"C1"""),
+        (r"""connect(password='Pd\'|"C1""", f"""connect(password={red}"C1"""),
+        (r"""connect(password='Pd\'x&C1tdr0bBZio="C1""", f"""connect(password={red}"C1"""),
+        (r"""connect(password='Pd\'x>C1tdr0bBZio="C1" y""", f"""connect(password={red}"C1" y"""),
+        (r"""password='Pd\'||C1tdv_secret"x y""", f"password={red} y"),
+        (r"password='Pd\'x&&C1tdv_secret\'x y", f"password={red} y"),
+        (r"--password 'v_secret\'x&&login --user bob", f"--password {red}&&login --user bob"),
+        (r"""password='v_secret\'x&host="db1" y""", f"""password={red}&host="db1" y"""),
+        (r"""password='v_secret\'x&host='db1' y""", f"""password={red}&host='db1' y"""),
+    ):
+      self._check_masked_as(text, want)
+
+  def test_backslashes_at_the_end_of_a_cut_secret_are_masked(self) -> None:
+    """In text that was cut, backslashes that no letter follows are part of the
+    secret, but not one that escapes a quote. A NUL ends the secret, also between
+    backslashes and a letter that would start an escape with them."""
+    red = "[REDACTED]"
+    for text, want in (
+        (r"password='Pd\'C1tdv_secret\\", f"password={red}"),
+        (r"password='Pd\'C1tdv_secret\\ x", f"password={red} x"),
+        (r"password='Pd\'C1tdv_secret\ x", f"password={red} x"),
+        (r"""password='Pd\'C1tdv_secret\\\" x""", rf"""password={red}\" x"""),
+    ):
+      self._check_masked_as(text, want)
+    for text, want in (
+        ("connect(password='Pd\\')C1tdv_secret\\", f"connect(password={red}\\"),
+        ("password='Pd\\'C1tdv_secret\\\\\0nx", f"password={red}\0nx"),
+        ("password='Pd\\'C1tdv_secret\\\\\0rx' y", f"password={red}\0rx' y"),
+    ):
+      with self.subTest(case=text):
+        self.assertEqual(sanitize.redact_text(text), want)
+        self.assertNotIn("v_secret", bigquery_rest.redact_diagnostic(text, 0))
+
+  def test_random_secrets_that_end_in_an_equals_sign_are_masked(self) -> None:
+    """Random secrets with an apostrophe, as Python source writes them."""
+    rng = random.Random(4000)
+    chars = string.ascii_letters + string.digits + string.punctuation
+    for _ in range(400):
+      secret = "".join(rng.choices(chars, k=rng.randint(5, 24)))
+      at = rng.randrange(len(secret))
+      secret = f"{secret[:at]}'{secret[at:]}="
+      value = secret.replace("\\", r"\\").replace("'", r"\'")
+      self._check_masked_as(f"connect(password='{value}')", "connect(password=[REDACTED])")
+
+  def test_code_after_a_secret_that_ends_in_a_secret_key_is_kept(self) -> None:
+    """The quote of `token=")` closes the value it is in at any JSON depth."""
+    text = 'f(password="v_secret token="),bar(x)'
+    for raw, want in (
+        (text, "f(password=[REDACTED]),bar(x)"),
+        (json.dumps({"c": text}), json.dumps({"c": 'f(password="[REDACTED]"),bar(x)'})),
+        (json.dumps({"c": text + " 'y'", "k": "x"}), json.dumps({"c": "f(password=\"[REDACTED]\"),bar(x) 'y'", "k": "x"})),
+    ):
+      for redact in (sanitize.redact_text, lambda t: bigquery_rest.redact_diagnostic(t, 0)):
+        with self.subTest(case=raw):
+          self.assertEqual(redact(raw), want)
+          self.assertEqual(redact(want), want)
+
+  def test_flag_value_after_a_tab_is_masked(self) -> None:
+    """The value of a secret flag is masked after a tab, also after one that is
+    escaped in JSON. A flag at the end of a JSON string has none there."""
+    for text in (
+        '--password \t"v_secret_1" --token\t\'v_secret_2\' x',
+        '--password \t":v_secret_1" x',
+        "login --token\t'$v_secret_1 v_secret_2' x",
+    ):
+      raw = text
+      for depth in range(3):
+        for redact in (sanitize.redact_text, lambda t: bigquery_rest.redact_diagnostic(t, 0)):
+          with self.subTest(depth=depth, case=text):
+            once = redact(raw)
+            self.assertNotIn("v_secret", once)
+            self.assertEqual(redact(once), once)
+            for _ in range(depth):
+              once = json.loads(once)["c"]
+            self.assertTrue(once.endswith("x"))
+        raw = json.dumps({"c": raw, "k": 1})
+    for raw in (r'{"c": "--password\t", "k": "it\'s"}', r'{"c": "use --password\t", "k": "x"}'):
+      with self.subTest(case=raw):
+        self.assertEqual(sanitize.redact_text(raw), raw)
+        self.assertEqual(bigquery_rest.redact_diagnostic(raw, 0), raw)
+
+  def test_word_joined_to_a_quoted_secret_is_masked(self) -> None:
+    """A shell joins a word to the quoted text before it, so the word is part
+    of the secret. The key of the next entry is not, nor is code."""
+    red = "[REDACTED]"
+    for text, want in (
+        ('password="v_secret_1"v_secret_2', f"password={red}"),
+        ('password="v_secret_1"$v_secret_2 host=db1', f"password={red} host=db1"),
+        ("password='v_secret_1'v_secret_2 host=db1", f"password={red} host=db1"),
+        (r"password=\"v_secret_1\"v_secret_2 host=db1", f"password={red} host=db1"),
+        (r"password=\'v_secret_1\'v_secret_2 host=db1", f"password={red} host=db1"),
+        ("--password 'v_secret_1'v_secret_2&&login -u x", f"--password {red}&&login -u x"),
+        ('password="v_secret_1"host=db1', f'password="{red}"host=db1'),
+        ("password='v_secret_1'2fa_token='v_secret_2'", f"password='{red}'2fa_token={red}"),
+        ('password="v_secret_1".strip()', f'password="{red}".strip()'),
+        ("{'token': 'v_secret_1, 'password': 'v_secret_2'}", f"{{'token': '{red}'password': '{red}'}}"),
+    ):
+      self._check_masked_as(text, want)
+
+  def test_quoted_secret_that_ends_in_a_secret_key_ends_at_its_quote(self) -> None:
+    """The quote after `token=` closes the secret it is in when another secret
+    key comes before the next quote. The value of that key is masked too, also
+    when it starts with punctuation or with a quote of the other kind."""
+    red = "[REDACTED]"
+    raws = []
+    for quote, other in (('"', "'"), ("'", '"')):
+      for value in (
+          ":v_secret_2", ",v_secret_2", ";v_secret_2", "}v_secret_2", "]v_secret_2", "&v_secret_2",
+          ")v_secret_2", ":v_secret_2 x", f"{other}v_secret_2{other}", "$v_secret_2",
+      ):
+        raws += [
+            f"password={quote}v_secret_1{end}{quote}{gap}{key}{quote}{value}{quote}"
+            for end in (" token=", "&DB_PASSWORD=", " token: ")
+            for gap in ("&", " && ", "\n")
+            for key in ("token=", "db:password=")
+        ]
+        raws.append(f"f(password={quote}v_secret_1 token={quote})&g(password={quote}{value}{quote})")
+    self._check_secret_cases(raws)
+    for text, want in (
+        ("""password='v_secret_1 token='&token=':v_secret_2' x""", f"password='{red}'&token={red} x"),
+        ("""password='v_secret_1 token='&token='"v_secret_2"' x""", f"password='{red}'&token={red} x"),
+        ("""password='v_secret_1&token='|DB_PASSWORD=',v_secret_2' x""", f"password='{red}'|DB_PASSWORD={red} x"),
+        ("""password='v_secret_1 token: '&token='v_secret_2' x""", f"password='{red}'&token={red} x"),
+        ("""password='v_secret_1 token: ' && token=':v_secret_2' x""", f"password={red} && token={red} x"),
+        ("""password='v_secret_1 token='token=':v_secret_2' x""", f"password='{red}'token={red} x"),
+        # The next quote closes the value when no secret key comes before it.
+        ("""password='v_secret_1 token='$aB9=',host='db1'""", f"password={red} token={red},host='db1'"),
+        ("""password='v_secret_1 token='$aB9 ',host='db1'""", f"password={red} token={red},host='db1'"),
+        ("""token: 'password=', 'b'""", f"token: '{red}', 'b'"),
+    ):
+      self._check_masked_as(text, want)
+
+  def test_entry_after_an_escaped_break_is_kept_on_a_second_pass(self) -> None:
+    """The first pass takes the quotes from around the secrets. The second one
+    still sees an entry on the next line, not a word glued to the secret."""
+    red = "[REDACTED]"
+    for key in ("db:password", "a:b:password", "db.password", "DB_PASSWORD", "AWS_SECRET_ACCESS_KEY", "password"):
+      for gap in (r"\n", r"\r\n", r"\n\n", r"\n\t", r"\\n"):
+        self._check_masked_as(
+            f"token='v_secret_1'{gap}{key}='v_secret_2'{gap}ERROR: connection refused",
+            f"token={red}{gap}{key}={red}{gap}ERROR: connection refused",
+        )
+    self._check_masked_as(r"token='v_secret_1'\ndb:password=v_secret_2 x", rf"token={red}\ndb:password={red} x")
+    self._check_masked_as("api_key=v_secret_token=", f"api_key={red}")
+
+  def _check_masked_as(self, text: str, want: str) -> None:
+    """Checks that `text`, alone and in JSON, is redacted to `want` in rows and
+    in diagnostics, and that a second pass changes nothing."""
+    for depth in range(3):
+      raw, out = text, want
+      for _ in range(depth):
+        raw, out = json.dumps({"c": raw, "k": 1}), json.dumps({"c": out, "k": 1})
+      for redact in (
+          sanitize.redact_text,
+          lambda t: sanitize.redact_diagnostic(t, max_chars=0),
+          lambda t: bigquery_rest.redact_diagnostic(t, 0),
+      ):
+        with self.subTest(depth=depth, case=text):
+          self.assertEqual(redact(raw), out)
+          self.assertEqual(redact(out), out)
+
+  def test_json_values_after_a_string_that_ends_in_a_secret_key_are_kept(
+      self,
+  ) -> None:
+    """A comma, numbers, booleans, nulls, arrays and objects between two JSON
+    strings are no secret value, even when the first string ends in `token=`."""
+    for raw in (
+        '["token=",[1234],"b"]',
+        '["token=",[true],"b"]',
+        '["token=", [1234, null], "b"]',
+        '["token=",{"n":1234},"b"]',
+        '["token=",["x"],"b"]',
+        '["token=",1234,"b"]',
+        '["token=","b"]',
+        '{"token=":[1234],"b":2}',
+        '{"c":["x","password="],"d":[[1.5e3,false]],"b":2}',
+    ):
+      for text in (raw, json.dumps({"o": raw})):
+        with self.subTest(case=text):
+          for surface, once in self._mapping_row_outputs(text).items():
+            self.assertEqual(once, text, surface)
+          self.assertEqual(bigquery_rest.redact_diagnostic(text, 0), text)
+
+  def test_values_before_a_secret_key_scale_linearly(self) -> None:
+    """A secret that ends before a key is not read again for the next one."""
+    shapes = {
+        "compound words": lambda n: json.dumps(
+            "API_KEY=ab\n\nURL=https://a.com?token='v'\n" * n
+        ),
+        "one compound word": lambda n: r"API_KEY=ab\n" + "a=b&token:" * (3 * n),
+        "keys in one value": lambda n: "api_key=a" + "&password=b" * (2 * n) + "&token='c'",
+        "values that end in a key": lambda n: "api_key=a&password='b' " * n,
+        "escapes after a key": lambda n: "api_key=a&password=" + r"\\n\\t" * (4 * n) + "'b'",
+        "apostrophes in entries": lambda n: r"password='it\'s x " * n,
+        "open quotes": lambda n: r"token=\'a1b2 db:password=':c3 " * n,
+        "literals": lambda n: '["token=",' + "[1]," * (6 * n) + '"b"]',
+        "open literals": lambda n: '["token=",' + "[1]," * (6 * n) + "x",
+        "commands": lambda n: r"--password 'ab\'&&curl --token 'cd' " * n,
+        "commands, open quote": lambda n: r"--password 'ab\'&&curl " * n,
+        "flags after an open quote": lambda n: r"--token \'ab --password 'cd' " * n,
+        "joined words": lambda n: 'password="ab"cd ' * n,
+        "tabs after flags": lambda n: r"--password \t\"ab\" --token\t':cd' " * n,
+        "tabs after a flag": lambda n: "--password " + r"\t" * (6 * n) + "'b'",
+        "double quotes in words": lambda n: r"""password='a\'s"b """ * n,
+        "symbols after apostrophes": lambda n: r"password='a\'-b\')cdef " * n,
+        "brackets after an apostrophe": lambda n: r"password='a\'" + ")" * (9 * n) + "'",
+        "values that end in a quoted key": lambda n: 'password="ab token="&token=":cd" ' * n,
+        "quotes after a key": lambda n: 'password="ab token="' + '&token=")' * (4 * n),
+        "masked entries on lines": lambda n: json.dumps("token=[REDACTED]\ndb:password=[REDACTED]\n" * n),
+        "gaps after a key and a colon": lambda n: 'token: "' + "&" * (9 * n) + 'password="',
+        "keys after a key and a colon": lambda n: 'token: "&password="ab" ' * n,
+        "one word on a line": lambda n: json.dumps("token=ab\n" + "a:[REDACTED:" * (3 * n)),
+    }
+    self._check_linear(shapes)
+
+  def test_secrets_with_an_apostrophe_scale_linearly(self) -> None:
+    """The search for the closing quote reads each part of the text once."""
+    self._check_linear({
+        "closed secrets": lambda n: r"connect(password='a\'&b=') " * n,
+        "closed secrets in JSON": lambda n: json.dumps(json.dumps(r"connect(password='a\', b=') " * n)),
+        "separators after a quote": lambda n: r"password='a\'b='" + ", '" * (6 * n) + "x",
+        "commas after a quote": lambda n: r"password='a\'b='" + "," * (9 * n),
+        "secrets and separators": lambda n: r"password='a\'&b=',',', " * n,
+        "secrets and words": lambda n: r"password='a\' b, " * n,
+        "words up to a quote": lambda n: r"password='a\'" + ", b" * (6 * n) + "=')",
+        "escaped quotes": lambda n: r"password='a\' " + r"\' " * (6 * n) + "=')",
+        "double quotes": lambda n: r"password='a\'" + 'b", ' * (5 * n) + "c=')",
+        "secrets and double quotes": lambda n: r"""password='a\'b", """ * n,
+        "escaped line breaks": lambda n: r"password='a\' " + r"b\n" * (6 * n) + "=')",
+        "line breaks and a word": lambda n: r"password='a\'b" + r"\n" * (9 * n) + "cdef",
+        "line breaks in JSON": lambda n: json.dumps(r"password='a\'b" + r"\n\\n" * (4 * n) + "cdef"),
+        "backslashes in a secret": lambda n: r"password='a\'b" + "\\" * (12 * n) + "=')",
+        "spaces before a quote": lambda n: r"password='a\'b=" + " " * (9 * n) + "')",
+        "keys that stay": lambda n: r"password='a\'b)token: c " * n,
+        "symbols before a key": lambda n: r"password='a\'b" + "%" * (9 * n) + "token: c",
+        "a long name": lambda n: r"password='a\'" + "b" * (9 * n) + ".token: c",
+    })
+    # The strings that are open around each secret are tracked in one walk.
+    text = r"DB_PASSWORD='a\'b' --password 'c\'d' " * 3
+    levels = sanitize._open_dq_levels
+    with mock.patch.object(sanitize, "_open_dq_levels", wraps=levels) as spy:
+      sanitize.redact_text(text)
+    targets = [call.args[2] for call in spy.call_args_list]
+    self.assertEqual(len(targets), 6)
+    self.assertEqual(targets, sorted(targets))
+
+  def _check_linear(self, shapes: dict[str, Callable[[int], str]]) -> None:
+    """Checks that four times the text takes less than six times as long."""
+
+    def cost(redact: Callable[[str], str], text: str) -> float:
+      best = float("inf")
+      for _ in range(5):
+        start = time.process_time()
+        redact(text)
+        best = min(best, time.process_time() - start)
+      return best
+
+    for name, shape in shapes.items():
+      for surface, redact in (
+          ("row", sanitize.redact_text),
+          ("diag", lambda t: bigquery_rest.redact_diagnostic(t, 0)),
+      ):
+        with self.subTest(shape=name, surface=surface):
+          small, large = (cost(redact, shape(n)) for n in (150, 600))
+          self.assertLess(large, 6 * small + 0.02)
 
 
 if __name__ == "__main__":

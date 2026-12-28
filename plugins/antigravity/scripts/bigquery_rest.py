@@ -229,6 +229,15 @@ _FALLBACK_AGENT_EVENTS_TABLE_SCHEMA: dict[str, Any] = {
     ]
 }
 
+# A flag with a secret name, whose value may come after a space.
+_DIAG_SECRET_FLAG = (
+    r"--(?:[a-z0-9][a-z0-9_-]{0,61}[_-])?"
+    r"(?:client[_-]secret|api[_-]?key|password|passwd|token)"
+)
+_DIAG_SECRET_KEYS = (
+    r"(access_token|refresh_token|id_token"
+    r"|client_secret|api_key|apikey|password|passwd|token)\s*[:=]\s*"
+)
 # Linear-time fallback diagnostic redaction patterns (used when sanitize.py is
 # unavailable or for compact error messages).
 _DIAG_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -245,10 +254,15 @@ _DIAG_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     # finds where each value ends and masks it. A key may also follow an
     # escaped line break or tab (`\npassword: v` in a JSON string), where
     # `\b` does not match.
-    re.compile(
-        r"(?i)(?:\b|(?<=\\[nrt]))(access_token|refresh_token|id_token"
-        r"|client_secret|api_key|apikey|password|passwd|token)\s*[:=]\s*"
-    ),
+    re.compile(rf"(?i)(?:\b|(?<=\\[nrt])){_DIAG_SECRET_KEYS}"),
+)
+# The same for text that sanitize.py did not see, where such a key may also end
+# a longer name (`DB_PASSWORD=v`) or be a flag (`--password 'v'`). After
+# sanitize.py, which masks those, only names whose values it keeps
+# (`has_password: true`) are left.
+_DIAG_NAME_END_RE = re.compile(
+    rf"(?i)(?:\b|(?<=\\[nrt])|(?<=_)){_DIAG_SECRET_KEYS}"
+    rf"|({_DIAG_SECRET_FLAG})(?:[ \t]|\\+t)+(?=[^\s=:-])"
 )
 _DIAG_MARKER_RE = re.compile(r"\[REDACTED(?::[a-z0-9-]+)?\]", re.IGNORECASE)
 _DIAG_BRACKET_PAIRS = {")": "(", "]": "["}
@@ -274,10 +288,17 @@ _DIAG_DQ_OR_BREAK_RE = re.compile(r'["\r\n]')
 # closes a string instead of opening a value.
 _DIAG_QUOTED_BAD_START = "'\",;:}]"
 # The start of a secret value in quotes that starts with one of them after all:
-# a word follows, which is no literal between two JSON strings (`"token=",true`).
+# a word follows, which is no literal between two JSON strings (`"token=",true`,
+# `"token=",[1]`), or it starts with a pair of quotes (`"'v'"`). The first part
+# is the second one of sanitize._STRING_GAP_RE.
 _DIAG_PUNCTUATION_VALUE_RE = re.compile(
-    r"[:\]][^\s'\",;}]{3}"
+    r"(?!\s*[,:}\]](?:[\s,:{}\[\]]"
+    r"|(?:[Tt]rue|[Ff]alse|null|None|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"
+    r"(?=[\s,:}\]]))*[,:{\[]\s*\Z)"
+    r"(?:[:\]][^\s'\",;}]{3}"
     r"|[,;}][,;:}\]]*(?!(?:true|false|null)\b|[-0-9])[^\s'\",;}]{4}"
+    r"|[,;}][^\s'\",;:()\[\]{}]{3,}\Z"
+    r"|(['\"])[^\s'\",;:}\]][^'\"]{2,}\1\Z)"
 )
 # The characters that the value of the next entry may start with right after
 # its opening quote (see _diag_next_value_starts). A quote before any other
@@ -303,15 +324,19 @@ _DIAG_KEY_GAP_CHARS = "!#$%&()*+,/;<>?@[]^`{|}~"
 # The gap, key, and separator of an entry right after a marker. As in
 # _diag_gap_start, the gap holds whitespace, the punctuation in
 # _DIAG_KEY_GAP_CHARS, escaped line breaks and tabs, and quotes after no
-# backslashes or an odd run of them.
+# backslashes or an odd run of them. The key may also be a secret flag.
 _DIAG_ENTRY_RE = re.compile(
-    r"(?:[\s!#$%&()*+,/;<>?@\[\]^`{|}~'\"]|\\+[rnt]|(?:\\\\)*\\['\"])+"
-    r"([A-Za-z_][A-Za-z0-9_.-]{0,63})(?:[ \t]|\\+t)*[:=](?:[ \t]|\\+t)*"
+    r"(?=\W)(?:[\s!#$%&()*+,/;<>?@\[\]^`{|}~'\"]|\\+[rnt]|(?:\\\\)*\\['\"])*[=:]?"
+    r"(?:([A-Za-z0-9_][A-Za-z0-9_.-]{0,63})(?:[ \t]|\\+t)*[:=](?:[ \t]|\\+t)*"
+    rf"|(?i:{_DIAG_SECRET_FLAG})(?:[ \t]|\\+t)+)"
 )
-# What may come before the secret key of an entry that starts a line: the `#` of
-# a comment, the `--` of a flag, or the first parts of the key (`db.password`).
-_DIAG_ENTRY_LEAD_RE = re.compile(
-    r"[!#$%&()*+,/;<>?@\[\]^`{|}~-]*(?:[A-Za-z0-9_]+[.-])*"
+# The secret key of an entry that starts a line, and what may come before it: the
+# `#` of a comment, the `--` of a flag, or the first parts of the key
+# (`db.password`, `db:password`, `DB_PASSWORD`).
+_DIAG_SECRET_ENTRY_RE = re.compile(
+    r"(?i)[!#$%&()*+,/;<>?@\[\]^`{|}~-]*(?:[a-z0-9_.-]{0,63}[:_.-])?"
+    + _DIAG_SECRET_KEYS
+    + rf"|(?i:{_DIAG_SECRET_FLAG})(?:[ \t]|\\+[rnt])"
 )
 
 
@@ -322,13 +347,65 @@ _DIAG_ESCAPED_SPACE_RE = re.compile(
 )
 # How a value in quotes starts when it starts with punctuation. `,`, `;`, `:`,
 # `}`, and `]` often follow the closing quote of a JSON string instead, so a
-# word must come after those.
+# word must come after those, or text that a quote ends (`',12'`). The value may
+# also start with a pair of quotes (`"'v'"`).
 _DIAG_PUNCTUATION_START_RE = re.compile(
     r"[^A-Za-z0-9_\s'\",;:}\]\\]|\\+[^\\rnt'\"\s]"
     r"|[,;:}\]]+(?!(?:true|false|null)\b)[A-Za-z_]\w{2}"
+    r"|[,;:}\]]+[^\s'\"\\,;:()\[\]{}][^\s'\"\\,;()\[\]{}]*(?=\\*['\"])"
+    r"|(['\"])[^\s'\"\\,;:)}\]][^'\"\\\r\n]*\1"
 )
 # Text glued to such a quote when no quote closes it, as in text that was cut.
 _DIAG_GLUED_TAIL_RE = re.compile(r"[^\s'\"]{4}")
+# A value that starts with a character that more often follows a closing quote:
+# one word that a quote ends (`'&v1'`).
+_DIAG_SYMBOL_VALUE_RE = re.compile(r"[)&|.>][^\s'\"\\=:(]{3,}\\*['\"]")
+# Text after an escaped apostrophe that may still belong to a secret in single
+# quotes, and what ends it. These are sanitize._APOSTROPHE_STOP_RE,
+# _APOSTROPHE_WORD_RE, _BRACKET_TAIL_RE, _WORD_END_RE, and _COMMAND_END_RE.
+_DIAG_APOSTROPHE_STOP_RE = re.compile(
+    r"['\r\n]|\"(?=[\s,;:)}\]\"'&|<>\\])"
+    r"|(?:(?<=[\s=:,;(\[{&|<>])|(?<=\\[rnt]))\\*\""
+)
+_DIAG_APOSTROPHE_WORD_RE = re.compile(
+    r"((?:[^\s'\",;}\\]|\\+[^\\rnt'\"\s]"
+    r"|(?<![=:(\[{&|<>])(?:\\*\"(?=\w)|\\+'(?=[^\s'\",;:)}\]\\])))+)"
+    r"(?:\s*[:=])?"
+)
+_DIAG_BRACKET_TAIL_RE = re.compile(
+    r"[,;)}\]]+[^\s'\"\\,;:=()\[\]{}&|<>]{4,}"
+    r"(?:'(?=[\s,;:)}\]\"\\]|\Z)|(?=\\*(?:\"|\Z)))"
+)
+_DIAG_WORD_END_RE = re.compile(
+    r"(?<![&|<>])(?:[&|<>]+(?=\s|\Z)"
+    r"|&+(?=[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\s*[:=]\s*(?:'[^\s'\",;:)}\]\\]"
+    r"|(\\*)\"[^\s'\",;:)}\]\\][^'\"\\\r\n]*\1\")))"
+)
+_DIAG_COMMAND_END_RE = re.compile(rf"&&|\|\||{_DIAG_WORD_END_RE.pattern}")
+# The key of the next secret in such text.
+_DIAG_TAIL_KEY_RE = re.compile(
+    rf"(?i)(?:\b|(?<=\\[nrt])|(?<=_)){_DIAG_SECRET_KEYS}|({_DIAG_SECRET_FLAG})\Z"
+)
+# What comes after a quote that closes a value, text without a word up to the
+# next quote, and an escaped line break. These are sanitize._CLOSED_VALUE_END_RE,
+# _SEPARATORS_RE, and _ESCAPED_LINE_BREAK_RE.
+_DIAG_CLOSED_VALUE_END_RE = re.compile(
+    r"[\s,;)\]}\"`]|:(?=\s|\Z)|\\+[rnt\"]|\Z"
+    r"|[&|.>](?![^\s'\"\\=:(]{3,}')"
+)
+_DIAG_SEPARATORS_RE = re.compile(r"(?:[^\w'\"\\\r\n]|\\+[rnt])*'")
+# The lookbehind lets a search read a run of backslashes only once.
+_DIAG_ESCAPED_LINE_BREAK_RE = re.compile(r"(?<!\\)\\+[rn]")
+# An apostrophe that a shell command without quotes follows, so it closed the
+# value after all.
+_DIAG_SHELL_END_RE = re.compile(r"\\'(?=(?:&&|\|\|)[^\s'\"]*(?:\s|\Z))")
+# The gap and key of an entry whose value is in quotes (`" && token="`).
+_DIAG_NEXT_SECRET_KEY_RE = re.compile(
+    r"(?i)(?:[\s!#$%&()*+,/;<>?@\[\]^`{|}~]|\\+[rnt])*"
+    r"(?:--|[a-z0-9_][a-z0-9_.-]{0,62}[:=])?(?:[a-z0-9_][a-z0-9_.-]{0,62}[_.-])?"
+    + _DIAG_SECRET_KEYS
+    + r"\s*\\*['\"]"
+)
 
 
 def _diag_backslashes_end(text: str, pos: int) -> int:
@@ -435,13 +512,62 @@ def _diag_next_value_starts(text: str, pos: int) -> bool:
     )
 
 
-def _diag_opens_punctuation_value(text: str, quote_at: int, run: int) -> bool:
+def _diag_key_before_value(
+    text: str, lo: int, pos: int
+) -> tuple[int, int] | None:
+    """Finds the key of the entry whose value starts at `pos`.
+
+    `key=` or `key:` comes right before the value, or a flag (`--key`) and a
+    space. Escaped line breaks and tabs may come there too (see
+    _diag_value_start). Returns where the key starts and ends, or None. The
+    walk stops at `lo`, and a key has at most 64 characters.
+    """
+    i = _diag_gap_start(text, lo, pos, True)
+    while (space := _diag_escape_start(text, lo, i)) != i:
+        i = _diag_gap_start(text, lo, space, True)
+    if i <= lo:
+        return None
+    is_flag = text[i - 1] not in "=:"
+    if is_flag and i == pos:
+        return None
+    key_end = i if is_flag else _diag_gap_start(text, lo, i - 1, True)
+    i = key_end
+    floor = max(lo, key_end - 64)
+    while i > floor and text[i - 1] in _DIAG_KEY_CHARS:
+        i -= 1
+    if i < key_end and text[i] in "rnt" and i > lo and text[i - 1] == "\\":
+        # The letter belongs to an escaped line break or tab (`\nhost=`).
+        i += 1
+    if is_flag and not text.startswith("--", i, key_end):
+        return None
+    return i, key_end
+
+
+def _diag_closes_before_secret_key(text: str, stop: int) -> bool:
+    """True when the quote at `stop`, after a secret key, closes a string.
+
+    Only the key of the next secret comes between that quote and the next one,
+    which opens a value (`password="abc token="&token="v"`). The first quote
+    then opens no value of the key before it.
+    """
+    m = _DIAG_NEXT_SECRET_KEY_RE.match(text, stop + 1)
+    return m is not None and (
+        _diag_quoted_value_ok(text[m.end() : m.end() + 1])
+        or _DIAG_PUNCTUATION_START_RE.match(text, m.end()) is not None
+    )
+
+
+def _diag_opens_punctuation_value(
+    text: str, lo: int, quote_at: int, run: int
+) -> bool:
     """True when the quote at `quote_at`, after `run` backslashes, opens a
     value that starts with punctuation (`'$v'`).
 
     The same quote then closes the value on its line, or none does and text
     is glued to it (`'$v` in text that was cut). A later quote that opens a
-    value of its own (`") g(password="v"`) closes nothing.
+    value of its own (`") g(password="v"`) closes nothing. After a secret key,
+    that value may start with punctuation too (`"&token=":v"`). The value
+    before starts at `lo`.
     """
     body = quote_at + 1
     if _DIAG_PUNCTUATION_START_RE.match(text, body) is None:
@@ -453,13 +579,29 @@ def _diag_opens_punctuation_value(text: str, quote_at: int, run: int) -> bool:
         stop = _diag_backslashes_end(text, start)
         char = text[stop : stop + 1]
         if char in ("", "\r", "\n") or (stop > start and char in "rn"):
-            return _DIAG_GLUED_TAIL_RE.match(text, body, start) is not None
+            # A quote before `)` or `,` closes the value before it instead,
+            # when the same quote opened that one.
+            opener = "\\" * run + text[quote_at]
+            return _DIAG_GLUED_TAIL_RE.match(text, body, start) is not None and (
+                text[body] not in ",)]}"
+                or text[max(0, lo - run - 1) : lo] != opener
+            )
         if char == text[quote_at] and stop - start == run:
             after = text[stop + 1 : stop + 2]
+            before = text[start - 1]
+            if before not in "=:([{," and not before.isspace():
+                return True
+            if _diag_quoted_value_ok(after) and after not in ")&|.>":
+                return False
+            key = _diag_key_before_value(text, body, start)
             return not (
-                (text[start - 1] in "=:([{," or text[start - 1].isspace())
-                and _diag_quoted_value_ok(after)
-                and after not in ")&|.>"
+                key is not None
+                and _DIAG_SECRET_ENTRY_RE.match(text, key[0]) is not None
+                and (
+                    _DIAG_SYMBOL_VALUE_RE.match(text, stop + 1)
+                    if after in tuple(")&|.>")
+                    else _DIAG_PUNCTUATION_START_RE.match(text, stop + 1)
+                )
             )
         i = stop + 1
 
@@ -483,39 +625,72 @@ def _diag_next_entry(
     `outer`, the quote is a double quote that would close the string around a
     single-quoted value, and after a secret key any character may follow it
     (`token=\\\\'abc password=":v"`): the scan of that key then tells a value
-    from the end of a JSON string. Returns where the key starts and where
-    the value ends before the gap ahead of the key, or None. Each walk stops
-    at `lo`, and a key has at most 64 characters.
+    from the end of a JSON string. A flag with a secret name may have a space
+    before its value instead (`token=\\'abc --password 'v'`). Returns where the
+    key starts and where the value ends before the gap ahead of the key, or
+    None. Each walk stops at `lo`, and a key has at most 64 characters.
     """
+    if start - 1 > lo and text[start - 1] in "'\"":
+        # The quote before this one opens the value, which starts with a quote.
+        stop = start = start - 1
+        while start > lo and text[start - 1] == "\\":
+            start -= 1
+        outer = False
     run = stop - start
     shell = run in (2, 4, 6, 8) and text[stop] == "'"
     if not (run in (0, 1, 3, 7) or shell):
         return None
-    i = _diag_gap_start(text, lo, start, True)
-    # Escaped line breaks may come there too (see _diag_value_start).
-    while (space := _diag_escape_start(text, lo, i)) != i:
-        i = _diag_gap_start(text, lo, space, True)
-    if i <= lo or text[i - 1] not in "=:":
+    key = _diag_key_before_value(text, lo, start)
+    if key is None:
         return None
-    key_end = _diag_gap_start(text, lo, i - 1, True)
-    i = key_end
-    floor = max(lo, key_end - 64)
-    while i > floor and text[i - 1] in _DIAG_KEY_CHARS:
-        i -= 1
-    if i < key_end and text[i] in "rnt" and i > lo and text[i - 1] == "\\":
-        # The letter belongs to an escaped line break or tab (`\nhost=`).
-        i += 1
-    if i >= key_end or not (text[i].isalpha() or text[i] == "_"):
+    i, key_end = key
+    secret = _DIAG_SECRET_ENTRY_RE.match(text, i) is not None
+    if not secret and (i >= key_end or text[i] in "0123456789.-"):
         return None
     if not _diag_next_value_starts(text, stop + 1) and not (
-        _DIAG_SECRET_PATTERNS[-1].match(text, i) is not None
-        and (outer or _diag_opens_punctuation_value(text, stop, run))
+        secret
+        and (outer or _diag_opens_punctuation_value(text, lo, stop, run))
     ):
         return None
-    end = _diag_gap_start(text, lo, i, False)
+    # `db:` or `db=` may come right before a secret key.
+    end = _diag_gap_start(text, lo, i - (secret and text[i - 1] in "=:"), False)
     if end == i or end <= lo:
         return None
+    if secret and not outer and _diag_closes_before_secret_key(text, stop):
+        return None
     return i, end
+
+
+def _diag_before_secret_key(text: str, lo: int, end: int) -> int:
+    """Returns where a value that is not in quotes ends when it starts at `lo`
+    and stops at `end`.
+
+    Such a value stops at a space or a quote. When the secret key of the next
+    entry comes right before that (`user=x&password='v'`, `DB_PASSWORD="v"`),
+    the value ends before the gap ahead of the key, so the scan of that key
+    masks the text after it. One `=` or `:` may end the gap
+    (`db:password='v'`). A value that is only such a word may be a secret
+    itself, so it is masked, unless it is a plain key such as `password`. A key
+    has at most 64 characters.
+    """
+    sep = end
+    while sep > lo and text[sep - 1] == "\\":
+        sep -= 1
+    while (start := _diag_escape_start(text, lo, sep)) != sep:
+        sep = start
+    key_end = sep - 1 if sep > lo and text[sep - 1] in "=:" else end
+    key = key_end
+    floor = max(lo, key_end - 64)
+    while key > floor and text[key - 1] in _DIAG_KEY_CHARS:
+        key -= 1
+    if key < key_end and text[key] in "rnt" and text[key - 1] == "\\":
+        key += 1
+    if not _diag_bare_entry_starts(text, key):
+        return end
+    if key == lo:
+        return lo if _DIAG_SECRET_PATTERNS[7].match(text, lo) else end
+    gap = _diag_gap_start(text, lo, key - (text[key - 1] in "=:"), False)
+    return gap if gap < key else end
 
 
 def _diag_quote_closes(run: int, depth: int) -> bool:
@@ -696,13 +871,18 @@ def _diag_word_follows_break(text: str, pos: int) -> bool:
     with a letter, a digit, or `_` (`\\n- item`, `\\n# note`, `\\n{`, or
     `\\n\\"host\\"`). A secret key there starts a value of its own
     (`\\npassword=v`), and so does a word that ends with `=` or `:` before a
-    quote that opens a value (`\\nhost=\\"db1\\"`).
+    quote that opens a value (`\\nhost=\\"db1\\"`) or before a redaction
+    marker (`\\nSECRET_KEY=[REDACTED]`), so a second pass keeps an entry that
+    the first one masked.
     """
     pos = _diag_break_end(text, pos)
     word = _DIAG_WORD_RE.match(text, pos)
-    if word is None or _DIAG_SECRET_PATTERNS[7].match(text, pos) is not None:
+    if word is None or _DIAG_SECRET_ENTRY_RE.match(text, pos) is not None:
         return False
     end = word.end()
+    marker = text.find("[REDACTED", pos, end)
+    if marker > pos and text[marker - 1] in "=:":
+        return False
     if end >= len(text):
         return True
     if text[end - 1] in "=:":
@@ -721,18 +901,18 @@ def _diag_bare_entry_starts(text: str, pos: int) -> bool:
     is not in quotes and goes on there would take only its key.
 
     Such a value ends at a space or a quote, so it leaves the value of
-    `password="v"` and `password = v` bare. It takes `password=v` whole. A
-    redaction marker counts as a value in quotes, so a second pass keeps the
-    entry that the first one kept.
+    `password="v"`, `password = v`, and `--password v` bare. It takes
+    `password=v` whole. A redaction marker counts as a value in quotes, so a
+    second pass keeps the entry that the first one kept.
     """
-    key_at = _DIAG_ENTRY_LEAD_RE.match(text, pos).end()
-    entry = _DIAG_SECRET_PATTERNS[7].match(text, key_at)
+    entry = _DIAG_SECRET_ENTRY_RE.match(text, pos)
     if entry is None:
         return False
     start = _diag_value_start(text, entry.end())
     quote_at = _diag_backslashes_end(text, start)
     return (
-        entry.end() - entry.end(1) > 1
+        entry.group(1) is None
+        or entry.end() - entry.end(1) > 1
         or text[quote_at : quote_at + 1] in ("'", '"')
         or _DIAG_MARKER_RE.match(text, start) is not None
     )
@@ -828,11 +1008,197 @@ def _diag_entry_follows(text: str, pos: int) -> bool:
             _diag_quoted_value_ok(text[quote_at + 1 : quote_at + 2])
             or (
                 text[quote_at] == '"'
-                and _DIAG_SECRET_PATTERNS[-1].match(text, entry.start(1))
-                is not None
+                and (
+                    entry.group(1) is None
+                    or _DIAG_SECRET_ENTRY_RE.match(text, entry.start(1))
+                    is not None
+                )
             )
         )
     return _DIAG_MARKER_RE.match(text, rest) is not None
+
+
+def _diag_escape_letter_in_secret(text: str, pos: int, run: int) -> int:
+    """Returns where the `r`, `n`, or `t` of an escape at `pos` is when the
+    escape is part of a secret in quotes that `run` backslashes escape, or -1.
+    This is sanitize._escape_letter_in_secret."""
+    after = _diag_backslashes_end(text, pos)
+    count = after - pos
+    if not count or count % run or text[after : after + 1] not in ("r", "n", "t"):
+        return -1
+    if count == run:
+        if not _diag_word_follows_break(text, after + 1):
+            return -1
+        more = re.compile(rf"(?:(?:\\{{{run}}})+[rnt])*").match(text, after + 1)
+        after = more.end() - 1
+    return after
+
+
+def _diag_closes_literal(text: str, lo: int, start: int, end: int, run: int) -> bool:
+    """True when the text after a quote shows that it closes a value in quotes.
+
+    An apostrophe in the value, after `run` backslashes, ends at `lo`. The
+    quote, with the backslashes before it, goes from `start` to `end`. This is
+    sanitize._closes_literal.
+    """
+    at = end
+    closes = True
+    while (found := _DIAG_SEPARATORS_RE.match(text, at)) is not None:
+        at = found.end()
+        closes = not closes
+    if (_DIAG_CLOSED_VALUE_END_RE.match(text, at) is not None) != closes:
+        return False
+    key = _diag_key_before_value(text, lo, start)
+    if key is not None:
+        if text.startswith("--", *key):
+            return False
+        value_re = (
+            _DIAG_SYMBOL_VALUE_RE
+            if text[end : end + 1] in tuple(")&|.>")
+            else _DIAG_PUNCTUATION_START_RE
+        )
+        if _DIAG_SECRET_ENTRY_RE.match(text, key[0]) and value_re.match(text, end):
+            return False
+    return all(
+        (found.end() - found.start() - 1) % run == 0
+        for found in _DIAG_ESCAPED_LINE_BREAK_RE.finditer(text, lo, start)
+    )
+
+
+def _diag_closing_quote_after(
+    text: str, lo: int, run: int, glued: bool, opened: int
+) -> tuple[int, int] | None:
+    """Finds the quote that closes a value in plain single quotes after an
+    apostrophe in it that `run` backslashes escape and that ends at `lo`.
+
+    `glued` tells that the text there is glued to the apostrophe, and `opened`
+    which strings are open around the value (see _diag_open_levels). Returns
+    where the quote starts, with the backslashes before it, and where it ends,
+    or None. This is sanitize._closing_quote_after.
+    """
+    at = lo
+    while (found := _DIAG_APOSTROPHE_STOP_RE.search(text, at)) is not None:
+        at = found.end()
+        quote = start = at - 1
+        while start > lo and text[start - 1] == "\\":
+            start -= 1
+        if text[quote] == '"':
+            level = quote - start + 1
+            if opened & level & -level:
+                return None
+            glued = False
+            continue
+        if text[quote] != "'":
+            return None
+        if (quote - start) & run:
+            continue
+        if (
+            glued
+            and text[start - 1] not in "=:([{,"
+            and not text[start - 1].isspace()
+            and _diag_escape_start(text, lo, start) == start
+        ) or _diag_closes_literal(text, lo, start, at, run):
+            return start, at
+        return None
+    return None
+
+
+def _diag_secret_end_before_key(text: str, lo: int, pos: int) -> int:
+    """Returns where a secret ends before a key at `pos`, no earlier than `lo`.
+    This is sanitize._secret_end_before_key."""
+    end = pos
+    while end > lo and text[end - 1] in "&|<>":
+        end -= 1
+    if end < pos:
+        return end
+    while end > lo:
+        if (start := _diag_escape_start(text, lo, end)) != end:
+            end = start
+        elif text[end - 1].isalnum() or text[end - 1] in "_$":
+            break
+        else:
+            end -= 1
+    return end
+
+
+def _diag_apostrophe_tail_end(
+    text: str, lo: int, end: int, opened: int
+) -> tuple[int, bool]:
+    """Returns where the text ends that may belong to a value in plain single
+    quotes after an escaped apostrophe, or `end` when none may, and whether that
+    text ends before the key of the next secret.
+
+    The value starts at `lo`, `end` is right after a quote in it, and `opened`
+    tells which strings are open around it (see _diag_open_levels). This is
+    sanitize._apostrophe_tail_end for one pass: the text that it takes in is not
+    scanned for other secrets, so without a closing quote it also ends before
+    the key of the next secret.
+    """
+    quote_at = end - 1
+    run_start = quote_at
+    while run_start > lo and text[run_start - 1] == "\\":
+        run_start -= 1
+    run = quote_at - run_start
+    if not run or end >= len(text):
+        return end, False
+    # In JSON, the backslashes double at each level, so the lowest bit of the run
+    # is the part that escapes the quote. The rest are backslashes of the secret.
+    run &= -run
+    glued = not text[end].isspace() and text[end] not in ",;)}]"
+    body = max(end, _diag_escape_letter_in_secret(text, end, run))
+    closer = _diag_closing_quote_after(text, end, run, glued, opened)
+    if closer is not None:
+        start, tail = closer
+        if text[start - 1] == '"':
+            # Both quotes stay, as after a word that ends there.
+            tail = start - 1
+            while text[tail - 1] == "\\":
+                tail -= 1
+        return tail, False
+    if not glued:
+        bracket = _DIAG_BRACKET_TAIL_RE.match(text, end)
+        return end if bracket is None else bracket.end(), False
+    word = _DIAG_APOSTROPHE_WORD_RE.match(text, body)
+    if word is None:
+        return end, False
+    while (after := _diag_escape_letter_in_secret(text, word.end(1), run)) != -1:
+        word = _DIAG_APOSTROPHE_WORD_RE.match(text, after)
+    tail = word.end(1)
+    more = text[tail : tail + 1].isspace()
+    # Backslashes after the word belong to the secret, but not one that escapes a
+    # quote.
+    after = _diag_backslashes_end(text, tail)
+    if text[after : after + 1].isspace():
+        tail = after
+    else:
+        tail = after - (after - tail) % (2 * run)
+        more = more or text[tail : tail + 1] == "'"
+    more = more and text.find('"', body, tail) == text.find("'", body, tail) == -1
+    found = (_DIAG_COMMAND_END_RE if more else _DIAG_WORD_END_RE).search(
+        text, end, word.end() + 80
+    )
+    if found is not None and found.start() < tail:
+        tail = found.start()
+    found = _DIAG_TAIL_KEY_RE.search(text, end, word.end())
+    if found is None:
+        return tail, False
+    key = found.start()
+    while key > body and not found.group(2) and text[key - 1] in _DIAG_KEY_CHARS:
+        key -= 1
+    if key == body and found.group().rstrip().endswith(":"):
+        # The secret may run up to the last part of the name (`x.token:`).
+        key = found.start()
+    return min(tail, _diag_secret_end_before_key(text, end, key)), True
+
+
+def _diag_tail_marker(text: str, tail: int, before_key: bool) -> str:
+    """Returns the marker for a value that _diag_apostrophe_tail_end ends at
+    `tail`. It is in quotes after a closing quote, and before the key of the next
+    secret unless a closing bracket ends the value: a second pass would take the
+    text after a bare marker for a part of the value."""
+    if text[tail - 1] == "'" or (before_key and text[tail] not in ")]"):
+        return "'[REDACTED]'"
+    return "[REDACTED]"
 
 
 def _diag_secret_value(
@@ -856,7 +1222,9 @@ def _diag_secret_value(
     before the escaped line break or the quote that ends the string around
     it. So is a value at any depth that the next entry ends (see
     _diag_next_entry), up to the gap ahead of that entry's key
-    (`password=[REDACTED]&token="[REDACTED]"`). Any other value ends where
+    (`password=[REDACTED]&token="[REDACTED]"`), or up to an apostrophe before
+    `&&` or `||`. Text after an escaped apostrophe may still belong to the
+    value (see _diag_apostrophe_tail_end). Any other value ends where
     _scan_diag_plain_value finds, and closing brackets at its end that it
     never opened belong to the text around it, so `(api_key=abcd)` becomes
     `(api_key=[REDACTED])`. A value that is already exactly a redaction
@@ -874,6 +1242,10 @@ def _diag_secret_value(
     kind whose text starts between the two.
     """
     key = match.group(1)
+    if key is None:
+        key = match.group(2) + " "
+    else:
+        key += "="
     start = _diag_value_start(text, match.end())
     run_end = _diag_backslashes_end(text, start)
     depth = run_end - start
@@ -900,6 +1272,10 @@ def _diag_secret_value(
         if closed:
             close_at = end - 1 - depth
             content = text[body:close_at]
+            if quote == "'" and not depth:
+                tail, before_key = _diag_apostrophe_tail_end(text, body, end, opened)
+                if tail > end and tail - body >= 4:
+                    return tail, key + _diag_tail_marker(text, tail, before_key)
             if end - 1 - body < 4 or not (
                 _diag_quoted_value_ok(content)
                 or _DIAG_PUNCTUATION_VALUE_RE.match(content)
@@ -908,7 +1284,7 @@ def _diag_secret_value(
             if _DIAG_MARKER_RE.fullmatch(content) is not None:
                 return end, text[match.start() : end]
             lead = text[match.end() : body]
-            return end, f"{key}={lead}[REDACTED]{text[close_at:end]}"
+            return end, f"{key}{lead}[REDACTED]{text[close_at:end]}"
         # The scan ends before the gap ahead of the next entry's key only
         # when it finds one there (`end < event`).
         if depth > 0 or end < event:
@@ -920,7 +1296,11 @@ def _diag_secret_value(
                 return None
             if _DIAG_MARKER_RE.fullmatch(content) is not None:
                 return end, text[match.start() : end]
-            return end, f"{key}=[REDACTED]"
+            if quote == "'" and not depth:
+                found = _DIAG_SHELL_END_RE.search(text, body, end)
+                if found is not None:
+                    return found.end(), f"{key}'[REDACTED]'"
+            return end, f"{key}[REDACTED]"
         plain_start = body
     # The escapes that _diag_value_start skipped count toward the length of a
     # value that is not in quotes, as they did before it skipped them.
@@ -936,17 +1316,27 @@ def _diag_secret_value(
         ) or _diag_entry_follows(text, marker.end()):
             return marker.end(), text[match.start() : marker.end()]
     end = _scan_diag_plain_value(text, plain_start)
+    if plain_start != start and text[plain_start - 1] == "'":
+        stop = _diag_backslashes_end(text, end) + 1
+        if text[end:stop].endswith("\\'"):
+            tail, before_key = _diag_apostrophe_tail_end(
+                text, plain_start, stop, opened
+            )
+            if tail > stop and tail - plain_start >= 4:
+                return tail, key + _diag_tail_marker(text, tail, before_key)
+    end = _diag_before_secret_key(text, plain_start, end)
     if end <= plain_start or end - floor < 4:
         return None
     value = text[plain_start:end]
     cut = _diag_bracket_cut(value)
     if _DIAG_MARKER_RE.fullmatch(value[:cut]) is not None:
         return end, text[match.start() : end]
-    return end, f"{key}=[REDACTED]{value[cut:]}"
+    return end, f"{key}[REDACTED]{value[cut:]}"
 
 
-def _redact_diag_key_values(text: str) -> str:
-    """Masks the value of each `key=value` secret in `text`.
+def _redact_diag_key_values(text: str, pat: re.Pattern[str]) -> str:
+    """Masks the value of each `key=value` secret in `text`, where `pat` finds
+    the key and separator.
 
     As in a regex substitution, a match whose value is too short is skipped
     and the search goes on one character later. Values start in order, so
@@ -954,7 +1344,6 @@ def _redact_diag_key_values(text: str) -> str:
     holds, the strings open before each value are tracked in one forward
     walk, and the pass takes linear time.
     """
-    pat = _DIAG_SECRET_PATTERNS[7]
     quote_ends: dict[tuple[str, int, int], tuple[int, int, int, bool]] = {}
     levels = [0, 0]
     parts: list[str] = []
@@ -978,8 +1367,11 @@ def _redact_diag_key_values(text: str) -> str:
     return "".join(parts)
 
 
-def _apply_diag_patterns(text: str) -> str:
-    """Runs each linear fallback secret pattern over `text` once."""
+def _apply_diag_patterns(text: str, sanitized: bool = False) -> str:
+    """Runs each linear fallback secret pattern over `text` once.
+
+    `sanitized` tells that sanitize.py has masked the text already.
+    """
     for idx, pat in enumerate(_DIAG_SECRET_PATTERNS):
         if idx == 0:
             text = pat.sub(r"\1 [REDACTED]", text)
@@ -988,7 +1380,9 @@ def _apply_diag_patterns(text: str) -> str:
         elif idx == 6:
             text = pat.sub(r"\1[REDACTED]:[REDACTED]@", text)
         elif idx == 7:
-            text = _redact_diag_key_values(text)
+            text = _redact_diag_key_values(
+                text, pat if sanitized else _DIAG_NAME_END_RE
+            )
         else:
             text = pat.sub("[REDACTED]", text)
     return text
@@ -1100,12 +1494,14 @@ def redact_diagnostic(
                     else None
                 )
                 cleaned = (prefix.group(0) if prefix else "") + "[REDACTED]"
-    cleaned = _apply_diag_patterns(cleaned)
+    cleaned = _apply_diag_patterns(cleaned, sanitize_mod is not None)
     if _DIAG_CONTROL_RE.search(cleaned) is not None:
         # Without sanitize.py, escape sequences and control characters are
         # still in the text. Drop them and run the patterns again, so that a
         # key or token one of them split (`pass\x1b[31mword=v`) is masked.
-        cleaned = _apply_diag_patterns(_DIAG_CONTROL_RE.sub("", cleaned))
+        cleaned = _apply_diag_patterns(
+            _DIAG_CONTROL_RE.sub("", cleaned), sanitize_mod is not None
+        )
     cleaned = " ".join(cleaned.split())
     if max_chars > 0 and len(cleaned) > max_chars:
         cut = max(0, max_chars - 3)
