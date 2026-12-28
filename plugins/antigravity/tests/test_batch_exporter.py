@@ -1,0 +1,2292 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for the opt-in load-job transport in ``batch_exporter``.
+
+A loopback server plays the BigQuery endpoints the exporter calls (the
+multipart ``jobs.insert`` upload, ``jobs.get``, ``datasets.get`` and
+``tables.insert``) and records every request. Clocks and ``sleep`` are
+injected fakes: no test sleeps, and none asserts on elapsed time.
+"""
+
+from __future__ import annotations
+
+import collections
+import dataclasses
+import email.parser
+import email.policy
+import hashlib
+import http.server
+import inspect
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+from urllib.parse import parse_qs, urlsplit
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import batch_exporter  # noqa: E402
+import bigquery_rest  # noqa: E402
+import drainer  # noqa: E402
+import schema  # noqa: E402
+import spool  # noqa: E402
+
+BatchPass = batch_exporter.BatchPass
+JobOutcome = batch_exporter.JobOutcome
+
+_PROJECT = "test-gcp-proj"
+_DATASET = "agent_analytics"
+_TABLE = "agent_events"
+_SEAL = "0123456789abcdef0123456789abcdef"
+_JOB0 = f"bqaa_agy_{_SEAL}_a0"
+_JOB1 = f"bqaa_agy_{_SEAL}_a1"
+_ATTRIBUTION = "bigquery-agent-analytics-antigravity/0.1.0"
+_TIMESTAMP = "2026-12-01T08:00:00.000000Z"
+_DESTINATION = {
+    "project": _PROJECT,
+    "dataset": _DATASET,
+    "table": _TABLE,
+    "location": "EU",
+    "auto_create_table": True,
+}
+_SECRET_TEXT = (
+    "Bearer abc.def.ghi-secret-1234 ya29.a0AfH6SMBsecretvalue1234567 password=hunter2-secret"
+)
+_SECRETS = ("abc.def.ghi-secret-1234", "ya29.a0AfH6SMBsecretvalue1234567", "hunter2-secret")
+_IO_NAMES = ("_http_post", "_save_manifest", "_drop_manifest", "_unlink")
+_TABLE_404 = f"Not found: Table {_PROJECT}:{_DATASET}.{_TABLE}"
+_DATASET_404 = f"Not found: Dataset {_PROJECT}:{_DATASET}"
+
+# The NDJSON line of _row("a-0") and the jobs.insert resource of _JOB0, spelled
+# out here so that a change of the wire format fails a test instead of being
+# copied from the module under test.
+_LINE_A0 = (
+    b'{"timestamp":"2026-12-01T08:00:00.000000Z","event_id":"a-0",'
+    b'"event_type":"LLM_RESPONSE","agent":"demo-proj","session_id":"conv-123",'
+    b'"invocation_id":"inv-1","trace_id":"'
+    + b"a" * 32
+    + b'","span_id":"'
+    + b"b" * 16
+    + b'","content":{"text":"hello"},"content_parts":[],'
+    b'"attributes":{"model":"test-model"},"latency_ms":{"total_ms":5},'
+    b'"status":"OK","is_truncated":false}\n'
+)
+_JOB0_JSON = (
+    b'{"configuration":{"labels":{"bqaa_plugin":"antigravity",'
+    b'"bqaa_plugin_version":"0-1-0"},"load":{"autodetect":false,'
+    b'"createDisposition":"CREATE_NEVER","destinationTable":{"datasetId":'
+    b'"agent_analytics","projectId":"test-gcp-proj","tableId":"agent_events"},'
+    b'"ignoreUnknownValues":true,"maxBadRecords":0,'
+    b'"sourceFormat":"NEWLINE_DELIMITED_JSON","writeDisposition":"WRITE_APPEND"}},'
+    b'"jobReference":{"jobId":"bqaa_agy_0123456789abcdef0123456789abcdef_a0",'
+    b'"location":"EU","projectId":"test-gcp-proj"}}'
+)
+
+
+def _row(event_id: str, **overrides: Any) -> dict[str, Any]:
+    """A full 17-column spooled row, JSON columns as JSON text."""
+    row: dict[str, Any] = {
+        "timestamp": _TIMESTAMP,
+        "event_id": event_id,
+        "event_type": "LLM_RESPONSE",
+        "agent": "demo-proj",
+        "session_id": "conv-123",
+        "invocation_id": "inv-1",
+        "user_id": None,
+        "trace_id": "a" * 32,
+        "span_id": "b" * 16,
+        "parent_span_id": None,
+        "content": json.dumps({"text": "hello"}),
+        "content_parts": [],
+        "attributes": json.dumps({"model": "test-model"}),
+        "latency_ms": json.dumps({"total_ms": 5}),
+        "status": "OK",
+        "error_message": None,
+        "is_truncated": False,
+    }
+    row.update(overrides)
+    return row
+
+
+def _rows(prefix: str, n: int, **overrides: Any) -> list[dict[str, Any]]:
+    return [_row(f"{prefix}-{i}", **overrides) for i in range(n)]
+
+
+def _big_rows(prefix: str, n: int, chars: int) -> list[dict[str, Any]]:
+    return _rows(prefix, n, content=json.dumps({"text": "x" * chars}))
+
+
+def _extract(envelope: dict[str, Any], cfg: Any) -> tuple[Any, ...]:
+    """Stand-in for the drainer's ``_extract_destination``: envelope metadata only."""
+    meta = envelope.get("destination") or {}
+    return (
+        meta.get("project"),
+        meta.get("dataset"),
+        meta.get("table"),
+        bool(meta.get("auto_create_table", True)),
+        meta.get("partition_expiration_days"),
+    )
+
+
+def _error(code: int, message: str, reason: str) -> dict[str, Any]:
+    return {
+        "error": {
+            "code": code,
+            "message": message,
+            "errors": [{"reason": reason, "message": message}],
+        }
+    }
+
+
+def _resp(status: int, body: Any) -> Any:
+    text = body if isinstance(body, str) else json.dumps(body)
+    return bigquery_rest.HttpResponse(status=status, text=text)
+
+
+class _Crash(BaseException):
+    """Stands for the process dying at one point of a call."""
+
+
+class _Clock:
+    """Fake wall and monotonic clocks; ``sleep`` only moves them."""
+
+    def __init__(self) -> None:
+        self.wall = 1_800_000_000.0
+        self.mono = 1_000.0
+        self.sleeps: list[float] = []
+
+    def now(self) -> float:
+        return self.wall
+
+    def monotonic(self) -> float:
+        return self.mono
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.advance(seconds)
+
+    def advance(self, seconds: float) -> None:
+        self.wall += seconds
+        self.mono += seconds
+
+
+_ROUTES = (
+    ("POST", "upload", re.compile(r"(.*)/upload/bigquery/v2/projects/([^/]+)/jobs")),
+    ("POST", "tables", re.compile(r"(.*)/bigquery/v2/projects/([^/]+)/datasets/([^/]+)/tables")),
+    ("POST", "probe", re.compile(r"(.*)/bigquery/v2/probe")),
+    ("GET", "job", re.compile(r"(.*)/bigquery/v2/projects/([^/]+)/jobs/([^/]+)")),
+    ("GET", "dataset", re.compile(r"(.*)/bigquery/v2/projects/([^/]+)/datasets/([^/]+)")),
+)
+
+
+def _parse_upload(content_type: str, body: bytes) -> dict[str, Any]:
+    """The job and rows of a multipart/related upload, or ``{"bad": why}``."""
+    head = b"Content-Type: " + content_type.encode("latin-1") + b"\r\nMIME-Version: 1.0\r\n\r\n"
+    message = email.parser.BytesParser(policy=email.policy.compat32).parsebytes(head + body)
+    if not message.is_multipart():
+        return {"bad": "not multipart"}
+    parts = message.get_payload()
+    if len(parts) != 2:
+        return {"bad": f"{len(parts)} parts"}
+    if [p.get_content_type() for p in parts] != ["application/json", "application/octet-stream"]:
+        return {"bad": "part types"}
+    try:
+        job = json.loads(parts[0].get_payload(decode=True).decode("utf-8"))
+        payload = parts[1].get_payload(decode=True)
+        lines = payload.split(b"\n")
+        if lines[-1] != b"":
+            return {"bad": "the rows do not end with a newline"}
+        rows = [json.loads(line.decode("utf-8")) for line in lines[:-1]]
+    except (ValueError, AttributeError) as exc:
+        return {"bad": str(exc)}
+    return {"job": job, "payload": payload, "rows": rows}
+
+
+class _FakeJobs:
+    """Loopback stand-in for the BigQuery endpoints of a load job.
+
+    Faults are queued per route: ``("status", code, body)`` answers without
+    doing anything; ``("redirect", url)`` answers 302; ``("drop",)`` does the
+    work, then closes the connection without a reply.
+    """
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.reset()
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                fake._serve(self)
+
+            def do_POST(self) -> None:  # noqa: N802
+                fake._serve(self)
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        self.origin = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(
+            target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        self.thread.start()
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=10)
+
+    def reset(self) -> None:
+        with self.lock:
+            self.requests = []
+            self.table = []
+            self.jobs = {}
+            self.faults = collections.defaultdict(list)
+            self.next_job_errors = []
+            self.table_exists = True
+            self.tables_insert_creates = True
+            self.dataset_exists = True
+            self.location = "EU"
+            self.running_gets = 2
+            self.reply_done = False
+            self.output_rows = None
+            self.omit_statistics = False
+            self.hide = 0
+
+    def of(self, route: str) -> list[dict[str, Any]]:
+        with self.lock:
+            return [r for r in self.requests if r["route"] == route]
+
+    def _serve(self, handler: Any) -> None:
+        split = urlsplit(handler.path)
+        length = int(handler.headers.get("Content-Length") or 0)
+        body = handler.rfile.read(length) if length else b""
+        headers: dict[str, list[str]] = {}
+        for name, value in handler.headers.items():
+            headers.setdefault(name.lower(), []).append(value)
+        route, match = "other", None
+        for method, name, pattern in _ROUTES:
+            found = pattern.fullmatch(split.path)
+            if found and method == handler.command:
+                route, match = name, found
+                break
+        record: dict[str, Any] = {
+            "method": handler.command,
+            "path": split.path,
+            "query": parse_qs(split.query),
+            "headers": headers,
+            "body": body,
+            "route": route,
+        }
+        if route == "upload":
+            record["upload"] = _parse_upload((headers.get("content-type") or [""])[0], body)
+        with self.lock:
+            self.requests.append(record)
+            queue = self.faults.get(route)
+            fault = queue.pop(0) if queue else None
+            if fault is None or fault[0] == "drop":
+                status, payload = self._process(route, match, record)
+            elif fault[0] == "status":
+                status, payload = fault[1], fault[2]
+            else:
+                status, payload = 302, fault[1]
+        if fault is not None and fault[0] == "drop":
+            handler.close_connection = True
+            return
+        if fault is not None and fault[0] == "redirect":
+            handler.send_response(302)
+            handler.send_header("Location", payload)
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+            return
+        self._reply(handler, status, payload)
+
+    @staticmethod
+    def _reply(handler: Any, status: int, payload: Any) -> None:
+        if isinstance(payload, (dict, list)):
+            data = json.dumps(payload).encode("utf-8")
+            content_type = "application/json; charset=UTF-8"
+        else:
+            data = str(payload).encode("utf-8")
+            content_type = "text/html; charset=UTF-8"
+        handler.send_response(status)
+        handler.send_header("Content-Type", content_type)
+        handler.send_header("Content-Length", str(len(data)))
+        handler.end_headers()
+        handler.wfile.write(data)
+
+    def _process(self, route: str, match: Any, record: dict[str, Any]) -> tuple[int, Any]:
+        if route == "upload":
+            return self._upload(record["upload"])
+        if route == "job":
+            return self._get_job(match.group(2), match.group(3))
+        if route == "dataset":
+            if not self.dataset_exists:
+                return 404, _error(404, _DATASET_404, "notFound")
+            reference = {"projectId": match.group(2), "datasetId": match.group(3)}
+            body: dict[str, Any] = {"kind": "bigquery#dataset", "datasetReference": reference}
+            if self.location is not None:
+                body["location"] = self.location
+            return 200, body
+        if route == "tables":
+            if self.tables_insert_creates:
+                self.table_exists = True
+            return 200, {"kind": "bigquery#table"}
+        if route == "probe":
+            return 200, {}
+        return 404, _error(404, "Not found: " + record["path"], "notFound")
+
+    def _upload(self, parsed: dict[str, Any]) -> tuple[int, Any]:
+        if "bad" in parsed:
+            return 400, _error(400, "bad upload: " + parsed["bad"], "invalid")
+        reference = parsed["job"].get("jobReference") or {}
+        job_id = reference.get("jobId")
+        if job_id in self.jobs:
+            message = f"Already Exists: Job {reference.get('projectId')}:{job_id}"
+            return 409, _error(409, message, "duplicate")
+        if self.next_job_errors:
+            error = self.next_job_errors.pop(0)
+        elif not self.table_exists:
+            error = ("notFound", _TABLE_404)
+        else:
+            error = None
+        if error is None:
+            self.table.extend(parsed["rows"])  # one job, one commit: all rows or none
+        self.jobs[job_id] = {
+            "reference": reference,
+            "rows": len(parsed["rows"]),
+            "gets": 0,
+            "error": error,
+        }
+        return 200, self._job_body(job_id, "DONE" if self.reply_done else "PENDING")
+
+    def _get_job(self, project: str, job_id: str) -> tuple[int, Any]:
+        missing = _error(404, f"Not found: Job {project}:{job_id}", "notFound")
+        job = self.jobs.get(job_id)
+        if job is None:
+            return 404, missing
+        if self.hide > 0:
+            self.hide -= 1
+            return 404, missing
+        job["gets"] += 1
+        if job["gets"] > self.running_gets:
+            state = "DONE"
+        elif job["gets"] == 1:
+            state = "PENDING"
+        else:
+            state = "RUNNING"
+        return 200, self._job_body(job_id, state)
+
+    def _job_body(self, job_id: str, state: str) -> dict[str, Any]:
+        job = self.jobs[job_id]
+        status: dict[str, Any] = {"state": state}
+        body: dict[str, Any] = {
+            "kind": "bigquery#job",
+            "jobReference": job["reference"],
+            "status": status,
+        }
+        if state != "DONE":
+            return body
+        if job["error"] is not None:
+            reason, message = job["error"]
+            status["errorResult"] = {"reason": reason, "message": message}
+            status["errors"] = [{"reason": reason, "message": message}]
+        elif not self.omit_statistics:
+            rows = str(job["rows"]) if self.output_rows is None else self.output_rows
+            body["statistics"] = {"load": {"outputRows": rows}}
+        return body
+
+
+class _IoTap:
+    """Wraps the four I/O functions: counts their calls, and can crash at one."""
+
+    def __init__(self, test: unittest.TestCase) -> None:
+        self.calls = collections.Counter()
+        self.target = None
+        self.fired = 0
+        for name in _IO_NAMES:
+            wrapper = self._wrap(name, getattr(batch_exporter, name))
+            patcher = mock.patch.object(batch_exporter, name, wrapper)
+            patcher.start()
+            test.addCleanup(patcher.stop)
+
+    def _wrap(self, name: str, real: Any) -> Any:
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            self.calls[name] += 1
+            spot = (name, self.calls[name])
+            armed = self.target is not None and self.target[:2] == spot
+            if armed and self.target[2] == "before":
+                self.fired += 1
+                raise _Crash(f"before {name} call {spot[1]}")
+            result = real(*args, **kwargs)
+            if armed:
+                self.fired += 1
+                raise _Crash(f"after {name} call {spot[1]}")
+            return result
+
+        return wrapper
+
+    def arm(self, name: str, n: int, when: str) -> None:
+        """Crash once, ``when`` ("before" or "after") the nth call of ``name``."""
+        self.calls.clear()
+        self.fired = 0
+        self.target = (name, n, when)
+
+    def count_only(self) -> None:
+        self.calls.clear()
+        self.fired = 0
+        self.target = None
+
+
+class _ExporterTestBase(unittest.TestCase):
+    """A destination directory, a fake BigQuery, a fake clock and a client."""
+
+    def setUp(self) -> None:
+        batch_exporter._MEMORY_BACKOFF.clear()
+        self.addCleanup(batch_exporter._MEMORY_BACKOFF.clear)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.server = _FakeJobs()
+        self.addCleanup(self.server.close)
+        self.tokens = 0
+        self.client = self._client()
+        self.cfg = types.SimpleNamespace(
+            load_job_interval_s=300,
+            load_job_max_bytes=batch_exporter.DEFAULT_MAX_BYTES,
+            load_job_project="",
+        )
+        self.dests = 0
+        self._fresh()
+        # The state machine is tested on every OS of the matrix, also without fcntl.
+        lock = mock.patch.object(batch_exporter, "_EXCLUSIVE_LOCK", True)
+        lock.start()
+        self.addCleanup(lock.stop)
+
+    def _client(self, fetch: Any = None) -> Any:
+        def next_token() -> str:
+            self.tokens += 1
+            return f"tok-secret-{self.tokens:04d}"
+
+        provider = bigquery_rest.TokenProvider(token_fetcher=fetch or next_token)
+        return bigquery_rest.BigQueryRestClient(
+            token_provider=provider,
+            api_base=self.server.origin + "/bigquery/v2",
+            http_timeout_s=5.0,
+        )
+
+    def _fresh(self) -> None:
+        """A new destination directory, server state, clock and seal sequence."""
+        self.dests += 1
+        self.dest = self.root / f"dest-{self.dests}"
+        self.dest.mkdir(mode=0o700)
+        self.server.reset()
+        self.clock = _Clock()
+        self.seals = 0
+        self.stats = drainer._new_drain_stats(self.dest)
+        batch_exporter._MEMORY_BACKOFF.clear()
+
+    def _new_seal(self) -> str:
+        self.seals += 1
+        return _SEAL if self.seals == 1 else f"{self.seals:032x}"
+
+    # -- envelopes -----------------------------------------------------------
+
+    def _envelope_dict(
+        self, rows: Any, destination: Any = None, age: float = 400.0, **extra: Any
+    ) -> dict[str, Any]:
+        envelope: dict[str, Any] = {
+            "version": spool.SPOOL_VERSION,
+            "destination": dict(_DESTINATION if destination is None else destination),
+            "enqueued_at": self.clock.wall - age,
+            "attempts": 0,
+            "rows": rows,
+        }
+        envelope.update(extra)
+        return envelope
+
+    def _envelope(
+        self, name: str, rows: Any, destination: Any = None, age: float = 400.0, **extra: Any
+    ) -> Path:
+        """Write (or rewrite in place) a pending envelope ``age`` seconds old."""
+        envelope = self._envelope_dict(rows, destination, age, **extra)
+        spool.write_envelope_atomic(self.dest, envelope, filename=name)
+        return self._age(self.dest / name, age)
+
+    def _write_raw(self, name: str, data: bytes, age: float = 400.0) -> Path:
+        path = self.dest / name
+        path.write_bytes(data)
+        return self._age(path, age)
+
+    def _age(self, path: Path, age: float) -> Path:
+        mtime = self.clock.wall - age
+        os.utime(path, (mtime, mtime))
+        return path
+
+    # -- what happened ---------------------------------------------------------
+
+    def _pending(self) -> list[Path]:
+        return spool.list_pending_files(self.dest)
+
+    def _pending_names(self) -> list[str]:
+        return [path.name for path in self._pending()]
+
+    def _manifest(self) -> Any:
+        path = self.dest / batch_exporter.MANIFEST_FILENAME
+        if not os.path.lexists(path):
+            return None
+        return json.loads(path.read_bytes())
+
+    def _dead_letters(self, prefix: str = "dl-") -> list[dict[str, Any]]:
+        folder = self.dest / spool.DEAD_LETTER_DIRNAME
+        if not folder.is_dir():
+            return []
+        return [
+            json.loads(path.read_bytes())
+            for path in sorted(folder.iterdir())
+            if path.name.startswith(prefix)
+        ]
+
+    def _uploads(self) -> list[dict[str, Any]]:
+        return [record["upload"] for record in self.server.of("upload")]
+
+    def _upload_ids(self) -> list[str]:
+        return [u["job"]["jobReference"]["jobId"] for u in self._uploads() if "job" in u]
+
+    def _table_ids(self) -> list[str]:
+        with self.server.lock:
+            return [row["event_id"] for row in self.server.table]
+
+    def _job_ids_seen(self) -> set[str]:
+        seen = set(self._upload_ids())
+        seen.update(record["path"].rsplit("/", 1)[1] for record in self.server.of("job"))
+        return seen
+
+    def _assert_loaded_once(self, ids: list[str]) -> None:
+        self.assertEqual(sorted(self._table_ids()), sorted(ids))
+
+    def _files_containing(self, needle: bytes) -> list[str]:
+        found = []
+        for folder, _, names in os.walk(self.root):
+            for name in names:
+                path = Path(folder) / name
+                if needle in path.read_bytes():
+                    found.append(str(path))
+        return found
+
+    # -- calls -------------------------------------------------------------------
+
+    def _run(
+        self,
+        *,
+        enabled: bool = True,
+        force: bool = False,
+        deadline_in: float = 600.0,
+        max_retry_age_s: float = 0,
+        ignore_backoff: bool = False,
+        pending: Any = None,
+        extract: Any = None,
+        new_seal_id: Any = None,
+    ) -> Any:
+        self.stats = drainer._new_drain_stats(self.dest)
+        return batch_exporter.process_pending(
+            self._pending() if pending is None else pending,
+            self.dest,
+            self.cfg,
+            self.client,
+            enabled=enabled,
+            extract_destination=extract or _extract,
+            deadline=self.clock.mono + deadline_in,
+            max_retry_age_s=max_retry_age_s,
+            stats=self.stats,
+            force=force,
+            ignore_backoff=ignore_backoff,
+            now=self.clock.now,
+            monotonic=self.clock.monotonic,
+            sleep=self.clock.sleep,
+            new_seal_id=new_seal_id or self._new_seal,
+        )
+
+    def _until_quiet(self, max_calls: int = 12, **kwargs: Any) -> Any:
+        for _ in range(max_calls):
+            result = self._run(**kwargs)
+            if self._manifest() is None and (not self._pending_names() or not result.did_work):
+                return result
+            self.clock.advance(700)
+        self.fail("the exporter never settled")
+
+    def _run_through_crash(self) -> None:
+        for _ in range(20):
+            try:
+                self._run(force=True)
+            except _Crash:
+                batch_exporter._MEMORY_BACKOFF.clear()
+            if self._manifest() is None and not self._pending_names():
+                return
+            self.clock.advance(700)
+        self.fail("the exporter never finished after a crash")
+
+
+_OK_INSERT = {"jobReference": {"jobId": _JOB0}, "status": {"state": "PENDING"}}
+_INVALID_INSERT = "HTTP 200 with an invalid jobs.insert reply"
+_INVALID_JOB = "HTTP 200 with an invalid job resource"
+
+
+def _job_text(**status: Any) -> str:
+    return json.dumps({"jobReference": {"jobId": _JOB0}, "status": status})
+
+
+def _done_text(rows: Any) -> str:
+    return json.dumps({
+        "jobReference": {"jobId": _JOB0},
+        "status": {"state": "DONE"},
+        "statistics": {"load": {"outputRows": rows}},
+    })
+
+
+class PureHelperTest(unittest.TestCase):
+    """The pure helpers: rows, the job resource, the body, URLs and reply rules."""
+
+    def test_t2_ndjson_line_decodes_the_json_columns(self) -> None:
+        text = "line1\nline2 \u2713 \u00e9"
+        line = batch_exporter.ndjson_line(
+            _row("r-1", content=json.dumps({"text": text}), attributes="null")
+        )
+        self.assertTrue(line.endswith(b"\n"))
+        self.assertEqual(line.count(b"\n"), 1)
+        self.assertIn("\u2713 \u00e9".encode("utf-8"), line)
+        self.assertNotIn(b"\\u2713", line)
+        self.assertIn(b"line1\\nline2", line)
+        decoded = json.loads(line)
+        self.assertEqual(decoded["content"], {"text": text})
+        for key in ("attributes", "user_id", "parent_span_id", "error_message"):
+            self.assertNotIn(key, decoded)
+        self.assertEqual(decoded["latency_ms"], {"total_ms": 5})
+        self.assertEqual(decoded["content_parts"], [])
+        self.assertIs(decoded["is_truncated"], False)
+        self.assertEqual(batch_exporter.ndjson_line(_row("a-0")), _LINE_A0)
+
+    def test_t2_ndjson_line_refuses_rows_one_job_should_not_carry(self) -> None:
+        no_timestamp = _row("t")
+        del no_timestamp["timestamp"]
+        bad_key = _row("k")
+        bad_key[1] = "x"
+        cases = {
+            "not an object": ["x"],
+            "a string": "row",
+            "no timestamp": no_timestamp,
+            "empty timestamp": _row("t", timestamp=""),
+            "timestamp not a string": _row("t", timestamp=5),
+            "content_parts": _row("p", content_parts=[{"text": "part"}]),
+            "content not text": _row("c", content={"text": "x"}),
+            "content not JSON": _row("c", content="{"),
+            "content a bare JSON string": _row("c", content='"bare"'),
+            "latency_ms not text": _row("l", latency_ms=5),
+            "lone surrogate in JSON text": _row("s", content='{"k":"\\ud800"}'),
+            "lone surrogate": _row("s", status="\ud800"),
+            "NaN in JSON text": _row("n", content='{"k":NaN}'),
+            "NaN": _row("n", score=float("nan")),
+            "key not a string": bad_key,
+        }
+        for name, row in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(ValueError):
+                    batch_exporter.ndjson_line(row)
+
+    def test_t2_ndjson_line_drops_null_parts_and_null_json(self) -> None:
+        decoded = json.loads(
+            batch_exporter.ndjson_line(
+                _row("n", content_parts=None, content="null", latency_ms="5")
+            )
+        )
+        self.assertNotIn("content", decoded)
+        self.assertNotIn("content_parts", decoded)
+        self.assertEqual(decoded["latency_ms"], 5)
+
+    def test_t2_json_columns_match_the_table_schema(self) -> None:
+        fields = schema.AGENT_EVENTS_TABLE_SCHEMA["fields"]
+
+        def json_paths(items: Any, prefix: str) -> list[str]:
+            found = []
+            for field in items:
+                path = prefix + field["name"]
+                if field.get("type") == "JSON":
+                    found.append(path)
+                found.extend(json_paths(field.get("fields") or [], path + "."))
+            return found
+
+        paths = json_paths(fields, "")
+        self.assertEqual(tuple(p for p in paths if "." not in p), batch_exporter.JSON_COLUMNS)
+        self.assertEqual([p for p in paths if "." in p], ["content_parts.object_ref.details"])
+        self.assertEqual(set(_row("x")), {field["name"] for field in fields})
+
+    def test_job_resource_is_exact_and_sends_no_schema(self) -> None:
+        job = batch_exporter.job_resource(
+            job_id=_JOB0,
+            job_project="billing-proj-1",
+            location="asia-northeast1",
+            project=_PROJECT,
+            dataset=_DATASET,
+            table=_TABLE,
+        )
+        self.assertEqual(job, {
+            "jobReference": {
+                "projectId": "billing-proj-1",
+                "jobId": _JOB0,
+                "location": "asia-northeast1",
+            },
+            "configuration": {
+                "labels": {"bqaa_plugin": "antigravity", "bqaa_plugin_version": "0-1-0"},
+                "load": {
+                    "destinationTable": {
+                        "projectId": _PROJECT,
+                        "datasetId": _DATASET,
+                        "tableId": _TABLE,
+                    },
+                    "sourceFormat": "NEWLINE_DELIMITED_JSON",
+                    "writeDisposition": "WRITE_APPEND",
+                    "createDisposition": "CREATE_NEVER",
+                    "ignoreUnknownValues": True,
+                    "maxBadRecords": 0,
+                    "autodetect": False,
+                },
+            },
+        })
+        self.assertNotIn("schema", json.dumps(job))
+
+    def test_label_version_is_a_valid_label_value(self) -> None:
+        self.assertEqual(bigquery_rest.CLIENT_ATTRIBUTION, _ATTRIBUTION)
+        self.assertEqual(batch_exporter._label_version(), "0-1-0")
+        with mock.patch.object(bigquery_rest, "CLIENT_ATTRIBUTION", "x/1.2.3-RC+build.7"):
+            self.assertEqual(batch_exporter._label_version(), "1-2-3-rc-build-7")
+
+    def test_multipart_body_layout(self) -> None:
+        body = batch_exporter.multipart_body({"b": 1, "a": "\u00e9"}, b"x\ny\n", "bnd")
+        self.assertEqual(
+            body,
+            b"--bnd\r\ncontent-type: application/json; charset=UTF-8\r\n\r\n"
+            b'{"a":"\\u00e9","b":1}\r\n'
+            b"--bnd\r\ncontent-type: application/octet-stream\r\n\r\n"
+            b"x\ny\n\r\n--bnd--",
+        )
+
+    def test_classify_insert(self) -> None:
+        conflict = f"Already Exists: Job {_PROJECT}:{_JOB0}"
+        denied = "Access Denied: Table p:d.t: Permission denied"
+        quota_message = "Quota exceeded: Your table exceeded quota for imports"
+        rate = "Exceeded rate limits: too many table update operations"
+        auth = "Request had invalid authentication credentials."
+        cases = [
+            ("accepted", 200, _OK_INSERT, "accepted", False, ""),
+            ("html", 200, "<html>ok</html>", "unknown", False, _INVALID_INSERT),
+            (
+                "wrong job id",
+                200,
+                {"jobReference": {"jobId": "other"}, "status": {"state": "DONE"}},
+                "unknown",
+                False,
+                _INVALID_INSERT,
+            ),
+            ("no status", 200, {"jobReference": {"jobId": _JOB0}}, "unknown", False,
+             _INVALID_INSERT),
+            ("unknown state", 200, json.loads(_job_text(state="LOST")), "unknown", False,
+             _INVALID_INSERT),
+            ("error field", 200, dict(_OK_INSERT, error={"message": "x"}), "unknown", False,
+             _INVALID_INSERT),
+            ("409", 409, _error(409, conflict, "duplicate"), "conflict", False,
+             f"HTTP 409: {conflict}"),
+            ("401", 401, _error(401, auth, "authError"), "auth", False, f"HTTP 401: {auth}"),
+            ("429", 429, _error(429, rate, "rateLimitExceeded"), "quota", False,
+             f"HTTP 429: {rate}"),
+            ("403 rate reason", 403, _error(403, rate, "rateLimitExceeded"), "quota", False,
+             f"HTTP 403: {rate}"),
+            ("403 quota message", 403, _error(403, quota_message, "accessDenied"), "quota",
+             False, f"HTTP 403: {quota_message}"),
+            ("403 quota text", 403, "rateLimitExceeded", "quota", False,
+             "HTTP 403: rateLimitExceeded"),
+            ("403 denied", 403, _error(403, denied, "accessDenied"), "rejected", False,
+             f"HTTP 403: {denied}"),
+            ("404 table", 404, _error(404, _TABLE_404, "notFound"), "not_found", False,
+             f"HTTP 404: {_TABLE_404}"),
+            ("404 dataset", 404, _error(404, _DATASET_404, "notFound"), "not_found", True,
+             f"HTTP 404: {_DATASET_404}"),
+            ("400", 400, _error(400, "Invalid job configuration", "invalid"), "rejected",
+             False, "HTTP 400: Invalid job configuration"),
+            ("408", 408, "timeout", "unknown", False, "HTTP 408: timeout"),
+            ("500", 500, _error(500, "Backend error", "backendError"), "unknown", False,
+             "HTTP 500: Backend error"),
+            ("503", 503, "<html>unavailable</html>", "unknown", False,
+             "HTTP 503: <html>unavailable</html>"),
+            ("302", 302, "", "unknown", False, "HTTP 302:"),
+        ]
+        for name, status, body, kind, dataset_missing, message in cases:
+            with self.subTest(name):
+                self.assertEqual(
+                    batch_exporter.classify_insert(_resp(status, body), _JOB0),
+                    JobOutcome(kind, message, dataset_missing=dataset_missing),
+                )
+
+    def test_classify_job(self) -> None:
+        missing = f"Not found: Job {_PROJECT}:{_JOB0}"
+        invalid = JobOutcome("unknown", _INVALID_JOB)
+        cases = [
+            ("404", 404, json.dumps(_error(404, missing, "notFound")),
+             JobOutcome("missing", f"HTTP 404: {missing}")),
+            ("503", 503, "busy", JobOutcome("unknown", "HTTP 503: busy")),
+            ("html", 200, "<html>", invalid),
+            ("wrong job id", 200,
+             json.dumps({"jobReference": {"jobId": "x"}, "status": {"state": "DONE"}}),
+             invalid),
+            ("status not an object", 200,
+             json.dumps({"jobReference": {"jobId": _JOB0}, "status": "DONE"}), invalid),
+            ("unknown state", 200, _job_text(state="LOST"), invalid),
+            ("error field", 200,
+             json.dumps({"error": {}, "jobReference": {"jobId": _JOB0},
+                         "status": {"state": "DONE"}}),
+             invalid),
+            ("errorResult not an object", 200, _job_text(state="DONE", errorResult="bad"),
+             invalid),
+            ("pending", 200, _job_text(state="PENDING"), JobOutcome("running")),
+            ("running", 200, _job_text(state="RUNNING"), JobOutcome("running")),
+            ("done without statistics", 200, _job_text(state="DONE"), JobOutcome("done")),
+            ("count text", 200, _done_text("3"), JobOutcome("done", output_rows=3)),
+            ("count", 200, _done_text(3), JobOutcome("done", output_rows=3)),
+            ("count with zeros", 200, _done_text("00012"), JobOutcome("done", output_rows=12)),
+            ("count null", 200, _done_text(None), JobOutcome("done")),
+        ]
+        for value in (True, "-1", "abc", -5, 1.5, "3.0"):
+            cases.append((f"not a count {value!r}", 200, _done_text(value),
+                          JobOutcome("done", output_rows=-1)))
+        for name, status, text, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(batch_exporter.classify_job(status, text, _JOB0), expected)
+
+    def test_classify_job_failed_outcomes(self) -> None:
+        def failed(reason: Any, message: str, **extra: Any) -> JobOutcome:
+            error: dict[str, Any] = {"message": message}
+            if reason is not None:
+                error["reason"] = reason
+            status: dict[str, Any] = dict(state="DONE", errorResult=error, **extra)
+            return batch_exporter.classify_job(200, _job_text(**status), _JOB0)
+
+        self.assertEqual(
+            failed("notFound", _DATASET_404),
+            JobOutcome("failed", f"notFound: {_DATASET_404}", dataset_missing=True,
+                       reason="notFound"),
+        )
+        self.assertEqual(
+            failed("notFound", "Not found", errors=[{"message": _DATASET_404}]),
+            JobOutcome("failed", "notFound: Not found", dataset_missing=True,
+                       reason="notFound"),
+        )
+        self.assertEqual(
+            failed("backendError", "Backend error"),
+            JobOutcome("failed", "backendError: Backend error", reason="backendError"),
+        )
+        self.assertEqual(failed(None, "Something broke"),
+                         JobOutcome("failed", "error: Something broke"))
+        secret = failed("invalid", _SECRET_TEXT)
+        self.assertEqual((secret.kind, secret.reason), ("failed", "invalid"))
+        self.assertTrue(secret.message.startswith("invalid: "))
+        for value in _SECRETS:
+            self.assertNotIn(value, secret.message)
+
+    def test_upload_and_job_urls(self) -> None:
+        upload, job = batch_exporter.upload_url, batch_exporter.job_url
+        for base in (
+            "https://bigquery.googleapis.com/bigquery/v2",
+            "https://bigquery.googleapis.com/bigquery/v2/",
+        ):
+            self.assertEqual(
+                upload(base, "example.com:proj"),
+                "https://bigquery.googleapis.com/upload/bigquery/v2/projects/"
+                "example.com%3Aproj/jobs?uploadType=multipart",
+            )
+        self.assertEqual(
+            upload("https://example.test/prefix/bigquery/v2", "p"),
+            "https://example.test/prefix/upload/bigquery/v2/projects/p/jobs?uploadType=multipart",
+        )
+        self.assertEqual(
+            upload("http://127.0.0.1:8123/bigquery/v2", "p"),
+            "http://127.0.0.1:8123/upload/bigquery/v2/projects/p/jobs?uploadType=multipart",
+        )
+        self.assertEqual(
+            job("https://bigquery.googleapis.com/bigquery/v2", "p", _JOB0, "asia-northeast1"),
+            f"https://bigquery.googleapis.com/bigquery/v2/projects/p/jobs/{_JOB0}"
+            "?location=asia-northeast1",
+        )
+        bad_bases = (
+            None,
+            "",
+            "http://example.com/bigquery/v2",
+            "http://127.0.0.2/bigquery/v2",
+            "https://user:pw@example.com/bigquery/v2",
+            "https://example.com/bigquery/v2?x=1",
+            "https://example.com/bigquery/v2#f",
+            "https://example.com/other",
+            "https://example.com/bigquery/v22",
+            "ftp://example.com/bigquery/v2",
+            "https:///bigquery/v2",
+        )
+        for base in bad_bases:
+            with self.subTest(base=base):
+                with self.assertRaises(bigquery_rest.TransportError):
+                    upload(base, "p")
+                with self.assertRaises(bigquery_rest.TransportError):
+                    job(base, "p", _JOB0, "EU")
+
+    def test_constants_and_backoff_bounds(self) -> None:
+        be = batch_exporter
+        self.assertEqual(be.MANIFEST_FILENAME, ".load_batch.json")
+        self.assertEqual(be.FLUSH_MARKER_FILENAME, ".load_flush")
+        self.assertEqual((be.DEFAULT_INTERVAL_S, be.MIN_INTERVAL_S, be.MAX_INTERVAL_S),
+                         (3600, 300, 21_600))
+        self.assertEqual(be.DEFAULT_MAX_BYTES, 4 * 1024 * 1024)
+        self.assertEqual(be.HARD_MAX_BYTES, 5 * 1024 * 1024 - 64 * 1024)
+        self.assertEqual(be.MAX_JOB_ATTEMPTS, 5)
+        self.assertEqual(be.JSON_COLUMNS, ("content", "attributes", "latency_ms"))
+        self.assertEqual(be.QUOTA_REASONS,
+                         {"quotaExceeded", "rateLimitExceeded", "userRateLimitExceeded"})
+        self.assertLessEqual(be.QUOTA_REASONS, bigquery_rest.RETRYABLE_REASONS)
+        self.assertEqual(be.MANIFEST_VERSION, 1)
+        self.assertFalse(spool._is_pending_filename(be.MANIFEST_FILENAME))
+        self.assertFalse(spool._is_pending_filename(be.FLUSH_MARKER_FILENAME))
+        with mock.patch("random.uniform", side_effect=lambda low, high: (low, high)):
+            for n in range(1, 14):
+                base = min(300.0, 2.0 ** min(n - 1, 9))
+                self.assertEqual(be._backoff_s(n), (0.5 * base, base))
+        self.assertEqual([be._quota_backoff_s(n) for n in range(1, 7)],
+                         [600.0, 1200.0, 2400.0, 3600.0, 3600.0, 3600.0])
+
+    def test_process_pending_signature(self) -> None:
+        params = inspect.signature(batch_exporter.process_pending).parameters
+        self.assertEqual(list(params), [
+            "pending", "dest_dir", "cfg", "client", "enabled", "extract_destination",
+            "deadline", "max_retry_age_s", "stats", "force", "ignore_backoff", "now",
+            "monotonic", "sleep", "new_seal_id",
+        ])
+        self.assertEqual(
+            [n for n, p in params.items() if p.kind is p.POSITIONAL_OR_KEYWORD],
+            ["pending", "dest_dir", "cfg", "client"],
+        )
+        self.assertEqual(
+            [n for n, p in params.items() if p.default is p.empty],
+            ["pending", "dest_dir", "cfg", "client", "enabled", "extract_destination",
+             "deadline", "max_retry_age_s", "stats"],
+        )
+        self.assertIs(params["force"].default, False)
+        self.assertIs(params["ignore_backoff"].default, False)
+        self.assertIs(params["now"].default, time.time)
+        self.assertIs(params["monotonic"].default, time.monotonic)
+        self.assertIs(params["sleep"].default, time.sleep)
+        self.assertIs(params["new_seal_id"].default, batch_exporter._new_seal_id)
+        self.assertRegex(batch_exporter._new_seal_id(), r"\A[0-9a-f]{32}\Z")
+        self.assertEqual(list(inspect.signature(batch_exporter.request_flush).parameters),
+                         ["dest_dir"])
+
+    def test_t20_every_shared_name_exists(self) -> None:
+        shared = {
+            bigquery_rest: (
+                "http_request", "HttpResponse", "TransportError", "TokenError",
+                "CLIENT_ATTRIBUTION", "redact_diagnostic", "format_api_error",
+                "_validate_bearer_token", "_parse_json_object", "_validate_view_api_base",
+                "validate_gcp_project", "validate_dataset_id", "validate_table_id",
+                "dataset_url", "RETRYABLE_REASONS", "_is_retryable_error_entry",
+                "_has_retryable_marker", "is_dataset_missing", "MAX_PARTITION_EXPIRATION_DAYS",
+            ),
+            spool: (
+                "_open_regular_nofollow_read", "write_envelope_atomic", "quarantine_rows",
+                "quarantine_corrupt_file", "SpoolSecurityError", "_fsync_dir",
+                "_is_pending_filename",
+            ),
+        }
+        for module, names in shared.items():
+            for name in names:
+                with self.subTest(module=module.__name__, name=name):
+                    self.assertTrue(hasattr(module, name))
+        client = bigquery_rest.BigQueryRestClient(
+            token_provider=bigquery_rest.TokenProvider(token_fetcher=lambda: "tok"),
+            api_base="https://bigquery.googleapis.com/bigquery/v2",
+            http_timeout_s=5.0,
+        )
+        for name in ("token_provider", "api_base", "http_timeout_s", "per_op_timeout_s",
+                     "ssl_context", "_authed_request", "_authed_request_with_refresh",
+                     "ensure_table"):
+            with self.subTest(client=name):
+                self.assertTrue(hasattr(client, name))
+        self.assertTrue(callable(client.token_provider.invalidate))
+
+        def accepts(fn: Any, name: str) -> bool:
+            return name in inspect.signature(fn).parameters
+
+        self.assertTrue(accepts(client.token_provider.get_token, "force_refresh"))
+        self.assertTrue(accepts(client._authed_request_with_refresh, "token"))
+        self.assertTrue(accepts(client.ensure_table, "partition_expiration_days"))
+        self.assertTrue(accepts(bigquery_rest.dataset_url, "dataset_view"))
+        self.assertTrue(accepts(bigquery_rest.http_request, "per_op_timeout_s"))
+        self.assertTrue(accepts(bigquery_rest._validate_bearer_token, "exc_cls"))
+        self.assertTrue(issubclass(spool.SpoolSecurityError, OSError))
+        self.assertEqual([f.name for f in dataclasses.fields(BatchPass)],
+                         ["delegate", "held", "wake_at", "waiting", "did_work"])
+        for name in _IO_NAMES:
+            self.assertTrue(callable(getattr(batch_exporter, name)))
+
+
+class WireTest(_ExporterTestBase):
+    """T1: the requests on the wire, byte for byte."""
+
+    def test_t1_upload_request_line_headers_and_body(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        result = self._run()
+        self.assertEqual(result, BatchPass((), frozenset(), None, False, True))
+        self.assertEqual([r["route"] for r in self.server.requests],
+                         ["dataset", "upload", "job", "job", "job"])
+        for record in self.server.requests:
+            self.assertEqual(record["headers"]["user-agent"], [_ATTRIBUTION])
+            self.assertEqual(record["headers"]["x-goog-api-client"], [_ATTRIBUTION])
+            self.assertEqual(record["headers"]["authorization"], ["Bearer tok-secret-0001"])
+        (upload,) = self.server.of("upload")
+        self.assertEqual(upload["path"], f"/upload/bigquery/v2/projects/{_PROJECT}/jobs")
+        self.assertEqual(upload["query"], {"uploadType": ["multipart"]})
+        headers = upload["headers"]
+        for name, values in headers.items():
+            self.assertEqual(len(values), 1, name)
+        boundary = f"bqaa_{_SEAL}"
+        self.assertEqual(headers["accept"], ["application/json"])
+        self.assertEqual(headers["content-type"], [f'multipart/related; boundary="{boundary}"'])
+        delimiter = f"--{boundary}\r\n".encode("ascii")
+        self.assertEqual(
+            upload["body"],
+            delimiter
+            + b"content-type: application/json; charset=UTF-8\r\n\r\n"
+            + _JOB0_JSON
+            + b"\r\n"
+            + delimiter
+            + b"content-type: application/octet-stream\r\n\r\n"
+            + _LINE_A0
+            + b"\r\n"
+            + f"--{boundary}--".encode("ascii"),
+        )
+        self.assertEqual(upload["upload"]["rows"], [json.loads(_LINE_A0)])
+        (dataset,) = self.server.of("dataset")
+        self.assertEqual(dataset["path"], f"/bigquery/v2/projects/{_PROJECT}/datasets/{_DATASET}")
+        self.assertEqual(dataset["query"], {"datasetView": ["METADATA"]})
+        for get in self.server.of("job"):
+            self.assertEqual(get["path"], f"/bigquery/v2/projects/{_PROJECT}/jobs/{_JOB0}")
+            self.assertEqual(get["query"], {"location": ["EU"]})
+        self.assertEqual(self.clock.sleeps, [1.0, 2.0, 3.0])
+        self.assertEqual((self.stats["rows_sent"], self.stats["files_drained"]), (1, 1))
+        self.assertIsNone(self.stats["load_job"])
+        self.assertIsNone(self.stats["last_error"])
+        self._assert_loaded_once(["a-0"])
+        self.assertEqual(self._pending_names(), [])
+        self.assertIsNone(self._manifest())
+        # The upload sends the headers _authed_request sends, but its own Content-Type.
+        self.client._authed_request(
+            "POST", self.server.origin + "/bigquery/v2/probe", body=b"{}", token="tok-secret-0001"
+        )
+        (probe,) = self.server.of("probe")
+        self.assertEqual(set(probe["headers"]), set(headers))
+        for name in set(headers) - {"content-type", "content-length"}:
+            self.assertEqual(probe["headers"][name], headers[name], name)
+
+    def test_t1_billing_project_runs_the_job(self) -> None:
+        self.cfg.load_job_project = "billing-proj-1"
+        self._envelope("a.json", [_row("a-0")])
+        self._run()
+        (upload,) = self.server.of("upload")
+        self.assertEqual(upload["path"], "/upload/bigquery/v2/projects/billing-proj-1/jobs")
+        job = upload["upload"]["job"]
+        self.assertEqual(job["jobReference"],
+                         {"projectId": "billing-proj-1", "jobId": _JOB0, "location": "EU"})
+        self.assertEqual(job["configuration"]["load"]["destinationTable"],
+                         {"projectId": _PROJECT, "datasetId": _DATASET, "tableId": _TABLE})
+        for get in self.server.of("job"):
+            self.assertEqual(get["path"], f"/bigquery/v2/projects/billing-proj-1/jobs/{_JOB0}")
+        (dataset,) = self.server.of("dataset")
+        self.assertEqual(dataset["path"], f"/bigquery/v2/projects/{_PROJECT}/datasets/{_DATASET}")
+        self._assert_loaded_once(["a-0"])
+
+    def test_t1_sealed_manifest_is_exact_and_private(self) -> None:
+        raw = self._envelope("a.json", [_row("a-0")]).read_bytes()
+        result = self._run(deadline_in=10)
+        self.assertEqual(
+            result, BatchPass((), frozenset({"a.json"}), self.clock.mono + 10, True, True)
+        )
+        self.assertEqual([r["route"] for r in self.server.requests], ["dataset"])
+        self.assertEqual(self._manifest(), {
+            "version": 1,
+            "state": "sealed",
+            "seal_id": _SEAL,
+            "job_id": _JOB0,
+            "attempt": 0,
+            "job_project": _PROJECT,
+            "location": "EU",
+            "destination": {"project": _PROJECT, "dataset": _DATASET, "table": _TABLE},
+            "auto_create_table": True,
+            "partition_expiration_days": None,
+            "table_ensured": False,
+            "files": [{"name": "a.json", "sha256": hashlib.sha256(raw).hexdigest(), "rows": 1}],
+            "payload_sha256": hashlib.sha256(_LINE_A0).hexdigest(),
+            "payload_bytes": len(_LINE_A0),
+            "row_count": 1,
+            "oldest_enqueued_at": self.clock.wall - 400,
+            "attempts_total": 0,
+            "retries": 0,
+            "next_attempt_at": 0.0,
+            "get_misses": 0,
+            "first_miss_at": 0.0,
+            "failure_reason": "",
+            "last_error": "",
+        })
+        self.assertEqual(self.stats["load_job"], {
+            "job_id": _JOB0, "state": "sealed", "attempt": 0, "rows": 1,
+            "bytes": len(_LINE_A0),
+        })
+        if os.name == "posix":
+            path = self.dest / batch_exporter.MANIFEST_FILENAME
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(self._files_containing(b"tok-secret"), [])
+
+
+class CrashAndRecoveryTest(_ExporterTestBase):
+    """T3-T6 and T16: crashes, lost replies, hidden jobs and changed envelopes."""
+
+    def _five_envelopes(self) -> list[str]:
+        """Five envelopes that make three batches: [a, b], [c, d], [e]."""
+        self.cfg.load_job_max_bytes = 65536
+        ids = []
+        for name in "abcde":
+            rows = _big_rows(name, 3, 10000)
+            self._envelope(f"{name}.json", rows)
+            ids.extend(row["event_id"] for row in rows)
+        return ids
+
+    def test_t3_clean_run_counts(self) -> None:
+        tap = _IoTap(self)
+        ids = self._five_envelopes()
+        tap.count_only()
+        self.assertEqual(self._run(force=True), BatchPass((), frozenset(), None, False, True))
+        self.assertEqual(dict(tap.calls),
+                         {"_http_post": 3, "_save_manifest": 6, "_drop_manifest": 3, "_unlink": 5})
+        self.assertGreaterEqual(sum(tap.calls.values()), 12)
+        self.assertEqual([len(u["rows"]) for u in self._uploads()], [6, 6, 3])
+        self._assert_loaded_once(ids)
+
+    def test_t3_crash_before_and_after_every_io_call(self) -> None:
+        tap = _IoTap(self)
+        self._five_envelopes()
+        tap.count_only()
+        self._run(force=True)
+        counts = dict(tap.calls)
+        self.assertGreaterEqual(sum(counts.values()), 12)
+        swept = 0
+        for name in _IO_NAMES:
+            for n in range(1, counts[name] + 1):
+                for when in ("before", "after"):
+                    with self.subTest(io=name, call=n, when=when):
+                        self._fresh()
+                        ids = self._five_envelopes()
+                        tap.arm(name, n, when)
+                        self._run_through_crash()
+                        self.assertEqual(tap.fired, 1)
+                        self._assert_loaded_once(ids)
+                        self.assertEqual(self._pending_names(), [])
+                        self.assertIsNone(self._manifest())
+                        self.assertEqual(self._dead_letters(prefix=""), [])
+                    swept += 1
+        self.assertEqual(swept, 2 * sum(counts.values()))
+
+    def test_t4_lost_reply_is_followed_not_resent(self) -> None:
+        self._envelope("a.json", _rows("a", 2))
+        self.server.faults["upload"].append(("drop",))
+        result = self._run()
+        manifest = self._manifest()
+        self.assertEqual((manifest["state"], manifest["job_id"], manifest["attempts_total"]),
+                         ("submitted", _JOB0, 1))
+        self.assertTrue(manifest["last_error"].startswith("load_job_upload_unknown: "))
+        self.assertEqual(self.stats["last_error"], manifest["last_error"])
+        self.assertEqual((result.delegate, result.held, result.waiting), ((), {"a.json"}, False))
+        self.assertGreaterEqual(result.wake_at, self.clock.mono + 0.5)
+        self.assertLessEqual(result.wake_at, self.clock.mono + 1.0)
+        self.assertEqual(self.stats["files_retried"], 1)
+        self.clock.advance(700)
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertEqual(self._upload_ids(), [_JOB0])
+        self.assertEqual(self._job_ids_seen(), {_JOB0})
+        self._assert_loaded_once(["a-0", "a-1"])
+        self.assertEqual(self._pending_names(), [])
+        self.assertIsNone(self._manifest())
+
+    def test_t5_hidden_job_is_reposted_once_under_the_same_id(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self.server.hide = 2
+        result = self._run()
+        self.assertEqual(result.held, frozenset({"a.json"}))
+        self.assertEqual(self._upload_ids(), [_JOB0, _JOB0])
+        self.assertEqual(self.stats["last_error"],
+                         "load_job_status_unknown: jobs.get answered 404")
+        manifest = self._manifest()
+        self.assertEqual((manifest["state"], manifest["job_id"], manifest["attempt"]),
+                         ("submitted", _JOB0, 0))
+        self.clock.advance(700)
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertEqual(self._upload_ids(), [_JOB0, _JOB0])
+        self.assertEqual(self._job_ids_seen(), {_JOB0})
+        self._assert_loaded_once(["a-0"])
+
+    def test_t5_failed_gets_change_nothing(self) -> None:
+        bodies = {
+            503: _error(503, "Backend unavailable", "backendError"),
+            403: _error(403, "Access Denied: Job", "accessDenied"),
+        }
+        for status, body in bodies.items():
+            with self.subTest(status=status):
+                self._fresh()
+                self._envelope("a.json", [_row("a-0")])
+                self.server.faults["job"].append(("status", status, body))
+                self._run()
+                manifest = self._manifest()
+                self.assertEqual((manifest["state"], manifest["job_id"], manifest["attempt"]),
+                                 ("submitted", _JOB0, 0))
+                self.assertTrue(self.stats["last_error"].startswith(
+                    f"load_job_status_unknown: HTTP {status}: "
+                ))
+                self.clock.advance(700)
+                self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+                self.assertEqual(self._upload_ids(), [_JOB0])
+                self.assertEqual(self._job_ids_seen(), {_JOB0})
+                self._assert_loaded_once(["a-0"])
+
+    def test_t6_job_running_at_the_deadline_is_resumed(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self.server.running_gets = 12
+        result = self._run(deadline_in=40)
+        self.assertEqual(
+            result, BatchPass((), frozenset({"a.json"}), self.clock.mono + 5, True, True)
+        )
+        self.assertEqual(self.clock.sleeps, [1.0, 2.0, 3.0] + [5.0] * 6)
+        self.assertEqual(len(self.server.of("job")), 9)
+        self.assertEqual(self.stats["load_job"], {
+            "job_id": _JOB0, "state": "submitted", "attempt": 0, "rows": 1,
+            "bytes": len(_LINE_A0),
+        })
+        self.assertIsNone(self.stats["last_error"])
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertEqual(self._upload_ids(), [_JOB0])
+        self.assertEqual(self._job_ids_seen(), {_JOB0})
+        self._assert_loaded_once(["a-0"])
+
+    def test_t16a_envelope_rewritten_before_the_post_drops_the_batch(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self._run(deadline_in=10)
+        self.assertEqual(self._manifest()["state"], "sealed")
+        self._envelope("a.json", _rows("n", 2))
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertIsNone(self._manifest())
+        self.assertEqual([r["route"] for r in self.server.requests], ["dataset"])
+        self.assertEqual(self._pending_names(), ["a.json"])
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertEqual(self._upload_ids(), [f"bqaa_agy_{2:032x}_a0"])
+        self._assert_loaded_once(["n-0", "n-1"])
+
+    def test_t16a_envelope_removed_before_the_post_drops_the_batch(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self._envelope("b.json", [_row("b-0")])
+        self._run(deadline_in=10)
+        os.unlink(self.dest / "b.json")
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertIsNone(self._manifest())
+        self.assertEqual(self.server.of("upload"), [])
+        self._until_quiet()
+        self._assert_loaded_once(["a-0"])
+
+    def test_t16b_envelope_rewritten_after_the_post_stays_pending(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self._envelope("b.json", [_row("b-0")])
+        self.server.running_gets = 12
+        self._run(deadline_in=40)
+        self.assertEqual(self._manifest()["state"], "submitted")
+        self._envelope("b.json", [_row("b-new")])
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertIsNone(self._manifest())
+        self.assertEqual(self._pending_names(), ["b.json"])
+        self.assertEqual((self.stats["rows_sent"], self.stats["files_drained"]), (2, 1))
+        self._assert_loaded_once(["a-0", "b-0"])
+        self.server.running_gets = 2
+        self._until_quiet()
+        self._assert_loaded_once(["a-0", "b-0", "b-new"])
+        self.assertEqual(self._pending_names(), [])
+
+    def test_t16c_crash_right_after_the_post_then_a_rewrite(self) -> None:
+        tap = _IoTap(self)
+        self._envelope("a.json", [_row("a-0")])
+        self._envelope("b.json", [_row("b-0")])
+        tap.arm("_http_post", 1, "after")
+        with self.assertRaises(_Crash):
+            self._run()
+        self.assertEqual(self._manifest()["state"], "submitted")
+        self._envelope("b.json", [_row("b-new")])
+        self.clock.advance(700)
+        self._until_quiet()
+        self._assert_loaded_once(["a-0", "b-0", "b-new"])
+        self.assertEqual(self._upload_ids(), [_JOB0, f"bqaa_agy_{2:032x}_a0"])
+        self.assertEqual(self._pending_names(), [])
+
+    def test_t16d_envelope_removed_after_the_post(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self._envelope("b.json", [_row("b-0")])
+        self.server.running_gets = 12
+        self._run(deadline_in=40)
+        os.unlink(self.dest / "b.json")
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertEqual(self.stats["files_drained"], 1)
+        self._assert_loaded_once(["a-0", "b-0"])
+        self.assertEqual(self._pending_names(), [])
+        self.assertIsNone(self._manifest())
+
+    def test_t16e_missing_job_and_a_changed_file_drop_the_manifest_late(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self._envelope("b.json", [_row("b-0")])
+        self.server.faults["upload"].append(
+            ("status", 503, _error(503, "Backend unavailable", "backendError"))
+        )
+        self._run()
+        self.assertEqual(self._manifest()["state"], "submitted")
+        self.assertTrue(self.stats["last_error"].startswith("load_job_upload_unknown: HTTP 503: "))
+        self._envelope("b.json", [_row("b-new")])
+        for misses in (1, 2):
+            self.clock.advance(700)
+            self._run()
+            self.assertEqual(self._manifest()["get_misses"], misses)
+            self.assertEqual(
+                self.stats["last_error"],
+                "load_job_status_unknown: jobs.get answered 404 and a listed file changed",
+            )
+        self.clock.advance(700)
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertIsNone(self._manifest())
+        self.assertTrue(self.stats["last_error"].startswith("load_job_manifest_dropped: "))
+        self.assertEqual(self._upload_ids(), [_JOB0])
+        self._until_quiet()
+        self._assert_loaded_once(["a-0", "b-new"])
+        self.assertEqual(self._pending_names(), [])
+
+
+class FailureTest(_ExporterTestBase):
+    """T7-T14: failed jobs, refused uploads, a missing table, auth and reply checks."""
+
+    def test_t7_retryable_failure_takes_the_next_id(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self.server.next_job_errors = [("backendError", "Backend error")]
+        result = self._run()
+        manifest = self._manifest()
+        self.assertEqual((manifest["state"], manifest["attempt"], manifest["job_id"]),
+                         ("sealed", 1, _JOB1))
+        self.assertEqual(manifest["last_error"], "backendError: Backend error")
+        self.assertEqual(self.stats["last_error"], "backendError: Backend error")
+        self.assertEqual((result.delegate, result.held, result.waiting, result.did_work),
+                         ((), {"a.json"}, False, True))
+        self.assertEqual(self._table_ids(), [])
+        self.clock.advance(700)
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertEqual(self._upload_ids(), [_JOB0, _JOB1])
+        self._assert_loaded_once(["a-0"])
+        self.assertEqual(self._pending_names(), [])
+        self.assertIsNone(self._manifest())
+
+    def test_t7_stops_after_max_job_attempts(self) -> None:
+        self._envelope("a.json", _rows("a", 2))
+        self.server.next_job_errors = [("backendError", "Backend error")] * 6
+        self._until_quiet()
+        attempts = range(batch_exporter.MAX_JOB_ATTEMPTS)
+        self.assertEqual(self._upload_ids(), [f"bqaa_agy_{_SEAL}_a{n}" for n in attempts])
+        (entry,) = self._dead_letters()
+        self.assertEqual(entry["rows"], _rows("a", 2))
+        self.assertEqual(entry["reason"], "backendError: Backend error")
+        self.assertEqual(
+            (self.stats["rows_dead_lettered"], self.stats["files_dead_lettered"]), (2, 1)
+        )
+        self.assertEqual(self.server.next_job_errors, [("backendError", "Backend error")])
+        self.assertEqual(self._table_ids(), [])
+        self.assertEqual(self._pending_names(), [])
+        self.assertIsNone(self._manifest())
+
+    def test_t8_failure_for_good_dead_letters_every_file_redacted(self) -> None:
+        self._envelope("a.json", _rows("a", 2))
+        self._envelope("b.json", [_row("b-0")])
+        self.server.next_job_errors = [("invalid", "Error while reading data: " + _SECRET_TEXT)]
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        entries = self._dead_letters()
+        self.assertEqual(sorted(len(entry["rows"]) for entry in entries), [1, 2])
+        for entry in entries:
+            self.assertTrue(entry["reason"].startswith("invalid: Error while reading data: "))
+            for value in _SECRETS:
+                self.assertNotIn(value, entry["reason"])
+        self.assertEqual(
+            (self.stats["rows_dead_lettered"], self.stats["files_dead_lettered"],
+             self.stats["rows_sent"]),
+            (3, 2, 0),
+        )
+        self.assertEqual(self._table_ids(), [])
+        self.assertEqual(self._pending_names(), [])
+        self.assertIsNone(self._manifest())
+        for value in _SECRETS:
+            self.assertEqual(self._files_containing(value.encode("ascii")), [])
+        requests = len(self.server.requests)
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, False))
+        self.assertEqual(len(self.server.requests), requests)
+
+    def test_t9_replayed_rows_get_a_new_job_id_and_load_once(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self.server.next_job_errors = [("invalid", "Error while reading data")]
+        self._run()
+        self.assertEqual(len(self._dead_letters()), 1)
+        self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_files"], 1)
+        (replayed,) = self._pending()
+        self._age(replayed, 400)
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertEqual(self._upload_ids(), [_JOB0, f"bqaa_agy_{2:032x}_a0"])
+        self._assert_loaded_once(["a-0"])
+        self.assertEqual(self._dead_letters(), [])
+        self.assertEqual(self._pending_names(), [])
+
+    def test_t10_denied_upload_dead_letters(self) -> None:
+        denied = f"Access Denied: Table {_PROJECT}:{_DATASET}.{_TABLE}: Permission denied"
+        self._envelope("a.json", [_row("a-0")])
+        self.server.faults["upload"].append(("status", 403, _error(403, denied, "accessDenied")))
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        (entry,) = self._dead_letters()
+        self.assertEqual(entry["reason"], f"HTTP 403: {denied}")
+        self.assertEqual(entry["rows"], [_row("a-0")])
+        self.assertEqual(self._upload_ids(), [_JOB0])
+        self.assertEqual(self._table_ids(), [])
+        self.assertEqual(self._pending_names(), [])
+        self.assertIsNone(self._manifest())
+
+    def test_t10_quota_keeps_the_rows_and_the_id(self) -> None:
+        rate = "Exceeded rate limits: too many table update operations"
+        quota = "Quota exceeded: Your table exceeded quota for imports or query appends"
+        faults = {
+            "429": ("status", 429, _error(429, rate, "rateLimitExceeded")),
+            "403 quotaExceeded": ("status", 403, _error(403, quota, "quotaExceeded")),
+        }
+        for name, fault in faults.items():
+            with self.subTest(name):
+                self._fresh()
+                self._envelope("a.json", [_row("a-0")])
+                self.server.faults["upload"].append(fault)
+                wall, mono = self.clock.wall, self.clock.mono
+                held = frozenset({"a.json"})
+                self.assertEqual(self._run(), BatchPass((), held, mono + 600, False, True))
+                manifest = self._manifest()
+                self.assertEqual((manifest["state"], manifest["job_id"]), ("sealed", _JOB0))
+                self.assertEqual(manifest["next_attempt_at"], wall + 600)
+                self.assertTrue(manifest["last_error"].startswith(f"HTTP {fault[1]}: "))
+                self.assertEqual(self._table_ids(), [])
+                self.clock.advance(300)
+                self.assertEqual(self._run(), BatchPass((), held, mono + 600, False, False))
+                self.assertEqual(self._upload_ids(), [_JOB0])
+                self.clock.advance(400)
+                self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+                self.assertEqual(self._upload_ids(), [_JOB0, _JOB0])
+                self._assert_loaded_once(["a-0"])
+
+    def test_t10_past_max_retry_age_dead_letters(self) -> None:
+        rate = "Exceeded rate limits: too many table update operations"
+        fault = ("status", 429, _error(429, rate, "rateLimitExceeded"))
+        self._envelope("a.json", [_row("a-0")])
+        self.server.faults["upload"].append(fault)
+        self._run(max_retry_age_s=1000)
+        self.assertEqual(self._manifest()["state"], "sealed")
+        self.clock.advance(700)
+        self.assertEqual(self._run(max_retry_age_s=1000),
+                         BatchPass((), frozenset(), None, False, True))
+        (entry,) = self._dead_letters()
+        self.assertEqual(entry["reason"], "max_retry_age_exceeded")
+        self.assertEqual(self._upload_ids(), [_JOB0])
+        self.assertEqual(self._table_ids(), [])
+        self.assertIsNone(self._manifest())
+
+    def test_t11_missing_table_in_the_job_is_created_once_then_a1(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self.server.table_exists = False
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertEqual(len(self.server.of("tables")), 1)
+        self.assertEqual(self._upload_ids(), [_JOB0, _JOB1])
+        self._assert_loaded_once(["a-0"])
+
+    def test_t11_upload_404_creates_the_table_then_the_same_id(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self.server.faults["upload"].append(("status", 404, _error(404, _TABLE_404, "notFound")))
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertEqual(len(self.server.of("tables")), 1)
+        self.assertEqual(self._upload_ids(), [_JOB0, _JOB0])
+        self._assert_loaded_once(["a-0"])
+
+    def test_t11_lost_table_create_reply_retries_later(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self.server.faults["upload"].append(("status", 404, _error(404, _TABLE_404, "notFound")))
+        self.server.faults["tables"].append(("drop",))
+        result = self._run()
+        manifest = self._manifest()
+        self.assertEqual((manifest["state"], manifest["job_id"], manifest["table_ensured"]),
+                         ("sealed", _JOB0, False))
+        self.assertTrue(manifest["last_error"])
+        self.assertEqual(result.held, frozenset({"a.json"}))
+        self.clock.advance(700)
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertEqual(self._upload_ids(), [_JOB0, _JOB0])
+        self.assertEqual(len(self.server.of("tables")), 1)
+        self._assert_loaded_once(["a-0"])
+
+    def test_t11_dead_letter_when_no_table_may_be_created(self) -> None:
+        dataset_404 = ("status", 404, _error(404, _DATASET_404, "notFound"))
+        no_create = dict(_DESTINATION, auto_create_table=False)
+        cases = [
+            ("no auto-create", no_create, False, [], None, f"notFound: {_TABLE_404}"),
+            ("dataset gone, job", None, True, [("notFound", _DATASET_404)], None,
+             f"notFound: {_DATASET_404}"),
+            ("dataset gone, upload", None, True, [], dataset_404, f"HTTP 404: {_DATASET_404}"),
+        ]
+        for name, destination, table_exists, job_errors, upload_fault, reason in cases:
+            with self.subTest(name):
+                self._fresh()
+                self._envelope("a.json", [_row("a-0")], destination)
+                self.server.table_exists = table_exists
+                self.server.next_job_errors = list(job_errors)
+                if upload_fault is not None:
+                    self.server.faults["upload"].append(upload_fault)
+                self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+                (entry,) = self._dead_letters()
+                self.assertEqual(entry["reason"], reason)
+                self.assertEqual(self.server.of("tables"), [])
+                self.assertEqual(self._upload_ids(), [_JOB0])
+                self.assertEqual(self._table_ids(), [])
+                self.assertEqual(self._pending_names(), [])
+
+    def test_t11_table_still_missing_after_one_create_dead_letters(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self.server.table_exists = False
+        self.server.tables_insert_creates = False
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertEqual(len(self.server.of("tables")), 1)
+        self.assertEqual(self._upload_ids(), [_JOB0, _JOB1])
+        (entry,) = self._dead_letters()
+        self.assertEqual(entry["reason"], f"notFound: {_TABLE_404}")
+        self.assertEqual(self._table_ids(), [])
+
+    def test_t12_one_refresh_then_success(self) -> None:
+        auth = "Request had invalid authentication credentials."
+        self._envelope("a.json", [_row("a-0")])
+        self.server.faults["upload"].append(("status", 401, _error(401, auth, "authError")))
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertEqual(
+            [record["headers"]["authorization"] for record in self.server.of("upload")],
+            [["Bearer tok-secret-0001"], ["Bearer tok-secret-0002"]],
+        )
+        gets = self.server.of("job")
+        self.assertTrue(gets)
+        for get in gets:
+            self.assertEqual(get["headers"]["authorization"], ["Bearer tok-secret-0002"])
+        self.assertEqual(self._upload_ids(), [_JOB0, _JOB0])
+        self._assert_loaded_once(["a-0"])
+        self.assertEqual(self._files_containing(b"tok-secret"), [])
+
+    def test_t12_second_401_leaves_the_batch_sealed(self) -> None:
+        body = _error(401, "Invalid Credentials: Bearer tok-secret-0002", "authError")
+        self._envelope("a.json", [_row("a-0")])
+        self.server.faults["upload"].extend([("status", 401, body)] * 2)
+        result = self._run()
+        manifest = self._manifest()
+        self.assertEqual((manifest["state"], manifest["job_id"]), ("sealed", _JOB0))
+        self.assertEqual(manifest["last_error"], "HTTP 401: Invalid Credentials: Bearer [REDACTED]")
+        self.assertEqual(self.stats["last_error"], manifest["last_error"])
+        self.assertEqual(result.held, frozenset({"a.json"}))
+        self.assertEqual(len(self.server.of("upload")), 2)
+        self.assertEqual(self._files_containing(b"tok-secret"), [])
+        self.clock.advance(700)
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self._assert_loaded_once(["a-0"])
+
+    def test_t13_job_and_dead_letter_errors_are_stored_redacted(self) -> None:
+        saved: list[str] = []
+        real_save = batch_exporter._save_manifest
+
+        def recording_save(dest_dir: Path, manifest: Any) -> None:
+            saved.append(json.dumps(manifest))
+            real_save(dest_dir, manifest)
+
+        patcher = mock.patch.object(batch_exporter, "_save_manifest", recording_save)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self._envelope("a.json", [_row("a-0")])
+        self.server.next_job_errors = [("invalid", _SECRET_TEXT)]
+        disk_full = OSError("disk full: " + _SECRET_TEXT)
+        with mock.patch.object(spool, "quarantine_rows", side_effect=disk_full):
+            result = self._run()
+        manifest = self._manifest()
+        self.assertEqual(manifest["state"], "failed")
+        self.assertTrue(manifest["failure_reason"].startswith("invalid: "))
+        self.assertEqual(
+            self.stats["last_error"],
+            "load_job_dead_letter_error: disk full: Bearer [REDACTED] "
+            "[REDACTED:google-oauth-token] password=[REDACTED]",
+        )
+        self.assertEqual((result.held, result.did_work), (frozenset({"a.json"}), True))
+        self.assertEqual(self._pending_names(), ["a.json"])
+        self.assertEqual(self._dead_letters(prefix=""), [])
+        self.clock.advance(700)
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        (entry,) = self._dead_letters()
+        self.assertTrue(entry["reason"].startswith("invalid: "))
+        self.assertEqual(self._pending_names(), [])
+        self.assertGreaterEqual(len(saved), 3)
+        texts = saved + [json.dumps(entry), json.dumps(self.stats, default=str)]
+        for value in _SECRETS:
+            for text in texts:
+                self.assertNotIn(value, text)
+            self.assertEqual(self._files_containing(value.encode("ascii")), [])
+
+    def test_t14_invalid_insert_replies_are_not_success(self) -> None:
+        bodies = {
+            "html": "<html>ok</html>",
+            "wrong job id": {"jobReference": {"jobId": "other"}, "status": {"state": "DONE"}},
+            "no status": {"jobReference": {"jobId": _JOB0}},
+            "unknown state": json.loads(_job_text(state="LOST")),
+            "error field": dict(_OK_INSERT, error={"message": "x"}),
+        }
+        for name, body in bodies.items():
+            with self.subTest(name):
+                self._fresh()
+                self._envelope("a.json", [_row("a-0")])
+                self.server.faults["upload"].append(("status", 200, body))
+                result = self._run()
+                manifest = self._manifest()
+                self.assertEqual((manifest["state"], manifest["job_id"]), ("submitted", _JOB0))
+                self.assertEqual(manifest["last_error"],
+                                 "load_job_upload_unknown: " + _INVALID_INSERT)
+                self.assertEqual(result.held, frozenset({"a.json"}))
+                self.assertEqual(self._pending_names(), ["a.json"])
+                self.assertEqual(self._table_ids(), [])
+                self.clock.advance(700)
+                self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+                self.assertEqual(self._upload_ids(), [_JOB0, _JOB0])
+                self._assert_loaded_once(["a-0"])
+
+    def test_t14_invalid_job_resource_is_not_success(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self.server.faults["job"].append(("status", 200, "<html>"))
+        self._run()
+        manifest = self._manifest()
+        self.assertEqual((manifest["state"], manifest["job_id"]), ("submitted", _JOB0))
+        self.assertEqual(manifest["last_error"], "load_job_status_unknown: " + _INVALID_JOB)
+        self.assertEqual(self._pending_names(), ["a.json"])
+        self.clock.advance(700)
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertEqual(self._upload_ids(), [_JOB0])
+        self._assert_loaded_once(["a-0"])
+
+    def test_t14_row_count_mismatch_dead_letters(self) -> None:
+        cases = {
+            "999": "load_job_row_count_mismatch: 3 rows sealed, the job reports 999",
+            "abc": "load_job_row_count_mismatch: 3 rows sealed, "
+                   "the job reports a value that is not a count",
+        }
+        for output_rows, reason in cases.items():
+            with self.subTest(output_rows=output_rows):
+                self._fresh()
+                self._envelope("a.json", _rows("a", 3))
+                self.server.output_rows = output_rows
+                self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+                (entry,) = self._dead_letters()
+                self.assertEqual(entry["reason"], reason)
+                self.assertEqual(entry["rows"], _rows("a", 3))
+                self.assertEqual(self._pending_names(), [])
+                self.assertEqual(
+                    (self.stats["rows_sent"], self.stats["rows_dead_lettered"]), (0, 3)
+                )
+
+    def test_t14_done_without_statistics_is_success(self) -> None:
+        self._envelope("a.json", _rows("a", 3))
+        self.server.omit_statistics = True
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self._assert_loaded_once(["a-0", "a-1", "a-2"])
+        self.assertEqual(self._dead_letters(prefix=""), [])
+        self.assertEqual(self.stats["rows_sent"], 3)
+
+
+class OriginTest(_ExporterTestBase):
+    """T15: where requests go, redirects and the job project."""
+
+    def _assert_refused(self, result: Any) -> None:
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual((result.delegate, result.held, result.waiting, result.did_work),
+                         ((), frozenset(), False, False))
+        self.assertGreaterEqual(result.wake_at, self.clock.mono + 0.5)
+        self.assertLessEqual(result.wake_at, self.clock.mono + 1.0)
+        self.assertTrue(self.stats["last_error"].startswith("load_job_refused: "))
+        self.assertEqual(self.stats["files_retried"], 1)
+        self.assertIsNone(self._manifest())
+        self.assertEqual(self._pending_names(), ["a.json"])
+
+    def test_t15_unsafe_api_base_is_refused_before_any_request(self) -> None:
+        port = self.server.port
+        good = self.client.api_base
+        bad_bases = (
+            f"http://127.0.0.2:{port}/bigquery/v2",
+            f"http://user:pw@127.0.0.1:{port}/bigquery/v2",
+            f"http://127.0.0.1:{port}/bigquery/v2?x=1",
+            f"http://127.0.0.1:{port}/bigquery/v2#f",
+            f"http://127.0.0.1:{port}/other",
+            None,
+        )
+        try:
+            for base in bad_bases:
+                with self.subTest(base=base):
+                    self._fresh()
+                    self._envelope("a.json", [_row("a-0")])
+                    self.client.api_base = base
+                    self._assert_refused(self._run())
+                    self.assertNotIn("user:pw", self.stats["last_error"])
+        finally:
+            self.client.api_base = good
+
+    def test_t15_resumed_batch_is_refused_and_left_unchanged(self) -> None:
+        good = self.client.api_base
+        bad = f"http://127.0.0.2:{self.server.port}/bigquery/v2"
+        for state in ("sealed", "submitted"):
+            with self.subTest(state=state):
+                self._fresh()
+                self._envelope("a.json", [_row("a-0")])
+                if state == "sealed":
+                    self._run(deadline_in=10)
+                else:
+                    self.server.faults["upload"].append(
+                        ("status", 503, _error(503, "Backend unavailable", "backendError"))
+                    )
+                    self._run()
+                path = self.dest / batch_exporter.MANIFEST_FILENAME
+                before = path.read_bytes()
+                self.assertEqual(json.loads(before)["state"], state)
+                requests = len(self.server.requests)
+                self.clock.advance(700)
+                self.client.api_base = bad
+                try:
+                    result = self._run()
+                finally:
+                    self.client.api_base = good
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(len(self.server.requests), requests)
+                self.assertEqual(result.held, frozenset({"a.json"}))
+                self.assertTrue(self.stats["last_error"].startswith("load_job_refused: "))
+                self.assertEqual(self.stats["files_retried"], 1)
+                self.clock.advance(700)
+                self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+                self._assert_loaded_once(["a-0"])
+
+    def test_t15_upload_keeps_the_origin_and_path_prefix_of_api_base(self) -> None:
+        self.client.api_base = self.server.origin + "/prefix/bigquery/v2"
+        self._envelope("a.json", [_row("a-0")])
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        paths = [record["path"] for record in self.server.requests]
+        self.assertEqual([r["route"] for r in self.server.requests],
+                         ["dataset", "upload", "job", "job", "job"])
+        for path in paths:
+            self.assertTrue(path.startswith("/prefix/"), path)
+        (upload,) = self.server.of("upload")
+        self.assertEqual(upload["path"], f"/prefix/upload/bigquery/v2/projects/{_PROJECT}/jobs")
+        self._assert_loaded_once(["a-0"])
+
+    def test_t15_a_redirect_is_never_followed(self) -> None:
+        other = _FakeJobs()
+        self.addCleanup(other.close)
+        cases = {
+            "upload": (
+                "load_job_upload_unknown: HTTP 302:",
+                f"{other.origin}/upload/bigquery/v2/projects/{_PROJECT}/jobs",
+            ),
+            "job": (
+                "load_job_status_unknown: HTTP 302:",
+                f"{other.origin}/bigquery/v2/projects/{_PROJECT}/jobs/{_JOB0}",
+            ),
+        }
+        for route, (message, location) in cases.items():
+            with self.subTest(route=route):
+                self._fresh()
+                self._envelope("a.json", [_row("a-0")])
+                self.server.faults[route].append(("redirect", location))
+                result = self._run()
+                self.assertEqual(self.stats["last_error"], message)
+                self.assertEqual(self._manifest()["state"], "submitted")
+                self.assertEqual(result.held, frozenset({"a.json"}))
+                self.assertEqual(other.requests, [])
+                self.clock.advance(700)
+                self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+                self._assert_loaded_once(["a-0"])
+                self.assertEqual(self._job_ids_seen(), {_JOB0})
+                self.assertEqual(other.requests, [])
+
+    def test_t15_bad_job_project_seals_nothing(self) -> None:
+        self.cfg.load_job_project = "Bad Project!"
+        self._envelope("a.json", [_row("a-0")])
+        self._assert_refused(self._run())
+
+
+class BatchingTest(_ExporterTestBase):
+    """T17-T19: batch limits, delegation, cadence and the dataset location."""
+
+    def _upload_groups(self) -> list[list[str]]:
+        return [[row["event_id"] for row in upload["rows"]] for upload in self._uploads()]
+
+    def test_t17_payload_stays_under_the_limit_unless_one_envelope_alone(self) -> None:
+        self.cfg.load_job_max_bytes = 65536
+        for name in "abcd":
+            self._envelope(f"{name}.json", _big_rows(name, 1, 27000))
+        self._envelope("e.json", _big_rows("e", 1, 100000))
+        self._envelope("f.json", [_row("f-0")])
+        self.assertEqual(self._run(force=True), BatchPass((), frozenset(), None, False, True))
+        self.assertEqual(self._upload_groups(),
+                         [["a-0", "b-0"], ["c-0", "d-0"], ["e-0"], ["f-0"]])
+        sizes = [len(upload["payload"]) for upload in self._uploads()]
+        self.assertEqual([size <= 65536 for size in sizes], [True, True, False, True], sizes)
+        self._assert_loaded_once(["a-0", "b-0", "c-0", "d-0", "e-0", "f-0"])
+
+    def test_t17_one_batch_one_destination(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self._envelope("b.json", [_row("b-0")], dict(_DESTINATION, table="other_events"))
+        self._envelope("c.json", [_row("c-0")], dict(_DESTINATION, auto_create_table=False))
+        self._envelope("d.json", [_row("d-0")])
+        self.assertEqual(self._run(force=True), BatchPass((), frozenset(), None, False, True))
+        self.assertEqual(self._upload_groups(), [["a-0", "d-0"], ["b-0"], ["c-0"]])
+        self.assertEqual(
+            [u["job"]["configuration"]["load"]["destinationTable"]["tableId"]
+             for u in self._uploads()],
+            [_TABLE, "other_events", _TABLE],
+        )
+        self._assert_loaded_once(["a-0", "b-0", "c-0", "d-0"])
+
+    def test_t17_envelopes_a_job_should_not_carry_are_delegated_untouched(self) -> None:
+        def env(name: str, **changes: Any) -> bytes:
+            envelope = self._envelope_dict([_row(name)])
+            envelope.update(changes)
+            return json.dumps(envelope).encode("ascii")
+
+        def dest(**changes: Any) -> dict[str, Any]:
+            return dict(_DESTINATION, **changes)
+
+        no_rows = self._envelope_dict([])
+        del no_rows["rows"]
+        raw = {
+            "b01.json": b"{not json",
+            "b02.json": b"[1, 2]",
+            "b03.json": json.dumps(no_rows).encode("ascii"),
+            "b04.json": env("b04", rows=[]),
+            "b05.json": env("b05", rows={"a": 1}),
+            "b06.json": env("b06", pending_dead_letters=[0]),
+            "b07.json": env("b07", destination=dest(project="Bad Project!")),
+            "b08.json": env("b08", destination=[_PROJECT, _DATASET, _TABLE]),
+            "b09.json": env("b09", destination=dest(table="")),
+            "b10.json": env("b10", destination=dest(dataset="bad-dataset!")),
+            "b11.json": env("b11", rows=[_row("b11", content_parts=[{"text": "part"}])]),
+            "b12.json": env("b12", rows=[_row("b12", content={"text": "x"})]),
+            "b13.json": env("b13", rows=[_row("b13", content="{")]),
+            "b14.json": env("b14", rows=["x"]),
+            "b15.json": env("b15", rows=_big_rows("b15", 1, batch_exporter.HARD_MAX_BYTES)),
+            "b16.json": env("b16", rows=[_row("b16", status="\ud800")]),
+        }
+        for name, data in raw.items():
+            self._write_raw(name, data)
+        self._envelope("g.json", [_row("g-0")])
+        delegate = tuple(self.dest / name for name in raw)
+        self.assertEqual(self._run(), BatchPass(delegate, frozenset(), None, False, True))
+        for name, data in raw.items():
+            self.assertEqual((self.dest / name).read_bytes(), data, name)
+        self.assertEqual(self._upload_groups(), [["g-0"]])
+        self._assert_loaded_once(["g-0"])
+
+    def test_t17_dry_run_ends_the_call_without_sealing(self) -> None:
+        for dry, other in (("a.json", "m.json"), ("z.json", "m.json")):
+            with self.subTest(dry=dry):
+                self._fresh()
+                self._envelope(dry, [_row("d-0")], dry_run=True)
+                self._envelope(other, [_row("m-0")])
+                self.assertEqual(self._run(),
+                                 BatchPass((self.dest / dry,), frozenset(), None, False, False))
+                self.assertEqual(self.server.requests, [])
+                self.assertIsNone(self._manifest())
+
+    def test_t18_not_due_waits_for_the_due_time(self) -> None:
+        for age, delay in ((100, 200), (-50, 300)):
+            with self.subTest(age=age):
+                self._fresh()
+                self._envelope("a.json", [_row("a-0")], age=age)
+                self.assertEqual(self._run(),
+                                 BatchPass((), frozenset(), self.clock.mono + delay, True, False))
+                self.assertEqual(self.server.requests, [])
+                self.assertEqual(self._pending_names(), ["a.json"])
+
+    def test_t18_age_force_size_and_marker_each_make_a_batch_due(self) -> None:
+        for trigger in ("age", "force", "size", "marker"):
+            with self.subTest(trigger=trigger):
+                self._fresh()
+                self.cfg.load_job_max_bytes = 65536
+                rows = _big_rows("a", 1, 70000) if trigger == "size" else [_row("a-0")]
+                self._envelope("a.json", rows, age=400 if trigger == "age" else 100)
+                if trigger == "marker":
+                    batch_exporter.request_flush(self.dest)
+                result = self._run(force=trigger == "force")
+                self.assertEqual(result, BatchPass((), frozenset(), None, False, True))
+                self._assert_loaded_once(["a-0"])
+
+    def test_t18_flush_marker_lifecycle(self) -> None:
+        marker = self.dest / batch_exporter.FLUSH_MARKER_FILENAME
+        batch_exporter.request_flush(self.dest)
+        self.assertEqual(json.loads(marker.read_bytes()), {"version": 1})
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
+        self._envelope("a.json", [_row("a-0")], age=100)
+        self.assertNotIn(marker.name, self._pending_names())
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertFalse(os.path.lexists(marker))
+        self._envelope("b.json", [_row("b-0")], age=100)
+        self.assertEqual(self._run(),
+                         BatchPass((), frozenset(), self.clock.mono + 200, True, False))
+        self._assert_loaded_once(["a-0"])
+
+    def test_t18_flush_marker_stays_while_its_batch_runs(self) -> None:
+        marker = self.dest / batch_exporter.FLUSH_MARKER_FILENAME
+        batch_exporter.request_flush(self.dest)
+        self._envelope("a.json", [_row("a-0")], age=100)
+        self.server.running_gets = 12
+        self.assertEqual(self._run(deadline_in=40).held, frozenset({"a.json"}))
+        self.assertTrue(os.path.lexists(marker))
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertFalse(os.path.lexists(marker))
+        self._assert_loaded_once(["a-0"])
+
+    def test_t18_disabled_finishes_the_manifest_and_returns_held(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self._run(deadline_in=10)
+        self.assertEqual(self._manifest()["state"], "sealed")
+        b = self._envelope("b.json", [_row("b-0")])
+        self.server.running_gets = 12
+        self.assertEqual(
+            self._run(enabled=False, deadline_in=40),
+            BatchPass((b,), frozenset({"a.json"}), self.clock.mono + 5, True, True),
+        )
+        self.assertEqual(self._run(enabled=False), BatchPass((b,), frozenset(), None, False, True))
+        self.assertEqual(self._upload_ids(), [_JOB0])
+        self._assert_loaded_once(["a-0"])
+        self.assertEqual(self._pending_names(), ["b.json"])
+
+    def test_t18_disabled_without_a_manifest_delegates_everything(self) -> None:
+        batch_exporter.request_flush(self.dest)
+        a = self._envelope("a.json", [_row("a-0")])
+        b = self._envelope("b.json", [_row("b-0")])
+        self.assertEqual(self._run(enabled=False),
+                         BatchPass((a, b), frozenset(), None, False, False))
+        self.assertEqual(self.server.requests, [])
+        self.assertFalse(os.path.lexists(self.dest / batch_exporter.FLUSH_MARKER_FILENAME))
+
+    def test_t19_location_comes_from_the_dataset(self) -> None:
+        self.server.location = "asia-northeast1"
+        self._envelope("a.json", [_row("a-0")])
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        (upload,) = self._uploads()
+        self.assertEqual(upload["job"]["jobReference"]["location"], "asia-northeast1")
+        gets = self.server.of("job")
+        self.assertTrue(gets)
+        for get in gets:
+            self.assertEqual(get["query"], {"location": ["asia-northeast1"]})
+        self._assert_loaded_once(["a-0"])
+
+    def test_t19_location_falls_back_to_the_envelope(self) -> None:
+        denied = ("status", 403, _error(403, "Access Denied: Dataset", "accessDenied"))
+        for case in ("403", "no location field"):
+            with self.subTest(case):
+                self._fresh()
+                if case == "403":
+                    self.server.faults["dataset"].append(denied)
+                else:
+                    self.server.location = None
+                self._envelope("a.json", [_row("a-0")], dict(_DESTINATION, location="europe-west3"))
+                self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+                (upload,) = self._uploads()
+                self.assertEqual(upload["job"]["jobReference"]["location"], "europe-west3")
+                for get in self.server.of("job"):
+                    self.assertEqual(get["query"], {"location": ["europe-west3"]})
+                self._assert_loaded_once(["a-0"])
+
+    def test_t19_missing_dataset_delegates_the_batch(self) -> None:
+        self.server.dataset_exists = False
+        a = self._envelope("a.json", [_row("a-0")])
+        self.assertEqual(self._run(), BatchPass((a,), frozenset(), None, False, False))
+        self.assertEqual([r["route"] for r in self.server.requests], ["dataset"])
+        self.assertIsNone(self._manifest())
+
+    def test_t19_unknown_location_seals_nothing(self) -> None:
+        unavailable = ("status", 503, _error(503, "Backend unavailable", "backendError"))
+        for case in ("503", "none", "invalid"):
+            with self.subTest(case):
+                self._fresh()
+                destination = dict(_DESTINATION)
+                if case == "503":
+                    self.server.faults["dataset"].append(unavailable)
+                elif case == "none":
+                    self.server.location = None
+                    destination["location"] = None
+                else:
+                    self.server.location = "bad location!"
+                self._envelope("a.json", [_row("a-0")], destination)
+                result = self._run()
+                self.assertEqual((result.delegate, result.held, result.waiting, result.did_work),
+                                 ((), frozenset(), False, False))
+                self.assertGreaterEqual(result.wake_at, self.clock.mono + 0.5)
+                self.assertTrue(self.stats["last_error"].startswith("load_job_location_unknown: "))
+                self.assertIsNone(self._manifest())
+                self.assertEqual([r["route"] for r in self.server.requests], ["dataset"])
+                self.assertEqual(self._run(), result)
+                self.assertEqual(len(self.server.requests), 1)
+
+
+_IMPORT_PROBE = "\n".join((
+    "import json, sys",
+    "scripts, mode = sys.argv[1], sys.argv[2]",
+    "if mode == 'nofcntl':",
+    "    sys.modules['fcntl'] = None",
+    "sys.path.insert(0, scripts)",
+    "import batch_exporter",
+    "names = ('schema', 'sanitize', 'drainer', 'config')",
+    "print(json.dumps({'loaded': [n for n in names if n in sys.modules],",
+    "                  'lock': batch_exporter._EXCLUSIVE_LOCK}))",
+))
+
+
+class GuardTest(_ExporterTestBase):
+    """T20 and the other guards: imports, the lock, the manifest file, seal ids, tokens."""
+
+    def test_t20_import_loads_no_heavy_module_and_needs_fcntl_for_the_lock(self) -> None:
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        has_fcntl = batch_exporter.fcntl is not None
+        for mode, lock in (("plain", has_fcntl), ("nofcntl", False)):
+            with self.subTest(mode=mode):
+                done = subprocess.run(
+                    [sys.executable, "-B", "-c", _IMPORT_PROBE, str(_SCRIPTS_DIR), mode],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=120,
+                    check=False,
+                )
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(json.loads(done.stdout), {"loaded": [], "lock": lock})
+
+    @unittest.skipUnless(os.name == "posix", "symlinks need POSIX")
+    def test_t20_symlinked_manifest_is_refused(self) -> None:
+        target = self.root / "elsewhere.json"
+        target.write_bytes(b"{}")
+        link = self.dest / batch_exporter.MANIFEST_FILENAME
+        os.symlink(target, link)
+        self._envelope("a.json", [_row("a-0")])
+        self.assertEqual(self._run(), BatchPass((), frozenset({"a.json"}), None, False, False))
+        self.assertEqual(self.stats["last_error"], "load_job_manifest_refused: not a regular file")
+        self.assertIsNone(self.stats["load_job"])
+        self.assertEqual(self.server.requests, [])
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(target.read_bytes(), b"{}")
+
+    @unittest.skipUnless(os.name == "posix", "symlinks need POSIX")
+    def test_t18_symlinked_flush_marker_is_not_a_request(self) -> None:
+        target = self.root / "marker-target"
+        target.write_bytes(b'{"version": 1}')
+        marker = self.dest / batch_exporter.FLUSH_MARKER_FILENAME
+        os.symlink(target, marker)
+        self._envelope("a.json", [_row("a-0")], age=100)
+        self.assertEqual(self._run(),
+                         BatchPass((), frozenset(), self.clock.mono + 200, True, False))
+        self.assertEqual(self.server.requests, [])
+        self.assertTrue(os.path.islink(marker))
+
+    def test_t20_newer_manifest_is_left_alone(self) -> None:
+        data = b'{"version": 2, "state": "something new"}'
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                self._fresh()
+                path = self.dest / batch_exporter.MANIFEST_FILENAME
+                path.write_bytes(data)
+                self._envelope("a.json", [_row("a-0")])
+                self._envelope("b.json", [_row("b-0")])
+                held = frozenset({"a.json", "b.json"})
+                self.assertEqual(self._run(enabled=enabled),
+                                 BatchPass((), held, None, False, False))
+                self.assertTrue(self.stats["last_error"].startswith(
+                    "load_job_manifest_version: version 2 is newer than this plugin"
+                ))
+                self.assertEqual(path.read_bytes(), data)
+                self.assertEqual(self.server.requests, [])
+                self.assertEqual(self._dead_letters(prefix=""), [])
+
+    def test_t20_without_the_exclusive_lock_load_jobs_are_off(self) -> None:
+        with mock.patch.object(batch_exporter, "_EXCLUSIVE_LOCK", False):
+            a = self._envelope("a.json", [_row("a-0")])
+            b = self._envelope("b.json", [_row("b-0")])
+            self.assertEqual(self._run(), BatchPass((a, b), frozenset(), None, False, False))
+            self.assertIn("fcntl", self.stats["last_error"])
+            self.assertEqual(self.server.requests, [])
+        self._fresh()
+        self._envelope("a.json", [_row("a-0")])
+        self._run(deadline_in=10)
+        self.assertEqual(self._manifest()["state"], "sealed")
+        b = self._envelope("b.json", [_row("b-0")])
+        with mock.patch.object(batch_exporter, "_EXCLUSIVE_LOCK", False):
+            self.assertEqual(self._run(), BatchPass((b,), frozenset(), None, False, True))
+            self.assertIn("fcntl", self.stats["last_error"])
+        self.assertEqual(self._upload_ids(), [_JOB0])
+        self._assert_loaded_once(["a-0"])
+        self.assertEqual(self._pending_names(), ["b.json"])
+
+    def test_drainer_extractor_feeds_the_manifest_and_the_table_create(self) -> None:
+        destination = dict(_DESTINATION, auto_create_table=False, partition_expiration_days=90)
+        envelope = self._envelope_dict([_row("a-0")], destination)
+        self.assertEqual(drainer._extract_destination(envelope, self.cfg),
+                         (_PROJECT, _DATASET, _TABLE, False, 90))
+        self._envelope("a.json", [_row("a-0")], destination)
+        self._run(deadline_in=10, extract=drainer._extract_destination)
+        manifest = self._manifest()
+        self.assertEqual((manifest["auto_create_table"], manifest["partition_expiration_days"]),
+                         (False, 90))
+        self._fresh()
+        self.server.table_exists = False
+        self._envelope("a.json", [_row("a-0")], dict(destination, auto_create_table=True))
+        real = self.client.ensure_table
+        with mock.patch.object(self.client, "ensure_table", wraps=real) as spy:
+            result = self._run(extract=drainer._extract_destination)
+        self.assertEqual(result, BatchPass((), frozenset(), None, False, True))
+        spy.assert_called_once_with(_PROJECT, _DATASET, _TABLE, partition_expiration_days=90)
+        self.assertEqual(self._upload_ids(), [_JOB0, _JOB1])
+        self._assert_loaded_once(["a-0"])
+
+    def test_invalid_manifest_is_quarantined_and_its_files_sealed_again(self) -> None:
+        outside = self.root / "a.json"
+        for problem in ("not a JSON object", "files", "attempt", "job_id"):
+            with self.subTest(problem):
+                self._fresh()
+                self._envelope("a.json", [_row("a-0")])
+                self._run(deadline_in=10)
+                path = self.dest / batch_exporter.MANIFEST_FILENAME
+                manifest = json.loads(path.read_bytes())
+                if problem == "files":
+                    manifest["files"][0]["name"] = "../a.json"
+                    outside.write_bytes(b"outside")
+                elif problem == "attempt":
+                    manifest["attempt"] = 7
+                elif problem == "job_id":
+                    manifest["job_id"] = _JOB1
+                data = b"{oops" if problem == "not a JSON object" else json.dumps(manifest)
+                path.write_bytes(data if isinstance(data, bytes) else data.encode("ascii"))
+                self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+                reason = f"load_job_manifest_invalid: {problem}"
+                (entry,) = self._dead_letters(prefix="corrupt-")
+                self.assertEqual(entry["reason"], f"corrupt_envelope: {reason}")
+                self.assertEqual(self.stats["last_error"], reason)
+                self.assertEqual(self._dead_letters(), [])
+                self.assertEqual(self._upload_ids(), [f"bqaa_agy_{2:032x}_a0"])
+                self._assert_loaded_once(["a-0"])
+                self.assertEqual(self._pending_names(), [])
+                if problem == "files":
+                    self.assertEqual(outside.read_bytes(), b"outside")
+
+    def test_token_error_at_seal_and_on_resume(self) -> None:
+        def fail() -> str:
+            raise bigquery_rest.TokenError("no credentials: password=hunter2-secret")
+
+        expected = "load_job_token_error: no credentials: password=[REDACTED]"
+        good = self.client
+        self.client = self._client(fetch=fail)
+        self._envelope("a.json", [_row("a-0")])
+        result = self._run()
+        self.assertEqual((result.delegate, result.held, result.waiting, result.did_work),
+                         ((), frozenset(), False, False))
+        self.assertEqual(self.stats["last_error"], expected)
+        self.assertEqual(self.server.requests, [])
+        self.assertIsNone(self._manifest())
+        self.client = good
+        self.clock.advance(700)
+        self._run(deadline_in=10)
+        path = self.dest / batch_exporter.MANIFEST_FILENAME
+        before = path.read_bytes()
+        self.client = self._client(fetch=fail)
+        self.clock.advance(700)
+        self.assertEqual(self._run().held, frozenset({"a.json"}))
+        self.assertEqual(self.stats["last_error"], expected)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.server.of("upload"), [])
+        self.client = good
+        self.clock.advance(700)
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self._assert_loaded_once(["a-0"])
+        self.assertEqual(self._files_containing(b"hunter2"), [])
+
+    def test_seal_ids_that_are_not_32_hex_digits_are_never_used(self) -> None:
+        bad = iter([
+            None, 5, "", b"0" * 32,
+            "0" * 31, "0" * 33, "g" * 32, "A" * 32,
+            "0" * 32 + "\n", " " + "0" * 31, "0" * 15 + "-" + "0" * 16, "0x" + "0" * 30,
+            "0" * 31 + "G", "0" * 31 + " ", "\u0660" * 32, "\uff10" * 32,
+        ])
+        self._envelope("a.json", [_row("a-0")])
+        for failures in (1, 2):
+            result = self._run(new_seal_id=lambda: next(bad))
+            self.assertEqual(self.stats["last_error"], "load_job_seal_error: no usable seal id")
+            self.assertFalse(result.did_work)
+            self.assertIsNone(self._manifest())
+            self.assertEqual(self.server.of("upload"), [])
+            self.assertEqual(batch_exporter._MEMORY_BACKOFF[str(self.dest)][0], failures)
+            self.clock.advance(700)
+        self.assertEqual(next(bad, "end"), "end")
+        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertEqual(self._upload_ids(), [_JOB0])
+
+    def test_a_seal_id_whose_boundary_is_in_the_payload_is_skipped(self) -> None:
+        other = "f" * 32
+        seals = iter([_SEAL, other])
+        self._envelope("a.json", [_row("a-0", content=json.dumps({"text": "bqaa_" + _SEAL}))])
+        self.assertEqual(self._run(new_seal_id=lambda: next(seals)),
+                         BatchPass((), frozenset(), None, False, True))
+        self.assertEqual(self._upload_ids(), [f"bqaa_agy_{other}_a0"])
+        (upload,) = self.server.of("upload")
+        self.assertEqual(upload["headers"]["content-type"],
+                         [f'multipart/related; boundary="bqaa_{other}"'])
+        self._assert_loaded_once(["a-0"])
+
+
+if __name__ == "__main__":
+    unittest.main()
