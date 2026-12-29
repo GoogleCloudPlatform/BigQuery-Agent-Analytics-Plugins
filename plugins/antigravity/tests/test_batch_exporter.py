@@ -3572,6 +3572,65 @@ class DeadLetterOnceTest(_FailedBatchMixin, _ExporterTestBase):
         self._assert_loaded_once(["a-0"])
         self.assertEqual(self._dead_letter_files(), [])
 
+    def test_t42_a_replay_file_with_other_rows_does_not_stand_for_the_copy(self) -> None:
+        rows = _rows("a", 2)
+        cases = {
+            "other rows": [_row("x-0"), _row("x-1")],
+            "one of the two rows": [_row("a-1")],
+        }
+        for name, replayed in cases.items():
+            with self.subTest(name):
+                self._fresh()
+                self._envelope("a.json", rows)
+                self.server.next_job_errors = [_ACCESS_DENIED]
+                (copy,) = self._crash_before_the_record()
+                # The copy is gone, and a pending file names it as a replay of it
+                # would: but that file does not hold the rows of a.json.
+                os.unlink(copy)
+                self._envelope("replay-0.json", replayed, replayed_from=copy.name)
+                self.clock.advance(700)
+                self._run(enabled=False)
+                # So the copy is written: the rows of a.json would be nowhere else.
+                self.assertEqual(self._dead_letter_files(), [copy])
+                self.assertEqual([entry["rows"] for entry in self._dead_letters()], [rows])
+                self.assertEqual(self._record_jobs(), [(_JOB0, "dead_letter", ["a.json"])])
+                self.assertEqual(self._pending_names(), ["replay-0.json"])
+                self.assertIsNone(self._manifest())
+
+    def test_t42_a_replay_with_the_same_events_stands_for_the_copy_of_a_failed_batch(self) -> None:
+        rows = _rows("a", 2)
+        self._envelope("a.json", rows)
+        self.server.next_job_errors = [_ACCESS_DENIED]
+        (copy,) = self._crash_before_the_record()
+        # A replay took the copy back, with its rows the other way round: the
+        # lines are not the sealed ones, and each event is on its way all the same.
+        os.unlink(copy)
+        self._envelope("replay-0.json", rows[::-1], replayed_from=copy.name)
+        self.clock.advance(700)
+        self._run(enabled=False)
+        # So no second copy is written, and the file of the batch is removed.
+        self.assertEqual(self._dead_letter_files(), [])
+        self.assertEqual(self._record_jobs(), [(_JOB0, "dead_letter", ["a.json"])])
+        self.assertEqual(self._pending_names(), ["replay-0.json"])
+        self.assertIsNone(self._manifest())
+
+    def test_t42_a_file_with_some_rows_of_a_failed_batch_is_not_taken_for_its_copy(self) -> None:
+        self._envelope("a.json", _rows("a", 2))
+        self.server.next_job_errors = [_ACCESS_DENIED]
+        (copy,) = self._crash_before_the_record()
+        # Someone cut the copy short, and the hook took its file away since.
+        entry = json.loads(copy.read_bytes())
+        copy.write_bytes(json.dumps(dict(entry, rows=[_row("a-1")])).encode("ascii"))
+        short = copy.read_bytes()
+        os.unlink(self.dest / "a.json")
+        self.clock.advance(700)
+        self.assertEqual(self._run(), _DONE)
+        # A failed batch writes whole copies only, and no job loaded its rows:
+        # nothing is listed for it, and the file is left as it is.
+        self.assertIsNone(self._manifest())
+        self.assertIsNone(self._record())
+        self.assertEqual(copy.read_bytes(), short)
+
 
 class RetryAgeTest(_ExporterTestBase):
     """T28: max_retry_age_s bounds the time a batch spends failing, not the age of its rows."""
@@ -4373,6 +4432,39 @@ class DeadlineTest(_ExporterTestBase):
         self.assertEqual(vars(provider), {})
         self._assert_loaded_once(["a-0"])
 
+    def test_t42_a_fetch_past_the_deadline_still_has_a_timeout_above_zero(self) -> None:
+        provider, seen = self._timed_provider()
+        run = batch_exporter._Run(
+            [],
+            self.dest,
+            self.cfg,
+            self.client,
+            enabled=True,
+            extract_destination=_extract,
+            deadline=self.clock.mono,
+            max_retry_age_s=0,
+            stats=self.stats,
+            force=False,
+            ignore_backoff=False,
+            now=self.clock.now,
+            monotonic=self.clock.monotonic,
+            sleep=self.clock.sleep,
+            new_seal_id=self._new_seal,
+        )
+        # Every caller looks at the time left first, but the clock can pass the
+        # deadline before the fetch, or the request, starts. Its timeout is then
+        # 0.05 s: never zero or less, which a socket takes for "do not wait".
+        requests: list[float] = []
+        for left in (-5.0, 0.0, 0.03125, 0.5):
+            run.deadline = self.clock.mono + left
+            run._get_token(force_refresh=True)
+            run.deadline = self.clock.mono + left
+            run._within_deadline(lambda: requests.append(self.client.http_timeout_s))
+        self.assertEqual(seen, [0.05, 0.05, 0.05, 0.5])
+        self.assertEqual(requests, [0.05, 0.05, 0.05, 0.5])
+        # Both are as they were afterwards.
+        self.assertEqual((provider._http_timeout_s, self.client.http_timeout_s), (100.0, 5.0))
+
 
 class HandOverTest(_ExporterTestBase):
     """T31: a job that refuses a row leaves its files to insertAll; none is dead-lettered."""
@@ -4546,6 +4638,18 @@ class LocalStateTest(_ExporterTestBase):
         self.assertEqual(self._manifest()["state"], "submitted")
         self.assertEqual(len(self.server.of("upload")), uploads)
         self.assertNotIn(key, batch_exporter._MEMORY_BACKOFF)
+
+    def test_t44_an_early_call_with_the_transport_off_leaves_the_back_off_of_a_batch(self) -> None:
+        self._job_left_running()
+        key = self._back_off_in_memory()
+        gate = batch_exporter._MEMORY_BACKOFF[key]
+        gets = len(self.server.of("job"))
+        # The batch is not over, so the back-off is still this module's to keep: a
+        # call with the transport off does not ask for the job, and ends no back-off.
+        result = self._run(enabled=False)
+        self.assertEqual(result, BatchPass((), frozenset({"a.json"}), gate[1], False, False))
+        self.assertEqual(len(self.server.of("job")), gets)
+        self.assertEqual(dict(batch_exporter._MEMORY_BACKOFF), {key: gate})
 
     def test_t32_an_early_call_that_only_finishes_the_batch_ends_the_back_off(self) -> None:
         self._job_left_running()
@@ -5042,6 +5146,102 @@ class EndedBatchTest(_FailedBatchMixin, _ExporterTestBase):
             self._record_jobs(),
             [(_seal_job(9), "loaded", ["z.json"]), (_JOB0, "loaded", ["a.json"])],
         )
+
+    def test_t43_a_file_with_rows_in_no_copy_is_listed_for_an_uncertain_batch_alone(self) -> None:
+        def record(*without: str, **changes: Any) -> dict[str, Any]:
+            """A record whose one file says which of its rows are in a copy."""
+            batch = self._batch(outcome="uncertain", job_project=_PROJECT, location="EU")
+            batch["files"] = [self._file(copied="")]
+            batch.update(changes)
+            for key in without:
+                del batch[key]
+            return {"version": 2, "batches": [batch]}
+
+        def copied(value: Any) -> dict[str, Any]:
+            return record(files=[self._file(copied=value)])
+
+        cases = [
+            ("a batch that was loaded", record(outcome="loaded")),
+            ("a batch in dead-letter", record(outcome="dead_letter")),
+            ("ids that are not text", copied(["0" * 24])),
+            ("an id one digit short", copied("0" * 23)),
+            ("an id that is not hex", copied("g" * 24)),
+            ("an id of no row of the file", copied("1" * 24)),
+            ("an id more often than the file has it", copied("0" * 48)),
+            ("no job project", record("job_project")),
+            ("a job project that is none", record(job_project="No Project")),
+            ("no location", record("location")),
+            ("a location that is none", record(location="E U")),
+        ]
+        for name, content in cases:
+            with self.subTest(name):
+                self._fresh()
+                self._envelope("a.json", [_row("a-0")])
+                self._put_record(content)
+                self.server.reply_done = True
+                self.assertEqual(self._run(), _DONE)
+                reason = "load_job_completed_invalid: copied"
+                self.assertEqual(
+                    [
+                        (entry["reason"], entry["original_file"])
+                        for entry in self._dead_letters(prefix="corrupt-")
+                    ],
+                    [(f"corrupt_envelope: {reason}", _COMPLETED)],
+                )
+                self.assertEqual(self.stats["last_error"], reason)
+                self.assertEqual(self._record_jobs(), [(_JOB0, "loaded", ["a.json"])])
+        # Without a fault the record is kept as it is, and the new batch joins it.
+        valid = (("no row in a copy", record()), ("its row in a copy", copied("0" * 24)))
+        for name, content in valid:
+            with self.subTest(name):
+                self._fresh()
+                self._envelope("a.json", [_row("a-0")])
+                self._put_record(content)
+                self.server.reply_done = True
+                self.assertEqual(self._run(), _DONE)
+                self.assertEqual(self._dead_letters(prefix=""), [])
+                self.assertEqual(
+                    self._record_jobs(),
+                    [(_seal_job(9), "uncertain", ["z.json"]), (_JOB0, "loaded", ["a.json"])],
+                )
+                self.assertEqual(self._record()["batches"][0], content["batches"][0])
+
+    def test_t44_a_record_with_a_job_id_that_is_not_ascii_is_quarantined(self) -> None:
+        row = _row("a-0")
+        listed = self._file(
+            name="x.json", rows_sha256=_rows_sha256([row]), row_ids=_row_ids([row])
+        )
+        job_id = "bqaa_agy_\u00e9"  # no id this module makes: the name of a copy needs ASCII
+        cases = {
+            "a batch that was loaded": self._batch(job_id=job_id, files=[listed]),
+            "an uncertain batch with the row in no copy": self._batch(
+                job_id=job_id, outcome="uncertain", job_project=_PROJECT, location="EU",
+                files=[dict(listed, copied="")],
+            ),
+        }
+        for name, batch in cases.items():
+            with self.subTest(name):
+                self._fresh()
+                self._envelope("a.json", [row])
+                self._put_record({"version": 2, "batches": [batch]})
+                self.server.reply_done = True
+                try:
+                    result = self._run()
+                except UnicodeError as exc:
+                    self.fail(f"process_pending raised {exc!r}")
+                self.assertEqual(result, _DONE)
+                reason = "load_job_completed_invalid: job_id"
+                self.assertEqual(
+                    [
+                        (entry["reason"], entry["original_file"])
+                        for entry in self._dead_letters(prefix="corrupt-")
+                    ],
+                    [(f"corrupt_envelope: {reason}", _COMPLETED)],
+                )
+                self.assertEqual(self.stats["last_error"], reason)
+                # The record said nothing that can be kept: the row is sent.
+                self._assert_loaded_once(["a-0"])
+                self.assertEqual(self._record_jobs(), [(_JOB0, "loaded", ["a.json"])])
 
     def test_t33_a_record_of_a_newer_version_holds_every_file(self) -> None:
         newer = b'{"version": 3, "batches": "something new"}'
@@ -5822,18 +6022,61 @@ class UncertainTest(_ExporterTestBase):
                         swept += 1
         self.assertEqual(swept, 8)
 
-    def test_t38_rows_that_are_in_no_pending_file_are_not_set_aside(self) -> None:
-        source = self._envelope("a.json", [_row("a-0")])
+    def test_t43_rows_that_are_in_no_pending_file_are_listed_and_set_aside_later(self) -> None:
+        row = _row("a-0")
+        source = self._envelope("a.json", [row])
         self._until_the_last_call()
         os.unlink(source)  # taken away since the upload: no row is left here to keep
         self.assertEqual(self._last_call(), _DONE)
         self.assertIsNone(self._manifest())
-        self.assertIsNone(self._record())
         self.assertEqual(self._uncertain_files(), [])
         self.assertEqual(self._counters(), (0, 0, 0, 0))
         self.assertEqual(self.stats["last_error"], self._REASON)
+        # The job may have loaded the row all the same: the record lists it, in no copy.
+        listed = {
+            "job_id": _JOB0, "outcome": "uncertain", "completed_at": self.clock.wall,
+            "job_project": _PROJECT, "location": "EU",
+            "files": self._listed([row], copied=[]),
+        }
+        self.assertEqual(self._record_jobs(), [(_JOB0, "uncertain", ["a.json"])])
+        self.assertEqual(self._record()["batches"], [listed])
+        # The hook writes the file again, as it was sealed. It is not sent under a new
+        # job: its row goes to the copy the file would have had.
+        again = self._envelope("a.json", [row], attempts=3)
+        written_at = json.loads(again.read_bytes())["enqueued_at"]
+        self.server.faults["job"].clear()
+        self.server.reply_done = True
+        self.clock.advance(50)
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(self._upload_ids(), [_JOB0])
+        self.assertEqual(self._pending_names(), [])
+        self.assertEqual(self._handled(), (0, 1))
+        self.assertEqual(self._counters(), (1, 0, 0, 0))
+        (copy,) = self._uncertain_files()
+        self.assertEqual(copy.name, self._copy_name([row]))
+        self.assertEqual(json.loads(copy.read_bytes()), {
+            "version": spool.SPOOL_VERSION,
+            "destination": _DESTINATION,
+            "enqueued_at": written_at,
+            "quarantined_at": self.clock.wall,
+            "created_at": self.clock.wall,
+            "attempts": 3,
+            "reason": (
+                f"load_job_outcome_unknown: job {_JOB0} may have loaded these rows; "
+                "check the job before a replay"
+            ),
+            "row_errors": {},
+            "rows": [row],
+            "job_id": _JOB0,
+            "job_project": _PROJECT,
+            "location": "EU",
+            "source_file": "a.json",
+            "rows_sha256": _rows_sha256([row]),
+        })
+        # The record is not written for the row: it lists the batch as it did.
+        self.assertEqual(self._record()["batches"], [listed])
 
-    def test_t38_only_the_rows_that_were_found_are_listed_and_taken_out_later(self) -> None:
+    def test_t43_a_row_that_turns_up_after_its_uncertain_batch_joins_the_copy(self) -> None:
         rows = _rows("a", 2)
         source = self._envelope("a.json", rows)
         self._until_the_last_call()
@@ -5842,23 +6085,58 @@ class UncertainTest(_ExporterTestBase):
         self._envelope("x.json", [_row("a-1"), _row("n-0")])
         self._last_call()
         self.assertIsNone(self._manifest())
-        # The copy and the record have the row that was found, and no other.
+        # The copy has the row that was found. The record has both rows of the sealed
+        # file, the job that may have loaded them, and which of them the copy holds.
         found = [_row("a-1")]
+        (copy,) = self._uncertain_files()
         self.assertEqual([entry["rows"] for entry in self._uncertain()], [found])
-        self.assertEqual(self._record()["batches"][0]["files"], [{
-            "name": "a.json", "rows_sha256": _rows_sha256(found), "rows": 1,
-            "row_ids": _row_ids(found),
-        }])
+        listed = {
+            "job_id": _JOB0, "outcome": "uncertain", "completed_at": self.clock.wall,
+            "job_project": _PROJECT, "location": "EU",
+            "files": self._listed(rows, copied=found),
+        }
+        self.assertEqual(self._record()["batches"], [listed])
         self.assertEqual(self._counters(), (1, 1, 0, 0))
+        first = json.loads(copy.read_bytes())
+        self.assertEqual(first["attempts"], 0)
         # The hook writes the sealed file again. The row in the copy is taken out of
-        # it. The other row is in no copy: it is kept, and sent as a new row.
-        self._envelope("a.json", rows)
+        # it. The job may have loaded the other row as well: it joins the copy, and
+        # no new job gets it.
+        self._envelope("a.json", rows, attempts=3)
         self.server.faults["job"].clear()
         self.server.reply_done = True
+        self.clock.advance(50)
         self.assertEqual(self._run(force=True), _DONE)
-        self.assertEqual(self._handled(), (2, 0))
-        self.assertEqual(self._upload_rows(), [["a-0", "a-1"], ["a-0", "n-0"]])
-        self.assertEqual([entry["rows"] for entry in self._uncertain()], [found])
+        self.assertEqual(self._upload_rows(), [["a-0", "a-1"], ["n-0"]])
+        self.assertEqual(self._handled(), (2, 1))
+        self.assertEqual(self._counters(), (1, 0, 0, 0))
+        self.assertEqual(self._pending_names(), [])
+        # The copy holds both rows now, in the order of the sealed file, and says so.
+        self.assertEqual(self._uncertain_files(), [copy])
+        (entry,) = self._uncertain()
+        self.assertEqual(
+            (entry["rows"], entry["rows_sha256"], entry["source_file"], entry["job_id"]),
+            (rows, _rows_sha256(rows), "a.json", _JOB0),
+        )
+        self.assertEqual((entry["reason"], entry["created_at"]), (self._REASON, self.clock.wall))
+        # It is the envelope the copy was before, with the row and the time of this call.
+        self.assertEqual(
+            dict(first, rows=rows, rows_sha256=_rows_sha256(rows), created_at=self.clock.wall,
+                 quarantined_at=self.clock.wall),
+            entry,
+        )
+        # The batch is listed as it was, before the batch of the new row.
+        self.assertEqual(self._record()["batches"][0], listed)
+        self.assertEqual(self._record_jobs()[1:], [(_seal_job(2), "loaded", ["x.json"])])
+        # Written once more, the row is taken out again, and the copy is not written.
+        kept = copy.read_bytes()
+        self._envelope("y.json", [_row("a-0")])
+        self.clock.advance(50)
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(self._handled(), (1, 1))
+        self.assertEqual(self._counters(), (0, 0, 0, 0))
+        self.assertEqual(copy.read_bytes(), kept)
+        self.assertEqual(len(self._uploads()), 2)
 
     def test_t38_a_pending_file_that_cannot_be_read_keeps_the_uncertain_batch(self) -> None:
         self._envelope("a.json", _rows("a", 2))
@@ -5902,12 +6180,844 @@ class UncertainTest(_ExporterTestBase):
                 other = self._envelope("x.json", rows, **extra)
                 before = other.read_bytes()
                 self._last_call()
-                # The row of the batch is in no file that would send it by itself.
+                # The row of the batch is in no file that would send it by itself: it
+                # is listed, and no copy is made of it.
                 self.assertIsNone(self._manifest())
                 self.assertEqual(self._uncertain_files(), [])
-                self.assertIsNone(self._record())
+                self.assertEqual(self._record_jobs(), [(_JOB0, "uncertain", ["a.json"])])
+                self.assertEqual(
+                    self._record()["batches"][0]["files"], self._listed([row], copied=[])
+                )
                 self.assertEqual(self._counters(), (0, 0, 0, 0))
                 self.assertEqual(other.read_bytes(), before)
+
+    def _some_rows_left(self) -> list[dict[str, Any]]:
+        """Two rows are sealed and submitted; then one of them is left, in another file.
+
+        The hook took ``a.json`` away while the job was on its way, and wrote
+        ``a-1`` into ``x.json`` with a new row. Returns the rows of the sealed
+        file that can still be found: ``a-1`` alone.
+        """
+        source = self._envelope("a.json", _rows("a", 2))
+        self._until_the_last_call()
+        os.unlink(source)
+        self._envelope("x.json", [_row("a-1"), _row("n-0")])
+        return [_row("a-1")]
+
+    def _record_fails_once(self) -> None:
+        """The last call writes its copies and cannot write the record: the disk is full."""
+        with self._failing_io("_save_completed", 1):
+            _run_without_oserror(self, max_retry_age_s=1500)
+        note = self.stats["last_error"] or ""
+        self.assertTrue(note.startswith("load_job_completed_record_error: "), note)
+        self.assertEqual(self._manifest()["state"], "uncertain")
+        self.assertIsNone(self._record())
+        self.clock.advance(700)
+
+    @staticmethod
+    def _copy_name(rows: list[dict[str, Any]]) -> str:
+        """The name of the copy of ``a.json``, sealed with ``rows`` and sent as ``_JOB0``."""
+        digest = _rows_sha256(rows).encode("ascii")
+        identity = b"a.json\0" + digest + b"\0" + _JOB0.encode("ascii")
+        return f"lu-{hashlib.sha256(identity).hexdigest()[:32]}.json"
+
+    @staticmethod
+    def _listed(
+        rows: list[dict[str, Any]], copied: Any = None, name: str = "a.json"
+    ) -> list[dict[str, Any]]:
+        """What the record lists for a file that was sealed with ``rows``.
+
+        ``copied``: the rows of it that are in its copy, when not all of them are.
+        """
+        entry = {
+            "name": name, "rows_sha256": _rows_sha256(rows), "rows": len(rows),
+            "row_ids": _row_ids(rows),
+        }
+        if copied is not None:
+            entry["copied"] = _row_ids(copied)
+        return [entry]
+
+    def _sealed_with_an_event_twice(self, rows: list[dict[str, Any]]) -> Path:
+        """``a.json`` is sealed and submitted with ``rows`` as they are; returns the file.
+
+        A file is sealed without the second row of an event. A manifest that
+        an earlier version wrote can list both rows, and its batch is ended
+        as it was sealed: the manifest and the file are written here as that
+        version left them.
+        """
+        self._envelope("a.json", rows)
+        self._until_the_last_call()
+        manifest = self._manifest()
+        manifest["files"] = self._listed(rows)
+        manifest["row_count"] = len(rows)
+        spool.write_envelope_atomic(
+            self.dest, manifest, filename=batch_exporter.MANIFEST_FILENAME
+        )
+        return self._envelope("a.json", rows)
+
+    def test_t42_a_copy_of_some_rows_has_the_digest_of_the_rows_it_holds(self) -> None:
+        found = self._some_rows_left()
+        self._last_call()
+        self.assertIsNone(self._manifest())
+        # The copy has the name of the sealed file, and says which rows it holds.
+        (copy,) = self._uncertain_files()
+        self.assertEqual(copy.name, self._copy_name(_rows("a", 2)))
+        (entry,) = self._uncertain()
+        self.assertEqual(
+            (entry["rows"], entry["source_file"], entry["rows_sha256"], entry["job_id"]),
+            (found, "a.json", _rows_sha256(found), _JOB0),
+        )
+        # The record lists the sealed file, and the row of it that the copy holds.
+        self.assertEqual(self._record_jobs(), [(_JOB0, "uncertain", ["a.json"])])
+        self.assertEqual(
+            self._record()["batches"][0]["files"], self._listed(_rows("a", 2), copied=found)
+        )
+
+    def test_t42_a_copy_of_some_rows_that_was_replayed_is_not_made_again(self) -> None:
+        found = self._some_rows_left()
+        self._record_fails_once()
+        (copy,) = self._uncertain_files()
+        self.assertEqual([entry["rows"] for entry in self._uncertain()], [found])
+        # Someone checked the job, moved the copy to dead-letter and replayed it.
+        folder = spool.dead_letter_dir(self.dest)
+        spool.ensure_secure_dir(folder, root_boundary=self.dest)
+        os.replace(copy, folder / copy.name)
+        self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+        (replay,) = [path for path in self._pending() if path.name.startswith("replay-")]
+        content = self._age(replay, 400).read_bytes()
+        self.assertEqual(json.loads(content)["replayed_from"], copy.name)
+        self._last_call()
+        self.assertIsNone(self._manifest())
+        # The row is on its way again: no second copy of it, and the replay is as it was.
+        self.assertEqual(self._uncertain_files(), [])
+        self.assertEqual(self._dead_letters(prefix=""), [])
+        self.assertEqual(replay.read_bytes(), content)
+        self.assertEqual(self._record_jobs(), [(_JOB0, "uncertain", ["a.json"])])
+        self.assertEqual(
+            self._record()["batches"][0]["files"], self._listed(_rows("a", 2), copied=found)
+        )
+        # The replay sends the row; the file the hook wrote it into does not.
+        self.server.faults["job"].clear()
+        self.server.reply_done = True
+        self._until_quiet(force=True)
+        self.assertEqual(self._upload_rows(), [["a-0", "a-1"], ["a-1", "n-0"]])
+        self.assertEqual(self._uncertain_files(), [])
+        self.assertEqual(self._pending_names(), [])
+
+    def test_t42_a_copy_of_some_rows_is_listed_when_the_rows_are_gone_since(self) -> None:
+        found = self._some_rows_left()
+        self._record_fails_once()
+        (copy,) = self._uncertain_files()
+        kept = copy.read_bytes()
+        # The hook took the other file away as well before the call goes on.
+        os.unlink(self.dest / "x.json")
+        self.assertEqual(self._last_call(), _DONE)
+        self.assertIsNone(self._manifest())
+        # The copy is found again, as it is, and the record says what it holds.
+        self.assertEqual(self._record_jobs(), [(_JOB0, "uncertain", ["a.json"])])
+        self.assertEqual(
+            self._record()["batches"][0]["files"], self._listed(_rows("a", 2), copied=found)
+        )
+        self.assertEqual(self._uncertain_files(), [copy])
+        self.assertEqual(copy.read_bytes(), kept)
+        # The call that wrote the copy was stopped before it counted the row.
+        self.assertEqual(self._counters(), (1, 1, 0, 0))
+        # So the row is not sent when the hook writes it once more.
+        self._envelope("y.json", [_row("a-1"), _row("n-0")])
+        self.server.faults["job"].clear()
+        self.server.reply_done = True
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(self._handled(), (1, 0))
+        self.assertEqual(self._upload_rows(), [["a-0", "a-1"], ["n-0"]])
+
+    def test_t42_a_copy_of_some_rows_is_written_over_when_more_of_them_are_found(self) -> None:
+        found = self._some_rows_left()
+        self._record_fails_once()
+        self.assertEqual([entry["rows"] for entry in self._uncertain()], [found])
+        # The hook writes the other row of the sealed file as well, into a third file.
+        self._envelope("z.json", [_row("a-0")])
+        self._last_call()
+        self.assertIsNone(self._manifest())
+        # The copy has both rows now, in the order of the sealed file.
+        rows = _rows("a", 2)
+        (copy,) = self._uncertain_files()
+        self.assertEqual(copy.name, self._copy_name(rows))
+        (entry,) = self._uncertain()
+        self.assertEqual((entry["rows"], entry["rows_sha256"]), (rows, _rows_sha256(rows)))
+        self.assertEqual(self._record()["batches"][0]["files"], self._listed(rows))
+        self.assertEqual(self._counters(), (2, 1, 0, 0))
+        # Both are taken out of the files the hook wrote them into.
+        self.server.faults["job"].clear()
+        self.server.reply_done = True
+        self._until_quiet(force=True)
+        self.assertEqual(self._upload_rows(), [["a-0", "a-1"], ["n-0"]])
+        self.assertEqual(self._pending_names(), [])
+
+    def test_t42_a_copy_of_some_rows_keeps_a_row_that_is_in_no_pending_file_now(self) -> None:
+        found = self._some_rows_left()
+        self._record_fails_once()
+        (copy,) = self._uncertain_files()
+        self.assertEqual([entry["rows"] for entry in self._uncertain()], [found])
+        # The hook took x.json away, and wrote the other row of the sealed file.
+        os.unlink(self.dest / "x.json")
+        self._envelope("z.json", [_row("a-0")])
+        self._last_call()
+        self.assertIsNone(self._manifest())
+        # The row the copy held is nowhere else: it stays in it, and the other joins it.
+        rows = _rows("a", 2)
+        self.assertEqual(self._uncertain_files(), [copy])
+        (entry,) = self._uncertain()
+        self.assertEqual((entry["rows"], entry["rows_sha256"]), (rows, _rows_sha256(rows)))
+        self.assertEqual(self._record()["batches"][0]["files"], self._listed(rows))
+        self.assertEqual(self._counters(), (2, 1, 0, 0))
+        # No row of the batch is sent as a new row.
+        self.server.faults["job"].clear()
+        self.server.reply_done = True
+        self._until_quiet(force=True)
+        self.assertEqual(self._upload_rows(), [["a-0", "a-1"]])
+        self.assertEqual(self._pending_names(), [])
+
+    def test_t42_a_file_no_copy_can_be_is_not_taken_for_a_copy_of_some_rows(self) -> None:
+        rows = _rows("a", 2)
+        cases = {
+            "no rows": [],
+            "a row no load job carries": [
+                _row("a-1"), _row("a-0", content_parts=[{"text": "part"}]),
+            ],
+            "a row of no listed file": [_row("a-1"), _row("x-0")],
+            "a row more often than the sealed file has it": [_row("a-1"), _row("a-1")],
+        }
+        for name, held in cases.items():
+            with self.subTest(name):
+                self._fresh()
+                source = self._envelope("a.json", rows)
+                self._until_the_last_call()
+                os.unlink(source)
+                # A file has the name of the copy, and holds what no copy holds.
+                folder = self.dest / _UNCERTAIN_DIR
+                spool.ensure_secure_dir(folder, root_boundary=self.dest)
+                spool.write_envelope_atomic(
+                    folder, self._envelope_dict(held), filename=self._copy_name(rows)
+                )
+                (copy,) = self._uncertain_files()
+                before = copy.read_bytes()
+                self.assertEqual(self._last_call(), _DONE)
+                # The rows of a.json are nowhere: they are listed, and none as in a copy.
+                self.assertIsNone(self._manifest())
+                self.assertEqual(self._record_jobs(), [(_JOB0, "uncertain", ["a.json"])])
+                self.assertEqual(
+                    self._record()["batches"][0]["files"], self._listed(rows, copied=[])
+                )
+                self.assertEqual(copy.read_bytes(), before)
+                self.assertEqual(self._counters(), (0, 0, 0, 0))
+
+    def test_t42_each_row_of_the_sealed_file_takes_one_row_of_the_pending_files(self) -> None:
+        # Two rows of one event: they have the same id.
+        first, second = (_row("d-0", span_id=digit * 16) for digit in "12")
+        both = [first, second]
+        cases = {
+            # the sealed rows, the pending files afterwards, the rows of the copy
+            "both rows, in one file": (both, {"x": both + [_row("n-0")]}, both),
+            "one of the two rows": (both, {"x": [first, _row("n-0")]}, [first]),
+            "one row in each of two files": (both, {"x": [second], "y": [first]}, [second, first]),
+            "one sealed row, there twice": ([first], {"x": both}, [first]),
+        }
+        for name, (sealed, files, kept) in cases.items():
+            with self.subTest(name):
+                self._fresh()
+                os.unlink(self._sealed_with_an_event_twice(sealed))
+                for stem, rows in files.items():
+                    self._envelope(f"{stem}.json", rows)
+                self._last_call()
+                self.assertIsNone(self._manifest())
+                self.assertEqual([entry["rows"] for entry in self._uncertain()], [kept])
+                self.assertEqual(self._record_jobs(), [(_JOB0, "uncertain", ["a.json"])])
+                listed = self._listed(sealed, copied=kept if len(kept) < len(sealed) else None)
+                self.assertEqual(self._record()["batches"][0]["files"], listed)
+                self.assertEqual(self._counters(), (len(kept), 1, 0, 0))
+
+    def test_t42_a_replay_of_some_rows_does_not_stand_for_the_copy_of_all_of_them(self) -> None:
+        first, second = (_row("d-0", span_id=digit * 16) for digit in "12")
+        cases = {
+            # the sealed rows, the rows of the pending file that names their copy
+            "one of two rows": (_rows("a", 2), [_row("a-1")]),
+            "one of two rows of one event": ([first, second], [first]),
+        }
+        for name, (rows, replayed) in cases.items():
+            with self.subTest(name):
+                self._fresh()
+                self._sealed_with_an_event_twice(rows)
+                # A pending file names the copy as a replay of it would, with one row.
+                self._envelope("replay-0.json", replayed, replayed_from=self._copy_name(rows))
+                self._last_call()
+                self.assertIsNone(self._manifest())
+                # The copy is written all the same: the other row would be nowhere.
+                self.assertEqual([entry["rows"] for entry in self._uncertain()], [rows])
+                self.assertEqual(self._record_jobs(), [(_JOB0, "uncertain", ["a.json"])])
+                self.assertEqual(self._pending_names(), ["replay-0.json"])
+
+    def test_t42_a_replay_file_with_a_row_of_no_listed_file_does_not_stand_for_the_copy(
+        self,
+    ) -> None:
+        cases = {
+            "another row": [_row("x-0")],
+            "the row and another one": [_row("a-0"), _row("x-0")],
+            "the row, twice": [_row("a-0"), _row("a-0", span_id="2" * 16)],
+        }
+        for name, replayed in cases.items():
+            with self.subTest(name):
+                self._fresh()
+                self._envelope("a.json", [_row("a-0")])
+                self._until_the_last_call()
+                copy_name = self._copy_name([_row("a-0")])
+                self._envelope("replay-0.json", replayed, replayed_from=copy_name)
+                self._last_call()
+                self.assertIsNone(self._manifest())
+                # Not a replay of the copy: the copy is written.
+                self.assertEqual([path.name for path in self._uncertain_files()], [copy_name])
+                self.assertEqual([entry["rows"] for entry in self._uncertain()], [[_row("a-0")]])
+                self.assertEqual(self._pending_names(), ["replay-0.json"])
+
+    def test_t42_an_uncertain_copy_put_back_under_its_old_name_is_sent(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self._until_the_last_call()
+        self.assertEqual(self._last_call(), _DONE)
+        (copy,) = self._uncertain_files()
+        # Someone checked the job, and put the file back under the name it had.
+        back = self.dest / "a.json"
+        os.replace(copy, back)
+        self.assertIn("quarantined_at", json.loads(self._age(back, 400).read_bytes()))
+        self.server.faults["job"].clear()
+        self.server.reply_done = True
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(self._handled(), (0, 0))
+        self.assertEqual((self.stats["rows_sent"], self.stats["files_drained"]), (1, 1))
+        self.assertEqual(self._upload_rows(), [["a-0"], ["a-0"]])
+        self.assertEqual(self._pending_names(), [])
+
+    def test_t43_each_file_of_an_uncertain_batch_is_listed_whatever_is_left_of_it(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        b = self._envelope("b.json", _rows("b", 2))
+        c = self._envelope("c.json", [_row("c-0")])
+        self._until_the_last_call()
+        # While the job was on its way the hook took two of the files away, and
+        # wrote one row of the first of them into another file.
+        os.unlink(b)
+        os.unlink(c)
+        self._envelope("x.json", [_row("b-1")])
+        self._last_call()
+        self.assertIsNone(self._manifest())
+        # One file is copied whole, one has a row in a copy, and one has none.
+        self.assertEqual(
+            sorted([row["event_id"] for row in entry["rows"]] for entry in self._uncertain()),
+            [["a-0"], ["b-1"]],
+        )
+        self.assertEqual(self._record()["batches"][0]["files"], [
+            *self._listed([_row("a-0")]),
+            *self._listed(_rows("b", 2), copied=[_row("b-1")], name="b.json"),
+            *self._listed([_row("c-0")], copied=[], name="c.json"),
+        ])
+        self.assertEqual(self._counters(), (2, 2, 0, 0))
+        self.assertEqual(self._pending_names(), ["x.json"])
+
+    def _one_row_in_no_copy(self) -> Path:
+        """An uncertain batch of ``a-0`` and ``a-1`` is over, and ``a-1`` alone is in a copy.
+
+        The record lists both rows, and no pending file is left. Returns the copy.
+        """
+        self._some_rows_left()
+        self._last_call()
+        self.assertIsNone(self._manifest())
+        self.server.faults["job"].clear()
+        self.server.reply_done = True
+        self.clock.advance(50)
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(self._upload_rows(), [["a-0", "a-1"], ["n-0"]])
+        self.assertEqual(self._pending_names(), [])
+        self.assertEqual(
+            self._record()["batches"][0]["files"],
+            self._listed(_rows("a", 2), copied=[_row("a-1")]),
+        )
+        (copy,) = self._uncertain_files()
+        self.assertEqual([entry["rows"] for entry in self._uncertain()], [[_row("a-1")]])
+        self.clock.advance(50)
+        return copy
+
+    def test_t43_such_a_row_joins_the_copy_while_the_transport_is_off(self) -> None:
+        copy = self._one_row_in_no_copy()
+        requests = len(self.server.requests)
+        y = self._envelope("y.json", [_row("a-0"), _row("m-0")])
+        # insertAll would send the row as a new one: it leaves the file before that.
+        self.assertEqual(
+            self._run(enabled=False), BatchPass((y,), frozenset(), None, False, True)
+        )
+        self.assertEqual(self._rows_of("y.json"), ["m-0"])
+        self.assertEqual(self._handled(), (0, 0))
+        self.assertEqual(self._counters(), (1, 0, 0, 0))
+        self.assertEqual(self._uncertain_files(), [copy])
+        self.assertEqual([entry["rows"] for entry in self._uncertain()], [_rows("a", 2)])
+        self.assertEqual(len(self.server.requests), requests)
+
+    def test_t43_a_file_that_is_sent_on_purpose_sends_such_a_row(self) -> None:
+        cases = {
+            "a replay": {"replayed_from": "dl-0.json"},
+            "a file put back by hand": {"quarantined_at": 5.0},
+        }
+        for name, extra in cases.items():
+            with self.subTest(name):
+                self._fresh()
+                copy = self._one_row_in_no_copy()
+                kept = copy.read_bytes()
+                self._envelope("y.json", _rows("a", 2), **extra)
+                # Someone checked the job and sends the rows: both go, and the copy stays.
+                self.assertEqual(self._run(force=True), _DONE)
+                self.assertEqual(self._upload_rows()[2:], [["a-0", "a-1"]])
+                self.assertEqual(self._handled(), (0, 0))
+                self.assertEqual(self._counters(), (0, 0, 0, 0))
+                self.assertEqual(copy.read_bytes(), kept)
+
+    def test_t43_such_a_row_that_no_load_job_carries_stays_in_its_file(self) -> None:
+        copy = self._one_row_in_no_copy()
+        kept = copy.read_bytes()
+        y = self._envelope("y.json", [_row("a-0", content_parts=[{"text": "part"}])])
+        before = y.read_bytes()
+        # A copy holds rows a load job carries, and this is none: insertAll gets the file.
+        self.assertEqual(
+            self._run(force=True), BatchPass((y,), frozenset(), None, False, False)
+        )
+        self.assertEqual(y.read_bytes(), before)
+        self.assertEqual(copy.read_bytes(), kept)
+        self.assertEqual((self._handled(), self._counters()), ((0, 0), (0, 0, 0, 0)))
+
+    def test_t43_a_call_stopped_after_the_copy_was_written_writes_it_once(self) -> None:
+        cases = {
+            # the rows of the pending file, and the write the call is stopped before
+            "other rows are left in the file": ([_row("a-0"), _row("m-0")], "_rewrite_pending"),
+            "no row is left in the file": ([_row("a-0")], "_unlink"),
+        }
+        for name, (rows, write) in cases.items():
+            with self.subTest(name):
+                self._fresh()
+                copy = self._one_row_in_no_copy()
+                y = self._envelope("y.json", rows)
+                before = y.read_bytes()
+                tap = _IoTap(self)
+                tap.arm(write, 1, "before")
+                with self.assertRaises(_Crash):
+                    self._run(force=True)
+                # The copy has the row, and the pending file has it still.
+                self.assertEqual(dict(tap.calls), {"_write_uncertain": 1, write: 1})
+                self.assertEqual([entry["rows"] for entry in self._uncertain()], [_rows("a", 2)])
+                self.assertEqual(y.read_bytes(), before)
+                kept = copy.read_bytes()
+                tap.count_only()
+                self.clock.advance(50)
+                self.assertEqual(self._run(force=True), _DONE)
+                # The next call finds the row in the copy: it is taken out, not copied again.
+                self.assertEqual(tap.calls["_write_uncertain"], 0)
+                self.assertEqual(copy.read_bytes(), kept)
+                left = len(rows) - 1
+                self.assertEqual(self._handled(), (1, 0 if left else 1))
+                self.assertEqual(self._counters(), (0, 0, 0, 0))
+                self.assertEqual(self._upload_rows()[2:], [["m-0"]] if left else [])
+                self.assertEqual(self._pending_names(), [])
+
+    def test_t43_a_file_the_hook_wrote_again_meanwhile_is_read_again_by_the_next_call(
+        self,
+    ) -> None:
+        copy = self._one_row_in_no_copy()
+        self._envelope("y.json", [_row("a-0"), _row("m-0")])
+        real = batch_exporter._rewrite_pending
+
+        def rewrite(dest_dir: Path, filename: str, envelope: Any, seen: bytes) -> bool:
+            # The hook writes the file again, with one row more, just before.
+            self._envelope("y.json", [_row("a-0"), _row("m-0"), _row("m-1")])
+            return real(dest_dir, filename, envelope, seen)
+
+        with mock.patch.object(batch_exporter, "_rewrite_pending", rewrite):
+            result = self._run(force=True)
+        # The row is in the copy, and the file is as the hook left it: the call did
+        # work, and is to be made again now.
+        self.assertEqual([entry["rows"] for entry in self._uncertain()], [_rows("a", 2)])
+        self.assertEqual(self._rows_of("y.json"), ["a-0", "m-0", "m-1"])
+        self.assertEqual(
+            (result.wake_at, result.waiting, result.did_work), (self.clock.mono, True, True)
+        )
+        self.assertEqual((self._handled(), self._counters()), ((0, 0), (1, 0, 0, 0)))
+        self.assertEqual(len(self._uploads()), 2)
+        # The next call finds the row in the copy, and sends the others.
+        kept = copy.read_bytes()
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(copy.read_bytes(), kept)
+        self.assertEqual((self._handled(), self._counters()), ((1, 0), (0, 0, 0, 0)))
+        self.assertEqual(self._upload_rows()[2:], [["m-0", "m-1"]])
+        self.assertEqual(self._pending_names(), [])
+
+    def test_t43_a_copy_that_cannot_be_read_now_holds_every_file(self) -> None:
+        copy = self._one_row_in_no_copy()
+        y = self._envelope("y.json", [_row("a-0"), _row("m-0")])
+        before = y.read_bytes()
+        switch = self._unreadable(copy.name)
+        switch["on"] = True
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                result = _run_without_oserror(self, enabled=enabled, force=True)
+                # The copy may hold the row or not: until it is read, nothing is sent.
+                self.assertEqual((result.delegate, result.held), ((), frozenset({"y.json"})))
+                note = self.stats["last_error"] or ""
+                self.assertTrue(note.startswith("load_job_io_error: "), note)
+                self.assertEqual(y.read_bytes(), before)
+                self.assertEqual(len(self._uploads()), 2)
+                self.clock.advance(700)
+        switch["on"] = False
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(self._upload_rows()[2:], [["m-0"]])
+        self.assertEqual([entry["rows"] for entry in self._uncertain()], [_rows("a", 2)])
+
+    def test_t43_such_a_row_gets_a_new_copy_when_the_first_one_was_replayed(self) -> None:
+        copy = self._one_row_in_no_copy()
+        # Someone checked the job, moved the copy to dead-letter and replayed it.
+        folder = spool.dead_letter_dir(self.dest)
+        spool.ensure_secure_dir(folder, root_boundary=self.dest)
+        os.replace(copy, folder / copy.name)
+        self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+        (replay,) = self._pending()
+        self._age(replay, 400)
+        self._envelope("y.json", [_row("a-0")])
+        self.assertEqual(self._run(force=True), _DONE)
+        # The replay does not hold the row: it gets a copy, under the name of the first.
+        self.assertEqual(self._uncertain_files(), [copy])
+        (entry,) = self._uncertain()
+        self.assertEqual(
+            (entry["rows"], entry["rows_sha256"], entry["job_id"]),
+            ([_row("a-0")], _rows_sha256([_row("a-0")]), _JOB0),
+        )
+        self.assertEqual(self._counters(), (1, 0, 0, 0))
+        # The replay itself is sent, and nothing else.
+        self.assertEqual(self._upload_rows()[2:], [["a-1"]])
+        self.assertEqual(self._pending_names(), [])
+
+    def test_t43_rows_that_turn_up_in_two_files_fill_one_copy_in_the_sealed_order(self) -> None:
+        rows = _rows("a", 3)
+        source = self._envelope("a.json", rows)
+        self._until_the_last_call()
+        os.unlink(source)
+        self.assertEqual(self._last_call(), _DONE)
+        self.assertEqual(self._record_jobs(), [(_JOB0, "uncertain", ["a.json"])])
+        self.assertEqual(self._record()["batches"][0]["files"], self._listed(rows, copied=[]))
+        # The last row comes back first, and twice in its file; then the first row.
+        self._envelope("x.json", [_row("a-2"), _row("a-2", span_id="2" * 16)])
+        self._envelope("y.json", [_row("a-0")])
+        self.server.faults["job"].clear()
+        self.server.reply_done = True
+        self.clock.advance(50)
+        self.assertEqual(self._run(force=True), _DONE)
+        found = [_row("a-0"), _row("a-2")]
+        (entry,) = self._uncertain()
+        self.assertEqual((entry["rows"], entry["rows_sha256"]), (found, _rows_sha256(found)))
+        # One sealed row takes one row: the second row of a-2 is no row of the batch.
+        self.assertEqual(self._counters(), (2, 0, 0, 0))
+        self.assertEqual(self._handled(), (1, 2))
+        self.assertEqual(self._upload_ids(), [_JOB0])
+        self.assertEqual(self._pending_names(), [])
+
+    def test_t43_rows_of_two_sealed_files_in_one_file_go_to_the_copy_of_each(self) -> None:
+        a = self._envelope("a.json", [_row("a-0")])
+        b = self._envelope("b.json", [_row("b-0")])
+        self._until_the_last_call()
+        os.unlink(a)
+        os.unlink(b)
+        self.assertEqual(self._last_call(), _DONE)
+        self.assertEqual(self._uncertain_files(), [])
+        # Both rows come back in one file, with a new row between them.
+        self._envelope("y.json", [_row("b-0"), _row("n-0"), _row("a-0")])
+        self.server.faults["job"].clear()
+        self.server.reply_done = True
+        self.clock.advance(50)
+        self.assertEqual(self._run(force=True), _DONE)
+        # Each one is in the copy of the file it was sealed in, and the new row is sent.
+        self.assertEqual(
+            {
+                entry["source_file"]: (entry["rows"], entry["rows_sha256"])
+                for entry in self._uncertain()
+            },
+            {
+                "a.json": ([_row("a-0")], _rows_sha256([_row("a-0")])),
+                "b.json": ([_row("b-0")], _rows_sha256([_row("b-0")])),
+            },
+        )
+        self.assertEqual(len(self._uncertain_files()), 2)
+        self.assertEqual(self._counters(), (2, 0, 0, 0))
+        self.assertEqual(self._handled(), (0, 0))
+        self.assertEqual(self._upload_rows(), [["a-0", "b-0"], ["n-0"]])
+        self.assertEqual(self._pending_names(), [])
+
+    def test_t43_a_file_whose_rows_are_not_all_in_a_copy_is_not_removed(self) -> None:
+        found = self._some_rows_left()
+        real = batch_exporter._save_completed
+
+        def save(dest_dir: Path, record: Any) -> None:
+            real(dest_dir, record)
+            # The hook writes the sealed file again, right after the batch is listed.
+            self._envelope("a.json", _rows("a", 2))
+
+        with mock.patch.object(batch_exporter, "_save_completed", save):
+            self._last_call()
+        self.assertIsNone(self._manifest())
+        # The copy holds one of its two rows: the file stays, and is not counted.
+        self.assertEqual(self._pending_names(), ["a.json", "x.json"])
+        self.assertEqual([entry["rows"] for entry in self._uncertain()], [found])
+        self.assertEqual(self._counters(), (1, 1, 0, 0))
+        # The next call puts the other row into the copy, and sends the new row alone.
+        self.server.faults["job"].clear()
+        self.server.reply_done = True
+        self.clock.advance(50)
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual([entry["rows"] for entry in self._uncertain()], [_rows("a", 2)])
+        self.assertEqual(self._upload_rows(), [["a-0", "a-1"], ["n-0"]])
+        self.assertEqual(self._pending_names(), [])
+
+    def _replay_that_ends_uncertain(self, row: dict[str, Any]) -> Path:
+        """The one dead-letter file is replayed, and the batch of the replay ends uncertain.
+
+        The replay file was taken away while its job was on its way, so the
+        record lists its row in no copy. Returns the path the file had.
+        """
+        self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+        (replay,) = self._pending()
+        self._age(replay, 400)
+        self._until_the_last_call()
+        os.unlink(replay)
+        self.assertEqual(self._last_call(), _DONE)
+        self.assertEqual(self._uncertain_files(), [])
+        self.assertEqual(self._record_jobs()[1:], [(_seal_job(2), "uncertain", [replay.name])])
+        self.assertEqual(
+            self._record()["batches"][1]["files"],
+            self._listed([row], copied=[], name=replay.name),
+        )
+        self.server.faults["job"].clear()
+        self.server.reply_done = True
+        self.clock.advance(50)
+        return replay
+
+    def _assert_the_row_follows(self, replay: Path, name: str, row: dict[str, Any]) -> None:
+        """The hook writes ``row`` again, as the file ``name``: it joins the copy of ``replay``."""
+        uploads = len(self._uploads())
+        self._envelope(name, [row])
+        self.assertEqual(self._run(force=True), _DONE)
+        # The job of the replay may have loaded the row. It is not taken for a row
+        # that waits in the copy of the older batch, and no new job gets it.
+        self.assertEqual(
+            [
+                (entry["rows"], entry["job_id"], entry["source_file"])
+                for entry in self._uncertain()
+            ],
+            [([row], _seal_job(2), replay.name)],
+        )
+        self.assertEqual((self._handled(), self._counters()), ((0, 1), (1, 0, 0, 0)))
+        self.assertEqual(self._pending_names(), [])
+        self.assertEqual(len(self._uploads()), uploads)
+
+    def test_t44_a_row_of_a_failed_batch_follows_the_replay_that_ended_uncertain(self) -> None:
+        row = _row("a-0")
+        for name in ("x.json", "a.json"):  # another file, and the first file as it was sealed
+            with self.subTest(late=name):
+                self._fresh()
+                self._envelope("a.json", [row])
+                # The first job fails: the row goes to dead-letter, and is replayed.
+                self.server.next_job_errors = [_ACCESS_DENIED]
+                self.assertEqual(self._run(), _DONE)
+                self.assertEqual(self._record_jobs(), [(_JOB0, "dead_letter", ["a.json"])])
+                replay = self._replay_that_ends_uncertain(row)
+                self._assert_the_row_follows(replay, name, row)
+
+    def test_t44_a_row_of_an_uncertain_copy_follows_the_replay_that_ended_uncertain(self) -> None:
+        row = _row("a-0")
+        for name in ("x.json", "a.json"):
+            with self.subTest(late=name):
+                self._fresh()
+                self._envelope("a.json", [row])
+                self._until_the_last_call()
+                self.assertEqual(self._last_call(), _DONE)
+                self.assertEqual(self._record()["batches"][0]["files"], self._listed([row]))
+                (copy,) = self._uncertain_files()
+                # Someone checked the job, moved the copy to dead-letter and replayed it.
+                folder = spool.dead_letter_dir(self.dest)
+                spool.ensure_secure_dir(folder, root_boundary=self.dest)
+                os.replace(copy, folder / copy.name)
+                replay = self._replay_that_ends_uncertain(row)
+                self._assert_the_row_follows(replay, name, row)
+
+    def test_t44_a_file_whose_row_a_later_batch_set_aside_is_removed_at_once(self) -> None:
+        row = _row("a-0")
+        # An uncertain batch lists the row in no copy. A later batch failed with
+        # the same file, put back by hand, and its dead-letter copy holds the row.
+        older = {
+            "job_id": _JOB0, "outcome": "uncertain", "completed_at": self.clock.wall - 90,
+            "job_project": _PROJECT, "location": "EU",
+            "files": self._listed([row], copied=[]),
+        }
+        newer = {
+            "job_id": _seal_job(2), "outcome": "dead_letter",
+            "completed_at": self.clock.wall - 50, "files": self._listed([row]),
+        }
+        spool.write_envelope_atomic(
+            self.dest, {"version": 2, "batches": [older, newer]}, filename=_COMPLETED
+        )
+        # The hook writes the file again. It is not due yet, and it is removed all
+        # the same: the last batch that lists the row has it in a copy.
+        self._envelope("a.json", [row], age=5)
+        self.assertEqual(self._run(), _DONE)
+        self.assertEqual(self._pending_names(), [])
+        self.assertEqual((self._handled(), self._counters()), ((1, 1), (0, 0, 0, 0)))
+        self.assertEqual(self._uncertain_files(), [])
+        self.assertEqual(self.server.requests, [])
+
+    def test_t44_a_file_with_one_row_in_no_copy_is_not_removed_whole(self) -> None:
+        rows = _rows("a", 2)
+        # A batch failed with a.json, and its rows were replayed. The batch of the
+        # replay ended uncertain: the record lists the second row as in its copy,
+        # and the first as in no copy. (No copy is there in this test: the record
+        # alone says what is done with a.json.)
+        older = {
+            "job_id": _JOB0, "outcome": "dead_letter", "completed_at": self.clock.wall - 90,
+            "files": self._listed(rows),
+        }
+        newer = {
+            "job_id": _seal_job(2), "outcome": "uncertain",
+            "completed_at": self.clock.wall - 50, "job_project": _PROJECT, "location": "EU",
+            "files": self._listed(rows, copied=rows[1:], name="replay-0.json"),
+        }
+        spool.write_envelope_atomic(
+            self.dest, {"version": 2, "batches": [older, newer]}, filename=_COMPLETED
+        )
+        # The hook writes a.json again, as it was sealed. The first row goes to the
+        # copy of the replay; the second is listed as in a copy, and is taken out.
+        self._envelope("a.json", rows)
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(
+            [
+                (entry["rows"], entry["job_id"], entry["source_file"])
+                for entry in self._uncertain()
+            ],
+            [(rows[:1], _seal_job(2), "replay-0.json")],
+        )
+        self.assertEqual((self._handled(), self._counters()), ((1, 1), (1, 0, 0, 0)))
+        self.assertEqual(self._pending_names(), [])
+        self.assertEqual(self._uploads(), [])
+
+    def test_t44_another_row_of_an_event_joins_the_copy_that_holds_one_row_of_it(self) -> None:
+        # Two rows of one event, as an earlier version sealed them: they have one id.
+        first, second = (_row("d-0", span_id=digit * 16) for digit in "12")
+        os.unlink(self._sealed_with_an_event_twice([first, second]))
+        self._envelope("x.json", [first])
+        self._last_call()
+        self.assertIsNone(self._manifest())
+        # The copy has the one row that was found; the record lists the id twice,
+        # and once as in the copy.
+        self.assertEqual([entry["rows"] for entry in self._uncertain()], [[first]])
+        self.assertEqual(
+            self._record()["batches"][0]["files"],
+            self._listed([first, second], copied=[first]),
+        )
+        (copy,) = self._uncertain_files()
+        kept = copy.read_bytes()
+        self.assertEqual(self._pending_names(), ["x.json"])
+        self.server.faults["job"].clear()
+        self.server.reply_done = True
+        self.clock.advance(50)
+        # The row in x.json is the one the copy holds: it is taken out, and the
+        # copy does not get it a second time.
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual((self._handled(), self._counters()), ((1, 1), (0, 0, 0, 0)))
+        self.assertEqual(copy.read_bytes(), kept)
+        # The other row of the event turns up, with a new row. The job may have
+        # loaded it as well: it joins the copy, and no new job gets it.
+        self._envelope("z.json", [second, _row("n-0")])
+        self.clock.advance(50)
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual([entry["rows"] for entry in self._uncertain()], [[first, second]])
+        self.assertEqual((self._handled(), self._counters()), ((0, 0), (1, 0, 0, 0)))
+        self.assertEqual(self._upload_rows()[1:], [["n-0"]])
+        self.assertEqual(self._pending_names(), [])
+
+    def test_t44_a_row_that_comes_twice_takes_one_place_in_the_copy(self) -> None:
+        first, second = (_row("d-0", span_id=digit * 16) for digit in "12")
+        cases = {
+            "twice in one file": {"x": [first, first]},
+            "in each of two files": {"x": [first], "y": [first]},
+        }
+        for name, files in cases.items():
+            with self.subTest(name):
+                self._fresh()
+                os.unlink(self._sealed_with_an_event_twice([first, second]))
+                self.assertEqual(self._last_call(), _DONE)
+                self.assertEqual(
+                    self._record()["batches"][0]["files"],
+                    self._listed([first, second], copied=[]),
+                )
+                # The hook writes one of the two rows of the event, twice.
+                for stem, rows in files.items():
+                    self._envelope(f"{stem}.json", rows)
+                self.server.faults["job"].clear()
+                self.server.reply_done = True
+                self.clock.advance(50)
+                self.assertEqual(self._run(force=True), _DONE)
+                # It is one row of the batch: the place of the other row stays free.
+                self.assertEqual([entry["rows"] for entry in self._uncertain()], [[first]])
+                self.assertEqual(
+                    (self._handled(), self._counters()), ((1, len(files)), (1, 0, 0, 0))
+                )
+                self.assertEqual(self._pending_names(), [])
+                # So the other row has its place when it turns up.
+                self._envelope("z.json", [second])
+                self.clock.advance(50)
+                self.assertEqual(self._run(force=True), _DONE)
+                self.assertEqual(
+                    [entry["rows"] for entry in self._uncertain()], [[first, second]]
+                )
+                self.assertEqual((self._handled(), self._counters()), ((0, 1), (1, 0, 0, 0)))
+                self.assertEqual(len(self._uploads()), 1)
+
+    def test_t44_a_file_that_names_another_job_is_not_the_copy_of_the_batch(self) -> None:
+        row = _row("a-0")
+        source = self._envelope("a.json", [row])
+        self._until_the_last_call()
+        os.unlink(source)
+        # A file has the name of the copy and the sealed rows, and names another job
+        # of the same project and location.
+        manifest = self._manifest()
+        folder = self.dest / _UNCERTAIN_DIR
+        spool.ensure_secure_dir(folder, root_boundary=self.dest)
+        spool.write_envelope_atomic(
+            folder,
+            self._envelope_dict(
+                [row], job_id=_seal_job(7), job_project=manifest["job_project"],
+                location=manifest["location"], source_file="a.json",
+            ),
+            filename=self._copy_name([row]),
+        )
+        (copy,) = self._uncertain_files()
+        before = copy.read_bytes()
+        self.assertEqual(self._last_call(), _DONE)
+        # It says to check that other job: the row of a.json is listed as in no copy.
+        self.assertIsNone(self._manifest())
+        self.assertEqual(self._record_jobs(), [(_JOB0, "uncertain", ["a.json"])])
+        self.assertEqual(self._record()["batches"][0]["files"], self._listed([row], copied=[]))
+        self.assertEqual(copy.read_bytes(), before)
+        self.assertEqual(self._counters(), (0, 0, 0, 0))
+        # When the row turns up, the copy of the batch is written over that file.
+        self._envelope("x.json", [row])
+        self.server.faults["job"].clear()
+        self.server.reply_done = True
+        self.clock.advance(50)
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(
+            [(entry["rows"], entry["job_id"]) for entry in self._uncertain()], [([row], _JOB0)]
+        )
+        self.assertEqual(self._uncertain_files(), [copy])
+        self.assertEqual((self._handled(), self._counters()), ((0, 1), (1, 0, 0, 0)))
+        self.assertEqual(self._upload_ids(), [_JOB0])
 
 
 class DeniedUploadTest(_ExporterTestBase):
@@ -6373,6 +7483,63 @@ class ScreeningTest(_ExporterTestBase):
         self.assertEqual((self.stats["rows_sent"], self.stats["files_drained"]), (1, 1))
         self._assert_loaded_once(["a-0"])
 
+    def test_t42_a_dead_letter_file_put_back_under_its_old_name_is_sent(self) -> None:
+        (copy,) = self._dead_lettered(a=[_row("a-0")])
+        # The name and the rows the record lists for the batch that failed.
+        back = self.dest / "a.json"
+        os.replace(copy, back)
+        self.assertIn("quarantined_at", json.loads(self._age(back, 400).read_bytes()))
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(self._handled(), (0, 0))
+        self.assertEqual((self.stats["rows_sent"], self.stats["files_drained"]), (1, 1))
+        self._assert_loaded_once(["a-0"])
+        # Loaded now: the same file, put back once more, sends nothing.
+        self._envelope("a.json", [_row("a-0")], quarantined_at=5.0)
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(self._handled(), (1, 1))
+        self.assertEqual(self._pending_names(), [])
+        self._assert_loaded_once(["a-0"])
+
+    def test_t42_a_disabled_call_leaves_such_a_file_to_insert_all(self) -> None:
+        (copy,) = self._dead_lettered(a=[_row("a-0")])
+        back = self.dest / "a.json"
+        os.replace(copy, back)
+        content = self._age(back, 400).read_bytes()
+        requests = len(self.server.requests)
+        # The caller's insertAll path sends the file, as it is.
+        self.assertEqual(
+            self._run(enabled=False), BatchPass((back,), frozenset(), None, False, False)
+        )
+        self.assertEqual(self._handled(), (0, 0))
+        self.assertEqual(back.read_bytes(), content)
+        self.assertEqual(len(self.server.requests), requests)
+
+    def test_t42_a_replay_file_with_the_name_and_rows_of_an_ended_file_is_sent(self) -> None:
+        self._dead_lettered(a=[_row("a-0")])
+        self._envelope("a.json", [_row("a-0")], replayed_from="dl-0.json")
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(self._handled(), (0, 0))
+        self.assertEqual((self.stats["rows_sent"], self.stats["files_drained"]), (1, 1))
+        self._assert_loaded_once(["a-0"])
+
+    def test_t42_a_dry_run_file_named_as_an_ended_file_is_left_alone(self) -> None:
+        cases = {"loaded": self._loaded, "dead-lettered": self._dead_lettered}
+        for (name, end), enabled in ((c, e) for c in cases.items() for e in (True, False)):
+            with self.subTest(name, enabled=enabled):
+                self._fresh()
+                end(a=[_row("a-0")])
+                x = self._envelope("a.json", [_row("a-0")], dry_run=True)
+                before = x.read_bytes()
+                requests = len(self.server.requests)
+                # The caller's dry-run guard decides on it: it comes back as it is.
+                self.assertEqual(
+                    self._run(enabled=enabled, force=True),
+                    BatchPass((x,), frozenset(), None, False, False),
+                )
+                self.assertEqual(x.read_bytes(), before)
+                self.assertEqual(self._handled(), (0, 0))
+                self.assertEqual(len(self.server.requests), requests)
+
     def test_t38_the_record_holds_no_more_rows_than_the_cap(self) -> None:
         cap = mock.patch.object(batch_exporter, "COMPLETED_MAX_ROWS", 3)
         cap.start()
@@ -6544,17 +7711,153 @@ class ScreeningTest(_ExporterTestBase):
                 self.assertEqual(x.read_bytes(), data)
                 self.assertEqual(self._handled(), (0, 0))
 
-    def test_t38_a_file_that_cannot_be_read_or_is_gone_is_not_screened(self) -> None:
-        self._loaded(a=[_row("a-0")])
+    def test_t42_a_file_that_cannot_be_read_goes_to_insert_all_while_nothing_is_listed(
+        self,
+    ) -> None:
+        # No batch has ended here and none is on its way: there is no row to look for.
         x = self._envelope("x.json", [_row("a-0")])
-        before = x.read_bytes()
         switch = self._unreadable("x.json")
         switch["on"] = True
-        self.assertEqual(
-            self._run(enabled=False), BatchPass((x,), frozenset(), None, False, False)
-        )
-        switch["on"] = False
-        self.assertEqual(x.read_bytes(), before)
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                self.assertEqual(
+                    self._run(enabled=enabled, force=True),
+                    BatchPass((x,), frozenset(), None, False, False),
+                )
+                self.assertFalse(self.stats["last_error"])
+                self.assertEqual(self.server.requests, [])
+
+    def test_t42_a_file_that_cannot_be_read_waits_while_the_record_lists_rows(self) -> None:
+        switch = self._unreadable("x.json")
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                self._fresh()
+                self._loaded(a=[_row("a-0")])
+                x = self._envelope("x.json", [_row("a-0"), _row("n-0")])
+                y = self._envelope("y.json", [_row("m-0")])
+                before = x.read_bytes()
+                switch["on"] = True
+                with mock.patch("random.uniform", side_effect=lambda low, high: high):
+                    result = _run_without_oserror(self, enabled=enabled, force=True)
+                switch["on"] = False
+                # x.json may hold rows that are loaded: insertAll does not get it, and
+                # the call is to be made again soon. The other file goes its way.
+                sent = () if enabled else (y,)
+                wake_at = self.clock.mono + 1.0
+                self.assertEqual(
+                    result, BatchPass(sent, frozenset({"x.json"}), wake_at, False, enabled)
+                )
+                note = self.stats["last_error"] or ""
+                self.assertTrue(note.startswith("load_job_read_error: "), note)
+                self.assertEqual(self.stats.get("files_retried"), 1)
+                self.assertEqual(x.read_bytes(), before)
+                self.assertEqual(self._handled(), (0, 0))
+                # Once it can be read, the loaded row is taken out of it.
+                self.clock.advance(700)
+                result = self._run(enabled=enabled, force=True)
+                self.assertEqual(self._handled(), (1, 0))
+                if enabled:
+                    self.assertEqual(result, _DONE)
+                    self.assertEqual(self._upload_rows(), [["a-0"], ["m-0"], ["n-0"]])
+                else:
+                    self.assertEqual(result, BatchPass((x, y), frozenset(), None, False, True))
+                    self.assertEqual(self._rows_of("x.json"), ["n-0"])
+                self.assertEqual(self._table_ids().count("a-0"), 1)
+
+    def test_t42_a_file_that_cannot_be_read_waits_while_a_batch_is_on_its_way(self) -> None:
+        switch = self._unreadable("x.json")
+        both = frozenset({"a.json", "x.json"})
+        for case in ("sealed by an earlier call", "sealed by this call"):
+            with self.subTest(case):
+                self._fresh()
+                self._envelope("a.json", _rows("a", 2))
+                self.server.running_gets = 100
+                earlier = case == "sealed by an earlier call"
+                if earlier:
+                    self._run(deadline_in=40)
+                    self.assertEqual(self._manifest()["state"], "submitted")
+                x = self._envelope("x.json", [_row("a-1"), _row("n-0")])
+                switch["on"] = True
+                if earlier:
+                    result = _run_without_oserror(self, enabled=False, deadline_in=5)
+                else:
+                    result = _run_without_oserror(self, deadline_in=40)
+                self.assertEqual(self._manifest()["state"], "submitted")
+                self.assertIsNone(self._record())
+                # The job may load a-1, and x.json may hold it: insertAll does not get it.
+                self.assertEqual((result.delegate, result.held), ((), both))
+                note = self.stats["last_error"] or ""
+                self.assertTrue(note.startswith("load_job_read_error: "), note)
+                gate = dict(batch_exporter._MEMORY_BACKOFF)
+                self.assertEqual([failures for failures, _ in gate.values()], [1])
+                # A call that comes before that wait is over holds the file as well,
+                # and does not make the wait longer.
+                again = _run_without_oserror(self, enabled=False, deadline_in=5)
+                self.assertEqual((again.delegate, again.held), ((), both))
+                note = self.stats["last_error"] or ""
+                self.assertTrue(note.startswith("load_job_read_error: "), note)
+                self.assertEqual(dict(batch_exporter._MEMORY_BACKOFF), gate)
+                switch["on"] = False
+                self.assertEqual(self._rows_of("x.json"), ["a-1", "n-0"])
+                # The job ends, and the file can be read: the row it loaded is taken out.
+                self.server.running_gets = 0
+                self.clock.advance(700)
+                self.assertEqual(
+                    self._run(enabled=False), BatchPass((x,), frozenset(), None, False, True)
+                )
+                self.assertEqual(self._rows_of("x.json"), ["n-0"])
+                self._assert_loaded_once(["a-0", "a-1"])
+
+    def test_t44_the_wait_for_such_a_file_grows_while_the_transport_is_off(self) -> None:
+        self._loaded(a=[_row("a-0")])
+        x = self._envelope("x.json", [_row("a-0"), _row("n-0")])
+        y = self._envelope("y.json", [_row("m-0")])
+        switch = self._unreadable("x.json")
+        switch["on"] = True
+        held = frozenset({"x.json"})
+        cap = batch_exporter.MAX_BACKOFF_S
+        step = 0.0
+        with mock.patch("random.uniform", side_effect=lambda low, high: high):
+            for failures in range(1, 12):
+                step = min(cap, 2.0 ** (failures - 1))
+                with self.subTest(failures=failures):
+                    # y.json goes its way each time. x.json waits, and the call is to
+                    # be made again after a wait twice as long as the one before.
+                    wake_at = self.clock.mono + step
+                    result = _run_without_oserror(self, enabled=False)
+                    self.assertEqual(result, BatchPass((y,), held, wake_at, False, False))
+                    self.assertEqual(self.stats.get("files_retried"), 1)
+                    gate = dict(batch_exporter._MEMORY_BACKOFF)
+                    self.assertEqual(list(gate.values()), [(failures, wake_at)])
+                    # A call that comes before that wait is over does not make it longer.
+                    self.clock.advance(step / 2)
+                    early = _run_without_oserror(self, enabled=False)
+                    self.assertEqual(early, BatchPass((y,), held, wake_at, False, False))
+                    self.assertFalse(self.stats.get("files_retried"))
+                    self.assertEqual(dict(batch_exporter._MEMORY_BACKOFF), gate)
+                    note = self.stats["last_error"] or ""
+                    self.assertTrue(note.startswith("load_job_read_error: "), note)
+                    self.clock.advance(step / 2)
+            self.assertEqual(step, cap)
+            _run_without_oserror(self, enabled=False)
+            self.assertEqual(len(batch_exporter._MEMORY_BACKOFF), 1)
+            # The file can be read again, before that wait is over: the loaded row is
+            # taken out of it, nothing waits, and no wait is left for a later call.
+            self.clock.advance(1)
+            switch["on"] = False
+            self.assertEqual(
+                self._run(enabled=False), BatchPass((x, y), frozenset(), None, False, True)
+            )
+            self.assertEqual(self._rows_of("x.json"), ["n-0"])
+            self.assertEqual(batch_exporter._MEMORY_BACKOFF, {})
+            # So a file that cannot be read after that waits for the first step again.
+            switch["on"] = True
+            again = _run_without_oserror(self, enabled=False)
+            self.assertEqual(again, BatchPass((y,), held, self.clock.mono + 1.0, False, False))
+
+    def test_t38_a_file_that_is_gone_is_not_given_back(self) -> None:
+        self._loaded(a=[_row("a-0")])
+        x = self._envelope("x.json", [_row("a-0")])
         # A file that went away since the caller listed it is not given back.
         ghost = self.dest / "ghost.json"
         self.assertEqual(
@@ -6562,6 +7865,23 @@ class ScreeningTest(_ExporterTestBase):
             BatchPass((), frozenset(), None, False, True),
         )
         self.assertEqual(self._handled(), (1, 1))
+
+    @unittest.skipUnless(os.name == "posix", "symlinks need POSIX")
+    def test_t42_a_file_of_another_kind_is_left_to_insert_all(self) -> None:
+        self._loaded(a=[_row("a-0")])
+        target = self.root / "elsewhere.json"
+        target.write_bytes(json.dumps(self._envelope_dict([_row("a-0")])).encode("ascii"))
+        link = self.dest / "x.json"
+        os.symlink(target, link)
+        # Not a file the hook wrote, and it will not become one: the caller's own
+        # path refuses it. It is not read through, and not held.
+        self.assertEqual(
+            self._run(enabled=False, pending=[link]),
+            BatchPass((link,), frozenset(), None, False, False),
+        )
+        self.assertFalse(self.stats["last_error"])
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(self._handled(), (0, 0))
 
     @unittest.skipUnless(os.name == "posix", "the name is not one a Windows file can have")
     def test_t38_a_file_with_an_unsafe_name_is_not_screened(self) -> None:
@@ -6613,6 +7933,141 @@ class ScreeningTest(_ExporterTestBase):
         self.assertEqual(ids([_row("", content_parts=[{"text": "part"}]), "text"]), ["", ""])
         self.assertEqual(batch_exporter._split_ids(_ID_A0 + "0" * 24), [_ID_A0, "0" * 24])
         self.assertEqual(batch_exporter._split_ids(""), [])
+
+    def test_t42_an_event_id_of_blanks_alone_is_an_id_as_insert_all_sends_it(self) -> None:
+        destination = (_PROJECT, _DATASET, _TABLE, True, None)
+        prefix = f"{_PROJECT}\0{_DATASET}\0{_TABLE}\0".encode("ascii")
+        seen = set()
+        for blank in (" ", "  ", "\t", " \n"):
+            with self.subTest(event_id=blank):
+                row = _row(blank)
+                # insertAll sends such an id as the insertId, as it is ...
+                (sent,) = json.loads(bigquery_rest.build_insert_all_body([row]))["rows"]
+                self.assertEqual(sent["insertId"], blank)
+                # ... so here too the row is known by it, and not by its line.
+                ids = batch_exporter._row_ids(destination, [row], batch_exporter._lines([row]))
+                mark = b"e\0" + blank.encode("utf-8")
+                self.assertEqual(ids, [hashlib.sha256(prefix + mark).hexdigest()[:24]])
+                seen.update(ids)
+        self.assertEqual(len(seen), 4)
+
+
+class RowTwiceTest(_ExporterTestBase):
+    """T43: a row that a pending file holds twice goes into its batch once.
+
+    An import can read two snapshots of one conversation that overlap, and
+    put a step of both into one file. One load job would load the two rows,
+    so the second is taken out before the file is sealed.
+    """
+
+    @staticmethod
+    def _twice() -> tuple[dict[str, Any], dict[str, Any]]:
+        """Two rows of one event, as two snapshots can hold it."""
+        return _row("a-0"), _row("a-0", span_id="2" * 16)
+
+    def _spans(self) -> list[str]:
+        """The first digit of the span id of each row in the table."""
+        with self.server.lock:
+            return [row["span_id"][0] for row in self.server.table]
+
+    def test_t43_a_row_that_a_file_holds_twice_is_sealed_and_loaded_once(self) -> None:
+        first, second = self._twice()
+        rows = [first, second, _row("a-1"), first]
+        x = self._envelope("a.json", rows, attempts=2, note="kept")
+        before = json.loads(x.read_bytes())
+        result = self._run(deadline_in=10)  # sealed, with too little time left to upload
+        self.assertEqual(result.held, frozenset({"a.json"}))
+        self.assertEqual(self._handled(), (2, 0))
+        # The file is the same envelope with the first row of each event, written whole.
+        kept = [first, _row("a-1")]
+        self.assertEqual(json.loads(x.read_bytes()), dict(before, rows=kept))
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(x.stat().st_mode), 0o600)
+        self.assertEqual([name for name in os.listdir(self.dest) if name.endswith(".tmp")], [])
+        # The batch is sealed from what is left, and a later call sends that payload.
+        manifest = self._manifest()
+        self.assertEqual(manifest["files"], [{
+            "name": "a.json", "rows_sha256": _rows_sha256(kept), "rows": 2,
+            "row_ids": _row_ids(kept),
+        }])
+        self.assertEqual(manifest["row_count"], 2)
+        self.server.reply_done = True
+        self.assertEqual(self._run(), _DONE)
+        self.assertEqual(self._handled(), (0, 0))
+        self.assertEqual((self.stats["rows_sent"], self.stats["files_drained"]), (2, 1))
+        self.assertEqual(self._upload_rows(), [["a-0", "a-1"]])
+        self.assertEqual(self._spans(), ["b", "b"])
+        self._assert_loaded_once(["a-0", "a-1"])
+
+    def test_t43_rows_without_an_event_id_are_one_row_when_their_lines_are_the_same(self) -> None:
+        def rows(*spans: str) -> list[dict[str, Any]]:
+            return [_row("", span_id=span * 16) for span in spans]
+
+        self._envelope("a.json", rows("1", "2", "1"))
+        self.server.reply_done = True
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(self._handled(), (1, 0))
+        self.assertEqual(self._spans(), ["1", "2"])
+
+    def test_t43_a_file_that_is_sent_on_purpose_holds_a_row_once_as_well(self) -> None:
+        first, second = self._twice()
+        cases = {
+            "a replay": {"replayed_from": "dl-0.json"},
+            "a dead-letter file put back by hand": {"quarantined_at": 5.0},
+        }
+        for name, extra in cases.items():
+            with self.subTest(name):
+                self._fresh()
+                self._envelope("a.json", [second, first], **extra)
+                self.server.reply_done = True
+                self.assertEqual(self._run(force=True), _DONE)
+                self.assertEqual(self._handled(), (1, 0))
+                self.assertEqual(self._spans(), ["2"])
+
+    def test_t43_a_file_that_insert_all_takes_is_left_as_it_is(self) -> None:
+        first, second = self._twice()
+        for case in ("nothing is listed", "the record lists a batch"):
+            with self.subTest(case):
+                self._fresh()
+                if case == "the record lists a batch":
+                    self._envelope("p.json", [_row("p-0")])
+                    self.server.reply_done = True
+                    self.assertEqual(self._run(), _DONE)
+                x = self._envelope("a.json", [first, second])
+                before = x.read_bytes()
+                requests = len(self.server.requests)
+                # insertAll sends each row with its event id as the insertId.
+                self.assertEqual(
+                    self._run(enabled=False), BatchPass((x,), frozenset(), None, False, False)
+                )
+                self.assertEqual(self._handled(), (0, 0))
+                self.assertEqual(x.read_bytes(), before)
+                self.assertEqual(len(self.server.requests), requests)
+
+    def test_t43_a_row_with_no_id_is_never_taken_for_another(self) -> None:
+        # No event id, and no line a load job could carry: nothing says that two
+        # such rows are the same, so both stay.
+        part = [{"text": "part"}]
+        x = self._envelope("a.json", [_row("", content_parts=part), _row("", content_parts=part)])
+        before = x.read_bytes()
+        self.assertEqual(
+            self._run(force=True), BatchPass((x,), frozenset(), None, False, False)
+        )
+        self.assertEqual(self._handled(), (0, 0))
+        self.assertEqual(x.read_bytes(), before)
+
+    def test_t43_a_row_no_load_job_carries_is_known_by_its_event_id_all_the_same(self) -> None:
+        part = [{"text": "part"}]
+        x = self._envelope("a.json", [_row("a-0", content_parts=part), _row("a-0")])
+        # The file was read for a batch: the second row of the event is taken out,
+        # and insertAll gets what is left.
+        self.assertEqual(
+            self._run(force=True), BatchPass((x,), frozenset(), None, False, True)
+        )
+        self.assertEqual(self._handled(), (1, 0))
+        self.assertEqual(
+            json.loads(x.read_bytes())["rows"], [_row("a-0", content_parts=part)]
+        )
 
 
 class OutboxRecoveryTest(_ExporterTestBase):
@@ -6794,6 +8249,18 @@ class OutboxRecoveryTest(_ExporterTestBase):
         self.assertEqual(self._run(), _DONE)
         self.assertEqual(self._handled(), (0, 0))
         self.assertEqual(self._upload_ids(), [_JOB0, _SECOND_SEAL_JOB0])
+        self._assert_loaded_once(self.ids)
+
+    def test_t43_an_import_of_two_snapshots_that_overlap_loads_each_row_once(self) -> None:
+        # What a directory import does with two snapshots of one conversation: the
+        # rows of both are queued together, and the steps they share are there twice.
+        self.cfg.batch_size = spool.DEFAULT_BATCH_SIZE
+        spool.enqueue_rows(self.cfg, self.rows[:8] + self.rows[4:])
+        self.assertEqual(self._sizes(), [16])
+        self.server.reply_done = True
+        self.assertEqual(self._run(), _DONE)
+        self.assertEqual(self._handled(), (4, 0))
+        self.assertEqual(self._upload_rows(), [self.ids])
         self._assert_loaded_once(self.ids)
 
 
