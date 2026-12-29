@@ -65,7 +65,7 @@ bq query --use_legacy_sql=false \
 
 ## Configure
 
-Set options with `--config key=value` at install time, `/plugin configure`, `/config`, or environment variable fallbacks. Boolean environment values are case-insensitive. `BQAA_TRACE_ENABLED=false`, `0`, `no`, or `off` always disables capture; a true value cannot override `enabled=false`. `BQAA_DRY_RUN=true`, `1`, `yes`, or `on` always enables dry-run output; a false value cannot override `dryRun=true`. `BQAA_AUTO_CREATE_TABLE` and `BQAA_AUTO_BACKFILL` default to enabled and are disabled by `false`, `0`, `no`, or `off`.
+Set options with `--config key=value` at install time, `/plugin configure`, `/config`, or environment variable fallbacks. Boolean environment values are case-insensitive. `BQAA_TRACE_ENABLED=false`, `0`, `no`, or `off` always disables capture; a true value cannot override `enabled=false`. `BQAA_DRY_RUN=true`, `1`, `yes`, or `on` always enables dry-run output; a false value cannot override `dryRun=true`. In `0.1.4+`, any other non-blank value of these two is a mistake that keeps rows out of BigQuery: `BQAA_TRACE_ENABLED=disabled` turns capture off and `BQAA_DRY_RUN=ture` turns the dry run on, each with a `config notice:` in `/bqaa-status`, first-session welcome output, and the debug log. `BQAA_AUTO_CREATE_TABLE` and `BQAA_AUTO_BACKFILL` default to enabled and are disabled by `false`, `0`, `no`, or `off`.
 
 | Option | Environment fallback | Default | Description |
 | --- | --- | --- | --- |

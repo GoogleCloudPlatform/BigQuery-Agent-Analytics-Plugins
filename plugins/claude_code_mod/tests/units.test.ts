@@ -548,6 +548,64 @@ test('configuration (runtime defense in depth): numeric 0 and 1 are off and on, 
   ])
 })
 
+test('configuration: a BQAA_DRY_RUN or BQAA_TRACE_ENABLED that is no boolean turns the dry run on or capture off, with a config notice', () => {
+  const options = { project: 'p1', dataset: 'd1' }
+  for (const [value, shown] of [
+    ['ture', '"ture"'],
+    ['enabled', '"enabled"'],
+    ['disabled', '"disabled"'],
+    [' falze ', '"falze"'],
+    ['2', '"2"'],
+  ] as const) {
+    const dry = resolveConfig(options, { HOME: '/h', BQAA_DRY_RUN: value })
+    expect([value, dry.dryRun, dry.enabled]).toEqual([value, true, true])
+    expect(dry.warnings).toEqual([`BQAA_DRY_RUN (${shown}) is not a valid boolean (true/1/yes/on or false/0/no/off); dry run is on`])
+    const trace = resolveConfig(options, { HOME: '/h', BQAA_TRACE_ENABLED: value })
+    expect([value, trace.enabled, trace.dryRun]).toEqual([value, false, false])
+    expect(trace.warnings).toEqual([`BQAA_TRACE_ENABLED (${shown}) is not a valid boolean (true/1/yes/on or false/0/no/off); capture is off`])
+  }
+  // An option set the other way does not bring back what the variable stopped.
+  const both = resolveConfig({ ...options, enabled: true, dryRun: false }, { HOME: '/h', BQAA_DRY_RUN: 'ture', BQAA_TRACE_ENABLED: 'disabled' })
+  expect([both.enabled, both.dryRun, both.warnings.length]).toEqual([false, true, 2])
+  // An option that already stops them does not hide the notice.
+  const already = resolveConfig({ ...options, enabled: false, dryRun: true }, { HOME: '/h', BQAA_DRY_RUN: 'ture', BQAA_TRACE_ENABLED: 'disabled' })
+  expect([already.enabled, already.dryRun, already.warnings]).toEqual([false, true, both.warnings])
+})
+
+test('configuration: a recognized, blank or unset BQAA_DRY_RUN or BQAA_TRACE_ENABLED keeps its meaning, with no config notice', () => {
+  const options = { project: 'p1', dataset: 'd1' }
+  const read = (value: string | undefined, more: { enabled?: boolean; dryRun?: boolean } = {}) => {
+    const c = resolveConfig({ ...options, ...more }, { HOME: '/h', BQAA_DRY_RUN: value, BQAA_TRACE_ENABLED: value })
+    return [value, c.enabled, c.dryRun, c.warnings]
+  }
+  for (const value of ['true', '1', 'yes', 'on', 'TRUE', ' On ']) {
+    expect(read(value)).toEqual([value, true, true, []])
+    // True does not turn capture back on.
+    expect(read(value, { enabled: false })).toEqual([value, false, true, []])
+  }
+  for (const value of ['false', '0', 'no', 'off', 'False', ' OFF ']) {
+    expect(read(value)).toEqual([value, false, false, []])
+    // False does not turn the dry run back off.
+    expect(read(value, { dryRun: true })).toEqual([value, false, true, []])
+  }
+  for (const value of [undefined, '', '  \t']) {
+    expect(read(value)).toEqual([value, true, false, []])
+    expect(read(value, { enabled: false, dryRun: true })).toEqual([value, false, true, []])
+  }
+})
+
+test('the notice for a BQAA_DRY_RUN or BQAA_TRACE_ENABLED that is no boolean shows whole with the welcome card, and never echoes a value that is not a short plain word or number', () => {
+  const welcome: Welcome = { version: PLUGIN_VERSION, previous: null, sessionId: 's1', landedAt: null, landedTo: null, closed: false, sent: 0, destination: null, owner: '', rank: 1, since: 1, lifetime: 'l' }
+  const secret = ['Hunter2', 'Secret', 'Pass!'].join('')
+  const c = resolveConfig({ project: 'p1', dataset: 'd1' }, { HOME: '/h', BQAA_DRY_RUN: '/home/dev/token.json', BQAA_TRACE_ENABLED: secret })
+  const notices = [
+    `config notice: BQAA_TRACE_ENABLED (<redacted string, ${secret.length} chars>) is not a valid boolean (true/1/yes/on or false/0/no/off); capture is off`,
+    'config notice: BQAA_DRY_RUN (<redacted string, 20 chars>) is not a valid boolean (true/1/yes/on or false/0/no/off); dry run is on',
+  ]
+  expect(welcomeCard(welcome, c, 0).lines.slice(-2).map(line => line.text)).toEqual(notices)
+  expect(welcomeNotice(welcome, c).endsWith(` ${notices.join(' | ')}`)).toBe(true)
+})
+
 test('the welcome card and its transcript line show up to three configuration notices, whatever else the card says', () => {
   const welcome: Welcome = { version: PLUGIN_VERSION, previous: null, sessionId: 's1', landedAt: null, landedTo: null, closed: false, sent: 0, destination: null, owner: '', rank: 1, since: 1, lifetime: 'l' }
   const notices = (lines: { text: string; tone?: string; dim?: boolean }[]) => lines.filter(line => line.text.startsWith('config notice: '))
