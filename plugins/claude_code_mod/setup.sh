@@ -119,6 +119,13 @@ render() {
     "$1"
 }
 
+# Runs bq and prints nothing, unless it fails: then its output goes to stderr
+# and the setup stops. bq writes API errors to stdout, so both are captured.
+run_bq() {
+  local output
+  output="$(bq "$@" 2>&1)" || fail "bq failed:"$'\n'"$output"
+}
+
 # Runs a SQL file as one standard-SQL script, or prints it.
 query() {
   local sql
@@ -126,20 +133,24 @@ query() {
   if ((dry_run)); then
     printf '+ bq --quiet --project_id=%s query --use_legacy_sql=false --location=%s <<SQL\n%s\nSQL\n' "$project" "$location" "$sql"
   else
-    printf '%s\n' "$sql" | bq --quiet --project_id="$project" query --use_legacy_sql=false --location="$location" >/dev/null
+    printf '%s\n' "$sql" | run_bq --quiet --project_id="$project" query --use_legacy_sql=false --location="$location"
   fi
 }
 
-# Creates a dataset unless it exists.
+# Creates a dataset unless it exists. Only "Not found: Dataset" means that it
+# is missing: a wrong project, a missing permission or a disabled API is not.
 dataset_ready() {
+  local output
   if ((dry_run)); then
     printf '+ bq --project_id=%s show --dataset %s:%s || bq --quiet --project_id=%s --location=%s mk --dataset --description=%q %s:%s\n' \
       "$project" "$project" "$1" "$project" "$location" "$2" "$project" "$1"
-  elif bq --project_id="$project" show --dataset "$project:$1" >/dev/null 2>&1; then
+  elif output="$(bq --project_id="$project" show --dataset "$project:$1" 2>&1)"; then
     echo "==> $project:$1 is there already"
-  else
+  elif [[ "$output" == *"Not found: Dataset"* ]]; then
     echo "==> $project:$1 is missing: making it, in $location"
-    bq --quiet --project_id="$project" --location="$location" mk --dataset --description="$2" "$project:$1" >/dev/null
+    run_bq --quiet --project_id="$project" --location="$location" mk --dataset --description="$2" "$project:$1"
+  else
+    fail "bq failed:"$'\n'"$output"
   fi
 }
 

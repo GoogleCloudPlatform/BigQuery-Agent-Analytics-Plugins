@@ -25,14 +25,20 @@ mkdir -p "$work/bin"
 cat >"$work/bin/bq" <<'BQ'
 #!/usr/bin/env bash
 # Logs its arguments, and for a query the SQL it reads; `show` finds a
-# dataset only if it is listed in $BQ_EXISTING.
+# dataset only if it is listed in $BQ_EXISTING, and the command named in
+# $BQ_FAIL fails. Like the real bq, it writes API errors to stdout and exits 2.
 printf 'bq %s\n' "$*" >>"$BQ_LOG"
 for arg in "$@"; do
   if [[ "$arg" == query ]]; then { echo '--- sql'; cat; echo '--- end'; } >>"$BQ_LOG"; fi
+  if [[ "$arg" == "${BQ_FAIL:-}" ]]; then
+    echo "BigQuery error in $arg operation: Not found: Project my-gcp-project"
+    exit 2
+  fi
 done
 if [[ " $* " == *" show "* ]]; then
   for name in ${BQ_EXISTING:-}; do [[ " $* " == *":$name "* || "$*" == *":$name" ]] && exit 0; done
-  exit 1
+  echo "BigQuery error in show operation: Not found: Dataset ${*: -1}"
+  exit 2
 fi
 exit 0
 BQ
@@ -47,6 +53,7 @@ check() { # description, then a command that must succeed
 }
 has() { grep -qF -- "$1" "$2"; }
 lacks() { ! grep -qF -- "$1" "$2"; }
+fails() { ! "$@"; }
 
 run_setup() { # log file, then environment assignments, then setup.sh arguments
   local log="$1"
@@ -151,6 +158,18 @@ for inherited in ambient_reports v-w; do
   check "  nothing goes to $inherited" lacks "$inherited" "$log"
   check "  nothing goes to the shell's project, dataset or table" bash -c "! grep -qE 'other-project|other_dataset|other_table' '$log'"
 done
+
+# 7. When a bq command fails, setup.sh prints the error, which bq writes to
+# stdout, on stderr and stops there. Only a `show` that says the dataset was
+# not found means that it is missing.
+for failing in show mk query; do
+  log="$work/fail-$failing.log"
+  check "a bq $failing that fails makes the run fail" fails run_setup "$log" BQAA_PROJECT_ID=my-gcp-project BQAA_DATASET=agent_analytics BQ_FAIL="$failing"
+  check "  the error of bq $failing is on stderr" has "BigQuery error in $failing operation: Not found: Project my-gcp-project" "$log.err"
+  check "  no bq command runs after the bq $failing" bash -c "grep '^bq ' '$log' | tail -n 1 | grep -qF ' $failing '"
+done
+check 'a bq show that fails for another reason does not report the dataset as missing' lacks 'is missing: making it' "$work/fail-show.log.out"
+check 'a dataset that was not found is reported as missing, without the bq error' bash -c "grep -qF 'is missing: making it' '$work/first.log.out' && test ! -s '$work/first.log.err'"
 
 echo "$passed passed, $failed failed"
 ((failed == 0))
