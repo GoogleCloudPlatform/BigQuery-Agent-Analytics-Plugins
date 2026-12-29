@@ -10301,12 +10301,10 @@ def handle_hook(
         step_status = (
             str(matched_step.get("status") or "").upper() if matched_step else ""
         )
-        step_exit_code = (
-            transcript_mod.extract_tool_exit_code(
-                matched_step, tool_name=tool_name
-            )
-            if matched_step
-            else None
+        # Without its transcript step, the hook's own result gives the exit code.
+        step_exit_code = transcript_mod.extract_tool_exit_code(
+            {"content": hook_result} if matched_step is None else matched_step,
+            tool_name=tool_name,
         )
         step_error = str(matched_step.get("error") or "") if matched_step else ""
         step_error_code = (

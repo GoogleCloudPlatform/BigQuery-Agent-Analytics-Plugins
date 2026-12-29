@@ -82,6 +82,7 @@ _EVENT_KEYS = frozenset({
     "error_message",
     "redactions",
     "is_truncated",
+    "provisional",
     "content_keys",
     "preview",
 })
@@ -95,6 +96,7 @@ _INSPECT_KEYS = frozenset({
     "total_events",
     "matched_events",
     "event_count",
+    "provisional_hidden",
     "limit",
     "events",
     "warnings",
@@ -265,6 +267,77 @@ def _raw_row(event_id: str, second: int, **fields: Any) -> dict[str, Any]:
     }
     row.update(fields)
     return row
+
+
+def _live_row(
+    event_id: str, event_type: str, at: str, *, inv: str | None = "inv-1", **attrs: Any
+) -> dict[str, Any]:
+    """One row of a live session; `at` is its time on 2026-12-29 (whole seconds: a transcript row)."""
+    code = attrs.get("exit_code")
+    return schema.make_row(
+        event_type=event_type,
+        session_id="sess-live",
+        invocation_id=inv,
+        trace_id=_TRACE,
+        content={"text": event_id},
+        attributes=attrs,
+        status="ERROR" if code else "OK",
+        error_message=f"Command exited with code {code}" if code else None,
+        event_id=event_id,
+        timestamp=f"2026-12-29T{at}Z",
+    )
+
+
+def _live_tool_turn() -> list[list[dict[str, Any]]]:
+    """The rows of each hook of one live turn that ran two tools at once.
+
+    The transcript rows have the time their step was created, in whole seconds:
+    before the hook rows of the same call, which have the time of the hook.
+    """
+    read = {"tool_name": "read_file", "step_index": 2}
+    run = {"tool_name": "run_command", "step_index": 3, "exit_code": 2}
+    return [
+        [_live_row("session", "STATE_DELTA", "18:58:52.181480", inv=None)],
+        [
+            _live_row("user", "USER_MESSAGE_RECEIVED", "18:58:51", step_index=0),
+            _live_row("begin", "INVOCATION_STARTING", "18:58:52.588261", initial_num_steps=1),
+        ],
+        [_live_row("run-start", "TOOL_STARTING", "18:58:56.828810", step_index=3)],
+        [_live_row("read-start", "TOOL_STARTING", "18:58:56.841892", step_index=2)],
+        [
+            _live_row("ask", "LLM_RESPONSE", "18:58:52", step_index=1),
+            _live_row(
+                "read-hook", "TOOL_COMPLETED", "18:58:57.275873", transcript_pending=True, **read
+            ),
+        ],
+        [
+            _live_row("read-end", "TOOL_COMPLETED", "18:58:55", **read),
+            _live_row(
+                "run-hook", "TOOL_COMPLETED", "18:59:00.365301", transcript_pending=True, **run
+            ),
+        ],
+        [
+            _live_row("run-end", "TOOL_COMPLETED", "18:58:55", **run),
+            _live_row("reply", "LLM_RESPONSE", "18:59:00", step_index=4),
+            _live_row("answer", "AGENT_RESPONSE", "18:59:02.100000"),
+            _live_row("end", "INVOCATION_COMPLETED", "18:59:02.100200"),
+        ],
+    ]
+
+
+_LIVE_TOOL_TURN_ORDER = [
+    "user",
+    "session",
+    "begin",
+    "ask",
+    "run-start",
+    "read-start",
+    "read-end",
+    "run-end",
+    "reply",
+    "answer",
+    "end",
+]
 
 
 def _step(index: int, kind: str | None, **fields: Any) -> dict[str, Any]:
@@ -768,6 +841,103 @@ class InspectAndTailTests(unittest.TestCase):
         self.assertEqual(tool["event_id"], "sess-beta-e3")
         self.assertEqual(tool["span_id"], "3333333333333333")
         self.assertIs(tool["is_truncated"], False)
+
+    def test_live_tool_turn_is_in_order_without_the_replaced_provisional_rows(self) -> None:
+        for rows in _live_tool_turn():
+            self._enqueue(rows)
+        for mode in ("full", "metadata_only"):
+            with self.subTest(mode=mode):
+                payload = self._main_json(["inspect", "--privacy-mode", mode])
+                events = payload["events"]
+                self.assertEqual([e["event_id"] for e in events], _LIVE_TOOL_TURN_ORDER)
+                self.assertEqual((payload["total_events"], payload["provisional_hidden"]), (11, 2))
+                self.assertFalse(any(e["provisional"] for e in events))
+                run = events[_LIVE_TOOL_TURN_ORDER.index("run-end")]
+                self.assertEqual((run["status"], run["exit_code"]), ("ERROR", 2))
+                # A row moves, but keeps the time it was written with.
+                self.assertEqual(run["timestamp"], "2026-12-29T18:58:55.000000Z")
+        # A filter does not bring a replaced row back.
+        tools = self._main_json(["inspect", "--event-type", "TOOL_COMPLETED"])
+        self.assertEqual([e["event_id"] for e in tools["events"]], ["read-end", "run-end"])
+        rc, out, err = self._main(["inspect"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.count("TOOL_COMPLETED"), 2)
+        self.assertIn("2 provisional rows hidden", out)
+        self.assertNotIn("provisional=yes", out)
+
+    def test_provisional_tool_row_without_its_transcript_row_is_labeled(self) -> None:
+        # All but the last hook: the transcript row of the command is not here yet.
+        for rows in _live_tool_turn()[:-1]:
+            self._enqueue(rows)
+        payload = self._main_json(["inspect"])
+        events = payload["events"]
+        self.assertEqual([e["event_id"] for e in events], [*_LIVE_TOOL_TURN_ORDER[:7], "run-hook"])
+        self.assertEqual([e["event_id"] for e in events if e["provisional"]], ["run-hook"])
+        self.assertEqual(payload["provisional_hidden"], 1)
+        rc, out, err = self._main(["inspect"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.count("provisional=yes"), 1)
+        self.assertIn("1 provisional row hidden", out)
+        # The hook row of a model call is labeled too, and never hidden.
+        self._enqueue([
+            _live_row("hook-reply", "LLM_RESPONSE", "18:59:01.5", transcript_pending=True)
+        ])
+        payload = self._main_json(["inspect"])
+        labeled = [e["event_id"] for e in payload["events"] if e["provisional"]]
+        self.assertEqual(labeled, ["run-hook", "hook-reply"])
+        self.assertEqual(payload["provisional_hidden"], 1)
+
+    def test_order_moves_no_row_to_another_turn(self) -> None:
+        turn = [row for rows in _live_tool_turn() for row in rows]
+        # The next turn writes a step that the first one left behind, and its
+        # transcript started over, so it has a step 3 of its own.
+        nxt = {"inv": "inv-2"}
+        turn += [
+            _live_row("late", "LLM_RESPONSE", "18:59:01", step_index=5, **nxt),
+            _live_row("begin2", "INVOCATION_STARTING", "18:59:30.5", initial_num_steps=6, **nxt),
+            _live_row("ask2", "LLM_RESPONSE", "18:59:30", step_index=7, **nxt),
+            _live_row("run2-start", "TOOL_STARTING", "18:59:33.5", step_index=3, **nxt),
+            _live_row("run2-end", "TOOL_COMPLETED", "18:59:32", step_index=3, **nxt),
+        ]
+        self._write_dry_envelope(turn, "outbox-1-turns.json")
+        payload = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["event_id"] for e in payload["events"]],
+            [
+                *_LIVE_TOOL_TURN_ORDER[:9],
+                "late",
+                *_LIVE_TOOL_TURN_ORDER[9:],
+                "begin2",
+                "ask2",
+                "run2-start",
+                "run2-end",
+            ],
+        )
+
+    def test_steps_of_one_second_are_in_the_order_of_their_steps(self) -> None:
+        # PostToolUse writes the other steps that it read before the step of its tool.
+        self._enqueue([_live_row("start", "TOOL_STARTING", "18:59:00.4", step_index=2)])
+        self._enqueue([
+            _live_row("reply", "LLM_RESPONSE", "18:59:00", step_index=3),
+            _live_row("tool", "TOOL_COMPLETED", "18:59:00", step_index=2),
+        ])
+        events = self._main_json(["inspect"])["events"]
+        self.assertEqual([e["event_id"] for e in events], ["start", "tool", "reply"])
+
+    def test_rows_without_steps_keep_their_time_order(self) -> None:
+        rows = [
+            _raw_row("b", 2, timestamp="2026-12-05T00:00:02.250000Z"),
+            _raw_row("a", 2, timestamp="2026-12-05T00:00:02Z"),
+            _raw_row("d", 3, timestamp="2026-12-05T01:00:03+01:00"),
+            _raw_row("c", 2, timestamp="2026-12-05T00:00:02.9Z"),
+            # Attributes that cannot be read place no row.
+            _raw_row("e", 4, attributes="{broken", invocation_id=["x"]),
+            _raw_row("f", 5, attributes=json.dumps({"step_index": True})),
+        ]
+        self._write_dry_envelope(rows, "outbox-1-times.json")
+        payload = self._main_json(["inspect"])
+        self.assertEqual([e["event_id"] for e in payload["events"]], list("abcdef"))
+        self.assertEqual(payload["provisional_hidden"], 0)
 
     def test_metadata_only_flag_omits_payloads_from_full_spool_rows(self) -> None:
         self._seed_dry_run_sessions()
@@ -2291,6 +2461,20 @@ class InspectAndTailTests(unittest.TestCase):
         self.assertEqual(summary["stop_reason"], "count")
         self.assertEqual((summary["backlog_events"], summary["new_events"]), (3, 1))
         self.assertEqual(len(calls), 1)
+
+    def test_tail_reports_a_provisional_row_and_then_its_transcript_row(self) -> None:
+        hooks = _live_tool_turn()
+        for rows in hooks[:-1]:
+            self._enqueue(rows)
+        events, summary = self._follow(
+            ["--count", "4"], lambda: self._enqueue(hooks[-1]) and None
+        )
+        shown = [(e["event_id"], e["provisional"]) for e in events]
+        self.assertEqual(shown[7], ("run-hook", True))
+        self.assertEqual(
+            shown[8:], [("run-end", False), ("reply", False), ("answer", False), ("end", False)]
+        )
+        self.assertEqual((summary["backlog_events"], summary["new_events"]), (8, 4))
 
     def test_tail_follow_transcript_handles_partial_line(self) -> None:
         ti = _trace_inspector()

@@ -1032,6 +1032,62 @@ class _TranscriptCursor:
 # --- source discovery ---------------------------------------------------------------
 
 
+def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Rows in the order they happened, without the provisional rows that were replaced.
+
+    A hook row has the time its hook ran. A transcript row has the time its step was
+    created, in whole seconds, so by time alone a tool call can end before it starts.
+    Such a row goes right after the last row that must come before it: the start of its
+    turn or of its tool call, the provisional row it replaces, or, for a model reply,
+    the tool calls created before it. Rows only move later, and keep their timestamp.
+
+    As in the SQL views, a provisional TOOL_COMPLETED row (transcript_pending) is left
+    out once the session has the transcript row of the same step_index.
+    """
+    # By invocation: the key of its INVOCATION_STARTING row, and the first step after that.
+    begun: dict[str, tuple[tuple[Any, ...], int]] = {}
+    # By invocation and step: the key of the last hook row of a tool call.
+    hooked: dict[tuple[str, int], tuple[Any, ...]] = {}
+    replaced: set[int] = set()
+    placed: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    steps: list[tuple[tuple[Any, ...], int, str, bool, bool, dict[str, Any]]] = []
+    for key, row in sorted(items, key=lambda item: item[0]):
+        attrs = _parse_json_col(row.get("attributes"))
+        attrs = attrs if isinstance(attrs, dict) else {}
+        inv = row.get("invocation_id")
+        inv = inv if isinstance(inv, str) else ""
+        step = _strict_int(attrs.get("step_index"))
+        kind = row.get("event_type")
+        ended = kind == "TOOL_COMPLETED"
+        provisional = ended and attrs.get("transcript_pending") is True
+        if kind == "INVOCATION_STARTING":
+            begun.setdefault(inv, (key, _strict_int(attrs.get("initial_num_steps")) or 0))
+        if step is not None and (provisional or kind == "TOOL_STARTING"):
+            hooked[inv, step] = key
+        if step is None or not (ended or kind in ("LLM_RESPONSE", "LLM_ERROR")):
+            placed.append((key, row))
+            continue
+        if ended and not provisional:
+            replaced.add(step)
+        steps.append((key, step, inv, ended, provisional, row))
+    # In the order the steps were created, so a reply finds the tool calls before it.
+    steps.sort(key=lambda item: (item[0][0], item[1]))
+    last_end: dict[str, tuple[Any, ...]] = {}
+    for key, step, inv, ended, provisional, row in steps:
+        if provisional and step in replaced:
+            continue
+        start, first_step = begun.get(inv, ((), 0))
+        # An empty key is before every other one, and a longer one is right after its start.
+        floor = start if step >= first_step else ()
+        floor = max(floor, hooked.get((inv, step), ()) if ended else last_end.get(inv, ()))
+        if key < floor:
+            key = floor + key
+        if ended:
+            last_end[inv] = max(last_end.get(inv, ()), key)
+        placed.append((key, row))
+    return [row for _, row in sorted(placed, key=lambda item: item[0])]
+
+
 class _Group:
     """Rows of one session from spool envelopes, kept in timeline order."""
 
@@ -1046,7 +1102,7 @@ class _Group:
         self.paths.add(path)
 
     def rows(self) -> list[dict[str, Any]]:
-        return [row for _, row in sorted(self.items, key=lambda item: item[0])]
+        return _timeline(self.items)
 
 
 class _StateInfo:
@@ -1078,6 +1134,7 @@ class _Selection:
         known: frozenset[str] = frozenset(),
         baseline: frozenset[str] | None = None,
         epoch: int = 0,
+        hidden: int = 0,
     ) -> None:
         self.session_id = session_id
         self.kind = kind
@@ -1091,6 +1148,8 @@ class _Selection:
         # How often the transcript the rows were built from started over (0 for
         # spool rows): rows of a later epoch are new even when their ids repeat.
         self.epoch = epoch
+        # How many provisional rows were left out because their transcript row is there.
+        self.hidden = hidden
 
 
 class _EnvelopeSnapshot:
@@ -1434,14 +1493,16 @@ class _SourceReader:
         known: frozenset[str],
     ) -> _Selection:
         baseline = self._baseline_keys.get(session, frozenset()) if self._track else None
+        rows = group.rows()
         return _Selection(
             session,
             kind,
             sorted(group.paths),
-            group.rows(),
+            rows,
             warnings,
             known=known,
             baseline=baseline,
+            hidden=len(group.items) - len(rows),
         )
 
     # -- --transcript FILE -----------------------------------------------------
@@ -2002,6 +2063,7 @@ def _event_view(row: Mapping[str, Any], requested: str) -> tuple[dict[str, Any],
         "error_message": _redacted_display(error, _MAX_ERROR_CHARS) or None,
         "redactions": redactions,
         "is_truncated": row.get("is_truncated") is True,
+        "provisional": attrs.get("transcript_pending") is True,
         "content_keys": content_keys,
         "preview": _redacted_display(_preview_source(content), _MAX_PREVIEW_CHARS),
     }
@@ -2060,6 +2122,8 @@ def _event_lines(event: Mapping[str, Any], requested: str) -> list[str]:
         detail.append(f"redactions={event['redactions']}")
     if event.get("is_truncated"):
         detail.append("truncated=yes")
+    if event.get("provisional"):
+        detail.append("provisional=yes")
     if event.get("privacy_mode") and event["privacy_mode"] != requested:
         detail.append(f"privacy_mode={event['privacy_mode']}")
     if detail:
@@ -2135,9 +2199,13 @@ def _inspect_lines(
         lines.append("No local trace events found.")
     else:
         session = _short(selection.session_id, _MAX_ID_CHARS) or "(none)"
+        hidden = ""
+        if selection.hidden:
+            plural = "" if selection.hidden == 1 else "s"
+            hidden = f"{selection.hidden} provisional row{plural} hidden, "
         lines.append(
             f"Session: {session} ({len(events)} of {matched_count} matching events, "
-            f"{len(selection.rows)} total, privacy_mode={opts.mode})"
+            f"{len(selection.rows)} total, {hidden}privacy_mode={opts.mode})"
         )
         lines.append(f"Source: {selection.kind}{_paths_suffix(selection.paths)}")
         if not selection.rows:
@@ -2176,6 +2244,7 @@ def run_inspect(args: Any, cfg: Any) -> int:
                 "total_events": len(selection.rows),
                 "matched_events": len(matched),
                 "event_count": len(events),
+                "provisional_hidden": selection.hidden,
                 "limit": opts.limit,
                 "events": events,
                 "warnings": warnings,
