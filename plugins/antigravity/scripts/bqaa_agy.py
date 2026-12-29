@@ -2518,14 +2518,14 @@ def _destination_problems(
 ) -> list[str]:
     """What makes each of these names invalid; one that is not set is skipped.
 
-    A message may repeat the value, so redact it before it is printed.
+    Two values may only hold a secret together, so redact what is printed.
     """
     problems: list[str] = []
     for value, validate in (
         (gcp_project, _bq_rest.validate_gcp_project),
         (dataset, _bq_rest.validate_dataset_id),
         (table, _bq_rest.validate_table_id),
-        (location, _import_sibling("sql_dry_run").validate_location),
+        (location, _bq_rest.validate_location),
     ):
         if not value:
             continue
@@ -3861,6 +3861,13 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 "live_bigquery",
                 False,
                 "cannot run --live check without gcp_project and dataset configured",
+            )
+        elif _destination_problems(gcp_project, dataset, table, None):
+            # A name such as `..` would change what a request is for.
+            _record(
+                "live_bigquery",
+                False,
+                "cannot run --live check with an invalid destination (see config_resolution)",
             )
         else:
             client = _bq_rest.BigQueryRestClient.from_config(cfg)

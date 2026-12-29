@@ -140,6 +140,8 @@ class LoopbackBQServer:
         # tables.insert request.
         self.missing_table_inserts = 0
         self.created_tables: list[Any] = []
+        # The path of each GET request.
+        self.gets: list[str] = []
         self._lock = threading.Lock()
         self._server = http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), self._make_handler()
@@ -166,6 +168,7 @@ class LoopbackBQServer:
 
             def do_GET(self) -> None:  # noqa: N802
                 with parent._lock:
+                    parent.gets.append(self.path)
                     if "/tables/" in self.path:
                         status = parent.table_status
                     else:
@@ -229,6 +232,7 @@ class CliAndE2ETests(unittest.TestCase):
         args: list[str],
         *,
         extra_env: dict[str, str] | None = None,
+        cli_path: Path = _CLI_PATH,
     ) -> subprocess.CompletedProcess[str]:
         env = {
             "PATH": os.environ.get("PATH", ""),
@@ -254,7 +258,7 @@ class CliAndE2ETests(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
-            [sys.executable, str(_CLI_PATH), *args],
+            [sys.executable, str(cli_path), *args],
             capture_output=True,
             text=True,
             env=env,
@@ -1369,6 +1373,114 @@ class CliAndE2ETests(unittest.TestCase):
                     self.assertIn(f"  [{marker}] config_resolution: ", out)
                     self.assertEqual(rc, 1 if named and enabled else 0, out + err)
                     self.assertNotIn(secret, out + err)
+
+    def test_invalid_destination_errors_hide_a_split_secret(self) -> None:
+        """`enable` and `doctor` never show a secret that a hidden character splits.
+
+        The value is quoted in the error, where such a character would turn into
+        text such as `\\u200b` and keep the secret from being recognized.
+        """
+        secret = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        flags = {
+            "gcp_project": "--gcp-project",
+            "dataset": "--dataset",
+            "table": "--table",
+            "location": "--location",
+        }
+        valid = {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"}
+        cfg = self.root / "split-cfg" / "bqaa.json"
+        cfg.parent.mkdir()
+        where = ["--config", str(cfg), "--workspace", str(self.workspace)]
+        for split in ("\x07", "\x1b[31m", "\x85", "\u200b", "\u034f", "\u2028", "\xa0", "\n"):
+            value = f"ghp_{split}{secret}!"
+            for name, flag in flags.items():
+                for as_json in ([], ["--json"]):
+                    with self.subTest(split=ascii(split), name=name, as_json=as_json):
+                        cfg.unlink(missing_ok=True)
+                        rc, out, err = self._main_in_process(
+                            ["enable", *where, flag, value, *as_json]
+                        )
+                        self.assertEqual(rc, 1, out + err)
+                        self.assertFalse(cfg.exists())
+                        shown = out + err
+
+                        cfg.write_text(
+                            json.dumps({"defaults": {**valid, name: value}}), encoding="utf-8"
+                        )
+                        rc, out, err = self._main_in_process(["doctor", *where, *as_json])
+                        self.assertEqual(rc, 1, out + err)
+                        (line,) = [ln for ln in out.splitlines() if "Invalid " in ln]
+                        shown += line + err
+                        self.assertEqual(shown.count("[REDACTED"), 2, shown)
+                        for part in (secret[:12], secret[-12:]):
+                            self.assertNotIn(part, shown)
+
+    def test_enable_and_doctor_run_without_sql_dry_run(self) -> None:
+        """Both still check the location when the SQL dry-run tool is not installed."""
+        plugin = self._make_valid_plugin_fixture()
+        shutil.rmtree(plugin / "scripts")
+        shutil.copytree(
+            _SCRIPTS_DIR, plugin / "scripts",
+            ignore=shutil.ignore_patterns("sql_dry_run.py", "__pycache__"),
+        )
+        where = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+        good = ["--gcp-project", "demo-gcp", "--dataset", "ds"]
+        for argv, rc, shown in (
+            (["enable", *good], 0, "Enabled BigQuery Agent Analytics"),
+            (["enable", "--location", "EU"], 0, "Enabled BigQuery Agent Analytics"),
+            (["enable", "--location", "E U"], 1, "Invalid BigQuery location 'E U'"),
+            (["doctor"], 0, "[PASS] config_resolution"),
+        ):
+            with self.subTest(argv=argv):
+                proc = self._run_cli([*argv, *where], cli_path=plugin / "scripts" / "bqaa_agy.py")
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertEqual(proc.returncode, rc, proc.stdout + proc.stderr)
+                self.assertIn(shown, proc.stdout + proc.stderr)
+
+    def test_doctor_live_sends_nothing_for_an_invalid_destination(self) -> None:
+        """`doctor --live` gets no token and sends no request for an invalid name.
+
+        `..` is not escaped in a URL, so the request would be for something else.
+        The location is not part of any request, so an invalid one stops nothing.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        valid = {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds", "table": "t"}
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        argv = [
+            "doctor", "--live", "--json", "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--plugin-root", str(self._make_valid_plugin_fixture()),
+        ]
+        provider = bqaa_agy._bq_rest.TokenProvider
+        client = bqaa_agy._bq_rest.BigQueryRestClient
+        for saved, sends in (
+            ({"gcp_project": ".."}, False),
+            ({"dataset": "agent-analytics"}, False),
+            ({"table": "."}, False),
+            ({"gcp_project": "..", "dataset": "agent-analytics", "table": ".."}, False),
+            ({"location": "U S"}, True),
+            ({}, True),
+        ):
+            with self.subTest(saved=saved):
+                self.config_path.write_text(
+                    json.dumps({"defaults": {**valid, **saved}}), encoding="utf-8"
+                )
+                self.server.gets.clear()
+                with mock.patch.object(
+                    provider, "get_token", autospec=True, side_effect=provider.get_token
+                ) as get_token, mock.patch.object(
+                    client, "check_access", autospec=True, side_effect=client.check_access
+                ) as check_access:
+                    rc, out, err = self._main_in_process(argv)
+                checks = {c["name"]: c for c in json.loads(out)["checks"]}
+                live = checks["live_bigquery"]
+                self.assertEqual(checks["config_resolution"]["ok"], not saved, out + err)
+                self.assertEqual(rc, 1 if saved else 0, out + err)
+                self.assertEqual((live["ok"], live["advisory"]), (sends, False), live)
+                self.assertEqual(check_access.call_count, int(sends))
+                self.assertEqual(get_token.called, sends)
+                self.assertEqual(bool(self.server.gets), sends, self.server.gets)
 
     def test_status_and_doctor_flag_an_unrecognized_privacy_mode(self) -> None:
         """A privacy_mode typo shows as metadata_only, with a warning, and fails `doctor`.

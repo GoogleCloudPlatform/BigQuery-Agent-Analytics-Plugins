@@ -5485,6 +5485,66 @@ class RedactDiagnosticTests(unittest.TestCase):
         )
 
 
+class InvalidDestinationNameTests(unittest.TestCase):
+    """How the project, dataset, table, and location checks show an invalid value."""
+
+    _CHECKS = (
+        "validate_gcp_project", "validate_dataset_id", "validate_table_id", "validate_location",
+    )
+
+    def _error(self, check: str, value: str) -> str:
+        with self.assertRaises(ValueError) as ctx:
+            getattr(bigquery_rest, check)(value)
+        return str(ctx.exception)
+
+    def test_a_secret_is_hidden_whatever_splits_it(self) -> None:
+        secret = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        splits = (
+            "", "\x00", "\x07", "\t", "\n", "\r\n", "\x1b", "\x1b[31m", "\x1b]0;x\x07",
+            "\x1b\u200b[31m", "\x7f", "\x85", "\xa0", "\xad", "\u034f", "\u200b", "\u200b\x07",
+            "\u2028", "\u202e", "\u2060", "\u3164", "\ue000", "\ufe0f", "\ufeff", "\ud800",
+            "\U000e0041", " ", "\u00e9",
+        )
+        for check in self._CHECKS:
+            for split in splits:
+                for value in (f"ghp_{split}{secret}!", f"x! ghp_{secret[:9]}{split}{secret[9:]}"):
+                    with self.subTest(check=check, split=ascii(split), value=ascii(value)):
+                        message = self._error(check, value)
+                        self.assertIn("'[REDACTED]'", message)
+                        for part in (secret[:9], secret[-9:]):
+                            self.assertNotIn(part, message)
+
+    def test_characters_that_cannot_be_shown_are_left_out_and_said_to_be(self) -> None:
+        note = "(without characters that cannot be shown)"
+        for check in self._CHECKS:
+            for hidden in ("\x07", "\n", "\x1b[31m", "\u200b", "\u2028", "\ufeff"):
+                with self.subTest(check=check, hidden=ascii(hidden)):
+                    message = self._error(check, f"na{hidden}me")
+                    self.assertIn(f"'name' {note}", message)
+                    self.assertTrue(message.isprintable(), ascii(message))
+                    self.assertNotIn("\\", message)
+            with self.subTest(check=check):
+                message = self._error(check, "donn\u00e9es !")
+                self.assertIn("'donn\u00e9es !'", message)
+                self.assertNotIn(note, message)
+
+    def test_a_long_value_is_cut_to_80_characters(self) -> None:
+        for check in self._CHECKS:
+            with self.subTest(check=check):
+                message = self._error(check, "a b" * 2000)
+                shown = message.split("'")[1]
+                self.assertEqual((len(shown), shown[-3:]), (80, "..."))
+                self.assertLess(len(message), 400)
+
+    def test_location_names(self) -> None:
+        for value in ("US", "EU", "us-central1", "northamerica-northeast1"):
+            with self.subTest(value=value):
+                self.assertEqual(bigquery_rest.validate_location(value), value)
+        for bad in (None, "", 7, "U", "-us", "us-", "us--central1", "US;id", "US\n", "\u0660\u0661"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bigquery_rest.validate_location(bad)
+
+
 class SpoolSecurityAndLockTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
