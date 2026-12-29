@@ -17174,25 +17174,42 @@ def _next_entry_after_value(
 
 
 def _shell_escaped_mapping_value(
-    text: str, val_open: int, stop: int, quote_stack: list[str]
+    text: str,
+    val_open: int,
+    stop: int,
+    quote_stack: list[str],
+    cursor: list[int],
+    memo: dict[tuple[int, int, int, bool], bool],
 ) -> tuple[int, int, int] | None:
-  """Scans a mapping value that opens with a shell-escaped single quote.
+  """Scans a mapping value that opens with a quote after escaped backslashes.
 
   JSON never escapes a single quote, so an even run of 2 to 8 backslashes
   before one at ``val_open`` is a shell escape in a JSON string
-  (``token: \\\\'v`` for ``token: \\'v``). Such a value runs as the same
-  value after ``key=`` does (see _scan_escaped_quote_assign_end), and a
-  double quote ends it only when it closes a string open around the key,
-  as ``quote_stack`` holds them. Returns where the value's text starts,
-  where it ends, before its own closing quote when it has one, so that
-  quote stays with the opening one, and where the scan goes on. Returns
-  None for any other value.
+  (``token: \\\\'v`` for ``token: \\'v``). A double quote may come after an
+  escaped backslash too (``token: \\\\"v``) when it opens a value (see
+  _opens_value). Such a value runs as the same value after ``key=`` does
+  (see _scan_escaped_quote_assign_end), and a double quote ends one in
+  single quotes only when it closes a string open around the key, as
+  ``quote_stack`` holds them. ``cursor`` and ``memo`` are those of
+  _next_entry_before_quote. Returns where the value's text starts, where it
+  ends, before its own closing quote when it has one, so that quote stays
+  with the opening one, and where the scan goes on. Returns None for any
+  other value.
   """
   run_end = val_open
-  while run_end < stop and run_end - val_open < 9 and text[run_end] == "\\":
+  while run_end < stop and run_end - val_open < 12 and text[run_end] == "\\":
     run_end += 1
   run = run_end - val_open
-  if run not in (2, 4, 6, 8) or run_end >= stop or text[run_end] != "'":
+  quote = text[run_end : run_end + 1]
+  if run in (0, 1, 3, 7) or run_end >= stop or quote not in "'\"":
+    return None
+  level = run
+  if quote == '"':
+    level = _quote_open_bs_level(run)
+    opened = _open_dq_levels(text, cursor, val_open)
+    if not _opens_value(text, run_end, opened, stop, memo):
+      return None
+  elif run not in (2, 4, 6, 8):
     return None
   open_levels = 0
   for frame in quote_stack:
@@ -17201,14 +17218,23 @@ def _shell_escaped_mapping_value(
       open_levels |= len(frame)
   body = run_end + 1
   end = _scan_escaped_quote_assign_end(
-      text, body, run, "'", stop, open_levels=open_levels
+      text,
+      body,
+      level,
+      quote,
+      stop,
+      open_levels=open_levels,
+      cursor=cursor,
+      memo=memo,
   )
-  if end - 1 - run >= body and text[end - 1] == "'":
+  if end - 1 - level >= body and text[end - 1] == quote:
     k = end - 1
     while k > body and text[k - 1] == "\\":
       k -= 1
-    if _matches_bs_quote_count(end - 1 - k, run):
-      return body, end - 1 - run, end
+    if end - 1 - k == run:
+      return body, k, end
+    if _matches_bs_quote_count(end - 1 - k, level):
+      return body, end - 1 - level, end
   return body, end, end
 
 
@@ -17450,10 +17476,18 @@ def _collect_mapping_secret_spans(
         pos = max(pos, q_at + 1)
         continue
 
-    shell = _shell_escaped_mapping_value(text, val_open, hdr_stop, quote_stack)
+    shell = _shell_escaped_mapping_value(
+        text, val_open, hdr_stop, quote_stack, dq_cursor, pair_memo
+    )
     if shell is not None:
       val_start, val_end, next_pos = shell
-      _emit_mapping_secret_value(text, val_start, val_end, spans)
+      quote = text[val_start - 1]
+      if val_end < next_pos and text.find(quote, val_start, val_end) != -1:
+        # The value took in that of the next entry. Both are masked as one, with
+        # their quotes.
+        spans.append(_assign_val_span(text, val_open, next_pos))
+      else:
+        _emit_mapping_secret_value(text, val_start, val_end, spans)
       pos = max(pos, next_pos)
       continue
 
@@ -18249,6 +18283,24 @@ def _is_closer_before_secret_key(text: str, quote_at: int, stop: int) -> bool:
   )
 
 
+def _escaped_quote_end(
+    text: str, pos: int, run: int, unit: int, opened: int, stop: int
+) -> tuple[int, bool]:
+  """Returns where the string that starts at ``pos``, after a single quote with
+  ``run`` backslashes, ends, or -1 after more than 8 of them, and whether a quote
+  closes it (see _string_end). A single quote after as many backslashes does, and
+  one after fewer of them ends the string around it."""
+  if run > 8:
+    return -1, False
+  closed = True
+  while closed:
+    pos, closed = _string_end(text, pos, unit, opened, True, stop)
+    escapes = _leading_backslashes(text, pos - 1)
+    if closed and escapes <= run:
+      return (pos, True) if escapes == run else (pos - 1 - escapes, False)
+  return pos, False
+
+
 def _quote_opens(
     text: str,
     quote_at: int,
@@ -18264,19 +18316,27 @@ def _quote_opens(
   The quotes pair up in only one of the two cases, unless the text was cut or
   holds a stray quote (see _quotes_pair_up). What comes right after it may tell
   too (see _NOT_AFTER_STRING_RE). ``opened`` tells which strings are open around
-  the value before the quote (see _open_dq_levels). This is
+  the value before the quote (see _open_dq_levels). A single quote after
+  backslashes pairs up only with the next one after as many of them. This is
   bigquery_rest._diag_quote_opens.
   """
   run = _leading_backslashes(text, quote_at)
-  unit = run + 1 if text[quote_at] == '"' else 1
+  unit = _quote_open_bs_level(run) + 1 if text[quote_at] == '"' else 1
+  body = quote_at + 1
   if text[quote_at] == "'":
-    if run:
-      return None, -1, False
     while unit <= opened:
       unit *= 2
-  elif unit not in (1, 2, 4, 8):
+    if run:
+      # The next quote with the same escape closes the string, unless only the key
+      # of another secret comes before it. That quote then opens the next value.
+      end, closed = _escaped_quote_end(text, body, run, unit, opened, stop)
+      m = _NEXT_SECRET_KEY_RE.match(text, body, stop)
+      if m is not None and m.end() == end and is_sensitive_key(m.group(1)):
+        return False, end, closed
+      opens = closed and _AFTER_STRING_RE.match(text, end, stop) is not None
+      return opens or None, end, closed
+  elif unit > 8:
     return None, -1, False
-  body = quote_at + 1
   glued = _NOT_AFTER_STRING_RE.match(text, body, stop) is not None
   if opened & unit and text[quote_at] == '"':
     if not glued:
@@ -18307,11 +18367,12 @@ def _opens_value(
   open before it, or the quotes after it do not show that it closes that string.
 
   ``opened`` tells which strings in double quotes are open before it. One in single
-  quotes may be open when such a quote comes before it on its line. The other
-  arguments are those of _quote_opens. This is bigquery_rest._diag_opens_value.
+  quotes may be open when such a quote comes before it on its line, unless it
+  comes after a backslash. The other arguments are those of _quote_opens. This is
+  bigquery_rest._diag_opens_value.
   """
   if text[quote_at] == '"':
-    level = _leading_backslashes(text, quote_at) + 1
+    level = _quote_open_bs_level(_leading_backslashes(text, quote_at)) + 1
     if not opened & level:
       return True
     # The string that seems to be open may start at a stray quote.
@@ -18320,6 +18381,8 @@ def _opens_value(
     before = text.rfind("'", 0, quote_at)
     between = text[before + 1 : quote_at]
     if before == -1 or "\n" in between or "\r" in between:
+      return True
+    if text[quote_at - 1] == "\\":
       return True
   opens, end, closed = _quote_opens(text, quote_at, opened, stop, memo)
   if opens is None:
@@ -18532,7 +18595,8 @@ def _next_entry_before_quote(
   quote opens the value of the next entry (``password="abc host="db1"``,
   ``api_key=\\'abc"token='xyz'``). The value before it then has no closing quote
   of its own. A single quote may also come after an even run of backslashes, a
-  shell escape in a JSON string (``password=\\\\'abc token=\\\\'v\\\\'``). After
+  shell escape in a JSON string (``password=\\\\'abc token=\\\\'v\\\\'``), and a
+  double quote after an escaped backslash (``token=\\\\"v\\\\"``). After
   a secret key, the value may also start with punctuation, when the other quotes
   on the line show that this one opens it (see _quote_opens), or, when they do
   not tell, the text up to the next one or right after it does (see
@@ -18559,9 +18623,8 @@ def _next_entry_before_quote(
     run_start -= _leading_backslashes(text, quote_at)
     outer = False
   run = quote_at - run_start
-  if run not in (0, 1, 3, 7) and not (
-      run in (2, 4, 6, 8) and text[quote_at] == "'"
-  ):
+  if run > 8 and (text[quote_at] == "'" or _quote_open_bs_level(run) > 7):
+    # Four levels of JSON or more write the quote this way.
     return None
   key = _key_before_value(text, lo, run_start)
   if key is None:
@@ -18586,7 +18649,7 @@ def _next_entry_before_quote(
           text, quote_at, opened, stop, memo
       )
       opens = opens or tells
-      one = opens is None and not closed
+      one = opens is None and not closed and (not run or text[quote_at] == '"')
     if opens is False or (
         opens is None
         and not _opens_punctuation_value(text, lo, quote_at, run, stop)
@@ -19693,10 +19756,17 @@ def _scan_assign_val_part(
         nested_end = _escaped_break_end(text, j + 1, n)
         if _bare_secret_entry_starts(text, nested_end, n):
           return i, None
-      if (bs_cnt & 1) and j < n and text[j] in ('"', "'"):
+      if j < n and text[j] in ('"', "'") and (
+          bs_cnt & 1
+          or text[j] == '"'
+          and i == val_start
+          and _opens_value(
+              text, j, _open_dq_levels(text, quote_cursor, i), n, pair_memo
+          )
+      ):
         if i == val_start:
           # The value opens with an escaped quote (key=\"v w\" in a JSON
-          # string) and runs to its matching quote.
+          # string, or key=\\"v w\\") and runs to its matching quote.
           end = _scan_escaped_quote_assign_end(
               text,
               j + 1,

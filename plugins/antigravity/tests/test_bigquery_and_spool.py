@@ -4314,6 +4314,21 @@ class RedactDiagnosticTests(unittest.TestCase):
                 'err="cut password=" v_secret" host=db1',
                 'err="cut password="[REDACTED]" host=db1',
             ),
+            # Escaped quotes too.
+            (r"password: \' & token: \'v_secret\'", "password=[REDACTED]"),
+            (
+                r"x='a' password: \' & token: \'v_secret\' host='db1'",
+                "x='a' password=[REDACTED] host='db1'",
+            ),
+            (
+                r"x='a' api_key=\' & token=\'v_secret\' host='db1'",
+                "x='a' api_key=[REDACTED] host='db1'",
+            ),
+            (r"api_key=\' & token=\';v_secret\' x", "api_key=[REDACTED] x"),
+            (r"token=\\' & password=\\'v_secret\\'", "token=[REDACTED]"),
+            (r"token=\\\\' & password=\\\\'v_secret\\\\' x", "token=[REDACTED] x"),
+            (r'token=\\" & password=\\"v_secret\\" x', "token=[REDACTED] x"),
+            (r'password: \\" & token: \\"v_secret\\" x', "password=[REDACTED] x"),
         )
         for text, masked in cases:
             after = masked.partition("[REDACTED]")[2].lstrip("'\"")

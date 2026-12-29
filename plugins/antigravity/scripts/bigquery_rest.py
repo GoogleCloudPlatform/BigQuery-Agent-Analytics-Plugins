@@ -689,6 +689,33 @@ def _diag_quotes_pair_up(
     return known
 
 
+def _diag_leading_backslashes(text: str, pos: int) -> int:
+    """Returns how many backslashes come right before `pos`."""
+    start = pos
+    while start > 0 and text[start - 1] == "\\":
+        start -= 1
+    return pos - start
+
+
+def _diag_escaped_quote_end(
+    text: str, pos: int, run: int, unit: int, opened: int
+) -> tuple[int, bool]:
+    """Returns where the string that starts at `pos`, after a single quote with
+    `run` backslashes, ends, or -1 after more than 8 of them, and whether a quote
+    closes it (see _diag_string_end). A single quote after as many backslashes
+    does, and one after fewer of them ends the string around it. This is
+    sanitize._escaped_quote_end."""
+    if run > 8:
+        return -1, False
+    closed = True
+    while closed:
+        pos, closed = _diag_string_end(text, pos, unit, opened, True)
+        escapes = _diag_leading_backslashes(text, pos - 1)
+        if closed and escapes <= run:
+            return (pos, True) if escapes == run else (pos - 1 - escapes, False)
+    return pos, False
+
+
 def _diag_quote_opens(
     text: str,
     quote_at: int,
@@ -705,21 +732,28 @@ def _diag_quote_opens(
     holds a stray quote (see _diag_quotes_pair_up). What comes right after it may
     tell too (see _DIAG_NOT_AFTER_STRING_RE). `opened` tells which strings are open
     around the value before the quote (see _diag_open_levels). `end` is where the
-    string that it may open ends, when that is known. This is
+    string that it may open ends, when that is known. A single quote after
+    backslashes pairs up only with the next one after as many of them. This is
     sanitize._quote_opens.
     """
-    run = 0
-    while run < quote_at and text[quote_at - run - 1] == "\\":
-        run += 1
-    unit = run + 1 if text[quote_at] == '"' else 1
+    run = _diag_leading_backslashes(text, quote_at)
+    unit = run + 1 & -(run + 1) if text[quote_at] == '"' else 1
+    body = quote_at + 1
     if text[quote_at] == "'":
-        if run:
-            return None, -1, False
         while unit <= opened:
             unit *= 2
-    elif unit not in (1, 2, 4, 8):
+        if run:
+            # The next quote with the same escape closes the string, unless only
+            # the key of another secret comes before it. That quote then opens the
+            # next value.
+            end, closed = _diag_escaped_quote_end(text, body, run, unit, opened)
+            found = _DIAG_NEXT_SECRET_KEY_RE.match(text, body)
+            if found is not None and found.end() == end:
+                return False, end, closed
+            opens = closed and _DIAG_AFTER_STRING_RE.match(text, end) is not None
+            return opens or None, end, closed
+    elif unit > 8:
         return None, -1, False
-    body = quote_at + 1
     glued = _DIAG_NOT_AFTER_STRING_RE.match(text, body) is not None
     if opened & unit and text[quote_at] == '"':
         if not glued:
@@ -755,9 +789,8 @@ def _diag_opens_value(
     the key on its line, and then the quotes after it tell. The last three
     arguments are those of _diag_quote_opens."""
     if text[quote_at] == '"':
-        level = 1
-        while level <= quote_at and text[quote_at - level] == "\\":
-            level += 1
+        level = _diag_leading_backslashes(text, quote_at) + 1
+        level &= -level
         if not opened & level:
             return True
         # The string that seems to be open may start at a stray quote.
@@ -766,6 +799,8 @@ def _diag_opens_value(
         before = text.rfind("'", 0, key_at)
         between = text[before + 1 : key_at]
         if before == -1 or "\n" in between or "\r" in between:
+            return True
+        if text[quote_at - 1] == "\\":
             return True
     opens, end, closed = _diag_quote_opens(text, quote_at, opened, memo, end)
     if opens is None:
@@ -867,7 +902,8 @@ def _diag_next_entry(
     the value of the next entry (`password="abc host="db1"`,
     `api_key=\\'abc"token='xyz'`). The value before it then has no closing quote
     of its own. A single quote may also come after an even run of backslashes, a
-    shell escape in a JSON string (`password=\\\\'abc token=\\\\'v\\\\'`). After
+    shell escape in a JSON string (`password=\\\\'abc token=\\\\'v\\\\'`), and a
+    double quote after an escaped backslash (`token=\\\\"v\\\\"`). After
     a secret key, the value may also start with punctuation, when the other
     quotes on the line show that this one opens it (see _diag_quote_opens), or,
     when they do not tell, the text up to the next one or right after it does
@@ -895,8 +931,8 @@ def _diag_next_entry(
             start -= 1
         outer = False
     run = stop - start
-    shell = run in (2, 4, 6, 8) and text[stop] == "'"
-    if not (run in (0, 1, 3, 7) or shell):
+    if run > 8 and (text[stop] == "'" or run % 16 == 15):
+        # Four levels of JSON or more write the quote this way.
         return None
     key = _diag_key_before_value(text, lo, start)
     if key is None:
@@ -913,7 +949,7 @@ def _diag_next_entry(
     if secret and not outer:
         tells, string_end, closed = _diag_quote_opens(text, stop, opened, memo)
         opens = opens or tells
-        one = opens is None and not closed
+        one = opens is None and not closed and (not run or text[stop] == '"')
         if opens is False or (
             opens is None
             and not _diag_opens_punctuation_value(text, lo, stop, run)
@@ -1626,7 +1662,7 @@ def _diag_secret_value(
     depth = run_end - start
     plain_start = start
     opened = _diag_open_levels(text, levels, start)
-    if depth <= 8 and run_end < len(text) and text[run_end] in "'\"":
+    if depth <= 11 and run_end < len(text) and text[run_end] in "'\"":
         quote = text[run_end]
         body = run_end + 1
         kind = (quote, depth, opened)

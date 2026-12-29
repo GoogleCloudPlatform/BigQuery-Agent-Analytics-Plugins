@@ -25422,6 +25422,77 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertNotIn("S3cr3t", redact(text))
       text = json.dumps({"c": text, "k": 1})
 
+  def test_secret_after_an_open_escaped_quote_is_masked(self) -> None:
+    """The same holds for escaped quotes, as a shell command, the repr of a string,
+    or JSON writes them. Q stands for each of them."""
+    red = "[REDACTED]"
+    for text, want in (
+        ("token=Q & password=QS3cr3tVal1Q", f"token={red}"),
+        ("x='a' api_key=Q & token=QS3cr3tVal1Q host='db1'", f"x='a' api_key={red} host='db1'"),
+        ("password: Q & token: QS3cr3tVal1Q", f"password: {red}"),
+        ("x='a' password: Q & token: QS3cr3tVal1Q host='db1'", f"x='a' password: {red} host='db1'"),
+        ("--token Q --password QS3cr3tVal1Q x", f"--token {red} x"),
+        ("f(token=Q & password=QS3cr3tVal1Q, host='db1')", f"f(token={red}, host='db1')"),
+        ("token=Q & password=QS3cr3tVal1", f"token={red}"),
+        # The secret may start with a symbol or a space.
+        ("token=Q;S3cr3tVal1Q x", f"token={red} x"),
+        ("api_key=Q & token=Q;S3cr3tVal1Q x", f"api_key={red} x"),
+        ("token=Q & password=Q=S3cr3tVal1Q x", f"token={red} x"),
+        ("token=Qpassword=Q S3cr3tVal1Q x", f"token={red} x"),
+        ("token: Qpassword: Q=S3cr3tVal1Q x", f"token: {red} x"),
+        # More secrets may come before or after it.
+        ("token=Q & password=Q & api_key=Q S3cr3tVal1Q x", f"token={red} & api_key={red} x"),
+        ("token=Q & password=QS3cr3tVal1Q api_key=QS3cr3tVal2Q x", f"token={red} api_key={red} x"),
+        ("token=QS3cr3tVal1Q & password=Q S3cr3tVal2Q x", f"token={red} & password={red} x"),
+        ("password: Q --token QS3cr3tVal1Q x", f"password: {red} x"),
+        # The quotes stay around a value that is closed.
+        ("password: QS3cr3tVal1Q x", f"password: {red} x"),
+        # Text that ends at such a quote is no gap.
+        ("token=QS3cr3tVal1 & password=Q=S3cr3tVal2Q x", f"token={red} & password={red} x"),
+    ):
+      for quote in (r"\'", r"\\'", r'\\"'):
+        self._check_every_surface(
+            text.replace("Q", quote), want, depths=3, fallback=": " not in text
+        )
+    # Four backslashes are the JSON form of the second quote.
+    for text in (
+        r"token=\\\\' & password=\\\\'S3cr3tVal1\\\\' x",
+        r"token=\\\\' & password=\\\\'=S3cr3tVal1\\\\' x",
+    ):
+      self._check_every_surface(text, f"token={red} x", depths=2)
+
+  def test_secret_after_an_open_quote_of_another_kind_is_masked(self) -> None:
+    """The open quote before the gap and the quotes of the secret may differ."""
+    quotes = ("'", '"', r"\'", r"\\'", r'\"', r'\\"')
+    for first, second in ((a, b) for a in quotes for b in quotes):
+      text = f"x='a' token={first} & password={second}S3cr3tVal1{second} host='db1'"
+      for depth in range(3):
+        with self.subTest(depth=depth, case=text):
+          outputs = [sanitize.redact_text(text), bigquery_rest.redact_diagnostic(text, 0)]
+          with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+            outputs.append(bigquery_rest.redact_diagnostic(text, 0))
+          for output in outputs:
+            self.assertNotIn("S3cr3t", output)
+            if depth:
+              json.loads(output)
+        text = json.dumps({"c": text, "k": 1})
+
+  def test_escaped_quote_that_ends_a_string_opens_no_value(self) -> None:
+    """A quote after an escaped backslash may end a JSON string instead."""
+    red = "[REDACTED]"
+    for text, want in (
+        (r'{"a": "password: \\"}', r'{"a": "password: \\"}'),
+        (r'{"a": "password: \\", "b": "x y"}', r'{"a": "password: \\", "b": "x y"}'),
+        (r'{"a": "password: \\", "token": "S3cr3tVal1"}', rf'{{"a": "password: \\", "token": {red}}}'),
+    ):
+      self._check_every_surface(text, want, depths=3, fallback=False)
+    self._check_every_surface(
+        r'{"a": "password=\\", "b": "x y"}',
+        rf'{{"a": "password={red}", "b": "x y"}}',
+        depths=1,
+        fallback=False,
+    )
+
   def test_quotes_without_a_pair_do_not_hide_the_next_secret(self) -> None:
     """The quote after a secret key opens its value when the quotes on the line
     do not pair up, as a string before or after the value was cut, or a word has
@@ -25660,6 +25731,20 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
               sanitize._opens_value(text, at, opened, len(text), {}),
               bigquery_rest._diag_opens_value(text, at, at, opened, {}),
           )
+    # Keys and escaped quotes.
+    atoms = (
+        "'", r"\'", r"\\'", r"\\\\'", '"', r'\"', r'\\"', "\\" * 9 + "'",
+        " token=", " password: ", " host=", " & ", ",", " ", "a", "=",
+    )
+    for _ in range(4000):
+      text = "".join(rng.choices(atoms, k=rng.randint(2, 10)))
+      opened = rng.randrange(4)
+      for at in (i for i, char in enumerate(text) if char in "'\""):
+        with self.subTest(text=text, quote=at, opened=opened):
+          self.assertEqual(
+              sanitize._quote_opens(text, at, opened, len(text), {}),
+              bigquery_rest._diag_quote_opens(text, at, opened, {}),
+          )
     # An apostrophe on the line before opens no string on this one.
     for lead, opens in (("it's\n", True), ("it's ", False)):
       text = f"{lead}token=')v 'x' y"
@@ -25873,6 +25958,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "mapping values after a gap": lambda n: 'token: " & password: "b" ' * n,
         "secrets before a cut string": lambda n: "x='a' password=' b' err=\"cut " * n,
         "strings that code joins": lambda n: '"token=" + f("b") ' * n,
+        "open escaped quotes": lambda n: r"token=\' & " * (2 * n),
+        "secrets after an escaped quote": lambda n: r"token=\' & password=\'b\' " * n,
+        "secrets after a quote and a backslash": lambda n: r'token=\\" & password=\\"b\\" ' * n,
+        "mapping values after an escaped quote": lambda n: r"token: \' & password: \'b\' " * n,
+        "mapping values after a backslash": lambda n: r'token: \\" & password: \\"b\\" ' * n,
+        "quotes with more backslashes": lambda n: r"token=\'" + r" password=\\' b\\\'" * (2 * n),
         "secrets read in many passes": lambda n: (
             "x_token=\"a --password \" api_key='& token=',api_key=' b\\' --token ') (token=' c token: ' "
         ) * n,
