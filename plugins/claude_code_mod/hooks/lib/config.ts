@@ -197,6 +197,26 @@ const readBoolOption = (name: string, value: unknown, fallback: boolean, warning
 
 const text = (value: unknown): string => (typeof value === 'string' ? value.trim() : '')
 
+// A switch read from the environment. Unset or blank leaves it to the option.
+// Any other text that is no boolean is a mistake in a switch someone meant to
+// set, so it takes the value that keeps rows out of BigQuery, and `outcome`
+// says so in the notice.
+const readBoolEnv = (
+  name: EnvName,
+  value: string | undefined,
+  whenUnset: boolean,
+  whenInvalid: boolean,
+  outcome: string,
+  warnings: string[],
+): boolean => {
+  const trimmed = text(value)
+  if (trimmed === '') return whenUnset
+  if (isTrue(trimmed)) return true
+  if (isFalse(trimmed)) return false
+  warnings.push(`${name} (${formatOptionValue(trimmed)}) is not a valid boolean (true/1/yes/on or false/0/no/off); ${outcome}`)
+  return whenInvalid
+}
+
 const firstSet = (...values: (string | undefined)[]): string => {
   for (const value of values) {
     const v = (value ?? '').trim()
@@ -281,8 +301,11 @@ export function resolveConfig(options: Options, env: EnvSnapshot): Config {
   // Kill switch and dry-run switch, as the tracing plugin spells them.
   const optEnabled = readBoolOption('enabled', options.enabled, true, warnings)
   const optDryRun = readBoolOption('dryRun', options.dryRun, false, warnings)
-  const enabled = optEnabled && !isFalse(env.BQAA_TRACE_ENABLED)
-  const dryRun = optDryRun || isTrue(env.BQAA_DRY_RUN)
+  // Each variable is read whatever the option says, so its notice always shows.
+  const envEnabled = readBoolEnv('BQAA_TRACE_ENABLED', env.BQAA_TRACE_ENABLED, true, false, 'capture is off', warnings)
+  const envDryRun = readBoolEnv('BQAA_DRY_RUN', env.BQAA_DRY_RUN, false, true, 'dry run is on', warnings)
+  const enabled = optEnabled && envEnabled
+  const dryRun = optDryRun || envDryRun
 
   if (!dryRun && (project === '' || dataset === '')) {
     problems.push('project and dataset are not set (userConfig project/dataset or BQAA_PROJECT_ID/BQAA_DATASET)')
