@@ -24847,6 +24847,234 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
                 once, r'\[REDACTED\] api_key=(?:\\?")?\[REDACTED\]'
             )
 
+  def test_short_flag_passwords_are_redacted_per_command(self) -> None:
+    """A password in a single-dash flag of a command that is known to take one
+    there is masked on every row surface, and a second pass changes nothing.
+    The user name of `user:password` stays."""
+    red = "[REDACTED]"
+    cases = (
+        # curl: -u and --user, spaced, attached, and after other short flags.
+        ("curl -u bob:pw_123 https://x.example", f"curl -u bob:{red} https://x.example"),
+        ("curl -ubob:pw_123 https://x.example", f"curl -ubob:{red} https://x.example"),
+        ("curl --user bob:pw_123 https://x.example", f"curl --user bob:{red} https://x.example"),
+        ("curl --user=bob:pw_123 https://x.example", f"curl --user=bob:{red} https://x.example"),
+        ("curl -x p:1 --proxy-user bob:pw_123 y", f"curl -x p:1 --proxy-user bob:{red} y"),
+        ("curl -x p:1 -U bob:pw_123 y", f"curl -x p:1 -U bob:{red} y"),
+        ("curl -sSku bob:pw_123 https://x.example", f"curl -sSku bob:{red} https://x.example"),
+        ("curl -u :pw_123 https://x.example", f"curl -u :{red} https://x.example"),
+        ("curl -u bob:pw_123:4/5@6 y", f"curl -u bob:{red} y"),
+        ("curl -u 'bob:pw_123 x' y", f"curl -u 'bob:{red}' y"),
+        ('curl -u "bob:pw_123 x" y', f'curl -u "bob:{red}" y'),
+        ("curl -u bob:'pw_123 x' y", f"curl -u bob:{red} y"),
+        ("curl '-ubob:pw_123 x' y", f"curl '-ubob:{red}' y"),
+        ("curl -u 'CORP\\bob:pw_123' y", f"curl -u 'CORP\\bob:{red}' y"),
+        ("curl https://x.example/a -u bob:pw_123", f"curl https://x.example/a -u bob:{red}"),
+        ("curl -H 'A: b; c' -d \"x | y\" -u bob:pw_123 z", f"curl -H 'A: b; c' -d \"x | y\" -u bob:{red} z"),
+        ("curl -d '{\n \"a\": 1\n}' -u bob:pw_123 z", f"curl -d '{{\n \"a\": 1\n}}' -u bob:{red} z"),
+        ("curl x?a=1&b=2 -u bob:pw_123", f"curl x?a=1&b=2 -u bob:{red}"),
+        ("curl \\\n  -u bob:pw_123 \\\r\n  x", f"curl \\\n  -u bob:{red} \\\r\n  x"),
+        # The MySQL and MariaDB clients.
+        ("mysql -u root -ppw_123 db", f"mysql -u root -p{red} db"),
+        ("mysql -u root -p pw_123 db", f"mysql -u root -p {red} db"),
+        ("mysql -uroot -p'pw_123 x' db", f"mysql -uroot -p{red} db"),
+        ('mysql -uroot -p "pw_123 x" db', f"mysql -uroot -p {red} db"),
+        ("mysql '-ppw_123 x' db", f"mysql '-p{red}' db"),
+        ("mysql db -Nppw_123", f"mysql db -Np{red}"),
+        ("mysql -h mysql -D mysql -ppw_123", f"mysql -h mysql -D mysql -p{red}"),
+        ("mysql -e 'select 1; select 2' -ppw_123", f"mysql -e 'select 1; select 2' -p{red}"),
+        ("mysqldump -u root -ppw_123 db > a.sql", f"mysqldump -u root -p{red} db > a.sql"),
+        ("mariadb -u root -p pw_123 db", f"mariadb -u root -p {red} db"),
+        ("mariadb-dump -u root -ppw_123 db", f"mariadb-dump -u root -p{red} db"),
+        # A quote inside the password, as shlex.join writes it.
+        (shlex.join(["mysql", "-p", "pw_123'pw_4", "db"]), f"mysql -p {red} db"),
+        ('mysql -ppw_123"pw_4 x"\'pw_5 x\' db', f"mysql -p{red} db"),
+        ('mysql -ppw_123\\"pw_4 db', f"mysql -p{red} db"),
+        # sshpass: only its own -p, not the one of the command that it runs.
+        ("sshpass -p pw_123 ssh -p 2222 host", f"sshpass -p {red} ssh -p 2222 host"),
+        ("sshpass -ppw_123 scp -p a host:b", f"sshpass -p{red} scp -p a host:b"),
+        ("sshpass \"-v\" -p pw_123 'ssh' -p 22 h", f"sshpass \"-v\" -p {red} 'ssh' -p 22 h"),
+        ("docker 'login' -p pw_123 r.example", f"docker 'login' -p {red} r.example"),
+        ("sshpass -v -p 2024 ssh host", f"sshpass -v -p {red} ssh host"),
+        # Registry logins.
+        ("docker login -u bob -p pw_123 r.example", f"docker login -u bob -p {red} r.example"),
+        ("docker login r.example -u bob -ppw_123", f"docker login r.example -u bob -p{red}"),
+        ("docker --config /a login -u docker -p pw_123", f"docker --config /a login -u docker -p {red}"),
+        ("podman login -p 12:34 r.example", f"podman login -p {red} r.example"),
+        # Redis.
+        ("redis-cli -h host -a pw_123 ping", f"redis-cli -h host -a {red} ping"),
+        ("redis-cli -apw_123 -p 6379 ping", f"redis-cli -a{red} -p 6379 ping"),
+        ("valkey-cli -a pw_123 ping", f"valkey-cli -a {red} ping"),
+        # Where the command stands: a path, a wrapper, a list, a subshell,
+        # another shell, and text around it.
+        ("/usr/bin/mysql -ppw_123", f"/usr/bin/mysql -p{red}"),
+        ('& "C:\\Program Files\\bin\\mysql.exe" -ppw_123', f'& "C:\\Program Files\\bin\\mysql.exe" -p{red}'),
+        ("curl.exe -o C:\\new\\a -u bob:pw_123 x", f"curl.exe -o C:\\new\\a -u bob:{red} x"),
+        ('cmd /c "curl.exe -o C:\\repos\\a -u bob:pw_123 x"', f'cmd /c "curl.exe -o C:\\repos\\a -u bob:{red} x"'),
+        ("curl x&mysql -ppw_123", f"curl x&mysql -p{red}"),
+        ("sudo -u app env LANG=C mysql -ppw_123", f"sudo -u app env LANG=C mysql -p{red}"),
+        ("docker exec -it db mysql -uroot -ppw_123 app", f"docker exec -it db mysql -uroot -p{red} app"),
+        ("cd /a && mysql -ppw_123; curl -u a:pw_4 x", f"cd /a && mysql -p{red}; curl -u a:{red} x"),
+        ("N=$(mysql -ppw_123 db)", f"N=$(mysql -p{red} db)"),
+        ('sh -c "mysql -ppw_123 db"', f'sh -c "mysql -p{red} db"'),
+        ("bash -c 'curl -u bob:pw_123'", f"bash -c 'curl -u bob:{red}'"),
+        ('curl -d "$(mysql -ppw_123 db)" -u bob:pw_4 x', f'curl -d "$(mysql -p{red} db)" -u bob:{red} x'),
+        ("Don't run `mysql -u root -ppw_123` here.", f"Don't run `mysql -u root -p{red}` here."),
+        ("First:\nmysql -ppw_123\nThen stop.", f"First:\nmysql -p{red}\nThen stop."),
+        # JSON text, also with a script of more than one line in it.
+        ('{"c":"mysql -u root -ppw_123","d":"x"}', f'{{"c":"mysql -u root -p{red}","d":"x"}}'),
+        ('{"c": "curl -u \\"bob:pw_123 x\\" y"}', f'{{"c": "curl -u \\"bob:{red}\\" y"}}'),
+        ('{"c": "mysql -p\\"pw_123 x\\" db"}', f'{{"c": "mysql -p\\"{red}\\" db"}}'),
+        ('{"c": "sh -c \\"mysql -ppw_123\\""}', f'{{"c": "sh -c \\"mysql -p{red}\\""}}'),
+        ('{"c": "ls\\nmysql -ppw_123 db\\ncurl -u a:pw_4 x"}', f'{{"c": "ls\\nmysql -p{red} db\\ncurl -u a:{red} x"}}'),
+        ('{"c": "mysql -ppw_123\\nmkdir -p a"}', f'{{"c": "mysql -p{red}\\nmkdir -p a"}}'),
+        ('{"c": "curl -u a:pw_123\\nls -a b"}', f'{{"c": "curl -u a:{red}\\nls -a b"}}'),
+        ("['mysql -ppw_123','ls -a b']", f"['mysql -p{red}','ls -a b']"),
+        ('{"c": "curl \\\\\\n -u bob:pw_123 x"}', f'{{"c": "curl \\\\\\n -u bob:{red} x"}}'),
+    )
+    for raw, expected in cases:
+      for surface, once in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, expected)
+          self.assertEqual(sanitize.redact_text(once), once)
+      with self.subTest(case=raw, surface="redact_diagnostic"):
+        self.assertNotIn("pw_", sanitize.redact_diagnostic(raw, max_chars=0))
+      stats = sanitize.SanitizeStats()
+      with self.subTest(case=raw, surface="stats"):
+        sanitize.redact_text(raw, stats)
+        self.assertEqual(stats.redactions, expected.count(red))
+
+  def test_short_flag_passwords_are_redacted_in_each_event(self) -> None:
+    """Prompts, tool arguments, and replies all hide the password."""
+    for cmd in (
+        "curl -u bob:pw_123 https://x.example",
+        "mysql -u root -ppw_123 db",
+        "sshpass -p pw_123 ssh host",
+        "docker login -u bob -p pw_123 r.example",
+        "redis-cli -a pw_123 ping",
+    ):
+      for event_type, content in (
+          ("USER_MESSAGE_RECEIVED", {"text": f"Run {cmd}"}),
+          ("TOOL_STARTING", {"args": {"CommandLine": cmd, "Cwd": "/a"}}),
+          ("LLM_RESPONSE", {"response": f"```sh\n{cmd}\n```"}),
+      ):
+        with self.subTest(case=cmd, event_type=event_type):
+          row = schema.make_row(event_type=event_type, content=content)
+          self.assertNotIn("pw_123", json.dumps(row))
+          self.assertIn("[REDACTED]", row["content"])
+
+  def test_short_flags_that_hold_no_password_stay(self) -> None:
+    """The same letters mean other things to other commands, and a known
+    command may have no password after its flag."""
+    for raw in (
+        "mkdir -p a/b",
+        "ls -a dir",
+        "python -u run.py a:b",
+        "git push -u origin main:main",
+        "ssh -p 2222 host",
+        "cp -p a b",
+        "psql -h host -p 5432 db",
+        "docker run -u 1000:1000 -p 8080:80 nginx",
+        "docker compose -p proj up",
+        "docker build -t login -p x .",
+        "docker login r.example -u bob --password-stdin",
+        "docker run --name mysql -p 3306:3306 mysql:8",
+        "docker run --name mysql \\\n  -p 3306:3306 mysql:8",
+        "docker exec mysql mkdir -p /backup",
+        "docker exec -it mysql ls -a /backup",
+        "sshpass -e ssh -p 2222 host",
+        "sshpass -f /run/pw ssh -p 2222 host",
+        "redis-cli -h host -p 6379 ping",
+        "redis-cli ping; ls -a dir",
+        "mysql -h host -P 3306 -u root db",
+        "mysql -u root -p",
+        "mysql -u root -p < a.sql",
+        "mysql -u root -p -h host db",
+        'mysql -u root -p "" db',
+        "mysql -u root -p\nmkdir -p a",
+        "mysql -u root db && mkdir -p a",
+        "mysql -u root db | ssh -p 2222 host",
+        '{"c": "mysql -u root db\\nmkdir -p a"}',
+        '{"c":"mysql -u root db","d":"use -p 22"}',
+        '{"c":"mysql -u root -p","d":"x"}',
+        '{"c": "Use \'mysql -p\' and \'x\'."}',
+        '{"c": "Use \\"mysql -p\\" and \\"x\\"."}',
+        "Use 'mysql -p' and 'x'.",
+        "Type `mysql -p` to be asked for it.",
+        "Type mysql -p, or mariadb -p.",
+        "Start mysql and then run mkdir -p data/db first.",
+        "Try curl, or curl it and git push -u origin a:b",
+        "curl -u bob https://x.example:8443/a",
+        "curl -u bob: https://x.example",
+        "curl --user-agent a:b -o out https://x.example",
+        "curl -sS -H 'A: b' -o out:1 https://x.example",
+        "mycurl -u a:b",
+        "db-mysql -p x",
+        # A flag at the very end of the quoted word that holds its command.
+        "curl '\nmysql '-p\n",
+    ):
+      for surface, once in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, raw)
+
+  def test_short_flag_scan_is_linear(self) -> None:
+    """The text that the scan reads grows with the length of a command line,
+    also for quotes that never close and long runs of escapes."""
+    names = [
+        name
+        for name, pat in vars(sanitize).items()
+        if isinstance(pat, re.Pattern)
+        and name.startswith(("_CLI_", "_CMD_", "_SHORT_FLAG_", "_QUOTE_OR_"))
+    ]
+    self.assertGreater(len(names), 6)
+
+    class _WordRegex(_CountingRegex):
+      """Counts a failed match too, which may read a whole word."""
+
+      def match(self, string: str, pos: int = 0, endpos: int | None = None) -> object:
+        m = super().match(string, pos, endpos)
+        if m is None:
+          self.scanned_chars += len(re.compile(r"\S*").match(string, pos)[0])
+        return m
+
+    whole_word = ("_CMD_WORD_RE", "_CLI_USER_RE")
+
+    def _work(raw: str) -> int:
+      counters = {
+          n: (_WordRegex if n in whole_word else _CountingRegex)(
+              getattr(sanitize, n)
+          )
+          for n in names
+      }
+      text = _WorkStr(raw)
+      with mock.patch.multiple(sanitize, **counters):
+        sanitize._collect_short_flag_spans(text)
+      return text.find_scanned_chars + sum(
+          c.calls + c.matched_chars + c.scanned_chars for c in counters.values()
+      )
+
+    for unit in (
+        "\\",
+        "\\n",
+        "\\\n",
+        "a/",
+        "x' ",
+        '5" ',
+        '-u "a:b ',
+        "-p 'a ",
+        '-p\\"a ',
+        "curl -u a:b ",
+        'curl "curl \'curl ',
+        'mysql -e "mysql -pa" ',
+        "docker -a ",
+        "sshpass -e ",
+        "a&",
+    ):
+      for head in ("curl ", "mysql ", '{"c": "mysql '):
+        with self.subTest(unit=unit, head=head):
+          small = _work(head + unit * 250)
+          large = _work(head + unit * 2000)
+          self.assertLess(large, 12 * small + 1000)
+
 
 if __name__ == "__main__":
   unittest.main()
