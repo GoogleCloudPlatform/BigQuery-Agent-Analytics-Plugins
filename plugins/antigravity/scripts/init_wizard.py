@@ -2280,8 +2280,8 @@ def _collect_override_warnings(
     if not eff_enabled:
         if "env:kill_switch" in source_chain:
             warnings.append(
-                "Telemetry is currently disabled by BQAA_TRACE_ENABLED=false; "
-                "live smoke delivery skipped."
+                "Telemetry is currently disabled by BQAA_TRACE_ENABLED (set to false or "
+                "to an unrecognized value); live smoke delivery skipped."
             )
         elif any(str(s).startswith("workspace:") for s in source_chain):
             warnings.append(

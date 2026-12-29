@@ -1242,23 +1242,29 @@ class TestInitWizard(unittest.TestCase):
         self.assertNotIn("bqaa init synthetic smoke event", row_json["content"] or "")
         self.assertEqual(json.loads(row_json["content"]), {"text_bytes": 31})
 
-        # 4. BQAA_TRACE_ENABLED=false kill switch skips live smoke.
-        self.server.inserted_rows.clear()
-        rc_ks, payload_ks, _ = init_wizard.run_init_wizard(
-            workspace=self.workspace,
-            config_path=self.config_path,
-            plugin_root=_PLUGIN_ROOT,
-            gcp_project="demo-gcp-proj",
-            dataset="agent_analytics",
-            table="agent_events",
-            non_interactive=True,
-            env=dict(self.base_env, BQAA_TRACE_ENABLED="false"),
-        )
-        self.assertEqual(rc_ks, 0)
-        self.assertFalse(payload_ks["effective"]["enabled"])
-        self.assertTrue(payload_ks["smoke"]["skipped"])
-        self.assertEqual(payload_ks["smoke"]["reason"], "disabled_by_env_kill_switch")
-        self.assertEqual(len(self.server.inserted_rows), 0)
+        # 4. BQAA_TRACE_ENABLED=false kill switch skips live smoke, and so does a value
+        # that is not recognized, which the warning does not call false.
+        for trace_value in ("false", "ture"):
+            with self.subTest(BQAA_TRACE_ENABLED=trace_value):
+                self.server.inserted_rows.clear()
+                rc_ks, payload_ks, _ = init_wizard.run_init_wizard(
+                    workspace=self.workspace,
+                    config_path=self.config_path,
+                    plugin_root=_PLUGIN_ROOT,
+                    gcp_project="demo-gcp-proj",
+                    dataset="agent_analytics",
+                    table="agent_events",
+                    non_interactive=True,
+                    env=dict(self.base_env, BQAA_TRACE_ENABLED=trace_value),
+                )
+                self.assertEqual(rc_ks, 0)
+                self.assertFalse(payload_ks["effective"]["enabled"])
+                self.assertTrue(payload_ks["smoke"]["skipped"])
+                self.assertEqual(payload_ks["smoke"]["reason"], "disabled_by_env_kill_switch")
+                self.assertEqual(len(self.server.inserted_rows), 0)
+                told = [w for w in payload_ks["warnings"] if "BQAA_TRACE_ENABLED" in w]
+                self.assertEqual(len(told), 1, payload_ks["warnings"])
+                self.assertIn("unrecognized", told[0])
 
         # 5. BQAA_DRY_RUN=true without --dry-run writes config and does NOT claim "Init preview (dry-run)".
         dr_cfg = self.root / "env_dry_run" / "bqaa.json"

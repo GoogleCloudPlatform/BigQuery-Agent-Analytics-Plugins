@@ -133,7 +133,8 @@ class ResolvedConfig:
   # that removing its `enabled` is enough to turn it on again.
   workspace_opt_out: bool = False
   # True when a readable workspace-local config turns tracing off (enabled:
-  # false), whatever the layers before it set. The hooks keep it as an opt-out.
+  # false, or a value that counts as it), whatever the layers before it set. The
+  # hooks keep it as an opt-out.
   workspace_enabled_false: bool = False
   # privacy_mode and dry_run as the layers that could be read set them, before
   # a config that cannot be read forced metadata_only and dry-run; otherwise
@@ -580,6 +581,19 @@ def _parse_dry_run(value: Any) -> tuple[bool | None, bool]:
   if parsed is not None:
     return parsed, False
   return True, True
+
+
+# Ends each warning about an unrecognized enabled or BQAA_TRACE_ENABLED value;
+# `doctor` looks for it.
+_ENABLED_FAILS_CLOSED = "failing closed with enabled=false (expected true or false)"
+
+
+def _parse_enabled(value: Any) -> tuple[bool | None, bool]:
+  """Parses enabled, returning (parsed, malformed); non-empty unknown values count as false."""
+  if value is None or (isinstance(value, str) and not value.strip()):
+    return None, False
+  parsed = _parse_bool(value)
+  return parsed is True, parsed is None
 
 
 def _parse_int(value: Any, *, minimum: int, maximum: int) -> int | None:
@@ -1246,7 +1260,8 @@ def _rule_restrictiveness(
   A rule is ranked by what it resolves to on top of the built-in values, the
   defaults, and the environment variables (the ``base_*`` arguments); a higher
   rank is more restrictive. An explicit enabled=false ranks above every other
-  rule, since nothing applied after a rule turns that back on. A rule that sets
+  rule, since nothing applied after a rule turns that back on, and so does an
+  unrecognized enabled, which counts as false. A rule that sets
   no usable enabled, dry_run, or privacy_mode inherits the base value, and
   BQAA_TRACE_ENABLED=true (``trace_enabled``) enables a rule that leaves enabled
   out once it has a project (the dataset always has a value): its own, else
@@ -1257,7 +1272,7 @@ def _rule_restrictiveness(
   project. The workspace-local opt-out, dry_run, and privacy_mode and the kill
   switch only tighten whichever rule wins, so they do not change the rank.
   """
-  en = _parse_bool(entry.get("enabled"))
+  en, _ = _parse_enabled(entry.get("enabled"))
   if en is None:
     rule_project = entry.get("gcp_project")
     project = rule_project.strip() if isinstance(rule_project, str) else base_gcp_project
@@ -1457,7 +1472,11 @@ def _apply_trusted_layer(
       cfg.allow_workspace_destination_override = b
 
   if "enabled" in layer:
-    b = _parse_bool(layer["enabled"])
+    b, malformed = _parse_enabled(layer["enabled"])
+    if malformed:
+      cfg.warnings.append(
+          f"Invalid enabled value in {layer_label}: {_ENABLED_FAILS_CLOSED}"
+      )
     if b is not None:
       cfg.enabled = b
       enabled_set = True
@@ -1655,7 +1674,11 @@ def _apply_workspace_layer(
 
   # Second pass: enforce opt-out-only semantics for workspace `enabled`.
   if "enabled" in layer:
-    b = _parse_bool(layer["enabled"])
+    b, malformed = _parse_enabled(layer["enabled"])
+    if malformed:
+      cfg.warnings.append(
+          f"Invalid workspace-local enabled value: {_ENABLED_FAILS_CLOSED}"
+      )
     if b is False:
       cfg.workspace_opt_out = cfg.enabled
       cfg.enabled = False
@@ -1666,6 +1689,14 @@ def _apply_workspace_layer(
       )
 
   return enabled_opted_out
+
+
+def _apply_trace_kill_switch(cfg: ResolvedConfig, *, malformed: bool) -> None:
+  """Turns tracing off for BQAA_TRACE_ENABLED set to false or to an unknown value."""
+  if malformed:
+    cfg.warnings.append(f"Invalid BQAA_TRACE_ENABLED value: {_ENABLED_FAILS_CLOSED}")
+  cfg.enabled = False
+  cfg.source_chain.append("env:kill_switch")
 
 
 def _workspace_candidate_present(candidate_path: Path, ws_root: Path) -> bool:
@@ -1840,9 +1871,9 @@ def resolve_config(
 
   # Layer 4: Environment variables (except emergency kill switch applied at Layer 1).
   env_applied = False
-  env_trace_raw = (env_map.get("BQAA_TRACE_ENABLED") or "").strip().lower()
-  env_kill_switch = env_trace_raw in _FALSY
-  env_trace_true = env_trace_raw in _TRUTHY
+  env_trace, env_trace_malformed = _parse_enabled(env_map.get("BQAA_TRACE_ENABLED"))
+  env_kill_switch = env_trace is False
+  env_trace_true = env_trace is True
 
   for key in ("BQAA_PROJECT_ID", "GCP_PROJECT_ID", "GOOGLE_CLOUD_PROJECT"):
     val = (env_map.get(key) or "").strip()
@@ -2082,8 +2113,7 @@ def resolve_config(
 
   # Layer 1: Emergency kill switch unconditionally disables telemetry.
   if env_kill_switch:
-    cfg.enabled = False
-    cfg.source_chain.append("env:kill_switch")
+    _apply_trace_kill_switch(cfg, malformed=env_trace_malformed)
 
   if not cfg.spool_dir or not cfg.state_dir:
     base_data = _default_base_data_dir(env_map)
@@ -2123,7 +2153,7 @@ def routing_configs(
   projects = global_config.get("projects")
   if not isinstance(projects, Mapping):
     return configs
-  trace = (env_map.get("BQAA_TRACE_ENABLED") or "").strip().lower()
+  trace, trace_malformed = _parse_enabled(env_map.get("BQAA_TRACE_ENABLED"))
   # The layers under a project rule: resolve_config applies BQAA_TRACE_ENABLED
   # (to turn tracing on, or off as the kill switch) after the rule.
   under = configs[0]
@@ -2133,7 +2163,7 @@ def routing_configs(
         config_path=config_path,
         global_config=global_config,
     )
-    if trace in _TRUTHY and "env" not in under.source_chain:
+    if trace is True and "env" not in under.source_chain:
       under.source_chain.append("env")
   for raw_prefix in sorted(k for k in projects if isinstance(k, str)):
     entry = projects[raw_prefix]
@@ -2151,10 +2181,9 @@ def routing_configs(
         scoped, entry, env_map, layer_label="global:project"
     )
     scoped.source_chain.append(f"global:project:{raw_prefix}")
-    if trace in _TRUTHY and not enabled_set and scoped.gcp_project and scoped.dataset:
+    if trace is True and not enabled_set and scoped.gcp_project and scoped.dataset:
       scoped.enabled = True
-    if trace in _FALSY:
-      scoped.enabled = False
-      scoped.source_chain.append("env:kill_switch")
+    if trace is False:
+      _apply_trace_kill_switch(scoped, malformed=trace_malformed)
     configs.append(scoped)
   return configs

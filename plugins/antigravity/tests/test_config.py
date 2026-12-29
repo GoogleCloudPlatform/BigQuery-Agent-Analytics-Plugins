@@ -3540,6 +3540,14 @@ class TestConfigResolution(unittest.TestCase):
         ("built_in", dest, {}, bare, False),
         ("invalid_default", {**dest, "enabled": "maybe"}, {}, bare, False),
         ("invalid_rule_value", dest, {}, {**bare, "enabled": "sometimes"}, False),
+        (
+            "invalid_rule_over_enabled",
+            {**dest, "enabled": True},
+            {},
+            {**bare, "enabled": "falze"},
+            False,
+        ),
+        ("invalid_rule_trace", dest, trace_on, {**bare, "enabled": "falze"}, False),
         ("defaults_enabled", {**dest, "enabled": True}, {}, bare, True),
         # BQAA_TRACE_ENABLED=true enables it once it or what it inherits sets a project,
         # even over defaults.enabled=false...
@@ -3608,7 +3616,7 @@ class TestConfigResolution(unittest.TestCase):
         ({"dry_run": None, "privacy_mode": "bogus"}, {**strict, "base_enabled": True}, (0, 1, 1)),
         # A missing or ignored enabled inherits base_enabled (built in: false)...
         ({}, {}, (1, 0, 0)),
-        ({"enabled": "sometimes"}, {}, (1, 0, 0)),
+        ({"enabled": " "}, {}, (1, 0, 0)),
         ({"enabled": None}, {"base_enabled": True}, (0, 0, 0)),
         # ...and BQAA_TRACE_ENABLED=true enables it once it or the floor sets a project.
         ({}, trace_on, (1, 0, 0)),
@@ -3620,7 +3628,10 @@ class TestConfigResolution(unittest.TestCase):
         # ...or once a readable workspace config supplies one under a granted override,
         # from the rule's own valid allow_workspace_destination_override or else the floor.
         ({}, ws_grant, (0, 0, 0)),
-        ({"enabled": "sometimes", "gcp_project": " "}, ws_grant, (0, 0, 0)),
+        ({"enabled": None, "gcp_project": " "}, ws_grant, (0, 0, 0)),
+        # An unrecognized enabled is an opt-out, whatever the floor would turn on.
+        ({"enabled": "falze"}, {}, (2, 0, 0)),
+        ({"enabled": 1, "gcp_project": "rule-gcp"}, {**ws_grant, "base_enabled": True}, (2, 0, 0)),
         ({}, {**ws_grant, "trace_enabled": False}, (1, 0, 0)),
         ({}, {**ws_grant, "base_workspace_override": False}, (1, 0, 0)),
         ({}, {**ws_grant, "workspace_gcp_project": ""}, (1, 0, 0)),
@@ -4492,6 +4503,87 @@ class TestConfigResolution(unittest.TestCase):
                 Path(profile) / "bqaa.json",
             )
 
+  def test_unrecognized_enabled_fails_closed_in_every_layer(self) -> None:
+    """An enabled or BQAA_TRACE_ENABLED typo turns tracing off, with a warning."""
+    ws = self.root / "work" / "repo-enabled-typo"
+    (ws / ".agents").mkdir(parents=True)
+    ws_cfg = ws / ".agents" / "bqaa.json"
+    cfg_path = self.root / "enabled_typo.json"
+    dest = {"gcp_project": "p", "dataset": "d"}
+    tail = ": failing closed with enabled=false (expected true or false)"
+
+    def resolve(
+        defaults: Any = True, rule: Any = None, local: Any = None, env: str | None = None
+    ) -> tuple[Any, Any]:
+      """Resolves with enabled set to each value given, in its layer."""
+      cfg_path.write_text(
+          json.dumps({
+              "defaults": {**dest, "enabled": defaults},
+              "projects": {str(ws): {} if rule is None else {"enabled": rule}},
+          }),
+          encoding="utf-8",
+      )
+      ws_cfg.write_text(json.dumps({} if local is None else {"enabled": local}), encoding="utf-8")
+      env_map = dict(self.base_env)
+      if env is not None:
+        env_map["BQAA_TRACE_ENABLED"] = env
+      return self._resolve_with_both(ws, cfg_path, env=env_map)
+
+    for res in resolve():
+      self.assertEqual((res.enabled, res.warnings), (True, []))
+
+    layers = (
+        ("defaults", "Invalid enabled value in global:defaults" + tail),
+        ("rule", "Invalid enabled value in global:project" + tail),
+        ("local", "Invalid workspace-local enabled value" + tail),
+        ("env", "Invalid BQAA_TRACE_ENABLED value" + tail),
+    )
+    typos: tuple[Any, ...] = ("falze", "disabled", "ture", "2", "\x1b[31msecret_val_999")
+    for layer, warning in layers:
+      # Only the environment holds nothing but strings.
+      for bad in typos if layer == "env" else (*typos, 0, 1, [], ["true"], {"on": True}):
+        with self.subTest(layer=layer, bad=bad):
+          for res in resolve(**{layer: bad}):
+            # The warning never repeats the value.
+            self.assertEqual((res.enabled, res.warnings), (False, [warning]))
+            # It counts as the explicit false would, for what follows from one.
+            self.assertIs(res.workspace_opt_out, layer == "local")
+            self.assertIs("env:kill_switch" in res.source_chain, layer == "env")
+          if layer == "local":
+            self.assertIs(resolve(local=bad)[0].workspace_enabled_false, True)
+
+    # As with an explicit false, a layer that takes precedence can still turn
+    # tracing on after a typo in the defaults, but not after one anywhere else.
+    for values, enabled in (
+        ({"defaults": "falze", "rule": True}, True),
+        ({"defaults": "falze", "env": "true"}, True),
+        ({"rule": "falze", "env": "true"}, False),
+        ({"rule": "falze", "local": True}, False),
+        ({"local": "falze", "env": "true"}, False),
+        ({"rule": True, "env": "falze"}, False),
+    ):
+      with self.subTest(values=values):
+        for res in resolve(**values):
+          self.assertIs(res.enabled, enabled)
+          self.assertTrue(any(w.startswith("Invalid ") for w in res.warnings), res.warnings)
+
+    # Any case and outer spaces are fine, and a null or blank value is unset.
+    for value, enabled in ((" TRUE ", True), ("On", True), (" No ", False), ("  ", None)):
+      for layer, _ in layers:
+        with self.subTest(layer=layer, value=value):
+          want = layer != "defaults" if enabled is None else enabled
+          for res in resolve(**{layer: value}):
+            self.assertEqual((res.enabled, res.warnings), (want, []))
+    cfg_path.write_text(
+        json.dumps({
+            "defaults": {**dest, "enabled": True}, "projects": {str(ws): {"enabled": None}}
+        }),
+        encoding="utf-8",
+    )
+    ws_cfg.write_text(json.dumps({"enabled": None}), encoding="utf-8")
+    for res in self._resolve_with_both(ws, cfg_path):
+      self.assertEqual((res.enabled, res.warnings), (True, []))
+
   def test_malformed_dry_run_fails_closed_across_all_layers_and_slash_only_http_endpoint(
       self,
   ) -> None:
@@ -4659,6 +4751,7 @@ class TestConfigResolution(unittest.TestCase):
             "allow_workspace_destination_override": True,
         },
         "~/d": {"privacy_mode": "metadata_only", "batch_size": 7, "spool_dir": "~/spool-d"},
+        str(self.root / "f"): {"enabled": "falze", "gcp_project": "p-f"},
     }
     skipped = {
         "": {"enabled": True},
@@ -4670,7 +4763,7 @@ class TestConfigResolution(unittest.TestCase):
         "enabled", "dry_run", "gcp_project", "dataset", "table", "location", "http_endpoint",
         "access_token_command", "allow_workspace_destination_override", "privacy_mode",
         "tags", "batch_size", "spool_dir", "spool_dir_source", "state_dir", "http_timeout_s",
-        "source_chain",
+        "source_chain", "warnings",
     )
     cfg_path = str(self.root / "routing.json")
     workspaces = [
@@ -4684,6 +4777,7 @@ class TestConfigResolution(unittest.TestCase):
           {},
           {"BQAA_TRACE_ENABLED": "true"},
           {"BQAA_TRACE_ENABLED": "false"},
+          {"BQAA_TRACE_ENABLED": "disabled"},
           {"BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "p-env"},
           {"BQAA_HTTP_ENDPOINT": "https://env.example.test"},
       ):

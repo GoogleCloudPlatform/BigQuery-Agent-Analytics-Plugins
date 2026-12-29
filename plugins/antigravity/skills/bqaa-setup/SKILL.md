@@ -108,6 +108,7 @@ Run commands using the plugin's operator CLI (`scripts/bqaa_agy.py` inside the i
    - Disable the current workspace: `bqaa_agy.py disable --workspace "$PWD"`
    - Disable globally: `bqaa_agy.py disable --global`
    - Immediate environment kill switch: `export BQAA_TRACE_ENABLED=false`
+   - An unrecognized `enabled` or `BQAA_TRACE_ENABLED` value (not `true`/`false`, `1`/`0`, `yes`/`no`, or `on`/`off`) also turns tracing off; `status` lists it under `warnings`, and `doctor` flags it in its `enabled` check.
 
 ## Querying `TOOL_COMPLETED` Events (Late-Flush Deduplication)
 
