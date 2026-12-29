@@ -5432,29 +5432,80 @@ class RedactDiagnosticTests(unittest.TestCase):
     ) -> None:
         """Without sanitize.py, the text after a secret key that has no value on its
         line may be the secret or the next entry. When that entry has a secret key
-        too, its value is masked in both cases, and the next field stays."""
-        for value in ("v_secret", '"v_secret 1"', "'v_secret 1'"):
-            for gap in ("\n", "\r\n", "\n  ", " \n\t", " "):
-                for sep in (": ", "= ", "=", " = ", ":\n  "):
-                    for key in ("db.password", "db_password", "db-token"):
+        too, its value is masked in both cases, whatever it looks like, and the next
+        field stays."""
+        for value in (
+            "v_secret",
+            "user:v_secret",
+            "abc=v_secret",
+            "postgres://u:v_secret@h/d",
+            "-v_secret",
+            '"v_secret 1"',
+            "'v_secret 1'",
+            '"/v_secret"',
+            '":v_secret:"',
+            '"+v_secret',
+        ):
+            for gap in ("\n", "\r\n", "\n  ", " \n\t", " ", ""):
+                for sep in (": ", "= ", "=", " = ", " =", " :", ":\n  "):
+                    for key in ("db.password", "db_password", "db-token", "password"):
+                        if not gap and key == "db_password":
+                            # The word may be a value too.
+                            continue
                         raw = f"auth_token:{gap}{key}{sep}{value}\nhost: db1"
                         with self.subTest(case=raw), mock.patch.object(
                             bigquery_rest, "_import_sibling", return_value=None
                         ):
                             once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
-                            self.assertEqual(
-                                once.replace("'[REDACTED]'", "[REDACTED]").replace('"[REDACTED]"', "[REDACTED]"),
-                                "auth_token=[REDACTED] host: db1",
+                            self.assertRegex(
+                                once,
+                                r"""^auth_token(?:: ?password)?=(['"]?)\[REDACTED\]\1 host: db1$""",
                             )
                             self.assertEqual(
                                 bigquery_rest.redact_diagnostic(once, max_chars=0), once
                             )
 
+    def test_redact_diagnostic_without_sanitize_masks_strings_with_an_apostrophe(self) -> None:
+        """An apostrophe in a string that a quoted value holds does not close the
+        value. One in the string after a value does not make the value longer, and one
+        in the value itself does not make it shorter."""
+        red = "[REDACTED]"
+        for text, want in (
+            ("""credentials: 'password="it's v_1" otp="v_2"' y""", f"credentials={red} y"),
+            ("""api_key='password="it's v_1"' host=db1""", f"api_key={red} host=db1"),
+            (r"""5" api-key='token: "a\'b v_1"' y""", f'5" api-key={red} y'),
+            ("""5" credentials: "password='5" v_1'" y""", f'5" credentials={red} y'),
+            (r"""x="a" api_key='token="a\"b v_1" otp="it's v_2"' y""", f'x="a" api_key={red} y'),
+            ("""password="v 'a'" user="it's" y""", f"""password="{red}" user="it's" y"""),
+            ("""password="v 'a" user="it's"x y""", f"""password="{red}" user="it's"x y"""),
+            ("""password="it's" user='b' note="it's" y""", f"""password="{red}" user='b' note="it's" y"""),
+            ("""token="it's & api_key='x "'v_1' y""", f"token={red} y"),
+            # A quote without a pair in the value takes in no field after it.
+            ("""password="v_1 'a" user="it's" host="db1\"""", f"""password="{red}" user="it's" host="db1\""""),
+            ("""password="v_1 'a" note="don't fail" y""", f"""password="{red}" note="don't fail" y"""),
+            ("""password="v_1 token='a" user="it's" y""", f"""password="{red}" user="it's" y"""),
+            ("""password="v_1 token='a", user="it's" y""", f"""password="{red}", user="it's" y"""),
+            ("""password="v_1 token='a"&user="it's" y""", f"""password="{red}"&user="it's" y"""),
+            ("""password="v_1 'a" "it's" host="db1\"""", f"""password="{red}" "it's" host="db1\""""),
+            # That quote is an apostrophe when a word or another string is glued to it.
+            ("""password="'a"it's v_secret_1" host="db1\"""", f"""password={red} host="db1\""""),
+            ("""api_key="user='v_1"' otp='v_2'" host="db1\"""", f"""api_key={red} host="db1\""""),
+        ):
+            for raw, masked in ((text, want), (json.dumps({"c": text}), json.dumps({"c": want}))):
+                with self.subTest(case=raw), mock.patch.object(
+                    bigquery_rest, "_import_sibling", return_value=None
+                ):
+                    once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                    self.assertEqual(once, masked)
+                    self.assertEqual(bigquery_rest.redact_diagnostic(once, max_chars=0), once)
+
     def test_redact_diagnostic_without_sanitize_reads_strings_around_a_value(self) -> None:
         """A value after an escaped backslash and a quote is not in the string that
         seems to be open at a deeper level, so the quote after the next key opens
-        a value."""
+        a value. So does the one after a key that is the whole value of another key,
+        also when it may close the string around both."""
         for text, want in (
+            ('echo "token=token="/v_secret x', 'echo "token=token=[REDACTED] x'),
             (r'x=\"cut token=\\"& password=\"&v_secret x', r'x=\"cut token=[REDACTED]'),
             (r'x=\"cut token=\\"password=\"&v_secret\" x', r'x=\"cut token=[REDACTED] x'),
         ):
@@ -5473,9 +5524,26 @@ class RedactDiagnosticTests(unittest.TestCase):
             (r"api_key=\"v_secret_1\"v_secret_2 host='db1'", f"api_key={red} host='db1'"),
             (r"api_key=\"v_secret_1\"v_secret_2\' x", rf"api_key={red}\' x"),
             ("api_key='v_secret_1'v_secret_2 x", f"api_key={red} x"),
-            ("""api_key='v_secret_1'"v_secret_2" x""", f"""api_key='{red}'"v_secret_2" x"""),
+            ("""api_key='v_secret_1'"v_secret_2" x""", f"api_key={red} x"),
+            (r"""api_key='v_secret_1'\''v_secret_2' x""", f"api_key={red} x"),
+            ("""api_key='v_secret_1'"'"'v_secret_2' x""", f"api_key={red} x"),
+            ("""--password 'v_secret_1'"v_secret_2" 'x'""", f"--password {red} 'x'"),
+            ("api_key='v_secret_1'x&token:\nv_secret_2 x", f"api_key='{red}'&token={red} x"),
+            ("api_key='v_secret_1'x&token: user:v_secret_2 x", f"api_key='{red}'&token={red} x"),
+            ("api_key='v_secret_1'x&my_token:\nv_secret_2 x", f"api_key='{red}'&my_token={red} x"),
+            ("--token v_secret_1\u00e9token= x", f"--token {red} x"),
+            ("--token &my_token=\nv_secret_2 x", f"--token &my_token={red} x"),
+            ("api_key='v_secret_1'x&user: v w", f"api_key={red} v w"),
+            ("--token v_secret_1&db.password=\n'v_secret_2' x", f"--token {red}&db.password='{red}' x"),
+            ("""api_key='v_secret_1' "x" y""", f"""api_key='{red}' "x" y"""),
             ('password=ab_token="v_secret_1"v_secret_2 x', f"password={red} x"),
             ("""api_key="v_secret_1"host='db1'""", f"""api_key="{red}"host='db1'"""),
+            ("""api_key='v_secret_1'"host": "db1" x""", f"""api_key='{red}'"host": "db1" x"""),
+            ("""api_key='v_secret_1''host': "db1" x""", f"""api_key='{red}''host': "db1" x"""),
+            (r"""api_key='v_secret_1'\''host': 'db1' x""", rf"""api_key='{red}'\''host': 'db1' x"""),
+            ("""api_key='v_secret_1''s--token "v_secret_2 w" x""", f"""api_key='{red}''s--token "{red}" x"""),
+            ("""api_key='v_secret_1's--token "v_secret_2 w" x""", f"""api_key='{red}'s--token "{red}" x"""),
+            ("""api_key='v_secret_1's--host "db1 w" x""", f"""api_key={red} "db1 w" x"""),
             ("password=ab_token= 5 rows", f"password={red} 5 rows"),
             (r"\'api_key=\'+\'keep1\'", r"\'api_key=\'+\'keep1\'"),
             (r'print("x_token=\"+\"keep1\")', r'print("x_token=\"+\"keep1\")'),
@@ -5563,18 +5631,34 @@ class RedactDiagnosticTests(unittest.TestCase):
             "keys after an apostrophe": lambda n: "'" + r"\\'secret= secret=" * n,
             "two keys before each quote": lambda n: '{"c": "' + r"x_token=x_token=\\'k=" * n,
             "joined words": lambda n: "password='ab'cd" + "'ab'cd" * (3 * n),
+            "escaped quotes that close nothing": lambda n: r"password='a\' token=\"x' " * n,
+            "escaped quotes before a line break": lambda n: r"password='a\' token=\"x' \n" * n,
+            "quotes that open the next value": lambda n: "token: " + 'api_key: "' * (2 * n) + "password='password=\\'",
+            "joined strings": lambda n: "password='ab'" + """"cd"'ab'\\''ef'""" * (2 * n),
+            "keys glued to a secret": lambda n: """--password 'ab'"token": "cd" """ * n,
+            "keys in the next string": lambda n: '5" ' + """token="ab"'c; password="d" """ * n,
+            "keys after other fields": lambda n: """password="ab"'c="d" token="e"; ' """ * n,
+            "open strings after a secret": lambda n: """password='ab'"c 'd' """ * n,
+            "strings in a joined one": lambda n: "password='ab'\"" + "c='d' " * (4 * n) + '"',
+            "line breaks in a joined string": lambda n: "password='ab'\"c:" + "\\n " * (8 * n) + '"',
+            "escaped quotes in joined strings": lambda n: "5' password=\"ab\"" + "'\\'" * (8 * n) + "'",
+            "strings that hold a key": lambda n: "'password=' x --token ' " * n,
+            "values that a quote starts": lambda n: """password="'a" token='"b' """ * n,
+            "values that end in a quote": lambda n: """password="a '" """ * n,
+            "keys without a value": lambda n: "token:\ndb.password =\n" * n,
         }
 
+        # Windows counts CPU time in steps of 1/64 s, longer than most calls take, so
+        # calls are timed for four of them there.
+        least = 0.06 if os.name == "nt" else 0.02
+
         def cost(text: str) -> float:
-            """Returns the CPU time of one call. Windows counts that time in steps
-            of 1/64 s, longer than most calls take, so this times calls for a few
-            steps."""
+            """Returns the CPU time of one call, timed from the start of a step."""
             before = start = time.process_time()
             while start == before:
                 start = time.process_time()
-            least = max(0.02, 4 * (start - before))
             calls = 0
-            while (spent := time.process_time() - start) < least:
+            while calls == 0 or (spent := time.process_time() - start) < least:
                 bigquery_rest.redact_diagnostic(text, max_chars=0)
                 calls += 1
             return spent / calls
@@ -5587,9 +5671,9 @@ class RedactDiagnosticTests(unittest.TestCase):
                     # timed again.
                     for _ in range(3):
                         small, large = (cost(text) for text in texts)
-                        if large < 6 * small + 0.02:
+                        if large < 6 * small + 0.004:
                             break
-                    self.assertLess(large, 6 * small + 0.02)
+                    self.assertLess(large, 6 * small + 0.004)
 
     def test_redact_diagnostic_masks_the_secret_after_one_that_ends_in_a_key(
         self,

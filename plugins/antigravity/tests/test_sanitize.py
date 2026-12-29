@@ -25540,8 +25540,14 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     for text, want in (
         ("""credentials: " password='SAMPLE' it's otp='123456'" x""", f"credentials: {red} x"),
         ("""5" credentials: ' password="SAMPLE" otp="123456"' host: db""", f"""5" credentials: {red} host: db"""),
+        (r"""5" credentials: ' password="a\"b" otp="123456"' host: db""", f"""5" credentials: {red} host: db"""),
+        (r"""5" credentials: ' --password "a\"b" --otp "123456"' host: db""", f"""5" credentials: {red} host: db"""),
+        (r"""5' credentials: " password='a\'b' otp='123456'" host: db""", f"5' credentials: {red} host: db"),
+        (r"""5' credentials: " --password 'a\'b' --otp '123456'" host: db""", f"5' credentials: {red} host: db"),
         ("""it's credentials: ", password='SAMPLE', otp='123456'", x: 1""", f"it's credentials: {red}, x: 1"),
         ("""credentials: " & password='5" x' host: db""", f"credentials: {red} x' host: db"),
+        ("""it's credentials: '--password "SAMPLE" otp="123456's"' y""", f"""it's credentials: {red}s"' y"""),
+        (r"""5" credentials: "--password 'a\"b' otp='123456"s'" y""", f"""5" credentials: {red}s'" y"""),
     ):
       for key in ("credentials", "token"):
         self._check_every_surface(
@@ -25550,9 +25556,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
 
   def test_pairs_in_quoted_credentials_are_masked_in_cut_text(self) -> None:
     """The quote that ends such a value is missing in text that was cut. A key, a
-    flag, or a bracket right after the first quote shows that it opens a value. In
-    credentials that is also so after a gap, unless an earlier quote on the line
-    shows that the first quote closes a string."""
+    flag, or a bracket right after the first quote, or after whitespace, shows that
+    it opens a value. In credentials that is also so after punctuation, unless an
+    earlier quote on the line shows that the first quote closes a string."""
     names = ("credentials", "db_credentials", "Credential")
     glued = (
         """'password="SAMPLE" otp="123456\"""",
@@ -25563,15 +25569,19 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         """'--password "SAMPLE" --otp "1234""",
         """'password=[REDACTED] otp="1234""",
         """"password='SAMPLE' otp='1234""",
-    )
-    after_a_gap = (
         """' password="SAMPLE" otp="123456\"""",
         """' password="SAMPLE" otp="1234""",
         """'\\n  password="SAMPLE", otp="1234""",
-        """" & token='SAMPLE' otp='1234""",
         """' --password "SAMPLE" --otp "1234""",
+        """'\t--password "SAMPLE" --otp "1234""",
+        """'\\n--password "SAMPLE" --otp "1234""",
+        """'\\t --password "SAMPLE" --otp "123456" host: db""",
     )
-    for keys, values in (((*names, "token"), glued), (names, after_a_gap)):
+    after_a_sign = (
+        """" & token='SAMPLE' otp='1234""",
+        """', --password "SAMPLE" --otp "1234""",
+    )
+    for keys, values in (((*names, "token", "secret", "api_key"), glued), (names, after_a_sign)):
       for key in keys:
         for value in values:
           self._check_every_surface(
@@ -25638,6 +25648,146 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       self._check_every_surface(text, want)
     for once in self._mapping_row_outputs('password=":740261:" x').values():
       self.assertNotIn("740261", once)
+
+  def test_number_between_colons_in_quotes_is_masked_after_a_stray_quote(self) -> None:
+    """Two colons around a number never come between two strings, so other quotes on
+    the line or on the one before it do not matter, nor do those around a command."""
+    red = "[REDACTED]"
+    failed = "returned non-zero exit status 1."
+    for text, want in (
+        ('x="cut password=":740261:" x', f'x="cut password={red} x'),
+        ('''password=':740261:'' x''', f"password={red}' x"),
+        ("password=': 7.5 :'s x", f"password={red} x"),
+        ("password=':null:' it's", f"password={red} it's"),
+        ('password=":740261:" msg="cut', f'password={red} msg="cut'),
+        ("password=':740261:' msg='cut", f"password={red} msg='cut"),
+        ("""msg='5"' password=":740261:" host="db1\"""", f"""msg='5"' password={red} host="db1\""""),
+        ("""password='S3cr3t"x' token=":740261:" host="db1\"""", f'password={red} token={red} host="db1"'),
+        (f"""Command 'curl --password ":740261:" https://a.com' {failed}""", f"Command 'curl --password {red} https://a.com' {failed}"),
+        (f"""Command 'curl --password=":740261:" https://a.com' {failed}""", f"Command 'curl --password={red} https://a.com' {failed}"),
+        (f"""Command "curl --password ':740261:' https://a.com" {failed}""", f'Command "curl --password {red} https://a.com" {failed}'),
+        (rf"Command 'curl --password \':740261:\' https://a.com' {failed}", f"Command 'curl --password {red} https://a.com' {failed}"),
+    ):
+      self._check_every_surface(text, want)
+    # Diagnostics write a line break as a space.
+    for text, want in (
+        ('x="cut\npassword=":740261:" x', f'x="cut\npassword={red} x'),
+        ("x='cut\npassword=':740261:' x", f"x='cut\npassword={red} x"),
+    ):
+      self._check_every_surface(json.dumps({"c": text, "k": 1}), json.dumps({"c": want, "k": 1}), depths=3)
+    for text in ('{"password=": 740261, "b": 1}', '{"password=": [740261], "b": "c"}'):
+      self._check_every_surface(text, text)
+
+  def test_number_between_signs_in_quotes_is_masked_after_a_stray_quote(self) -> None:
+    """A number between other signs may also come between two strings. It is a value
+    unless the quotes after it show that the first one closes a string."""
+    red = "[REDACTED]"
+    for signs in (":{},", ",{},", ",{}:", ", {}, "):
+      number = signs.format(740261)
+      for text, want in (
+          (f'x="cut password="{number}" y', f'x="cut password={red} y'),
+          (f"""msg='5"' password="{number}" host="db1\"""", f"""msg='5"' password={red} host="db1\""""),
+          (f"""Command 'curl --password "{number}" https://a.com' failed""", f"Command 'curl --password {red} https://a.com' failed"),
+      ):
+        self._check_every_surface(text, want)
+      self._check_every_surface(f'["password="{number}"b"]', f'["password="{number}"b"]')
+
+  def test_secret_after_a_key_in_quotes_is_masked(self) -> None:
+    """A secret key in quotes and a colon come right before the quote that opens a
+    value. The text before that quote may seem to be a value, or a part of one."""
+    red = "[REDACTED]"
+    for value in ("+S3cr3tVal1", "/S3cr3tVal1==", "-S3cr3tVal1"):
+      for text, want in (
+          (f"""{{'n': "token=", 'password': "{value}"}}""", f"""{{'n': "token={red}}}"""),
+          (f"""{{"n": 'token=', "password": '{value}'}}""", f"""{{"n": 'token={red}}}"""),
+          (f"""f("token=", password="{value}")""", f"""f("token={red})"""),
+          # The first value may end anywhere, so both are masked as one.
+          (f"""api_key='S3cr3tVal2, "password": '{value}' x""", f"api_key={red} x"),
+          (f"""{{'n': token="S3cr3tVal2, 'password': "{value}"}}""", f"{{'n': token={red}}}"),
+      ):
+        self._check_every_surface(text, want, fallback=False)
+      self._check_every_surface(
+          f"""api_key: "S3cr3tVal2, 'password': "{value}" x""", f"api_key: {red} x", depths=3, fallback=False
+      )
+    # The second value may start with a space in text that was cut.
+    for text in ("""token=", credentials: " S3cr3tVal1""", """token="S3cr3tVal2, 'password': " S3cr3tVal1"""):
+      for raw in (text, json.dumps({"c": text})):
+        for redact in (sanitize.redact_text, lambda t: bigquery_rest.redact_diagnostic(t, 0)):
+          with self.subTest(case=raw):
+            self.assertNotIn("S3cr3t", redact(raw))
+    # `host` is no secret key.
+    self._check_every_surface("""api_key: 'S3cr3tVal1, "host": 'db1' x""", f"api_key: {red}db1' x", fallback=False)
+
+  def test_secret_after_a_string_that_holds_a_secret_key_is_masked(self) -> None:
+    """The quote after `'password=` closes a string, but it may look like the one that
+    opens a value. The quote that seems to close this value then opens the next one,
+    and that one is masked whole, on its own or as one with the text before it."""
+    red = "[REDACTED]"
+    for text, want in (
+        ("""grep 'password=' f; mysql --password=' v_secret_1' x""", f"grep 'password={red} --password={red} x"),
+        ("""grep '--password=' f; mysql --password ' v_secret_1' x""", f"grep '--password={red} --password {red} x"),
+        ("""5" grep 'password=' f; mysql --password=' v_secret_1' x""", f"""5" grep 'password={red} --password={red} x"""),
+        (
+            """grep 'password=' f; mysql --password=' password="v_secret_1" otp="v_secret_2"' x""",
+            f"grep 'password={red} --password={red} x",
+        ),
+        (
+            """grep 'password=' f; mysql --password 'password="v_secret_1" otp="v_secret_2"' x""",
+            f"grep 'password={red} --password {red} x",
+        ),
+        ("""grep -c 'api_key=' f | mysql token: ' --password "v_secret_1" --otp "v_secret_2""", f"grep -c 'api_key={red}"),
+        ("""grep 'password=' f; mysql --password ':740261:""", f"grep 'password={red}"),
+        ("""grep "password=" f; mysql --password=" v_secret_1""", f'grep "password={red}'),
+        ("""grep 'password=' f; mysql --password=' v_secret_1""", f"grep 'password={red}"),
+    ):
+      self._check_every_surface(text, want, depths=2, fallback=False)
+      with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+        for depth in range(4):
+          with self.subTest(case=text, depth=depth):
+            once = bigquery_rest.redact_diagnostic(text, 0)
+            self.assertIsNone(re.search("v_secret|740261", once))
+            self.assertEqual(bigquery_rest.redact_diagnostic(once, 0), once)
+          text = json.dumps({"c": text, "k": 1})
+    self._check_every_surface(
+        """5" grep 'password=' f; mysql --password=' password="v_secret_1" otp="v_secret_2"' x""",
+        f"""5" grep 'password={red} x""",
+        fallback=False,
+    )
+    # Each quote may open the value of the key before it, also after more such keys.
+    for text, want in (
+        ("""grep 'password=' f; mysql --password=' token='v_secret_1' x""", f"grep 'password={red} x"),
+        ("""--password 'password='password='password='v_secret_1""", f"--password {red}"),
+        ("""password='""api_key: 'token="{x} v_secret_1""", f"password={red}"),
+        (json.dumps({"c": """api_key='x"api_key='token="api_key='v_1'host': v_secret_1"""}), json.dumps({"c": f"api_key={red}token={red}"})),
+    ):
+      self._check_every_surface(text, want)
+    # What comes after the first quote here is no key.
+    self._check_every_surface("""token="password='" x password='v_secret_1' y""", f"token={red} x password={red} y")
+    # An apostrophe in the secret looks like the quote that closes the value.
+    for text in (
+        r"""CalledProcessError: Command 'grep \'password=\' f; mysql --password="v_secret_1\' v_secret_2"' failed: x""",
+        """rack 19" unit: grep 'password=' f; mysql --password="v_secret_1' v_secret_2" x""",
+    ):
+      for _ in range(4):
+        outputs = [sanitize.redact_text(text), bigquery_rest.redact_diagnostic(text, 0)]
+        with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+          outputs.append(bigquery_rest.redact_diagnostic(text, 0))
+        for once in outputs:
+          with self.subTest(case=text):
+            self.assertNotIn("v_secret", once)
+            self.assertIn(" x", once)
+        text = json.dumps({"c": text, "k": 1})
+
+  def test_secret_after_three_quotes_without_a_pair_is_masked(self) -> None:
+    """The quote that ends the text up to the next secret may open the value of one
+    more secret key. All of it is masked as one value."""
+    red = "[REDACTED]"
+    for text, want in (
+        ("""token=" & api_key="S3cr3tVal1' password="S3cr3tVal2" x""", f"token={red} x"),
+        ("""token=' & api_key='S3cr3tVal1" password='S3cr3tVal2' x""", f"token={red} x"),
+        (r'''token=\\"; api_key="S3cr3tVal1' token="S3cr3tVal2" x''', f"token={red} x"),
+    ):
+      self._check_every_surface(text, want, depths=1)
 
   def test_secret_after_a_command_with_its_key_is_masked(self) -> None:
     """A quoted search for `token=` comes before a secret that holds a quote. The
@@ -25790,7 +25940,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
               self.assertEqual(redact(once), once)
     # A double quote in the secret, or one with more backslashes than those of the
     # JSON string, ends nothing. The one that ends the string does, also when an
-    # apostrophe comes after it.
+    # apostrophe comes after it. A secret with a closing quote may hold any of them.
     for raw, out in (
         (r'''{"c": "a \"x: 1, token: 'S3cr3t\"1Val, ''', rf'''{{"c": "a \"x: 1, token: '{red}'''),
         (r'''{"c": "a \"x: 1, token: 'S3cr3tVal1\\\"''', rf'''{{"c": "a \"x: 1, token: '{red}'''),
@@ -25800,8 +25950,14 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ),
         (
             r'''{"c": "say \"apikey: 'S3cr3tVal1\"}, k'b it", "k": 1}''',
-            rf'''{{"c": "say \"apikey: '{red}\"}}, k'b it", "k": 1}}''',
+            rf'''{{"c": "say \"apikey: '{red}'b it", "k": 1}}''',
         ),
+        (
+            r'''{"c": "host=\"; api_key: 'S3cr3tVal1\", S3cr3tVal2'x", "k": 1}''',
+            rf'''{{"c": "host=\"; api_key: '{red}'x", "k": 1}}''',
+        ),
+        # No string is open that this double quote may end.
+        (r'''\"api_key: 'S3cr3tVal1", "k": 1} S3cr3tVal2''', rf'''\"api_key: '{red}'''),
     ):
       with self.subTest(case=raw):
         self.assertEqual(sanitize.redact_text(raw), out)
@@ -25826,6 +25982,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     for text, want, depths in (
         (r"password=ab_token=\\'S3cr3tVal1\\' token=' S3cr3tVal2' err='cut", f"password={red} token={red} err='cut", 3),
         (r"password=ab_token=\'S3cr3tVal1\' token=' S3cr3tVal2' err='cut", f"password={red} token={red} err='cut", 4),
+        (r"password=a_token=\\'S3cr3tVal1\\' x", f"password={red} x", 5),
         (r"password=a_token='\'S3cr3tVal1 x", f"password={red} x", 4),
         (r"password=a_token='S3cr3tVal1\'S3cr3tVal2 x", f"password={red} x", 4),
         (r'password=ab_token=\\"S3cr3tVal1" x', f'password={red}" x', 1),
@@ -26163,7 +26320,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
   def test_both_modules_read_keys_before_quotes_the_same_way(self) -> None:
     """bigquery_rest also has its own copy of the rules for a quote after a key, for
     a value that starts with punctuation, for a key at the end of an unquoted value,
-    and for the quote that closes a value with an apostrophe."""
+    for the quote that closes a value with an apostrophe, for the next part of a
+    value, and for the end of a string that holds strings."""
     rng = random.Random(263)
     atoms = (
         "'", r"\'", r"\\'", '"', r'\"', r'\\"', "token=", " token=", " x_token=", " password: ",
@@ -26178,8 +26336,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         continue
       stop = len(text)
       opened = rng.randrange(4)
-      levels = bigquery_rest._diag_open_levels(text, [0, 0], 1)
       pairs = {}
+      # bigquery_rest reads a key that is a whole value in another way.
+      value = "=x&" + text
+      levels = bigquery_rest._diag_open_levels(value, [0, 0], 1)
       for at in (i for i, char in enumerate(text) if char in "'\""):
         run = sanitize._leading_backslashes(text, at)
         start = at - run
@@ -26210,18 +26370,79 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
               sanitize._closing_quote_after(text, at + 1, unit, stop, glued, opened % unit, {}),
               bigquery_rest._diag_closing_quote_after(text, at + 1, unit, glued, opened % unit, {}),
           )
-        if start > 1:
-          pairs["key at the end", at] = (
-              sanitize._secret_key_at_end(text, 1, start, stop, None, {}),
-              bigquery_rest._diag_secret_key_at_end(text, 1, start, levels, {}),
-          )
+        end = rng.randint(at, stop)
+        pairs["closer", at] = (
+            sanitize._is_closer_before_secret_key(text, at, stop, end),
+            bigquery_rest._diag_closes_before_secret_key(text, at, end),
+        )
+        part = bigquery_rest._diag_next_part(text, at + 1, opened, {})
+        pairs["next part", at] = (
+            sanitize._next_part(text, at + 1, opened, stop, {}),
+            None if part == -1 else part,
+        )
+        pairs["key at the end", at] = (
+            sanitize._secret_key_at_end(value, 1, start + 3, stop + 3, None, {}),
+            bigquery_rest._diag_secret_key_at_end(value, 1, start + 3, levels, {}),
+        )
+        pairs["string around", at] = (
+            sanitize._end_around_strings(text, at, stop),
+            bigquery_rest._diag_end_around_strings(text, at),
+        )
       for (rule, *where), (one, other) in pairs.items():
-        seen[rule] += one is not None and one is not False
+        seen[rule] += one is not None and one is not False and one != -1
         with self.subTest(rule=rule, text=text, at=where, opened=opened):
           self.assertEqual(one, other)
-    for rule in ("may open", "punctuation", "value", "next value", "closing quote", "key at the end"):
+    for rule in (
+        "may open", "punctuation", "value", "next value", "closing quote", "next part",
+        "key at the end", "closer", "string around",
+    ):
       with self.subTest(rule=rule):
         self.assertGreater(seen[rule], 50)
+    # What is glued to a quoted value: more of it, the next entry, or a string.
+    values = ("'v'", '"v"', r"\"v\"", r"\'v\'")
+    glued = ("", "'api_key'", '"host"', r'\"token\"', r"\''api_key'", "s--token ", "s--host ")
+    atoms = (
+        "'", '"', r"\'", r'\"', ": ", "=", " ", "s", " token=", "; ", "{", "w", "\n", r"\n", "\\", "$",
+    )
+    for _ in range(4000):
+      value = rng.choice(values)
+      text = value + rng.choice(glued) + "".join(rng.choices(atoms, k=rng.randint(1, 8)))
+      opened = rng.randrange(4)
+      part = bigquery_rest._diag_next_part(text, len(value), opened, {})
+      with self.subTest(text=text, opened=opened):
+        self.assertEqual(
+            sanitize._next_part(text, len(value), opened, len(text), {}),
+            None if part == -1 else part,
+        )
+
+  def test_both_modules_read_a_string_that_holds_a_key_the_same_way(self) -> None:
+    """The quote that ends `'password='` opens no value when the next one of its kind
+    comes after a secret key too."""
+    rng = random.Random(263)
+    atoms = ("'", r"\'", '"', r'\"', "token=", " --password ", " f; x ", " ", "S1", ",", ":", "\n")
+    seen = collections.Counter()
+    for _ in range(3000):
+      quote = rng.choice(("'", '"', r"\'", r'\"'))
+      first = rng.choice(("password=", "token: ", "--password ", "host=")) + quote
+      text = (
+          rng.choice((quote, quote, "'", "")) + rng.choice(("", "", "", "-", " ", "a")) + first
+          + "".join(rng.choices(atoms, k=rng.randrange(4)))
+          + rng.choice((" token=", " --password ", " x")) + quote
+          + "".join(rng.choices(atoms, k=rng.randrange(6)))
+      )
+      if re.search("[A-Za-z0-9](?:token|password)", text) is not None:
+        continue
+      at = text.index(first) + len(first) - 1
+      end = text.index(quote, at + 1) + len(quote)
+      opened = rng.randrange(4)
+      with self.subTest(text=text, quote=at, end=end, opened=opened):
+        after = sanitize._end_after_key_text(text, at, end, opened, len(text), {})
+        self.assertEqual(
+            bigquery_rest._diag_end_after_key_text(text, at, end, opened, {}), after
+        )
+        self.assertGreaterEqual(after, end)
+        seen[after > end] += 1
+    self.assertGreater(min(seen[True], seen[False]), 100)
 
   def test_code_after_a_secret_that_ends_in_a_secret_key_is_kept(self) -> None:
     """The quote of `token=")` closes the value it is in at any JSON depth."""
@@ -26277,6 +26498,172 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("{'token': 'v_secret_1, 'password': 'v_secret_2'}", f"{{'token': '{red}'password': '{red}'}}"),
     ):
       self._check_masked_as(text, want)
+
+  def test_strings_that_a_shell_joins_are_masked_as_one(self) -> None:
+    """A shell joins strings with nothing between them, and it writes an apostrophe as
+    a string of its own. Text after a space or a separator is another word."""
+    red = "[REDACTED]"
+    for key in ("password=", "--password ", "--password=", "api_key="):
+      for value in (
+          """'v_secret_1'"v_secret_2\"""",
+          """"v_secret_1"'v_secret_2'""",
+          """'v_secret_1''v_secret_2'""",
+          """'v_secret_1''s_v_secret_2'""",
+          """'v_secret_1''s'""",
+          '"v_secret_1""v_secret_2"',
+          r"""'v_secret_1'\''v_secret_2'""",
+          """'v_secret_1'"'"'v_secret_2'""",
+          r"""'v_secret_1'\'' v_secret_2'""",
+          """'v_secret_1'"'"' v_secret_2'""",
+          r"""'it'\''s'\''v_secret_2'""",
+          """'v_secret_1'"$A"'v_secret_2'""",
+          """'v_secret_1'"v_secret_2"x""",
+          """'v_secret_1'x"v_secret_2\"""",
+      ):
+        for rest in ("", " x", " host='db1' x", """ "x" y""", "; echo 'x'"):
+          self._check_every_surface(f"{key}{value}{rest}", f"{key}{red}{rest}")
+    for rest in (""" "x" host='db1'""", ""","x" y""", """, 'x', "y\"""", """) + "x\"""", "'", """" x"""):
+      self._check_every_surface(f"password='v_secret_1'{rest}", f"password={red}{rest}")
+    self._check_every_surface('"password=","abc" "x"', '"password=","abc" "x"')
+    # The quotes of text that was cut do not tell which one opens a string. One before a
+    # space or a separator opens none.
+    self._check_every_surface(
+        """password='v_secret_1'"[a' v_secret_2" x "cut""", f"""password={red} x "cut""", depths=2
+    )
+    # An apostrophe opens none: the one of a possessive, or one before a key whose value
+    # goes on after the next quote.
+    for rest, want in (
+        ("'s host=db1", "'s host=db1"),
+        ("'s host='db1'", "'s host='db1'"),
+        ("'s; token=\"v_secret_2 x\" host=db1", f"'s; token={red} host=db1"),
+        ("'s; token=\"it's v_secret_2\" x", f"'s; token={red} x"),
+        ("'ab; token=\"it's v_secret_2\" x", f"'ab; token={red} x"),
+        ("'s&token='v_secret_2 x' y", f"'s&token={red} y"),
+        (r"'s&token=\'v_secret_2\' x", f"'s&token={red} x"),
+    ):
+      for quote in "'\"":
+        self._check_every_surface(
+            f"password={quote}v_secret_1{quote}{rest}", f"password={red}{want}"
+        )
+    for text, want in (
+        ("""sh -c 'password="v_secret_1"' ' ' "cut""", f"""sh -c 'password={red}' ' ' "cut"""),
+        ("""{'password="v_secret_1"': ' x', 'y': 'it's'}""", f"""{{'password={red}': ' x', 'y': 'it's'}}"""),
+    ):
+      self._check_every_surface(text, want, depths=2)
+
+  def test_entry_glued_to_a_quoted_secret_is_no_part_of_it(self) -> None:
+    """A key in quotes or a secret flag may come right after a closing quote. It starts
+    the next entry, so the value of a secret key is masked and other fields stay."""
+    red = "[REDACTED]"
+    for quote, other in (("'", '"'), ('"', "'")):
+      for q in (quote, other):
+        for rest, want in (
+            (f"{q}api_key{q}: {q}v_secret_2{q} x", f"{q}api_key{q}: {red} x"),
+            (f"{q}api_key{q}: {q}+v_secret_2 w{q} x", f"{q}api_key{q}: {red} x"),
+            (f"{q}db.password{q} : {q}:v_secret_2{q} x", f"{q}db.password{q} : {red} x"),
+            (f"{q}host{q}: {q}db1{q} x", f"{q}host{q}: {q}db1{q} x"),
+        ):
+          for key in ("password=", "--password ", "--token="):
+            self._check_every_surface(
+                f"{key}{quote}v_secret_1{quote}{rest}", f"{key}{red}{want}", depths=3, fallback=False
+            )
+    for value, want in (
+        (r"""'v_secret_1'\''api_key': 'v_secret_2'""", rf"""{red}\''api_key': {red}"""),
+        ("""'v_secret_1'"'"'api_key': 'v_secret_2'""", f"""{red}"'"'api_key': {red}"""),
+        ("""'v_secret_1'"p q"'api_key': 'v_secret_2'""", f"{red}'api_key': {red}"),
+        ("""'v_secret_1'"p q'"api_key": "v_secret_2\"""", f"""{red}"p q'"api_key": {red}"""),
+        ("""'v_secret_1''s--token "v_secret_2 w\"""", f"{red}'s--token {red}"),
+        ("""'v_secret_1's--token "v_secret_2 w\"""", f"{red}s--token {red}"),
+        ("""'v_secret_1's--host "db1 w\"""", f"""{red} "db1 w\""""),
+        ("""'v_secret_1'"api_key" "v_secret_2\"""", f"""{red} "v_secret_2\""""),
+    ):
+      self._check_every_surface(
+          f"--password {value} x", f"--password {want} x", depths=3, fallback=False
+      )
+
+  def test_string_with_a_secret_key_is_no_part_of_a_quoted_secret(self) -> None:
+    """The quote after a closing quote may be an apostrophe. When a secret key comes
+    before a later quote, that quote opens the value of the key, and the fields before
+    the key stay."""
+    red = "[REDACTED]"
+    for text, want in (
+        ("""5" token="v_secret_1"'password="v_secret_2" x""", f"""5" token={red}'password={red} x"""),
+        ("""5" token="v_secret_1"'ab; password="v_secret_2\"""", f"""5" token={red}'ab; password={red}"""),
+        (
+            """5" a: 'b="1" token="v_secret_1"'password=":740261:" x="cut""",
+            f"""5" a: 'b="1" token={red}'password={red} x="cut""",
+        ),
+        (
+            """password="v_secret_1"'ab; host="db1" token="v_secret_2"; ' y""",
+            f"""password={red}'ab; host="db1" token={red}; ' y""",
+        ),
+        (
+            """password="v_secret_1"'ab; user="u" host="db1" token="v_secret_2 w" z; ' y""",
+            f"""password={red}'ab; user="u" host="db1" token={red} z; ' y""",
+        ),
+        ("""password="v_secret_1"'{"host": "db1"}' y""", f"password={red} y"),
+        # A quote with more or fewer backslashes does not end the string.
+        (
+            r"""password="v_secret_1"'p'\"ab; host="db1" token="v_secret_2"; \" y""",
+            rf"""password={red}\"ab; host="db1" token={red}; \" y""",
+        ),
+        (
+            r"""password='v_secret_1'"it\"s token=":740261:" y""",
+            rf"""password={red}"it\"s token={red} y""",
+        ),
+        (
+            r"""5" password="v_secret_1"'\'token='+v_secret_2 ' y""",
+            rf"""5" password={red}'\'token={red} y""",
+        ),
+        (
+            r"""password='v_secret_1'"it\"s" host="db1" y""",
+            f"""password={red} host="db1" y""",
+        ),
+    ):
+      self._check_every_surface(text, want)
+    # The value may come on the next line.
+    for text, want in (
+        ("""password="v_secret_1"'ab; token=\nv_secret_2 y""", f"password={red}'ab; token={red} y"),
+        ("""password='v_secret_1'"ab; token:\n'v_secret_2' y""", f"""password={red}"ab; token={red} y"""),
+    ):
+      with self.subTest(case=text), mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+        once = bigquery_rest.redact_diagnostic(text, 0)
+        self.assertEqual(re.sub(r"""(["'])(\[REDACTED\])\1""", r"\2", once), want)
+    # In JSON, the line break is escaped.
+    text = json.dumps({"c": """password="v_secret_1"'ab; token=\nv_secret_2 y"""})
+    want = json.dumps({"c": f"""password="{red}"'ab; token={red} y"""})
+    self.assertEqual(sanitize.redact_text(text), want)
+    with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+      self.assertEqual(bigquery_rest.redact_diagnostic(text, 0), want)
+    for text, want in (
+        ("""password="v_secret_1"'s"token":\n"v_secret_2" y""", f"""password={red}'s"token":\n"{red}" y"""),
+        (r"""password='v_secret_1''\''"token: v_secret_2" y""", rf"""password={red}'\''"token: {red}" y"""),
+    ):
+      with self.subTest(case=text):
+        self.assertEqual(sanitize.redact_text(text), want)
+    self._check_every_surface(
+        """password="v_secret_1"'{"host": "db1", "token": "v_secret_2"}' y""",
+        f"""password={red}'{{"host": "db1", "token": {red}}}' y""",
+        depths=3,
+        fallback=False,
+    )
+
+  def test_key_in_quotes_starts_after_a_quote_of_its_kind(self) -> None:
+    """A key in quotes has a quote on both sides, of the same kind and with as many
+    backslashes, and both are in the text that is searched."""
+    for text, lo, pos, want in (
+        (""""password": "v\"""", 0, 12, (1, 9, False)),
+        ("""{'password': 'v'""", 0, 13, (2, 10, False)),
+        (r"""\"password\": \"v\"""", 0, 14, (2, 10, False)),
+        ("""password': '+v 1'x'""", 0, 11, None),
+        ("""password": "v\"""", 0, 11, None),
+        ("""a"password": "v\"""", 2, 13, None),
+        ("""a'password": "v\"""", 0, 13, None),
+        (r"""\"password": "v\"""", 0, 13, None),
+        ('"password\\": "v"', 0, 13, None),
+    ):
+      with self.subTest(case=text):
+        self.assertEqual(sanitize._key_before_value(text, lo, pos), want)
 
   def test_quoted_secret_that_ends_in_a_secret_key_ends_at_its_quote(self) -> None:
     """The quote after `token=` closes the secret it is in when another secret
@@ -26452,6 +26839,18 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "joined words": lambda n: "password='ab'cd" + "'ab'cd" * (3 * n),
         "spaces after a key": lambda n: 'token: "&password:' + " " * (9 * n) + "x",
         "keys after an apostrophe": lambda n: r"password='a\' b" + ' token="it\'s"' * (3 * n),
+        "escaped quotes that close nothing": lambda n: r"password='a\' token=\"x' " * n,
+        "escaped quotes before a line break": lambda n: r"password='a\' token=\"x' \n" * n,
+        "quotes that open the next value": lambda n: "token: " + 'api_key: "' * (2 * n) + "password='password=\\'",
+        "joined strings": lambda n: "password='ab'" + """"cd"'ab'\\''ef'""" * (2 * n),
+        "keys glued to a secret": lambda n: """--password 'ab'"token": "cd" """ * n,
+        "keys in the next string": lambda n: '5" ' + """token="ab"'c; password="d" """ * n,
+        "keys after other fields": lambda n: """password="ab"'c="d" token="e"; ' """ * n,
+        "open strings after a secret": lambda n: """password='ab'"c 'd' """ * n,
+        "strings in a joined one": lambda n: "password='ab'\"" + "c='d' " * (4 * n) + '"',
+        "line breaks in a joined string": lambda n: "password='ab'\"c:" + "\\n " * (8 * n) + '"',
+        "escaped quotes in joined strings": lambda n: "5' password=\"ab\"" + "'\\'" * (8 * n) + "'",
+        "strings that hold a key": lambda n: "'password=' x --token ' " * n,
         "secrets read in many passes": lambda n: (
             "x_token=\"a --password \" api_key='& token=',api_key=' b\\' --token ') (token=' c token: ' "
         ) * n,
@@ -26467,16 +26866,17 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
 
   def _check_linear(self, shapes: dict[str, Callable[[int], str]]) -> None:
     """Checks that four times the text takes less than six times as long."""
+    # Windows counts CPU time in steps of 1/64 s, longer than most calls take, so
+    # calls are timed for four of them there.
+    least = 0.06 if os.name == "nt" else 0.02
 
     def cost(redact: Callable[[str], str], text: str) -> float:
-      """Returns the CPU time of one call. Windows counts that time in steps of
-      1/64 s, longer than most calls take, so this times calls for a few steps."""
+      """Returns the CPU time of one call, timed from the start of a step."""
       before = start = time.process_time()
       while start == before:
         start = time.process_time()
-      least = max(0.02, 4 * (start - before))
       calls = 0
-      while (spent := time.process_time() - start) < least:
+      while calls == 0 or (spent := time.process_time() - start) < least:
         redact(text)
         calls += 1
       return spent / calls
@@ -26491,9 +26891,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           # Other work on the host can slow a call down, so a miss is timed again.
           for _ in range(3):
             small, large = (cost(redact, text) for text in texts)
-            if large < 6 * small + 0.02:
+            if large < 6 * small + 0.004:
               break
-          self.assertLess(large, 6 * small + 0.02)
+          self.assertLess(large, 6 * small + 0.004)
 
 
 if __name__ == "__main__":
