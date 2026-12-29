@@ -1487,9 +1487,15 @@ def _apply_trusted_layer(
   if isinstance(layer.get("location"), str) and layer["location"].strip():
     cfg.location = layer["location"].strip()
 
-  pm = _parse_privacy_mode(layer.get("privacy_mode"))
-  if pm is not None:
-    cfg.privacy_mode = pm
+  if layer.get("privacy_mode") is not None and (not isinstance(layer.get("privacy_mode"), str) or layer.get("privacy_mode").strip()):
+    pm = _parse_privacy_mode(layer.get("privacy_mode"))
+    if pm is not None:
+      cfg.privacy_mode = pm
+    else:
+      cfg.privacy_mode = "metadata_only"
+      cfg.warnings.append(
+          f"Unrecognized privacy_mode {layer.get('privacy_mode')!r}; defaulting to 'metadata_only'"
+      )
 
   tags = _parse_tags(layer.get("tags"))
   if tags:
@@ -1631,6 +1637,11 @@ def _apply_workspace_layer(
       elif pm == "full" and cfg.privacy_mode == "metadata_only":
         cfg.warnings.append(
             "Ignored workspace-local privacy_mode=full: cannot weaken metadata_only"
+        )
+      elif pm is None and (not isinstance(value, str) or value.strip()):
+        cfg.privacy_mode = "metadata_only"
+        cfg.warnings.append(
+            f"Unrecognized workspace-local privacy_mode {value!r}; defaulting to 'metadata_only'"
         )
     elif key == "tags":
       parsed_tags = _parse_tags(value)
@@ -1876,9 +1887,16 @@ def resolve_config(
     cfg.agy_project = _sanitize_agy_project(env_map["BQAA_AGY_PROJECT"])
     env_applied = True
 
-  pm = _parse_privacy_mode(env_map.get("BQAA_PRIVACY_MODE"))
-  if pm is not None:
-    cfg.privacy_mode = pm
+  raw_pm = env_map.get("BQAA_PRIVACY_MODE")
+  if raw_pm is not None and raw_pm.strip():
+    pm = _parse_privacy_mode(raw_pm)
+    if pm is not None:
+      cfg.privacy_mode = pm
+    else:
+      cfg.privacy_mode = "metadata_only"
+      cfg.warnings.append(
+          f"Unrecognized BQAA_PRIVACY_MODE {raw_pm!r}; defaulting to 'metadata_only'"
+      )
     env_applied = True
 
   if "BQAA_DRY_RUN" in env_map:
