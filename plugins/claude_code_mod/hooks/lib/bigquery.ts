@@ -76,6 +76,10 @@ export function createTableBody(c: Config): string {
 
 export type HttpAnswer = { status: number; text: string }
 
+// What a 404 says BigQuery could not find; `message` is redacted, to be shown.
+export type Missing = 'project' | 'dataset' | 'table'
+export type NotFound = { kind: 'not-found'; message: string; missing: Missing }
+
 export type InsertOutcome =
   | { kind: 'ok' }
   // Some rows were rejected; `rejected` maps a row index to its reason.
@@ -85,7 +89,7 @@ export type InsertOutcome =
   // The token was refused: refresh it and try again.
   | { kind: 'auth'; message: string }
   // The table (or dataset, or project) does not exist.
-  | { kind: 'not-found'; message: string }
+  | NotFound
   // Needs the person's action (permissions, bad request, billing);
   // `permission` when BigQuery denied the identity access.
   | { kind: 'rejected'; message: string; permission?: true }
@@ -108,6 +112,18 @@ export function apiErrorMessage(answer: HttpAnswer): string {
   const body = parseJson<ApiError>(answer.text)
   const message = body?.error?.message ?? redactDiagnostic(answer.text, 300)
   return redactDiagnostic(`HTTP ${answer.status}: ${message}`, 1000)
+}
+
+// A 404, by what it says is missing. Read from the text BigQuery sent, before
+// it is redacted or cut, which can take the words that tell (a project such as
+// `auth.example.com:my-project`, or a very long one). A project is missing
+// (mistyped, or deleted) when the text begins either way BigQuery words it:
+// "Not found: Project my-project", or "Project my-project is not found. ...",
+// where the name may hold spaces (a display name set in place of the ID).
+export function classifyNotFound(answer: HttpAnswer): NotFound {
+  const said = parseJson<ApiError>(answer.text)?.error?.message ?? answer.text
+  const missing = /^(?:not found: project\b|project \S(?:.*?\S)? is not found\b)/i.test(said) ? 'project' : /not found: dataset/i.test(said) ? 'dataset' : 'table'
+  return { kind: 'not-found', message: apiErrorMessage(answer), missing }
 }
 
 // A 2xx answer counts as delivered only when it is an insertAll response: a
@@ -142,18 +158,10 @@ export function classifyInsert(answer: HttpAnswer, rowCount: number): InsertOutc
   const reason = body?.error?.errors?.[0]?.reason ?? ''
   const message = apiErrorMessage(answer)
   if (status === 401) return { kind: 'auth', message }
-  if (status === 404) return { kind: 'not-found', message }
+  if (status === 404) return classifyNotFound(answer)
   if (status === 403 && RETRYABLE_REASONS.has(reason)) return { kind: 'retry', message }
   if (status === 408 || status === 429 || status >= 500) return { kind: 'retry', message }
   if (status === 403 && (reason === 'accessDenied' || body?.error?.status === 'PERMISSION_DENIED')) return { kind: 'rejected', message, permission: true }
   if (status === 403 || status === 400) return { kind: 'rejected', message }
   return { kind: 'retry', message }
 }
-
-// Whether a 404 names the project (mistyped, or deleted), which BigQuery words
-// either way: "Not found: Project my-project", or "Project my-project is not
-// found. ...".
-export const isProjectMissing = (message: string): boolean => /not found: project\b|\bproject \S+ is not found/i.test(message)
-
-// Whether a 404 names the dataset rather than the table.
-export const isDatasetMissing = (message: string): boolean => /not found: dataset/i.test(message)

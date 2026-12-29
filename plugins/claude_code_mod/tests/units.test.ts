@@ -21,7 +21,7 @@
 
 import { expect, test } from 'claude-code/testing'
 
-import { apiErrorMessage, classifyInsert, insertAllBody, isDatasetMissing, isProjectMissing } from '../hooks/lib/bigquery.ts'
+import { classifyInsert, insertAllBody } from '../hooks/lib/bigquery.ts'
 import { PLUGIN_VERSION, destinationDir, isAbsoluteAnyOs, resolveConfig, splitArgv } from '../hooks/lib/config.ts'
 import { FILE_PATTERN, MAX_FILE_BYTES, encodeLines, fileName, kindOf, parseFile } from '../hooks/lib/deadletter.ts'
 import { randomIds } from '../hooks/lib/ids.ts'
@@ -643,15 +643,25 @@ test('the token command is split into argv without a shell', () => {
 })
 
 test('a 404 names the project, the dataset or the table that is missing', () => {
-  const missing = (message: string): string => {
-    const text = apiErrorMessage({ status: 404, text: JSON.stringify({ error: { code: 404, message } }) })
-    return isProjectMissing(text) ? 'project' : isDatasetMissing(text) ? 'dataset' : 'table'
+  const answered = (text: string): string => {
+    const outcome = classifyInsert({ status: 404, text }, 0)
+    return outcome.kind === 'not-found' ? outcome.missing : outcome.kind
   }
+  const missing = (message: string): string => answered(JSON.stringify({ error: { code: 404, message } }))
   expect(missing('Not found: Project my-gcp-project')).toBe('project')
   expect(missing("Project my-gcp-project is not found. Make sure it references valid GCP project that hasn't been deleted.; Project id: my-gcp-project")).toBe('project')
   expect(missing('Not found: Project example.com:my-gcp-project')).toBe('project')
   expect(missing('not found: project my-gcp-project')).toBe('project')
+  // A name redaction would clip, a name with spaces, and a body that is not JSON.
+  expect(missing('Project auth.example.com:my-project is not found. Make sure it references valid GCP project.')).toBe('project')
+  expect(missing('Project My First Project is not found. Make sure it references valid GCP project.')).toBe('project')
+  expect(answered('Not found: Project my-gcp-project')).toBe('project')
+  expect(answered('Not found: Dataset my-gcp-project:agent_analytics')).toBe('dataset')
+  // What is redacted is only what is shown.
+  expect(classifyInsert({ status: 404, text: JSON.stringify({ error: { message: 'Project auth.example.com:my-project is not found.' } }) }, 0)).toEqual({ kind: 'not-found', message: 'HTTP 404: Project auth.example.com:[REDACTED]', missing: 'project' })
   // Names that hold the word: only what BigQuery says is missing counts.
+  expect(missing('Not found: Dataset p:my project x is not found')).toBe('dataset')
+  expect(missing('Not found: Table p:d.my project x is not found')).toBe('table')
   expect(missing('Not found: Dataset project-1:project')).toBe('dataset')
   expect(missing('Not found: Table project-1:project.project')).toBe('table')
   expect(missing('Not found: Dataset my-gcp-project:agent_analytics was not found in location US')).toBe('dataset')

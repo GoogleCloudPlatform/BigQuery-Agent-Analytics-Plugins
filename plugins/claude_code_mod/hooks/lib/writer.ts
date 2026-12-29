@@ -33,7 +33,7 @@
 // takes clears it.
 
 import { type Config, canDeliver, deadLetterPartition, destinationDir, joinPath, tableRef } from './config.ts'
-import { type HttpAnswer, TOKEN_INFO_URL, apiErrorMessage, classifyInsert, createTableBody, insertAllBody, insertAllUrl, isDatasetMissing, isProjectMissing, requestHeaders, tablesUrl } from './bigquery.ts'
+import { type HttpAnswer, type Missing, type NotFound, TOKEN_INFO_URL, classifyInsert, classifyNotFound, createTableBody, insertAllBody, insertAllUrl, requestHeaders, tablesUrl } from './bigquery.ts'
 import { type DeadLetterKind, type DeadLetterLine, HOST_FILE_BYTES, MAX_FILE_BYTES, type ParsedFile, fileName, fnv1a, isDeadLetterKind, kindOf, lineText, packBodies, packFiles, packLines, parseFile, sealFile } from './deadletter.ts'
 import { randomHex } from './ids.ts'
 import { BoundedQueue, type Queued } from './queue.ts'
@@ -94,7 +94,7 @@ export type ProblemKind = 'credentials' | 'permission' | 'destination'
 // for a permission problem, `write` when BigQuery refused rows themselves
 // (insertAll: no bigquery.tables.updateData), which finding the table
 // (tables.get) does not clear.
-export type Problem = { kind: ProblemKind; reason: string; since: number; missing?: 'project' | 'dataset' | 'table' | 'write' }
+export type Problem = { kind: ProblemKind; reason: string; since: number; missing?: Missing | 'write' }
 
 export type Counters = {
   // Rows built and queued.
@@ -2069,9 +2069,9 @@ export class Writer {
       }
       if (outcome.kind === 'auth') this.noteProblem('credentials', `BigQuery refused a fresh token too: ${outcome.message}`)
       else if (outcome.kind === 'not-found') {
-        if (this.mayCreateTable(c, outcome.message)) return `${tableRef(c)} is not there yet; the first send makes it`
-        this.missingDestination(outcome.message)
-        if (isProjectMissing(outcome.message)) return projectMissingHeadline(c)
+        if (this.mayCreateTable(c, outcome.missing)) return `${tableRef(c)} is not there yet; the first send makes it`
+        this.missingDestination(outcome)
+        if (outcome.missing === 'project') return projectMissingHeadline(c)
       } else if (outcome.kind === 'rejected' && outcome.permission) {
         // Rows BigQuery refused already stay the reason: reading the table
         // denied too does not make writing allowed.
@@ -2230,12 +2230,12 @@ export class Writer {
         await this.retryLater(batch, `authentication: ${outcome.message}`)
         return false
       case 'not-found': {
-        if (!this.closing && this.mayCreateTable(c, outcome.message)) {
+        if (!this.closing && this.mayCreateTable(c, outcome.missing)) {
           if (await this.createTable(c, token)) {
             this.queue.unshift(batch)
             return true
           }
-        } else if (this.exitWait !== null && this.mayCreateTable(c, outcome.message)) {
+        } else if (this.exitWait !== null && this.mayCreateTable(c, outcome.missing)) {
           // Wait-for-in-flight handoff: pass this 404 to sendAtExit with the
           // batch back on the queue so it creates the table once and retries
           // without duplicating rows or emitting a premature missing notice.
@@ -2250,7 +2250,7 @@ export class Writer {
         // it, and the rows wait as retries, sent on their own once it is
         // found. A table this writer created moments ago gets the retries
         // alone.
-        this.missingDestination(outcome.message)
+        this.missingDestination(outcome)
         await this.retryLater(batch, outcome.message)
         return false
       }
@@ -2482,9 +2482,9 @@ export class Writer {
 
   // A 404 from insertAll, sent or replayed: the notice for the project, dataset
   // or table, unless this writer made the table in the last two minutes.
-  private missingDestination(message: string): void {
+  private missingDestination({ message, missing }: NotFound): void {
     if (this.tableCreatedAt !== null && this.io.now() - this.tableCreatedAt < NEW_TABLE_MS) return
-    this.noteProblem('destination', message, isProjectMissing(message) ? 'project' : isDatasetMissing(message) ? 'dataset' : 'table')
+    this.noteProblem('destination', message, missing)
   }
 
   // The next successful send: the problem is gone. Rows refused while
@@ -2758,12 +2758,12 @@ export class Writer {
     return pending
   }
 
-  // Whether a table-not-found answer (`message`, not a project's or a
-  // dataset's) may be met by making the table: `createTable` latches
-  // `createAttempted` only on terminal statuses (2xx/409/400/403/404), leaving
-  // transient 5xx/429/network failures retriable on a later attempt.
-  private mayCreateTable(c: Config, message: string): boolean {
-    return c.autoCreateTable && !this.createAttempted && !isProjectMissing(message) && !isDatasetMissing(message)
+  // Whether a 404 may be met by making the table, the table being what is
+  // missing: `createTable` latches `createAttempted` only on terminal statuses
+  // (2xx/409/400/403/404), leaving transient 5xx/429/network failures
+  // retriable on a later attempt.
+  private mayCreateTable(c: Config, missing: Missing): boolean {
+    return c.autoCreateTable && !this.createAttempted && missing === 'table'
   }
 
   private async createTable(c: Config, token: string, timeoutMs = c.requestTimeoutMs, cutoff?: { mark: Mark; message: string }): Promise<boolean> {
@@ -3021,7 +3021,7 @@ export class Writer {
         if ((await this.sendAtExit(c, marks, park, writes, until, wait.notFound)) && opts.replaySpills === true && spilled === 0) await this.replayAtExit(c, marks, until)
       } else {
         // No send follows, so no table is made: the answer kept is told now.
-        if (wait.notFound !== null) this.missingDestination(apiErrorMessage(wait.notFound))
+        if (wait.notFound !== null) this.missingDestination(classifyNotFound(wait.notFound))
         park([...out, ...this.queue.takeAll()])
       }
       const pending: Promise<unknown>[] = [...writes, ...this.persisting]
@@ -3093,7 +3093,7 @@ export class Writer {
     // request is answered already, and the table's creation has its own bound.
     const tooLate = marks.token.passed() || until - this.io.now() < EXIT_SEND_MIN_MS
     if (token === null || (tooLate && notFound === null)) {
-      if (notFound !== null) this.missingDestination(apiErrorMessage(notFound))
+      if (notFound !== null) this.missingDestination(classifyNotFound(notFound))
       park(this.queue.takeAll())
       return false
     }
@@ -3148,7 +3148,7 @@ export class Writer {
           const createBudget = until - this.io.now() - EXIT_SPILL_RESERVE_MS
           if (
             attempt === 0 &&
-            this.mayCreateTable(c, outcome.message) &&
+            this.mayCreateTable(c, outcome.missing) &&
             !marks.post.passed() &&
             createBudget >= EXIT_CREATE_TABLE_MIN_MS
           ) {
@@ -3160,13 +3160,13 @@ export class Writer {
               return false
             }
             if (marks.post.passed()) {
-              this.missingDestination(outcome.message)
+              this.missingDestination(outcome)
               this.recordError('session end: no answer before the session ended')
               park(batch)
               return false
             }
           }
-          this.missingDestination(outcome.message)
+          this.missingDestination(outcome)
           this.recordError(`session end: ${outcome.message}`)
           park(batch)
           return false
@@ -16907,7 +16907,7 @@ export class Writer {
         outcome = classifyInsert(answer, chunk.length)
         if (outcome.kind === 'auth') this.noteProblem('credentials', `BigQuery refused a fresh token too: ${outcome.message}`)
       }
-      if (outcome.kind === 'not-found' && !this.closing && this.mayCreateTable(c, outcome.message)) {
+      if (outcome.kind === 'not-found' && !this.closing && this.mayCreateTable(c, outcome.missing)) {
         if (await this.createTable(c, token)) {
           if (this.replayHalted()) break
           tally.requests += 1
@@ -16971,7 +16971,7 @@ export class Writer {
         continue
       }
       if (outcome.kind === 'auth') this.dropToken()
-      if (outcome.kind === 'not-found') this.missingDestination(outcome.message)
+      if (outcome.kind === 'not-found') this.missingDestination(outcome)
       report.error = diagnostic(outcome.message)
     }
     tally.waiting += mine.filter((line, n) => fates[at[n] as number] === 'W' && line.kind !== 'rejected').length

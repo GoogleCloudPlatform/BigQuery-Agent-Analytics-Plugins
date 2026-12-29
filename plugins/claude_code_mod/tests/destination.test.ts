@@ -56,10 +56,10 @@ const PROJECT_MISSING = {
   status: 404,
   text: '{"error":{"code":404,"message":"Not found: Project my-gcp-project","errors":[{"reason":"notFound"}],"status":"NOT_FOUND"}}',
 }
-const PROJECT_IS_NOT_FOUND = {
+const projectIsNotFound = (project: string): { status: number; text: string } => ({
   status: 404,
-  text: '{"error":{"code":404,"message":"Project my-gcp-project is not found. Make sure it references valid GCP project that hasn\'t been deleted.; Project id: my-gcp-project","errors":[{"reason":"notFound"}],"status":"NOT_FOUND"}}',
-}
+  text: JSON.stringify({ error: { code: 404, message: `Project ${project} is not found. Make sure it references valid GCP project that hasn't been deleted.; Project id: ${project}`, errors: [{ reason: 'notFound' }], status: 'NOT_FOUND' } }),
+})
 const TABLE_CREATED = { status: 200, text: '{"kind":"bigquery#table"}' }
 const INVALID = { status: 400, text: '{"error":{"code":400,"message":"Invalid value for the table schema","errors":[{"reason":"invalid"}],"status":"INVALID_ARGUMENT"}}' }
 
@@ -246,7 +246,7 @@ test('/bqaa-status check tells a missing project from a missing dataset and a mi
     world.replies = [answer]
     return (await $.command.run({ command: 'bqaa-status', args: 'check', ...COMMAND })).text ?? ''
   }
-  for (const answer of [PROJECT_MISSING, PROJECT_IS_NOT_FOUND]) {
+  for (const answer of [PROJECT_MISSING, projectIsNotFound('my-gcp-project')]) {
     const project = await check(answer)
     expect(project).toContain(`destination check: ${PROJECT_HEADLINE}\n`)
     expect(project).toContain(`rows are not being written: ${PROJECT_HEADLINE}; to fix, ${PROJECT_FIX}; `)
@@ -282,8 +282,8 @@ test('rows sent to a project BigQuery cannot find: no table is made, and the not
 // Date.now in a session, which the mock clock does not move): its timers
 // fire as `advance` moves that clock. BigQuery gives `answers` in turn, then
 // the last one again.
-function handBuilt(answers: { status: number; text: string }[], pluginRoot?: string) {
-  const config = resolveConfig({ project: 'my-gcp-project', dataset: 'agent_analytics', deadLetterDir: '/dl' }, {})
+function handBuilt(answers: { status: number; text: string }[], pluginRoot?: string, project = 'my-gcp-project') {
+  const config = resolveConfig({ project, dataset: 'agent_analytics', deadLetterDir: '/dl' }, {})
   let now = 0
   const timers: { at: number; fn: () => void; live: boolean }[] = []
   const urls: string[] = []
@@ -405,6 +405,41 @@ test('a replay to a project BigQuery cannot find makes no table', async () => {
   expect(w.writer.setupCommand()).toBeNull()
   expect(w.parkedKinds()).toEqual(['retry'])
 })
+
+// Projects whose 404 reads differently once redacted or cut (the words that say
+// the project is missing go), and one with spaces, a display name set in place
+// of the ID.
+for (const [what, project] of [
+  ['redaction clips', 'auth.example.com:my-project'],
+  ['is too long to show whole', 'p'.repeat(1100)],
+  ['has spaces', 'My First Project'],
+] as const) {
+  test(`a missing project whose name ${what} is not a missing table, on a check, a send or a replay`, async () => {
+    const checked = handBuilt([projectIsNotFound(project)], '/opt/mods/bigquery-agent-analytics-mod', project)
+    expect(await checked.writer.probeDestination(3000, true)).toBe(`BigQuery cannot find the project ${project}`)
+    const w = handBuilt([projectIsNotFound(project)], '/opt/mods/bigquery-agent-analytics-mod', project)
+    // Sent until the row's retries run out, then replayed.
+    w.enqueue()
+    for (let i = 0; i < 8; i += 1) {
+      w.advance(31_000)
+      await w.writer.flush()
+    }
+    expect(w.parkedKinds()).toEqual(['retry'])
+    expect(w.urls.filter(u => !u.endsWith('/insertAll'))).toEqual([])
+    expect(w.writer.problem).toMatchObject({ kind: 'destination', missing: 'project' })
+    expect(w.writer.problemText()).toEqual({ headline: `BigQuery cannot find the project ${project}`, fix: PROJECT_FIX })
+  })
+
+  test(`a -p run ending with a missing project whose name ${what} makes no table and keeps its rows`, { options: { project, dataset: 'agent_analytics' } }, async ($, on) => {
+    const sessionId = '5c4b1d2e-8f7a-4c3b-9d1e-2a6f0b7c8d9e'
+    const world = setUp(on, { BQAA_ACCESS_TOKEN: ACCESS_TOKEN })
+    world.replies = [projectIsNotFound(project), EXIT_TABLE_CREATED, OK_INSERT]
+    await runShortHeadlessTurn($, 't-exit-project-name')
+    await $.session.end({ reason: 'other', sessionId, resume: { id: sessionId } })
+    expect(fetchOps(world)).toEqual(['POST insertAll'])
+    expect(spillRowCount(world.files)).toBe(4)
+  })
+}
 
 test("the setup.sh path is one shell word, a quote or a closing backslash in it included; a directory that is not a POSIX path gets no command", async () => {
   const quoted = handBuilt([DATASET_MISSING], "/home/o'brien/my mods/bigquery-agent-analytics-mod")
