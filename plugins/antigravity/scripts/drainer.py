@@ -24,12 +24,14 @@ sys.dont_write_bytecode = True
 import argparse
 import contextlib
 import copy
+import errno
 import importlib
 import inspect
 import json
 import math
 import os
 import random
+import re
 import shlex
 import stat
 import subprocess
@@ -64,10 +66,90 @@ def _import_sibling(module_name: str) -> Any | None:
 
 _bq_rest = _import_sibling("bigquery_rest")
 _spool = _import_sibling("spool")
+_DEFAULT_READ_ENVELOPE = getattr(_spool, "read_envelope", None)
+_UNLINK_REPLACED_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, name, None)
+        for name in ("ELOOP", "EISDIR", "ENOTDIR", "EMLINK", "ENXIO")
+    )
+    if code is not None
+)
 
 DEFAULT_MAX_RETRY_AGE_S = 24 * 60 * 60
 DEFAULT_IDLE_EXIT_S = 5.0
 MAX_BACKOFF_S = 300.0
+
+# Names and bounds of batch_exporter.py, copied here (a test holds them equal):
+# the hooks load this module, and only a load-job drain, or one that finds a
+# file of the exporter in its queue directory, loads batch_exporter.
+_LOAD_MANIFEST_FILENAME = ".load_batch.json"
+# The version of the manifest that this plugin writes and reads: one of a
+# newer version is left alone, and one of any other version is invalid.
+_LOAD_MANIFEST_VERSION = 2
+# The files the exporter keeps in a queue directory: the manifest of the batch
+# in flight, and the record of batches that are over (a pending file it lists
+# is removed, not sent again). While one is there, a drain hands the queue to
+# the exporter first, whatever the transport. A test holds every such file of
+# the exporter within these.
+_LOAD_COMPLETED_FILENAME = ".load_completed.json"
+_LOAD_STATE_FILENAMES = (_LOAD_MANIFEST_FILENAME, _LOAD_COMPLETED_FILENAME)
+# Prefix of temporary claim files created by batch_exporter.py during
+# claim-by-rename cleanup/screening (a test holds it equal to
+# batch_exporter.CLAIM_PREFIX). While any leftover claim exists in a queue
+# directory, a drain invokes the exporter even when no pending .json files are
+# listed so crash-leftover claims recover immediately.
+_LOAD_CLAIM_PREFIX = ".load_claim-"
+# The folder where the exporter sets aside rows that a load job may have loaded
+# (batch_exporter.uncertain_dir). Nothing sends them again, so status and
+# doctor count its files.
+_LOAD_UNCERTAIN_DIRNAME = "load-uncertain"
+_DEFAULT_LOAD_JOB_INTERVAL_S = 3600
+_MIN_LOAD_JOB_INTERVAL_S = 300
+_MAX_LOAD_JOB_INTERVAL_S = 21_600
+_DEFAULT_LOAD_JOB_MAX_BYTES = 4 * 1024 * 1024
+_MIN_LOAD_JOB_MAX_BYTES = 64 * 1024
+_HARD_LOAD_JOB_MAX_BYTES = 5 * 1024 * 1024 - 64 * 1024
+# Every state a manifest may hold (a test holds the exporter's within these):
+# "completing" is for a batch whose job ended while some of its files are left
+# to remove, and "uncertain" for one whose rows are being set aside because its
+# job may have loaded them.
+_LOAD_JOB_STATES = (
+    "sealed",
+    "submitted",
+    "completing",
+    "failed",
+    "uncertain",
+    "delegated",
+)
+# The states whose next step is a request to BigQuery. A batch in any other
+# state is finished on local disk alone (see finish_local_batch).
+_LOAD_JOB_REMOTE_STATES = ("sealed", "submitted")
+# The counters the exporter adds to a drain result (see process_pending): the
+# rows and files it set aside in load-uncertain/, the rows it took out of
+# pending files and the pending files it removed because the record of ended
+# batches lists them, and the subset of those rows skipped specifically because
+# .load_completed.json recorded a loaded batch for them.
+_LOAD_JOB_COUNTERS = (
+    "rows_uncertain",
+    "files_uncertain",
+    "rows_already_handled",
+    "files_already_handled",
+    "rows_already_loaded",
+)
+# What to do about the files in load-uncertain/. status, doctor and the
+# commands that drain say it.
+UNCERTAIN_HINT = (
+    "check the job named in each file, and move a file to dead-letter/ only "
+    "once that job is known to have loaded nothing; backfill then sends its rows"
+)
+# A load-job drainer runs this long at least, and one interval plus 300 s, so
+# the batch of the oldest row comes due while it runs. One that ends with rows
+# still waiting starts the next (see _start_successor).
+_LOAD_JOB_MIN_DEADLINE_S = 600.0
+# Tells a load-job drainer chain which version of its config file it began with.
+_CONFIG_STAMP_ENV = "BQAA_DRAINER_CONFIG_STAMP"
+_JOB_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,1024}")
 
 
 class _DryRunEnvelopeError(Exception):
@@ -418,6 +500,10 @@ def _persist_drain_status(
             "scan_timed_out": bool(stats.get("scan_timed_out", False)),
             "last_error": last_error,
         }
+        if "transport" in stats:
+            rec["transport"] = stats["transport"]
+        if "load_job" in stats:
+            rec["load_job"] = stats["load_job"]
         if effective_lease:
             rec["lease_id"] = effective_lease
         return rec
@@ -836,6 +922,94 @@ def _normalize_drainer_command(value: Any) -> tuple[list[str] | None, bool]:
     return None, True
 
 
+def _bounded_int(value: Any, low: int, high: int) -> int | None:
+    """``value`` read as config.py reads an int setting, clamped to low..high."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return max(low, min(high, parsed))
+
+
+def _load_job_interval_s(cfg: Any) -> int:
+    """How long rows may wait for a load job under ``cfg``, in seconds."""
+    value = _bounded_int(
+        getattr(cfg, "load_job_interval_s", None),
+        _MIN_LOAD_JOB_INTERVAL_S,
+        _MAX_LOAD_JOB_INTERVAL_S,
+    )
+    return _DEFAULT_LOAD_JOB_INTERVAL_S if value is None else value
+
+
+def _load_job_max_bytes(cfg: Any) -> int:
+    """How many bytes of rows make a load-job batch due under ``cfg``."""
+    value = _bounded_int(
+        getattr(cfg, "load_job_max_bytes", None),
+        _MIN_LOAD_JOB_MAX_BYTES,
+        _HARD_LOAD_JOB_MAX_BYTES,
+    )
+    return _DEFAULT_LOAD_JOB_MAX_BYTES if value is None else value
+
+
+def _parse_transport(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    low = value.strip().lower()
+    return low if low in ("insert_all", "load_job") else None
+
+
+def _config_stamp(raw: Any) -> str:
+    """What tells one version of the config file at ``raw`` from the next.
+
+    "" when ``raw`` names no file (it is blank, or its ``~`` cannot be
+    expanded), "missing" when the file cannot be looked at, else its mtime,
+    size and inode.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        path = _expand_path_with_env(
+            text, os.environ, config_mod=_import_sibling("config")
+        )
+    except (OSError, RuntimeError, ValueError):
+        return "missing"
+    if _has_unexpanded_tilde(path):
+        return ""
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return "missing"
+    return f"{st.st_mtime_ns}:{st.st_size}:{st.st_ino}"
+
+
+def _spawn_detached(cmd: list[str], env: Mapping[str, str]) -> None:
+    """Start ``cmd`` as a detached drainer process with environment ``env``."""
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+        "env": env,
+    }
+    if _is_windows():
+        # Use CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW (without
+        # DETACHED_PROCESS, which causes Win32 CreateProcessW to ignore
+        # CREATE_NO_WINDOW for console grandchild processes).
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    subprocess.Popen(cmd, **popen_kwargs)
+
+
 def ensure_drainer(cfg: Any, *, on_held: Callable[[str], Any] | None = None) -> bool:
     """Spawn a detached single-instance drainer for ``cfg`` if not already running.
 
@@ -968,25 +1142,37 @@ def ensure_drainer(cfg: Any, *, on_held: Callable[[str], Any] | None = None) -> 
             ]
         )
 
-    popen_kwargs: dict[str, Any] = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-        "close_fds": True,
-        "env": env,
-    }
-    if _is_windows():
-        # Use CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW (without
-        # DETACHED_PROCESS, which causes Win32 CreateProcessW to ignore
-        # CREATE_NO_WINDOW for console grandchild processes).
-        popen_kwargs["creationflags"] = (
-            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    # The transport too, which a project rule may set: the drainer reads these
+    # variables above "defaults". A load-job drainer runs until the batch of the
+    # oldest row is due, and one that ends with rows still waiting starts the
+    # next while the config file stays as it was (see _start_successor).
+    if str(getattr(cfg, "transport", "") or "") == "load_job":
+        interval = _load_job_interval_s(cfg)
+        env["BQAA_TRANSPORT"] = "load_job"
+        env["BQAA_LOAD_JOB_INTERVAL_S"] = str(interval)
+        env["BQAA_LOAD_JOB_MAX_BYTES"] = str(_load_job_max_bytes(cfg))
+        env["BQAA_LOAD_JOB_PROJECT"] = str(
+            getattr(cfg, "load_job_project", "") or ""
+        ).strip()
+        stamp = _config_stamp(cfg_path)
+        if stamp:
+            env[_CONFIG_STAMP_ENV] = stamp
+        else:
+            env.pop(_CONFIG_STAMP_ENV, None)
+        cmd.extend(
+            ["--deadline", str(float(max(_LOAD_JOB_MIN_DEADLINE_S, interval + 300)))]
         )
     else:
-        popen_kwargs["start_new_session"] = True
+        env["BQAA_TRANSPORT"] = "insert_all"
+        for env_key in (
+            "BQAA_LOAD_JOB_INTERVAL_S",
+            "BQAA_LOAD_JOB_MAX_BYTES",
+            "BQAA_LOAD_JOB_PROJECT",
+            _CONFIG_STAMP_ENV,
+        ):
+            env.pop(env_key, None)
 
-    subprocess.Popen(cmd, **popen_kwargs)
+    _spawn_detached(cmd, env)
     return True
 
 
@@ -1113,17 +1299,184 @@ def _extract_destination(
     return project, dataset, table, auto_create, partition_exp
 
 
-def _unlink_envelope_or_raise(env_path: Path, stats: dict[str, Any]) -> None:
-    """Remove a drained or empty envelope; ignore ENOENT and fail closed on other OSErrors."""
+_CHANGED_ENVELOPE_IDENTITY: tuple[int, int, int, int] = (-1, -1, -1, -1)
+
+
+def _envelope_identity(path: Path) -> tuple[int, int, int, int] | None:
+    """Return a regular-file identity ``(st_dev, st_ino, st_size, st_mtime_ns)`` via lstat."""
     try:
-        env_path.unlink()
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _unlink_envelope_or_raise(
+    env_path: Path,
+    stats: dict[str, Any],
+    *,
+    expected_identity: tuple[int, int, int, int] | None = None,
+    expected_raw: bytes | None = None,
+) -> bool:
+    """Remove a drained or empty envelope only if it still matches what was read.
+
+    Returns ``True`` when the envelope was unlinked or had already vanished
+    (ENOENT), and ``False`` when ``env_path`` was replaced (non-regular/symlink,
+    changed stat identity, or changed bytes) and must be preserved for a later
+    pass. Non-ENOENT ``OSError``s fail closed via ``_SpoolRewriteError``.
+    """
+    try:
+        st = os.lstat(env_path)
     except FileNotFoundError:
-        pass
+        return True
     except OSError as exc:
         stats["last_error"] = _bq_rest.redact_diagnostic(
             f"spool_unlink_error: {exc}", 1000
         )
         raise _SpoolRewriteError(f"spool_unlink_error: {exc}") from exc
+
+    if not stat.S_ISREG(st.st_mode):
+        return False
+
+    if expected_identity is not None:
+        current_identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        if current_identity != expected_identity:
+            return False
+
+    if expected_raw is not None:
+        if st.st_size != len(expected_raw):
+            return False
+        try:
+            current_raw = _spool._open_regular_nofollow_read(env_path)
+        except OSError as exc:
+            if isinstance(exc, FileNotFoundError) or isinstance(
+                exc.__cause__, FileNotFoundError
+            ):
+                return True
+            cause_errno = (
+                exc.__cause__.errno if isinstance(exc.__cause__, OSError) else exc.errno
+            )
+            if (
+                isinstance(exc, _spool.SpoolSecurityError) and exc.__cause__ is None
+            ) or cause_errno in _UNLINK_REPLACED_ERRNOS:
+                return False
+            stats["last_error"] = _bq_rest.redact_diagnostic(
+                f"spool_unlink_error: {exc}", 1000
+            )
+            raise _SpoolRewriteError(f"spool_unlink_error: {exc}") from exc
+        if current_raw != expected_raw:
+            return False
+
+    try:
+        env_path.unlink()
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        stats["last_error"] = _bq_rest.redact_diagnostic(
+            f"spool_unlink_error: {exc}", 1000
+        )
+        raise _SpoolRewriteError(f"spool_unlink_error: {exc}") from exc
+    return True
+
+
+def _has_load_claims(dest_dir: Path) -> bool:
+    """Return True if ``dest_dir`` holds any ``.load_claim-*`` file left by a crash."""
+    try:
+        with _spool.open_dir_entries(dest_dir) as entries:
+            return any(entry.name.startswith(_LOAD_CLAIM_PREFIX) for entry in entries)
+    except OSError:
+        return False
+
+
+def _has_active_load_job(dest_dir: Path) -> bool:
+    """Return True when ``dest_dir`` has a readable, active (non-delegated) load-job manifest."""
+    in_flight = load_job_in_flight(dest_dir)
+    return (
+        in_flight is not None
+        and in_flight["state"] in _LOAD_JOB_STATES
+        and in_flight["state"] != "delegated"
+    )
+
+
+def _step_unreadable_backoff(
+    env_path: Path,
+    unreadable_backoff: dict[Path, tuple[int, float]],
+) -> float:
+    """Advance per-file exponential backoff for an unreadable envelope and return its wake time."""
+    prev_attempts = unreadable_backoff[env_path][0] if env_path in unreadable_backoff else 0
+    new_attempts = prev_attempts + 1
+    retry_at_mono = time.monotonic() + compute_backoff_s(new_attempts)
+    unreadable_backoff[env_path] = (new_attempts, retry_at_mono)
+    return retry_at_mono
+
+
+def _parse_corrupt_envelope_error(env_path: Path, raw: bytes) -> str | None:
+    """Return a corrupt-envelope error message if ``raw`` is not a JSON object, else ``None``."""
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        return str(exc)
+    if not isinstance(parsed, dict):
+        return f"Envelope {env_path.name} is not a JSON object"
+    return None
+
+
+def _handle_screened_corrupt_file(
+    live_path: Path,
+    dest_dir: Path,
+    *,
+    once: bool,
+    stats: dict[str, Any],
+    unreadable_backoff: dict[Path, tuple[int, float]],
+) -> float | None:
+    """Quarantine a screened corrupt envelope without ever streaming an unscreened replacement.
+
+    ``screen_envelope_for_streaming`` returns ``action="send"`` with ``envelope=None``
+    when the bytes it read were not a JSON object. Re-reading here verifies whether
+    ``live_path`` is still corrupt, vanished, unreadable, or was atomically replaced
+    with a valid JSON object (which must be re-screened on the next pass, never
+    quarantined and never streamed unscreened).
+    """
+    try:
+        current_raw = _spool._open_regular_nofollow_read(live_path)
+    except OSError as exc:
+        if isinstance(exc, FileNotFoundError) or isinstance(
+            exc.__cause__, FileNotFoundError
+        ):
+            unreadable_backoff.pop(live_path, None)
+            return None
+        retry_at_mono = _step_unreadable_backoff(live_path, unreadable_backoff)
+        stats["files_retried"] += 1
+        stats["last_error"] = _bq_rest.redact_diagnostic(
+            f"unreadable_envelope: {exc}", 1000
+        )
+        return retry_at_mono
+
+    corrupt_error = _parse_corrupt_envelope_error(live_path, current_raw)
+    if corrupt_error is None:
+        # Atomically replaced by a valid JSON object after screening: leave on disk
+        # for full rescreening instead of streaming unscreened or quarantining it.
+        unreadable_backoff.pop(live_path, None)
+        if once:
+            stats["files_retried"] += 1
+            stats["last_error"] = "envelope_changed_during_screening"
+        return time.monotonic()
+
+    try:
+        _spool.quarantine_corrupt_file(dest_dir, live_path, corrupt_error)
+    except OSError as qexc:
+        stats["last_error"] = _bq_rest.redact_diagnostic(
+            f"spool_quarantine_error: {qexc}", 1000
+        )
+        raise _SpoolRewriteError(f"spool_quarantine_error: {qexc}") from qexc
+    unreadable_backoff.pop(live_path, None)
+    stats["files_dead_lettered"] += 1
+    stats["last_error"] = _bq_rest.redact_diagnostic(
+        f"corrupt_envelope: {corrupt_error}", 1000
+    )
+    return None
 
 
 def _process_envelope_file(
@@ -1138,52 +1491,75 @@ def _process_envelope_file(
     max_batch_bytes: int,
     stats: dict[str, Any],
     unreadable_backoff: dict[Path, tuple[int, float]] | None = None,
+    envelope: dict[str, Any] | None = None,
+    expected_identity: tuple[int, int, int, int] | None = None,
+    expected_raw: bytes | None = None,
 ) -> float | None:
     """Process one spool envelope file.
 
     Returns ``None`` if processed/removed, or a future monotonic timestamp
     (from ``time.monotonic()``) if the file remains deferred for retry.
+    When ``envelope`` is supplied (for example, the verified snapshot returned
+    by ``batch_exporter.screen_envelope_for_streaming``), processes those exact
+    rows without re-reading ``env_path`` from disk.
     """
-    if unreadable_backoff is not None and not ignore_backoff:
-        prev_entry = unreadable_backoff.get(env_path)
-        if prev_entry is not None and prev_entry[1] > time.monotonic():
-            return prev_entry[1]
+    if envelope is None:
+        if unreadable_backoff is not None and not ignore_backoff:
+            prev_entry = unreadable_backoff.get(env_path)
+            if prev_entry is not None and prev_entry[1] > time.monotonic():
+                return prev_entry[1]
 
-    def _defer_unreadable(exc: OSError) -> float:
-        prev_attempts = (
-            unreadable_backoff[env_path][0]
-            if unreadable_backoff is not None and env_path in unreadable_backoff
-            else 0
-        )
-        new_attempts = prev_attempts + 1
-        retry_at_mono = time.monotonic() + compute_backoff_s(new_attempts)
-        if unreadable_backoff is not None:
-            unreadable_backoff[env_path] = (new_attempts, retry_at_mono)
-        stats["files_retried"] += 1
-        stats["last_error"] = _bq_rest.redact_diagnostic(
-            f"unreadable_envelope: {exc}", 1000
-        )
-        return retry_at_mono
-
-    try:
-        envelope = _spool.read_envelope(env_path)
-    except OSError as exc:
-        # Leave unreadable files untouched rather than quarantining an empty
-        # stub and unlinking unread data.
-        return _defer_unreadable(exc)
-    except Exception as exc:
-        try:
-            _spool.quarantine_corrupt_file(dest_dir, env_path, str(exc))
-        except OSError as qexc:
-            stats["last_error"] = _bq_rest.redact_diagnostic(
-                f"spool_quarantine_error: {qexc}", 1000
+        def _defer_unreadable(exc: OSError) -> float:
+            prev_attempts = (
+                unreadable_backoff[env_path][0]
+                if unreadable_backoff is not None and env_path in unreadable_backoff
+                else 0
             )
-            raise _SpoolRewriteError(f"spool_quarantine_error: {qexc}") from qexc
-        if unreadable_backoff is not None:
-            unreadable_backoff.pop(env_path, None)
-        stats["files_dead_lettered"] += 1
-        stats["last_error"] = _bq_rest.redact_diagnostic(f"corrupt_envelope: {exc}", 1000)
-        return None
+            new_attempts = prev_attempts + 1
+            retry_at_mono = time.monotonic() + compute_backoff_s(new_attempts)
+            if unreadable_backoff is not None:
+                unreadable_backoff[env_path] = (new_attempts, retry_at_mono)
+            stats["files_retried"] += 1
+            stats["last_error"] = _bq_rest.redact_diagnostic(
+                f"unreadable_envelope: {exc}", 1000
+            )
+            return retry_at_mono
+
+        before_id = _envelope_identity(env_path)
+        read_raw: bytes | None = None
+        try:
+            if _spool.read_envelope is _DEFAULT_READ_ENVELOPE:
+                read_raw = _spool._open_regular_nofollow_read(env_path)
+                parsed = json.loads(read_raw.decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    raise ValueError(f"Envelope {env_path.name} is not a JSON object")
+                envelope = parsed
+            else:
+                envelope = _spool.read_envelope(env_path)
+        except OSError as exc:
+            # Leave unreadable files untouched rather than quarantining an empty
+            # stub and unlinking unread data.
+            return _defer_unreadable(exc)
+        except Exception as exc:
+            try:
+                _spool.quarantine_corrupt_file(dest_dir, env_path, str(exc))
+            except OSError as qexc:
+                stats["last_error"] = _bq_rest.redact_diagnostic(
+                    f"spool_quarantine_error: {qexc}", 1000
+                )
+                raise _SpoolRewriteError(f"spool_quarantine_error: {qexc}") from qexc
+            if unreadable_backoff is not None:
+                unreadable_backoff.pop(env_path, None)
+            stats["files_dead_lettered"] += 1
+            stats["last_error"] = _bq_rest.redact_diagnostic(f"corrupt_envelope: {exc}", 1000)
+            return None
+        after_id = _envelope_identity(env_path)
+        if before_id is not None and before_id == after_id:
+            expected_identity = before_id
+            if read_raw is not None:
+                expected_raw = read_raw
+        else:
+            expected_identity = _CHANGED_ENVELOPE_IDENTITY
 
     if unreadable_backoff is not None:
         unreadable_backoff.pop(env_path, None)
@@ -1209,9 +1585,15 @@ def _process_envelope_file(
             ):
                 pending_dl_entries.append(dict(dl_entry))
     if not rows and not pending_dl_entries:
-        _unlink_envelope_or_raise(env_path, stats)
-        stats["files_drained"] += 1
-        return None
+        if _unlink_envelope_or_raise(
+            env_path,
+            stats,
+            expected_identity=expected_identity,
+            expected_raw=expected_raw,
+        ):
+            stats["files_drained"] += 1
+            return None
+        return time.monotonic()
 
     enqueued_at = float(envelope.get("enqueued_at") or now_wall)
     attempts = int(envelope.get("attempts") or 0)
@@ -1404,14 +1786,24 @@ def _process_envelope_file(
         stats["files_retried"] += 1
         return retry_at_mono
 
-    _unlink_envelope_or_raise(env_path, stats)
-    stats["files_drained"] += 1
-    return None
+    if _unlink_envelope_or_raise(
+        env_path,
+        stats,
+        expected_identity=expected_identity,
+        expected_raw=expected_raw,
+    ):
+        stats["files_drained"] += 1
+        return None
+    return time.monotonic()
 
 
-def _new_drain_stats(dest_dir: Path) -> dict[str, Any]:
-    """Return the per-destination result skeleton shared by every drain path."""
-    return {
+def _new_drain_stats(dest_dir: Path, *, load_job: bool = False) -> dict[str, Any]:
+    """Return the per-destination result skeleton shared by every drain path.
+
+    With ``load_job``, it also holds the counters of the batch exporter
+    (_LOAD_JOB_COUNTERS) at 0.
+    """
+    stats: dict[str, Any] = {
         "outcome": "idle",
         "dest_dir": str(dest_dir),
         "rows_sent": 0,
@@ -1424,6 +1816,9 @@ def _new_drain_stats(dest_dir: Path) -> dict[str, Any]:
         "scan_timed_out": False,
         "last_error": None,
     }
+    if load_job:
+        stats.update(dict.fromkeys(_LOAD_JOB_COUNTERS, 0))
+    return stats
 
 
 def validate_wait_timeout_s(value: Any) -> float:
@@ -1445,6 +1840,39 @@ def validate_wait_timeout_s(value: Any) -> float:
         raise ValueError(f"timeout must be a finite number of seconds >= 0, got {shown}")
     # abs() folds -0.0 into 0.0.
     return abs(seconds)
+
+
+def _export_pass(
+    batch_mod: Any,
+    pending: list[Path],
+    dest_dir: Path,
+    cfg: Any,
+    client: Any,
+    stats: dict[str, Any],
+    *,
+    load_job: bool,
+    deadline: float,
+    max_retry_age_s: int,
+    force: bool,
+    ignore_backoff: bool,
+) -> Any:
+    """One call of batch_exporter.process_pending; the caller holds the lock of ``dest_dir``."""
+    return batch_mod.process_pending(
+        pending,
+        dest_dir,
+        cfg,
+        client,
+        enabled=load_job,
+        extract_destination=_extract_destination,
+        deadline=deadline,
+        max_retry_age_s=max_retry_age_s,
+        stats=stats,
+        force=force,
+        ignore_backoff=ignore_backoff,
+        now=time.time,
+        monotonic=time.monotonic,
+        sleep=time.sleep,
+    )
 
 
 def drain_destination(
@@ -1470,6 +1898,21 @@ def drain_destination(
     (``ValueError`` otherwise). The result then also carries ``lock_wait_s`` and
     ``lock_wait_timed_out``, and a lock still held at the deadline reports
     ``outcome="locked"`` with ``last_error="lock_wait_timeout"``.
+
+    With transport load_job, or a file of the batch exporter in ``dest_dir``
+    (see _LOAD_STATE_FILENAMES), the exporter takes the queue first (see
+    batch_exporter.process_pending), and the result also carries
+    ``transport``, ``load_job`` and the counters in _LOAD_JOB_COUNTERS. Every
+    result of a drain with transport load_job carries those counters. ``once``
+    then sends a batch whether it is due or not, and ``outcome="deferred"``
+    means rows wait for a batch to come due or its job to end. A manifest
+    goes to the exporter even when no file is pending, so that a batch whose
+    files are gone is finished; after a pass that leaves it as it was, the
+    drain idles instead of asking again. When insertAll takes the last files
+    of a batch handed over to it, the exporter drops its manifest in the
+    same pass; without ``once``, a flush request stays while other files
+    are left, and rows that pass leaves waiting (a batch it sends, or files
+    not due yet) make the result ``deferred`` as those of any other pass do.
     """
     dest_dir = Path(dest_dir)
     if _has_unexpanded_tilde(dest_dir):
@@ -1480,10 +1923,11 @@ def drain_destination(
     wait_fields: dict[str, Any] = (
         {"lock_wait_s": 0.0, "lock_wait_timed_out": False} if wait_for_lock else {}
     )
+    load_job = str(getattr(cfg, "transport", "") or "") == "load_job"
     try:
         os.lstat(dest_dir)
     except FileNotFoundError:
-        return {**_new_drain_stats(dest_dir), **wait_fields}
+        return {**_new_drain_stats(dest_dir, load_job=load_job), **wait_fields}
 
     _spool.ensure_secure_dir(dest_dir, root_boundary=dest_dir)
     if wait_for_lock:
@@ -1493,7 +1937,7 @@ def drain_destination(
         overall_deadline = time.monotonic() + max(0.01, float(deadline_s))
         lock_wait = min(2.0, max(0.0, float(deadline_s))) if once else 0.0
 
-    stats: dict[str, Any] = {**_new_drain_stats(dest_dir), **wait_fields}
+    stats: dict[str, Any] = {**_new_drain_stats(dest_dir, load_job=load_job), **wait_fields}
 
     active_client: Any | None = None
     max_retry_age_s = int(
@@ -1517,6 +1961,7 @@ def drain_destination(
         dry_run_aborted = False
         queue_error = False
         deadline_exceeded = False
+        batch_waiting = False
         waiting = wait_for_lock and pass_num == 0
         wait_started = 0.0
         if waiting:
@@ -1641,6 +2086,9 @@ def drain_destination(
 
             idle_since: float | None = None
             list_error_attempts = 0
+            # True after a pass that found no pending file and changed nothing:
+            # a manifest left as it was then waits while the drain idles.
+            manifest_idle = False
 
             while True:
                 now_mono = time.monotonic()
@@ -1677,7 +2125,16 @@ def drain_destination(
                         time.sleep(min(max(0.05, wait_for), remaining_budget))
                         continue
                 list_error_attempts = 0
-                if not pending:
+                batch_waiting = False
+                had_pending = bool(pending)
+                has_claims = _has_load_claims(dest_dir)
+                if not had_pending and (
+                    manifest_idle
+                    or (
+                        not has_claims
+                        and not os.path.lexists(dest_dir / _LOAD_MANIFEST_FILENAME)
+                    )
+                ):
                     if once:
                         break
                     if idle_since is None:
@@ -1696,23 +2153,164 @@ def drain_destination(
                             unreadable_backoff.pop(stale_path, None)
                 earliest_next: float | None = None
                 did_work = False
+                batch_mod: Any = None
+                delegated_digests: Mapping[str, str] = {}
+                queued: list[Path] = pending
+
+                if (
+                    load_job
+                    or has_claims
+                    or any(
+                        os.path.lexists(dest_dir / name) for name in _LOAD_STATE_FILENAMES
+                    )
+                ):
+                    # The batch exporter goes first: it recovers leftover claim
+                    # files, finishes the batch in flight whatever the
+                    # transport, and with load_job seals and sends due ones. The
+                    # files it leaves to insertAll go through the loop below
+                    # after TOCTOU rescreening; the files of an unfinished batch
+                    # are never touched here.
+                    stats["transport"] = "load_job" if load_job else "insert_all"
+                    for key in _LOAD_JOB_COUNTERS:
+                        stats.setdefault(key, 0)
+                    batch_mod = _import_sibling("batch_exporter")
+                    if batch_mod is None:
+                        stats["last_error"] = (
+                            "load_job_unavailable: batch_exporter.py could not be imported"
+                        )
+                        queue_error = True
+                        break
+                    try:
+                        batch = _export_pass(
+                            batch_mod,
+                            pending,
+                            dest_dir,
+                            cfg,
+                            active_client,
+                            stats,
+                            load_job=load_job,
+                            deadline=overall_deadline,
+                            max_retry_age_s=max_retry_age_s,
+                            force=once,
+                            ignore_backoff=ignore_backoff,
+                        )
+                    except OSError as exc:
+                        stats["last_error"] = _bq_rest.redact_diagnostic(
+                            f"load_job_error: {exc}", 1000
+                        )
+                        queue_error = True
+                        break
+                    queued = list(dict.fromkeys([*pending, *batch.delegate]))
+                    pending = [p for p in batch.delegate if p.name not in batch.held]
+                    delegated_digests = getattr(batch, "delegated_digests", None) or {}
+                    batch_waiting = bool(batch.waiting)
+                    did_work = bool(batch.did_work)
+                    if batch.wake_at is not None:
+                        earliest_next = batch.wake_at
 
                 for env_path in pending:
                     if time.monotonic() >= overall_deadline:
                         deadline_exceeded = True
                         break
-                    try:
-                        deferred_until = _process_envelope_file(
+                    live_path = env_path
+                    screened_envelope: dict[str, Any] | None = None
+                    if batch_mod is not None:
+                        if not ignore_backoff:
+                            prev_entry = unreadable_backoff.get(env_path)
+                            if prev_entry is not None and prev_entry[1] > time.monotonic():
+                                if earliest_next is None or prev_entry[1] < earliest_next:
+                                    earliest_next = prev_entry[1]
+                                continue
+                        snap = batch_mod.screen_envelope_for_streaming(
                             env_path,
                             dest_dir,
                             cfg,
-                            active_client,
-                            ignore_backoff=ignore_backoff,
-                            max_retry_age_s=max_retry_age_s,
-                            batch_size=batch_size,
-                            max_batch_bytes=max_batch_bytes,
+                            extract_destination=_extract_destination,
                             stats=stats,
-                            unreadable_backoff=unreadable_backoff,
+                            expected_digest=delegated_digests.get(env_path.name),
+                            now=time.time,
+                            monotonic=time.monotonic,
+                        )
+                        if snap.did_work:
+                            did_work = True
+                        if snap.action == "skip":
+                            did_work = True
+                            unreadable_backoff.pop(env_path, None)
+                            continue
+                        if snap.action == "hold":
+                            if snap.path is not None:
+                                if snap.path != env_path and snap.path not in queued:
+                                    queued.append(snap.path)
+                                unreadable_backoff.pop(env_path, None)
+                            if snap.path is not None and _has_active_load_job(dest_dir):
+                                batch_waiting = True
+                                hold_until = snap.wake_at
+                            else:
+                                stats["files_retried"] += 1
+                                if snap.path is None:
+                                    retry_at_mono = _step_unreadable_backoff(
+                                        env_path, unreadable_backoff
+                                    )
+                                    hold_until = (
+                                        max(retry_at_mono, snap.wake_at)
+                                        if snap.wake_at is not None
+                                        else retry_at_mono
+                                    )
+                                else:
+                                    hold_until = snap.wake_at
+                            if hold_until is not None and (
+                                earliest_next is None or hold_until < earliest_next
+                            ):
+                                earliest_next = hold_until
+                            continue
+                        live_path = snap.path or env_path
+                        if live_path != env_path:
+                            if live_path not in queued:
+                                queued.append(live_path)
+                            unreadable_backoff.pop(env_path, None)
+                        screened_envelope = snap.envelope
+                        if screened_envelope is None:
+                            try:
+                                deferred_until = _handle_screened_corrupt_file(
+                                    live_path,
+                                    dest_dir,
+                                    once=once,
+                                    stats=stats,
+                                    unreadable_backoff=unreadable_backoff,
+                                )
+                            except _SpoolRewriteError:
+                                queue_error = True
+                                break
+                            if deferred_until is None:
+                                did_work = True
+                            elif earliest_next is None or deferred_until < earliest_next:
+                                earliest_next = deferred_until
+                            continue
+                    process_kwargs: dict[str, Any] = {
+                        "ignore_backoff": ignore_backoff,
+                        "max_retry_age_s": max_retry_age_s,
+                        "batch_size": batch_size,
+                        "max_batch_bytes": max_batch_bytes,
+                        "stats": stats,
+                        "unreadable_backoff": unreadable_backoff,
+                    }
+                    if screened_envelope is not None:
+                        process_kwargs["envelope"] = screened_envelope
+                        screened_identity = _envelope_identity(live_path)
+                        process_kwargs["expected_identity"] = (
+                            screened_identity
+                            if screened_identity is not None
+                            else _CHANGED_ENVELOPE_IDENTITY
+                        )
+                        if snap.raw is not None:
+                            process_kwargs["expected_raw"] = snap.raw
+                    try:
+                        deferred_until = _process_envelope_file(
+                            live_path,
+                            dest_dir,
+                            cfg,
+                            active_client,
+                            **process_kwargs,
                         )
                     except _DryRunEnvelopeError:
                         stats["dry_run"] = True
@@ -1728,8 +2326,61 @@ def drain_destination(
                         if earliest_next is None or deferred_until < earliest_next:
                             earliest_next = deferred_until
 
+                if (
+                    batch_mod is not None
+                    and did_work
+                    and not (dry_run_aborted or queue_error)
+                    and isinstance(stats.get("load_job"), dict)
+                    and stats["load_job"].get("state") == "delegated"
+                ):
+                    # insertAll may have taken the last files of the batch handed
+                    # over to it: the exporter then drops the manifest now, so that
+                    # this result and the status show no batch in flight. While a
+                    # file of that batch is left, the call changes nothing, and the
+                    # error of this pass stays. Without ``once`` the call gets the
+                    # files still pending, as the next pass would: a flush request
+                    # stays while one is left. With ``once`` it gets none, so that
+                    # a file insertAll could not send now is not sealed in the same
+                    # drain; that drain sealed what it could before.
+                    last_error = stats["last_error"]
+                    try:
+                        cleanup = _export_pass(
+                            batch_mod,
+                            [] if once else [p for p in queued if os.path.lexists(p)],
+                            dest_dir,
+                            cfg,
+                            active_client,
+                            stats,
+                            load_job=load_job,
+                            deadline=overall_deadline,
+                            max_retry_age_s=max_retry_age_s,
+                            force=once,
+                            ignore_backoff=ignore_backoff,
+                        )
+                    except OSError as exc:
+                        stats["last_error"] = _bq_rest.redact_diagnostic(
+                            f"load_job_error: {exc}", 1000
+                        )
+                        queue_error = True
+                    else:
+                        # The call may leave rows waiting: a batch it sealed and
+                        # sent, or files not due yet. The drain may reach its
+                        # deadline right after it, and then still reports them
+                        # (``deferred``), so that a detached drainer starts the
+                        # next. A wait the first pass found stands. Its wake_at
+                        # is not needed: after a pass that did work the drain
+                        # does not sleep, and the next pass asks again.
+                        batch_waiting = batch_waiting or bool(cleanup.waiting)
+                        left = stats.get("load_job")
+                        if isinstance(left, dict) and left.get("state") == "delegated":
+                            stats["last_error"] = last_error
+
                 if once or dry_run_aborted or queue_error:
                     break
+
+                manifest_idle = not had_pending and not did_work and not batch_waiting
+                if manifest_idle:
+                    continue
 
                 if not did_work:
                     remaining_budget = overall_deadline - time.monotonic()
@@ -1757,6 +2408,9 @@ def drain_destination(
                 stats["pending_files"] = stats["pending_remaining"]
             elif queue_error:
                 stats["outcome"] = "error"
+            elif batch_waiting and stats["pending_remaining"] > 0:
+                # Rows wait for a load-job batch to come due or its job to end.
+                stats["outcome"] = "deferred"
             elif deadline_exceeded and stats["pending_remaining"] > 0:
                 stats["outcome"] = "timeout"
                 stats["last_error"] = "drain_timeout"
@@ -1794,7 +2448,9 @@ def drain_destination(
         ):
             break
         try:
-            has_more = bool(_spool.list_pending_files(dest_dir))
+            has_more = bool(_spool.list_pending_files(dest_dir)) or (
+                not manifest_idle and _has_load_claims(dest_dir)
+            )
         except OSError:
             break
         if not has_more:
@@ -1804,13 +2460,24 @@ def drain_destination(
     return stats
 
 
-def _deadline_spent_result(dest_dir: Path) -> dict[str, Any]:
+def _deadline_spent_result(dest_dir: Path, *, load_job: bool = False) -> dict[str, Any]:
     """Report a destination reached after the shared ``--wait`` budget ran out.
 
     Counts the queue without taking ``.drainer.lock``, sending, or writing
     ``.drain_status.json``: nothing was attempted, so the last status stays.
+    With ``load_job`` (a queue drained with transport load_job) it also
+    carries what such a drain reports: ``transport``, the counters in
+    _LOAD_JOB_COUNTERS at 0, and ``load_job``, the batch in flight as
+    load_job_in_flight reads it.
     """
-    stats = {**_new_drain_stats(dest_dir), "lock_wait_s": 0.0, "lock_wait_timed_out": False}
+    stats = {
+        **_new_drain_stats(dest_dir, load_job=load_job),
+        "lock_wait_s": 0.0,
+        "lock_wait_timed_out": False,
+    }
+    if load_job:
+        stats["transport"] = "load_job"
+        stats["load_job"] = load_job_in_flight(dest_dir)
     try:
         stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
     except OSError as exc:
@@ -1852,6 +2519,221 @@ def skipped_destination_result(
     if stats["pending_remaining"] > 0:
         stats["outcome"] = "error"
         stats["last_error"] = reason
+    return stats
+
+
+def _unreadable_batch(error: str) -> dict[str, Any]:
+    return {
+        "state": "unreadable",
+        "job_id": "",
+        "attempt": 0,
+        "rows": 0,
+        "bytes": 0,
+        "retry_age_s": 0.0,
+        "error": _bq_rest.redact_diagnostic(error, 300),
+    }
+
+
+def _manifest_count(value: Any) -> int:
+    """``value`` if it is an int from 0 to 2**53 (never ``bool``), else 0."""
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 2**53:
+        return value
+    return 0
+
+
+def _queue_dir_refused(dest_dir: Path) -> str:
+    """Why nothing is read through the queue directory ``dest_dir``, or "".
+
+    "" when it is a directory of this user, or does not exist. Otherwise it
+    is a symlink, not a directory, or another user's, or it cannot be
+    inspected: what is behind it is not this queue's to show.
+    """
+    try:
+        _spool._validate_dir_no_symlink(Path(dest_dir))
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError) as exc:
+        return _bq_rest.redact_diagnostic(f"queue_dir_refused: {exc}", 300)
+    return ""
+
+
+def load_job_in_flight(dest_dir: Path) -> dict[str, Any] | None:
+    """The load-job batch in flight in ``dest_dir``, as its manifest records it.
+
+    For status and doctor: takes no lock and loads no batch exporter, so what
+    it reads may be a step behind the drainer. None when there is no manifest.
+    Otherwise ``state`` (one of _LOAD_JOB_STATES, "unknown", or "unreadable"
+    with ``error`` saying why), ``job_id``, ``attempt``, ``rows``, ``bytes``
+    and ``retry_age_s``. A drain leaves a manifest alone, holding every pending
+    file of the destination, while it cannot be read, is not a regular file,
+    or was written by a newer plugin; it moves an invalid one aside, such as
+    one of an older version. Nothing is read through a ``dest_dir`` that
+    _queue_dir_refused refuses: the batch is then "unreadable", and ``error``
+    says why.
+    """
+    path = Path(dest_dir) / _LOAD_MANIFEST_FILENAME
+    if _has_unexpanded_tilde(path):
+        return None
+    refused = _queue_dir_refused(Path(dest_dir))
+    if refused:
+        return _unreadable_batch(refused)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        return _unreadable_batch(f"load_job_manifest_unreadable: {exc}")
+    if not stat.S_ISREG(st.st_mode):
+        return _unreadable_batch("load_job_manifest_refused: not a regular file")
+    try:
+        raw = _spool._open_regular_nofollow_read(path)
+    except OSError as exc:
+        if isinstance(exc, FileNotFoundError) or isinstance(
+            exc.__cause__, FileNotFoundError
+        ):
+            return None
+        return _unreadable_batch(f"load_job_manifest_unreadable: {exc}")
+    try:
+        manifest = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        manifest = None
+    if not isinstance(manifest, dict):
+        return _unreadable_batch("load_job_manifest_invalid: not a JSON object")
+    version = manifest.get("version")
+    plain_int = isinstance(version, int) and not isinstance(version, bool)
+    if plain_int and version > _LOAD_MANIFEST_VERSION:
+        return _unreadable_batch(
+            f"load_job_manifest_version: version {version} is newer than this"
+            " plugin; nothing is sent for this destination"
+        )
+    if not (plain_int and version == _LOAD_MANIFEST_VERSION):
+        return _unreadable_batch("load_job_manifest_invalid: version")
+    state = manifest.get("state")
+    job_id = manifest.get("job_id")
+    raw_age = manifest.get("retry_age_s")
+    age = 0.0
+    if isinstance(raw_age, (int, float)) and not isinstance(raw_age, bool):
+        try:
+            age = float(raw_age)
+        except OverflowError:
+            age = 0.0
+        if not (math.isfinite(age) and age >= 0):
+            age = 0.0
+    return {
+        "state": state if isinstance(state, str) and state in _LOAD_JOB_STATES else "unknown",
+        "job_id": job_id if isinstance(job_id, str) and _JOB_ID_RE.fullmatch(job_id) else "",
+        "attempt": _manifest_count(manifest.get("attempt")),
+        "rows": _manifest_count(manifest.get("row_count")),
+        "bytes": _manifest_count(manifest.get("payload_bytes")),
+        # abs() folds -0.0 into 0.0.
+        "retry_age_s": abs(age),
+        "error": "",
+    }
+
+
+def load_job_uncertain(dest_dir: Path) -> dict[str, Any]:
+    """The files in the load-uncertain/ folder of ``dest_dir``.
+
+    For status and doctor: takes no lock and loads no batch exporter. The
+    exporter moves there the rows of a batch whose load job may have loaded
+    them, and nothing sends them again (see UNCERTAIN_HINT). ``files`` and
+    ``rows`` count the ``.json`` files in it that are regular files, and
+    their rows. ``error`` says why the folder could not be listed; it is ""
+    when the folder was listed or does not exist. Nothing is listed through
+    a ``dest_dir`` that _queue_dir_refused refuses.
+    """
+    found: dict[str, Any] = {"files": 0, "rows": 0, "error": ""}
+    folder = Path(dest_dir) / _LOAD_UNCERTAIN_DIRNAME
+    if _has_unexpanded_tilde(folder):
+        return found
+    refused = _queue_dir_refused(Path(dest_dir))
+    if refused:
+        found["error"] = refused
+        return found
+    try:
+        with _spool.open_dir_entries(folder) as entries:
+            files = [
+                Path(entry.path)
+                for entry in entries
+                if _spool._is_pending_filename(entry.name)
+                and _spool._is_regular_non_symlink(entry)
+            ]
+    except (OSError, ValueError) as exc:
+        found["error"] = _bq_rest.redact_diagnostic(f"load_uncertain_unreadable: {exc}", 300)
+        return found
+    found["files"], found["rows"], _ = _spool._count_files_rows_bytes(files)
+    return found
+
+
+def finish_local_batch(dest_dir: Path, cfg: Any = None) -> dict[str, Any] | None:
+    """Finish the load-job batch in flight in ``dest_dir`` when that needs no request.
+
+    For backfill, which holds the drainer lock of ``dest_dir``: a ``failed``
+    or ``uncertain`` batch has its rows set aside (those of a failed one in
+    dead-letter/, so that a replay after this sends them once), a
+    ``completing`` one has its files removed, and a ``delegated`` one whose
+    files are gone has its manifest dropped; an invalid manifest is moved
+    aside. No request is made and nothing is sent. None when there is no
+    manifest, or when its batch is ``sealed`` or ``submitted``, whose next
+    step is a request. A manifest that cannot be read, is not a regular file
+    or was written by a newer plugin is left as it is, and the exporter does
+    not run: it gets no client here, and a read of its own that worked could
+    find a batch whose next step is a request. Otherwise a drain result with
+    transport load_job and ``state_before``, the state the batch had:
+    ``outcome`` is "error" when a batch other than a ``delegated`` one is left
+    (``load_job`` reads it) or an error stopped the exporter, and
+    ``last_error`` says why; else "ok".
+    """
+    dest_dir = Path(dest_dir)
+    before = load_job_in_flight(dest_dir)
+    if before is None or before["state"] in _LOAD_JOB_REMOTE_STATES:
+        return None
+    stats: dict[str, Any] = {
+        **_new_drain_stats(dest_dir, load_job=True),
+        "transport": "load_job",
+        "state_before": before["state"],
+    }
+    error = ""
+    left: dict[str, Any] | None = before
+    if before["state"] == "unreadable" and not before["error"].startswith(
+        "load_job_manifest_invalid:"
+    ):
+        error = before["error"]
+    else:
+        batch_mod = _import_sibling("batch_exporter")
+        if batch_mod is None:
+            error = "load_job_unavailable: batch_exporter.py could not be imported"
+        else:
+            try:
+                _export_pass(
+                    batch_mod,
+                    [],
+                    dest_dir,
+                    cfg,
+                    None,
+                    stats,
+                    load_job=False,
+                    deadline=time.monotonic() + 30.0,
+                    max_retry_age_s=int(
+                        getattr(cfg, "max_retry_age_s", DEFAULT_MAX_RETRY_AGE_S)
+                        or DEFAULT_MAX_RETRY_AGE_S
+                    ),
+                    force=False,
+                    ignore_backoff=True,
+                )
+            except OSError as exc:
+                error = _bq_rest.redact_diagnostic(f"load_job_error: {exc}", 1000)
+        left = load_job_in_flight(dest_dir)
+    stats["load_job"] = left
+    if not error and left is not None and left["state"] != "delegated":
+        error = stats["last_error"] or (
+            f"load_job_batch_left: the batch in flight is {left['state']}"
+        )
+    if error:
+        stats["outcome"] = "error"
+        stats["last_error"] = error
+    else:
+        stats["outcome"] = "ok"
     return stats
 
 
@@ -1920,6 +2802,43 @@ def held_queue_lines(results: Iterable[Mapping[str, Any]]) -> list[str]:
         )
         if count:
             lines.append(f"Left queued: {count} destination(s) {held} {remedy}")
+    return lines
+
+
+def load_job_totals(results: Iterable[Mapping[str, Any]]) -> dict[str, int]:
+    """The counters of the batch exporter (_LOAD_JOB_COUNTERS) summed over drain results.
+
+    A result without one, or with one that is not a count, adds 0.
+    """
+    totals = dict.fromkeys(_LOAD_JOB_COUNTERS, 0)
+    for result in results:
+        for key in _LOAD_JOB_COUNTERS:
+            totals[key] += _manifest_count(result.get(key))
+    return totals
+
+
+def load_job_lines(totals: Mapping[str, int]) -> list[str]:
+    """The text lines for the totals of load_job_totals that are not 0."""
+    lines: list[str] = []
+    if totals["rows_uncertain"] or totals["files_uncertain"]:
+        # A row that joins a file already in load-uncertain/ adds no file.
+        files = f" in {totals['files_uncertain']} file(s)" if totals["files_uncertain"] else ""
+        lines.append(
+            f"Set aside in {_LOAD_UNCERTAIN_DIRNAME}/: {totals['rows_uncertain']} row(s){files} "
+            "that a load job may have loaded; " + UNCERTAIN_HINT
+        )
+    if totals["rows_already_handled"] or totals["files_already_handled"]:
+        lines.append(
+            f"Took {totals['rows_already_handled']} row(s) out of the pending files "
+            "because they were already loaded or set aside, and removed "
+            f"{totals['files_already_handled']} file(s) that held only such rows"
+        )
+    if totals.get("rows_already_loaded"):
+        lines.append(
+            f"Skipped {totals['rows_already_loaded']} row(s) already recorded as loaded in "
+            f"{_LOAD_COMPLETED_FILENAME}; delete {_LOAD_COMPLETED_FILENAME} while status "
+            "shows no load job in flight to force an identical re-import"
+        )
     return lines
 
 
@@ -2244,6 +3163,8 @@ def drain_destinations_with_wait(
     whatever remains of the single wall-clock budget. A destination reached
     after the budget is spent is only counted (``outcome="timeout"`` with
     ``last_error="drain_timeout"`` when rows are queued): no wait, lock, or send.
+    Its result carries the load-job keys of a drain when its config has
+    transport load_job (see _deadline_spent_result).
     A destination in ``cfg_by_dest`` is drained with the config given for it
     (``flush`` gives each queue the config for its endpoint), others with ``cfg``.
 
@@ -2256,14 +3177,20 @@ def drain_destinations_with_wait(
     deadline = time.monotonic() + budget_s
     results: list[dict[str, Any]] = []
     for dest in dest_dirs:
+        dest_cfg = cfg_by_dest.get(dest, cfg) if cfg_by_dest is not None else cfg
         remaining_s = deadline - time.monotonic()
         if remaining_s <= 0:
-            results.append(_deadline_spent_result(Path(dest)))
+            results.append(
+                _deadline_spent_result(
+                    Path(dest),
+                    load_job=str(getattr(dest_cfg, "transport", "") or "") == "load_job",
+                )
+            )
             continue
         results.append(
             drain_destination(
                 dest,
-                cfg_by_dest.get(dest, cfg) if cfg_by_dest is not None else cfg,
+                dest_cfg,
                 once=True,
                 deadline_s=remaining_s,
                 ignore_backoff=ignore_backoff,
@@ -2464,6 +3391,10 @@ def _load_drainer_config(
         cfg.http_endpoint = ""
         cfg.auto_create_table = True
         cfg.partition_expiration_days = None
+        cfg.transport = "insert_all"
+        cfg.load_job_interval_s = _DEFAULT_LOAD_JOB_INTERVAL_S
+        cfg.load_job_max_bytes = _DEFAULT_LOAD_JOB_MAX_BYTES
+        cfg.load_job_project = ""
         if config_path:
             try:
                 cfg_file = _expand_path_with_env(
@@ -2511,6 +3442,25 @@ def _load_drainer_config(
                         cfg.partition_expiration_days = _parse_optional_retention_days(
                             defaults.get("partition_expiration_days")
                         )
+                    transport = _parse_transport(defaults.get("transport"))
+                    if transport is not None:
+                        cfg.transport = transport
+                    interval = _bounded_int(
+                        defaults.get("load_job_interval_s"),
+                        _MIN_LOAD_JOB_INTERVAL_S,
+                        _MAX_LOAD_JOB_INTERVAL_S,
+                    )
+                    if interval is not None:
+                        cfg.load_job_interval_s = interval
+                    max_bytes = _bounded_int(
+                        defaults.get("load_job_max_bytes"),
+                        _MIN_LOAD_JOB_MAX_BYTES,
+                        _HARD_LOAD_JOB_MAX_BYTES,
+                    )
+                    if max_bytes is not None:
+                        cfg.load_job_max_bytes = max_bytes
+                    if isinstance(defaults.get("load_job_project"), str):
+                        cfg.load_job_project = defaults["load_job_project"].strip()
             except (OSError, ValueError, OverflowError, RecursionError):
                 pass
         exp_env = os.environ.get("BQAA_PARTITION_EXPIRATION_DAYS", "").strip()
@@ -2532,6 +3482,32 @@ def _load_drainer_config(
         ep_env = os.environ.get("BQAA_HTTP_ENDPOINT", "").strip().rstrip("/")
         if ep_env:
             cfg.http_endpoint = ep_env
+        transport_env = _parse_transport(os.environ.get("BQAA_TRANSPORT"))
+        if transport_env is not None:
+            cfg.transport = transport_env
+        for env_key, attr, low, high in (
+            (
+                "BQAA_LOAD_JOB_INTERVAL_S",
+                "load_job_interval_s",
+                _MIN_LOAD_JOB_INTERVAL_S,
+                _MAX_LOAD_JOB_INTERVAL_S,
+            ),
+            (
+                "BQAA_LOAD_JOB_MAX_BYTES",
+                "load_job_max_bytes",
+                _MIN_LOAD_JOB_MAX_BYTES,
+                _HARD_LOAD_JOB_MAX_BYTES,
+            ),
+        ):
+            if env_key in os.environ:
+                value = _bounded_int(os.environ[env_key], low, high)
+                if value is not None:
+                    setattr(cfg, attr, value)
+        if "BQAA_LOAD_JOB_PROJECT" in os.environ:
+            cfg.load_job_project = os.environ["BQAA_LOAD_JOB_PROJECT"].strip()
+        # As in config.py: load jobs need a drainer lock that excludes others.
+        if fcntl is None and cfg.transport == "load_job":
+            cfg.transport = "insert_all"
 
     # CLI flags explicitly forwarded by ensure_drainer or operators always
     # override resolved defaults.
@@ -2600,7 +3576,8 @@ def main(argv: list[str] | None = None) -> int:
             " their own (1..36500, or 'none'). Envelope metadata takes precedence."
         ),
     )
-    args = parser.parse_args(argv)
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(argv_list)
 
     flags = {
         "http_timeout": args.http_timeout,
@@ -2644,7 +3621,36 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"error: {err}", file=sys.stderr)
         return 1
+    if res.get("outcome") == "deferred" and not args.once:
+        _start_successor(args, argv_list)
     return 1 if res.get("outcome") in ("error", "timeout", "locked") else 0
+
+
+def _start_successor(args: argparse.Namespace, argv: list[str]) -> bool:
+    """Start the next drainer of a load-job chain; True when one was started.
+
+    Only for a drainer that ensure_drainer started in load-job mode (it sets
+    _CONFIG_STAMP_ENV), after a drain that ended with rows waiting for a batch
+    to come due or a job to end. A config file changed since then ends the
+    chain: the next hook starts a drainer with the new settings. A deadline
+    under _LOAD_JOB_MIN_DEADLINE_S starts none, so no short run respawns fast.
+    """
+    stamp = (os.environ.get(_CONFIG_STAMP_ENV) or "").strip()
+    if not stamp or not args.config:
+        return False
+    # Written so that a NaN deadline starts none.
+    if not args.deadline >= _LOAD_JOB_MIN_DEADLINE_S:
+        return False
+    if _config_stamp(args.config) != stamp:
+        return False
+    try:
+        _spawn_detached(
+            [sys.executable, str(Path(__file__).resolve()), *argv],
+            {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+    except OSError:
+        return False
+    return True
 
 
 if __name__ == "__main__":

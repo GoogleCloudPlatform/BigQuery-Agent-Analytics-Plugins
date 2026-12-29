@@ -1,0 +1,37 @@
+{
+  "allow_workspace_destination_override": false,
+  "defaults": {
+    "enabled": false,
+    "gcp_project": "my-observability-gcp-project",
+    "dataset": "agent_analytics",
+    "table": "agent_events",
+    "location": "US",
+    "privacy_mode": "full",
+    "auto_create_table": true,
+    "transport": "load_job",
+    "load_job_interval_s": 3600,
+    "load_job_max_bytes": 4194304,
+    "load_job_project": "",
+    "tags": {
+      "org": "engineering",
+      "env": "dev"
+    }
+  },
+  "projects": {
+    "/Users/dev/work/batch-ok-service": {
+      "enabled": true,
+      "agy_project": "batch-ok-service",
+      "tags": {
+        "team": "platform"
+      }
+    },
+    "/Users/dev/work/latency-sensitive-app": {
+      "enabled": true,
+      "agy_project": "latency-sensitive-app",
+      "transport": "insert_all",
+      "tags": {
+        "team": "app"
+      }
+    }
+  }
+}

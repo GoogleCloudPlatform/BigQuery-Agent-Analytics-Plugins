@@ -11,6 +11,7 @@ least-privilege BigQuery IAM recipes for the
 | [`bqaa.global.example.json`](bqaa.global.example.json) | `~/.gemini/config/bqaa.json` | Multi-project user-global routing: off by default, two opted-in workspaces with distinct `agy_project` labels, privacy modes, BigQuery destinations, tags, and the default credential resolution chain (`access_token_command` omitted). |
 | [`bqaa.workspace.example.json`](bqaa.workspace.example.json) | `<repo>/.agents/bqaa.json` | Safe, tighten-only repository-local metadata file setting `agy_project`, `privacy_mode: "metadata_only"`, and `tags`. Contains no forbidden keys, no destination overrides, and no `"enabled": true`. |
 | [`bqaa.enterprise-metadata-only.example.json`](bqaa.enterprise-metadata-only.example.json) | `~/.gemini/config/bqaa.json` | Strict enterprise template that keeps tracing safe off by default (`"enabled": false`) with an obvious `YOUR_OBSERVABILITY_GCP_PROJECT` placeholder, strict `metadata_only` defaults, `auto_create_table: false` (admin pre-created table), `record_hostname: false`, `allow_workspace_destination_override: false`, an explicit opted-in project rule, and an explicit opt-out rule. |
+| [`bqaa.global.load-job.example.json`](bqaa.global.load-job.example.json) | `~/.gemini/config/bqaa.json` | The experimental load-job transport: `"transport": "load_job"` in `"defaults"` (one load job per destination every hour or 4 MiB of rows, run in the destination's project), and a project rule that keeps a latency-sensitive workspace on `insert_all`. Writers also need `bigquery.jobs.create`; see [Load-Job Transport](../README.md#load-job-transport-experimental-opt-in). |
 
 > **Governance note on client-side privacy defaults**: Setting
 > `"privacy_mode": "metadata_only"` in `~/.gemini/config/bqaa.json` sets a
@@ -106,12 +107,21 @@ follows:
   rather than relying on client-side `"auto_create_table": false` alone.
 - **Forbidden privileged keys**: Always ignored with a warning in
   workspace-local configs (`WORKSPACE_FORBIDDEN_KEYS`): `access_token_command`,
-  `spool_dir`, `state_dir`, `user_id`, `record_hostname`, `http_endpoint`, and
-  `allow_workspace_destination_override`.
+  `spool_dir`, `state_dir`, `user_id`, `record_hostname`, `http_endpoint`,
+  `allow_workspace_destination_override`, and the load-job settings
+  `transport`, `load_job_interval_s`, `load_job_max_bytes`, and
+  `load_job_project`.
 
 ---
 
 ## Least-Privilege BigQuery IAM Recipes
+
+The recipes below are for the default `insert_all` transport. With the
+experimental `"transport": "load_job"`, writers also need
+`bigquery.jobs.create` on the job project (`load_job_project`, else the
+destination project), for example through `roles/bigquery.jobUser`. That
+permission also lets them run query jobs billed to that project (see
+[Load-Job Transport](../README.md#load-job-transport-experimental-opt-in)).
 
 ### Recipe A: Strict Write-Only Ingestion (Pre-Created Table, Recommended for Teams)
 
