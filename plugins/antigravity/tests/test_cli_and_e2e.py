@@ -1302,118 +1302,6 @@ class CliAndE2ETests(unittest.TestCase):
             self.assertFalse(checks_perm["spool_permissions"]["ok"])
             os.chmod(self.spool_dir, 0o700)
 
-    def test_doctor_shows_rejected_rows_and_why_until_they_are_delivered(self) -> None:
-        """`doctor --live` fails while dead-letter/ holds rows BigQuery refused.
-
-        The identity can read the dataset and table, so live_bigquery passes. The
-        last refusal stays in `status` and `doctor` after an idle `flush`, and goes
-        once `backfill` delivers the rows.
-        """
-        rule = {"enabled": True, "gcp_project": "p-refused", "dataset": "ds"}
-        self._write_global_config({"projects": {str(self.workspace): rule}})
-        where = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
-
-        def _run(*argv: str) -> tuple[int, dict[str, Any]]:
-            rc, out, err = self._main_in_process([*argv, *where, "--json"])
-            self.assertTrue(out, err)
-            return rc, json.loads(out)
-
-        def _doctor() -> tuple[int, Any]:
-            rc, payload = _run("doctor", "--live")
-            checks = {c["name"]: c for c in payload["checks"]}
-            self.assertTrue(checks["live_bigquery"]["ok"], payload)
-            self.assertEqual(payload["ok"], rc == 0)
-            return rc, checks.get("dead_letter")
-
-        dest = self._queue_sample_rows("p-refused", "evt-1", "evt-2")
-        dead_dir = spool.dead_letter_dir(dest)
-        clean = {
-            "name": "dead_letter", "ok": True, "advisory": False,
-            "detail": f"no dead-letter files in {dead_dir}",
-        }
-        self.assertEqual(_doctor(), (0, clean))
-
-        refusal = "Access Denied: Streaming insert is not allowed in the free tier"
-        self.server.insert_status = 403
-        self.server.insert_body = {
-            "error": {
-                "code": 403,
-                "status": "PERMISSION_DENIED",
-                "message": refusal,
-                "errors": [{"reason": "accessDenied", "message": refusal}],
-            }
-        }
-        rc, flushed = _run("flush")
-        self.assertEqual((rc, flushed["rows_dead_lettered"]), (1, 2), flushed)
-        detail = (
-            f"1 file(s), 2 row(s) in {dead_dir}; last error: HTTP 403: {refusal}. "
-            "Fix the cause, then run backfill to send them again"
-        )
-        refused = {"name": "dead_letter", "ok": False, "advisory": False, "detail": detail}
-        self.assertEqual(_doctor(), (1, refused))
-
-        # A flush with nothing left to send keeps the reason.
-        rc, flushed = _run("flush")
-        self.assertEqual((rc, flushed["destinations"][0]["outcome"]), (0, "idle"), flushed)
-        last = _run("status")[1]["spool"]["last_drain_status"]
-        self.assertEqual((last["outcome"], last["last_error"]), ("idle", f"HTTP 403: {refusal}"))
-        self.assertEqual(_doctor(), (1, refused))
-        rc, out, err = self._main_in_process(["doctor", *where])
-        self.assertEqual(rc, 1, out + err)
-        self.assertIn(f"\n  [FAIL] dead_letter: {detail}\n", out)
-
-        # While the workspace does not trace, the rows are a warning.
-        self._write_global_config({"projects": {str(self.workspace): {**rule, "enabled": False}}})
-        self.assertEqual(_doctor(), (0, {**refused, "advisory": True}))
-        rc, out, err = self._main_in_process(["doctor", *where])
-        self.assertEqual(rc, 0, out + err)
-        self.assertIn(f"\n  [WARN] dead_letter: {detail}\n", out)
-        self._write_global_config({"projects": {str(self.workspace): rule}})
-
-        self.server.insert_status = 200
-        self.server.insert_body = {}
-        rc, replayed = _run("backfill")
-        self.assertEqual((rc, replayed["drain"]["rows_sent"]), (0, 2), replayed)
-        self.assertIsNone(_run("status")[1]["spool"]["last_drain_status"]["last_error"])
-        self.assertEqual(_doctor(), (0, clean))
-
-    def test_doctor_warns_on_dead_letter_files_without_rows_and_fails_on_an_unreadable_folder(
-        self,
-    ) -> None:
-        rule = {"enabled": True, "gcp_project": "p-refused", "dataset": "ds"}
-        self._write_global_config({"projects": {str(self.workspace): rule}})
-
-        def _doctor() -> tuple[int, Any]:
-            rc, out, err = self._main_in_process([
-                "doctor", "--json",
-                "--config", str(self.config_path), "--workspace", str(self.workspace),
-            ])
-            self.assertTrue(out, err)
-            return rc, {c["name"]: c for c in json.loads(out)["checks"]}.get("dead_letter")
-
-        dest = self._queue_sample_rows("p-refused", "evt-1")
-        dead_dir = spool.dead_letter_dir(dest)
-        corrupt = dest / "0-corrupt.json"
-        corrupt.write_text("{", encoding="utf-8")
-        spool.quarantine_corrupt_file(dest, corrupt, "not JSON")
-        self.assertEqual(
-            _doctor(),
-            (
-                0,
-                {
-                    "name": "dead_letter", "ok": False, "advisory": True,
-                    "detail": f"1 file(s), 0 row(s) in {dead_dir}",
-                },
-            ),
-        )
-
-        # Rows that cannot be counted are never reported as none.
-        shutil.rmtree(dead_dir)
-        dead_dir.write_text("", encoding="utf-8")
-        rc, check = _doctor()
-        self.assertEqual((rc, check["ok"], check["advisory"]), (1, False, False), check)
-        self.assertTrue(check["detail"].startswith("cannot read the spool: "), check)
-
     def test_blank_plugin_root_is_an_error_not_the_default_plugin(self) -> None:
         """doctor, init and init-views refuse a blank --plugin-root before any check.
 
@@ -9769,6 +9657,118 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual(started(ws_c, (drainer.ROUTING_UNAVAILABLE,), **api_base, **trace), [])
         self.assertEqual(started(ws_c, BQAA_DRY_RUN="true", **trace), [])
         self.assertEqual(started(ws_c, **api_base), [])
+
+    def test_doctor_shows_rejected_rows_and_why_until_they_are_delivered(self) -> None:
+        """`doctor --live` fails while dead-letter/ holds rows BigQuery refused.
+
+        The identity can read the dataset and table, so live_bigquery passes. The
+        last refusal stays in `status` and `doctor` after an idle `flush`, and goes
+        once `backfill` delivers the rows.
+        """
+        rule = {"enabled": True, "gcp_project": "p-refused", "dataset": "ds"}
+        self._write_global_config({"projects": {str(self.workspace): rule}})
+        where = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+
+        def _run(*argv: str) -> tuple[int, dict[str, Any]]:
+            rc, out, err = self._main_in_process([*argv, *where, "--json"])
+            self.assertTrue(out, err)
+            return rc, json.loads(out)
+
+        def _doctor() -> tuple[int, Any]:
+            rc, payload = _run("doctor", "--live")
+            checks = {c["name"]: c for c in payload["checks"]}
+            self.assertTrue(checks["live_bigquery"]["ok"], payload)
+            self.assertEqual(payload["ok"], rc == 0)
+            return rc, checks.get("dead_letter")
+
+        dest = self._queue_sample_rows("p-refused", "evt-1", "evt-2")
+        dead_dir = spool.dead_letter_dir(dest)
+        clean = {
+            "name": "dead_letter", "ok": True, "advisory": False,
+            "detail": f"no dead-letter files in {dead_dir}",
+        }
+        self.assertEqual(_doctor(), (0, clean))
+
+        refusal = "Access Denied: Streaming insert is not allowed in the free tier"
+        self.server.insert_status = 403
+        self.server.insert_body = {
+            "error": {
+                "code": 403,
+                "status": "PERMISSION_DENIED",
+                "message": refusal,
+                "errors": [{"reason": "accessDenied", "message": refusal}],
+            }
+        }
+        rc, flushed = _run("flush")
+        self.assertEqual((rc, flushed["rows_dead_lettered"]), (1, 2), flushed)
+        detail = (
+            f"1 file(s), 2 row(s) in {dead_dir}; last error: HTTP 403: {refusal}. "
+            "Fix the cause, then run backfill to send them again"
+        )
+        refused = {"name": "dead_letter", "ok": False, "advisory": False, "detail": detail}
+        self.assertEqual(_doctor(), (1, refused))
+
+        # A flush with nothing left to send keeps the reason.
+        rc, flushed = _run("flush")
+        self.assertEqual((rc, flushed["destinations"][0]["outcome"]), (0, "idle"), flushed)
+        last = _run("status")[1]["spool"]["last_drain_status"]
+        self.assertEqual((last["outcome"], last["last_error"]), ("idle", f"HTTP 403: {refusal}"))
+        self.assertEqual(_doctor(), (1, refused))
+        rc, out, err = self._main_in_process(["doctor", *where])
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn(f"\n  [FAIL] dead_letter: {detail}\n", out)
+
+        # While the workspace does not trace, the rows are a warning.
+        self._write_global_config({"projects": {str(self.workspace): {**rule, "enabled": False}}})
+        self.assertEqual(_doctor(), (0, {**refused, "advisory": True}))
+        rc, out, err = self._main_in_process(["doctor", *where])
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn(f"\n  [WARN] dead_letter: {detail}\n", out)
+        self._write_global_config({"projects": {str(self.workspace): rule}})
+
+        self.server.insert_status = 200
+        self.server.insert_body = {}
+        rc, replayed = _run("backfill")
+        self.assertEqual((rc, replayed["drain"]["rows_sent"]), (0, 2), replayed)
+        self.assertIsNone(_run("status")[1]["spool"]["last_drain_status"]["last_error"])
+        self.assertEqual(_doctor(), (0, clean))
+
+    def test_doctor_warns_on_dead_letter_files_without_rows_and_fails_on_an_unreadable_folder(
+        self,
+    ) -> None:
+        rule = {"enabled": True, "gcp_project": "p-refused", "dataset": "ds"}
+        self._write_global_config({"projects": {str(self.workspace): rule}})
+
+        def _doctor() -> tuple[int, Any]:
+            rc, out, err = self._main_in_process([
+                "doctor", "--json",
+                "--config", str(self.config_path), "--workspace", str(self.workspace),
+            ])
+            self.assertTrue(out, err)
+            return rc, {c["name"]: c for c in json.loads(out)["checks"]}.get("dead_letter")
+
+        dest = self._queue_sample_rows("p-refused", "evt-1")
+        dead_dir = spool.dead_letter_dir(dest)
+        corrupt = dest / "0-corrupt.json"
+        corrupt.write_text("{", encoding="utf-8")
+        spool.quarantine_corrupt_file(dest, corrupt, "not JSON")
+        self.assertEqual(
+            _doctor(),
+            (
+                0,
+                {
+                    "name": "dead_letter", "ok": False, "advisory": True,
+                    "detail": f"1 file(s), 0 row(s) in {dead_dir}",
+                },
+            ),
+        )
+
+        # Rows that cannot be counted are never reported as none.
+        shutil.rmtree(dead_dir)
+        dead_dir.write_text("", encoding="utf-8")
+        rc, check = _doctor()
+        self.assertEqual((rc, check["ok"], check["advisory"]), (1, False, False), check)
+        self.assertTrue(check["detail"].startswith("cannot read the spool: "), check)
 
     def test_status_and_doctor_show_a_queue_that_flush_and_the_hooks_keep(self) -> None:
         """`status` and `doctor` say why `flush` and the hooks leave a queue unsent.
