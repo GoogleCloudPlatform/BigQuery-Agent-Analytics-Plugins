@@ -38,7 +38,7 @@ import { type DeadLetterKind, type DeadLetterLine, HOST_FILE_BYTES, MAX_FILE_BYT
 import { randomHex } from './ids.ts'
 import { BoundedQueue, type Queued } from './queue.ts'
 import { type BqaaRow, fitRow, rowBytes, utf8Length } from './rows.ts'
-import { redactDiagnostic } from './sanitize.ts'
+import { cutAt, redactDiagnostic } from './sanitize.ts'
 import { errorText } from './tracer.ts'
 
 export type Timer = { cancel: () => void }
@@ -86,9 +86,10 @@ export type Io = {
 
 // Why rows cannot be written: no working credentials (the token source
 // fails, or BigQuery refuses even a fresh token), BigQuery denied the request
-// (the identity lacks permission on the dataset, or billing or the BigQuery
-// API is not enabled on the project), or it cannot find the dataset or table
-// (not made yet, or made so recently that streaming inserts do not see it).
+// (the identity lacks permission on the dataset, billing or the BigQuery API
+// is not enabled on the project, or the error says what else, `forbidden`), or
+// it cannot find the dataset or table (not made yet, or made so recently that
+// streaming inserts do not see it).
 export type ProblemKind = 'credentials' | 'destination' | Denial
 // `missing` says which one BigQuery could not find, for a destination problem;
 // for a denial, `write` when BigQuery refused rows themselves (insertAll: no
@@ -541,13 +542,18 @@ const HEADLINE: Record<Exclude<ProblemKind, 'destination'>, string> = {
   permission: 'BigQuery denied the identity access to the dataset',
   billing: 'billing is not enabled on the Google Cloud project',
   'api-disabled': 'the BigQuery API is not enabled on the Google Cloud project',
+  forbidden: 'BigQuery refused the request',
 }
+// How much of BigQuery's error the `forbidden` headline gives: the status line
+// (300 characters) still has room for the fix and the count.
+const HEADLINE_ERROR_CHARS = 160
 
 // What fixes each denial. Rows BigQuery refused are not replayed on their own.
 const DENIAL_FIX: Record<Denial, (c: Config) => string> = {
   permission: c => `ask for bigquery.tables.get and bigquery.tables.updateData on the table ${c.project}.${c.dataset}.${c.table} (no role that reads rows)`,
   billing: c => `enable billing on the project ${c.project} (streaming inserts need it)`,
   'api-disabled': c => `enable the BigQuery API (bigquery.googleapis.com) on the project ${c.project}`,
+  forbidden: () => 'resolve that error',
 }
 const isDenial = (kind: ProblemKind | undefined): kind is Denial => kind !== undefined && Object.hasOwn(DENIAL_FIX, kind)
 
@@ -2266,7 +2272,7 @@ export class Writer {
       }
       case 'rejected':
         if (outcome.denied) this.noteProblem(outcome.denied, outcome.message, 'write')
-        else this.tableAnswered(answer.status)
+        else this.tableAnswered()
         await this.reject(batch, outcome.message)
         return false
       case 'retry':
@@ -2457,7 +2463,8 @@ export class Writer {
     // The command line goes whole, after the rest is cut; on a line of its
     // own where redaction would take it with the rest (a project named like
     // a credential, `auth-…:` in the reason BigQuery gave).
-    const told = diagnostic(`bqaa: rows are not being written: ${headline} (${clean}). To fix, ${fix}`, 900)
+    const cause = headline.includes(clean) ? '' : ` (${clean})`
+    const told = diagnostic(`bqaa: rows are not being written: ${headline}${cause}. To fix, ${fix}`, 900)
     const notice = `${told}${run ? `. ${run}` : ''}; this clears once rows are written again.`
     if (run === null || diagnostic(notice, 2000).includes(run)) this.call(() => this.io.notice?.(notice))
     else {
@@ -2468,12 +2475,9 @@ export class Writer {
 
   // BigQuery refused rows for a reason of their own (a 400, say): it found
   // the table, took the credentials and let the identity write, so a notice
-  // about any of them is stale. A 403 with no notice of its own (an
-  // organization's policy, say) ends it too, as the status line gives the
-  // newer cause; but no row can be written yet, so the transcript is not told
-  // that rows are.
-  private tableAnswered(status: number): void {
-    if (this.problem !== null) this.clearProblem({ quiet: status === 403 })
+  // about any of them is stale.
+  private tableAnswered(): void {
+    if (this.problem !== null) this.clearProblem()
   }
 
   // tables.get found the table (probeDestination): the dataset and the table
@@ -2509,8 +2513,8 @@ export class Writer {
   // access was denied stay parked until /bqaa-backfill, and the transcript
   // says so; rows parked for want of credentials follow on their own. A
   // table found (`fromProbe`) wrote no row: the transcript is told what was
-  // found, never that rows are written again; and nothing where `quiet`.
-  private clearProblem(opts: { fromProbe?: boolean; quiet?: boolean } = {}): void {
+  // found, never that rows are written again.
+  private clearProblem(opts: { fromProbe?: boolean } = {}): void {
     const was = this.problem
     if (was === null) return
     const parked = this.parkedDuringProblem
@@ -2520,7 +2524,7 @@ export class Writer {
     this.parkedIds.clear()
     this.parkedRough = false
     this.call(() => this.io.redraw?.())
-    if (opts.quiet !== true && parked > 0 && (isDenial(was.kind) || !this.config().autoBackfill)) {
+    if (parked > 0 && (isDenial(was.kind) || !this.config().autoBackfill)) {
       const notice =
         opts.fromProbe === true
           ? `bqaa: BigQuery found the table; /bqaa-backfill sends the ${about}${parked} row(s) parked while rows could not be written.`
@@ -2542,7 +2546,13 @@ export class Writer {
   problemText(): { headline: string; fix: string } {
     const c = this.config()
     const kind = this.problem?.kind ?? 'credentials'
-    if (isDenial(kind)) return { headline: HEADLINE[kind], fix: `${DENIAL_FIX[kind](c)}, then run /bqaa-backfill` }
+    if (isDenial(kind)) {
+      // The error is all that tells what to fix here, so it is on every
+      // surface, on one line.
+      const error = kind === 'forbidden' ? (this.problem?.reason ?? '').replace(/\s+/g, ' ').trim() : ''
+      const shown = error.length > HEADLINE_ERROR_CHARS ? `${cutAt(error, HEADLINE_ERROR_CHARS - 1)}…` : error
+      return { headline: `${HEADLINE[kind]}${shown && ` (${shown})`}`, fix: `${DENIAL_FIX[kind](c)}, then run /bqaa-backfill` }
+    }
     if (kind === 'destination') {
       const what = this.problem?.missing === 'table' ? `the table ${c.project}.${c.dataset}.${c.table}` : `the dataset ${c.project}.${c.dataset}`
       const make = this.setupCommand() === null ? 'create it, or correct the project and dataset options' : "create it with the mod's setup.sh"
@@ -3156,7 +3166,7 @@ export class Writer {
         }
         case 'rejected':
           if (outcome.denied) this.noteProblem(outcome.denied, outcome.message, 'write')
-          else this.tableAnswered(answer.status)
+          else this.tableAnswered()
           writes.push(this.reject(batch, outcome.message))
           return false
         case 'not-found': {
@@ -16978,7 +16988,7 @@ export class Writer {
         // Refused whole, as a send would be: parked for /bqaa-backfill, and
         // access denied is the notice. The rest waits for the next replay.
         if (outcome.denied) this.noteProblem(outcome.denied, outcome.message, 'write')
-        else this.tableAnswered(answer.status)
+        else this.tableAnswered()
         chunk.forEach((line, i) => refuse(first + i, outcome.message))
         this.refusedOnReplay(keys.slice(first, first + chunk.length), outcome.message)
         changed = true

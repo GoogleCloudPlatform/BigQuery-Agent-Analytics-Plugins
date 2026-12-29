@@ -266,20 +266,71 @@ test('rows refused for want of billing keep a notice up when /bqaa-status check 
   expect(world.toasts).toEqual([`BQAA: ${BILLING_LINE}`])
 })
 
-test('rows an organization policy refuses after a billing notice end it, and nobody is told rows are written again', { options: OPTIONS }, async ($, on) => {
+// 403s that name another cause than a missing permission: no role on the table
+// fixes them, so the notice gives BigQuery's own words.
+const POLICY = refusal('vpcServiceControls', "Request is prohibited by organization's policy. vpcServiceControlsUniqueIdentifier: kmpY9Fgfuhgi2NE90lURjFWuiS1nGRqx.")
+const refusedLine = (reason: string): string => `rows are not being written: BigQuery refused the request (HTTP 403: ${reason}). To fix, resolve that error, then run /bqaa-backfill.`
+const POLICY_LINE = refusedLine("Request is prohibited by organization's policy. vpcServiceControlsUniqueIdentifier: kmpY9Fgfuhgi2NE90lURjFWuiS1nGRqx.")
+
+for (const [name, reply, line] of [
+  ['a token without the BigQuery scope', refusal('insufficientPermissions', 'Request had insufficient authentication scopes.'), refusedLine('Request had insufficient authentication scopes.')],
+  ['VPC Service Controls', POLICY, POLICY_LINE],
+  ['responseTooLarge', refusal('responseTooLarge', 'Response too large to return.'), refusedLine('Response too large to return.')],
+] as const) {
+  test(`rows refused for ${name} are a notice with BigQuery's error and no IAM advice; /bqaa-backfill is named once rows flow again`, { options: OPTIONS }, async ($, on) => {
+    const world = setUp(on)
+    world.replies = [reply]
+    await startSession($)
+    await $.tool.call({ tool: 'Read', file_path: 'a.ts' })
+    await world.clock.advance(5000)
+    expect(await band($)).toEqual({ line, waiting: ' 3 row(s) waiting.', beneath: true })
+    expect(world.toasts).toEqual([`BQAA: ${line}`])
+    // The transcript line gives the error once.
+    expect(noticeLines(world)).toEqual([`bqaa: ${line.slice(0, -1)}; this clears once rows are written again.`])
+    const status = await statusText($)
+    expect(status).toContain(line.replace('. To fix, ', '; to fix, ').slice(0, -1))
+    expect(status).not.toContain('bigquery.tables.')
+    world.replies = [OK_INSERT]
+    await $.tool.call({ tool: 'Read', file_path: 'b.ts' })
+    await world.clock.advance(5000)
+    expect((await band($)).line).toBeUndefined()
+    expect(world.transcript).toContain('bqaa: rows are being written again; /bqaa-backfill sends the 3 row(s) parked while they could not be.')
+  })
+
+  test(`a headless run whose rows are refused for ${name} says so as it ends`, { options: OPTIONS }, async ($, on) => {
+    const world = setUp(on)
+    world.replies = [reply]
+    await $.session.start({ surface: null, isInteractive: false, cwd: '/work/my-repo' })
+    await world.clock.settle()
+    await $.tool.call({ tool: 'Read', file_path: 'a.ts' })
+    await $.session.end({ reason: 'other', sessionId: 'headless', resume: { id: 'headless' } })
+    expect(world.logs.filter(l => l.startsWith('BigQuery Agent Analytics: rows could not be sent'))).toEqual([
+      `BigQuery Agent Analytics: rows could not be sent (${line.replace('rows are not being written: ', '').replace('. To fix, ', '; to fix, ').slice(0, -1)}).`,
+    ])
+  })
+}
+
+test('rows an organization policy refuses after a billing notice change it, count every row refused, and nobody is told rows are written again', { options: OPTIONS }, async ($, on) => {
   const world = setUp(on)
   world.replies = [FREE_TIER]
   await startSession($)
   await $.tool.call({ tool: 'Read', file_path: 'a.ts' })
   await world.clock.advance(5000)
   expect((await band($)).line).toBe(BILLING_LINE)
-  world.replies = [refusal('vpcServiceControls', 'Request violates VPC Service Controls.')]
+  world.replies = [POLICY]
   await $.tool.call({ tool: 'Read', file_path: 'b.ts' })
   await world.clock.advance(5000)
-  expect((await band($)).line).toBeUndefined()
-  // The status line has the cause, and every row refused so far.
-  expect(world.statusLines.at(-1)).toBe('BQAA: 5 row(s) refused (HTTP 403: Request violates VPC Service Controls.); fix, then /bqaa-backfill')
+  expect(await band($)).toEqual({ line: POLICY_LINE, waiting: ' 5 row(s) waiting.', beneath: true })
   expect(world.transcript.filter(l => l.includes('rows are being written again'))).toEqual([])
+})
+
+test('a long error page in a 403 is cut to one short line, so the status line keeps the fix and the count', { options: OPTIONS }, async ($, on) => {
+  const world = setUp(on)
+  world.replies = [{ status: 403, text: `<html>\n<body>\n${'Forbidden by the proxy. '.repeat(100)}</body></html>` }]
+  await $.session.start({ surface: 'web', isInteractive: true, cwd: '/work/my-repo' })
+  await $.tool.call({ tool: 'Read', file_path: 'a.ts' })
+  await world.clock.advance(5000)
+  expect(world.statusLines.at(-1) ?? '').toMatch(/^BQAA: BigQuery refused the request \(HTTP 403: <html> <body> Forbidden by the proxy\. .*…\)\. To fix, resolve that error, then run \/bqaa-backfill \(2 row\(s\) waiting\)$/)
 })
 
 test('the API enabled and billing found off next is a new notice that still counts the rows refused before', { options: OPTIONS }, async ($, on) => {

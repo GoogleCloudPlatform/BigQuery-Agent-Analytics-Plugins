@@ -76,10 +76,11 @@ export function createTableBody(c: Config): string {
 
 export type HttpAnswer = { status: number; text: string }
 
-// What a 403 the person can act on says is missing: an IAM permission,
-// billing on the project (streaming inserts need it), or the BigQuery API,
-// not enabled on the project.
-export type Denial = 'permission' | 'billing' | 'api-disabled'
+// Why BigQuery refused a request with a 403: an IAM permission is missing,
+// billing (streaming inserts need it) or the BigQuery API is not enabled on
+// the project, or, `forbidden`, anything else (an organization's policy, a
+// token without the scope), which only the error itself tells.
+export type Denial = 'permission' | 'billing' | 'api-disabled' | 'forbidden'
 
 export type InsertOutcome =
   | { kind: 'ok' }
@@ -92,7 +93,7 @@ export type InsertOutcome =
   // The table (or dataset) does not exist.
   | { kind: 'not-found'; message: string }
   // Needs the person's action (permissions, billing, a policy, bad request);
-  // `denied` says which, for a cause the mod has a fix to give.
+  // `denied` for every 403, which refuses the request whatever its rows.
   | { kind: 'rejected'; message: string; denied?: Denial }
 
 const RETRYABLE_REASONS = new Set(['rateLimitExceeded', 'quotaExceeded', 'userRateLimitExceeded', 'backendError', 'internalError', 'timeout', 'stopped'])
@@ -141,22 +142,22 @@ const BILLING_TEXT = /free tier|billing (?:has not been|is not) enabled|requires
 const API_OFF_TEXT = /\bBigQuery API(?: \([^)]{1,64}\))? (?:has not been (?:used|enabled)|is (?:disabled|not enabled))\b/i
 const POLICY_TEXT = /VPC ?Service ?Controls/i
 
-// What a 403 says is missing, or null when it is none of these. BigQuery
-// gives most 403s the status PERMISSION_DENIED, and a streaming insert in the
+// Why a 403 refused the request: always one of these, so that none goes
+// without a notice. BigQuery gives most 403s the status PERMISSION_DENIED, and a streaming insert in the
 // free tier the reason of a missing permission (accessDenied) too, so the
 // other causes are looked for first, in the message as well, and the status
 // counts only where no reason names a cause of its own (responseTooLarge).
-function denialOf({ message, status, reason, details }: ApiError): Denial | null {
+function denialOf({ message, status, reason, details }: ApiError): Denial {
   const text = (message ?? '').slice(0, CAUSE_CHARS)
   const detail = (name: string) => details.find(d => d.reason === name)
   if (BILLING_REASONS.has(reason) || detail('BILLING_DISABLED') || BILLING_TEXT.test(text)) return 'billing'
   const off = detail('SERVICE_DISABLED')
-  if (off && off.service !== '' && off.service !== 'bigquery.googleapis.com') return null
+  if (off && off.service !== '' && off.service !== 'bigquery.googleapis.com') return 'forbidden'
   if (off || reason === 'accessNotConfigured' || API_OFF_TEXT.test(text)) return 'api-disabled'
   // An organization's policy: no role on the table changes it.
-  if (detail('SECURITY_POLICY_VIOLATED') || POLICY_TEXT.test(text)) return null
+  if (detail('SECURITY_POLICY_VIOLATED') || POLICY_TEXT.test(text)) return 'forbidden'
   if (reason === 'accessDenied' || (status === 'PERMISSION_DENIED' && (reason === '' || reason === 'forbidden'))) return 'permission'
-  return null
+  return 'forbidden'
 }
 
 // A 2xx answer counts as delivered only when it is an insertAll response: a
@@ -193,9 +194,8 @@ export function classifyInsert(answer: HttpAnswer, rowCount: number): InsertOutc
   if (status === 404) return { kind: 'not-found', message }
   if (status === 403 && RETRYABLE_REASONS.has(error.reason)) return { kind: 'retry', message }
   if (status === 408 || status === 429 || status >= 500) return { kind: 'retry', message }
-  const denied = status === 403 ? denialOf(error) : null
-  if (denied !== null) return { kind: 'rejected', message, denied }
-  if (status === 403 || status === 400) return { kind: 'rejected', message }
+  if (status === 403) return { kind: 'rejected', message, denied: denialOf(error) }
+  if (status === 400) return { kind: 'rejected', message }
   return { kind: 'retry', message }
 }
 
