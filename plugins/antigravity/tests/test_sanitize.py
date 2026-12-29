@@ -25103,6 +25103,260 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertNotIn("pw_123", json.dumps(row))
           self.assertIn("[REDACTED]", row["content"])
 
+  def _assert_short_flag_cases(self, cases) -> None:
+    """Checks each output, a second pass, and every row surface. An expected
+    output of None stands for any text without the secret."""
+    for raw, expected in cases:
+      for surface, once in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertNotRegex(once, "pw_|hunter2x")
+          if expected is not None:
+            self.assertEqual(once, expected)
+          self.assertEqual(sanitize.redact_text(once), once)
+      with self.subTest(case=raw, surface="redact_diagnostic"):
+        self.assertNotRegex(
+            sanitize.redact_diagnostic(raw, max_chars=0), "pw_|hunter2x"
+        )
+      if raw.startswith("{"):
+        try:
+          json.loads(raw)
+        except ValueError:
+          continue
+        with self.subTest(case=raw, surface="json"):
+          json.loads(sanitize.redact_text(raw))
+
+  def test_short_flags_hide_no_key_from_the_other_passes(self) -> None:
+    """A word after the flag may be the key of a secret, and a quote that
+    never closes may meet the quote of a later value. The value of that key
+    is masked all the same, with everything that is masked without the flag."""
+    red = "[REDACTED]"
+    self._assert_short_flag_cases((
+        ("mysql -u root -p password = hunter2x", f"mysql -u root -p {red} = {red}"),
+        ('mysql -u root -p password: "hunter2x"', None),
+        ('docker login -u bob -p token: "hunter2x"', None),
+        ('sshpass -p password: "hunter2x" ssh host', None),
+        ('redis-cli -a password: "hunter2x"', None),
+        ("curl -u bob:password = hunter2x", None),
+        ("mysql -p Authorization: Basic hunter2x", None),
+        # The quote after `password=` opens a value, so it closes nothing.
+        ('mysql -p "unclosed\npassword=">hunter2x"', f"mysql -p {red}\npassword={red}"),
+        ('mysql -p"unclosed && password=")hunter2x"', f"mysql -p{red} && password={red}"),
+        ("mysql -p'unclosed\npassword='>hunter2x'", f"mysql -p{red}\npassword={red}"),
+        ('curl -u "bob:unclosed\npassword=">hunter2x"', f'curl -u "bob:{red}\npassword={red}'),
+        ('mysql -p"unclosed\n{"password": "hunter2x"}', None),
+        ('mysql -p"unclosed\nmysql -p"pw_123 x" db', f"mysql -p{red}\nmysql -p{red} db"),
+        (json.dumps({"c": 'mysql -p "unclosed\npassword=">hunter2x"'}), None),
+        (json.dumps({"c": 'mysql -p"pw_1\nmysql -p"pw_123 x" db', "d": 1}), None),
+        # These quotes do close, on the same line or on a later one.
+        ("curl -u 'a b:'pw_123 y", f"curl -u 'a b:{red}' y"),
+        ("curl -u \"o'neil:\"pw_123 y", f"curl -u \"o'neil:{red}\" y"),
+        ("mysql -p'pw_1 b='pw_2 db", f"mysql -p{red} db"),
+        ("mysql -p'pw_1 password='$'pw_2 x' db", f"mysql -p{red} db"),
+        ("mysql -p'pw_1 password='pw_2' x' db", f"mysql -p{red} db"),
+        ('mysql -p"pw_1\npw_2" db', f"mysql -p{red} db"),
+        ("mysql -p'pw_1\n\npw_2' db", f"mysql -p{red} db"),
+        ('mysql -p"pw_1 token=" db', f"mysql -p{red} db"),
+        ('mysql -p"cHdfMTIzNA==" db', f"mysql -p{red} db"),
+        (
+            json.dumps({"c": 'mysql -p"pw_1\npw_2" db', "d": 1}),
+            json.dumps({"c": f'mysql -p"{red}" db', "d": 1}),
+        ),
+    ))
+
+  def test_short_flag_pass_only_adds_masks(self) -> None:
+    """What the other passes mask stays masked next to any short flag."""
+    values = ('hunter2x', '"hunter2x"', "'hunter2x'", '">hunter2x"', '"hunter2x y"')
+    for head in (
+        "mysql -p", "mysql -p ", 'mysql -p"', 'mysql -p "', "mysql -p'a b",
+        "curl -u ", "curl -u bob:", 'curl -u "bob:', "curl -sSu'bob:x!' ",
+        "sshpass -p ", "docker login -p ", "redis-cli -a ", 'redis-cli -a "x',
+    ):
+      for gap in ("", " ", "\n", " && ", "x\n", 'x"\n'):
+        for key in ("password=", "password = ", "password: ", "--password ", "Cookie: a=", '{"password": '):
+          for value in values:
+            raw = f"{head}{gap}{key}{value}"
+            with mock.patch.object(
+                sanitize, "_collect_short_flag_spans", return_value=[]
+            ):
+              hidden = "hunter2x" not in sanitize.redact_text(raw)
+            if hidden:
+              with self.subTest(case=raw):
+                once = sanitize.redact_text(raw)
+                self.assertNotIn("hunter2x", once)
+                self.assertNotIn("hunter2x", sanitize.redact_text(once))
+                self.assertNotIn(
+                    "hunter2x", sanitize.redact_diagnostic(raw, max_chars=0)
+                )
+
+  def test_short_flags_keep_a_key_with_its_value_on_the_next_line(self) -> None:
+    """Diagnostics join their lines and are read again, so the key stays for
+    that. A password that only looks a bit like a key is masked."""
+    for raw in (
+        "mysql -p password=\nhunter2x",
+        "mysql -p password = \nhunter2x",
+        "mysql -p pw_1password=\r\nhunter2x",
+        "docker login -p token=\nhunter2x",
+        "sshpass -p pw_1--password \nhunter2x",
+        "mysql -p'pw_1 Authorization: Basic \nhunter2x",
+        "redis-cli -a --token=\nhunter2x",
+        "redis-cli -a --token\nhunter2x",
+        "curl -u bob:password=\nhunter2x",
+        "mysql -p dG9rZW4xMjM=\nls",
+        "mysql -p pw_123=\nls",
+    ):
+      with self.subTest(case=raw):
+        once = sanitize.redact_diagnostic(raw, max_chars=0)
+        self.assertNotRegex(once, "hunter2x|pw_|dG9r")
+        self.assertEqual(sanitize.redact_diagnostic(once, max_chars=0), once)
+
+  def test_short_flag_quotes_open_right_after_bundled_flags(self) -> None:
+    """The quote in `-sSu'` opens a string as the one in `-u'` does, so the
+    text after the value and the next command are read as they should be."""
+    red = "[REDACTED]"
+    self._assert_short_flag_cases((
+        ("curl -sSu'bob:pw_1!' y\npassword='>hunter2x'", f"curl -sSu'bob:{red}' y\npassword={red}"),
+        ("mysql -Np'pw_1!'", f"mysql -Np{red}"),
+        ("mysql -Np'pw_1!' db; echo ok", f"mysql -Np{red} db; echo ok"),
+        ("sshpass -vp'pw_1 x!' ssh h", f"sshpass -vp{red} ssh h"),
+        ("curl -sSu'bob:pw_1!' y; echo ok", f"curl -sSu'bob:{red}' y; echo ok"),
+        ("curl -sSu'bob:pw_123' y", f"curl -sSu'bob:{red}' y"),
+        (
+            "curl -sSu'bob:pw_1!' y && curl -u 'alice:pw_123' z",
+            f"curl -sSu'bob:{red}' y && curl -u 'alice:{red}' z",
+        ),
+        (
+            "mysql -Np'pw_1!' && mysql -Np'pw_2 x!' && mysql -p'pw_3 x' db",
+            f"mysql -Np{red} && mysql -Np{red} && mysql -p{red} db",
+        ),
+        (
+            "tar -xzf'a b!' && mysql -p'pw_123 x' db",
+            f"tar -xzf'a b!' && mysql -p{red} db",
+        ),
+        # A quote in the middle of a word of the command before.
+        (
+            "curl -u bob'x:pw_1!' y && curl -u 'alice:pw_123' z",
+            f"curl -u bob'x:{red}' y && curl -u 'alice:{red}' z",
+        ),
+    ))
+
+  def test_short_flag_passwords_after_a_quote_that_opens_no_string(self) -> None:
+    """An escaped quote outside of a string, or a quote that an earlier line
+    left open, is no string around the command. A string that does go on over
+    the lines still ends the password at its own quote."""
+    red = "[REDACTED]"
+    self._assert_short_flag_cases((
+        ('echo \\"hello && mysql -p"pw_123 x" db', f'echo \\"hello && mysql -p{red} db'),
+        ('tr -d \\" < f && mysql -p"pw_123" db', f'tr -d \\" < f && mysql -p{red} db'),
+        ("echo \\'a && mysql -p'pw_123 x' db", f"echo \\'a && mysql -p{red} db"),
+        ('echo \\"a && mysql -p"pw_123 x" \\"b', f'echo \\"a && mysql -p{red} \\"b'),
+        ('grep \\" f\nmysql -p"pw_123 x" db', f'grep \\" f\nmysql -p{red} db'),
+        ("# see 'file\nmysql -p'pw_123 x' db", f"# see 'file\nmysql -p{red} db"),
+        ("# see 'file\necho 'a!'; mysql -p'pw_123 x' db", f"# see 'file\necho 'a!'; mysql -p{red} db"),
+        (
+            json.dumps({"c": 'grep \\" f\nmysql -p"pw_123" db'}),
+            json.dumps({"c": f'grep \\" f\nmysql -p"{red}" db'}),
+        ),
+        (
+            json.dumps({"c": 'grep \\" f && mysql -p"pw_123 x" db'}),
+            json.dumps({"c": f'grep \\" f && mysql -p"{red}" db'}),
+        ),
+        (
+            json.dumps({"c": "# see 'file\nmysql -p'pw_123 x' db"}),
+            json.dumps({"c": f"# see 'file\nmysql -p{red} db"}),
+        ),
+        (
+            json.dumps({"o": json.dumps({"c": "# see 'file\r\nmysql -p'pw_123 x' db"})}),
+            json.dumps({"o": json.dumps({"c": f"# see 'file\r\nmysql -p{red} db"})}),
+        ),
+        ("echo $'a\\'b' && mysql -p'pw_123 x' db", f"echo $'a\\'b' && mysql -p{red} db"),
+        ("# see 'file\nmysql \\\n  -p'pw_123 x' db", f"# see 'file\nmysql \\\n  -p{red} db"),
+        ("# see 'file\nmysql \\\r\n  -p'pw_123 x' db", f"# see 'file\nmysql \\\r\n  -p{red} db"),
+        (
+            json.dumps({"c": "# see 'file\r\nmysql \\\r\n  -p'pw_123 x' db"}),
+            json.dumps({"c": f"# see 'file\r\nmysql \\\r\n  -p{red} db"}),
+        ),
+        ("# see 'file\nmysql -p$'pw_1\\'pw_2 x' db", f"# see 'file\nmysql -p{red} db"),
+        ("# see 'file\nmysql -p'pw_1'\"'\"'pw_2 x' db", f"# see 'file\nmysql -p{red} db"),
+        ("# see 'file\nmysql $'-ppw_1\\'pw_2' db", f"# see 'file\nmysql $'-p{red}' db"),
+        ("# see 'file\nmysql -ppw_1'x 'pw_2 db", f"# see 'file\nmysql -p{red} db"),
+        ("# see 'file\nmysql -ppw_1\\'pw_2 db", f"# see 'file\nmysql -p{red} db"),
+        ("# see 'file\nN=\"$(mysql '-ppw_1 x' db)\"", f"# see 'file\nN=\"$(mysql '-p{red}' db)\""),
+        ("# see 'file\ncurl -u \"o'neil:pw_1 x\" y", f"# see 'file\ncurl -u \"o'neil:{red}\" y"),
+        ("# see 'file\nmysql -p'pw_1 x\nls", f"# see 'file\nmysql -p{red}\nls"),
+        ("bash -c 'mysql -p'pw_123", f"bash -c 'mysql -p{red}"),
+        ("# see 'file\nmysql -ppw_1'pw_2 db\nls", f"# see 'file\nmysql -p{red}\nls"),
+        ("# see 'file\nmysql -p'pw_1 x' db # don't", f"# see 'file\nmysql -p{red} db # don't"),
+        ('echo \\"a && mysql -ppw_1\\"pw_2 db', f'echo \\"a && mysql -p{red} db'),
+        # Strings that go on.
+        ('bash -c "set -e\nmysql -ppw_123" && echo "x"', f'bash -c "set -e\nmysql -p{red}" && echo "x"'),
+        ("bash -c 'set -e\n\nmysql -ppw_123' && echo 'x'", f"bash -c 'set -e\n\nmysql -p{red}' && echo 'x'"),
+        ('bash -c "set -e\nls\nmysql -p\\"pw_123 x\\" db"', f'bash -c "set -e\nls\nmysql -p\\"{red}\\" db"'),
+        ('bash -c "set -e\nmysql -ppw_1\\ pw_2 db"', f'bash -c "set -e\nmysql -p{red} db"'),
+        (
+            json.dumps({"c": 'bash -c "set -e\nmysql -p\\"pw_123 x\\" db"'}),
+            json.dumps({"c": f'bash -c "set -e\nmysql -p\\"{red}\\" db"'}),
+        ),
+        (
+            json.dumps({"c": "bash -c 'set -e\nmysql -ppw_123' && echo 'x'"}),
+            json.dumps({"c": f"bash -c 'set -e\nmysql -p{red}' && echo 'x'"}),
+        ),
+    ))
+
+  def test_short_flag_passwords_in_rare_shell_quoting(self) -> None:
+    """A password that starts with `//`, a user name with a quote or a space,
+    `$'...'` with an escaped quote, and quotes in `"$(...)"`."""
+    red = "[REDACTED]"
+    self._assert_short_flag_cases((
+        ("curl -u bob://pw_123 https://x.example", f"curl -u bob:{red} https://x.example"),
+        ('curl -u "bob://pw_123 x" https://x.example', f'curl -u "bob:{red}" https://x.example'),
+        ('curl -u "o\'brien:pw_123" https://x.example', f'curl -u "o\'brien:{red}" https://x.example'),
+        ("curl -u bob\\ smith:pw_123 https://x.example", f"curl -u bob\\ smith:{red} https://x.example"),
+        ("curl -u $'bob:pw_1\\'pw_2 pw_3' https://x.example", f"curl -u $'bob:{red}' https://x.example"),
+        ("curl -u x\\\"'y:pw_1 x' z", f"curl -u x\\\"'y:{red}' z"),
+        ('curl -u \\"bob:pw_1 x\\" z', f'curl -u \\"bob:{red}\\" z'),
+        ("curl -u bob:$'pw_1\\'pw_2 pw_3' y", f"curl -u bob:{red} y"),
+        ("curl -u $'o\\'b:pw_1 pw_2' y", f"curl -u $'o\\'b:{red}' y"),
+        ("mysql -p$'pw_1\\' pw_123' db", f"mysql -p{red} db"),
+        ("mysql -p$'pw_1\\\\' db", f"mysql -p{red} db"),
+        ("mysql $'-ppw_1\\' pw_123' db", f"mysql $'-p{red}' db"),
+        ("bash -c $'mysql -ppw_123' && ls -a b", f"bash -c $'mysql -p{red}' && ls -a b"),
+        ("bash -c $'mysql -p\\'pw_123 x\\' db'", None),
+        (
+            json.dumps({"c": "mysql -p$'pw_1\\' pw_123' db", "d": 1}),
+            json.dumps({"c": f"mysql -p{red} db", "d": 1}),
+        ),
+        ('curl -d "$(mysql -p"pw_123 x" db)" y', f'curl -d "$(mysql -p{red} db)" y'),
+        ('N="$(mysql -p"pw_123 x" db)" && ls -a b', f'N="$(mysql -p{red} db)" && ls -a b'),
+        (
+            'curl -d "$(mysql -p"pw_1 x" db)" -u "bob:pw_2 x" y',
+            f'curl -d "$(mysql -p{red} db)" -u "bob:{red}" y',
+        ),
+        ('mysql -p"$(cat "pw_1 x")" db', f"mysql -p{red} db"),
+        ('curl -u "$(get "a:b"):pw_1 x" y', f'curl -u "$(get "a:b"):{red}" y'),
+        ('N="$(\n  mysql -p"pw_123 x" db\n)"', f'N="$(\n  mysql -p{red} db\n)"'),
+        ('N="$(echo "$(mysql -p"pw_123 x" db)")"', f'N="$(echo "$(mysql -p{red} db)")"'),
+        (
+            json.dumps({"c": 'curl -d "$(mysql -p"pw_123 x" db)" y', "d": ")"}),
+            json.dumps({"c": f'curl -d "$(mysql -p"{red}" db)" y', "d": ")"}),
+        ),
+        ("N=\"$(curl -d '{\"a\": \"b\"}' -u \"bob:pw_1 x\" y)\"", f"N=\"$(curl -d '{{\"a\": \"b\"}}' -u \"bob:{red}\" y)\""),
+        ('N="$(redis-cli -a "pw_1"pw_2\\\'pw_3)"', f'N="$(redis-cli -a {red})"'),
+        ('N="$(curl -u o\\\'neil:pw_1\'x pw_2\' y)"', f'N="$(curl -u o\\\'neil:{red} y)"'),
+        ('N="$(redis-cli -a "pw_1"pw_2\\(pw_3)"', f'N="$(redis-cli -a {red})"'),
+        ("N=\"$(redis-cli -a pw_1'x\"pw_2' y)\"", f'N="$(redis-cli -a {red} y)"'),
+        ("N=\"$(redis-cli -a $'pw_1\\'\"pw_2' y)\"", f'N="$(redis-cli -a {red} y)"'),
+        ("N=\"$(curl -u 'bob'\":pw_1 x\" y)\"", f"N=\"$(curl -u 'bob'\":{red}\" y)\""),
+        # The quotes of the JSON text are no part of the substitution.
+        (
+            json.dumps({"c": 'N=$(mysql -p"pw_123 x" db)', "d": "(a)"}),
+            json.dumps({"c": f'N=$(mysql -p"{red}" db)', "d": "(a)"}),
+        ),
+        (
+            json.dumps({"c": "echo $(x", "d": 'mysql -p"pw_123 x" db)'}),
+            json.dumps({"c": "echo $(x", "d": f'mysql -p"{red}" db)'}),
+        ),
+    ))
+
   def test_short_flags_that_hold_no_password_stay(self) -> None:
     """The same letters mean other things to other commands, and a known
     command may have no password after its flag."""
@@ -25154,6 +25408,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "Use mysql -u root, then run mkdir -p data/db.",
         "Try curl, or curl it and git push -u origin a:b",
         "curl -u bob https://x.example:8443/a",
+        "curl -u https://x.example:8443/a",
+        'curl --user "HTTPS://x.example/a" -o b',
         "curl -u bob: https://x.example",
         "curl --user-agent a:b -o out https://x.example",
         "curl -sS -H 'A: b' -o out:1 https://x.example",
@@ -25228,6 +25484,18 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "\\t/",
         "\\\n--user=",
         "git -p,-pa''",
+        # Strings and substitutions that never close, and lines that a string
+        # goes on over.
+        '"$(',
+        '"$(a "b ',
+        '$("a',
+        "$'a\\'",
+        '\\"a ',
+        "'a\n",
+        '"a\nmysql -p"b ',
+        '\\"a\\nmysql ',
+        "mysql -p'a\n",
+        "-sSu'a!' ",
     ):
       for head in ("curl ", "mysql ", '{"c": "mysql '):
         with self.subTest(unit=unit, head=head):
