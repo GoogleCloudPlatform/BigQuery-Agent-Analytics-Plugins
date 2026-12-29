@@ -1302,6 +1302,63 @@ class CliAndE2ETests(unittest.TestCase):
             self.assertFalse(checks_perm["spool_permissions"]["ok"])
             os.chmod(self.spool_dir, 0o700)
 
+    def test_doctor_fails_config_resolution_on_invalid_destination_identifiers(self) -> None:
+        """An invalid project, dataset, table, or location fails config_resolution.
+
+        It fails wherever the value comes from, a config file or the environment.
+        While tracing is off the check still fails, but only as a warning, as
+        nothing is uploaded.
+        """
+        fixture = self._make_valid_plugin_fixture()
+        valid = {
+            "gcp_project": "demo-gcp",
+            "dataset": "agent_analytics",
+            "table": "agent_events",
+            "location": "US",
+        }
+        secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        # (settings saved, environment, what the detail says)
+        cases: tuple[tuple[dict[str, str], dict[str, str], list[str]], ...] = (
+            ({}, {}, []),
+            ({"gcp_project": "bad project!"}, {}, ["Invalid gcp_project 'bad project!'"]),
+            ({"dataset": "agent-analytics"}, {}, ["Invalid dataset 'agent-analytics'"]),
+            ({"table": "bad.table"}, {}, ["Invalid table 'bad.table'"]),
+            ({"location": "US;x"}, {}, ["Invalid BigQuery location 'US;x'"]),
+            (
+                {"gcp_project": "bad project!", "dataset": "bad-dataset!"},
+                {},
+                ["Invalid gcp_project 'bad project!'", "Invalid dataset 'bad-dataset!'"],
+            ),
+            ({}, {"BQAA_DATASET": "env-ds"}, ["Invalid dataset 'env-ds'"]),
+            ({"location": secret}, {}, ["Invalid BigQuery location"]),
+        )
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        for enabled in (True, False):
+            for saved, env, named in cases:
+                with self.subTest(enabled=enabled, saved=saved, env=env):
+                    self.config_path.write_text(
+                        json.dumps({"defaults": {"enabled": enabled, **valid, **saved}}),
+                        encoding="utf-8",
+                    )
+                    argv = [
+                        "doctor", "--config", str(self.config_path),
+                        "--workspace", str(self.workspace), "--plugin-root", str(fixture),
+                    ]
+                    rc, out, err = self._main_in_process([*argv, "--json"], extra_env=env)
+                    checks = {c["name"]: c for c in json.loads(out)["checks"]}
+                    check = checks["config_resolution"]
+                    self.assertEqual(check["ok"], not named, check)
+                    for problem in named:
+                        self.assertIn(problem, check["detail"])
+                    self.assertEqual(rc, 1 if named and enabled else 0, out + err)
+                    self.assertNotIn(secret, out + err)
+
+                    rc, out, err = self._main_in_process(argv, extra_env=env)
+                    marker = "PASS" if not named else ("FAIL" if enabled else "WARN")
+                    self.assertIn(f"  [{marker}] config_resolution: ", out)
+                    self.assertEqual(rc, 1 if named and enabled else 0, out + err)
+                    self.assertNotIn(secret, out + err)
+
     def test_blank_plugin_root_is_an_error_not_the_default_plugin(self) -> None:
         """doctor, init and init-views refuse a blank --plugin-root before any check.
 
@@ -5133,7 +5190,7 @@ class CliAndE2ETests(unittest.TestCase):
         cfg.write_text(json.dumps({"defaults": {"dataset": "ds"}}), encoding="utf-8")
         secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
         for value, shown in (
-            ("my  ds", True),
+            ("my  svc", True),
             ("a\u200bb", False),
             ("tab\tx", False),
             ("bell\x07", False),
@@ -5143,7 +5200,7 @@ class CliAndE2ETests(unittest.TestCase):
                 with self.subTest(value=ascii(value), flags=flags):
                     rc, out, err = self._main_in_process([
                         "enable", "--local", "--workspace", str(ws), "--config", str(cfg),
-                        "--dataset", value, *flags,
+                        "--dataset", "d", "--agy-project", value, *flags,
                     ])
                     self.assertEqual(rc, 1, out + err)
                     message = json.loads(out)["error"] if flags else err
@@ -5159,10 +5216,11 @@ class CliAndE2ETests(unittest.TestCase):
                         continue
                     (command,) = commands
                     self.assertTrue(
-                        command.endswith(f" --dataset {bqaa_agy._shell_arg(value)}"), command
+                        command.endswith(f" --agy-project {bqaa_agy._shell_arg(value)}"),
+                        command,
                     )
                     if os.name != "nt":
-                        self.assertEqual(shlex.split(command)[-2:], ["--dataset", value])
+                        self.assertEqual(shlex.split(command)[-2:], ["--agy-project", value])
 
     def test_enable_refuses_blank_destination_values_in_every_scope(self) -> None:
         """A destination flag given a blank value is refused, with --local or without.
@@ -5228,6 +5286,84 @@ class CliAndE2ETests(unittest.TestCase):
                                 else:
                                     self.assertFalse((ws / ".agents").exists())
         self.assertEqual(self._spool_files(self.spool_dir), [])
+
+    def test_enable_refuses_invalid_destination_identifiers_in_every_scope(self) -> None:
+        """An invalid destination name is refused before any file is written.
+
+        Each invalid flag is named, and an existing config keeps its bytes.
+        """
+        ws = self.root / "work" / "invalid-ws"
+        ws.mkdir(parents=True)
+        cfg = self.root / "invalid-cfg" / "bqaa.json"
+        cfg.parent.mkdir()
+        # (flags given, what the error says about each invalid one)
+        cases = (
+            (["--gcp-project", "bad project!"], ["Invalid gcp_project 'bad project!'"]),
+            (["--project", "Bad-Project"], ["Invalid gcp_project 'Bad-Project'"]),
+            (["--gcp-project", "p", "--dataset", "agent-analytics"],
+             ["Invalid dataset 'agent-analytics'"]),
+            (["--table", "bad.table"], ["Invalid table 'bad.table'"]),
+            (["--location", "US;x"], ["Invalid BigQuery location 'US;x'"]),
+            (
+                ["--gcp-project", "p!", "--dataset", "d!", "--table", "t!", "--location", "l!"],
+                ["Invalid gcp_project 'p!'", "Invalid dataset 'd!'", "Invalid table 't!'",
+                 "Invalid BigQuery location 'l!'"],
+            ),
+        )
+        docs: tuple[dict[str, Any] | None, ...] = (
+            None,
+            {"defaults": {"dataset": "ds"}},
+            {"allow_workspace_destination_override": True, "defaults": {"dataset": "ds"}},
+        )
+        for doc in docs:
+            cfg.unlink(missing_ok=True)
+            cfg_bytes = None if doc is None else json.dumps(doc).encode("utf-8")
+            if cfg_bytes is not None:
+                cfg.write_bytes(cfg_bytes)
+            for scope in (["--local"], [], ["--global"]):
+                for given, named in cases:
+                    for flags in ([], ["--json"]):
+                        with self.subTest(doc=doc, scope=scope, given=given, flags=flags):
+                            rc, out, err = self._main_in_process([
+                                "enable", *scope, "--workspace", str(ws),
+                                "--config", str(cfg), *given, *flags,
+                            ])
+                            self.assertEqual(rc, 1, out + err)
+                            message = json.loads(out)["error"] if flags else err
+                            self.assertIn("Nothing was changed.", message)
+                            for problem in named:
+                                self.assertIn(problem, message)
+                            self.assertEqual(message.count("Invalid "), len(named), message)
+                            self.assertNotIn("bqaa_agy.py", message)
+                            self.assertFalse((ws / ".agents").exists())
+                            if cfg_bytes is None:
+                                self.assertFalse(cfg.exists())
+                            else:
+                                self.assertEqual(cfg.read_bytes(), cfg_bytes)
+
+    def test_enable_saves_valid_destination_identifiers_without_outer_spaces(self) -> None:
+        """Every kind of name `init-views` takes is saved, less the spaces around it."""
+        ws = self.root / "work" / "valid-ws"
+        ws.mkdir(parents=True)
+        cfg = self.root / "valid-cfg" / "bqaa.json"
+        for project, dataset, table, location in (
+            ("demo-gcp", "agent_analytics", "agent_events", "US"),
+            ("example.com:my-proj", "_DS1", "agent-events_v2", "us-central1"),
+            (" demo-gcp ", "ds ", " t", "EU\n"),
+        ):
+            with self.subTest(project=project):
+                cfg.unlink(missing_ok=True)
+                rc, out, err = self._main_in_process([
+                    "enable", "--workspace", str(ws), "--config", str(cfg),
+                    "--gcp-project", project, "--dataset", dataset,
+                    "--table", table, "--location", location,
+                ])
+                self.assertEqual(rc, 0, out + err)
+                (rule,) = json.loads(cfg.read_text(encoding="utf-8"))["projects"].values()
+                self.assertEqual(
+                    [rule[key] for key in ("gcp_project", "dataset", "table", "location")],
+                    [project.strip(), dataset.strip(), table.strip(), location.strip()],
+                )
 
     def test_enable_local_writes_destination_when_the_global_config_allows_it(self) -> None:
         """With allow_workspace_destination_override, enable --local saves the destination.
@@ -5425,7 +5561,7 @@ class CliAndE2ETests(unittest.TestCase):
         with mock.patch.object(bqaa_agy, "_IS_WINDOWS", True):
             rc, out, err = self._main_in_process([
                 "enable", "--local", "--workspace", str(ws), "--config", str(cfg),
-                "--gcp-project", "p", "--dataset", "my ds",
+                "--gcp-project", "p", "--dataset", "ds", "--agy-project", "my svc",
             ])
         self.assertEqual(rc, 1, out + err)
         (command,) = [ln for ln in err.splitlines() if ln.startswith("  bqaa_agy.py ")]
@@ -5436,7 +5572,7 @@ class CliAndE2ETests(unittest.TestCase):
             words,
             [
                 "bqaa_agy.py", "enable", "--workspace", str(ws), "--config", "<config>",
-                "--gcp-project", "p", "--dataset", "my ds",
+                "--gcp-project", "p", "--dataset", "ds", "--agy-project", "my svc",
             ],
         )
         rc, out, err = self._main_in_process(
@@ -5446,7 +5582,8 @@ class CliAndE2ETests(unittest.TestCase):
         rules = json.loads(cfg.read_text(encoding="utf-8"))["projects"]
         self.assertEqual(list(rules), [str(ws)])
         self.assertEqual(
-            (rules[str(ws)]["gcp_project"], rules[str(ws)]["dataset"]), ("p", "my ds")
+            rules[str(ws)],
+            {"enabled": True, "gcp_project": "p", "dataset": "ds", "agy_project": "my svc"},
         )
         self.assertFalse((ws / ".agents").exists())
 
@@ -5783,20 +5920,20 @@ class CliAndE2ETests(unittest.TestCase):
         # (flags given, what the command repeats, the project rule it saves)
         cases = (
             (
-                ["--gcp-project", "p", "--dataset=-d", "--agy-project=-svc", "--tag=-k=v"],
-                f" --gcp-project p --dataset=-d --agy-project=-svc --tag={arg('-k=v')}",
+                ["--gcp-project", "p", "--dataset", "d", "--agy-project=-svc", "--tag=-k=v"],
+                f" --gcp-project p --dataset d --agy-project=-svc --tag={arg('-k=v')}",
                 {
                     "enabled": True,
                     "gcp_project": "p",
-                    "dataset": "-d",
+                    "dataset": "d",
                     "agy_project": "-svc",
                     "tags": {"-k": "v"},
                 },
             ),
             (
-                ["--table=--json", "--agy-project", ""],
-                f" --table=--json --agy-project {arg('')}",
-                {"enabled": True, "table": "--json", "agy_project": label},
+                ["--table", "t", "--agy-project", "", "--tag=--json=v"],
+                f" --table t --agy-project {arg('')} --tag={arg('--json=v')}",
+                {"enabled": True, "table": "t", "agy_project": label, "tags": {"--json": "v"}},
             ),
         )
         for given, repeated, rule in cases:
@@ -5836,7 +5973,7 @@ class CliAndE2ETests(unittest.TestCase):
             with self.subTest(flags=flags):
                 rc, out, err = self._main_in_process([
                     "enable", "--local", "--workspace", str(ws), "--config", str(cfg),
-                    "--dataset", "Cookie:", "--table", "sid=123456", *flags,
+                    "--dataset", "d", "--agy-project", "Cookie:", "--tag", "sid=123456", *flags,
                 ])
                 self.assertEqual(rc, 1, out + err)
                 message = json.loads(out)["error"] if flags else err
