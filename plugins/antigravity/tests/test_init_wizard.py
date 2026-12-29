@@ -3530,14 +3530,18 @@ class TestInitWizard(unittest.TestCase):
         self.assertEqual(child_entry["gcp_project"], "parent-proj-1")
         self.assertEqual(child_entry["dataset"], "child_ds")
 
-    def test_new_entry_under_parent_rule_drops_invalid_privacy_mode_and_lists_copied_mode(
+    def test_new_entry_under_parent_rule_never_loosens_privacy_mode_and_lists_copied_mode(
         self,
     ) -> None:
         parent_key = "~/work"
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
         # (parent privacy_mode, --privacy-mode, saved child value, listed as copied, warned)
         cases = (
-            ("bogus_mode", None, None, False, True),
+            # The resolvers take an unrecognized value as metadata_only, so the copy says so.
+            ("bogus_mode", None, "metadata_only", False, True),
+            # A null or blank value sets nothing, so there is nothing to copy.
+            (None, None, None, False, False),
+            ("  ", None, None, False, False),
             ("metadata_only", None, "metadata_only", True, False),
             ("bogus_mode", "full", "full", False, False),
             ("metadata_only", "full", "full", False, False),
@@ -3584,7 +3588,7 @@ class TestInitWizard(unittest.TestCase):
                     else:
                         self.assertNotIn("privacy_mode", copy_warnings[0])
                     invalid_warnings = [
-                        w for w in payload["warnings"] if "invalid privacy_mode" in w
+                        w for w in payload["warnings"] if "Unrecognized privacy_mode" in w
                     ]
                     self.assertEqual(
                         len(invalid_warnings), 1 if warned else 0, payload["warnings"]
@@ -3599,6 +3603,47 @@ class TestInitWizard(unittest.TestCase):
                 else:
                     self.assertEqual(child_entry["privacy_mode"], expected)
                 self.assertEqual(child_entry["tags"], {"team": "payments"})
+
+    def test_init_takes_a_saved_unrecognized_privacy_mode_as_metadata_only(self) -> None:
+        """The prompt offers, and the report expects, what the resolvers make of a typo."""
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        typo = {
+            "enabled": True,
+            "gcp_project": "typo-proj-1",
+            "dataset": "typo_ds",
+            "privacy_mode": "metadata-only",
+        }
+        key = str(self.workspace)
+        cases = (
+            ("defaults", True, {"defaults": typo, "projects": {}}),
+            ("inherited", False, {"defaults": typo, "projects": {}}),
+            ("own_entry", False, {"defaults": {}, "projects": {key: typo}}),
+        )
+        for label, is_global, doc in cases:
+            with self.subTest(case=label):
+                self.config_path.write_text(json.dumps({"version": 1, **doc}), encoding="utf-8")
+                prompts = io.StringIO()
+                rc, payload, lines = init_wizard.run_init_wizard(
+                    workspace=self.workspace,
+                    config_path=self.config_path,
+                    plugin_root=_PLUGIN_ROOT,
+                    is_global=is_global,
+                    skip_doctor=True,
+                    skip_smoke=True,
+                    stdin=io.StringIO("\n" * 7),
+                    prompt_out=prompts,
+                    env=self.base_env,
+                )
+                self.assertEqual(rc, 0, lines)
+                self.assertIn(
+                    "Privacy mode (full / metadata_only) [metadata_only]", prompts.getvalue()
+                )
+                self.assertEqual(payload["effective"]["privacy_mode"], "metadata_only")
+                # Nothing overrides the saved value, so no warning says that something does.
+                self.assertFalse(
+                    [w for w in payload["warnings"] if "Effective privacy_mode" in w],
+                    payload["warnings"],
+                )
 
     def test_init_refuses_workspace_entry_that_another_rule_would_shadow(self) -> None:
         if os.name == "nt":
