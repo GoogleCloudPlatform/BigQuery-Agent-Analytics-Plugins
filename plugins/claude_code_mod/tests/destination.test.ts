@@ -18,7 +18,9 @@
 // transcript line, the status line and /bqaa-status say so, with the
 // setup.sh command; the rows wait as retries and go out on their own once
 // BigQuery finds it, with no /bqaa-backfill. Also: the refused count on the
-// status line counts every row refused since rows last landed.
+// status line counts every row refused since rows last landed. And when it is
+// the project BigQuery cannot find (mistyped, or deleted): the project
+// setting is the fix, and no table is made and no setup.sh is offered.
 
 import type { EngineInterface, OnFunction } from 'claude-code'
 import { type Engine, expect, test } from 'claude-code/testing'
@@ -49,12 +51,23 @@ const TABLE_MISSING = {
   status: 404,
   text: '{"error":{"code":404,"message":"Not found: Table my-gcp-project:agent_analytics.agent_events","errors":[{"reason":"notFound"}],"status":"NOT_FOUND"}}',
 }
+// The two ways BigQuery words a project it cannot find.
+const PROJECT_MISSING = {
+  status: 404,
+  text: '{"error":{"code":404,"message":"Not found: Project my-gcp-project","errors":[{"reason":"notFound"}],"status":"NOT_FOUND"}}',
+}
+const PROJECT_IS_NOT_FOUND = {
+  status: 404,
+  text: '{"error":{"code":404,"message":"Project my-gcp-project is not found. Make sure it references valid GCP project that hasn\'t been deleted.; Project id: my-gcp-project","errors":[{"reason":"notFound"}],"status":"NOT_FOUND"}}',
+}
 const TABLE_CREATED = { status: 200, text: '{"kind":"bigquery#table"}' }
 const INVALID = { status: 400, text: '{"error":{"code":400,"message":"Invalid value for the table schema","errors":[{"reason":"invalid"}],"status":"INVALID_ARGUMENT"}}' }
 
 const HEADLINE = 'BigQuery cannot find the dataset my-gcp-project.agent_analytics'
 const FIX = "create it with the mod's setup.sh; rows wait, and are sent once BigQuery finds it (a few minutes after it is made)"
 const LINE = `rows are not being written: ${HEADLINE}. To fix, ${FIX}.`
+const PROJECT_HEADLINE = 'BigQuery cannot find the project my-gcp-project'
+const PROJECT_FIX = 'check the project setting (the project option in /config, or BQAA_PROJECT_ID), then run /reload-plugins or start a new session'
 // Every name setup.sh reads, the views dataset included, so none comes from
 // the shell it runs in; then bash and the script in the mod's own directory,
 // quoted as one shell word.
@@ -226,6 +239,45 @@ test('with table creation off, a table BigQuery cannot find is the same notice, 
   expect(refusedFiles(world)).toEqual([])
 })
 
+test('/bqaa-status check tells a missing project from a missing dataset and a missing table', { options: OPTIONS }, async ($, on) => {
+  const world = setUp(on)
+  const check = async (answer: { status: number; text: string }): Promise<string> => {
+    await startSession($)
+    world.replies = [answer]
+    return (await $.command.run({ command: 'bqaa-status', args: 'check', ...COMMAND })).text ?? ''
+  }
+  for (const answer of [PROJECT_MISSING, PROJECT_IS_NOT_FOUND]) {
+    const project = await check(answer)
+    expect(project).toContain(`destination check: ${PROJECT_HEADLINE}\n`)
+    expect(project).toContain(`rows are not being written: ${PROJECT_HEADLINE}; to fix, ${PROJECT_FIX}; `)
+    // Neither the first send nor setup.sh can make anything in it.
+    expect(project).not.toMatch(/the first send makes it|setup\.sh|^setup: /m)
+  }
+  const dataset = await check(DATASET_MISSING)
+  expect(dataset).toContain(`rows are not being written: ${HEADLINE}; to fix, ${FIX}; `)
+  expect(dataset).toMatch(/^setup: BQAA_PROJECT_ID=my-gcp-project /m)
+  const table = await check(TABLE_MISSING)
+  expect(table).toContain('destination check: my-gcp-project.agent_analytics.agent_events is not there yet; the first send makes it\n')
+  expect(table).not.toContain('rows are not being written')
+})
+
+test('rows sent to a project BigQuery cannot find: no table is made, and the notice names the project setting, with no setup.sh command', { options: OPTIONS }, async ($, on) => {
+  const world = setUp(on)
+  world.replies = [PROJECT_MISSING]
+  await startSession($)
+  await $.tool.call({ tool: 'Read', file_path: 'a.ts' })
+  await world.clock.advance(5000)
+  expect(world.fetches.map(f => f.url.split('/').pop())).toEqual(['insertAll'])
+  const shown = await band($)
+  expect(shown.line).toBe(`rows are not being written: ${PROJECT_HEADLINE}. To fix, ${PROJECT_FIX}.`)
+  expect(shown.run).toBeUndefined()
+  expect(shown.waiting).toBe(' 3 row(s) waiting.')
+  expect(world.toasts).toEqual([`BQAA: rows are not being written: ${PROJECT_HEADLINE}. To fix, ${PROJECT_FIX}.`])
+  expect(noticeLines(world)).toEqual([`bqaa: rows are not being written: ${PROJECT_HEADLINE} (HTTP 404: Not found: Project my-gcp-project). To fix, ${PROJECT_FIX}; this clears once rows are written again.`])
+  // The rows are kept, none of them refused.
+  expect(refusedFiles(world)).toEqual([])
+})
+
 // A writer built by hand, for what follows the writer's own clock (Io.now,
 // Date.now in a session, which the mock clock does not move): its timers
 // fire as `advance` moves that clock. BigQuery gives `answers` in turn, then
@@ -328,6 +380,30 @@ test('a table the mod made that a replay still cannot find after two minutes is 
   }
   expect(w.parkedKinds()).toEqual([])
   expect(w.writer.problem).toBeNull()
+})
+
+test('a replay to a project BigQuery cannot find makes no table', async () => {
+  const answers = [DATASET_MISSING]
+  const w = handBuilt(answers, '/opt/mods/bigquery-agent-analytics-mod')
+  w.enqueue()
+  // The row's retries run out: only a replay sends it now.
+  for (let i = 0; i < 8; i += 1) {
+    w.advance(31_000)
+    await w.writer.flush()
+  }
+  expect(w.writer.queue.length).toBe(0)
+  expect(w.parkedKinds()).toEqual(['retry'])
+  answers.splice(0, answers.length, PROJECT_MISSING)
+  const before = w.urls.length
+  for (let i = 0; i < 2; i += 1) {
+    w.advance(31_000)
+    await w.writer.flush()
+  }
+  expect(w.urls.length > before).toBe(true)
+  expect(w.urls.filter(u => u.endsWith('/tables'))).toEqual([])
+  expect(w.writer.problem).toMatchObject({ kind: 'destination', missing: 'project' })
+  expect(w.writer.setupCommand()).toBeNull()
+  expect(w.parkedKinds()).toEqual(['retry'])
 })
 
 test("the setup.sh path is one shell word, a quote or a closing backslash in it included; a directory that is not a POSIX path gets no command", async () => {
@@ -1320,6 +1396,19 @@ test('sendAtExit never calls createTable when dataset is missing', { options: OP
   await $.session.end({ reason: 'other', sessionId, resume: { id: sessionId } })
   expect(fetchOps(world)).toEqual(['POST insertAll'])
   expect(spillRowCount(world.files)).toBe(4)
+})
+
+test('a -p run ending with the project missing makes no table, keeps its rows, and says to check the project setting', { options: OPTIONS }, async ($, on) => {
+  const sessionId = '5c4b1d2e-8f7a-4c3b-9d1e-2a6f0b7c8d9e'
+  const world = setUp(on, { BQAA_ACCESS_TOKEN: ACCESS_TOKEN })
+  world.replies = [PROJECT_MISSING, EXIT_TABLE_CREATED, OK_INSERT]
+  await runShortHeadlessTurn($, 't-exit-project-missing')
+  await $.session.end({ reason: 'other', sessionId, resume: { id: sessionId } })
+  expect(fetchOps(world)).toEqual(['POST insertAll'])
+  expect(spillRowCount(world.files)).toBe(4)
+  expect(world.logs.filter(l => l.startsWith('BigQuery Agent Analytics: rows could not be sent'))).toEqual([
+    `BigQuery Agent Analytics: rows could not be sent (${PROJECT_HEADLINE}; to fix, ${PROJECT_FIX}).`,
+  ])
 })
 
 test('sendAtExit spills without noisy missing-table stderr when retried insertAll hits streaming propagation 404 right after table creation', { options: OPTIONS }, async ($, on) => {

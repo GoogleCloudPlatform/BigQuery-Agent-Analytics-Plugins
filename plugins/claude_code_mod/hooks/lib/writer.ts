@@ -33,7 +33,7 @@
 // takes clears it.
 
 import { type Config, canDeliver, deadLetterPartition, destinationDir, joinPath, tableRef } from './config.ts'
-import { type HttpAnswer, TOKEN_INFO_URL, apiErrorMessage, classifyInsert, createTableBody, insertAllBody, insertAllUrl, isDatasetMissing, requestHeaders, tablesUrl } from './bigquery.ts'
+import { type HttpAnswer, TOKEN_INFO_URL, apiErrorMessage, classifyInsert, createTableBody, insertAllBody, insertAllUrl, isDatasetMissing, isProjectMissing, requestHeaders, tablesUrl } from './bigquery.ts'
 import { type DeadLetterKind, type DeadLetterLine, HOST_FILE_BYTES, MAX_FILE_BYTES, type ParsedFile, fileName, fnv1a, isDeadLetterKind, kindOf, lineText, packBodies, packFiles, packLines, parseFile, sealFile } from './deadletter.ts'
 import { randomHex } from './ids.ts'
 import { BoundedQueue, type Queued } from './queue.ts'
@@ -87,13 +87,14 @@ export type Io = {
 // Why rows cannot be written: no working credentials (the token source
 // fails, or BigQuery refuses even a fresh token), the identity lacks
 // permission on the dataset, or BigQuery cannot find the dataset or table
-// (not made yet, or made so recently that streaming inserts do not see it).
+// (not made yet, or made so recently that streaming inserts do not see it) or
+// the project (mistyped, or deleted).
 export type ProblemKind = 'credentials' | 'permission' | 'destination'
 // `missing` says which one BigQuery could not find, for a destination problem;
 // for a permission problem, `write` when BigQuery refused rows themselves
 // (insertAll: no bigquery.tables.updateData), which finding the table
 // (tables.get) does not clear.
-export type Problem = { kind: ProblemKind; reason: string; since: number; missing?: 'dataset' | 'table' | 'write' }
+export type Problem = { kind: ProblemKind; reason: string; since: number; missing?: 'project' | 'dataset' | 'table' | 'write' }
 
 export type Counters = {
   // Rows built and queued.
@@ -539,6 +540,8 @@ const HEADLINE: Record<Exclude<ProblemKind, 'destination'>, string> = {
   credentials: 'no working Google credentials',
   permission: 'BigQuery denied the identity access to the dataset',
 }
+
+const projectMissingHeadline = (c: Config): string => `BigQuery cannot find the project ${c.project}`
 
 // The names setup.sh takes (it checks them the same way before any call): a
 // command is offered only for these, so nothing in it is read by the shell
@@ -1983,8 +1986,8 @@ export class Writer {
   // request up to `timeoutMs`; after a 401 it tries once more with a fresh
   // token, in what is left of the whole check's time: that token time and two
   // requests' (21 s by default), however slowly the first token came. A
-  // refused token, denied access, or a missing dataset or table raises the
-  // notice a send would; any other answer is the last error, and so is no
+  // refused token, denied access, or a missing project, dataset or table raises
+  // the notice a send would; any other answer is the last error, and so is no
   // answer in time. A missing table that the first send makes
   // (autoCreateTable) is no notice. The table found clears only what finding
   // it proves fixed (see foundTable). What it found, for /bqaa-status, or
@@ -2066,8 +2069,9 @@ export class Writer {
       }
       if (outcome.kind === 'auth') this.noteProblem('credentials', `BigQuery refused a fresh token too: ${outcome.message}`)
       else if (outcome.kind === 'not-found') {
-        if (!isDatasetMissing(outcome.message) && c.autoCreateTable && !this.createAttempted) return `${tableRef(c)} is not there yet; the first send makes it`
+        if (this.mayCreateTable(c, outcome.message)) return `${tableRef(c)} is not there yet; the first send makes it`
         this.missingDestination(outcome.message)
+        if (isProjectMissing(outcome.message)) return projectMissingHeadline(c)
       } else if (outcome.kind === 'rejected' && outcome.permission) {
         // Rows BigQuery refused already stay the reason: reading the table
         // denied too does not make writing allowed.
@@ -2476,11 +2480,11 @@ export class Writer {
     if (hadFailures && this.parked.recoverable && c.autoBackfill) this.recoverSoon()
   }
 
-  // A 404 from insertAll, sent or replayed: the notice for the dataset or
-  // table, unless this writer made the table in the last two minutes.
+  // A 404 from insertAll, sent or replayed: the notice for the project, dataset
+  // or table, unless this writer made the table in the last two minutes.
   private missingDestination(message: string): void {
     if (this.tableCreatedAt !== null && this.io.now() - this.tableCreatedAt < NEW_TABLE_MS) return
-    this.noteProblem('destination', message, isDatasetMissing(message) ? 'dataset' : 'table')
+    this.noteProblem('destination', message, isProjectMissing(message) ? 'project' : isDatasetMissing(message) ? 'dataset' : 'table')
   }
 
   // The next successful send: the problem is gone. Rows refused while
@@ -2522,6 +2526,8 @@ export class Writer {
     const kind = this.problem?.kind ?? 'credentials'
     if (kind === 'permission') return { headline: HEADLINE.permission, fix: `ask for bigquery.tables.get and bigquery.tables.updateData on the table ${c.project}.${c.dataset}.${c.table} (no role that reads rows), then run /bqaa-backfill` }
     if (kind === 'destination') {
+      // The configuration is read when a session starts or the mod loads again.
+      if (this.problem?.missing === 'project') return { headline: projectMissingHeadline(c), fix: 'check the project setting (the project option in /config, or BQAA_PROJECT_ID), then run /reload-plugins or start a new session' }
       const what = this.problem?.missing === 'table' ? `the table ${c.project}.${c.dataset}.${c.table}` : `the dataset ${c.project}.${c.dataset}`
       const make = this.setupCommand() === null ? 'create it, or correct the project and dataset options' : "create it with the mod's setup.sh"
       return { headline: `BigQuery cannot find ${what}`, fix: `${make}; rows wait, and are sent once BigQuery finds it (a few minutes after it is made)` }
@@ -2539,11 +2545,12 @@ export class Writer {
   // For a dataset or table BigQuery cannot find: the command that makes it,
   // the mod's setup.sh run by bash with every name it reads set on the line,
   // the views dataset included (so none comes from a variable set in the
-  // person's shell), or null when the mod's directory is unknown or not a
-  // POSIX path, a name is one setup.sh would refuse, or the command is too
-  // long, or holds text redaction would change, to be shown as it is.
+  // person's shell), or null when the project is what is missing (setup.sh
+  // makes none), the mod's directory is unknown or not a POSIX path, a name
+  // is one setup.sh would refuse, or the command is too long, or holds text
+  // redaction would change, to be shown as it is.
   setupCommand(): string | null {
-    if (this.problem?.kind !== 'destination') return null
+    if (this.problem?.kind !== 'destination' || this.problem.missing === 'project') return null
     return buildSetupCommand(this.config(), this.io.pluginRoot)
   }
 
@@ -2751,12 +2758,12 @@ export class Writer {
     return pending
   }
 
-  // Whether a table-not-found answer (`message`, not a dataset's) may be met
-  // by making the table: `createTable` latches `createAttempted` only on
-  // terminal statuses (2xx/409/400/403/404), leaving transient 5xx/429/network
-  // failures retriable on a later attempt.
+  // Whether a table-not-found answer (`message`, not a project's or a
+  // dataset's) may be met by making the table: `createTable` latches
+  // `createAttempted` only on terminal statuses (2xx/409/400/403/404), leaving
+  // transient 5xx/429/network failures retriable on a later attempt.
   private mayCreateTable(c: Config, message: string): boolean {
-    return c.autoCreateTable && !this.createAttempted && !isDatasetMissing(message)
+    return c.autoCreateTable && !this.createAttempted && !isProjectMissing(message) && !isDatasetMissing(message)
   }
 
   private async createTable(c: Config, token: string, timeoutMs = c.requestTimeoutMs, cutoff?: { mark: Mark; message: string }): Promise<boolean> {
@@ -16900,7 +16907,7 @@ export class Writer {
         outcome = classifyInsert(answer, chunk.length)
         if (outcome.kind === 'auth') this.noteProblem('credentials', `BigQuery refused a fresh token too: ${outcome.message}`)
       }
-      if (outcome.kind === 'not-found' && !this.closing && c.autoCreateTable && !this.createAttempted && !isDatasetMissing(outcome.message)) {
+      if (outcome.kind === 'not-found' && !this.closing && this.mayCreateTable(c, outcome.message)) {
         if (await this.createTable(c, token)) {
           if (this.replayHalted()) break
           tally.requests += 1

@@ -21,7 +21,7 @@
 
 import { expect, test } from 'claude-code/testing'
 
-import { classifyInsert, insertAllBody } from '../hooks/lib/bigquery.ts'
+import { apiErrorMessage, classifyInsert, insertAllBody, isDatasetMissing, isProjectMissing } from '../hooks/lib/bigquery.ts'
 import { PLUGIN_VERSION, destinationDir, isAbsoluteAnyOs, resolveConfig, splitArgv } from '../hooks/lib/config.ts'
 import { FILE_PATTERN, MAX_FILE_BYTES, encodeLines, fileName, kindOf, parseFile } from '../hooks/lib/deadletter.ts'
 import { randomIds } from '../hooks/lib/ids.ts'
@@ -640,6 +640,22 @@ test('the token command is split into argv without a shell', () => {
     '--impersonate-service-account=bqaa@p.iam.gserviceaccount.com',
   ])
   expect(splitArgv(`"/Applications/Google Cloud SDK/bin/gcloud" auth  print-access-token ''`)).toEqual(['/Applications/Google Cloud SDK/bin/gcloud', 'auth', 'print-access-token', ''])
+})
+
+test('a 404 names the project, the dataset or the table that is missing', () => {
+  const missing = (message: string): string => {
+    const text = apiErrorMessage({ status: 404, text: JSON.stringify({ error: { code: 404, message } }) })
+    return isProjectMissing(text) ? 'project' : isDatasetMissing(text) ? 'dataset' : 'table'
+  }
+  expect(missing('Not found: Project my-gcp-project')).toBe('project')
+  expect(missing("Project my-gcp-project is not found. Make sure it references valid GCP project that hasn't been deleted.; Project id: my-gcp-project")).toBe('project')
+  expect(missing('Not found: Project example.com:my-gcp-project')).toBe('project')
+  expect(missing('not found: project my-gcp-project')).toBe('project')
+  // Names that hold the word: only what BigQuery says is missing counts.
+  expect(missing('Not found: Dataset project-1:project')).toBe('dataset')
+  expect(missing('Not found: Table project-1:project.project')).toBe('table')
+  expect(missing('Not found: Dataset my-gcp-project:agent_analytics was not found in location US')).toBe('dataset')
+  expect(missing('')).toBe('table')
 })
 
 test('insertAll answers are classified for retry, refresh, refusal or success', () => {

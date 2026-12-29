@@ -84,7 +84,7 @@ export type InsertOutcome =
   | { kind: 'retry'; message: string }
   // The token was refused: refresh it and try again.
   | { kind: 'auth'; message: string }
-  // The table (or dataset) does not exist.
+  // The table (or dataset, or project) does not exist.
   | { kind: 'not-found'; message: string }
   // Needs the person's action (permissions, bad request, billing);
   // `permission` when BigQuery denied the identity access.
@@ -149,6 +149,11 @@ export function classifyInsert(answer: HttpAnswer, rowCount: number): InsertOutc
   if (status === 403 || status === 400) return { kind: 'rejected', message }
   return { kind: 'retry', message }
 }
+
+// Whether a 404 names the project (mistyped, or deleted), which BigQuery words
+// either way: "Not found: Project my-project", or "Project my-project is not
+// found. ...".
+export const isProjectMissing = (message: string): boolean => /not found: project\b|\bproject \S+ is not found/i.test(message)
 
 // Whether a 404 names the dataset rather than the table.
 export const isDatasetMissing = (message: string): boolean => /not found: dataset/i.test(message)
