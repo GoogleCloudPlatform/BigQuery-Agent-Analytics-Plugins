@@ -24867,12 +24867,47 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ('curl -u "bob:pw_123 x" y', f'curl -u "bob:{red}" y'),
         ("curl -u bob:'pw_123 x' y", f"curl -u bob:{red} y"),
         ("curl '-ubob:pw_123 x' y", f"curl '-ubob:{red}' y"),
+        # The user name in quotes of its own.
+        ('curl -u "bob":"pw_123" y', f'curl -u "bob":{red} y'),
+        ('curl -u "bob":pw_123 y', f'curl -u "bob":{red} y'),
+        ("curl -u 'bob':'pw_123 x' y", f"curl -u 'bob':{red} y"),
+        ('curl -u"bob":"pw_123" y', f'curl -u"bob":{red} y'),
+        ('curl --user="bob":"pw_123" y', f'curl --user="bob":{red} y'),
+        ('curl -u "$USER":"pw_123" y', f'curl -u "$USER":{red} y'),
+        ("curl -u \"o'neil\":pw_123 y", f"curl -u \"o'neil\":{red} y"),
+        ("curl -u o\\'neil:pw_123 y", f"curl -u o\\'neil:{red} y"),
+        ("curl -u a\\ b:pw_123 y", f"curl -u a\\ b:{red} y"),
+        ('curl -u "a\\"b:pw_123" y', f'curl -u "a\\"b:{red}" y'),
+        ("curl '-ua b:pw_123' y", f"curl '-ua b:{red}' y"),
+        ("curl '--user=a b:pw_123' y", f"curl '--user=a b:{red}' y"),
+        ('curl -u "$(mysql -ppw_123)" y', f'curl -u "$(mysql -p{red})" y'),
+        ("mysql\\\n  -ppw_123 db", f"mysql\\\n  -p{red} db"),
+        ("mysql -ppw_1\\\n\\\npw_123 db", f"mysql -p{red} db"),
+        ("mysql -p\\\n-pw_123 db", f"mysql -p\\\n{red} db"),
+        ("mysql -p\\\n  -h host db", "mysql -p\\\n  -h host db"),
+        # The first quote closes, though a quote after it does not.
+        ("sshpass -ppw_1x'b' ssh -p 22 h", f"sshpass -p{red} ssh -p 22 h"),
+        ("curl -u b'o'b:pw_123 y", f"curl -u b'o'b:{red} y"),
+        ('curl "-ubob":pw_123 y', f'curl "-ubob":{red} y'),
+        # A quote that closes inside the password still closes.
+        ("curl -u 'bob:'pw_123 https://x.example", f"curl -u 'bob:{red}' https://x.example"),
+        ('curl -u "bob:pw_123"pw_4 y', f'curl -u "bob:{red}" y'),
+        ("mysql '-ppw_123'pw_4 db", f"mysql '-p{red}' db"),
         ("curl -u 'CORP\\bob:pw_123' y", f"curl -u 'CORP\\bob:{red}' y"),
         ("curl https://x.example/a -u bob:pw_123", f"curl https://x.example/a -u bob:{red}"),
         ("curl -H 'A: b; c' -d \"x | y\" -u bob:pw_123 z", f"curl -H 'A: b; c' -d \"x | y\" -u bob:{red} z"),
         ("curl -d '{\n \"a\": 1\n}' -u bob:pw_123 z", f"curl -d '{{\n \"a\": 1\n}}' -u bob:{red} z"),
         ("curl x?a=1&b=2 -u bob:pw_123", f"curl x?a=1&b=2 -u bob:{red}"),
         ("curl \\\n  -u bob:pw_123 \\\r\n  x", f"curl \\\n  -u bob:{red} \\\r\n  x"),
+        # A line continuation inside the value.
+        ("curl -u bob:\\\npw_123 https://x.example", f"curl -u bob:{red} https://x.example"),
+        ("curl -u bob:pw_1\\\r\npw_2 y", f"curl -u bob:{red} y"),
+        ("curl -u b\\\nob:pw_123 y", f"curl -u b\\\nob:{red} y"),
+        ("mysql -ppw_1\\\npw_123 db", f"mysql -p{red} db"),
+        ("sshpass -p pw_1\\\npw_2\\\npw_3 ssh h", f"sshpass -p {red} ssh h"),
+        ("mysql -ppw_1\\\n  -h host db", f"mysql -p{red}\\\n  -h host db"),
+        ('{"c": "mysql -ppw_1\\\\\\npw_2 db"}', f'{{"c": "mysql -p{red} db"}}'),
+        ("curl x\\\n-u bob:pw_123", f"curl x\\\n-u bob:{red}"),
         # The MySQL and MariaDB clients.
         ("mysql -u root -ppw_123 db", f"mysql -u root -p{red} db"),
         ("mysql -u root -p pw_123 db", f"mysql -u root -p {red} db"),
@@ -24901,6 +24936,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("docker --config /a login -u docker -p pw_123", f"docker --config /a login -u docker -p {red}"),
         ("podman login -p 12:34 r.example", f"podman login -p {red} r.example"),
         # Redis.
+        # A value that must follow its flag may look like a flag.
+        ("sshpass -p --pw_123 ssh host", f"sshpass -p {red} ssh host"),
+        ("docker login -u bob -p --pw_123 r.example", f"docker login -u bob -p {red} r.example"),
+        ("redis-cli -a --pw_123 ping", f"redis-cli -a {red} ping"),
+        ("redis-cli -a -pw_123 ping", f"redis-cli -a {red} ping"),
+        ("curl -u --bob:pw_123 y", f"curl -u --bob:{red} y"),
         ("redis-cli -h host -a pw_123 ping", f"redis-cli -h host -a {red} ping"),
         ("redis-cli -apw_123 -p 6379 ping", f"redis-cli -a{red} -p 6379 ping"),
         ("valkey-cli -a pw_123 ping", f"valkey-cli -a {red} ping"),
@@ -24943,6 +24984,101 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         sanitize.redact_text(raw, stats)
         self.assertEqual(stats.redactions, expected.count(red))
 
+  def test_short_flag_scan_goes_on_after_operands_named_like_commands(
+      self,
+  ) -> None:
+    """A URL, a registry, a host or a database may have the name of a command,
+    which does not end the command that it is given to. A real command does."""
+    red = "[REDACTED]"
+    for name in (
+        "awk", "bash", "cp", "curl", "docker", "git", "grep", "install",
+        "kubectl", "ln", "ls", "mariadb", "mkdir", "mv", "mysql", "mysqldump",
+        "nc", "nmap", "node", "podman", "psql", "python", "python3",
+        "redis-cli", "rg", "rm", "rsync", "scp", "sed", "sh", "ssh",
+        "sshpass", "tar", "valkey-cli", "zsh",
+    ):
+      for head in (
+          f"curl https://x.example/{name} -u bob:",
+          f"curl -X POST https://x.example/job/{name} -u bob:",
+          f"curl x.example/{name} -u bob:",
+          f"curl {name} -u bob:",
+          f"docker login r.example/{name} -u bob -p ",
+          f"docker login {name} -u bob -p ",
+          f"mysql -u root {name} -p",
+          f"mysql {name} -p",
+          f"docker exec db mysql -u root {name} -p",
+          f"mysqldump -u root shop {name} -p",
+          f"redis-cli -h host get {name} -a ",
+      ):
+        for raw, expected in (
+            (f"{head}pw_123 z", f"{head}{red} z"),
+            (json.dumps({"c": f"{head}pw_123 z"}), json.dumps({"c": f"{head}{red} z"})),
+        ):
+          with self.subTest(case=raw):
+            self.assertEqual(sanitize.redact_text(raw), expected)
+            self.assertEqual(sanitize.redact_text(expected), expected)
+    for raw, expected in (
+        (
+            "curl https://x.example/git && mysql -ppw_123",
+            f"curl https://x.example/git && mysql -p{red}",
+        ),
+        (
+            "Run curl -u a:pw_1 x.example/git and then mysql -ppw_2 db",
+            f"Run curl -u a:{red} x.example/git and then mysql -p{red} db",
+        ),
+        (
+            "curl https://x.example/git mysql -ppw_2 db",
+            f"curl https://x.example/git mysql -p{red} db",
+        ),
+        (
+            "curl https://x.example/git docker login -p pw_2",
+            f"curl https://x.example/git docker login -p {red}",
+        ),
+        (
+            "docker exec mysql /usr/bin/mysql -ppw_1",
+            f"docker exec mysql /usr/bin/mysql -p{red}",
+        ),
+    ):
+      with self.subTest(case=raw):
+        self.assertEqual(sanitize.redact_text(raw), expected)
+        self.assertEqual(sanitize.redact_text(expected), expected)
+
+  def test_short_flags_in_json_text_with_escaped_whitespace(self) -> None:
+    """Tabs and line breaks that JSON escapes separate words as raw ones do,
+    also in JSON inside JSON. The JSON stays valid and keeps its other
+    fields."""
+    red = "[REDACTED]"
+    for cmd, expected in (
+        ("mysql\t-ppw_123 db", f"mysql\t-p{red} db"),
+        ("mysql\t-p\tpw_123\tdb", f"mysql\t-p\t{red}\tdb"),
+        ("curl\t-u\tbob:pw_123\thttps://x", f"curl\t-u\tbob:{red}\thttps://x"),
+        ('curl\t-u\t"bob":"pw_123 x"\ty', None),
+        ("curl\t-u\t'bob:pw_1 pw_2'\tx", f"curl\t-u\t'bob:{red}'\tx"),
+        ("sh -c\t'mysql -ppw_123'\nls -a b", f"sh -c\t'mysql -p{red}'\nls -a b"),
+        ("curl \\\n\t-u bob:pw_123 \\\n\tx", f"curl \\\n\t-u bob:{red} \\\n\tx"),
+        ("curl -u bob:\\\npw_123 x", f"curl -u bob:{red} x"),
+        ("sshpass\t-p\tpw_123\tssh\t-p\t22\th", f"sshpass\t-p\t{red}\tssh\t-p\t22\th"),
+        ("docker\tlogin\t-p\tpw_123", f"docker\tlogin\t-p\t{red}"),
+        ("redis-cli\t-a\tpw_123\nls\t-a\tb", f"redis-cli\t-a\t{red}\nls\t-a\tb"),
+        ("mysql\t-u\troot\tdb\nmkdir\t-p\ta", "mysql\t-u\troot\tdb\nmkdir\t-p\ta"),
+        ("docker\texec\tmysql\tmkdir\t-p\ta", "docker\texec\tmysql\tmkdir\t-p\ta"),
+        ("docker run --name\tmysql\t-p\t1:2 i", "docker run --name\tmysql\t-p\t1:2 i"),
+    ):
+      for depth in (1, 2):
+        raw = cmd
+        for _ in range(depth):
+          raw = json.dumps({"a": "x\ty", "cmd": raw, "z": [1, "-p 22"]})
+        with self.subTest(case=raw):
+          once = sanitize.redact_text(raw)
+          self.assertNotIn("pw_", once)
+          self.assertEqual(sanitize.redact_text(once), once)
+          doc = {"cmd": once}
+          for _ in range(depth):
+            doc = json.loads(doc["cmd"])
+            self.assertEqual((doc["a"], doc["z"]), ("x\ty", [1, "-p 22"]))
+          if expected is not None:
+            self.assertEqual(doc["cmd"], expected)
+
   def test_short_flag_passwords_are_redacted_in_each_event(self) -> None:
     """Prompts, tool arguments, and replies all hide the password."""
     for cmd in (
@@ -24951,6 +25087,11 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "sshpass -p pw_123 ssh host",
         "docker login -u bob -p pw_123 r.example",
         "redis-cli -a pw_123 ping",
+        'curl -u "bob":"pw_123" https://x.example',
+        "curl https://x.example/git -u bob:pw_123",
+        "curl -u bob:\\\npw_123 https://x.example",
+        "sshpass -p --pw_123 ssh host",
+        json.dumps({"cmd": "mysql\t-ppw_123 db"}),
     ):
       for event_type, content in (
           ("USER_MESSAGE_RECEIVED", {"text": f"Run {cmd}"}),
@@ -24979,7 +25120,15 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "docker login r.example -u bob --password-stdin",
         "docker run --name mysql -p 3306:3306 mysql:8",
         "docker run --name mysql \\\n  -p 3306:3306 mysql:8",
+        "docker run --name 'mysql' -p 3306:3306 mysql:8",
+        'docker run --name "mysql" -p 3306:3306 mysql:8',
+        "docker run --name='mysql' -p 3306:3306 mysql:8",
+        "docker run --network-alias   'mysql' -p 3306:3306 mysql:8",
+        '{"c": "docker run --name \\"mysql\\" -p 3306:3306 mysql:8"}',
         "docker exec mysql mkdir -p /backup",
+        "docker exec mysql /bin/mkdir -p /backup",
+        "docker exec 'mysql' mkdir -p /backup",
+        "kubectl exec mysql -- mkdir -p /backup",
         "docker exec -it mysql ls -a /backup",
         "sshpass -e ssh -p 2222 host",
         "sshpass -f /run/pw ssh -p 2222 host",
@@ -25002,6 +25151,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "Type `mysql -p` to be asked for it.",
         "Type mysql -p, or mariadb -p.",
         "Start mysql and then run mkdir -p data/db first.",
+        "Use mysql -u root, then run mkdir -p data/db.",
         "Try curl, or curl it and git push -u origin a:b",
         "curl -u bob https://x.example:8443/a",
         "curl -u bob: https://x.example",
@@ -25033,10 +25183,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       def match(self, string: str, pos: int = 0, endpos: int | None = None) -> object:
         m = super().match(string, pos, endpos)
         if m is None:
-          self.scanned_chars += len(re.compile(r"\S*").match(string, pos)[0])
+          stop = len(string) if endpos is None else endpos
+          word = re.compile(r"\S*").match(string, pos, stop)
+          self.scanned_chars += len(word[0])
         return m
 
-    whole_word = ("_CMD_WORD_RE", "_CLI_USER_RE")
+    whole_word = ("_CMD_WORD_RE",)
 
     def _work(raw: str) -> int:
       counters = {
@@ -25068,6 +25220,14 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "docker -a ",
         "sshpass -e ",
         "a&",
+        # The command ends at a long word with more commands in it.
+        ":sshpass docker \\''login $(",
+        "',-u \\\nsshpass \\'",
+        "docker \\\"x\\t\\':'",
+        # A word that goes on to the end of the text, for one way to read it.
+        "\\t/",
+        "\\\n--user=",
+        "git -p,-pa''",
     ):
       for head in ("curl ", "mysql ", '{"c": "mysql '):
         with self.subTest(unit=unit, head=head):
