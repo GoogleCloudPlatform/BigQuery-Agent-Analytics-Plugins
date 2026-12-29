@@ -3605,15 +3605,18 @@ class TestConfigResolution(unittest.TestCase):
     cases = (
         ({"enabled": True}, {}, (0, 0, 0)),
         ({"enabled": True}, strict, (0, 1, 1)),
-        # Explicit values ignore the floor, and a malformed dry_run still fails closed.
+        # Explicit values ignore the floor, and a malformed dry_run or privacy_mode
+        # still fails closed.
         ({"enabled": True, "dry_run": False, "privacy_mode": "full"}, strict, (0, 0, 0)),
         # An explicit opt-out outranks every rule that only inherits a disable.
         ({"enabled": False, "dry_run": "sometimes"}, {}, (2, 1, 0)),
+        ({"enabled": True, "privacy_mode": "metadata-only"}, {}, (0, 0, 1)),
         ({"enabled": False}, {"base_enabled": True}, (2, 0, 0)),
         ({"enabled": "off"}, ws_grant, (2, 0, 0)),
-        # A null dry_run and an unknown privacy_mode are ignored, so they inherit.
-        ({"dry_run": None, "privacy_mode": "bogus"}, strict, (1, 1, 1)),
-        ({"dry_run": None, "privacy_mode": "bogus"}, {**strict, "base_enabled": True}, (0, 1, 1)),
+        # A null dry_run and a null or blank privacy_mode are ignored, so they inherit.
+        ({"dry_run": None, "privacy_mode": None}, strict, (1, 1, 1)),
+        ({"dry_run": None, "privacy_mode": " "}, {**strict, "base_enabled": True}, (0, 1, 1)),
+        ({"dry_run": None, "privacy_mode": " "}, {}, (1, 0, 0)),
         # A missing or ignored enabled inherits base_enabled (built in: false)...
         ({}, {}, (1, 0, 0)),
         ({"enabled": " "}, {}, (1, 0, 0)),
@@ -4727,6 +4730,78 @@ class TestConfigResolution(unittest.TestCase):
     )
     for res in _resolve_both(ws, cfg_path=cfg_ep_ok, env=self.base_env):
       self.assertEqual(res.http_endpoint, "https://bq.example.test")
+
+  def test_unrecognized_privacy_mode_fails_closed_in_every_layer(self) -> None:
+    """A privacy_mode typo records metadata only and warns; it never means full."""
+    ws = self.root / "work" / "repo-privacy-typo"
+    (ws / ".agents").mkdir(parents=True)
+    ws_cfg = ws / ".agents" / "bqaa.json"
+    cfg_path = self.root / "privacy_typo.json"
+    dest = {"enabled": True, "gcp_project": "p", "dataset": "d"}
+    tail = " value: failing closed with privacy_mode=metadata_only (expected full or metadata_only)"
+    in_tail = tail.replace(" value:", " value in {}:")
+
+    def resolve(
+        defaults: Any = None, rule: Any = None, local: Any = None, env: str | None = None
+    ) -> tuple[Any, Any]:
+      """Resolves with privacy_mode set to each value given, in its layer."""
+      layers = [{} if v is None else {"privacy_mode": v} for v in (defaults, rule, local)]
+      cfg_path.write_text(
+          json.dumps({"defaults": {**dest, **layers[0]}, "projects": {str(ws): layers[1]}}),
+          encoding="utf-8",
+      )
+      ws_cfg.write_text(json.dumps(layers[2]), encoding="utf-8")
+      env_map = dict(self.base_env)
+      if env is not None:
+        env_map["BQAA_PRIVACY_MODE"] = env
+      return self._resolve_with_both(ws, cfg_path, env=env_map)
+
+    layers = (
+        ("defaults", "Invalid privacy_mode" + in_tail.format("global:defaults")),
+        ("rule", "Invalid privacy_mode" + in_tail.format("global:project")),
+        ("local", "Invalid workspace-local privacy_mode" + tail),
+        ("env", "Invalid BQAA_PRIVACY_MODE" + tail),
+    )
+    typos: tuple[Any, ...] = ("metadata-only", "metadata only", "none", "\x1b[31msecret_val_999")
+    for layer, warning in layers:
+      # Only the environment holds nothing but strings.
+      for bad in typos if layer == "env" else (*typos, 0, True, ["full"], {"mode": "full"}):
+        with self.subTest(layer=layer, bad=bad):
+          for res in resolve(**{layer: bad}):
+            # The warning never repeats the value.
+            self.assertEqual((res.privacy_mode, res.warnings), ("metadata_only", [warning]))
+            self.assertTrue(res.enabled)
+            if layer == "env":
+              self.assertIn("env", res.source_chain)
+
+    # As with dry_run, a valid value in a layer that takes precedence still applies,
+    # but the workspace-local config cannot weaken what a typo tightened.
+    for values, mode in (
+        ({"defaults": "metadata-only", "env": "full"}, "full"),
+        ({"env": "metadata-only", "rule": "full"}, "full"),
+        ({"rule": "metadata-only", "local": "full"}, "metadata_only"),
+    ):
+      with self.subTest(values=values):
+        for res in resolve(**values):
+          self.assertEqual(res.privacy_mode, mode)
+          self.assertTrue(any(w.startswith("Invalid ") for w in res.warnings), res.warnings)
+
+    # Any case and outer spaces are fine, and a null or blank value is unset.
+    for value, mode in ((" Metadata_Only ", "metadata_only"), (" FULL ", "full"), ("  ", "full")):
+      for layer, _ in layers:
+        with self.subTest(layer=layer, value=value):
+          for res in resolve(**{layer: value}):
+            self.assertEqual((res.privacy_mode, res.warnings), (mode, []))
+    cfg_path.write_text(
+        json.dumps({
+            "defaults": {**dest, "privacy_mode": "metadata_only"},
+            "projects": {str(ws): {"privacy_mode": None}},
+        }),
+        encoding="utf-8",
+    )
+    ws_cfg.write_text(json.dumps({"privacy_mode": None}), encoding="utf-8")
+    for res in self._resolve_with_both(ws, cfg_path):
+      self.assertEqual((res.privacy_mode, res.warnings), ("metadata_only", []))
 
   def test_routing_configs_match_resolve_config_for_each_project_rule(self) -> None:
     """routing_configs gives what each project rule resolves to, as resolve_config does.

@@ -1056,7 +1056,8 @@ class CliAndE2ETests(unittest.TestCase):
 
         # A fail-closed spelling is copied as its canonical value, also over a value
         # the resolver ignores, while a loosening value is only reported, and so is
-        # an ignored value when no key fails closed.
+        # an ignored value when no key fails closed. An unrecognized privacy_mode
+        # fails closed already, so it stays as written.
         projects = {
             "a": {
                 "record_hostname": True,
@@ -1078,7 +1079,7 @@ class CliAndE2ETests(unittest.TestCase):
                     "privacy_mode": "metadata_only",
                 },
                 "b": {
-                    "privacy_mode": "metadata_only",
+                    "privacy_mode": "bogus",
                     "dry_run": "yes",
                     "record_hostname": "sometimes",
                     "allow_workspace_destination_override": False,
@@ -1096,7 +1097,7 @@ class CliAndE2ETests(unittest.TestCase):
             notices,
             [
                 "Copied dry_run, privacy_mode into a" + suffix,
-                "Copied allow_workspace_destination_override, enabled, privacy_mode into b" + suffix,
+                "Copied allow_workspace_destination_override, enabled into b" + suffix,
                 "Copied allow_workspace_destination_override, dry_run, enabled into c" + suffix,
                 conflict.format("record_hostname"),
             ],
@@ -1120,11 +1121,21 @@ class CliAndE2ETests(unittest.TestCase):
 
         # Keys that all inherit a safety setting agree, whether they leave it out or
         # give it a value the resolver ignores.
-        projects = {"a": {"privacy_mode": "bogus", "dry_run": ""}, "b": {"record_hostname": None}}
+        projects = {"a": {"privacy_mode": " ", "dry_run": ""}, "b": {"record_hostname": None}}
         self.assertEqual(bqaa_agy._reconcile_project_rules(projects, ["a", "b"]), [])
         self.assertEqual(
             projects,
-            {"a": {"privacy_mode": "bogus", "dry_run": ""}, "b": {"record_hostname": None}},
+            {"a": {"privacy_mode": " ", "dry_run": ""}, "b": {"record_hostname": None}},
+        )
+
+        # An unrecognized privacy_mode counts as metadata_only for a key that lacks one.
+        projects = {"a": {"privacy_mode": "metadata-only"}, "b": {}}
+        self.assertEqual(
+            bqaa_agy._reconcile_project_rules(projects, ["a", "b"]),
+            ["Copied privacy_mode into b" + suffix],
+        )
+        self.assertEqual(
+            projects, {"a": {"privacy_mode": "metadata-only"}, "b": {"privacy_mode": "metadata_only"}}
         )
 
     def test_project_key_with_an_unknown_tilde_user_is_skipped_by_every_command(self) -> None:
@@ -1386,6 +1397,86 @@ class CliAndE2ETests(unittest.TestCase):
             checks_perm = {c["name"]: c for c in json.loads(r_bad_perm.stdout)["checks"]}
             self.assertFalse(checks_perm["spool_permissions"]["ok"])
             os.chmod(self.spool_dir, 0o700)
+
+    def test_status_and_doctor_flag_an_unrecognized_privacy_mode(self) -> None:
+        """A privacy_mode typo shows as metadata_only, with a warning, and fails `doctor`.
+
+        As with the other settings `doctor` checks, it is only a warning while
+        tracing is off.
+        """
+        local = self.workspace / ".agents" / "bqaa.json"
+        local.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        typo = {"privacy_mode": "metadata-only"}
+        # (layer, defaults, project rule, workspace-local config, environment, named in the warning)
+        cases: tuple[tuple[str, dict, dict, dict, dict, str], ...] = (
+            ("defaults", typo, {}, {}, {}, "global:defaults"),
+            ("rule", {}, typo, {}, {}, "global:project"),
+            ("local", {}, {}, typo, {}, "workspace-local privacy_mode"),
+            ("env", {}, {}, {}, {"BQAA_PRIVACY_MODE": "metadata-only"}, "BQAA_PRIVACY_MODE"),
+        )
+        where = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+
+        def write(enabled: bool, defaults: dict, rule: dict, ws_layer: dict) -> None:
+            dest = {"enabled": enabled, "gcp_project": "demo-gcp", "dataset": "agent_analytics"}
+            self.config_path.write_text(
+                json.dumps({
+                    "defaults": {**dest, **defaults},
+                    "projects": {str(self.workspace): rule},
+                }),
+                encoding="utf-8",
+            )
+            local.write_text(json.dumps(ws_layer), encoding="utf-8")
+
+        for layer, defaults, rule, ws_layer, env, named in cases:
+            for enabled in (True, False):
+                for fallback in (False, True):
+                    with self.subTest(layer=layer, enabled=enabled, fallback=fallback):
+                        write(enabled, defaults, rule, ws_layer)
+                        with self._resolver(fallback):
+                            rc_s, out_s, err_s = self._main_in_process(
+                                ["status", "--json", *where], extra_env=env
+                            )
+                            rc_j, out_j, err_j = self._main_in_process(
+                                ["doctor", "--json", *where], extra_env=env
+                            )
+                            rc_t, out_t, err_t = self._main_in_process(
+                                ["doctor", *where], extra_env=env
+                            )
+                        self.assertEqual(rc_s, 0, out_s + err_s)
+                        status = json.loads(out_s)
+                        self.assertEqual(status["privacy_mode"], "metadata_only")
+                        self.assertEqual(len(status["warnings"]), 1, status["warnings"])
+                        self.assertIn(named, status["warnings"][0])
+
+                        self.assertEqual((rc_j, rc_t), (int(enabled),) * 2, out_j + err_j + err_t)
+                        doctor = json.loads(out_j)
+                        self.assertIs(doctor["ok"], not enabled)
+                        self.assertEqual(
+                            [c for c in doctor["checks"] if not c["ok"]],
+                            [{
+                                "name": "privacy_mode",
+                                "ok": False,
+                                "advisory": not enabled,
+                                "detail": status["warnings"][0],
+                            }],
+                        )
+                        marker = "FAIL" if enabled else "WARN"
+                        self.assertIn(
+                            f"  [{marker}] privacy_mode: {status['warnings'][0]}\n", out_t
+                        )
+
+        # A key that quotes the warning is no typo, and a valid mode adds no check.
+        quoted = (
+            "Invalid BQAA_PRIVACY_MODE value: failing closed with privacy_mode=metadata_only "
+            "(expected full or metadata_only)"
+        )
+        for ws_layer in ({}, {"privacy_mode": "metadata_only"}, {quoted: 1}):
+            with self.subTest(ws_layer=ws_layer):
+                write(True, {}, {}, ws_layer)
+                rc, out, err = self._main_in_process(["doctor", "--json", *where])
+                self.assertEqual(rc, 0, out + err)
+                self.assertNotIn("privacy_mode", [c["name"] for c in json.loads(out)["checks"]])
 
     def test_blank_plugin_root_is_an_error_not_the_default_plugin(self) -> None:
         """doctor, init and init-views refuse a blank --plugin-root before any check.
