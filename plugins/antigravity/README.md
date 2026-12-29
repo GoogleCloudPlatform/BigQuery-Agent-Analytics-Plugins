@@ -616,6 +616,64 @@ bigquery-agent-analytics-antigravity`.
 > writes until you enable tracing in configuration or with
 > [`scripts/bqaa_agy.py`](scripts/bqaa_agy.py).
 
+## Uninstall
+
+Uninstalling removes the plugin, but not its config or the data it saved on your
+machine.
+
+1. Quit Antigravity (IDE, CLI, and Hub), so that no hook writes new files.
+2. Optional: send the rows that are still queued, as they are lost once you
+   delete the data. From your checkout of this repository, run:
+
+   ```bash
+   python3 -B plugins/antigravity/scripts/bqaa_agy.py flush --all --wait --timeout 60
+   ```
+
+   If it finds several plugin data directories, it lists them and stops: run it
+   once for each, with `--plugin-data <dir>`.
+3. Uninstall the plugin:
+
+   ```bash
+   agy plugin uninstall bigquery-agent-analytics-antigravity
+   ```
+
+   This removes the plugin's folder in `~/.gemini/config/plugins/`, or only the
+   link if you symlinked it; your checkout stays.
+
+These files stay on disk until you delete them:
+
+| Left behind | What it holds |
+| --- | --- |
+| `~/.gemini/config/bqaa.json` (or the file `BQAA_CONFIG_PATH` names) | The global config: BigQuery destinations, workspace paths, and tags. If you keep it and install the plugin again, tracing is on again wherever the file enables it. |
+| `spool/` in `~/.gemini/<app>/plugin_data/bigquery-agent-analytics-antigravity/`, with one such directory for each Antigravity app that ran the plugin | Rows not uploaded yet, rows in `dead-letter/` that could not be uploaded, and `dry-run/` rows, which are never uploaded. Under `privacy_mode: "full"` they hold the text of prompts and responses, and tool arguments and results, after [secret redaction](#privacy-secret-redaction-and-privacy_mode). |
+| `state/` in the same directory | One state file for each recent conversation (IDs, progress, and under `full` the workspace and transcript paths and sometimes the latest reply), rows not in the spool yet, with the same text (`outbox-*.json` and `quarantined-outbox-*.json`), lock files, and `errors.log`. |
+| `<temp>/bqaa-antigravity-<uid>/` | The same `spool/` and `state/`, when the plugin ran without a plugin data directory. |
+| The directories that `spool_dir`, `state_dir`, `BQAA_SPOOL_DIR`, or `BQAA_STATE_DIR` name, if you set any | The same kinds of files. |
+| `.agents/bqaa.json`, `_agents/bqaa.json`, or `.bqaa.json` in a workspace | Workspace-local settings, if you added any. |
+
+See [Local Data Directories](#local-data-directories) for how the plugin picks
+these directories. To delete the config and the data in the default places on
+macOS or Linux, look at what is there first (an error means that there is
+nothing in that place):
+
+```bash
+ls -d ~/.gemini/config/bqaa.json
+ls -d ~/.gemini/*/plugin_data/bigquery-agent-analytics-antigravity
+ls -d "${TMPDIR:-/tmp}/bqaa-antigravity-$(id -u)"
+```
+
+Then delete it. This cannot be undone:
+
+```bash
+rm -f ~/.gemini/config/bqaa.json
+rm -rf ~/.gemini/*/plugin_data/bigquery-agent-analytics-antigravity
+rm -rf "${TMPDIR:-/tmp}/bqaa-antigravity-$(id -u)"
+```
+
+Delete any directories you set yourself and any workspace-local configs by hand,
+and unset the `BQAA_*` environment variables you added. Rows already in BigQuery
+are not affected.
+
 ## Per-Project Configuration & Routing
 
 Each Antigravity workspace can route to its own `agy_project` label, BigQuery
@@ -1362,7 +1420,10 @@ being written to spool or BigQuery:
   `error_code=<N>`, `exit_code=<N>`, or `[REDACTED: N bytes]`), and all
   POSIX/Windows absolute paths while keeping event types, timestamps, latency,
   token counts, model name, tool name, byte lengths, `status`, `exit_code`,
-  `error_code`, `agy_project`, and `tags`.
+  `error_code`, `agy_project`, and `tags`. The `user_id` column is kept too, and
+  still records your OS username by default. To record another value, set
+  `user_id` in `"defaults"` or a project rule of the global config, or set
+  `BQAA_USER_ID`.
 - **An unrecognized `privacy_mode` fails closed**: A value other than `full` and
   `metadata_only`, such as `metadata-only`, counts as `metadata_only` in every
   config layer and in `BQAA_PRIVACY_MODE`. `status` lists it under `warnings`,
@@ -1875,4 +1936,4 @@ wakeup/Windows spawn, and CI schema validation live in
 | `404` dataset not found | BigQuery dataset does not exist yet | Create the dataset (`bq mk --dataset ...`) and run `bqaa_agy.py backfill`. Missing `agent_events` tables inside an existing dataset are auto-created by default. |
 | `import` exits `1` with `import refused` | Tracing is off for the workspace: never enabled, opted out (in the global config or with a workspace-local `"enabled": false`), a workspace-local config that cannot be read, a global config that cannot be read (even with `BQAA_TRACE_ENABLED=true`), or `BQAA_TRACE_ENABLED=false` | Run `bqaa_agy.py status --json` to inspect `enabled`, `source_chain`, and `warnings`; enable the workspace or fix the file named in the warnings (or set `HOME` when the global config path's `~` cannot be expanded), or pass `--dry-run` to preview the rows. |
 | `enable` or `disable` notes that the file `is now over the 1048576-byte limit` | The change was saved, but a config file larger than 1 MiB is not read: the global one turns tracing off for every workspace, even with `BQAA_TRACE_ENABLED=true`, and a workspace-local one for its workspace | Remove project rules, tags, or other entries you no longer need from the file. |
-| Need immediate disable / rollback | Emergency pause or uninstall | Export `BQAA_TRACE_ENABLED=false`, run `bqaa_agy.py disable --global`, or run `agy plugin disable bigquery-agent-analytics-antigravity`. |
+| Need immediate disable / rollback | Emergency pause or uninstall | Export `BQAA_TRACE_ENABLED=false`, run `bqaa_agy.py disable --global`, or run `agy plugin disable bigquery-agent-analytics-antigravity`. To remove the plugin and its local data, see [Uninstall](#uninstall). |
