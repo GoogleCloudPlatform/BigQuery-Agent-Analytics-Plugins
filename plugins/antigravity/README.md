@@ -1363,6 +1363,11 @@ being written to spool or BigQuery:
   POSIX/Windows absolute paths while keeping event types, timestamps, latency,
   token counts, model name, tool name, byte lengths, `status`, `exit_code`,
   `error_code`, `agy_project`, and `tags`.
+- **An unrecognized `privacy_mode` fails closed**: A value other than `full` and
+  `metadata_only`, such as `metadata-only`, counts as `metadata_only` in every
+  config layer and in `BQAA_PRIVACY_MODE`. `status` lists it under `warnings`,
+  and the `privacy_mode` check of `doctor` fails, or only warns while tracing is
+  off. A null or blank value counts as not set.
 - **Local hook state & spool directory safety**: the per-conversation state
   file under `state_dir` keeps the agent's latest reply only for the `Stop`-time
   `AGENT_RESPONSE` fallback: redacted and capped like row content, or just its
@@ -1557,10 +1562,10 @@ Notes on `bqaa_agy.py init`:
   entry under a broader parent rule starts as a copy of that rule, so settings
   such as `access_token_command` and `auto_create_table` keep applying; `init`
   names the copied keys in a warning, including `privacy_mode` when none was
-  passed or typed. Invalid `privacy_mode` and `partition_expiration_days`
-  values are not copied. An entry that another rule would shadow is refused;
-  edit or remove that rule in the config file, since global `defaults` cannot
-  override a project rule.
+  passed or typed. An invalid `partition_expiration_days` is not copied, and an
+  unrecognized `privacy_mode` is saved as `metadata_only`, as it counts. An
+  entry that another rule would shadow is refused; edit or remove that rule in
+  the config file, since global `defaults` cannot override a project rule.
 - `--json` output reports only the public fields of the saved entry; credential
   commands and other private settings are never echoed.
 
