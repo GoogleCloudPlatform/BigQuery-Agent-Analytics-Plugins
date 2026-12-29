@@ -3632,6 +3632,30 @@ def _check_hooks_json(plugin_root: Path) -> tuple[bool, str]:
     return True, f"{len(events_found)} hook events validated"
 
 
+def _check_dead_letters(cfg: Any) -> tuple[bool, bool, str]:
+    """The `dead_letter` check of `doctor`: ok, only a warning if not, and the detail.
+
+    A file without rows (a corrupt envelope) is only a warning, as backfill has
+    nothing to send from it. A spool that cannot be read is a failure.
+    """
+    dead_dir = _spool.dead_letter_dir(_spool.destination_dir(cfg))
+    try:
+        stats = _spool.spool_stats(cfg)
+    except OSError as exc:
+        reason = _sanitize_terminal_text(_redact_diag(str(exc), max_chars=1000))
+        return False, False, f"cannot read the spool: {reason}"
+    files, rows = stats["dead_letter_files"], stats["dead_letter_rows"]
+    if not files:
+        return True, False, f"no dead-letter files in {dead_dir}"
+    detail = f"{files} file(s), {rows} row(s) in {dead_dir}"
+    if not rows:
+        return False, True, detail
+    last_error = (stats["last_drain_status"] or {}).get("last_error")
+    if last_error:
+        detail += f"; last error: {_sanitize_terminal_text(str(last_error))}"
+    return False, False, f"{detail}. Fix the cause, then run backfill to send them again"
+
+
 def _resolve_plugin_root(raw: Any) -> Path:
     """The dir that --plugin-root names for init and doctor; unset means this plugin.
 
@@ -3736,6 +3760,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             Path(_expand_user_path(state_dir_raw, os.environ))
         )
         _record("state_permissions", st_ok, f"{state_dir_raw}: {st_msg}")
+
+    dl_ok, dl_warn_only, dl_detail = _check_dead_letters(cfg)
+    _record("dead_letter", dl_ok, dl_detail, advisory=dl_warn_only or not cfg_enabled)
 
     if _upload_hold_checked(cfg):
         held = _upload_hold(cfg, cfg_path)

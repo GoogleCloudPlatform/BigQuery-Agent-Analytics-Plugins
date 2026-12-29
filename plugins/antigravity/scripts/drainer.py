@@ -246,7 +246,8 @@ def _persist_drain_status(
     record with ``status_seq`` (monotonic while serialized under
     ``.drain_status.lock``; best-effort if the unlocked fallback runs) plus the
     active holder's ``lease_id`` (written into ``.drainer.lock`` upon lock
-    acquisition).
+    acquisition). A drain without an error of its own keeps the recorded
+    ``last_error`` unless it delivered a row.
 
     When ``require_dest_lock_held`` is True (used by a lock-loser recording
     ``outcome="locked"``), acquires ``.drain_status.lock`` first, probes
@@ -379,6 +380,10 @@ def _persist_drain_status(
                 and raw_seq > prev_seq
             ):
                 prev_seq = raw_seq
+        last_error = stats["last_error"]
+        if last_error is None and not stats["rows_sent"] and isinstance(existing, dict):
+            # Nothing was delivered, so the last failure still stands.
+            last_error = existing.get("last_error")
         rec: dict[str, Any] = {
             "last_run_at": time.time(),
             "status_seq": prev_seq + 1,
@@ -390,7 +395,7 @@ def _persist_drain_status(
             "pending_remaining": stats["pending_remaining"],
             "pending_count_complete": bool(stats.get("pending_count_complete", True)),
             "scan_timed_out": bool(stats.get("scan_timed_out", False)),
-            "last_error": stats["last_error"],
+            "last_error": last_error,
         }
         if effective_lease:
             rec["lease_id"] = effective_lease

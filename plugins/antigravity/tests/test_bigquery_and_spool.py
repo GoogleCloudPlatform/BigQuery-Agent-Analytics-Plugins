@@ -2674,6 +2674,51 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         self.assertEqual(res_empty["outcome"], "rejected")
         self.assertEqual(res_empty["last_error"], "partial_insert_non_retryable")
 
+    def test_drain_status_keeps_last_error_until_a_row_is_delivered(self) -> None:
+        """A drain that delivers no row leaves the last refusal in the drain status."""
+        refusal = "Access Denied: Streaming insert is not allowed in the free tier"
+        self.server.queue_insert(
+            403,
+            {
+                "error": {
+                    "code": 403,
+                    "status": "PERMISSION_DENIED",
+                    "message": refusal,
+                    "errors": [{"reason": "accessDenied", "message": refusal}],
+                }
+            },
+        )
+        dest = spool.destination_dir(self.cfg)
+
+        def _drain(**kwargs: Any) -> tuple[str, Any, str, Any]:
+            res = drainer.drain_destination(
+                dest, self.cfg, once=True, ignore_backoff=True, client=self.client, **kwargs
+            )
+            status = spool.read_drain_status(dest)
+            self.assertIsNotNone(status)
+            return res["outcome"], res["last_error"], status["outcome"], status["last_error"]
+
+        spool.enqueue_rows(self.cfg, [make_sample_row("evt-refused")])
+        reason = f"HTTP 403: {refusal}"
+        self.assertEqual(_drain(), ("rejected", reason, "rejected", reason))
+
+        # The result of a drain describes that drain; only the status keeps the reason.
+        with self.subTest("nothing queued"):
+            self.assertEqual(_drain(), ("idle", None, "idle", reason))
+        with self.subTest("an envelope without rows"):
+            spool.write_envelope_atomic(dest, {"version": 1, "rows": []})
+            self.assertEqual(_drain(), ("ok", None, "ok", reason))
+        if drainer.fcntl is not None:
+            with self.subTest("another drainer holds the lock"):
+                with drainer.acquire_dest_lock(dest) as holder:
+                    self.assertTrue(holder)
+                    self.assertEqual(
+                        _drain(deadline_s=0.05), ("locked", None, "locked", reason)
+                    )
+        with self.subTest("a row is delivered"):
+            spool.enqueue_rows(self.cfg, [make_sample_row("evt-delivered")])
+            self.assertEqual(_drain(), ("ok", None, "ok", None))
+
     def test_empty_envelope_unlink_error_fails_closed_without_spinning(
         self,
     ) -> None:
