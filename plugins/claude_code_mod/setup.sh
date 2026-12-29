@@ -70,7 +70,7 @@ location="${BQAA_LOCATION:-US}"
 views_dataset="${BQAA_VIEWS_DATASET:-${dataset}_reporting}"
 
 fail() {
-  echo "setup.sh: $*" >&2
+  printf '%s\n' "setup.sh: $*" >&2
   exit 1
 }
 
