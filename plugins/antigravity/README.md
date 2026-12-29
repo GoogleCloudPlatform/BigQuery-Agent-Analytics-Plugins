@@ -1363,6 +1363,11 @@ being written to spool or BigQuery:
   POSIX/Windows absolute paths while keeping event types, timestamps, latency,
   token counts, model name, tool name, byte lengths, `status`, `exit_code`,
   `error_code`, `agy_project`, and `tags`.
+- **An unrecognized `privacy_mode` fails closed**: A value other than `full` and
+  `metadata_only`, such as `metadata-only`, counts as `metadata_only` in every
+  config layer and in `BQAA_PRIVACY_MODE`. `status` lists it under `warnings`,
+  and the `privacy_mode` check of `doctor` fails, or only warns while tracing is
+  off. A null or blank value counts as not set.
 - **Local hook state & spool directory safety**: the per-conversation state
   file under `state_dir` keeps the agent's latest reply only for the `Stop`-time
   `AGENT_RESPONSE` fallback: redacted and capped like row content, or just its
@@ -1445,11 +1450,14 @@ In any path setting, a leading `./~` (`.\~` on Windows), as in `./~build`,
 is never expanded: it names `~build` in the current directory.
 
 `bqaa_agy.py enable` and `disable` without `--local` rewrite the global config
-file. A missing file starts a new config, and so does one that cannot be read
+file. A missing file starts a new config. One that exists but cannot be read
 (the [security boundary](#workspace-security-boundary-safe-by-default-tighten-only)
-section lists the reasons), so what it held is lost. To keep it, look at the
-`warnings` of `bqaa_agy.py status --json` first and fix the file they name. The
-new file replaces a symlink at that path; the file it pointed to stays as it was.
+section lists the reasons, such as invalid JSON) may hold opt-outs or limits, so
+they refuse it: they exit `1`, name the file, and leave it as it was. Fix that
+file, or move it away to start a new config, then run the command again. A path
+such as `missing/../bqaa.json` counts as the `bqaa.json` that it leads to once the
+save has created `missing`. The new file replaces a symlink at that path; the file
+it pointed to stays as it was.
 A `"defaults"` (with `--global`) or `"projects"` value that is not a JSON object
 is replaced too: the hooks ignore it.
 
@@ -1472,7 +1480,7 @@ changes no file, and gives the same command without `--local`, which saves the
 destination and the other settings given in the workspace's project rule.
 While the global config cannot be read, whether it turns the override on is
 unknown, so `enable --local` refuses these flags without a command, as
-`enable` without `--local` would replace that file: fix the file first (see
+`enable` without `--local` refuses that file too: fix the file first (see
 the `warnings` of `bqaa_agy.py status --json`). In every scope, `enable`
 refuses a destination flag with a blank value, such as `--dataset "$DATASET"`
 with `DATASET` unset, and asks for a non-empty value or no flag, so a missing
@@ -1490,8 +1498,8 @@ for its workspace. A global one turns it off for every workspace, as any global
 config that cannot be read does, even with `BQAA_TRACE_ENABLED=true`. Remove
 entries you no longer need to make the file smaller.
 
-When `disable` cannot save the global config, or cannot read or save a
-workspace-local one, it exits `1` and says how to stop tracing meanwhile: set
+When `disable` cannot read or save the global config, or a workspace-local
+one, it exits `1` and says how to stop tracing meanwhile: set
 `BQAA_TRACE_ENABLED=false`, or, for one workspace, use the other file
 (`disable --local` when the global config fails, `disable` without `--local`
 when the workspace-local one does). A command that an error suggests is on a
@@ -1561,10 +1569,10 @@ Notes on `bqaa_agy.py init`:
   entry under a broader parent rule starts as a copy of that rule, so settings
   such as `access_token_command` and `auto_create_table` keep applying; `init`
   names the copied keys in a warning, including `privacy_mode` when none was
-  passed or typed. Invalid `privacy_mode` and `partition_expiration_days`
-  values are not copied. An entry that another rule would shadow is refused;
-  edit or remove that rule in the config file, since global `defaults` cannot
-  override a project rule.
+  passed or typed. An invalid `partition_expiration_days` is not copied, and an
+  unrecognized `privacy_mode` is saved as `metadata_only`, as it counts. An
+  entry that another rule would shadow is refused; edit or remove that rule in
+  the config file, since global `defaults` cannot override a project rule.
 - `--json` output reports only the public fields of the saved entry; credential
   commands and other private settings are never echoed.
 
