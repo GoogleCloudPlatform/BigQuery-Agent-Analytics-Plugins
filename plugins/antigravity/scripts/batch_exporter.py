@@ -42,15 +42,35 @@ each upload leaves. That gives two guarantees:
   be read for a reason that may pass (no file descriptor left, no permission)
   keeps the batch as it is until a later call reads it.
 
+The hook can also write an envelope again after its batch is over, when the
+manifest is gone. So the batches this module ended are listed in a second
+file, ``.load_completed.json``: the name of each file, the digest of its rows
+and what became of them (``loaded``, ``dead_letter`` or ``uncertain``). A
+loaded batch is listed before its first file is removed; a batch that was set
+aside is listed once its copies are written. A pending file with a listed
+name and digest is removed and not sent again; one with a listed name and
+other rows is a new file. A batch leaves the list when a later batch is
+listed and it is older than ``COMPLETED_KEEP_S`` seconds, or the list holds
+more than ``COMPLETED_MAX_FILES`` files: an envelope written again after that
+is sent as a new one.
+
 A failure that may pass is tried again for as long as ``max_retry_age_s``
 allows. The retry age of a batch is the time it has spent failing: a gap
 between two failures counts for at most an hour, so a closed laptop does not
 use it up, and the time the rows waited to be sent does not count at all. A
-batch past that age goes to dead-letter; when its job may still have loaded
-the rows, the reason says so. A job that ends with the reason ``invalid`` (a
-row the table does not take) is not sent again, and its batch is not
-dead-lettered: the manifest turns ``delegated``, and the caller's
-``insertAll`` path takes the files and rejects only the bad rows.
+batch past that age goes to dead-letter when no job can have loaded its rows.
+When a job may have loaded them (the job could not be followed to its end, or
+it ended with another row count than the batch has), the rows go to
+``load-uncertain/`` instead, each file with the id, the project and the
+location of that job. No replay reads that directory: the rows are sent again
+only after someone has checked the job and moved the file to ``dead-letter/``.
+
+A job that ends with the reason ``invalid`` (a row the table does not take)
+is not sent again, and its batch is not dead-lettered: the manifest turns
+``delegated``, and the caller's ``insertAll`` path takes the files and
+rejects only the bad rows. The same is done when the first upload of a batch
+is refused with a 403 that names no quota: the caller may not make load jobs,
+and ``insertAll`` does not need that permission.
 
 The location of a job is the location of its dataset, read with
 ``datasets.get``. It is never guessed: the files of a dataset that cannot be
@@ -108,7 +128,26 @@ MIN_MAX_BYTES = 64 * 1024
 # Under the official client's 5 MiB limit for a multipart upload.
 HARD_MAX_BYTES = 5 * 1024 * 1024 - 64 * 1024
 JSON_COLUMNS = ("content", "attributes", "latency_ms")
-QUOTA_REASONS = frozenset({"quotaExceeded", "rateLimitExceeded", "userRateLimitExceeded"})
+# Reasons of a failed job that may pass: the ones insertAll tries again, and the
+# ones BigQuery gives only to a job.
+JOB_RETRYABLE_REASONS = frozenset(_bq_rest.RETRYABLE_REASONS) | frozenset(
+    {"jobBackendError", "jobInternalError", "jobRateLimitExceeded", "badGateway"}
+)
+QUOTA_REASONS = frozenset(
+    {"quotaExceeded", "rateLimitExceeded", "userRateLimitExceeded", "jobRateLimitExceeded"}
+)
+
+# The batches this module ended, so that an envelope the hook writes again after
+# its batch is over is not sent a second time. The hook keeps an unfinished
+# outbox entry with no time limit, so no window covers every case: this one is
+# the 90 days for which the plugin remembers a replayed file, and the size cap
+# keeps the record small enough to read on every call (about half a megabyte).
+COMPLETED_FILENAME = ".load_completed.json"  # dot-prefixed, as the manifest
+COMPLETED_VERSION = 1
+COMPLETED_KEEP_S = 90 * 86400.0
+COMPLETED_MAX_FILES = 2_000
+# Rows whose job may have loaded them: a sibling of dead-letter that no replay reads.
+UNCERTAIN_DIRNAME = "load-uncertain"
 
 MAX_BACKOFF_S = 300.0
 QUOTA_BACKOFF_S = 600.0
@@ -130,7 +169,8 @@ TABLE_CREATE_RETRY_S = 30.0
 _POLL_STEPS_S = (1.0, 2.0, 3.0, 5.0)  # the last step repeats
 _SEAL_MINT_TRIES = 8
 
-_STATES = ("sealed", "submitted", "failed", "delegated")
+_STATES = ("sealed", "submitted", "completing", "failed", "uncertain", "delegated")
+_OUTCOMES = ("loaded", "dead_letter", "uncertain")  # of a batch in the record
 _JOB_STATES = frozenset({"PENDING", "RUNNING", "DONE"})
 _LOCATION_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,63}\Z", re.ASCII)
 _SEAL_RE = re.compile(r"^[0-9a-f]{32}\Z", re.ASCII)
@@ -175,9 +215,9 @@ class BatchPass:
 class JobOutcome:
     """A classified ``jobs.insert`` or ``jobs.get`` reply.
 
-    ``classify_insert`` kinds: accepted, conflict, auth, quota, not_found,
-    rejected, unknown. ``classify_job`` kinds: missing, running, done, failed,
-    unknown.
+    ``classify_insert`` kinds: accepted, conflict, auth, quota, denied,
+    not_found, rejected, unknown. ``classify_job`` kinds: missing, running,
+    done, failed, unknown.
     """
 
     kind: str
@@ -266,6 +306,21 @@ def _vanished(exc: BaseException) -> bool:
     return isinstance(exc, FileNotFoundError) or isinstance(exc.__cause__, FileNotFoundError)
 
 
+def _swap(obj: Any, name: str, value: Any) -> Callable[[], None]:
+    """Set ``obj.name`` on the instance; the returned call puts back what was there."""
+    own = name in vars(obj)
+    old = vars(obj).get(name)
+    setattr(obj, name, value)
+
+    def restore() -> None:
+        if own:
+            setattr(obj, name, old)
+        else:
+            delattr(obj, name)
+
+    return restore
+
+
 def _read_failure(exc: OSError) -> str:
     """Why a listed file could not be read: "gone", "changed" or "unreadable".
 
@@ -341,6 +396,63 @@ def _dead_letter_name(entry: Mapping[str, Any]) -> str:
     return f"dl-{hashlib.sha256(identity).hexdigest()[:32]}.json"
 
 
+def uncertain_dir(dest_dir: Path) -> Path:
+    """Where rows wait whose load job may have loaded them.
+
+    A sibling of the dead-letter directory. ``spool.replay_dead_letters`` and
+    the pending listing do not read it, so nothing sends these rows again by
+    itself. Each file is a dead-letter envelope with six more keys:
+    ``job_id``, ``job_project`` and ``location`` (the job to check),
+    ``source_file``, ``rows_sha256`` and ``created_at``. Once the job is known
+    to have loaded nothing, the file can be moved to ``dead-letter/`` and
+    replayed from there.
+    """
+    return Path(dest_dir) / UNCERTAIN_DIRNAME
+
+
+def _uncertain_name(entry: Mapping[str, Any], job_id: str) -> str:
+    """The file name of a sealed file in ``load-uncertain/``: the same on every try.
+
+    The job id is part of it: the same rows under another job are another case to check.
+    """
+    identity = entry["name"].encode("utf-8", "surrogatepass") + b"\0"
+    identity += entry["rows_sha256"].encode("ascii") + b"\0" + job_id.encode("ascii")
+    return f"lu-{hashlib.sha256(identity).hexdigest()[:32]}.json"
+
+
+def _uncertain_envelope(
+    envelope: Mapping[str, Any],
+    rows: Sequence[Any],
+    reason: str,
+    now: float,
+    m: Mapping[str, Any],
+    entry: Mapping[str, Any],
+) -> dict[str, Any]:
+    """The ``load-uncertain/`` file of one sealed envelope: see :func:`uncertain_dir`."""
+    out = _dead_letter_envelope(envelope, rows, reason, now)
+    out.update(
+        job_id=m["job_id"],
+        job_project=m["job_project"],
+        location=m["location"],
+        source_file=entry["name"],
+        rows_sha256=entry["rows_sha256"],
+        created_at=float(now),
+    )
+    return out
+
+
+def _rows_part(raw: bytes) -> tuple[dict[str, Any], bytes] | None:
+    """The envelope in ``raw`` and the NDJSON lines of its rows, if a load job can carry them."""
+    envelope = _parse_object(raw)
+    rows = envelope.get("rows") if envelope is not None else None
+    if envelope is None or not isinstance(rows, list):
+        return None
+    try:
+        return envelope, b"".join(ndjson_line(row) for row in rows)
+    except ValueError:
+        return None
+
+
 def _sealed_part(raw: bytes, entry: Mapping[str, Any]) -> tuple[dict[str, Any], bytes] | None:
     """The envelope in ``raw`` and its NDJSON lines, if they are the sealed ones.
 
@@ -348,17 +460,12 @@ def _sealed_part(raw: bytes, entry: Mapping[str, Any]) -> tuple[dict[str, Any], 
     other field of the envelope: a file written again with a new
     ``enqueued_at`` is still the sealed file, and one whose rows changed is not.
     """
-    envelope = _parse_object(raw)
-    rows = envelope.get("rows") if envelope is not None else None
-    if envelope is None or not isinstance(rows, list) or len(rows) != entry["rows"]:
+    found = _rows_part(raw)
+    if found is None or len(found[0]["rows"]) != entry["rows"]:
         return None
-    try:
-        part = b"".join(ndjson_line(row) for row in rows)
-    except ValueError:
+    if hashlib.sha256(found[1]).hexdigest() != entry["rows_sha256"]:
         return None
-    if hashlib.sha256(part).hexdigest() != entry["rows_sha256"]:
-        return None
-    return envelope, part
+    return found
 
 
 def ndjson_line(row: Any) -> bytes:
@@ -548,6 +655,8 @@ def classify_insert(resp: Any, job_id: str) -> JobOutcome:
     after the statuses with a kind of their own (401, 403, 404, 409, 429),
     only a 400 refuses the request for good. Any other status, also a 4xx
     that a proxy can answer (407, 421, 425, 499), proves nothing about the job.
+    A 403 is ``quota`` when it names a rate limit, a quota or a transient
+    failure, and ``denied`` otherwise: the caller may not make this job.
     """
     status = resp.status
     if 200 <= status < 300:
@@ -562,7 +671,7 @@ def classify_insert(resp: Any, job_id: str) -> JobOutcome:
     if status == 429:
         return JobOutcome("quota", message)
     if status == 403:
-        return JobOutcome("quota" if _retryable_403(resp.text) else "rejected", message)
+        return JobOutcome("quota" if _retryable_403(resp.text) else "denied", message)
     if status == 404:
         error_message, entries = _error_parts(resp.text)
         missing = _bq_rest.is_dataset_missing(error_message or resp.text, entries)
@@ -696,7 +805,45 @@ def _manifest_problem(m: Any) -> str:
     return ""
 
 
-# The five functions below do all writes and uploads; tests replace them.
+def _completed_problem(record: Any) -> str:
+    """Why ``record`` is not a valid record of ended batches, or "" when it is.
+
+    A file name here is only ever compared with the name of a pending file,
+    and never opened, so any text is accepted for it.
+    """
+    if not isinstance(record, dict):
+        return "not a JSON object"
+    if not (_is_int(record.get("version")) and record["version"] == COMPLETED_VERSION):
+        return "version"
+    batches = record.get("batches")
+    if not isinstance(batches, list):
+        return "batches"
+    for batch in batches:
+        if not isinstance(batch, dict):
+            return "batches"
+        if not (isinstance(batch.get("job_id"), str) and batch["job_id"]):
+            return "job_id"
+        if not (isinstance(batch.get("outcome"), str) and batch["outcome"] in _OUTCOMES):
+            return "outcome"
+        if not _is_finite(batch.get("completed_at")):
+            return "completed_at"
+        files = batch.get("files")
+        if not isinstance(files, list) or not files:
+            return "files"
+        for entry in files:
+            if not isinstance(entry, dict):
+                return "files"
+            if not (isinstance(entry.get("name"), str) and entry["name"]):
+                return "files"
+            digest = entry.get("rows_sha256")
+            if not (isinstance(digest, str) and _SHA256_RE.match(digest)):
+                return "files"
+            if not (_is_count(entry.get("rows")) and entry["rows"] >= 1):
+                return "files"
+    return ""
+
+
+# The seven functions below do all writes and uploads; tests replace them.
 
 
 def _http_post(
@@ -735,6 +882,14 @@ def _write_dead_letter(dl_dir: Path, filename: str, envelope: Mapping[str, Any])
     _spool.write_envelope_atomic(dl_dir, envelope, filename=filename)
 
 
+def _write_uncertain(folder: Path, filename: str, envelope: Mapping[str, Any]) -> None:
+    _spool.write_envelope_atomic(folder, envelope, filename=filename)
+
+
+def _save_completed(dest_dir: Path, record: Mapping[str, Any]) -> None:
+    _spool.write_envelope_atomic(dest_dir, record, filename=COMPLETED_FILENAME)
+
+
 def request_flush(dest_dir: Path) -> None:
     """Ask the next drain to send what is pending now, due or not."""
     _spool.write_envelope_atomic(
@@ -768,24 +923,29 @@ def process_pending(
     ``MIN_REQUEST_BUDGET_S`` left before it. ``extract_destination(envelope,
     cfg)`` returns ``(project, dataset, table, auto_create,
     partition_expiration_days)``. ``max_retry_age_s`` is how long one batch
-    may keep failing before it goes to dead-letter; 0 sets no limit.
-    ``stats`` takes the counters of the envelope path (``rows_sent``,
+    may keep failing before it is set aside (in dead-letter, or in
+    :func:`uncertain_dir` when its job may have loaded the rows); 0 sets no
+    limit. ``stats`` takes the counters of the envelope path (``rows_sent``,
     ``files_drained``, ``rows_dead_lettered``, ``files_dead_lettered``,
-    ``files_retried``, ``last_error``) and ``load_job``, the batch in flight
-    (``job_id``, ``state``, ``attempt``, ``rows``, ``bytes``,
-    ``retry_age_s``) or None.
+    ``files_retried``, ``last_error``), three of this module
+    (``rows_uncertain``, ``files_uncertain``, and ``files_already_handled``:
+    pending files removed because the record of ended batches lists them)
+    and ``load_job``, the batch in flight (``job_id``, ``state``,
+    ``attempt``, ``rows``, ``bytes``, ``retry_age_s``) or None.
 
     An unfinished manifest is handled first in every call, whether
-    ``enabled`` or not. With ``enabled`` false, every other pending file
-    comes back in ``delegate``; with it true, ``delegate`` holds only the
-    envelopes a load job should not carry: the ones it cannot encode, the
-    ones whose dataset cannot be located, and, while a manifest is
-    ``delegated``, every pending file. Files in ``held`` belong to the
-    unfinished batch, and the caller must leave them alone.
+    ``enabled`` or not, and so are pending files of batches that are over.
+    With ``enabled`` false, every other pending file comes back in
+    ``delegate``; with it true, ``delegate`` holds only the envelopes a load
+    job should not carry: the ones it cannot encode, the ones whose dataset
+    cannot be located, and, while a manifest is ``delegated``, every pending
+    file. Files in ``held`` belong to the unfinished batch, and the caller
+    must leave them alone.
 
     A failing local write or unlink does not raise ``OSError``: the call
     then holds every pending file, and a later call goes on from the
-    manifest on disk.
+    manifest on disk. Every pending file is held as well while the manifest
+    or the record of ended batches cannot be read.
     """
     return _Run(
         pending,
@@ -811,6 +971,12 @@ class _Run:
 
     Step methods return "again" (take the next step now), "wait" (stop; the
     manifest is on disk) or "done" (the batch is over: no manifest).
+
+    The states of a manifest: ``sealed`` (no upload of its job id has left),
+    ``submitted`` (one may have), ``completing`` (the job loaded the rows, and
+    the files are being removed), ``failed`` and ``uncertain`` (the rows are
+    being set aside: in dead-letter, or in :func:`uncertain_dir`) and
+    ``delegated`` (the files are left to insertAll).
     """
 
     def __init__(
@@ -859,6 +1025,10 @@ class _Run:
         )
         self.delegated: dict[str, Path] = {}
         self.gone: set[str] = set()
+        # The record of ended batches, oldest first, and what it is searched by.
+        self.ended: list[dict[str, Any]] = []
+        self.ended_files: dict[str, set[str]] = {}  # file name: digests of its rows
+        self.ended_jobs: dict[str, str] = {}  # job id: outcome
         self.unlocated: set[tuple[str, str]] = set()  # (project, dataset) left to insertAll
         self.marker: tuple[int, int, int] | None = None  # the flush marker this call began with
         self.wake_at: float | None = None
@@ -879,9 +1049,13 @@ class _Run:
             # call goes on from there. Every file is held, so that the caller
             # sends none of them another way.
             self._set_gate(f"load_job_io_error: {exc}", len(self.pending))
-            self.stats["load_job"] = None
-            held = frozenset(path.name for path in self.pending)
-            return BatchPass((), held, self.wake_at, False, self.did_work)
+            return self._hold_all()
+
+    def _hold_all(self) -> BatchPass:
+        """Give every pending file back as held: the caller sends none of them another way."""
+        self.stats["load_job"] = None
+        held = frozenset(path.name for path in self.pending)
+        return BatchPass((), held, self.wake_at, False, self.did_work)
 
     def _drain(self) -> BatchPass:
         if self.enabled and not _EXCLUSIVE_LOCK:
@@ -892,9 +1066,17 @@ class _Run:
             )
         manifest = self._read_manifest()
         if manifest is _LEFT_ALONE:
-            self.stats["load_job"] = None
-            held = frozenset(path.name for path in self.pending)
-            return BatchPass((), held, None, False, self.did_work)
+            return self._hold_all()
+        if manifest is not None or self.pending:
+            record = self._read_state(
+                COMPLETED_FILENAME, "completed", COMPLETED_VERSION, _completed_problem
+            )
+            if record is _LEFT_ALONE:
+                # Without the record a file of a batch that is over could be sent again.
+                return self._hold_all()
+            if record is not None:
+                self._index(record["batches"])
+            self._drop_ended(manifest)
         self.marker = self._marker_id()
         handed_over = manifest is not None and manifest["state"] == "delegated"
         if manifest is None and not self.enabled:
@@ -984,10 +1166,15 @@ class _Run:
         """The destination moves again: the back-off of an earlier local failure is over."""
         _MEMORY_BACKOFF.pop(self.key, None)
 
+    def _fetch_token(self) -> str:
+        """A bearer token of the client; raises ``TokenError``."""
+        token = self.client.token_provider.get_token()
+        return _bq_rest._validate_bearer_token(token, exc_cls=_bq_rest.TokenError)
+
     def _token(self, files: int) -> str | None:
+        """A token for files that no manifest lists yet: a failure backs off in memory."""
         try:
-            token = self.client.token_provider.get_token()
-            return _bq_rest._validate_bearer_token(token, exc_cls=_bq_rest.TokenError)
+            return self._fetch_token()
         except _bq_rest.TokenError as exc:
             self._set_gate(f"load_job_token_error: {exc}", files)
             return None
@@ -1091,46 +1278,139 @@ class _Run:
         except OSError as exc:
             self._note(f"load_job_flush_marker_error: {exc}")
 
-    # -- manifest on disk ------------------------------------------------------
+    # -- manifest and record on disk -------------------------------------------
 
     def _left_alone(self, message: str) -> object:
         self._note(message)
         return _LEFT_ALONE
 
     def _read_manifest(self) -> Any:
-        path = self.dest / MANIFEST_FILENAME
+        return self._read_state(
+            MANIFEST_FILENAME, "manifest", MANIFEST_VERSION, _manifest_problem
+        )
+
+    def _read_state(
+        self, filename: str, what: str, newest: int, problem_of: Callable[[Any], str]
+    ) -> Any:
+        """The manifest, or the record of ended batches, as it is on disk.
+
+        None when there is no such file, or when it was invalid and went to
+        dead-letter as a corrupt file. ``_LEFT_ALONE`` when it cannot be read,
+        is not a regular file or is of a newer version: the call then holds
+        every pending file.
+        """
+        path = self.dest / filename
         try:
             st = os.lstat(path)
         except FileNotFoundError:
             return None
         except OSError as exc:
-            return self._left_alone(f"load_job_manifest_unreadable: {exc}")
+            return self._left_alone(f"load_job_{what}_unreadable: {exc}")
         if not stat.S_ISREG(st.st_mode):
-            return self._left_alone("load_job_manifest_refused: not a regular file")
+            return self._left_alone(f"load_job_{what}_refused: not a regular file")
         try:
             raw = _spool._open_regular_nofollow_read(path)
         except OSError as exc:
             if _vanished(exc):
                 return None
-            return self._left_alone(f"load_job_manifest_unreadable: {exc}")
-        manifest = _parse_object(raw)
-        version = manifest.get("version") if manifest is not None else None
-        if _is_int(version) and version > MANIFEST_VERSION:
+            return self._left_alone(f"load_job_{what}_unreadable: {exc}")
+        found = _parse_object(raw)
+        version = found.get("version") if found is not None else None
+        if _is_int(version) and version > newest:
             return self._left_alone(
-                f"load_job_manifest_version: version {version} is newer than this plugin; "
+                f"load_job_{what}_version: version {version} is newer than this plugin; "
                 "nothing is sent for this destination"
             )
-        problem = _manifest_problem(manifest)
+        problem = problem_of(found)
         if not problem:
-            return manifest
-        reason = f"load_job_manifest_invalid: {problem}"
+            return found
+        reason = f"load_job_{what}_invalid: {problem}"
         try:
             _spool.quarantine_corrupt_file(self.dest, path, reason)
         except OSError as exc:
-            return self._left_alone(f"load_job_manifest_quarantine_error: {exc}")
+            return self._left_alone(f"load_job_{what}_quarantine_error: {exc}")
         self.did_work = True
         self._note(reason)
         return None
+
+    def _index(self, batches: list[dict[str, Any]]) -> None:
+        self.ended = batches
+        self.ended_files = {}
+        self.ended_jobs = {}
+        for batch in batches:
+            self.ended_jobs[batch["job_id"]] = batch["outcome"]
+            for entry in batch["files"]:
+                self.ended_files.setdefault(entry["name"], set()).add(entry["rows_sha256"])
+
+    def _drop_ended(self, manifest: Mapping[str, Any] | None) -> None:
+        """Remove the pending files that hold the rows of a batch that is over.
+
+        The hook writes such a file when it could not clear its outbox: the
+        same name and the same rows as before. The rows were loaded, or they
+        wait in the copy that was made of them, so the file is removed and
+        nothing is sent. A file the manifest lists is left to its batch.
+        Raises ``OSError`` when such a file cannot be read or removed now:
+        the call then holds every file.
+        """
+        if not self.ended_files:
+            return
+        listed = {e["name"] for e in manifest["files"]} if manifest is not None else set()
+        dropped = 0
+        try:
+            for path in self.pending:
+                digests = self.ended_files.get(path.name)
+                if digests is None or path.name in listed:
+                    continue
+                try:
+                    raw = _spool._open_regular_nofollow_read(path)
+                except OSError as exc:
+                    failure = _read_failure(exc)
+                    if failure == "unreadable":
+                        raise  # it may hold rows that are loaded: nothing is sent yet
+                    if failure == "gone":
+                        self.gone.add(path.name)
+                    continue  # another kind of file took the name
+                found = _rows_part(raw)
+                if found is None or found[0].get("pending_dead_letters"):
+                    continue  # not a file a batch seals
+                if hashlib.sha256(found[1]).hexdigest() not in digests:
+                    continue  # other rows under the name of an ended file: a new file
+                try:
+                    _unlink(path)
+                except FileNotFoundError:
+                    pass
+                self.gone.add(path.name)
+                dropped += 1
+        finally:
+            if dropped:
+                _spool._fsync_dir(self.dest)
+                self._count("files_already_handled", dropped)
+                self.did_work = True
+
+    def _record(
+        self, m: Mapping[str, Any], outcome: str, files: Sequence[Mapping[str, Any]]
+    ) -> None:
+        """List the batch of ``m`` in the record of ended batches; raises ``OSError``.
+
+        Batches older than ``COMPLETED_KEEP_S`` leave the record, and then the
+        oldest ones until it holds at most ``COMPLETED_MAX_FILES`` files.
+        """
+        now = float(self.now())
+        kept = [b for b in self.ended if now - b["completed_at"] < COMPLETED_KEEP_S]
+        kept.append({
+            "job_id": m["job_id"],
+            "outcome": outcome,
+            "completed_at": now,
+            "files": [
+                {"name": e["name"], "rows_sha256": e["rows_sha256"], "rows": e["rows"]}
+                for e in files
+            ],
+        })
+        total = sum(len(b["files"]) for b in kept)
+        while len(kept) > 1 and total > COMPLETED_MAX_FILES:
+            total -= len(kept.pop(0)["files"])
+        _save_completed(self.dest, {"version": COMPLETED_VERSION, "batches": kept})
+        self._index(kept)
 
     # -- sealing a batch ---------------------------------------------------
 
@@ -1289,6 +1569,8 @@ class _Run:
             return self._unlocated(batch, "")
         configured = getattr(self.cfg, "load_job_project", None)
         job_project = configured if configured not in (None, "") else project
+        if self._out_of_time():
+            return None  # no token is fetched for a request that cannot start
         token = self._token(len(batch))
         if token is None or self._out_of_time():
             return None
@@ -1425,12 +1707,14 @@ class _Run:
         self.polls = 0
         self.reposted = False
         while True:
-            if m["state"] == "failed":
-                result = self._dead_letter(m)
+            if m["state"] in ("failed", "uncertain"):
+                result = self._set_aside(m)
             elif m["state"] == "sealed":
                 result = self._step_sealed(m)
             elif m["state"] == "delegated":
                 result = self._step_delegated(m)
+            elif m["state"] == "completing":
+                result = self._complete(m)
             else:
                 result = self._step_submitted(m)
             if result != "again":
@@ -1474,12 +1758,15 @@ class _Run:
             return self._drop(m)  # sealed: no job exists under this id
         if self._backing_off(m):
             return "wait"
-        files = len(m["files"])
-        if not self._origin_ok(files):
+        if not self._origin_ok(len(m["files"])) or self._short_of_time():
             return "wait"
-        token = self._token(files)
-        if token is None or self._short_of_time():
-            return "wait"
+        try:
+            token = self._fetch_token()
+        except _bq_rest.TokenError as exc:
+            # In the manifest, so that it counts towards the retry age.
+            return self._backoff(m, f"load_job_token_error: {exc}")
+        if self._short_of_time():
+            return "wait"  # the token took too long: the next call uploads
         m["state"] = "submitted"  # write-ahead: on disk before the request leaves
         m["attempts_total"] += 1
         m["next_attempt_at"] = 0.0  # also when an ignore_backoff call sends it early
@@ -1530,8 +1817,10 @@ class _Run:
             outcome = classify_insert(resp, m["job_id"])
             if outcome.kind != "auth" or auth_try:
                 break
+            self.client.token_provider.invalidate()
+            if self._time_left() < MIN_UPLOAD_BUDGET_S:
+                break  # no time for a second upload: no token is fetched, the 401 stands
             try:
-                self.client.token_provider.invalidate()
                 token = self.client.token_provider.get_token(force_refresh=True)
             except _bq_rest.TokenError as exc:
                 return self._refused(
@@ -1554,19 +1843,28 @@ class _Run:
             if self._table_is_new(m):
                 # Created a moment ago, and jobs.insert does not see it yet.
                 return self._refused(m, outcome.message, quota=False, repost=repost)
-        if outcome.kind in ("rejected", "not_found"):
+        if outcome.kind == "denied" and not repost and not m["job_seen"]:
+            # The first upload of this id, so no job exists: insertAll may be allowed.
+            return self._hand_over(m, outcome.message)
+        if outcome.kind in ("rejected", "denied", "not_found"):
             return self._give_up(m, outcome.message, repost)
         return self._backoff(m, f"load_job_upload_unknown: {outcome.message}")
 
     def _step_submitted(self, m: dict[str, Any]) -> str:
+        if self.ended_jobs.get(m["job_id"]) == "loaded":
+            # A call ended between the record and the manifest: the job is done.
+            return self._complete(m)
         if self._backing_off(m):
             return "wait"
-        files = len(m["files"])
-        if not self._origin_ok(files):
+        if not self._origin_ok(len(m["files"])) or self._out_of_time():
             return "wait"
-        token = self._token(files)
-        if token is None or self._out_of_time():
-            return "wait"
+        try:
+            token = self._fetch_token()
+        except _bq_rest.TokenError as exc:
+            # In the manifest, so that it counts towards the retry age.
+            return self._backoff(m, f"load_job_token_error: {exc}")
+        if self._out_of_time():
+            return "wait"  # the token took too long: the next call asks for the job
         url = job_url(self.client.api_base, m["job_project"], m["job_id"], m["location"])
         try:
             resp, token = self._get(url, token)
@@ -1587,7 +1885,8 @@ class _Run:
             rows = outcome.output_rows
             if rows is not None and rows != m["row_count"]:
                 reported = str(rows) if rows >= 0 else "a value that is not a count"
-                return self._fail(
+                # The job ended without an error: it may have loaded rows.
+                return self._uncertain(
                     m,
                     f"load_job_row_count_mismatch: {m['row_count']} rows sealed, "
                     f"the job reports {reported}",
@@ -1599,7 +1898,8 @@ class _Run:
 
     def _on_failed_job(self, m: dict[str, Any], outcome: JobOutcome) -> str:
         """DONE with errorResult: the job loaded nothing, so a new job id is safe."""
-        if outcome.reason in _bq_rest.RETRYABLE_REASONS:
+        self._ungate()  # the job was followed to its end: an earlier local failure is over
+        if outcome.reason in JOB_RETRYABLE_REASONS:
             # Tried again under a new id for as long as the retry age allows.
             self._next_attempt(m)
             quota = outcome.reason in QUOTA_REASONS
@@ -1625,15 +1925,18 @@ class _Run:
         return self._fail(m, outcome.message)
 
     def _hand_over(self, m: dict[str, Any], message: str) -> str:
-        """The job refused a row: leave the files of the batch to insertAll.
+        """Leave the files of the batch to insertAll.
 
-        A load job takes all rows or none, so one bad row would send every
-        file of the batch to dead-letter; insertAll rejects only the bad rows.
+        When a job refused a row: a load job takes all rows or none, so one
+        bad row would send every file of the batch to dead-letter, and
+        insertAll rejects only the bad rows. When the first upload of a job
+        id was refused with a 403 that names no quota: no job exists, the
+        caller may not make one, and insertAll does not need that permission.
         The manifest stays as ``delegated`` until the files are gone, so that
         no call seals the same rows into a load job again.
         """
         m["state"] = "delegated"
-        m["failure_reason"] = _redact(message) or "load_job_invalid"
+        m["failure_reason"] = _redact(message) or "load_job_refused"
         _save_manifest(self.dest, m)
         self.did_work = True
         return "again"
@@ -1726,25 +2029,16 @@ class _Run:
         return bool(m["table_ensured_at"]) and 0 <= since < TABLE_CREATE_GRACE_S
 
     def _ensure_table(self, m: dict[str, Any], *, after_job: bool, repost: bool = False) -> str:
-        destination = m["destination"]
         # A refused first upload made no job; after a repost, the first may have.
         back_to_sealed = not after_job and not repost
-        if self._time_left() < MIN_REQUEST_BUDGET_S:
-            kind = "retry"
-            message = "load_job_table_create_deferred: too little time left before the deadline"
-        else:
-            try:
-                outcome = self._within_deadline(
-                    self.client.ensure_table,
-                    destination["project"],
-                    destination["dataset"],
-                    destination["table"],
-                    partition_expiration_days=m["partition_expiration_days"],
-                )
-            except ValueError as exc:
-                return self._give_up(m, f"load_job_table_create_failed: {exc}", repost)
-            kind = getattr(outcome, "kind", "")
-            message = str(getattr(outcome, "message", "") or "")
+        deferred = "load_job_table_create_deferred: too little time left before the deadline"
+        try:
+            # With too little time left, the client reports ``deferred`` and sends nothing.
+            outcome = self._create_table(m, deferred)
+        except ValueError as exc:
+            return self._give_up(m, f"load_job_table_create_failed: {exc}", repost)
+        kind = getattr(outcome, "kind", "")
+        message = str(getattr(outcome, "message", "") or "")
         if kind == "ok":
             m["table_ensured_at"] = float(self.now())
             if after_job:
@@ -1762,6 +2056,43 @@ class _Run:
                 m, message or "load_job_table_create_retry", nothing_loaded=after_job
             )
         return self._give_up(m, message or "load_job_table_create_failed", repost)
+
+    def _create_table(self, m: Mapping[str, Any], deferred: str) -> Any:
+        """``client.ensure_table``, with each of its steps inside the deadline.
+
+        The client sends ``tables.insert`` once more after a 401, with a new
+        token. For the time of the call, each request of the client gets a
+        timeout cut to the time left at that moment, and neither a request
+        nor a token fetch starts with less than ``MIN_REQUEST_BUDGET_S`` left:
+        the client then reports ``deferred`` as a failure to try again.
+        """
+        client = self.client
+        provider = client.token_provider
+        send, fetch = client._authed_request, provider.get_token
+
+        def request(*args: Any, **kwargs: Any) -> Any:
+            if self._time_left() < MIN_REQUEST_BUDGET_S:
+                raise _bq_rest.TransportError(deferred)
+            return self._within_deadline(send, *args, **kwargs)
+
+        def get_token(*args: Any, **kwargs: Any) -> Any:
+            if self._time_left() < MIN_REQUEST_BUDGET_S:
+                raise _bq_rest.TokenError(deferred)
+            return fetch(*args, **kwargs)
+
+        destination = m["destination"]
+        restore = [_swap(client, "_authed_request", request)]
+        try:
+            restore.append(_swap(provider, "get_token", get_token))
+            return client.ensure_table(
+                destination["project"],
+                destination["dataset"],
+                destination["table"],
+                partition_expiration_days=m["partition_expiration_days"],
+            )
+        finally:
+            for put_back in reversed(restore):
+                put_back()
 
     def _next_attempt(self, m: dict[str, Any]) -> None:
         m["attempt"] += 1
@@ -1833,20 +2164,29 @@ class _Run:
         return "wait"
 
     def _expire(self, m: dict[str, Any], nothing_loaded: bool) -> str:
-        """The batch failed for longer than ``max_retry_age_s``: its rows go to dead-letter."""
+        """The batch failed for longer than ``max_retry_age_s``: its rows are set aside."""
         if nothing_loaded or m["state"] == "sealed":
             return self._fail(m, f"max_retry_age_exceeded: {m['last_error']}")
         # Submitted and never followed to its end: the job may have loaded the rows.
-        return self._fail(
+        return self._uncertain(
             m,
             f"load_job_outcome_unknown: job {m['job_id']} could not be followed for "
-            f"{int(m['retry_age_s'])} s and may have loaded these rows; check the table "
+            f"{int(m['retry_age_s'])} s and may have loaded these rows; check the job "
             f"before a replay: {m['last_error']}",
         )
 
     def _fail(self, m: dict[str, Any], reason: str) -> str:
+        """End a batch no job loaded: its rows go to dead-letter, and a replay sends them."""
         m["state"] = "failed"
         m["failure_reason"] = _redact(reason) or "load_job_failed"
+        _save_manifest(self.dest, m)
+        self.did_work = True
+        return "again"
+
+    def _uncertain(self, m: dict[str, Any], reason: str) -> str:
+        """End a batch whose job may have loaded the rows: no replay may send them."""
+        m["state"] = "uncertain"
+        m["failure_reason"] = _redact(reason) or "load_job_outcome_unknown"
         _save_manifest(self.dest, m)
         self.did_work = True
         return "again"
@@ -1859,54 +2199,100 @@ class _Run:
             self._note(message)
         return "done"
 
+    def _copy_path(self, m: Mapping[str, Any], entry: Mapping[str, Any]) -> Path:
+        """Where the rows of one listed file are set aside: the same path on every try."""
+        if m["state"] == "uncertain":
+            return uncertain_dir(self.dest) / _uncertain_name(entry, m["job_id"])
+        return _spool.dead_letter_dir(self.dest) / _dead_letter_name(entry)
+
     def _park(
         self,
-        dl_dir: Path,
-        filename: str,
+        m: Mapping[str, Any],
+        entry: Mapping[str, Any],
         envelope: Mapping[str, Any],
-        rows: Sequence[Any],
         reason: str,
     ) -> None:
-        """Put the rows of one sealed file in dead-letter, once.
+        """Set the rows of one sealed file aside, once.
 
-        The file name is derived from the sealed file, so a call that starts
-        again after the copy was written and before the source was removed
-        finds that copy and writes no second one. A file of that name with
-        other rows is written over. Raises ``OSError`` when the name is held
-        by something that is not a regular file of this user: nothing is
+        The file name is derived from the sealed file (and from the job, for
+        an uncertain batch), so a call that starts again after the copy was
+        written and before the source was removed finds that copy and writes
+        no second one. A file of that name with other rows, or with another
+        job, is written over. Raises ``OSError`` when the name is held by
+        something that is not a regular file of this user: nothing is
         written through it, and the source stays.
         """
-        _spool.ensure_secure_dir(dl_dir, root_boundary=self.dest)
+        path = self._copy_path(m, entry)
+        uncertain = m["state"] == "uncertain"
+        rows = envelope["rows"]
+        _spool.ensure_secure_dir(path.parent, root_boundary=self.dest)
         try:
-            existing = _parse_object(_spool._open_regular_nofollow_read(dl_dir / filename))
+            existing = _parse_object(_spool._open_regular_nofollow_read(path))
         except OSError as exc:
             if not _vanished(exc):
                 raise
             existing = None
         if existing is not None and existing.get("rows") == rows:
-            return
-        _write_dead_letter(
-            dl_dir, filename, _dead_letter_envelope(envelope, rows, reason, self.now())
-        )
+            if not uncertain or existing.get("job_id") == m["job_id"]:
+                return
+        now = self.now()
+        if uncertain:
+            _write_uncertain(
+                path.parent, path.name, _uncertain_envelope(envelope, rows, reason, now, m, entry)
+            )
+        else:
+            _write_dead_letter(
+                path.parent, path.name, _dead_letter_envelope(envelope, rows, reason, now)
+            )
 
-    def _dead_letter(self, m: dict[str, Any]) -> str:
+    def _copied(self, m: Mapping[str, Any], entry: Mapping[str, Any]) -> Any:
+        """Whether the copy of a listed file holds its sealed rows.
+
+        ``_UNREADABLE`` when the copy could not be read, for a reason that may pass.
+        """
+        try:
+            raw = _spool._open_regular_nofollow_read(self._copy_path(m, entry))
+        except OSError as exc:
+            if _read_failure(exc) != "unreadable":
+                return False
+            self._set_gate(f"load_job_read_error: {exc}", len(m["files"]))
+            return _UNREADABLE
+        return _sealed_part(raw, entry) is not None
+
+    def _set_aside(self, m: dict[str, Any]) -> str:
+        """Move the rows of a batch that ended without a load out of the pending files.
+
+        ``failed``: to dead-letter, from where a replay sends them again.
+        ``uncertain``: to :func:`uncertain_dir`, which no replay reads. The
+        files whose rows are in a copy are then listed in the record of ended
+        batches: the same file, written again by the hook, is removed, and
+        makes no second copy and no second job.
+        """
+        outcome = "uncertain" if m["state"] == "uncertain" else "dead_letter"
+        counted = "uncertain" if m["state"] == "uncertain" else "dead_lettered"
         reason = m["failure_reason"] or "load_job_failed"
         files = len(m["files"])
-        dl_dir = _spool.dead_letter_dir(self.dest)
+        copied: list[Mapping[str, Any]] = []
         for entry in m["files"]:
             name = entry["name"]
             raw = self._read_listed(m, name)
             if raw is _UNREADABLE:
-                return "wait"  # still failed: the file is read again on a later call
+                return "wait"  # the state stays: the file is read again on a later call
             sealed = _sealed_part(raw, entry) if raw is not None else None
             if sealed is None:
-                continue  # gone, or rewritten since sealing: its new rows were never sent
+                # Gone, or rewritten since sealing: its new rows were never sent. An
+                # earlier call may have copied the sealed rows and removed the file.
+                has_copy = self._copied(m, entry)
+                if has_copy is _UNREADABLE:
+                    return "wait"
+                if has_copy:
+                    copied.append(entry)
+                continue
             envelope = sealed[0]
-            rows = envelope["rows"]
             try:
-                self._park(dl_dir, _dead_letter_name(entry), envelope, rows, reason)
+                self._park(m, entry, envelope, reason)
             except OSError as exc:
-                self._set_gate(f"load_job_dead_letter_error: {exc}", files)
+                self._set_gate(f"load_job_{outcome}_error: {exc}", files)
                 return "wait"
             try:
                 _unlink(self.dest / name)
@@ -1917,15 +2303,37 @@ class _Run:
                 self._set_gate(f"load_job_unlink_error: {exc}", files)
                 return "wait"
             self.gone.add(name)
+            copied.append(entry)
             self.did_work = True
-            self._count("rows_dead_lettered", len(rows))
-            self._count("files_dead_lettered", 1)
+            self._count(f"rows_{counted}", len(envelope["rows"]))
+            self._count(f"files_{counted}", 1)
+        if copied and m["job_id"] not in self.ended_jobs:
+            try:
+                self._record(m, outcome, copied)
+            except OSError as exc:
+                # The copies are written; the next call lists them and ends the batch.
+                self._set_gate(f"load_job_completed_record_error: {exc}", files)
+                return "wait"
         _drop_manifest(self.dest)
         self.did_work = True
         self._note(reason)
         return "done"
 
-    def _complete(self, m: Mapping[str, Any]) -> str:
+    def _complete(self, m: dict[str, Any]) -> str:
+        """The job loaded the rows: record the batch, then remove its files and its manifest.
+
+        The record comes first. From the moment a file is removed the hook
+        may write it again, and only the record then tells that its rows are
+        loaded. When the record cannot be written, or a file cannot be read
+        or removed, the manifest says ``completing``: a later call goes on
+        from here and does not ask for the job again.
+        """
+        if self.ended_jobs.get(m["job_id"]) != "loaded":
+            try:
+                self._record(m, "loaded", m["files"])
+            except OSError as exc:
+                self._set_gate(f"load_job_completed_record_error: {exc}", len(m["files"]))
+                return self._completing(m)
         unlinked = 0
         stuck = False
         for entry in m["files"]:
@@ -1952,8 +2360,15 @@ class _Run:
         if stuck:
             # The job is done; the manifest stays until every file is read and removed.
             self.did_work = self.did_work or unlinked > 0
-            return "wait"
+            return self._completing(m)
         _drop_manifest(self.dest)
         self._count("rows_sent", m["row_count"])
         self.did_work = True
         return "done"
+
+    def _completing(self, m: dict[str, Any]) -> str:
+        """The job is done and the local work is not: the manifest says so, once."""
+        if m["state"] != "completing":
+            m["state"] = "completing"
+            _save_manifest(self.dest, m)
+        return "wait"

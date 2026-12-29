@@ -78,9 +78,16 @@ _DESTINATION = {
 _FAKE_OAUTH_TOKEN = "ya29" + ".a0AfH6SMBsecretvalue1234567"
 _SECRET_TEXT = f"Bearer abc.def.ghi-secret-1234 {_FAKE_OAUTH_TOKEN} password=hunter2-secret"
 _SECRETS = ("abc.def.ghi-secret-1234", _FAKE_OAUTH_TOKEN, "hunter2-secret")
-_IO_NAMES = ("_http_post", "_save_manifest", "_drop_manifest", "_unlink", "_write_dead_letter")
+_IO_NAMES = (
+    "_http_post", "_save_manifest", "_drop_manifest", "_unlink", "_write_dead_letter",
+    "_write_uncertain", "_save_completed",
+)
 _TABLE_404 = f"Not found: Table {_PROJECT}:{_DATASET}.{_TABLE}"
 _DATASET_404 = f"Not found: Dataset {_PROJECT}:{_DATASET}"
+# Spelled out here, as the file names above: a change of either is a change of the
+# layout on disk.
+_UNCERTAIN_DIR = "load-uncertain"
+_COMPLETED = ".load_completed.json"
 
 # The NDJSON line of _row("a-0") and the jobs.insert resource of _JOB0, spelled
 # out here so that a change of the wire format fails a test instead of being
@@ -139,6 +146,17 @@ def _rows(prefix: str, n: int, **overrides: Any) -> list[dict[str, Any]]:
 
 def _big_rows(prefix: str, n: int, chars: int) -> list[dict[str, Any]]:
     return _rows(prefix, n, content=json.dumps({"text": "x" * chars}))
+
+
+def _rows_sha256(rows: list[dict[str, Any]]) -> str:
+    """The digest a manifest and the record of ended batches keep for these rows."""
+    lines = b"".join(batch_exporter.ndjson_line(row) for row in rows)
+    return hashlib.sha256(lines).hexdigest()
+
+
+def _seal_job(n: int) -> str:
+    """The first job id of the nth batch a test seals."""
+    return _JOB0 if n == 1 else f"bqaa_agy_{n:032x}_a0"
 
 
 def _extract(envelope: dict[str, Any], cfg: Any) -> tuple[Any, ...]:
@@ -426,7 +444,7 @@ class _FakeJobs:
 
 
 class _IoTap:
-    """Wraps the five I/O functions: counts their calls, and can crash at one."""
+    """Wraps the seven I/O functions: counts their calls, and can crash at one."""
 
     def __init__(self, test: unittest.TestCase) -> None:
         self.calls = collections.Counter()
@@ -575,6 +593,28 @@ class _ExporterTestBase(unittest.TestCase):
             if path.name.startswith(prefix)
         ]
 
+    def _uncertain_files(self) -> list[Path]:
+        folder = self.dest / _UNCERTAIN_DIR
+        return sorted(folder.iterdir()) if folder.is_dir() else []
+
+    def _uncertain(self) -> list[dict[str, Any]]:
+        return [json.loads(path.read_bytes()) for path in self._uncertain_files()]
+
+    def _record(self) -> Any:
+        """The record of ended batches as it is on disk, or None."""
+        path = self.dest / _COMPLETED
+        if not os.path.lexists(path):
+            return None
+        return json.loads(path.read_bytes())
+
+    def _record_jobs(self) -> list[tuple[str, str, list[str]]]:
+        """(job id, outcome, file names) of each batch in the record, oldest first."""
+        record = self._record()
+        return [
+            (batch["job_id"], batch["outcome"], [entry["name"] for entry in batch["files"]])
+            for batch in (record["batches"] if record is not None else [])
+        ]
+
     def _uploads(self) -> list[dict[str, Any]]:
         return [record["upload"] for record in self.server.of("upload")]
 
@@ -653,6 +693,37 @@ class _ExporterTestBase(unittest.TestCase):
                 return
             self.clock.advance(700)
         self.fail("the exporter never finished after a crash")
+
+    # -- local faults --------------------------------------------------------------
+
+    def _unreadable(self, name: str) -> dict[str, bool]:
+        """While ``on`` is set, opening ``name`` fails as when no file descriptor is left."""
+        real = spool._open_regular_nofollow_read
+        switch = {"on": False}
+
+        def flaky(path: Path, *args: Any, **kwargs: Any) -> bytes:
+            if switch["on"] and Path(path).name == name:
+                cause = OSError(errno.EMFILE, "Too many open files")
+                raise spool.SpoolSecurityError(f"Cannot safely open {path}: {cause}") from cause
+            return real(path, *args, **kwargs)
+
+        patcher = mock.patch.object(spool, "_open_regular_nofollow_read", flaky)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return switch
+
+    def _failing_io(self, name: str, nth: int) -> Any:
+        """Makes the nth call of one I/O function fail as on a full disk."""
+        real = getattr(batch_exporter, name)
+        calls: list[int] = []
+
+        def failing(*args: Any, **kwargs: Any) -> Any:
+            calls.append(1)
+            if len(calls) == nth:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real(*args, **kwargs)
+
+        return mock.patch.object(batch_exporter, name, failing)
 
 
 _OK_INSERT = {"jobReference": {"jobId": _JOB0}, "status": {"state": "PENDING"}}
@@ -832,7 +903,7 @@ class PureHelperTest(unittest.TestCase):
              False, f"HTTP 403: {quota_message}"),
             ("403 quota text", 403, "rateLimitExceeded", "quota", False,
              "HTTP 403: rateLimitExceeded"),
-            ("403 denied", 403, _error(403, denied, "accessDenied"), "rejected", False,
+            ("403 denied", 403, _error(403, denied, "accessDenied"), "denied", False,
              f"HTTP 403: {denied}"),
             ("404 table", 404, _error(404, _TABLE_404, "notFound"), "not_found", False,
              f"HTTP 404: {_TABLE_404}"),
@@ -980,12 +1051,22 @@ class PureHelperTest(unittest.TestCase):
         self.assertEqual((be.GET_MISS_LIMIT, be.GET_MISS_GRACE_S), (3, 600.0))
         self.assertEqual((be.TABLE_CREATE_GRACE_S, be.TABLE_CREATE_RETRY_S), (600.0, 30.0))
         self.assertEqual(be.JSON_COLUMNS, ("content", "attributes", "latency_ms"))
-        self.assertEqual(be.QUOTA_REASONS,
-                         {"quotaExceeded", "rateLimitExceeded", "userRateLimitExceeded"})
-        self.assertLessEqual(be.QUOTA_REASONS, bigquery_rest.RETRYABLE_REASONS)
+        job_only = {"jobBackendError", "jobInternalError", "jobRateLimitExceeded", "badGateway"}
+        self.assertEqual(be.QUOTA_REASONS, {
+            "quotaExceeded", "rateLimitExceeded", "userRateLimitExceeded", "jobRateLimitExceeded",
+        })
+        self.assertEqual(be.JOB_RETRYABLE_REASONS, set(bigquery_rest.RETRYABLE_REASONS) | job_only)
+        self.assertEqual(len(be.JOB_RETRYABLE_REASONS), len(bigquery_rest.RETRYABLE_REASONS) + 4)
+        self.assertLessEqual(be.QUOTA_REASONS, be.JOB_RETRYABLE_REASONS)
         self.assertEqual(be.MANIFEST_VERSION, 1)
+        self.assertEqual((be.COMPLETED_FILENAME, be.COMPLETED_VERSION), (_COMPLETED, 1))
+        self.assertEqual((be.COMPLETED_KEEP_S, be.COMPLETED_MAX_FILES), (90 * 86400.0, 2_000))
+        self.assertEqual(be.UNCERTAIN_DIRNAME, _UNCERTAIN_DIR)
+        self.assertNotEqual(be.UNCERTAIN_DIRNAME, spool.DEAD_LETTER_DIRNAME)
+        self.assertEqual(be.uncertain_dir(Path("x")), Path("x") / _UNCERTAIN_DIR)
         self.assertFalse(spool._is_pending_filename(be.MANIFEST_FILENAME))
         self.assertFalse(spool._is_pending_filename(be.FLUSH_MARKER_FILENAME))
+        self.assertFalse(spool._is_pending_filename(be.COMPLETED_FILENAME))
         with mock.patch("random.uniform", side_effect=lambda low, high: (low, high)):
             for n in range(1, 14):
                 base = min(300.0, 2.0 ** min(n - 1, 9))
@@ -1052,6 +1133,10 @@ class PureHelperTest(unittest.TestCase):
             with self.subTest(client=name):
                 self.assertTrue(hasattr(client, name))
         self.assertTrue(callable(client.token_provider.invalidate))
+        # A table create swaps these two on the instances, and puts back that they
+        # are not instance attributes.
+        self.assertNotIn("_authed_request", vars(client))
+        self.assertNotIn("get_token", vars(client.token_provider))
 
         def accepts(fn: Any, name: str) -> bool:
             return name in inspect.signature(fn).parameters
@@ -1239,8 +1324,12 @@ class CrashAndRecoveryTest(_ExporterTestBase):
         tap.count_only()
         self.assertEqual(self._run(force=True), BatchPass((), frozenset(), None, False, True))
         # Three saves a batch: the seal, the write-ahead, and the job seen running.
-        self.assertEqual(dict(tap.calls),
-                         {"_http_post": 3, "_save_manifest": 9, "_drop_manifest": 3, "_unlink": 5})
+        # A batch that ends well is listed once in the record, and its manifest is
+        # not saved again for that.
+        self.assertEqual(dict(tap.calls), {
+            "_http_post": 3, "_save_manifest": 9, "_drop_manifest": 3, "_unlink": 5,
+            "_save_completed": 3,
+        })
         self.assertGreaterEqual(sum(tap.calls.values()), 12)
         self.assertEqual([len(u["rows"]) for u in self._uploads()], [6, 6, 3])
         self._assert_loaded_once(ids)
@@ -1531,22 +1620,6 @@ class CrashAndRecoveryTest(_ExporterTestBase):
         self.assertEqual(self._upload_ids(), [_JOB0, _JOB0])
         self._assert_loaded_once(["a-0"])
 
-    def _unreadable(self, name: str) -> dict[str, bool]:
-        """While ``on`` is set, opening ``name`` fails as when no file descriptor is left."""
-        real = spool._open_regular_nofollow_read
-        switch = {"on": False}
-
-        def flaky(path: Path, *args: Any, **kwargs: Any) -> bytes:
-            if switch["on"] and Path(path).name == name:
-                cause = OSError(errno.EMFILE, "Too many open files")
-                raise spool.SpoolSecurityError(f"Cannot safely open {path}: {cause}") from cause
-            return real(path, *args, **kwargs)
-
-        patcher = mock.patch.object(spool, "_open_regular_nofollow_read", flaky)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        return switch
-
     def test_t25_an_unreadable_file_keeps_a_sealed_batch(self) -> None:
         switch = self._unreadable("a.json")
         self._envelope("a.json", [_row("a-0")])
@@ -1578,16 +1651,22 @@ class CrashAndRecoveryTest(_ExporterTestBase):
         self.assertEqual(self._manifest()["state"], "submitted")
         switch["on"] = True
         self.server.running_gets = 0
-        self._run()
+        result = self._run()
         manifest = self._manifest()
         self.assertIsNotNone(manifest)
-        self.assertEqual(manifest["state"], "submitted")
+        # The job is done and only local work is left: the manifest says so.
+        self.assertEqual(manifest["state"], "completing")
+        self.assertEqual(self.stats["load_job"]["state"], "completing")
+        self.assertEqual(result.held, frozenset({"a.json", "b.json"}))
         self.assertEqual(self._pending_names(), ["b.json"])
         self.assertEqual((self.stats["rows_sent"], self.stats["files_drained"]), (0, 1))
         self.assertTrue(self.stats["last_error"].startswith("load_job_read_error: "))
         switch["on"] = False
         self.clock.advance(700)
+        polls = len(self.server.of("job"))
+        self.server.faults["job"].append(_UNAVAILABLE)  # a jobs.get would not get through
         self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
+        self.assertEqual(len(self.server.of("job")), polls)  # and none is sent
         self.assertEqual((self.stats["rows_sent"], self.stats["files_drained"]), (2, 1))
         self.assertIsNone(self._manifest())
         self.assertEqual(self._pending_names(), [])
@@ -1741,18 +1820,32 @@ class FailureTest(_ExporterTestBase):
         self.assertEqual(self._dead_letters(), [])
         self.assertEqual(self._pending_names(), [])
 
-    def test_t10_denied_upload_dead_letters(self) -> None:
-        denied = f"Access Denied: Table {_PROJECT}:{_DATASET}.{_TABLE}: Permission denied"
+    def test_t10_a_denied_first_upload_is_handed_over(self) -> None:
         self._envelope("a.json", [_row("a-0")])
-        self.server.faults["upload"].append(("status", 403, _error(403, denied, "accessDenied")))
-        self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
-        (entry,) = self._dead_letters()
-        self.assertEqual(entry["reason"], f"HTTP 403: {denied}")
-        self.assertEqual(entry["rows"], [_row("a-0")])
+        self.server.faults["upload"].append(_NO_JOBS)
+        result = self._run()
+        # No job exists, and insertAll needs no permission to make one: it takes the file.
+        self.assertEqual(result, BatchPass((self.dest / "a.json",), frozenset(), None, False, True))
+        manifest = self._manifest()
+        self.assertEqual((manifest["state"], manifest["job_id"], manifest["failure_reason"]),
+                         ("delegated", _JOB0, _NO_JOBS_REASON))
+        self.assertEqual(
+            self.stats["last_error"],
+            f"load_job_handed_over: {_NO_JOBS_REASON}; the pending rows of this destination "
+            "go through insertAll",
+        )
+        self.assertEqual(self.stats["load_job"]["state"], "delegated")
+        self.assertEqual(self._dead_letters(prefix=""), [])
+        self.assertEqual(self._uncertain_files(), [])
+        self.assertIsNone(self._record())
         self.assertEqual(self._upload_ids(), [_JOB0])
+        self.assertEqual(self.server.of("job"), [])
         self.assertEqual(self._table_ids(), [])
-        self.assertEqual(self._pending_names(), [])
+        self.assertEqual(self._pending_names(), ["a.json"])
+        os.unlink(self.dest / "a.json")  # the insertAll path sent it
+        self.assertEqual(self._run(), _DONE)
         self.assertIsNone(self._manifest())
+        self.assertEqual(self._upload_ids(), [_JOB0])
 
     def test_t10_quota_keeps_the_rows_and_the_id(self) -> None:
         rate = "Exceeded rate limits: too many table update operations"
@@ -1994,7 +2087,7 @@ class FailureTest(_ExporterTestBase):
         self.assertEqual(self._upload_ids(), [_JOB0])
         self._assert_loaded_once(["a-0"])
 
-    def test_t14_row_count_mismatch_dead_letters(self) -> None:
+    def test_t14_row_count_mismatch_is_set_aside_as_uncertain(self) -> None:
         cases = {
             "999": "load_job_row_count_mismatch: 3 rows sealed, the job reports 999",
             "abc": "load_job_row_count_mismatch: 3 rows sealed, "
@@ -2006,13 +2099,20 @@ class FailureTest(_ExporterTestBase):
                 self._envelope("a.json", _rows("a", 3))
                 self.server.output_rows = output_rows
                 self.assertEqual(self._run(), BatchPass((), frozenset(), None, False, True))
-                (entry,) = self._dead_letters()
-                self.assertEqual(entry["reason"], reason)
-                self.assertEqual(entry["rows"], _rows("a", 3))
+                # The job ended without an error, so it may have loaded rows: no
+                # replay may send these again.
+                self.assertEqual(self._dead_letters(prefix=""), [])
+                (entry,) = self._uncertain()
+                self.assertEqual((entry["reason"], entry["rows"], entry["job_id"]),
+                                 (reason, _rows("a", 3), _JOB0))
                 self.assertEqual(self._pending_names(), [])
                 self.assertEqual(
-                    (self.stats["rows_sent"], self.stats["rows_dead_lettered"]), (0, 3)
+                    (self.stats["rows_sent"], self.stats["rows_dead_lettered"],
+                     self.stats["rows_uncertain"], self.stats["files_uncertain"]),
+                    (0, 0, 3, 1),
                 )
+                self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_files"], 0)
+                self.assertEqual(self._pending_names(), [])
 
     def test_t14_done_without_statistics_is_success(self) -> None:
         self._envelope("a.json", _rows("a", 3))
@@ -2600,6 +2700,7 @@ class BatchingTest(_ExporterTestBase):
         self.server.faults["upload"].append(auth)
         self._run(deadline_in=30)
         manifest = self._manifest()
+        self.assertIsNotNone(manifest)  # no second upload ended the batch
         self.assertEqual((manifest["state"], manifest["job_id"]), ("sealed", _JOB0))
         self.assertEqual(manifest["last_error"],
                          "load_job_upload_deferred: too little time left after a token refresh")
@@ -2811,16 +2912,29 @@ class GuardTest(_ExporterTestBase):
         self.assertEqual(self.stats["last_error"], expected)
         self.assertEqual(self.server.requests, [])
         self.assertIsNone(self._manifest())
+        # No manifest yet: the failure backs off in memory.
+        key = str(self.dest)
+        self.assertEqual(batch_exporter._MEMORY_BACKOFF[key][0], 1)
         self.client = good
         self.clock.advance(700)
         self._run(deadline_in=10)
-        path = self.dest / batch_exporter.MANIFEST_FILENAME
-        before = path.read_bytes()
+        self.assertEqual(self._manifest()["state"], "sealed")
+        self.assertNotIn(key, batch_exporter._MEMORY_BACKOFF)
         self.client = self._client(fetch=fail)
         self.clock.advance(700)
         self.assertEqual(self._run().held, frozenset({"a.json"}))
         self.assertEqual(self.stats["last_error"], expected)
-        self.assertEqual(path.read_bytes(), before)
+        # With a manifest the failure is recorded in it, where it counts
+        # towards the retry age; nothing is left in memory.
+        manifest = self._manifest()
+        self.assertEqual(
+            (manifest["state"], manifest["last_error"], manifest["retries"],
+             manifest["last_failure_at"]),
+            ("sealed", expected, 1, self.clock.wall),
+        )
+        self.assertGreater(manifest["next_attempt_at"], self.clock.wall)
+        self.assertEqual(self.stats["files_retried"], 1)
+        self.assertNotIn(key, batch_exporter._MEMORY_BACKOFF)
         self.assertEqual(self.server.of("upload"), [])
         self.client = good
         self.clock.advance(700)
@@ -2876,6 +2990,13 @@ class GuardTest(_ExporterTestBase):
 
 _DONE = BatchPass((), frozenset(), None, False, True)
 _ACCESS_DENIED = ("accessDenied", "Access Denied: Table")
+# The reply to a jobs.insert of a caller without bigquery.jobs.create.
+_NO_JOBS_MESSAGE = (
+    f"Access Denied: Project {_PROJECT}: User does not have bigquery.jobs.create "
+    f"permission in project {_PROJECT}."
+)
+_NO_JOBS = ("status", 403, _error(403, _NO_JOBS_MESSAGE, "accessDenied"))
+_NO_JOBS_REASON = "HTTP 403: " + _NO_JOBS_MESSAGE
 _UNAVAILABLE = ("status", 503, _error(503, "Backend unavailable", "backendError"))
 _RATE_429 = (
     "status",
@@ -3050,7 +3171,7 @@ class DeadLetterOnceTest(_FailedBatchMixin, _ExporterTestBase):
         counts = dict(tap.calls)
         self.assertEqual(counts, {
             "_http_post": 1, "_save_manifest": 4, "_write_dead_letter": 2, "_unlink": 2,
-            "_drop_manifest": 1,
+            "_save_completed": 1, "_drop_manifest": 1,
         })
         swept = 0
         for name, calls in counts.items():
@@ -3070,8 +3191,12 @@ class DeadLetterOnceTest(_FailedBatchMixin, _ExporterTestBase):
                         self.assertEqual(self._table_ids(), [])
                         self.assertEqual(self._pending_names(), [])
                         self.assertIsNone(self._manifest())
+                        self.assertEqual(
+                            [batch[1:] for batch in self._record_jobs()],
+                            [("dead_letter", ["a.json", "b.json"])],
+                        )
                     swept += 1
-        self.assertEqual(swept, 20)
+        self.assertEqual(swept, 22)
 
     def test_t27_a_file_of_that_name_with_other_content_is_written_over(self) -> None:
         other_rows = json.dumps({"rows": [_row("x-0")]}).encode("ascii")
@@ -3230,15 +3355,25 @@ class RetryAgeTest(_ExporterTestBase):
                     self.assertEqual(self._dead_letters(prefix=""), [])
                 self.clock.advance(700)
                 self.assertEqual(self._run(max_retry_age_s=1500), _DONE)
-                entries = self._dead_letters()
-                self.assertEqual([entry["rows"] for entry in entries], [[_row("a-0")]])
+                # The job may have loaded the row: it is not in dead-letter, where a
+                # replay would send it again.
+                self.assertEqual(self._dead_letters(prefix=""), [])
+                entries = self._uncertain()
+                self.assertEqual([(entry["rows"], entry["job_id"]) for entry in entries],
+                                 [([_row("a-0")], _JOB0)])
                 reason = (
                     f"load_job_outcome_unknown: job {_JOB0} could not be followed for 2100 s "
-                    "and may have loaded these rows; check the table before a replay: "
+                    "and may have loaded these rows; check the job before a replay: "
                     + last_error
                 )
                 self.assertEqual(entries[0]["reason"], reason)
                 self.assertEqual(self.stats["last_error"], reason)
+                self.assertEqual(
+                    (self.stats["rows_uncertain"], self.stats["files_uncertain"],
+                     self.stats["rows_dead_lettered"], self.stats["files_dead_lettered"]),
+                    (1, 1, 0, 0),
+                )
+                self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_files"], 0)
                 self.assertEqual(self._upload_ids(), [_JOB0] * uploads)
                 self.assertEqual(self._pending_names(), [])
                 self.assertIsNone(self._manifest())
@@ -3262,6 +3397,7 @@ class RetryAgeTest(_ExporterTestBase):
             self.assertEqual(self._dead_letters(prefix=""), [])
         self.clock.advance(700)
         self.assertEqual(self._run(max_retry_age_s=1500), _DONE)
+        self.assertEqual(self._uncertain_files(), [])  # a replay may send this row
         (entry,) = self._dead_letters()
         self.assertEqual(entry["rows"], [_row("a-0")])
         self.assertEqual(
@@ -3384,6 +3520,9 @@ class SeenJobTest(_ExporterTestBase):
         with mock.patch.object(self.client, "ensure_table", side_effect=bad_name):
             self._reposts_meet_a_missing_table("load_job_table_create_failed: bad table name")
         self.assertEqual(self.server.of("tables"), [])
+        # What a table create swaps on the client is put back, also when it raises.
+        self.assertNotIn("_authed_request", vars(self.client))
+        self.assertNotIn("get_token", vars(self.client.token_provider))
 
     def test_t29_a_table_created_a_moment_ago_gets_time_to_appear(self) -> None:
         # tables.insert answers 200, and load jobs do not see the table yet.
@@ -3581,6 +3720,7 @@ class DeadlineTest(_ExporterTestBase):
         self.assertEqual(result, BatchPass((), frozenset(), self.clock.mono + 1.0, True, False))
         self.assertEqual(self.server.requests, [])
         self.assertIsNone(self._manifest())
+        self.assertEqual(self.tokens, 0)  # no token is fetched for a request that cannot start
         self.assertEqual(self._run(), _DONE)
         self._assert_loaded_once(["a-0"])
 
@@ -3642,6 +3782,194 @@ class DeadlineTest(_ExporterTestBase):
         self.assertEqual(self._run(deadline_in=30), _DONE)
         (upload,) = [call for call in calls if call["method"] == "POST"]
         self.assertEqual((upload["timeout_s"], upload.get("per_op_timeout_s")), (30.0, 30.0))
+
+    _AUTH_401 = ("status", 401, _error(401, "Invalid Credentials", "authError"))
+    _CREATE_DEFERRED = "load_job_table_create_deferred: too little time left before the deadline"
+
+    def _slow_table_creates(self, seconds: float) -> Any:
+        """Makes every POST of the client (a ``tables.insert``) take ``seconds``."""
+        real = self.client._authed_request
+
+        def slow_request(method: str, url: str, **kwargs: Any) -> Any:
+            try:
+                return real(method, url, **kwargs)
+            finally:
+                if method == "POST":
+                    self.clock.advance(seconds)
+
+        return mock.patch.object(self.client, "_authed_request", slow_request)
+
+    def test_t30_a_401_on_an_upload_with_too_little_time_left_fetches_no_token(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self.server.faults["upload"].append(self._AUTH_401)
+        with self._slow_uploads(10.0):  # the 401 arrives with 10 s left
+            result = self._run(deadline_in=20)
+        self.assertEqual(self.tokens, 1)  # the token of the upload, and no second one
+        self.assertEqual(len(self.server.of("upload")), 1)
+        self.assertEqual(result.held, frozenset({"a.json"}))
+        manifest = self._manifest()
+        self.assertEqual(
+            (manifest["state"], manifest["job_id"], manifest["last_error"]),
+            ("sealed", _JOB0, "HTTP 401: Invalid Credentials"),
+        )
+        # The refused token is not used again: the next call fetches one.
+        self.clock.advance(700)
+        self.assertEqual(self._run(), _DONE)
+        self.assertEqual(self.tokens, 2)
+        self.assertEqual(self._upload_ids(), [_JOB0, _JOB0])
+        self._assert_loaded_once(["a-0"])
+
+    def test_t30_a_401_on_a_table_create_with_too_little_time_left_ends_the_try(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self.server.faults["upload"].append(_NO_TABLE)
+        self.server.faults["tables"].append(self._AUTH_401)
+        with self._slow_table_creates(19.0):  # the 401 arrives with 1 s left
+            result = self._run(deadline_in=20)
+        # Neither a token fetch nor a second tables.insert starts that late.
+        self.assertEqual(self.tokens, 1)
+        self.assertEqual(len(self.server.of("tables")), 1)
+        self.assertEqual(result.held, frozenset({"a.json"}))
+        manifest = self._manifest()
+        self.assertEqual(
+            (manifest["state"], manifest["last_error"], manifest["table_ensured_at"]),
+            ("sealed", self._CREATE_DEFERRED, 0.0),
+        )
+        self.assertEqual(self._dead_letters(prefix=""), [])
+        self.clock.advance(700)
+        self.assertEqual(self._run(), _DONE)
+        self._assert_loaded_once(["a-0"])
+
+    def test_t30_a_second_table_create_gets_the_time_left_after_the_first(self) -> None:
+        calls = self._http_calls()
+        self._envelope("a.json", [_row("a-0")])
+        self.server.faults["upload"].append(_NO_TABLE)
+        self.server.faults["tables"].append(self._AUTH_401)
+        with self._slow_uploads(16.0), self._slow_table_creates(1.5):
+            self._run(deadline_in=20)
+        # 4 s are left for the first tables.insert, and 2.5 s for the one after the 401.
+        timeouts = [call["timeout_s"] for call in calls if call["method"] == "POST"]
+        self.assertEqual(timeouts[1:], [4.0, 2.5])
+        self.assertEqual(len(self.server.of("tables")), 2)
+        self.assertEqual(self.tokens, 2)
+        manifest = self._manifest()
+        self.assertEqual((manifest["state"], manifest["job_id"]), ("sealed", _JOB0))
+        self.assertGreater(manifest["table_ensured_at"], 0.0)
+        self.assertEqual(self.client.http_timeout_s, 5.0)
+
+    def test_t30_a_slow_token_refresh_ends_a_table_create(self) -> None:
+        def fetch() -> str:
+            self.tokens += 1
+            if self.tokens == 2:
+                self.clock.advance(19.0)  # the refresh after the 401 leaves 1 s
+            return f"tok-secret-{self.tokens:04d}"
+
+        self.client = self._client(fetch)
+        self._envelope("a.json", [_row("a-0")])
+        self.server.faults["upload"].append(_NO_TABLE)
+        self.server.faults["tables"].append(self._AUTH_401)
+        self._run(deadline_in=20)
+        self.assertEqual(len(self.server.of("tables")), 1)  # no second request that late
+        manifest = self._manifest()
+        self.assertEqual(
+            (manifest["state"], manifest["last_error"], manifest["table_ensured_at"]),
+            ("sealed", self._CREATE_DEFERRED, 0.0),
+        )
+        self.clock.advance(700)
+        self.assertEqual(self._run(), _DONE)
+        self._assert_loaded_once(["a-0"])
+
+    def test_t30_the_client_is_as_before_after_a_table_create(self) -> None:
+        cases = {
+            "created": [],
+            "refused": [_TABLE_DENIED],
+            "raises": None,
+        }
+        for name, faults in cases.items():
+            with self.subTest(name):
+                self._fresh()
+                self.client = self._client()
+                provider = self.client.token_provider
+                self._envelope("a.json", [_row("a-0")])
+                self.server.faults["upload"].append(_NO_TABLE)
+                if faults is None:
+                    boom = mock.patch.object(
+                        type(self.client), "ensure_table", side_effect=_Crash("power cut")
+                    )
+                    with boom, self.assertRaises(_Crash):
+                        self._run()
+                else:
+                    self.server.faults["tables"].extend(faults)
+                    self._run()
+                    self.assertEqual(len(self.server.of("tables")), 1)
+                # Nothing is left on the instances: the class attributes are in use again.
+                self.assertNotIn("_authed_request", vars(self.client))
+                self.assertNotIn("get_token", vars(provider))
+                self.assertEqual(self.client.http_timeout_s, 5.0)
+
+    def test_t30_no_token_is_fetched_for_an_upload_that_cannot_start(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self._run(deadline_in=10)  # sealed; too little time left to upload
+        self.assertEqual(self._manifest()["state"], "sealed")
+        self.client.token_provider.invalidate()
+        tokens = self.tokens
+        result = self._run(deadline_in=14)
+        self.assertEqual(self.tokens, tokens)
+        self.assertEqual(
+            result, BatchPass((), frozenset({"a.json"}), self.clock.mono + 14, True, False)
+        )
+        self.assertEqual(self.server.of("upload"), [])
+        self.assertEqual(self._run(), _DONE)
+        self._assert_loaded_once(["a-0"])
+
+    def test_t30_no_token_is_fetched_for_a_jobs_get_that_cannot_start(self) -> None:
+        self._job_in_flight()
+        self.client.token_provider.invalidate()
+        requests, tokens = len(self.server.requests), self.tokens
+        result = self._run(deadline_in=1.0)
+        self.assertEqual(self.tokens, tokens)
+        self.assertEqual(
+            result, BatchPass((), frozenset({"a.json"}), self.clock.mono + 1.0, True, False)
+        )
+        self.assertEqual(len(self.server.requests), requests)
+
+    def test_t30_a_slow_first_token_sends_no_late_request(self) -> None:
+        slow = {"seconds": 0.0}
+
+        def fetch() -> str:
+            self.tokens += 1
+            self.clock.advance(slow["seconds"])
+            return f"tok-secret-{self.tokens:04d}"
+
+        for step in ("seal", "upload", "jobs.get"):
+            with self.subTest(step):
+                self._fresh()
+                slow["seconds"] = 0.0
+                self.client = self._client(fetch)
+                self._envelope("a.json", [_row("a-0")])
+                if step == "upload":
+                    self._run(deadline_in=10)
+                    self.assertEqual(self._manifest()["state"], "sealed")
+                elif step == "jobs.get":
+                    self.server.running_gets = 100
+                    self._run(deadline_in=40)
+                    self.assertEqual(self._manifest()["state"], "submitted")
+                self.client.token_provider.invalidate()
+                path = self.dest / batch_exporter.MANIFEST_FILENAME
+                before = path.read_bytes() if step != "seal" else None
+                requests, start = len(self.server.requests), self.clock.mono
+                slow["seconds"] = 19.0  # the fetch leaves 1 s of the call
+                result = self._run(deadline_in=20)
+                self.assertEqual(len(self.server.requests), requests)
+                self.assertEqual(result.wake_at, start + 20)
+                self.assertTrue(result.waiting)
+                if before is None:
+                    self.assertIsNone(self._manifest())
+                else:
+                    self.assertEqual(path.read_bytes(), before)
+                slow["seconds"] = 0.0
+                self.server.running_gets = 0
+                self.assertEqual(self._run(), _DONE)
+                self._assert_loaded_once(["a-0"])
 
 
 class HandOverTest(_ExporterTestBase):
@@ -3762,16 +4090,7 @@ class LocalStateTest(_ExporterTestBase):
         self._envelope("a.json", [_row("a-0")])
         self._run(deadline_in=10)  # sealed, with too little time left to upload
         self.assertEqual(self._manifest()["state"], "sealed")
-
-        def no_token() -> str:
-            raise bigquery_rest.TokenError("token refresh failed")
-
-        working = self.client
-        self.client = self._client(no_token)
-        self._run()
-        self.assertIn(key, batch_exporter._MEMORY_BACKOFF)
-        batch_exporter._MEMORY_BACKOFF[key] = (6, self.clock.mono + 250)
-        self.client = working
+        self.assertEqual(self._back_off_in_memory(), key)  # local failures left it
         self.server.running_gets = 100
         self._run(ignore_backoff=True, deadline_in=16)
         self.assertEqual(self._manifest()["state"], "submitted")
@@ -3836,6 +4155,75 @@ class LocalStateTest(_ExporterTestBase):
         self.assertNotIn(key, batch_exporter._MEMORY_BACKOFF)
         self._assert_loaded_once(["a-0"])
 
+    def test_t32_an_early_call_that_finds_the_job_failed_ends_the_back_off(self) -> None:
+        cases = {
+            "a new job id": (("backendError", "Backend error"), "sealed"),
+            "handed over": (_BAD_ROW, "delegated"),
+            "dead-lettered": (_ACCESS_DENIED, None),
+        }
+        for name, (error, state) in cases.items():
+            with self.subTest(name):
+                self._fresh()
+                self.server.next_job_errors = [error]
+                self._job_left_running()
+                self.server.running_gets = 0
+                key = self._back_off_in_memory()
+                self._run(ignore_backoff=True)
+                # The job was followed to its end: the local failures before it are over.
+                self.assertNotIn(key, batch_exporter._MEMORY_BACKOFF)
+                self.assertEqual((self._manifest() or {}).get("state"), state)
+                self.assertEqual(self._table_ids(), [])
+
+    def test_t32_a_done_batch_that_is_stuck_is_saved_as_completing_once(self) -> None:
+        switch = self._unreadable("b.json")
+        self._envelope("a.json", [_row("a-0")])
+        self._envelope("b.json", [_row("b-0")])
+        self.server.running_gets = 100
+        self._run(deadline_in=40)
+        self.assertEqual(self._manifest()["state"], "submitted")
+        self.server.running_gets = 0
+        switch["on"] = True
+        tap = _IoTap(self)
+        self._run()
+        self.assertEqual(self._manifest()["state"], "completing")
+        self.assertEqual(
+            dict(tap.calls), {"_save_completed": 1, "_unlink": 1, "_save_manifest": 1}
+        )
+        polls = len(self.server.of("job"))
+        # Stuck again: the manifest already says so, and nothing is written.
+        for _ in range(2):
+            tap.calls.clear()
+            self.clock.advance(700)
+            result = self._run()
+            self.assertEqual(result.held, frozenset({"a.json", "b.json"}))
+            self.assertEqual(dict(tap.calls), {})
+            self.assertEqual(self._manifest()["state"], "completing")
+        switch["on"] = False
+        tap.calls.clear()
+        self.clock.advance(700)
+        self.assertEqual(self._run(), _DONE)
+        self.assertEqual(dict(tap.calls), {"_unlink": 1, "_drop_manifest": 1})
+        self.assertEqual(len(self.server.of("job")), polls)
+        self.assertEqual(self._record_jobs(), [(_JOB0, "loaded", ["a.json", "b.json"])])
+        self._assert_loaded_once(["a-0", "b-0"])
+
+    def test_t32_a_completing_batch_is_finished_by_a_disabled_call(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self.server.reply_done = True
+        with self._failing_io("_unlink", 1):
+            _run_without_oserror(self)
+        self.assertEqual(self._manifest()["state"], "completing")
+        self.assertEqual(self._pending_names(), ["a.json"])
+        requests = len(self.server.requests)
+        self.clock.advance(700)
+        # The rows are loaded: with the load-job path off, insertAll must not get the file.
+        result = self._run(enabled=False)
+        self.assertEqual(result.delegate, ())
+        self.assertEqual(len(self.server.requests), requests)
+        self.assertIsNone(self._manifest())
+        self.assertEqual(self._pending_names(), [])
+        self._assert_loaded_once(["a-0"])
+
     def test_t32_a_disabled_call_forgets_the_back_off(self) -> None:
         key = str(self.dest)
         a = self._envelope("a.json", [_row("a-0")])
@@ -3893,19 +4281,6 @@ class LocalStateTest(_ExporterTestBase):
         )
         self._assert_the_fresh_file_waits(old, ["dataset"])
 
-    def _failing_io(self, name: str, nth: int) -> Any:
-        """Makes the nth call of one I/O function fail as on a full disk."""
-        real = getattr(batch_exporter, name)
-        calls: list[int] = []
-
-        def failing(*args: Any, **kwargs: Any) -> Any:
-            calls.append(1)
-            if len(calls) == nth:
-                raise OSError(errno.ENOSPC, "No space left on device")
-            return real(*args, **kwargs)
-
-        return mock.patch.object(batch_exporter, name, failing)
-
     def test_t32_a_failing_local_write_or_unlink_does_not_raise(self) -> None:
         other_table = dict(_DESTINATION, table="other_events")
         both = {"a.json", "b.json"}
@@ -3932,6 +4307,1079 @@ class LocalStateTest(_ExporterTestBase):
                 self._assert_loaded_once(["a-0", "b-0"])
                 self.assertEqual(self._pending_names(), [])
                 self.assertEqual(self._dead_letters(prefix=""), [])
+
+
+class EndedBatchTest(_FailedBatchMixin, _ExporterTestBase):
+    """T33: a file the hook writes again after its batch is over is not sent again."""
+
+    def _again(self, name: str, rows: Any) -> Path:
+        """What outbox recovery does after the batch is over: the same name and rows."""
+        self.assertNotIn(name, self._pending_names())
+        return self._envelope(name, rows, age=5)
+
+    def _loaded(self, names: str = "a") -> None:
+        """Load one batch of one-row files; nothing of it is left but its record."""
+        for name in names:
+            self._envelope(f"{name}.json", [_row(f"{name}-0")])
+        self.server.reply_done = True
+        self.assertEqual(self._run(), _DONE)
+        self.assertEqual(self._pending_names(), [])
+        self.assertIsNone(self._manifest())
+
+    def _put_record(self, content: Any) -> Path:
+        """Put raw bytes, or the JSON of ``content``, in the place of the record."""
+        path = self.dest / _COMPLETED
+        data = content if isinstance(content, bytes) else json.dumps(content).encode("utf-8")
+        path.write_bytes(data)
+        os.chmod(path, 0o600)
+        return path
+
+    def _failed_before_its_record(self, names: str = "a") -> _IoTap:
+        """A failed batch whose rows are in dead-letter; the call died before the record."""
+        tap = _IoTap(self)
+        for name in names:
+            self._envelope(f"{name}.json", [_row(f"{name}-0")])
+        self.server.next_job_errors = [_ACCESS_DENIED]
+        tap.arm("_save_completed", 1, "before")
+        with self.assertRaises(_Crash):
+            self._run()
+        tap.count_only()
+        self.assertEqual(self._manifest()["state"], "failed")
+        self.assertEqual(self._pending_names(), [])
+        self.assertIsNone(self._record())
+        self.assertEqual(len(self._dead_letter_files()), len(names))
+        return tap
+
+    def test_t33_a_loaded_batch_is_listed_in_the_record(self) -> None:
+        self._loaded("ab")
+        self.assertEqual(self._record(), {
+            "version": 1,
+            "batches": [{
+                "job_id": _JOB0,
+                "outcome": "loaded",
+                "completed_at": self.clock.wall,
+                "files": [
+                    {
+                        "name": "a.json",
+                        "rows_sha256": hashlib.sha256(_LINE_A0).hexdigest(),
+                        "rows": 1,
+                    },
+                    {"name": "b.json", "rows_sha256": _rows_sha256([_row("b-0")]), "rows": 1},
+                ],
+            }],
+        })
+        if os.name == "posix":
+            path = self.dest / _COMPLETED
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(self._pending_names(), [])  # the record is not a pending file
+        self.assertEqual(self._files_containing(b"tok-secret"), [])
+
+    def test_t33_a_file_written_again_after_its_batch_is_removed_and_not_sent(self) -> None:
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                self._fresh()
+                self._loaded()
+                record = (self.dest / _COMPLETED).read_bytes()
+                requests = len(self.server.requests)
+                self._again("a.json", [_row("a-0")])
+                self.assertEqual(self._run(enabled=enabled, force=True), _DONE)
+                self.assertEqual(self.stats["files_already_handled"], 1)
+                self.assertEqual((self.stats["rows_sent"], self.stats["files_drained"]), (0, 0))
+                self.assertEqual(len(self.server.requests), requests)
+                self.assertEqual(self._pending_names(), [])
+                self.assertEqual((self.dest / _COMPLETED).read_bytes(), record)
+                self._assert_loaded_once(["a-0"])
+
+    def test_t33_a_file_written_again_is_removed_while_another_batch_is_in_flight(self) -> None:
+        self._loaded()
+        self.server.reply_done = False
+        self.server.running_gets = 100
+        self._envelope("b.json", [_row("b-0")])
+        self._run(deadline_in=40)
+        self.assertEqual(self._manifest()["state"], "submitted")
+        self._again("a.json", [_row("a-0")])
+        result = self._run(deadline_in=5)
+        self.assertEqual(result.held, frozenset({"b.json"}))
+        self.assertEqual(self.stats["files_already_handled"], 1)
+        self.assertEqual(self._pending_names(), ["b.json"])
+        self.server.running_gets = 0
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(self._upload_ids(), [_JOB0, _SECOND_SEAL_JOB0])
+        self._assert_loaded_once(["a-0", "b-0"])
+
+    def test_t33_other_rows_under_the_name_of_an_ended_file_are_a_new_file(self) -> None:
+        self._loaded()
+        self._again("a.json", [_row("n-0")])
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(self.stats.get("files_already_handled", 0), 0)
+        self.assertEqual((self.stats["rows_sent"], self.stats["files_drained"]), (1, 1))
+        self._assert_loaded_once(["a-0", "n-0"])
+        # The record lists the name with both digests now: either file, written
+        # again, is removed.
+        for rows in ([_row("a-0")], [_row("n-0")]):
+            self._again("a.json", rows)
+            self.assertEqual(self._run(force=True), _DONE)
+            self.assertEqual(self.stats["files_already_handled"], 1)
+        self.assertEqual(len(self.server.of("upload")), 2)
+        self._assert_loaded_once(["a-0", "n-0"])
+
+    def test_t33_the_record_is_written_before_the_first_file_is_removed(self) -> None:
+        seen = []
+        real = batch_exporter._unlink
+
+        def unlink(path: Path) -> None:
+            seen.append((Path(path).name, self._record_jobs()))
+            real(path)
+
+        self._envelope("a.json", [_row("a-0")])
+        self._envelope("b.json", [_row("b-0")])
+        with mock.patch.object(batch_exporter, "_unlink", unlink):
+            self.assertEqual(self._run(), _DONE)
+        listed = [(_JOB0, "loaded", ["a.json", "b.json"])]
+        self.assertEqual(seen, [("a.json", listed), ("b.json", listed)])
+
+    def test_t33_a_crash_after_the_record_finishes_without_asking_for_the_job(self) -> None:
+        tap = _IoTap(self)
+        self._envelope("a.json", [_row("a-0")])
+        tap.arm("_save_completed", 1, "after")
+        with self.assertRaises(_Crash):
+            self._run()
+        self.assertEqual(self._manifest()["state"], "submitted")
+        self.assertEqual(self._pending_names(), ["a.json"])
+        self.assertEqual(self._record_jobs(), [(_JOB0, "loaded", ["a.json"])])
+        polls = len(self.server.of("job"))
+        self.server.faults["job"].append(_UNAVAILABLE)  # a jobs.get would not get through
+        tap.count_only()
+        # The record says that the job loaded the rows: only local work is left.
+        self.assertEqual(self._run(), _DONE)
+        self.assertEqual(len(self.server.of("job")), polls)
+        self.assertEqual(dict(tap.calls), {"_unlink": 1, "_drop_manifest": 1})
+        self.assertEqual((self.stats["rows_sent"], self.stats["files_drained"]), (1, 1))
+        self.assertEqual(self.stats.get("files_already_handled", 0), 0)
+        self._assert_loaded_once(["a-0"])
+
+    def test_t33_a_crash_after_the_last_file_keeps_the_older_batches_listed(self) -> None:
+        self._loaded()
+        tap = _IoTap(self)
+        self._envelope("b.json", [_row("b-0")])
+        tap.arm("_unlink", 1, "after")
+        with self.assertRaises(_Crash):
+            self._run()
+        # The file is gone and the manifest is not: the next call finds no pending file.
+        self.assertEqual(self._manifest()["state"], "submitted")
+        self.assertEqual(self._pending_names(), [])
+        both = [(_JOB0, "loaded", ["a.json"]), (_SECOND_SEAL_JOB0, "loaded", ["b.json"])]
+        self.assertEqual(self._record_jobs(), both)
+        polls = len(self.server.of("job"))
+        self.server.faults["job"].append(_UNAVAILABLE)  # a jobs.get would not get through
+        tap.count_only()
+        # The record is read for the manifest alone, and it still says the job is done.
+        self.assertEqual(self._run(), _DONE)
+        self.assertEqual(len(self.server.of("job")), polls)
+        self.assertEqual(dict(tap.calls), {"_drop_manifest": 1})
+        self.assertIsNone(self._manifest())
+        self.assertEqual(self._record_jobs(), both)
+        self._assert_loaded_once(["a-0", "b-0"])
+
+    def test_t33_only_a_loaded_batch_is_finished_without_asking_for_the_job(self) -> None:
+        tap = _IoTap(self)
+        self._envelope("a.json", [_row("a-0")])
+        self.server.next_job_errors = [_ACCESS_DENIED]
+        tap.arm("_http_post", 1, "after")
+        with self.assertRaises(_Crash):
+            self._run()
+        tap.count_only()
+        self.assertEqual(self._manifest()["state"], "submitted")
+        # A record that lists the job with another outcome does not say that it loaded.
+        listed = self._file(name="a.json", rows_sha256=_rows_sha256([_row("a-0")]))
+        self._put_record({
+            "version": 1,
+            "batches": [self._batch(job_id=_JOB0, outcome="dead_letter", files=[listed])],
+        })
+        polls = len(self.server.of("job"))
+        self.server.reply_done = True
+        self.assertEqual(self._run(), _DONE)
+        self.assertGreater(len(self.server.of("job")), polls)  # the job was asked for
+        self.assertEqual((self.stats["rows_sent"], self.stats["files_drained"]), (0, 0))
+        self.assertEqual(
+            (self.stats["rows_dead_lettered"], self.stats["files_dead_lettered"]), (1, 1)
+        )
+        self.assertEqual(len(self._dead_letter_files()), 1)
+        self.assertEqual(self._pending_names(), [])
+        self.assertEqual(self._table_ids(), [])
+
+    def test_t33_a_batch_leaves_the_record_after_the_keep_time(self) -> None:
+        keep = mock.patch.object(batch_exporter, "COMPLETED_KEEP_S", 1000.0)
+        keep.start()
+        self.addCleanup(keep.stop)
+        self._loaded("a")
+        self.clock.advance(400)
+        self._loaded("b")
+        self.clock.advance(599)
+        self._loaded("c")  # the first batch is 999 s old: it stays
+        self.assertEqual([job for job, _, _ in self._record_jobs()],
+                         [_seal_job(1), _seal_job(2), _seal_job(3)])
+        self.clock.advance(1)
+        self._loaded("d")  # 1000 s old: it leaves
+        self.assertEqual([names for _, _, names in self._record_jobs()],
+                         [["b.json"], ["c.json"], ["d.json"]])
+        # Written again after that, the file of the first batch is sent as a new one.
+        self._again("a.json", [_row("a-0")])
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(self.stats.get("files_already_handled", 0), 0)
+        self.assertEqual(self._table_ids().count("a-0"), 2)
+
+    def test_t33_the_record_holds_no_more_files_than_the_cap(self) -> None:
+        cap = mock.patch.object(batch_exporter, "COMPLETED_MAX_FILES", 3)
+        cap.start()
+        self.addCleanup(cap.stop)
+
+        def listed() -> list[list[str]]:
+            return [names for _, _, names in self._record_jobs()]
+
+        self._loaded("ab")
+        self._loaded("c")
+        self.assertEqual(listed(), [["a.json", "b.json"], ["c.json"]])
+        self._loaded("d")  # four files: the oldest batch leaves
+        self.assertEqual(listed(), [["c.json"], ["d.json"]])
+        self._loaded("efgh")  # a batch larger than the cap is listed, alone
+        self.assertEqual(listed(), [["e.json", "f.json", "g.json", "h.json"]])
+        self._again("h.json", [_row("h-0")])
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(self.stats["files_already_handled"], 1)
+        self.assertEqual(self._table_ids().count("h-0"), 1)
+
+    def _batch(self, **changes: Any) -> dict[str, Any]:
+        """One valid batch of a record, with ``changes``."""
+        batch: dict[str, Any] = {
+            "job_id": _seal_job(9),
+            "outcome": "loaded",
+            "completed_at": self.clock.wall - 50,
+            "files": [self._file()],
+        }
+        batch.update(changes)
+        return batch
+
+    @staticmethod
+    def _file(**changes: Any) -> dict[str, Any]:
+        entry: dict[str, Any] = {"name": "z.json", "rows_sha256": "0" * 64, "rows": 1}
+        entry.update(changes)
+        return entry
+
+    def test_t33_an_invalid_record_is_quarantined_and_the_rows_are_sent(self) -> None:
+        def record(**changes: Any) -> dict[str, Any]:
+            return {"version": 1, "batches": [self._batch(**changes)]}
+
+        cases = [
+            ("not JSON", b"{oops", "not a JSON object"),
+            ("a list", [], "not a JSON object"),
+            ("no version", {"batches": []}, "version"),
+            ("version 0", {"version": 0, "batches": []}, "version"),
+            ("version true", {"version": True, "batches": []}, "version"),
+            ("version text", {"version": "1", "batches": []}, "version"),
+            ("no batches", {"version": 1}, "batches"),
+            ("batches not a list", {"version": 1, "batches": {}}, "batches"),
+            ("batch not an object", {"version": 1, "batches": [5]}, "batches"),
+            ("empty job id", record(job_id=""), "job_id"),
+            ("job id not text", record(job_id=7), "job_id"),
+            ("unknown outcome", record(outcome="sent"), "outcome"),
+            ("time as text", record(completed_at="5"), "completed_at"),
+            ("time not finite", record(completed_at=float("inf")), "completed_at"),
+            ("no files", record(files=[]), "files"),
+            ("files not a list", record(files={}), "files"),
+            ("file not an object", record(files=[5]), "files"),
+            ("empty name", record(files=[self._file(name="")]), "files"),
+            ("short digest", record(files=[self._file(rows_sha256="0" * 63)]), "files"),
+            ("no rows", record(files=[self._file(rows=0)]), "files"),
+        ]
+        for name, content, problem in cases:
+            with self.subTest(name):
+                self._fresh()
+                self._envelope("a.json", [_row("a-0")])
+                self._put_record(content)
+                self.server.reply_done = True
+                self.assertEqual(self._run(), _DONE)
+                reason = f"load_job_completed_invalid: {problem}"
+                (entry,) = self._dead_letters(prefix="corrupt-")
+                self.assertEqual((entry["reason"], entry["original_file"]),
+                                 (f"corrupt_envelope: {reason}", _COMPLETED))
+                self.assertEqual(self.stats["last_error"], reason)
+                self._assert_loaded_once(["a-0"])
+                self.assertEqual(self._record_jobs(), [(_JOB0, "loaded", ["a.json"])])
+        # The same record without a fault is kept, and the new batch joins it.
+        self._fresh()
+        self._envelope("a.json", [_row("a-0")])
+        self._put_record(record())
+        self.server.reply_done = True
+        self.assertEqual(self._run(), _DONE)
+        self.assertEqual(self._dead_letters(prefix=""), [])
+        self.assertEqual(
+            self._record_jobs(),
+            [(_seal_job(9), "loaded", ["z.json"]), (_JOB0, "loaded", ["a.json"])],
+        )
+
+    def test_t33_a_record_of_a_newer_version_holds_every_file(self) -> None:
+        newer = b'{"version": 2, "batches": "something new"}'
+        for case in ("enabled", "disabled", "a batch in flight"):
+            with self.subTest(case):
+                self._fresh()
+                self._envelope("a.json", [_row("a-0")])
+                if case == "a batch in flight":
+                    self.server.running_gets = 100
+                    self._run(deadline_in=40)
+                    self.assertEqual(self._manifest()["state"], "submitted")
+                self._envelope("b.json", [_row("b-0")])
+                path = self._put_record(newer)
+                requests = len(self.server.requests)
+                result = self._run(enabled=case != "disabled", force=True)
+                # Without the record a file of an ended batch could be sent again.
+                self.assertEqual(
+                    result, BatchPass((), frozenset({"a.json", "b.json"}), None, False, False)
+                )
+                self.assertTrue(
+                    self.stats["last_error"].startswith(
+                        "load_job_completed_version: version 2 is newer than this plugin"
+                    ),
+                    self.stats["last_error"],
+                )
+                self.assertIsNone(self.stats["load_job"])
+                self.assertEqual(path.read_bytes(), newer)
+                self.assertEqual(len(self.server.requests), requests)
+                self.assertEqual(self._dead_letters(prefix=""), [])
+                self.assertEqual(self._pending_names(), ["a.json", "b.json"])
+
+    def _assert_the_record_is_refused(self, path: Path) -> None:
+        result = self._run(force=True)
+        self.assertEqual(result, BatchPass((), frozenset({"a.json"}), None, False, False))
+        self.assertEqual(
+            self.stats["last_error"], "load_job_completed_refused: not a regular file"
+        )
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(self._pending_names(), ["a.json"])
+        self.assertEqual(self._dead_letters(prefix=""), [])
+
+    def test_t33_a_directory_in_the_place_of_the_record_holds_every_file(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        path = self.dest / _COMPLETED
+        path.mkdir()
+        self._assert_the_record_is_refused(path)
+        path.rmdir()
+        self.assertEqual(self._run(force=True), _DONE)
+        self._assert_loaded_once(["a-0"])
+
+    @unittest.skipUnless(os.name == "posix", "symlinks need POSIX")
+    def test_t33_a_symlinked_record_is_refused(self) -> None:
+        # The link points at a valid record that lists a.json: if it were read,
+        # the file would be removed and its row never sent.
+        entry = self._file(name="a.json", rows_sha256=_rows_sha256([_row("a-0")]))
+        target = self.root / "elsewhere.json"
+        content = json.dumps({"version": 1, "batches": [self._batch(files=[entry])]})
+        target.write_bytes(content.encode("ascii"))
+        self._envelope("a.json", [_row("a-0")])
+        path = self.dest / _COMPLETED
+        os.symlink(target, path)
+        self._assert_the_record_is_refused(path)
+        self.assertEqual(target.read_bytes(), content.encode("ascii"))
+        os.unlink(path)
+        self.assertEqual(self._run(force=True), _DONE)
+        self._assert_loaded_once(["a-0"])
+        self.assertEqual(target.read_bytes(), content.encode("ascii"))
+
+    def test_t33_a_record_that_cannot_be_written_keeps_the_files(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self._envelope("b.json", [_row("b-0")])
+        self.server.reply_done = True
+        with self._failing_io("_save_completed", 1):
+            result = _run_without_oserror(self)
+        self.assertEqual((result.delegate, result.held), ((), frozenset({"a.json", "b.json"})))
+        note = self.stats["last_error"] or ""
+        self.assertTrue(note.startswith("load_job_completed_record_error: [Errno "), note)
+        # No file is removed before the record lists it.
+        self.assertEqual(self._pending_names(), ["a.json", "b.json"])
+        self.assertIsNone(self._record())
+        self.assertEqual((self.stats["rows_sent"], self.stats["files_drained"]), (0, 0))
+        self.assertEqual((self._manifest()["state"], self.stats["load_job"]["state"]),
+                         ("completing", "completing"))
+        polls = len(self.server.of("job"))
+        self.server.faults["job"].append(_UNAVAILABLE)  # a jobs.get would not get through
+        self.clock.advance(700)
+        self.assertEqual(self._run(), _DONE)
+        self.assertEqual(len(self.server.of("job")), polls)  # and none is sent
+        self.assertEqual((self.stats["rows_sent"], self.stats["files_drained"]), (2, 2))
+        self.assertEqual(self._record_jobs(), [(_JOB0, "loaded", ["a.json", "b.json"])])
+        self._assert_loaded_once(["a-0", "b-0"])
+
+    def test_t33_a_file_written_again_that_cannot_be_read_or_removed_holds_all(self) -> None:
+        for fault in ("read", "unlink"):
+            with self.subTest(fault):
+                self._fresh()
+                switch = self._unreadable("a.json")
+                self._loaded()
+                self._again("a.json", [_row("a-0")])
+                self._envelope("b.json", [_row("b-0")])
+                requests = len(self.server.requests)
+                if fault == "read":
+                    switch["on"] = True
+                    result = _run_without_oserror(self, force=True)
+                    switch["on"] = False
+                else:
+                    with self._failing_io("_unlink", 1):
+                        result = _run_without_oserror(self, force=True)
+                # It may hold rows that are loaded: nothing is sent, and the caller
+                # gets no file to send another way.
+                self.assertEqual(
+                    (result.delegate, result.held), ((), frozenset({"a.json", "b.json"}))
+                )
+                note = self.stats["last_error"] or ""
+                self.assertTrue(note.startswith("load_job_io_error: "), note)
+                self.assertEqual(len(self.server.requests), requests)
+                self.assertEqual(self._pending_names(), ["a.json", "b.json"])
+                self.clock.advance(700)
+                self.assertEqual(self._run(force=True), _DONE)
+                self.assertEqual(self.stats["files_already_handled"], 1)
+                self._assert_loaded_once(["a-0", "b-0"])
+
+    def test_t33_a_file_with_rows_waiting_for_dead_letter_is_not_removed(self) -> None:
+        self._loaded()
+        again = self._envelope(
+            "a.json", [_row("a-0")], age=5, pending_dead_letters=[{"row": 0}]
+        )
+        requests = len(self.server.requests)
+        # Not a file a batch seals: the insertAll path owns it.
+        self.assertEqual(
+            self._run(force=True), BatchPass((again,), frozenset(), None, False, False)
+        )
+        self.assertEqual(self.stats.get("files_already_handled", 0), 0)
+        self.assertEqual(self._pending_names(), ["a.json"])
+        self.assertEqual(len(self.server.requests), requests)
+
+    def test_t33_a_file_written_again_after_a_dead_lettered_batch_is_removed(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self.server.next_job_errors = [_ACCESS_DENIED]
+        self.assertEqual(self._run(), _DONE)
+        self.assertEqual(self._record_jobs(), [(_JOB0, "dead_letter", ["a.json"])])
+        (copy,) = self._dead_letter_files()
+        before = copy.read_bytes()
+        self._again("a.json", [_row("a-0")])
+        self.assertEqual(self._run(force=True), _DONE)
+        # The rows wait in dead-letter: no second copy, and no second job.
+        self.assertEqual(self.stats["files_already_handled"], 1)
+        self.assertEqual(self._dead_letter_files(), [copy])
+        self.assertEqual(copy.read_bytes(), before)
+        self.assertEqual(self._upload_ids(), [_JOB0])
+        # A replay writes the rows under a new name, and that file is sent.
+        self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_files"], 1)
+        (replayed,) = self._pending()
+        self.assertNotEqual(replayed.name, "a.json")
+        self._age(replayed, 400)
+        self.assertEqual(self._run(), _DONE)
+        self.assertEqual(self.stats.get("files_already_handled", 0), 0)
+        self._assert_loaded_once(["a-0"])
+
+    def test_t33_a_file_rewritten_before_its_batch_failed_is_not_listed(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self._envelope("b.json", [_row("b-0")])
+        self.server.next_job_errors = [_ACCESS_DENIED]
+        self._crash_once_failed()
+        self._envelope("b.json", [_row("b-new")])  # these rows were never sealed
+        self.clock.advance(700)
+        self._run()
+        self.assertEqual(self._record_jobs(), [(_JOB0, "dead_letter", ["a.json"])])
+        self._until_quiet()
+        self.assertEqual(self._table_ids(), ["b-new"])
+        # The sealed rows of b.json were neither loaded nor copied: written again,
+        # they are sent.
+        self._again("b.json", [_row("b-0")])
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(self.stats.get("files_already_handled", 0), 0)
+        self.assertEqual(self._table_ids(), ["b-new", "b-0"])
+
+    def test_t33_a_crash_before_the_record_of_a_failed_batch_lists_it_later(self) -> None:
+        tap = self._failed_before_its_record("ab")
+        before = [path.read_bytes() for path in self._dead_letter_files()]
+        self.clock.advance(700)
+        self.assertEqual(self._run(), _DONE)
+        # The copies are found and listed; they are neither written nor counted again.
+        self.assertEqual(dict(tap.calls), {"_save_completed": 1, "_drop_manifest": 1})
+        self.assertEqual(self._record_jobs(), [(_JOB0, "dead_letter", ["a.json", "b.json"])])
+        self.assertEqual([path.read_bytes() for path in self._dead_letter_files()], before)
+        self.assertEqual(
+            (self.stats["rows_dead_lettered"], self.stats["files_dead_lettered"]), (0, 0)
+        )
+        self._again("a.json", [_row("a-0")])
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(self.stats["files_already_handled"], 1)
+        self.assertEqual(self._upload_ids(), [_JOB0])
+        self.assertEqual(len(self._dead_letter_files()), 2)
+
+    def test_t33_a_copy_that_cannot_be_read_keeps_the_failed_batch(self) -> None:
+        self._failed_before_its_record()
+        (copy,) = self._dead_letter_files()
+        switch = self._unreadable(copy.name)
+        switch["on"] = True
+        self.clock.advance(700)
+        result = self._run()
+        # Whether the copy holds the rows is not known now: the batch is not ended.
+        self.assertEqual(result.held, frozenset({"a.json"}))
+        self.assertEqual(self._manifest()["state"], "failed")
+        note = self.stats["last_error"] or ""
+        self.assertTrue(note.startswith("load_job_read_error: "), note)
+        self.assertIsNone(self._record())
+        switch["on"] = False
+        self.clock.advance(700)
+        self.assertEqual(self._run(), _DONE)
+        self.assertEqual(self._record_jobs(), [(_JOB0, "dead_letter", ["a.json"])])
+
+    def test_t33_a_copy_with_other_rows_does_not_list_the_file(self) -> None:
+        self._failed_before_its_record()
+        (copy,) = self._dead_letter_files()
+        envelope = json.loads(copy.read_bytes())
+        envelope["rows"] = [_row("other-0")]
+        copy.write_bytes(json.dumps(envelope).encode("utf-8"))
+        self.clock.advance(700)
+        self.assertEqual(self._run(), _DONE)
+        # The sealed rows are in no copy: the file is not listed as one that is handled.
+        self.assertIsNone(self._manifest())
+        self.assertIsNone(self._record())
+        self._again("a.json", [_row("a-0")])
+        self.server.reply_done = True
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(self.stats.get("files_already_handled", 0), 0)
+        self.assertEqual(self._table_ids(), ["a-0"])
+
+    def test_t33_a_failed_batch_waits_until_its_record_is_written(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self.server.next_job_errors = [_ACCESS_DENIED]
+        with self._failing_io("_save_completed", 1):
+            result = _run_without_oserror(self)
+        self.assertEqual(result.held, frozenset({"a.json"}))
+        note = self.stats["last_error"] or ""
+        self.assertTrue(note.startswith("load_job_completed_record_error: [Errno "), note)
+        self.assertEqual(self._manifest()["state"], "failed")
+        self.assertEqual(self._pending_names(), [])
+        (copy,) = self._dead_letter_files()
+        before = copy.read_bytes()
+        self.clock.advance(700)
+        self.assertEqual(self._run(), _DONE)
+        self.assertEqual(self._dead_letter_files(), [copy])
+        self.assertEqual(copy.read_bytes(), before)
+        self.assertEqual(self._record_jobs(), [(_JOB0, "dead_letter", ["a.json"])])
+
+
+class UncertainTest(_ExporterTestBase):
+    """T34: rows a job may have loaded are set aside where no replay finds them."""
+
+    _CAUSE = "load_job_status_unknown: HTTP 403: Access Denied: Job"
+    _REASON = (
+        f"load_job_outcome_unknown: job {_JOB0} could not be followed for 2100 s "
+        "and may have loaded these rows; check the job before a replay: " + _CAUSE
+    )
+
+    def _until_the_last_call(self) -> None:
+        """The job has the rows, and jobs.get is refused until the retry age is over."""
+        denied = ("status", 403, _error(403, "Access Denied: Job", "accessDenied"))
+        self.server.faults["job"].extend([denied] * 20)
+        self._run(max_retry_age_s=1500)
+        for _ in range(2):
+            self.clock.advance(700)
+            self._run(max_retry_age_s=1500)
+            self.assertEqual(self._manifest()["state"], "submitted")
+        self.clock.advance(700)
+
+    def _last_call(self) -> Any:
+        return self._run(max_retry_age_s=1500)
+
+    def _crash_before_the_source_is_removed(self) -> Path:
+        """One file; the last call dies between the copy and the unlink of the source."""
+        self._envelope("a.json", [_row("a-0")])
+        self._until_the_last_call()
+        with mock.patch.object(batch_exporter, "_unlink", side_effect=_Crash("power cut")):
+            with self.assertRaises(_Crash):
+                self._last_call()
+        self.assertEqual(self._manifest()["state"], "uncertain")
+        self.assertEqual(self._pending_names(), ["a.json"])
+        (copy,) = self._uncertain_files()
+        return copy
+
+    def _counters(self) -> tuple[int, int, int, int]:
+        names = ("rows_uncertain", "files_uncertain", "rows_dead_lettered", "files_dead_lettered")
+        a, b, c, d = (self.stats.get(name, 0) for name in names)
+        return a, b, c, d
+
+    def _assert_the_copy_is_refused(self) -> None:
+        result = _run_without_oserror(self, max_retry_age_s=1500)
+        self.assertEqual(result.held, frozenset({"a.json"}))
+        note = self.stats["last_error"] or ""
+        self.assertTrue(note.startswith("load_job_uncertain_error: "), note)
+        self.assertEqual(
+            (self._manifest()["state"], self.stats["load_job"]["state"]),
+            ("uncertain", "uncertain"),
+        )
+        self.assertEqual(self._pending_names(), ["a.json"])
+        self.assertEqual(self._dead_letters(prefix=""), [])
+        self.assertIsNone(self._record())
+
+    def test_t34_rows_a_job_may_have_loaded_are_kept_out_of_replay(self) -> None:
+        rows = _rows("a", 2)
+        source = self._envelope("a.json", rows, attempts=3)
+        written_at = json.loads(source.read_bytes())["enqueued_at"]
+        self._until_the_last_call()
+        self.assertEqual(self._last_call(), _DONE)
+        self._assert_loaded_once(["a-0", "a-1"])  # the job did load them
+        self.assertEqual(self._dead_letters(prefix=""), [])
+        self.assertEqual(self._pending_names(), [])
+        self.assertIsNone(self._manifest())
+        digest = _rows_sha256(rows)
+        identity = b"a.json\0" + digest.encode("ascii") + b"\0" + _JOB0.encode("ascii")
+        (copy,) = self._uncertain_files()
+        self.assertEqual(copy.name, f"lu-{hashlib.sha256(identity).hexdigest()[:32]}.json")
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(copy.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(copy.parent.stat().st_mode), 0o700)
+        content = copy.read_bytes()
+        self.assertEqual(json.loads(content), {
+            "version": spool.SPOOL_VERSION,
+            "destination": _DESTINATION,
+            "enqueued_at": written_at,
+            "quarantined_at": self.clock.wall,
+            "created_at": self.clock.wall,
+            "attempts": 3,
+            "reason": self._REASON,
+            "row_errors": {},
+            "rows": rows,
+            "job_id": _JOB0,
+            "job_project": _PROJECT,
+            "location": "EU",
+            "source_file": "a.json",
+            "rows_sha256": digest,
+        })
+        self.assertEqual(self.stats["last_error"], self._REASON)
+        self.assertEqual(self._counters(), (2, 1, 0, 0))
+        self.assertEqual(self._record_jobs(), [(_JOB0, "uncertain", ["a.json"])])
+        self.assertEqual(self._files_containing(b"tok-secret"), [])
+        # An ordinary replay does not see the file, and later calls leave it alone.
+        self.assertEqual(spool.replay_dead_letters(self.dest), {
+            "replayed_files": 0, "replayed_rows": 0, "skipped_files": 0, "failed_files": 0,
+        })
+        self.assertEqual(self._run(force=True), BatchPass((), frozenset(), None, False, False))
+        self.assertEqual(self._pending_names(), [])
+        self.assertEqual(copy.read_bytes(), content)
+        self.assertEqual(self._upload_ids(), [_JOB0])
+        # After a check of the job, a person moves the file into dead-letter: the
+        # envelope is one that the replay of the spool reads.
+        folder = spool.dead_letter_dir(self.dest)
+        spool.ensure_secure_dir(folder, root_boundary=self.dest)
+        os.replace(copy, folder / copy.name)
+        replayed = spool.replay_dead_letters(self.dest)
+        self.assertEqual((replayed["replayed_files"], replayed["replayed_rows"]), (1, 2))
+        (again,) = self._pending()
+        self.assertEqual(json.loads(again.read_bytes())["rows"], rows)
+
+    def test_t34_a_crash_before_the_source_is_removed_leaves_one_copy(self) -> None:
+        copy = self._crash_before_the_source_is_removed()
+        before = copy.read_bytes()
+        self.assertIsNone(self._record())
+        self.clock.advance(700)
+        self.assertEqual(self._last_call(), _DONE)
+        self.assertEqual(self._uncertain_files(), [copy])
+        self.assertEqual(copy.read_bytes(), before)
+        # The call that wrote the copy died before it could report: this one counts it.
+        self.assertEqual(self._counters(), (1, 1, 0, 0))
+        self.assertEqual(self._record_jobs(), [(_JOB0, "uncertain", ["a.json"])])
+        self.assertEqual(self._pending_names(), [])
+        self.assertIsNone(self._manifest())
+        self.assertEqual(self._dead_letters(prefix=""), [])
+        self._assert_loaded_once(["a-0"])
+
+    def test_t34_a_copy_that_is_not_of_this_batch_is_written_over(self) -> None:
+        def changed(**changes: Any) -> Any:
+            def change(envelope: dict[str, Any]) -> bytes:
+                envelope.update(changes)
+                envelope["created_at"] = 5.0
+                return json.dumps(envelope).encode("utf-8")
+            return change
+
+        def without_job(envelope: dict[str, Any]) -> bytes:
+            del envelope["job_id"]
+            envelope["created_at"] = 5.0
+            return json.dumps(envelope).encode("utf-8")
+
+        cases = {
+            "torn": lambda envelope: b'{"rows": [',
+            "other rows": changed(rows=[_row("x-0")]),
+            "another job": changed(job_id=_JOB1),
+            "no job id": without_job,
+        }
+        for name, damage in cases.items():
+            with self.subTest(name):
+                self._fresh()
+                copy = self._crash_before_the_source_is_removed()
+                copy.write_bytes(damage(json.loads(copy.read_bytes())))
+                self.clock.advance(700)
+                self.assertEqual(self._last_call(), _DONE)
+                (entry,) = self._uncertain()
+                self.assertEqual(
+                    (entry["rows"], entry["job_id"], entry["created_at"]),
+                    ([_row("a-0")], _JOB0, self.clock.wall),
+                )
+                self.assertEqual(self._uncertain_files(), [copy])
+                self.assertEqual(self._counters(), (1, 1, 0, 0))
+                self.assertEqual(self._pending_names(), [])
+                self.assertEqual(self._dead_letters(prefix=""), [])
+
+    @unittest.skipUnless(os.name == "posix", "symlinks need POSIX")
+    def test_t34_a_symlink_in_the_place_of_the_copy_is_refused(self) -> None:
+        copy = self._crash_before_the_source_is_removed()
+        target = self.root / "outside.json"
+        target.write_bytes(b"outside")
+        os.unlink(copy)
+        os.symlink(target, copy)
+        self.clock.advance(700)
+        self._assert_the_copy_is_refused()
+        self.assertEqual(target.read_bytes(), b"outside")
+        self.assertTrue(copy.is_symlink())
+        os.unlink(copy)
+        self.clock.advance(700)
+        self.assertEqual(self._last_call(), _DONE)
+        self.assertEqual([entry["rows"] for entry in self._uncertain()], [[_row("a-0")]])
+        self.assertEqual(target.read_bytes(), b"outside")
+        self.assertEqual(self._pending_names(), [])
+
+    @unittest.skipUnless(os.name == "posix", "symlinks need POSIX")
+    def test_t34_a_symlinked_directory_is_refused(self) -> None:
+        outside = self.root / "outside"
+        outside.mkdir(mode=0o700)
+        os.symlink(outside, self.dest / _UNCERTAIN_DIR)
+        self._envelope("a.json", [_row("a-0")])
+        self._until_the_last_call()
+        self._assert_the_copy_is_refused()
+        self.assertEqual(list(outside.iterdir()), [])
+        os.unlink(self.dest / _UNCERTAIN_DIR)
+        self.clock.advance(700)
+        self.assertEqual(self._last_call(), _DONE)
+        self.assertEqual([entry["rows"] for entry in self._uncertain()], [[_row("a-0")]])
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(self._pending_names(), [])
+
+    def test_t34_a_copy_that_cannot_be_written_keeps_the_batch(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self._until_the_last_call()
+        with self._failing_io("_write_uncertain", 1):
+            self._assert_the_copy_is_refused()
+        self.assertEqual(self._uncertain_files(), [])
+        self.clock.advance(700)
+        self.assertEqual(self._last_call(), _DONE)
+        self.assertEqual(self._counters(), (1, 1, 0, 0))
+        self.assertEqual(self._pending_names(), [])
+
+    def test_t34_a_crash_at_any_write_of_the_last_call_keeps_one_copy_of_each_file(
+        self,
+    ) -> None:
+        def prepare() -> _IoTap:
+            self._fresh()
+            tap = _IoTap(self)
+            self._envelope("a.json", [_row("a-0")])
+            self._envelope("b.json", [_row("b-0")])
+            self._until_the_last_call()
+            tap.calls.clear()
+            return tap
+
+        tap = prepare()
+        self.assertEqual(self._last_call(), _DONE)
+        clean = dict(tap.calls)
+        self.assertEqual(clean, {
+            "_save_manifest": 1,
+            "_write_uncertain": 2,
+            "_unlink": 2,
+            "_save_completed": 1,
+            "_drop_manifest": 1,
+        })
+        swept = 0
+        for name, count in clean.items():
+            for nth in range(1, count + 1):
+                for when in ("before", "after"):
+                    with self.subTest(io=name, nth=nth, when=when):
+                        tap = prepare()
+                        tap.arm(name, nth, when)
+                        for _ in range(4):
+                            try:
+                                self._last_call()
+                            except _Crash:
+                                batch_exporter._MEMORY_BACKOFF.clear()
+                            if self._manifest() is None:
+                                break
+                            self.clock.advance(700)
+                        self.assertEqual(tap.fired, 1)
+                        self.assertIsNone(self._manifest())
+                        self.assertEqual(
+                            sorted(row["event_id"] for entry in self._uncertain()
+                                   for row in entry["rows"]),
+                            ["a-0", "b-0"],
+                        )
+                        self.assertEqual(len(self._uncertain_files()), 2)
+                        self.assertEqual(self._dead_letters(prefix=""), [])
+                        self.assertEqual(self._pending_names(), [])
+                        self._assert_loaded_once(["a-0", "b-0"])
+                        self.assertEqual(
+                            self._record_jobs(), [(_JOB0, "uncertain", ["a.json", "b.json"])]
+                        )
+                        swept += 1
+        self.assertEqual(swept, 14)
+
+    def test_t34_a_file_written_again_after_it_was_set_aside_is_removed(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self._until_the_last_call()
+        self.assertEqual(self._last_call(), _DONE)
+        (copy,) = self._uncertain_files()
+        before = copy.read_bytes()
+        self._envelope("a.json", [_row("a-0")], age=5)  # outbox recovery
+        self.assertEqual(self._run(force=True), _DONE)
+        self.assertEqual(self.stats["files_already_handled"], 1)
+        self.assertEqual(self._pending_names(), [])
+        self.assertEqual(self._upload_ids(), [_JOB0])
+        self.assertEqual(self._uncertain_files(), [copy])
+        self.assertEqual(copy.read_bytes(), before)
+        self._assert_loaded_once(["a-0"])
+
+    def test_t34_a_batch_that_was_never_submitted_goes_to_dead_letter(self) -> None:
+        # No request got through: no job can have loaded the rows, and a replay is safe.
+        self._envelope("a.json", [_row("a-0")])
+        self.server.faults["upload"].extend([_RATE_429] * 4)
+        self._run(max_retry_age_s=1500)
+        for _ in range(2):
+            self.clock.advance(700)
+            self._run(max_retry_age_s=1500)
+            self.assertEqual(self._manifest()["state"], "sealed")
+        self.clock.advance(700)
+        self.assertEqual(self._last_call(), _DONE)
+        self.assertEqual(self._uncertain_files(), [])
+        (entry,) = self._dead_letters()
+        self.assertEqual(
+            (entry["rows"], entry["reason"]),
+            ([_row("a-0")],
+             "max_retry_age_exceeded: HTTP 429: Exceeded rate limits: "
+             "too many table update operations"),
+        )
+        self.assertEqual(self._counters(), (0, 0, 1, 1))
+        self.assertEqual(self._record_jobs(), [(_JOB0, "dead_letter", ["a.json"])])
+        self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+        self.assertEqual(self._table_ids(), [])
+
+
+class DeniedUploadTest(_ExporterTestBase):
+    """T35: only the first upload of a job id, refused with a plain 403, is handed over."""
+
+    def test_t35_a_denied_repost_is_not_handed_over(self) -> None:
+        # The first upload got no clear answer: a job of this id may exist, so the
+        # files are not left to insertAll, which would send the rows a second time.
+        a = self._envelope("a.json", [_row("a-0")])
+        self.server.faults["upload"].append(_UNAVAILABLE)
+        self.server.faults["upload"].extend([_NO_JOBS] * 8)
+        states = []
+        for _ in range(8):
+            result = self._run()
+            self.assertNotIn(a, result.delegate)
+            if self._manifest() is None:
+                break
+            states.append(self._manifest()["state"])
+            self.clock.advance(700)
+        self.assertGreaterEqual(len(states), 2)
+        self.assertEqual(set(states), {"submitted"})
+        # jobs.get missed the job for long: no job exists, and a replay is safe.
+        (entry,) = self._dead_letters()
+        self.assertEqual((entry["rows"], entry["reason"]), ([_row("a-0")], _NO_JOBS_REASON))
+        self.assertEqual(self._uncertain_files(), [])
+        self.assertEqual(self._pending_names(), [])
+        self.assertEqual(self._table_ids(), [])
+
+    def test_t35_a_denied_upload_of_a_job_that_was_seen_is_not_handed_over(self) -> None:
+        a = self._envelope("a.json", [_row("a-0")])
+        self._run(deadline_in=10)  # sealed, with too little time left to upload
+        path = self.dest / batch_exporter.MANIFEST_FILENAME
+        manifest = json.loads(path.read_bytes())
+        self.assertEqual((manifest["state"], manifest["job_seen"]), ("sealed", False))
+        manifest["job_seen"] = True  # a state that no call writes: the job exists
+        path.write_bytes(json.dumps(manifest).encode("utf-8"))
+        self.server.faults["upload"].append(_NO_JOBS)
+        result = self._run()
+        self.assertNotIn(a, result.delegate)
+        self.assertNotEqual((self._manifest() or {}).get("state"), "delegated")
+
+    def test_t35_a_denied_first_upload_of_a_later_job_id_is_handed_over(self) -> None:
+        a = self._envelope("a.json", [_row("a-0")])
+        self.server.next_job_errors = [("backendError", "The job met a passing fault")]
+        self._run()
+        manifest = self._manifest()
+        self.assertEqual((manifest["state"], manifest["job_id"]), ("sealed", _JOB1))
+        # The first job failed and loaded nothing; no job of the new id exists.
+        self.server.faults["upload"].append(_NO_JOBS)
+        self.clock.advance(700)
+        self.assertEqual(self._run(), BatchPass((a,), frozenset(), None, False, True))
+        manifest = self._manifest()
+        self.assertEqual((manifest["state"], manifest["job_id"], manifest["failure_reason"]),
+                         ("delegated", _JOB1, _NO_JOBS_REASON))
+        self.assertEqual(self._upload_ids(), [_JOB0, _JOB1])
+        self.assertEqual(self._dead_letters(prefix=""), [])
+        self.assertEqual(self._table_ids(), [])
+
+    def test_t35_each_later_batch_is_refused_once_and_handed_over(self) -> None:
+        # The exporter keeps no note of the refusal: when the caller is given the
+        # permission, the next batch loads.
+        a = self._envelope("a.json", [_row("a-0")])
+        self.server.faults["upload"].append(_NO_JOBS)
+        self.assertEqual(self._run(), BatchPass((a,), frozenset(), None, False, True))
+        os.unlink(a)  # the insertAll path sent it
+        b = self._envelope("b.json", [_row("b-0")])
+        self.server.faults["upload"].append(_NO_JOBS)
+        self.assertEqual(self._run(), BatchPass((b,), frozenset(), None, False, True))
+        self.assertEqual(self._manifest()["job_id"], _SECOND_SEAL_JOB0)
+        os.unlink(b)
+        self._envelope("c.json", [_row("c-0")])
+        self.assertEqual(self._run(), _DONE)
+        self.assertEqual(self._table_ids(), ["c-0"])
+        self.assertEqual(self._dead_letters(prefix=""), [])
+
+
+class JobReasonTest(_ExporterTestBase):
+    """T36: a job that failed for a passing reason of the service gets a new job id."""
+
+    _MESSAGE = "The job met a passing fault"
+
+    def test_t36_a_passing_failure_of_the_job_is_tried_again_soon(self) -> None:
+        for reason in ("jobBackendError", "jobInternalError", "badGateway"):
+            with self.subTest(reason):
+                self._fresh()
+                self._envelope("a.json", [_row("a-0")])
+                self.server.next_job_errors = [(reason, self._MESSAGE)]
+                result = self._run()
+                self.assertEqual(result.held, frozenset({"a.json"}))
+                manifest = self._manifest()
+                self.assertEqual(
+                    (manifest["state"], manifest["job_id"], manifest["attempt"],
+                     manifest["last_error"]),
+                    ("sealed", _JOB1, 1, f"{reason}: {self._MESSAGE}"),
+                )
+                delay = manifest["next_attempt_at"] - manifest["last_failure_at"]
+                self.assertTrue(0.5 <= delay <= 1.0, delay)  # the first step, not a quota wait
+                self.assertEqual(self._dead_letters(prefix=""), [])
+                self.assertEqual(self._uncertain_files(), [])
+                self.assertEqual(self._pending_names(), ["a.json"])
+                self.clock.advance(5)
+                self.assertEqual(self._run(), _DONE)
+                self.assertEqual(self._upload_ids(), [_JOB0, _JOB1])
+                self._assert_loaded_once(["a-0"])
+
+    def test_t36_a_job_over_the_rate_limit_waits_as_for_a_quota(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self.server.next_job_errors = [("jobRateLimitExceeded", self._MESSAGE)] * 2
+        waits = []
+        for job_id in (_JOB1, _JOB2):
+            result = self._run()
+            self.assertEqual(result.held, frozenset({"a.json"}))
+            manifest = self._manifest()
+            self.assertEqual((manifest["state"], manifest["job_id"]), ("sealed", job_id))
+            waits.append(manifest["next_attempt_at"] - manifest["last_failure_at"])
+            self.assertEqual(self._dead_letters(prefix=""), [])
+            self.clock.advance(1300)
+        self.assertEqual(waits, [600.0, 1200.0])
+        self.assertEqual(self._run(), _DONE)
+        self.assertEqual(self._upload_ids(), [_JOB0, _JOB1, _JOB2])
+        self._assert_loaded_once(["a-0"])
+
+    def test_t36_a_reason_that_is_not_listed_still_ends_the_batch(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self.server.next_job_errors = [("jobSomethingElse", self._MESSAGE)]
+        self.assertEqual(self._run(), _DONE)
+        (entry,) = self._dead_letters()
+        self.assertEqual(entry["reason"], f"jobSomethingElse: {self._MESSAGE}")
+        self.assertEqual(self._upload_ids(), [_JOB0])
+        self.assertEqual(self._table_ids(), [])
+
+
+class TokenFailureTest(_ExporterTestBase):
+    """T37: a token failure of a batch with a manifest is recorded there, and ages."""
+
+    _ERROR = "load_job_token_error: no credentials"
+
+    def _without_a_token(self) -> Any:
+        def fail() -> str:
+            raise bigquery_rest.TokenError("no credentials")
+
+        return self._client(fetch=fail)
+
+    def _submitted(self, **run: Any) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self.server.running_gets = 100
+        self._run(deadline_in=40, **run)
+        self.assertEqual(self._manifest()["state"], "submitted")
+
+    def test_t37_a_token_failure_of_a_submitted_batch_is_recorded_in_the_manifest(self) -> None:
+        self._submitted()
+        good, self.client = self.client, self._without_a_token()
+        gets = len(self.server.of("job"))
+        self.clock.advance(700)
+        result = self._run()
+        self.assertEqual(result.held, frozenset({"a.json"}))
+        manifest = self._manifest()
+        self.assertEqual(
+            (manifest["state"], manifest["last_error"], manifest["retries"],
+             manifest["last_failure_at"]),
+            ("submitted", self._ERROR, 1, self.clock.wall),
+        )
+        self.assertGreater(manifest["next_attempt_at"], self.clock.wall)
+        self.assertEqual(self.stats["last_error"], self._ERROR)
+        self.assertNotIn(str(self.dest), batch_exporter._MEMORY_BACKOFF)
+        self.assertEqual(len(self.server.of("job")), gets)
+        self.client = good
+        self.server.running_gets = 0
+        self.clock.advance(700)
+        self.assertEqual(self._run(), _DONE)
+        self._assert_loaded_once(["a-0"])
+
+    def test_t37_a_submitted_batch_without_a_token_for_too_long_is_uncertain(self) -> None:
+        self._submitted(max_retry_age_s=1500)
+        self.client = self._without_a_token()
+        for _ in range(3):
+            self.clock.advance(700)
+            self._run(max_retry_age_s=1500)
+            self.assertEqual(self._manifest()["state"], "submitted")
+        self.clock.advance(700)
+        self.assertEqual(self._run(max_retry_age_s=1500), _DONE)
+        # The job has the rows and could not be asked: no replay may send them.
+        self.assertEqual(self._dead_letters(prefix=""), [])
+        (entry,) = self._uncertain()
+        self.assertEqual(
+            (entry["rows"], entry["job_id"], entry["reason"]),
+            ([_row("a-0")], _JOB0,
+             f"load_job_outcome_unknown: job {_JOB0} could not be followed for 2100 s and "
+             f"may have loaded these rows; check the job before a replay: {self._ERROR}"),
+        )
+        self.assertEqual(self._pending_names(), [])
+        self.assertIsNone(self._manifest())
+        self._assert_loaded_once(["a-0"])
+
+    def test_t37_a_sealed_batch_without_a_token_for_too_long_goes_to_dead_letter(self) -> None:
+        self._envelope("a.json", [_row("a-0")])
+        self._run(deadline_in=10, max_retry_age_s=1500)  # sealed; no time left to upload
+        self.assertEqual(self._manifest()["state"], "sealed")
+        self.client = self._without_a_token()
+        for _ in range(3):
+            self.clock.advance(700)
+            self._run(max_retry_age_s=1500)
+            self.assertEqual(self._manifest()["state"], "sealed")
+            self.assertEqual(self._dead_letters(prefix=""), [])
+        self.clock.advance(700)
+        self.assertEqual(self._run(max_retry_age_s=1500), _DONE)
+        # No upload was ever sent: a replay sends the rows.
+        (entry,) = self._dead_letters()
+        self.assertEqual(
+            (entry["rows"], entry["reason"]),
+            ([_row("a-0")], f"max_retry_age_exceeded: {self._ERROR}"),
+        )
+        self.assertEqual(self._uncertain_files(), [])
+        self.assertEqual(self.server.of("upload"), [])
+        self.assertEqual(self._record_jobs(), [(_JOB0, "dead_letter", ["a.json"])])
+        self.assertNotIn(str(self.dest), batch_exporter._MEMORY_BACKOFF)
 
 
 if __name__ == "__main__":
