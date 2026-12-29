@@ -88,7 +88,9 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
 
   A reply has a time only if all of this holds:
   - **It is read in time**: by the call's own `PostInvocation` if the report
-    gives the reply's text, or by the `Stop` right after it. Until then, the
+    gives the reply's text or has neither `modelOutput` nor `modelThinking`, or
+    by the `Stop` right after it. A report without these fields, as Antigravity
+    CLI 1.6.5 sends it, comes after the call's steps. With an empty one, the
     rest of the call's part can still come, such as the reply of a retry. Any
     other hook in between ends the wait, except the reports below that are
     known to be another call's. So does a `Stop` of another execution (with
