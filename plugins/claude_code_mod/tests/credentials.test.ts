@@ -250,11 +250,36 @@ test('rows refused for want of billing keep a notice up when /bqaa-status check 
   await startSession($)
   await world.clock.advance(5000)
   expect((await band($)).line).toBe(BILLING_LINE)
-  for (const reply of [API_OFF, TABLE_FOUND]) {
+  // What refused the rows stays the notice; what refused the check is the
+  // last error.
+  for (const [reply, lastError] of [
+    [DENIED, 'destination check: HTTP 403: Access Denied: Table my-gcp-project:agent_analytics.agent_events'],
+    [API_OFF, 'destination check: HTTP 403: BigQuery API has not been used'],
+    [TABLE_FOUND, 'destination check: BigQuery found my-gcp-project.agent_analytics.agent_events'],
+  ] as const) {
     world.replies = [reply]
-    await $.command.run({ command: 'bqaa-status', args: 'check', ...COMMAND })
-    expect((await band($)).line).toBe(API_LINE)
+    const checked = (await $.command.run({ command: 'bqaa-status', args: 'check', ...COMMAND })).text ?? ''
+    expect(checked).toContain(lastError)
+    expect(checked).toContain('cause: HTTP 403: Access Denied: BigQuery BigQuery: Streaming insert is not allowed in the free tier')
+    expect((await band($)).line).toBe(BILLING_LINE)
   }
+  expect(world.toasts).toEqual([`BQAA: ${BILLING_LINE}`])
+})
+
+test('rows an organization policy refuses after a billing notice end it, and nobody is told rows are written again', { options: OPTIONS }, async ($, on) => {
+  const world = setUp(on)
+  world.replies = [FREE_TIER]
+  await startSession($)
+  await $.tool.call({ tool: 'Read', file_path: 'a.ts' })
+  await world.clock.advance(5000)
+  expect((await band($)).line).toBe(BILLING_LINE)
+  world.replies = [refusal('vpcServiceControls', 'Request violates VPC Service Controls.')]
+  await $.tool.call({ tool: 'Read', file_path: 'b.ts' })
+  await world.clock.advance(5000)
+  expect((await band($)).line).toBeUndefined()
+  // The status line has the cause, and every row refused so far.
+  expect(world.statusLines.at(-1)).toBe('BQAA: 5 row(s) refused (HTTP 403: Request violates VPC Service Controls.); fix, then /bqaa-backfill')
+  expect(world.transcript.filter(l => l.includes('rows are being written again'))).toEqual([])
 })
 
 test('the API enabled and billing found off next is a new notice that still counts the rows refused before', { options: OPTIONS }, async ($, on) => {

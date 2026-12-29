@@ -91,13 +91,15 @@ export type InsertOutcome =
   | { kind: 'auth'; message: string }
   // The table (or dataset) does not exist.
   | { kind: 'not-found'; message: string }
-  // Needs the person's action (permissions, billing, bad request); `denied`
-  // says which, where BigQuery refused the request whatever its rows.
+  // Needs the person's action (permissions, billing, a policy, bad request);
+  // `denied` says which, for a cause the mod has a fix to give.
   | { kind: 'rejected'; message: string; denied?: Denial }
 
 const RETRYABLE_REASONS = new Set(['rateLimitExceeded', 'quotaExceeded', 'userRateLimitExceeded', 'backendError', 'internalError', 'timeout', 'stopped'])
 
-type ApiError = { error?: { code?: number; message?: string; status?: string; errors?: { reason?: string; message?: string }[] } }
+// What is read of an error answer: `reason` is its first error's, `details`
+// the reasons its ErrorInfo entries give and the service each is about.
+type ApiError = { message: string | null; status: string; reason: string; details: { reason: string; service: string }[] }
 
 const parseJson = <T>(text: string): T | null => {
   try {
@@ -107,24 +109,53 @@ const parseJson = <T>(text: string): T | null => {
   }
 }
 
-// Error text from an answer, redacted before it is cut: cut first, a
-// credential across the cap would leave a piece too short to match.
-export function apiErrorMessage(answer: HttpAnswer): string {
-  const body = parseJson<ApiError>(answer.text)
-  const message = body?.error?.message ?? redactDiagnostic(answer.text, 300)
-  return redactDiagnostic(`HTTP ${answer.status}: ${message}`, 1000)
+// An answer's JSON can hold anything anywhere, and a throw while it is read
+// would lose the rows sent: each part is checked, never converted.
+const textOf = (value: unknown): string => (typeof value === 'string' ? value : '')
+const listOf = (value: unknown): unknown[] => (Array.isArray(value) ? value : [])
+const fieldOf = (value: unknown, name: string): unknown => (value !== null && typeof value === 'object' ? (value as Record<string, unknown>)[name] : undefined)
+
+function parseApiError(answer: HttpAnswer): ApiError {
+  const error = fieldOf(parseJson<unknown>(answer.text), 'error')
+  const message = fieldOf(error, 'message')
+  return {
+    message: typeof message === 'string' ? message : null,
+    status: textOf(fieldOf(error, 'status')),
+    reason: textOf(fieldOf(listOf(fieldOf(error, 'errors'))[0], 'reason')),
+    details: listOf(fieldOf(error, 'details')).map(d => ({ reason: textOf(fieldOf(d, 'reason')), service: textOf(fieldOf(fieldOf(d, 'metadata'), 'service')) })),
+  }
 }
 
+// Error text from an answer, redacted before it is cut: cut first, a
+// credential across the cap would leave a piece too short to match.
+export function apiErrorMessage(answer: HttpAnswer, error: ApiError = parseApiError(answer)): string {
+  return redactDiagnostic(`HTTP ${answer.status}: ${error.message ?? redactDiagnostic(answer.text, 300)}`, 1000)
+}
+
+// How much of a message is read for its cause: BigQuery's say it at the start.
+const CAUSE_CHARS = 1024
+const BILLING_REASONS = new Set(['billingNotEnabled', 'accountDisabled'])
+const BILLING_TEXT = /free tier|billing (?:has not been|is not) enabled|requires billing to be enabled/i
+// The BigQuery API itself, with at most its service name in between: not
+// another API, nor something else that is disabled.
+const API_OFF_TEXT = /\bBigQuery API(?: \([^)]{1,64}\))? (?:has not been (?:used|enabled)|is (?:disabled|not enabled))\b/i
+const POLICY_TEXT = /VPC ?Service ?Controls/i
+
 // What a 403 says is missing, or null when it is none of these. BigQuery
-// gives all three the status PERMISSION_DENIED, and a streaming insert in the
-// free tier the reason of a missing permission (accessDenied), so billing and
-// the API are looked for first, in the message too.
-function denialOf(body: ApiError | null): Denial | null {
-  const reason = body?.error?.errors?.[0]?.reason
-  const message = body?.error?.message ?? ''
-  if (reason === 'billingNotEnabled' || /free tier|billing has not been enabled/i.test(message)) return 'billing'
-  if (reason === 'accessNotConfigured' || /\bAPI\b.*\b(has not been used|is disabled)\b/.test(message)) return 'api-disabled'
-  if (reason === 'accessDenied' || body?.error?.status === 'PERMISSION_DENIED') return 'permission'
+// gives most 403s the status PERMISSION_DENIED, and a streaming insert in the
+// free tier the reason of a missing permission (accessDenied) too, so the
+// other causes are looked for first, in the message as well, and the status
+// counts only where no reason names a cause of its own (responseTooLarge).
+function denialOf({ message, status, reason, details }: ApiError): Denial | null {
+  const text = (message ?? '').slice(0, CAUSE_CHARS)
+  const detail = (name: string) => details.find(d => d.reason === name)
+  if (BILLING_REASONS.has(reason) || detail('BILLING_DISABLED') || BILLING_TEXT.test(text)) return 'billing'
+  const off = detail('SERVICE_DISABLED')
+  if (off && off.service !== '' && off.service !== 'bigquery.googleapis.com') return null
+  if (off || reason === 'accessNotConfigured' || API_OFF_TEXT.test(text)) return 'api-disabled'
+  // An organization's policy: no role on the table changes it.
+  if (detail('SECURITY_POLICY_VIOLATED') || POLICY_TEXT.test(text)) return null
+  if (reason === 'accessDenied' || (status === 'PERMISSION_DENIED' && (reason === '' || reason === 'forbidden'))) return 'permission'
   return null
 }
 
@@ -150,20 +181,19 @@ export function classifyInsert(answer: HttpAnswer, rowCount: number): InsertOutc
       if (typeof index !== 'number' || !Number.isInteger(index) || index < 0 || index >= rowCount) return unknown
       if (!Array.isArray(reasons) || reasons.some(r => r === null || typeof r !== 'object')) return unknown
       const list = reasons as { reason?: unknown; message?: unknown }[]
-      if (list.length > 0 && list.every(r => RETRYABLE_REASONS.has(String(r.reason ?? '')))) retry.add(index)
-      else rejected.set(index, redactDiagnostic(list.map(r => `${String(r.reason ?? 'error')}: ${String(r.message ?? '')}`.trim()).join('; '), 1000) || 'rejected')
+      if (list.length > 0 && list.every(r => RETRYABLE_REASONS.has(textOf(r.reason)))) retry.add(index)
+      else rejected.set(index, redactDiagnostic(list.map(r => `${textOf(r.reason) || 'error'}: ${textOf(r.message)}`.trim()).join('; '), 1000) || 'rejected')
     }
     if (rejected.size === 0 && retry.size === 0) return { kind: 'ok' }
     return { kind: 'partial', rejected, retry }
   }
-  const body = parseJson<ApiError>(answer.text)
-  const reason = body?.error?.errors?.[0]?.reason ?? ''
-  const message = apiErrorMessage(answer)
+  const error = parseApiError(answer)
+  const message = apiErrorMessage(answer, error)
   if (status === 401) return { kind: 'auth', message }
   if (status === 404) return { kind: 'not-found', message }
-  if (status === 403 && RETRYABLE_REASONS.has(reason)) return { kind: 'retry', message }
+  if (status === 403 && RETRYABLE_REASONS.has(error.reason)) return { kind: 'retry', message }
   if (status === 408 || status === 429 || status >= 500) return { kind: 'retry', message }
-  const denied = status === 403 ? denialOf(body) : null
+  const denied = status === 403 ? denialOf(error) : null
   if (denied !== null) return { kind: 'rejected', message, denied }
   if (status === 403 || status === 400) return { kind: 'rejected', message }
   return { kind: 'retry', message }
