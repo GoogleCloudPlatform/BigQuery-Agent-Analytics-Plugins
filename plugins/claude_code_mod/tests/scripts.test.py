@@ -743,6 +743,9 @@ BASE = ['--project', PROJECT, '--dataset', DATASET]
 # The command the docs show (docs/service-account-auth.md, "Set it up").
 DOCUMENTED = [*BASE, '--no-create-dataset', '--no-create-table', '--service-account', 'bqaa-row-writer',
               '--writer-role', 'row-writer', '--token-creator', TOKEN_CREATORS, '--reader', READERS]
+# What a team adds to the project and dataset, as the bootstrap's hint, setup.sh --team and /bqaa-mod-setup show it.
+TEAM_FLAGS = ('--service-account bqaa-row-writer --writer-role row-writer '
+              '--token-creator group:WRITERS --reader group:READERS')
 
 
 class Called(Exception):
@@ -821,6 +824,8 @@ def setup_dry_run_checks():
           and 'BQAA_TABLE' in out and 'BQAA_LOCATION' in out and '--quota-project' in out
           and 'GOOGLE_CLOUD_QUOTA_PROJECT' in out and 'set-quota-project' not in out.replace('-\n', '-'),
           f'{status} {out!r} {err!r}')
+    check('--help shows the flags for a team table on one line, ready to copy',
+          any(line.strip() == TEAM_FLAGS for line in out.splitlines()), out)
     status, out, err = attempt(*BASE, '--no-create-dataset', '--no-create-table')
     check('--no-create-dataset and --no-create-table are accepted, and change nothing',
           status == 0 and plan(*BASE) == steps_of(out), f'{status} {err!r}')
@@ -879,6 +884,12 @@ def setup_refusal_checks():
          'take user:, group: or serviceAccount: members'),
         ('a principal with no prefix', [*BASE, '--principal', 'someone@example.com'],
          '--principal must start with one of'),
+        ('a principal with no --writer-role', [*BASE, '--principal', 'user:alice@example.com'],
+         '--writer-role is required to give user:alice@example.com access'),
+        ('a service account with no --writer-role', [*BASE, '--service-account', 'bqaa-writer'],
+         f'--writer-role is required to give serviceAccount:bqaa-writer@{PROJECT}.iam.gserviceaccount.com access'),
+        ('a principal with no --writer-role, which is told the flags for a team table',
+         [*BASE, '--principal', 'user:alice@example.com'], TEAM_FLAGS),
         ('a project that is no project id', ['--project', 'My Project', '--dataset', DATASET],
          'is not a project id'),
         ('a project that ends in a newline', ['--project', PROJECT + '\n', '--dataset', DATASET],
@@ -901,8 +912,8 @@ def setup_refusal_checks():
             status, out, err = attempt(*argv, *mode)
             check(f'refused, before any program or plan{" (even with --execute)" if mode else ""}: {what}',
                   status == 1 and fragment in err and out == '', f'{status} {out!r} {err!r}')
-    status, out, err = attempt(*BASE, '--service-account', 'bqaa-row-writer', '--principal',
-                               f'serviceAccount:{WRITER_EMAIL.upper()}')
+    status, out, err = attempt(*BASE, '--service-account', 'bqaa-row-writer', '--writer-role', 'row-writer',
+                               '--principal', f'serviceAccount:{WRITER_EMAIL.upper()}')
     check('a principal that is the service account in other letters is not refused', status == 0, f'{status} {err!r}')
     check('a domain-scoped project is taken',
           attempt('--project', 'example.com:my-project', '--dataset', DATASET)[0] == 0)
@@ -980,10 +991,11 @@ def setup_plan_checks():
           any(label.startswith('Grant token creation') for label in glabels)
           and any(label.startswith('Grant views dataset dataViewer') for label in glabels))
 
-    # The default writer role is the one that also reads, and it takes none of the reader steps.
-    editor = plan(*BASE, '--service-account', 'bqaa-writer') or []
+    # The role that also reads and deletes is given only when it is named, with a warning; it takes none of the reader steps.
+    status, out, err = attempt(*BASE, '--service-account', 'bqaa-writer', '--writer-role', 'data-editor')
+    editor = steps_of(out) if status == 0 else []
     elabels = [label for label, _ in editor]
-    check('without --writer-role, the writer gets dataEditor and jobUser on the project',
+    check('with --writer-role data-editor, the writer gets dataEditor and jobUser on the project',
           elabels[:3] == ['Check that the events dataset is there', 'Enable Google Cloud APIs',
                           f'Ensure service account bqaa-writer@{PROJECT}.iam.gserviceaccount.com']
           and elabels[3:] == ['Grant dataset dataEditor to runtime principal',
@@ -992,9 +1004,28 @@ def setup_plan_checks():
     check('the dataEditor grant is on the events dataset, to the writer',
           any('roles/bigquery.dataEditor' in c and f'ON SCHEMA `{PROJECT}.{DATASET}`' in c
               and f'serviceAccount:bqaa-writer@{PROJECT}.iam.gserviceaccount.com' in c for c in commands_of(editor)), editor)
+    warning = (f'WARNING: --writer-role data-editor lets serviceAccount:bqaa-writer@{PROJECT}.iam.gserviceaccount.com '
+               f'read, change and delete every row in {PROJECT}.{DATASET}')
+    check('a data-editor plan warns, above its steps, that the writer can read, change and delete every row',
+          0 <= out.find(warning) < out.find('1. Check that the events dataset is there'), out)
+    check('the documented command prints no such warning', 'WARNING' not in attempt(*DOCUMENTED)[1])
+    status, out, err = attempt(*BASE, '--service-account', 'bqaa-writer', '--no-grant-iam')
+    check('--no-grant-iam needs no --writer-role: the plan grants nothing, and warns of nothing',
+          status == 0 and [label for label, _ in steps_of(out)]
+          == ['Enable Google Cloud APIs', f'Ensure service account bqaa-writer@{PROJECT}.iam.gserviceaccount.com']
+          and 'WARNING' not in out, f'{status} {out!r} {err!r}')
+
+    status, out, err = attempt(*BASE)
     check('without a principal, no IAM grant is planned and the plan says so',
-          [label for label, _ in (plan(*BASE) or [])] == ['Enable Google Cloud APIs']
-          and 'IAM grants are skipped because --principal was not provided.' in attempt(*BASE)[1])
+          [label for label, _ in steps_of(out)] == ['Enable Google Cloud APIs']
+          and 'No writer access is set up: neither --service-account nor --principal was given.' in out, out)
+    hinted = [line.strip() for line in out.splitlines() if line.strip().startswith('--')]
+    check('the hint shows one set of flags to add, the ones for a team table', hinted == [TEAM_FLAGS], out)
+    followed = plan(*BASE, *shlex.split(hinted[0] if hinted else '--principal user:alice@example.com')) or []
+    check('adding them plans the same twelve steps as the documented command, and grants no dataEditor',
+          [label for label, _ in followed]
+          == [label.replace(TOKEN_CREATORS, 'group:WRITERS').replace(READERS, 'group:READERS') for label in labels]
+          and not any('dataEditor' in line for _, line in followed if not line.startswith('python action:')), followed)
     only_readers = plan(*BASE, '--reader', READERS) or []
     rlabels = [label for label, _ in only_readers]
     check('readers alone: the events dataset is checked first, then who reads every row, and no writer is touched',
@@ -1813,7 +1844,7 @@ def execute_apply_checks():
 
     # The data-editor plan makes no BigQuery client call, so it asks for no client and no Application Default Credentials.
     cloud = FakeCloud()
-    status, out, err = execute(cloud, *BASE, '--service-account', 'bqaa-writer', libraries=NO_CLIENT,
+    status, out, err = execute(cloud, *BASE, '--service-account', 'bqaa-writer', '--writer-role', 'data-editor', libraries=NO_CLIENT,
                                preflight=dataclasses.replace(READY, adc_ok=False))
     check('a data-editor plan needs no BigQuery client and no Application Default Credentials',
           status == 0 and kinds(cloud.mutations) == ['gcloud services enable', 'gcloud iam service-accounts create',
@@ -2019,6 +2050,8 @@ def setup_sh_checks():
                   args and (args.project, args.dataset, args.table, args.views_dataset, args.location))
             status, out, err = attempt(*words[2:])
             check('  ... which the bootstrap takes: a dry run, exit 0', status == 0 and 'DRY RUN' in out, f'{status} {err!r}')
+            check('  ... with the flags for a team table that the hint of the bootstrap shows',
+                  ' '.join(words).endswith(f' {TEAM_FLAGS}'), line)
 
 
 # ---------------------------------------------------------------------------

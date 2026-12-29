@@ -83,7 +83,9 @@ move to this repository's marketplace:
    `setup.sh --team` strictly print-only without invoking `bq` or creating datasets,
    tables, or views—if a script previously used `setup.sh --team` as a single
    provisioning step, run `./setup.sh` first without `--team` and then `./setup.sh --team`
-   or `scripts/setup_gcp_prereqs.py` — verify your
+   or `scripts/setup_gcp_prereqs.py`—and makes `scripts/setup_gcp_prereqs.py`
+   stop when it is given a writer without `--writer-role`, which defaulted to
+   `data-editor` before (pass `--writer-role row-writer` for a team table) — verify your
    installed version with `claude plugin list` before passing a slash command
    to `-p`, since unknown commands run as normal model prompts; in `-p` runs,
    pass `--debug-file /tmp/bqaa.log` to inspect exit diagnostics, since recent
