@@ -20,8 +20,9 @@ sets up the access around them: the writer's service account, who may
 impersonate it, and who reads the views. It is dry-run by default: it prints
 its plan, calls nothing and changes nothing. Pass --execute when the printed
 plan looks right. It uses the caller's current Google Cloud credentials for
-setup, and grants narrower runtime roles to --principal (or to
---service-account) when given. It never makes the dataset or the table:
+setup, and grants the runtime roles --writer-role names to --principal (or to
+--service-account) when given: --writer-role has no default, so no one gets
+dataEditor unasked. It never makes the dataset or the table:
 --no-create-dataset and --no-create-table are accepted, and change nothing.
 
 --writer-role row-writer grants the writer only what inserting rows takes: a
@@ -82,6 +83,12 @@ SERVICE_DISABLED_403_RE = re.compile(
 # bigquery.tables.get denied on table" without it).
 ROW_WRITER_ROLE_ID = "bqaaRowWriter"
 ROW_WRITER_PERMISSIONS = ("bigquery.tables.get", "bigquery.tables.updateData")
+# What a team adds to --project and --dataset, as the hint, the --writer-role
+# refusal and --help show it; setup.sh --team and /bqaa-mod-setup print the same.
+TEAM_FLAGS = (
+    "--service-account bqaa-row-writer --writer-role row-writer "
+    "--token-creator group:WRITERS --reader group:READERS"
+)
 # The views the mod's setup.sh makes, the only ones --reader authorizes on
 # the events dataset.
 VIEW_NAMES = ("daily_usage_by_user", "daily_usage_by_model")
@@ -422,6 +429,15 @@ def _require_project_dataset(args: argparse.Namespace) -> None:
                 f"--principal {args.principal} is not --service-account {email}: setup would check "
                 "one and let the token creators impersonate the other. Give one of them."
             )
+    if args.principal and args.grant_iam and not args.writer_role:
+        raise SystemExit(
+            f"--writer-role is required to give {args.principal} access. Nothing was changed.\n"
+            "For a team table, give these flags, with your own groups, in place of --principal or "
+            "--service-account: writers then only insert rows.\n"
+            f"  {TEAM_FLAGS}\n"
+            "--writer-role data-editor can also read, change and delete every row in the dataset: "
+            "use it only for a sandbox that one person uses."
+        )
     if args.reader and _views_dataset(args) == args.dataset:
         raise SystemExit(
             f"the views dataset is the events dataset ({args.dataset}): readers granted on it would "
@@ -1516,9 +1532,17 @@ def _print_plan(args: argparse.Namespace, steps: list[Step]) -> None:
         print(f"writer role: {args.writer_role}")
     print()
     if args.grant_iam and not args.principal:
-        print("IAM grants are skipped because --principal was not provided.")
-        print("Pass --principal serviceAccount:name@project.iam.gserviceaccount.com")
-        print("or --principal user:name@example.com to configure runtime IAM.")
+        print("No writer access is set up: neither --service-account nor --principal was given.")
+        print("For a team table, run the same command with these flags and your own groups:")
+        print(f"  {TEAM_FLAGS}")
+        print("Writers then only insert rows, and readers see only the usage views.")
+        print()
+    if args.grant_iam and args.principal and args.writer_role == "data-editor":
+        print(
+            f"WARNING: --writer-role data-editor lets {args.principal} read, change and delete "
+            f"every row in {args.project}.{args.dataset}, prompts and tool output included."
+        )
+        print("Use it only for a sandbox that one person uses. For a team table, use --writer-role row-writer.")
         print()
     for index, step in enumerate(steps, start=1):
         print(f"{index}. {step.label}")
@@ -1608,11 +1632,16 @@ def run(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
-            "Set up who writes to and who reads the mod's BigQuery table: a writer service "
-            "account, who may impersonate it, and the readers of the views. A dry run unless "
-            "--execute is given."
-        )
+            "Set up who writes to and who reads the mod's BigQuery table: a writer service\n"
+            "account, who may impersonate it, and the readers of the views. A dry run\n"
+            "unless --execute is given."
+        ),
+        epilog=(
+            "For a team table, add these flags, with your own groups, to --project and --dataset:\n"
+            f"  {TEAM_FLAGS}"
+        ),
     )
     parser.add_argument(
         "--project",
@@ -1645,29 +1674,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--principal",
         help=(
-            "Runtime IAM member to grant, e.g. "
-            "serviceAccount:bqaa-writer@PROJECT.iam.gserviceaccount.com or "
-            "user:person@example.com"
+            "Runtime IAM member that gets --writer-role, e.g. "
+            "serviceAccount:bqaa-row-writer@PROJECT.iam.gserviceaccount.com or "
+            "user:person@example.com. For a team table, use --service-account "
+            "and --token-creator instead."
         ),
     )
     parser.add_argument(
         "--service-account",
         metavar="NAME_OR_EMAIL",
         help=(
-            "Create this service account if missing and grant it runtime IAM. "
-            "Use an account id such as bqaa-writer or a full service account email."
+            "Create this service account if missing and grant it --writer-role. "
+            "Use an account id such as bqaa-row-writer or a full service account email."
         ),
     )
     parser.add_argument(
         "--writer-role",
-        choices=("data-editor", "row-writer"),
-        default="data-editor",
+        choices=("row-writer", "data-editor"),
         help=(
-            "What the runtime principal gets. data-editor (default): dataset "
-            "dataEditor and project jobUser, which also read every row. "
-            "row-writer: a custom role with "
+            "What the runtime principal gets; required to grant it anything. "
+            "row-writer, for a team table: a custom role with "
             "bigquery.tables.updateData and bigquery.tables.get on the table "
-            "alone (inserts only: no reads, queries or deletes)."
+            "alone (inserts only: no reads, queries or deletes). "
+            "data-editor, only for a sandbox that one person uses: dataset "
+            "dataEditor and project jobUser, which also read, change and delete "
+            "every row."
         ),
     )
     parser.add_argument(
