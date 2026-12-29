@@ -25,16 +25,28 @@ mkdir -p "$work/bin"
 cat >"$work/bin/bq" <<'BQ'
 #!/usr/bin/env bash
 # Logs its arguments, and for a query the SQL it reads; `show` finds a
-# dataset only if it is listed in $BQ_EXISTING.
+# dataset only if it is listed in $BQ_EXISTING, and the command named in
+# $BQ_FAIL fails, with the error in $BQ_ERROR. Like the real bq, it writes API
+# errors to stdout and exits 2. A command that succeeds writes to both streams.
+succeed() {
+  echo 'stand-in bq output'
+  echo 'stand-in bq output' >&2
+  exit 0
+}
 printf 'bq %s\n' "$*" >>"$BQ_LOG"
 for arg in "$@"; do
   if [[ "$arg" == query ]]; then { echo '--- sql'; cat; echo '--- end'; } >>"$BQ_LOG"; fi
+  if [[ "$arg" == "${BQ_FAIL:-}" ]]; then
+    echo "BigQuery error in $arg operation: ${BQ_ERROR:-Not found: Project my-gcp-project}"
+    exit 2
+  fi
 done
 if [[ " $* " == *" show "* ]]; then
-  for name in ${BQ_EXISTING:-}; do [[ " $* " == *":$name "* || "$*" == *":$name" ]] && exit 0; done
-  exit 1
+  for name in ${BQ_EXISTING:-}; do [[ " $* " == *":$name "* || "$*" == *":$name" ]] && succeed; done
+  echo "BigQuery error in show operation: Not found: Dataset ${!#}"
+  exit 2
 fi
-exit 0
+succeed
 BQ
 chmod +x "$work/bin/bq"
 
@@ -47,6 +59,13 @@ check() { # description, then a command that must succeed
 }
 has() { grep -qF -- "$1" "$2"; }
 lacks() { ! grep -qF -- "$1" "$2"; }
+exits() { # exit status, then a command that must exit with it
+  local want="$1" got=0
+  shift
+  "$@" || got=$?
+  ((got == want))
+}
+quiet() { ! grep -qF 'stand-in bq output' "$1.out" "$1.err"; } # log file
 
 run_setup() { # log file, then environment assignments, then setup.sh arguments
   local log="$1"
@@ -59,6 +78,7 @@ run_setup() { # log file, then environment assignments, then setup.sh arguments
 # 1. A first run creates both datasets, the table and the two views.
 log="$work/first.log"
 check 'a first run succeeds' run_setup "$log" BQAA_PROJECT_ID=my-gcp-project BQAA_DATASET=agent_analytics
+check '  what bq prints when it succeeds is not shown' quiet "$log"
 check 'it creates the events dataset in US' has 'bq --quiet --project_id=my-gcp-project --location=US mk --dataset' "$log"
 check 'it creates the views dataset' has 'my-gcp-project:agent_analytics_reporting' "$log"
 check 'the table DDL names the table' has 'CREATE TABLE IF NOT EXISTS `my-gcp-project.agent_analytics.agent_events`' "$log"
@@ -89,6 +109,7 @@ check 'the next step sends nobody to a checkout of another repository' bash -c "
 # 2. Run again with both datasets there: nothing is made but the views.
 log="$work/again.log"
 check 'a second run succeeds' run_setup "$log" BQAA_PROJECT_ID=my-gcp-project BQAA_DATASET=agent_analytics BQ_EXISTING='agent_analytics agent_analytics_reporting'
+check '  what bq prints when it succeeds is not shown, for datasets that are there' quiet "$log"
 check 'no dataset is created again' lacks 'mk --dataset' "$log"
 check 'the table DDL runs again (CREATE ... IF NOT EXISTS)' has 'CREATE TABLE IF NOT EXISTS' "$log"
 
@@ -151,6 +172,27 @@ for inherited in ambient_reports v-w; do
   check "  nothing goes to $inherited" lacks "$inherited" "$log"
   check "  nothing goes to the shell's project, dataset or table" bash -c "! grep -qE 'other-project|other_dataset|other_table' '$log'"
 done
+
+# 7. When a bq command fails, setup.sh prints the error, which bq writes to
+# stdout, on stderr and stops there. Only a `show` that says the dataset was
+# not found means that it is missing.
+calls=0
+for failing in show mk query; do # the first three calls of a first run, in order
+  calls=$((calls + 1))
+  log="$work/fail-$failing.log"
+  check "a bq $failing that fails makes the run exit 1" exits 1 run_setup "$log" BQAA_PROJECT_ID=my-gcp-project BQAA_DATASET=agent_analytics BQ_FAIL="$failing"
+  check "  the error of bq $failing is on stderr" has "BigQuery error in $failing operation: Not found: Project my-gcp-project" "$log.err"
+  check "  no bq command runs after the bq $failing (calls: $calls)" test "$(grep -c '^bq ' "$log")" -eq "$calls"
+done
+check 'a project that was not found does not report the dataset as missing' lacks 'is missing: making it' "$work/fail-show.log.out"
+log="$work/denied.log"
+denied='Access Denied: Dataset my-gcp-project:agent_analytics: Permission bigquery.datasets.get denied on dataset my-gcp-project:agent_analytics (or it may not exist).'
+check 'a dataset that may not be read makes the run exit 1' exits 1 run_setup "$log" BQAA_PROJECT_ID=my-gcp-project BQAA_DATASET=agent_analytics BQ_FAIL=show BQ_ERROR="$denied"
+check '  the error is on stderr' has "$denied" "$log.err"
+check '  no bq command runs after the bq show' test "$(grep -c '^bq ' "$log")" -eq 1
+check '  the dataset is not reported as missing' lacks 'is missing: making it' "$log.out"
+check 'a dataset that was not found is reported as missing, without the bq error' bash -c "grep -qF 'is missing: making it' '$work/first.log.out' && test ! -s '$work/first.log.err'"
+check 'an error is printed as it is, also where echo reads backslashes' bash -c "BQAA_PROJECT_ID='a\\tb' BQAA_DATASET=x bash -O xpg_echo '$plugin/setup.sh' 2>&1 | grep -qF 'a\\tb'"
 
 echo "$passed passed, $failed failed"
 ((failed == 0))

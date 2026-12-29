@@ -771,15 +771,27 @@ def _parse_command(value: Any) -> list[str] | None:
   return parts
 
 
-def _parse_privacy_mode(value: Any) -> Literal["full", "metadata_only"] | None:
-  if not isinstance(value, str):
-    return None
-  low = value.strip().lower()
-  if low == "full":
-    return "full"
-  if low == "metadata_only":
-    return "metadata_only"
-  return None
+# Ends each warning about an unrecognized privacy_mode; `doctor` looks for it.
+_PRIVACY_MODE_FAILS_CLOSED = (
+    "failing closed with privacy_mode=metadata_only (expected full or metadata_only)"
+)
+
+
+def _parse_privacy_mode(
+    value: Any,
+) -> tuple[Literal["full", "metadata_only"] | None, bool]:
+  """Parses privacy_mode, returning (parsed, malformed); non-empty unknown values fail closed."""
+  if value is None:
+    return None, False
+  if isinstance(value, str):
+    low = value.strip().lower()
+    if not low:
+      return None, False
+    if low == "full":
+      return "full", False
+    if low == "metadata_only":
+      return "metadata_only", False
+  return "metadata_only", True
 
 
 def default_global_config_path(env: Mapping[str, str] | None = None) -> Path:
@@ -1271,7 +1283,7 @@ def _rule_restrictiveness(
     enabled_rank = 0 if en else 2
   dr_val, dr_mal = _parse_dry_run(entry.get("dry_run"))
   dry_run = bool(base_dry_run) if dr_val is None and not dr_mal else dr_val is True
-  pm = _parse_privacy_mode(entry.get("privacy_mode"))
+  pm, _ = _parse_privacy_mode(entry.get("privacy_mode"))
   if pm is None:
     pm = base_privacy_mode
   return (
@@ -1487,7 +1499,11 @@ def _apply_trusted_layer(
   if isinstance(layer.get("location"), str) and layer["location"].strip():
     cfg.location = layer["location"].strip()
 
-  pm = _parse_privacy_mode(layer.get("privacy_mode"))
+  pm, pm_malformed = _parse_privacy_mode(layer.get("privacy_mode"))
+  if pm_malformed:
+    cfg.warnings.append(
+        f"Invalid privacy_mode value in {layer_label}: {_PRIVACY_MODE_FAILS_CLOSED}"
+    )
   if pm is not None:
     cfg.privacy_mode = pm
 
@@ -1625,7 +1641,11 @@ def _apply_workspace_layer(
     elif key == "location" and isinstance(value, str) and value.strip():
       cfg.location = value.strip()
     elif key == "privacy_mode":
-      pm = _parse_privacy_mode(value)
+      pm, malformed = _parse_privacy_mode(value)
+      if malformed:
+        cfg.warnings.append(
+            f"Invalid workspace-local privacy_mode value: {_PRIVACY_MODE_FAILS_CLOSED}"
+        )
       if pm == "metadata_only":
         cfg.privacy_mode = "metadata_only"
       elif pm == "full" and cfg.privacy_mode == "metadata_only":
@@ -1876,7 +1896,11 @@ def resolve_config(
     cfg.agy_project = _sanitize_agy_project(env_map["BQAA_AGY_PROJECT"])
     env_applied = True
 
-  pm = _parse_privacy_mode(env_map.get("BQAA_PRIVACY_MODE"))
+  pm, pm_malformed = _parse_privacy_mode(env_map.get("BQAA_PRIVACY_MODE"))
+  if pm_malformed:
+    cfg.warnings.append(
+        f"Invalid BQAA_PRIVACY_MODE value: {_PRIVACY_MODE_FAILS_CLOSED}"
+    )
   if pm is not None:
     cfg.privacy_mode = pm
     env_applied = True

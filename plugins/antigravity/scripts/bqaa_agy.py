@@ -1270,13 +1270,23 @@ def _path_parts_count(path_str: str) -> int:
     return len(Path(path_str).parts)
 
 
-def _parse_privacy_mode(val: Any) -> str | None:
-    if not isinstance(val, str):
-        return None
-    low = val.strip().lower()
-    if low in ("full", "metadata_only"):
-        return low
-    return None
+# As in config.py: ends each warning about an unrecognized privacy_mode.
+_PRIVACY_MODE_FAILS_CLOSED = (
+    "failing closed with privacy_mode=metadata_only (expected full or metadata_only)"
+)
+
+
+def _parse_privacy_mode(val: Any) -> tuple[str | None, bool]:
+    """Parses privacy_mode, returning (parsed, malformed); non-empty unknown values fail closed."""
+    if val is None:
+        return None, False
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if not low:
+            return None, False
+        if low in ("full", "metadata_only"):
+            return low, False
+    return "metadata_only", True
 
 
 def _rule_restrictiveness(
@@ -1320,7 +1330,7 @@ def _rule_restrictiveness(
         enabled_rank = 0 if en else 2
     dr_val, dr_mal = _parse_dry_run(entry.get("dry_run"))
     dry_run = bool(base_dry_run) if dr_val is None and not dr_mal else dr_val is True
-    pm = _parse_privacy_mode(entry.get("privacy_mode"))
+    pm, _ = _parse_privacy_mode(entry.get("privacy_mode"))
     if pm is None:
         pm = base_privacy_mode
     return (
@@ -1443,6 +1453,15 @@ def _resolve_config(
         _parse_bool(global_data.get("allow_workspace_destination_override")) is True
     )
 
+    def _invalid_value(key: str, label: str) -> str:
+        """Starts the warning about an unrecognized value of `key` in the layer `label`."""
+        if label == "env":
+            return f"Invalid BQAA_{key.upper()} value"
+        for layer_label in ("global:defaults", "global:project"):
+            if label.startswith(f"{layer_label}:"):
+                return f"Invalid {key} value in {layer_label}"
+        return f"Invalid {key} value in {label}"
+
     def _apply_layer(
         layer: Mapping[str, Any],
         label: str,
@@ -1471,7 +1490,12 @@ def _resolve_config(
                     # destination keys and BQAA_TRACE_ENABLED=true apply first.
                     continue
                 if key == "privacy_mode":
-                    pm = _parse_privacy_mode(val)
+                    pm, malformed = _parse_privacy_mode(val)
+                    if malformed:
+                        cfg.warnings.append(
+                            "Invalid workspace-local privacy_mode value: "
+                            + _PRIVACY_MODE_FAILS_CLOSED
+                        )
                     if pm == "metadata_only":
                         cfg.privacy_mode = "metadata_only"
                         applied = True
@@ -1522,23 +1546,9 @@ def _resolve_config(
                 b, malformed = _parse_dry_run(val)
                 if malformed:
                     cfg.dry_run = True
-                    if label == "env":
-                        cfg.warnings.append(
-                            "Invalid BQAA_DRY_RUN value: failing closed with dry_run=true"
-                        )
-                    else:
-                        layer_label = (
-                            "global:defaults"
-                            if label.startswith("global:defaults:")
-                            else (
-                                "global:project"
-                                if label.startswith("global:project:")
-                                else label
-                            )
-                        )
-                        cfg.warnings.append(
-                            f"Invalid dry_run value in {layer_label}: failing closed with dry_run=true"
-                        )
+                    cfg.warnings.append(
+                        f"{_invalid_value(key, label)}: failing closed with dry_run=true"
+                    )
                     applied = True
                 elif b is not None:
                     cfg.dry_run = b
@@ -1549,7 +1559,11 @@ def _resolve_config(
                     setattr(cfg, key, b)
                     applied = True
             elif key == "privacy_mode":
-                pm = _parse_privacy_mode(val)
+                pm, malformed = _parse_privacy_mode(val)
+                if malformed:
+                    cfg.warnings.append(
+                        f"{_invalid_value(key, label)}: {_PRIVACY_MODE_FAILS_CLOSED}"
+                    )
                 if pm is not None:
                     cfg.privacy_mode = pm
                     applied = True
@@ -2015,7 +2029,7 @@ def _is_fail_closed_value(field: str, value: Any) -> bool | None:
         parsed, malformed = _parse_dry_run(value)
         return True if malformed else parsed
     if field == "privacy_mode":
-        mode = _parse_privacy_mode(value)
+        mode, _ = _parse_privacy_mode(value)
         return None if mode is None else mode == "metadata_only"
     parsed = _parse_bool(value)
     return None if parsed is None else not parsed
@@ -3727,6 +3741,18 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             True,
             f"enabled={cfg_enabled}, agy_project={getattr(cfg, 'agy_project', '')}, "
             f"dest={gcp_project or '<unset>'}.{dataset or '<unset>'}.{table}",
+        )
+
+    # A warning that quotes a key or a file name never starts with "Invalid", so
+    # neither can pass for one of these.
+    invalid_modes = [
+        w
+        for w in _config_warnings(cfg)
+        if w.startswith("Invalid ") and w.endswith(_PRIVACY_MODE_FAILS_CLOSED)
+    ]
+    if invalid_modes:
+        _record(
+            "privacy_mode", False, "; ".join(invalid_modes), advisory=not cfg_enabled
         )
 
     plugin_data_payload: dict[str, Any] = {
