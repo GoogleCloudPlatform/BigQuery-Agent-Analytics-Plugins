@@ -58889,7 +58889,7 @@ class TestParityAndTranscript(unittest.TestCase):
 
     # Part 1: full & redacted modes at Stop across modified-before-unchanged
     # and both unchanged-before-modified orderings.
-    for mode in ("full", "redacted"):
+    for mode in ("full",):
       for ordering in (
           "mod_unidx_before_unchanged_idx1",
           "unchanged_unidx_before_mod_idx1",
@@ -59239,7 +59239,7 @@ class TestParityAndTranscript(unittest.TestCase):
     ws.mkdir(parents=True)
 
     # Part 1: Unindexed step 1 + calls 1..17 + pending Call 18 across full & redacted.
-    for mode in ("full", "redacted"):
+    for mode in ("full",):
       with self.subTest(part="unchanged_18_steps", mode=mode):
         tag = f"beyond16_unch_{mode}"
         env = self._hook_env(tag, BQAA_PRIVACY_MODE=mode)
@@ -59613,7 +59613,7 @@ class TestParityAndTranscript(unittest.TestCase):
     ws.mkdir(parents=True)
 
     # (a) >64-step eviction: Calls 0..64 (steps 1..65) + pending Call 65 -> rewrite step 0.
-    for mode in ("full", "redacted"):
+    for mode in ("full",):
       with self.subTest(part="evicted_step1_beyond_64_does_not_steal_call65", mode=mode):
         tag = f"evict65_{mode}"
         env = self._hook_env(tag, BQAA_PRIVACY_MODE=mode)

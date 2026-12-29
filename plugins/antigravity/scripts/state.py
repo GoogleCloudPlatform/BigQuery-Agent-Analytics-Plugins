@@ -3859,10 +3859,10 @@ def _drop_text_for_privacy_mode(
 def _drop_reply_signatures(state: dict[str, Any]) -> None:
   """Drops what the latencies of LLM calls keep that is no metadata_only.
 
-  Only full keeps signatures of a reply there, and what was kept under another
-  mode is not read under this one (see llm_timing.sanitize), so all of it
-  goes. It is cleared where it is, as a hook may go on with it. What tells
-  that a conversation is new tells nothing of a reply, and stays.
+  Only full keeps signatures of a reply or of an error there, and what was kept
+  under another mode is not read under this one (see llm_timing.sanitize), so
+  all of it goes. It is cleared where it is, as a hook may go on with it. What
+  tells that a conversation is new tells nothing of a reply, and stays.
   """
   timing = state.get("llm_timing")
   if not isinstance(timing, dict):
@@ -3874,7 +3874,7 @@ def _drop_reply_signatures(state: dict[str, Any]) -> None:
       timing.get("privacy_mode") != "metadata_only"
       or not isinstance(calls, list)
       or any(
-          not isinstance(call, dict) or {"text", "thought"} & set(call)
+          not isinstance(call, dict) or {"text", "thought", "error"} & set(call)
           for call in calls
       )
   ):

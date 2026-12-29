@@ -92,6 +92,7 @@ ORDER BY sum_total_tokens DESC;
 -- from `import` has only the time that its step gives, and loses it when a copy of
 -- the row was not written by `import`, even a copy without a time.
 -- `requests` counts `LLM_RESPONSE` rows and `timed_requests` the ones with a time.
+-- The time of a failed call is in its `LLM_ERROR` row, which neither counts.
 -- Only replies that ask for no tools, typically a turn's last, can have a time from
 -- the hooks, and a reply that was cut short (`[TRUNCATED]` or `truncated_fields`)
 -- has none. Long replies are cut short more often, so the percentiles can lean

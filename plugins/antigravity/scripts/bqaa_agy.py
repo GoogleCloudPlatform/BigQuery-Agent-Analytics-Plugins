@@ -638,6 +638,38 @@ def _load_global_config(config_path: Path) -> dict[str, Any]:
     return {"version": 1, "defaults": {}, "projects": {}}
 
 
+def _load_global_config_to_edit(config_path: Path) -> dict[str, Any]:
+    """The global config that `enable` or `disable` changes; a missing one is empty.
+
+    Raises ValueError when the file exists but cannot be read safely, by the rule
+    of the hooks (see _read_global_config_file), as a save would lose the opt-outs
+    and limits it may hold. What was checked is what is returned: the file is not
+    read again for the save.
+    """
+    data, warning = _read_global_config_file(config_path)
+    if data is None and warning is None and ".." in config_path.parts:
+        # The save creates the missing folders, and missing/../bqaa.json then leads
+        # to the bqaa.json beside `missing`, which it does not lead to yet. Only the
+        # folder is resolved, so that a link to nothing at the file is still seen.
+        config_path = Path(os.path.realpath(config_path.parent)) / config_path.name
+        data, warning = _read_global_config_file(config_path)
+    if warning is not None:
+        # The path can be long, and each line of an error is cut on its own.
+        raise ValueError(
+            f"Refusing to change global config {config_path}:\n"
+            f"it cannot be read ({warning}). Nothing was changed. Fix that file, or "
+            "move it away to start a new one, then run this command again."
+        )
+    if data is None:
+        data = {}
+    if _import_sibling("config") is None:
+        # As _load_global_config does without config.py.
+        data.setdefault("version", 1)
+        data.setdefault("defaults", {})
+        data.setdefault("projects", {})
+    return data
+
+
 def _too_large_notices(path: Path, *, local: bool = False) -> list[str]:
     """A notice when the config file just saved is too large to be read.
 
@@ -1238,13 +1270,23 @@ def _path_parts_count(path_str: str) -> int:
     return len(Path(path_str).parts)
 
 
-def _parse_privacy_mode(val: Any) -> str | None:
-    if not isinstance(val, str):
-        return None
-    low = val.strip().lower()
-    if low in ("full", "metadata_only"):
-        return low
-    return None
+# As in config.py: ends each warning about an unrecognized privacy_mode.
+_PRIVACY_MODE_FAILS_CLOSED = (
+    "failing closed with privacy_mode=metadata_only (expected full or metadata_only)"
+)
+
+
+def _parse_privacy_mode(val: Any) -> tuple[str | None, bool]:
+    """Parses privacy_mode, returning (parsed, malformed); non-empty unknown values fail closed."""
+    if val is None:
+        return None, False
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if not low:
+            return None, False
+        if low in ("full", "metadata_only"):
+            return low, False
+    return "metadata_only", True
 
 
 def _rule_restrictiveness(
@@ -1288,7 +1330,7 @@ def _rule_restrictiveness(
         enabled_rank = 0 if en else 2
     dr_val, dr_mal = _parse_dry_run(entry.get("dry_run"))
     dry_run = bool(base_dry_run) if dr_val is None and not dr_mal else dr_val is True
-    pm = _parse_privacy_mode(entry.get("privacy_mode"))
+    pm, _ = _parse_privacy_mode(entry.get("privacy_mode"))
     if pm is None:
         pm = base_privacy_mode
     return (
@@ -1411,6 +1453,15 @@ def _resolve_config(
         _parse_bool(global_data.get("allow_workspace_destination_override")) is True
     )
 
+    def _invalid_value(key: str, label: str) -> str:
+        """Starts the warning about an unrecognized value of `key` in the layer `label`."""
+        if label == "env":
+            return f"Invalid BQAA_{key.upper()} value"
+        for layer_label in ("global:defaults", "global:project"):
+            if label.startswith(f"{layer_label}:"):
+                return f"Invalid {key} value in {layer_label}"
+        return f"Invalid {key} value in {label}"
+
     def _apply_layer(
         layer: Mapping[str, Any],
         label: str,
@@ -1439,7 +1490,12 @@ def _resolve_config(
                     # destination keys and BQAA_TRACE_ENABLED=true apply first.
                     continue
                 if key == "privacy_mode":
-                    pm = _parse_privacy_mode(val)
+                    pm, malformed = _parse_privacy_mode(val)
+                    if malformed:
+                        cfg.warnings.append(
+                            "Invalid workspace-local privacy_mode value: "
+                            + _PRIVACY_MODE_FAILS_CLOSED
+                        )
                     if pm == "metadata_only":
                         cfg.privacy_mode = "metadata_only"
                         applied = True
@@ -1490,23 +1546,9 @@ def _resolve_config(
                 b, malformed = _parse_dry_run(val)
                 if malformed:
                     cfg.dry_run = True
-                    if label == "env":
-                        cfg.warnings.append(
-                            "Invalid BQAA_DRY_RUN value: failing closed with dry_run=true"
-                        )
-                    else:
-                        layer_label = (
-                            "global:defaults"
-                            if label.startswith("global:defaults:")
-                            else (
-                                "global:project"
-                                if label.startswith("global:project:")
-                                else label
-                            )
-                        )
-                        cfg.warnings.append(
-                            f"Invalid dry_run value in {layer_label}: failing closed with dry_run=true"
-                        )
+                    cfg.warnings.append(
+                        f"{_invalid_value(key, label)}: failing closed with dry_run=true"
+                    )
                     applied = True
                 elif b is not None:
                     cfg.dry_run = b
@@ -1517,7 +1559,11 @@ def _resolve_config(
                     setattr(cfg, key, b)
                     applied = True
             elif key == "privacy_mode":
-                pm = _parse_privacy_mode(val)
+                pm, malformed = _parse_privacy_mode(val)
+                if malformed:
+                    cfg.warnings.append(
+                        f"{_invalid_value(key, label)}: {_PRIVACY_MODE_FAILS_CLOSED}"
+                    )
                 if pm is not None:
                     cfg.privacy_mode = pm
                     applied = True
@@ -1983,7 +2029,7 @@ def _is_fail_closed_value(field: str, value: Any) -> bool | None:
         parsed, malformed = _parse_dry_run(value)
         return True if malformed else parsed
     if field == "privacy_mode":
-        mode = _parse_privacy_mode(value)
+        mode, _ = _parse_privacy_mode(value)
         return None if mode is None else mode == "metadata_only"
     parsed = _parse_bool(value)
     return None if parsed is None else not parsed
@@ -2246,7 +2292,7 @@ def _local_destination_refusal(
     shown exactly: it repeats each value given, which is checked as a path is
     (see _command_target). While the global config cannot be read, whether it
     sets the override is unknown, and no command is given: `enable` without
-    --local would replace that file. Each line of an error is cut on its own
+    --local refuses that file too. Each line of an error is cut on its own
     (see _ERROR_MAX_LINE_CHARS), so the workspace path, which can be long, ends
     the first line, and what to do next is on a later line that holds no path
     or warning.
@@ -2539,7 +2585,7 @@ def _cmd_enable(args: argparse.Namespace) -> int:
         written_path = str(target)
         entry = existing
     else:
-        data = _load_global_config(cfg_path)
+        data = _load_global_config_to_edit(cfg_path)
         if args.is_global:
             section = data.setdefault("defaults", {})
             if not isinstance(section, dict):
@@ -2650,7 +2696,7 @@ def _cmd_enable(args: argparse.Namespace) -> int:
 
 
 def _disable_hint(config_arg: str | None, *, local: bool) -> str:
-    """How to stop tracing a workspace when `disable` cannot save its config.
+    """How to stop tracing a workspace when `disable` cannot read or save its config.
 
     The other config file can still turn it off: the workspace-local one with
     `local`, else the global one. The error may not name the workspace or the
@@ -2686,7 +2732,14 @@ def _cmd_disable(args: argparse.Namespace) -> int:
         scope = "local"
         written_path = str(target)
     else:
-        data = _load_global_config(cfg_path)
+        if args.is_global:
+            hint = "To stop tracing meanwhile, set BQAA_TRACE_ENABLED=false."
+        else:
+            hint = _disable_hint(args.config, local=True)
+        try:
+            data = _load_global_config_to_edit(cfg_path)
+        except ValueError as exc:
+            raise ValueError(_with_exact_commands(f"{exc}\n{hint}")) from exc
         if args.is_global:
             defaults = data.setdefault("defaults", {})
             if not isinstance(defaults, dict):
@@ -2715,10 +2768,6 @@ def _cmd_disable(args: argparse.Namespace) -> int:
                 projects[target_key]["enabled"] = False
             notices.extend(_reconcile_project_rules(projects, target_keys))
             scope = "project"
-        if args.is_global:
-            hint = "To stop tracing meanwhile, set BQAA_TRACE_ENABLED=false."
-        else:
-            hint = _disable_hint(args.config, local=True)
         try:
             _save_global_config(cfg_path, data)
         except (OSError, ValueError) as exc:
@@ -3692,6 +3741,18 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             True,
             f"enabled={cfg_enabled}, agy_project={getattr(cfg, 'agy_project', '')}, "
             f"dest={gcp_project or '<unset>'}.{dataset or '<unset>'}.{table}",
+        )
+
+    # A warning that quotes a key or a file name never starts with "Invalid", so
+    # neither can pass for one of these.
+    invalid_modes = [
+        w
+        for w in _config_warnings(cfg)
+        if w.startswith("Invalid ") and w.endswith(_PRIVACY_MODE_FAILS_CLOSED)
+    ]
+    if invalid_modes:
+        _record(
+            "privacy_mode", False, "; ".join(invalid_modes), advisory=not cfg_enabled
         )
 
     plugin_data_payload: dict[str, Any] = {
