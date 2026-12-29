@@ -76,6 +76,11 @@ export function createTableBody(c: Config): string {
 
 export type HttpAnswer = { status: number; text: string }
 
+// What a 403 the person can act on says is missing: an IAM permission,
+// billing on the project (streaming inserts need it), or the BigQuery API,
+// not enabled on the project.
+export type Denial = 'permission' | 'billing' | 'api-disabled'
+
 export type InsertOutcome =
   | { kind: 'ok' }
   // Some rows were rejected; `rejected` maps a row index to its reason.
@@ -86,9 +91,9 @@ export type InsertOutcome =
   | { kind: 'auth'; message: string }
   // The table (or dataset) does not exist.
   | { kind: 'not-found'; message: string }
-  // Needs the person's action (permissions, bad request, billing);
-  // `permission` when BigQuery denied the identity access.
-  | { kind: 'rejected'; message: string; permission?: true }
+  // Needs the person's action (permissions, billing, bad request); `denied`
+  // says which, where BigQuery refused the request whatever its rows.
+  | { kind: 'rejected'; message: string; denied?: Denial }
 
 const RETRYABLE_REASONS = new Set(['rateLimitExceeded', 'quotaExceeded', 'userRateLimitExceeded', 'backendError', 'internalError', 'timeout', 'stopped'])
 
@@ -108,6 +113,19 @@ export function apiErrorMessage(answer: HttpAnswer): string {
   const body = parseJson<ApiError>(answer.text)
   const message = body?.error?.message ?? redactDiagnostic(answer.text, 300)
   return redactDiagnostic(`HTTP ${answer.status}: ${message}`, 1000)
+}
+
+// What a 403 says is missing, or null when it is none of these. BigQuery
+// gives all three the status PERMISSION_DENIED, and a streaming insert in the
+// free tier the reason of a missing permission (accessDenied), so billing and
+// the API are looked for first, in the message too.
+function denialOf(body: ApiError | null): Denial | null {
+  const reason = body?.error?.errors?.[0]?.reason
+  const message = body?.error?.message ?? ''
+  if (reason === 'billingNotEnabled' || /free tier|billing has not been enabled/i.test(message)) return 'billing'
+  if (reason === 'accessNotConfigured' || /\bAPI\b.*\b(has not been used|is disabled)\b/.test(message)) return 'api-disabled'
+  if (reason === 'accessDenied' || body?.error?.status === 'PERMISSION_DENIED') return 'permission'
+  return null
 }
 
 // A 2xx answer counts as delivered only when it is an insertAll response: a
@@ -145,7 +163,8 @@ export function classifyInsert(answer: HttpAnswer, rowCount: number): InsertOutc
   if (status === 404) return { kind: 'not-found', message }
   if (status === 403 && RETRYABLE_REASONS.has(reason)) return { kind: 'retry', message }
   if (status === 408 || status === 429 || status >= 500) return { kind: 'retry', message }
-  if (status === 403 && (reason === 'accessDenied' || body?.error?.status === 'PERMISSION_DENIED')) return { kind: 'rejected', message, permission: true }
+  const denied = status === 403 ? denialOf(body) : null
+  if (denied !== null) return { kind: 'rejected', message, denied }
   if (status === 403 || status === 400) return { kind: 'rejected', message }
   return { kind: 'retry', message }
 }

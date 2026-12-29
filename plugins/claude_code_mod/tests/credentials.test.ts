@@ -20,7 +20,9 @@
 
 import { type Engine, expect, test } from 'claude-code/testing'
 
-import { COMMAND, OK_INSERT, OPTIONS, type World, setUp, startSession } from './helpers.ts'
+import { packFiles } from '../hooks/lib/deadletter.ts'
+
+import { COMMAND, OK_INSERT, OPTIONS, PARTITION_DIR, TABLE_REF, type World, setUp, startSession } from './helpers.ts'
 
 const PLUGIN = 'bigquery-agent-analytics-mod'
 
@@ -184,6 +186,120 @@ test('a missing permission is a notice with the role to ask for; /bqaa-backfill 
   expect(world.acceptedRows().length).toBe(2)
   expect((await band($)).line).toBeUndefined()
   expect(world.transcript).toContain('bqaa: rows are being written again; /bqaa-backfill sends the 3 row(s) parked while they could not be.')
+})
+
+// 403s an IAM grant does not fix. BigQuery gives each the status of a missing
+// permission, and a free-tier refusal its reason too.
+const refusal = (reason: string, message: string) => ({ status: 403, text: JSON.stringify({ error: { code: 403, message, errors: [{ reason, message }], status: 'PERMISSION_DENIED' } }) })
+const NO_BILLING = refusal('billingNotEnabled', 'Billing has not been enabled for this project. Enable billing at https://console.cloud.google.com/billing.')
+const FREE_TIER = refusal('accessDenied', 'Access Denied: BigQuery BigQuery: Streaming insert is not allowed in the free tier')
+const API_OFF = refusal('accessNotConfigured', 'BigQuery API has not been used in project 123456789012 before or it is disabled. Enable it, then retry.')
+const TABLE_FOUND = { status: 200, text: '{"tableReference":{"projectId":"my-gcp-project","datasetId":"agent_analytics","tableId":"agent_events"}}' }
+const BILLING_LINE = 'rows are not being written: billing is not enabled on the Google Cloud project. To fix, enable billing on the project my-gcp-project (streaming inserts need it), then run /bqaa-backfill.'
+const API_LINE = 'rows are not being written: the BigQuery API is not enabled on the Google Cloud project. To fix, enable the BigQuery API (bigquery.googleapis.com) on the project my-gcp-project, then run /bqaa-backfill.'
+
+for (const [name, reply, line] of [
+  ['billing off', NO_BILLING, BILLING_LINE],
+  ['a streaming insert in the free tier', FREE_TIER, BILLING_LINE],
+  ['the BigQuery API off', API_OFF, API_LINE],
+] as const) {
+  test(`${name} is a notice with its own fix, not an IAM one; /bqaa-backfill is named once rows flow again`, { options: OPTIONS }, async ($, on) => {
+    const world = setUp(on)
+    world.replies = [reply]
+    await startSession($)
+    await $.tool.call({ tool: 'Read', file_path: 'a.ts' })
+    await world.clock.advance(5000)
+    expect(await band($)).toEqual({ line, waiting: ' 3 row(s) waiting.', beneath: true })
+    expect(world.toasts).toEqual([`BQAA: ${line}`])
+    const status = await statusText($)
+    expect(status).toContain(line.replace('. To fix, ', '; to fix, ').slice(0, -1))
+    expect(status).not.toContain('bigquery.tables.')
+    world.replies = [OK_INSERT]
+    await $.tool.call({ tool: 'Read', file_path: 'b.ts' })
+    await world.clock.advance(5000)
+    expect((await band($)).line).toBeUndefined()
+    expect(world.transcript).toContain('bqaa: rows are being written again; /bqaa-backfill sends the 3 row(s) parked while they could not be.')
+  })
+}
+
+test('the billing notice stands while /bqaa-status check finds the table, and across a takeover: neither says rows may be written', { options: OPTIONS }, async ($, on) => {
+  const world = setUp(on)
+  world.replies = [FREE_TIER]
+  await startSession($)
+  await $.tool.call({ tool: 'Read', file_path: 'a.ts' })
+  await world.clock.advance(5000)
+  // A project without billing still answers tables.get.
+  world.replies = [TABLE_FOUND]
+  const checked = (await $.command.run({ command: 'bqaa-status', args: 'check', ...COMMAND })).text ?? ''
+  expect(checked).toContain('destination check: BigQuery found my-gcp-project.agent_analytics.agent_events')
+  expect(await band($)).toEqual({ line: BILLING_LINE, waiting: ' 3 row(s) waiting.', beneath: true })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work/my-repo' })
+  expect((await band($)).line).toBe(BILLING_LINE)
+  // Said once: the takeover does not repeat the toast.
+  world.replies = [FREE_TIER]
+  await $.tool.call({ tool: 'Read', file_path: 'b.ts' })
+  await world.clock.advance(5000)
+  expect(world.toasts).toEqual([`BQAA: ${BILLING_LINE}`])
+})
+
+test('rows refused for want of billing keep a notice up when /bqaa-status check meets another denial, then finds the table, though none could be parked', { options: OPTIONS }, async ($, on) => {
+  const world = setUp(on)
+  world.replies = [FREE_TIER]
+  // No file takes the refused rows: only the refusal itself keeps the notice.
+  world.failWrites = true
+  await startSession($)
+  await world.clock.advance(5000)
+  expect((await band($)).line).toBe(BILLING_LINE)
+  for (const reply of [API_OFF, TABLE_FOUND]) {
+    world.replies = [reply]
+    await $.command.run({ command: 'bqaa-status', args: 'check', ...COMMAND })
+    expect((await band($)).line).toBe(API_LINE)
+  }
+})
+
+test('the API enabled and billing found off next is a new notice that still counts the rows refused before', { options: OPTIONS }, async ($, on) => {
+  const world = setUp(on)
+  world.replies = [API_OFF]
+  await startSession($)
+  await $.tool.call({ tool: 'Read', file_path: 'a.ts' })
+  await world.clock.advance(5000)
+  expect((await band($)).line).toBe(API_LINE)
+  world.replies = [FREE_TIER]
+  await $.tool.call({ tool: 'Read', file_path: 'b.ts' })
+  await world.clock.advance(5000)
+  expect(await band($)).toEqual({ line: BILLING_LINE, waiting: ' 5 row(s) waiting.', beneath: true })
+  expect(world.toasts).toEqual([`BQAA: ${API_LINE}`, `BQAA: ${BILLING_LINE}`])
+})
+
+test('rows of an earlier session that /bqaa-backfill sends, refused for want of billing, are counted under the billing notice', { options: OPTIONS }, async ($, on) => {
+  const world = setUp(on)
+  const row = {
+    timestamp: '2026-10-13T20:01:02.003Z', event_id: 'e'.repeat(32), event_type: 'STATE_DELTA', agent: 'coding-agent', session_id: 'earlier-session',
+    invocation_id: null, user_id: 'dev', trace_id: null, span_id: 'bbbbbbbbbbbbbbbb', parent_span_id: null, content: '{"session_end":true}',
+    content_parts: [], attributes: '{}', latency_ms: null, status: 'OK', error_message: null, is_truncated: false,
+  }
+  const line = JSON.stringify({ v: 1, kind: 'rejected', reason: 'refused', attempts: 0, failed_at: row.timestamp, table: TABLE_REF, row })
+  world.files.set(`${PARTITION_DIR}/rejected-20261013T200102003Z-earlier-1.jsonl`, packFiles([line])[0] as string)
+  world.replies = [FREE_TIER]
+  await startSession($)
+  await $.command.run({ command: 'bqaa-backfill', args: '', ...COMMAND })
+  await world.clock.settle()
+  expect(world.insertCalls().map(f => f.answered)).toEqual([403])
+  // The session-start row, queued, and the row refused again.
+  expect(await band($)).toEqual({ line: BILLING_LINE, waiting: ' 2 row(s) waiting.', beneath: true })
+})
+
+test('a headless run whose rows are refused for want of billing says so as it ends', { options: OPTIONS }, async ($, on) => {
+  const world = setUp(on)
+  world.replies = [FREE_TIER]
+  await $.session.start({ surface: null, isInteractive: false, cwd: '/work/my-repo' })
+  await world.clock.settle()
+  await $.tool.call({ tool: 'Read', file_path: 'a.ts' })
+  await $.session.end({ reason: 'other', sessionId: 'headless', resume: { id: 'headless' } })
+  expect(world.insertCalls().map(f => f.answered)).toEqual([403])
+  expect(world.logs.filter(l => l.startsWith('BigQuery Agent Analytics: rows could not be sent'))).toEqual([
+    'BigQuery Agent Analytics: rows could not be sent (billing is not enabled on the Google Cloud project; to fix, enable billing on the project my-gcp-project (streaming inserts need it), then run /bqaa-backfill).',
+  ])
 })
 
 test('while credentials fail, the backoff before the next retry is capped at 30 s', { options: OPTIONS }, async ($, on) => {

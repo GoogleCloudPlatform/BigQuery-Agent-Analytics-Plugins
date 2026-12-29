@@ -14,7 +14,8 @@ For all configuration options, event schemas, and redaction details, see [README
 
 - Claude Code CLI v2.1.296 or newer (`claude --version`) in a macOS or Linux terminal (Windows, the desktop app, and editor extensions are not tested)
 - Google Cloud CLI (`gcloud` and `bq`)
-- A Google Cloud project where you can create BigQuery datasets, with the BigQuery API enabled:
+- A Google Cloud project where you can create BigQuery datasets, with [billing enabled](https://docs.cloud.google.com/billing/docs/how-to/verify-billing-enabled). The mod writes rows with streaming inserts, which BigQuery refuses in a project without billing (the [BigQuery sandbox](https://docs.cloud.google.com/bigquery/docs/sandbox#limitations), which its error calls the free tier).
+- The BigQuery API enabled on that project:
   ```bash
   gcloud services enable bigquery.googleapis.com --project=YOUR_PROJECT
   ```
@@ -114,7 +115,9 @@ When rows cannot reach BigQuery, the mod buffers them on disk and shows the caus
 | Symptom or message | How to fix it |
 | --- | --- |
 | `no working Google credentials` | Do what the notice's "To fix" part says. Usually that's `gcloud auth application-default login` (default setup) or `gcloud auth login` (a team setup that impersonates a writer). If it names another token command, fix that command. If you set `BQAA_ACCESS_TOKEN`, set a fresh one or unset it. Rows wait in the meantime, and your next prompt retries right away. |
-| `BigQuery denied the identity access to the dataset` (`403`) | Ask your admin for insert-only access (`bigquery.tables.get` and `bigquery.tables.updateData` on `agent_events`), then run `/bqaa-backfill` to replay buffered rows. |
+| `BigQuery denied the identity access to the dataset` (`403`) | Ask your admin for insert-only access (`bigquery.tables.get` and `bigquery.tables.updateData` on `agent_events`), then run `/bqaa-backfill` to replay buffered rows. Older versions also show this message when billing or the BigQuery API is not enabled: if the `cause` in `/bqaa-status` mentions billing, the free tier or a disabled API, use the matching row below instead. |
+| `billing is not enabled on the Google Cloud project` (`403`) | [Enable billing](https://docs.cloud.google.com/billing/docs/how-to/modify-project) on the project the notice names. BigQuery requires it for streaming inserts, so no IAM role fixes this. The change can take a few minutes; then run `/bqaa-backfill` to replay buffered rows. |
+| `the BigQuery API is not enabled on the Google Cloud project` (`403`) | Run `gcloud services enable bigquery.googleapis.com --project=YOUR_PROJECT` for the project the notice names. The change can take a few minutes; then run `/bqaa-backfill` to replay buffered rows. |
 | `BigQuery cannot find the dataset ...` or `BigQuery cannot find the table ...` (`404`) | Verify `project` and `dataset`, or run the `setup.sh` command shown in `/bqaa-status`. Newly created tables can take a few minutes to accept streaming inserts; queued rows send automatically once ready. |
 | Duplicate events in BigQuery | First check whether both this mod and `bigquery-agent-analytics-tracing` (or manual tracing hooks) write to the same table; if so, turn off the tracer as described in [MIGRATION.md](MIGRATION.md). With only the mod enabled, retries or backfills can still duplicate rows because `insertAll` deduplication is best-effort; deduplicate on `event_id` using the query in [What it writes](README.md#what-it-writes). |
 | `Plugin "bigquery-agent-analytics-mod" not found in marketplace` | Your cached `bqaa-tracing` marketplace predates the mod. Run `claude plugin marketplace update bqaa-tracing` and install again. |

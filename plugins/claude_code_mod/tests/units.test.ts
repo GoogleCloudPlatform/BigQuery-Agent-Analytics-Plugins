@@ -607,6 +607,31 @@ test('insertAll answers are classified for retry, refresh, refusal or success', 
   expect(body.rows[0]?.insertId).toBe('e1')
 })
 
+test('a 403 is told apart by what fixes it: billing, the BigQuery API, or an IAM permission', () => {
+  const denied = (reason: string | null, message: string) => {
+    const errors = reason === null ? undefined : [{ reason, message }]
+    const outcome = classifyInsert({ status: 403, text: JSON.stringify({ error: { code: 403, message, errors, status: 'PERMISSION_DENIED' } }) }, 1)
+    return outcome.kind === 'rejected' ? outcome.denied : outcome.kind
+  }
+  // The reason alone, then the message alone: BigQuery refuses a streaming
+  // insert in the free tier with the reason of a missing permission.
+  expect(denied('billingNotEnabled', 'Access Denied: Project my-gcp-project')).toBe('billing')
+  expect(denied('accessDenied', 'Access Denied: BigQuery BigQuery: Streaming insert is not allowed in the free tier')).toBe('billing')
+  expect(denied('accessDenied', 'Billing has not been enabled for this project. Enable billing at https://console.cloud.google.com/billing.')).toBe('billing')
+  expect(denied('accessNotConfigured', 'Access Not Configured.')).toBe('api-disabled')
+  expect(denied('forbidden', 'BigQuery API has not been used in project 123456789012 before.')).toBe('api-disabled')
+  expect(denied(null, 'BigQuery API is disabled for project my-gcp-project.')).toBe('api-disabled')
+  // IAM denials, one that says something else is disabled included.
+  expect(denied('accessDenied', 'Access Denied: Table my-gcp-project:agent_analytics.agent_events: Permission bigquery.tables.updateData denied')).toBe('permission')
+  expect(denied(null, 'The caller does not have permission')).toBe('permission')
+  expect(denied('accessDenied', 'Access Denied: the service account is disabled')).toBe('permission')
+  // A quota 403 is still tried again, whatever its message names.
+  expect(denied('quotaExceeded', 'Quota exceeded: your project exceeded quota for the free tier')).toBe('retry')
+  // A 403 for none of these is no denial.
+  const other = classifyInsert({ status: 403, text: '{"error":{"code":403,"message":"invalid row","errors":[{"reason":"invalid"}]}}' }, 1)
+  expect(other).toEqual({ kind: 'rejected', message: 'HTTP 403: invalid row' })
+})
+
 test('a 2xx answer acknowledges rows only when it is a valid insertAll response', () => {
   const unknown = (text: string) => classifyInsert({ status: 200, text }, 3).kind
   // A body cut off mid-way, the wrong JSON shape, or entries that do not
