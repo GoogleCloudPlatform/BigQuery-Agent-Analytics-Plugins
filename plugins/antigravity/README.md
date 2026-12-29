@@ -69,29 +69,35 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   with `model`, `content`, `thinking`, `tool_calls`, and tool/command
   `exit_code` (including generic tool steps and `"Command exited with code <N>."`
   diagnostics).
-- **Model call latency**: `latency_ms.total_ms` of an `LLM_RESPONSE` row is the
-  wall time from the call's `PreInvocation` hook to its `PostInvocation` hook
-  (for rows from `import`, which have no hooks, see below). Only the row of a
-  reply's transcript step can have it, never a hook row, so a call has it at
-  most once. A row is written either way, and nothing else in it depends on the
-  latency. An error in the timing code leaves latencies empty and is noted in
-  `errors.log`.
+- **Model call latency**: `latency_ms.total_ms` of an `LLM_RESPONSE` row, or of
+  the `LLM_ERROR` row of a failed call, is the wall time from the call's
+  `PreInvocation` hook to its `PostInvocation` hook (for rows from `import`,
+  which have no hooks, see below). Only the row of a transcript step can have
+  it, the call's reply or the step that says its error, never a hook row, so a
+  call has it at most once. A row is written either way, and nothing else in it
+  depends on the latency. An error in the timing code leaves latencies empty
+  and is noted in `errors.log`.
 
   A written row is not corrected, so a time is only given when everything known
-  by then speaks for it. In practice these calls have one: **the last call of a
-  turn, whose reply asks for no tools**, in both privacy modes. For the first
-  call of a conversation, the plugin must also have seen its `SessionStart`. All
-  other calls have an empty `latency_ms`.
+  by then speaks for it. In practice these calls have one, in both privacy
+  modes: **the last call of a turn, whose reply asks for no tools**, and **a
+  failed call whose step is written before its report**, or before the turn's
+  `Stop` if it is the last call. For the first call of a conversation, the
+  plugin must also have seen its `SessionStart`. All other calls have an empty
+  `latency_ms`.
 
   A reply has a time only if all of this holds:
   - **It is read in time**: by the call's own `PostInvocation` if the report
-    gives the reply's text, or by the `Stop` right after it. Until then, the rest
-    of the call's part can still come, such as the reply of a retry. Any other
-    hook in between ends the wait, and so does a `Stop` with an error, with a
-    `terminationReason` of `ERROR`, `FAILED`, `INTERNAL_ERROR` or `ABORTED` or
-    one that contains `CANCEL` (such as `USER_CANCELED` or `CANCELLED_ERROR`),
-    or with a `finalModelOutput` that is cut short or changed by redaction. A
-    `Stop` with `finalModelOutputTruncated` or any `truncatedFields` (or
+    gives the reply's text, or by the `Stop` right after it. Until then, the
+    rest of the call's part can still come, such as the reply of a retry. Any
+    other hook in between ends the wait, except the reports below that are
+    known to be another call's. So does a `Stop` of another execution (with
+    another `executionId` or, if one of the two has none, another
+    `executionNum`), or one with an error, with a `terminationReason` of
+    `ERROR`, `FAILED`, `INTERNAL_ERROR` or `ABORTED` or one that contains
+    `CANCEL` (such as `USER_CANCELED` or `CANCELLED_ERROR`), or with a
+    `finalModelOutput` that is cut short or changed by redaction. A `Stop` with
+    `finalModelOutputTruncated` or any `truncatedFields` (or
     `truncated_fields`) counts as cut short.
   - **It asks for no tools**, and neither does the report (`toolCalls` or
     `tool_calls`). A tool can run within the call, and its hooks and its step
@@ -116,12 +122,13 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
     `SessionStart` that found the transcript it names, with no step of a call in
     it yet (its first prompt can be there). Without that, a first call looks the
     same as one whose earlier state was deleted.
-  - **The two hooks agree** on `invocationNum`, `executionNum`, `executionId` and
-    model, and give no different prompt. A model that only one of them gives is a
-    difference. If neither gives one after an earlier call did, the call has no
-    time: its hook rows name that earlier model, which the dedup view can give to
-    its reply. No tool hook comes between them, the report has no error, and the
-    time is not negative and at most 1 h.
+  - **The two hooks agree** on `invocationNum`, `executionNum`, `executionId`
+    and model, and give no different prompt. A model that only one of them
+    gives is a difference. If neither gives one after an earlier call did, the
+    call has no time: its hook rows name that earlier model, which the dedup
+    view can give to its reply. No tool hook comes between them, the report has
+    no error (for a failed call, see below), and the time is not negative and
+    at most 1 h.
   - **The step and its finished row agree with the hooks**: the step's index,
     text, thinking and `created_at`, and the row's model and `call_index`. The
     `Stop`'s `finalModelOutput`, if it has one, is the step's text. A report
@@ -132,16 +139,50 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
     ordinary, each later reply also needs a `created_at`.
   - **The row has room** for it under `max_row_bytes`.
 
-  Under `metadata_only`, nothing about a reply's text is saved, and an equal
-  byte count proves nothing. So a reply that only the `Stop` reads has no time
-  there if the report had a text. Nor does the call after a reply that a tool's
-  hooks read before its report, if that report has a text or a thinking.
+  A **failed call**, whose report gives its error alone (see below), has its
+  time under the same conditions, but in the `LLM_ERROR` row of the step that
+  says so: the first step of the call's part must be an echo of the error, an
+  `ERROR_MESSAGE` that is not a denied tool call, or a failed planner step, and
+  give the error alone. A label without an error, such as `API Error:`, does
+  not. The `Stop` right after the report can read it too, also one with an
+  error. An `ERROR_MESSAGE` step after the echo is of the same failure and has
+  no time. A failed planner step there is of another attempt, so then the echo
+  has none either, unless its row is written already. The call also has no time
+  if the error in the report or in the step has a secret, is only brackets,
+  quotes and the like, or is cut short: it ends in `[TRUNCATED]`, the report has
+  `errorTruncated` or names `error` in `truncatedFields`, or the step has
+  `truncated_fields`.
+
+  A late step of the failed call can stand where the next call's own step
+  belongs, so the reply of that call has a time only if its own report gives the
+  text. If the next call fails too, it has no time if it starts at the same
+  `initialNumSteps`, nor does its `ERROR_MESSAGE` or failed planner step if the
+  failed call wrote only an echo.
+
+  Two kinds of reports are known not to be the running call's, and leave it its
+  time: one that comes again from an earlier turn (see "Reports that come
+  again" below), and one with another `executionId` than the call, the same
+  model and a lower `initialNumSteps` (and `stepIdx`, if it has one). After the
+  latter, a reply has a time only if the call's own report gives its text. Any
+  other report that does not fit the running call can be of a retry, so that
+  call then has no time.
+
+  Under `metadata_only`, nothing about a reply's text or an error is saved, and
+  an equal byte count proves nothing. So a reply that only the `Stop` reads has
+  no time there if the report had a text, and a failed call's step that only
+  the `Stop` reads has one only if the `Stop` gives the error too and cut none
+  of its fields. The call after a reply that a tool's hooks read before its
+  report has none either if that report has a text or a thinking, nor has the
+  call after a failed one whose step is read by a hook that does not have its
+  error.
 
   These have no time either, for example: calls whose hooks give no
-  `initialNumSteps`; a failed call, its retry, and often the call after them; a
-  call after a tool that has no hooks; and calls whose step comes after the
-  turn's `Stop` or never. After a lost or damaged state file, a changed
-  `privacy_mode`, or a replaced transcript, the first call is not timed.
+  `initialNumSteps`; a call whose report gives an error and also a reply, or a
+  part of one; an attempt whose report comes only after its retry has started,
+  and that retry; often the call after any of these; a call after a tool that
+  has no hooks; and calls whose step comes after the turn's `Stop` or never.
+  After a lost or damaged state file, a changed `privacy_mode`, or a replaced
+  transcript, the first call is not timed.
 
   A time includes the delays of the two hooks. It can still be wrong if nothing
   that was read by then shows the problem:
@@ -160,7 +201,10 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   - a reply of another call that stands exactly where the call's own reply
     belongs is taken for it, unless its text, model, `call_index` or
     `created_at` says otherwise. `created_at` often has only whole seconds, and
-    not every report has a text.
+    not every report has a text;
+  - under `metadata_only`, if the report of a failed call and the `Stop` right
+    after it give different errors, and only the `Stop` reads the step, a step
+    that says the `Stop`'s error gets the call's time.
 
   `v_antigravity_events_dedup` and Sample Query 3 leave a time out when copies
   of its row name different models, or when the timed copy names none while
@@ -179,7 +223,8 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   `time_to_first_token_ms`. If that first field, or the time to the first token,
   is not a number of milliseconds from 0 to one hour, if `completed_at` is less
   than 1 ms after `started_at`, or if the time to the first token is over the
-  total, the row has no time, and error rows never have one. Antigravity's own
+  total, the row has no time, and error rows from `import` never have one.
+  Antigravity's own
   transcripts give none of these fields today, so their `import` rows have no
   time. As with the hooks' times, a row takes one only when it has room for it
   under `max_row_bytes`, so a time never cuts a row's other fields. When a
@@ -192,7 +237,9 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   6 show the time of the copy that they keep, which can be an `import` copy's.
 
   Sample Query 3 counts `LLM_RESPONSE` rows in `requests` and the ones with a
-  time in `timed_requests`. A reply that is cut short (`[TRUNCATED]` or
+  time in `timed_requests`. Failed calls are not in it: their times are only in
+  the `latency_ms` of their `LLM_ERROR` rows, in the table and in the view.
+  A reply that is cut short (`[TRUNCATED]` or
   `truncated_fields`) has no time from the hooks, and long replies are cut short
   more often, so the percentiles can lean toward shorter replies. Sample Queries
   3, 5 and 7 leave out a hook row without a time that exactly one transcript row
@@ -283,7 +330,7 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   writes names its echo too: the state keeps the echo's id and position and a
   digest of its error, never of a text that redaction changes. Under
   `metadata_only` nothing of an error is kept, so such a failure counts twice.
-  A step that the hook times is never an echo. After an upgrade, run
+  A reply that the hook times is never an echo. After an upgrade, run
   `bqaa_agy.py init-views` again: a `v_antigravity_events_dedup` that an
   older version made does not collapse the rows that name others in
   `error_of` or `fallback_event_id` (see below), so it counts those failures
@@ -302,12 +349,13 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   text. The hook takes such a report to be of the call whose `PreInvocation`
   came last before it, and the state keeps the start that it knew for that
   call (the later of the call's `initialNumSteps` and the step after the last
-  model step written before that hook), so no step before that start is the
-  report's. Nor is an `ERROR_MESSAGE` step that repeats an echo, both when the
-  same hook reads the echo and when the step names it in
-  `attributes.error_of`: it is the echo's. Nor is the step at which the call
-  of an earlier report starts when it says the error that the report gives
-  alone, by its digest: it is that report's, also when that report wrote no
+  model step written before that hook; for the first call of a turn, the prompt
+  and the steps of an earlier turn that this hook writes count too), so no step
+  before that start is the report's. Nor is an `ERROR_MESSAGE` step that
+  repeats an echo, both when the same hook reads the echo and when the step
+  names it in `attributes.error_of`: it is the echo's. Nor is the step at which
+  the call of an earlier report starts when it says the error that the report
+  gives alone, by its digest: it is that report's, also when that report wrote no
   hook row. A step names a hook row only when its row is of the report's kind
   (an `LLM_ERROR` for an error alone, else an `LLM_RESPONSE`), the two name no
   different models nor different calls (the `call_index` that the step's row
@@ -397,12 +445,14 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
     counts as a reply and as the report's `LLM_ERROR`
     (`test_echo_in_the_next_turn`).
   - A call whose `PreInvocation` has no `initialNumSteps` is taken to start
-    after the last model step written so far. Under `full`, when that start
+    after the last model step written so far, and the first call of a turn also
+    after the last prompt. Under `full`, when that start
     falls between an echo and its `ERROR_MESSAGE` step, the message is not
     paired with the echo, so the failure counts twice
     (`test_echo_and_message_count_twice_when_a_call_starts_between`).
   - Under `full`, when the `PreInvocation` hook of a call gives no
-    `initialNumSteps` before any model step is written, the hook knows no
+    `initialNumSteps` before any model step (or, for the first call of a turn,
+    its prompt) is written, the hook knows no
     start for that call. If the call's report then has neither `stepIdx` nor
     `initialNumSteps`, a late echo of an earlier failure with the same error,
     whose report gave neither and wrote no hook row, names the call's hook row
@@ -417,7 +467,7 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
     is reported only in a later turn, and never written to the transcript,
     has no row: no digest of a reply tells it from the report before it
     (`test_another_reply_tells_another_attempt_only_under_full`).
-  - A step that the hook times stays an `LLM_RESPONSE`, even if a later step
+  - A reply that the hook times stays an `LLM_RESPONSE`, even if a later step
     repeats its text as an error
     (`test_step_that_the_hook_times_is_never_made_an_error`).
   - The sample queries read only rows between `@start` and `@end`, so
@@ -1313,6 +1363,11 @@ being written to spool or BigQuery:
   POSIX/Windows absolute paths while keeping event types, timestamps, latency,
   token counts, model name, tool name, byte lengths, `status`, `exit_code`,
   `error_code`, `agy_project`, and `tags`.
+- **An unrecognized `privacy_mode` fails closed**: A value other than `full` and
+  `metadata_only`, such as `metadata-only`, counts as `metadata_only` in every
+  config layer and in `BQAA_PRIVACY_MODE`. `status` lists it under `warnings`,
+  and the `privacy_mode` check of `doctor` fails, or only warns while tracing is
+  off. A null or blank value counts as not set.
 - **Local hook state & spool directory safety**: the per-conversation state
   file under `state_dir` keeps the agent's latest reply only for the `Stop`-time
   `AGENT_RESPONSE` fallback: redacted and capped like row content, or just its
@@ -1395,11 +1450,14 @@ In any path setting, a leading `./~` (`.\~` on Windows), as in `./~build`,
 is never expanded: it names `~build` in the current directory.
 
 `bqaa_agy.py enable` and `disable` without `--local` rewrite the global config
-file. A missing file starts a new config, and so does one that cannot be read
+file. A missing file starts a new config. One that exists but cannot be read
 (the [security boundary](#workspace-security-boundary-safe-by-default-tighten-only)
-section lists the reasons), so what it held is lost. To keep it, look at the
-`warnings` of `bqaa_agy.py status --json` first and fix the file they name. The
-new file replaces a symlink at that path; the file it pointed to stays as it was.
+section lists the reasons, such as invalid JSON) may hold opt-outs or limits, so
+they refuse it: they exit `1`, name the file, and leave it as it was. Fix that
+file, or move it away to start a new config, then run the command again. A path
+such as `missing/../bqaa.json` counts as the `bqaa.json` that it leads to once the
+save has created `missing`. The new file replaces a symlink at that path; the file
+it pointed to stays as it was.
 A `"defaults"` (with `--global`) or `"projects"` value that is not a JSON object
 is replaced too: the hooks ignore it.
 
@@ -1422,7 +1480,7 @@ changes no file, and gives the same command without `--local`, which saves the
 destination and the other settings given in the workspace's project rule.
 While the global config cannot be read, whether it turns the override on is
 unknown, so `enable --local` refuses these flags without a command, as
-`enable` without `--local` would replace that file: fix the file first (see
+`enable` without `--local` refuses that file too: fix the file first (see
 the `warnings` of `bqaa_agy.py status --json`). In every scope, `enable`
 refuses a destination flag with a blank value, such as `--dataset "$DATASET"`
 with `DATASET` unset, and asks for a non-empty value or no flag, so a missing
@@ -1436,8 +1494,8 @@ for its workspace. A global one turns it off for every workspace, as any global
 config that cannot be read does, even with `BQAA_TRACE_ENABLED=true`. Remove
 entries you no longer need to make the file smaller.
 
-When `disable` cannot save the global config, or cannot read or save a
-workspace-local one, it exits `1` and says how to stop tracing meanwhile: set
+When `disable` cannot read or save the global config, or a workspace-local
+one, it exits `1` and says how to stop tracing meanwhile: set
 `BQAA_TRACE_ENABLED=false`, or, for one workspace, use the other file
 (`disable --local` when the global config fails, `disable` without `--local`
 when the workspace-local one does). A command that an error suggests is on a
@@ -1507,10 +1565,10 @@ Notes on `bqaa_agy.py init`:
   entry under a broader parent rule starts as a copy of that rule, so settings
   such as `access_token_command` and `auto_create_table` keep applying; `init`
   names the copied keys in a warning, including `privacy_mode` when none was
-  passed or typed. Invalid `privacy_mode` and `partition_expiration_days`
-  values are not copied. An entry that another rule would shadow is refused;
-  edit or remove that rule in the config file, since global `defaults` cannot
-  override a project rule.
+  passed or typed. An invalid `partition_expiration_days` is not copied, and an
+  unrecognized `privacy_mode` is saved as `metadata_only`, as it counts. An
+  entry that another rule would shadow is refused; edit or remove that rule in
+  the config file, since global `defaults` cannot override a project rule.
 - `--json` output reports only the public fields of the saved entry; credential
   commands and other private settings are never echoed.
 
