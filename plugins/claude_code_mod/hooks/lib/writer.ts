@@ -568,20 +568,31 @@ const plainPath = (path: string | undefined): path is string => path !== undefin
 // `command`, or null where redaction would change it as shown.
 const shownWhole = (command: string): string | null => (diagnostic(`Run: ${command}`, SETUP_COMMAND_CHARS + 5) === `Run: ${command}` ? command : null)
 
+// The insert-only team setup, as setup.sh --team and the script's own hint
+// show it: a writer service account that may only insert rows, a group that
+// may impersonate it, and a group that reads the views.
+const TEAM_FLAGS = '--service-account bqaa-row-writer --writer-role row-writer --token-creator group:WRITERS --reader group:READERS'
+
 // The command a project administrator runs once to set up who writes and who
-// reads the table: the mod's scripts/setup_gcp_prereqs.py for `c`'s names,
-// in a virtual environment of its own in the administrator's home directory
-// (the script calls the BigQuery Python client; nothing is installed in the
-// mod's directory, and no shared directory such as /tmp, where another user
-// could make the environment first, is used). A dry run unless --execute is
-// added. Null as for buildSetupCommand.
+// reads the table: the mod's scripts/setup_gcp_prereqs.py for `c`'s names and
+// the views dataset buildSetupCommand names, with the groups to fill in
+// (PREREQS_NOTE says so). Without --execute it is a dry run, for which
+// Python's standard library is enough, so the command installs nothing. Null
+// as for buildSetupCommand.
 export function buildPrereqsCommand(c: Config, root: string | undefined): string | null {
   if (!plainPath(root)) return null
-  if (!PLAIN_PROJECT.test(c.project) || ![c.dataset, c.table].every(name => PLAIN_NAME.test(name)) || !PLAIN_LOCATION.test(c.location)) return null
+  const views = `${c.dataset}_reporting`
+  if (!PLAIN_PROJECT.test(c.project) || ![c.dataset, views, c.table].every(name => PLAIN_NAME.test(name)) || !PLAIN_LOCATION.test(c.location)) return null
   const script = root.endsWith('/') ? `${root}scripts/setup_gcp_prereqs.py` : `${root}/scripts/setup_gcp_prereqs.py`
-  const venv = '"$HOME/.bqaa-mod/venv"'
-  return shownWhole(`python3 -m venv ${venv} && ${venv}/bin/pip install -q google-cloud-bigquery && ${venv}/bin/python ${shellQuote(script)} --project ${c.project} --dataset ${c.dataset} --table ${c.table} --location ${c.location}`)
+  return shownWhole(`python3 ${shellQuote(script)} --project ${c.project} --dataset ${c.dataset} --table ${c.table} --location ${c.location} --views-dataset ${views} ${TEAM_FLAGS}`)
 }
+
+// Shown under that command. Applying the plan calls the BigQuery Python
+// client: it goes in a virtual environment in the administrator's home
+// directory, not in the mod's directory, nor in a shared one such as /tmp,
+// where another user could make the environment first.
+export const PREREQS_NOTE =
+  'Replace group:WRITERS and group:READERS with your own groups, such as group:writers@example.com. Applying the plan (--execute) needs google-cloud-bigquery: run python3 -m venv ~/.bqaa-mod/venv && ~/.bqaa-mod/venv/bin/pip install google-cloud-bigquery, then run the command with ~/.bqaa-mod/venv/bin/python in place of python3.'
 
 // The command that deletes the dead-letter files no replay needs any more
 // (the mod's scripts/clean_dead_letter.py, run while no session is running):

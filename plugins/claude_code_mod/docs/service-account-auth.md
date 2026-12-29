@@ -168,6 +168,13 @@ events dataset, where only the administrators hold project roles.
    `--no-create-table` are accepted only so that this command reads the same
    as older ones.
 
+   `--writer-role` has no default: given a writer (`--service-account` or
+   `--principal`) without it, the script stops before it changes anything,
+   unless `--no-grant-iam` is given. The other choice, `--writer-role
+   data-editor`, grants `roles/bigquery.dataEditor` on the dataset, and the
+   plan warns that such a writer can read, change and delete every row. It
+   fits one person's sandbox, not a team table.
+
    With `--writer-role row-writer` it:
    - creates, or finds, the service account
      `bqaa-row-writer@my-gcp-project.iam.gserviceaccount.com`. Give the
