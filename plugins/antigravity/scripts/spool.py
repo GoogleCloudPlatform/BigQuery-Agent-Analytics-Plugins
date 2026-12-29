@@ -1344,6 +1344,29 @@ def list_dead_letter_files(dest_dir: Path) -> list[Path]:
     return files
 
 
+def unreadable_dead_letter_files(dest_dir: Path) -> list[Path]:
+    """Return the dead-letter entries that ``replay_dead_letters`` counts as failed.
+
+    These are symlinks, which ``list_dead_letter_files`` leaves out, and files
+    that cannot be opened or read, whose rows ``spool_stats`` cannot count.
+    """
+    with open_dir_entries(dead_letter_dir(dest_dir)) as it:
+        paths = sorted(
+            Path(entry.path)
+            for entry in it
+            if _is_pending_filename(entry.name) and _is_dead_letter_candidate(entry)
+        )
+    unreadable: list[Path] = []
+    for path in paths:
+        try:
+            _open_regular_nofollow_read(path)
+        except OSError as exc:
+            # A file that is gone was replayed or removed since it was listed.
+            if not isinstance(exc.__cause__, FileNotFoundError):
+                unreadable.append(path)
+    return unreadable
+
+
 def read_envelope(path: Path) -> dict[str, Any]:
     """Safely read and parse a spool or dead-letter envelope JSON file."""
     raw = _open_regular_nofollow_read(path)

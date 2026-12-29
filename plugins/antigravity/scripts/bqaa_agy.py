@@ -3633,27 +3633,40 @@ def _check_hooks_json(plugin_root: Path) -> tuple[bool, str]:
 
 
 def _check_dead_letters(cfg: Any) -> tuple[bool, bool, str]:
-    """The `dead_letter` check of `doctor`: ok, only a warning if not, and the detail.
+    """The `dead_letter` check of `doctor`: ok, advisory, and the detail.
 
-    A file without rows (a corrupt envelope) is only a warning, as backfill has
-    nothing to send from it. A spool that cannot be read is a failure.
+    A spool, or a file in dead-letter/, that cannot be read is always a failure.
+    Waiting rows are one while the workspace traces, and a warning otherwise. A
+    file without rows (a corrupt envelope) is only a warning, as backfill has
+    nothing to send from it.
     """
-    dead_dir = _spool.dead_letter_dir(_spool.destination_dir(cfg))
+    dest = _spool.destination_dir(cfg)
+    dead_dir = _spool.dead_letter_dir(dest)
     try:
         stats = _spool.spool_stats(cfg)
+        unreadable = _spool.unreadable_dead_letter_files(dest)
     except OSError as exc:
         reason = _sanitize_terminal_text(_redact_diag(str(exc), max_chars=1000))
         return False, False, f"cannot read the spool: {reason}"
     files, rows = stats["dead_letter_files"], stats["dead_letter_rows"]
-    if not files:
+    if not files and not unreadable:
         return True, False, f"no dead-letter files in {dead_dir}"
+    blocked = (
+        f"backfill cannot read {len(unreadable)} file(s) in {dead_dir} (a link, or no "
+        f"access), such as {_sanitize_terminal_text(unreadable[0].name)}"
+        if unreadable
+        else ""
+    )
     detail = f"{files} file(s), {rows} row(s) in {dead_dir}"
     if not rows:
-        return False, True, detail
+        return False, not blocked, blocked or detail
     last_error = (stats["last_drain_status"] or {}).get("last_error")
     if last_error:
         detail += f"; last error: {_sanitize_terminal_text(str(last_error))}"
-    return False, False, f"{detail}. Fix the cause, then run backfill to send them again"
+    detail += ". Fix the cause, then run backfill to send them again"
+    if blocked:
+        return False, False, f"{blocked}. {detail}"
+    return False, not bool(getattr(cfg, "enabled", False)), detail
 
 
 def _resolve_plugin_root(raw: Any) -> Path:
@@ -3761,8 +3774,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         )
         _record("state_permissions", st_ok, f"{state_dir_raw}: {st_msg}")
 
-    dl_ok, dl_warn_only, dl_detail = _check_dead_letters(cfg)
-    _record("dead_letter", dl_ok, dl_detail, advisory=dl_warn_only or not cfg_enabled)
+    dl_ok, dl_advisory, dl_detail = _check_dead_letters(cfg)
+    _record("dead_letter", dl_ok, dl_detail, advisory=dl_advisory)
 
     if _upload_hold_checked(cfg):
         held = _upload_hold(cfg, cfg_path)

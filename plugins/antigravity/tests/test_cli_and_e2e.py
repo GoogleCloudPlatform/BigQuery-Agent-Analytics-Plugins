@@ -9770,6 +9770,92 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual((rc, check["ok"], check["advisory"]), (1, False, False), check)
         self.assertTrue(check["detail"].startswith("cannot read the spool: "), check)
 
+    def _dead_letter_run(self, command: str, *, enabled: bool) -> tuple[int, dict[str, Any]]:
+        """Runs `command --json` for a workspace of p-refused; returns rc and payload."""
+        rule = {"enabled": enabled, "gcp_project": "p-refused", "dataset": "ds"}
+        self._write_global_config({"projects": {str(self.workspace): rule}})
+        rc, out, err = self._main_in_process([
+            command, "--json",
+            "--config", str(self.config_path), "--workspace", str(self.workspace),
+        ])
+        self.assertTrue(out, err)
+        return rc, json.loads(out)
+
+    def test_doctor_fails_on_a_dead_letter_file_that_backfill_cannot_read(self) -> None:
+        """A link or a file without access fails `doctor`, traced or not, as it fails `backfill`."""
+        dest = self._queue_sample_rows("p-refused", "evt-1")
+        (queued,) = spool.list_pending_files(dest)
+        envelope = spool.read_envelope(queued)
+        dead_dir = spool.dead_letter_dir(dest)
+
+        def _check(name: str, others: str = "") -> None:
+            detail = (
+                f"backfill cannot read 1 file(s) in {dead_dir} (a link, or no access), "
+                f"such as {name}{others}"
+            )
+            for enabled in (True, False):
+                rc, payload = self._dead_letter_run("doctor", enabled=enabled)
+                self.assertEqual(
+                    (rc, {c["name"]: c for c in payload["checks"]}["dead_letter"]),
+                    (1, {"name": "dead_letter", "ok": False, "advisory": False, "detail": detail}),
+                )
+            rc, payload = self._dead_letter_run("backfill", enabled=True)
+            self.assertEqual((rc, payload["replayed"]["failed_files"]), (1, 1), payload)
+
+        with self.subTest("a link"):
+            dead_dir.mkdir(mode=0o700)
+            target = self.root / "elsewhere.json"
+            target.write_text(json.dumps(envelope), encoding="utf-8")
+            link = dead_dir / "dl-link.json"
+            self._symlink_or_skip(target, link)
+            try:
+                _check(link.name)
+            finally:
+                link.unlink()
+        if os.name == "posix" and os.geteuid() != 0:
+            locked = spool.quarantine_rows(dest, envelope, envelope["rows"], "refused")
+            os.chmod(locked, 0o000)
+            with self.subTest("no access"):
+                _check(locked.name)
+            with self.subTest("no access, beside a file with rows"):
+                spool.quarantine_rows(dest, envelope, envelope["rows"], "refused")
+                _check(
+                    locked.name,
+                    f". 2 file(s), 1 row(s) in {dead_dir}. "
+                    "Fix the cause, then run backfill to send them again",
+                )
+
+    def test_doctor_fails_on_an_unreadable_spool_while_the_workspace_does_not_trace(self) -> None:
+        """A spool that cannot be read fails `doctor`, as it does `status`, with tracing off."""
+        dest = self._queue_sample_rows("p-refused", "evt-1")
+        dead_dir = spool.dead_letter_dir(dest)
+
+        def _check() -> None:
+            self.assertEqual(self._dead_letter_run("status", enabled=False)[0], 1)
+            rc, payload = self._dead_letter_run("doctor", enabled=False)
+            check = {c["name"]: c for c in payload["checks"]}["dead_letter"]
+            self.assertEqual((rc, check["ok"], check["advisory"]), (1, False, False), check)
+            self.assertTrue(check["detail"].startswith("cannot read the spool: "), check)
+
+        with self.subTest("dead-letter is a file"):
+            dead_dir.write_text("", encoding="utf-8")
+            try:
+                _check()
+            finally:
+                dead_dir.unlink()
+        if os.name == "posix" and os.geteuid() != 0:
+            with self.subTest("no access to the queue"):
+                os.chmod(dest, 0o000)
+                try:
+                    _check()
+                finally:
+                    os.chmod(dest, 0o700)
+        with self.subTest("dead-letter is a link"):
+            elsewhere = self.root / "elsewhere"
+            elsewhere.mkdir(mode=0o700)
+            self._symlink_or_skip(elsewhere, dead_dir)
+            _check()
+
     def test_status_and_doctor_show_a_queue_that_flush_and_the_hooks_keep(self) -> None:
         """`status` and `doctor` say why `flush` and the hooks leave a queue unsent.
 
