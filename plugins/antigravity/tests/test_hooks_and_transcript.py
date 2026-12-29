@@ -1902,6 +1902,42 @@ class TestParityAndTranscript(unittest.TestCase):
             json.loads(transcript_row["attributes"]).get("exit_code"), exit_code
         )
 
+  def test_tool_row_takes_the_exit_code_of_the_hook_result_when_its_step_has_none(self) -> None:
+    failed = "Command exited with code 2.\n\nCommand output:\nboom"
+    # (tag, content of the step, result of the hook) -> (status, exit code)
+    cases = (
+        ("empty", "", failed, "ERROR", 2),
+        ("cut", "boom", failed, "ERROR", 2),
+        # The step's own exit code wins.
+        ("both", "Command exited with code 0.\n\nCommand output:\nok", failed, "OK", 0),
+        ("neither", "", "", "OK", None),
+    )
+    for tag, content, result, status, exit_code in cases:
+      with self.subTest(tag=tag):
+        tfile = self.root / f"step_code_{tag}.jsonl"
+        step = {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": content}
+        tfile.write_text(json.dumps(step) + "\n", encoding="utf-8")
+        captured: list[dict] = []
+        hook_entrypoint.handle_hook(
+            "PostToolUse",
+            {
+                "conversationId": f"conv-step-code-{tag}",
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tfile),
+                "stepIdx": 3,
+                "toolCall": {"name": "run_command", "id": f"tc-{tag}"},
+                "error": "",
+                "result": result,
+            },
+            env=self._hook_env(f"step_code_{tag}"),
+            enqueue_fn=lambda _c, r: captured.extend(r),
+        )
+        rows = [r for r in captured if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(rows), 1)
+        attrs = json.loads(rows[0]["attributes"])
+        self.assertNotIn("transcript_pending", attrs)
+        self.assertEqual((rows[0]["status"], attrs.get("exit_code")), (status, exit_code))
+
   def test_oversized_single_line_skipped_and_malformed_step_isolated(self) -> None:
     tpath = self.root / "oversized.jsonl"
     orig_cap = transcript._MAX_SINGLE_LINE_BYTES

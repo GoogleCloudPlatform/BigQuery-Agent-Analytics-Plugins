@@ -1035,56 +1035,80 @@ class _TranscriptCursor:
 def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[str, Any]]:
     """Rows in the order they happened, without the provisional rows that were replaced.
 
-    A hook row has the time its hook ran. A transcript row has the time its step was
-    created, in whole seconds, so by time alone a tool call can end before it starts.
-    Such a row goes right after the last row that must come before it: the start of its
-    turn or of its tool call, the provisional row it replaces, or, for a model reply,
-    the tool calls created before it. Rows only move later, and keep their timestamp.
+    Each row comes with its key: its time, and then where it was written, which grows.
+
+    A hook row has the time its hook ran, and stays there. A transcript row has the time
+    its step was created, in whole seconds, so by time alone a tool call can end before
+    it starts. Such a row goes right after the last row that must come before it: the
+    start of its turn, the hook rows of its own tool call, the reply before it, or, for
+    a reply, the tool calls before it. Rows only move later, and keep their timestamp.
 
     As in the SQL views, a provisional TOOL_COMPLETED row (transcript_pending) is left
-    out once the session has the transcript row of the same step_index.
+    out for the transcript row of the same step_index. A row that was written after that
+    one is of another call: a transcript that starts over counts its steps from 0 again.
     """
-    # By invocation: the key of its INVOCATION_STARTING row, and the first step after that.
+    # A place in the list: the key of a row, and 0 for that row itself or 1 for the rows
+    # that were moved to right after it. Those stay in the order they are moved in.
+    first: tuple[tuple[Any, ...], int] = ((), 0)
+    # By invocation: the place of its INVOCATION_STARTING row, and the first step after that.
     begun: dict[str, tuple[tuple[Any, ...], int]] = {}
-    # By invocation and step: the key of the last hook row of a tool call.
-    hooked: dict[tuple[str, int], tuple[Any, ...]] = {}
+    # By step, as of the row being read: the place of the last hook row of its tool call,
+    # and which of `steps` are provisional rows of it.
+    call: dict[int, tuple[Any, ...]] = {}
+    waiting: dict[int, list[int]] = {}
     replaced: set[int] = set()
     placed: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-    steps: list[tuple[tuple[Any, ...], int, str, bool, bool, dict[str, Any]]] = []
-    for key, row in sorted(items, key=lambda item: item[0]):
+    # (place, step, invocation, is a tool call, place it comes after or None, row)
+    steps: list[tuple[Any, ...]] = []
+    for key, row in sorted(items, key=lambda item: item[0][1:]):
+        place = (key, 0)
         attrs = _parse_json_col(row.get("attributes"))
         attrs = attrs if isinstance(attrs, dict) else {}
         inv = row.get("invocation_id")
         inv = inv if isinstance(inv, str) else ""
         step = _strict_int(attrs.get("step_index"))
         kind = row.get("event_type")
-        ended = kind == "TOOL_COMPLETED"
-        provisional = ended and attrs.get("transcript_pending") is True
+        pending = attrs.get("transcript_pending") is True
         if kind == "INVOCATION_STARTING":
-            begun.setdefault(inv, (key, _strict_int(attrs.get("initial_num_steps")) or 0))
-        if step is not None and (provisional or kind == "TOOL_STARTING"):
-            hooked[inv, step] = key
-        if step is None or not (ended or kind in ("LLM_RESPONSE", "LLM_ERROR")):
-            placed.append((key, row))
-            continue
-        if ended and not provisional:
-            replaced.add(step)
-        steps.append((key, step, inv, ended, provisional, row))
-    # In the order the steps were created, so a reply finds the tool calls before it.
-    steps.sort(key=lambda item: (item[0][0], item[1]))
-    last_end: dict[str, tuple[Any, ...]] = {}
-    for key, step, inv, ended, provisional, row in steps:
-        if provisional and step in replaced:
-            continue
-        start, first_step = begun.get(inv, ((), 0))
-        # An empty key is before every other one, and a longer one is right after its start.
-        floor = start if step >= first_step else ()
-        floor = max(floor, hooked.get((inv, step), ()) if ended else last_end.get(inv, ()))
-        if key < floor:
-            key = floor + key
-        if ended:
-            last_end[inv] = max(last_end.get(inv, ()), key)
-        placed.append((key, row))
+            begun.setdefault(inv, (place, _strict_int(attrs.get("initial_num_steps")) or 0))
+        if step is not None and kind == "TOOL_STARTING":
+            call[step] = place
+        if step is not None and kind == "TOOL_COMPLETED":
+            if pending:
+                call[step] = place
+                waiting.setdefault(step, []).append(len(steps))
+            else:
+                replaced.update(waiting.pop(step, ()))
+            steps.append((place, step, inv, True, None if pending else call.get(step, first), row))
+        elif (
+            step is not None
+            and kind in ("LLM_RESPONSE", "LLM_ERROR")
+            and not (pending or attrs.get("source") == "hook")
+        ):
+            steps.append((place, step, inv, False, first, row))
+        else:
+            placed.append((place, row))
+    # In the order the steps were created: by their number within one second.
+    kept = [item for index, item in enumerate(steps) if index not in replaced]
+    kept.sort(key=lambda item: (math.floor(item[0][0][0]), item[1]))
+    reply = first
+    ended: list[tuple[int, tuple[Any, ...]]] = []  # The tool calls since that reply.
+    for place, step, inv, is_tool, after, row in kept:
+        if after is not None:
+            start, first_step = begun.get(inv, (first, step))
+            if step < first_step and place[0][0] < math.floor(start[0][0]):
+                start = first  # A step of an earlier turn, written in this one.
+            after = max(after, reply, start)
+            if not is_tool:
+                after = max([after, *(end for tool, end in ended if tool < step)])
+            if place < after:
+                place = (after[0], 1)
+        if is_tool:
+            ended.append((step, place))
+        else:
+            reply = place
+            ended = [item for item in ended if item[0] > step]
+        placed.append((place, row))
     return [row for _, row in sorted(placed, key=lambda item: item[0])]
 
 
@@ -1092,11 +1116,12 @@ class _Group:
     """Rows of one session from spool envelopes, kept in timeline order."""
 
     def __init__(self) -> None:
-        self.items: list[tuple[tuple[float, str, int], dict[str, Any]]] = []
+        # By time, then by where the row was written: when, in which file, and its index.
+        self.items: list[tuple[tuple[float, float, str, int], dict[str, Any]]] = []
         self.activity = -math.inf
         self.paths: set[str] = set()
 
-    def add(self, key: tuple[float, str, int], row: dict[str, Any], path: str) -> None:
+    def add(self, key: tuple[float, float, str, int], row: dict[str, Any], path: str) -> None:
         self.items.append((key, row))
         self.activity = max(self.activity, key[0])
         self.paths.add(path)
@@ -1250,7 +1275,7 @@ def _group_rows(
         group = groups.get(sid)
         if group is None:
             group = groups[sid] = _Group()
-        group.add((_row_epoch(schema_mod, row, fallback), name, idx), row, path)
+        group.add((_row_epoch(schema_mod, row, fallback), fallback, name, idx), row, path)
 
 
 def _envelope_fallback_epoch(doc: Mapping[str, Any], st: os.stat_result) -> float:

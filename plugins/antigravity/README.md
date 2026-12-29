@@ -1738,11 +1738,12 @@ tool, exit code, latency, and a preview of its payload. Spool rows are listed in
 the order they happened. A transcript row's `timestamp` is when its step was
 created, in whole seconds, so it can be earlier than that of a hook row listed
 above it, such as the `TOOL_STARTING` row of the same call. A provisional
-`TOOL_COMPLETED` row (`attributes.transcript_pending`) is hidden once its
-transcript row is there, by the same rule as in the SQL views; the header line
-and `provisional_hidden` in `--json` count the hidden rows. A provisional row
-that is still listed, a model call's hook row included, has `provisional=yes`;
-`tail` prints the transcript row as a new event when it comes. The preview masks the
+`TOOL_COMPLETED` row (`attributes.transcript_pending`) is hidden once the
+transcript row of its step is written; `inspect` counts the hidden rows in its
+header line and in `provisional_hidden` with `--json`. A provisional row that is
+still listed, a model call's hook row included, has `provisional=yes`. `tail`
+hides and labels rows the same way without a count, and prints a transcript row
+that comes later as a new event. The preview masks the
 values of credential-like keys (such as `password` or `api_key`) in the row's
 JSON `content`; the preview and the error message then get the plugin's
 diagnostic redaction, which covers headers such as `Authorization`, `Cookie`,

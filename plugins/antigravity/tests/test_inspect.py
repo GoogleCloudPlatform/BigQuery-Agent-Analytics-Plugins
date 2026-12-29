@@ -30,6 +30,7 @@ import json
 import ntpath
 import os
 import random
+import shutil
 import socket
 import stat
 import subprocess
@@ -338,6 +339,89 @@ _LIVE_TOOL_TURN_ORDER = [
     "answer",
     "end",
 ]
+
+
+def _simulated_session(
+    rng: random.Random,
+) -> tuple[list[list[dict[str, Any]]], list[tuple[str, str]], set[str]]:
+    """A random session as its hooks write it, and what is true of it.
+
+    Returns the rows of each hook, the pairs (first, then) of event ids that
+    must be listed in that order, and the ids of the replaced provisional rows.
+    Hooks run at random times and read the transcript with a random delay.
+    """
+    now = 1_000.0
+    step = 0
+    hooks: list[list[dict[str, Any]]] = []
+    unread: list[tuple[str, str, float, int]] = []
+    pairs: list[tuple[str, str]] = []
+    pending: set[str] = set()
+    written: set[str] = set()
+    hook_rows: list[str] = []
+
+    def at(seconds: float) -> str:
+        return f"{int(seconds) // 3600:02d}:{int(seconds) // 60 % 60:02d}:{seconds % 60:09.6f}"
+
+    def write(inv: str, own: tuple[str, str, dict[str, Any]] | None, reads: bool) -> None:
+        rows = []
+        while reads and unread and rng.random() < 0.8:
+            name, kind, created, index = unread.pop(0)
+            rows.append(_live_row(name, kind, at(int(created)), inv=inv, step_index=index))
+            written.add(name)
+            # A step that is read in a later turn does not name its own turn.
+            if name.split("-")[1] == inv.split("-")[1]:
+                pairs.append((f"begin-{inv.split('-')[1]}-hook", name))
+        # PostToolUse writes the step of its own tool after the others.
+        rows.sort(key=lambda row: own is not None and f"{row['event_id']}-hook" == own[0])
+        if own is not None and own[0][: -len("-hook")] not in written:
+            rows.append(_live_row(own[0], own[1], at(now), inv=inv, **own[2]))
+            hook_rows.append(own[0])
+        hooks.append(rows)
+
+    before: list[str] = []
+    for turn in range(3):
+        inv, begin = f"inv-{turn}", f"begin-{turn}"
+        step += 1  # The step of the prompt.
+        now += rng.uniform(0.1, 1.5)
+        asked = now
+        now += rng.uniform(0.0, 0.9)
+        write(inv, (f"{begin}-hook", "INVOCATION_STARTING", {"initial_num_steps": step}), True)
+        pairs += [(name, f"{begin}-hook") for name in before]
+        before = []
+        for call in range(rng.randint(1, 3)):
+            # The step of the first call can be older than the row of the turn's start.
+            created = asked if call == 0 else now
+            reply = f"reply-{turn}-{call}"
+            kind = rng.choice(["LLM_RESPONSE", "LLM_ERROR"])
+            unread.append((reply, kind, created, step))
+            pairs += [(name, reply) for name in before]
+            now += rng.uniform(0.05, 1.2)
+            extra = {"source": "hook", "transcript_pending": True, "step_index": step}
+            write(inv, (f"{reply}-hook", kind, extra), rng.random() < 0.5)
+            before.append(reply)
+            step += 1
+            tools = []
+            for number in range(rng.choice([0, 1, 1, 2, 3])):
+                tool = f"tool-{turn}-{call}-{number}"
+                unread.append((tool, "TOOL_COMPLETED", now, step))
+                tools.append((tool, step))
+                step += 1
+            for tool, index in tools:
+                now += rng.uniform(0.0, 0.7)
+                write(inv, (f"{tool}-start-hook", "TOOL_STARTING", {"step_index": index}), False)
+                pairs += [(reply, tool), (f"{tool}-start-hook", tool)]
+            for tool, index in rng.sample(tools, len(tools)):
+                now += rng.uniform(0.0, 0.7)
+                extra = {"transcript_pending": True, "step_index": index}
+                write(inv, (f"{tool}-hook", "TOOL_COMPLETED", extra), True)
+                if tool not in written:
+                    pending.add(f"{tool}-hook")
+                before += [tool, f"{tool}-hook"]
+        now += rng.uniform(0.1, 1.0)
+        write(inv, (f"end-{turn}-hook", "INVOCATION_COMPLETED", {}), True)
+        now += 1.0
+    pairs += zip(hook_rows, hook_rows[1:])
+    return hooks, pairs, {name for name in pending if name[: -len("-hook")] in written}
 
 
 def _step(index: int, kind: str | None, **fields: Any) -> dict[str, Any]:
@@ -878,14 +962,18 @@ class InspectAndTailTests(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(out.count("provisional=yes"), 1)
         self.assertIn("1 provisional row hidden", out)
-        # The hook row of a model call is labeled too, and never hidden.
+        # The hook row of a model call is labeled too, and never hidden: not for the
+        # transcript row of a tool call either, here with the same step.
         self._enqueue([
-            _live_row("hook-reply", "LLM_RESPONSE", "18:59:01.5", transcript_pending=True)
+            _live_row(
+                "hook-reply", "LLM_RESPONSE", "18:59:01.5", step_index=3, transcript_pending=True
+            )
         ])
+        self._enqueue(_live_tool_turn()[-1])
         payload = self._main_json(["inspect"])
         labeled = [e["event_id"] for e in payload["events"] if e["provisional"]]
-        self.assertEqual(labeled, ["run-hook", "hook-reply"])
-        self.assertEqual(payload["provisional_hidden"], 1)
+        self.assertEqual(labeled, ["hook-reply"])
+        self.assertEqual(payload["provisional_hidden"], 2)
 
     def test_order_moves_no_row_to_another_turn(self) -> None:
         turn = [row for rows in _live_tool_turn() for row in rows]
@@ -924,6 +1012,186 @@ class InspectAndTailTests(unittest.TestCase):
         events = self._main_json(["inspect"])["events"]
         self.assertEqual([e["event_id"] for e in events], ["start", "tool", "reply"])
 
+    def _listed(self, *files: list[dict[str, Any]]) -> list[str]:
+        """The event ids that `inspect` lists for rows written one file after the other."""
+        shutil.rmtree(self.spool_dir, ignore_errors=True)
+        for rows in files:
+            self._enqueue(rows)
+        return [e["event_id"] for e in self._main_json(["inspect"])["events"]]
+
+    def test_hook_row_of_a_reply_stays_before_the_tools_that_the_reply_asked_for(self) -> None:
+        for kind in ("LLM_RESPONSE", "LLM_ERROR"):
+            for mark in ({"source": "hook", "transcript_pending": True}, {"source": "hook"}):
+                with self.subTest(kind=kind, mark=mark):
+                    listed = self._listed(
+                        [_live_row("begin", "INVOCATION_STARTING", "21:39:10.5", initial_num_steps=1)],
+                        [_live_row("reply", kind, "21:39:14.031797", step_index=1, **mark)],
+                        [_live_row("start", "TOOL_STARTING", "21:39:14.250668", step_index=2)],
+                        [
+                            _live_row("tool", "TOOL_COMPLETED", "21:39:11", step_index=2),
+                            _live_row("end", "INVOCATION_COMPLETED", "21:39:16.5"),
+                        ],
+                    )
+                    self.assertEqual(listed, ["begin", "reply", "start", "tool", "end"])
+
+    def test_reply_comes_after_every_tool_before_it_that_ended_in_its_second(self) -> None:
+        # Step 3 is over before step 2, and no transcript row of either is here.
+        ended = {"transcript_pending": True}
+        for kind in ("LLM_RESPONSE", "LLM_ERROR"):
+            with self.subTest(kind=kind):
+                listed = self._listed(
+                    [_live_row("short", "TOOL_COMPLETED", "21:39:14.3", step_index=3, **ended)],
+                    [_live_row("long", "TOOL_COMPLETED", "21:39:14.6", step_index=2, **ended)],
+                    [_live_row("reply", kind, "21:39:14", step_index=4)],
+                    [_live_row("end", "INVOCATION_COMPLETED", "21:39:14.9")],
+                )
+                self.assertEqual(listed, ["short", "long", "reply", "end"])
+
+    def test_hook_rows_keep_the_order_of_their_times(self) -> None:
+        # A call that ends late moves the transcript reply after it, and no hook row.
+        for mark in ({"source": "hook", "transcript_pending": True}, {"source": "hook"},
+                     {"transcript_pending": True}):
+            with self.subTest(mark=mark):
+                listed = self._listed(
+                    [_live_row("begin", "INVOCATION_STARTING", "21:39:10.5", initial_num_steps=1)],
+                    [_live_row("start", "TOOL_STARTING", "21:39:12.5", step_index=2)],
+                    [
+                        _live_row("reply", "LLM_RESPONSE", "21:39:14", step_index=3),
+                        _live_row("short", "TOOL_COMPLETED", "21:39:16.2", step_index=4,
+                                  transcript_pending=True),
+                    ],
+                    [_live_row("hook-reply", "LLM_RESPONSE", "21:39:16.6", step_index=5, **mark)],
+                    [_live_row("long", "TOOL_COMPLETED", "21:39:20.4", step_index=2,
+                               transcript_pending=True)],
+                    [_live_row("tool", "TOOL_COMPLETED", "21:39:11", step_index=2)],
+                    [_live_row("end", "INVOCATION_COMPLETED", "21:39:21.5")],
+                )
+                listed.remove("reply")
+                self.assertEqual(listed, ["begin", "start", "short", "hook-reply", "tool", "end"])
+
+    def test_reply_is_not_moved_after_the_tools_that_it_asked_for(self) -> None:
+        # The step of the first reply has no time, so its row has the time it was written.
+        listed = self._listed(
+            [_live_row("begin", "INVOCATION_STARTING", "21:39:10.5", initial_num_steps=1)],
+            [_live_row("start", "TOOL_STARTING", "21:39:14.2", step_index=2)],
+            [
+                _live_row("reply", "LLM_RESPONSE", "21:39:14.5", step_index=1),
+                _live_row("hook", "TOOL_COMPLETED", "21:39:14.6", step_index=2,
+                          transcript_pending=True),
+            ],
+            [
+                _live_row("tool", "TOOL_COMPLETED", "21:39:11", step_index=2),
+                _live_row("next", "LLM_RESPONSE", "21:39:14", step_index=3),
+                _live_row("end", "INVOCATION_COMPLETED", "21:39:15.5"),
+            ],
+        )
+        self.assertEqual(listed, ["begin", "start", "reply", "tool", "next", "end"])
+
+    def test_second_copy_of_a_reply_stays_with_the_first(self) -> None:
+        # `import` writes a reply again that the hooks have written.
+        copy = _live_row("reply", "LLM_RESPONSE", "21:39:14", step_index=3, inv="imported")
+        listed = self._listed(
+            [_live_row("start", "TOOL_STARTING", "21:39:14.2", step_index=2)],
+            [_live_row("tool", "TOOL_COMPLETED", "21:39:11", step_index=2)],
+            [_live_row("reply", "LLM_RESPONSE", "21:39:14", step_index=3)],
+            [_live_row("end", "INVOCATION_COMPLETED", "21:39:15.5"), copy],
+        )
+        self.assertEqual(listed, ["start", "tool", "reply", "reply", "end"])
+
+    def test_steps_of_one_second_in_one_file_follow_the_reply_that_asked(self) -> None:
+        # PostToolUse for step 2 also read steps 3 and 4, and writes its own step last.
+        listed = self._listed(
+            [_live_row("start", "TOOL_STARTING", "21:39:13.9", step_index=2)],
+            [
+                _live_row("reply", "LLM_RESPONSE", "21:39:14", step_index=3),
+                _live_row("denied", "TOOL_COMPLETED", "21:39:14", step_index=4),
+                _live_row("tool", "TOOL_COMPLETED", "21:39:14", step_index=2),
+            ],
+        )
+        self.assertEqual(listed, ["start", "tool", "reply", "denied"])
+
+    def test_transcript_row_written_in_a_later_turn_or_by_import_stays_with_its_call(self) -> None:
+        first = [
+            [_live_row("begin", "INVOCATION_STARTING", "21:39:10.5", initial_num_steps=1)],
+            [_live_row("start", "TOOL_STARTING", "21:39:12.5", step_index=2)],
+            [
+                _live_row(
+                    "hook", "TOOL_COMPLETED", "21:39:12.9", step_index=2, transcript_pending=True
+                )
+            ],
+            [_live_row("end", "INVOCATION_COMPLETED", "21:39:13.5")],
+        ]
+        for inv in ("inv-2", "imported"):
+            with self.subTest(inv=inv):
+                shutil.rmtree(self.spool_dir, ignore_errors=True)
+                # The names that hooks give their files are after those of other writers.
+                for number, rows in enumerate(first):
+                    spool.enqueue_rows(
+                        _FixtureCfg(self.spool_dir, dry_run=True),
+                        rows,
+                        batch_id=f"176704435{number:04d}-abcdef01",
+                    )
+                self._enqueue([
+                    _live_row("tool", "TOOL_COMPLETED", "21:39:10", step_index=2, inv=inv),
+                    _live_row("begin2", "INVOCATION_STARTING", "21:39:20.5", initial_num_steps=4,
+                              inv="inv-2"),
+                ])
+                payload = self._main_json(["inspect"])
+                self.assertEqual(
+                    [e["event_id"] for e in payload["events"]],
+                    ["begin", "start", "tool", "end", "begin2"],
+                )
+                self.assertEqual(payload["provisional_hidden"], 1)
+
+    def test_transcript_that_started_over_hides_no_tool_row_of_the_new_turn(self) -> None:
+        nxt = {"inv": "inv-2"}
+        turns = [
+            *_live_tool_turn(),
+            [_live_row("begin2", "INVOCATION_STARTING", "18:59:30.5", initial_num_steps=6, **nxt)],
+            [_live_row("start2", "TOOL_STARTING", "18:59:31.2", step_index=2, **nxt)],
+            [
+                # Its steps count from 0 again, so they are below initial_num_steps.
+                _live_row("ask2", "LLM_RESPONSE", "18:59:30", step_index=1, **nxt),
+                _live_row(
+                    "hook2", "TOOL_COMPLETED", "18:59:31.5", step_index=2, exit_code=2,
+                    transcript_pending=True, **nxt,
+                ),
+            ],
+        ]
+        ids = self._listed(*turns)
+        self.assertEqual(ids, [*_LIVE_TOOL_TURN_ORDER, "begin2", "ask2", "start2", "hook2"])
+        payload = self._main_json(["inspect"])
+        self.assertEqual(payload["provisional_hidden"], 2)
+        self.assertEqual(
+            [(e["event_id"], e["status"]) for e in payload["events"] if e["provisional"]],
+            [("hook2", "ERROR")],
+        )
+        self._enqueue([_live_row("tool2", "TOOL_COMPLETED", "18:59:30", step_index=2, **nxt)])
+        payload = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["event_id"] for e in payload["events"]],
+            [*_LIVE_TOOL_TURN_ORDER, "begin2", "ask2", "start2", "tool2"],
+        )
+        self.assertEqual(payload["provisional_hidden"], 3)
+
+    def test_simulated_sessions_are_listed_in_their_true_order(self) -> None:
+        ti = _trace_inspector()
+        for seed in range(400):
+            hooks, pairs, replaced = _simulated_session(random.Random(seed))
+            groups: dict[str, Any] = {}
+            for number, rows in enumerate(hooks):
+                ti._group_rows(groups, rows, 5_000.0 + number, f"{number:04d}.json", "spool")
+            listed = [row["event_id"] for row in groups["sess-live"].rows()]
+            everything = {row["event_id"] for rows in hooks for row in rows}
+            self.assertEqual(set(listed), everything - replaced, f"seed {seed}")
+            place = {name: index for index, name in enumerate(listed)}
+            wrong = [
+                (first, then)
+                for first, then in pairs
+                if first in place and then in place and place[first] > place[then]
+            ]
+            self.assertEqual(wrong, [], f"seed {seed}: {listed}")
+
     def test_rows_without_steps_keep_their_time_order(self) -> None:
         rows = [
             _raw_row("b", 2, timestamp="2026-12-05T00:00:02.250000Z"),
@@ -933,10 +1201,11 @@ class InspectAndTailTests(unittest.TestCase):
             # Attributes that cannot be read place no row.
             _raw_row("e", 4, attributes="{broken", invocation_id=["x"]),
             _raw_row("f", 5, attributes=json.dumps({"step_index": True})),
+            _raw_row("g", 6, attributes=json.dumps({"step_index": -1})),
         ]
         self._write_dry_envelope(rows, "outbox-1-times.json")
         payload = self._main_json(["inspect"])
-        self.assertEqual([e["event_id"] for e in payload["events"]], list("abcdef"))
+        self.assertEqual([e["event_id"] for e in payload["events"]], list("abcdefg"))
         self.assertEqual(payload["provisional_hidden"], 0)
 
     def test_metadata_only_flag_omits_payloads_from_full_spool_rows(self) -> None:
