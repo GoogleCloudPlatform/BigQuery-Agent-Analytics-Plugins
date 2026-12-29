@@ -194,10 +194,11 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   - if the state directory is deleted during a conversation's first call, and
     both `SessionStart` and the call's start come again before any step but the
     prompt is written, the call gets the time since that later start;
-  - if a call is cut off and tried again without hooks, and neither its report
-    nor the `Stop` gives the reply's text, its first, incomplete reply can get
-    the time if the `Stop` reads it before the error or the second reply is
-    written;
+  - if a call is cut off and tried again without hooks, its first, incomplete
+    reply can get the time if it is read before the error or the second reply
+    is written: by the call's report, if that has neither `modelOutput` nor
+    `modelThinking`, or by the `Stop`, if neither the report nor the `Stop`
+    gives the reply's text;
   - a tool that runs within a call without hooks counts, if neither the reply
     nor the report lists it and its step is not written yet;
   - a reply of another call that stands exactly where the call's own reply

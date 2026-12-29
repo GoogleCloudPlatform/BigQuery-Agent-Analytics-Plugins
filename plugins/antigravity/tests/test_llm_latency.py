@@ -2677,7 +2677,7 @@ class TestLatencyNeedsAProvenOwner(_LatencyTestCase):
   def test_no_single_change_to_an_ordinary_conversation_gives_a_wrong_time(self) -> None:
     """Each hook and each step is left out, comes again, comes late, or lacks one of its fields."""
     call = {"id": "t", "name": "run_command", "args": {}}
-    events: list[tuple[int, str, dict[str, object]]] = [
+    with_fields: list[tuple[int, str, dict[str, object]]] = [
         (990, "step", {"index": 0, "kind": "USER_INPUT", "content": "Q1"}),
         (1_000, "pre", {"invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "Q1"}),
         (1_190, "step", {"index": 1, "kind": "PLANNER_RESPONSE", "content": "Run it", "tool_calls": _RUN}),
@@ -2697,7 +2697,7 @@ class TestLatencyNeedsAProvenOwner(_LatencyTestCase):
     ]
     right = {(3, 310), (5, 430)}
     # As CLI 1.6.5 sends them: no field of the reply is in the report.
-    no_fields = [(ms, kind, {k: v for k, v in f.items() if kind != "post" or k not in ("modelOutput", "stepIdx")}) for ms, kind, f in events]
+    no_fields = [(ms, kind, {k: v for k, v in f.items() if kind != "post" or k not in ("modelOutput", "stepIdx")}) for ms, kind, f in with_fields]
 
     def _run(changed: list[tuple[int, str, dict[str, object]]], privacy: str) -> list[tuple[object, object]]:
       """Returns (writer or step index, ms) of each reply that has a time."""
@@ -2711,7 +2711,9 @@ class TestLatencyNeedsAProvenOwner(_LatencyTestCase):
       times = [_total_ms(r) for r in c.rows if _total_ms(r) is not None and r["event_type"] == "LLM_RESPONSE"]
       return [("hook" if a.get("source") == "hook" else a["step_index"], ms) for a, ms in zip(attributes, times)]
 
-    for privacy, events in ((p, e) for p in ("full", "metadata_only") for e in (events, no_fields)):
+    played: list[tuple[str, bool]] = []
+    for privacy, events in ((p, e) for p in ("full", "metadata_only") for e in (with_fields, no_fields)):
+      played.append((privacy, events is with_fields))
       self.assertEqual(_run(events, privacy), sorted(right))
       for i, (ms, kind, fields) in enumerate(events):
         rest = events[:i] + events[i + 1 :]
@@ -2732,6 +2734,7 @@ class TestLatencyNeedsAProvenOwner(_LatencyTestCase):
             got = _run(changed, privacy)
             self.assertLessEqual(set(got), right)
             self.assertEqual(len(got), len(set(got)))
+    self.assertEqual(played, [("full", True), ("full", False), ("metadata_only", True), ("metadata_only", False)])
 
 
 class TestLatencyIsGivenOutOnlyOnceProven(_LatencyTestCase):
