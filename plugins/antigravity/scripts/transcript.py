@@ -1017,6 +1017,11 @@ def steps_to_rows(
           _do(planner_tool_queue.pop, 0)
 
       exit_code = extract_tool_exit_code(step, tool_name=tool_name)
+      if exit_code is None and meta:
+        # The step gives no code, but the hook's result of the same call did.
+        exit_code = extract_tool_exit_code(
+            {"type": stype, "exit_code": meta.get("exit_code")}, tool_name=tool_name
+        )
       err_str = str(step.get("error") or "")
       is_err = (
           sstatus in ("ERROR", "INVALID")

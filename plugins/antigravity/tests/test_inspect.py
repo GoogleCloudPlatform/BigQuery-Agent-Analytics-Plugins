@@ -53,6 +53,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 import bqaa_agy  # noqa: E402
 import drainer  # noqa: E402
+import hook_entrypoint  # noqa: E402
 import sanitize  # noqa: E402
 import schema  # noqa: E402
 import spool  # noqa: E402
@@ -1166,13 +1167,174 @@ class InspectAndTailTests(unittest.TestCase):
             [(e["event_id"], e["status"]) for e in payload["events"] if e["provisional"]],
             [("hook2", "ERROR")],
         )
-        self._enqueue([_live_row("tool2", "TOOL_COMPLETED", "18:59:30", step_index=2, **nxt)])
+        tool2 = _live_row("tool2", "TOOL_COMPLETED", "18:59:30", step_index=2, exit_code=2, **nxt)
+        self._enqueue([tool2])
         payload = self._main_json(["inspect"])
         self.assertEqual(
             [e["event_id"] for e in payload["events"]],
             [*_LIVE_TOOL_TURN_ORDER, "begin2", "ask2", "start2", "tool2"],
         )
         self.assertEqual(payload["provisional_hidden"], 3)
+
+    def _start_hooks(self, privacy_mode: str) -> None:
+        """Forgets the hooks that ran before, and sets the privacy mode of the next ones."""
+        shutil.rmtree(self.spool_dir, ignore_errors=True)
+        shutil.rmtree(self.state_dir, ignore_errors=True)
+        self.config_path.write_text(json.dumps({"privacy_mode": privacy_mode}), encoding="utf-8")
+
+    def _run_hook(self, event: str, transcript_path: Path, **payload: Any) -> None:
+        """Runs one hook of a dry-run session, which writes its rows to the spool."""
+        env = self._env(
+            BQAA_TRACE_ENABLED="1",
+            BQAA_DRY_RUN="1",
+            BQAA_PROJECT_ID="demo",
+            BQAA_NO_SPAWN_DRAINER="1",
+        )
+        hook_entrypoint.handle_hook(
+            event,
+            {
+                "conversationId": "conv-hooks",
+                "workspacePaths": [str(self.workspace)],
+                "transcriptPath": str(transcript_path),
+                **payload,
+            },
+            env=env,
+        )
+
+    def _tool_ends(self) -> tuple[list[tuple[Any, ...]], int]:
+        """What `inspect` shows of each tool end, the same in `tail`, and its hidden count."""
+        shown = ("tool", "status", "exit_code", "provisional")
+        payload = self._main_json(["inspect"])
+        rc, out, err = self._main(["tail", "--once", "--json"])
+        self.assertEqual(rc, 0, err)
+        listed, tailed = (
+            [tuple(e[k] for k in shown) for e in events if e["event_type"] == "TOOL_COMPLETED"]
+            for events in (payload["events"], [e for e in self._tail_lines(out) if "tool" in e])
+        )
+        self.assertEqual(listed, tailed)
+        return listed, payload["provisional_hidden"]
+
+    def test_failed_command_stays_when_a_new_transcript_reuses_its_step(self) -> None:
+        old, new = self.root / "old.jsonl", self.root / "new.jsonl"
+        run = {"stepIdx": 2, "toolCall": {"name": "run_command", "id": "tc-1"}}
+        read = {"stepIdx": 2, "toolCall": {"name": "read_file", "id": "tc-2"}}
+        for mode in ("full", "metadata_only"):
+            with self.subTest(mode=mode):
+                self._start_hooks(mode)
+                old.write_bytes(b"")
+                self._run_hook("PreToolUse", old, **run)
+                self._run_hook(
+                    "PostToolUse", old, **run, error="", result="Command exited with code 2."
+                )
+                new.write_bytes(_jsonl([_step(2, "GENERIC", content="text of the file")]))
+                self._run_hook("PreToolUse", new, **read)
+                self._run_hook("PostToolUse", new, **read, error="", result="text of the file")
+                self.assertEqual(
+                    self._tool_ends(),
+                    ([("run_command", "ERROR", 2, True), ("read_file", "OK", None, False)], 0),
+                )
+
+    def test_late_transcript_step_without_an_exit_code_keeps_the_known_one(self) -> None:
+        run = {"stepIdx": 3, "toolCall": {"name": "run_command", "id": "tc-1"}}
+        failed = "Command exited with code 2.\n\nCommand output:\nboom"
+        # (content of the step that comes late) -> (status, exit code)
+        cases = {
+            "": ("ERROR", 2),
+            "boom": ("ERROR", 2),
+            # The step's own exit code wins.
+            "Command exited with code 0.\n\nCommand output:\nok": ("OK", 0),
+            "Command exited with code 7.\n\nCommand output:\nboom": ("ERROR", 7),
+        }
+        for mode in ("full", "metadata_only"):
+            for content, (status, code) in cases.items():
+                with self.subTest(mode=mode, content=content):
+                    self._start_hooks(mode)
+                    log = self.root / "late.jsonl"
+                    log.write_bytes(b"")
+                    self._run_hook("PreToolUse", log, **run)
+                    self._run_hook("PostToolUse", log, **run, error="", result=failed)
+                    self.assertEqual(self._tool_ends(), ([("run_command", "ERROR", 2, True)], 0))
+                    log.write_bytes(_jsonl([_step(3, "GENERIC", content=content)]))
+                    self._run_hook("Stop", log, terminationReason="COMPLETED", fullyIdle=True)
+                    self.assertEqual(
+                        self._tool_ends(), ([("run_command", status, code, False)], 1)
+                    )
+
+    def _provisional_left(self, *rows: tuple[str, str, dict[str, Any]]) -> list[str]:
+        """The provisional rows listed for (event id, kind, attributes) rows of step 2."""
+        kinds = {"start": "TOOL_STARTING", "hook": "TOOL_COMPLETED", "step": "TOOL_COMPLETED"}
+        files = []
+        for second, (event_id, kind, attrs) in enumerate(rows, 10):
+            attrs = {"step_index": 2, **attrs}
+            if kind == "hook":
+                attrs["transcript_pending"] = True
+            files.append([_live_row(event_id, kinds[kind], f"21:39:{second}.5", **attrs)])
+        listed = self._listed(*files)
+        hooks = [event_id for event_id, kind, _ in rows if kind == "hook"]
+        # Nothing else is hidden.
+        others = [event_id for event_id, kind, _ in rows if kind != "hook"]
+        self.assertEqual([e for e in listed if e not in hooks], others)
+        return [e for e in listed if e in hooks]
+
+    def test_transcript_row_hides_no_provisional_row_of_another_call(self) -> None:
+        one, two, none = {"tool_call_id": "tc-1"}, {"tool_call_id": "tc-2"}, {"tool_call_id": ""}
+        failed = {"exit_code": 2}
+        worse = {"exit_code": 3}  # An exit code of its own, so only the call decides.
+        first = [("start1", "start", one), ("hook1", "hook", one | failed)]
+        second = [("start2", "start", two), ("hook2", "hook", two)]
+        cases: dict[str, tuple[list[tuple[str, str, dict[str, Any]]], list[str]]] = {
+            "its own ID": ([*first, second[0], ("step", "step", two | worse)], ["hook1"]),
+            "no ID": ([*first, second[0], ("step", "step", worse)], ["hook1"]),
+            "both provisional": ([*first, *second, ("step", "step", two | worse)], ["hook1"]),
+            "both provisional, no ID": ([*first, *second, ("step", "step", worse)], ["hook1"]),
+            "no second start": ([*first, ("step", "step", two | worse)], ["hook1"]),
+            "no IDs at all": (
+                [
+                    ("start1", "start", none),
+                    ("hook1", "hook", none | failed),
+                    ("start2", "start", none),
+                    ("step", "step", worse),
+                ],
+                ["hook1"],
+            ),
+            # Of the same call: hidden, also when its start or its step is written late.
+            "same call": ([*first, ("step", "step", one | worse)], []),
+            "start again": ([*first, ("again", "start", one), ("step", "step", worse)], []),
+            "late step": ([*first, *second, ("step", "step", one | worse)], ["hook2"]),
+            "late start": ([first[1], first[0], ("step", "step", worse)], []),
+            "late start, no IDs": (
+                [("hook", "hook", failed), ("start", "start", {}), ("step", "step", worse)],
+                [],
+            ),
+            # A row that was kept can still be replaced.
+            "both steps": (
+                [*first, *second, ("step2", "step", two | worse), ("step1", "step", one | worse)],
+                [],
+            ),
+        }
+        for tag, (rows, left) in cases.items():
+            with self.subTest(tag):
+                self.assertEqual(self._provisional_left(*rows), left)
+
+    def test_known_failure_is_not_hidden_for_a_transcript_row_that_shows_none(self) -> None:
+        # Rows from `import`, or of a hook that lost its state, have no code of the hook.
+        cases = (
+            ({"exit_code": 2}, {}, ["hook"]),
+            ({"exit_code": 2}, {"exit_code": 0}, []),
+            ({"exit_code": 2}, {"exit_code": 7}, []),
+            ({"exit_code": 0}, {}, []),
+            ({}, {}, []),
+        )
+        for known, found, left in cases:
+            with self.subTest(known=known, found=found):
+                rows = [("start", "start", {}), ("hook", "hook", known), ("step", "step", found)]
+                self.assertEqual(self._provisional_left(*rows), left)
+        # A transcript row that shows a failure replaces it, also without a code.
+        failed = {**_live_row("step", "TOOL_COMPLETED", "21:39:11", step_index=2), "status": "ERROR"}
+        hook = _live_row(
+            "hook", "TOOL_COMPLETED", "21:39:11.5", step_index=2, exit_code=2, transcript_pending=True
+        )
+        self.assertEqual(self._listed([hook], [failed]), ["step"])
 
     def test_simulated_sessions_are_listed_in_their_true_order(self) -> None:
         ti = _trace_inspector()

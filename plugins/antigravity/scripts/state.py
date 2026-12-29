@@ -2655,6 +2655,9 @@ def _sanitize_step_tool_meta(raw: Any) -> dict[str, dict[str, Any]]:
       }
       if clean_lat:
         entry["latency_ms"] = clean_lat
+    code = v.get("exit_code")
+    if isinstance(code, int) and not isinstance(code, bool):
+      entry["exit_code"] = code
     if entry:
       out[k[:32]] = entry
   return out

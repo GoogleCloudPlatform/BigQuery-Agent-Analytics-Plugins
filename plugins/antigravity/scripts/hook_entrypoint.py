@@ -10187,6 +10187,14 @@ def handle_hook(
           meta_entry["span_id"] = tool_span
         if latency_ms is not None:
           meta_entry["latency_ms"] = latency_ms
+      hook_exit_code = transcript_mod.extract_tool_exit_code(
+          {"content": hook_result}, tool_name=tool_name
+      )
+      if has_step_idx:
+        # For the row of a step that comes later without a code.
+        meta_entry.pop("exit_code", None)
+        if hook_exit_code is not None:
+          meta_entry["exit_code"] = hook_exit_code
       _update_last_assistant_from_steps(
           st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
       )
@@ -10306,9 +10314,7 @@ def handle_hook(
         )
         if step_exit_code is None:
           # No step yet, or one without a code: the row shows the hook's result.
-          step_exit_code = transcript_mod.extract_tool_exit_code(
-              {"content": hook_result}, tool_name=tool_name
-          )
+          step_exit_code = hook_exit_code
         step_error = str(matched_step.get("error") or "") if matched_step else ""
         step_error_code = (
             matched_step.get("error_code") if matched_step else None

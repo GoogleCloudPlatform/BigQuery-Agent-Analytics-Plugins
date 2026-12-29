@@ -1938,6 +1938,72 @@ class TestParityAndTranscript(unittest.TestCase):
         self.assertNotIn("transcript_pending", attrs)
         self.assertEqual((rows[0]["status"], attrs.get("exit_code")), (status, exit_code))
 
+  def test_late_step_takes_the_exit_code_of_its_own_call_only(self) -> None:
+    failed = "Command exited with code 2.\n\nCommand output:\nboom"
+    first = ("PostToolUse", "run_command", "tc-1", failed)
+    # (tag, hooks before the step comes) -> (status, exit code)
+    cases = (
+        ("same", (first,), "ERROR", 2),
+        ("passed", (("PostToolUse", "run_command", "tc-1", failed.replace("2", "0")),), "OK", 0),
+        # Another call has the step by then. Its result gives no code.
+        ("started", (first, ("PreToolUse", "run_command", "tc-2", "")), "OK", None),
+        ("ended", (first, ("PostToolUse", "run_command", "tc-2", "")), "OK", None),
+        ("file", (first, ("PostToolUse", "read_file", "tc-2", failed)), "OK", None),
+        ("other_step", (first,), "OK", None),
+        # The state was cleaned up, and the next hook reads its replay checkpoint.
+        ("restored", (first,), "ERROR", 2),
+    )
+    for tag, hooks, status, exit_code in cases:
+      with self.subTest(tag=tag):
+        tfile = self.root / f"late_code_{tag}.jsonl"
+        tfile.write_text("", encoding="utf-8")
+        env = self._hook_env(f"late_code_{tag}")
+        common = {
+            "conversationId": f"conv-late-code-{tag}",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+        }
+        captured: list[dict] = []
+        for event, tool, call_id, result in hooks:
+          hook_entrypoint.handle_hook(
+              event,
+              {
+                  **common,
+                  "stepIdx": 3,
+                  "toolCall": {"name": tool, "id": call_id},
+                  "error": "",
+                  "result": result,
+              },
+              env=env,
+              enqueue_fn=lambda _c, r: None,
+          )
+        step = {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": ""}
+        if tag == "other_step":
+          step["tool_calls"] = [{"name": "read_file"}]
+        elif tag == "restored":
+          state_file = self._state_file(env)
+          for path in state_file.parent.glob("conv-*"):
+            os.utime(path, (1, 1))
+          state.cleanup_stale_states(state_file.parent, ttl_s=60, env=env)
+          self.assertFalse(state_file.exists())
+        tfile.write_text(json.dumps(step) + "\n", encoding="utf-8")
+        hook_entrypoint.handle_hook(
+            "Stop",
+            {**common, "terminationReason": "COMPLETED", "fullyIdle": True},
+            env=env,
+            enqueue_fn=lambda _c, r: captured.extend(r),
+        )
+        rows = [r for r in captured if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(rows), 1)
+        attrs = json.loads(rows[0]["attributes"])
+        content = json.loads(rows[0]["content"])
+        self.assertEqual((rows[0]["status"], attrs.get("exit_code")), (status, exit_code))
+        self.assertEqual(content.get("exit_code"), exit_code)
+        self.assertEqual(
+            rows[0]["error_message"],
+            "Command exited with code 2" if status == "ERROR" else None,
+        )
+
   def test_oversized_single_line_skipped_and_malformed_step_isolated(self) -> None:
     tpath = self.root / "oversized.jsonl"
     orig_cap = transcript._MAX_SINGLE_LINE_BYTES
