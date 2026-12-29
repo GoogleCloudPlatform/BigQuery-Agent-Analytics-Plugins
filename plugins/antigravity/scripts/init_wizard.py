@@ -1673,6 +1673,12 @@ def build_smoke_event_row(
     }
 
 
+def _invalid_enabled_warnings(cfg: Any) -> list[str]:
+    """The warnings about an unrecognized ``enabled`` in ``cfg``, as ``doctor`` finds them."""
+    find = getattr(_import_sibling("bqaa_agy"), "_invalid_enabled_warnings", None)
+    return list(find(cfg)) if callable(find) else []
+
+
 def _run_doctor_checks(
     *,
     cfg: Any,
@@ -1727,6 +1733,10 @@ def _run_doctor_checks(
 
     cfg_enabled = bool(getattr(cfg, "enabled", False))
     agy_project = str(getattr(cfg, "agy_project", "") or "")
+    invalid_enabled = _invalid_enabled_warnings(cfg)
+    if invalid_enabled:
+        # Same check as `doctor`, which would fail on the config init just saved.
+        _record("enabled", False, "; ".join(invalid_enabled), advisory=not cfg_enabled)
     if cfg_enabled and (not gcp_project or not dataset):
         _record(
             "config_resolution",
@@ -2260,7 +2270,8 @@ def _collect_override_warnings(
     written_exp_explicit: bool,
     resolved_cfg: Any,
 ) -> list[str]:
-    warnings: list[str] = []
+    # First, as one may be why telemetry is off.
+    warnings = _invalid_enabled_warnings(resolved_cfg)
     scope_label = "written global default" if scope == "global" else "written project entry"
 
     eff_enabled = bool(getattr(resolved_cfg, "enabled", True))

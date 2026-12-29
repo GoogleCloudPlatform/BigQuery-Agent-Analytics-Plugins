@@ -3723,13 +3723,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     gcp_project = str(getattr(cfg, "gcp_project", "") or "")
     dataset = str(getattr(cfg, "dataset", "") or "")
     table = str(getattr(cfg, "table", "agent_events") or "agent_events")
-    # A warning that quotes a key or a file name never starts with "Invalid", so
-    # neither can pass for one of these.
-    invalid_enabled = [
-        w
-        for w in _config_warnings(cfg)
-        if w.startswith("Invalid ") and w.endswith(_ENABLED_FAILS_CLOSED)
-    ]
+    invalid_enabled = _invalid_enabled_warnings(cfg)
     if invalid_enabled:
         _record("enabled", False, "; ".join(invalid_enabled), advisory=not cfg_enabled)
     if cfg_enabled and (not gcp_project or not dataset):
@@ -4575,6 +4569,19 @@ def _config_warnings(cfg: Any, *, config_name: str | None = None) -> list[str]:
     return [
         _sanitize_terminal_text(" ".join(_redact_message_lines(w, label="config warning")))
         for w in warnings
+    ]
+
+
+def _invalid_enabled_warnings(cfg: Any) -> list[str]:
+    """The config warnings about an unrecognized enabled or BQAA_TRACE_ENABLED value.
+
+    `doctor` and `init` fail or warn on them. A warning that quotes a key or a file
+    name never starts with "Invalid", so neither can pass for one of these.
+    """
+    return [
+        w
+        for w in _config_warnings(cfg)
+        if w.startswith("Invalid ") and w.endswith(_ENABLED_FAILS_CLOSED)
     ]
 
 

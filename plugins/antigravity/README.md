@@ -700,7 +700,8 @@ of the strings `true`, `1`, `yes`, `on`, `false`, `0`, `no`, and `off`, such as
 unrecognized `dry_run` counts as `true`. `bqaa_agy.py status` lists it, and an
 unrecognized `BQAA_TRACE_ENABLED`, under `warnings`. The `enabled` check of
 `doctor` warns about it while tracing is off, and fails while a layer that takes
-precedence turns tracing on. A null or blank value counts as not set.
+precedence turns tracing on. `init` runs the same check, and its `warnings` list
+any such value it leaves in place. A null or blank value counts as not set.
 
 ### Local Data Directories
 
