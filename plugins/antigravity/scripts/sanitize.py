@@ -1165,8 +1165,9 @@ def _sensitive_env_val_end_at_eq(
   )
   if val_end <= val_start or val_end > target:
     return -1
-  val = text[val_start:val_end]
-  if _is_blank_or_redacted_assign_val(val):
+  if _is_no_assign_val(
+      text, val_start, val_end, len(text), env_quote_cursor, env_pair_memo
+  ):
     return -1
   return val_end
 
@@ -17109,6 +17110,38 @@ def _mapping_outer_quote(
   return "", False
 
 
+def _outer_quote_in_value(
+    text: str,
+    val_start: int,
+    val_end: int,
+    next_pos: int,
+    closed: bool,
+    stop: int,
+    stack: list[str],
+) -> int:
+  """Returns the double quote that ends the string around a value in plain single
+  quotes, when the value took it in, or -1.
+
+  Escaped quotes open the innermost string in ``stack``, and the value has no
+  closing quote there (``{"c": "host=\\"; api_key: 'v", "k": 1}``). It then ends in
+  the quote of a string further out, in an apostrophe (``"k": "it's"``), or not at
+  all. The value ends at ``val_end``, and ``closed`` and ``next_pos`` tell whether a
+  quote closes it and what comes after that quote.
+  """
+  depth = len(stack[-1]) - 1
+  first = -1
+  q = text.find('"', val_start, val_end)
+  while q != -1:
+    level = _quote_open_bs_level(_leading_backslashes(text, q))
+    if level <= depth and _is_mapping_outer_closer(text, q, stop, '"'):
+      if first == -1:
+        first = q
+      if level < depth and "\\" * level + '"' in stack:
+        return first
+    q = text.find('"', q + 1, val_end)
+  return first if not closed or _is_word_char(text, next_pos, stop) else -1
+
+
 def _is_mapping_status_word(val: str) -> bool:
   """True for a one-word status predicate (`TOKEN: OK`, `token: expired`).
 
@@ -17470,7 +17503,13 @@ def _collect_mapping_secret_spans(
           q_at < hdr_stop
           and text[q_at] in "'\""
           and _closes_before_next_value(
-              text, q_at, val_open, hdr_stop, dq_cursor, pair_memo
+              text,
+              q_at,
+              val_open,
+              hdr_stop,
+              key.lower().endswith(("credential", "credentials")),
+              dq_cursor,
+              pair_memo,
           )
       ):
         pos = max(pos, q_at + 1)
@@ -17486,6 +17525,7 @@ def _collect_mapping_secret_spans(
         # The value took in that of the next entry. Both are masked as one, with
         # their quotes.
         spans.append(_assign_val_span(text, val_open, next_pos))
+        quote_pos = next_pos
       else:
         _emit_mapping_secret_value(text, val_start, val_end, spans)
       pos = max(pos, next_pos)
@@ -17559,6 +17599,14 @@ def _collect_mapping_secret_spans(
             outer_quote,
             raw_outer=raw_outer,
         )
+      if quote_char == "'" and q_bs == 0 and quote_stack:
+        if quote_stack[-1].endswith('\\"'):
+          at = _outer_quote_in_value(
+              text, val_start, val_end, next_pos, closed, hdr_stop, quote_stack
+          )
+          if at != -1:
+            val_end = at - _quote_open_bs_level(_leading_backslashes(text, at))
+            next_pos = at + 1
       entry_at = next_pos
       entry = _next_entry_after_value(
           text, val_start, val_end, next_pos, hdr_stop, dq_cursor, pair_memo
@@ -17569,8 +17617,10 @@ def _collect_mapping_secret_spans(
         # scan goes on from its key.
         next_pos, val_end = entry
       if val_end > entry_at:
-        # Both values are masked as one, with their quotes.
+        # Both values are masked as one, with their quotes. The scan still goes on
+        # from the key, as the second value may have taken in that of a third entry.
         spans.append(_assign_val_span(text, val_open, val_end))
+        quote_pos = val_end
       else:
         _emit_mapping_secret_value(text, val_start, val_end, spans)
       pos = max(pos, next_pos)
@@ -17661,7 +17711,8 @@ def _collect_mapping_secret_spans(
             # Both values are masked as one, with their quotes, and the list
             # goes on after them.
             spans.append(_assign_val_span(text, cur, val_end))
-            next_pos, entry = val_end, None
+            next_pos = quote_pos = val_end
+            entry = None
           else:
             _emit_mapping_secret_value(text, val_start, val_end, spans)
           cur = next_pos
@@ -18084,11 +18135,20 @@ _GLUED_TAIL_RE = re.compile(r"[^\s'\"]{4}")
 _SYMBOL_VALUE_RE = re.compile(r"[)&|.>][^\s'\"\\=:(]{3,}\\*(['\"])")
 
 
-# The gap and key of an entry whose value is in quotes (`" && token="`).
-_NEXT_SECRET_KEY_RE = re.compile(
+# The gap and key of an entry whose value is in quotes (`" && token="`). The value
+# of a flag may come after a space (`" --token "`). The other one also matches a
+# value that is masked already (`" && token=[REDACTED]`).
+_NEXT_SECRET_KEY = (
     r"(?:[\s!#$%&()*+,/;<>?@\[\]^`{|}~]|\\+[rnt])*"
-    r"(?:--|[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}[:=])?"
-    r"([A-Za-z0-9_][A-Za-z0-9_.-]{1,63})\s*[:=]\s*\\*['\"]"
+    r"(?:(?P<flag>--)|[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}[:=])?"
+    r"(?P<key>[A-Za-z0-9_][A-Za-z0-9_.-]{1,63})"
+    r"(?:\s*[:=]\s*|(?(flag)(?:[ \t]|\\+[rnt])+|(?!)))"
+)
+_NEXT_SECRET_KEY_RE = re.compile(rf"{_NEXT_SECRET_KEY}\\*['\"]")
+_NEXT_MASKED_KEY_RE = re.compile(rf"{_NEXT_SECRET_KEY}\[REDACTED[:\]]")
+# A quote, text that holds strings in the other kind of quotes, and the same quote.
+_HOLDS_STRINGS_RE = re.compile(
+    r"""'(?:[^'"\r\n]*"[^"\r\n]*")+[^'"\r\n]*'|"(?:[^'"\r\n]*'[^'\r\n]*')+[^'"\r\n]*\""""
 )
 
 
@@ -18270,10 +18330,10 @@ def _is_closer_before_secret_key(text: str, quote_at: int, stop: int) -> bool:
   m = _NEXT_SECRET_KEY_RE.match(text, quote_at + 1, stop)
   return (
       m is not None
-      and is_sensitive_key(m.group(1))
+      and is_sensitive_key(m["key"])
       and (
           not _is_word_char(text, quote_at + 1, stop)
-          or _PLAIN_SECRET_KEY_RE.fullmatch(text, quote_at + 1, m.end(1))
+          or _PLAIN_SECRET_KEY_RE.fullmatch(text, quote_at + 1, m.end("key"))
           is not None
       )
       and (
@@ -18321,22 +18381,43 @@ def _quote_opens(
   bigquery_rest._diag_quote_opens.
   """
   run = _leading_backslashes(text, quote_at)
-  unit = _quote_open_bs_level(run) + 1 if text[quote_at] == '"' else 1
   body = quote_at + 1
   if text[quote_at] == "'":
-    while unit <= opened:
-      unit *= 2
-    if run:
-      # The next quote with the same escape closes the string, unless only the key
-      # of another secret comes before it. That quote then opens the next value.
-      end, closed = _escaped_quote_end(text, body, run, unit, opened, stop)
-      m = _NEXT_SECRET_KEY_RE.match(text, body, stop)
-      if m is not None and m.end() == end and is_sensitive_key(m.group(1)):
-        return False, end, closed
-      opens = closed and _AFTER_STRING_RE.match(text, end, stop) is not None
-      return opens or None, end, closed
-  elif unit > 8:
+    if not run:
+      # A quote that seems to open a string at a deeper level may be a stray one.
+      unit = opened + 1 & ~opened
+      res = _plain_quote_opens(text, quote_at, unit, opened, stop, memo)
+      if res[0] is None and unit <= opened:
+        unit = 1 << opened.bit_length()
+        res = _plain_quote_opens(text, quote_at, unit, opened, stop, memo)
+      return res
+    # The next quote with the same escape closes the string, unless only the key
+    # of another secret comes before it. That quote then opens the next value.
+    unit = 1 << opened.bit_length()
+    end, closed = _escaped_quote_end(text, body, run, unit, opened, stop)
+    m = _NEXT_SECRET_KEY_RE.match(text, body, stop)
+    if m is not None and m.end() == end and is_sensitive_key(m["key"]):
+      return False, end, closed
+    opens = closed and _AFTER_STRING_RE.match(text, end, stop) is not None
+    return opens or None, end, closed
+  unit = _quote_open_bs_level(run) + 1
+  if unit > 8:
     return None, -1, False
+  return _plain_quote_opens(text, quote_at, unit, opened, stop, memo)
+
+
+def _plain_quote_opens(
+    text: str,
+    quote_at: int,
+    unit: int,
+    opened: int,
+    stop: int,
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> tuple[bool | None, int, bool]:
+  """Answers _quote_opens for a quote of the code in which the strings around it
+  turn one backslash into ``unit``. This is bigquery_rest._diag_plain_quote_opens.
+  """
+  body = quote_at + 1
   glued = _NOT_AFTER_STRING_RE.match(text, body, stop) is not None
   if opened & unit and text[quote_at] == '"':
     if not glued:
@@ -18401,6 +18482,7 @@ def _closes_before_next_value(
     quote_at: int,
     start: int,
     stop: int,
+    pairs: bool,
     cursor: list[int],
     memo: dict[tuple[int, int, int, bool], bool],
 ) -> bool:
@@ -18408,23 +18490,46 @@ def _closes_before_next_value(
   the next secret comes after it (see _is_closer_before_secret_key).
 
   When the same quote opens the value of that secret, both values may be masked as
-  one, so the first quote then only closes a string that is open before it. The
-  backslashes before it start at ``start``, ``cursor`` is that of _open_dq_levels,
-  and ``memo`` that of _quotes_pair_up.
+  one, so the first quote then only closes a string that is open before it. When
+  another quote does, the first one opens a value that holds the secret if it has
+  a pair (``credentials: 'password="v" otp="w"'``), also when an earlier quote on
+  the line has none (``5" token: ' password="v"'``). The text may also be cut, so
+  the first one opens a value too when a key, a flag, or an opening bracket is
+  glued to it, or with ``pairs``, when the first key is one whose value often holds
+  pairs (``credentials: ' password="v" otp="w``). It closes a string otherwise
+  (``token: " & password='v' host='db1'``).
+  The value of that secret may be masked already. The backslashes before the quote
+  start at ``start``, ``cursor`` is that of _open_dq_levels, and ``memo`` that of
+  _quotes_pair_up.
   """
-  if not _is_closer_before_secret_key(text, quote_at, stop):
-    return False
-  m = _NEXT_SECRET_KEY_RE.match(text, quote_at + 1, stop)
-  if m is None:
-    return True
-  gap = text[m.end(1) : m.end() - 1]
-  if ":" in gap and gap.count("\\") > 3:
-    # `key: "v"` is not read behind that many backslashes, so v is masked here.
-    return False
-  if text[m.end() - 1] != text[quote_at]:
-    return True
+  m = _NEXT_MASKED_KEY_RE.match(text, quote_at + 1, stop)
+  if m is not None:
+    if not is_sensitive_key(m["key"]):
+      return False
+  else:
+    m = _NEXT_SECRET_KEY_RE.match(text, quote_at + 1, stop)
+    if m is None or not _is_closer_before_secret_key(text, quote_at, stop):
+      return False
+    gap = text[m.end("key") : m.end() - 1]
+    if ":" in gap and gap.count("\\") > 3:
+      # `key: "v"` is not read behind that many backslashes, so v is masked here.
+      return False
   opened = _open_dq_levels(text, cursor, start)
-  return not _opens_value(text, quote_at, opened, stop, memo)
+  if not _opens_value(text, quote_at, opened, stop, memo):
+    return True
+  if text[m.end() - 1] == text[quote_at]:
+    return False
+  opens, end, closed = _quote_opens(text, quote_at, opened, stop, memo)
+  if opens or pairs or text.startswith(("{", "[", "(", "--"), quote_at + 1):
+    return False
+  if closed and _AFTER_STRING_RE.match(text, end, stop) is not None:
+    return False
+  m = _HOLDS_STRINGS_RE.match(text, quote_at, stop)
+  return (
+      m is None
+      or _leading_backslashes(text, m.end() - 1) != quote_at - start
+      or _AFTER_STRING_RE.match(text, m.end(), stop) is None
+  )
 
 
 def _opens_punctuation_value(
@@ -18644,7 +18749,7 @@ def _next_entry_before_quote(
       opened = _open_dq_levels(text, cursor, lo - 1 - depth)
       if text[lo - 1] == '"':
         # A string that seems to be open at the level of this quote is not.
-        opened &= depth
+        opened &= _quote_open_bs_level(depth)
       tells, string_end, closed = _quote_opens(
           text, quote_at, opened, stop, memo
       )
@@ -18672,6 +18777,25 @@ def _next_entry_before_quote(
     return None
   one = one or end <= lo
   return i, string_end if one and string_end != -1 else end
+
+
+def _may_open_value(
+    text: str,
+    quote_at: int,
+    opened: int,
+    stop: int,
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> bool:
+  """True when the quote at ``quote_at``, right after a secret key, may open a
+  value: the other quotes on the line show it (see _quote_opens), or, when they do
+  not tell, what comes after it or after its string does. The other arguments are
+  those of _quote_opens. This is bigquery_rest._diag_may_open_value."""
+  opens, string_end, closed = _quote_opens(text, quote_at, opened, stop, memo)
+  if opens is not None:
+    return opens
+  return _opens_next_entry_value(text, quote_at, stop) or (
+      closed and _AFTER_STRING_RE.match(text, string_end, stop) is not None
+  )
 
 
 def _secret_key_at_end(
@@ -18720,17 +18844,13 @@ def _secret_key_at_end(
     if not (plain if spaced else glued):
       return None
     start = _VALUE_SPACE_RE.match(text, end, stop).end()
+    if start == end:
+      # The value holds the backslashes before a quote that a shell escapes.
+      start -= _leading_backslashes(text, end)
     quote_at = _backslash_run_end(text, start, stop)
     if quote_at < stop and text[quote_at] in "'\"":
       opened = _open_dq_levels(text, cursor, lo)
-      opens, string_end, closed = _quote_opens(
-          text, quote_at, opened, stop, memo
-      )
-      if opens is None:
-        opens = _opens_next_entry_value(text, quote_at, stop) or (
-            closed and _AFTER_STRING_RE.match(text, string_end, stop)
-        )
-      if not opens:
+      if not _may_open_value(text, quote_at, opened, stop, memo):
         return None
     elif _REDACTED_VALUE_RE.match(text, start, stop) is None and (
         not spaced or _NO_VALUE_RE.match(text, start, stop) is not None
@@ -18915,6 +19035,92 @@ def _escape_letter_in_secret(text: str, pos: int, run: int, stop: int) -> int:
   return after
 
 
+def _follows_secret_key(text: str, lo: int, pos: int) -> bool:
+  """True when a secret key after ``lo`` comes right before ``pos`` (see
+  _key_before_value). This is bigquery_rest._diag_follows_secret_key."""
+  key = _key_before_value(text, lo, pos)
+  return key is not None and is_sensitive_key(text[key[0] : key[1]])
+
+
+def _later_secret_quote(
+    text: str,
+    lo: int,
+    start: int,
+    loose: int,
+    unit: int,
+    stop: int,
+    opened: int,
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> int:
+  """Returns where the quote starts that may open the value of a secret key after
+  ``lo`` and that the single quote after the backslashes at ``start`` belongs to,
+  or -1.
+
+  That is the single quote itself, or the last double quote before it, at
+  ``loose``, when a later one closes its string (``token="it's"``). The other
+  arguments are those of _next_plain_quote.
+  """
+  for at in (start, loose):
+    if at == -1 or not _follows_secret_key(text, lo, at):
+      continue
+    quote_at = _backslash_run_end(text, at, stop)
+    if at == start:
+      if _may_open_value(text, quote_at, opened, stop, memo):
+        return at
+    else:
+      end, closed = _string_end(text, quote_at + 1, unit, opened, False, stop)
+      if closed and end > start:
+        return at
+  return -1
+
+
+def _next_plain_quote(
+    text: str,
+    lo: int,
+    unit: int,
+    stop: int,
+    opened: int,
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> tuple[int, int, int, int]:
+  """Finds the first single quote after ``lo`` that _closing_quote_after may take.
+
+  Returns where it starts and ends. When the line or the string around the value
+  ends first, that is where the search stopped, and -1. The next item is where the
+  last double quote before it that no word holds starts, or -1, and the last one
+  is that of _later_secret_quote.
+  """
+  at = lo
+  loose = break_end = -1
+  while (m := _QUOTE_EVENT_RE.search(text, at, stop)) is not None:
+    start, at = m.span()
+    run = at - 1 - start
+    ch = text[at - 1]
+    if ch == '"':
+      word_after = _is_word_char(text, at, stop)
+      if _is_outer_quote(run, unit, opened) and not word_after:
+        return start, -1, loose, -1
+      if not word_after or not _is_word_char(text, start - 1, stop):
+        loose = start
+    elif ch != "'":
+      if ch in "\r\n":
+        return start, -1, loose, -1
+      if at > break_end and _glued_after_escaped_break(text, at, stop):
+        # The secret goes on after the line break, unless a key comes there.
+        at = _escaped_break_end(text, at, stop)
+        if text[_GLUED_WORD_RE.match(text, at, stop).end() - 1] in "=:":
+          return start, -1, loose, -1
+      elif run % unit:
+        return start, -1, loose, -1
+      elif at > break_end:
+        break_end = _escaped_break_end(text, at, stop)
+    elif not run & unit:
+      later = _later_secret_quote(
+          text, lo, start, loose, unit, stop, opened, memo
+      )
+      return start, at, loose, later
+  return stop, -1, loose, -1
+
+
 def _closing_quote_after(
     text: str,
     lo: int,
@@ -18936,30 +19142,22 @@ def _closing_quote_after(
   the value, or else after the apostrophe, which then ended the value itself, as
   in a shell (``'abc\\' && cut -d ',' f``). When neither or both is so, as in
   text that was cut, the character after the quote decides (see
-  _AFTER_STRING_RE).
+  _AFTER_STRING_RE), unless the quote may belong to the value of a later secret
+  (see _later_secret_quote).
 
   Returns where the quote starts, with the backslashes before it, and where it
-  ends, or None. This is bigquery_rest._diag_closing_quote_after.
+  ends, or None. As it is no later than the quote that opens the next such value,
+  a line is read once for all of them. This is
+  bigquery_rest._diag_closing_quote_after.
   """
-  at = lo
-  while (m := _QUOTE_EVENT_RE.search(text, at, stop)) is not None:
-    start, at = m.span()
-    run = at - 1 - start
-    ch = text[at - 1]
-    if ch == '"':
-      word_after = _is_word_char(text, at, stop)
-      if _is_outer_quote(run, unit, opened) and not word_after:
-        return None
-      glued = glued and word_after and _is_word_char(text, start - 1, stop)
-    elif ch != "'":
-      if ch in "\r\n" or run % unit:
-        return None
-    elif not run & unit:
-      break
-  else:
+  start, at, loose, later = _next_plain_quote(
+      text, lo, unit, stop, opened, memo
+  )
+  if at == -1:
     return None
   if (
       glued
+      and loose == -1
       and not _is_single_quote_opener(text, start)
       and _escape_start_before(text, lo, start) == start
   ):
@@ -18972,7 +19170,7 @@ def _closing_quote_after(
       text, lo, unit, opened, True, stop, memo
   )
   if closes == ended:
-    closes = _AFTER_STRING_RE.match(text, at, stop) is not None
+    closes = later == -1 and _AFTER_STRING_RE.match(text, at, stop) is not None
   return (start, at) if closes else None
 
 
@@ -19040,12 +19238,14 @@ def _apostrophe_tail_end(
     val_start = max(val_start, text.find("'", val_start, quote_at))
   if (
       text[val_start] != "'"
+      or text[val_start - 1 : val_start] == "\\"
       or text[quote_at] != "'"
       or not 0 < run < quote_at - val_start
   ):
     return val_end, False, None
   # In JSON, the backslashes double at each level, so the lowest bit of the run is
   # the part that escapes the quote. The rest are backslashes of the secret.
+  run_start = quote_at - run
   run &= -run
   nb_idx = bisect_right(nul_bounds, quote_at)
   stop = nul_bounds[nb_idx] if nb_idx < len(nul_bounds) else n
@@ -19053,6 +19253,14 @@ def _apostrophe_tail_end(
   body = max(val_end, _escape_letter_in_secret(text, val_end, run, stop))
   glued = text[after : after + 1] == "'" or _glued_after_quote(text, body)
   opened = _open_dq_levels(text, dq_cursor, val_start)
+  if (
+      run > 1 << opened.bit_length()
+      and not _is_word_char(text, val_end, stop)
+      and not _follows_secret_key(text, val_start, run_start)
+  ):
+    # Fewer strings are open around the value, so these backslashes are all part
+    # of it (`'abc\\'` in Python source).
+    return val_end, False, None
   closer = _closing_quote_after(
       text, val_end, run, stop, glued, opened, pair_memo
   )
@@ -19221,6 +19429,36 @@ def _is_blank_or_redacted_assign_val(val: str) -> bool:
       _STRING_GAP_RE.fullmatch(inner) is not None
       or _is_already_redacted_val(inner)
   )
+
+
+def _is_no_assign_val(
+    text: str,
+    val_start: int,
+    val_end: int,
+    stop: int,
+    cursor: list[int],
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> bool:
+  """True when the assignment value from ``val_start`` to ``val_end`` is none to
+  mask (see _is_blank_or_redacted_assign_val).
+
+  A number between punctuation in quotes (``password=":740261:"``) may also be the
+  gap between two strings (``{"password=":740261,"b":1}``). It is a value only when
+  the quotes on the line, up to ``stop``, show that the first one opens a string.
+  ``cursor`` is that of _open_dq_levels, and ``memo`` that of _quotes_pair_up.
+  """
+  val = text[val_start:val_end]
+  if not _is_blank_or_redacted_assign_val(val):
+    return False
+  quote_at = _backslash_run_end(text, val_start, val_end)
+  if text[quote_at : quote_at + 1] not in ("'", '"') or not any(
+      ch.isalnum() for ch in val
+  ):
+    return True
+  if _REDACTED_VALUE_RE.match(text, quote_at + 1, val_end) is not None:
+    return True
+  opened = _open_dq_levels(text, cursor, val_start)
+  return _quote_opens(text, quote_at, opened, stop, memo)[0] is not True
 
 
 def _find_unescaped_dq_cached(
@@ -19518,7 +19756,7 @@ def _scan_assign_val_part(
     if (
         text[end - 1] != text[quote_at]
         or _JOINED_WORD_RE.match(text, end, n) is None
-        or _is_blank_or_redacted_assign_val(text[val_start:end])
+        or _is_no_assign_val(text, val_start, end, n, quote_cursor, pair_memo)
     ):
       return end, None
     opened = _open_dq_levels(text, quote_cursor, val_start)
@@ -20099,27 +20337,17 @@ def _clamp_token_end_to_nul(
   return end
 
 
-def _collect_spans_in_pass(
-    text: str,
-    *,
-    priority_offset: int = 0,
-    boundaries: frozenset[int] = frozenset(),
-    nul_bounds: tuple[int, ...] = (),
-    include_headers: bool = True,
-    allow_wrapped_header_value: bool = False,
-    strict_row_wrap: bool = False,
-    allow_safe_kv_clamp: bool = True,
-    extend_cookies: bool = True,
-) -> tuple[
-    list[tuple[int, int, str, int, int]], bool, int, list[tuple[int, int]]
-]:
-  """Collects the spans for _collect_spans_once, and the strings in which a
-  value starts that ends after them."""
+def _collect_pattern_spans(
+    text: str, boundaries: frozenset[int], nul_bounds: tuple[int, ...]
+) -> tuple[list[tuple[int, int, str, int, int]], bool, int, frozenset[int]]:
+  """Collects the spans of the secrets that a pattern finds by itself: private
+  keys, tokens, auth schemes, passwords in URLs, and temporary file names. Also
+  returns whether a private key has no end, how many characters were dropped, and
+  the places at which a word can start."""
   nul_bounds_set = frozenset(nul_bounds) if nul_bounds else frozenset()
   glue_bounds = _collect_safe_telemetry_glue_bounds(text)
   tok_bounds = boundaries | glue_bounds if glue_bounds else boundaries
   spans, truncated, dropped = _collect_private_key_spans(text)
-  assign_vals: list[tuple[int, int, int, bool, frozenset[str]]] = []
 
   if tok_bounds:
     for _, pat_no_b, prefix_re, replacement, needs_end_b in _TOKEN_PATTERN_SPECS:
@@ -20433,7 +20661,35 @@ def _collect_spans_in_pass(
       for m in _TEMP_TAIL_RE.finditer(text):
         end = _trim_temp_escaped_quote(text, m.start(), m.end())
         spans.append((m.start(), end, REDACTED, 1, 1))
+  return spans, truncated, dropped, all_bounds
 
+
+def _collect_spans_in_pass(
+    text: str,
+    pattern_spans: list[tuple[int, int, str, int, int]],
+    all_bounds: frozenset[int],
+    *,
+    priority_offset: int = 0,
+    boundaries: frozenset[int] = frozenset(),
+    nul_bounds: tuple[int, ...] = (),
+    include_headers: bool = True,
+    allow_wrapped_header_value: bool = False,
+    strict_row_wrap: bool = False,
+    allow_safe_kv_clamp: bool = True,
+    extend_cookies: bool = True,
+) -> tuple[
+    list[tuple[int, int, str, int, int]],
+    list[tuple[int, int]],
+    list[tuple[int, int, str, int, int]],
+]:
+  """Collects the spans for _collect_spans_once, the strings in which a value
+  starts that ends after them, and the spans that a later pass keeps: those values
+  that _crossed_strings returns, and headers that go on after such a string.
+  ``pattern_spans`` and ``all_bounds`` come from _collect_pattern_spans."""
+  n = len(text)
+  nul_bounds_set = frozenset(nul_bounds) if nul_bounds else frozenset()
+  spans = list(pattern_spans)
+  assign_vals: list[tuple[int, int, int, bool, frozenset[str]]] = []
   mapping_spans: list[tuple[int, int, str, int, int]] = []
   pair_memo: dict[tuple[int, int, int, bool], bool] = {}
   cli_line_cache = [-1]
@@ -20496,7 +20752,9 @@ def _collect_spans_in_pass(
             continue
           val = text[b:val_end]
           if (
-              _is_blank_or_redacted_assign_val(val)
+              _is_no_assign_val(
+                  text, b, val_end, n, cli_quote_cursor, pair_memo
+              )
               or val.startswith("--")
               or (val == "-" and val_end < f_end_eff)
           ):
@@ -20560,7 +20818,9 @@ def _collect_spans_in_pass(
             and is_sensitive_key(flag_name + val)
         )
         if (
-            _is_blank_or_redacted_assign_val(val)
+            _is_no_assign_val(
+                text, val_start, val_end, n, cli_quote_cursor, pair_memo
+            )
             or (sep != "=" and val == "=")
             or followed_by_eq
         ):
@@ -20574,6 +20834,7 @@ def _collect_spans_in_pass(
       else:
         cli_pos = dd if dd != -1 else f_end
 
+  headers_at = mapping_at = len(spans)
   if include_headers:
     earlier_intervals = _merge_intervals(spans)
     spans.extend(
@@ -20600,6 +20861,7 @@ def _collect_spans_in_pass(
     # Secret keys of free-text JSON/YAML mappings, after every pass whose
     # spans they must not split (headers, cookies, tokens, CLI flags) and
     # before the `=` pass, so {"password": "a=b"} stays one value.
+    mapping_at = len(spans)
     mapping_spans = _collect_mapping_secret_spans(
         text,
         _merge_intervals(spans),
@@ -20727,8 +20989,9 @@ def _collect_spans_in_pass(
       if val_end <= val_start:
         pos = eq + 1
         continue
-      val = text[val_start:val_end]
-      if _is_blank_or_redacted_assign_val(val):
+      if _is_no_assign_val(
+          text, val_start, val_end, n, env_quote_cursor, pair_memo
+      ):
         pos = val_end
         continue
       if p_idx < n_prior and prior_starts[p_idx] <= val_start and prior_ends[p_idx] >= val_end:
@@ -20775,36 +21038,58 @@ def _collect_spans_in_pass(
         # Without quotes, bigquery_rest would take that key for a part of the
         # value.
         spans[i] = (val_start + 1, tail_end, f"{REDACTED}'", 1, 1)
-  crossed = _crossed_strings(
+  crossed, kept = _crossed_strings(
       strings,
-      [(start, end) for _, start, end, *_ in assign_vals]
-      + [(start - 1, end) for start, end, *_ in mapping_spans],
+      [
+          (_backslash_run_end(text, start, end), end, i)
+          for i, start, end, *_ in assign_vals
+      ]
+      + [
+          (
+              _backslash_run_end(text, start, end) - (text[start] not in "'\"\\"),
+              end,
+              mapping_at + i,
+          )
+          for i, (start, end, *_) in enumerate(mapping_spans)
+      ],
   )
+  for i in range(headers_at, mapping_at) if crossed else ():
+    at = bisect_right(crossed, (spans[i][0], n)) - 1
+    if at >= 0 and spans[i][0] < crossed[at][1] < spans[i][1]:
+      kept.append(i)
 
   if priority_offset:
     spans = [
         (s, e, r, c, p + priority_offset) for s, e, r, c, p in spans
     ]
-  return spans, truncated, dropped, crossed
+  return spans, crossed, [spans[i] for i in kept]
 
 
 def _crossed_strings(
-    strings: list[tuple[int, int, int]], values: list[tuple[int, int]]
-) -> list[tuple[int, int]]:
+    strings: list[tuple[int, int, int]], values: list[tuple[int, int, int]]
+) -> tuple[list[tuple[int, int]], list[int]]:
   """Returns where the text of a string starts and ends for each one of
   ``strings`` in which a value starts that takes in its closing quote. A string
-  is where its text starts and ends, and where that quote ends."""
+  is where its text starts and ends, and where that quote ends. A value is where
+  its opening quote is, where it ends, and its number. Also returns the numbers of
+  those values that start before that quote (``"token=" x --token 'a" b'``)."""
   crossed: list[tuple[int, int]] = []
+  kept: list[int] = []
   i = 0
-  for start, end in sorted(values) if strings else ():
+  for start, end, number in sorted(values) if strings else ():
     while i < len(strings) and strings[i][2] <= start:
       i += 1
     if i == len(strings):
       break
     if strings[i][0] <= start and strings[i][1] < end:
-      crossed.append(strings[i][:2])
-      i += 1
-  return crossed
+      if not crossed or crossed[-1] != strings[i][:2]:
+        crossed.append(strings[i][:2])
+      if start < strings[i][1]:
+        kept.append(number)
+  return crossed, kept
+
+
+_NOT_BREAK_RE = re.compile(r"[^\r\n]")
 
 
 def _collect_spans_once(
@@ -20815,20 +21100,31 @@ def _collect_spans_once(
   A secret in quotes may end in a key or a flag (``'abc --token '``). A pass
   that comes to that word first takes the closing quote for the start of a
   value, and may so skip the next secret. The spans are then collected again
-  with other text in that string. Three passes are enough for almost any text, and
-  a fixed limit keeps the time linear.
+  with other text in that string. A value that starts in the string and ends after
+  it stays masked, as its own quotes may be the right ones. Three passes are enough
+  for almost any text, and a fixed limit keeps the time linear. If more are needed,
+  all text from the first such string on is masked.
   """
+  pattern_spans, truncated, dropped, all_bounds = _collect_pattern_spans(
+      text, kwargs.get("boundaries", frozenset()), kwargs.get("nul_bounds", ())
+  )
+  kept: list[tuple[int, int, str, int, int]] = []
   for _ in range(8):
-    spans, truncated, dropped, crossed = _collect_spans_in_pass(text, **kwargs)
+    spans, crossed, more = _collect_spans_in_pass(
+        text, pattern_spans, all_bounds, **kwargs
+    )
     if not crossed:
       break
+    kept += more
     parts = []
     last = 0
     for start, end in crossed:
-      parts += text[last:start], "x" * (end - start)
+      parts += text[last:start], _NOT_BREAK_RE.sub("x", text[start:end])
       last = end
     text = "".join(parts) + text[last:]
-  return spans, truncated, dropped
+  else:
+    kept.append((crossed[0][0], len(text), REDACTED, 1, 1))
+  return spans + kept, truncated, dropped
 
 
 _WRAPPED_COOKIE_RE = re.compile(r"(?i)cookie[\\\"']{0,4}[ \t]*:[^\r\n]*[\r\n]")
