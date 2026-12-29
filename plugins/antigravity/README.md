@@ -716,8 +716,9 @@ state directory. Each directory is the first of these that is set:
 starts with `~/`. A relative path is ignored with a warning, and the next
 directory in the list is used: the hooks run in the plugin's install directory,
 which is replaced on a reinstall, and commands run in yours, so each would use a
-different directory. `status` lists the warning and `doctor` fails its
-`data_dirs` check until the path is fixed.
+different directory. `status` lists the warning, and `doctor` and `init` fail
+their `data_dirs` check until the path is fixed. When `init` starts a new entry
+as a copy of a parent rule, it leaves a relative path out.
 
 The directories are created owner-only (`0700`). A temp directory can be emptied
 on reboot, which loses the rows still queued, including uploads that are retried
