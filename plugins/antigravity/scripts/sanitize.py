@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from collections.abc import Sequence
+from collections.abc import Sequence, Set
 from dataclasses import dataclass
 import json
 import re
@@ -19254,6 +19254,25 @@ _FIRST_WORD_VALUE_FLAGS: dict[str, frozenset[str]] = {
     "docker": _DOCKER_VALUE_FLAGS,
     "podman": _DOCKER_VALUE_FLAGS,
 }
+# The other short flags that take a value, which may be `--` (`curl -d '--'`).
+_MYSQL_VALUE_FLAG_RE = re.compile(r"-[^DehPSu]*[DehPSu]\Z")
+_DUMP_VALUE_FLAG_RE = re.compile(r"-[^hPrSTuw]*[hPrSTuw]\Z")
+_LOGIN_VALUE_FLAG_RE = re.compile(r"-[pu]\Z")
+_REDIS_VALUE_FLAG_RE = re.compile(r"-[adDhinprstuX]\Z")
+_CURL_VALUE_LETTERS = "AbcCdDeEFHKmoPQrtTuUwxXyYz"
+_SHORT_VALUE_FLAGS: dict[str, re.Pattern[str]] = {
+    "curl": re.compile(
+        rf"-[^{_CURL_VALUE_LETTERS}]*[{_CURL_VALUE_LETTERS}]\Z"
+    ),
+    "mysql": _MYSQL_VALUE_FLAG_RE,
+    "mysqldump": _DUMP_VALUE_FLAG_RE,
+    "mariadb": _MYSQL_VALUE_FLAG_RE,
+    "mariadb-dump": _DUMP_VALUE_FLAG_RE,
+    "docker": _LOGIN_VALUE_FLAG_RE,
+    "podman": _LOGIN_VALUE_FLAG_RE,
+    "redis-cli": _REDIS_VALUE_FLAG_RE,
+    "valkey-cli": _REDIS_VALUE_FLAG_RE,
+}
 # `-u user:password`, `-p` or `-a`.
 _SHORT_PASSWORD_LETTERS = {
     name: "u" if name == "curl" else flag_re.pattern[-1]
@@ -19262,21 +19281,35 @@ _SHORT_PASSWORD_LETTERS = {
 _SHORT_FLAG_CMD_NAMES = "|".join(
     sorted(_SHORT_PASSWORD_FLAGS, key=len, reverse=True)
 )
+_SHORT_FLAG_CMD_INITIALS = "".join(
+    sorted({name[0] + name[0].upper() for name in _SHORT_PASSWORD_FLAGS})
+)
+# Windows finds a program by any letter case of its name (`CURL.EXE`). The
+# quote of a quoted path may come after it, escaped in JSON or `sh -c "..."`.
+# The first letter is checked first, as that makes the search much faster.
 _SHORT_FLAG_CMD_RE = re.compile(
+    rf"(?=[{_SHORT_FLAG_CMD_INITIALS}])"
     r"(?:(?<![A-Za-z0-9_=.-])|(?<=\\[rnt]))"
-    rf"({_SHORT_FLAG_CMD_NAMES})(?:\.exe)?(?=[\"']?(?:\s|\\+[rnt\r\n]))"
+    rf"((?i:{_SHORT_FLAG_CMD_NAMES}))(?:\.(?i:exe))?"
+    r"(?=(?:\\*[\"'])?(?:\s|\\+[rnt\r\n]))"
 )
 # A word that may start another command, whose flags are its own
 # (`docker exec mysql mkdir -p /a`). A URL or a registry (`r.example/node`) is
 # no path of a program.
 _CMD_NAMES = (
-    rf"{_SHORT_FLAG_CMD_NAMES}|awk|bash|cp|git|grep|install|kubectl|ln|ls"
+    rf"(?i:{_SHORT_FLAG_CMD_NAMES})|awk|bash|cp|git|grep|install|kubectl|ln|ls"
     r"|mkdir|mv|nc|nmap|node|psql|python3?|rg|rm|rsync|scp|sed|sh|ssh|tar|zsh"
 )
-_CMD_NAME_RE = re.compile(rf"(?:{_CMD_NAMES})(?:\.exe)?(?=\s|\\+[rnt\r\n])")
+_CMD_NAME_RE = re.compile(
+    rf"(?:{_CMD_NAMES})(?:\.(?i:exe))?(?=\s|\\+[rnt\r\n])"
+)
 _CMD_WORD_RE = re.compile(
     r"(?:(?:~|\.\.?|[A-Za-z]:)?[/\\](?:[^\s\"'`;|&<>()]*[/\\])?)?"
-    rf"({_CMD_NAMES})(?:\.exe)?\Z"
+    rf"({_CMD_NAMES})(?:\.(?i:exe))?\Z"
+)
+# The end of a path of a program.
+_CMD_PATH_END_RE = re.compile(
+    rf"[/\\](?i:{_SHORT_FLAG_CMD_NAMES})(?:\.(?i:exe))?\Z"
 )
 # What comes right after these when they are no operand.
 _CMD_START_RES: dict[str, re.Pattern[str]] = {
@@ -19301,6 +19334,17 @@ _NAME_FLAG_BEFORE_RE = re.compile(
     r"--(?:hostname|link|name|net|network|network-alias)"
     r"(?:=|(?:[ \t]|\\+t)+)(?:\\*[\"'])?\Z"
 )
+# The start of a path to data or settings, not to a program, as in
+# `find /var/lib/mysql -print` and `docker run -v db:/data/mysql -p 1:1`.
+_DATA_PATH_BEFORE_RE = re.compile(
+    r"(?:(?:(?<![\w.~-])|(?<=\\[rnt]))"
+    r"/(?:etc(?!/alternatives/)|run|usr/(?:include|share)|var(?!/tmp/))/"
+    r"|(?:-v|--volume)(?:=|(?:[ \t]|\\+t)+)(?:\\*[\"'])?"
+    r"[^\s\"'`;|&<>()]*:/)"
+    r"(?:(?!s?bin/)[^\s\"'`;|&<>():/\\]+/)*\Z"
+)
+# Punctuation that ends a sentence (`Type mysql -p.`) or stands for a value.
+_SENTENCE_MARK_RE = re.compile(r"[.,:;]|\.{3}|[?!]{1,3}")
 # The space between two words, with line continuations, in JSON text too.
 _CLI_GAP_RE = re.compile(
     rf"(?:{_HORIZ_WS_RE_CLASS}|\\\r?\n|\\\\(?:\\r)?\\n)+"
@@ -19310,6 +19354,7 @@ _CLI_PLAIN_RE = re.compile(r"[^\s\\\"'`;|&<>()]*")
 _CLI_GLUED_AMP_RE = re.compile(rf"&(?=[^\s&])(?!{_CMD_NAME_RE.pattern})")
 _CLI_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\(?!\\)")
 _CLI_QUOTE_RE = re.compile(r"\\*[\"']")
+_CLI_DOLLAR_RE = re.compile(r"\\*\$(?=\\*[\"'])")
 # Quotes, line breaks (the letter of an escaped one), and `$(`.
 _QUOTE_OR_BREAK_RE = re.compile(r"[\"'\r\n]|(?<=\\)[rn]|\$\(")
 _QUOTE_OR_PAREN_RE = re.compile(r"[\"'\r\n()]|(?<=\\)[rn]")
@@ -19561,8 +19606,11 @@ class _ShellWords:
     return run // unit % 2 == 1 if run >= unit else run > 0
 
   def _is_ansi_c(self, at: int) -> bool:
-    """Returns True when the single quote at ``at`` opens a ``$'...'``."""
-    return self.text[at - 1 : at] == "$" and self._is_unescaped(at - 1)
+    """Returns True when the single quote at ``at`` opens a ``$'...'``. The
+    strings around may escape the ``$`` (``sh -c "mysql -p\\$'a b'"``)."""
+    if self.text[at - 1 : at] != "$":
+      return False
+    return _leading_backslashes(self.text, at - 1) // self._unit() % 2 == 0
 
   def _closes(self, at: int, level: int) -> bool:
     """Returns True when the quote at ``at`` closes a string of ``level``."""
@@ -19678,11 +19726,12 @@ class _ShellWords:
 
   def _is_odd_quote_next(self, at: int, level: int) -> bool:
     """Tells whether a string is open at ``at`` as the quotes after it on the
-    line say. With more than a few of them, it says no."""
+    line say, without those of the strings around a ``$(...)``. With more than
+    a few of them, it says no."""
     for count in range(16):
       at = self._string_end(at, level, False)
       if at == -1:
-        return count % 2 == 1
+        return (count - len(self.substs)) % 2 == 1
     return False
 
   def _closes_on_later_line(self, end: int, level: int) -> bool:
@@ -19920,6 +19969,7 @@ def _collect_short_flag_spans(
     open_quotes: Sequence[int] = (),
     depth: int = 0,
     keep_wrapped_keys: bool = False,
+    other_starts: Set[int] = frozenset(),
 ) -> list[tuple[int, int, str, int, int]]:
   """Collects the passwords in short flags of the commands that take one there
   (see _SHORT_PASSWORD_FLAGS), such as ``mysql -pPW`` and ``curl -u me:PW``.
@@ -19928,24 +19978,34 @@ def _collect_short_flag_spans(
   the next command. A quoted word may hold a command of its own
   (``curl -d "$(mysql -pPW)"``), so it is read again, at most two levels deep.
   With ``keep_wrapped_keys``, a key whose value is on the next line stays for
-  a scan that joins the lines.
+  a scan that joins the lines. ``other_starts`` holds where the masks of other
+  passes start.
   """
   spans: list[tuple[int, int, str, int, int]] = []
   n = len(text) if stop is None else stop
   words = _ShellWords(text, start, n, nul_bounds, list(open_quotes))
 
   def _mask(begin: int, end: int, quote: str = "") -> None:
-    """Masks a password. ``quote`` is open where it begins and stays closed."""
+    """Masks a password. ``quote`` is open where it begins and stays closed,
+    unless another mask takes the quote that closes it."""
     marker = REDACTED
-    if quote and text.endswith(quote, begin, end):
+    if quote and text.endswith(quote, begin, end) and (
+        end - len(quote) not in other_starts
+    ):
       end -= len(quote)
     elif quote and text.find(quote, begin, end) != -1:
       marker += quote  # It closes inside the password (`'me:'PW`).
     if keep_wrapped_keys:
       end = _wrapped_key_start(text, begin, end)
     val = text[begin:end]
-    # Punctuation alone ends a sentence (`Type mysql -p.`).
-    if val.strip(".,:;!?") and not _is_blank_or_redacted_assign_val(val):
+    # `", "` is not the gap between two strings here, as a quote that closes a
+    # string ends the word before it.
+    inner = val.strip("\\\"' \t\r\n")
+    is_punctuation = inner != "" and not inner.strip(",:;{}[]()")
+    if val and (is_punctuation or not _is_blank_or_redacted_assign_val(val)):
+      # The value of a key at the end of the password may have a mask that
+      # starts right there. Make it one.
+      end += marker == REDACTED and end in other_starts
       spans.append((begin, end, marker, 1, 1))
 
   def _read_nested(begin: int, end: int) -> bool:
@@ -19962,6 +20022,7 @@ def _collect_short_flag_spans(
               words.open_quotes,
               depth + 1,
               keep_wrapped_keys,
+              other_starts,
           )
       )
     return True
@@ -19974,28 +20035,39 @@ def _collect_short_flag_spans(
     pos = cmd_m.end()
     if _NAME_FLAG_BEFORE_RE.search(
         text, max(0, cmd_m.start() - 40), cmd_m.start()
+    ) or _DATA_PATH_BEFORE_RE.search(
+        text, max(0, cmd_m.start() - 80), cmd_m.start()
     ):
       continue
     # Whether the words so far show that this is a command, not a word of a
-    # sentence or the name of a container.
-    is_command = False
-    if pos < n and text[pos] in "\"'":
-      pos += 1  # It closes a quoted path ("C:\Program Files\mysql.exe").
-    else:
-      is_command = _CMD_POSITION_RE.search(
-          text, max(0, cmd_m.start() - 80), cmd_m.start()
-      ) is not None
+    # sentence or the name of a container. A quoted path
+    # ("C:\Program Files\mysql.exe") starts at its first quote.
+    word_at = cmd_m.start()
+    quote_m = _CLI_QUOTE_RE.match(text, pos, n)
+    if quote_m is not None:
+      pos = quote_m.end()
+      word_at = text.rfind(quote_m.group(), max(0, word_at - 160), word_at)
+    is_command = word_at >= 0 and _CMD_POSITION_RE.search(
+        text, max(0, word_at - 80), word_at
+    ) is not None
     words.move_to(pos)
     if text.startswith("\\", pos) and words.gap_end(pos) == pos:
       continue
-    cmd = cmd_m.group(1)
+    cmd = cmd_m.group(1).lower()
     # The commands whose flags count, with those that may start at an operand.
     active = [cmd]
     value_flags = _FIRST_WORD_VALUE_FLAGS.get(cmd)
     needs_login = value_flags is _DOCKER_VALUE_FLAGS
     after_flag = False
     after_prose = False
+    last_flag = ""
     operands = 0
+    # The last word, while all of them may still be parts of a quoted path with
+    # spaces, whose directory has the name of a command (`MySQL Server 8.0`).
+    path_at = -1
+    if text[cmd_m.start() - 1 : cmd_m.start()] in ("/", "\\"):
+      path_at = pos
+    next_at = -1
     while pos < n:
       word_start = words.gap_end(pos)
       is_word = word_start > pos
@@ -20005,7 +20077,8 @@ def _collect_short_flag_spans(
       ):
         pos += 1
         continue
-      flag_at = pos + text.startswith(("$'", '$"', "$\\"), pos)
+      dollar_m = _CLI_DOLLAR_RE.match(text, pos, n)
+      flag_at = pos if dollar_m is None else dollar_m.end()
       quote = words.opening_quote(flag_at)
       flag_at += len(quote)
       flag = None
@@ -20017,12 +20090,17 @@ def _collect_short_flag_spans(
       if flag is None:
         end = words.word_end(pos)
         if end <= pos:
+          if not is_word and path_at >= 0:
+            path_m = _CMD_PATH_END_RE.search(text, path_at, pos)
+            if path_m is not None:
+              next_at = path_m.start()  # The path ends with the program.
           break
+        path_at = -1 if path_at < 0 or text[pos] == "-" else pos
         other_m = None
         if is_word and not after_flag:
           other_m = _CMD_WORD_RE.match(text, pos, end)
         if other_m is not None:
-          other = other_m.group(1)
+          other = other_m.group(1).lower()
           same_flag = any(
               _SHORT_PASSWORD_LETTERS[name] == _SHORT_PASSWORD_LETTERS.get(other)
               for name in active
@@ -20051,8 +20129,22 @@ def _collect_short_flag_spans(
         if is_word:
           word = text[pos:end].strip("\\\"'")
           if word == "--":
-            break
+            # It ends the flags, unless it is the value of the last one.
+            value_flag_re = _SHORT_VALUE_FLAGS.get(cmd)
+            is_long = last_flag.startswith("--")
+            if not after_flag or not (
+                is_long
+                or value_flags is not None
+                or (value_flag_re is not None and value_flag_re.match(last_flag))
+            ):
+              break
+            # A long flag may take no value (`exec mysql --tty -- mkdir -p`).
+            is_command = is_command and not is_long
+            after_flag = after_prose = False
+            pos = end
+            continue
           is_flag = word.startswith("-")
+          last_flag = word if is_flag else ""
           if value_flags is not None and not is_flag and not after_flag:
             if not needs_login or word != "login":
               # A word with commands was read above, so go on after it.
@@ -20071,6 +20163,7 @@ def _collect_short_flag_spans(
         continue
       is_command = True
       after_flag = after_prose = False
+      path_at = -1
       at = flag.end()
       if quote and not text.startswith(quote, at, n):
         # The quotes are around the flag and the password (`'-pPW'`).
@@ -20088,7 +20181,7 @@ def _collect_short_flag_spans(
         ):
           # mysql asks for the password when a space comes after `-p`, so a
           # flag there is no password. Other commands need a value there.
-          pos = value_at
+          pos = at
           continue
         user_at = at = value_at
       end = max(at, words.word_end(user_at, True))
@@ -20102,10 +20195,20 @@ def _collect_short_flag_spans(
       if quote:
         _mask(at, end, quote)
       else:
-        _mask(*_assign_val_mask_span(text, at, end))
+        begin, close = _assign_val_mask_span(text, at, end)
+        if close in other_starts:
+          begin, close = at, end  # One mask for both.
+        if (
+            name == "curl"
+            or begin > at
+            or _SENTENCE_MARK_RE.fullmatch(text, at, close) is None
+        ):
+          _mask(begin, close)
       pos = end
     # The strings in the words that were read are closed.
     words.pos = pos
+    if next_at >= 0:
+      pos = next_at
 
 
 def _collect_spans_once(
@@ -20119,6 +20222,7 @@ def _collect_spans_once(
     strict_row_wrap: bool = False,
     allow_safe_kv_clamp: bool = True,
     extend_cookies: bool = True,
+    keep_wrapped_keys: bool = False,
 ) -> tuple[list[tuple[int, int, str, int, int]], bool, int]:
   """Collects all O(n) redaction spans on ``text`` for single-pass splicing."""
   nul_bounds_set = frozenset(nul_bounds) if nul_bounds else frozenset()
@@ -20745,7 +20849,10 @@ def _collect_spans_once(
   # word after `mysql -p ` may be the key of a secret (`password: "x"`).
   spans.extend(
       _collect_short_flag_spans(
-          text, nul_bounds, keep_wrapped_keys=allow_wrapped_header_value
+          text,
+          nul_bounds,
+          keep_wrapped_keys=keep_wrapped_keys,
+          other_starts={span[0] for span in spans},
       )
   )
 
@@ -20802,6 +20909,7 @@ def _redact_text_core(
     include_headers: bool = True,
     allow_wrapped_header_value: bool = False,
     strict_row_wrap: bool = False,
+    keep_wrapped_keys: bool = False,
 ) -> str:
   """Single-pass linear-time redaction on text free of ANSI/inline controls."""
   spans, trunc, dropped = _collect_redaction_spans(
@@ -20809,6 +20917,7 @@ def _redact_text_core(
       include_headers=include_headers,
       allow_wrapped_header_value=allow_wrapped_header_value,
       strict_row_wrap=strict_row_wrap,
+      keep_wrapped_keys=keep_wrapped_keys,
   )
   return _apply_merged_spans(text, spans, st, trunc, dropped)
 
@@ -20820,6 +20929,7 @@ def _collect_dual_view_spans(
     include_headers: bool = True,
     allow_wrapped_header_value: bool = False,
     strict_row_wrap: bool = False,
+    keep_wrapped_keys: bool = False,
 ) -> list[tuple[int, int, str, int, int]]:
   """Collects redaction spans across collapsed/spaced views in original coordinates."""
   if "\x1b" not in text and _INLINE_CONTROL_CHARS_RE.search(text) is None:
@@ -20828,6 +20938,7 @@ def _collect_dual_view_spans(
         include_headers=include_headers,
         allow_wrapped_header_value=allow_wrapped_header_value,
         strict_row_wrap=strict_row_wrap,
+        keep_wrapped_keys=keep_wrapped_keys,
     )
     if trunc:
       st.truncated = True
@@ -20846,6 +20957,7 @@ def _collect_dual_view_spans(
       include_headers=include_headers,
       allow_wrapped_header_value=allow_wrapped_header_value,
       strict_row_wrap=strict_row_wrap,
+      keep_wrapped_keys=keep_wrapped_keys,
   )
   s_spans, s_trunc, s_drop = _collect_redaction_spans(
       spaced,
@@ -20854,6 +20966,7 @@ def _collect_dual_view_spans(
       include_headers=include_headers,
       allow_wrapped_header_value=allow_wrapped_header_value,
       strict_row_wrap=strict_row_wrap,
+      keep_wrapped_keys=keep_wrapped_keys,
   )
   if c_trunc or s_trunc:
     st.truncated = True
@@ -21320,14 +21433,19 @@ def _redact_diagnostic_pass(
     *,
     include_headers: bool,
     allow_wrapped_header_value: bool = False,
+    keep_wrapped_keys: bool = False,
 ) -> str:
-  """Runs one diagnostic redaction pass merging dual-view + control-stripped spans."""
+  """Runs one diagnostic redaction pass merging dual-view + control-stripped spans.
+
+  ``keep_wrapped_keys`` is only for a pass whose lines are then joined and read
+  again (see _collect_short_flag_spans)."""
   if "\x1b" not in text and _INLINE_CONTROL_CHARS_RE.search(text) is None:
     return _redact_text_core(
         text,
         SanitizeStats(),
         include_headers=include_headers,
         allow_wrapped_header_value=allow_wrapped_header_value,
+        keep_wrapped_keys=keep_wrapped_keys,
     )
   st_diag = SanitizeStats()
   spans = _collect_dual_view_spans(
@@ -21335,6 +21453,7 @@ def _redact_diagnostic_pass(
       st_diag,
       include_headers=include_headers,
       allow_wrapped_header_value=allow_wrapped_header_value,
+      keep_wrapped_keys=keep_wrapped_keys,
   )
   raw_stripped, raw_s2o = _strip_diagnostic_controls_with_map(text)
   if raw_stripped != text:
@@ -21344,6 +21463,7 @@ def _redact_diagnostic_pass(
         include_headers=include_headers,
         allow_wrapped_header_value=allow_wrapped_header_value,
         allow_safe_kv_clamp=False,
+        keep_wrapped_keys=keep_wrapped_keys,
     )
     for rs, re_, repl, red_count, prio in raw_spans:
       if rs >= re_:
@@ -21578,7 +21698,10 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
     cleaned = _collapse_nul_interleaved(cleaned)
   had_line_break = bool(_LINE_BREAK_RE.search(cleaned))
   cleaned = _redact_diagnostic_pass(
-      cleaned, include_headers=True, allow_wrapped_header_value=True
+      cleaned,
+      include_headers=True,
+      allow_wrapped_header_value=True,
+      keep_wrapped_keys=had_line_break,
   )
   # Pass 2: Collapse line breaks to spaces (keeping ANSI/inline controls intact
   # for dual-view + control-stripped matching) and re-scan without
