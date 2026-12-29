@@ -1449,8 +1449,10 @@ file. A missing file starts a new config. One that exists but cannot be read
 (the [security boundary](#workspace-security-boundary-safe-by-default-tighten-only)
 section lists the reasons, such as invalid JSON) may hold opt-outs or limits, so
 they refuse it: they exit `1`, name the file, and leave it as it was. Fix that
-file, or move it away to start a new config, then run the command again. The new
-file replaces a symlink at that path; the file it pointed to stays as it was.
+file, or move it away to start a new config, then run the command again. A path
+such as `missing/../bqaa.json` counts as the `bqaa.json` that it leads to once the
+save has created `missing`. The new file replaces a symlink at that path; the file
+it pointed to stays as it was.
 A `"defaults"` (with `--global`) or `"projects"` value that is not a JSON object
 is replaced too: the hooks ignore it.
 

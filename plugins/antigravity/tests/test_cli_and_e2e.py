@@ -4351,6 +4351,74 @@ class CliAndE2ETests(unittest.TestCase):
                     self.assertEqual(saved[other], kept_rules)
                     self.assertEqual(os.listdir(self.config_path.parent), ["bqaa.json"])
 
+    def test_a_config_found_only_once_a_missing_folder_is_made_is_read_first(self) -> None:
+        """`missing/../bqaa.json` leads to no file until a save creates `missing`.
+
+        It then leads to the bqaa.json beside it, so an edit starts from that file,
+        or is refused when it cannot be read.
+        """
+        ws = str(self.workspace)
+        commands = (
+            ["enable", "--workspace", ws, "--gcp-project", "demo-gcp"],
+            ["enable", "--global", "--gcp-project", "demo-gcp"],
+            ["disable", "--workspace", ws],
+            ["disable", "--global"],
+        )
+        folder = self.config_path.parent
+        given = str(folder / "missing" / ".." / "bqaa.json")
+        limits = {"privacy_mode": "metadata_only", "dry_run": True}
+        private = {"/work/private": {"enabled": False}}
+        valid = json.dumps({"defaults": limits, "projects": private}).encode("utf-8")
+        malformed = valid[:-1] + b",}"
+        elsewhere = self.root / "not-mounted.json"
+        for argv in commands:
+            for flags, env in ((["--config", given], {}), ([], {"BQAA_CONFIG_PATH": given})):
+                for fallback in (False, True):
+
+                    def run() -> tuple[int, str, str]:
+                        with self._resolver(fallback):
+                            return self._main_in_process([*argv, *flags, "--json"], extra_env=env)
+
+                    where = {"command": argv, "env": bool(env), "standalone": fallback}
+                    with self.subTest(file="malformed", **where):
+                        self._reset_config_dir()
+                        self.config_path.write_bytes(malformed)
+                        rc, out, err = run()
+                        self.assertEqual(rc, 1, out + err)
+                        message = json.loads(out)["error"]
+                        self.assertIn("invalid JSON", message)
+                        self.assertIn("Nothing was changed.", message)
+                        if os.name != "nt":
+                            # The file to fix, as the path given leads to none yet. Windows
+                            # drops `missing/..` itself and opens the file right away.
+                            real = os.path.join(os.path.realpath(folder), "bqaa.json")
+                            self.assertIn(f"global config {real}:", message)
+                        self.assertEqual(self.config_path.read_bytes(), malformed)
+                        self.assertEqual(os.listdir(folder), ["bqaa.json"])
+                    with self.subTest(file="valid", **where):
+                        self._reset_config_dir()
+                        self.config_path.write_bytes(valid)
+                        rc, out, err = run()
+                        self.assertEqual((rc, err), (0, ""), out)
+                        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+                        self.assertLessEqual(limits.items(), saved["defaults"].items())
+                        self.assertLessEqual(private.items(), saved["projects"].items())
+                    with self.subTest(file="none", **where):
+                        self._reset_config_dir()
+                        rc, out, err = run()
+                        self.assertEqual((rc, err), (0, ""), out)
+                        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+                        entry = saved["defaults"] if "--global" in argv else saved["projects"][ws]
+                        self.assertIs(entry["enabled"], argv[0] == "enable")
+                    with self.subTest(file="link to nothing", **where):
+                        self._reset_config_dir()
+                        self._symlink_or_skip(elsewhere, self.config_path)
+                        rc, out, err = run()
+                        self.assertEqual(rc, 1, out + err)
+                        self.assertIn("broken symlink", json.loads(out)["error"])
+                        self.assertTrue(self.config_path.is_symlink())
+                        self.assertEqual(os.listdir(folder), ["bqaa.json"])
+
     def test_config_edits_keep_numbers_json_cannot_represent(self) -> None:
         """A config holding NaN, an infinity, or 1e999 can be edited, as the hooks read it.
 

@@ -642,11 +642,17 @@ def _load_global_config_to_edit(config_path: Path) -> dict[str, Any]:
     """The global config that `enable` or `disable` changes; a missing one is empty.
 
     Raises ValueError when the file exists but cannot be read safely, by the rule
-    of the hooks (see _read_global_config_file): a save would lose the opt-outs and
-    limits it may hold, while the hooks trace nothing until it can be read. It is
-    read once, so a save always starts from what was checked here.
+    of the hooks (see _read_global_config_file), as a save would lose the opt-outs
+    and limits it may hold. What was checked is what is returned: the file is not
+    read again for the save.
     """
     data, warning = _read_global_config_file(config_path)
+    if data is None and warning is None and ".." in config_path.parts:
+        # The save creates the missing folders, and missing/../bqaa.json then leads
+        # to the bqaa.json beside `missing`, which it does not lead to yet. Only the
+        # folder is resolved, so that a link to nothing at the file is still seen.
+        config_path = Path(os.path.realpath(config_path.parent)) / config_path.name
+        data, warning = _read_global_config_file(config_path)
     if warning is not None:
         # The path can be long, and each line of an error is cut on its own.
         raise ValueError(
