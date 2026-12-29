@@ -1460,11 +1460,14 @@ In any path setting, a leading `./~` (`.\~` on Windows), as in `./~build`,
 is never expanded: it names `~build` in the current directory.
 
 `bqaa_agy.py enable` and `disable` without `--local` rewrite the global config
-file. A missing file starts a new config, and so does one that cannot be read
+file. A missing file starts a new config. One that exists but cannot be read
 (the [security boundary](#workspace-security-boundary-safe-by-default-tighten-only)
-section lists the reasons), so what it held is lost. To keep it, look at the
-`warnings` of `bqaa_agy.py status --json` first and fix the file they name. The
-new file replaces a symlink at that path; the file it pointed to stays as it was.
+section lists the reasons, such as invalid JSON) may hold opt-outs or limits, so
+they refuse it: they exit `1`, name the file, and leave it as it was. Fix that
+file, or move it away to start a new config, then run the command again. A path
+such as `missing/../bqaa.json` counts as the `bqaa.json` that it leads to once the
+save has created `missing`. The new file replaces a symlink at that path; the file
+it pointed to stays as it was.
 A `"defaults"` (with `--global`) or `"projects"` value that is not a JSON object
 is replaced too: the hooks ignore it.
 
@@ -1487,7 +1490,7 @@ changes no file, and gives the same command without `--local`, which saves the
 destination and the other settings given in the workspace's project rule.
 While the global config cannot be read, whether it turns the override on is
 unknown, so `enable --local` refuses these flags without a command, as
-`enable` without `--local` would replace that file: fix the file first (see
+`enable` without `--local` refuses that file too: fix the file first (see
 the `warnings` of `bqaa_agy.py status --json`). In every scope, `enable`
 refuses a destination flag with a blank value, such as `--dataset "$DATASET"`
 with `DATASET` unset, and asks for a non-empty value or no flag, so a missing
@@ -1501,8 +1504,8 @@ for its workspace. A global one turns it off for every workspace, as any global
 config that cannot be read does, even with `BQAA_TRACE_ENABLED=true`. Remove
 entries you no longer need to make the file smaller.
 
-When `disable` cannot save the global config, or cannot read or save a
-workspace-local one, it exits `1` and says how to stop tracing meanwhile: set
+When `disable` cannot read or save the global config, or a workspace-local
+one, it exits `1` and says how to stop tracing meanwhile: set
 `BQAA_TRACE_ENABLED=false`, or, for one workspace, use the other file
 (`disable --local` when the global config fails, `disable` without `--local`
 when the workspace-local one does). A command that an error suggests is on a
