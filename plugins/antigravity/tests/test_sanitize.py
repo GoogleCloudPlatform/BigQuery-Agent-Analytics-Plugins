@@ -25237,6 +25237,11 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         'mysql -p"alpha\npw_123=" -e "SELECT 1"',
         "sudo -u mysql -i curl -u bob:pw_123 https://x.example",
         "sudo -u mysql -i redis-cli -a pw_123 ping",
+        "sshpass 2>/dev/null -p pw_123 ssh -p 2222 host",
+        "docker 2>/dev/null login -u bob -p pw_123 r.example",
+        'sshpass -vP "assword:" -p pw_123 ssh -p 2222 host',
+        "curl --data-binary @<(printf hello) -u bob:pw_123 https://x.example",
+        "sudo -u mysql time -p mysqldump -ppw_123 db",
     ):
       for event_type, content in (
           ("USER_MESSAGE_RECEIVED", {"text": f"Run {cmd}"}),
@@ -25936,6 +25941,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "sudo -u mysql \\\n  -i",
         "sudo -n --user mysql -i",
         "sudo -iu mysql",
+        "sudo --reset-timestamp -u mysql -i",
+        "sudo -Nu mysql -i",
         "sudo A=b -niu mysql -H",
         "sudo -g mysql -i",
         "/usr/bin/sudo -u mysql -i",
@@ -25982,6 +25989,155 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("sudo mysql -u mysql -ppw_1 db", f"sudo mysql -u mysql -p{red} db"),
         ("sudo mysqladmin -u mysql -ppw_1 ping", f"sudo mysqladmin -u mysql -p{red} ping"),
         ("sudo -u mysql -D $(mysql -ppw_1 -e x) ls -a b", f"sudo -u mysql -D $(mysql -p{red} -e x) ls -a b"),
+    ))
+
+  def _assert_short_flags_mask_pw(self, raws) -> None:
+    """Checks that only the text `pw_1` is masked, also in JSON text."""
+    self._assert_short_flag_cases([
+        (raw, raw.replace("pw_1", "[REDACTED]"))
+        for cmd in raws
+        for raw in (cmd, json.dumps({"c": cmd, "d": 1}))
+    ])
+
+  def test_short_flags_after_a_redirection(self) -> None:
+    """A shell takes a redirection out of the command, so neither its
+    descriptor nor its target is the command that sshpass runs, the subcommand
+    of docker, or the value of a flag."""
+    redirects = (
+        "2>/dev/null",
+        "2> /dev/null",
+        ">>log",
+        "2>&1",
+        "2>&-",
+        "&>/dev/null",
+        "</dev/null",
+        "<<<x",
+        ">| 'a b'",
+        "2>/tmp/git",
+        "> /tmp/mysql",
+        "{fd}>log",
+        ">log 2>&1",
+        "< <(echo a)",
+    )
+    self._assert_short_flags_mask_pw([
+        cmd.replace("R", redirect)
+        for redirect in redirects
+        for cmd in (
+            "sshpass R -p pw_1 ssh -p 2222 host",
+            "sshpass -v R -p pw_1 ssh -p 2222 host",
+            "sshpass -p pw_1 R ssh -p 2222 host",
+            "docker R login -u bob -p pw_1 r.example",
+            "docker --context a R login -p pw_1 r.example",
+            "docker login R -p pw_1 r.example",
+            "curl R -u bob:pw_1 y",
+            "curl -u R bob:pw_1 y",
+            "mysql -u root R -ppw_1 db",
+            "redis-cli R -a pw_1 ping",
+            "sudo -u mysql R -i curl -u bob:pw_1 y",
+            # Nothing to hide.
+            "sshpass -f a R ssh -p 2222 host",
+            "docker R run -p 1:1 img",
+            "docker run --user mysql R -p 1:1 mysql:8",
+            "mysql -p R",
+            "mysql -p R -h host db",
+        )
+    ])
+    self._assert_short_flags_mask_pw((
+        'curl > "$(mysql -ppw_1 -e x)" -u bob:pw_1 y',
+        # Names in angle brackets stand for a value.
+        "curl <url> -u bob:pw_1 y",
+        "curl <some url> -u bob:pw_1 y",
+        "docker <flags> login -p pw_1 r.example",
+        "sshpass <flags> -p pw_1 ssh -p 2222 host",
+        "sshpass -p <password> ssh -p 2222 host",
+        "mysql -u <user> -ppw_1 <name>",
+        # Not a file, but the next command (a prompt or the path of a menu).
+        "docker > mysql -ppw_1 db",
+        "mysql > curl -u bob:pw_1 y",
+        "mysql >> mysqldump -ppw_1 db > a.sql",
+    ))
+
+  def test_short_flags_after_a_bundle_that_ends_with_a_value(self) -> None:
+    """The last flag of a bundle may take the next word as its value."""
+    self._assert_short_flags_mask_pw((
+        'sshpass -vP "assword:" -p pw_1 ssh -p 2222 host',
+        "sshpass -v -P assword: -p pw_1 ssh -p 2222 host",
+        "sshpass -evP assword: -p pw_1 ssh -p 2222 host",
+        "sshpass -vPassword: -p pw_1 ssh -p 2222 host",
+        "sshpass -Pp -p pw_1 ssh -p 2222 host",
+        "sshpass -vf /a ssh -p 2222 host",
+        "sshpass -vd 3 ssh -p 2222 host",
+        "docker -Dc a login -p pw_1 r.example",
+        "docker -DH tcp://a login -p pw_1 r.example",
+        "docker -Dl debug login -p pw_1 r.example",
+        "docker -D login -p pw_1 r.example",
+        "docker -Dc login run -p 1:1 img",
+        "podman -rc a login -p pw_1 r.example",
+    ))
+
+  def test_short_flags_after_a_process_substitution(self) -> None:
+    """A balanced `<(...)` is a part of its word, and may hold commands."""
+    self._assert_short_flags_mask_pw([
+        cmd.replace("CMD", inner)
+        for inner in (
+            "printf hello",
+            "echo ')'",
+            'echo "a ) b" \\)',
+            "echo $(date) $((1 + 2))",
+            "printf hello; ls -a b",
+            "printf 'a\nb'",
+            "mysql -ppw_1 -e x",
+            "cat <(ssh -p 22 h) >(cat)",
+        )
+        for cmd in (
+            "curl --data-binary @<(CMD) -u bob:pw_1 https://x.example",
+            "curl -K <(CMD) -u bob:pw_1 y",
+            "curl -o >(CMD) -u bob:pw_1 y",
+            "mysql --defaults-extra-file=<(CMD) -ppw_1 db",
+            "sshpass -f <(CMD) ssh -p 2222 host",
+            "sshpass -P <(CMD) -p pw_1 ssh -p 2222 host",
+            "docker --config <(CMD) login -p pw_1 r.example",
+            "diff <(CMD) <(curl -u bob:pw_1 y)",
+        )
+    ])
+    self._assert_short_flags_mask_pw((
+        'bash -c "curl -d @<(echo a) -u bob:pw_1 y"',
+        "bash -c 'curl -d @<(mysql -ppw_1 x) -u bob:pw_1 y'",
+        # Four levels deep, where words are not read again.
+        "curl -d @<(curl -d @<(curl -d @<(mysql -ppw_1 x)))",
+        # One that does not close ends the command, as before.
+        "curl -d @<(mysql -ppw_1 x",
+    ))
+
+  def test_short_flags_after_a_wrapper_that_sudo_runs(self) -> None:
+    """The flags after a wrapper are not those of sudo, which takes the next
+    word for `-p`. The name of a command after them is no value."""
+    self._assert_short_flags_mask_pw([
+        f"sudo -u mysql {prefix} {cmd}"
+        for prefix in (
+            "time -p",
+            "-i time -p",
+            "command -p",
+            "--reset-timestamp",
+            "--remove-timestamp",
+            "--no-update -i",
+            "--chdir /a -i",
+            "env -u A -i",
+            "timeout -k 5 5 env -i",
+            "nice -n 5 env -i",
+        )
+        for cmd in (
+            "mysqldump -ppw_1 db",
+            "mysql -uroot -ppw_1 db",
+            "curl -u bob:pw_1 y",
+            "mysqladmin -ppw_1 ping",
+            "mkdir -p /backup",
+        )
+    ])
+    self._assert_short_flags_mask_pw((
+        "sudo -u mysql strace -C mysql -uroot -ppw_1 db",
+        "sudo -u mysql strace -C curl -u bob:pw_1 y",
+        "sudo -u mysql strace -C mkdir -p /backup",
     ))
 
   def test_short_flags_that_hold_no_password_stay(self) -> None:
@@ -26171,6 +26327,13 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "docker run --user mysql -p 1:1 ",
         "sudo -u mysql -i ",
         "sudo -u mysql A=b env ",
+        "2>/a ",
+        "2> a ",
+        "sshpass 2>a -p b ",
+        "<(",
+        "-d @<(a) ",
+        "-d @<(curl ",
+        "<(mysql '",
         "docker run -u mysql -e a -e 'b c' ",
         'curl -u "$(redis-cli -a x):y" ',
         'curl -u "$(curl -u "$(',

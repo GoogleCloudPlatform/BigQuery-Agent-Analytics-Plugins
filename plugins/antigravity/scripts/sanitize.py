@@ -19250,21 +19250,21 @@ _SHORT_PASSWORD_FLAGS: dict[str, re.Pattern[str]] = {
 _MYSQL_CLIENTS = frozenset({"mysql", "mysqldump", "mariadb", "mariadb-dump"})
 # The first plain word after these is the command that sshpass runs, or the
 # subcommand of docker. The flags here take a value, which is not that word.
-_DOCKER_VALUE_FLAGS = frozenset({
-    "--config", "--connection", "--context", "--host", "--log-level",
-    "--tlscacert", "--tlscert", "--tlskey", "--url", "-H", "-c", "-l",
+# One may come last in a bundle (`sshpass -vP "assword:"`).
+_DOCKER_VALUE_FLAG_RE = re.compile(
+    r"(?:-[Drv]*[Hcl]"
+    r"|--(?:config|connection|context|host|log-level|tlscacert|tlscert|tlskey"
     # Of podman alone, which some systems also install as `docker`.
-    "--cdi-spec-dir", "--cgroup-manager", "--cni-config-dir", "--conmon",
-    "--events-backend", "--hooks-dir", "--identity", "--imagestore",
-    "--module", "--network-cmd-path", "--network-config-dir", "--out",
-    "--root", "--runroot", "--runtime", "--runtime-flag", "--ssh",
-    "--storage-driver", "--storage-opt", "--tls-ca", "--tls-cert",
-    "--tls-details", "--tls-key", "--tmpdir", "--volumepath",
-})
-_FIRST_WORD_VALUE_FLAGS: dict[str, frozenset[str]] = {
-    "sshpass": frozenset({"-f", "-d", "-P"}),
-    "docker": _DOCKER_VALUE_FLAGS,
-    "podman": _DOCKER_VALUE_FLAGS,
+    r"|cdi-spec-dir|cgroup-manager|cni-config-dir|conmon|events-backend"
+    r"|hooks-dir|identity|imagestore|module|network-cmd-path"
+    r"|network-config-dir|out|root|runroot|runtime|runtime-flag|ssh"
+    r"|storage-driver|storage-opt|tls-ca|tls-cert|tls-details|tls-key|tmpdir"
+    r"|url|volumepath))\Z"
+)
+_FIRST_WORD_VALUE_FLAGS: dict[str, re.Pattern[str]] = {
+    "sshpass": re.compile(r"-[Vehv]*[Pdf]\Z"),
+    "docker": _DOCKER_VALUE_FLAG_RE,
+    "podman": _DOCKER_VALUE_FLAG_RE,
 }
 # The other short flags that take a value, which may be `--` (`curl -d '--'`).
 _MYSQL_VALUE_FLAG_RE = re.compile(r"-[^DehPSu]*[DehPSu]\Z")
@@ -19341,8 +19341,8 @@ _CMD_SWITCH = (
     r"|no-healthcheck|no-hostname|no-hosts|no-TTY|non-interactive"
     r"|oom-kill-disable|passwd|preserve-env|preserve-groups|privileged"
     r"|publish-all|quiet|quiet-build|quiet-pull|read-only|read-only-tmpfs"
-    r"|remote|remove-orphans|replace|rm|rmi|rootfs|service-ports|set-home"
-    r"|shell|sig-proxy|stdin|syslog|tls|tls-verify|tlsverify|transient-store"
+    r"|remote|remove-orphans|remove-timestamp|replace|reset-timestamp|rm|rmi"
+    r"|rootfs|service-ports|set-home|shell|sig-proxy|stdin|syslog|tls|tls-verify|tlsverify|transient-store"
     r"|tty|unsetenv-all|use-aliases|verbose)"
     rf"(?!{_CMD_CHAR})"
 )
@@ -19431,7 +19431,7 @@ _CMD_RUN_FLAG_RE = re.compile(
 )
 # `sudo -u mysql -i curl`: the word names an account or a host, and the flags
 # after it are those of sudo up to the command.
-_CMD_SUDO_SWITCHES = "ABbEeHiKklnPSsVv"
+_CMD_SUDO_SWITCHES = "ABbEeHiKklNnPSsVv"
 _CMD_SUDO_USER_RE = re.compile(
     rf"{_CMD_BEGIN}(?:doas|sudo)(?:{_cmd_flags(_CMD_SUDO_SWITCHES)}"
     rf"|{_CMD_GAP}[A-Za-z_]\w*=(?:{_CMD_ARG})?)*{_CMD_GAP}"
@@ -19439,10 +19439,18 @@ _CMD_SUDO_USER_RE = re.compile(
     rf"(?:=|{_CMD_GAP})(?:\\*[\"'])?\Z"
 )
 # As _CMD_RUN_FLAG_RE. Variables and other wrappers (`env -i`) come there too.
+# The second group is a wrapper, whose own flags come after it.
+_CMD_SUDO_WORD = (
+    rf"[A-Za-z_]\w*=|((?:[^\s\"'`;|&<>()]*/)?{_CMD_WRAPPERS})\Z"
+)
 _CMD_SUDO_FLAG_RE = re.compile(
-    rf"[A-Za-z_]\w*=|(?:[^\s\"'`;|&<>()]*/)?{_CMD_WRAPPERS}\Z"
-    rf"|-(?!-\Z)(?:(-(?!{_CMD_SWITCH})[\w-]+"
-    rf"|[{_CMD_SUDO_SWITCHES}]*[CDghpRTUu])\Z)?"
+    r"-(?!-\Z)(?:(-(?:chdir|chroot|close-from|command-timeout|group|host"
+    r"|other-user|prompt|role|type|user)"
+    rf"|[{_CMD_SUDO_SWITCHES}]*[CDghpRTUu])\Z)?|{_CMD_SUDO_WORD}"
+)
+# `env -u NAME`, `time -p`, `nice -n 5`, `timeout 5`.
+_CMD_WRAPPER_FLAG_RE = re.compile(
+    rf"-(?!-\Z)(?:([A-Za-z]*[Cu])\Z)?|{_CMD_SUDO_WORD}|\d[\w.]*\Z"
 )
 # The start of a path to data or settings, not to a program, as in
 # `find /var/lib/mysql -print` and `docker run -v db:/data/mysql -p 1:1`.
@@ -19460,10 +19468,20 @@ _CLI_GAP_RE = re.compile(
     rf"(?:{_HORIZ_WS_RE_CLASS}|\\\r?\n|\\\\(?:\\r)?\\n)+"
 )
 _CLI_PLAIN_RE = re.compile(r"[^\s\\\"'`;|&<>()]*")
+# `<url>`, which stands for a value.
+_CLI_PLACEHOLDER_RE = re.compile(
+    r"<[^\s\\\"'`;|&<>()]+>(?![^\s\\\"'`;|&<>()])"
+)
+# `2>/dev/null` up to its target. `<(...)` is a part of a word.
+_CLI_REDIRECT_RE = re.compile(
+    rf"(?!{_CLI_PLACEHOLDER_RE.pattern})"
+    r"(?:(?:\d{1,3}|\{\w+\})?(?:<<<|<<-?|<>|>>|>\||[<>]&|[<>](?!\())|&>>?)"
+)
 # `&` in a URL with no quotes (`x?a=1&b=2`) or in `2>&1`, not between commands.
 _CLI_GLUED_AMP_RE = re.compile(rf"&(?=[^\s&])(?!{_CMD_NAME_RE.pattern})")
 _CLI_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\(?!\\)")
 _CLI_QUOTE_RE = re.compile(r"\\*[\"']")
+_CLI_PROCESS_SUBST_RE = re.compile(r"[<>]\(")
 _CLI_DOLLAR_RE = re.compile(r"\\*\$(?=\\*[\"'])")
 # Quotes, line breaks (the letter of an escaped one), and `$(`.
 _QUOTE_OR_BREAK_RE = re.compile(r"[\"'\r\n]|(?<=\\)[rn]|\$\(")
@@ -19521,12 +19539,15 @@ class _ShellWords:
       stop: int,
       nul_bounds: tuple[int, ...],
       open_quotes: list[int],
+      joins_substs: bool,
   ) -> None:
     self.text = text
     self.pos = pos
     self.stop = stop
     self.nul_bounds = nul_bounds
     self.open_quotes = open_quotes
+    # Whether a `<(...)` is read as a part of its word.
+    self.joins_substs = joins_substs
     # From where to where the text is known to hold no closing quote, and no
     # end of a `$(...)`. The start counts, as text before it may be read later.
     self.unclosed: dict[tuple[int, bool], tuple[int, int]] = {}
@@ -19996,6 +20017,11 @@ class _ShellWords:
         pos = at + 1 if end == -1 else min(end, stop)
         continue
       if run == 0:
+        if self.joins_substs and _CLI_PROCESS_SUBST_RE.match(text, pos, stop):
+          end = self._subst_end(pos + 2, unit, True)[0]
+          if end != -1:
+            pos = min(end, stop)
+            continue
         return pos
       # An escaped line break or tab of the open strings has ``low``
       # backslashes. Those before it are the shell's own.
@@ -20106,7 +20132,8 @@ def _collect_short_flag_spans(
   """
   spans: list[tuple[int, int, str, int, int]] = []
   n = len(text) if stop is None else stop
-  words = _ShellWords(text, start, n, nul_bounds, list(open_quotes))
+  # A word is read again for the commands in it only at the first two levels.
+  words = _ShellWords(text, start, n, nul_bounds, list(open_quotes), depth < 2)
 
   def _mask(begin: int, end: int, quote: str = "") -> None:
     """Masks a password. ``quote`` is open where it begins and stays closed,
@@ -20150,18 +20177,43 @@ def _collect_short_flag_spans(
       )
     return True
 
+  def _redirect_end(pos: int) -> int:
+    """Returns the end of the redirection at ``pos`` with its target, which a
+    shell takes out of the command, or ``pos`` when there is none."""
+    redirect_m = _CLI_REDIRECT_RE.match(text, pos, n)
+    if redirect_m is None:
+      return pos
+    begin = words.gap_end(redirect_m.end())
+    end = words.word_end(begin)
+    if end == begin or (
+        begin > redirect_m.end()
+        and (text[begin] == "-" or _CMD_NAME_RE.match(text, begin, n))
+    ):
+      # Not of a shell (`curl <some url> -u a:b`, `docker > mysql -pPW`).
+      return pos
+    _read_nested(begin, end)
+    return end
+
   def _own_flags_end(pos: int, flag_re: re.Pattern[str]) -> int:
     """Returns where the flags of ``docker run`` or ``sudo`` at ``pos`` end,
     which is before the name of the image or the command."""
     is_value = False
     while True:
       begin = words.gap_end(pos)
-      end = words.word_end(begin)
-      flag = flag_re.match(text, begin, end)
-      if not pos < begin < end or not (is_value or flag):
-        return pos
-      _read_nested(begin, end)
-      is_value = not is_value and flag.group(1) is not None
+      end = _redirect_end(begin)
+      if end == begin:
+        end = words.word_end(begin)
+        flag = flag_re.match(text, begin, end)
+        if not pos < begin < end or not (is_value or flag):
+          return pos
+        if flag_re is _CMD_WRAPPER_FLAG_RE and is_value and (
+            _CMD_WORD_RE.match(text, begin, end)
+        ):
+          return pos  # The flag took no value (`strace -C mysql`).
+        _read_nested(begin, end)
+        if not is_value and flag.lastindex == 2:
+          flag_re = _CMD_WRAPPER_FLAG_RE
+        is_value = not is_value and flag.group(1) is not None
       pos = end
 
   pos = start + (depth > 0)
@@ -20206,7 +20258,7 @@ def _collect_short_flag_spans(
     # The commands whose flags count, with those that may start at an operand.
     active = [cmd]
     value_flags = _FIRST_WORD_VALUE_FLAGS.get(cmd)
-    needs_login = value_flags is _DOCKER_VALUE_FLAGS
+    needs_login = value_flags is _DOCKER_VALUE_FLAG_RE
     after_flag = False
     after_prose = False
     last_flag = ""
@@ -20220,10 +20272,16 @@ def _collect_short_flag_spans(
     while pos < n:
       word_start = words.gap_end(pos)
       is_word = word_start > pos
-      pos = word_start
-      if text[pos : pos + 1] in ("<", ">") or _CLI_GLUED_AMP_RE.match(
-          text, pos, n
-      ):
+      pos = _redirect_end(word_start)
+      if pos > word_start:
+        continue
+      name_m = _CLI_PLACEHOLDER_RE.match(text, pos, n)
+      if name_m is not None:
+        pos = name_m.end()
+        continue
+      if (
+          text[pos : pos + 1] in ("<", ">") and text[pos + 1 : pos + 2] != "("
+      ) or _CLI_GLUED_AMP_RE.match(text, pos, n):
         pos += 1
         continue
       dollar_m = _CLI_DOLLAR_RE.match(text, pos, n)
@@ -20316,7 +20374,9 @@ def _collect_short_flag_spans(
           is_command = is_command or is_flag
           after_prose = word in _PROSE_BEFORE_CMD or word.endswith((",", "."))
           after_flag = is_flag and (
-              "=" not in word if value_flags is None else word in value_flags
+              "=" not in word
+              if value_flags is None
+              else value_flags.match(word) is not None
           )
         pos = end
         continue
@@ -20333,15 +20393,18 @@ def _collect_short_flag_spans(
           at += 1
         at, quote = min(at, n), ""
         value_at = words.gap_end(at)
-        if (
-            words.has_space(at, value_at)
-            and name in _MYSQL_CLIENTS
-            and text.startswith("-", value_at)
-        ):
-          # mysql asks for the password when a space comes after `-p`, so a
-          # flag there is no password. Other commands need a value there.
-          pos = at
-          continue
+        if words.has_space(at, value_at):
+          redirect_end = _redirect_end(value_at)
+          if name in _MYSQL_CLIENTS and (
+              redirect_end > value_at or text.startswith("-", value_at)
+          ):
+            # mysql asks for the password when a space comes after `-p`, so a
+            # flag there is no password. Other commands need a value there.
+            pos = at
+            continue
+          while redirect_end > value_at:
+            value_at = words.gap_end(redirect_end)
+            redirect_end = _redirect_end(value_at)
         user_at = at = value_at
       end = max(at, words.word_end(user_at, True))
       if name == "curl":
