@@ -1234,6 +1234,58 @@ class CliAndE2ETests(unittest.TestCase):
                     [("~/proj", not local_optout, "alias-gcp")],
                 )
 
+    def test_doctor_fails_on_a_relative_spool_dir_or_state_dir(self) -> None:
+        """Each relative dir fails doctor, by name but without its value."""
+        fixture = self._make_valid_plugin_fixture()
+        common = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+        self._run_cli(["enable", *common, "--gcp-project", "demo-gcp", "--dataset", "ds"])
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        doctor = ["doctor", *common, "--plugin-root", str(fixture)]
+        absolute = str(self.root / "abs")
+        cases = (
+            ({"spool_dir": "./rel-private"}, {}, ["spool_dir in global:defaults"]),
+            ({"state_dir": "./rel-private"}, {}, ["state_dir in global:defaults"]),
+            ({}, {"BQAA_SPOOL_DIR": "rel-private"}, ["BQAA_SPOOL_DIR"]),
+            ({}, {"BQAA_STATE_DIR": "rel-private"}, ["BQAA_STATE_DIR"]),
+            (
+                {"spool_dir": "./rel-private", "state_dir": absolute},
+                {"BQAA_STATE_DIR": "rel-private"},
+                ["spool_dir in global:defaults", "BQAA_STATE_DIR"],
+            ),
+        )
+        for defaults, env, settings in cases:
+            with self.subTest(defaults=defaults, env=env):
+                self.config_path.write_text(
+                    json.dumps({**saved, "defaults": {**saved.get("defaults", {}), **defaults}}),
+                    encoding="utf-8",
+                )
+                result = self._run_cli([*doctor, "--json"], extra_env=env)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                payload = json.loads(result.stdout)
+                self.assertFalse(payload["ok"])
+                failed = [c for c in payload["checks"] if not c["ok"]]
+                self.assertEqual([c["name"] for c in failed], ["data_dirs"])
+                self.assertFalse(failed[0]["advisory"])
+                for setting in settings:
+                    self.assertIn(setting, failed[0]["detail"])
+                text = self._run_cli(doctor, extra_env=env)
+                self.assertEqual(text.returncode, 1, text.stdout + text.stderr)
+                self.assertIn("Doctor summary: FAIL", text.stdout)
+                self.assertIn("[FAIL] data_dirs: ", text.stdout)
+                status = self._run_cli(["status", *common, "--json"], extra_env=env)
+                self.assertEqual(len(json.loads(status.stdout)["warnings"]), len(settings))
+                for shown in (result.stdout, text.stdout, status.stdout):
+                    self.assertNotIn("rel-private", shown)
+
+        self.config_path.write_text(
+            json.dumps({
+                **saved, "defaults": {"spool_dir": "~/abs-spool", "state_dir": absolute}
+            }),
+            encoding="utf-8",
+        )
+        fixed = self._run_cli([*doctor, "--json"], extra_env={"BQAA_SPOOL_DIR": ""})
+        self.assertEqual(fixed.returncode, 0, fixed.stdout + fixed.stderr)
+
     def test_workspace_tilde_expands_against_home_then_userprofile(self) -> None:
         """`--workspace ~/proj` expands like project keys do: HOME, then USERPROFILE."""
         import bqaa_agy  # noqa: PLC0415
@@ -12528,31 +12580,36 @@ class CliAndE2ETests(unittest.TestCase):
                     )
                     self.assertFalse(resolved.enabled)
                     self.assertEqual(resolved.privacy_mode, "metadata_only")
+                    # A ./~ spool or state dir is relative, so it is ignored. PLUGIN_DATA
+                    # is taken here, or kept as given when it cannot be.
                     dirs_env = {
-                        **env, "BQAA_SPOOL_DIR": "./~/spool", "BQAA_STATE_DIR": "./~/state"
+                        **env,
+                        "BQAA_SPOOL_DIR": "./~/spool",
+                        "BQAA_STATE_DIR": "./~/state",
+                        "PLUGIN_DATA": "./~/pd",
                     }
                     dirs = bqaa_agy._resolve_config(
                         self.workspace, config_path=self.config_path, env=dirs_env
                     )
                     self.assertEqual(
                         (dirs.spool_dir, dirs.state_dir),
-                        (os.path.join(here, "~", "spool"), os.path.join(here, "~", "state")),
+                        (
+                            os.path.join(here, "~", "pd", "spool"),
+                            os.path.join(here, "~", "pd", "state"),
+                        ),
                     )
-                    # A dir that cannot be taken against the current dir is kept as given.
-                    for nul_env, kept_dirs in (
+                    kept = bqaa_agy._resolve_config(
+                        self.workspace,
+                        config_path=self.config_path,
+                        env={**env, "PLUGIN_DATA": "./~/p\x00d"},
+                    )
+                    self.assertEqual(
+                        (kept.spool_dir, kept.state_dir),
                         (
-                            {"BQAA_STATE_DIR": "./~/s\x00tate", "PLUGIN_DATA": "./~/p\x00d"},
-                            (os.path.join("./~/p\x00d", "spool"), "./~/s\x00tate"),
+                            os.path.join("./~/p\x00d", "spool"),
+                            os.path.join("./~/p\x00d", "state"),
                         ),
-                        (
-                            {"BQAA_SPOOL_DIR": "./~/s\x00pool", "PLUGIN_DATA": "./~/p\x00d"},
-                            ("./~/s\x00pool", os.path.join("./~/p\x00d", "state")),
-                        ),
-                    ):
-                        kept = bqaa_agy._resolve_config(
-                            self.workspace, config_path=self.config_path, env={**env, **nul_env}
-                        )
-                        self.assertEqual((kept.spool_dir, kept.state_dir), kept_dirs)
+                    )
         finally:
             os.chdir(old_cwd)
 
