@@ -18,7 +18,9 @@
 // transcript line, the status line and /bqaa-status say so, with the
 // setup.sh command; the rows wait as retries and go out on their own once
 // BigQuery finds it, with no /bqaa-backfill. Also: the refused count on the
-// status line counts every row refused since rows last landed.
+// status line counts every row refused since rows last landed. And when it is
+// the project BigQuery cannot find (mistyped, or deleted): the project
+// setting is the fix, and no table is made and no setup.sh is offered.
 
 import type { EngineInterface, OnFunction } from 'claude-code'
 import { type Engine, expect, test } from 'claude-code/testing'
@@ -49,12 +51,23 @@ const TABLE_MISSING = {
   status: 404,
   text: '{"error":{"code":404,"message":"Not found: Table my-gcp-project:agent_analytics.agent_events","errors":[{"reason":"notFound"}],"status":"NOT_FOUND"}}',
 }
+// The two ways BigQuery words a project it cannot find.
+const PROJECT_MISSING = {
+  status: 404,
+  text: '{"error":{"code":404,"message":"Not found: Project my-gcp-project","errors":[{"reason":"notFound"}],"status":"NOT_FOUND"}}',
+}
+const projectIsNotFound = (project: string): { status: number; text: string } => ({
+  status: 404,
+  text: JSON.stringify({ error: { code: 404, message: `Project ${project} is not found. Make sure it references valid GCP project that hasn't been deleted.; Project id: ${project}`, errors: [{ reason: 'notFound' }], status: 'NOT_FOUND' } }),
+})
 const TABLE_CREATED = { status: 200, text: '{"kind":"bigquery#table"}' }
 const INVALID = { status: 400, text: '{"error":{"code":400,"message":"Invalid value for the table schema","errors":[{"reason":"invalid"}],"status":"INVALID_ARGUMENT"}}' }
 
 const HEADLINE = 'BigQuery cannot find the dataset my-gcp-project.agent_analytics'
 const FIX = "create it with the mod's setup.sh; rows wait, and are sent once BigQuery finds it (a few minutes after it is made)"
 const LINE = `rows are not being written: ${HEADLINE}. To fix, ${FIX}.`
+const PROJECT_HEADLINE = 'BigQuery cannot find the project my-gcp-project'
+const PROJECT_FIX = 'check the project setting (the project option in /config, or BQAA_PROJECT_ID), then run /reload-plugins or start a new session'
 // Every name setup.sh reads, the views dataset included, so none comes from
 // the shell it runs in; then bash and the script in the mod's own directory,
 // quoted as one shell word.
@@ -226,12 +239,51 @@ test('with table creation off, a table BigQuery cannot find is the same notice, 
   expect(refusedFiles(world)).toEqual([])
 })
 
+test('/bqaa-status check tells a missing project from a missing dataset and a missing table', { options: OPTIONS }, async ($, on) => {
+  const world = setUp(on)
+  const check = async (answer: { status: number; text: string }): Promise<string> => {
+    await startSession($)
+    world.replies = [answer]
+    return (await $.command.run({ command: 'bqaa-status', args: 'check', ...COMMAND })).text ?? ''
+  }
+  for (const answer of [PROJECT_MISSING, projectIsNotFound('my-gcp-project')]) {
+    const project = await check(answer)
+    expect(project).toContain(`destination check: ${PROJECT_HEADLINE}\n`)
+    expect(project).toContain(`rows are not being written: ${PROJECT_HEADLINE}; to fix, ${PROJECT_FIX}; `)
+    // Neither the first send nor setup.sh can make anything in it.
+    expect(project).not.toMatch(/the first send makes it|setup\.sh|^setup: /m)
+  }
+  const dataset = await check(DATASET_MISSING)
+  expect(dataset).toContain(`rows are not being written: ${HEADLINE}; to fix, ${FIX}; `)
+  expect(dataset).toMatch(/^setup: BQAA_PROJECT_ID=my-gcp-project /m)
+  const table = await check(TABLE_MISSING)
+  expect(table).toContain('destination check: my-gcp-project.agent_analytics.agent_events is not there yet; the first send makes it\n')
+  expect(table).not.toContain('rows are not being written')
+})
+
+test('rows sent to a project BigQuery cannot find: no table is made, and the notice names the project setting, with no setup.sh command', { options: OPTIONS }, async ($, on) => {
+  const world = setUp(on)
+  world.replies = [PROJECT_MISSING]
+  await startSession($)
+  await $.tool.call({ tool: 'Read', file_path: 'a.ts' })
+  await world.clock.advance(5000)
+  expect(world.fetches.map(f => f.url.split('/').pop())).toEqual(['insertAll'])
+  const shown = await band($)
+  expect(shown.line).toBe(`rows are not being written: ${PROJECT_HEADLINE}. To fix, ${PROJECT_FIX}.`)
+  expect(shown.run).toBeUndefined()
+  expect(shown.waiting).toBe(' 3 row(s) waiting.')
+  expect(world.toasts).toEqual([`BQAA: rows are not being written: ${PROJECT_HEADLINE}. To fix, ${PROJECT_FIX}.`])
+  expect(noticeLines(world)).toEqual([`bqaa: rows are not being written: ${PROJECT_HEADLINE} (HTTP 404: Not found: Project my-gcp-project). To fix, ${PROJECT_FIX}; this clears once rows are written again.`])
+  // The rows are kept, none of them refused.
+  expect(refusedFiles(world)).toEqual([])
+})
+
 // A writer built by hand, for what follows the writer's own clock (Io.now,
 // Date.now in a session, which the mock clock does not move): its timers
 // fire as `advance` moves that clock. BigQuery gives `answers` in turn, then
 // the last one again.
-function handBuilt(answers: { status: number; text: string }[], pluginRoot?: string) {
-  const config = resolveConfig({ project: 'my-gcp-project', dataset: 'agent_analytics', deadLetterDir: '/dl' }, {})
+function handBuilt(answers: { status: number; text: string }[], pluginRoot?: string, project = 'my-gcp-project') {
+  const config = resolveConfig({ project, dataset: 'agent_analytics', deadLetterDir: '/dl' }, {})
   let now = 0
   const timers: { at: number; fn: () => void; live: boolean }[] = []
   const urls: string[] = []
@@ -329,6 +381,65 @@ test('a table the mod made that a replay still cannot find after two minutes is 
   expect(w.parkedKinds()).toEqual([])
   expect(w.writer.problem).toBeNull()
 })
+
+test('a replay to a project BigQuery cannot find makes no table', async () => {
+  const answers = [DATASET_MISSING]
+  const w = handBuilt(answers, '/opt/mods/bigquery-agent-analytics-mod')
+  w.enqueue()
+  // The row's retries run out: only a replay sends it now.
+  for (let i = 0; i < 8; i += 1) {
+    w.advance(31_000)
+    await w.writer.flush()
+  }
+  expect(w.writer.queue.length).toBe(0)
+  expect(w.parkedKinds()).toEqual(['retry'])
+  answers.splice(0, answers.length, PROJECT_MISSING)
+  const before = w.urls.length
+  for (let i = 0; i < 2; i += 1) {
+    w.advance(31_000)
+    await w.writer.flush()
+  }
+  expect(w.urls.length > before).toBe(true)
+  expect(w.urls.filter(u => u.endsWith('/tables'))).toEqual([])
+  expect(w.writer.problem).toMatchObject({ kind: 'destination', missing: 'project' })
+  expect(w.writer.setupCommand()).toBeNull()
+  expect(w.parkedKinds()).toEqual(['retry'])
+})
+
+// Projects whose 404 reads differently once redacted or cut (the words that say
+// the project is missing go), and one with spaces, a display name set in place
+// of the ID.
+for (const [what, project] of [
+  ['redaction clips', 'auth.example.com:my-project'],
+  ['is too long to show whole', 'p'.repeat(1100)],
+  ['has spaces', 'My First Project'],
+] as const) {
+  test(`a missing project whose name ${what} is not a missing table, on a check, a send or a replay`, async () => {
+    const checked = handBuilt([projectIsNotFound(project)], '/opt/mods/bigquery-agent-analytics-mod', project)
+    expect(await checked.writer.probeDestination(3000, true)).toBe(`BigQuery cannot find the project ${project}`)
+    const w = handBuilt([projectIsNotFound(project)], '/opt/mods/bigquery-agent-analytics-mod', project)
+    // Sent until the row's retries run out, then replayed.
+    w.enqueue()
+    for (let i = 0; i < 8; i += 1) {
+      w.advance(31_000)
+      await w.writer.flush()
+    }
+    expect(w.parkedKinds()).toEqual(['retry'])
+    expect(w.urls.filter(u => !u.endsWith('/insertAll'))).toEqual([])
+    expect(w.writer.problem).toMatchObject({ kind: 'destination', missing: 'project' })
+    expect(w.writer.problemText()).toEqual({ headline: `BigQuery cannot find the project ${project}`, fix: PROJECT_FIX })
+  })
+
+  test(`a -p run ending with a missing project whose name ${what} makes no table and keeps its rows`, { options: { project, dataset: 'agent_analytics' } }, async ($, on) => {
+    const sessionId = '5c4b1d2e-8f7a-4c3b-9d1e-2a6f0b7c8d9e'
+    const world = setUp(on, { BQAA_ACCESS_TOKEN: ACCESS_TOKEN })
+    world.replies = [projectIsNotFound(project), EXIT_TABLE_CREATED, OK_INSERT]
+    await runShortHeadlessTurn($, 't-exit-project-name')
+    await $.session.end({ reason: 'other', sessionId, resume: { id: sessionId } })
+    expect(fetchOps(world)).toEqual(['POST insertAll'])
+    expect(spillRowCount(world.files)).toBe(4)
+  })
+}
 
 test("the setup.sh path is one shell word, a quote or a closing backslash in it included; a directory that is not a POSIX path gets no command", async () => {
   const quoted = handBuilt([DATASET_MISSING], "/home/o'brien/my mods/bigquery-agent-analytics-mod")
@@ -511,9 +622,14 @@ test('/bqaa-mod-setup and /bqaa-setup print both setup.sh and the setup_gcp_prer
     const res = await $.command.run({ command, args: '', ...COMMAND })
     expect(res.text ?? '').toMatch(/no repo clone needed/)
     expect(res.text ?? '').toMatch(/setup: BQAA_PROJECT_ID=my-gcp-project BQAA_DATASET=agent_analytics BQAA_TABLE=agent_events BQAA_VIEWS_DATASET=agent_analytics_reporting BQAA_LOCATION=US bash '\/[^']*\/setup\.sh'/)
-    // The bootstrap's virtual environment is the administrator's own, in the
-    // home directory: never a shared /tmp path another user could make first.
-    expect(res.text ?? '').toMatch(/bootstrap \(for project administrators, dry-run by default\): python3 -m venv "\$HOME\/\.bqaa-mod\/venv" && "\$HOME\/\.bqaa-mod\/venv"\/bin\/pip install -q google-cloud-bigquery && "\$HOME\/\.bqaa-mod\/venv"\/bin\/python '\/[^']*\/scripts\/setup_gcp_prereqs\.py' --project my-gcp-project --dataset agent_analytics --table agent_events --location US/)
+    // The bootstrap names the insert-only team setup, whole, and installs
+    // nothing: its plan needs only the standard library.
+    expect(res.text ?? '').toMatch(/^bootstrap \(for project administrators, dry-run by default\): python3 '\/[^']*\/scripts\/setup_gcp_prereqs\.py' --project my-gcp-project --dataset agent_analytics --table agent_events --location US --views-dataset agent_analytics_reporting --service-account bqaa-row-writer --writer-role row-writer --token-creator group:WRITERS --reader group:READERS$/m)
+    expect(res.text ?? '').toMatch(/^Replace group:WRITERS and group:READERS with your own groups/m)
+    // What applying it takes: a virtual environment of the administrator's
+    // own, in the home directory, never a shared /tmp path another user could
+    // make first.
+    expect(res.text ?? '').toContain('python3 -m venv ~/.bqaa-mod/venv && ~/.bqaa-mod/venv/bin/pip install google-cloud-bigquery')
   }
 })
 
@@ -538,7 +654,7 @@ test('when project or dataset is unset, /bqaa-mod-setup and /bqaa-setup print te
     const setupRes = await $.command.run({ command, args: '', ...COMMAND })
     expect(setupRes.text ?? '').toContain('target not configured')
     expect(setupRes.text ?? '').toMatch(/setup: BQAA_PROJECT_ID=my-gcp-project BQAA_DATASET=agent_analytics /)
-    expect(setupRes.text ?? '').toMatch(/bootstrap \(for project administrators, dry-run by default\): .*--project my-gcp-project --dataset agent_analytics /)
+    expect(setupRes.text ?? '').toMatch(/bootstrap \(for project administrators, dry-run by default\): .*--project my-gcp-project --dataset agent_analytics .*--service-account bqaa-row-writer --writer-role row-writer --token-creator group:WRITERS --reader group:READERS$/m)
   }
   const status = await statusText($)
   expect(status).toContain('target not configured')
@@ -1320,6 +1436,19 @@ test('sendAtExit never calls createTable when dataset is missing', { options: OP
   await $.session.end({ reason: 'other', sessionId, resume: { id: sessionId } })
   expect(fetchOps(world)).toEqual(['POST insertAll'])
   expect(spillRowCount(world.files)).toBe(4)
+})
+
+test('a -p run ending with the project missing makes no table, keeps its rows, and says to check the project setting', { options: OPTIONS }, async ($, on) => {
+  const sessionId = '5c4b1d2e-8f7a-4c3b-9d1e-2a6f0b7c8d9e'
+  const world = setUp(on, { BQAA_ACCESS_TOKEN: ACCESS_TOKEN })
+  world.replies = [PROJECT_MISSING, EXIT_TABLE_CREATED, OK_INSERT]
+  await runShortHeadlessTurn($, 't-exit-project-missing')
+  await $.session.end({ reason: 'other', sessionId, resume: { id: sessionId } })
+  expect(fetchOps(world)).toEqual(['POST insertAll'])
+  expect(spillRowCount(world.files)).toBe(4)
+  expect(world.logs.filter(l => l.startsWith('BigQuery Agent Analytics: rows could not be sent'))).toEqual([
+    `BigQuery Agent Analytics: rows could not be sent (${PROJECT_HEADLINE}; to fix, ${PROJECT_FIX}).`,
+  ])
 })
 
 test('sendAtExit spills without noisy missing-table stderr when retried insertAll hits streaming propagation 404 right after table creation', { options: OPTIONS }, async ($, on) => {
@@ -2536,4 +2665,103 @@ test('/bqaa-status and /bqaa-backfill cancel all command timers (0 leaked timers
   expect(clock.pending()).toBe(0)
   expect(commandTimerHandles).toBeGreaterThanOrEqual(4)
   expect(commandTimersCancelledOrFired).toBe(commandTimerHandles)
+})
+
+test('/bqaa-status surfaces upfront identifier syntax config notices without waiting for BigQuery HTTP 400', { options: { project: 'My_Project', dataset: 'agent-analytics', table: 'bad.table', location: 'us east' } }, async ($, on) => {
+  const world = setUp(on)
+  await $.session.start({ surface: 'web', isInteractive: true, cwd: '/work/my-repo' })
+  const out = await statusText($)
+  expect(out).toContain('config notice: project does not match GCP project ID syntax')
+  expect(out).toContain('config notice: dataset does not match BigQuery dataset ID syntax')
+  expect(out).toContain('config notice: table does not match BigQuery table ID syntax')
+  expect(out).toContain('config notice: location does not match BigQuery location syntax')
+  expect(world.fetches.length).toBe(0)
+})
+
+test('/bqaa-status rejects unknown arguments with usage and redacts secret-shaped args without sending HTTP requests', { options: OPTIONS }, async ($, on) => {
+  const world = setUp(on)
+  await $.session.start({ surface: 'web', isInteractive: true, cwd: '/work/my-repo' })
+
+  const unknown = (await $.command.run({ command: 'bqaa-status', args: 'bogus', ...COMMAND })).text ?? ''
+  expect(unknown).toContain('unknown /bqaa-status argument')
+  expect(unknown).toContain('bogus')
+  expect(unknown).toContain('Usage: /bqaa-status [check]')
+
+  const extra = (await $.command.run({ command: 'bqaa-status', args: 'check extra', ...COMMAND })).text ?? ''
+  expect(extra).toContain('unknown /bqaa-status argument')
+  expect(extra).toContain('Usage: /bqaa-status [check]')
+
+  const secret = ['Hunter2', 'Secret', 'Pass!'].join('')
+  const withSecret = (await $.command.run({ command: 'bqaa-status', args: `--password=${secret}`, ...COMMAND })).text ?? ''
+  expect(withSecret).toContain('unknown /bqaa-status argument')
+  expect(withSecret).not.toContain('Hunter2')
+  expect(world.fetches.length).toBe(0)
+})
+
+test('/bqaa-status check explicitly notes when skipped under dry-run, disabled, or unconfigured modes', { options: { ...OPTIONS, dryRun: true } }, async ($, on) => {
+  const world = setUp(on)
+  await $.session.start({ surface: 'web', isInteractive: true, cwd: '/work/my-repo' })
+  const out = await statusCheck($)
+  expect(out).toContain('destination check: skipped (dry-run mode is active)')
+  expect(world.fetches.length).toBe(0)
+})
+
+test('/bqaa-status check explicitly notes when skipped because capture is disabled', { options: { ...OPTIONS, enabled: false } }, async ($, on) => {
+  const world = setUp(on)
+  await $.session.start({ surface: 'web', isInteractive: true, cwd: '/work/my-repo' })
+  const out = await statusCheck($)
+  expect(out).toContain('destination check: skipped (capture is disabled)')
+  expect(world.fetches.length).toBe(0)
+})
+
+test('/bqaa-status check explicitly notes when skipped because project and dataset are not configured', { options: {} }, async ($, on) => {
+  const world = setUp(on)
+  await $.session.start({ surface: 'web', isInteractive: true, cwd: '/work/my-repo' })
+  const out = await statusCheck($)
+  expect(out).toContain('destination check: skipped (project and dataset are not configured)')
+  expect(world.fetches.length).toBe(0)
+})
+
+test('/bqaa-backfill rejects unknown arguments with usage without starting a backfill', { options: OPTIONS }, async ($, on) => {
+  const world = setUp(on)
+  await $.session.start({ surface: 'web', isInteractive: true, cwd: '/work/my-repo' })
+
+  const typo = (await $.command.run({ command: 'bqaa-backfill', args: 'froce', ...COMMAND })).text ?? ''
+  expect(typo).toContain('unknown /bqaa-backfill argument')
+  expect(typo).toContain('froce')
+  expect(typo).toContain('Usage: /bqaa-backfill [force] [wait]')
+
+  const mixed = (await $.command.run({ command: 'bqaa-backfill', args: 'force bogus', ...COMMAND })).text ?? ''
+  expect(mixed).toContain('unknown /bqaa-backfill argument')
+  expect(mixed).toContain('bogus')
+  expect(mixed).toContain('Usage: /bqaa-backfill [force] [wait]')
+  expect(world.fetches.length).toBe(0)
+})
+
+test('/bqaa-status and /bqaa-backfill .catch handlers recover safely from unexpected internal errors', { options: OPTIONS }, async ($, on) => {
+  setUp(on)
+  await $.session.start({ surface: 'web', isInteractive: true, cwd: '/work/my-repo' })
+
+  const throwingStatus = { command: 'bqaa-status', args: '', ...COMMAND }
+  Object.defineProperty(throwingStatus, 'args', {
+    enumerable: true,
+    get() {
+      throw new Error('injected status boom')
+    },
+  })
+  const statusOut = (await $.command.run(throwingStatus)).text ?? ''
+  expect(statusOut).toContain('internal error while running /bqaa-status')
+
+  const throwingBackfill = { command: 'bqaa-backfill', args: '', ...COMMAND }
+  Object.defineProperty(throwingBackfill, 'args', {
+    enumerable: true,
+    get() {
+      throw new Error('injected backfill boom')
+    },
+  })
+  const backfillOut = (await $.command.run(throwingBackfill)).text ?? ''
+  expect(backfillOut).toContain('internal error while running /bqaa-backfill')
+
+  const after = await statusText($)
+  expect(after).toContain('internal errors (skipped bookkeeping): 2')
 })

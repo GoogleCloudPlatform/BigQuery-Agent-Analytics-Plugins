@@ -140,6 +140,8 @@ class LoopbackBQServer:
         # tables.insert request.
         self.missing_table_inserts = 0
         self.created_tables: list[Any] = []
+        # The path of each GET request.
+        self.gets: list[str] = []
         self._lock = threading.Lock()
         self._server = http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), self._make_handler()
@@ -166,6 +168,7 @@ class LoopbackBQServer:
 
             def do_GET(self) -> None:  # noqa: N802
                 with parent._lock:
+                    parent.gets.append(self.path)
                     if "/tables/" in self.path:
                         status = parent.table_status
                     else:
@@ -229,6 +232,7 @@ class CliAndE2ETests(unittest.TestCase):
         args: list[str],
         *,
         extra_env: dict[str, str] | None = None,
+        cli_path: Path = _CLI_PATH,
     ) -> subprocess.CompletedProcess[str]:
         env = {
             "PATH": os.environ.get("PATH", ""),
@@ -254,7 +258,7 @@ class CliAndE2ETests(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
-            [sys.executable, str(_CLI_PATH), *args],
+            [sys.executable, str(cli_path), *args],
             capture_output=True,
             text=True,
             env=env,
@@ -467,6 +471,33 @@ class CliAndE2ETests(unittest.TestCase):
             for p in self.spool_dir.rglob("*.json")
             if not p.name.startswith(".")
         )
+
+    def test_enable_warns_about_an_unset_destination(self) -> None:
+        args = ["--workspace", str(self.workspace), "--config", str(self.config_path)]
+        enabled = self._run_cli(["enable", *args])
+        self.assertEqual(enabled.returncode, 0, enabled.stderr)
+        self.assertIn("No GCP project", enabled.stdout)
+        self.assertIn("--gcp-project", enabled.stdout)
+        status = self._run_cli(["status", *args])
+        self.assertEqual(status.returncode, 0, status.stderr)
+        for result in (enabled, status):
+            self.assertIn("<unset>.agent_analytics.agent_events", result.stdout)
+
+    def test_enable_shows_saved_and_effective_dry_run(self) -> None:
+        args = ["--workspace", str(self.workspace), "--config", str(self.config_path)]
+        result = self._run_cli(
+            ["enable", "--global", "--dry-run", *args],
+            extra_env={"BQAA_PROJECT_ID": "demo-gcp", "BQAA_DRY_RUN": "false"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("demo-gcp.agent_analytics.agent_events", result.stdout)
+        self.assertNotIn("No GCP project", result.stdout)
+        self.assertIn("Saved dry_run=true", result.stdout)
+        self.assertIn("dry_run=False", result.stdout)
+
+        status = self._run_cli(["status", "--json", *args])
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertTrue(json.loads(status.stdout)["dry_run"])
 
     def test_enable_projects_status_disable_and_argparse_parity(self) -> None:
         # 1. Enable per-workspace project rule in global config
@@ -1056,7 +1087,8 @@ class CliAndE2ETests(unittest.TestCase):
 
         # A fail-closed spelling is copied as its canonical value, also over a value
         # the resolver ignores, while a loosening value is only reported, and so is
-        # an ignored value when no key fails closed.
+        # an ignored value when no key fails closed. An unrecognized privacy_mode
+        # fails closed already, so it stays as written.
         projects = {
             "a": {
                 "record_hostname": True,
@@ -1078,7 +1110,7 @@ class CliAndE2ETests(unittest.TestCase):
                     "privacy_mode": "metadata_only",
                 },
                 "b": {
-                    "privacy_mode": "metadata_only",
+                    "privacy_mode": "bogus",
                     "dry_run": "yes",
                     "record_hostname": "sometimes",
                     "allow_workspace_destination_override": False,
@@ -1096,7 +1128,7 @@ class CliAndE2ETests(unittest.TestCase):
             notices,
             [
                 "Copied dry_run, privacy_mode into a" + suffix,
-                "Copied allow_workspace_destination_override, enabled, privacy_mode into b" + suffix,
+                "Copied allow_workspace_destination_override, enabled into b" + suffix,
                 "Copied allow_workspace_destination_override, dry_run, enabled into c" + suffix,
                 conflict.format("record_hostname"),
             ],
@@ -1120,11 +1152,21 @@ class CliAndE2ETests(unittest.TestCase):
 
         # Keys that all inherit a safety setting agree, whether they leave it out or
         # give it a value the resolver ignores.
-        projects = {"a": {"privacy_mode": "bogus", "dry_run": ""}, "b": {"record_hostname": None}}
+        projects = {"a": {"privacy_mode": " ", "dry_run": ""}, "b": {"record_hostname": None}}
         self.assertEqual(bqaa_agy._reconcile_project_rules(projects, ["a", "b"]), [])
         self.assertEqual(
             projects,
-            {"a": {"privacy_mode": "bogus", "dry_run": ""}, "b": {"record_hostname": None}},
+            {"a": {"privacy_mode": " ", "dry_run": ""}, "b": {"record_hostname": None}},
+        )
+
+        # An unrecognized privacy_mode counts as metadata_only for a key that lacks one.
+        projects = {"a": {"privacy_mode": "metadata-only"}, "b": {}}
+        self.assertEqual(
+            bqaa_agy._reconcile_project_rules(projects, ["a", "b"]),
+            ["Copied privacy_mode into b" + suffix],
+        )
+        self.assertEqual(
+            projects, {"a": {"privacy_mode": "metadata-only"}, "b": {"privacy_mode": "metadata_only"}}
         )
 
     def test_project_key_with_an_unknown_tilde_user_is_skipped_by_every_command(self) -> None:
@@ -1223,6 +1265,58 @@ class CliAndE2ETests(unittest.TestCase):
                     [("~/proj", not local_optout, "alias-gcp")],
                 )
 
+    def test_doctor_fails_on_a_relative_spool_dir_or_state_dir(self) -> None:
+        """Each relative dir fails doctor, by name but without its value."""
+        fixture = self._make_valid_plugin_fixture()
+        common = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+        self._run_cli(["enable", *common, "--gcp-project", "demo-gcp", "--dataset", "ds"])
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        doctor = ["doctor", *common, "--plugin-root", str(fixture)]
+        absolute = str(self.root / "abs")
+        cases = (
+            ({"spool_dir": "./rel-private"}, {}, ["spool_dir in global:defaults"]),
+            ({"state_dir": "./rel-private"}, {}, ["state_dir in global:defaults"]),
+            ({}, {"BQAA_SPOOL_DIR": "rel-private"}, ["BQAA_SPOOL_DIR"]),
+            ({}, {"BQAA_STATE_DIR": "rel-private"}, ["BQAA_STATE_DIR"]),
+            (
+                {"spool_dir": "./rel-private", "state_dir": absolute},
+                {"BQAA_STATE_DIR": "rel-private"},
+                ["spool_dir in global:defaults", "BQAA_STATE_DIR"],
+            ),
+        )
+        for defaults, env, settings in cases:
+            with self.subTest(defaults=defaults, env=env):
+                self.config_path.write_text(
+                    json.dumps({**saved, "defaults": {**saved.get("defaults", {}), **defaults}}),
+                    encoding="utf-8",
+                )
+                result = self._run_cli([*doctor, "--json"], extra_env=env)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                payload = json.loads(result.stdout)
+                self.assertFalse(payload["ok"])
+                failed = [c for c in payload["checks"] if not c["ok"]]
+                self.assertEqual([c["name"] for c in failed], ["data_dirs"])
+                self.assertFalse(failed[0]["advisory"])
+                for setting in settings:
+                    self.assertIn(setting, failed[0]["detail"])
+                text = self._run_cli(doctor, extra_env=env)
+                self.assertEqual(text.returncode, 1, text.stdout + text.stderr)
+                self.assertIn("Doctor summary: FAIL", text.stdout)
+                self.assertIn("[FAIL] data_dirs: ", text.stdout)
+                status = self._run_cli(["status", *common, "--json"], extra_env=env)
+                self.assertEqual(len(json.loads(status.stdout)["warnings"]), len(settings))
+                for shown in (result.stdout, text.stdout, status.stdout):
+                    self.assertNotIn("rel-private", shown)
+
+        self.config_path.write_text(
+            json.dumps({
+                **saved, "defaults": {"spool_dir": "~/abs-spool", "state_dir": absolute}
+            }),
+            encoding="utf-8",
+        )
+        fixed = self._run_cli([*doctor, "--json"], extra_env={"BQAA_SPOOL_DIR": ""})
+        self.assertEqual(fixed.returncode, 0, fixed.stdout + fixed.stderr)
+
     def test_workspace_tilde_expands_against_home_then_userprofile(self) -> None:
         """`--workspace ~/proj` expands like project keys do: HOME, then USERPROFILE."""
         import bqaa_agy  # noqa: PLC0415
@@ -1247,6 +1341,91 @@ class CliAndE2ETests(unittest.TestCase):
         )
         self.assertEqual(rc, 1, out + err)
         self.assertIn("Invalid --workspace path", json.loads(out)["error"])
+
+    def test_status_and_doctor_flag_an_unrecognized_enabled(self) -> None:
+        """An enabled or BQAA_TRACE_ENABLED typo shows in `status` and in `doctor`.
+
+        `doctor` warns while the typo keeps tracing off, and fails while a layer
+        that takes precedence keeps it on, as other checks do.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        local = self.workspace / ".agents" / "bqaa.json"
+        local.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        typo, on = {"enabled": "falze"}, {"enabled": True}
+        # (layer, defaults, project rule, workspace-local config, environment, tracing on,
+        #  named in the warning)
+        cases: tuple[tuple[str, dict, dict, dict, dict, bool, str], ...] = (
+            ("defaults", typo, {}, {}, {}, False, "global:defaults"),
+            ("defaults, rule on", typo, on, {}, {}, True, "global:defaults"),
+            ("rule", on, typo, {}, {}, False, "global:project"),
+            ("local", on, {}, typo, {}, False, "workspace-local enabled"),
+            ("env", on, {}, {}, {"BQAA_TRACE_ENABLED": "disabled"}, False, "BQAA_TRACE_ENABLED"),
+        )
+        where = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+
+        def write(defaults: dict, rule: dict, ws_layer: dict) -> None:
+            dest = {"gcp_project": "demo-gcp", "dataset": "agent_analytics"}
+            self.config_path.write_text(
+                json.dumps({
+                    "defaults": {**dest, **defaults}, "projects": {str(self.workspace): rule}
+                }),
+                encoding="utf-8",
+            )
+            local.write_text(json.dumps(ws_layer), encoding="utf-8")
+
+        for layer, defaults, rule, ws_layer, env, enabled, named in cases:
+            write(defaults, rule, ws_layer)
+            for fallback in (False, True):
+                with self.subTest(layer=layer, fallback=fallback):
+                    with self._resolver(fallback):
+                        rc_s, out_s, err_s = self._main_in_process(
+                            ["status", "--json", *where], extra_env=env
+                        )
+                        rc_j, out_j, err_j = self._main_in_process(
+                            ["doctor", "--json", *where], extra_env=env
+                        )
+                        rc_t, out_t, err_t = self._main_in_process(
+                            ["doctor", *where], extra_env=env
+                        )
+                    self.assertEqual(rc_s, 0, out_s + err_s)
+                    status = json.loads(out_s)
+                    self.assertIs(status["enabled"], enabled)
+                    self.assertEqual(len(status["warnings"]), 1, status["warnings"])
+                    self.assertIn(named, status["warnings"][0])
+
+                    self.assertEqual((rc_j, rc_t), (int(enabled),) * 2, out_j + err_j + err_t)
+                    doctor = json.loads(out_j)
+                    self.assertIs(doctor["ok"], not enabled)
+                    self.assertEqual(
+                        [c for c in doctor["checks"] if not c["ok"]],
+                        [{
+                            "name": "enabled",
+                            "ok": False,
+                            "advisory": not enabled,
+                            "detail": status["warnings"][0],
+                        }],
+                    )
+                    marker = "FAIL" if enabled else "WARN"
+                    self.assertIn(f"  [{marker}] enabled: {status['warnings'][0]}\n", out_t)
+
+        # A key that quotes the warning is no typo, and a valid value adds no check.
+        quoted = (
+            "Invalid workspace-local enabled value: failing closed with enabled=false "
+            "(expected true or false)"
+        )
+        for ws_layer in ({}, {"enabled": "no"}, {quoted: 1}):
+            with self.subTest(ws_layer=ws_layer):
+                write(on, {}, ws_layer)
+                rc, out, err = self._main_in_process(["doctor", "--json", *where])
+                self.assertEqual(rc, 0, out + err)
+                self.assertNotIn("enabled", [c["name"] for c in json.loads(out)["checks"]])
+
+        # Between keys that name one folder, it is copied as the false it counts as.
+        projects: dict[str, Any] = {"a": {"enabled": "falze"}, "b": {}}
+        bqaa_agy._reconcile_project_rules(projects, ["a", "b"])
+        self.assertEqual(projects, {"a": {"enabled": "falze"}, "b": {"enabled": False}})
 
     def test_doctor_passes_on_valid_and_fails_on_broken_hooks_or_spool_perms(self) -> None:
         fixture = self._make_valid_plugin_fixture()
@@ -1301,6 +1480,264 @@ class CliAndE2ETests(unittest.TestCase):
             checks_perm = {c["name"]: c for c in json.loads(r_bad_perm.stdout)["checks"]}
             self.assertFalse(checks_perm["spool_permissions"]["ok"])
             os.chmod(self.spool_dir, 0o700)
+
+    def test_doctor_fails_config_resolution_on_invalid_destination_identifiers(self) -> None:
+        """An invalid project, dataset, table, or location fails config_resolution.
+
+        It fails wherever the value comes from, a config file or the environment.
+        While tracing is off the check still fails, but only as a warning, as
+        nothing is uploaded.
+        """
+        fixture = self._make_valid_plugin_fixture()
+        valid = {
+            "gcp_project": "demo-gcp",
+            "dataset": "agent_analytics",
+            "table": "agent_events",
+            "location": "US",
+        }
+        secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        # (settings saved, environment, what the detail says)
+        cases: tuple[tuple[dict[str, str], dict[str, str], list[str]], ...] = (
+            ({}, {}, []),
+            ({"gcp_project": "bad project!"}, {}, ["Invalid gcp_project 'bad project!'"]),
+            ({"dataset": "agent-analytics"}, {}, ["Invalid dataset 'agent-analytics'"]),
+            ({"table": "bad.table"}, {}, ["Invalid table 'bad.table'"]),
+            ({"location": "US;x"}, {}, ["Invalid BigQuery location 'US;x'"]),
+            (
+                {"gcp_project": "bad project!", "dataset": "bad-dataset!"},
+                {},
+                ["Invalid gcp_project 'bad project!'", "Invalid dataset 'bad-dataset!'"],
+            ),
+            ({}, {"BQAA_DATASET": "env-ds"}, ["Invalid dataset 'env-ds'"]),
+            ({"location": secret}, {}, ["Invalid BigQuery location"]),
+        )
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        for enabled in (True, False):
+            for saved, env, named in cases:
+                with self.subTest(enabled=enabled, saved=saved, env=env):
+                    self.config_path.write_text(
+                        json.dumps({"defaults": {"enabled": enabled, **valid, **saved}}),
+                        encoding="utf-8",
+                    )
+                    argv = [
+                        "doctor", "--config", str(self.config_path),
+                        "--workspace", str(self.workspace), "--plugin-root", str(fixture),
+                    ]
+                    rc, out, err = self._main_in_process([*argv, "--json"], extra_env=env)
+                    checks = {c["name"]: c for c in json.loads(out)["checks"]}
+                    check = checks["config_resolution"]
+                    self.assertEqual(check["ok"], not named, check)
+                    for problem in named:
+                        self.assertIn(problem, check["detail"])
+                    self.assertEqual(rc, 1 if named and enabled else 0, out + err)
+                    self.assertNotIn(secret, out + err)
+
+                    rc, out, err = self._main_in_process(argv, extra_env=env)
+                    marker = "PASS" if not named else ("FAIL" if enabled else "WARN")
+                    self.assertIn(f"  [{marker}] config_resolution: ", out)
+                    self.assertEqual(rc, 1 if named and enabled else 0, out + err)
+                    self.assertNotIn(secret, out + err)
+
+    def test_invalid_destination_errors_hide_a_secret_beside_hidden_characters(self) -> None:
+        """No command shows a secret that a hidden character splits or stands before.
+
+        The value is quoted in the error, where such a character would turn into
+        text such as `\\u200b` and keep the secret from being recognized. Left out,
+        it would glue the secret to the text before it, with the same result.
+        """
+        secret = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        flags = {
+            "gcp_project": "--gcp-project",
+            "dataset": "--dataset",
+            "table": "--table",
+            "location": "--location",
+        }
+        valid = {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"}
+        cfg = self.root / "split-cfg" / "bqaa.json"
+        cfg.parent.mkdir()
+        where = ["--config", str(cfg), "--workspace", str(self.workspace)]
+        values = [
+            f"ghp_{split}{secret}!"
+            for split in ("\x07", "\x1b[31m", "\x85", "\u200b", "\u034f", "\u2028", "\xa0", "\n")
+        ]
+        for sep in ("\n", "\t", "\x1b[31m", "\u200b"):
+            values += [f"rpt{sep}ghp_{secret}", f"Bearer{sep}{secret}"]
+        for value in values:
+            for name, flag in flags.items():
+                for as_json in ([], ["--json"]):
+                    with self.subTest(value=ascii(value), name=name, as_json=as_json):
+                        cfg.unlink(missing_ok=True)
+                        rc, out, err = self._main_in_process(
+                            ["enable", *where, flag, value, *as_json]
+                        )
+                        self.assertEqual(rc, 1, out + err)
+                        self.assertFalse(cfg.exists())
+                        shown = out + err
+
+                        cfg.write_text(
+                            json.dumps({"defaults": {**valid, name: value}}), encoding="utf-8"
+                        )
+                        rc, out, err = self._main_in_process(["doctor", *where, *as_json])
+                        self.assertEqual(rc, 1, out + err)
+                        (line,) = [ln for ln in out.splitlines() if "Invalid " in ln]
+                        shown += line + err
+
+                        cfg.write_text(json.dumps({"defaults": valid}), encoding="utf-8")
+                        rc, out, err = self._main_in_process(
+                            ["init-views", "--dry-run", *where, "--views-dataset", value, *as_json]
+                        )
+                        self.assertEqual(rc, 1, out + err)
+                        shown += out + err
+                        self.assertEqual(shown.count("[REDACTED"), 3, shown)
+                        for part in (secret[:12], secret[-12:]):
+                            self.assertNotIn(part, shown)
+
+    def test_enable_and_doctor_run_without_sql_dry_run(self) -> None:
+        """Both still check the location when the SQL dry-run tool is not installed."""
+        plugin = self._make_valid_plugin_fixture()
+        shutil.rmtree(plugin / "scripts")
+        shutil.copytree(
+            _SCRIPTS_DIR, plugin / "scripts",
+            ignore=shutil.ignore_patterns("sql_dry_run.py", "__pycache__"),
+        )
+        where = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+        good = ["--gcp-project", "demo-gcp", "--dataset", "ds"]
+        for argv, rc, shown in (
+            (["enable", *good], 0, "Enabled BigQuery Agent Analytics"),
+            (["enable", "--location", "EU"], 0, "Enabled BigQuery Agent Analytics"),
+            (["enable", "--location", "E U"], 1, "Invalid BigQuery location 'E U'"),
+            (["doctor"], 0, "[PASS] config_resolution"),
+        ):
+            with self.subTest(argv=argv):
+                proc = self._run_cli([*argv, *where], cli_path=plugin / "scripts" / "bqaa_agy.py")
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertEqual(proc.returncode, rc, proc.stdout + proc.stderr)
+                self.assertIn(shown, proc.stdout + proc.stderr)
+
+    def test_doctor_live_sends_nothing_for_an_invalid_destination(self) -> None:
+        """`doctor --live` gets no token and sends no request for an invalid name.
+
+        `..` is not escaped in a URL, so the request would be for something else.
+        The location is not part of any request, so an invalid one stops nothing.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        valid = {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds", "table": "t"}
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        argv = [
+            "doctor", "--live", "--json", "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--plugin-root", str(self._make_valid_plugin_fixture()),
+        ]
+        provider = bqaa_agy._bq_rest.TokenProvider
+        client = bqaa_agy._bq_rest.BigQueryRestClient
+        for saved, sends in (
+            ({"gcp_project": ".."}, False),
+            ({"dataset": "agent-analytics"}, False),
+            ({"table": "."}, False),
+            ({"gcp_project": "..", "dataset": "agent-analytics", "table": ".."}, False),
+            ({"location": "U S"}, True),
+            ({}, True),
+        ):
+            with self.subTest(saved=saved):
+                self.config_path.write_text(
+                    json.dumps({"defaults": {**valid, **saved}}), encoding="utf-8"
+                )
+                self.server.gets.clear()
+                with mock.patch.object(
+                    provider, "get_token", autospec=True, side_effect=provider.get_token
+                ) as get_token, mock.patch.object(
+                    client, "check_access", autospec=True, side_effect=client.check_access
+                ) as check_access:
+                    rc, out, err = self._main_in_process(argv)
+                checks = {c["name"]: c for c in json.loads(out)["checks"]}
+                live = checks["live_bigquery"]
+                self.assertEqual(checks["config_resolution"]["ok"], not saved, out + err)
+                self.assertEqual(rc, 1 if saved else 0, out + err)
+                self.assertEqual((live["ok"], live["advisory"]), (sends, False), live)
+                self.assertEqual(check_access.call_count, int(sends))
+                self.assertEqual(get_token.called, sends)
+                self.assertEqual(bool(self.server.gets), sends, self.server.gets)
+
+    def test_status_and_doctor_flag_an_unrecognized_privacy_mode(self) -> None:
+        """A privacy_mode typo shows as metadata_only, with a warning, and fails `doctor`.
+
+        As with the other settings `doctor` checks, it is only a warning while
+        tracing is off.
+        """
+        local = self.workspace / ".agents" / "bqaa.json"
+        local.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        typo = {"privacy_mode": "metadata-only"}
+        # (layer, defaults, project rule, workspace-local config, environment, named in the warning)
+        cases: tuple[tuple[str, dict, dict, dict, dict, str], ...] = (
+            ("defaults", typo, {}, {}, {}, "global:defaults"),
+            ("rule", {}, typo, {}, {}, "global:project"),
+            ("local", {}, {}, typo, {}, "workspace-local privacy_mode"),
+            ("env", {}, {}, {}, {"BQAA_PRIVACY_MODE": "metadata-only"}, "BQAA_PRIVACY_MODE"),
+        )
+        where = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+
+        def write(enabled: bool, defaults: dict, rule: dict, ws_layer: dict) -> None:
+            dest = {"enabled": enabled, "gcp_project": "demo-gcp", "dataset": "agent_analytics"}
+            self.config_path.write_text(
+                json.dumps({
+                    "defaults": {**dest, **defaults},
+                    "projects": {str(self.workspace): rule},
+                }),
+                encoding="utf-8",
+            )
+            local.write_text(json.dumps(ws_layer), encoding="utf-8")
+
+        for layer, defaults, rule, ws_layer, env, named in cases:
+            for enabled in (True, False):
+                for fallback in (False, True):
+                    with self.subTest(layer=layer, enabled=enabled, fallback=fallback):
+                        write(enabled, defaults, rule, ws_layer)
+                        with self._resolver(fallback):
+                            rc_s, out_s, err_s = self._main_in_process(
+                                ["status", "--json", *where], extra_env=env
+                            )
+                            rc_j, out_j, err_j = self._main_in_process(
+                                ["doctor", "--json", *where], extra_env=env
+                            )
+                            rc_t, out_t, err_t = self._main_in_process(
+                                ["doctor", *where], extra_env=env
+                            )
+                        self.assertEqual(rc_s, 0, out_s + err_s)
+                        status = json.loads(out_s)
+                        self.assertEqual(status["privacy_mode"], "metadata_only")
+                        self.assertEqual(len(status["warnings"]), 1, status["warnings"])
+                        self.assertIn(named, status["warnings"][0])
+
+                        self.assertEqual((rc_j, rc_t), (int(enabled),) * 2, out_j + err_j + err_t)
+                        doctor = json.loads(out_j)
+                        self.assertIs(doctor["ok"], not enabled)
+                        self.assertEqual(
+                            [c for c in doctor["checks"] if not c["ok"]],
+                            [{
+                                "name": "privacy_mode",
+                                "ok": False,
+                                "advisory": not enabled,
+                                "detail": status["warnings"][0],
+                            }],
+                        )
+                        marker = "FAIL" if enabled else "WARN"
+                        self.assertIn(
+                            f"  [{marker}] privacy_mode: {status['warnings'][0]}\n", out_t
+                        )
+
+        # A key that quotes the warning is no typo, and a valid mode adds no check.
+        quoted = (
+            "Invalid BQAA_PRIVACY_MODE value: failing closed with privacy_mode=metadata_only "
+            "(expected full or metadata_only)"
+        )
+        for ws_layer in ({}, {"privacy_mode": "metadata_only"}, {quoted: 1}):
+            with self.subTest(ws_layer=ws_layer):
+                write(True, {}, {}, ws_layer)
+                rc, out, err = self._main_in_process(["doctor", "--json", *where])
+                self.assertEqual(rc, 0, out + err)
+                self.assertNotIn("privacy_mode", [c["name"] for c in json.loads(out)["checks"]])
 
     def test_blank_plugin_root_is_an_error_not_the_default_plugin(self) -> None:
         """doctor, init and init-views refuse a blank --plugin-root before any check.
@@ -1713,6 +2150,7 @@ class CliAndE2ETests(unittest.TestCase):
             ("trailing_comma", enabled, None, b'{"enabled": true,}', {}, True, refused_reason),
             ("bom", enabled, None, b"\xef\xbb\xbf{}", {}, True, refused_reason),
             ("local_opt_out", enabled, None, b'{"enabled": false}', {}, False, disabled_reason),
+            ("local_typo", enabled, None, b'{"enabled": "falze"}', {}, False, disabled_reason),
             ("project_opt_out", enabled, {"enabled": False}, None, {}, False, disabled_reason),
             ("never_enabled", destination_only, None, None, {}, False, disabled_reason),
             (
@@ -1721,6 +2159,15 @@ class CliAndE2ETests(unittest.TestCase):
                 None,
                 None,
                 {"BQAA_TRACE_ENABLED": "false"},
+                False,
+                "BQAA_TRACE_ENABLED",
+            ),
+            (
+                "kill_switch_typo",
+                enabled,
+                None,
+                None,
+                {"BQAA_TRACE_ENABLED": "disabled"},
                 False,
                 "BQAA_TRACE_ENABLED",
             ),
@@ -1739,6 +2186,7 @@ class CliAndE2ETests(unittest.TestCase):
             argv = [
                 "import", str(tfile), "--workspace", str(ws), "--config", str(self.config_path)
             ]
+            warned = refused or label.endswith("_typo")
             runs = [(fallback, env_dry) for fallback in (False, True) for env_dry in (False, True)]
             for fallback, env_dry_run in runs:
                 spool_dir = self.root / f"spool-off-{label}-{fallback}-{env_dry_run}"
@@ -1758,7 +2206,7 @@ class CliAndE2ETests(unittest.TestCase):
                             self.assertEqual(out, "")
                             self.assertTrue(err.startswith("error: import refused: "), err)
                             self.assertIn(reason, err)
-                            self.assertEqual("warning: " in err, refused, err)
+                            self.assertEqual("warning: " in err, warned, err)
                             continue
                         payload = json.loads(out)
                         self.assertIs(payload["ok"], False)
@@ -1768,7 +2216,7 @@ class CliAndE2ETests(unittest.TestCase):
                         self.assertNotIn("missing:", payload["error"])
                         # The path is not named, as import does not print it otherwise.
                         self.assertNotIn(str(ws), payload["error"])
-                        if label == "local_opt_out":
+                        if label in ("local_opt_out", "local_typo"):
                             # Global tracing is on, so clearing the opt-out is enough.
                             self.assertIn(
                                 'remove an "enabled": false from .agents/bqaa.json',
@@ -1784,7 +2232,7 @@ class CliAndE2ETests(unittest.TestCase):
                         self.assertIs(payload["refused"], refused)
                         self.assertIs(payload["dry_run"], refused or env_dry_run)
                         self.assertEqual(payload["rows_enqueued"], 0)
-                        self.assertEqual(bool(payload["warnings"]), refused, payload["warnings"])
+                        self.assertEqual(bool(payload["warnings"]), warned, payload["warnings"])
                 with self.subTest(
                     case=label, fallback=fallback, env_dry_run=env_dry_run, flags="--dry-run"
                 ):
@@ -1799,7 +2247,7 @@ class CliAndE2ETests(unittest.TestCase):
                     self.assertIs(preview["dry_run"], True)
                     self.assertGreaterEqual(preview["rows_built"], 1)
                     self.assertEqual(preview["rows_enqueued"], 0)
-                    self.assertEqual(bool(preview["warnings"]), refused, preview["warnings"])
+                    self.assertEqual(bool(preview["warnings"]), warned, preview["warnings"])
                     self.assertTrue(
                         any("would not enqueue" in n and reason in n for n in preview["notes"]),
                         preview,
@@ -2849,11 +3297,11 @@ class CliAndE2ETests(unittest.TestCase):
         self.config_path.parent.mkdir(parents=True)
 
     def test_disable_stops_the_next_hook_whatever_the_global_config_holds(self) -> None:
-        """A `disable` always takes effect: nothing stops it.
+        """No hook sends rows after a `disable`, also after one that is refused.
 
         A config that the hooks read, and trace with, is edited. One that they cannot
-        read, which keeps tracing off even with the environment, is replaced. No copy
-        of either is left.
+        read, which keeps tracing off even with the environment, is refused and stays
+        as it was. No copy of either is left.
         """
         ws = self.workspace
         for shape, (make, env) in self._global_config_shapes().items():
@@ -2869,7 +3317,10 @@ class CliAndE2ETests(unittest.TestCase):
                          *flags],
                         extra_env=env,
                     )
-                    self.assertEqual((rc, err), (0, ""), (out + err)[:2000])
+                    if env:
+                        self.assertEqual(rc, 1, (out + err)[:2000])
+                    else:
+                        self.assertEqual((rc, err), (0, ""), (out + err)[:2000])
                     self.assertEqual(self._live_after(ws, f"{label}-after", **env), (0, False))
                     self.assertEqual(os.listdir(self.config_path.parent), ["bqaa.json"])
 
@@ -2893,9 +3344,10 @@ class CliAndE2ETests(unittest.TestCase):
         """`enable --global` with a limit is not refused where tracing is off.
 
         The next hook of another workspace would then go on without the limit.
-        `defaults` that are not an object are replaced, and so is a config that
-        cannot be read, also when the workspace-local config here cannot be read,
-        or when only the hooks have the environment that turns tracing on.
+        `defaults` that are not an object are replaced, also when the
+        workspace-local config here cannot be read. Only a global config that
+        cannot be read is refused, as no hook sends rows then, also when only the
+        hooks have the environment that turns tracing on.
         """
         elsewhere = self.root / "work" / "elsewhere"
         (elsewhere / ".agents").mkdir(parents=True)
@@ -2918,9 +3370,12 @@ class CliAndE2ETests(unittest.TestCase):
                              "--config", str(self.config_path), *limit],
                             extra_env=cli_env,
                         )
-                        self.assertEqual((rc, err), (0, ""), out + err)
                         rows, prompt = self._live_after(self.workspace, name, **env)
                         self.assertIs(prompt, False)
+                        if env:
+                            self.assertEqual((rc, rows), (1, 0), out + err)
+                            continue
+                        self.assertEqual((rc, err), (0, ""), out + err)
                         self.assertEqual(rows > 0, len(limit) == 2)
 
     def test_a_config_with_a_section_that_is_no_object_is_never_missing(self) -> None:
@@ -3066,7 +3521,8 @@ class CliAndE2ETests(unittest.TestCase):
         """--dry-run and --privacy-mode metadata_only apply where tracing is on.
 
         A refusal would leave the next hook sending what the user asked to keep
-        back.
+        back. Only a config that the hooks cannot read, which keeps tracing off, is
+        refused: the next hook then sends nothing.
         """
         ws = self.workspace
         limits = (["--dry-run"], ["--privacy-mode", "metadata_only"])
@@ -3080,9 +3536,12 @@ class CliAndE2ETests(unittest.TestCase):
                          "--gcp-project", "demo-gcp", "--dataset", "ds", *limit],
                         extra_env=env,
                     )
-                    self.assertEqual((rc, err), (0, ""), (out + err)[:2000])
                     rows, prompt = self._live_after(ws, f"{shape}{len(limit)}", **env)
                     self.assertIs(prompt, False)
+                    if env:
+                        self.assertEqual((rc, rows), (1, 0), (out + err)[:2000])
+                        continue
+                    self.assertEqual((rc, err), (0, ""), (out + err)[:2000])
                     # A config that is too large once saved turns tracing off.
                     saved = self.config_path.stat().st_size <= 1_048_576
                     self.assertEqual(rows > 0, len(limit) == 2 and saved)
@@ -4175,10 +4634,42 @@ class CliAndE2ETests(unittest.TestCase):
                 with self.subTest(raw=raw, rules="posix"):
                     self.assertEqual(bqaa_agy._shell_arg(raw), shlex.quote(raw))
 
-    def test_enable_and_disable_replace_a_global_config_that_cannot_be_read(self) -> None:
-        """Both save a new config over one that the hooks ignore, and leave no copy.
+    def test_enable_disable_and_init_leave_a_config_with_a_json_typo_untouched(self) -> None:
+        """One trailing comma never costs the opt-outs and limits in the file."""
+        ws = str(self.workspace)
+        typo = (
+            b'{"defaults":{"gcp_project":"my-proj","privacy_mode":"metadata_only",'
+            b'"dry_run":true},"projects":{"/work/private":{"enabled":false},}}'
+        )
+        commands: tuple[list[str], ...] = (
+            ["enable", "--gcp-project", "my-proj"],
+            ["enable", "--global", "--gcp-project", "my-proj"],
+            ["disable"],
+            ["disable", "--global"],
+            [
+                "init", "--non-interactive", "--project", "my-proj", "--dataset", "ds",
+                "--skip-doctor", "--skip-smoke",
+            ],
+        )
+        for command in commands:
+            with self.subTest(command=command):
+                self._reset_config_dir()
+                self.config_path.write_bytes(typo)
+                proc = self._run_cli(
+                    [*command, "--workspace", ws, "--config", str(self.config_path)]
+                )
+                self.assertEqual((proc.returncode, proc.stdout), (1, ""), proc.stderr)
+                self.assertIn(str(self.config_path), proc.stderr)
+                self.assertIn("invalid JSON", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertEqual(self.config_path.read_bytes(), typo)
+                self.assertEqual(os.listdir(self.config_path.parent), ["bqaa.json"])
 
-        Only a path that cannot be replaced fails the command, and stays as it was.
+    def test_enable_and_disable_refuse_a_global_config_that_cannot_be_read(self) -> None:
+        """Neither saves over one that the hooks ignore: it may hold opt-outs or limits.
+
+        The file, link, or directory stays as it was. The error names it, and that of
+        `disable` says how to stop tracing meanwhile.
         """
         ws = str(self.workspace)
         commands: dict[str, list[str]] = {
@@ -4202,56 +4693,61 @@ class CliAndE2ETests(unittest.TestCase):
             path.write_bytes(valid)
             path.chmod(0)
 
-        variants: dict[str, Any] = {
-            "malformed": content(valid[:-1] + b",}"),
-            "bom": content(b"\xef\xbb\xbf" + valid),
-            "invalid_utf8": content(b'{"projects": {"/caf\xe9": {"enabled": true}}}'),
-            "empty": content(b""),
-            "oversized": content(b'{"pad": "' + b"x" * 1_048_576 + b'"}'),
-            "too_deep": content(b'{"pad": ' + b"[" * 200_000 + b"]" * 200_000 + b"}"),
-            "non_object": content(b'[{"projects": {}}]'),
-            "dangling_symlink": lambda path: self._symlink_or_skip(missing, path),
+        # How to make each, and why the error says that it cannot be read.
+        variants: dict[str, tuple[Any, str]] = {
+            "malformed": (content(valid[:-1] + b",}"), "invalid JSON"),
+            "bom": (content(b"\xef\xbb\xbf" + valid), "invalid JSON"),
+            "invalid_utf8": (
+                content(b'{"projects": {"/caf\xe9": {"enabled": true}}}'), "UnicodeDecodeError"
+            ),
+            "empty": (content(b""), "invalid JSON"),
+            "oversized": (content(b'{"pad": "' + b"x" * 1_048_576 + b'"}'), "oversized"),
+            "too_deep": (
+                content(b'{"pad": ' + b"[" * 200_000 + b"]" * 200_000 + b"}"), "invalid JSON"
+            ),
+            "non_object": (content(b'[{"projects": {}}]'), "non-object JSON"),
+            "dangling_symlink": (
+                lambda path: self._symlink_or_skip(missing, path), "broken symlink"
+            ),
+            # Windows cannot open a directory at all.
+            "directory": (Path.mkdir, "" if os.name == "nt" else "non-regular"),
         }
         if hasattr(os, "mkfifo"):
-            variants["fifo"] = os.mkfifo
+            variants["fifo"] = (os.mkfifo, "non-regular")
         if os.name == "posix" and os.geteuid() != 0:
-            variants["unreadable"] = unreadable
-        for label, make in variants.items():
+            variants["unreadable"] = (unreadable, "Permission denied")
+        for label, (make, reason) in variants.items():
             for name, argv in commands.items():
                 for fallback in (False, True):
                     with self.subTest(variant=label, command=name, standalone=fallback):
                         self._reset_config_dir()
                         make(self.config_path)
+                        before = os.lstat(self.config_path)
+                        regular = stat.S_ISREG(before.st_mode) and label != "unreadable"
+                        raw = self.config_path.read_bytes() if regular else None
                         with self._resolver(fallback):
                             rc, out, err = self._main_in_process(
                                 [*argv, "--config", str(self.config_path), "--json"]
                             )
-                        self.assertEqual((rc, err), (0, ""), out)
-                        self.assertEqual(json.loads(out)["notices"], [])
-                        info = os.lstat(self.config_path)
-                        self.assertTrue(stat.S_ISREG(info.st_mode))
-                        if os.name == "posix":
-                            self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
-                        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
-                        entry = saved["projects"] if name in project_scope else saved["defaults"]
-                        if name in project_scope:
-                            self.assertEqual(list(entry), [ws])
-                            entry = entry[ws]
-                        self.assertIs(entry["enabled"], name.startswith("enable"))
+                        self.assertEqual(rc, 1, out + err)
+                        message = json.loads(out)["error"]
+                        self.assertIn(str(self.config_path), message)
+                        self.assertIn(reason, message)
+                        self.assertIn("Nothing was changed.", message)
+                        self.assertEqual(
+                            "BQAA_TRACE_ENABLED=false" in message, name.startswith("disable")
+                        )
+                        self.assertEqual(
+                            "disable --local --workspace <workspace> --config <config>" in message,
+                            name == "disable_project",
+                        )
+                        after = os.lstat(self.config_path)
+                        for field in ("st_ino", "st_mode", "st_size", "st_mtime_ns"):
+                            self.assertEqual(getattr(after, field), getattr(before, field), field)
+                        if regular:
+                            self.assertEqual(self.config_path.read_bytes(), raw)
                         self.assertEqual(os.listdir(self.config_path.parent), ["bqaa.json"])
         self.assertFalse(missing.exists())
-        for name, argv in commands.items():
-            with self.subTest(variant="directory", command=name):
-                self._reset_config_dir()
-                self.config_path.mkdir()
-                rc, out, err = self._main_in_process(
-                    [*argv, "--config", str(self.config_path), "--json"]
-                )
-                self.assertEqual(rc, 1, out + err)
-                if name.startswith("disable"):
-                    self.assertIn("BQAA_TRACE_ENABLED=false", json.loads(out)["error"])
-                self.assertEqual(os.listdir(self.config_path.parent), ["bqaa.json"])
-                self.assertEqual(os.listdir(self.config_path), [])
         self._reset_config_dir()
 
         # A missing file (and missing parent directories) still starts a new config,
@@ -4302,6 +4798,74 @@ class CliAndE2ETests(unittest.TestCase):
                     self.assertIs(entry["enabled"], name.startswith("enable"))
                     self.assertEqual(saved[other], kept_rules)
                     self.assertEqual(os.listdir(self.config_path.parent), ["bqaa.json"])
+
+    def test_a_config_found_only_once_a_missing_folder_is_made_is_read_first(self) -> None:
+        """`missing/../bqaa.json` leads to no file until a save creates `missing`.
+
+        It then leads to the bqaa.json beside it, so an edit starts from that file,
+        or is refused when it cannot be read.
+        """
+        ws = str(self.workspace)
+        commands = (
+            ["enable", "--workspace", ws, "--gcp-project", "demo-gcp"],
+            ["enable", "--global", "--gcp-project", "demo-gcp"],
+            ["disable", "--workspace", ws],
+            ["disable", "--global"],
+        )
+        folder = self.config_path.parent
+        given = str(folder / "missing" / ".." / "bqaa.json")
+        limits = {"privacy_mode": "metadata_only", "dry_run": True}
+        private = {"/work/private": {"enabled": False}}
+        valid = json.dumps({"defaults": limits, "projects": private}).encode("utf-8")
+        malformed = valid[:-1] + b",}"
+        elsewhere = self.root / "not-mounted.json"
+        for argv in commands:
+            for flags, env in ((["--config", given], {}), ([], {"BQAA_CONFIG_PATH": given})):
+                for fallback in (False, True):
+
+                    def run() -> tuple[int, str, str]:
+                        with self._resolver(fallback):
+                            return self._main_in_process([*argv, *flags, "--json"], extra_env=env)
+
+                    where = {"command": argv, "env": bool(env), "standalone": fallback}
+                    with self.subTest(file="malformed", **where):
+                        self._reset_config_dir()
+                        self.config_path.write_bytes(malformed)
+                        rc, out, err = run()
+                        self.assertEqual(rc, 1, out + err)
+                        message = json.loads(out)["error"]
+                        self.assertIn("invalid JSON", message)
+                        self.assertIn("Nothing was changed.", message)
+                        if os.name != "nt":
+                            # The file to fix, as the path given leads to none yet. Windows
+                            # drops `missing/..` itself and opens the file right away.
+                            real = os.path.join(os.path.realpath(folder), "bqaa.json")
+                            self.assertIn(f"global config {real}:", message)
+                        self.assertEqual(self.config_path.read_bytes(), malformed)
+                        self.assertEqual(os.listdir(folder), ["bqaa.json"])
+                    with self.subTest(file="valid", **where):
+                        self._reset_config_dir()
+                        self.config_path.write_bytes(valid)
+                        rc, out, err = run()
+                        self.assertEqual((rc, err), (0, ""), out)
+                        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+                        self.assertLessEqual(limits.items(), saved["defaults"].items())
+                        self.assertLessEqual(private.items(), saved["projects"].items())
+                    with self.subTest(file="none", **where):
+                        self._reset_config_dir()
+                        rc, out, err = run()
+                        self.assertEqual((rc, err), (0, ""), out)
+                        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+                        entry = saved["defaults"] if "--global" in argv else saved["projects"][ws]
+                        self.assertIs(entry["enabled"], argv[0] == "enable")
+                    with self.subTest(file="link to nothing", **where):
+                        self._reset_config_dir()
+                        self._symlink_or_skip(elsewhere, self.config_path)
+                        rc, out, err = run()
+                        self.assertEqual(rc, 1, out + err)
+                        self.assertIn("broken symlink", json.loads(out)["error"])
+                        self.assertTrue(self.config_path.is_symlink())
+                        self.assertEqual(os.listdir(folder), ["bqaa.json"])
 
     def test_config_edits_keep_numbers_json_cannot_represent(self) -> None:
         """A config holding NaN, an infinity, or 1e999 can be edited, as the hooks read it.
@@ -4637,47 +5201,51 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertLess(self.config_path.stat().st_size, 1_048_576)
         self.assertEqual(self._live_after(self.workspace, "after", **self._TRACE_ENV), (0, False))
 
-    def test_a_config_that_cannot_be_opened_once_stays_until_it_is_replaced(self) -> None:
-        """A hook that runs just before the save still reads the old file and its limits."""
+    def test_a_config_that_cannot_be_opened_once_never_loses_its_settings(self) -> None:
+        """An edit starts from what the file holds, or is refused.
+
+        Whichever read of it fails, no save starts from an empty config.
+        """
         ws = str(self.workspace)
-        off = {"projects": {ws: {**self._TRACED, "enabled": False}}}
-        limited = {"projects": {ws: {**self._TRACED, "privacy_mode": "metadata_only"}}}
-        # (command, global config, live rows of a hook that runs before the save)
-        cases: tuple[tuple[list[str], dict[str, Any], bool], ...] = (
-            (["disable", "--workspace", ws], off, False),
-            (["disable", "--global", "--workspace", ws], {"defaults": limited["projects"][ws]}, True),
-            (["enable", "--workspace", ws, "--privacy-mode", "metadata_only"], limited, True),
+        doc = {
+            "defaults": {"privacy_mode": "metadata_only", "dry_run": True},
+            "projects": {"/work/private": {"enabled": False}},
+        }
+        commands = (
+            ["enable", "--workspace", ws, "--gcp-project", "demo-gcp"],
+            ["enable", "--global", "--gcp-project", "demo-gcp"],
+            ["disable", "--workspace", ws],
+            ["disable", "--global"],
         )
-        real_open, real_replace = os.open, os.replace
-        for n, (argv, doc, sends) in enumerate(cases):
-            with self.subTest(command=argv):
-                self._reset_config_dir()
-                self.config_path.write_text(json.dumps(doc), encoding="utf-8")
-                failed: list[Any] = []
-                seen: list[tuple[bool, tuple[bool, bool]]] = []
+        real_open = os.open
+        for argv in commands:
+            for denied in (1, 2):
+                for fallback in (False, True):
+                    with self.subTest(command=argv, denied=denied, standalone=fallback):
+                        self._reset_config_dir()
+                        self.config_path.write_text(json.dumps(doc), encoding="utf-8")
+                        opens: list[Any] = []
 
-                def open_once(path: Any, *args: Any, **kwargs: Any) -> int:
-                    if str(path) == str(self.config_path) and not failed:
-                        failed.append(path)
-                        raise PermissionError(errno.EACCES, "denied", str(path))
-                    return real_open(path, *args, **kwargs)
+                        def open_once(path: Any, *args: Any, **kwargs: Any) -> int:
+                            if str(path) == str(self.config_path):
+                                opens.append(path)
+                                if len(opens) == denied:
+                                    raise PermissionError(errno.EACCES, "denied", str(path))
+                            return real_open(path, *args, **kwargs)
 
-                def replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
-                    if os.fspath(dst) == str(self.config_path):
-                        name = f"once{n}-{len(seen)}"
-                        rows, prompt = self._live_after(self.workspace, name, **self._TRACE_ENV)
-                        seen.append((self.config_path.exists(), (rows > 0, prompt)))
-                    real_replace(src, dst, *args, **kwargs)
-
-                with mock.patch.object(os, "open", open_once), mock.patch.object(
-                    os, "replace", replace
-                ):
-                    rc, out, err = self._main_in_process(
-                        [*argv, "--config", str(self.config_path)]
-                    )
-                self.assertEqual((rc, err, len(failed)), (0, "", 1), out)
-                self.assertEqual(seen, [(True, (sends, False))])
-                self.assertEqual(os.listdir(self.config_path.parent), ["bqaa.json"])
+                        with self._resolver(fallback), mock.patch.object(os, "open", open_once):
+                            rc, out, err = self._main_in_process(
+                                [*argv, "--config", str(self.config_path)]
+                            )
+                        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+                        if denied == 1:
+                            self.assertEqual((rc, out), (1, ""), err)
+                            self.assertEqual(saved, doc)
+                        else:
+                            self.assertEqual((rc, err), (0, ""), out)
+                        self.assertLessEqual(doc["defaults"].items(), saved["defaults"].items())
+                        self.assertEqual(saved["projects"]["/work/private"], {"enabled": False})
+                        self.assertEqual(os.listdir(self.config_path.parent), ["bqaa.json"])
 
     def test_enable_without_config_py_refuses_a_key_that_utf8_cannot_encode(self) -> None:
         """The rule of the parent folder, and its limits, then still apply.
@@ -5133,7 +5701,7 @@ class CliAndE2ETests(unittest.TestCase):
         cfg.write_text(json.dumps({"defaults": {"dataset": "ds"}}), encoding="utf-8")
         secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
         for value, shown in (
-            ("my  ds", True),
+            ("my  svc", True),
             ("a\u200bb", False),
             ("tab\tx", False),
             ("bell\x07", False),
@@ -5143,7 +5711,7 @@ class CliAndE2ETests(unittest.TestCase):
                 with self.subTest(value=ascii(value), flags=flags):
                     rc, out, err = self._main_in_process([
                         "enable", "--local", "--workspace", str(ws), "--config", str(cfg),
-                        "--dataset", value, *flags,
+                        "--dataset", "d", "--agy-project", value, *flags,
                     ])
                     self.assertEqual(rc, 1, out + err)
                     message = json.loads(out)["error"] if flags else err
@@ -5159,10 +5727,11 @@ class CliAndE2ETests(unittest.TestCase):
                         continue
                     (command,) = commands
                     self.assertTrue(
-                        command.endswith(f" --dataset {bqaa_agy._shell_arg(value)}"), command
+                        command.endswith(f" --agy-project {bqaa_agy._shell_arg(value)}"),
+                        command,
                     )
                     if os.name != "nt":
-                        self.assertEqual(shlex.split(command)[-2:], ["--dataset", value])
+                        self.assertEqual(shlex.split(command)[-2:], ["--agy-project", value])
 
     def test_enable_refuses_blank_destination_values_in_every_scope(self) -> None:
         """A destination flag given a blank value is refused, with --local or without.
@@ -5229,6 +5798,84 @@ class CliAndE2ETests(unittest.TestCase):
                                     self.assertFalse((ws / ".agents").exists())
         self.assertEqual(self._spool_files(self.spool_dir), [])
 
+    def test_enable_refuses_invalid_destination_identifiers_in_every_scope(self) -> None:
+        """An invalid destination name is refused before any file is written.
+
+        Each invalid flag is named, and an existing config keeps its bytes.
+        """
+        ws = self.root / "work" / "invalid-ws"
+        ws.mkdir(parents=True)
+        cfg = self.root / "invalid-cfg" / "bqaa.json"
+        cfg.parent.mkdir()
+        # (flags given, what the error says about each invalid one)
+        cases = (
+            (["--gcp-project", "bad project!"], ["Invalid gcp_project 'bad project!'"]),
+            (["--project", "Bad-Project"], ["Invalid gcp_project 'Bad-Project'"]),
+            (["--gcp-project", "p", "--dataset", "agent-analytics"],
+             ["Invalid dataset 'agent-analytics'"]),
+            (["--table", "bad.table"], ["Invalid table 'bad.table'"]),
+            (["--location", "US;x"], ["Invalid BigQuery location 'US;x'"]),
+            (
+                ["--gcp-project", "p!", "--dataset", "d!", "--table", "t!", "--location", "l!"],
+                ["Invalid gcp_project 'p!'", "Invalid dataset 'd!'", "Invalid table 't!'",
+                 "Invalid BigQuery location 'l!'"],
+            ),
+        )
+        docs: tuple[dict[str, Any] | None, ...] = (
+            None,
+            {"defaults": {"dataset": "ds"}},
+            {"allow_workspace_destination_override": True, "defaults": {"dataset": "ds"}},
+        )
+        for doc in docs:
+            cfg.unlink(missing_ok=True)
+            cfg_bytes = None if doc is None else json.dumps(doc).encode("utf-8")
+            if cfg_bytes is not None:
+                cfg.write_bytes(cfg_bytes)
+            for scope in (["--local"], [], ["--global"]):
+                for given, named in cases:
+                    for flags in ([], ["--json"]):
+                        with self.subTest(doc=doc, scope=scope, given=given, flags=flags):
+                            rc, out, err = self._main_in_process([
+                                "enable", *scope, "--workspace", str(ws),
+                                "--config", str(cfg), *given, *flags,
+                            ])
+                            self.assertEqual(rc, 1, out + err)
+                            message = json.loads(out)["error"] if flags else err
+                            self.assertIn("Nothing was changed.", message)
+                            for problem in named:
+                                self.assertIn(problem, message)
+                            self.assertEqual(message.count("Invalid "), len(named), message)
+                            self.assertNotIn("bqaa_agy.py", message)
+                            self.assertFalse((ws / ".agents").exists())
+                            if cfg_bytes is None:
+                                self.assertFalse(cfg.exists())
+                            else:
+                                self.assertEqual(cfg.read_bytes(), cfg_bytes)
+
+    def test_enable_saves_valid_destination_identifiers_without_outer_spaces(self) -> None:
+        """Every kind of name `init-views` takes is saved, less the spaces around it."""
+        ws = self.root / "work" / "valid-ws"
+        ws.mkdir(parents=True)
+        cfg = self.root / "valid-cfg" / "bqaa.json"
+        for project, dataset, table, location in (
+            ("demo-gcp", "agent_analytics", "agent_events", "US"),
+            ("example.com:my-proj", "_DS1", "agent-events_v2", "us-central1"),
+            (" demo-gcp ", "ds ", " t", "EU\n"),
+        ):
+            with self.subTest(project=project):
+                cfg.unlink(missing_ok=True)
+                rc, out, err = self._main_in_process([
+                    "enable", "--workspace", str(ws), "--config", str(cfg),
+                    "--gcp-project", project, "--dataset", dataset,
+                    "--table", table, "--location", location,
+                ])
+                self.assertEqual(rc, 0, out + err)
+                (rule,) = json.loads(cfg.read_text(encoding="utf-8"))["projects"].values()
+                self.assertEqual(
+                    [rule[key] for key in ("gcp_project", "dataset", "table", "location")],
+                    [project.strip(), dataset.strip(), table.strip(), location.strip()],
+                )
+
     def test_enable_local_writes_destination_when_the_global_config_allows_it(self) -> None:
         """With allow_workspace_destination_override, enable --local saves the destination.
 
@@ -5237,7 +5884,7 @@ class CliAndE2ETests(unittest.TestCase):
         the top level, in defaults, or in the project rule that applies. Without
         it they are refused as before. While the global config cannot be read,
         whether it is set is unknown: nothing is written, and no command is
-        given, as `enable` without --local would replace that file.
+        given, as `enable` without --local refuses that file too.
         """
         ws = self.root / "work" / "override-ws"
         ws.mkdir(parents=True)
@@ -5425,7 +6072,7 @@ class CliAndE2ETests(unittest.TestCase):
         with mock.patch.object(bqaa_agy, "_IS_WINDOWS", True):
             rc, out, err = self._main_in_process([
                 "enable", "--local", "--workspace", str(ws), "--config", str(cfg),
-                "--gcp-project", "p", "--dataset", "my ds",
+                "--gcp-project", "p", "--dataset", "ds", "--agy-project", "my svc",
             ])
         self.assertEqual(rc, 1, out + err)
         (command,) = [ln for ln in err.splitlines() if ln.startswith("  bqaa_agy.py ")]
@@ -5436,7 +6083,7 @@ class CliAndE2ETests(unittest.TestCase):
             words,
             [
                 "bqaa_agy.py", "enable", "--workspace", str(ws), "--config", "<config>",
-                "--gcp-project", "p", "--dataset", "my ds",
+                "--gcp-project", "p", "--dataset", "ds", "--agy-project", "my svc",
             ],
         )
         rc, out, err = self._main_in_process(
@@ -5446,7 +6093,8 @@ class CliAndE2ETests(unittest.TestCase):
         rules = json.loads(cfg.read_text(encoding="utf-8"))["projects"]
         self.assertEqual(list(rules), [str(ws)])
         self.assertEqual(
-            (rules[str(ws)]["gcp_project"], rules[str(ws)]["dataset"]), ("p", "my ds")
+            rules[str(ws)],
+            {"enabled": True, "gcp_project": "p", "dataset": "ds", "agy_project": "my svc"},
         )
         self.assertFalse((ws / ".agents").exists())
 
@@ -5783,20 +6431,20 @@ class CliAndE2ETests(unittest.TestCase):
         # (flags given, what the command repeats, the project rule it saves)
         cases = (
             (
-                ["--gcp-project", "p", "--dataset=-d", "--agy-project=-svc", "--tag=-k=v"],
-                f" --gcp-project p --dataset=-d --agy-project=-svc --tag={arg('-k=v')}",
+                ["--gcp-project", "p", "--dataset", "d", "--agy-project=-svc", "--tag=-k=v"],
+                f" --gcp-project p --dataset d --agy-project=-svc --tag={arg('-k=v')}",
                 {
                     "enabled": True,
                     "gcp_project": "p",
-                    "dataset": "-d",
+                    "dataset": "d",
                     "agy_project": "-svc",
                     "tags": {"-k": "v"},
                 },
             ),
             (
-                ["--table=--json", "--agy-project", ""],
-                f" --table=--json --agy-project {arg('')}",
-                {"enabled": True, "table": "--json", "agy_project": label},
+                ["--table", "t", "--agy-project", "", "--tag=--json=v"],
+                f" --table t --agy-project {arg('')} --tag={arg('--json=v')}",
+                {"enabled": True, "table": "t", "agy_project": label, "tags": {"--json": "v"}},
             ),
         )
         for given, repeated, rule in cases:
@@ -5836,7 +6484,7 @@ class CliAndE2ETests(unittest.TestCase):
             with self.subTest(flags=flags):
                 rc, out, err = self._main_in_process([
                     "enable", "--local", "--workspace", str(ws), "--config", str(cfg),
-                    "--dataset", "Cookie:", "--table", "sid=123456", *flags,
+                    "--dataset", "d", "--agy-project", "Cookie:", "--tag", "sid=123456", *flags,
                 ])
                 self.assertEqual(rc, 1, out + err)
                 message = json.loads(out)["error"] if flags else err
@@ -7271,12 +7919,13 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertFalse(res_cfg_proj_off.enabled)
         self.assertFalse(res_fb_proj_off.enabled)
 
-        # (c) enable --local clears string-boolean "enabled": "false" on disk.
+        # (c) enable --local clears string-boolean "enabled": "false" on disk, and an
+        # unrecognized value, which opts out as well.
         self.config_path.write_text(
             json.dumps({"defaults": {"enabled": True, "gcp_project": "p", "dataset": "d"}}),
             encoding="utf-8",
         )
-        for falsy_str in ("false", "FALSE", "0"):
+        for falsy_str in ("false", "FALSE", "0", "falze"):
             (ws / ".agents" / "bqaa.json").write_text(
                 json.dumps({"enabled": falsy_str}),
                 encoding="utf-8",
@@ -8973,14 +9622,15 @@ class CliAndE2ETests(unittest.TestCase):
 
         The defaults section queued rows for the table that a project rule with
         another http_endpoint writes to, or may write to (defaults allow
-        allow_workspace_destination_override). With the kill switch set, `flush`,
-        `flush --all`, and `drain` keep that queue all the same.
+        allow_workspace_destination_override). With the kill switch set, also by a
+        value that is not recognized, `flush`, `flush --all`, and `drain` keep that
+        queue all the same.
         """
         import drainer  # noqa: PLC0415
 
         server_b = self._second_server()
         (ws_a,) = self._workspaces("ws-a")
-        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url, "BQAA_TRACE_ENABLED": "false"}
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
         rule_a = {"enabled": True, "dataset": "ds", "http_endpoint": self.server.base_url}
         cases = (
             (
@@ -9001,16 +9651,21 @@ class CliAndE2ETests(unittest.TestCase):
                 {"defaults": defaults, "projects": {str(ws_a): {**rule_a, "gcp_project": project}}}
             )
             queue = self._queue_sample_rows(project, "evt-1")
-            for command in (["flush"], ["flush", "--all"], ["drain", "--once"]):
-                with self.subTest(label, command=command):
-                    rc, out, err = self._routed(
-                        command[0], ws_a, *command[1:], "--json", env=env
-                    )
-                    self.assertEqual(rc, 1, out + err)
-                    if command[0] == "flush":
-                        self._assert_held(out, queue, reason)
-                    else:
-                        self._assert_drain_held(out, reason)
+            for off in ("false", "disabled"):
+                for command in (["flush"], ["flush", "--all"], ["drain", "--once"]):
+                    with self.subTest(label, off=off, command=command):
+                        rc, out, err = self._routed(
+                            command[0],
+                            ws_a,
+                            *command[1:],
+                            "--json",
+                            env={**env, "BQAA_TRACE_ENABLED": off},
+                        )
+                        self.assertEqual(rc, 1, out + err)
+                        if command[0] == "flush":
+                            self._assert_held(out, queue, reason)
+                        else:
+                            self._assert_drain_held(out, reason)
             spool.list_pending_files(queue)[0].unlink()
         self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), ([], []))
 
@@ -9657,6 +10312,439 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual(started(ws_c, (drainer.ROUTING_UNAVAILABLE,), **api_base, **trace), [])
         self.assertEqual(started(ws_c, BQAA_DRY_RUN="true", **trace), [])
         self.assertEqual(started(ws_c, **api_base), [])
+
+    def test_doctor_shows_rejected_rows_and_why_until_they_are_delivered(self) -> None:
+        """`doctor --live` fails while dead-letter/ holds rows BigQuery refused.
+
+        The identity can read the dataset and table, so live_bigquery passes. The
+        last refusal stays in `status` and `doctor` after an idle `flush`, and goes
+        once `backfill` delivers the rows.
+        """
+        rule = {"enabled": True, "gcp_project": "p-refused", "dataset": "ds"}
+        self._write_global_config({"projects": {str(self.workspace): rule}})
+        where = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+
+        def _run(*argv: str) -> tuple[int, dict[str, Any]]:
+            rc, out, err = self._main_in_process([*argv, *where, "--json"])
+            self.assertTrue(out, err)
+            return rc, json.loads(out)
+
+        def _doctor() -> tuple[int, Any]:
+            rc, payload = _run("doctor", "--live")
+            checks = {c["name"]: c for c in payload["checks"]}
+            self.assertTrue(checks["live_bigquery"]["ok"], payload)
+            self.assertEqual(payload["ok"], rc == 0)
+            return rc, checks.get("dead_letter")
+
+        dest = self._queue_sample_rows("p-refused", "evt-1", "evt-2")
+        dead_dir = spool.dead_letter_dir(dest)
+        clean = {
+            "name": "dead_letter", "ok": True, "advisory": False,
+            "detail": f"no dead-letter files in {dead_dir}",
+        }
+        self.assertEqual(_doctor(), (0, clean))
+
+        refusal = "Access Denied: Streaming insert is not allowed in the free tier"
+        self.server.insert_status = 403
+        self.server.insert_body = {
+            "error": {
+                "code": 403,
+                "status": "PERMISSION_DENIED",
+                "message": refusal,
+                "errors": [{"reason": "accessDenied", "message": refusal}],
+            }
+        }
+        rc, flushed = _run("flush")
+        self.assertEqual((rc, flushed["rows_dead_lettered"]), (1, 2), flushed)
+        detail = (
+            f"1 file(s), 2 row(s) in {dead_dir}; last error: HTTP 403: {refusal}. "
+            "Fix the cause, then run backfill to send them again"
+        )
+        refused = {"name": "dead_letter", "ok": False, "advisory": False, "detail": detail}
+        self.assertEqual(_doctor(), (1, refused))
+
+        # A flush with nothing left to send keeps the reason.
+        rc, flushed = _run("flush")
+        self.assertEqual((rc, flushed["destinations"][0]["outcome"]), (0, "idle"), flushed)
+        last = _run("status")[1]["spool"]["last_drain_status"]
+        self.assertEqual((last["outcome"], last["last_error"]), ("idle", f"HTTP 403: {refusal}"))
+        self.assertEqual(_doctor(), (1, refused))
+        rc, out, err = self._main_in_process(["doctor", *where])
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn(f"\n  [FAIL] dead_letter: {detail}\n", out)
+
+        # While the workspace does not trace, the rows are a warning.
+        self._write_global_config({"projects": {str(self.workspace): {**rule, "enabled": False}}})
+        self.assertEqual(_doctor(), (0, {**refused, "advisory": True}))
+        rc, out, err = self._main_in_process(["doctor", *where])
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn(f"\n  [WARN] dead_letter: {detail}\n", out)
+        self._write_global_config({"projects": {str(self.workspace): rule}})
+
+        self.server.insert_status = 200
+        self.server.insert_body = {}
+        rc, replayed = _run("backfill")
+        self.assertEqual((rc, replayed["drain"]["rows_sent"]), (0, 2), replayed)
+        self.assertIsNone(_run("status")[1]["spool"]["last_drain_status"]["last_error"])
+        self.assertEqual(_doctor(), (0, clean))
+
+    def test_doctor_warns_on_dead_letter_files_without_rows_and_fails_on_an_unreadable_folder(
+        self,
+    ) -> None:
+        rule = {"enabled": True, "gcp_project": "p-refused", "dataset": "ds"}
+        self._write_global_config({"projects": {str(self.workspace): rule}})
+
+        def _doctor() -> tuple[int, Any]:
+            rc, out, err = self._main_in_process([
+                "doctor", "--json",
+                "--config", str(self.config_path), "--workspace", str(self.workspace),
+            ])
+            self.assertTrue(out, err)
+            return rc, {c["name"]: c for c in json.loads(out)["checks"]}.get("dead_letter")
+
+        dest = self._queue_sample_rows("p-refused", "evt-1")
+        dead_dir = spool.dead_letter_dir(dest)
+        corrupt = dest / "0-corrupt.json"
+        corrupt.write_text("{", encoding="utf-8")
+        spool.quarantine_corrupt_file(dest, corrupt, "not JSON")
+        self.assertEqual(
+            _doctor(),
+            (
+                0,
+                {
+                    "name": "dead_letter", "ok": False, "advisory": True,
+                    "detail": f"1 file(s), 0 row(s) in {dead_dir}",
+                },
+            ),
+        )
+
+        # Rows that cannot be counted are never reported as none.
+        shutil.rmtree(dead_dir)
+        dead_dir.write_text("", encoding="utf-8")
+        rc, check = _doctor()
+        self.assertEqual((rc, check["ok"], check["advisory"]), (1, False, False), check)
+        self.assertTrue(check["detail"].startswith("cannot read the spool: "), check)
+
+    def _dead_letter_run(
+        self, command: str, *, enabled: bool = True, **settings: Any
+    ) -> tuple[int, dict[str, Any]]:
+        """Runs `command --json` for a workspace of p-refused; returns rc and payload."""
+        rule = {"enabled": enabled, "gcp_project": "p-refused", "dataset": "ds", **settings}
+        self._write_global_config({"projects": {str(self.workspace): rule}})
+        return self._dead_letter_run_as_is(command)
+
+    def _dead_letter_run_as_is(
+        self, command: str, **env: str
+    ) -> tuple[int, dict[str, Any]]:
+        """As _dead_letter_run, with the global config as it is."""
+        rc, out, err = self._main_in_process(
+            [
+                command, "--json",
+                "--config", str(self.config_path), "--workspace", str(self.workspace),
+            ],
+            extra_env=env,
+        )
+        self.assertTrue(out, err)
+        return rc, json.loads(out)
+
+    @staticmethod
+    def _dead_letter_check(payload: dict[str, Any]) -> dict[str, Any]:
+        return {c["name"]: c for c in payload["checks"]}["dead_letter"]
+
+    def _reject_queued_rows(self, dest: Path) -> Path:
+        """Moves the one queued envelope of `dest` to dead-letter/; returns its new path."""
+        (queued,) = spool.list_pending_files(dest)
+        envelope = spool.read_envelope(queued)
+        queued.unlink()
+        return spool.quarantine_rows(dest, envelope, envelope["rows"], "refused")
+
+    def test_doctor_fails_on_a_dead_letter_file_that_backfill_cannot_read(self) -> None:
+        """A link or a file without access fails `doctor`, traced or not, as it fails `backfill`."""
+        dest = self._queue_sample_rows("p-refused", "evt-1")
+        (queued,) = spool.list_pending_files(dest)
+        envelope = spool.read_envelope(queued)
+        dead_dir = spool.dead_letter_dir(dest)
+
+        def _check(name: str, others: str = "") -> None:
+            detail = (
+                f"backfill cannot read 1 file(s) in {dead_dir} (a link, or no access), "
+                f"such as {name}{others}"
+            )
+            for enabled in (True, False):
+                rc, payload = self._dead_letter_run("doctor", enabled=enabled)
+                self.assertEqual(
+                    (rc, {c["name"]: c for c in payload["checks"]}["dead_letter"]),
+                    (1, {"name": "dead_letter", "ok": False, "advisory": False, "detail": detail}),
+                )
+            rc, payload = self._dead_letter_run("backfill", enabled=True)
+            self.assertEqual((rc, payload["replayed"]["failed_files"]), (1, 1), payload)
+
+        with self.subTest("a link"):
+            dead_dir.mkdir(mode=0o700)
+            target = self.root / "elsewhere.json"
+            target.write_text(json.dumps(envelope), encoding="utf-8")
+            link = dead_dir / "dl-link.json"
+            self._symlink_or_skip(target, link)
+            try:
+                _check(link.name)
+            finally:
+                link.unlink()
+        if os.name == "posix" and os.geteuid() != 0:
+            locked = spool.quarantine_rows(dest, envelope, envelope["rows"], "refused")
+            os.chmod(locked, 0o000)
+            with self.subTest("no access"):
+                _check(locked.name)
+            with self.subTest("no access, beside a file with rows"):
+                spool.quarantine_rows(dest, envelope, envelope["rows"], "refused")
+                _check(
+                    locked.name,
+                    f". 2 file(s), 1 row(s) in {dead_dir}. "
+                    "Fix the cause, then run backfill to send them again",
+                )
+
+    def test_doctor_fails_on_an_unreadable_spool_while_the_workspace_does_not_trace(self) -> None:
+        """A spool that cannot be read fails `doctor`, as it does `status`, with tracing off."""
+        dest = self._queue_sample_rows("p-refused", "evt-1")
+        dead_dir = spool.dead_letter_dir(dest)
+
+        def _check() -> None:
+            self.assertEqual(self._dead_letter_run("status", enabled=False)[0], 1)
+            rc, payload = self._dead_letter_run("doctor", enabled=False)
+            check = {c["name"]: c for c in payload["checks"]}["dead_letter"]
+            self.assertEqual((rc, check["ok"], check["advisory"]), (1, False, False), check)
+            self.assertTrue(check["detail"].startswith("cannot read the spool: "), check)
+
+        with self.subTest("dead-letter is a file"):
+            dead_dir.write_text("", encoding="utf-8")
+            try:
+                _check()
+            finally:
+                dead_dir.unlink()
+        if os.name == "posix" and os.geteuid() != 0:
+            with self.subTest("no access to the queue"):
+                os.chmod(dest, 0o000)
+                try:
+                    _check()
+                finally:
+                    os.chmod(dest, 0o700)
+        with self.subTest("dead-letter is a link"):
+            elsewhere = self.root / "elsewhere"
+            elsewhere.mkdir(mode=0o700)
+            self._symlink_or_skip(elsewhere, dead_dir)
+            _check()
+
+    def test_doctor_checks_the_dead_letters_that_backfill_sends_if_the_config_is_unreadable(
+        self,
+    ) -> None:
+        """While the global config cannot be read, `doctor` does not look at the dry-run queue."""
+        dest = self._queue_sample_rows("p-refused", "evt-1", "evt-2")
+        dead_dir = self._reject_queued_rows(dest).parent
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_bytes(b"[]")
+        env = {"BQAA_PROJECT_ID": "p-refused", "BQAA_DATASET": "ds"}
+        check = self._dead_letter_check(self._dead_letter_run_as_is("doctor", **env)[1])
+        self.assertEqual(
+            check,
+            {
+                "name": "dead_letter", "ok": False, "advisory": True,
+                "detail": f"1 file(s), 2 row(s) in {dead_dir}. "
+                "Fix the cause, then run backfill to send them again",
+            },
+        )
+
+        self._symlink_or_skip(self.root / "elsewhere.json", dead_dir / "dl-link.json")
+        rc, payload = self._dead_letter_run_as_is("doctor", **env)
+        check = self._dead_letter_check(payload)
+        self.assertEqual((rc, check["ok"], check["advisory"]), (1, False, False), check)
+        rc, payload = self._dead_letter_run_as_is("backfill", **env)
+        self.assertEqual((rc, payload["dest_dir"]), (1, str(dest)), payload)
+
+    def test_doctor_does_not_follow_a_link_on_the_way_to_the_dead_letters(self) -> None:
+        """A link in place of the spool directory or a queue fails the check, dangling or not."""
+        dest = self._queue_sample_rows("p-refused", "evt-1")
+        self._reject_queued_rows(dest)
+        dry_dir = self.spool_dir / spool.DRY_RUN_DIRNAME
+        dry_dest = dry_dir / dest.name
+        shutil.copytree(dest, dry_dest)
+        for path in (dry_dir, dry_dest, dry_dest / dest.name):
+            if path.is_dir():
+                os.chmod(path, 0o700)
+        aside = self.root / "aside"
+        for label, linked, dry_run in (
+            ("spool directory", self.spool_dir, False),
+            ("dry-run directory", dry_dir, True),
+            ("queue", dest, False),
+            ("dry-run queue", dry_dest, True),
+        ):
+            for dangling in (False, True):
+                with self.subTest(label, dangling=dangling):
+                    os.replace(linked, aside)
+                    try:
+                        self._symlink_or_skip(
+                            self.root / "nowhere" if dangling else aside, linked
+                        )
+                        rc, payload = self._dead_letter_run("doctor", dry_run=dry_run)
+                    finally:
+                        if linked.is_symlink():
+                            self._remove_symlink(linked)
+                        os.replace(aside, linked)
+                    check = self._dead_letter_check(payload)
+                    self.assertEqual((rc, check["ok"], check["advisory"]), (1, False, False), check)
+                    self.assertEqual(
+                        check["detail"],
+                        f"cannot read the spool: Refusing symlink directory: {linked}",
+                    )
+
+    def test_dead_letters_are_not_inspected_through_a_linked_queue(self) -> None:
+        """The helper refuses a link in place of the queue on its own, without `doctor`."""
+        dest = self._queue_sample_rows("p-refused", "evt-1")
+        self._reject_queued_rows(dest)
+        self.assertEqual(spool.inspect_dead_letters(dest), (1, 1, []))
+        link = self.root / "linked-queue"
+        self._symlink_or_skip(dest, link)
+        with self.assertRaisesRegex(spool.SpoolSecurityError, "Refusing symlink directory"):
+            spool.inspect_dead_letters(link)
+
+    def test_doctor_reads_the_dead_letters_it_listed(self) -> None:
+        """A link swapped in between listing and opening is not followed."""
+        if os.name != "posix":
+            self.skipTest("directory file descriptors need POSIX")
+        dest = self._queue_sample_rows("p-refused", "evt-1")
+        rejected = self._reject_queued_rows(dest)
+        dead_dir = rejected.parent
+        # Another folder with a file of the same name and more rows.
+        other = self.root / "other"
+        other.mkdir(mode=0o700)
+        envelope = spool.read_envelope(rejected)
+        spool.write_envelope_atomic(
+            other, {**envelope, "rows": envelope["rows"] * 5}, filename=rejected.name
+        )
+        real_read = spool._open_regular_nofollow_read
+
+        def _doctor_with(swap: Any) -> dict[str, Any]:
+            swaps = [swap]
+
+            def _swap_then_read(path: Path, **kwargs: Any) -> bytes:
+                if path.parent == dead_dir and swaps:
+                    swaps.pop()()
+                return real_read(path, **kwargs)
+
+            with mock.patch.object(
+                spool, "_open_regular_nofollow_read", side_effect=_swap_then_read
+            ):
+                payload = self._dead_letter_run("doctor")[1]
+            self.assertEqual(swaps, [])
+            return self._dead_letter_check(payload)
+
+        aside = self.root / "aside"
+
+        def _swap_folder() -> None:
+            os.replace(dead_dir, aside)
+            os.symlink(other, dead_dir)
+
+        with self.subTest("the folder"):
+            try:
+                check = _doctor_with(_swap_folder)
+            finally:
+                dead_dir.unlink()
+                os.replace(aside, dead_dir)
+            self.assertIn(f"1 file(s), 1 row(s) in {dead_dir}", check["detail"])
+
+        def _swap_file() -> None:
+            rejected.unlink()
+            os.symlink(other / rejected.name, rejected)
+
+        with self.subTest("a file"):
+            check = _doctor_with(_swap_file)
+            self.assertEqual((check["ok"], check["advisory"]), (False, False), check)
+            self.assertIn(f"such as {rejected.name}", check["detail"])
+
+    def test_a_secret_split_by_hidden_characters_is_not_shown(self) -> None:
+        """No character that is not shown, nor two kinds of them, splits a secret in `doctor`."""
+        import bqaa_agy  # noqa: PLC0415
+
+        ansi, invisible = "\x1b[31m", "\u202e"
+        splits = {
+            "ANSI": ansi,
+            "invisible": invisible,
+            "ANSI, invisible": ansi + invisible,
+            "invisible, ANSI": "\u200b" + ansi,
+            "invisible, ANSI, invisible": "\u200b" + ansi + invisible,
+            "ANSI, control, invisible": ansi + "\x00" + invisible,
+            "newline": "\n",
+            "ANSI, newline, invisible": ansi + "\r\n" + invisible,
+            "tab": "\t",
+        }
+        for start, body in (
+            ("ya29.", "a0AfB_byC1234567890abcdef1234567890"),
+            ("ghp_", "1234567890abcdef1234567890abcdef1234"),
+            ("token=", "abcdef0123456789abcdef"),
+        ):
+            secret = start + body
+            for label, hidden in splits.items():
+                with self.subTest(start, split=label):
+                    for at in range(1, len(secret)):
+                        split = secret[:at] + hidden + secret[at:]
+                        shown = bqaa_agy._shown_diag(f"HTTP 403: Access Denied {split} for x")
+                        self.assertTrue(shown.startswith("HTTP 403: Access Denied "), shown)
+                        joined = "".join(shown.split())
+                        for i in range(len(body) - 9):
+                            self.assertNotIn(body[i : i + 10], joined, f"split at {at}")
+
+        # Only that is hidden: any other text is shown as it is, on one line.
+        self.assertEqual(
+            bqaa_agy._shown_diag('HTTP 403: {\n\t"message": "Access Denied: Table p:ds.t"\n}'),
+            'HTTP 403: { "message": "Access Denied: Table p:ds.t" }',
+        )
+
+    def test_doctor_redacts_and_caps_what_it_says_about_dead_letters(self) -> None:
+        """The folder, a file name, and the last error are shown without secrets or controls."""
+        secret = "1234567890abcdef1234567890abcdef1234"
+        invisible = "\u202e\u200b"
+        names = {"invisible characters": invisible}
+        if os.name != "nt":  # Windows allows no control character in a name.
+            names["control characters"] = f"\x1b[31m\n{invisible}"
+
+        def _detail() -> str:
+            detail = self._dead_letter_check(self._dead_letter_run("doctor")[1])["detail"]
+            self.assertNotIn(secret, detail)
+            self.assertTrue(detail.isprintable(), ascii(detail))
+            return detail
+
+        for label, hidden in names.items():
+            with self.subTest(names=label):
+                self.spool_dir = self.root / f"sp{hidden}ool gh{hidden}p_{secret}"
+                dest = self._queue_sample_rows("p-refused", "evt-1")
+                rejected = self._reject_queued_rows(dest)
+                # As an earlier version, or something else, may have written it.
+                error = (
+                    f"HTTP 403: \x1b[31m{invisible}Authorization: Bearer {secret} "
+                    f"gh\x1b[31m{invisible}p_{secret}\n"
+                )
+                spool.status_file(dest).write_text(
+                    json.dumps({"outcome": "rejected", "last_error": error + "word " * 900}),
+                    encoding="utf-8",
+                )
+                detail = _detail()
+                self.assertTrue(detail.startswith("1 file(s), 1 row(s) in "), detail)
+                (last_error,) = re.findall(r"last error: (HTTP 403: .*)\. Fix the cause", detail)
+                self.assertLessEqual(len(last_error), 1000)
+
+                # An error that names the folder is shown the same way.
+                dead_dir = rejected.parent
+                aside = self.root / "aside"
+                os.replace(dead_dir, aside)
+                dead_dir.write_text("", encoding="utf-8")
+                detail = _detail()
+                self.assertTrue(detail.startswith("cannot read the spool: "), detail)
+                dead_dir.unlink()
+                os.replace(aside, dead_dir)
+
+                # Last, as it skips where links are unavailable.
+                self._symlink_or_skip(rejected, dead_dir / f"dl{hidden} gh{hidden}p_{secret} .json")
+                detail = _detail()
+                self.assertTrue(detail.startswith("backfill cannot read 1 file(s) in "), detail)
+                self.assertIn(", such as dl", detail)
 
     def test_status_and_doctor_show_a_queue_that_flush_and_the_hooks_keep(self) -> None:
         """`status` and `doctor` say why `flush` and the hooks leave a queue unsent.
@@ -12317,31 +13405,36 @@ class CliAndE2ETests(unittest.TestCase):
                     )
                     self.assertFalse(resolved.enabled)
                     self.assertEqual(resolved.privacy_mode, "metadata_only")
+                    # A ./~ spool or state dir is relative, so it is ignored. PLUGIN_DATA
+                    # is taken here, or kept as given when it cannot be.
                     dirs_env = {
-                        **env, "BQAA_SPOOL_DIR": "./~/spool", "BQAA_STATE_DIR": "./~/state"
+                        **env,
+                        "BQAA_SPOOL_DIR": "./~/spool",
+                        "BQAA_STATE_DIR": "./~/state",
+                        "PLUGIN_DATA": "./~/pd",
                     }
                     dirs = bqaa_agy._resolve_config(
                         self.workspace, config_path=self.config_path, env=dirs_env
                     )
                     self.assertEqual(
                         (dirs.spool_dir, dirs.state_dir),
-                        (os.path.join(here, "~", "spool"), os.path.join(here, "~", "state")),
+                        (
+                            os.path.join(here, "~", "pd", "spool"),
+                            os.path.join(here, "~", "pd", "state"),
+                        ),
                     )
-                    # A dir that cannot be taken against the current dir is kept as given.
-                    for nul_env, kept_dirs in (
+                    kept = bqaa_agy._resolve_config(
+                        self.workspace,
+                        config_path=self.config_path,
+                        env={**env, "PLUGIN_DATA": "./~/p\x00d"},
+                    )
+                    self.assertEqual(
+                        (kept.spool_dir, kept.state_dir),
                         (
-                            {"BQAA_STATE_DIR": "./~/s\x00tate", "PLUGIN_DATA": "./~/p\x00d"},
-                            (os.path.join("./~/p\x00d", "spool"), "./~/s\x00tate"),
+                            os.path.join("./~/p\x00d", "spool"),
+                            os.path.join("./~/p\x00d", "state"),
                         ),
-                        (
-                            {"BQAA_SPOOL_DIR": "./~/s\x00pool", "PLUGIN_DATA": "./~/p\x00d"},
-                            ("./~/s\x00pool", os.path.join("./~/p\x00d", "state")),
-                        ),
-                    ):
-                        kept = bqaa_agy._resolve_config(
-                            self.workspace, config_path=self.config_path, env={**env, **nul_env}
-                        )
-                        self.assertEqual((kept.spool_dir, kept.state_dir), kept_dirs)
+                    )
         finally:
             os.chdir(old_cwd)
 

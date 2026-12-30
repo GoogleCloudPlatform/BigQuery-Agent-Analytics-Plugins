@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from collections.abc import Sequence, Set
+from collections.abc import Sequence
 from dataclasses import dataclass
 import json
 import re
@@ -777,6 +777,17 @@ def _matches_bs_quote_count(bs_cnt: int, bs_target: int) -> bool:
   return bs_cnt >= bs_target and (bs_cnt - bs_target) % ((bs_target + 1) << 1) == 0
 
 
+# The most backslashes before a single quote that are read as its escape. Each JSON
+# string around a quote that a shell escapes doubles them.
+_MAX_QUOTE_ESCAPE = 63
+
+
+def _is_shell_escape(run: int) -> bool:
+  """True for an even number of backslashes before a single quote in a JSON string,
+  as a shell escapes one (``\\\\'v\\\\'``). JSON never does."""
+  return run % 2 == 0 and 0 < run <= _MAX_QUOTE_ESCAPE
+
+
 def _quote_open_bs_level(bs_cnt: int) -> int:
   """Returns the effective JSON-escape backslash level (0, 1, 3, 7, ...) before an opening quote."""
   return ((bs_cnt + 1) & -(bs_cnt + 1)) - 1
@@ -1073,6 +1084,7 @@ def _sensitive_env_val_end_at_eq(
     env_no_quote: dict[str, int],
     env_quote_cursor: list[int],
     env_quote_find_cache: dict[str, tuple[int, int]],
+    env_pair_memo: dict[tuple[int, int, int, bool], bool],
 ) -> int:
   """Returns exclusive `val_end` (<= `target`) when `eq` is a sensitive
   `key=val` assignment that will be redacted by the env pass, else -1."""
@@ -1160,11 +1172,13 @@ def _sensitive_env_val_end_at_eq(
       stop_at_start_nul=True,
       quote_cursor=env_quote_cursor,
       quote_find_cache=env_quote_find_cache,
+      pair_memo=env_pair_memo,
   )
   if val_end <= val_start or val_end > target:
     return -1
-  val = text[val_start:val_end]
-  if _is_blank_or_redacted_assign_val(val):
+  if _is_no_assign_val(
+      text, val_start, val_end, len(text), env_quote_cursor, env_pair_memo
+  ):
     return -1
   return val_end
 
@@ -1199,6 +1213,7 @@ class _HeaderScanContext:
       "env_no_quote",
       "env_quote_cursor",
       "env_quote_find_cache",
+      "env_pair_memo",
       "boundaries",
       "nul_bounds",
       "nul_bounds_set",
@@ -1239,6 +1254,7 @@ class _HeaderScanContext:
     self.env_no_quote: dict[str, int] = {}
     self.env_quote_cursor: list[int] = [0, 0, 0, 0, 0]
     self.env_quote_find_cache: dict[str, tuple[int, int]] = {}
+    self.env_pair_memo: dict[tuple[int, int, int, bool], bool] = {}
     self.boundaries = boundaries
     self.nul_bounds = nul_bounds
     self.nul_bounds_set = frozenset(nul_bounds) if nul_bounds else frozenset()
@@ -1357,6 +1373,7 @@ class _HeaderScanContext:
               self.env_no_quote,
               self.env_quote_cursor,
               self.env_quote_find_cache,
+              self.env_pair_memo,
           )
           if env_end != -1:
             idx = env_end
@@ -17104,6 +17121,42 @@ def _mapping_outer_quote(
   return "", False
 
 
+def _outer_quote_in_value(
+    text: str,
+    val_start: int,
+    val_end: int,
+    closed: bool,
+    stop: int,
+    stack: list[str],
+) -> int:
+  """Returns the double quote that ends the string around a value in plain single
+  quotes, when the value took it in, or -1.
+
+  Escaped quotes open the innermost string in ``stack``, and the value has no
+  closing quote there (``{"c": "host=\\"; api_key: 'v", "k": 1}``). It then ends in
+  the quote of a string further out, in an apostrophe (``"k": "it's"``), or not at
+  all. The value ends at ``val_end``, and ``closed`` tells whether a quote closes it.
+  A closed value ends only in the quote of a string further out, as it may hold
+  escaped quotes itself (``api_key: 'v\\", v'``).
+  """
+  depth = len(stack[-1]) - 1
+  first = -1
+  q = text.find('"', val_start, val_end)
+  while q != -1:
+    level = _quote_open_bs_level(_leading_backslashes(text, q))
+    if (
+        level <= depth
+        and "\\" * level + '"' in stack
+        and _is_mapping_outer_closer(text, q, stop, '"')
+    ):
+      if first == -1:
+        first = q
+      if level < depth:
+        return first
+    q = text.find('"', q + 1, val_end)
+  return first if not closed else -1
+
+
 def _is_mapping_status_word(val: str) -> bool:
   """True for a one-word status predicate (`TOKEN: OK`, `token: expired`).
 
@@ -17140,7 +17193,13 @@ def _emit_mapping_secret_value(
 
 
 def _next_entry_after_value(
-    text: str, val_start: int, val_end: int, next_pos: int, stop: int
+    text: str,
+    val_start: int,
+    val_end: int,
+    next_pos: int,
+    stop: int,
+    cursor: list[int],
+    memo: dict[tuple[int, int, int, bool], bool],
 ) -> tuple[int, int] | None:
   """Finds the next entry at the quote that stopped a mapping value.
 
@@ -17148,7 +17207,8 @@ def _next_entry_after_value(
   ``val_end < next_pos``: the value's own closing quote or the closing
   quote of a string around it. When that quote opens the value of the next
   entry instead (see _next_entry_before_quote), returns where the key of
-  that entry starts and where the value ends, else None.
+  that entry starts and where the value ends, else None. ``cursor`` and ``memo``
+  are those of _next_entry_before_quote.
   """
   if val_end >= next_pos:
     return None
@@ -17156,29 +17216,49 @@ def _next_entry_after_value(
   run_start = close_at
   while run_start > val_start and text[run_start - 1] == "\\":
     run_start -= 1
-  return _next_entry_before_quote(text, val_start, run_start, close_at, stop)
+  return _next_entry_before_quote(
+      text, val_start, run_start, close_at, stop, cursor=cursor, memo=memo
+  )
 
 
 def _shell_escaped_mapping_value(
-    text: str, val_open: int, stop: int, quote_stack: list[str]
+    text: str,
+    val_open: int,
+    stop: int,
+    quote_stack: list[str],
+    cursor: list[int],
+    memo: dict[tuple[int, int, int, bool], bool],
 ) -> tuple[int, int, int] | None:
-  """Scans a mapping value that opens with a shell-escaped single quote.
+  """Scans a mapping value that opens with a quote after escaped backslashes.
 
-  JSON never escapes a single quote, so an even run of 2 to 8 backslashes
-  before one at ``val_open`` is a shell escape in a JSON string
-  (``token: \\\\'v`` for ``token: \\'v``). Such a value runs as the same
-  value after ``key=`` does (see _scan_escaped_quote_assign_end), and a
-  double quote ends it only when it closes a string open around the key,
-  as ``quote_stack`` holds them. Returns where the value's text starts,
-  where it ends, before its own closing quote when it has one, so that
-  quote stays with the opening one, and where the scan goes on. Returns
-  None for any other value.
+  JSON never escapes a single quote, so an even run of backslashes before one at
+  ``val_open`` is a shell escape in a JSON string (``token: \\\\'v`` for
+  ``token: \\'v``, see _is_shell_escape). A double quote may come after an
+  escaped backslash too (``token: \\\\"v``) when it opens a value (see
+  _opens_value). Such a value runs as the same value after ``key=`` does
+  (see _scan_escaped_quote_assign_end), and a double quote ends one in
+  single quotes only when it closes a string open around the key, as
+  ``quote_stack`` holds them. ``cursor`` and ``memo`` are those of
+  _next_entry_before_quote. Returns where the value's text starts, where it
+  ends, before its own closing quote when it has one, so that quote stays
+  with the opening one, and where the scan goes on. Returns None for any
+  other value.
   """
   run_end = val_open
-  while run_end < stop and run_end - val_open < 9 and text[run_end] == "\\":
+  limit = min(stop, val_open + _MAX_QUOTE_ESCAPE + 1)
+  while run_end < limit and text[run_end] == "\\":
     run_end += 1
   run = run_end - val_open
-  if run not in (2, 4, 6, 8) or run_end >= stop or text[run_end] != "'":
+  quote = text[run_end : run_end + 1]
+  if run in (0, 1, 3, 7) or run_end >= stop or quote not in "'\"":
+    return None
+  level = run
+  if quote == '"':
+    level = _quote_open_bs_level(run)
+    opened = _open_dq_levels(text, cursor, val_open)
+    if not _opens_value(text, run_end, opened, stop, memo):
+      return None
+  elif not _is_shell_escape(run):
     return None
   open_levels = 0
   for frame in quote_stack:
@@ -17187,14 +17267,23 @@ def _shell_escaped_mapping_value(
       open_levels |= len(frame)
   body = run_end + 1
   end = _scan_escaped_quote_assign_end(
-      text, body, run, "'", stop, open_levels=open_levels
+      text,
+      body,
+      level,
+      quote,
+      stop,
+      open_levels=open_levels,
+      cursor=cursor,
+      memo=memo,
   )
-  if end - 1 - run >= body and text[end - 1] == "'":
+  if end - 1 - level >= body and text[end - 1] == quote:
     k = end - 1
     while k > body and text[k - 1] == "\\":
       k -= 1
-    if _matches_bs_quote_count(end - 1 - k, run):
-      return body, end - 1 - run, end
+    if end - 1 - k == run:
+      return body, k, end
+    if _matches_bs_quote_count(end - 1 - k, level):
+      return body, end - 1 - level, end
   return body, end, end
 
 
@@ -17230,6 +17319,8 @@ def _collect_mapping_secret_spans(
   quote_stack: list[str] = []
   quote_open_pos: list[int] = []
   outer_opener_cache: dict[int, bool] = {}
+  dq_cursor = [0, 0, 0, 0, 0]
+  pair_memo: dict[tuple[int, int, int, bool], bool] = {}
   q_int_idx = 0
   cached_line_stop = -1
   n = len(text)
@@ -17397,6 +17488,7 @@ def _collect_mapping_secret_spans(
     else:
       while val_open < ws_limit and _is_horiz_ws(text[val_open]):
         val_open += 1
+      val_open = _skip_escaped_space(text, val_open, nul_bounds)
     if val_open >= n:
       break
     if val_open >= cached_line_stop:
@@ -17421,10 +17513,37 @@ def _collect_mapping_secret_spans(
         pos = max(pos, q_at + 1)
         continue
 
-    shell = _shell_escaped_mapping_value(text, val_open, hdr_stop, quote_stack)
+    if not key_quote:
+      q_at = _backslash_run_end(text, val_open, hdr_stop)
+      if (
+          q_at < hdr_stop
+          and text[q_at] in "'\""
+          and _closes_before_next_value(
+              text,
+              q_at,
+              val_open,
+              hdr_stop,
+              key.lower().endswith(("credential", "credentials")),
+              dq_cursor,
+              pair_memo,
+          )
+      ):
+        pos = max(pos, q_at + 1)
+        continue
+
+    shell = _shell_escaped_mapping_value(
+        text, val_open, hdr_stop, quote_stack, dq_cursor, pair_memo
+    )
     if shell is not None:
       val_start, val_end, next_pos = shell
-      _emit_mapping_secret_value(text, val_start, val_end, spans)
+      quote = text[val_start - 1]
+      if val_end < next_pos and text.find(quote, val_start, val_end) != -1:
+        # The value took in that of the next entry. Both are masked as one, with
+        # their quotes.
+        spans.append(_assign_val_span(text, val_open, next_pos))
+        quote_pos = next_pos
+      else:
+        _emit_mapping_secret_value(text, val_start, val_end, spans)
       pos = max(pos, next_pos)
       continue
 
@@ -17434,9 +17553,9 @@ def _collect_mapping_secret_spans(
       ch = text[val_open]
       if ch in ('"', "'"):
         inner_quote = ch
-      elif ch == "\\" and quote_stack:
+      elif ch == "\\":
         # An escaped quote opens the value: \"v\" in a JSON string, or
-        # \\\"v\\\" in JSON in JSON.
+        # \\\"v\\\" in JSON in JSON. The text may be only a part of one.
         val_bs = (
             3
             if text.startswith("\\\\\\", val_open)
@@ -17496,15 +17615,30 @@ def _collect_mapping_secret_spans(
             outer_quote,
             raw_outer=raw_outer,
         )
+      if quote_char == "'" and q_bs == 0 and quote_stack:
+        if quote_stack[-1].endswith('\\"'):
+          at = _outer_quote_in_value(
+              text, val_start, val_end, closed, hdr_stop, quote_stack
+          )
+          if at != -1:
+            val_end = at - _quote_open_bs_level(_leading_backslashes(text, at))
+            next_pos = at + 1
+      entry_at = next_pos
       entry = _next_entry_after_value(
-          text, val_start, val_end, next_pos, hdr_stop
+          text, val_start, val_end, next_pos, hdr_stop, dq_cursor, pair_memo
       )
       if entry is not None:
         # The quote opens the value of the next entry instead (password:
         # "abc token: "xyz"), so this value ends before that entry, and the
         # scan goes on from its key.
         next_pos, val_end = entry
-      _emit_mapping_secret_value(text, val_start, val_end, spans)
+      if val_end > entry_at:
+        # Both values are masked as one, with their quotes. The scan still goes on
+        # from the key, as the second value may have taken in that of a third entry.
+        spans.append(_assign_val_span(text, val_open, val_end))
+        quote_pos = val_end
+      else:
+        _emit_mapping_secret_value(text, val_start, val_end, spans)
       pos = max(pos, next_pos)
       continue
 
@@ -17581,14 +17715,22 @@ def _collect_mapping_secret_spans(
                 in_list=True,
                 close_delim=close_delim,
             )
+          entry_at = next_pos
           entry = _next_entry_after_value(
-              text, val_start, val_end, next_pos, elem_stop
+              text, val_start, val_end, next_pos, elem_stop, dq_cursor, pair_memo
           )
           if entry is not None:
             # The item ends before the next entry ("k1)token:"xyz"), which
             # ends the list, and the scan goes on from that entry's key.
             next_pos, val_end = entry
-          _emit_mapping_secret_value(text, val_start, val_end, spans)
+          if val_end > entry_at:
+            # Both values are masked as one, with their quotes, and the list
+            # goes on after them.
+            spans.append(_assign_val_span(text, cur, val_end))
+            next_pos = quote_pos = val_end
+            entry = None
+          else:
+            _emit_mapping_secret_value(text, val_start, val_end, spans)
           cur = next_pos
           if not closed or entry is not None:
             break
@@ -17817,7 +17959,7 @@ _BREAK_ENTRY_RE = re.compile(
 # space, or that an earlier pass masked. Escaped line breaks and tabs may come
 # before the quote.
 _BARE_ENTRY_RE = re.compile(
-    r"([!#$%&()*+,/;<>?@\[\]^`{|}~-]*)([A-Za-z_][A-Za-z0-9_.-]{0,63})"
+    r"([!#$%&()*+,/;<>?@\[\]^`{|}~-]*)([A-Za-z0-9_][A-Za-z0-9_.-]{0,63})"
     r"([ \t]*)([=:]?)"
     r"(?=([ \t]|(?:\\+[rnt][ \t]*)*(?:\\*['\"]|\[REDACTED))?)"
 )
@@ -17867,9 +18009,25 @@ _INDENT_TABS_RE = re.compile(r"(?:\\+t)*")
 # A secret key that starts an entry of its own after an escaped line break
 # or tab (`\npassword=v`). These are the keys of the fallback pattern in
 # bigquery_rest.py, so both modules end values in the same places.
-_BREAK_SECRET_KEY_RE = re.compile(
-    r"(?i)(?:access_token|refresh_token|id_token|client_secret|api_key"
-    r"|apikey|password|passwd|token)\s*[:=]"
+_BREAK_SECRET_KEYS = (
+    r"(?:access_token|refresh_token|id_token|client_secret|api_key"
+    r"|apikey|password|passwd|token)"
+)
+_BREAK_SECRET_KEY_RE = re.compile(rf"(?i){_BREAK_SECRET_KEYS}\s*[:=]")
+_PLAIN_SECRET_KEY_RE = re.compile(rf"(?i)(?:--)?{_BREAK_SECRET_KEYS}")
+# The separator of `key = v` after the key, what may come between `key=` and its
+# value, and text that is no value of that key: another field
+# (`token= host=db1`), a flag, a shell operator, a comment, or the line's end.
+_KEY_SEPARATOR_RE = re.compile(r"[ \t]+[=:][ \t]+")
+_VALUE_SPACE_RE = re.compile(r"(?:[ \t]|\\+[rnt])*")
+_NO_VALUE_RE = re.compile(
+    r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}(?:=[^\s=]|:(?!:))|[-&|;<>#\r\n]|\Z"
+)
+# The same at the end of a longer key, after a name and a colon or not
+# (`\ndb:password=v`, `\nDB_PASSWORD=v`).
+_BREAK_SECRET_ENTRY_RE = re.compile(
+    r"(?i)(?:[a-z0-9_.-]{1,63}:)?"
+    rf"((?:[a-z0-9_.-]{{0,63}}[_.-])?{_BREAK_SECRET_KEYS})\s*="
 )
 # Characters that a value in quotes may not start with. They follow the
 # closing quote of a string (`"token=", "b": 1`), so a quote before them
@@ -17892,9 +18050,14 @@ _NEXT_ENTRY_GAP_CHARS = "!#$%&()*+,/;<>?@[]^`{|}~"
 # The gap, key, and separator of an entry right after a marker, as in
 # bigquery_rest._DIAG_ENTRY_RE.
 _ENTRY_AFTER_MARKER_RE = re.compile(
-    r"(?:[\s!#$%&()*+,/;<>?@\[\]^`{|}~'\"]|\\+[rnt]|(?:\\\\)*\\['\"])+"
-    r"([A-Za-z_][A-Za-z0-9_.-]{0,63})(?:[ \t]|\\+t)*[:=](?:[ \t]|\\+t)*"
+    r"(?=\W)(?:[\s!#$%&()*+,/;<>?@\[\]^`{|}~'\"]|\\+[rnt]|(?:\\\\)*\\['\"])*[=:]?"
+    r"(?:--)?([A-Za-z0-9_][A-Za-z0-9_.-]{0,63})(?:[ \t]|\\+t)*[:=](?:[ \t]|\\+t)*"
 )
+
+
+# Separators and closing brackets after a marker that are no part of its value
+# (`f(--token [REDACTED], x)`).
+_SEPARATORS_AFTER_MARKER_RE = re.compile(r"[,;)\]}]+(?=[\s'\"\\]|\Z)")
 
 
 def _opens_quoted_value(text: str, pos: int, stop: int) -> bool:
@@ -17938,7 +18101,12 @@ def _skip_escaped_space(
   if m is None:
     return pos
   start = m.end()
-  if text[start] == "[" or _opens_quoted_value(text, start, stop):
+  quote_at = _backslash_run_end(text, start, stop)
+  if (
+      text[start] == "["
+      or _opens_quoted_value(text, start, stop)
+      or _opens_punctuation_value(text, pos, quote_at, quote_at - start, stop)
+  ):
     return start
   return pos
 
@@ -17968,13 +18136,476 @@ def _opens_next_entry_value(text: str, quote_at: int, stop: int) -> bool:
 
 # How a value in quotes starts when it starts with punctuation. `,`, `;`, `:`,
 # `}`, and `]` often follow the closing quote of a JSON string instead, so a
-# word must come after those.
+# word must come after those, or text that a quote ends (`',12'`). The value may
+# also start with a pair of quotes (`"'v'"`).
 _PUNCTUATION_VALUE_RE = re.compile(
     r"[^A-Za-z0-9_\s'\",;:}\]\\]|\\+[^\\rnt'\"\s]"
     r"|[,;:}\]]+(?!(?:true|false|null)\b)[A-Za-z_]\w{2}"
+    r"|[,;:}\]]+[^\s'\"\\,;:()\[\]{}][^\s'\"\\,;()\[\]{}]*(?=\\*['\"])"
+    r"|(['\"])[^\s'\"\\,;:)}\]][^'\"\\\r\n]*\1"
 )
 # Text glued to such a quote when no quote closes it, as in text that was cut.
 _GLUED_TAIL_RE = re.compile(r"[^\s'\"]{4}")
+# A value that starts with a character that more often follows a closing quote:
+# one word that the same quote ends (`'&v1'`).
+_SYMBOL_VALUE_RE = re.compile(r"[)&|.>][^\s'\"\\=:(]{3,}\\*(['\"])")
+
+
+# The gap and key of an entry whose value is in quotes (`" && token="`). The value
+# of a flag may come after a space (`" --token "`). The other one also matches a
+# value that is masked already (`" && token=[REDACTED]`).
+_NEXT_SECRET_KEY = (
+    r"(?:[\s!#$%&()*+,/;<>?@\[\]^`{|}~]|\\+[rnt])*"
+    r"(?:(?P<flag>--)|[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}[:=])?"
+    r"(?P<key>[A-Za-z0-9_][A-Za-z0-9_.-]{1,63})"
+    r"(?:\s*[:=]\s*|(?(flag)(?:[ \t]|\\+[rnt])+|(?!)))"
+)
+_NEXT_SECRET_KEY_RE = re.compile(rf"{_NEXT_SECRET_KEY}\\*['\"]")
+_NEXT_MASKED_KEY_RE = re.compile(rf"{_NEXT_SECRET_KEY}\[REDACTED[:\]]")
+# A key, a flag, or an opening bracket with only whitespace before it.
+_KEY_AFTER_SPACE_RE = re.compile(r"(?:\s|\\+[rnt])*(?:[A-Za-z0-9_{\[(]|--)")
+
+
+# A quote or a line break, raw or escaped, and the backslashes before it. The
+# lookbehind lets a search read a run of backslashes only once.
+_QUOTE_EVENT_RE = re.compile(r"(?<!\\)\\*(?:['\"\r\n]|(?<=\\)[rn])")
+# What follows an apostrophe in a word (`it's`, `the users' choice`).
+_APOSTROPHE_REST_RE = re.compile(r"(?i)(?:s|t|re|ve|ll|d|m)\b|(?<=s') [a-z]")
+# What often follows a quote that closes a string: a space, a separator, a
+# closing bracket, another quote, an operator, `.`, or the end of the text.
+_AFTER_STRING_RE = re.compile(
+    r"[\s,;)\]}\"'`&|.>]|:(?=\s|\Z)|\\+[rnt\"]|\Z"
+)
+# What no code has right after a string: a word, or an escaped apostrophe, but
+# for the one between two strings that a shell joins (`'it'\\''s'`).
+_NOT_AFTER_STRING_RE = re.compile(r"\w|\\+'(?!')")
+
+
+def _symbol_value_starts(text: str, pos: int, stop: int) -> bool:
+  """True when a value as in _SYMBOL_VALUE_RE starts at ``pos``, right after its
+  opening quote."""
+  m = _SYMBOL_VALUE_RE.match(text, pos, stop)
+  return m is not None and m.group(1) == text[pos - 1]
+
+
+def _is_word_char(text: str, pos: int, stop: int) -> bool:
+  """True when a letter, a digit, or ``_`` is at ``pos``, before ``stop``."""
+  return pos < stop and (text[pos].isalnum() or text[pos] == "_")
+
+
+def _is_outer_quote(run: int, unit: int, opened: int) -> bool:
+  """True when a double quote after ``run`` backslashes is one of a string
+  around the code (see _quotes_pair_up). It closes that string unless a word
+  follows."""
+  level = run + 1
+  return bool(level % unit or opened & level & -level)
+
+
+def _next_string(
+    text: str, pos: int, unit: int, opened: int, stop: int
+) -> int | None:
+  """Returns where the text of the next string in the code at ``pos`` starts, or
+  -1 when the code has no more strings, or None when a quote comes right after a
+  word, where it opens none. See _quotes_pair_up for the other arguments."""
+  while (m := _QUOTE_EVENT_RE.search(text, pos, stop)) is not None:
+    start, pos = m.span()
+    run = pos - 1 - start
+    ch = text[pos - 1]
+    if ch in "\r\n":
+      return -1
+    if ch in "rn":
+      if run % unit:
+        return -1
+      continue
+    if ch == '"':
+      if _is_outer_quote(run, unit, opened):
+        if _is_word_char(text, pos, stop):
+          continue
+        return -1
+      if (run + 1) // unit % 2 == 0:
+        continue
+    elif run & unit:
+      continue
+    if (
+        _is_single_quote_opener(text, start)
+        or _escape_start_before(text, 0, start) != start
+    ):
+      return pos
+    if ch == '"' or _APOSTROPHE_REST_RE.match(text, pos, stop) is None:
+      return None
+  return -1
+
+
+def _string_end(
+    text: str, pos: int, unit: int, opened: int, raw: bool, stop: int
+) -> tuple[int, bool]:
+  """Returns where the string whose text starts at ``pos`` ends, and whether a
+  quote closes it. It then ends right after that quote, or else where its line
+  or a string around it ends. See _quotes_pair_up for the other arguments."""
+  quote = text[pos - 1]
+  while (m := _QUOTE_EVENT_RE.search(text, pos, stop)) is not None:
+    start, pos = m.span()
+    run = pos - 1 - start
+    ch = text[pos - 1]
+    if ch in "\r\n":
+      return pos - 1, False
+    if ch in "rn":
+      if run % unit:
+        return pos - 1 - run % unit, False
+    elif ch == '"':
+      if _is_outer_quote(run, unit, opened):
+        if not _is_word_char(text, pos, stop):
+          return pos - 1 - _quote_open_bs_level(run), False
+      elif quote == '"' and (run + 1) // unit % 2:
+        return pos, True
+    elif ch == quote and (raw or not run & unit):
+      return pos, True
+  return stop, False
+
+
+def _quotes_pair_up(
+    text: str,
+    pos: int,
+    unit: int,
+    opened: int,
+    raw: bool,
+    stop: int,
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> bool:
+  """True when ``pos`` may be in code, outside of any string: from there on,
+  each quote that opens a string has a pair before the line or the string around
+  the code ends, and no word is glued to either of them (but see
+  _is_single_quote_opener, _APOSTROPHE_REST_RE, and _NOT_AFTER_STRING_RE).
+
+  The JSON strings around the code turn one backslash into ``unit``, so a double
+  quote after another number of them ends such a string. ``opened`` tells which
+  other strings are open around the code (see _open_dq_levels). With ``raw``, a
+  backslash escapes nothing in single quotes, as in a shell. ``memo`` keeps the
+  answers for one text, so that each quote is read once. This is
+  bigquery_rest._diag_quotes_pair_up.
+  """
+  path = []
+  while (known := memo.get((pos, unit, opened, raw))) is None:
+    path.append((pos, unit, opened, raw))
+    start = _next_string(text, pos, unit, opened, stop)
+    if start is None or start == -1:
+      known = start == -1
+      break
+    pos, closed = _string_end(text, start, unit, opened, raw, stop)
+    if not closed or _NOT_AFTER_STRING_RE.match(text, pos, stop) is not None:
+      known = False
+      break
+  for key in path:
+    memo[key] = known
+  return known
+
+
+def _key_before_value(
+    text: str, lo: int, pos: int
+) -> tuple[int, int, bool] | None:
+  """Finds the key of the entry whose value starts at ``pos``.
+
+  ``key=`` or ``key:`` comes right before the value, or a flag (``--key``) and
+  a space. Escaped line breaks and tabs may come there too (see
+  _skip_escaped_space). A secret key may be in quotes (``'password': "v"``).
+  Returns where the key starts and ends, and whether it is a flag, or None. The
+  walk stops at ``lo``, and a key has at most 64 characters.
+  """
+  i = _entry_gap_start(text, lo, pos, True)
+  while (start := _escape_start_before(text, lo, i)) != i:
+    i = _entry_gap_start(text, lo, start, True)
+  if i <= lo:
+    return None
+  is_flag = text[i - 1] not in "=:"
+  if is_flag and i == pos:
+    return None
+  key_end = i if is_flag else _entry_gap_start(text, lo, i - 1, True)
+  quote = text[key_end - 1] if not is_flag and key_end - 1 > lo else ""
+  run = 0
+  if quote and quote in "'\"":
+    run = _leading_backslashes(text, key_end - 1)
+    key_end = i = key_end - 1 - run
+  else:
+    i, quote = key_end, ""
+  floor = max(lo, key_end - 64)
+  while i > floor and text[i - 1] in _NEXT_ENTRY_KEY_CHARS:
+    i -= 1
+  if quote:
+    if (
+        i > lo
+        and text[i - 1] == quote
+        and _leading_backslashes(text, i - 1) % 2 == run % 2
+        and is_sensitive_key(text[i:key_end])
+    ):
+      return i, key_end, False
+    return None
+  if i < key_end and text[i] in "rnt" and i > lo and text[i - 1] == "\\":
+    # The letter belongs to an escaped line break or tab (`\nhost=`).
+    i += 1
+  if is_flag and not text.startswith("--", i, key_end):
+    return None
+  return i, key_end, is_flag
+
+
+def _is_closer_before_secret_key(
+    text: str, quote_at: int, stop: int, end: int = -1
+) -> bool:
+  """True when the quote at ``quote_at``, after a secret key, closes a string.
+
+  Only the key of the next secret comes between that quote and the next one,
+  which opens a value (``password="abc token: "&token="v"``). The first quote
+  then opens no value of the key before it. Another word than a plain key right
+  after that quote (``token: "x_token: "v"``) may be a secret instead. ``end`` is
+  where the string ends that the first quote may open, if it may. When that string
+  goes on after the next quote, both may be parts of one value
+  (``token='password="a" otp="b"'``). This is
+  bigquery_rest._diag_closes_before_secret_key.
+  """
+  m = _NEXT_SECRET_KEY_RE.match(text, quote_at + 1, stop)
+  return (
+      m is not None
+      and end <= m.end()
+      and is_sensitive_key(m["key"])
+      and (
+          not _is_word_char(text, quote_at + 1, stop)
+          or _PLAIN_SECRET_KEY_RE.fullmatch(text, quote_at + 1, m.end("key"))
+          is not None
+      )
+      and (
+          _opens_quoted_value(text, m.end() - 1, stop)
+          or _PUNCTUATION_VALUE_RE.match(text, m.end(), stop) is not None
+      )
+  )
+
+
+def _escaped_quote_end(
+    text: str, pos: int, run: int, unit: int, opened: int, stop: int
+) -> tuple[int, bool]:
+  """Returns where the string that starts at ``pos``, after a single quote with
+  ``run`` backslashes, ends, or -1 after too many of them, and whether a quote
+  closes it (see _string_end). A single quote after as many backslashes does, and
+  one after fewer of them ends the string around it."""
+  if run > _MAX_QUOTE_ESCAPE:
+    return -1, False
+  closed = True
+  while closed:
+    pos, closed = _string_end(text, pos, unit, opened, True, stop)
+    escapes = _leading_backslashes(text, pos - 1)
+    if closed and escapes <= run:
+      return (pos, True) if escapes == run else (pos - 1 - escapes, False)
+  return pos, False
+
+
+def _quote_opens(
+    text: str,
+    quote_at: int,
+    opened: int,
+    stop: int,
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> tuple[bool | None, int, bool]:
+  """Tells from the quotes after the one at ``quote_at`` whether that one opens
+  a string (True), closes one (False), or may do either (None). Also returns
+  where the string that it may open ends, or -1 when it can open none, and
+  whether a quote closes that one (see _string_end).
+
+  The quotes pair up in only one of the two cases, unless the text was cut or
+  holds a stray quote (see _quotes_pair_up). What comes right after it may tell
+  too (see _NOT_AFTER_STRING_RE). ``opened`` tells which strings are open around
+  the value before the quote (see _open_dq_levels). A single quote after
+  backslashes pairs up only with the next one after as many of them. This is
+  bigquery_rest._diag_quote_opens.
+  """
+  run = _leading_backslashes(text, quote_at)
+  body = quote_at + 1
+  if text[quote_at] == "'":
+    if not run:
+      # A quote that seems to open a string at a deeper level may be a stray one.
+      unit = opened + 1 & ~opened
+      res = _plain_quote_opens(text, quote_at, unit, opened, stop, memo)
+      if res[0] is None and unit <= opened:
+        unit = 1 << opened.bit_length()
+        res = _plain_quote_opens(text, quote_at, unit, opened, stop, memo)
+      return res
+    # The next quote with the same escape closes the string, unless only the key
+    # of another secret comes before it. That quote then opens the next value.
+    unit = 1 << opened.bit_length()
+    end, closed = _escaped_quote_end(text, body, run, unit, opened, stop)
+    m = _NEXT_SECRET_KEY_RE.match(text, body, stop)
+    if m is not None and m.end() == end and is_sensitive_key(m["key"]):
+      return False, end, closed
+    opens = closed and _AFTER_STRING_RE.match(text, end, stop) is not None
+    return opens or None, end, closed
+  unit = _quote_open_bs_level(run) + 1
+  if unit > 8:
+    return None, -1, False
+  return _plain_quote_opens(text, quote_at, unit, opened, stop, memo)
+
+
+def _plain_quote_opens(
+    text: str,
+    quote_at: int,
+    unit: int,
+    opened: int,
+    stop: int,
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> tuple[bool | None, int, bool]:
+  """Answers _quote_opens for a quote of the code in which the strings around it
+  turn one backslash into ``unit``. This is bigquery_rest._diag_plain_quote_opens.
+  """
+  body = quote_at + 1
+  glued = _NOT_AFTER_STRING_RE.match(text, body, stop) is not None
+  if opened & unit and text[quote_at] == '"':
+    if not glued:
+      return False, -1, False
+    # The string that seems to be open here starts at a stray quote.
+    opened &= unit - 1
+  end, closed = _string_end(text, body, unit, opened, False, stop)
+  if glued:
+    return True, end, closed
+  if not closed:
+    return None, end, False
+  opens = _NOT_AFTER_STRING_RE.match(
+      text, end, stop
+  ) is None and _quotes_pair_up(text, end, unit, opened, False, stop, memo)
+  if opens == _quotes_pair_up(text, body, unit, opened, False, stop, memo):
+    return None, end, True
+  return opens, end, True
+
+
+def _opens_value(
+    text: str,
+    quote_at: int,
+    opened: int,
+    stop: int,
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> bool:
+  """True when the quote at ``quote_at``, after a key, opens a value: no string is
+  open before it, or the quotes after it do not show that it closes that string.
+
+  ``opened`` tells which strings in double quotes are open before it. One in single
+  quotes may be open when such a quote comes before it on its line, unless it
+  comes after a backslash. The other arguments are those of _quote_opens. This is
+  bigquery_rest._diag_opens_value.
+  """
+  if text[quote_at] == '"':
+    level = _quote_open_bs_level(_leading_backslashes(text, quote_at)) + 1
+    if not opened & level:
+      return True
+    # The string that seems to be open may start at a stray quote.
+    opened &= level - 1
+  else:
+    before = text.rfind("'", 0, quote_at)
+    between = text[before + 1 : quote_at]
+    if before == -1 or "\n" in between or "\r" in between:
+      return True
+    if text[quote_at - 1] == "\\":
+      return True
+  opens, end, closed = _quote_opens(text, quote_at, opened, stop, memo)
+  if opens is None:
+    # A string in double quotes that is open before the last such quote on its
+    # line ends there.
+    opens = (
+        _AFTER_STRING_RE.match(text, end, stop) is not None
+        if closed
+        else text[quote_at] == "'"
+    )
+  return opens
+
+
+def _end_around_strings(text: str, quote_at: int, stop: int) -> int:
+  """Returns where the string that the quote at ``quote_at`` opens ends, or -1. It
+  may hold strings in the other kind of quotes.
+
+  The quotes of a string have as many backslashes at both ends. One with more of
+  them is escaped (``' password="a\\"b"'``), but for backslashes that are escaped
+  themselves, and one with fewer ends the string around both. A quote of the first
+  kind closes nothing in a string of the other kind (``' password="it's"'``).
+  """
+  first = text[quote_at]
+  run = _leading_backslashes(text, quote_at)
+  unit = _quote_open_bs_level(run) + 1 if first == '"' else 1
+  pos = quote_at + 1
+  inner = -1
+  while (m := _QUOTE_EVENT_RE.search(text, pos, stop)) is not None:
+    start, pos = m.span()
+    ch = text[pos - 1]
+    if ch in "\r\n":
+      break
+    if ch in "rn" or ch == first and inner != -1:
+      continue
+    level = pos - 1 - start
+    if ch == '"':
+      level = _quote_open_bs_level(level)
+      if first != '"' and inner == -1:
+        unit = level + 1
+    elif not level & unit:
+      level = 0
+    if ch != first and inner == -1:
+      inner = level
+      continue
+    goal = inner
+    if ch == first:
+      goal = unit - 1 if ch == '"' else run if run & unit else 0
+    if level < goal:
+      return -1
+    if level == goal:
+      if ch == first:
+        return pos
+      inner = -1
+  return -1
+
+
+def _closes_before_next_value(
+    text: str,
+    quote_at: int,
+    start: int,
+    stop: int,
+    pairs: bool,
+    cursor: list[int],
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> bool:
+  """True when the quote at ``quote_at``, after a mapping key, closes a string and
+  the next secret comes after it (see _is_closer_before_secret_key).
+
+  When the same quote opens the value of that secret, both values may be masked as
+  one, so the first quote then only closes a string that is open before it. When
+  another quote does, the first one opens a value that holds the secret if it has
+  a pair (``credentials: 'password="v" otp="w"'``), also when an earlier quote on
+  the line has none (``5" token: ' password="v"'``). The text may also be cut, so
+  the first one opens a value too when at most whitespace comes before the key, the
+  flag, or the opening bracket after it (``token: ' --password "v" --otp "w``), or
+  with ``pairs``, when the first key is one whose value often holds pairs
+  (``credentials: ' & password="v" otp="w``). It closes a string otherwise
+  (``token: " & password='v' host='db1'``).
+  The value of that secret may be masked already. The backslashes before the quote
+  start at ``start``, ``cursor`` is that of _open_dq_levels, and ``memo`` that of
+  _quotes_pair_up.
+  """
+  m = _NEXT_MASKED_KEY_RE.match(text, quote_at + 1, stop)
+  if m is not None:
+    if not is_sensitive_key(m["key"]):
+      return False
+  else:
+    m = _NEXT_SECRET_KEY_RE.match(text, quote_at + 1, stop)
+    if m is None or not _is_closer_before_secret_key(text, quote_at, stop):
+      return False
+    gap = text[m.end("key") : m.end() - 1]
+    if ":" in gap and gap.count("\\") > 3:
+      # `key: "v"` is not read behind that many backslashes, so v is masked here.
+      return False
+  opened = _open_dq_levels(text, cursor, start)
+  end = -1
+  if _opens_value(text, quote_at, opened, stop, memo):
+    if text[m.end() - 1] == text[quote_at]:
+      return False
+    opens, after, closed = _quote_opens(text, quote_at, opened, stop, memo)
+    if opens or pairs or _KEY_AFTER_SPACE_RE.match(text, quote_at + 1, stop):
+      return False
+    if closed:
+      end = after
+  if end == -1 or _AFTER_STRING_RE.match(text, end, stop) is None:
+    end = _end_around_strings(text, quote_at, stop)
+  return end == -1 or _AFTER_STRING_RE.match(text, end, stop) is None
 
 
 def _opens_punctuation_value(
@@ -17985,8 +18616,9 @@ def _opens_punctuation_value(
 
   The same quote then closes the value on its line, or none does and text is
   glued to it (``'$v`` in text that was cut). A later quote that opens a value
-  of its own (``") g(password="v"``) closes nothing. The value before starts
-  at ``lo``. This is bigquery_rest._diag_opens_punctuation_value.
+  of its own (``") g(password="v"``) closes nothing. After a secret key, that
+  value may start with punctuation too (``"&token=":v"``). The value before
+  starts at ``lo``. This is bigquery_rest._diag_opens_punctuation_value.
   """
   body = quote_at + 1
   if _PUNCTUATION_VALUE_RE.match(text, body, stop) is None:
@@ -17999,17 +18631,27 @@ def _opens_punctuation_value(
     if j >= stop or text[j] in "\r\n" or (j > start and text[j] in "rn"):
       # The scan of the next value would take a quote before `)` or `,` for
       # the one that closes the value before it.
+      before_lo = _leading_backslashes(text, lo - 1)
       return _GLUED_TAIL_RE.match(text, body, start) is not None and not (
           text[body] in ",)]}"
           and text[lo - 1] == text[quote_at]
-          and _leading_backslashes(text, lo - 1) % 2 == 0
+          and (before_lo % 2 == 0 or before_lo == run)
       )
     if text[j] == text[quote_at] and j - start == run:
       before = text[start - 1]
+      if before not in "=:([{," and not before.isspace():
+        return True
+      if _opens_quoted_value(text, j, stop) and text[j + 1] not in ")&|.>":
+        return False
+      key = _key_before_value(text, body, start)
       return not (
-          (before in "=:([{," or before.isspace())
-          and _opens_quoted_value(text, j, stop)
-          and text[j + 1] not in ")&|.>"
+          key is not None
+          and is_sensitive_key(text[key[0] : key[1]])
+          and (
+              _symbol_value_starts(text, j + 1, stop)
+              if text[j + 1 : j + 2] in tuple(")&|.>")
+              else _PUNCTUATION_VALUE_RE.match(text, j + 1, stop)
+          )
       )
     i = j + 1
 
@@ -18041,14 +18683,19 @@ def _glued_after_escaped_break(text: str, pos: int, stop: int) -> bool:
   starts the next line (``\\nhost: ok``), and so does text that does not
   start with a letter, a digit, or ``_``. A secret key there starts a value
   of its own (``\\npassword=v``), and so does a word that ends with ``=`` or
-  ``:`` before a quote that opens a value (``\\nhost=\\"db1\\"``). This is
-  the rule of bigquery_rest._diag_word_follows_break.
+  ``:`` before a quote that opens a value (``\\nhost=\\"db1\\"``) or before a
+  redaction marker (``\\ndb:password=[REDACTED]``), so a second pass keeps an
+  entry that the first one masked. This is the rule of
+  bigquery_rest._diag_word_follows_break.
   """
   pos = _escaped_break_end(text, pos, stop)
   word = _GLUED_WORD_RE.match(text, pos, stop)
   if word is None or _BREAK_SECRET_KEY_RE.match(text, pos, stop) is not None:
     return False
   end = word.end()
+  marker = text.find("[REDACTED", pos, end)
+  if marker > pos and text[marker - 1] in "=:":
+    return False
   if end >= stop:
     return True
   if text[end - 1] in "=:" and _opens_quoted_value(text, end, stop):
@@ -18108,6 +18755,36 @@ def _entry_gap_start(text: str, lo: int, pos: int, tabs_only: bool) -> int:
   return i
 
 
+def _end_after_openers(
+    text: str,
+    lo: int,
+    end: int,
+    opened: int,
+    stop: int,
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> int:
+  """Returns where a value after ``lo`` ends that seems to end before ``end``, after
+  a quote. That quote opens the value of another entry when a secret key comes
+  before it and a word after it (``token=" & api_key="a' password="v"``). The value
+  then ends after that one. At most eight such quotes are read, so that the many
+  values of one line are not read again for each of them. The other arguments are
+  those of _quote_opens. This is bigquery_rest._diag_end_after_openers."""
+  for _ in range(8):
+    if (
+        text[end - 1] not in "'\""
+        or not _is_word_char(text, end, stop)
+        or not _follows_secret_key(
+            text, lo, end - 1 - _leading_backslashes(text, end - 1)
+        )
+    ):
+      break
+    after = _quote_opens(text, end - 1, opened, stop, memo)[1]
+    if after <= end:
+      break
+    end = after
+  return end
+
+
 def _next_entry_before_quote(
     text: str,
     lo: int,
@@ -18116,59 +18793,201 @@ def _next_entry_before_quote(
     stop: int,
     *,
     outer: bool = False,
+    cursor: list[int] | None = None,
+    memo: dict[tuple[int, int, int, bool], bool] | None = None,
 ) -> tuple[int, int] | None:
   """Finds the key of the next entry right before a quote.
 
   A value in quotes starts at ``lo``, and a quote that would end it is at
-  ``quote_at``, after the backslashes from ``run_start``. When the value of
-  an entry may start right after that quote (see _opens_next_entry_value)
-  and ``key=`` or ``key:`` comes right before it, after whitespace,
-  punctuation such as ``,``, ``&``, or a bracket, a quote, or an escaped
-  line break or tab, the quote opens the value of the next entry
-  (``password="abc host="db1"``,
-  ``api_key=\\'abc"token='xyz'``). The value before it then has no closing
-  quote of its own. A single quote may also come after an even run of
-  backslashes, a shell escape in a JSON string
-  (``password=\\\\'abc token=\\\\'v\\\\'``). After a secret key, the value may
-  also start with punctuation (see _opens_punctuation_value). With ``outer``,
-  the quote is a double quote that would close the string around a
-  single-quoted value, and after a secret key any character may follow it
+  ``quote_at``, after the backslashes from ``run_start``. When the value of an
+  entry may start right after that quote (see _opens_next_entry_value) and
+  ``key=`` or ``key:`` comes right before it, after whitespace, punctuation such
+  as ``,``, ``&``, or a bracket, a quote, or an escaped line break or tab, the
+  quote opens the value of the next entry (``password="abc host="db1"``,
+  ``api_key=\\'abc"token='xyz'``). The value before it then has no closing quote
+  of its own. A single quote may also come after an even run of backslashes, a
+  shell escape in a JSON string (``password=\\\\'abc token=\\\\'v\\\\'``), and a
+  double quote after an escaped backslash (``token=\\\\"v\\\\"``). After
+  a secret key, the value may also start with punctuation, when the other quotes
+  on the line show that this one opens it (see _quote_opens), or, when they do
+  not tell, the text up to the next one or right after it does (see
+  _opens_punctuation_value and _AFTER_STRING_RE). With ``outer``, the quote is a
+  double quote that would close the string around a single-quoted value, and
+  after a secret key any character may follow it
   (``token=\\\\'abc password=":v"``): the scan of that key then tells a value
-  from the end of a JSON string. Returns where the key starts and where the
-  value ends before the gap ahead of the key, or None. Each walk stops at
-  ``lo``, and a key has at most 64 characters. This is
-  bigquery_rest._diag_next_entry.
+  from the end of a JSON string. A flag with a secret name may have a space
+  before its value instead (``--token 'abc --password 'v'``).
+
+  Returns where the key starts and where the value ends, or None. The value ends
+  before the gap ahead of the key, unless that word may be a part of the secret.
+  It may be one in text that was cut, as the quote may close the value too, when
+  nothing comes before it (``password="b_token="v"``), or when it comes after
+  ``=`` or ``:`` and is no plain key (``password="a=b_token="v"``). The value
+  then ends where that of the next entry does, and so does one that only holds a
+  gap (``token=" & password="v"``), or one before a secret key in quotes
+  (``api_key: "a, 'password': "v"``). Each walk stops at ``lo``, and a key has at
+  most 64 characters. ``cursor`` is that of _open_dq_levels, and ``memo`` that
+  of _quotes_pair_up. This is bigquery_rest._diag_next_entry.
   """
+  if run_start - 1 > lo and text[run_start - 1] in "'\"":
+    # The quote before this one opens the value, which starts with a quote.
+    quote_at = run_start = run_start - 1
+    run_start -= _leading_backslashes(text, quote_at)
+    outer = False
   run = quote_at - run_start
-  if run not in (0, 1, 3, 7) and not (
-      run in (2, 4, 6, 8) and text[quote_at] == "'"
+  if (
+      run > _MAX_QUOTE_ESCAPE
+      if text[quote_at] == "'"
+      else _quote_open_bs_level(run) > 7
   ):
+    # Many levels of JSON write the quote this way.
     return None
-  i = _entry_gap_start(text, lo, run_start, True)
-  # Escaped line breaks may come there too (see _skip_escaped_space).
-  while (start := _escape_start_before(text, lo, i)) != i:
-    i = _entry_gap_start(text, lo, start, True)
-  if i <= lo or text[i - 1] not in "=:":
+  key = _key_before_value(text, lo, run_start)
+  if key is None:
     return None
-  key_end = _entry_gap_start(text, lo, i - 1, True)
-  i = key_end
-  floor = max(lo, key_end - 64)
-  while i > floor and text[i - 1] in _NEXT_ENTRY_KEY_CHARS:
-    i -= 1
-  if i < key_end and text[i] in "rnt" and i > lo and text[i - 1] == "\\":
-    # The letter belongs to an escaped line break or tab (`\nhost=`).
-    i += 1
-  if i >= key_end or not (text[i].isalpha() or text[i] == "_"):
+  i, key_end, is_flag = key
+  secret = is_sensitive_key(text[i:key_end])
+  if not secret and (is_flag or i >= key_end or text[i] in "0123456789.-"):
     return None
-  if not _opens_next_entry_value(text, quote_at, stop) and not (
-      is_sensitive_key(text[i:key_end])
-      and (outer or _opens_punctuation_value(text, lo, quote_at, run, stop))
-  ):
+  opens: bool | None = _opens_next_entry_value(text, quote_at, stop) or None
+  if not secret and not opens:
     return None
-  end = _entry_gap_start(text, lo, i, False)
-  if end == i or end <= lo:
+  string_end = -1
+  opened = 0
+  one = closed = False
+  if secret and not outer:
+    if memo is not None:
+      depth = _leading_backslashes(text, lo - 1)
+      opened = _open_dq_levels(text, cursor, lo - 1 - depth)
+      if text[lo - 1] == '"':
+        # A string that seems to be open at the level of this quote is not.
+        opened &= _quote_open_bs_level(depth)
+      tells, string_end, closed = _quote_opens(
+          text, quote_at, opened, stop, memo
+      )
+      opens = opens or tells
+      one = opens is None and not closed and (not run or text[quote_at] == '"')
+    if opens is False or (
+        opens is None
+        and not _opens_punctuation_value(text, lo, quote_at, run, stop)
+        and not (closed and _AFTER_STRING_RE.match(text, string_end, stop))
+    ):
+      return None
+  if i <= lo:
+    if not opens or string_end == -1:
+      return None
+    return i, _end_after_openers(text, lo, string_end, opened, stop, memo)
+  end = i
+  if secret and text[i - 1] in "=:":
+    # `db:` or `db=` may come right before a secret key.
+    plain = _PLAIN_SECRET_KEY_RE.fullmatch(text, i, key_end) is not None
+    if plain or string_end != -1:
+      end -= 1
+      one = one or not plain
+  end = _entry_gap_start(text, lo, end, False)
+  if end == i or end <= lo and string_end == -1:
     return None
+  if secret and not outer:
+    # No string ends right before a word.
+    fits = not closed or _AFTER_STRING_RE.match(text, string_end, stop) is not None
+    if _is_closer_before_secret_key(text, quote_at, stop, string_end if fits else -1):
+      return None
+  if text[i - 1] in "'\"":
+    # The scan for the value of a key in quotes knows fewer levels of JSON.
+    one = one or text[_backslash_run_end(text, key_end, quote_at)] == text[i - 1]
+  if string_end != -1 and (one or end <= lo):
+    end = _end_after_openers(text, lo, string_end, opened, stop, memo)
   return i, end
+
+
+def _may_open_value(
+    text: str,
+    quote_at: int,
+    opened: int,
+    stop: int,
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> bool:
+  """True when the quote at ``quote_at``, right after a secret key, may open a
+  value: the other quotes on the line show it (see _quote_opens), or, when they do
+  not tell, what comes after it or after its string does. The other arguments are
+  those of _quote_opens. This is bigquery_rest._diag_may_open_value."""
+  opens, string_end, closed = _quote_opens(text, quote_at, opened, stop, memo)
+  if opens is not None:
+    return opens
+  return _opens_next_entry_value(text, quote_at, stop) or (
+      closed and _AFTER_STRING_RE.match(text, string_end, stop) is not None
+  )
+
+
+def _secret_key_at_end(
+    text: str,
+    lo: int,
+    end: int,
+    stop: int,
+    cursor: list[int] | None,
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> tuple[int, int, bool] | None:
+  """Finds the secret key at the end of an unquoted value that starts at ``lo``
+  and stops at ``end``, when the value of that key comes next.
+
+  An unquoted value stops at a space or a quote, so it may take in the key of
+  the next entry (``user=x&password='v'``, ``user=x&password = v``). It does not
+  when the quote closes a string around the value (``"password=x_token="``), or
+  when only a space follows (``password=x_token= host=db1``): the value itself
+  may end so, as padded Base64 does. After a plain key or flag, the value may
+  come after a space too (``user=x&token= v``, ``user=x&--token v``), but
+  another field is none (see _NO_VALUE_RE).
+
+  Returns where the value ends before the gap ahead of that key, where the value
+  of the key starts, and whether the key is certain: a plain one such as
+  ``password`` or ``--token``. Any other one (``x_token``) may be a part of the
+  value. One ``=`` or ``:`` may end the gap (``db:password='v'``). A key has at
+  most 64 characters. ``cursor`` and ``memo`` are those of
+  _next_entry_before_quote. This is bigquery_rest._diag_secret_key_at_end.
+  """
+  sep = end - _leading_backslashes(text, end)
+  while (start := _escape_start_before(text, lo, sep)) != sep:
+    sep = start
+  glued = sep > lo and text[sep - 1] in "=:"
+  key_end = sep - 1 if glued else end
+  key = key_end
+  floor = max(lo, key_end - 64)
+  while key > floor and text[key - 1] in _NEXT_ENTRY_KEY_CHARS:
+    key -= 1
+  if key < key_end and text[key] in "rnt" and text[key - 1] == "\\":
+    key += 1
+  if not _bare_secret_entry_starts(text, key, stop):
+    return None
+  plain = _PLAIN_SECRET_KEY_RE.fullmatch(text, key, key_end) is not None
+  if glued or text.startswith("--", key):
+    # A flag needs a space before its value, and only a plain key may have one.
+    spaced = text[end : end + 1].isspace()
+    if not (plain if spaced else glued):
+      return None
+    start = _VALUE_SPACE_RE.match(text, end, stop).end()
+    if start == end:
+      # The value holds the backslashes before a quote that a shell escapes.
+      start -= _leading_backslashes(text, end)
+    quote_at = _backslash_run_end(text, start, stop)
+    if quote_at < stop and text[quote_at] in "'\"":
+      opened = _open_dq_levels(text, cursor, lo)
+      if not _may_open_value(text, quote_at, opened, stop, memo):
+        return None
+    elif _REDACTED_VALUE_RE.match(text, start, stop) is None and (
+        not spaced or _NO_VALUE_RE.match(text, start, stop) is not None
+    ):
+      return None
+  else:
+    m = _KEY_SEPARATOR_RE.match(text, end, stop)
+    if m is None:
+      return None
+    start = m.end()
+  gap = key if key == lo else _entry_gap_start(
+      text, lo, key - (text[key - 1] in "=:"), False
+  )
+  if lo < gap == key:
+    return None
+  return gap, start, plain
 
 
 def _after_escaped_break(text: str, pos: int, stop: int) -> int:
@@ -18216,7 +19035,7 @@ def _entry_follows_marker(text: str, pos: int, stop: int) -> bool:
   if q < stop and text[q] in "'\"":
     run = q - rest
     return (
-        run in (0, 1, 3, 7) or (run in (2, 4, 6, 8) and text[q] == "'")
+        run in (0, 1, 3, 7) or (_is_shell_escape(run) and text[q] == "'")
     ) and (
         _opens_quoted_value(text, rest, stop)
         or (text[q] == '"' and is_sensitive_key(entry.group(1)))
@@ -18253,39 +19072,227 @@ def _bare_marker_ends_at(text: str, pos: int) -> bool:
 def _glued_after_quote(text: str, pos: int) -> bool:
   """True when the text at ``pos``, right after the closing quote of a value,
   is glued to the value: text where a bare marker would not end the value (see
-  _bare_marker_ends_at), or, after an escaped line break or tab, a glued word.
+  _bare_marker_ends_at), or, after an escaped line break or tab, a glued word
+  that does not start with the secret key of the next entry.
   """
-  after = _after_escaped_break(text, pos, len(text))
+  n = len(text)
+  after = _after_escaped_break(text, pos, n)
   if after != -1:
-    return _glued_after_escaped_break(text, after, len(text))
+    entry = _BREAK_SECRET_ENTRY_RE.match(text, _escaped_break_end(text, after, n))
+    if entry is not None and is_sensitive_key(entry.group(1)):
+      return False
+    return _glued_after_escaped_break(text, after, n)
   return not _bare_marker_ends_at(text, pos)
 
 
-# What ends the text after an escaped apostrophe: a quote or the line.
-_APOSTROPHE_STOP_RE = re.compile(r"['\"\r\n]")
-# A flag or a scheme at the end of a word glued to an escaped apostrophe: its
-# value comes after a space.
+# A word right after a closing quote. It is none when it is a key: `host=`, or
+# `host": ` in text whose quotes do not pair up.
+_JOINED_WORD_RE = re.compile(
+    r"(?![A-Za-z0-9_][A-Za-z0-9_.-]{0,63}(?:[ \t]*[:=]|\\*['\"][ \t]*:))[\w$]"
+)
+
+
+# A word that ends in a flag, before its value (`'v's--token w`).
+_GLUED_FLAG_RE = re.compile(
+    r"[A-Za-z0-9_.-]{0,63}?--([A-Za-z0-9][A-Za-z0-9_.-]{0,63})(?:\s|\\+[rnt])+\S"
+)
+# A key in quotes right after a closing quote (`'v'"token": `). It is no part of the
+# value before it.
+_GLUED_KEY_RE = re.compile(
+    r"\\*(['\"])[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\\*\1(?:\s|\\+[rnt])*[:=]"
+)
+
+
+# A quote between two strings that a shell joins: an apostrophe after a backslash, or
+# one in double quotes (`'it'\''s'`, `'it'"'"'s'`).
+_JOINED_QUOTE_RE = re.compile(r"(?:(\\+)'|(\\*)\"(\\*)'\2\")(?=(\\*)')")
+
+# An apostrophe after a string: the one of a possessive (``"abc"'s owner``), or one
+# before an apostrophe that a shell command writes (``"abc"'\''``). It opens no string.
+_APOSTROPHE_RE = re.compile(r"'(?:s(?![\w'\"])|\\+'')")
+
+
+# The code between two strings that an operator joins (`"token=" + quote("abc")`).
+_CODE_GAP_RE = re.compile(r"\s*[+%]\s*(?:[\w.]*\()*[bfru]{0,2}", re.IGNORECASE)
+
+
+# A word glued to an escaped apostrophe, which may start with any symbol, also
+# one that JSON escapes (`\u00a3`), and the `=` or `:` after it when it ends in
+# a key.
+_APOSTROPHE_WORD_RE = re.compile(
+    r"((?:[^\s'\",;}\\]|\\+[^\\rnt'\"\s]"
+    r"|(?<![=:(\[{&|<>])(?:\\*\"(?=\w)|\\+'(?=[^\s'\",;:)}\]\\])))+)"
+    r"(?:\s*[:=])?"
+)
+# The same after `,`, `;`, or a closing bracket, which often follow the quote
+# that closes a value: one long word up to a quote or the end of the text.
+_BRACKET_TAIL_RE = re.compile(
+    r"[,;)}\]]+[^\s'\"\\,;:=()\[\]{}&|<>]{4,}"
+    r"(?:'(?=[\s,;:)}\]\"\\]|\Z)|(?=\\*(?:\"|\Z)))"
+)
+# A flag or a scheme at the end of such a word: its value comes after a space.
 _APOSTROPHE_FLAG_RE = re.compile(
     r"(?:--[A-Za-z0-9]\w*(?:-\w+)*|(?i:bearer|basic))$"
 )
-# What follows a value inside such a word: the next parameter (`&host='db1'`)
-# or shell command (`&&login --user bob`).
-_APOSTROPHE_NEXT_RE = re.compile(r"&[A-Za-z_][\w.-]*=$|&&|\|\|")
+# Shell operators that end such a word: at its end, or `&` before the key of an
+# entry whose value is in quotes (`&host='v'`). Any other one may be part of the
+# secret, but `&&` and `||` end the word too when more text follows it and it
+# holds no quotes.
+_WORD_END_RE = re.compile(
+    r"(?<![&|<>])(?:[&|<>]+(?=\s|\Z)"
+    r"|&+(?=[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\s*[:=]\s*(?:'[^\s'\",;:)}\]\\]"
+    r"|(\\*)\"[^\s'\",;:)}\]\\][^'\"\\\r\n]*\1\")))"
+)
+_COMMAND_END_RE = re.compile(rf"&&|\|\||{_WORD_END_RE.pattern}")
 # What may come between a key's separator and the first character of its value.
 _VALUE_GAP_RE = re.compile(r"(?:\s|\\+[rnt])*(\\*['\"])?")
 
 
-def _apostrophe_word_re(run: int) -> re.Pattern[str]:
-  """Returns the pattern of a word glued to an apostrophe that ``run``
-  backslashes escape, and the ``=`` or ``:`` after it when it ends in a key.
+def _escape_letter_in_secret(text: str, pos: int, run: int, stop: int) -> int:
+  """Returns where the ``r``, ``n``, or ``t`` of an escape at ``pos`` is when the
+  escape is part of a secret in quotes that ``run`` backslashes escape, or -1.
 
-  The word may start with any symbol. At that level of escaping, twice as many
-  backslashes are one of its characters. Any other backslashes end it before a
-  quote, ``n``, ``r``, or ``t``, but not in ``\\u00a3`` or ``\\/``.
+  Each JSON string around the secret doubles its backslashes. When ``run`` does
+  not divide their number, the escape is a line break or tab of such a string.
+  With more than ``run``, there are escaped ones of the secret among them
+  (``'it\\'\\\\n1'``). With as many, the escape is one of the secret when text is
+  glued to it (see _glued_after_escaped_break). The escapes right after it are
+  then in the same break (``\\n\\t``), so the last one counts, and a long break is
+  read once.
   """
-  return re.compile(
-      rf"((?:[^\s'\",;}}\\]|\\{{{2 * run}}}|\\+(?![\\nrt'\"]|$))+)(?:\s*[:=])?"
+  after = _backslash_run_end(text, pos, stop)
+  count = after - pos
+  if not count or count % run or after >= stop or text[after] not in "rnt":
+    return -1
+  if count == run:
+    if not _glued_after_escaped_break(text, after + 1, stop):
+      return -1
+    nxt = after
+    while nxt < stop and text[nxt] in "rnt":
+      after = nxt
+      nxt = _backslash_run_end(text, after + 1, stop)
+      if nxt == after + 1 or (nxt - after - 1) % run:
+        break
+  return after
+
+
+def _follows_secret_key(text: str, lo: int, pos: int) -> bool:
+  """True when a secret key after ``lo`` comes right before ``pos`` (see
+  _key_before_value). This is bigquery_rest._diag_follows_secret_key."""
+  key = _key_before_value(text, lo, pos)
+  return key is not None and is_sensitive_key(text[key[0] : key[1]])
+
+
+def _next_plain_quote(
+    text: str, lo: int, unit: int, stop: int, opened: int
+) -> tuple[int, int, bool]:
+  """Finds the first single quote after ``lo`` that _closing_quote_after may take.
+
+  Returns where it starts and ends. When the line or the string around the value
+  ends first, that is where the search stopped, and -1. The last item tells
+  whether a double quote that no word holds comes before it.
+  """
+  at = lo
+  loose = False
+  break_end = -1
+  while (m := _QUOTE_EVENT_RE.search(text, at, stop)) is not None:
+    start, at = m.span()
+    run = at - 1 - start
+    ch = text[at - 1]
+    if ch == '"':
+      word_after = _is_word_char(text, at, stop)
+      if _is_outer_quote(run, unit, opened) and not word_after:
+        return start, -1, loose
+      if not word_after or not _is_word_char(text, start - 1, stop):
+        loose = True
+    elif ch != "'":
+      if ch in "\r\n":
+        return start, -1, loose
+      if at > break_end and _glued_after_escaped_break(text, at, stop):
+        # The secret goes on after the line break, unless a key comes there.
+        at = _escaped_break_end(text, at, stop)
+        if text[_GLUED_WORD_RE.match(text, at, stop).end() - 1] in "=:":
+          return start, -1, loose
+      elif run % unit:
+        return start, -1, loose
+      elif at > break_end:
+        break_end = _escaped_break_end(text, at, stop)
+    elif not run & unit:
+      return start, at, loose
+  return stop, -1, loose
+
+
+def _closing_quote_after(
+    text: str,
+    lo: int,
+    unit: int,
+    stop: int,
+    glued: bool,
+    opened: int,
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> tuple[int, int] | None:
+  """Finds the quote that closes a value in plain single quotes after an
+  apostrophe in it that ``unit`` backslashes escape and that ends at ``lo``.
+
+  It is the first single quote on the line, and in the string around the value,
+  that is not escaped, unless it opens another value. After a word it opens
+  none, so it closes the value when the text at ``lo`` is ``glued`` to the
+  apostrophe, and only words hold double quotes up to there. Else what comes
+  right after it may tell (see _NOT_AFTER_STRING_RE), or the quotes on the rest
+  of the line do (see _quotes_pair_up): they pair up after the one that closes
+  the value, or else after the apostrophe, which then ended the value itself, as
+  in a shell (``'abc\\' && cut -d ',' f``). When neither or both is so, as in
+  text that was cut, the character after the quote decides (see
+  _AFTER_STRING_RE), unless a secret key comes right before the quote.
+
+  Returns where the quote starts, with the backslashes before it, and where it
+  ends, or None. As it is no later than the quote that opens the next such value,
+  a line is read once for all of them. This is
+  bigquery_rest._diag_closing_quote_after.
+  """
+  start, at, loose = _next_plain_quote(text, lo, unit, stop, opened)
+  if at == -1:
+    return None
+  if (
+      glued
+      and not loose
+      and not _is_single_quote_opener(text, start)
+      and _escape_start_before(text, lo, start) == start
+  ):
+    return start, at
+  if _NOT_AFTER_STRING_RE.match(text, at, stop) is not None:
+    return None
+  closes = _quotes_pair_up(text, at, unit, opened, False, stop, memo)
+  # No string comes right after the one that the apostrophe ends.
+  ended = text[_backslash_run_end(text, lo, stop)] != '"' and _quotes_pair_up(
+      text, lo, unit, opened, True, stop, memo
   )
+  if closes == ended:
+    after = _AFTER_STRING_RE.match(text, at, stop)
+    closes = after is not None and not _follows_secret_key(text, lo, start)
+  return (start, at) if closes else None
+
+
+def _secret_end_before_key(text: str, lo: int, pos: int) -> int:
+  """Returns where a secret ends before a key at ``pos``, no earlier than ``lo``.
+
+  It ends before the operators right ahead of the key (``x&token:``), if any, or
+  else after its last word (``x).token:``). An escaped line break or tab after
+  that word stays too. This is bigquery_rest._diag_secret_end_before_key.
+  """
+  end = pos
+  while end > lo and text[end - 1] in "&|<>":
+    end -= 1
+  if end < pos:
+    return end
+  while end > lo:
+    if (start := _escape_start_before(text, lo, end)) != end:
+      end = start
+    elif text[end - 1].isalnum() or text[end - 1] in "_$":
+      break
+    else:
+      end -= 1
+  return end
 
 
 def _apostrophe_tail_end(
@@ -18294,84 +19301,161 @@ def _apostrophe_tail_end(
     val_end: int,
     nul_bounds: tuple[int, ...],
     masked: set[int],
-) -> int:
+    stop_chars: frozenset[str],
+    dq_cursor: list[int],
+    pair_memo: dict[tuple[int, int, int, bool], bool],
+) -> tuple[int, bool, tuple[int, int] | None]:
   """Returns where the text ends that may belong to a value in plain single
-  quotes after an escaped apostrophe, or ``val_end`` when none may.
+  quotes after an escaped apostrophe, or ``val_end`` when none may, whether that
+  text ends before a key that must stay in sight, and where the text in the
+  quotes starts and ends, or None when no closing quote is found.
 
   After backslashes, a shell closes the value at the first quote (``'abc\\'``),
   but Python source and a JSON string that holds it escape an apostrophe
-  (``'it\\'s'``). Text glued to that quote may then be the rest of the secret,
-  up to a later quote on the line that is not escaped. A quote after a space,
-  ``=``, ``:``, or an opening bracket opens another value instead
-  (``'abc\\'&&login --token 'v'``), and one after a double quote may be outside
-  the string around the value. Without a closing quote, as in text that was
-  cut, the word glued to the first one may still belong to the secret, unless
-  it starts with a secret key or flag, or holds one whose value starts at none
-  of the offsets in ``masked`` (``'abc\\'||token: v``): bigquery_rest may mask
-  that value, but only while it can see the key. The next parameter, or a shell
-  command after ``&&`` or ``||``, ends the word when more text follows it.
+  (``'it\\'s'``). The text after that quote may then be the rest of the secret,
+  up to the quote that closes it (see _closing_quote_after), and so may a word
+  joined to that one, which ends at one of ``stop_chars``. ``dq_cursor`` tracks
+  the open strings for calls with values in order (see _open_dq_levels), and
+  ``pair_memo`` keeps what _quotes_pair_up found.
+
+  Without a closing quote, as in text that was cut, the word glued to the first
+  one may still belong to the secret, up to a shell operator that ends a command
+  or comes before the next entry (see _WORD_END_RE). It does not when it starts
+  with a secret key or flag. When it holds one whose value starts at none of the
+  offsets in ``masked`` (``'abc\\'x&token: v``), the text ends before that key (see
+  _secret_end_before_key): bigquery_rest may mask that value, but only while it
+  can see the key.
 
   This only guesses, so callers mask this text but still scan it for other
   secrets.
   """
+  n = len(text)
   quote_at = val_end - 1
   run = _leading_backslashes(text, quote_at)
+  if text[val_start] not in "'\"\\":
+    # An unquoted value may go on in quotes (see _secret_key_at_end).
+    val_start = max(val_start, text.find("'", val_start, quote_at))
   if (
       text[val_start] != "'"
+      or text[val_start - 1 : val_start] == "\\"
       or text[quote_at] != "'"
       or not 0 < run < quote_at - val_start
   ):
-    return val_end
+    return val_end, False, None
+  # In JSON, the backslashes double at each level, so the lowest bit of the run is
+  # the part that escapes the quote. The rest are backslashes of the secret.
+  run_start = quote_at - run
+  run &= -run
   nb_idx = bisect_right(nul_bounds, quote_at)
-  stop = nul_bounds[nb_idx] if nb_idx < len(nul_bounds) else len(text)
+  stop = nul_bounds[nb_idx] if nb_idx < len(nul_bounds) else n
   after = _backslash_run_end(text, val_end, stop)
+  body = max(val_end, _escape_letter_in_secret(text, val_end, run, stop))
+  glued = text[after : after + 1] == "'" or _glued_after_quote(text, body)
+  opened = _open_dq_levels(text, dq_cursor, val_start)
   if (
-      text[after : after + 1] != "'"
-      and (after == val_end or (after - val_end) % (2 * run))
-      and not _glued_after_quote(text, val_end)
+      run > 1 << opened.bit_length()
+      and not _is_word_char(text, val_end, stop)
+      and not _follows_secret_key(text, val_start, run_start)
   ):
-    return val_end
-  m = _APOSTROPHE_STOP_RE.search(text, val_end, stop)
-  while m is not None and m.group() == "'":
-    start = m.start() - _leading_backslashes(text, m.start())
-    # In JSON, the backslashes double at each level, so the lowest bit of the
-    # run is the one that escapes the quote.
-    if not (m.start() - start) & run & -run:
-      if (
-          text[start - 1] not in "=:([{,"
-          and not text[start - 1].isspace()
-          and _escape_start_before(text, val_end, start) == start
-      ):
-        return m.end()
-      break
-    m = _APOSTROPHE_STOP_RE.search(text, m.end(), stop)
-  word = _apostrophe_word_re(run).match(text, val_end, stop)
+    # Fewer strings are open around the value, so these backslashes are all part
+    # of it (`'abc\\'` in Python source).
+    return val_end, False, None
+  closer = _closing_quote_after(
+      text, val_end, run, stop, glued, opened, pair_memo
+  )
+  if closer is not None:
+    start, end = closer
+    literal = (val_start + 1, end - 1)
+    if text[start - 1] == '"':
+      # Both quotes stay, as after a word that ends there.
+      return start - 1 - _leading_backslashes(text, start - 1), False, literal
+    if _JOINED_WORD_RE.match(text, end, stop) is None:
+      return end, False, literal
+    i = end
+    while i < stop and text[i] not in stop_chars and text[i] not in "\\\f\v":
+      i += 1
+    key = _secret_key_at_end(text, end, i, stop, dq_cursor, pair_memo)
+    return key[0] if key is not None and key[2] else i, False, literal
+  if not glued:
+    tail = _BRACKET_TAIL_RE.match(text, val_end, stop)
+    if tail is None:
+      return val_end, False, None
+    end = tail.end()
+    after = _backslash_run_end(text, end, stop)
+    return after - (after - end) % (2 * run), False, None
+  word = _APOSTROPHE_WORD_RE.match(text, body, stop)
   if word is None:
-    return val_end
-  keys = list(_GLUED_ASSIGN_START_RE.finditer(text, val_end, word.end()))
-  keys.extend(_APOSTROPHE_FLAG_RE.finditer(text, val_end, word.end(1)))
+    return val_end, False, None
+  while (after := _escape_letter_in_secret(text, word.end(1), run, stop)) != -1:
+    word = _APOSTROPHE_WORD_RE.match(text, after, stop)
+  end = word.end(1)
+  more = text[end : end + 1].isspace()
+  # Backslashes after the word belong to the secret, but not one that escapes a
+  # quote.
+  after = _backslash_run_end(text, end, stop)
+  if text[after : after + 1].isspace():
+    end = after
+  else:
+    end = after - (after - end) % (2 * run)
+    more = more or text[end : end + 1] == "'"
+  more = more and text.find('"', body, end) == text.find("'", body, end) == -1
+  op = (_COMMAND_END_RE if more else _WORD_END_RE).search(
+      text, val_end, min(stop, word.end() + 80)
+  )
+  if op is not None and op.start() < end:
+    end = op.start()
+  keys = list(_GLUED_ASSIGN_START_RE.finditer(text, body, word.end()))
+  keys.extend(_APOSTROPHE_FLAG_RE.finditer(text, body, word.end(1)))
   for key in keys:
     name = key.group().rstrip("=:").rstrip().lstrip("-")
     if name.lower() in ("bearer", "basic") or is_sensitive_key(name):
+      start = key.start()
       gap = _VALUE_GAP_RE.match(text, key.end(), stop)
-      if key.start() == val_end or masked.isdisjoint((gap.start(1), gap.end())):
-        # An escaped line break or tab before the key still ends the secret.
-        at = text.rfind("\\", val_end, key.start())
-        if at == -1 or text[at + 1] not in "nrt":
-          return val_end
-        return at + 1 - _leading_backslashes(text, at + 1)
-  end = word.end(1)
-  if text[end : end + 1] == "'" or text[end : end + 1].isspace():
-    following = _APOSTROPHE_NEXT_RE.search(text, val_end, end)
-    if following is not None:
-      return following.start()
-  return end
+      if masked.isdisjoint((gap.start(1), gap.end())):
+        if start == body:
+          # The secret may run up to the last part of the name (`x.token:`),
+          # which is all that bigquery_rest needs.
+          part = _BREAK_SECRET_KEY_RE.search(text, body, key.end())
+          start = body if part is None else part.start()
+        return min(end, _secret_end_before_key(text, val_end, start)), True, None
+      if start == body:
+        return val_end, False, None
+      if text[start - 1] in "&|<>":
+        return min(end, _secret_end_before_key(text, val_end, start)), False, None
+  return end, False, None
 
 
-def _assign_val_mask_span(
+def _text_in_quotes(
+    text: str, val_start: int, val_end: int
+) -> tuple[int, int] | None:
+  """Returns where the text in the quotes of a value starts and ends, or None
+  when its own quote does not close it. The quotes may be escaped, also single
+  ones by a shell, after an even run of backslashes."""
+  bs = 0
+  while val_start + bs < val_end and text[val_start + bs] == "\\":
+    bs += 1
+  body = val_start + bs + 1
+  close_at = val_end - 1 - bs
+  if close_at <= body:
+    return None
+  quote = text[val_start + bs]
+  if quote not in ('"', "'") or text[val_end - 1] != quote:
+    return None
+  if bs not in (0, 1, 3, 7) and not (quote == "'" and _is_shell_escape(bs)):
+    return None
+  if bs:
+    run_start = val_end - 1
+    while run_start > body and text[run_start - 1] == "\\":
+      run_start -= 1
+    if not _matches_bs_quote_count(val_end - 1 - run_start, bs):
+      return None
+  return body, close_at
+
+
+def _assign_val_span(
     text: str, val_start: int, val_end: int, keep_quotes: bool = False
-) -> tuple[int, int]:
-  """Returns the part of an assignment value to mask.
+) -> tuple[int, int, str, int, int]:
+  """Returns the span that masks an assignment value.
 
   A value in escaped quotes that its own quote closes (``key=\\"v\\"`` in a
   JSON string) is masked inside its quotes. Both quotes stay, so JSON stays
@@ -18383,36 +19467,33 @@ def _assign_val_mask_span(
   backslashes (``key=\\\\'v\\\\'&next=1`` in a JSON string), that its own
   quote closes. Without the quotes, a second pass, or bigquery_rest after
   this module, would mask that text with the marker before it. Any other
-  value is masked whole.
+  value is masked whole. When such text follows one that ends in the quotes of
+  another value (see _scan_assign_val_part), its marker is in quotes.
   """
-  bs = 0
-  while val_start + bs < val_end and text[val_start + bs] == "\\":
-    bs += 1
-  body = val_start + bs + 1
-  close_at = val_end - 1 - bs
-  if close_at <= body:
-    return val_start, val_end
-  quote = text[val_start + bs]
-  if quote not in ('"', "'") or text[val_end - 1] != quote:
-    return val_start, val_end
-  if bs not in (0, 1, 3, 7) and not (quote == "'" and bs in (2, 4, 6, 8)):
-    return val_start, val_end
-  if bs:
-    run_start = val_end - 1
-    while run_start > body and text[run_start - 1] == "\\":
-      run_start -= 1
-    if not _matches_bs_quote_count(val_end - 1 - run_start, bs):
-      return val_start, val_end
-    if bs & 1:
-      return body, close_at
-  if keep_quotes or _glued_after_quote(text, val_end):
-    return body, close_at
-  return val_start, val_end
+  inner = _text_in_quotes(text, val_start, val_end)
+  glued = _glued_after_quote(text, val_end)
+  if inner is not None and (
+      (inner[0] - val_start) % 2 == 0 or keep_quotes or glued
+  ):
+    return *inner, REDACTED, 1, 1
+  if inner is None and glued and text[val_end - 1] in "'\"":
+    run = _quote_open_bs_level(_leading_backslashes(text, val_end - 1))
+    quote = text[val_end - 1 - run : val_end]
+    return val_start, val_end, f"{quote}{REDACTED}{quote}", 1, 1
+  return val_start, val_end, REDACTED, 1, 1
 
 
 # The text between two strings of JSON or of a Python repr (`, ` in
-# `"a", "b"`): punctuation and whitespace only.
-_STRING_GAP_RE = re.compile(r"[\s,:;{}\[\]()]*")
+# `"a", "b"`): punctuation and whitespace, and numbers, booleans, or nulls
+# between them (`,[1],` in `"a",[1],"b"`).
+_STRING_GAP_RE = re.compile(
+    r"[\s,:;{}\[\]()]*|\s*[,:}\]](?:[\s,:{}\[\]]"
+    r"|(?:[Tt]rue|[Ff]alse|null|None|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"
+    r"(?=[\s,:}\]]))*[,:{\[]\s*"
+)
+
+# A number or another word between two colons, which never comes between two strings.
+_COLON_VALUE_RE = re.compile(r"\s*:[\s:]*[^\s,:;{}\[\]()]+[\s:]*:\s*")
 
 
 def _is_blank_or_redacted_assign_val(val: str) -> bool:
@@ -18422,10 +19503,10 @@ def _is_blank_or_redacted_assign_val(val: str) -> bool:
   inside a JSON string), or in single quotes after an even run of
   backslashes, a shell escape in a JSON string
   (``key=\\\\'[REDACTED]\\\\'``), so such a value keeps both of its
-  quotes. A value in quotes that holds only punctuation and whitespace is
-  the gap between two strings, as in ``{"k": "password=", "b": 1}``: its
-  first quote closes the string that holds the key, so there is no value
-  to mask.
+  quotes. A value in quotes that holds only what may come between two
+  strings (see _STRING_GAP_RE) is that gap, as in
+  ``{"k": "password=", "b": 1}``: its first quote closes the string that
+  holds the key, so there is no value to mask.
   """
   if val in ('""', "''") or _is_already_redacted_val(val):
     return True
@@ -18439,7 +19520,7 @@ def _is_blank_or_redacted_assign_val(val: str) -> bool:
   bs = len(val) - len(val.lstrip("\\"))
   if (
       len(val) < 2 * bs + 2
-      or not (bs & 1 or (bs in (2, 4, 6, 8) and val[bs] == "'"))
+      or not (bs & 1 or (_is_shell_escape(bs) and val[bs] == "'"))
       or val[bs] not in ('"', "'")
       or val[-1] != val[bs]
       or val[len(val) - 1 - bs : len(val) - 1] != "\\" * bs
@@ -18450,6 +19531,44 @@ def _is_blank_or_redacted_assign_val(val: str) -> bool:
       _STRING_GAP_RE.fullmatch(inner) is not None
       or _is_already_redacted_val(inner)
   )
+
+
+def _is_no_assign_val(
+    text: str,
+    val_start: int,
+    val_end: int,
+    stop: int,
+    cursor: list[int],
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> bool:
+  """True when the assignment value from ``val_start`` to ``val_end`` is none to
+  mask (see _is_blank_or_redacted_assign_val).
+
+  A number between punctuation in quotes (``password=":740261,"``) may also be the
+  gap between two strings (``{"password=":740261,"b":1}``). It is a value unless the
+  quotes after it, up to ``stop``, show that the first one closes a string. One
+  between two colons is no such gap. The string that seems to be open before the first
+  quote tells nothing, as it may start at a stray quote
+  (``x="cut password=":740261,"``) or end with its line. ``cursor`` is that of
+  _open_dq_levels, and ``memo`` that of _quotes_pair_up.
+  """
+  val = text[val_start:val_end]
+  if not _is_blank_or_redacted_assign_val(val):
+    return False
+  quote_at = _backslash_run_end(text, val_start, val_end)
+  if text[quote_at : quote_at + 1] not in ("'", '"') or not any(
+      ch.isalnum() for ch in val
+  ):
+    return True
+  if _REDACTED_VALUE_RE.match(text, quote_at + 1, val_end) is not None:
+    return True
+  end = val_end - 1 - _leading_backslashes(text, val_end - 1)
+  if _COLON_VALUE_RE.fullmatch(text, quote_at + 1, end) is not None:
+    return False
+  opened = _open_dq_levels(text, cursor, val_start)
+  if text[quote_at] == '"':
+    opened &= _quote_open_bs_level(quote_at - val_start)
+  return _quote_opens(text, quote_at, opened, stop, memo)[0] is False
 
 
 def _find_unescaped_dq_cached(
@@ -18582,6 +19701,8 @@ def _scan_escaped_quote_assign_end(
     stop: int,
     *,
     open_levels: int = 0,
+    cursor: list[int] | None = None,
+    memo: dict[tuple[int, int, int, bool], bool] | None = None,
 ) -> int:
   """Returns the end of an assignment value that opens with an escaped quote.
 
@@ -18601,7 +19722,8 @@ def _scan_escaped_quote_assign_end(
   _glued_after_escaped_break), so that text is masked with the value. A
   quote that would close the value or an outer string but opens the value
   of the next entry instead (see _next_entry_before_quote) ends the value
-  before the gap ahead of that entry's key. Runs in O(end - body) time.
+  before the gap ahead of that entry's key. ``cursor`` and ``memo`` are those of
+  _next_entry_before_quote. Runs in O(end - body) time.
   """
   i = body
   while i < stop:
@@ -18615,7 +19737,9 @@ def _scan_escaped_quote_assign_end(
     if ch != "\\":
       if ch == quote:
         # An unescaped quote closes the string that holds the value.
-        entry = _next_entry_before_quote(text, body, k, k, stop)
+        entry = _next_entry_before_quote(
+            text, body, k, k, stop, cursor=cursor, memo=memo
+        )
         return k if entry is None else entry[1]
       if (
           ch == '"'
@@ -18636,7 +19760,9 @@ def _scan_escaped_quote_assign_end(
     if nxt == quote:
       closes = _matches_bs_quote_count(run, depth)
       if closes or _closes_shallower_quote(run, depth):
-        entry = _next_entry_before_quote(text, body, k, j, stop)
+        entry = _next_entry_before_quote(
+            text, body, k, j, stop, cursor=cursor, memo=memo
+        )
         if entry is not None:
           return entry[1]
         return j + 1 if closes else j - _quote_open_bs_level(run)
@@ -18662,6 +19788,120 @@ def _scan_escaped_quote_assign_end(
   return stop
 
 
+def _end_after_key_text(
+    text: str,
+    quote_at: int,
+    end: int,
+    opened: int,
+    stop: int,
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> int:
+  """Returns where a value ends that the quote at ``quote_at`` seems to open and that
+  the one before ``end`` seems to close.
+
+  A string that holds only a secret key (``grep 'password=' f``) ends at the first
+  quote. When a secret key comes before the other one too, that one opens the value
+  of this key (``grep 'password=' f; mysql --password ' v'``), and both are masked as
+  one. ``opened``, ``stop``, and ``memo`` are those of _quotes_pair_up. This is
+  bigquery_rest._diag_end_after_key_text.
+  """
+  run = _leading_backslashes(text, quote_at)
+  key = _key_before_value(text, 0, quote_at - run)
+  if key is None:
+    return end
+  before = key[0] - 1
+  if (
+      before < 0
+      or text[before] != text[quote_at]
+      or _leading_backslashes(text, before) != run
+      or not _follows_secret_key(text, quote_at + 1, end - 1 - run)
+  ):
+    return end
+  if text[quote_at] == '"':
+    # The string that is open before the first quote ends there.
+    opened &= _quote_open_bs_level(run)
+  after = _quote_opens(text, end - 1, opened, stop, memo)[1]
+  if after <= end:
+    return end
+  return _end_after_openers(text, quote_at + 1, after, opened, stop, memo)
+
+
+def _holds_secret_key(text: str, quote_at: int, stop: int) -> bool:
+  """True when a secret key comes right before a quote or a line break in the string
+  that the quote at ``quote_at`` seems to open (``'s; token="v``).
+
+  The value of that key may go on after the string, so the quote is an apostrophe. The
+  string ends at the next quote of its kind with as many backslashes, or with the line.
+  This is bigquery_rest._diag_holds_secret_key.
+  """
+  run = _leading_backslashes(text, quote_at)
+  pos = lo = quote_at + 1
+  while (m := _QUOTE_EVENT_RE.search(text, pos, stop)) is not None:
+    start, pos = m.span()
+    if _follows_secret_key(text, lo, start):
+      return True
+    ch = text[pos - 1]
+    if ch in "\r\n":
+      break
+    if ch == text[quote_at] and pos - 1 - start == run:
+      return _GLUED_KEY_RE.match(text, start, stop) is not None
+    # No key starts in the spaces and escaped line breaks that come next.
+    pos = _VALUE_SPACE_RE.match(text, pos, stop).end()
+  return False
+
+
+def _next_part(
+    text: str,
+    end: int,
+    opened: int,
+    stop: int,
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> int | None:
+  """Returns where the next part of a value starts, or None when the value ends at
+  ``end``, right after a part in quotes or a word that comes after such a part.
+
+  A shell joins the word or string that is glued to a closing quote to the value
+  (``"abc"def``, ``'abc'"def"``). A string starts there only when the quotes after its
+  first one show that this one opens it, or do not tell and what comes right after both
+  of its quotes fits a string. The key of the next entry is no part, nor is a secret flag
+  or a string in which the value of a secret may start (see _holds_secret_key). An
+  apostrophe in the value is written as a part of its own (``'it'\\''s'``,
+  ``'it'"'"'s'``), and the part after that one comes next.
+  ``opened``, ``stop``, and ``memo`` are those of _quotes_pair_up. This is
+  bigquery_rest._diag_next_part.
+  """
+  if _JOINED_WORD_RE.match(text, end, stop) is not None:
+    flag = _GLUED_FLAG_RE.match(text, end, stop)
+    return None if flag is not None and is_sensitive_key(flag[1]) else end
+  if text[end - 1] == "'":
+    run = _leading_backslashes(text, end - 1)
+    m = _JOINED_QUOTE_RE.match(text, end, stop)
+    if m is not None and len(m[4]) == run:
+      if len(m[1]) > run if m[3] is None else len(m[3]) == run:
+        quote_at = m.end() + run
+        if _GLUED_KEY_RE.match(text, m.end(), stop):
+          return None
+        return None if _holds_secret_key(text, quote_at, stop) else m.end()
+  quote_at = _backslash_run_end(text, end, stop)
+  if quote_at >= stop or text[quote_at] not in "'\"":
+    return None
+  if _APOSTROPHE_RE.match(text, quote_at) or _GLUED_KEY_RE.match(text, end, stop):
+    return None
+  if text[quote_at] == text[end - 1]:
+    # More or fewer backslashes make it another character of the text around it.
+    if quote_at - end != _leading_backslashes(text, end - 1):
+      return None
+  opens, after, closed = _quote_opens(text, quote_at, opened, stop, memo)
+  if opens is None:
+    opens = (
+        closed
+        and not text[quote_at + 1].isspace()
+        and text[quote_at + 1] not in _QUOTED_VALUE_BAD_START
+        and _AFTER_STRING_RE.match(text, after, stop) is not None
+    )
+  return None if not opens or _holds_secret_key(text, quote_at, stop) else end
+
+
 def _scan_assign_val_end(
     text: str,
     val_start: int,
@@ -18673,11 +19913,60 @@ def _scan_assign_val_end(
     stop_at_start_nul: bool = False,
     quote_cursor: list[int] | None = None,
     quote_find_cache: dict[str, tuple[int, int]] | None = None,
+    pair_memo: dict[tuple[int, int, int, bool], bool] | None = None,
 ) -> int:
-  """Scans quoted or unquoted assignment value end monotonically in O(value_len)."""
+  """Scans quoted or unquoted assignment value end monotonically in
+  O(value_len).
+
+  A value may have more than one part (see _scan_assign_val_part).
+  """
+  end = val_start
+  part: int | None = val_start
+  while part is not None:
+    part_end, part = _scan_assign_val_part(
+        text,
+        part,
+        stop_chars,
+        line_cache,
+        no_quote_before,
+        nul_bounds,
+        stop_at_start_nul=stop_at_start_nul,
+        quote_cursor=quote_cursor,
+        quote_find_cache=quote_find_cache,
+        pair_memo={} if pair_memo is None else pair_memo,
+        later=part != val_start,
+    )
+    end = max(end, part_end)
+    stop_at_start_nul = False
+  return end
+
+
+def _scan_assign_val_part(
+    text: str,
+    val_start: int,
+    stop_chars: frozenset[str],
+    line_cache: list[int] | None,
+    no_quote_before: dict[str, int] | None,
+    nul_bounds: tuple[int, ...],
+    *,
+    stop_at_start_nul: bool,
+    quote_cursor: list[int] | None,
+    quote_find_cache: dict[str, tuple[int, int]] | None,
+    pair_memo: dict[tuple[int, int, int, bool], bool],
+    later: bool,
+) -> tuple[int, int | None]:
+  """Scans one part of an assignment value, in quotes or not.
+
+  What a shell joins to a closing quote (``password="abc"def``) belongs to the value
+  (see _next_part). An unquoted value may end in a word that is a key when a value
+  comes next (``password=ab_token="v"``). As that word may be a part of the secret,
+  both values are masked as one (see _secret_key_at_end). Returns where the part
+  ends and where the next one starts, or None when the value ends there. ``later``
+  tells that another part comes before this one.
+  """
   n = len(text)
   if val_start >= n:
-    return val_start
+    return val_start, None
   if nul_bounds:
     nb_idx = (
         bisect_left(nul_bounds, val_start)
@@ -18687,7 +19976,31 @@ def _scan_assign_val_end(
     if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < n:
       n = nul_bounds[nb_idx]
   if val_start >= n:
-    return val_start
+    return val_start, None
+
+  def joined(end: int, quote_at: int) -> tuple[int, int | None]:
+    if text[end - 1] != text[quote_at]:
+      return end, None
+    opened = _open_dq_levels(text, quote_cursor, val_start)
+    if not later:
+      after = _end_after_key_text(text, quote_at, end, opened, n, pair_memo)
+      if after > end:
+        return after, None
+    next_part = _next_part(text, end, opened, n, pair_memo)
+    # The gap between two JSON strings (`"password=","abc"`) is no value.
+    if (
+        next_part is None
+        or later
+        or _is_no_assign_val(text, val_start, end, n, quote_cursor, pair_memo)
+    ):
+      return end, next_part if later else None
+    if _opens_value(text, quote_at, opened, n, pair_memo):
+      return end, next_part
+    # The code between two strings (`"token=" + quote("abc")`) is no value.
+    run = quote_at - val_start
+    code = _CODE_GAP_RE.fullmatch(text, quote_at + 1, end - 1 - run) is not None
+    return val_start if code else end, None
+
   first = text[val_start]
   if first in ('"', "'"):
     if line_cache is not None:
@@ -18720,7 +20033,7 @@ def _scan_assign_val_end(
       if (
           (first == '"' and dq_open) or (first == "'" and sq_open)
       ) and _is_closing_boundary(text, val_start + 1, line_end, first):
-        return val_start
+        return val_start, None
       outer_q = (
           "'"
           if (first == '"' and sq_open)
@@ -18737,7 +20050,7 @@ def _scan_assign_val_end(
             )
         )
         if outer_end != -1:
-          return outer_end
+          return outer_end, None
       if line_end < n and text[line_end] in "\r\n":
         ml_start = line_end + (
             2
@@ -18839,14 +20152,27 @@ def _scan_assign_val_end(
                 quote_cursor[0] = ml_end + 1
                 quote_cursor[1] = 1 if outer_q == '"' else 0
                 quote_cursor[2] = 1 if outer_q == "'" else 0
-              return ml_end + 1
+              return ml_end + 1, None
       if val_start + 1 >= line_end:
-        return val_start
-      return line_end
+        return val_start, None
+      return line_end, None
     # A quote that opens the value of the next entry does not close this one
     # (password="abc host="db1"); the value ends before that entry's key.
-    entry = _next_entry_before_quote(text, val_start + 1, q_end, q_end, n)
-    return q_end + 1 if entry is None else entry[1]
+    entry = _next_entry_before_quote(
+        text,
+        val_start + 1,
+        q_end,
+        q_end,
+        n,
+        cursor=quote_cursor,
+        memo=pair_memo,
+    )
+    if entry is not None:
+      return entry[1], None
+    if first == "'" and text[q_end - 1] == "\\":
+      # The quote may be an escaped apostrophe (see _apostrophe_tail_end).
+      return q_end + 1, None
+    return joined(q_end + 1, val_start)
 
   i = val_start
   nested_end = 0
@@ -18865,9 +20191,14 @@ def _scan_assign_val_end(
                 is not None
                 or _marker_ends_at_escaped_break(text, rm.end(), n)
                 or _entry_follows_marker(text, rm.end(), n)
+                or _SEPARATORS_AFTER_MARKER_RE.match(text, rm.end(), n)
             )
         ):
-          return rm.end()
+          return rm.end(), None
+        key = _secret_key_at_end(text, val_start, i, n, quote_cursor, pair_memo)
+        if key is not None and key[2]:
+          # An earlier pass masked the value of the next entry.
+          return key[0], None
         i = rm.end()
         continue
     if ch in stop_chars or ch.isspace():
@@ -18884,7 +20215,7 @@ def _scan_assign_val_end(
           and _escaped_lead_bs_ok(text, j)
       ):
         if _is_escaped_assign_break(text, j + 1, stop_chars):
-          return i
+          break
         if text.startswith(("\\r", "\\n", "\\t"), j + 1):
           # A glued word comes after the whole break, so the scan goes on
           # there and reads each part of the break once.
@@ -18896,28 +20227,50 @@ def _scan_assign_val_end(
         # leave a secret after it bare. The whole break is read once.
         nested_end = _escaped_break_end(text, j + 1, n)
         if _bare_secret_entry_starts(text, nested_end, n):
-          return i
-      if (bs_cnt & 1) and j < n and text[j] in ('"', "'"):
+          return i, None
+      if j < n and text[j] in ('"', "'") and (
+          bs_cnt & 1
+          or text[j] == '"'
+          and i == val_start
+          and _opens_value(
+              text, j, _open_dq_levels(text, quote_cursor, i), n, pair_memo
+          )
+      ):
         if i == val_start:
           # The value opens with an escaped quote (key=\"v w\" in a JSON
-          # string) and runs to its matching quote.
-          return _scan_escaped_quote_assign_end(
-              text, j + 1, _quote_open_bs_level(bs_cnt), text[j], n
+          # string, or key=\\"v w\\") and runs to its matching quote.
+          end = _scan_escaped_quote_assign_end(
+              text,
+              j + 1,
+              _quote_open_bs_level(bs_cnt),
+              text[j],
+              n,
+              cursor=quote_cursor,
+              memo=pair_memo,
           )
-        return i
-      if i == val_start and bs_cnt <= 8 and j < n and text[j] == "'":
+          return joined(end, j)
+        break
+      if (
+          i == val_start
+          and bs_cnt <= _MAX_QUOTE_ESCAPE
+          and j < n
+          and text[j] == "'"
+      ):
         # JSON never escapes a single quote, so an even run before one is a
         # shell escape in a JSON string ("key=\\'v w" for key=\'v w). The
         # value runs to its matching quote or to the end of a string that
         # is open around it.
-        return _scan_escaped_quote_assign_end(
+        end = _scan_escaped_quote_assign_end(
             text,
             j + 1,
             bs_cnt,
             "'",
             n,
             open_levels=_open_dq_levels(text, quote_cursor, val_start),
+            cursor=quote_cursor,
+            memo=pair_memo,
         )
+        return joined(end, j)
       i = j + (1 if (bs_cnt & 1) and j < n and text[j] not in "\r\n" else 0)
       continue
     if ch == "=" and i > val_start:
@@ -18925,7 +20278,7 @@ def _scan_assign_val_end(
           _ENV_BEARER_AT_EQ_RE.match(text, i + 1)
           or _SENSITIVE_HEADER_RE.match(text, i + 1)
       ):
-        return i + 1
+        return i + 1, None
       if (
           i + 1 < n
           and text[i + 1] in ('"', "'")
@@ -18970,9 +20323,17 @@ def _scan_assign_val_end(
           else:
             q_end = _find_cached(text, q, i + 2, q_limit, quote_find_cache)
           if q_end != -1:
-            return q_end + 1
+            return q_end + 1, None
     i += 1
-  return i
+  key = _secret_key_at_end(text, val_start, i, n, quote_cursor, pair_memo)
+  if key is None:
+    quote_at = _backslash_run_end(text, i, n) if later and i > val_start else n
+    if quote_at == n or text[quote_at] not in "'\"":
+      return i, None
+    opened = _open_dq_levels(text, quote_cursor, val_start)
+    return i, _next_part(text, i, opened, n, pair_memo)
+  end, start, certain = key
+  return (end, None) if certain else (i, start)
 
 
 def _scan_safe_telemetry_val(
@@ -19219,500 +20580,75 @@ def _clamp_token_end_to_nul(
   return end
 
 
-class _LazyPattern:
-  """A pattern that is compiled when it is first used. Each hook is a new
-  process, and the patterns below, which are long, are of use only when the text
-  has a command that takes a password in a short flag."""
-
-  def __init__(self, pattern: str) -> None:
-    self.pattern = pattern
-
-  def __getattr__(self, name: str) -> Any:
-    # Only for a name that is not set yet, so once for each method.
-    value = getattr(re.compile(self.pattern), name)
-    setattr(self, name, value)
-    return value
-
-
 # Commands that take a password in a short flag, and the flag that takes it.
 # Other commands use the same letters for other things (`mkdir -p`, `ls -a`,
 # `ssh -p 22`), so a short flag counts only after one of these. Flags without
-# a value may come before the letter (`curl -sSu`). Which ones take none depends
-# on the client: `mysql -r` does not, `mysqldump -r` takes the name of a file.
-_MYSQL_PASSWORD_FLAG_RE = _LazyPattern(r"-[?ABCEGHILNTUVWXbcfijnoqrstvw]*p")
-# `-s` is no flag here, but one that is easy to take over from mysql.
-_DUMP_PASSWORD_FLAG_RE = _LazyPattern(r"-[?ABCEFHKMNQRVWXYacdefilnqstvxy]*p")
-_LOGIN_PASSWORD_FLAG_RE = _LazyPattern(r"-p")
-_REDIS_PASSWORD_FLAG_RE = _LazyPattern(r"-a")
-_SHORT_PASSWORD_FLAGS: dict[str, _LazyPattern] = {
+# a value may come before the letter (`curl -sSu`).
+_MYSQL_PASSWORD_FLAG_RE = re.compile(r"-[ABCEfNnqstvX]*p")
+_LOGIN_PASSWORD_FLAG_RE = re.compile(r"-p")
+_REDIS_PASSWORD_FLAG_RE = re.compile(r"-a")
+_SHORT_PASSWORD_FLAGS: dict[str, re.Pattern[str]] = {
     # These take `user:password`.
-    "curl": _LazyPattern(
+    "curl": re.compile(
         r"-[#0-46aBfgGiIjJklLMnNOpqRsSvVZ]*[uU]"
         r"|--(?:proxy-)?user(?![A-Za-z0-9_-])"
     ),
     "mysql": _MYSQL_PASSWORD_FLAG_RE,
-    "mysqldump": _DUMP_PASSWORD_FLAG_RE,
+    "mysqldump": _MYSQL_PASSWORD_FLAG_RE,
     "mariadb": _MYSQL_PASSWORD_FLAG_RE,
-    "mariadb-dump": _DUMP_PASSWORD_FLAG_RE,
-    "sshpass": _LazyPattern(r"-[ev]*p"),
+    "mariadb-dump": _MYSQL_PASSWORD_FLAG_RE,
+    "sshpass": re.compile(r"-[ev]*p"),
     # Only after `login`, as `docker run -p` publishes a port.
     "docker": _LOGIN_PASSWORD_FLAG_RE,
     "podman": _LOGIN_PASSWORD_FLAG_RE,
     "redis-cli": _REDIS_PASSWORD_FLAG_RE,
     "valkey-cli": _REDIS_PASSWORD_FLAG_RE,
 }
-# None of their flags is a digit (`mysql -p -4`).
-_MYSQL_FLAG_RE = _LazyPattern(r"-(?!\d)")
-# These ask for the password when no value is attached to the flag.
-_MYSQL_CLIENTS = frozenset({"mysql", "mysqldump", "mariadb", "mariadb-dump"})
 # The first plain word after these is the command that sshpass runs, or the
 # subcommand of docker. The flags here take a value, which is not that word.
-# One may come last in a bundle (`sshpass -vP "assword:"`).
-_DOCKER_VALUE_FLAG_RE = _LazyPattern(
-    r"(?:-[Drv]*[Hcl]"
-    r"|--(?:config|connection|context|host|log-level|tlscacert|tlscert|tlskey"
-    # Of podman alone, which some systems also install as `docker`.
-    r"|cdi-spec-dir|cgroup-manager|cni-config-dir|conmon|events-backend"
-    r"|hooks-dir|identity|imagestore|module|network-cmd-path"
-    r"|network-config-dir|out|root|runroot|runtime|runtime-flag|ssh"
-    r"|storage-driver|storage-opt|tls-ca|tls-cert|tls-details|tls-key|tmpdir"
-    r"|url|volumepath))\Z"
-)
-_FIRST_WORD_VALUE_FLAGS: dict[str, _LazyPattern] = {
-    "sshpass": _LazyPattern(r"-[Vehv]*([Pdf])\Z"),
-    "docker": _DOCKER_VALUE_FLAG_RE,
-    "podman": _DOCKER_VALUE_FLAG_RE,
-}
-# The other short flags that take a value, which may be `--` (`curl -d '--'`).
-_MYSQL_VALUE_FLAG_RE = _LazyPattern(r"-[^DehPSu]*[DehPSu]\Z")
-_DUMP_VALUE_FLAG_RE = _LazyPattern(r"-[^hPrSTuw]*[hPrSTuw]\Z")
-_LOGIN_VALUE_FLAG_RE = _LazyPattern(r"-[pu]\Z")
-_REDIS_VALUE_FLAG_RE = _LazyPattern(r"-[adDhinprstuX]\Z")
-_CURL_VALUE_LETTERS = "AbcCdDeEFHKmoPQrtTuUwxXyYz"
-_SHORT_VALUE_FLAGS: dict[str, _LazyPattern] = {
-    "curl": _LazyPattern(
-        rf"-[^{_CURL_VALUE_LETTERS}]*[{_CURL_VALUE_LETTERS}]\Z"
-    ),
-    "mysql": _MYSQL_VALUE_FLAG_RE,
-    "mysqldump": _DUMP_VALUE_FLAG_RE,
-    "mariadb": _MYSQL_VALUE_FLAG_RE,
-    "mariadb-dump": _DUMP_VALUE_FLAG_RE,
-    "docker": _LOGIN_VALUE_FLAG_RE,
-    "podman": _LOGIN_VALUE_FLAG_RE,
-    "redis-cli": _REDIS_VALUE_FLAG_RE,
-    "valkey-cli": _REDIS_VALUE_FLAG_RE,
-}
-# `-u user:password`, `-p` or `-a`.
-_SHORT_PASSWORD_LETTERS = {
-    name: "u" if name == "curl" else flag_re.pattern[-1]
-    for name, flag_re in _SHORT_PASSWORD_FLAGS.items()
+_DOCKER_VALUE_FLAGS = frozenset({
+    "--config", "--connection", "--context", "--host", "--log-level",
+    "--tlscacert", "--tlscert", "--tlskey", "--url", "-H", "-c", "-l",
+})
+_FIRST_WORD_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "sshpass": frozenset({"-f", "-d", "-P"}),
+    "docker": _DOCKER_VALUE_FLAGS,
+    "podman": _DOCKER_VALUE_FLAGS,
 }
 _SHORT_FLAG_CMD_NAMES = "|".join(
     sorted(_SHORT_PASSWORD_FLAGS, key=len, reverse=True)
 )
-_SHORT_FLAG_CMD_INITIALS = "".join(
-    sorted({name[0] + name[0].upper() for name in _SHORT_PASSWORD_FLAGS})
+_SHORT_FLAG_CMD_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_=.-])|(?<=\\[rnt]))"
+    rf"({_SHORT_FLAG_CMD_NAMES})(?:\.exe)?(?=[\"']?\s)"
 )
-# `<url>`, which stands for a value.
-_CLI_PLACEHOLDER_RE = _LazyPattern(
-    r"<[^\s\\\"'`;|&<>()]+>(?![^\s\\\"'`;|&<>()])"
+# A word that starts another command, whose flags are its own
+# (`docker exec mysql mkdir -p /a`).
+_CMD_NAME_RE = re.compile(
+    rf"(?:{_SHORT_FLAG_CMD_NAMES}|awk|bash|cp|git|grep|install|kubectl|ln|ls"
+    r"|mkdir|mv|nc|nmap|node|psql|python3?|rg|rm|rsync|scp|sed|sh|ssh|tar|zsh)"
+    r"(?:\.exe)?(?=\s)"
 )
-# A line break, also in JSON text and in JSON text inside of that.
-_CMD_LF = r"(?:\n|(?:\\\\?|\\{4})n)"
-_CMD_CRLF = r"(?:\r\n|(?:\\\\?|\\{4})r(?:\\\\?|\\{4})n)"
-_CMD_BREAK = r"(?:\r?\n|(?:(?:\\\\?|\\{4})r)?(?:\\\\?|\\{4})n)"
-# What joins two lines besides a backslash: a backtick in PowerShell, and a
-# caret in cmd. A backtick right after a word closes code in Markdown text, and
-# a caret there may be the end of a password. There is only one way to match at
-# each place, as the time for a search would double with each line otherwise.
-_CMD_JOIN = (
-    rf"(?:(?:(?<={_HORIZ_WS_RE_CLASS})|(?<=\\t))[`^]{_CMD_BREAK}"
-    rf"|(?<=[\"'])`{_CMD_BREAK}(?=(?:{_HORIZ_WS_RE_CLASS}|\\+t)*--?[A-Za-z])"
-    rf"|(?<!{_HORIZ_WS_RE_CLASS})(?<!\\t)(?<!\^)\^(?:{_CMD_CRLF}"
-    rf"|{_CMD_LF}(?={_HORIZ_WS_RE_CLASS}|\\+t)))"
+_CMD_WORD_RE = re.compile(
+    rf"(?:[^\s\"'`;|&<>()]*[/\\])?{_CMD_NAME_RE.pattern}"
 )
-_CMD_JOIN_RE = _LazyPattern(_CMD_JOIN)
-# The space between two words, and a character of a word.
-_CMD_GAP = (
-    rf"(?:{_HORIZ_WS_RE_CLASS}|\\\r?\n|\\\\(?:\\r)?\\n|\\+t|{_CMD_JOIN})+"
-)
-_CMD_CHAR = r"[^\s\\\"'`;|&<>()]"
-_CMD_WORD_END = rf"(?:(?={_CMD_JOIN})|(?!{_CMD_CHAR}))"
-# A word that may start another command, whose flags are its own
-# (`docker exec mysql mkdir -p /a`). A URL or a registry (`r.example/node`) is
-# no path of a program.
-_CMD_NAMES = (
-    rf"(?ai:{_SHORT_FLAG_CMD_NAMES})|awk|bash|cp|git|grep|install|kubectl|ln|ls"
-    r"|mkdir|mv|nc|nmap|node|psql|python3?|rg|rm|rsync|scp|sed|sh|ssh|tar|zsh"
-)
-# These run the command after them.
-_CMD_WRAPPERS = (
-    r"(?:command|doas|env|ionice|nice|nohup|setsid|stdbuf|strace|sudo|time"
-    r"|timeout|watch|xargs)"
-)
-_CMD_ANY_NAME = rf"(?:{_CMD_NAMES}|{_CMD_WRAPPERS})(?!{_CMD_CHAR})"
-# A path up to the name of a file with data or settings, not of a program.
-_DATA_DIR = (
-    r"/(?:etc(?!/alternatives/)|run|usr/(?:include|share)|var(?!/tmp/))/"
-)
-_DATA_SUBDIRS = r"(?:(?!s?bin/)[^\s\"'`;|&<>():/\\]+/)*"
-# A command with its path, up to its name.
-_CMD_PROGRAM = (
-    rf"(?:\\*[\"'])?(?!{_DATA_DIR}{_DATA_SUBDIRS}{_CMD_ANY_NAME})"
-    rf"(?:{_CMD_CHAR}*[/\\])?"
-)
-# An HTML tag. One that opens has an attribute or a command after it, as
-# `<p>out` is two redirections.
-_HTML_ATTRS = r"\s+[A-Za-z][\w-]*=[^<>]*"
-_HTML_TAG = (
-    rf"<(?:(?:/\w+|\w+{_HTML_ATTRS}|(?ai:br)\s*/?)>"
-    rf"|\w+\s*/?>(?={_CMD_PROGRAM}{_CMD_ANY_NAME}))"
-)
-# A tag up to its end (`<em>note</em>`), with no flag in between.
-_HTML_ELEMENT = r"<(?P<tag>\w+)>(?:(?!\s-)[^<]){0,200}</(?P=tag)>"
-# The space after `>` and before a target, which is no flag and no command.
-_CMD_TARGET_GAP = rf"{_CMD_GAP}(?!-|{_CMD_PROGRAM}{_CMD_ANY_NAME})"
-# What comes after the name of a command: space, or a redirection right there
-# (`mysql</dev/null`), but not the prompt of mysql (`mysql> `), a tag
-# (`docker<br>mysql`), a placeholder (`mysql<name> `), or a version
-# (`mysql>=8`). SQL comes after the prompt, so a target there needs a dot or a
-# slash, or a flag after it (`mysql> out -pPW`).
-_CMD_NAME_END = (
-    rf"(?=\s|\\+[rnt\r\n]|&>|{_CMD_JOIN}"
-    rf"|(?!{_HTML_TAG}|{_HTML_ELEMENT}|{_CLI_PLACEHOLDER_RE.pattern})<(?!\()"
-    r"|>(?![(=\s])"
-    rf"|(?<!(?ai:mysql))(?<!(?ai:mariadb))>{_CMD_TARGET_GAP}{_CMD_CHAR}"
-    rf"|>{_CMD_TARGET_GAP}(?!(?ai:select)\b|/\*)"
-    rf"(?:\\*[\"']|{_CMD_CHAR}*[./]|{_CMD_CHAR}+{_CMD_GAP}-))"
-)
-# A text without this has no such command, so nothing else is compiled for it.
-_SHORT_FLAG_NAME_RE = re.compile(
-    rf"(?=[{_SHORT_FLAG_CMD_INITIALS}])(?ai:{_SHORT_FLAG_CMD_NAMES})"
-)
-# Windows finds a program by any letter case of its name (`CURL.EXE`), but only
-# ASCII letters count, as others (a dotted capital I) make another name. The
-# quote of a quoted path may come after it, escaped in JSON or `sh -c "..."`,
-# and then another string (`"mysql"" -pPW"`).
-# The first letter is checked first, as that makes the search much faster.
-_SHORT_FLAG_CMD_RE = _LazyPattern(
-    rf"(?=[{_SHORT_FLAG_CMD_INITIALS}])"
-    r"(?:(?<![A-Za-z0-9_=.-])|(?<=\\[rnt])|(?<=--entrypoint=))"
-    rf"((?ai:{_SHORT_FLAG_CMD_NAMES}))(?:\.(?ai:exe))?"
-    rf"(?=(?:\\*[\"'])*{_CMD_NAME_END})"
-)
-_CMD_NAME_RE = _LazyPattern(rf"(?:{_CMD_NAMES})(?:\.(?ai:exe))?{_CMD_NAME_END}")
-_CMD_WORD_RE = _LazyPattern(
-    r"(?:(?:~|\.\.?|[A-Za-z]:)?[/\\](?:[^\s\"'`;|&<>()]*[/\\])?)?"
-    rf"({_CMD_NAMES})(?:\.(?ai:exe))?\Z"
-)
-# An escaped tab after a command, with more of them up to its first flag.
-_CMD_TAB_RE = _LazyPattern(
-    r"(\\+)t(?=(?:[^\s\"'\\]{0,80}\1t){0,9}-)"
-)
-# The end of a path of a program.
-_CMD_PATH_END_RE = _LazyPattern(
-    rf"[/\\](?ai:{_SHORT_FLAG_CMD_NAMES})(?:\.(?ai:exe))?\Z"
-)
-# The words before a command: the start of one, and a whole one, which may have
-# quotes around it.
-_CMD_BEGIN = r"(?:(?<![\w.=-])|(?<=\\[rnt]))"
-_CMD_ARG = rf"(?:\\*\"[^\"\\]*\\*\"|\\*'[^'\\]*\\*'|{_CMD_CHAR}+)"
-
-
-# The long flags of docker, podman, kubectl, and sudo that take no value.
-_CMD_SWITCH = (
-    r"(?:all|askpass|background|bell|build|debug|detach|disable-content-trust"
-    r"|edit|env-host|http-proxy|init|interactive|list|login|no-deps"
-    r"|no-healthcheck|no-hostname|no-hosts|no-TTY|non-interactive"
-    r"|oom-kill-disable|passwd|preserve-env|preserve-groups|privileged"
-    r"|publish-all|quiet|quiet-build|quiet-pull|read-only|read-only-tmpfs"
-    r"|remote|remove-orphans|remove-timestamp|replace|reset-timestamp|rm|rmi"
-    r"|rootfs|service-ports|set-home|shell|sig-proxy|stdin|syslog|tls|tls-verify|tlsverify|transient-store"
-    r"|tty|unsetenv-all|use-aliases|verbose)"
-    + _CMD_WORD_END
-)
-
-
-def _cmd_flags(letters: str) -> str:
-  """Returns a pattern for one flag with its value. The short flags in
-  ``letters`` and some long ones take none."""
-  value = rf"{_CMD_GAP}(?!-){_CMD_ARG}"
-  return (
-      rf"(?:{_CMD_GAP}-(?:-(?:{_CMD_SWITCH}|[\w-]+=(?:{_CMD_ARG})?"
-      rf"|(?!{_CMD_SWITCH})[\w-]+{value})"
-      rf"|(?!-)[{letters}]*(?:{_CMD_WORD_END}"
-      rf"|(?![{letters}]){_CMD_CHAR}(?:{_CMD_CHAR}+|{value}))))"
-  )
-
-
-_CMD_GLOBAL_FLAG = _cmd_flags("Dr")
-_CMD_EXEC_FLAG = _cmd_flags("diPqTt")
-_CMD_SSH_SWITCHES = "46AaCfGgKkMNnqsTtVvXxYy"
-_CMD_SSH = rf"ssh(?:\.exe)?{_cmd_flags(_CMD_SSH_SWITCHES)}*"
-_CMD_CONTAINERS = (
-    r"(?:compose|container|crictl|docker|docker-compose|kubectl|lxc|nerdctl|oc"
-    r"|podman)"
-)
-# These take the name of a container, a host, or a user before the command.
-_CMD_HOLDER = (
-    rf"{_CMD_BEGIN}(?:{_CMD_CONTAINERS}(?:\.exe)?"
-    rf"{_CMD_GLOBAL_FLAG}*{_CMD_GAP}(?:exec|run)"
-    rf"{_CMD_EXEC_FLAG}*|{_CMD_SSH}|gosu|su-exec)"
-)
-# Before such a name (`docker exec -it mysql mkdir -p a`, `ssh me@mysql ls`),
-# also in a flag (`sudo -u mysql mkdir -p a`, `kubectl exec pod -c mysql ls`).
-_CMD_IS_NAME_RE = _LazyPattern(
-    rf"(?:{_CMD_HOLDER}{_CMD_GAP}(?:(?:{_CMD_CHAR}*[/@])?"
-    rf"|(?!-){_CMD_ARG}{_CMD_EXEC_FLAG}*{_CMD_GAP}(?:-c|--container){_CMD_GAP})"
-    rf"|(?:(?<=\s)|(?<=\\t))(?:-[ghUu]|--(?:group|host|hostname|user)){_CMD_GAP})\Z"
-)
-# Before the name of a host, an account, or a database whose port may come after
-# it (`psql -h mysql -p 5432`, `ssh -l mysql -p 22`), and such a port. After
-# `--` comes another command (`wait-for-it.sh db:1 -- mysql -h mysql -pPW`).
-_CMD_PORT_OWNER_RE = _LazyPattern(
-    rf"{_CMD_BEGIN}(?:{_CMD_SSH}{_CMD_GAP}"
-    rf"(?:-[{_CMD_SSH_SWITCHES}]*l{_CMD_GAP}|(?:{_CMD_CHAR}*@)?)"
-    r"|(?:pg(?:_\w+|bench|cli)|psql|wait-for-it(?:\.sh)?"
-    r"|(?:cluster|create|drop|reindex|vacuum)db|(?:create|drop)user)(?:\.exe)?"
-    rf"(?:{_CMD_GAP}(?!--[\s\\]){_CMD_ARG})*?{_CMD_GAP}"
-    rf"(?:-\w*[dhU]|--(?:dbname|host|username)){_CMD_GAP})\Z"
-)
-_CMD_PORT_RE = _LazyPattern(
-    rf"(?<=p)(?:{_CMD_GAP})?(?:(\\*[\"'])\d{{1,5}}\1|\d{{1,5}}){_CMD_WORD_END}"
-)
-# Before a command that another one runs (`docker exec db`, `sudo -u app`), or
-# that a sentence says to run.
-_CMD_IS_RUN_RE = _LazyPattern(
-    rf"(?:{_CMD_HOLDER}{_CMD_GAP}(?!-){_CMD_ARG}{_CMD_EXEC_FLAG}*"
-    rf"|{_CMD_BEGIN}(?:[Ee]xecute|[Rr]un|[Tt]ry)"
-    rf"|{_CMD_BEGIN}(?:{_CMD_WRAPPERS}|sshpass)(?:{_CMD_GAP}(?:-{_CMD_CHAR}+"
-    rf"(?:{_CMD_GAP}(?![-\d]|\w+=){_CMD_ARG})?|\d{_CMD_CHAR}*"
-    rf"|[A-Za-z_]\w*=(?:{_CMD_ARG})?))*)"
-    rf"{_CMD_GAP}(?:[^\s\"'`;|&<>()]*[/\\])?\Z"
-)
-# What comes right after these when they are no operand.
-_LOGIN_START_RE = _LazyPattern(
-    rf"{_CMD_GLOBAL_FLAG}{{0,8}}(?:\s|\\+[rnt\r\n])+login\b"
-)
-_CMD_START_RES: dict[str, _LazyPattern] = {
-    "sshpass": _LazyPattern(r"(?:\s|\\+[rnt\r\n])+-[defpPv]"),
-    "docker": _LOGIN_START_RE,
-    "podman": _LOGIN_START_RE,
-}
-# Before a command at the start of a command line, not in the middle of a
-# sentence or of another command (`docker exec mysql`).
-_CMD_POSITION_RE = _LazyPattern(
-    r"(?:\A|[\r\n;|&(`\"'$>#{:]|\\[rn]|(?:(?<=\s)|(?<=\\t))--(?=[\s\\])"
-    r"|\b[A-Za-z_][A-Za-z0-9_]*=[^\s\"'`;|&<>()\\]*)(?:[ \t]|\\+t)*"
-    r"(?:[^\s\"'`;|&<>()]*[/\\])?\Z"
-)
-# Words of a sentence that come before a command (`..., then run mkdir -p a`).
-_PROSE_BEFORE_CMD = frozenset({
-    "and", "do", "from", "in", "inside", "on", "or", "over", "run", "then",
-    "through", "try", "use", "using", "via", "with",
-})
 # `docker run --name mysql -p 3306:3306`: the word names a container or host.
-_NAME_FLAG_BEFORE_RE = _LazyPattern(
-    r"--(?:hostname|link|name|net|network|network-alias)"
-    r"(?:=|(?:[ \t]|\\+t)+)(?:\\*[\"'])?\Z"
+_NAME_FLAG_BEFORE_RE = re.compile(
+    r"--(?:hostname|link|name|net|network|network-alias)[ \t]+\Z"
 )
-# `docker run --user mysql -p 3306:3306`: the word names the user or group in
-# the container, and `-p` is a flag of docker up to the name of the image.
-_CMD_RUN_USER_RE = _LazyPattern(
-    rf"{_CMD_BEGIN}(?:compose|container|docker|docker-compose|nerdctl|podman)"
-    rf"(?:\.exe)?{_CMD_GLOBAL_FLAG}*{_CMD_GAP}(?:create|run){_CMD_EXEC_FLAG}*"
-    rf"{_CMD_GAP}(?:-[diPqTt]*[hu]|--user)(?:=|{_CMD_GAP})(?:\\*[\"'])?"
-    r"(?:[\w.-]+:)?\Z"
-)
-# A flag there. The value of one in the group is the next word.
-_CMD_RUN_FLAG_RE = _LazyPattern(
-    rf"-(?:(-(?!{_CMD_SWITCH})[\w-]+|[diPqTt]*[^\W\ddiPqTt])\Z)?"
-)
-# `docker run --entrypoint=mysql -p 1:1 mysql:8 -pPW`: the word names a command
-# whose flags come after the name of the image. A group holds the quote that is
-# open at the name.
-_CMD_ENTRYPOINT = (
-    r"(?<![\w-])(?:(?<=([\"']))--entrypoint="
-    rf"|--entrypoint(?:=|{_CMD_GAP})(\\*[\"'])?)(?:{_CMD_CHAR}*/)?"
-)
-_CMD_ENTRYPOINT_BEFORE_RE = _LazyPattern(rf"{_CMD_ENTRYPOINT}\Z")
-_CMD_ENTRYPOINT_RE = _LazyPattern(
-    rf"{_CMD_ENTRYPOINT}(?ai:{_SHORT_FLAG_CMD_NAMES}){_CMD_WORD_END}"
-)
-# `sudo -u mysql -i curl`: the word names an account or a host, and the flags
-# after it are those of sudo up to the command.
-_CMD_SUDO_SWITCHES = "ABbEeHiKklNnPSsVv"
-_CMD_SUDO_USER_RE = _LazyPattern(
-    rf"{_CMD_BEGIN}(?:doas|sudo)(?:{_cmd_flags(_CMD_SUDO_SWITCHES)}"
-    rf"|{_CMD_GAP}[A-Za-z_]\w*=(?:{_CMD_ARG})?)*{_CMD_GAP}"
-    rf"(?:-[{_CMD_SUDO_SWITCHES}]*[ghUu]|--(?:group|host|other-user|user))"
-    rf"(?:=|{_CMD_GAP})(?:\\*[\"'])?\Z"
-)
-# As _CMD_RUN_FLAG_RE. Variables and other wrappers (`env -i`) come there too.
-# The second group is a wrapper, whose own flags come after it.
-_CMD_SUDO_WORD = (
-    rf"[A-Za-z_]\w*=|((?:[^\s\"'`;|&<>()]*/)?{_CMD_WRAPPERS})\Z"
-)
-_CMD_SUDO_FLAG_RE = _LazyPattern(
-    r"-(?!-\Z)(?:(-(?:chdir|chroot|close-from|command-timeout|group|host"
-    r"|other-user|prompt|role|type|user)"
-    rf"|[{_CMD_SUDO_SWITCHES}]*[CDghpRrTtUu])\Z)?|{_CMD_SUDO_WORD}"
-)
-# A command line of `docker`, `sudo`, `sshpass` and the like up to a word that
-# has a flag right before it.
-_CMD_FLAG_BEFORE_RE = _LazyPattern(
-    rf"{_CMD_BEGIN}(?:{_CMD_CONTAINERS}|{_CMD_WRAPPERS}|sshpass)(?:\.exe)?"
-    rf"(?:{_CMD_GAP}{_CMD_ARG})*?{_CMD_GAP}-{_CMD_CHAR}+{_CMD_GAP}\Z"
-)
-# A word there (the group), or a sign for a tab or a line end between two.
-_CMD_LINE_WORD_RE = _LazyPattern(rf"\\+[rnt]|\^|({_CMD_ARG})")
-# `env -u NAME`, `time -p`, `nice -n 5`, `timeout 5`.
-_CMD_WRAPPER_FLAG_RE = _LazyPattern(
-    rf"-(?!-\Z)(?:([A-Za-z]*[Cu])\Z)?|{_CMD_SUDO_WORD}|\d[\w.]*\Z"
-)
-# Which flags take a value there.
-_CMD_OWN_FLAG_RES: dict[str, _LazyPattern] = {
-    **dict.fromkeys(_CMD_CONTAINERS[3:-1].split("|"), _CMD_RUN_FLAG_RE),
-    **dict.fromkeys(_CMD_WRAPPERS[3:-1].split("|"), _CMD_WRAPPER_FLAG_RE),
-    "sudo": _CMD_SUDO_FLAG_RE,
-    "sshpass": _FIRST_WORD_VALUE_FLAGS["sshpass"],
-}
-_CMD_WRAPPER_NEXT_RE = _LazyPattern(
-    rf"(?:[^\s\"'`;|&<>()]*/)?{_CMD_WRAPPERS}{_CMD_WORD_END}"
-)
-# The start of a path to data or settings, not to a program, as in
-# `find /var/lib/mysql -print` and `docker run -v db:/data/mysql -p 1:1`.
-_DATA_PATH_BEFORE_RE = _LazyPattern(
-    rf"(?:(?:(?<![\w.~-])|(?<=\\[rnt])){_DATA_DIR}"
-    r"|(?:-v|--volume)(?:=|(?:[ \t]|\\+t)+)(?:\\*[\"'])?"
-    rf"[^\s\"'`;|&<>()]*:/){_DATA_SUBDIRS}\Z"
-)
-# Punctuation that ends a sentence (`Type mysql -p.`) or stands for a value.
-_SENTENCE_MARK_RE = _LazyPattern(r"[.,:;]|\.{3}|[?!]{1,3}")
 # The space between two words, with line continuations, in JSON text too.
-_CLI_GAP_RE = _LazyPattern(
-    rf"(?:{_HORIZ_WS_RE_CLASS}|\\\r?\n|\\\\(?:\\r)?\\n|{_CMD_JOIN})+"
+_CLI_GAP_RE = re.compile(
+    rf"(?:{_HORIZ_WS_RE_CLASS}|\\\r?\n|\\\\(?:\\r)?\\n)+"
 )
-_CLI_PLAIN_RE = _LazyPattern(r"[^\s\\\"'`;|&<>()]*")
-# `2>/dev/null` up to its target. `<(...)` is a part of a word.
-_CLI_REDIRECT_RE = _LazyPattern(
-    rf"(?!{_CLI_PLACEHOLDER_RE.pattern})"
-    r"(?:(?:\d{1,3}|\{\w+\})?(?:<<<|<<-?|<>|>>|>\||[<>]&|[<>](?!\())|&>>?)"
-)
-# A redirection right after a flag (`-u>/dev/null`). Digits there are a value.
-_CLI_FLAG_REDIRECT_RE = _LazyPattern(rf"(?!{_HTML_TAG})[<>&]")
-# A tag in front of a command that takes a password (`<p>mysql -pPW</p>`).
-_CLI_TAG_RE = _LazyPattern(
-    rf"<\w+(?:{_HTML_ATTRS}|\s*/?)>{_CMD_PROGRAM}"
-    rf"(?ai:{_SHORT_FLAG_CMD_NAMES})(?:\.(?ai:exe))?{_CMD_NAME_END}"
-)
+_CLI_PLAIN_RE = re.compile(r"[^\s\\\"'`;|&<>()]*")
 # `&` in a URL with no quotes (`x?a=1&b=2`) or in `2>&1`, not between commands.
-_CLI_GLUED_AMP_RE = _LazyPattern(
-    r"&(?=[^\s&])(?!(?:(?:~|\.\.?)?/(?:[^\s\"'`;|&<>()]*/)?)?"
-    rf"{_CMD_NAME_RE.pattern})"
-)
-# A backslash at the end of a line, in JSON text too.
-_CLI_LINE_JOIN_RE = _LazyPattern(r"\\\r?\n|\\\\(?:\\r)?\\n")
-# The same of PowerShell right after a flag (``mysql -p` ``).
-_CLI_BACKTICK_JOIN_RE = _LazyPattern(rf"`{_CMD_CRLF}")
-# A word that is no part of the one before such a line end. The group holds the
-# path of a program.
-_CLI_NEW_WORD_RE = _LazyPattern(
-    rf"(?:\\*[\"'])?(?:-|login(?!{_CMD_CHAR}))"
-    r"|((?:\\*[\"'](?:[^\"'\r\n]{0,120}[/\\])?|[^\s\"'`;|&<>()]{0,120}[/\\])?)"
-    rf"(?:{_CMD_NAMES})(?:\.(?ai:exe))?(?!{_CMD_CHAR})"
-)
-_CLI_DRIVE_RE = _LazyPattern(r"(?<![A-Za-z])[A-Za-z]:\\")
-_CLI_WINDOWS_PATH_RE = _LazyPattern(r"[A-Za-z]:\\(?!\\)")
-_CLI_QUOTE_RE = _LazyPattern(r"\\*[\"']")
-_CLI_QUOTES_RE = _LazyPattern(r"(\\*[\"'])(?:\\*[\"'])*")
-_CLI_PROCESS_SUBST_RE = _LazyPattern(r"[<>]\(")
-_CLI_DOLLAR_RE = _LazyPattern(r"\\*\$(?=\\*[\"'])")
-# Quotes, line breaks (the letter of an escaped one), and `$(`.
-_QUOTE_OR_BREAK_RE = _LazyPattern(r"[\"'\r\n]|(?<=\\)[rn]|\$\(")
-_QUOTE_OR_PAREN_RE = _LazyPattern(r"[\"'\r\n()]|(?<=\\)[rn]")
-# A mask of another pass may have a colon of its own.
-_QUOTE_OR_COLON_RE = _LazyPattern(
-    rf"[\"':`]|\$\(|{_EXACT_REDACTED_TOKEN_RE.pattern}"
-)
-# After the quote that closes a JSON string, not one that opens a word. The
-# first group holds the backslashes of the next quote, and the second one those
-# of the quote that closes the text around it.
-_JSON_LITERAL = r"(?:-?\d[\d.eE+-]*|true|false|null)"
-_JSON_NEXT_RE = _LazyPattern(
-    rf"\s*(?:[,:]\s*(?:(\\*)\"|[\[{{]|{_JSON_LITERAL}\s*[,}}\]])"
-    rf"|[,:]\s*{_JSON_LITERAL}\s*(?:[\r\n]|\\+[nr]|(\\*)\"|\Z)"
-    r"|[}\]](?!\w)|\Z)"
-)
-# What comes after the brackets that such a quote may have right after it: a
-# value or the end of the line. The group holds the backslashes of an escaped
-# line break.
-_JSON_MORE_RE = _LazyPattern(
-    rf"\s*(?:[}}\]]\s*)*(?:[,:][\s\[{{]*(?:\\*\"|[}}\]]|{_JSON_LITERAL}(?!\w))"
-    r"|[\r\n]|(\\+)[nr]|\Z)"
-)
-# The rest of a line of JSON text after such a quote, with no other string. A
-# literal is a value there only when a sign comes after it.
-_JSON_REST_RE = _LazyPattern(
-    rf"(?:[ \t,:{{}}\[\]]|{_JSON_LITERAL}[ \t]*(?=[,}}\]]))*(?:[\r\n\\\"']|\Z)"
-)
-# `-sSu'a b'`: the quote after bundled flags opens a value.
-_SHORT_FLAG_BUNDLE_RE = _LazyPattern(r"(?:(?<![\w-])|(?<=\\[nrt]))-[#\w]+\Z")
-# A flag or a URL after a password in the same string. With no URL, a word like
-# `-pw` is a part of the password of curl, which needs a URL.
-_CLI_ARG_NEXT_RE = _LazyPattern(r"\s(?:-|\\*[\"']?\w+://)")
-_CLI_URL_NEXT_RE = _LazyPattern(r"\s\\*[\"']?\w+://")
-_CLI_FLAG_NEXT_RE = _LazyPattern(r"\s-(?:\w|-\w[\w-]*)(?=[\s=])")
-# Where a password with spaces ends at the latest in a string that goes on with
-# the command: at a sign of the shell (the group), or at a space when the name
-# of a command comes after it.
-_CLI_WORDS_END_RE = _LazyPattern(
-    rf"([;|&<>()`\\\r\n])|\s(?:{_CMD_CHAR}*/)?"
-)
-# A word with a mask, which holds all of the password that another pass found.
-_CLI_MASKED_WORD_RE = _LazyPattern(
-    rf"{_CMD_CHAR}*?{_EXACT_REDACTED_TOKEN_RE.pattern}"
-)
-# A user name or a password that has quotes of its own there, or in its middle.
-_QUOTED_VALUE_RE = _LazyPattern(r"(?:\A|:)\\*[\"']")
-_QUOTED_WORD_RE = _LazyPattern(r"[^\s\"'(]*[\"']")
-# The rest of a password after the end of a script, up to the quote of the next
-# one (`sh -c "mysql -p"PW && sh -c "curl x"`), also after a parenthesis or an
-# argument, or in a variable (`(sh -c "mysql -p"PW db);x="curl x"`).
-_CLI_NEXT_SCRIPT_RE = _LazyPattern(
-    r"[^\s\"';|&<>()][^\"';|&)]*[;|&)]"
-    r"[^\"'\r\n]*(?:(?<=[\s=;|&(])|(?<=\s-c))"
-)
-# A sign that a password may start with, though a quote ends right before it.
-_VALUE_SIGN_RE = _LazyPattern(
-    r"[@#%^=/{\[]|_\w|!+[\w@#$%^-]|[_!][_!*@#$%^+=~-]*[^\W_]"
-    rf"|:(?=[\w/])(?!(?i:{_JSON_LITERAL}|none)(?!\w))"
-)
-# The backtick before a command that gives a word or a part of one (``mysql -u
-# `whoami` ``). The one after a code span in a sentence has a space or a sign
-# after it (`` `mysql -u root`, `` or `` `curl`/`wget` ``), and one before a
-# flag opens such a span (``mysql `-p` ``). With the group, it may still be the
-# end of a span, so what comes before the next one tells (see _backticks_end).
-_CLI_BACKTICK_RE = _LazyPattern(
-    r"(?<=\s)`(?=[ \t]*[^\s`-])|`(?=(?a:[\w$~]|\.{0,2}/[\w.]))"
-    r"|`(?=([ \t]*[^\s`,.;:)\x80-\U0010ffff-]))"
-)
-# The same when the command is in a code span. The one that ends the span comes
-# right after a word (``Two `curl -u bob`s and `a:b` ``).
-_CLI_CODE_BACKTICK_RE = _LazyPattern(
-    r"(?:(?<=[\s:=])|(?<=\s-[Uu]))`(?=([^\s`,;:)-]))"
-)
-_CLI_BACKTICK_END_RE = _LazyPattern(r"[`\"'\r\n]|(?<=\\)[rn]")
-# The text of a code span up to the command in it (`` `sudo mysql -u root` ``).
-# The backtick that ends an argument has a space or a sign after it, as above
-# (``cd `cat 'a b'`; mysql``), or a quote before it that ends a word.
-_CLI_CODE_SPAN_RE = _LazyPattern(
-    r"(?:(?<![^\s\"'(\[*_|/\x80-\U0010ffff])(?<![\w.*/)}][\"'])"
-    r"(?<![\w.*/)}]\\[\"'])|(?<=\\[nrt])|(?<=\\u[\da-f]{4}))"
-    r"`(?:(?:[\w$~]|\.{0,2}/\w)[^`\r\n]*)?\Z"
-)
-_URL_SCHEME_RE = _LazyPattern(
-    r"(?i)(?:https?|wss?|s?ftps?|scp|file|socks\w*)\Z"
+_CLI_GLUED_AMP_RE = re.compile(rf"&(?=[^\s&])(?!{_CMD_NAME_RE.pattern})")
+_CLI_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\(?!\\)")
+_CLI_QUOTE_RE = re.compile(r"\\*[\"']")
+_QUOTE_OR_LINE_BREAK_RE = re.compile(r"[\"'\r\n]")
+# `user:` of `user:password`. A URL (`https://`) is no such pair.
+_CLI_USER_RE = re.compile(
+    r"(?:(\\*[\"'])[^:\"'\r\n]*|(?:[^\s:\"'`;|&<>()\\]|\\[^\s\"'])*):(?!//)"
 )
 
 
@@ -19730,98 +20666,12 @@ def _quote_level(text: str, at: int) -> tuple[int, int]:
   return level, at - level + 1
 
 
-# A key at the end of a password that is the last word of its line, and what
-# may come after it there.
-_WRAPPED_KEY_RE = _LazyPattern(
-    r"([A-Za-z_-][\w.-]*)[\"' \t]*([=:][\"' \t]*)?\Z"
-)
-_WRAPPED_SEP_RE = _LazyPattern(r"[\"' \t]*([=:][\"' \t]*)?(?=[\r\n])")
-
-# The level of a string in `$'...'`, where a backslash escapes a quote, and of
-# a string in such quotes inside of one (`bash -c $'mysql -p\\'a b\\''`).
-_ANSI_C = -1
-_ESCAPED_SQ = -2
-# A single quote inside of a string in single quotes (`'\\''` or `'"'"'`). The
-# level of a string in such quotes is the length of one, below zero.
-_INNER_SQ_RE = _LazyPattern(r"'(?:\\+'|(\\*\")'\1)'")
-# The same in a string that has such quotes around it.
-_INNERMOST_SQ_RE = _LazyPattern(
-    r"('(?:\\+'|(\\*\")'\2)')(?:\\+\1|(\\*\")\1\3)\1"
-)
-# A line where such a quote comes first, so the string around it is open.
-_INNER_SQ_NEXT_RE = _LazyPattern(
-    rf"(?:(?!\\[rn])[^'\r\n])*{_INNER_SQ_RE.pattern}"
-)
-# Up to the quote that opens a string of JSON text or of a printed dict or list,
-# where `\\n` is a line break. In other strings, it may be a part of a word
-# (`ACME\\nest`). A text that is a single string has double quotes in JSON.
-_JSON_WS = r"(?:\s|\\+[nrt])*"
-_JSON_STRING_BEFORE_RE = _LazyPattern(
-    rf"(?:\A{_JSON_WS}\\*\"|(?:[\[{{]|[\"'\]}}]\s*[:,]"
-    rf"|[\[,]{_JSON_WS}(?:-?\d[\d.]*(?:[Ee][-+]?\d+)?|[Tt]rue|[Ff]alse|null"
-    rf"|None){_JSON_WS},){_JSON_WS}\\*[\"'])\Z"
-)
-_CMD_NEXT_RE = _LazyPattern(
-    rf"(?:{_CMD_CHAR}*[/\\]|[$#@]+)?"
-    rf"(?:{_CMD_NAME_RE.pattern}|(?:{_CMD_NAMES})(?=<)"
-    rf"|{_CMD_WRAPPERS}(?!{_CMD_CHAR}))"
-)
-# The name of a field up to its value: one at the start of a line or a string
-# (the second group), as in `ExecStart=curl -u me:PW`, or elsewhere, as in
-# `level=info cmd=mysql -pPW`. The value of a flag is none (the first group:
-# `docker run -e DB=mysql -p 1:1`), nor is the next line of a command that goes
-# on there.
-_CMD_FIELD_RE = _LazyPattern(
-    r"(?:(?<![\w-])(-[\w-]*\w)(?:[ \t]|\\+t)+"
-    r"|((?:\A|(?<![\\^`\r])\r?\n|(?<![\\^`])(?<!\\r)\\{1,2}(?:r\\{1,2})?n"
-    r"|[\"'`])"
-    r"(?:[ \t]|\\+t)*)|(?<![\w.?&=/\\-])|(?<=\\t))([A-Za-z_][\w.-]*)(=-?)"
-)
-_CMD_FIELD_NAME_RE = _LazyPattern(r"(?i:cmd|command|exec|(?<![a-z])script)")
-_CMD_FIELD_WORD_RE = _LazyPattern(rf"[\w.-]+{_CMD_GAP}")
-# A command with a password flag, which is no part of the password before it.
-_CMD_WITH_FLAG_RE = _LazyPattern(
-    rf"(?:{_CMD_WRAPPERS}(?!{_CMD_CHAR})[^\"'\r\n]{{0,80}}?\s)?"
-    rf"(?ai:{_SHORT_FLAG_CMD_NAMES})(?:\.(?ai:exe))?(?!{_CMD_CHAR})"
-    r"[^\"'\r\n]{0,200}?\s-[\w-]"
-)
-# A part of a word after such an escape, not a prompt, a comment, a flag after
-# a tab, or a command.
-_CLI_ESCAPED_TEXT_RE = _LazyPattern(
-    rf"(?![-$#](?!{_CMD_CHAR})|(?<=t)-|{_CMD_NEXT_RE.pattern})"
-    rf"(?:\\+(?![nrt]))?{_CMD_CHAR}"
-)
-
-
-# Before the quote of a string that a shell runs (`sh -c '...'`), or that comes
-# after another word (the group), which may be a host (`ssh h '...'`).
-_SCRIPT_BEFORE_RE = _LazyPattern(
-    rf"\s(?:-\w*c|/[Cc]|({_CMD_ARG})){_CMD_GAP}\Z"
-)
-
-
-class _ShellLevel(int):
-  """The level of an open string that is not one of JSON text.
-
-  ``quote_at`` is where its quote is. In ``bash -c 'mysql -p'"PW"' db'``, the
-  string with the password has a ``start``, and ``paused`` holds the strings
-  that it interrupts. One of these that goes on with the password after it
-  (``'mysql -p'"PW"'PW'``) has both, too, and ``is_back`` is set.
-  """
-
-  quote_at = -1
-  start = -1
-  paused: tuple[int, ...] = ()
-  is_back = False
-
-
 class _ShellWords:
   """Reads shell words in ``text`` up to ``stop``, in JSON strings too.
 
   ``open_quotes`` holds the levels (see _quote_level) of the strings that are
   open around the current command, outermost first. A quote that closes one of
-  them ends a word. Each part of the text is read a fixed number of times, so
-  the scan is linear.
+  them ends a word. Positions only move forward, so the scan is linear.
   """
 
   def __init__(
@@ -19831,1213 +20681,97 @@ class _ShellWords:
       stop: int,
       nul_bounds: tuple[int, ...],
       open_quotes: list[int],
-      joins_substs: bool,
   ) -> None:
     self.text = text
     self.pos = pos
     self.stop = stop
     self.nul_bounds = nul_bounds
     self.open_quotes = open_quotes
-    # Whether a `<(...)` is read as a part of its word.
-    self.joins_substs = joins_substs
-    # The backslashes before each `t` when tabs are escaped once more than the
-    # strings around need, or in no string (`mysql\\t-pPW` in JSON text).
-    self.tab_run = 0
-    # Whether the command is in a code span, which ends at the next backtick
-    # with no space before it (`` Two `mysql -u root`s ``).
-    self.in_code = False
-    # From where to where the text is known to hold no closing quote, and no
-    # end of a `$(...)`. The start counts, as text before it may be read later.
-    self.unclosed: dict[tuple[int, bool], tuple[int, int]] = {}
-    self.open_substs: dict[tuple[int, bool, bool], tuple[int, int]] = {}
-    # A line that starts inside of strings: its start, and how many of them
-    # hold the line break itself.
-    self.new_line: tuple[int, int] | None = None
-    # Each `$(...)` around ``pos`` that has strings of its own: its end, and
-    # the strings around it.
-    self.substs: list[tuple[int, list[int]]] = []
-    self.no_strings_until = 0
-    # The quotes between the strings (see _next_string) of the last password.
-    self.joints: list[tuple[int, int]] = []
-    # The end of the quote after a word with no quotes (see _glued_word).
-    self.glue_end = -1
-    # The strings that go on after a password that has their quotes around it
-    # (`sh -c "mysql -p"PW" db"`).
-    self.resumed: list[int] = []
+    # Up to where the text is known to hold no closing quote.
+    self.unclosed: dict[tuple[int, bool], int] = {}
 
   def move_to(self, pos: int) -> None:
     """Updates ``open_quotes`` for a command that starts at ``pos``."""
-    text, at = self.text, self.pos
-    while True:
-      m = _QUOTE_OR_BREAK_RE.search(text, at, pos)
-      start = pos if m is None else m.start()
-      while self.substs and start >= self.substs[-1][0] - 1:
-        self.open_quotes[:] = self.substs.pop()[1]
-      if m is None:
-        break
-      at, found = m.end(), m.group()
-      if found in "\"'":
-        at = start + self._quote_size(self._level(start))
-      if found == "$(":
-        self._enter_subst(at)
-      elif found not in "\"'":
-        depth = self._break_depth(start)
-        if depth >= 0:
-          if self.new_line is not None:
-            depth = min(depth, self.new_line[1])
-          at = max(at, self._line_break_end(start, self._low(start)))
-          self.new_line = at, depth
-      else:
-        self._check_new_line()
-        self._read_quote(start)
-    self._check_new_line()
+    for m in _QUOTE_OR_LINE_BREAK_RE.finditer(self.text, self.pos, pos):
+      if m.group() in "\r\n":
+        self.open_quotes.clear()
+        continue
+      level, _ = _quote_level(self.text, m.start())
+      if level in self.open_quotes:
+        del self.open_quotes[self.open_quotes.index(level) :]
+      elif level or _is_single_quote_opener(self.text, m.start()):
+        self.open_quotes.append(level)
     self.pos = pos
 
-  def _read_quote(self, at: int) -> None:
-    """Opens or closes a string at the quote at ``at``."""
-    level = self._level(at)
-    self._drop_literal_quotes(level)
-    if level in self.open_quotes:
-      del self.open_quotes[self.open_quotes.index(level) :]
-      return
-    if level <= 0:
-      opens = self._opens_string(at)
-      if level == 0 and self._is_ansi_c(at):
-        level = _ANSI_C
-    elif level == self._unit():
-      opens = not self._is_example(at)
-    else:
-      # An escaped quote outside of a string, or JSON text with no string
-      # around it. Only the latter has a second quote, after a value.
-      end = self._string_end(at + 1, level, False)
-      following = self.text[end : end + 1]
-      opens = end != -1 and not (following.isalnum() or following in "\"'$")
-    if opens:
-      start = _quote_level(self.text, at)[1]
-      if not _JSON_STRING_BEFORE_RE.search(
-          self.text, max(0, start - 80), at + 1
-      ):
-        level = _ShellLevel(level)
-        level.quote_at = start
-      self.open_quotes.append(level)
-
-  def _level(self, at: int) -> int:
-    """Returns the level of the quote at ``at`` (see _quote_level), which is
-    _ANSI_C for one that closes an open ``$'...'``, and lower for one of
-    _INNER_SQ_RE."""
-    level, _ = _quote_level(self.text, at)
-    if level == 0 and _ANSI_C in self.open_quotes and self._is_unescaped(at):
-      return _ANSI_C
-    if level == 0 and 0 in self.open_quotes:
-      m = None
-      if min(self.open_quotes) < _ESCAPED_SQ:
-        m = _INNERMOST_SQ_RE.match(self.text, at)
-      m = m or _INNER_SQ_RE.match(self.text, at)
-      if m is not None:
-        return -len(m.group())
-    return level
-
-  @staticmethod
-  def _quote_size(level: int) -> int:
-    """Returns the length of a quote of ``level`` without its backslashes."""
-    return -level if level < _ESCAPED_SQ else 1
-
-  def inner_quote(self, at: int) -> str:
-    """Returns the quote of _INNER_SQ_RE that opens a string at ``at``, or an
-    empty string."""
-    if self.text[at : at + 1] != "'" or not self.open_quotes:
-      return ""
-    level = self._level(at)
-    if level < _ESCAPED_SQ and level < self.open_quotes[-1] <= 0:
-      return self.text[at : at - level]
-    return ""
-
-  def _is_example(self, at: int) -> bool:
-    """Tells whether a sentence is about the quote at ``at`` (`` `'` ``)."""
-    start = _quote_level(self.text, at)[1]
-    return self.text[start - 1 : start] == self.text[at + 1 : at + 2] == "`"
-
-  def _drop_literal_quotes(self, level: int) -> None:
-    """Drops strings that cannot be open where a double quote of ``level`` is.
-    A string has only quotes with more backslashes than its own, so a quote
-    with fewer shows that the quotes before it were literal (``echo \\"``)."""
-    if level > 0 and level not in self.open_quotes:
-      for i, outer in enumerate(self.open_quotes):
-        if outer > level:
-          del self.open_quotes[i:]
-          break
-
-  def _check_new_line(self) -> None:
-    """Drops the strings from earlier lines that are not open on this line, as
-    the quote there may be an apostrophe or part of a comment. That is so when
-    this line has such quotes, and they pair up without the earlier one."""
-    if self.new_line is None:
-      return
-    (at, depth), self.new_line = self.new_line, None
-    before = self.open_quotes[:]
-    if len(before) <= depth:
-      return
-    if _INNER_SQ_NEXT_RE.match(self.text, at, self.stop):
-      return
-    for has_apostrophes in (True, False):
-      del self.open_quotes[depth:]
-      found = self._read_line(at, depth, has_apostrophes)
-      pairs_up = len(self.open_quotes) == depth
-      self.open_quotes[:] = before
-      for i, level in enumerate(before[depth:], depth):
-        if pairs_up and max(level, 0) in found:
-          del self.open_quotes[i:]
-          return
-
-  def _read_line(self, at: int, depth: int, has_apostrophes: bool) -> set[int]:
-    """Reads the quotes on the line at ``at``, up to the end of the string
-    that holds the line. Returns their levels, 0 for all single quotes. With
-    ``has_apostrophes``, one between two letters may be an apostrophe."""
-    text, around, levels = self.text, self.open_quotes[:depth], set()
-    for m in _QUOTE_OR_BREAK_RE.finditer(text, at, self.stop):
-      start, found = m.start(), m.group()
-      if found == "$(" or start < at:
-        continue
-      if found not in "\"'":
-        if 0 <= self._break_depth(start) <= depth:
-          break
-        continue
-      level = self._level(start)
-      if level in around:
-        break
-      at = start + self._quote_size(level)
-      levels.add(max(level, 0))
-      if level or len(self.open_quotes) > depth:
-        self._read_quote(start)
-      elif self._is_unescaped(start) and (
-          not has_apostrophes
-          or not text[start + 1 : start + 2].isalnum()
-          or self._opens_string(start)
-      ):
-        self.open_quotes.append(_ANSI_C if self._is_ansi_c(start) else 0)
-    return levels
-
-  def _low(self, at: int) -> int:
-    """Returns how many backslashes before ``at`` belong to the escape there.
-    Those before them are the shell's own."""
-    run = _leading_backslashes(self.text, at)
-    return run & -run
-
-  def _break_depth(self, at: int) -> int:
-    """Returns how many open strings hold the line break at ``at``, or -1 when
-    no line ends there: a letter that is no escaped break, a line continuation,
-    or the second half of ``\\r\\n``."""
-    text, run = self.text, _leading_backslashes(self.text, at)
-    if self._joins_lines(at, run) or (
-        text[at] == "\n" and text[at - 1 : at] == "\r"
-    ):
-      return -1
-    if text[at] in "\r\n":
-      return 0
-    low = run & -run
-    if low not in self.open_quotes:
-      return -1
-    before = at - low - 1
-    if text[at] == "n" and run == low and text[before : before + 1] == "r":
-      if self._low(before) == low:
-        return -1
-    return self.open_quotes.index(low) + 1
-
-  def _joins_lines(self, at: int, run: int) -> bool:
-    """Tells whether the ``run`` backslashes before the line break at ``at``
-    join two lines. Each double-quoted string of the shell there passes on one
-    of two (``sh -c "curl \\\\``). A caret or a backtick before them may, too.
-    """
-    sign_at = at - run - 1
-    if sign_at >= 0 and self.text[sign_at] in "^`" and (
-        _CMD_JOIN_RE.match(self.text, sign_at)
-    ):
-      return True
-    low = 0
-    if self.text[at] not in "\r\n" and run:
-      low = run & -run  # Those of the escaped line break.
-      run //= 2 * low
-    depth = sum(level > low for level in self.open_quotes)
-    return 0 < run & -run <= 1 << depth
-
-  def _escaped_text_end(self, at: int, low: int) -> int:
-    """Returns the end of the letters with ``low`` backslashes each at ``at``
-    when they are a part of a word in a string of the shell
-    (``cmd /c "curl -u ACME\\test"``), or -1 when they are line breaks or tabs
-    that JSON text escapes."""
-    level = low if low in self.open_quotes else 0
-    if not any(
-        isinstance(quote, _ShellLevel) and quote == level
-        for quote in self.open_quotes
-    ):
-      return -1
-    text, end = self.text, at + 1
-    escapes = tuple("\\" * low + letter for letter in "nrt")
-    while text.startswith(escapes, end, self.stop):
-      end += low + 1
-    m = _CLI_ESCAPED_TEXT_RE.match(text, end, self.stop)
-    return -1 if m is None else end
-
-  def _enter_subst(self, at: int) -> None:
-    """Reads the ``$(`` before ``at``. In a string of the shell, quotes inside
-    of it are new strings (``"$(mysql -p"a b")"``)."""
-    self._check_new_line()
-    level = self.open_quotes[-1] if self.open_quotes else 0
-    if level <= 0 or at < self.no_strings_until or len(self.substs) > 2:
-      return
-    may_be_json = not isinstance(level, _ShellLevel)
-    end, has_strings = self._subst_end(at, level, True, may_be_json)
-    if has_strings:
-      self.substs.append((end, list(self.open_quotes)))
-      self.open_quotes.pop()
-    elif end != -1:
-      self.no_strings_until = end
-
-  def _opens_string(self, at: int) -> bool:
-    """Returns True when the single quote at ``at`` opens a string: not an
-    escaped one, but also one after a tab or line break that the open strings
-    escape (``\\t'a b'``), and after bundled flags (``-sSu'a b'``)."""
-    text = self.text
-    if not self._is_unescaped(at) or self._is_example(at):
-      return False
-    return (
-        _is_single_quote_opener(text, at)
-        or (bool(self.open_quotes) and text[at - 2 : at] in ("\\n", "\\r", "\\t"))
-        or _SHORT_FLAG_BUNDLE_RE.search(text, max(0, at - 24), at) is not None
-    )
-
-  def _is_unescaped(self, at: int, unit: int = 0) -> bool:
-    """Returns True when no backslash of the shell is right before ``at``.
-    ``unit`` is as in _unit."""
-    run = _leading_backslashes(self.text, at)
-    return not self._escapes(run, unit or self._unit())
-
-  @staticmethod
-  def _escapes(run: int, unit: int) -> bool:
-    """Tells whether ``run`` backslashes escape what follows. With fewer than
-    ``unit``, the strings around need no escape there, so they are the shell's
-    own (``sh -c "mysql -pa\\ b"``)."""
-    return run // unit % 2 == 1 if run >= unit else run > 0
-
-  def _is_ansi_c(self, at: int) -> bool:
-    """Returns True when the single quote at ``at`` opens a ``$'...'``. The
-    strings around may escape the ``$`` (``sh -c "mysql -p\\$'a b'"``)."""
-    if self.text[at - 1 : at] != "$":
-      return False
-    return _leading_backslashes(self.text, at - 1) // self._unit() % 2 == 0
-
-  def _closes(self, at: int, level: int) -> bool:
-    """Returns True when the quote at ``at`` closes a string of ``level``."""
-    if level < _ESCAPED_SQ:
-      return self._level(at) == level
-    if level < 0:
-      return self.text[at] == "'" and self._is_unescaped(at) == (
-          level == _ANSI_C
-      )
-    return _quote_level(self.text, at)[0] == level
-
-  def _string_end(
-      self, pos: int, level: int, multi_line: bool, is_glued: bool = False
-  ) -> int:
+  def _string_end(self, pos: int, level: int, multi_line: bool) -> int:
     """Returns the end of the string that opens right before ``pos``, or -1
-    when it does not close. When it ``is_glued``, it goes on with a word of the
-    command (``"bob":"$(cat f)"``), so it is no string of JSON text."""
-    text = self.text
-    begin, end = self.unclosed.get((level, multi_line), (0, -1))
-    if begin <= pos < end:
+    when it does not close."""
+    key = (level, multi_line)
+    if pos < self.unclosed.get(key, -1):
       return -1
-    at, end = pos, self.stop
-    while True:
-      m = _QUOTE_OR_BREAK_RE.search(text, at, self.stop)
-      if m is None:
+    end = self.stop
+    for m in _QUOTE_OR_LINE_BREAK_RE.finditer(self.text, pos, self.stop):
+      if m.group() in "\r\n":
+        if multi_line:
+          continue
+        end = m.start()
         break
-      start, at, found = m.start(), m.end(), m.group()
-      if found == "$(":
-        # The string around takes one backslash (`"mysql -p\"\$(cat f)\""`).
-        run = _leading_backslashes(text, start)
-        if level > 0 and (run == level // 2 or not self._escapes(run, level)):
-          # A quote in it may end the string in JSON text only.
-          may_be_json = not is_glued and bool(
-              _JSON_STRING_BEFORE_RE.search(text, max(0, pos - 80), pos)
-          )
-          end_at, _ = self._subst_end(at, level, multi_line, may_be_json)
-          at = max(at, end_at)
-      elif found not in "\"'":
-        if not multi_line and self._break_depth(start) >= 0:
-          end = start if found in "\r\n" else start - self._low(start)
-          break
-      elif self._closes(start, level):
-        return start + self._quote_size(level)
-      else:
-        found_level = self._level(start)
-        if found_level in self.open_quotes:
-          end = _quote_level(text, start)[1]
-          break
-        at = start + self._quote_size(found_level)
-    self.unclosed[(level, multi_line)] = pos, end
+      found, start = _quote_level(self.text, m.start())
+      if found == level:
+        return m.end()
+      if found in self.open_quotes:
+        end = start
+        break
+    self.unclosed[key] = end
     return -1
 
-  def _subst_end(
-      self, pos: int, level: int, multi_line: bool, may_be_json: bool = True
-  ) -> tuple[int, bool]:
-    """Returns the end of the ``$(...)`` that opens right before ``pos`` in a
-    string of ``level``, or -1, and whether it has quotes of that level. When
-    the string ``may_be_json``, a quote in the ``$(...)`` may close it."""
-    text, key = self.text, (level, multi_line, may_be_json)
-    begin, end = self.open_substs.get(key, (0, -1))
-    if begin <= pos < end:
-      return -1, False
-    end, has_strings = self.stop, False
-    parts, at = [")"], pos  # What closes each open part.
-    for m in _QUOTE_OR_PAREN_RE.finditer(text, pos, self.stop):
-      start, found, closer = m.start(), m.group(), parts[-1]
-      if start < at:
-        continue
-      if found in "()":
-        if not self._is_unescaped(start, level):
-          continue
-        if found == ")" and closer == ")":
-          parts.pop()
-          if not parts:
-            return m.end(), has_strings
-        elif found == "(" and (
-            closer == ")" or (closer == '"' and text[start - 1] == "$")
-        ):
-          parts.append(")")
-      elif found not in "\"'":
-        if not multi_line and self._break_depth(start) >= 0:
-          end = start
-          break
-      else:
-        found_level = self._level(start)
-        if found_level != level and found_level in self.open_quotes:
-          end = start
-          break
-        at = start + self._quote_size(found_level)
-        if found == '"' and found_level != level:
-          continue
-        has_strings = has_strings or found == '"'
-        is_ansi_c = text[start - 1] == "$"
-        if closer == found or (
-            closer == "$'" and found == "'" and self._is_unescaped(start, level)
-        ):
-          parts.pop()
-        elif closer == ")" and found == '"':
-          if may_be_json and self._is_json_text(m.end()):
-            end = start  # The end of the JSON string that holds the `$(`.
-            break
-          parts.append(found)
-        elif closer == ")" and self._is_unescaped(start, level):
-          parts.append("$'" if is_ansi_c else found)
-    self.open_substs[key] = pos, end
-    return -1, False
-
-  def _password_string_end(
-      self, at: int, level: int, is_glued: bool = False
-  ) -> tuple[int, bool]:
-    """Returns where a password ends whose string opens at the quote at
-    ``at``, and whether that is where the string closes. A quote that opens
-    the value of a secret key (``"abc password="x"``), or another string on a
-    later line, does not close it. Then the password ends before that key,
-    whose value is masked on its own, or with its line."""
-    text, size = self.text, self._quote_size(level)
-    at += size
-    end = self._string_end(at, level, False, is_glued)
-    if end == -1:
-      line_end = self.unclosed[(level, False)][1]
-      end = self._string_end(at, level, True, is_glued)
-      if end == -1 or not self._closes_on_later_line(end, level):
-        return line_end, False
-    quote_at = end - size
-    run_start = quote_at - max(level - 1, 0)
-    entry = _next_entry_before_quote(
-        text, at, run_start, quote_at, self.stop
-    )
-    if entry is not None and self._is_odd_quote_next(end, level):
-      key, separator, rest = text[entry[0] : run_start].partition("=")
-      if separator and not rest.strip() and is_sensitive_key(key.strip()):
-        return entry[1], False
-    return end, True
-
-  def _is_odd_quote_next(self, at: int, level: int) -> bool:
-    """Tells whether a string is open at ``at`` as the quotes after it on the
-    line say, without those of the strings around a ``$(...)``. With more than
-    a few of them, it says no."""
-    for count in range(16):
-      at = self._string_end(at, level, False)
-      if at == -1:
-        return (count - len(self.substs)) % 2 == 1
-    return False
-
-  def _closes_on_later_line(self, end: int, level: int) -> bool:
-    """Tells whether the quote before ``end`` closes a string that opens on an
-    earlier line. It does at the end of a word, though the character before it
-    may also open one (``b=" -e "x"``). Within a word, the next quote tells:
-    when that one opens a string, this one closes."""
-    if self._quote_sides(end, level)[1]:
-      return True
-    next_end = self._string_end(end, level, True)
-    if next_end == -1:
-      return True
-    opens, ends_word = self._quote_sides(next_end, level)
-    if opens != ends_word:
-      return opens
-    return not self._is_odd_quote_next(end, level)
-
-  def _is_json_next(self, at: int) -> bool:
-    """Tells whether the quote before ``at`` closes a string of JSON text, as
-    the text after it says. The next quote there has as many backslashes, or
-    fewer when it closes the text around that."""
-    m = _JSON_NEXT_RE.match(self.text, at, self.stop)
-    if m is None:
-      return False
-    run, same, fewer = _leading_backslashes(self.text, at - 1), *m.groups()
-    return (same is None or len(same) == run) and (
-        fewer is None or len(fewer) < run
-    )
-
-  def _is_json_text(self, at: int) -> bool:
-    """As _is_json_next, but words after a bracket there (``"} PW"``) show that
-    it is no JSON text."""
-    m = _JSON_MORE_RE.match(self.text, at, self.stop)
-    if m is None or not self._is_json_next(at):
-      return False
-    run, breaks = _leading_backslashes(self.text, at - 1), m.group(1)
-    return breaks is None or len(breaks) <= run
-
-  def _quote_sides(self, end: int, level: int) -> tuple[bool, bool]:
-    """Tells whether the quote before ``end`` comes after a character that a
-    string may open after, and whether a word may end right after it."""
-    text = self.text
-    before = end - self._quote_size(level) - max(level - 1, 0)
-    prev = text[before - 1]
-    opens = prev in "=:([{,+/-'\"" or prev.isspace() or (
-        text[before - 2 : before] in ("\\n", "\\r", "\\t")
-    )
-    following = text[end : end + 1]
-    ends_word = (
-        end >= self.stop
-        or following.isspace()
-        or following in _CLOSER_BOUNDARY_CHARS
-        or following in ";|&<>"
-        or (bool(self.open_quotes) and following in "\"'")
-    )
-    return opens, ends_word
-
-  def _unit(self) -> int:
-    """Returns how many backslashes stand for one inside the open strings,
-    which is also the level of a new double quote there."""
-    return 2 * max(self.open_quotes + [0]) or 1
-
-  def _line_break_end(self, at: int, low: int) -> int:
-    """Returns the end of the line break at ``at``, which may be `\\r\\n`. An
-    escaped one has ``low`` backslashes before each letter."""
-    text = self.text
-    if text[at] == "\r" and text.startswith("\n", at + 1):
-      return at + 2
-    if text[at] == "r" and text.startswith("\\" * low + "n", at + 1):
-      return at + low + 2
-    return at + 1
-
-  def _next_string(
-      self,
-      at: int,
-      is_value: bool = False,
-      is_started: bool = False,
-      own_quote: str = "",
-      is_glued: bool = False,
-  ) -> int:
-    """Returns where the text goes on in the next string when the quote at
-    ``at`` closes the one around the command and another one opens right there
-    (``bash -c 'mysql -p'"PW"``), or -1. With ``is_value``, a password goes on
-    there, which may look like JSON text (``":12345"``) or like a command
-    (``"time"``). When it ``is_started``, a space or a command with a password
-    flag ends it. ``own_quote`` is the quote that it has of its own, if any.
-    With ``is_glued``, text with no quotes comes in between."""
-    text, level = self.text, self._level(at)
-    if level not in self.open_quotes:
-      return -1
-    depth = self.open_quotes.index(level)
-    around, closed = self.open_quotes[:depth], self.open_quotes[depth:]
-    paused = getattr(closed[0], "paused", ())
-    next_at = at + self._quote_size(level)
-    # Text with no quotes may come in between (`'mysql -p'"PW"PW' db'`).
-    if is_glued or (is_value and (own_quote or paused != ())):
-      glued_end, quotes = self._glued_end(next_at, depth, own_quote)
-      is_glued = glued_end > next_at
-      if is_glued:
-        next_at = glued_end
-        own_quote = "" if len(quotes) % 2 else own_quote
-        is_started = not own_quote
-    m = _CLI_QUOTE_RE.match(text, next_at, self.stop)
-    if m is None or any(inner >= _ESCAPED_SQ for inner in closed[1:]):
-      return -1
-    unit = 2 * max(around + [0]) or 1
-    level, _ = _quote_level(text, m.end() - 1)
-    if is_glued and level == 0 and self._escapes(m.end() - 1 - next_at, unit):
-      return -1
-    ends_word = is_started and text[m.end() : m.end() + 1].isspace()
-    if level not in (0, unit) or level in around or (
-        ends_word and not is_glued
-    ):
-      return -1
-    paused = paused or tuple(closed)
-    if self._is_json_next(m.end()):
-      self.open_quotes[:] = around
-      end = self._string_end(m.end(), level, False) if is_value else -1
-      self.open_quotes[:] = [*around, *closed]
-      is_script = self._is_script(paused[0])
-      if end == -1:
-        if not is_script or _JSON_REST_RE.match(text, m.end(), self.stop):
-          return -1
-      elif not self._quote_sides(end, level)[1]:
-        # In JSON text, the next quote opens a string.
-        part = text[m.end() : _quote_level(text, end - 1)[1]]
-        if part.rstrip().endswith((",", ":", "[", "{")) or (
-            part.split() != [part] and not is_script
-        ):
-          return -1
-    elif (is_started and _CMD_WITH_FLAG_RE.match(text, m.end(), self.stop)) or (
-        _CMD_NEXT_RE.match(text, m.end(), self.stop)
-        and (not is_value or (is_started and not self._is_script(paused[0])))
-    ):
-      return -1
-    if level == paused[0] and (is_glued or level != closed[0]):
-      self.open_quotes[:] = [*around, *paused]
-      if not own_quote and (
-          _CLI_PLAIN_RE.match(text, m.end(), self.stop).end() > m.end()
-          and _CLI_MASKED_WORD_RE.match(text, m.end(), self.stop) is None
-      ):
-        back = _ShellLevel(level)
-        back.start, back.paused, back.is_back = m.end(), paused, True
-        self.open_quotes[-1] = back
-      return m.end()
-    joined = _ShellLevel(level)
-    joined.start, joined.paused = -1 if ends_word else m.end(), paused
-    self.open_quotes[:] = [*around, joined]
-    return m.end()
-
-  def _glued_word(self, at: int) -> int:
-    """Returns where a word with no quotes starts right after the quote at
-    ``at``, which closes a string around the command, when another string opens
-    after it (``bash -c 'mysql -u '"me "-h' db'``), or -1."""
-    start = at + self._quote_size(self._level(at))
-    end = self._next_string(at, is_glued=True)
-    if end == -1:
-      return -1
-    self.glue_end = end
-    return start
-
-  def _glued_end(
-      self, at: int, depth: int, own_quote: str
-  ) -> tuple[int, list[tuple[int, int]]]:
-    """Returns the end of the part of a password at ``at`` that comes right
-    after a string and has no quotes around it, or ``at``. Only the first
-    ``depth`` strings are open there. A password that opens with ``own_quote``
-    goes on after an escaped character (``'mysql -p"PW'PW\\"PW``). The quotes
-    that close that string, or open it again, are returned, too."""
-    text, stop, quotes = self.text, self.stop, []
-    unit = 2 * max(self.open_quotes[:depth] + [0]) or 1
-    if not self._starts_word(at, True) and not (
-        own_quote and text.startswith("\\", at)
-    ):
-      return at, quotes
-    while True:
-      at = _CLI_PLAIN_RE.match(text, at, stop).end()
-      end = _backslash_run_end(text, at, stop)
-      run = end - at
-      low = run & -run
-      if not own_quote or end >= stop or run < unit:
-        return at, quotes
-      if text[end] in "\r\n" or (
-          text[end] in "nrt"
-          and low <= max(unit // 2, 1)
-          and (depth or _CMD_NAME_RE.match(text, end + 1, stop))
-      ):
-        if not self._joins_lines(end, run):
-          return at, quotes
-        end = self._line_break_end(end, low)
-      elif run // unit % 2:
-        if text[end] == own_quote:
-          quotes.append((max(at, end - 2 * unit + 1), end + 1))
-        elif len(quotes) % 2 and (
-            text[end].isspace() or text[end] in ";|&<>()"
-        ):
-          return at, quotes  # The password ends here (`"mysql -p'"PW\'\ db`).
-        end += 1
-      at = end
-
-  def _is_script(self, level: int) -> bool:
-    """Tells whether a shell runs the open string ``level``, so that the text
-    right after its quote is a part of the same word."""
-    text, at = self.text, max(0, getattr(level, "quote_at", 0))
-    m = _SCRIPT_BEFORE_RE.search(text, max(0, at - 120), at)
-    if m is None or m.group(1) is None:
-      return m is not None
-    at = m.start(1)
-    return _CMD_IS_NAME_RE.search(text, max(0, at - 120), at) is not None
-
-  def _command_words_end(self, pos: int, end: int) -> int:
-    """Returns where the words of a command at ``pos`` end, before a sign of
-    the shell or another command, or ``end``."""
-    for m in _CLI_WORDS_END_RE.finditer(self.text, pos, end):
-      if m.group(1) or _CMD_NAME_RE.match(self.text, m.end(), self.stop):
-        return m.start()
-    return end
-
-  def is_joined(self, pos: int) -> bool:
-    """Tells whether a string that interrupts another one starts at ``pos``."""
-    return pos == getattr((self.open_quotes or [0])[-1], "start", -1)
-
-  def _next_part(self, at: int, start: int, own_quote: str = "") -> int:
-    """Returns where a password that starts at ``start`` goes on after the
-    quote at ``at``, which closes a string around it, or -1. The quotes
-    between the parts are added to ``joints``."""
-    text, level = self.text, self._level(at)
-    if level not in self.open_quotes:
-      return -1
-    quote_start = _quote_level(text, at)[1]
-    quote_end = at + self._quote_size(level)
-    is_started = (
-        not own_quote and quote_start > start and text[quote_start - 1] != ":"
-    )
-    depth = self.open_quotes.index(level)
-    is_joined = getattr(self.open_quotes[-1], "start", -1) != -1
-    glued_end, quotes = self._glued_end(quote_end, depth, own_quote)
-    end = self._next_string(at, True, is_started, own_quote)
-    if (
-        end == -1
-        and (is_joined or own_quote)
-        and glued_end > quote_end
-        and (
-            is_joined
-            or _CLI_PLAIN_RE.match(text, quote_end, self.stop).end() < glued_end
-            or not _CMD_NEXT_RE.match(text, quote_end, self.stop)
-        )
-    ):
-      del self.open_quotes[depth:]
-      end = quote_end
-    if end != -1:
-      next_start = _quote_level(text, end - 1)[1]
-      if next_start > quote_end:  # Text with no quotes is in between.
-        self.joints += [(quote_start, quote_end), *quotes, (next_start, end)]
-      else:
-        self.joints.append((quote_start, end))
-        self.joints += quotes if end == quote_end else []
-    return end
-
-  def _joined_string_end(
-      self, at: int, end: int, level: int
-  ) -> tuple[int, bool]:
-    """Returns where a password ends whose string opens at the quote at ``at``
-    and is still open at ``end``, and whether the string closes there. It may
-    go on after the string around it (``bash -c 'mysql -p"'"PW"'" db'``). Then
-    its quotes count as joints, too, so they stay."""
-    size, count = self._quote_size(level), len(self.joints)
-    self.joints.append((_quote_level(self.text, at)[1], at + size))
-    own_quote = self.text[at]
-    while True:
-      m = _CLI_QUOTE_RE.match(self.text, end, self.stop)
-      start = quote_end = glued_end = -1
-      is_closed = False
-      if m is not None:
-        around = self._level(m.end() - 1)
-        quote_end = m.end() - 1 + self._quote_size(around)
-        if around in self.open_quotes:
-          glued_end, quotes = self._glued_end(
-              quote_end, self.open_quotes.index(around), own_quote
-          )
-          is_closed = len(quotes) % 2 == 1
-        start = self._next_part(m.end() - 1, at, own_quote)
-      if start == -1:
-        if len(self.joints) == count + 1:
-          self.joints.pop()
-        return end, False
-      if start == quote_end and glued_end > start:
-        return glued_end, False  # The rest of the word has no quotes.
-      if is_closed:
-        return start, True
-      if self.is_joined(start):
-        close, is_closed = self._password_string_end(
-            start - 1, self.open_quotes[-1]
-        )
-        if not is_closed:
-          return close, False
-        end = _quote_level(self.text, close - 1)[1]
-      else:
-        close = self._string_end(start, level, False)
-        if close != -1:
-          quote_start = _quote_level(self.text, close - size)[1]
-          self.joints.append((quote_start, close))
-          return close, True
-        end = self.unclosed[(level, False)][1]
-
-  def _reopened(self, quote_m: re.Match[str]) -> int:
-    """Returns where a string goes on that the quote closes and that the same
-    quote opens again after text with no quotes (``"mysql -p'"$PW"' db"``), or
-    -1."""
-    if not self._starts_word(quote_m.end(), True):
-      return -1
-    end = _CLI_PLAIN_RE.match(self.text, quote_m.end(), self.stop).end()
-    if not self.text.startswith(quote_m.group(), end):
-      return -1
-    return end + len(quote_m.group())
-
-  def target_end(self, pos: int) -> int:
-    """Returns the end of the file name at ``pos`` after a redirection. It may
-    go on after the string around it (``bash -c 'sshpass -p >'"$LOG"' PW'``)."""
-    end = self.word_end(pos)
-    while True:
-      strings = self.open_quotes[:]
-      after = self.gap_end(end, True, True)
-      if after == end or self.has_space(end, after):
-        self.open_quotes[:] = strings
-        m = _CLI_QUOTE_RE.match(self.text, end, self.stop)
-        after = -1 if m is None or not strings else self._reopened(m)
-        if after == -1:
-          return end
-      end = self.word_end(after)
-
-  def gap_end(
-      self, pos: int, joins_strings: bool = False, is_value: bool = False
-  ) -> int:
-    """Returns the end of the space at ``pos`` between two words, or ``pos``.
-    The open strings may escape a tab or a line continuation in it. With
-    ``joins_strings``, the command may go on in another string there. With
-    ``is_value``, a password comes next."""
-    text, stop = self.text, self.stop
-    if joins_strings and self.resumed:
-      self.open_quotes[:], self.resumed = self.resumed, []
-    while True:
-      gap = _CLI_GAP_RE.match(text, pos, stop)
-      if gap is not None:
-        pos = gap.end()
-      at = _backslash_run_end(text, pos, stop)
-      run = at - pos
-      low = run & -run
-      if joins_strings and at < stop and text[at] in "\"'":
-        if at + 1 == self.glue_end:
-          pos = at + 1
-          continue
-        string = self.open_quotes[-1] if self.open_quotes else 0
-        if (
-            is_value
-            and getattr(string, "paused", ())
-            and self._level(at) == string
-            and self._starts_word(at + self._quote_size(string), True)
-        ):
-          # The password starts right after that string (`"bob -p "PW`), so it
-          # is read as one that starts with an empty string (`""PW`).
-          string.start = pos
-          return pos
-        end = self._next_string(at, is_value)
-        if end == -1:
-          return pos if is_value else max(pos, self._glued_word(at))
-        pos = end
-        continue
-      is_tab = at < stop and text[at] == "t" and run > 0
-      if is_tab and run == self.tab_run:
-        pos = at + 1
-        continue
-      if at >= stop or not self.open_quotes or (
-          text[at] not in "\r\n" and low > max(self._unit() // 2, 1)
-      ):
-        return pos
-      if is_tab and run == low:
-        pos = at + 1
-      elif text[at] in "\r\nrn" and self._joins_lines(at, run):
-        pos = min(self._line_break_end(at, low), stop)
-      else:
-        return pos
-
-  def _drop_reopened(self, at: int, starts_value: bool = False) -> None:
-    """Drops the string that the quote at ``at`` would close when a word goes
-    on right after it, as that quote then opens one. In
-    ``sh -c 'mysql -p'PW``, where it does close one, the word is part of the
-    password all the same. With ``starts_value``, more signs start a word."""
-    level = self._level(at)
-    if level in self.open_quotes and self._starts_word(
-        at + self._quote_size(level), starts_value
-    ):
-      del self.open_quotes[self.open_quotes.index(level) :]
-
-  def _starts_word(self, at: int, starts_value: bool) -> bool:
-    """Tells whether a word goes on at ``at``, right after a quote."""
-    following = self.text[at : at + 1]
-    return following.isalnum() or following in ("$", "-") or (
-        starts_value and _VALUE_SIGN_RE.match(self.text, at) is not None
-    )
-
-  def opening_quote(self, pos: int) -> str:
-    """Returns the quote that opens at ``pos``, with its backslashes, or an
-    empty string."""
-    m = _CLI_QUOTE_RE.match(self.text, pos, self.stop)
-    if m is None or self.inner_quote(pos):
-      return self.inner_quote(pos)
-    if self.text.startswith("-", m.end()) or (
-        self.text[pos - 1].isspace()
-        and _CMD_NEXT_RE.match(self.text, m.end(), self.stop) is None
-    ):
-      self._drop_reopened(m.end() - 1)
-    start = _quote_level(self.text, m.end() - 1)[1]
-    level = self._level(m.end() - 1)
-    self._drop_literal_quotes(level)
-    if level in self.open_quotes or (
-        level > 0 and (level < self._unit() or start != pos)
-    ):
-      return ""
-    return m.group()
-
-  def has_space(self, pos: int, gap_end: int) -> bool:
-    """Returns False when the gap holds only line continuations and quotes,
-    which join the text before and after it."""
-    return bool(self.text[pos:gap_end].strip("\\\r\nrn\"'"))
-
-  def word_end(
-      self, pos: int, is_password: bool = False, is_user: bool = False
-  ) -> int:
+  def word_end(self, pos: int, is_password: bool = False) -> int:
     """Returns the end of the word at ``pos``, with all parts that a shell
     joins (``a"b c"``, ``'it'\\''s'``, ``a\\;b``), or ``pos`` when none starts
-    there. A password also goes on after a line continuation, and to the end
-    of the line when its quote never closes. With ``is_user``, a user name and
-    a colon come before it.
+    there. A password whose quote never closes goes on to the end of the line.
     """
     text, stop = self.text, self.stop
     nul_at = bisect_right(self.nul_bounds, pos)
     if nul_at < len(self.nul_bounds):
       stop = min(stop, self.nul_bounds[nul_at])
-    start, unit = pos, self._unit()
-    strings = self.open_quotes[:]
-    own_end = -1  # The end of the last string of the password's own.
-    self.joints.clear()
+    # How many backslashes stand for one, and the level of a new double quote.
+    unit = 2 * max(self.open_quotes, default=0) or 1
     is_path = _CLI_WINDOWS_PATH_RE.match(text, pos) is not None
     while pos < stop:
-      if is_password and self.is_joined(pos):
-        # All of that string is a part of the password, unless it has the user
-        # name and other arguments, too (`"bob:PW https://x.example"`), or goes
-        # on with the command (`'mysql -p'"PW"'PW -h db'`).
-        end, is_closed = self._password_string_end(
-            pos - 1, self.open_quotes[-1]
-        )
-        is_back = self.open_quotes[-1].is_back
-        while is_closed and not is_back and self._level(end - 1) < _ESCAPED_SQ:
-          # A string in it opens there (`'PW'\''PW'`).
-          size = self._quote_size(self._level(end - 1))
-          end, is_closed = self._password_string_end(end + size - 2, 0)
-        arg_at = end
-        if is_back or (is_user and text.find(":", start, pos) == -1):
-          arg_re = _CLI_ARG_NEXT_RE
-          if is_user and _CLI_URL_NEXT_RE.search(text, pos, end) is None:
-            arg_re = _CLI_FLAG_NEXT_RE
-          arg_m = arg_re.search(text, pos, end)
-          arg_at = end if arg_m is None else arg_m.start()
-          if is_back:
-            arg_at = self._command_words_end(pos, arg_at)
-        part = text[pos:arg_at].rstrip()
-        has_quotes = _QUOTED_VALUE_RE.search(part) is not None
-        if arg_at < end and (is_back or pos == start):
-          # Else the quote may close this string or one before.
-          has_quotes = has_quotes or _QUOTED_WORD_RE.match(part) is not None
-        if arg_at < end or (is_back and has_quotes):
-          pos += 0 if has_quotes else len(part)
-        elif is_closed and self._level(end - 1) < _ESCAPED_SQ:
-          pos = end - 1  # As above. That string is read below.
-        else:
-          if not is_closed:
-            return min(end, stop)
-          part = text[pos : _quote_level(text, end - 1)[1]]
-          part_end = pos + len(part.rstrip())
-          next_part = -1
-          if part_end == pos + len(part):
-            next_part = self._next_part(end - 1, start)
-          if next_part == -1:
-            return part_end
-          pos, unit = next_part, self._unit()
-          continue
       pos = _CLI_PLAIN_RE.match(text, pos, stop).end()
       at = _backslash_run_end(text, pos, stop)
       if at >= stop:
         return stop
       run = at - pos
-      if text.endswith("^", start, pos) and (
-          _CMD_JOIN_RE.match(text, pos - 1, stop)
-      ):
-        after = min(self._line_break_end(at, run), stop)
-        if (
-            not is_password
-            or text.startswith("-", after)
-            or self.gap_end(after) > after
-        ):
-          return pos - 1  # `https://x.example^`
-        if _CLI_PLAIN_RE.match(text, after, stop).end() == after:
-          quote_m = _CLI_QUOTE_RE.match(text, after, stop)
-          if quote_m is None or (
-              self._level(quote_m.end() - 1) in self.open_quotes
-          ):
-            return pos
-        pos = after
-        continue
       if text[at] in "\"'":
-        if at + 1 == self.glue_end:
-          pos = at + 1
-          self.joints.append((_quote_level(text, at)[1], pos))
-          continue
-        if (
-            self.resumed
-            and not self._starts_word(at + 1, True)
-            and (
-                not is_user
-                or at - run == own_end
-                or text.startswith(":", own_end)
-            )
-        ):
-          # The string around the command ends with it (`"mysql -p"PW""`).
-          self.open_quotes[:], self.resumed = self.resumed, []
-        if is_password:
-          starts_value = pos == start or text[pos - 1] == ":" or (
-              is_user and text.startswith(":", at + 1)
-          )
-          self._drop_reopened(at, starts_value)
-        level = self._level(at)
-        self._drop_literal_quotes(level)
-        unit, size = self._unit(), self._quote_size(level)
-        if level in self.open_quotes:
-          quote_start = max(pos, _quote_level(text, at)[1])
-          if is_password:
-            end = self._next_part(at, start)
-          else:
-            end = self._next_string(at, is_glued=True)
-          if end == -1:
-            return quote_start
-          pos, unit = end, self._unit()
-          continue
-        if level > unit:
-          # An escaped quote, or the string around the command starts before
-          # the text that is known. A password goes on to the second quote.
-          end = self._string_end(at + 1, level, False) if is_password else -1
-        elif level == unit or self._is_unescaped(at):
-          opens = level != 0 or self._opens_string(at)
-          if level == 0 and self._is_ansi_c(at):
-            level = _ANSI_C
+        level, start = _quote_level(text, at)
+        if level in self.open_quotes or 0 < level < unit:
+          return max(pos, start)
+        if level == unit or (level == 0 and run % (2 * unit) == 0):
+          opens = _is_single_quote_opener(text, start)
           end = -1
-          # `["` after a space may be JSON text when a string is open.
-          before = text[start : at - run]
-          is_glued = before != "" and (
-              level not in strings
-              or before.strip("[{") != ""
-              or not text[start - 1].isspace()
-          )
-          if is_password and opens:
-            end, is_closed = self._password_string_end(at, level, is_glued)
-            if (
-                is_closed
-                and level in strings
-                and self._starts_word(end, True)
-                and _CLI_NEXT_SCRIPT_RE.fullmatch(
-                    text, at + 1, _quote_level(text, end - 1)[1]
-                )
-            ):
-              # The script ends at this quote, and the next one starts another.
-              pos = at + size
-              continue
-            if not is_closed:
-              end, is_closed = self._joined_string_end(at, end, level)
-              unit = self._unit()
-            if not is_closed:
-              return min(end, stop)
-            if level in strings and self._is_odd_quote_next(end, level):
-              self.resumed, own_end = strings, end
-          elif opens or is_password:
-            end = self._string_end(at + size, level, False, is_glued)
-            if end == -1 and opens:
-              end = self._string_end(at + size, level, True, is_glued)
-        elif _ANSI_C in self.open_quotes:
-          end = self._string_end(at + 1, _ESCAPED_SQ, False)
-        else:
-          end = -1
-        pos = min(at + size if end == -1 else end, stop)
-        continue
-      if run == 0:
-        end = -1
-        if self.joins_substs and _CLI_PROCESS_SUBST_RE.match(text, pos, stop):
-          end = self._subst_end(pos + 2, unit, True, False)[0]
-        elif is_user and text.startswith("$(", pos - 1):
-          end = self._subst_end(pos + 1, unit, True, False)[0]
-        else:
-          end = self._backticks_end(pos)
-        if end == -1:
-          return pos
-        pos = min(end, stop)
-        continue
-      # An escaped line break or tab of the open strings has ``low``
-      # backslashes. Those before it are the shell's own.
-      low = run & -run
-      if text[at] == "t" and run == self.tab_run:
+          if opens or level or is_password:
+            end = self._string_end(at + 1, level, False)
+          if end == -1 and opens:
+            end = self._string_end(at + 1, level, True)
+            if end == -1 and is_password:
+              return min(stop, self.unclosed[(level, False)])
+          if end != -1:
+            pos = min(end, stop)
+            continue
+        pos = at + 1  # An escaped quote, or an apostrophe.
+      elif run == 0 or text[at] in "\r\n":
         return pos
-      is_break = text[at] in "\r\n" or (
-          text[at] in "rnt"
+      elif (
+          text[at] in "rn"
           and not is_path
-          and low <= max(unit // 2, 1)
-          and (
-              bool(self.open_quotes)
-              or (text[at] != "t" and _CMD_NAME_RE.match(text, at + 1))
-          )
-      )
-      if not is_break:
-        pos = at + self._escapes(run, unit)
-        continue
-      if not self._joins_lines(at, run):
-        if text[at] in "\r\n":
-          return at
-        # A tab ends a word here, but not the command, so only a value needs to
-        # be read as a whole.
-        end = -1
-        if is_password or text[at] != "t":
-          end = self._escaped_text_end(at, low)
-        if end == -1:
-          return at - low
-        pos = end
-        continue
-      after = self._line_break_end(at, low)
-      gap_end = self.gap_end(after)
-      if self.has_space(after, gap_end):
-        return pos  # The line continuation comes after the word.
-      after = max(after, gap_end)
-      if text[at] != "t" and not is_password:
-        if pos == start + 5 and text.startswith("login", start):
-          return pos
-        word_m = _CLI_NEW_WORD_RE.match(text, after, stop)
-        if word_m is not None:
-          if word_m.group(1) and _CLI_DRIVE_RE.search(text, start, at):
-            # The path of a folder ends the line (`C:\tmp\`).
-            return at if text[at] in "\r\n" else at - low
-          return pos  # Only the space is missing (`curl https://x\` and `-u`).
-      pos = after
+          and run & -run <= max(unit // 2, 1)
+          and (self.open_quotes or _CMD_NAME_RE.match(text, at + 1))
+      ):
+        return pos  # An escaped line break of the string around the command.
+      else:
+        pos = at + (run // unit) % 2
     return pos
-
-  def _backticks_end(self, pos: int) -> int:
-    """Returns the end of the command in backticks at ``pos`` that gives a part
-    of a word, or -1. It ends on the same line and in the same string."""
-    start_re = _CLI_CODE_BACKTICK_RE if self.in_code else _CLI_BACKTICK_RE
-    unit, string = self._unit(), self.open_quotes[-1] if self.open_quotes else 0
-    if string > 0 and isinstance(string, _ShellLevel):
-      unit //= 2  # The shell that reads this string runs the command, too.
-    start_m = start_re.match(self.text, pos, self.stop)
-    if start_m is None or not self._is_unescaped(pos, unit):
-      return -1
-    at = pos + 1
-    for m in _CLI_BACKTICK_END_RE.finditer(self.text, at, self.stop):
-      start, found = m.start(), m.group()
-      if start < at:
-        continue
-      if found == "`":
-        if self._is_unescaped(start, unit):
-          # One after a space or a sign may open a code span.
-          is_span = start_m.lastindex and self.text[start - 1] in " \t(/[*|"
-          return -1 if is_span else m.end()
-      elif found not in "\"'":
-        if self._break_depth(start) >= 0:
-          break
-      else:
-        inner = self.inner_quote(start)
-        if not inner and self._level(start) in self.open_quotes:
-          break
-        at = max(at, start + len(inner))
-    return -1
-
-  def user_end(self, pos: int, end: int) -> tuple[int, str] | None:
-    """Returns where the password starts in the word ``user:password``, which
-    a shell may join from parts (``"user":password``), and the quote that is
-    open there. A URL (``https://``) is no such pair."""
-    text, opened, quote = self.text, None, ""
-    at, joints = pos, dict(self.joints)
-    while True:
-      m = _QUOTE_OR_COLON_RE.search(text, at, end)
-      if m is None:
-        return None
-      start, at, found = m.start(), m.end(), m.group()
-      if found[0] == "[":
-        continue
-      inner = self.inner_quote(start)
-      if inner:
-        at = start + len(inner)
-        if opened is None or quote == inner:
-          opened, quote = (None, "") if quote else (self._level(start), inner)
-        continue
-      if opened is None and found in "\"'":
-        joint_end = joints.get(_quote_level(text, start)[1])
-        if joint_end is not None:
-          at = joint_end
-          continue
-      if found == ":":
-        user = text[pos:start].strip("\\\"'")
-        if text.startswith("//", at) and _URL_SCHEME_RE.match(user):
-          return None
-        return at, quote
-      if found == "`":
-        ticks_end = self._backticks_end(start) if opened is None else -1
-        if ticks_end <= end:  # Else it closes after the word.
-          at = max(at, ticks_end)
-      elif found == "$(":
-        level = self._unit() if opened is None else opened
-        if level > 0:
-          at = max(at, self._subst_end(at, level, True)[0])
-      elif opened is not None:
-        if self._closes(start, opened):
-          opened, quote = None, ""
-      else:
-        level, quote_start = _quote_level(text, start)
-        if (
-            level == self._unit()
-            or (level == 0 and self._is_unescaped(start))
-            or (
-                level > self._unit()
-                and 0 <= self._string_end(at, level, False) <= end
-            )
-        ):
-          opened, quote = level, text[quote_start:at]
-          if level == 0 and self._is_ansi_c(start):
-            opened = _ANSI_C
-
-
-def _wrapped_key_start(text: str, begin: int, end: int) -> int:
-  """Returns where the key of a secret starts at the end of ``text[begin:end]``
-  when its value is on the next line (``-p password=``), or ``end``."""
-  m = _WRAPPED_KEY_RE.search(text, max(begin, end - 80), end)
-  if m is None:
-    return end
-  key_start, key_end = m.span(1)
-  rest = _WRAPPED_SEP_RE.match(text, end)
-  if rest is None:
-    return end
-  if m.group(1).lower() in ("basic", "bearer"):
-    return key_start
-  if not (m.group(2) or rest.group(1) or "--" in m.group(1)):
-    return end
-  for at in range(key_end - 2, key_start - 1, -1):
-    if is_sensitive_key(text[at:key_end]):
-      return at - 2 if text.startswith("--", at - 2, at) else at
-  return end
-
-
-def _mark_fields(text: str) -> str:
-  """Returns ``text`` with ``;`` for the ``=`` before a command that is the
-  value of a field (``ExecStart=curl -u me:PW``), as a command line starts
-  there. The length stays the same."""
-
-  def _mark(m: re.Match[str]) -> str:
-    word_m = _CMD_FIELD_WORD_RE.match(text, m.end())
-    if m.group(1) or word_m is None:
-      return m.group()
-    if not _CMD_FIELD_NAME_RE.search(m.group(3)) and (
-        # `DB=mysql npm start` sets a variable for the command after it.
-        m.group(2) is None
-        or not text.startswith(("-", "login"), word_m.end())
-    ):
-      return m.group()
-    return text[m.start() : m.start(4)] + ";" * len(m.group(4))
-
-  return _CMD_FIELD_RE.sub(_mark, text)
 
 
 def _collect_short_flag_spans(
@@ -21047,10 +20781,6 @@ def _collect_short_flag_spans(
     stop: int | None = None,
     open_quotes: Sequence[int] = (),
     depth: int = 0,
-    keep_wrapped_keys: bool = False,
-    other_starts: Set[int] = frozenset(),
-    other_ends: Set[int] = frozenset(),
-    lines: str = "",
 ) -> list[tuple[int, int, str, int, int]]:
   """Collects the passwords in short flags of the commands that take one there
   (see _SHORT_PASSWORD_FLAGS), such as ``mysql -pPW`` and ``curl -u me:PW``.
@@ -21058,481 +20788,122 @@ def _collect_short_flag_spans(
   Reads each command word by word, up to the end of its command line or to
   the next command. A quoted word may hold a command of its own
   (``curl -d "$(mysql -pPW)"``), so it is read again, at most two levels deep.
-  With ``keep_wrapped_keys``, a key whose value is on the next line stays for
-  a scan that joins the lines. ``other_starts`` and ``other_ends`` hold where
-  the masks of other passes start and end. ``lines`` is the result of
-  _mark_fields, which shows where a command line starts.
   """
   spans: list[tuple[int, int, str, int, int]] = []
-  if _SHORT_FLAG_NAME_RE.search(text) is None:
-    return spans
-  lines = lines or _mark_fields(text)
   n = len(text) if stop is None else stop
-  # A word is read again for the commands in it only at the first two levels.
-  words = _ShellWords(text, start, n, nul_bounds, list(open_quotes), depth < 2)
+  words = _ShellWords(text, start, n, nul_bounds, list(open_quotes))
 
-  def _mask(begin: int, end: int, quote: str = "") -> None:
-    """Masks a password. ``quote`` is open where it begins and stays closed,
-    unless another mask takes the quote that closes it."""
-    for joint_start, joint_end in words.joints:
-      if begin <= joint_start and joint_end <= end:
-        _mask_part(begin, joint_start, quote)
-        begin, quote = joint_end, ""
-    _mask_part(begin, end, quote)
-
-  def _mask_part(begin: int, end: int, quote: str) -> None:
-    """Masks a password, or the part of it in one string."""
-    marker = REDACTED
-    if quote and text.endswith(quote, begin, end) and (
-        end - len(quote) not in other_starts
-    ):
-      end -= len(quote)
-    elif quote and text.find(quote, begin, end) != -1:
-      marker += quote  # It closes inside the password (`'me:'PW`).
-    if keep_wrapped_keys:
-      end = _wrapped_key_start(text, begin, end)
+  def _mask(begin: int, end: int) -> None:
     val = text[begin:end]
-    # `", "` is not the gap between two strings here, as a quote that closes a
-    # string ends the word before it.
-    inner = val.strip("\\\"' \t\r\n")
-    is_punctuation = inner != "" and not inner.strip(",:;{}[]()")
-    if _EXACT_REDACTED_TOKEN_RE.fullmatch(inner):
-      return  # The rest is a quote around it (`"mysql -p[REDACTED]"`).
-    if val and (is_punctuation or not _is_blank_or_redacted_assign_val(val)):
-      # The value of a key at the end of the password may have a mask that
-      # starts right there. Make it one.
-      end += marker == REDACTED and end in other_starts
-      spans.append((begin, end, marker, 1, 1))
-
-  def _read_nested(begin: int, end: int) -> bool:
-    """Reads the commands inside a word. Returns whether it has any."""
-    if _SHORT_FLAG_CMD_RE.search(lines, begin + 1, end) is None:
-      return False
-    if depth < 2:
-      spans.extend(
-          _collect_short_flag_spans(
-              text,
-              nul_bounds,
-              begin,
-              end,
-              words.open_quotes,
-              depth + 1,
-              keep_wrapped_keys,
-              other_starts,
-              other_ends,
-              lines,
-          )
-      )
-    return True
-
-  def _redirect_end(pos: int, before_value: bool = False) -> int:
-    """Returns the end of the redirection at ``pos`` with its target, which a
-    shell takes out of the command, or ``pos`` when there is none. With
-    ``before_value``, a flag before it still needs its value."""
-    redirect_m = _CLI_REDIRECT_RE.match(text, pos, n)
-    if redirect_m is None:
-      return pos
-    begin = words.gap_end(redirect_m.end())
-    end = (words.target_end if before_value else words.word_end)(begin)
-    after = words.gap_end(end) if before_value else end
-    has_value = after > end and text[after : after + 1] not in ("", "-")
-    if end == begin or (
-        begin > redirect_m.end()
-        and (
-            text[begin] == "-"
-            or (not has_value and _CMD_NAME_RE.match(text, begin, n))
-        )
-    ):
-      # Not of a shell (`curl <some url> -u a:b`, `docker > mysql -pPW`).
-      return pos
-    target_m = _CMD_WORD_RE.match(text, begin, end) if has_value else None
-    if target_m is not None:
-      target = target_m.group(1).lower()
-      if target in _SHORT_PASSWORD_FLAGS and target not in active:
-        active.append(target)  # `curl -u > mysql db -pPW` may be a prompt.
-    _read_nested(begin, end)
-    return end
-
-  def _has_port(at: int) -> bool:
-    """Tells whether the word at ``at`` names the host or account of a command
-    that takes a port with ``-p``."""
-    owner_m = _CMD_PORT_OWNER_RE.search(lines, max(0, at - 120), at)
-    if owner_m is None:
-      return False
-    return not _is_value(owner_m.start())
-
-  def _is_value(at: int) -> bool:
-    """Tells whether the word at ``at``, such as ``ssh``, is no command but a
-    password, the value of a flag, or the name of a container or a user
-    (``docker exec ssh mysql -pPW``, ``sudo -nu ssh mysql -pPW``)."""
-    before_at = max(0, at - 120)
-    return (
-        (bool(spans) and at < spans[-1][1])
-        or _NAME_FLAG_BEFORE_RE.search(text, max(0, at - 40), at) is not None
-        or _is_flag_value(before_at, at)
-        or _CMD_IS_NAME_RE.search(lines, before_at, at) is not None
-    )
-
-  def _is_flag_value(begin: int, at: int) -> bool:
-    """Tells whether a flag of ``docker``, ``sudo`` and the like takes the word
-    at ``at`` as its value. The last of these commands counts, but not a value
-    with such a name (``docker run --name sudo -e ssh``)."""
-    line_m = _CMD_FLAG_BEFORE_RE.search(lines, begin, at)
-    if line_m is None:
-      return False
-    flag_re, is_value = _CMD_RUN_FLAG_RE, False
-    is_holder = False  # A container comes next (`docker exec -it sudo ls`).
-    for word_m in _CMD_LINE_WORD_RE.finditer(line_m.group()):
-      if word_m.group(1) is None:
-        continue
-      word = word_m.group(1).strip("\\\"'")
-      name = word.rpartition("/")[2].removesuffix(".exe")
-      if is_value:
-        is_value = False
-      elif is_holder and not word.startswith("-"):
-        is_holder = False
-      elif name in _CMD_OWN_FLAG_RES:
-        flag_re = _CMD_OWN_FLAG_RES[name]
-      elif word in ("create", "exec", "run"):
-        is_holder = True
-      else:
-        flag_m = flag_re.match(word)
-        is_value = flag_m is not None and flag_m.group(1) is not None
-    return is_value
-
-  def _own_flags_end(pos: int, flag_re: _LazyPattern) -> int:
-    """Returns where the flags of ``docker run`` or ``sudo`` at ``pos`` end,
-    which is before the name of the image or the command."""
-    is_value = False
-    while True:
-      begin = words.gap_end(pos)
-      end = _redirect_end(begin)
-      if end == begin:
-        end = words.word_end(begin)
-        flag = flag_re.match(text, begin, end)
-        if not pos < begin < end or not (is_value or flag):
-          return pos
-        if flag_re is _CMD_WRAPPER_FLAG_RE and is_value and (
-            _CMD_WORD_RE.match(text, begin, end)
-        ):
-          return pos  # The flag took no value (`strace -C mysql`).
-        _read_nested(begin, end)
-        if not is_value and flag.lastindex == 2:
-          flag_re = _CMD_WRAPPER_FLAG_RE
-        is_value = not is_value and flag.group(1) is not None
-      pos = end
+    # Punctuation alone ends a sentence (`Type mysql -p.`).
+    if val.strip(".,:;!?") and not _is_blank_or_redacted_assign_val(val):
+      spans.append((begin, end, REDACTED, 1, 1))
 
   pos = start + (depth > 0)
   while True:
-    cmd_m = _SHORT_FLAG_CMD_RE.search(lines, pos, n)
+    cmd_m = _SHORT_FLAG_CMD_RE.search(text, pos, n)
     if cmd_m is None:
       return spans
     pos = cmd_m.end()
     if _NAME_FLAG_BEFORE_RE.search(
-        text, max(0, cmd_m.start() - 40), cmd_m.start()
-    ) or _DATA_PATH_BEFORE_RE.search(
-        text, max(0, cmd_m.start() - 80), cmd_m.start()
+        text, max(0, cmd_m.start() - 24), cmd_m.start()
     ):
       continue
-    # Whether the words so far show that this is a command, not a word of a
-    # sentence or the name of a container. A quoted path
-    # ("C:\Program Files\mysql.exe") starts at its first quote.
-    word_at = cmd_m.start()
-    quotes = 0
-    quote_m = _CLI_QUOTES_RE.match(text, pos, n)
-    if quote_m is not None:
-      quotes = len(quote_m.group().replace("\\", ""))
-      word_at = text.rfind(quote_m.group(1), max(0, word_at - 160), word_at)
-    is_command = is_name = words.in_code = False
-    if word_at >= 0:
-      before_at = max(0, word_at - 120)
-      words.in_code = (
-          _CLI_CODE_SPAN_RE.search(text, before_at, word_at) is not None
-      )
-      name_m = _CMD_IS_NAME_RE.search(lines, before_at, word_at)
-      # A container with the name `ssh` is no `ssh` (`docker exec ssh mysql`).
-      is_name = name_m is not None and not (
-          text.startswith("ssh", name_m.start()) and _is_value(name_m.start())
-      )
-      is_command = not is_name and (
-          _CMD_POSITION_RE.search(text, max(0, word_at - 80), word_at)
-          or _CMD_IS_RUN_RE.search(lines, before_at, word_at)
-      ) is not None
+    if pos < n and text[pos] in "\"'":
+      pos += 1  # It closes a quoted path ("C:\Program Files\mysql.exe").
     words.move_to(pos)
-    if quote_m is not None:
-      open_count = len(words.open_quotes)
-      pos = quote_m.end()
-      words.move_to(pos)
-      # Another string may open after the one with the name, but the quotes in
-      # `'use "mysql"'` close both.
-      if quotes > 1 and len(words.open_quotes) != open_count - quotes % 2:
-        continue
-    tab_m = _CMD_TAB_RE.match(text, pos, n)
-    words.tab_run = 0 if tab_m is None else len(tab_m.group(1))
-    if text.startswith("\\", pos) and words.gap_end(pos) == pos:
-      continue
-    for user_re, flag_re in (
-        (_CMD_RUN_USER_RE, _CMD_RUN_FLAG_RE),
-        (_CMD_SUDO_USER_RE, _CMD_SUDO_FLAG_RE),
-    ):
-      if user_re.search(lines, max(0, cmd_m.start() - 120), cmd_m.start()):
-        is_command, is_name = False, True
-        pos = _own_flags_end(pos, flag_re)
-    if is_name and _CMD_WRAPPER_NEXT_RE.match(text, words.gap_end(pos), n):
-      # `docker exec mysql env -i curl`
-      pos = _own_flags_end(pos, _CMD_WRAPPER_FLAG_RE)
-    entry_m = _CMD_ENTRYPOINT_RE.search(text, cmd_m.end(), pos)
-    if entry_m is not None:
-      pos = entry_m.start()  # `docker run --user mysql --entrypoint curl`
-      continue
-    entry_m = _CMD_ENTRYPOINT_BEFORE_RE.search(
-        text, max(0, cmd_m.start() - 120), cmd_m.start()
-    )
-    # The flags in `--entrypoint "mysql -pPW"` are those of the command.
-    if entry_m is not None and (
-        (entry_m.lastindex is not None) == (quotes % 2 == 1)
-    ):
-      is_command, is_name = True, False
-      image_at = words.gap_end(_own_flags_end(pos, _CMD_RUN_FLAG_RE))
-      pos = words.word_end(image_at)
-      _read_nested(image_at, pos)
-    cmd = cmd_m.group(1).lower()
-    # Whether this is known before the words after it are read.
-    is_started = is_command
-    # The commands whose flags count, with those that may start at an operand.
-    active = [cmd]
+    cmd = cmd_m.group(1)
+    flag_re = _SHORT_PASSWORD_FLAGS[cmd]
     value_flags = _FIRST_WORD_VALUE_FLAGS.get(cmd)
-    needs_login = value_flags is _DOCKER_VALUE_FLAG_RE
+    needs_login = value_flags is _DOCKER_VALUE_FLAGS
     after_flag = False
-    after_prose = False
-    last_flag = ""
-    operands = 0
-    # Where the last word with the name of a command starts.
-    name_at = word_at
-    # The last word, while all of them may still be parts of a quoted path with
-    # spaces, whose directory has the name of a command (`MySQL Server 8.0`).
-    path_at = -1
-    if text[cmd_m.start() - 1 : cmd_m.start()] in ("/", "\\"):
-      path_at = pos
-    next_at = -1
     while pos < n:
-      word_start = words.gap_end(pos, True)
-      if _CLI_TAG_RE.match(text, word_start, n):
-        break
-      is_word = text[pos:word_start].strip("\\\"'") != ""
-      pos = _redirect_end(word_start)
-      if pos > word_start:
-        continue
-      name_m = _CLI_PLACEHOLDER_RE.match(text, pos, n)
-      if name_m is not None:
-        pos = name_m.end()
-        continue
-      if (
-          text[pos : pos + 1] in ("<", ">") and text[pos + 1 : pos + 2] != "("
-      ) or _CLI_GLUED_AMP_RE.match(text, pos, n):
+      gap = _CLI_GAP_RE.match(text, pos, n)
+      if gap is not None:
+        pos = gap.end()
+      if text[pos : pos + 1] in ("<", ">") or _CLI_GLUED_AMP_RE.match(
+          text, pos, n
+      ):
         pos += 1
         continue
-      dollar_m = _CLI_DOLLAR_RE.match(text, pos, n)
-      flag_at = pos if dollar_m is None else dollar_m.end()
-      quote = words.opening_quote(flag_at)
-      flag_at += len(quote)
+      if gap is not None and not after_flag and _CMD_WORD_RE.match(text, pos):
+        break
+      end = words.word_end(pos)
+      if end <= pos:
+        break
+      quote_m = _CLI_QUOTE_RE.match(text, pos, end)
+      quote = "" if quote_m is None else quote_m.group()
       flag = None
-      if is_word and not needs_login:
-        for name in active:
-          flag = _SHORT_PASSWORD_FLAGS[name].match(text, flag_at, n)
-          if flag is not None:
-            break
-      if flag is not None and name in _MYSQL_CLIENTS:
-        port_m = _CMD_PORT_RE.match(text, flag.end(), n)
-        if port_m is not None and _has_port(name_at):
-          after_flag = False
-          pos = port_m.end()
-          continue
+      if gap is not None and not needs_login:
+        flag = flag_re.match(text, pos + len(quote), end)
       if flag is None:
-        end = words.word_end(pos)
-        if end <= pos:
-          if not is_word and path_at >= 0:
-            path_m = _CMD_PATH_END_RE.search(text, path_at, pos)
-            if path_m is not None:
-              next_at = path_m.start()  # The path ends with the program.
-          break
-        path_at = -1 if path_at < 0 or text[pos] == "-" else pos
-        bare = pos, end
-        if quote and text.endswith(quote, flag_at, end):
-          bare = flag_at, end - len(quote)
-        in_ticks = text[pos] == "`"
-        if in_ticks:
-          bare = pos + 1, end - 1
-        if is_word and _CMD_WORD_RE.match(text, *bare):
-          name_at = pos
-        other_m = None
-        if is_word and not after_flag:
-          # The command after the name of its container may be quoted.
-          other_m = _CMD_WORD_RE.match(
-              text, *(bare if is_name or in_ticks else (pos, end))
+        if depth < 2 and _SHORT_FLAG_CMD_RE.search(text, pos + 1, end):
+          spans += _collect_short_flag_spans(
+              text, nul_bounds, pos, end, words.open_quotes, depth + 1
           )
-        if other_m is not None:
-          other = other_m.group(1).lower()
-          same_flag = any(
-              _SHORT_PASSWORD_LETTERS[name] == _SHORT_PASSWORD_LETTERS.get(other)
-              for name in active
-          )
-          start_re = _CMD_START_RES.get(other)
-          if (
-              value_flags is not None
-              or after_prose
-              # Right after the command, another name is its operand, unless
-              # the first one names a container or the like.
-              or (not is_command and (is_name or operands))
-              # It has one operand (`docker run -e mysql -it app mkdir -p a`).
-              or (operands and not is_started and cmd in ("mysql", "mariadb"))
-              or (
-                  start_re is not None
-                  and not same_flag
-                  and start_re.match(text, end)
-              )
-          ):
-            break
-          # An operand with the name of a command (`mysql -u root node`). While
-          # the first one may be no command, the flags of both count.
-          if (
-              other in _SHORT_PASSWORD_FLAGS
-              and start_re is None
-              and other not in active
-              and not (same_flag and is_command)
-          ):
-            active.append(other)
-        has_cmd = _read_nested(pos, end)
-        if is_word:
-          word = _CLI_LINE_JOIN_RE.sub("", text[pos:end]).strip("\\\"'")
-          if word == "--":
-            # It ends the flags, unless it is the value of the last one.
-            value_flag_re = _SHORT_VALUE_FLAGS.get(cmd)
-            is_long = last_flag.startswith("--")
-            if not after_flag or not (
-                is_long
-                or value_flags is not None
-                or (value_flag_re is not None and value_flag_re.match(last_flag))
-            ):
-              break
-            # A long flag may take no value (`exec mysql --tty -- mkdir -p`).
-            # Then the name of another command ends this one.
-            is_name = is_long
-            is_command = is_command and not is_long
-            after_flag = after_prose = False
-            pos = end
-            continue
+        if gap is not None:
+          word = text[pos:end].strip("\\\"'")
           is_flag = word.startswith("-")
-          last_flag = word if is_flag else ""
           if value_flags is not None and not is_flag and not after_flag:
             if not needs_login or word != "login":
-              # A word with commands was read above, so go on after it.
-              pos = end if has_cmd else pos
               break
             needs_login = False
             value_flags = None
-            is_command = True
-          operands += not is_flag and not after_flag
-          is_command = is_command or is_flag
-          after_prose = word in _PROSE_BEFORE_CMD or word.endswith((",", "."))
           after_flag = is_flag and (
-              "=" not in word
-              if value_flags is None
-              else value_flags.match(word) is not None
+              "=" not in word if value_flags is None else word in value_flags
           )
         pos = end
         continue
-      is_command = True
-      after_flag = after_prose = False
-      path_at = -1
+      after_flag = False
       at = flag.end()
-      if quote and not text.startswith(quote, at, n):
+      if quote and at < end and not text.startswith(quote, at):
         # The quotes are around the flag and the password (`'-pPW'`).
-        user_at = pos
-      else:
-        at += len(quote)
-        if text.startswith("--", flag_at) and text.startswith("=", at):
-          at += 1
-        at, quote = min(at, n), ""
-        around = words.open_quotes[:]
-        value_at = words.gap_end(at, True, True)
-        join_m = None
-        if not words.in_code:
-          join_m = _CLI_BACKTICK_JOIN_RE.match(text, at, n)
-        if join_m is not None:
-          value_at = words.gap_end(join_m.end(), True, True)
-        if words.has_space(at, value_at) or (
-            _CLI_FLAG_REDIRECT_RE.match(text, at, n)
+        user = _CLI_USER_RE.match(text, at, end) if cmd == "curl" else None
+        if user is not None or cmd != "curl":
+          at = at if user is None else user.end()
+          _mask(at, end - len(quote) * text.endswith(quote, at, end))
+        pos = end
+        continue
+      at = min(at + len(quote), end)
+      if text.startswith("--", pos) and text.startswith("=", at, end):
+        at += 1
+      gap = _CLI_GAP_RE.match(text, at, n)
+      if gap is not None:
+        at = gap.end()
+        # mysql asks for the password when a space comes after `-p`, so a flag
+        # there is no password.
+        if text.startswith(
+            "-" if flag_re is _MYSQL_PASSWORD_FLAG_RE else "--", at
         ):
-          redirect_end = _redirect_end(value_at, True)
-          if name in _MYSQL_CLIENTS and (
-              redirect_end > value_at
-              or _MYSQL_FLAG_RE.match(text, value_at, n) is not None
-          ):
-            # mysql asks for the password when a space comes after `-p`, so a
-            # flag there is no password. Other commands need a value there.
-            pos, words.open_quotes[:] = at, around
-            continue
-          while redirect_end > value_at:
-            value_at = words.gap_end(redirect_end, True, True)
-            redirect_end = _redirect_end(value_at, True)
-        user_at = at = value_at
-      is_joined = words.is_joined(user_at)
-      end = max(at, words.word_end(user_at, True, name == "curl"))
-      if name == "curl":
-        user = words.user_end(user_at, end)
-        # The user name stays, so a command in it (`"$(mysql -pPW):PW"`) is
-        # read, whether or not a password comes after it.
-        _read_nested(at, end if user is None else user[0])
-        if user is None:
-          pos = end
+          pos = at
           continue
-        at, quote = user
-      if not quote:
-        quote = words.inner_quote(at)
-        at += len(quote)
-      if quote or is_joined or (words.joints and words.joints[-1][0] >= at):
-        _mask(at, end, quote)
-      else:
-        begin, close = _assign_val_mask_span(text, at, end)
-        if close in other_starts:
-          begin, close = at, end  # One mask for both.
-        if begin == at < close and at in other_ends and text[at] in "\"'":
-          # The quote closes the value of a key (`'token=' f; mysql -p'PW'`).
-          begin += 1
-          close -= text.endswith(text[at], begin, close)
-        if (
-            name == "curl"
-            or begin > at
-            or _SENTENCE_MARK_RE.fullmatch(text, at, close) is None
-        ):
-          _mask(begin, close)
-      pos = end
-    # The strings in the words that were read are closed.
-    words.pos = pos
-    if next_at >= 0:
-      pos = next_at
+      if cmd == "curl":
+        user = _CLI_USER_RE.match(text, at, n)
+        if user is None:
+          pos = at
+          continue
+        if user.group(1):
+          pos = words.word_end(at, True)
+          quote = user.group(1)
+          at = user.end()
+          _mask(at, pos - len(quote) * text.endswith(quote, at, pos))
+          continue
+        at = user.end()
+      pos = words.word_end(at, True)
+      _mask(*_assign_val_span(text, at, pos)[:2])
 
 
-def _collect_spans_once(
-    text: str,
-    *,
-    priority_offset: int = 0,
-    boundaries: frozenset[int] = frozenset(),
-    nul_bounds: tuple[int, ...] = (),
-    include_headers: bool = True,
-    allow_wrapped_header_value: bool = False,
-    strict_row_wrap: bool = False,
-    allow_safe_kv_clamp: bool = True,
-    extend_cookies: bool = True,
-    keep_wrapped_keys: bool = False,
-) -> tuple[list[tuple[int, int, str, int, int]], bool, int]:
-  """Collects all O(n) redaction spans on ``text`` for single-pass splicing."""
+def _collect_pattern_spans(
+    text: str, boundaries: frozenset[int], nul_bounds: tuple[int, ...]
+) -> tuple[list[tuple[int, int, str, int, int]], bool, int, frozenset[int]]:
+  """Collects the spans of the secrets that a pattern finds by itself: private
+  keys, tokens, auth schemes, passwords in URLs, and temporary file names. Also
+  returns whether a private key has no end, how many characters were dropped, and
+  the places at which a word can start."""
   nul_bounds_set = frozenset(nul_bounds) if nul_bounds else frozenset()
   glue_bounds = _collect_safe_telemetry_glue_bounds(text)
   tok_bounds = boundaries | glue_bounds if glue_bounds else boundaries
   spans, truncated, dropped = _collect_private_key_spans(text)
-  assign_vals: list[tuple[int, int, int, bool]] = []
 
   if tok_bounds:
     for _, pat_no_b, prefix_re, replacement, needs_end_b in _TOKEN_PATTERN_SPECS:
@@ -21846,7 +21217,37 @@ def _collect_spans_once(
       for m in _TEMP_TAIL_RE.finditer(text):
         end = _trim_temp_escaped_quote(text, m.start(), m.end())
         spans.append((m.start(), end, REDACTED, 1, 1))
+  return spans, truncated, dropped, all_bounds
 
+
+def _collect_spans_in_pass(
+    text: str,
+    pattern_spans: list[tuple[int, int, str, int, int]],
+    all_bounds: frozenset[int],
+    *,
+    priority_offset: int = 0,
+    boundaries: frozenset[int] = frozenset(),
+    nul_bounds: tuple[int, ...] = (),
+    include_headers: bool = True,
+    allow_wrapped_header_value: bool = False,
+    strict_row_wrap: bool = False,
+    allow_safe_kv_clamp: bool = True,
+    extend_cookies: bool = True,
+) -> tuple[
+    list[tuple[int, int, str, int, int]],
+    list[tuple[int, int]],
+    list[tuple[int, int, str, int, int]],
+]:
+  """Collects the spans for _collect_spans_once, the strings in which a value
+  starts that ends after them, and the spans that a later pass keeps: those values
+  that _crossed_strings returns, and headers that go on after such a string.
+  ``pattern_spans`` and ``all_bounds`` come from _collect_pattern_spans."""
+  n = len(text)
+  nul_bounds_set = frozenset(nul_bounds) if nul_bounds else frozenset()
+  spans = list(pattern_spans)
+  assign_vals: list[tuple[int, int, int, bool, frozenset[str]]] = []
+  mapping_spans: list[tuple[int, int, str, int, int]] = []
+  pair_memo: dict[tuple[int, int, int, bool], bool] = {}
   cli_line_cache = [-1]
   cli_no_quote: dict[str, int] = {}
   cli_quote_cursor = [0, 0, 0, 0, 0]
@@ -21901,27 +21302,29 @@ def _collect_spans_once(
               nul_bounds,
               quote_cursor=cli_quote_cursor,
               quote_find_cache=cli_quote_find_cache,
+              pair_memo=pair_memo,
           )
           if val_end <= b:
             continue
           val = text[b:val_end]
           if (
-              _is_blank_or_redacted_assign_val(val)
+              _is_no_assign_val(
+                  text, b, val_end, n, cli_quote_cursor, pair_memo
+              )
               or val.startswith("--")
               or (val == "-" and val_end < f_end_eff)
           ):
             continue
-          assign_vals.append((len(spans), b, val_end, False))
-          mask_start, mask_end = _assign_val_mask_span(text, b, val_end)
-          spans.append((mask_start, mask_end, REDACTED, 1, 1))
+          assign_vals.append((len(spans), b, val_end, False, _CLI_STOP_CHARS))
+          spans.append(_assign_val_span(text, b, val_end))
           cli_pos = max(f_end_eff, val_end)
           handled_boundary = True
           break
       if handled_boundary:
         continue
-      if f_end_eff < n and (text[f_end_eff] == "=" or _is_horiz_ws(text[f_end_eff])):
+      if f_end_eff < n and (text[f_end_eff] in "=\\" or _is_horiz_ws(text[f_end_eff])):
         sep = text[f_end_eff]
-        val_start = f_end_eff + 1
+        val_start = f_end_eff + (sep != "\\")
         while (
             val_start < n
             and _is_horiz_ws(text[val_start])
@@ -21931,6 +21334,10 @@ def _collect_spans_once(
         flag_name = text[f_start + 2 : f_end_eff]
         if not is_sensitive_key(flag_name):
           cli_pos = dd if dd != -1 else val_start
+          continue
+        val_start = _skip_escaped_space(text, val_start, nul_bounds)
+        if val_start == f_end_eff:
+          cli_pos = f_end
           continue
         if (sep != "=" or val_start > f_end_eff + 1) and text.startswith(
             "--", val_start
@@ -21947,6 +21354,7 @@ def _collect_spans_once(
             stop_at_start_nul=True,
             quote_cursor=cli_quote_cursor,
             quote_find_cache=cli_quote_find_cache,
+            pair_memo=pair_memo,
         )
         if val_end <= val_start:
           cli_pos = dd if dd != -1 else val_start
@@ -21966,19 +21374,24 @@ def _collect_spans_once(
             and is_sensitive_key(flag_name + val)
         )
         if (
-            _is_blank_or_redacted_assign_val(val)
+            _is_no_assign_val(
+                text, val_start, val_end, n, cli_quote_cursor, pair_memo
+            )
             or (sep != "=" and val == "=")
             or followed_by_eq
         ):
           cli_pos = val_end
           continue
-        assign_vals.append((len(spans), val_start, val_end, False))
-        mask_start, mask_end = _assign_val_mask_span(text, val_start, val_end)
-        spans.append((mask_start, mask_end, REDACTED, 1, 1))
+        assign_vals.append(
+            (len(spans), val_start, val_end, False, _CLI_STOP_CHARS)
+        )
+        spans.append(_assign_val_span(text, val_start, val_end))
         cli_pos = val_end
       else:
         cli_pos = dd if dd != -1 else f_end
+  spans.extend(_collect_short_flag_spans(text, nul_bounds))
 
+  headers_at = mapping_at = len(spans)
   if include_headers:
     earlier_intervals = _merge_intervals(spans)
     spans.extend(
@@ -22005,15 +21418,15 @@ def _collect_spans_once(
     # Secret keys of free-text JSON/YAML mappings, after every pass whose
     # spans they must not split (headers, cookies, tokens, CLI flags) and
     # before the `=` pass, so {"password": "a=b"} stays one value.
-    spans.extend(
-        _collect_mapping_secret_spans(
-            text,
-            _merge_intervals(spans),
-            nul_bounds,
-            all_bounds,
-            allow_wrapped_colon=allow_wrapped_header_value,
-        )
+    mapping_at = len(spans)
+    mapping_spans = _collect_mapping_secret_spans(
+        text,
+        _merge_intervals(spans),
+        nul_bounds,
+        all_bounds,
+        allow_wrapped_colon=allow_wrapped_header_value,
     )
+    spans.extend(mapping_spans)
 
   if "=" in text:
     prior_intervals = _merge_intervals(spans)
@@ -22128,55 +21541,166 @@ def _collect_spans_once(
           stop_at_start_nul=True,
           quote_cursor=env_quote_cursor,
           quote_find_cache=env_quote_find_cache,
+          pair_memo=pair_memo,
       )
       if val_end <= val_start:
         pos = eq + 1
         continue
-      val = text[val_start:val_end]
-      if _is_blank_or_redacted_assign_val(val):
+      if _is_no_assign_val(
+          text, val_start, val_end, n, env_quote_cursor, pair_memo
+      ):
         pos = val_end
         continue
       if p_idx < n_prior and prior_starts[p_idx] <= val_start and prior_ends[p_idx] >= val_end:
         pos = val_end
         continue
-      assign_vals.append((len(spans), val_start, val_end, val_start > sep_end))
-      # The quotes stay after an escaped break, as in bigquery_rest.
-      mask_start, mask_end = _assign_val_mask_span(
-          text, val_start, val_end, val_start > sep_end
+      assign_vals.append(
+          (len(spans), val_start, val_end, val_start > sep_end, _ENV_STOP_CHARS)
       )
-      spans.append((mask_start, mask_end, REDACTED, 1, 1))
+      # The quotes stay after an escaped break, as in bigquery_rest.
+      spans.append(
+          _assign_val_span(text, val_start, val_end, val_start > sep_end)
+      )
       prev_env_end = val_end
       pos = val_end
 
-  # After every pass that looks for keys, which skip text that is masked: the
-  # word after `mysql -p ` may be the key of a secret (`password: "x"`).
-  spans.extend(
-      _collect_short_flag_spans(
-          text,
-          nul_bounds,
-          keep_wrapped_keys=keep_wrapped_keys,
-          other_starts={span[0] for span in spans},
-          other_ends={span[1] for span in spans},
-      )
-  )
-
   # These masks grow last, so no pass above skips a secret in the added text.
   masked = {span[0] for span in spans} if assign_vals else set()
-  for i, val_start, val_end, keep_quotes in assign_vals:
-    tail_end = _apostrophe_tail_end(
-        text, val_start, val_end, nul_bounds, masked
+  dq_cursor = [0, 0, 0, 0, 0]
+  assign_vals.sort(key=lambda val: val[1])
+  strings: list[tuple[int, int, int]] = []
+  for i, val_start, val_end, keep_quotes, stop_chars in assign_vals:
+    if strings and val_start < strings[-1][2]:
+      continue
+    tail_end, before_key, inner = _apostrophe_tail_end(
+        text,
+        val_start,
+        val_end,
+        nul_bounds,
+        masked,
+        stop_chars,
+        dq_cursor,
+        pair_memo,
     )
+    str_end = val_end
+    if inner is not None:
+      str_end = inner[1] + 1
+    else:
+      inner = _text_in_quotes(text, val_start, val_end)
+    if (
+        inner is not None
+        and _NOT_AFTER_STRING_RE.match(text, str_end) is None
+        and not _is_gap_before_value(text, *inner)
+    ):
+      strings.append((*inner, str_end))
     if tail_end > val_end:
-      mask_start, mask_end = _assign_val_mask_span(
-          text, val_start, tail_end, keep_quotes
-      )
-      spans[i] = (mask_start, mask_end, REDACTED, 1, 1)
+      spans[i] = _assign_val_span(text, val_start, tail_end, keep_quotes)
+      if before_key and _glued_after_quote(text, tail_end):
+        # Without quotes, bigquery_rest would take that key for a part of the
+        # value.
+        spans[i] = (val_start + 1, tail_end, f"{REDACTED}'", 1, 1)
+  crossed, kept = _crossed_strings(
+      strings,
+      [
+          (_backslash_run_end(text, start, end), end, i)
+          for i, start, end, *_ in assign_vals
+      ]
+      + [
+          (
+              _backslash_run_end(text, start, end) - (text[start] not in "'\"\\"),
+              end,
+              mapping_at + i,
+          )
+          for i, (start, end, *_) in enumerate(mapping_spans)
+      ],
+  )
+  for i in range(headers_at, mapping_at) if crossed else ():
+    at = bisect_right(crossed, (spans[i][0], n)) - 1
+    if at >= 0 and spans[i][0] < crossed[at][1] < spans[i][1]:
+      kept.append(i)
 
   if priority_offset:
     spans = [
         (s, e, r, c, p + priority_offset) for s, e, r, c, p in spans
     ]
-  return spans, truncated, dropped
+  return spans, crossed, [spans[i] for i in kept]
+
+
+def _is_gap_before_value(text: str, start: int, end: int) -> bool:
+  """True when the text from ``start`` to ``end`` is more likely the gap between two
+  strings than one itself, and the quote after it opens the value of a key.
+
+  It then ends in a key in quotes and a colon (``{'n': "token=", 'password':
+  "+v"}``), or in any secret key or flag after a separator (``f("token=",
+  password="+v")``)."""
+  if text[start] in ",;)}]" and _follows_secret_key(
+      text, start, end - _leading_backslashes(text, end)
+  ):
+    return True
+  head = text[start:end].rstrip()
+  return head.endswith(":") and head[:-1].rstrip().endswith(("'", '"'))
+
+
+def _crossed_strings(
+    strings: list[tuple[int, int, int]], values: list[tuple[int, int, int]]
+) -> tuple[list[tuple[int, int]], list[int]]:
+  """Returns where the text of a string starts and ends for each one of
+  ``strings`` in which a value starts that takes in its closing quote. A string
+  is where its text starts and ends, and where that quote ends. A value is where
+  its opening quote is, where it ends, and its number. Also returns the numbers of
+  those values that start before that quote (``"token=" x --token 'a" b'``)."""
+  crossed: list[tuple[int, int]] = []
+  kept: list[int] = []
+  i = 0
+  for start, end, number in sorted(values) if strings else ():
+    while i < len(strings) and strings[i][2] <= start:
+      i += 1
+    if i == len(strings):
+      break
+    if strings[i][0] <= start and strings[i][1] < end:
+      if not crossed or crossed[-1] != strings[i][:2]:
+        crossed.append(strings[i][:2])
+      if start < strings[i][1]:
+        kept.append(number)
+  return crossed, kept
+
+
+_NOT_BREAK_RE = re.compile(r"[^\r\n]")
+
+
+def _collect_spans_once(
+    text: str, **kwargs: Any
+) -> tuple[list[tuple[int, int, str, int, int]], bool, int]:
+  """Collects all O(n) redaction spans on ``text`` for single-pass splicing.
+
+  A secret in quotes may end in a key or a flag (``'abc --token '``). A pass
+  that comes to that word first takes the closing quote for the start of a
+  value, and may so skip the next secret. The spans are then collected again
+  with other text in that string. A value that starts in the string and ends after
+  it stays masked, as its own quotes may be the right ones. Three passes are enough
+  for almost any text, and a fixed limit keeps the time linear. If more are needed,
+  all text from the first such string on is masked.
+  """
+  pattern_spans, truncated, dropped, all_bounds = _collect_pattern_spans(
+      text, kwargs.get("boundaries", frozenset()), kwargs.get("nul_bounds", ())
+  )
+  kept: list[tuple[int, int, str, int, int]] = []
+  for _ in range(8):
+    spans, crossed, more = _collect_spans_in_pass(
+        text, pattern_spans, all_bounds, **kwargs
+    )
+    if not crossed:
+      break
+    kept += more
+    parts = []
+    last = 0
+    for start, end in crossed:
+      parts += text[last:start], _NOT_BREAK_RE.sub("x", text[start:end])
+      last = end
+    text = "".join(parts) + text[last:]
+  else:
+    kept.append((crossed[0][0], len(text), REDACTED, 1, 1))
+  return spans + kept, truncated, dropped
 
 
 _WRAPPED_COOKIE_RE = re.compile(r"(?i)cookie[\\\"']{0,4}[ \t]*:[^\r\n]*[\r\n]")
@@ -22213,7 +21737,6 @@ def _redact_text_core(
     include_headers: bool = True,
     allow_wrapped_header_value: bool = False,
     strict_row_wrap: bool = False,
-    keep_wrapped_keys: bool = False,
 ) -> str:
   """Single-pass linear-time redaction on text free of ANSI/inline controls."""
   spans, trunc, dropped = _collect_redaction_spans(
@@ -22221,7 +21744,6 @@ def _redact_text_core(
       include_headers=include_headers,
       allow_wrapped_header_value=allow_wrapped_header_value,
       strict_row_wrap=strict_row_wrap,
-      keep_wrapped_keys=keep_wrapped_keys,
   )
   return _apply_merged_spans(text, spans, st, trunc, dropped)
 
@@ -22233,7 +21755,6 @@ def _collect_dual_view_spans(
     include_headers: bool = True,
     allow_wrapped_header_value: bool = False,
     strict_row_wrap: bool = False,
-    keep_wrapped_keys: bool = False,
 ) -> list[tuple[int, int, str, int, int]]:
   """Collects redaction spans across collapsed/spaced views in original coordinates."""
   if "\x1b" not in text and _INLINE_CONTROL_CHARS_RE.search(text) is None:
@@ -22242,7 +21763,6 @@ def _collect_dual_view_spans(
         include_headers=include_headers,
         allow_wrapped_header_value=allow_wrapped_header_value,
         strict_row_wrap=strict_row_wrap,
-        keep_wrapped_keys=keep_wrapped_keys,
     )
     if trunc:
       st.truncated = True
@@ -22261,7 +21781,6 @@ def _collect_dual_view_spans(
       include_headers=include_headers,
       allow_wrapped_header_value=allow_wrapped_header_value,
       strict_row_wrap=strict_row_wrap,
-      keep_wrapped_keys=keep_wrapped_keys,
   )
   s_spans, s_trunc, s_drop = _collect_redaction_spans(
       spaced,
@@ -22270,7 +21789,6 @@ def _collect_dual_view_spans(
       include_headers=include_headers,
       allow_wrapped_header_value=allow_wrapped_header_value,
       strict_row_wrap=strict_row_wrap,
-      keep_wrapped_keys=keep_wrapped_keys,
   )
   if c_trunc or s_trunc:
     st.truncated = True
@@ -22737,19 +22255,14 @@ def _redact_diagnostic_pass(
     *,
     include_headers: bool,
     allow_wrapped_header_value: bool = False,
-    keep_wrapped_keys: bool = False,
 ) -> str:
-  """Runs one diagnostic redaction pass merging dual-view + control-stripped spans.
-
-  ``keep_wrapped_keys`` is only for a pass whose lines are then joined and read
-  again (see _collect_short_flag_spans)."""
+  """Runs one diagnostic redaction pass merging dual-view + control-stripped spans."""
   if "\x1b" not in text and _INLINE_CONTROL_CHARS_RE.search(text) is None:
     return _redact_text_core(
         text,
         SanitizeStats(),
         include_headers=include_headers,
         allow_wrapped_header_value=allow_wrapped_header_value,
-        keep_wrapped_keys=keep_wrapped_keys,
     )
   st_diag = SanitizeStats()
   spans = _collect_dual_view_spans(
@@ -22757,7 +22270,6 @@ def _redact_diagnostic_pass(
       st_diag,
       include_headers=include_headers,
       allow_wrapped_header_value=allow_wrapped_header_value,
-      keep_wrapped_keys=keep_wrapped_keys,
   )
   raw_stripped, raw_s2o = _strip_diagnostic_controls_with_map(text)
   if raw_stripped != text:
@@ -22767,7 +22279,6 @@ def _redact_diagnostic_pass(
         include_headers=include_headers,
         allow_wrapped_header_value=allow_wrapped_header_value,
         allow_safe_kv_clamp=False,
-        keep_wrapped_keys=keep_wrapped_keys,
     )
     for rs, re_, repl, red_count, prio in raw_spans:
       if rs >= re_:
@@ -23002,10 +22513,7 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
     cleaned = _collapse_nul_interleaved(cleaned)
   had_line_break = bool(_LINE_BREAK_RE.search(cleaned))
   cleaned = _redact_diagnostic_pass(
-      cleaned,
-      include_headers=True,
-      allow_wrapped_header_value=True,
-      keep_wrapped_keys=had_line_break,
+      cleaned, include_headers=True, allow_wrapped_header_value=True
   )
   # Pass 2: Collapse line breaks to spaces (keeping ANSI/inline controls intact
   # for dual-view + control-stripped matching) and re-scan without

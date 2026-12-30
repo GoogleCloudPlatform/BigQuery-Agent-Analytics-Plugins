@@ -2674,6 +2674,122 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         self.assertEqual(res_empty["outcome"], "rejected")
         self.assertEqual(res_empty["last_error"], "partial_insert_non_retryable")
 
+    def test_drain_status_keeps_last_error_until_a_row_is_delivered(self) -> None:
+        """A drain that delivers no row leaves the last refusal in the drain status."""
+        refusal = "Access Denied: Streaming insert is not allowed in the free tier"
+        self.server.queue_insert(
+            403,
+            {
+                "error": {
+                    "code": 403,
+                    "status": "PERMISSION_DENIED",
+                    "message": refusal,
+                    "errors": [{"reason": "accessDenied", "message": refusal}],
+                }
+            },
+        )
+        dest = spool.destination_dir(self.cfg)
+
+        def _drain(**kwargs: Any) -> tuple[str, Any, str, Any]:
+            res = drainer.drain_destination(
+                dest, self.cfg, once=True, ignore_backoff=True, client=self.client, **kwargs
+            )
+            status = spool.read_drain_status(dest)
+            self.assertIsNotNone(status)
+            return res["outcome"], res["last_error"], status["outcome"], status["last_error"]
+
+        spool.enqueue_rows(self.cfg, [make_sample_row("evt-refused")])
+        reason = f"HTTP 403: {refusal}"
+        self.assertEqual(_drain(), ("rejected", reason, "rejected", reason))
+
+        # The result of a drain describes that drain; only the status keeps the reason.
+        with self.subTest("nothing queued"):
+            self.assertEqual(_drain(), ("idle", None, "idle", reason))
+        with self.subTest("an envelope without rows"):
+            spool.write_envelope_atomic(dest, {"version": 1, "rows": []})
+            self.assertEqual(_drain(), ("ok", None, "ok", reason))
+        if drainer.fcntl is not None:
+            with self.subTest("another drainer holds the lock"):
+                with drainer.acquire_dest_lock(dest) as holder:
+                    self.assertTrue(holder)
+                    self.assertEqual(
+                        _drain(deadline_s=0.05), ("locked", None, "locked", reason)
+                    )
+        with self.subTest("a row is delivered"):
+            spool.enqueue_rows(self.cfg, [make_sample_row("evt-delivered")])
+            self.assertEqual(_drain(), ("ok", None, "ok", None))
+
+    def test_idle_drain_leaves_a_drain_status_it_cannot_read(self) -> None:
+        """One failed status read does not let a drain that sends nothing erase the refusal.
+
+        It holds for the ordinary write and for both writes made without
+        .drain_status.lock. A drain that delivers a row still replaces the status.
+        """
+        self.server.queue_insert(
+            403,
+            {"error": {"code": 403, "status": "PERMISSION_DENIED", "message": "Access Denied"}},
+        )
+        dest = spool.destination_dir(self.cfg)
+        real_open = os.open
+        real_status_lock = drainer._acquire_status_lock
+        failed_reads: list[str] = []
+        released: list[bool] = []
+
+        def _fail_first_status_read(path: Any, *args: Any, **kwargs: Any) -> int:
+            if str(path) == str(spool.status_file(dest)) and not failed_reads:
+                failed_reads.append(str(path))
+                raise OSError(errno.EIO, "read failed")
+            return real_open(path, *args, **kwargs)
+
+        def _drain() -> str:
+            return drainer.drain_destination(
+                dest, self.cfg, once=True, ignore_backoff=True, client=self.client
+            )["outcome"]
+
+        def _drain_with_one_failed_read(status_lock: Any) -> str:
+            failed_reads.clear()
+            with mock.patch.object(drainer, "_acquire_status_lock", side_effect=status_lock):
+                with mock.patch.object(spool.os, "open", side_effect=_fail_first_status_read):
+                    outcome = _drain()
+            self.assertEqual(len(failed_reads), 1)
+            return outcome
+
+        @contextlib.contextmanager
+        def _ordinary(d: Path, **kwargs: Any) -> Any:
+            with real_status_lock(d, **kwargs) as acquired:
+                yield acquired
+                # .drainer.lock goes first, so no other drainer records "locked" now.
+                released.append(not drainer.is_drainer_locked(d))
+
+        @contextlib.contextmanager
+        def _busy(d: Path, **kwargs: Any) -> Any:
+            yield False
+            released.append(not drainer.is_drainer_locked(d))
+
+        spool.enqueue_rows(self.cfg, [make_sample_row("evt-refused")])
+        self.assertEqual(_drain(), "rejected")
+        refused = spool.read_drain_status(dest)
+        self.assertEqual(refused["last_error"], "HTTP 403: Access Denied")
+
+        for label, status_lock, releases in (
+            ("ordinary write", _ordinary, [True]),
+            ("status lock busy", _busy, [True]),
+            ("status lock error", OSError(errno.EIO, "lock failed"), []),
+        ):
+            with self.subTest(label):
+                released.clear()
+                self.assertEqual(_drain_with_one_failed_read(status_lock), "idle")
+                self.assertEqual(spool.read_drain_status(dest), refused)
+                self.assertEqual(released, releases)
+
+        self.assertEqual(_drain(), "idle")
+        status = spool.read_drain_status(dest)
+        self.assertEqual((status["outcome"], status["last_error"]), ("idle", refused["last_error"]))
+        spool.enqueue_rows(self.cfg, [make_sample_row("evt-delivered")])
+        self.assertEqual(_drain_with_one_failed_read(_ordinary), "ok")
+        status = spool.read_drain_status(dest)
+        self.assertEqual((status["outcome"], status["last_error"]), ("ok", None))
+
     def test_empty_envelope_unlink_error_fails_closed_without_spinning(
         self,
     ) -> None:
@@ -4282,6 +4398,82 @@ class RedactDiagnosticTests(unittest.TestCase):
                     bigquery_rest.redact_diagnostic(want, max_chars=0), want
                 )
 
+    def test_redact_diagnostic_masks_secret_after_quotes_without_a_pair(
+        self,
+    ) -> None:
+        """With or without sanitize.py, a secret is masked when the value before
+        it lost its closing quote and holds only spaces and separators, and when
+        the string before or after it was cut. The text after it stays, JSON
+        stays valid and a second pass changes nothing."""
+        cases = (
+            ('token="   token="v_secret"', "token=[REDACTED]"),
+            ('token=" & password="v_secret"', "token=[REDACTED]"),
+            ("token=' password='v_secret'", "token=[REDACTED]"),
+            ('token=" & password="=v_secret" x', "token=[REDACTED] x"),
+            (
+                "token=' & password='v_secret', host='db1'",
+                "token=[REDACTED], host='db1'",
+            ),
+            (
+                "x='a' password=' v_secret' err=\"cut",
+                "x='a' password='[REDACTED]' err=\"cut",
+            ),
+            (
+                "x='a' password=' v_secret' err='don't'",
+                "x='a' password='[REDACTED]' err='don't'",
+            ),
+            (
+                "x='a' password='\"v_secret' err='cut",
+                "x='a' password='[REDACTED]' err='cut",
+            ),
+            (
+                'err="cut password=" v_secret" host=db1',
+                'err="cut password="[REDACTED]" host=db1',
+            ),
+            # Escaped quotes too.
+            (r"password: \' & token: \'v_secret\'", "password=[REDACTED]"),
+            (
+                r"x='a' password: \' & token: \'v_secret\' host='db1'",
+                "x='a' password=[REDACTED] host='db1'",
+            ),
+            (
+                r"x='a' api_key=\' & token=\'v_secret\' host='db1'",
+                "x='a' api_key=[REDACTED] host='db1'",
+            ),
+            (r"api_key=\' & token=\';v_secret\' x", "api_key=[REDACTED] x"),
+            (r"token=\\' & password=\\'v_secret\\'", "token=[REDACTED]"),
+            (r"token=\\\\' & password=\\\\'v_secret\\\\' x", "token=[REDACTED] x"),
+            (r'token=\\" & password=\\"v_secret\\" x', "token=[REDACTED] x"),
+            (r'password: \\" & token: \\"v_secret\\" x', "password=[REDACTED] x"),
+        )
+        for text, masked in cases:
+            after = masked.partition("[REDACTED]")[2].lstrip("'\"")
+            for raw, want, kept in (
+                (text, masked, after),
+                (
+                    json.dumps({"a": text}),
+                    json.dumps({"a": masked}),
+                    json.dumps(after)[1:-1],
+                ),
+            ):
+                with mock.patch.object(
+                    bigquery_rest, "_import_sibling", return_value=None
+                ):
+                    with self.subTest(mode="fallback", case=raw):
+                        self.assertEqual(self._diag_outputs(raw), (want, want, want))
+                        self.assertEqual(
+                            bigquery_rest.redact_diagnostic(want, max_chars=0), want
+                        )
+                for out in self._diag_outputs(raw):
+                    with self.subTest(mode="sanitize", case=raw):
+                        self.assertNotIn("v_secret", out)
+                        self.assertIn(kept, out)
+                        if raw.startswith("{"):
+                            json.loads(out)
+                        self.assertEqual(
+                            bigquery_rest.redact_diagnostic(out, max_chars=0), out
+                        )
+
     def test_redact_diagnostic_keeps_json_valid_around_deep_and_listed_values(
         self,
     ) -> None:
@@ -4438,6 +4630,9 @@ class RedactDiagnosticTests(unittest.TestCase):
                     self.assertEqual(
                         bigquery_rest.redact_diagnostic(want, max_chars=0), want
                     )
+            if r"api_key: \n'" in raw:
+                # sanitize.py masks this value first and keeps the separator.
+                want = want.replace("api_key=", "api_key: ")
             with self.subTest(mode="sanitize", case=raw):
                 self.assertEqual(self._diag_outputs(raw), (want, want, want))
                 self.assertEqual(
@@ -4934,6 +5129,711 @@ class RedactDiagnosticTests(unittest.TestCase):
                             raw = json.dumps({"c": raw, "k": 1})
                             for mode in ("sanitize", "fallback"):
                                 self._check_masked(raw, depth, mode)
+
+    def test_redact_diagnostic_without_sanitize_masks_the_next_secret(self) -> None:
+        """Without sanitize.py too, the value of the next secret key is masked
+        when that key ends a word or a longer name (`DB_PASSWORD`) or its value
+        starts with punctuation, and JSON values stay as they are."""
+        words = ("URL=https://a.com?token", "user=x&password", "db:password", "2fa_token")
+        names = ("DB_PASSWORD", "MY_API_KEY")
+        raws = [
+            f"API_KEY=v_secret_1{brk}{word}={quote}v_secret_2{quote}"
+            for brk in ("\n", "\n\nHOST=db1\n", r"\n", "&")
+            for word in words + names
+            for quote in "'\""
+        ]
+        raws += [
+            f"token={quote}v_secret_1 {key}={value}"
+            for quote in ("'", r"\'", r"\\'")
+            for key in ("password", "2fa_token", "db:password") + names
+            for value in ("'$v_secret_2'", "',5v_secret_2'", "\"'v_secret_2'\"")
+        ]
+        with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+            for raw in raws:
+                for depth in range(1, 3):
+                    text = raw
+                    for _ in range(depth):
+                        text = json.dumps({"c": text, "k": 1})
+                    with self.subTest(case=raw, depth=depth):
+                        once = bigquery_rest.redact_diagnostic(text, max_chars=0)
+                        self.assertNotIn("v_secret", once)
+                        self.assertEqual(json.loads(once)["k"], 1)
+            for raw in (
+                '["token=",[1234],"b"]',
+                '["token=",[true],"b"]',
+                '["token=", [1234, null], "b"]',
+                '{"token=":[1234],"b":2}',
+            ):
+                with self.subTest(case=raw):
+                    self.assertEqual(
+                        bigquery_rest.redact_diagnostic(raw, max_chars=0), raw
+                    )
+            for raw, want in (
+                (
+                    "f(password=\"v_secret_1 token=\")&g(password='v_secret_2')",
+                    "f(password=\"[REDACTED]\")&g(password='[REDACTED]')",
+                ),
+                (
+                    r'{"c": "f(password=\"v_secret token=\"),bar(x)"}',
+                    r'{"c": "f(password=\"[REDACTED]\"),bar(x)"}',
+                ),
+            ):
+                with self.subTest(case=raw):
+                    for text in (raw, want):
+                        self.assertEqual(
+                            bigquery_rest.redact_diagnostic(text, max_chars=0), want
+                        )
+            once = bigquery_rest.redact_diagnostic(
+                "password=\"v_secret_1&token=\"#api_key: 'v_secret_2'", max_chars=0
+            )
+            self.assertNotIn("v_secret", once)
+        # sanitize.py keeps the values of names that are no secrets.
+        raw = "has_password: true"
+        self.assertEqual(bigquery_rest.redact_diagnostic(raw, max_chars=0), raw)
+
+    def test_redact_diagnostic_without_sanitize_masks_text_after_an_apostrophe(
+        self,
+    ) -> None:
+        """Without sanitize.py too, text glued to an escaped apostrophe is part
+        of the secret, `&&` and `||` end it, and the secret after it is masked,
+        also after a flag and a space."""
+        cases = [
+            (rf"connect(password='v_1\'{symbol}v_secret{end}", kept)
+            for symbol in ("&", "|", "<", ">", "&&", "||", "\\", "\\\\", "\\\\t", "\\'", "-", "$", ",", ")", 'x"')
+            for end, kept in (("", "connect("), ("', host='db1')", "host='db1')"))
+        ]
+        cases += [
+            (rf"password='v_1\'{symbol}v_secret host='db1'", " host='db1'")
+            for symbol in "&|<>-"
+        ]
+        cases += [
+            (r"--password 'v_secret_1\'&&curl --token 'v_secret_2'", "&&curl --token "),
+            (r"login --password='v_secret_1\'||login --password='v_secret_2'", "||login --password="),
+            (r"password='v_secret_1\'&token='v_secret_2'", "&token="),
+            (r"password='v_secret_1\'|--token 'v_secret_2'", "|--token "),
+            (r"--token \'v_secret_1 --password 'v_secret_2'", " --password "),
+            ("--password v_secret_1 --api-key \"v_secret_2\" run", " run"),
+            ("--db-password \t'v_secret_1' run", " run"),
+        ]
+        with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+            for raw, kept in cases:
+                text = raw
+                for depth in range(3):
+                    with self.subTest(case=raw, depth=depth):
+                        once = bigquery_rest.redact_diagnostic(text, max_chars=0)
+                        inner = once
+                        for _ in range(depth):
+                            inner = json.loads(inner)["c"]
+                        self.assertNotIn("v_secret", inner)
+                        self.assertIn(kept, inner)
+                        self.assertEqual(
+                            bigquery_rest.redact_diagnostic(once, max_chars=0), once
+                        )
+                    text = json.dumps({"c": text, "k": 1})
+            for raw in (
+                "Unexpected token 'export' in query",
+                "use --token to log in",
+                "--password-file /tmp/file",
+                '{"c": "--password\\t", "k": "xyzw"}',
+            ):
+                with self.subTest(case=raw):
+                    self.assertEqual(
+                        bigquery_rest.redact_diagnostic(raw, max_chars=0), raw
+                    )
+
+    def test_redact_diagnostic_masks_a_secret_up_to_its_closing_quote(self) -> None:
+        """A secret with an escaped apostrophe that ends in `=`, as padded Base64
+        does, or in another character after which a quote often opens a value is
+        masked up to its closing quote, with or without sanitize.py. So is the
+        rest of one that was cut, up to the next secret key, and the text after
+        either of them stays."""
+        symbols = ("&x", "&&", "||", "x&&", "x||", ",", ";", " ", ")", "]", "}")
+        cases = [
+            (rf"{pre}'Pd\'{symbol}C1tdr0bBZio{end}'{post}", f"{pre}[REDACTED]{post}")
+            for symbol in symbols
+            for end in ("=", ":", "(", "[", "{", ",", " ", "x")
+            for pre, post in (
+                ("connect(password=", ")"),
+                ("connect(password=", ", host='db1')"),
+                ("--password ", " run"),
+            )
+        ]
+        cases += [
+            (
+                rf"password='Pd\'v_secret{symbol}token: v_secret_2",
+                f"password=[REDACTED]{symbol}token=[REDACTED]",
+            )
+            for symbol in ("||", "|", "&", ")", "(", ".", "-", "#", "%", r"\n#")
+        ]
+        cases += [
+            (r"f(password='v_secret\'), g(x)", "f(password=[REDACTED]), g(x)"),
+            (r"f(password='v_secret\', sep=',')", "f(password=[REDACTED], sep=',')"),
+            (r"f(password='v_secret\'),g(x=',')", "f(password=[REDACTED]),g(x=',')"),
+        ]
+        for raw, want in cases:
+            for depth in range(4):
+                for mode in ("sanitize", "fallback"):
+                    self._check_masked(raw, depth, mode)
+                    if mode == "fallback" and not depth:
+                        continue  # Plain text keeps other quotes there.
+                    patch = (
+                        mock.patch.object(
+                            bigquery_rest, "_import_sibling", return_value=None
+                        )
+                        if mode == "fallback"
+                        else contextlib.nullcontext()
+                    )
+                    with self.subTest(mode=mode, depth=depth, case=raw), patch:
+                        once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                        self.assertEqual(once.replace("'[REDACTED]'", "[REDACTED]"), want)
+                raw, want = (json.dumps({"c": text, "k": 1}) for text in (raw, want))
+
+    def test_redact_diagnostic_without_sanitize_masks_what_starts_with_punctuation(
+        self,
+    ) -> None:
+        """Without sanitize.py, a secret in single quotes may start with a
+        character that often follows a closing quote. The quotes after it tell
+        that its quote opens a value, in plain text as in JSON."""
+        cases = [
+            (f"connect(password='{value}')", "connect(password=[REDACTED])")
+            for value in (
+                r""";3PM"\'%}Ht{9aI!-x=""",
+                r":z\'Ycx[Vs24#s\']b<=",
+                r""""CG4C\',LC"=""",
+                r"""}]\'=m>)/]%*U">=""",
+                r""""Y*U+)/8\'PdrD6d/k4BLr=""",
+                r" ; v_secret\' v_secret",
+                " v_secret v_secret",
+                ": v_secret",
+            )
+        ]
+        cases += [
+            ('password=" v_secret v_secret" x', 'password="[REDACTED]" x'),
+            ("password=' v_secret' x 'y", "password=[REDACTED] x 'y"),
+            (
+                "api_key=' v_secret token='v_secret' x",
+                "api_key=[REDACTED] token=[REDACTED] x",
+            ),
+        ]
+        # The quote after the key closes a string here, or only a separator is in
+        # the quotes.
+        cases += [
+            (text, text)
+            for text in (
+                'password=", " and "b c d"',
+                "f('password=', 'b c d')",
+                "{'k': 'token=', 'b': 'c d'}",
+                "f('token=', ' b c d', x)",
+                'say "password=" and "b c d"',
+            )
+        ]
+        with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+            for raw, want in cases:
+                for depth in range(4):
+                    with self.subTest(depth=depth, case=raw):
+                        once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                        self.assertEqual(once.replace("'[REDACTED]'", "[REDACTED]"), want)
+                        self.assertEqual(
+                            bigquery_rest.redact_diagnostic(once, max_chars=0), once
+                        )
+                    raw, want = (json.dumps({"c": t, "k": 1}) for t in (raw, want))
+
+    def test_redact_diagnostic_without_sanitize_masks_a_value_after_two_keys(
+        self,
+    ) -> None:
+        """Without sanitize.py, the value of a key may be another key and its value,
+        and `x_token=` after an escaped line break may be the end of a secret or the
+        key of the next one. All of it is masked, and a second pass keeps that."""
+        cases = [
+            ("db_password=password= v_secret x", "db_password=password=[REDACTED] x"),
+            ("password=ab_token='v_secret'.strip()", "password='[REDACTED]'.strip()"),
+            (
+                r"--password \'v_secret x.password='Pd\'&v_secret'.strip()",
+                "--password [REDACTED] x.password='[REDACTED]'.strip()",
+            ),
+        ]
+        plain = (r"db_password=password=\nv_secret x", "db_password=password=[REDACTED] x")
+        nested = [
+            (rf"password=abcd\nv_secret_token{value}", f"password=[REDACTED] {rest}")
+            for value, rest in (
+                ("= v_secret x", "x"),
+                (" = v_secret x", "x"),
+                ('= "v_secret" x', "x"),
+                ("= host=db1 x", "host=db1 x"),
+                ("= && ls", "&& ls"),
+            )
+        ] + [
+            # The value of `token` is read again when the first value ends at it.
+            (
+                r"password=a&token=\n.password: v_secret x",
+                "password=[REDACTED]&token=[REDACTED] x",
+            )
+        ]
+        with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+            for depth in range(4):
+                for raw, want in [*cases, *(nested if depth else [plain])]:
+                    for _ in range(depth):
+                        raw, want = (json.dumps({"c": t, "k": 1}) for t in (raw, want))
+                    with self.subTest(depth=depth, case=raw):
+                        once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                        self.assertEqual(once, want)
+                        self.assertEqual(
+                            bigquery_rest.redact_diagnostic(once, max_chars=0), once
+                        )
+
+    def test_redact_diagnostic_without_sanitize_ends_each_secret_at_its_quote(
+        self,
+    ) -> None:
+        """Without sanitize.py, the text after a secret stays, also when the quotes
+        around it differ or have no pair, and a second pass changes nothing."""
+        cases = [
+            # The quote after an escaped apostrophe closes the secret.
+            (r"""password='Pd\'",v_secret,'" x""", """password='[REDACTED]'" x"""),
+            # A word comes between the two quotes, so the first one opens a value.
+            (
+                """password="v_secret token="x_token="v_secret" x""",
+                "password=[REDACTED] token=[REDACTED] x",
+            ),
+            (r"""password='Pd\',v_secret\\" x""", """password=[REDACTED]" x"""),
+            # Separators in quotes are no value.
+            ("password=': : : token='v_secret' x", "password=': : : token='[REDACTED]' x"),
+            # The next entry comes after an escaped line break or a marker.
+            (
+                r"password=v_secret\nDB_PASSWORD=':v_secret' x",
+                r"password=[REDACTED]\nDB_PASSWORD='[REDACTED]' x",
+            ),
+            (
+                "password=[REDACTED]&x_token=':v_secret' x",
+                "password=[REDACTED]&x_token='[REDACTED]' x",
+            ),
+            # The marker is in quotes when more text is glued to it.
+            ("""api_key="v_secret_token="v_secret"-x""", "api_key='[REDACTED]'-x"),
+        ]
+        # In JSON, the quote after the apostrophe opens a string or a value.
+        nested = [
+            (r"password='v_secret\' x '-y 'z", "password='[REDACTED]' x '-y 'z"),
+            (
+                r"password='v_secret\' x --token='v_secret",
+                "password='[REDACTED]' x --token=[REDACTED]",
+            ),
+        ]
+        with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+            for depth in range(4):
+                for raw, want in [*cases, *(nested if depth else [])]:
+                    for _ in range(depth):
+                        raw, want = (json.dumps({"c": t, "k": 1}) for t in (raw, want))
+                    with self.subTest(depth=depth, case=raw):
+                        once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                        self.assertEqual(once, want)
+                        self.assertEqual(
+                            bigquery_rest.redact_diagnostic(once, max_chars=0), once
+                        )
+
+    def test_redact_diagnostic_does_not_take_a_comparison_for_a_key(self) -> None:
+        """No key ends before `!=`, or before a symbol that comes right ahead of
+        the quote, so the quote there closes the secret before it, and the text
+        after that quote stays."""
+        cases = (
+            ("if password!='v' and token!='v': run()", None),
+            ("password='v_secret token!='#v' x", "password=[REDACTED]#v' x"),
+            ("password='v_secret token=!'#v' x", "password=[REDACTED]#v' x"),
+            (r"password='v_secret token=!\t'#v' x", "password=[REDACTED]#v' x"),
+            (r"password='v_secret token=!\n'#v' x", "password=[REDACTED]#v' x"),
+            # A word joined to that quote belongs to the secret.
+            ("password='v_secret host!='db1' x", "password=[REDACTED]' x"),
+        )
+        for raw, want in cases:
+            for depth in range(3):
+                for mode in ("sanitize", "fallback"):
+                    patch = (
+                        mock.patch.object(
+                            bigquery_rest, "_import_sibling", return_value=None
+                        )
+                        if mode == "fallback"
+                        else contextlib.nullcontext()
+                    )
+                    with self.subTest(mode=mode, depth=depth, case=raw), patch:
+                        once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                        self.assertEqual(
+                            once.replace("'[REDACTED]'", "[REDACTED]"),
+                            raw if want is None else want,
+                        )
+                raw = json.dumps({"c": raw, "k": 1})
+                want = want and json.dumps({"c": want, "k": 1})
+
+    def test_redact_diagnostic_reads_quotes_and_lines_of_the_string_around(self) -> None:
+        """A double quote that ends no string around a secret is part of it, and
+        one that does ends it, as an escaped line break does. That is so with or
+        without sanitize.py."""
+        secret = "Pd'\", C1tdr0bBZio="
+        for text, want in (
+            (f"Config(password={secret!r}, host='db1')", "Config(password=[REDACTED], host='db1')"),
+            (r"connect(password='Pd\\\'x\nC1tdr0bBZio=')", "connect(password=[REDACTED])"),
+            (r"--password 'Pd\'x\\nC1tdr0bBZio run", "--password [REDACTED] run"),
+            (r"connect(password='Pd\'x\r\n\t\tC1tdr0bBZio", "connect(password=[REDACTED]"),
+            ("password='v_secret\\', x\nhost='", "password=[REDACTED], x\nhost='"),
+            ("password='v_secret\\', x\\\\\nhost='", "password=[REDACTED], x\\\\\nhost='"),
+            ("password='Pd\\'x||C1tdr0bBZio\\\\\nhost: ok", "password=[REDACTED]\nhost: ok"),
+            (r"""--password 'v_secret\'x "it's" fine""", """--password [REDACTED] "it's" fine"""),
+            (r"""connect(password='Pd\'x&"C1""", """connect(password=[REDACTED]"C1"""),
+            (r"""password='Pd\'||C1tdr0bBZio"x y""", "password=[REDACTED] y"),
+            (r"password='Pd\'x&&C1tdr0bBZio\'x y", "password=[REDACTED] y"),
+            (r"""password='v_secret\'x&host="db1" y""", """password=[REDACTED]&host="db1" y"""),
+            (r"password='v_secret\'x\nhost: ok", r"password=[REDACTED]\nhost: ok"),
+        ):
+            for depth in range(1, 4):
+                raw, out = text, want
+                for _ in range(depth):
+                    raw, out = (
+                        json.dumps({"c": raw, "k": "the users', x"}),
+                        json.dumps({"c": out, "k": "the users', x"}),
+                    )
+                for mode in ("sanitize", "fallback"):
+                    patch = (
+                        mock.patch.object(
+                            bigquery_rest, "_import_sibling", return_value=None
+                        )
+                        if mode == "fallback"
+                        else contextlib.nullcontext()
+                    )
+                    with self.subTest(mode=mode, depth=depth, case=text), patch:
+                        once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                        self.assertEqual(once.replace("'[REDACTED]'", "[REDACTED]"), out)
+        # Backslashes that the secret holds before another escaped apostrophe, or
+        # where it was cut, and a shell operator in it before a quote.
+        for raw, want in (
+            (r"""--password 'Pd\'&&C1tdr0bBZio"x host='db1'""", "--password [REDACTED] host='db1'"),
+            (r"password='Pd\'C1tdr0bBZio\\\' x", r"password=[REDACTED]\' x"),
+            (r"password='Pd\'C1tdr0bBZio\\ x", "password=[REDACTED] x"),
+            (r"password='Pd\'C1tdr0bBZio\ x", "password=[REDACTED] x"),
+            (r"""password='Pd\'C1tdr0bBZio\\\" x""", r"""password=[REDACTED]\" x"""),
+            ("connect(password='Pd\\')C1tdr0bBZio\\", "connect(password=[REDACTED]\\"),
+        ):
+            for depth in range(4):
+                with self.subTest(depth=depth, case=raw), mock.patch.object(
+                    bigquery_rest, "_import_sibling", return_value=None
+                ):
+                    self.assertEqual(
+                        bigquery_rest.redact_diagnostic(raw, max_chars=0), want
+                    )
+                raw, want = json.dumps({"c": raw}), json.dumps({"c": want})
+
+    def test_redact_diagnostic_without_sanitize_masks_keys_with_a_hyphen(self) -> None:
+        """Without sanitize.py, `api-key` and `client-secret` are secret keys too, as
+        flags, in headers, and in a URL. The words alone are none."""
+        for raw, want in (
+            ("--api-key=v_secret x", "--api-key=[REDACTED] x"),
+            ('--client-secret="v_secret" x', '--client-secret="[REDACTED]" x'),
+            ("--client-secret='v_secret 1' x", "--client-secret='[REDACTED]' x"),
+            ("--x-api-key v_secret x", "--x-api-key [REDACTED] x"),
+            ("x-api-key: v_secret host: db1", "x-api-key=[REDACTED] host: db1"),
+            ("run?api-key=v_secret x", "run?api-key=[REDACTED] x"),
+            ("the api-key was not found", "the api-key was not found"),
+            ("use --api-key to set it", "use --api-key to set it"),
+        ):
+            for depth in range(4):
+                with self.subTest(depth=depth, case=raw), mock.patch.object(
+                    bigquery_rest, "_import_sibling", return_value=None
+                ):
+                    once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                    self.assertEqual(once, want)
+                    self.assertEqual(bigquery_rest.redact_diagnostic(once, max_chars=0), once)
+                raw, want = (json.dumps({"c": t, "k": 1}) for t in (raw, want))
+        # sanitize.py keeps such a word in prose, and the diagnostics do too.
+        raw = "Missing api-key: please set it"
+        self.assertEqual(bigquery_rest.redact_diagnostic(raw, max_chars=0), raw)
+
+    def test_redact_diagnostic_without_sanitize_masks_the_value_on_the_next_line(
+        self,
+    ) -> None:
+        """Without sanitize.py, the text after a secret key that has no value on its
+        line may be the secret or the next entry. When that entry has a secret key
+        too, its value is masked in both cases, whatever it looks like, and the next
+        field stays."""
+        for value in (
+            "v_secret",
+            "user:v_secret",
+            "abc=v_secret",
+            "postgres://u:v_secret@h/d",
+            "-v_secret",
+            '"v_secret 1"',
+            "'v_secret 1'",
+            '"/v_secret"',
+            '":v_secret:"',
+            '"+v_secret',
+        ):
+            for gap in ("\n", "\r\n", "\n  ", " \n\t", " ", ""):
+                for sep in (": ", "= ", "=", " = ", " =", " :", ":\n  "):
+                    for key in ("db.password", "db_password", "db-token", "password"):
+                        if not gap and key == "db_password":
+                            # The word may be a value too.
+                            continue
+                        raw = f"auth_token:{gap}{key}{sep}{value}\nhost: db1"
+                        with self.subTest(case=raw), mock.patch.object(
+                            bigquery_rest, "_import_sibling", return_value=None
+                        ):
+                            once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                            self.assertRegex(
+                                once,
+                                r"""^auth_token(?:: ?password)?=(['"]?)\[REDACTED\]\1 host: db1$""",
+                            )
+                            self.assertEqual(
+                                bigquery_rest.redact_diagnostic(once, max_chars=0), once
+                            )
+
+    def test_redact_diagnostic_without_sanitize_masks_strings_with_an_apostrophe(self) -> None:
+        """An apostrophe in a string that a quoted value holds does not close the
+        value. One in the string after a value does not make the value longer, and one
+        in the value itself does not make it shorter."""
+        red = "[REDACTED]"
+        for text, want in (
+            ("""credentials: 'password="it's v_1" otp="v_2"' y""", f"credentials={red} y"),
+            ("""api_key='password="it's v_1"' host=db1""", f"api_key={red} host=db1"),
+            (r"""5" api-key='token: "a\'b v_1"' y""", f'5" api-key={red} y'),
+            ("""5" credentials: "password='5" v_1'" y""", f'5" credentials={red} y'),
+            (r"""x="a" api_key='token="a\"b v_1" otp="it's v_2"' y""", f'x="a" api_key={red} y'),
+            ("""password="v 'a'" user="it's" y""", f"""password="{red}" user="it's" y"""),
+            ("""password="v 'a" user="it's"x y""", f"""password="{red}" user="it's"x y"""),
+            ("""password="it's" user='b' note="it's" y""", f"""password="{red}" user='b' note="it's" y"""),
+            ("""token="it's & api_key='x "'v_1' y""", f"token={red} y"),
+            # A quote without a pair in the value takes in no field after it.
+            ("""password="v_1 'a" user="it's" host="db1\"""", f"""password="{red}" user="it's" host="db1\""""),
+            ("""password="v_1 'a" note="don't fail" y""", f"""password="{red}" note="don't fail" y"""),
+            ("""password="v_1 token='a" user="it's" y""", f"""password="{red}" user="it's" y"""),
+            ("""password="v_1 token='a", user="it's" y""", f"""password="{red}", user="it's" y"""),
+            ("""password="v_1 token='a"&user="it's" y""", f"""password="{red}"&user="it's" y"""),
+            ("""password="v_1 'a" "it's" host="db1\"""", f"""password="{red}" "it's" host="db1\""""),
+            # That quote is an apostrophe when a word or another string is glued to it.
+            ("""password="'a"it's v_secret_1" host="db1\"""", f"""password={red} host="db1\""""),
+            ("""api_key="user='v_1"' otp='v_2'" host="db1\"""", f"""api_key={red} host="db1\""""),
+        ):
+            for raw, masked in ((text, want), (json.dumps({"c": text}), json.dumps({"c": want}))):
+                with self.subTest(case=raw), mock.patch.object(
+                    bigquery_rest, "_import_sibling", return_value=None
+                ):
+                    once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                    self.assertEqual(once, masked)
+                    self.assertEqual(bigquery_rest.redact_diagnostic(once, max_chars=0), once)
+
+    def test_redact_diagnostic_without_sanitize_reads_strings_around_a_value(self) -> None:
+        """A value after an escaped backslash and a quote is not in the string that
+        seems to be open at a deeper level, so the quote after the next key opens
+        a value. So does the one after a key that is the whole value of another key,
+        also when it may close the string around both."""
+        for text, want in (
+            ('echo "token=token="/v_secret x', 'echo "token=token=[REDACTED] x'),
+            (r'x=\"cut token=\\"& password=\"&v_secret x', r'x=\"cut token=[REDACTED]'),
+            (r'x=\"cut token=\\"password=\"&v_secret\" x', r'x=\"cut token=[REDACTED] x'),
+        ):
+            with self.subTest(case=text), mock.patch.object(
+                bigquery_rest, "_import_sibling", return_value=None
+            ):
+                once = bigquery_rest.redact_diagnostic(text, max_chars=0)
+                self.assertEqual(once, want)
+                self.assertEqual(bigquery_rest.redact_diagnostic(once, max_chars=0), once)
+
+    def test_redact_diagnostic_without_sanitize_masks_joined_words(self) -> None:
+        """A shell joins a word to the quoted text before it, also to one in
+        escaped quotes. The key of the next entry is no such word, nor is code."""
+        red = "[REDACTED]"
+        for text, want in (
+            (r"api_key=\"v_secret_1\"v_secret_2 host='db1'", f"api_key={red} host='db1'"),
+            (r"api_key=\"v_secret_1\"v_secret_2\' x", rf"api_key={red}\' x"),
+            ("api_key='v_secret_1'v_secret_2 x", f"api_key={red} x"),
+            ("""api_key='v_secret_1'"v_secret_2" x""", f"api_key={red} x"),
+            (r"""api_key='v_secret_1'\''v_secret_2' x""", f"api_key={red} x"),
+            ("""api_key='v_secret_1'"'"'v_secret_2' x""", f"api_key={red} x"),
+            ("""--password 'v_secret_1'"v_secret_2" 'x'""", f"--password {red} 'x'"),
+            ("api_key='v_secret_1'x&token:\nv_secret_2 x", f"api_key='{red}'&token={red} x"),
+            ("api_key='v_secret_1'x&token: user:v_secret_2 x", f"api_key='{red}'&token={red} x"),
+            ("api_key='v_secret_1'x&my_token:\nv_secret_2 x", f"api_key='{red}'&my_token={red} x"),
+            ("--token v_secret_1\u00e9token= x", f"--token {red} x"),
+            ("--token &my_token=\nv_secret_2 x", f"--token &my_token={red} x"),
+            ("api_key='v_secret_1'x&user: v w", f"api_key={red} v w"),
+            ("--token v_secret_1&db.password=\n'v_secret_2' x", f"--token {red}&db.password='{red}' x"),
+            ("""api_key='v_secret_1' "x" y""", f"""api_key='{red}' "x" y"""),
+            ('password=ab_token="v_secret_1"v_secret_2 x', f"password={red} x"),
+            ("""api_key="v_secret_1"host='db1'""", f"""api_key="{red}"host='db1'"""),
+            ("""api_key='v_secret_1'"host": "db1" x""", f"""api_key='{red}'"host": "db1" x"""),
+            ("""api_key='v_secret_1''host': "db1" x""", f"""api_key='{red}''host': "db1" x"""),
+            (r"""api_key='v_secret_1'\''host': 'db1' x""", rf"""api_key='{red}'\''host': 'db1' x"""),
+            ("""api_key='v_secret_1''s--token "v_secret_2 w" x""", f"""api_key='{red}''s--token "{red}" x"""),
+            ("""api_key='v_secret_1's--token "v_secret_2 w" x""", f"""api_key='{red}'s--token "{red}" x"""),
+            ("""api_key='v_secret_1's--host "db1 w" x""", f"""api_key={red} "db1 w" x"""),
+            ("password=ab_token= 5 rows", f"password={red} 5 rows"),
+            (r"\'api_key=\'+\'keep1\'", r"\'api_key=\'+\'keep1\'"),
+            (r'print("x_token=\"+\"keep1\")', r'print("x_token=\"+\"keep1\")'),
+            ('print("x_token="+f("keep1"))', 'print("x_token="+f("keep1"))'),
+            ('''password='v_secret_1'v_secret_2&a_password="v_secret_3\'''', f"password={red}"),
+        ):
+            with self.subTest(case=text), mock.patch.object(
+                bigquery_rest, "_import_sibling", return_value=None
+            ):
+                once = bigquery_rest.redact_diagnostic(text, max_chars=0)
+                self.assertEqual(once, want)
+                self.assertEqual(bigquery_rest.redact_diagnostic(once, max_chars=0), once)
+
+    def test_redact_diagnostic_without_sanitize_masks_deeply_nested_json(self) -> None:
+        """Each JSON string that a text is in doubles the backslashes before its
+        quotes. The secret is masked in up to six of them, also when it was cut, and
+        code between two strings stays."""
+        for quote in ('"', "'"):
+            raw = f"api_key={quote}v_secret_1{quote} host=db1"
+            for depth in range(7):
+                if quote == "'":
+                    escaped = "\\" * (2**depth - 1) + quote
+                    raw = f"api_key={escaped}v_secret_1{escaped} host=db1"
+                with self.subTest(quote=quote, depth=depth), mock.patch.object(
+                    bigquery_rest, "_import_sibling", return_value=None
+                ):
+                    once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                    self.assertNotIn("v_secret", once)
+                    self.assertIn("host=db1", once)
+                    self.assertEqual(bigquery_rest.redact_diagnostic(once, max_chars=0), once)
+                    if quote == '"':
+                        for _ in range(depth):
+                            once = json.loads(once)["c"]
+                if quote == '"':
+                    raw = json.dumps({"c": raw, "k": 1})
+        for raw, want in (
+            (r'{"c": "api_key=\"v_secret_1 v_secret_2"}', '{"c": "api_key=[REDACTED]"}'),
+            ('f("x_token=" if a else "keep1")', None),
+        ):
+            for depth in range(6):
+                with self.subTest(case=raw, depth=depth), mock.patch.object(
+                    bigquery_rest, "_import_sibling", return_value=None
+                ):
+                    once = bigquery_rest.redact_diagnostic(raw, max_chars=0)
+                    self.assertEqual(once, want or raw)
+                    self.assertEqual(bigquery_rest.redact_diagnostic(once, max_chars=0), once)
+                raw = json.dumps({"c": raw, "k": 1})
+                want = want and json.dumps({"c": want, "k": 1})
+        # Behind that many backslashes, the quotes go with the secret.
+        raw, want = 'api_key="v_secret_1" host=db1', "api_key=[REDACTED] host=db1"
+        for _ in range(4):
+            raw, want = json.dumps(raw), json.dumps(want)
+        with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+            self.assertEqual(bigquery_rest.redact_diagnostic(raw, max_chars=0), want)
+
+    def test_redact_diagnostic_without_sanitize_scales_with_apostrophes(self) -> None:
+        """Without sanitize.py, the search for the closing quote of a secret
+        reads each part of the text once: four times the text takes less than
+        six times as long."""
+        shapes = {
+            "closed secrets": lambda n: json.dumps(r"connect(password='a\'&b=') " * n),
+            "separators": lambda n: json.dumps(r"password='a\'b='" + ", '" * (6 * n) + "x"),
+            "commas": lambda n: json.dumps(r"password='a\'b='" + "," * (9 * n)),
+            "secrets and words": lambda n: json.dumps(r"password='a\' b, " * n),
+            "escaped quotes": lambda n: json.dumps(r"password='a\' " + r"\' " * (6 * n) + "=')"),
+            "double quotes": lambda n: json.dumps(r"password='a\'" + 'b", ' * (5 * n) + "c=')"),
+            "keys that stay": lambda n: json.dumps(r"password='abc\'b)token: c " * n),
+            "a long name": lambda n: json.dumps(r"password='a\'" + "b" * (9 * n) + ".token: c"),
+            "line breaks": lambda n: json.dumps(r"password='a\'b" + r"\n" * (9 * n) + "cdef"),
+            "line breaks without JSON": lambda n: r"password='a\'b" + r"\n" * (9 * n),
+            "backslashes": lambda n: json.dumps(r"password='a\'b" + "\\" * (6 * n) + "=')"),
+            "strings after a secret": lambda n: r"f(password='a\'b=', ' AND 1=1') " * n,
+            "a line of strings": lambda n: r"password='a\'b='" + ", ' b'" * (3 * n) + ", 'c",
+            "secrets that end in a flag": lambda n: r"f(password='a\' b --token ', x='c') " * n,
+            "unquoted secrets that end in a key": lambda n: "password=!a_token= b=c " * n,
+            "one secret of many values": lambda n: "password=" + "a_token = " * (2 * n) + "b",
+            "values that end in a marker": lambda n: "&token=[REDACTED].x" * n,
+            "quotes without a pair": lambda n: r"""password='a\'b=" c' """ * n,
+            "secrets that start with a space": lambda n: "password=' ab cd' " * n,
+            "keys in unquoted secrets": lambda n: r"password=a_token=\'b\' " * n,
+            "keys before a backslash": lambda n: r"password=a_token=\\'b\\' " * n,
+            "spaces after a key": lambda n: r"password=\'ab token=\' &token=" + " " * (9 * n),
+            "numbers in quotes": lambda n: 'password=":740261:" ' * n,
+            "pairs in one value": lambda n: "credentials: '" + 'password="a" ' * n,
+            "keys after an apostrophe": lambda n: "'" + r"\\'secret= secret=" * n,
+            "two keys before each quote": lambda n: '{"c": "' + r"x_token=x_token=\\'k=" * n,
+            "joined words": lambda n: "password='ab'cd" + "'ab'cd" * (3 * n),
+            "escaped quotes that close nothing": lambda n: r"password='a\' token=\"x' " * n,
+            "escaped quotes before a line break": lambda n: r"password='a\' token=\"x' \n" * n,
+            "quotes that open the next value": lambda n: "token: " + 'api_key: "' * (2 * n) + "password='password=\\'",
+            "joined strings": lambda n: "password='ab'" + """"cd"'ab'\\''ef'""" * (2 * n),
+            "keys glued to a secret": lambda n: """--password 'ab'"token": "cd" """ * n,
+            "keys in the next string": lambda n: '5" ' + """token="ab"'c; password="d" """ * n,
+            "keys after other fields": lambda n: """password="ab"'c="d" token="e"; ' """ * n,
+            "open strings after a secret": lambda n: """password='ab'"c 'd' """ * n,
+            "strings in a joined one": lambda n: "password='ab'\"" + "c='d' " * (4 * n) + '"',
+            "line breaks in a joined string": lambda n: "password='ab'\"c:" + "\\n " * (8 * n) + '"',
+            "escaped quotes in joined strings": lambda n: "5' password=\"ab\"" + "'\\'" * (8 * n) + "'",
+            "strings that hold a key": lambda n: "'password=' x --token ' " * n,
+            "values that a quote starts": lambda n: """password="'a" token='"b' """ * n,
+            "values that end in a quote": lambda n: """password="a '" """ * n,
+            "keys without a value": lambda n: "token:\ndb.password =\n" * n,
+        }
+
+        # Windows counts CPU time in steps of 1/64 s, longer than most calls take, so
+        # calls are timed for four of them there.
+        least = 0.06 if os.name == "nt" else 0.02
+
+        def cost(text: str) -> float:
+            """Returns the CPU time of one call, timed from the start of a step."""
+            before = start = time.process_time()
+            while start == before:
+                start = time.process_time()
+            calls = 0
+            while calls == 0 or (spent := time.process_time() - start) < least:
+                bigquery_rest.redact_diagnostic(text, max_chars=0)
+                calls += 1
+            return spent / calls
+
+        with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+            for name, shape in shapes.items():
+                with self.subTest(shape=name):
+                    texts = [shape(n) for n in (600, 2400)]
+                    # Other work on the host can slow a call down, so a miss is
+                    # timed again.
+                    for _ in range(3):
+                        small, large = (cost(text) for text in texts)
+                        if large < 6 * small + 0.004:
+                            break
+                    self.assertLess(large, 6 * small + 0.004)
+
+    def test_redact_diagnostic_masks_the_secret_after_one_that_ends_in_a_key(
+        self,
+    ) -> None:
+        """The quote after `token=` closes the secret it is in when another
+        secret key comes before the next quote, with or without sanitize.py."""
+        for mode in ("sanitize", "fallback"):
+            for quote, other in (('"', "'"), ("'", '"')):
+                for value in (
+                    ":v_secret_2",
+                    ",v_secret_2",
+                    ";v_secret_2",
+                    "}v_secret_2",
+                    "&v_secret_2",
+                    f"{other}v_secret_2{other}",
+                ):
+                    for key in ("token", "DB_PASSWORD", "db:password"):
+                        raw = f"password={quote}v_secret_1 token={quote}&{key}={quote}{value}{quote}"
+                        for depth in range(3):
+                            self._check_masked(raw, depth, mode)
+                            raw = json.dumps({"c": raw, "k": 1})
+
+    def test_redact_diagnostic_keeps_an_entry_after_an_escaped_break(self) -> None:
+        """A masked entry on the next line and the line after it are kept, on
+        a second pass too, with or without sanitize.py."""
+        for key in ("db:password", "DB_PASSWORD", "password"):
+            text = f"token='v_secret_1'\n{key}='v_secret_2'\nERROR: connection refused"
+            for raw in (text, json.dumps({"c": text})):
+                for mode in ("sanitize", "fallback"):
+                    out = [raw]
+                    for _ in range(2):
+                        if mode == "sanitize":
+                            out.append(bigquery_rest.redact_diagnostic(out[-1], max_chars=0))
+                            continue
+                        with mock.patch.object(
+                            bigquery_rest, "_import_sibling", return_value=None
+                        ):
+                            out.append(bigquery_rest.redact_diagnostic(out[-1], max_chars=0))
+                    with self.subTest(case=raw, mode=mode):
+                        self.assertNotIn("v_secret", out[1])
+                        self.assertEqual(out[1].count("[REDACTED]"), 2)
+                        self.assertIn(f"{key}=", out[1])
+                        self.assertIn("ERROR: connection refused", out[1])
+                        self.assertEqual(out[2], out[1])
 
     def test_redact_diagnostic_reads_nested_breaks_once(self) -> None:
         """A long run of nested line breaks in a secret value is searched for
@@ -5483,6 +6383,107 @@ class RedactDiagnosticTests(unittest.TestCase):
             [(raw, san, san if fb is None else fb) for raw, san, fb in cases],
             ("my_secret_999",),
         )
+
+
+class InvalidDestinationNameTests(unittest.TestCase):
+    """How the project, dataset, table, and location checks show an invalid value."""
+
+    _CHECKS = (
+        "validate_gcp_project", "validate_dataset_id", "validate_table_id", "validate_location",
+    )
+
+    def _error(self, check: str, value: str) -> str:
+        with self.assertRaises(ValueError) as ctx:
+            getattr(bigquery_rest, check)(value)
+        return str(ctx.exception)
+
+    def test_a_secret_is_hidden_whatever_splits_it(self) -> None:
+        secret = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        splits = (
+            "", "\x00", "\x07", "\t", "\n", "\r\n", "\x1b", "\x1b[31m", "\x1b]0;x\x07",
+            "\x1b\u200b[31m", "\x7f", "\x85", "\xa0", "\xad", "\u034f", "\u200b", "\u200b\x07",
+            "\u2028", "\u202e", "\u2060", "\u3164", "\ue000", "\ufe0f", "\ufeff", "\ud800",
+            "\U000e0041", " ", "\u00e9",
+        )
+        for check in self._CHECKS:
+            for split in splits:
+                for value in (f"ghp_{split}{secret}!", f"x! ghp_{secret[:9]}{split}{secret[9:]}"):
+                    with self.subTest(check=check, split=ascii(split), value=ascii(value)):
+                        message = self._error(check, value)
+                        self.assertIn("'[REDACTED]'", message)
+                        for part in (secret[:9], secret[-9:]):
+                            self.assertNotIn(part, message)
+
+    def test_a_secret_is_hidden_whatever_separates_it_from_the_text_before(self) -> None:
+        """Leaving a separator out would glue the secret to that text and hide its start."""
+        separators = (
+            " ", "\t", "\n", "\r\n", "\x0b", "\x0c", "\x1c", "\x85", "\xa0", "\u2003", "\u2028",
+            "\u2029", "\x00", "\x07", "\x1b", "\x1b[31m", "\x1b]0;x\x07", "\x7f", "\xad", "\u034f",
+            "\u200b", "\u202e", "\u3164", "\ue000", "\ufeff", "\ud800",
+        )
+        token = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        # Looks like a secret only after the word that says so.
+        opaque = "zq81LmN0pQrS7tUvWx52"
+        for check in self._CHECKS:
+            for sep in separators:
+                for value, secret in (
+                    (f"rpt{sep}ghp_{token}", token),
+                    (f"{sep}rpt{sep}ghp_{token}{sep}!", token),
+                    (f"Bearer{sep}{opaque}", opaque),
+                    (f"--api-key{sep}{opaque}", opaque),
+                    (f"-----BEGIN{sep}PRIVATE KEY-----{sep}{opaque}", opaque),
+                ):
+                    with self.subTest(check=check, value=ascii(value)):
+                        message = self._error(check, value)
+                        self.assertIn("'[REDACTED]'", message)
+                        for part in (secret[:8], secret[-8:]):
+                            self.assertNotIn(part, message)
+        # One character separates the secret and another one splits it.
+        for sep in separators:
+            for split in ("\t", "\n", "\x07", "\x1b[31m", "\xa0", "\u034f", "\u200b", "\u2028"):
+                value = f"rpt{sep}ghp_{token[:9]}{split}{token[9:]}"
+                with self.subTest(value=ascii(value)):
+                    message = self._error("validate_dataset_id", value)
+                    self.assertIn("'[REDACTED]'", message)
+                    for part in (token[:9], token[-9:]):
+                        self.assertNotIn(part, message)
+
+    def test_a_value_too_long_to_check_is_not_shown(self) -> None:
+        for check in self._CHECKS:
+            with self.subTest(check=check), mock.patch.object(
+                bigquery_rest, "redact_diagnostic", side_effect=AssertionError
+            ):
+                self.assertIn("'[REDACTED]'", self._error(check, "a b" * 30_000))
+
+    def test_characters_that_cannot_be_shown_are_left_out_and_said_to_be(self) -> None:
+        note = "(without characters that cannot be shown)"
+        for check in self._CHECKS:
+            for hidden in ("\x07", "\n", "\x1b[31m", "\u200b", "\u2028", "\ufeff"):
+                with self.subTest(check=check, hidden=ascii(hidden)):
+                    message = self._error(check, f"na{hidden}me")
+                    self.assertIn(f"'name' {note}", message)
+                    self.assertTrue(message.isprintable(), ascii(message))
+                    self.assertNotIn("\\", message)
+            with self.subTest(check=check):
+                message = self._error(check, "donn\u00e9es !")
+                self.assertIn("'donn\u00e9es !'", message)
+                self.assertNotIn(note, message)
+
+    def test_a_long_value_is_cut_to_80_characters(self) -> None:
+        for check in self._CHECKS:
+            with self.subTest(check=check):
+                message = self._error(check, "a b" * 2000)
+                shown = message.split("'")[1]
+                self.assertEqual((len(shown), shown[-3:]), (80, "..."))
+                self.assertLess(len(message), 400)
+
+    def test_location_names(self) -> None:
+        for value in ("US", "EU", "us-central1", "northamerica-northeast1"):
+            with self.subTest(value=value):
+                self.assertEqual(bigquery_rest.validate_location(value), value)
+        for bad in (None, "", 7, "U", "-us", "us-", "us--central1", "US;id", "US\n", "\u0660\u0661"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bigquery_rest.validate_location(bad)
 
 
 class SpoolSecurityAndLockTests(unittest.TestCase):
@@ -7444,6 +8445,89 @@ class FlushWaitDrainerTests(unittest.TestCase):
         self.assertEqual(self.server.requests, [])
         self.assertIsNotNone(status)
         self.assertEqual((status["outcome"], status["last_error"]), ("locked", "lock_wait_timeout"))
+
+    def _refuse_queued_rows(self, cfg: Any, dest: Path) -> str:
+        """Drains `dest` while BigQuery refuses its rows; returns the recorded reason."""
+        self.server.queue_insert(
+            403,
+            {"error": {"code": 403, "status": "PERMISSION_DENIED", "message": "Access Denied"}},
+        )
+        res = drainer.drain_destination(
+            dest, cfg, once=True, ignore_backoff=True, client=self.client
+        )
+        self.assertEqual((res["outcome"], res["last_error"]), ("rejected", "HTTP 403: Access Denied"))
+        return str(res["last_error"])
+
+    def test_a_lock_wait_timeout_does_not_replace_a_refusal_or_outlive_the_wait(self) -> None:
+        """The drain that gave up says why; the status keeps a refusal, and only that."""
+        self._require_flock()
+        for refused in (False, True):
+            with self.subTest(refused=refused):
+                cfg, dest = self._queue(f"ds_wait_{refused}", 1)
+                if refused:
+                    reason = self._refuse_queued_rows(cfg, dest)
+                else:
+                    reason = None
+                    for path in spool.list_pending_files(dest):
+                        path.unlink()
+                with drainer.acquire_dest_lock(dest) as holder:
+                    self.assertTrue(holder)
+                    res = self._wait_drain(dest, cfg, 0.05, _ScriptedDrainerClock())
+                    waited = spool.read_drain_status(dest)
+                    # As the drain that holds the lock ends, with nothing sent.
+                    drainer._persist_drain_status(
+                        dest,
+                        drainer._new_drain_stats(dest),
+                        dest_lock_release=holder.release,
+                        lease_id=holder.holder_lease_id,
+                    )
+                    held = spool.read_drain_status(dest)
+                self.assertEqual((res["outcome"], res["last_error"]), ("locked", "lock_wait_timeout"))
+                self.assertEqual(
+                    (waited["outcome"], waited["last_error"]),
+                    ("locked", reason or "lock_wait_timeout"),
+                )
+                self.assertEqual((held["outcome"], held["last_error"]), ("idle", reason))
+                later = drainer.drain_destination(dest, cfg, once=True, client=self.client)
+                self.assertEqual((later["outcome"], later["last_error"]), ("idle", None))
+                self.assertEqual(spool.read_drain_status(dest)["last_error"], reason)
+
+    def test_the_status_repair_keeps_the_last_error_it_first_wrote(self) -> None:
+        """A late "locked" record does not change last_error in the record put back over it."""
+        for refused in (False, True):
+            for late_error in (None, "lock_wait_timeout"):
+                with self.subTest(refused=refused, late_error=late_error):
+                    cfg, dest = self._queue(f"ds_repair_{refused}_{late_error}", 1)
+                    reason = self._refuse_queued_rows(cfg, dest) if refused else None
+                    calls: list[Path] = []
+
+                    @contextlib.contextmanager
+                    def _busy_then_overwritten(d: Path, **kwargs: Any) -> Any:
+                        calls.append(d)
+                        if len(calls) == 1:
+                            yield False
+                            return
+                        written = spool.read_drain_status(d)
+                        self.assertEqual((written["outcome"], written["last_error"]), ("idle", reason))
+                        spool.write_drain_status(
+                            d, {**written, "outcome": "locked", "last_error": late_error}
+                        )
+                        yield True
+
+                    with drainer.acquire_dest_lock(dest) as holder, mock.patch.object(
+                        drainer, "_acquire_status_lock", side_effect=_busy_then_overwritten
+                    ):
+                        self.assertTrue(
+                            drainer._persist_drain_status(
+                                dest,
+                                drainer._new_drain_stats(dest),
+                                dest_lock_release=holder.release,
+                                lease_id=holder.holder_lease_id,
+                            )
+                        )
+                    self.assertEqual(len(calls), 2)
+                    status = spool.read_drain_status(dest)
+                    self.assertEqual((status["outcome"], status["last_error"]), ("idle", reason))
 
     def test_all_destinations_share_one_deadline_while_every_lock_stays_held(self) -> None:
         self._require_flock()

@@ -45,7 +45,7 @@ import { redactDiagnostic } from './lib/sanitize.ts'
 import { type DeadLetterSummary, formatBackfillReport, formatStatus } from './lib/status.ts'
 import { type StepCtx, type StepResult, type ToolCtx, type ToolOutcome, Tracer, errorText } from './lib/tracer.ts'
 import { CardRecords, WELCOME_KEY, type Welcome, cardKey, closedKey, destinationKey, greetedBy, greetedKey, greetedVersions, landedToast, openWelcome, reopenWelcome, welcomeCard, welcomeNotice } from './lib/welcome.ts'
-import { COMMAND_LINE_CHARS, type Io, Writer, buildCleanupCommand, buildPrereqsCommand, buildSetupCommand, recordOf, v1SkipStashOf } from './lib/writer.ts'
+import { COMMAND_LINE_CHARS, type Io, PREREQS_NOTE, Writer, buildCleanupCommand, buildPrereqsCommand, buildSetupCommand, recordOf, v1SkipStashOf } from './lib/writer.ts'
 
 let options: Options = {}
 let config: Config = resolveConfig({}, {})
@@ -1431,14 +1431,29 @@ export const register: Register = (on, registered) => {
     // anywhere): BigQuery is asked for the table, bounded within the host's
     // command hook budget (leaving room for a retry with a fresh token after
     // a 401 when time remains).
-    const explicitCheck = (e.args ?? '').trim() === 'check'
+    const rawArgs = (e.args ?? '').trim()
+    const words = rawArgs === '' ? [] : rawArgs.split(/\s+/)
+    if (words.length > 1 || (words.length === 1 && words[0] !== 'check')) {
+      const bad = words.length === 1 ? words[0] : rawArgs
+      return say(`BigQuery Agent Analytics mod: unknown /bqaa-status argument (${clean(bad, 80)}). Usage: /bqaa-status [check]`)
+    }
+    const explicitCheck = words.length === 1 && words[0] === 'check'
     const elapsed = Date.now() - hookStartedAt
     const probeBudget = commandBudgetMs(next, elapsed)
     const listBudget = deadLetterBudgetMs(next, elapsed)
-    const [destinationCheck, summary] = await Promise.all([
-      !isInteractiveSession || explicitCheck ? current.probeDestination(3000, explicitCheck, probeBudget) : Promise.resolve(null),
-      deadLetterSummary($, listBudget),
-    ])
+    let probePromise: Promise<string | null>
+    if (explicitCheck && config.dryRun) {
+      probePromise = Promise.resolve('skipped (dry-run mode is active)')
+    } else if (explicitCheck && !config.enabled) {
+      probePromise = Promise.resolve('skipped (capture is disabled)')
+    } else if (explicitCheck && (!config.project || !config.dataset)) {
+      probePromise = Promise.resolve('skipped (project and dataset are not configured)')
+    } else if (!isInteractiveSession || explicitCheck) {
+      probePromise = current.probeDestination(3000, explicitCheck, probeBudget)
+    } else {
+      probePromise = Promise.resolve(null)
+    }
+    const [destinationCheck, summary] = await Promise.all([probePromise, deadLetterSummary($, listBudget)])
     const snap = current.snapshot()
     const maskTransientSessionStart =
       !tracer.hasActivity && snap.consecutiveFailures === 0 && snap.inFlight === 0 && current.hasOnlyUnsentSessionStart(tracer.sessionId)
@@ -1455,6 +1470,9 @@ export const register: Register = (on, registered) => {
       maskTransientSessionStart,
     })
     return say(internalErrors > 0 ? `${text}\ninternal errors (skipped bookkeeping): ${internalErrors}` : text)
+  }).catch(() => {
+    internalErrors += 1
+    return say('BigQuery Agent Analytics mod: internal error while running /bqaa-status.')
   })
 
   on('command.run', { command: 'bqaa-flush' }, async () => {
@@ -1471,6 +1489,9 @@ export const register: Register = (on, registered) => {
     const queued = writer.queue.length
     writer.requestFlush(0)
     return say(`BigQuery Agent Analytics mod: flush requested for ${queued} queued row(s); /bqaa-status shows the result.`)
+  }).catch(() => {
+    internalErrors += 1
+    return say('BigQuery Agent Analytics mod: internal error while running /bqaa-flush.')
   })
 
   on('command.run', { command: 'bqaa-backfill' }, async ($, e, next) => {
@@ -1478,14 +1499,19 @@ export const register: Register = (on, registered) => {
     ranModCommand = true
     const current = writer
     if (!current) return say('BigQuery Agent Analytics mod: not started.')
-    if (current.isBackfilling) return say('BigQuery Agent Analytics mod: a backfill is already running; /bqaa-status shows progress.')
     // `force` replays afresh, too, a file another session's replay holds (its
     // mark, or its record cut off part-way): for a session that stopped
     // mid-replay. Runs in the background: the command returns now, and its
     // result is a transcript line. A `-p` run ends once the command returns,
     // so there (and with `wait`) it waits for the result instead, up to
     // `waitMs` (`BACKFILL_WAIT_MS` capped inside the command hook budget).
-    const words = (e.args ?? '').trim().split(/\s+/)
+    const rawArgs = (e.args ?? '').trim()
+    const words = rawArgs === '' ? [] : rawArgs.split(/\s+/)
+    const unknownArgs = words.filter(w => w !== 'force' && w !== 'wait')
+    if (unknownArgs.length > 0) {
+      return say(`BigQuery Agent Analytics mod: unknown /bqaa-backfill argument(s) (${clean(unknownArgs.join(' '), 80)}). Usage: /bqaa-backfill [force] [wait]`)
+    }
+    if (current.isBackfilling) return say('BigQuery Agent Analytics mod: a backfill is already running; /bqaa-status shows progress.')
     const elapsed = Date.now() - hookStartedAt
     const waitMs = Math.min(BACKFILL_WAIT_MS, commandBudgetMs(next, elapsed))
     const listBudget = deadLetterBudgetMs(next, elapsed)
@@ -1561,12 +1587,15 @@ export const register: Register = (on, registered) => {
     } finally {
       timer?.cancel()
     }
+  }).catch(() => {
+    internalErrors += 1
+    return say('BigQuery Agent Analytics mod: internal error while running /bqaa-backfill.')
   })
 
   // /bqaa-mod-setup, and /bqaa-setup, its earlier name: the setup.sh command
   // for the configured table (a template while the target is not set), and
   // the command a project administrator runs once to set up who writes and
-  // reads it.
+  // reads it, for a team.
   const setupText = (root: string | undefined): { text: string } => {
     ranModCommand = true
     const configuredTarget = Boolean(config.project && config.dataset)
@@ -1574,7 +1603,7 @@ export const register: Register = (on, registered) => {
     const command = buildSetupCommand(target, root)
     const prereqs = buildPrereqsCommand(target, root)
     // No credential word before a colon: the free-text rules would cut it.
-    const bootstrap = prereqs ? `\nbootstrap (for project administrators, dry-run by default): ${prereqs}` : ''
+    const bootstrap = prereqs ? `\nbootstrap (for project administrators, dry-run by default): ${prereqs}\n${PREREQS_NOTE}` : ''
     if (!configuredTarget) {
       const hint = command ? `\nTemplate command (replace my-gcp-project / agent_analytics as needed):\nsetup: ${command}${bootstrap}` : ''
       return say(
@@ -1590,6 +1619,12 @@ export const register: Register = (on, registered) => {
       `BigQuery Agent Analytics mod: run this command in a shell to create the dataset, ${config.table} table, and ${config.dataset}_reporting views (no repo clone needed):\nsetup: ${command}${bootstrap}`,
     )
   }
-  on('command.run', { command: 'bqaa-mod-setup' }, async $ => setupText($.plugin.root))
-  on('command.run', { command: 'bqaa-setup' }, async $ => setupText($.plugin.root))
+  on('command.run', { command: 'bqaa-mod-setup' }, async $ => setupText($.plugin.root)).catch(() => {
+    internalErrors += 1
+    return say('BigQuery Agent Analytics mod: internal error while running /bqaa-mod-setup.')
+  })
+  on('command.run', { command: 'bqaa-setup' }, async $ => setupText($.plugin.root)).catch(() => {
+    internalErrors += 1
+    return say('BigQuery Agent Analytics mod: internal error while running /bqaa-setup.')
+  })
 }

@@ -191,6 +191,10 @@ def _acquire_status_lock(dest_dir: Path, *, wait_s: float = 0.5) -> Iterator[boo
             pass
 
 
+# The last_error of a `flush --wait` that gave up on .drainer.lock. It says
+# nothing about delivery, so it never replaces a recorded failure or outlives
+# the "locked" record it is written in.
+_LOCK_WAIT_TIMEOUT = "lock_wait_timeout"
 _HOLDER_STATUS_LOCK_WAIT_S = 5.0
 _LOCKED_STATUS_LOCK_WAIT_S = 0.25
 
@@ -246,7 +250,9 @@ def _persist_drain_status(
     record with ``status_seq`` (monotonic while serialized under
     ``.drain_status.lock``; best-effort if the unlocked fallback runs) plus the
     active holder's ``lease_id`` (written into ``.drainer.lock`` upon lock
-    acquisition).
+    acquisition). A drain without an error of its own keeps the recorded
+    ``last_error`` unless it delivered a row, and leaves a record it cannot
+    read as it is.
 
     When ``require_dest_lock_held`` is True (used by a lock-loser recording
     ``outcome="locked"``), acquires ``.drain_status.lock`` first, probes
@@ -331,12 +337,21 @@ def _persist_drain_status(
         *,
         min_seq: int = 0,
         repair_written_seq: int | None = None,
+        repair_last_error: str | None = None,
     ) -> dict[str, Any] | None:
         prev_seq = max(0, int(min_seq))
+        # Nothing was delivered and nothing failed, so the last failure stands.
+        keeps_last_error = (
+            stats["last_error"] in (None, _LOCK_WAIT_TIMEOUT) and not stats["rows_sent"]
+        )
         existing: Any = None
         read_error = False
         try:
-            if repair_written_seq is not None or require_dest_lock_held:
+            if (
+                repair_written_seq is not None
+                or require_dest_lock_held
+                or keeps_last_error
+            ):
                 existing = _spool.read_drain_status(
                     dest_dir, raise_on_read_error=True
                 )
@@ -347,10 +362,13 @@ def _persist_drain_status(
         except OSError:
             # Non-ENOENT stat/open/read errors fail closed on follow-up repair
             # and lock-loser writes so a transient permission/I/O error cannot
-            # overwrite a newer lease or terminal status; missing and corrupt
+            # overwrite a newer lease or terminal status, and on a write that
+            # would keep last_error so it cannot erase one; missing and corrupt
             # JSON files still return None.
             existing = None
             read_error = True
+        if read_error and keeps_last_error:
+            return None
         if repair_written_seq is not None:
             if read_error:
                 return None
@@ -379,6 +397,14 @@ def _persist_drain_status(
                 and raw_seq > prev_seq
             ):
                 prev_seq = raw_seq
+        last_error = stats["last_error"]
+        if repair_written_seq is not None:
+            # The record put back, not the one that overwrote it, has the error.
+            last_error = repair_last_error
+        elif keeps_last_error and isinstance(existing, dict):
+            recorded = existing.get("last_error")
+            if recorded and recorded != _LOCK_WAIT_TIMEOUT:
+                last_error = recorded
         rec: dict[str, Any] = {
             "last_run_at": time.time(),
             "status_seq": prev_seq + 1,
@@ -390,7 +416,7 @@ def _persist_drain_status(
             "pending_remaining": stats["pending_remaining"],
             "pending_count_complete": bool(stats.get("pending_count_complete", True)),
             "scan_timed_out": bool(stats.get("scan_timed_out", False)),
-            "last_error": stats["last_error"],
+            "last_error": last_error,
         }
         if effective_lease:
             rec["lease_id"] = effective_lease
@@ -424,6 +450,7 @@ def _persist_drain_status(
                     holder_lease,
                     min_seq=written_seq,
                     repair_written_seq=written_seq,
+                    repair_last_error=written_rec.get("last_error"),
                 )
                 if repaired is not None:
                     _spool.write_drain_status(dest_dir, repaired)
@@ -444,10 +471,10 @@ def _persist_drain_status(
                     # lock/re-read check to repair any delayed loser overwrite.
                     wrote_attempted = True
                     written_rec = _build_record(holder_lease)
-                    assert written_rec is not None
                     try:
-                        _spool.write_drain_status(dest_dir, written_rec)
-                        unlocked_fallback_rec = written_rec
+                        if written_rec is not None:
+                            _spool.write_drain_status(dest_dir, written_rec)
+                            unlocked_fallback_rec = written_rec
                     finally:
                         if dest_lock_release is not None:
                             dest_lock_release()
@@ -485,6 +512,8 @@ def _persist_drain_status(
                         effective_lease = expected_lease or live_lease
                     rec_to_write = _build_record(effective_lease)
                     if rec_to_write is None:
+                        if dest_lock_release is not None:
+                            dest_lock_release()
                         return False
                     wrote_attempted = True
                     try:
@@ -507,12 +536,14 @@ def _persist_drain_status(
             # then run the bounded follow-up repair pass (which safely ignores
             # any persistent OSError on .drain_status.lock).
             fallback_rec = _build_record(holder_lease)
-            assert fallback_rec is not None
             try:
-                _spool.write_drain_status(dest_dir, fallback_rec)
+                if fallback_rec is not None:
+                    _spool.write_drain_status(dest_dir, fallback_rec)
             finally:
                 if dest_lock_release is not None:
                     dest_lock_release()
+            if fallback_rec is None:
+                return False
             _followup_repair_unlocked_write(fallback_rec)
             return True
     except OSError:
@@ -1502,7 +1533,7 @@ def drain_destination(
                 if pass_num == 0:
                     stats["outcome"] = "locked"
                     if waiting:
-                        stats["last_error"] = "lock_wait_timeout"
+                        stats["last_error"] = _LOCK_WAIT_TIMEOUT
                 try:
                     stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
                 except OSError as exc:
@@ -1871,9 +1902,9 @@ DRAIN_HOLDS: tuple[tuple[str, str, str], ...] = (
     ENDPOINT_UNKNOWN,
     ROUTING_UNAVAILABLE,
 ) = (reason for reason, _, _ in DRAIN_HOLDS)
-# BQAA_TRACE_ENABLED values, as config.py reads them.
+# BQAA_TRACE_ENABLED values that turn tracing on, as config.py reads them. Any
+# other value that is not blank turns it off.
 _TRACE_ON = frozenset({"true", "1", "yes", "on"})
-_TRACE_OFF = frozenset({"false", "0", "no", "off"})
 _MAX_GLOBAL_CONFIG_BYTES = 1024 * 1024
 
 
@@ -2120,7 +2151,7 @@ def route_queues(
         return same
     trace = (os.environ.get("BQAA_TRACE_ENABLED") or "").strip().lower()
     env: Mapping[str, str] = os.environ
-    if trace in _TRACE_OFF:
+    if trace and trace not in _TRACE_ON:
         env = {k: v for k, v in os.environ.items() if k != "BQAA_TRACE_ENABLED"}
     # (spool directory, or None for any; queue name; endpoint; can queue rows;
     # can write to any table; config)

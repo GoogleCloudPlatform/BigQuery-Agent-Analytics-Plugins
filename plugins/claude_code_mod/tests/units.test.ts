@@ -306,13 +306,13 @@ test('rows carry JSON columns as JSON text and cap the error message', () => {
 })
 
 test('configuration: userConfig wins, then BQAA_* variables, then defaults', () => {
-  const fromEnv = resolveConfig({}, { BQAA_PROJECT_ID: 'p1', BQ_DATASET: 'd1', HOME: '/h', USER: 'me', BQAA_TABLE: 't1' })
-  expect([fromEnv.project, fromEnv.dataset, fromEnv.table, fromEnv.location, fromEnv.agentName, fromEnv.userId]).toEqual(['p1', 'd1', 't1', 'US', 'coding-agent', 'me'])
+  const fromEnv = resolveConfig({}, { BQAA_PROJECT_ID: 'proj-1', BQ_DATASET: 'd1', HOME: '/h', USER: 'me', BQAA_TABLE: 't1' })
+  expect([fromEnv.project, fromEnv.dataset, fromEnv.table, fromEnv.location, fromEnv.agentName, fromEnv.userId]).toEqual(['proj-1', 'd1', 't1', 'US', 'coding-agent', 'me'])
   expect(fromEnv.deadLetterDir).toBe('/h/.bqaa-mod/dead-letter')
   expect(fromEnv.dryRunDir).toBe('/h/.bqaa-mod/dead-letter/dry-run')
   expect(fromEnv.problems).toEqual([])
-  const fromOptions = resolveConfig({ project: 'p2', dataset: 'd2', table: 'events', location: 'EU', flushIntervalMs: 50, maxPayloadChars: 9e9 }, { BQAA_PROJECT_ID: 'p1', HOME: '/h' })
-  expect([fromOptions.project, fromOptions.dataset, fromOptions.table, fromOptions.location]).toEqual(['p2', 'd2', 'events', 'EU'])
+  const fromOptions = resolveConfig({ project: 'proj-2', dataset: 'd2', table: 'events', location: 'EU', flushIntervalMs: 50, maxPayloadChars: 9e9 }, { BQAA_PROJECT_ID: 'proj-1', HOME: '/h' })
+  expect([fromOptions.project, fromOptions.dataset, fromOptions.table, fromOptions.location]).toEqual(['proj-2', 'd2', 'events', 'EU'])
   // Numbers are held to their documented bounds.
   expect(fromOptions.flushIntervalMs).toBe(1000)
   expect(fromOptions.maxPayloadChars).toBe(500_000)
@@ -346,36 +346,36 @@ test('deadLetterDir expands leading ~ against HOME/USERPROFILE and rejects relat
   expect(isAbsoluteAnyOs('C:rel')).toBe(false)
   expect(isAbsoluteAnyOs('~other/dl')).toBe(false)
 
-  const tilde = resolveConfig({ ...{ project: 'p1', dataset: 'd1' }, deadLetterDir: '~/custom-dl' }, { HOME: '/home/alice' })
+  const tilde = resolveConfig({ ...{ project: 'proj-1', dataset: 'd1' }, deadLetterDir: '~/custom-dl' }, { HOME: '/home/alice' })
   expect(tilde.deadLetterDir).toBe('/home/alice/custom-dl')
   expect(tilde.deadLetterDirIsDefault).toBe(false)
   expect(tilde.dryRunDir).toBe('/home/alice/custom-dl/dry-run')
   expect(tilde.warnings).toEqual([])
 
-  const bareTilde = resolveConfig({ project: 'p1', dataset: 'd1', deadLetterDir: '~' }, { HOME: '/home/alice' })
+  const bareTilde = resolveConfig({ project: 'proj-1', dataset: 'd1', deadLetterDir: '~' }, { HOME: '/home/alice' })
   expect(bareTilde.deadLetterDir).toBe('/home/alice')
   expect(bareTilde.warnings).toEqual([])
 
-  const winTilde = resolveConfig({ project: 'p1', dataset: 'd1' }, { BQAA_DEAD_LETTER_DIR: '~\\bqaa-dl', USERPROFILE: 'C:\\Users\\alice' })
+  const winTilde = resolveConfig({ project: 'proj-1', dataset: 'd1' }, { BQAA_DEAD_LETTER_DIR: '~\\bqaa-dl', USERPROFILE: 'C:\\Users\\alice' })
   expect(winTilde.deadLetterDir).toBe('C:\\Users\\alice\\bqaa-dl')
   expect(winTilde.dryRunDir).toBe('C:\\Users\\alice\\bqaa-dl\\dry-run')
   expect(winTilde.warnings).toEqual([])
 
-  const relative = resolveConfig({ project: 'p1', dataset: 'd1', deadLetterDir: './rel-dl' }, { HOME: '/home/alice' })
+  const relative = resolveConfig({ project: 'proj-1', dataset: 'd1', deadLetterDir: './rel-dl' }, { HOME: '/home/alice' })
   expect(relative.deadLetterDir).toBe('/home/alice/.bqaa-mod/dead-letter')
   expect(relative.deadLetterDirIsDefault).toBe(true)
   expect(relative.warnings).toEqual(['deadLetterDir ("./rel-dl") is not an absolute path; using default /home/alice/.bqaa-mod/dead-letter'])
 
-  const driveRel = resolveConfig({ project: 'p1', dataset: 'd1', deadLetterDir: 'C:rel' }, { USERPROFILE: 'C:\\Users\\alice' })
+  const driveRel = resolveConfig({ project: 'proj-1', dataset: 'd1', deadLetterDir: 'C:rel' }, { USERPROFILE: 'C:\\Users\\alice' })
   expect(driveRel.deadLetterDir).toBe('C:\\Users\\alice\\.bqaa-mod\\dead-letter')
   expect(driveRel.deadLetterDirIsDefault).toBe(true)
   expect(driveRel.warnings.length).toBe(1)
 
-  const otherUser = resolveConfig({ project: 'p1', dataset: 'd1', deadLetterDir: '~bob/dl' }, { HOME: '/home/alice' })
+  const otherUser = resolveConfig({ project: 'proj-1', dataset: 'd1', deadLetterDir: '~bob/dl' }, { HOME: '/home/alice' })
   expect(otherUser.deadLetterDir).toBe('/home/alice/.bqaa-mod/dead-letter')
   expect(otherUser.warnings.length).toBe(1)
 
-  const noHome = resolveConfig({ project: 'p1', dataset: 'd1', deadLetterDir: '~/dl' }, {})
+  const noHome = resolveConfig({ project: 'proj-1', dataset: 'd1', deadLetterDir: '~/dl' }, {})
   expect(noHome.deadLetterDir).toBe('')
   expect(noHome.dryRunDir).toBe('')
   expect(noHome.deadLetterDirIsDefault).toBe(false)
@@ -392,7 +392,7 @@ test('configuration (runtime defense in depth): out-of-range numbers clamp, stri
   expect(
     resolveConfig(
       {
-        project: 'p1',
+        project: 'proj-1',
         dataset: 'd1',
         enabled: true,
         dryRun: false,
@@ -406,7 +406,7 @@ test('configuration (runtime defense in depth): out-of-range numbers clamp, stri
   ).toEqual([])
 
   // Out-of-range numbers clamp with warnings.
-  const lowHigh = resolveConfig({ project: 'p1', dataset: 'd1', maxPayloadChars: 100, flushIntervalMs: 9e9 }, { HOME: '/h' })
+  const lowHigh = resolveConfig({ project: 'proj-1', dataset: 'd1', maxPayloadChars: 100, flushIntervalMs: 9e9 }, { HOME: '/h' })
   expect(lowHigh.maxPayloadChars).toBe(1024)
   expect(lowHigh.flushIntervalMs).toBe(300_000)
   expect(lowHigh.warnings).toEqual([
@@ -417,7 +417,7 @@ test('configuration (runtime defense in depth): out-of-range numbers clamp, stri
   // Non-numeric / empty / non-finite numbers fall back to defaults with warnings (never silently clamping '' to min).
   const badNumbers = resolveConfig(
     {
-      project: 'p1',
+      project: 'proj-1',
       dataset: 'd1',
       maxPayloadChars: '' as unknown as number,
       flushIntervalMs: 'abc' as unknown as number,
@@ -432,7 +432,7 @@ test('configuration (runtime defense in depth): out-of-range numbers clamp, stri
 
   const nonFinite = resolveConfig(
     {
-      project: 'p1',
+      project: 'proj-1',
       dataset: 'd1',
       maxPayloadChars: Number.NaN,
       flushIntervalMs: true as unknown as number,
@@ -446,7 +446,7 @@ test('configuration (runtime defense in depth): out-of-range numbers clamp, stri
   // String numbers coerce (and clamp if out of bounds); fractional numbers round.
   const strNums = resolveConfig(
     {
-      project: 'p1',
+      project: 'proj-1',
       dataset: 'd1',
       maxPayloadChars: '8192' as unknown as number,
       flushIntervalMs: 1500.6,
@@ -461,13 +461,13 @@ test('configuration (runtime defense in depth): out-of-range numbers clamp, stri
   ])
 
   // String booleans coerce ("false" disables enabled, "true" enables dryRun/flags) and invalid booleans fall back to default.
-  const strFalse = resolveConfig({ project: 'p1', dataset: 'd1', enabled: 'false' as unknown as boolean }, { HOME: '/h' })
+  const strFalse = resolveConfig({ project: 'proj-1', dataset: 'd1', enabled: 'false' as unknown as boolean }, { HOME: '/h' })
   expect(strFalse.enabled).toBe(false)
   expect(strFalse.warnings).toEqual(['option enabled ("false") coerced from string to boolean false'])
 
   const strBools = resolveConfig(
     {
-      project: 'p1',
+      project: 'proj-1',
       dataset: 'd1',
       dryRun: 'true' as unknown as boolean,
       userIdFromCredentials: 'YES' as unknown as boolean,
@@ -482,7 +482,7 @@ test('configuration (runtime defense in depth): out-of-range numbers clamp, stri
 
   const badBools = resolveConfig(
     {
-      project: 'p1',
+      project: 'proj-1',
       dataset: 'd1',
       enabled: 'maybe' as unknown as boolean,
       dryRun: 123 as unknown as boolean,
@@ -497,7 +497,7 @@ test('configuration (runtime defense in depth): out-of-range numbers clamp, stri
 
   // Empty numeric env vars fall back to defaults instead of coercing "" -> 0.
   const emptyEnv = resolveConfig(
-    { project: 'p1', dataset: 'd1' },
+    { project: 'proj-1', dataset: 'd1' },
     { HOME: '/h', BQAA_EXIT_FLUSH_MS: '', BQAA_REQUEST_TIMEOUT_MS: '', BQAA_MAX_QUEUE_ROWS: '' },
   )
   expect(emptyEnv.exitFlushMs).toBe(800)
@@ -507,7 +507,7 @@ test('configuration (runtime defense in depth): out-of-range numbers clamp, stri
 })
 
 test('configuration (runtime defense in depth): numeric 0 and 1 are off and on, other numbers fall back, and a notice never echoes a string option that is not a short plain word or number', () => {
-  const numeric = resolveConfig({ project: 'p1', dataset: 'd1', enabled: 0 as unknown as boolean, dryRun: 1 as unknown as boolean, recordHostname: 2 as unknown as boolean }, { HOME: '/h' })
+  const numeric = resolveConfig({ project: 'proj-1', dataset: 'd1', enabled: 0 as unknown as boolean, dryRun: 1 as unknown as boolean, recordHostname: 2 as unknown as boolean }, { HOME: '/h' })
   expect([numeric.enabled, numeric.dryRun, numeric.recordHostname]).toEqual([false, true, false])
   expect(numeric.warnings).toEqual([
     'option enabled (0) coerced from number to boolean false',
@@ -515,13 +515,13 @@ test('configuration (runtime defense in depth): numeric 0 and 1 are off and on, 
     'option recordHostname (2) is not a valid boolean; using default false',
   ])
   // Off by 0 even where the default is on.
-  expect(resolveConfig({ project: 'p1', dataset: 'd1', userIdFromCredentials: 1 as unknown as boolean, enabled: 1 as unknown as boolean }, { HOME: '/h' })).toMatchObject({ enabled: true, userIdFromCredentials: true })
+  expect(resolveConfig({ project: 'proj-1', dataset: 'd1', userIdFromCredentials: 1 as unknown as boolean, enabled: 1 as unknown as boolean }, { HOME: '/h' })).toMatchObject({ enabled: true, userIdFromCredentials: true })
   // A secret, a path, a long or spaced string set as an option by mistake is
   // told by its length alone; short plain words and numbers as they are.
   const secret = ['Hunter2', 'Secret', 'Pass!'].join('')
   const odd = resolveConfig(
     {
-      project: 'p1',
+      project: 'proj-1',
       dataset: 'd1',
       enabled: secret as unknown as boolean,
       dryRun: '/home/dev/.config/token.json' as unknown as boolean,
@@ -542,36 +542,138 @@ test('configuration (runtime defense in depth): numeric 0 and 1 are off and on, 
   ])
   expect(odd.warnings.join('\n')).not.toMatch(/Hunter2|token\.json|xxxx/)
   // Short literals keep their words: the notices name what to fix.
-  expect(resolveConfig({ project: 'p1', dataset: 'd1', maxPayloadChars: '2000.5' as unknown as number, flushIntervalMs: '-3' as unknown as number }, { HOME: '/h' }).warnings).toEqual([
+  expect(resolveConfig({ project: 'proj-1', dataset: 'd1', maxPayloadChars: '2000.5' as unknown as number, flushIntervalMs: '-3' as unknown as number }, { HOME: '/h' }).warnings).toEqual([
     'option maxPayloadChars ("2000.5") coerced from string to number 2001',
     'option flushIntervalMs ("-3") is outside 1000-300000; clamped to 1000',
   ])
+})
+
+test('configuration: a BQAA_DRY_RUN or BQAA_TRACE_ENABLED that is no boolean turns the dry run on or capture off, with a config notice', () => {
+  const options = { project: 'proj-1', dataset: 'd1' }
+  for (const [value, shown] of [
+    ['ture', '"ture"'],
+    ['enabled', '"enabled"'],
+    ['disabled', '"disabled"'],
+    [' falze ', '"falze"'],
+    ['2', '"2"'],
+  ] as const) {
+    const dry = resolveConfig(options, { HOME: '/h', BQAA_DRY_RUN: value })
+    expect([value, dry.dryRun, dry.enabled]).toEqual([value, true, true])
+    expect(dry.warnings).toEqual([`BQAA_DRY_RUN (${shown}) is not a valid boolean (true/1/yes/on or false/0/no/off); dry run is on`])
+    const trace = resolveConfig(options, { HOME: '/h', BQAA_TRACE_ENABLED: value })
+    expect([value, trace.enabled, trace.dryRun]).toEqual([value, false, false])
+    expect(trace.warnings).toEqual([`BQAA_TRACE_ENABLED (${shown}) is not a valid boolean (true/1/yes/on or false/0/no/off); capture is off`])
+  }
+  // An option set the other way does not bring back what the variable stopped.
+  const both = resolveConfig({ ...options, enabled: true, dryRun: false }, { HOME: '/h', BQAA_DRY_RUN: 'ture', BQAA_TRACE_ENABLED: 'disabled' })
+  expect([both.enabled, both.dryRun, both.warnings.length]).toEqual([false, true, 2])
+  // An option that already stops them does not hide the notice.
+  const already = resolveConfig({ ...options, enabled: false, dryRun: true }, { HOME: '/h', BQAA_DRY_RUN: 'ture', BQAA_TRACE_ENABLED: 'disabled' })
+  expect([already.enabled, already.dryRun, already.warnings]).toEqual([false, true, both.warnings])
+})
+
+test('configuration: a recognized, blank or unset BQAA_DRY_RUN or BQAA_TRACE_ENABLED keeps its meaning, with no config notice', () => {
+  const options = { project: 'proj-1', dataset: 'd1' }
+  const read = (value: string | undefined, more: { enabled?: boolean; dryRun?: boolean } = {}) => {
+    const c = resolveConfig({ ...options, ...more }, { HOME: '/h', BQAA_DRY_RUN: value, BQAA_TRACE_ENABLED: value })
+    return [value, c.enabled, c.dryRun, c.warnings]
+  }
+  for (const value of ['true', '1', 'yes', 'on', 'TRUE', ' On ']) {
+    expect(read(value)).toEqual([value, true, true, []])
+    // True does not turn capture back on.
+    expect(read(value, { enabled: false })).toEqual([value, false, true, []])
+  }
+  for (const value of ['false', '0', 'no', 'off', 'False', ' OFF ']) {
+    expect(read(value)).toEqual([value, false, false, []])
+    // False does not turn the dry run back off.
+    expect(read(value, { dryRun: true })).toEqual([value, false, true, []])
+  }
+  for (const value of [undefined, '', '  \t']) {
+    expect(read(value)).toEqual([value, true, false, []])
+    expect(read(value, { enabled: false, dryRun: true })).toEqual([value, false, true, []])
+  }
+})
+
+test('the notice for a BQAA_DRY_RUN or BQAA_TRACE_ENABLED that is no boolean shows whole with the welcome card, and never echoes a value that is not a short plain word or number', () => {
+  const welcome: Welcome = { version: PLUGIN_VERSION, previous: null, sessionId: 's1', landedAt: null, landedTo: null, closed: false, sent: 0, destination: null, owner: '', rank: 1, since: 1, lifetime: 'l' }
+  const secret = ['Hunter2', 'Secret', 'Pass!'].join('')
+  const c = resolveConfig({ project: 'proj-1', dataset: 'd1' }, { HOME: '/h', BQAA_DRY_RUN: '/home/dev/token.json', BQAA_TRACE_ENABLED: secret })
+  const notices = [
+    `config notice: BQAA_TRACE_ENABLED (<redacted string, ${secret.length} chars>) is not a valid boolean (true/1/yes/on or false/0/no/off); capture is off`,
+    'config notice: BQAA_DRY_RUN (<redacted string, 20 chars>) is not a valid boolean (true/1/yes/on or false/0/no/off); dry run is on',
+  ]
+  expect(welcomeCard(welcome, c, 0).lines.slice(-2).map(line => line.text)).toEqual(notices)
+  expect(welcomeNotice(welcome, c).endsWith(` ${notices.join(' | ')}`)).toBe(true)
 })
 
 test('the welcome card and its transcript line show up to three configuration notices, whatever else the card says', () => {
   const welcome: Welcome = { version: PLUGIN_VERSION, previous: null, sessionId: 's1', landedAt: null, landedTo: null, closed: false, sent: 0, destination: null, owner: '', rank: 1, since: 1, lifetime: 'l' }
   const notices = (lines: { text: string; tone?: string; dim?: boolean }[]) => lines.filter(line => line.text.startsWith('config notice: '))
   // Four notices: the first three shown, each dim in the warning tone.
-  const clamped = resolveConfig({ project: 'p1', dataset: 'd1', maxPayloadChars: 100, flushIntervalMs: 50, userIdFromCredentials: 'maybe' as unknown as boolean, recordHostname: 2 as unknown as boolean }, { HOME: '/h' })
+  const clamped = resolveConfig({ project: 'proj-1', dataset: 'd1', maxPayloadChars: 100, flushIntervalMs: 50, userIdFromCredentials: 'maybe' as unknown as boolean, recordHostname: 2 as unknown as boolean }, { HOME: '/h' })
   expect(clamped.warnings.length).toBe(4)
   expect(notices(welcomeCard(welcome, clamped, 0).lines)).toEqual(clamped.warnings.slice(0, 3).map(warning => ({ text: `config notice: ${warning}`, tone: 'warning', dim: true })))
   expect(welcomeNotice(welcome, clamped)).toBe(
-    `bqaa: BigQuery Agent Analytics mod installed (${PLUGIN_VERSION}): records sessions, turns, model requests and tool calls to p1.d1.agent_events (US); /bqaa-status shows what was sent. ${clamped.warnings
+    `bqaa: BigQuery Agent Analytics mod installed (${PLUGIN_VERSION}): records sessions, turns, model requests and tool calls to proj-1.d1.agent_events (US); /bqaa-status shows what was sent. ${clamped.warnings
       .slice(0, 3)
       .map(warning => `config notice: ${warning}`)
       .join(' | ')}`,
   )
   // Capture turned off by a coerced string, and a dry run: the notice says why.
   for (const options of [{ enabled: 'false' }, { dryRun: 0, enabled: 1 }]) {
-    const c = resolveConfig({ project: 'p1', dataset: 'd1', ...options } as never, { HOME: '/h' })
+    const c = resolveConfig({ project: 'proj-1', dataset: 'd1', ...options } as never, { HOME: '/h' })
     expect(c.warnings.length > 0).toBe(true)
     expect(notices(welcomeCard(welcome, c, 0).lines).map(line => line.text)).toEqual(c.warnings.map(warning => `config notice: ${warning}`))
     expect(welcomeNotice(welcome, c).endsWith(c.warnings.map(warning => `config notice: ${warning}`).join(' | '))).toBe(true)
   }
   // None: the card and the line as before.
-  const clean = resolveConfig({ project: 'p1', dataset: 'd1' }, { HOME: '/h' })
+  const clean = resolveConfig({ project: 'proj-1', dataset: 'd1' }, { HOME: '/h' })
   expect(notices(welcomeCard(welcome, clean, 0).lines)).toEqual([])
   expect(welcomeNotice(welcome, clean).endsWith('; /bqaa-status shows what was sent.')).toBe(true)
+})
+
+test('configuration: validates project, dataset, table, and location identifier syntax upfront without echoing raw values', () => {
+  // Valid identifiers (including domain-scoped projects and hyphenated BigQuery table IDs) emit no warnings.
+  for (const opts of [
+    { project: 'my-gcp-project', dataset: 'agent_analytics', table: 'agent_events', location: 'US' },
+    { project: 'example.com:my-gcp-project', dataset: 'Dataset_123', table: 'agent-events_2', location: 'us-central1' },
+    { project: 'proj-1', dataset: 'd1', table: 't', location: 'EU' },
+  ]) {
+    expect(resolveConfig(opts, { HOME: '/h' }).warnings).toEqual([])
+  }
+
+  // Empty project/dataset do not add syntax warnings (missing-target problems already explain them).
+  expect(resolveConfig({ dryRun: true }, { HOME: '/h' }).warnings).toEqual([])
+
+  // Invalid GCP project IDs emit a project syntax notice.
+  for (const badProject of ['p1', 'My_Project', 'my-project-', '123-project', '-my-project', 'my project', ':my-gcp-project', 'a..b:my-gcp-project', 'a'.repeat(31)]) {
+    const c = resolveConfig({ project: badProject, dataset: 'agent_analytics' }, { HOME: '/h' })
+    expect(c.warnings.some(w => w.includes('project') && w.includes('GCP project ID syntax'))).toBe(true)
+  }
+
+  // Invalid BigQuery dataset IDs (including hyphens) emit a dataset syntax notice.
+  for (const badDataset of ['agent-analytics', 'a.b', 'my dataset', 'x;DROP', 'd'.repeat(1025)]) {
+    const c = resolveConfig({ project: 'my-gcp-project', dataset: badDataset }, { HOME: '/h' })
+    expect(c.warnings.some(w => w.includes('dataset') && w.includes('BigQuery dataset ID syntax'))).toBe(true)
+  }
+
+  // Invalid BigQuery table IDs emit a table syntax notice.
+  for (const badTable of ['-agent_events', 'a.b', 't`s', 'my table', 't'.repeat(1025)]) {
+    const c = resolveConfig({ project: 'my-gcp-project', dataset: 'agent_analytics', table: badTable }, { HOME: '/h' })
+    expect(c.warnings.some(w => w.includes('table') && w.includes('BigQuery table ID syntax'))).toBe(true)
+  }
+
+  // Invalid BigQuery locations emit a location syntax notice.
+  for (const badLocation of ['us east', '-us', 'us-', 'us_central1', 'us/central', 'a'.repeat(65)]) {
+    const c = resolveConfig({ project: 'my-gcp-project', dataset: 'agent_analytics', location: badLocation }, { HOME: '/h' })
+    expect(c.warnings.some(w => w.includes('location') && w.includes('BigQuery location syntax'))).toBe(true)
+  }
+
+  // A secret pasted into an identifier option is never echoed in config warnings.
+  const secret = `${fake(['gh', 'p_'], 'SecretToken9', 36)}!`
+  const badSecret = resolveConfig({ project: secret, dataset: secret, table: secret, location: secret }, { HOME: '/h' })
+  expect(badSecret.warnings.length).toBe(4)
+  expect(badSecret.warnings.join('\n')).not.toContain('SecretToken9')
 })
 
 test('the token command is split into argv without a shell', () => {
@@ -582,6 +684,32 @@ test('the token command is split into argv without a shell', () => {
     '--impersonate-service-account=bqaa@p.iam.gserviceaccount.com',
   ])
   expect(splitArgv(`"/Applications/Google Cloud SDK/bin/gcloud" auth  print-access-token ''`)).toEqual(['/Applications/Google Cloud SDK/bin/gcloud', 'auth', 'print-access-token', ''])
+})
+
+test('a 404 names the project, the dataset or the table that is missing', () => {
+  const answered = (text: string): string => {
+    const outcome = classifyInsert({ status: 404, text }, 0)
+    return outcome.kind === 'not-found' ? outcome.missing : outcome.kind
+  }
+  const missing = (message: string): string => answered(JSON.stringify({ error: { code: 404, message } }))
+  expect(missing('Not found: Project my-gcp-project')).toBe('project')
+  expect(missing("Project my-gcp-project is not found. Make sure it references valid GCP project that hasn't been deleted.; Project id: my-gcp-project")).toBe('project')
+  expect(missing('Not found: Project example.com:my-gcp-project')).toBe('project')
+  expect(missing('not found: project my-gcp-project')).toBe('project')
+  // A name redaction would clip, a name with spaces, and a body that is not JSON.
+  expect(missing('Project auth.example.com:my-project is not found. Make sure it references valid GCP project.')).toBe('project')
+  expect(missing('Project My First Project is not found. Make sure it references valid GCP project.')).toBe('project')
+  expect(answered('Not found: Project my-gcp-project')).toBe('project')
+  expect(answered('Not found: Dataset my-gcp-project:agent_analytics')).toBe('dataset')
+  // What is redacted is only what is shown.
+  expect(classifyInsert({ status: 404, text: JSON.stringify({ error: { message: 'Project auth.example.com:my-project is not found.' } }) }, 0)).toEqual({ kind: 'not-found', message: 'HTTP 404: Project auth.example.com:[REDACTED]', missing: 'project' })
+  // Names that hold the word: only what BigQuery says is missing counts.
+  expect(missing('Not found: Dataset p:my project x is not found')).toBe('dataset')
+  expect(missing('Not found: Table p:d.my project x is not found')).toBe('table')
+  expect(missing('Not found: Dataset project-1:project')).toBe('dataset')
+  expect(missing('Not found: Table project-1:project.project')).toBe('table')
+  expect(missing('Not found: Dataset my-gcp-project:agent_analytics was not found in location US')).toBe('dataset')
+  expect(missing('')).toBe('table')
 })
 
 test('insertAll answers are classified for retry, refresh, refusal or success', () => {
@@ -605,6 +733,100 @@ test('insertAll answers are classified for retry, refresh, refusal or success', 
   }
   const body = JSON.parse(insertAllBody([{ event_id: 'e1' } as never])) as { rows: { insertId: string }[] }
   expect(body.rows[0]?.insertId).toBe('e1')
+})
+
+test('a 403 is told apart by what fixes it: billing, the BigQuery API, or an IAM permission', () => {
+  const denied = (reason: string | null, message: string) => {
+    const errors = reason === null ? undefined : [{ reason, message }]
+    const outcome = classifyInsert({ status: 403, text: JSON.stringify({ error: { code: 403, message, errors, status: 'PERMISSION_DENIED' } }) }, 1)
+    return outcome.kind === 'rejected' ? outcome.denied : outcome.kind
+  }
+  // The reason alone, then the message alone: BigQuery refuses a streaming
+  // insert in the free tier with the reason of a missing permission.
+  expect(denied('billingNotEnabled', 'Access Denied: Project my-gcp-project')).toBe('billing')
+  expect(denied('accessDenied', 'Access Denied: BigQuery BigQuery: Streaming insert is not allowed in the free tier')).toBe('billing')
+  expect(denied('accessDenied', 'Billing has not been enabled for this project. Enable billing at https://console.cloud.google.com/billing.')).toBe('billing')
+  expect(denied('accessNotConfigured', 'Access Not Configured.')).toBe('api-disabled')
+  expect(denied('forbidden', 'BigQuery API has not been used in project 123456789012 before.')).toBe('api-disabled')
+  expect(denied(null, 'BigQuery API is disabled for project my-gcp-project.')).toBe('api-disabled')
+  // IAM denials, one that says something else is disabled included.
+  expect(denied('accessDenied', 'Access Denied: Table my-gcp-project:agent_analytics.agent_events: Permission bigquery.tables.updateData denied')).toBe('permission')
+  expect(denied(null, 'The caller does not have permission')).toBe('permission')
+  expect(denied('accessDenied', 'Access Denied: the service account is disabled')).toBe('permission')
+  // A quota 403 is still tried again, whatever its message names.
+  expect(denied('quotaExceeded', 'Quota exceeded: your project exceeded quota for the free tier')).toBe('retry')
+  // Any other 403 is a denial too, whatever its shape; a 400 is not.
+  const other = '{"error":{"code":403,"message":"invalid row","errors":[{"reason":"invalid"}]}}'
+  expect(classifyInsert({ status: 403, text: other }, 1)).toEqual({ kind: 'rejected', message: 'HTTP 403: invalid row', denied: 'forbidden' })
+  expect(classifyInsert({ status: 403, text: '<html>Forbidden</html>' }, 1)).toEqual({ kind: 'rejected', message: 'HTTP 403: <html>Forbidden</html>', denied: 'forbidden' })
+  expect(classifyInsert({ status: 403, text: '' }, 1)).toEqual({ kind: 'rejected', message: 'HTTP 403: ', denied: 'forbidden' })
+  expect(classifyInsert({ status: 400, text: other }, 1)).toEqual({ kind: 'rejected', message: 'HTTP 400: invalid row' })
+})
+
+test('a 403 with the status of a missing permission is one only when nothing in it names another cause', () => {
+  const denied = (reason: string | null, message: string, info?: { reason: string; service?: string }) => {
+    const errors = reason === null ? undefined : [{ reason, message }]
+    const details = info && [
+      { '@type': 'type.googleapis.com/google.rpc.Help', links: [] },
+      { '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: info.reason, domain: 'googleapis.com', metadata: { service: info.service } },
+    ]
+    const outcome = classifyInsert({ status: 403, text: JSON.stringify({ error: { code: 403, message, errors, status: 'PERMISSION_DENIED', details } }) }, 1)
+    expect(outcome.kind).toBe('rejected')
+    return outcome.kind === 'rejected' ? outcome.denied : undefined
+  }
+  // Billing: by its ErrorInfo, its reason or its message alone.
+  expect(denied('forbidden', 'Refused.', { reason: 'BILLING_DISABLED' })).toBe('billing')
+  expect(denied('accountDisabled', 'The account for the project has been disabled.')).toBe('billing')
+  expect(denied('forbidden', 'This API method requires billing to be enabled. Enable it on project #123456789012, then retry.')).toBe('billing')
+  expect(denied('accessDenied', 'Billing is not enabled for project my-gcp-project.')).toBe('billing')
+  // The BigQuery API: likewise.
+  expect(denied('forbidden', 'Refused.', { reason: 'SERVICE_DISABLED', service: 'bigquery.googleapis.com' })).toBe('api-disabled')
+  expect(denied(null, 'Refused.', { reason: 'SERVICE_DISABLED' })).toBe('api-disabled')
+  expect(denied('forbidden', 'BigQuery API has not been enabled in project 123456789012.')).toBe('api-disabled')
+  expect(denied('forbidden', 'BigQuery API (bigquery.googleapis.com) is not enabled.')).toBe('api-disabled')
+  // Another API, or something else, off: enabling BigQuery's fixes neither.
+  expect(denied('accessNotConfigured', 'Cloud KMS API has not been used in project 123456789012 before or it is disabled.', { reason: 'SERVICE_DISABLED', service: 'cloudkms.googleapis.com' })).toBe('forbidden')
+  expect(denied('forbidden', 'Cloud KMS API has not been used in project 123456789012 before or it is disabled.')).toBe('permission')
+  expect(denied('forbidden', 'BigQuery API: the service account is disabled')).toBe('permission')
+  // No IAM role on the table fixes these: the general notice, never none.
+  expect(denied('insufficientPermissions', 'Request had insufficient authentication scopes.', { reason: 'ACCESS_TOKEN_SCOPE_INSUFFICIENT' })).toBe('forbidden')
+  expect(denied('vpcServiceControls', 'Refused.')).toBe('forbidden')
+  expect(denied('forbidden', 'Refused.', { reason: 'SECURITY_POLICY_VIOLATED' })).toBe('forbidden')
+  expect(denied('accessDenied', "VPC Service Controls: Request is prohibited by organization's policy.")).toBe('forbidden')
+  expect(denied(null, "Request is prohibited by organization's policy. vpcServiceControlsUniqueIdentifier: abc")).toBe('forbidden')
+  expect(denied('responseTooLarge', 'Response too large to return.')).toBe('forbidden')
+  expect(denied('someReasonNotKnownHere', 'Refused.')).toBe('forbidden')
+  // A missing permission: BigQuery's reason, the general one, or none.
+  for (const reason of ['accessDenied', 'forbidden', '', null]) expect(denied(reason, 'The caller does not have permission')).toBe('permission')
+  // Only the start of a long message is read.
+  expect(denied('accessDenied', `${'x'.repeat(1024)} free tier`)).toBe('permission')
+})
+
+test('no JSON in an answer makes the classifier throw: a throw would lose the rows sent', () => {
+  // The last cannot be made a string: `String(value)` throws.
+  const values: unknown[] = [null, 5, true, 'text', [], [null], {}, { toString: null, valueOf: null }]
+  const kinds = { 400: 'rejected', 401: 'auth', 403: 'rejected', 404: 'not-found', 503: 'retry' }
+  for (const value of values) {
+    const errors = [
+      value,
+      { message: value, status: value, errors: value, details: value },
+      { message: 'm', errors: [value], details: [value] },
+      { message: 'm', errors: [{ reason: value }], details: [{ reason: value, metadata: value }, { reason: 'SERVICE_DISABLED', metadata: { service: value } }] },
+    ]
+    for (const [status, kind] of Object.entries(kinds)) {
+      for (const text of [JSON.stringify(value), ...errors.map(error => JSON.stringify({ error }))]) {
+        const outcome = classifyInsert({ status: Number(status), text }, 1)
+        expect(outcome.kind).toBe(kind)
+        expect('message' in outcome && outcome.message.startsWith(`HTTP ${status}: `)).toBe(true)
+      }
+    }
+    // The same in a 200 that refuses a row: refused for a reason not known.
+    const partial = classifyInsert({ status: 200, text: JSON.stringify({ insertErrors: [{ index: 0, errors: [{ reason: value, message: value }] }] }) }, 1)
+    expect(partial.kind === 'partial' && partial.rejected.has(0)).toBe(true)
+  }
+  // The person still sees what BigQuery sent.
+  const shown = classifyInsert({ status: 403, text: '{"error":{"message":{"toString":null,"valueOf":null}}}' }, 1)
+  expect(shown).toEqual({ kind: 'rejected', message: 'HTTP 403: {"error":{"message":{"toString":null,"valueOf":null}}}', denied: 'forbidden' })
 })
 
 test('a 2xx answer acknowledges rows only when it is a valid insertAll response', () => {
