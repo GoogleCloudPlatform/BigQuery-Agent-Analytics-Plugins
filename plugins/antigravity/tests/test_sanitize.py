@@ -25204,6 +25204,35 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             # The next line is another word.
             "docker --config /tmp/a~  login -u bob -p pw_1 r.example",
             "docker --debug ~run -p 80:80 nginx",
+            # A flag in quotes, or a path of a program.
+            'curl https://x.example~"-u" bob:pw_1',
+            "curl https://x.example~'-u' bob:pw_1",
+            "curl -o /tmp/a~/usr/bin/mysql -uroot -ppw_1 db",
+            "curl -o /tmp/a~/var/lib/mysql -u bob:pw_1 https://x.example",
+            "curl -o C:\\tmp~-u bob:pw_1 https://x.example",
+            "curl -o C:~bin\\mysql.exe -ppw_1 db",
+            "curl -H X-Id:\\a~/var/lib/mysql -u bob:pw_1 https://x.example",
+            "docker run -v data:~/var/lib/mysql -p 80:80 nginx",
+        )
+    ] + [
+        # The backslash after a Windows folder is a part of its path.
+        command + line_end + program + " -uroot -ppw_1 db"
+        for line_end in ("\\\n", "\\\r\n")
+        for command in (
+            "curl -O https://x.example/a --output-dir C:\\tmp",
+            "redis-cli --rdb C:\\tmp",
+            "docker --config D:\\a\\b",
+        )
+        for program in (
+            "C:\\mysql\\bin\\mysql.exe",
+            '"C:\\Program Files\\MySQL\\bin\\mysql.exe"',
+            "bin\\mysql.exe",
+            ".\\mysql.exe",
+            "%MYSQL%\\bin\\mysql.exe",
+            "\\\\srv\\bin\\MySQL.EXE",
+            "/usr/bin/mysql",
+            '"mysql"',
+            "mysql",
         )
     ])
     self._assert_short_flags_mask_pw((
@@ -25404,6 +25433,14 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "ssh h 'mysql -e '\\''select 1'\\'' -ppw_123 db'",
         "sh -c 'cd /a\nmysql -e '\\''select 1'\\'' -ppw_123 db'",
         "ssh h '# don'\\''t stop\nsshpass -p '\\''@pw_123'\\'' ssh host'",
+        'sh -c "mysql -u"root" -ppw_123 db"',
+        'sh -c "docker login --username="bob" -p pw_123 r.example"',
+        'sh -c "mysql -p"a" db" && sh -c "curl -u bob:pw_123 x"',
+        'sh -c "mysql -p"a"" && sh -c "curl -u bob:pw_123 x"',
+        'mysql -p"$(echo "}, 1" pw_123)" db',
+        "bash -c 'mysql -u '\"root \"-h' localhost -p\"pw_123\" db'",
+        "bash -c 'mysql -p'\"a\"'b\" -h pw_123\" db'",
+        "curl -O x --output-dir C:\\tmp\\\nC:\\bin\\mysql.exe -ppw_123 db",
     ):
       for event_type, content in (
           ("USER_MESSAGE_RECEIVED", {"text": f"Run {cmd}"}),
@@ -26688,6 +26725,20 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         bash -c 'sshpass -p '""' {{pw_1}} ssh host'
         bash -c 'sshpass -p '''{{pw_1}}' ssh host'
         bash -c 'curl -u '''bob:{{pw_1}}' https://x.example'
+        # Where the string of the command goes on, a quote in the middle of a
+        # word opens a string as well.
+        bash -c 'mysql -p'"{{pw_1}}"'{{pw_2" -h pw_3"}} db'
+        bash -c 'mysql -p'"{{pw_1}}"'{{pw_2"x https://pw_3"}} db'
+        bash -c 'mysql -p'"{{pw_1}}"'{{pw_2"a; pw_3"}} db'
+        bash -c "mysql -p"'{{pw_1}}'"{{pw_2' -h pw_3'}} db"
+        bash -c 'curl -u bob:'"{{pw_1}}"'{{pw_2" -h pw_3"}} https://x.example'
+        bash -c "curl -u "'bob:{{pw_1" -h pw_2"}} https://x.example'
+        bash -c 'mysql -p'"{{pw_1}}"'{{pw_2}} -e "a b" db'
+        bash -c 'curl -u '"$(who""ami):{{pw_1}} https://x.example"
+        bash -c 'curl -u'' '"'b""ob:{{,pw_1;pw_2}}' https://x.example"
+        # The quote before the colon closes the string of the command.
+        bash -c "curl -u bob":{{pw_1}}" https://x.example"
+        bash -c 'curl -u bob':{{pw_1}}' https://x.example'
     """
     lines = [line.strip() for line in marked.strip().splitlines()]
     self._assert_short_flag_cases([
@@ -26707,6 +26758,42 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("bash -c 'mysql -p'_pw_1' db'", "bash -c 'mysql -p[REDACTED] db'"),
         ("bash -c 'mysql -p'!*pw_1 db", "bash -c 'mysql -p[REDACTED]"),
         ("bash -c 'mysql -p'_@pw_1 db", "bash -c 'mysql -p[REDACTED]"),
+        *(
+            (
+                f"bash -c 'mysql -p'{password}' db'; mkdir -p a",
+                "bash -c 'mysql -p[REDACTED] db'; mkdir -p a",
+            )
+            for password in (":pw_1", ":12pw_1", "pw_1'pw_2'/pw_3")
+        ),
+        (
+            "sh -c 'mysql -p'pw_1'pw_2'pw_3'pw_4' && mkdir -p a",
+            "sh -c 'mysql -p[REDACTED]' && mkdir -p a",
+        ),
+        (
+            "bash -c 'mysql -p'\"pw_1\"'pw_2 pw_3\" -h db\" x'",
+            "bash -c 'mysql -p'\"[REDACTED]\"'[REDACTED] -h db\" x'",
+        ),
+        (
+            "sh -c 'sshpass -p'\" 'a\"'pw_1'\"; pw_2' ssh host\"",
+            "sh -c 'sshpass -p'\" '[REDACTED]\"'[REDACTED]'[REDACTED]' ssh "
+            "host\"",
+        ),
+        # The rest of the URL is hidden too, but no text after the script.
+        (
+            "sh -c 'curl -u '\"bob:pw_1 https:/\"'/x.'example; "
+            "sh -c 'mysql -ppw_2 db'",
+            "sh -c 'curl -u '\"bob:[REDACTED]\"'[REDACTED]'[REDACTED]; "
+            "sh -c 'mysql -p[REDACTED] db'",
+        ),
+        # A second pass finds nothing more to mask.
+        *(
+            (text, text)
+            for text in (
+                'sh -c "curl -s -u b"ob:[REDACTED]"',
+                '{"c": "sh -c \\"curl -s -u b\\"ob:[REDACTED]\\""}',
+                "sh -c 'mysql -p[REDACTED]'",
+            )
+        ),
         ("bash -c 'curl -u bob:'_-pw_1 x", "bash -c 'curl -u bob:[REDACTED]"),
         ("x 'mysql -p'\": 5\n}", "x 'mysql -p'\": 5\n}"),
         ("bash -c 'mysql -p'\"}\nls -la", "bash -c 'mysql -p'\"}\nls -la"),
@@ -26798,6 +26885,143 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         )
     ])
 
+  def test_short_flags_after_text_between_the_strings_of_a_script(self) -> None:
+    """The quotes in ``sh -c "mysql -u"root" -pPW"`` close the string of the
+    script and open it again, so the script goes on after them."""
+    self._assert_short_flags_mask_pw([
+        script.replace("Q", quote)
+        for quote in "\"'"
+        for script in (
+            "sh -c Qmysql -uQrootQ -ppw_1 dbQ",
+            "sh -c Qmysql -uQrootQ -hQdb1Q -p pw_1 dbQ",
+            "sh -c Qmysql -uQ$USERQ -ppw_1 dbQ && mkdir -p a",
+            "sh -c Qmysql -uQrootQx -ppw_1 dbQ",
+            "sh -c Qmysql > /tmp/QaQ -ppw_1 dbQ",
+            "sh -c Qmysql --Qhost=db1Q -ppw_1 dbQ",
+            "sh -c Qmysql Q-hQdbQ1Q -ppw_1 dbQ",
+            "sh -c Qdocker login --username=QbobQ -p pw_1 r.exampleQ",
+            "sh -c Qdocker --config Q/tmpQ login -u bob -p pw_1 r.exampleQ",
+            "sh -c Qcurl --url=Qhttps://x.example/aQ -u bob:pw_1Q",
+            "sh -c Qcurl --url=httpsQ://x.example/aQ -u bob:pw_1Q",
+            "sh -c Qcurl -o /tmp/Qa.txtQ -u bob:pw_1 https://x.exampleQ",
+            "sh -c Qredis-cli -hQdb1Q -a pw_1 pingQ",
+            # No password follows, or the text goes on in no string.
+            "sh -c Qmysql -uQrootQ dbQ; mkdir -p a",
+            "sh -c Qmysql -uQroot -pa",
+        )
+    ] + [
+        # Another string right before that text.
+        "bash -c 'mysql -u '\"root \"-h' localhost -ppw_1 db'",
+        "bash -c 'mysql '\"-u root\"-x' -ppw_1 db'",
+        "bash -c 'mysqldump --'\"single-transaction\"' -ppw_1 db'",
+        "bash -c 'mysql -u '\"root \"-ppw_1' db'",
+        "bash -c 'mysql -u '\"root \"-ppw_1",
+        "bash -c 'docker login -u '\"bob \"-p' pw_1 r.example'",
+        "bash -c 'curl '\"-s \"-u' bob:pw_1 https://x.example'",
+        "bash -c \"mysql -u \"'root '-h\" localhost -ppw_1 db\"",
+    ])
+    # Without a command, a value after a quote is no password.
+    for text in (
+        '{"curl -u bob":5,"a":"b"}',
+        '{"curl -u bob":"x","a":"b"}',
+        '{"curl -u bob":{"x":"b"}}',
+        '{"curl -u bob":true, "a":"b"}',
+        "{'curl -u bob':None, 'a': 'b'}",
+        "{'curl -u bob':True, 'a': 'b'}",
+    ):
+      with self.subTest(case=text):
+        self.assertEqual(sanitize.redact_text(text), text)
+
+  def test_short_flags_of_a_command_after_a_joined_password(self) -> None:
+    """The quotes of a password that close the string of a script and open it
+    again leave that string open, up to its own end."""
+    masked = "[REDACTED]"
+    first = (
+        # In JSON text, a password in double quotes keeps them.
+        ("mysql -pQpw_1Q db", f"mysql -p{masked} db", f"mysql -pQ{masked}Q db"),
+        ("mysql -p Qpw_1Q db", f"mysql -p {masked} db", f"mysql -p Q{masked}Q db"),
+        ("mysql -pQpw_1 xQ db", f"mysql -p{masked} db", f"mysql -pQ{masked}Q db"),
+        ("mysql -pQpw_1Q", f"mysql -p{masked}", f"mysql -pQ{masked}Q"),
+        ("mysql -pQpw_1Qx db", f"mysql -p{masked} db", None),
+        ("mysql -pQpw_1Q7", f"mysql -p{masked}", None),
+        ("mysql Q-ppw_1Q db", f"mysql Q-p{masked}Q db", None),
+        ("redis-cli -a Qpw_1Q", f"redis-cli -a {masked}", f"redis-cli -a Q{masked}Q"),
+        ("curl x -u Qbob:pw_1Q -s", f"curl x -u Qbob:{masked}Q -s", None),
+        ("curl x -u QbobQ:pw_1", f"curl x -u QbobQ:{masked}", None),
+        ("curl x -u QbobQ", "curl x -u QbobQ", None),
+    )
+    second = (
+        ("curl -u bob:pw_2 x", f"curl -u bob:{masked} x"),
+        ("mysql -ppw_2 db", f"mysql -p{masked} db"),
+        ("docker login -u bob -p pw_2 r", f"docker login -u bob -p {masked} r"),
+    )
+    cases = [
+        (
+            script.replace("CMD", command),
+            script.replace("CMD", command_out).replace(password, masked),
+        )
+        for script, password in (
+            ('sh -c "curl x -u "bob:pw_1"" && sh -c "CMD"', 'pw_1"'),
+            ("sh -c 'curl x -u 'bob:pw_1'' && sh -c 'CMD'", "pw_1"),
+        )
+        for command, command_out in second
+    ] + [
+        (
+            'sh -c "mysql -p"pw_1"\\\nx db" && sh -c "curl -u bob:pw_2 x"',
+            'sh -c "mysql -p[REDACTED] db" && sh -c "curl -u bob:[REDACTED] x"',
+        ),
+        # The password goes on over several lines.
+        (
+            'sh -c "curl -u "bob:pw_1"\\\npw_2"\\\npw_3',
+            'sh -c "curl -u "bob:[REDACTED]"',
+        ),
+        # The scan stays in the string for the words after the password.
+        (
+            "sh -c 'mysql -p'pw_1\" db\" ; sh -c 'mysql --user'=root' -ppw_2 db'",
+            "sh -c 'mysql -p[REDACTED] --user'=root' -p[REDACTED] db'",
+        ),
+        # An operator in a password does not end the script.
+        ('sh -c "mysql -p"pw_1 pw_2 "x db"', 'sh -c "mysql -p[REDACTED] db"'),
+        ('sh -c "mysql -p"pw_1;pw_2"x db"', 'sh -c "mysql -p[REDACTED] db"'),
+        ('sh -c "mysql -p"pw_1; pw_2 " db"', 'sh -c "mysql -p[REDACTED] db"'),
+        ('mysql -p"pw_1; pw_2 "x db', "mysql -p[REDACTED] db"),
+    ]
+    for quote in "\"'":
+      for operator in (" && ", "; "):
+        for raw, in_text, in_json in first:
+          for command, command_out in second:
+            script, text, json_text = (
+                f"sh -c Q{a}Q{operator}sh -c Q{b}Q".replace("Q", quote)
+                for a, b in (
+                    (raw, command),
+                    (in_text, command_out),
+                    (in_json if in_json and quote == '"' else in_text, command_out),
+                )
+            )
+            cases += [
+                (script, text),
+                (json.dumps({"c": script}), json.dumps({"c": json_text})),
+            ]
+    self._assert_short_flag_cases(cases)
+    # The script ends right before the password, whose mask hides the quote.
+    self._assert_short_flag_cases([
+        tuple(
+            text.replace("Q", quote)
+            for text in (
+                script,
+                re.sub("(?<=[ p])Qpw_1|pw_1", masked, script),
+            )
+        )
+        for quote in "\"'"
+        for script in (
+            "sh -c Qmysql -pQpw_1 && sh -c Qcurl -u bob:pw_1 xQ",
+            "sh -c Qmysql -uQrootQ -pQpw_1; sh -c Qmysql -ppw_1 dbQ",
+            "sh -c Qcurl x -u Qbob:pw_1 || sh -c Qmysql -ppw_1 dbQ",
+            "sh -c Qredis-cli -a Qpw_1|sh -c Qdocker login -u bob -p pw_1 rQ",
+            "sh -c Qmysql -pQpw_1 && echo Qmkdir -p aQ",
+        )
+    ])
+
   def test_short_flag_passwords_from_a_substitution(self) -> None:
     """A password that is a ``$(...)`` in quotes goes on to the end of it, also
     when the text after a quote in it looks like JSON."""
@@ -26809,6 +27033,11 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         'echo "a", "pw_1"',
         'echo ":[pw_1]"',
         'cat "}, pw_1"',
+        'echo "}, 1" pw_1',
+        'echo "], [" pw_1',
+        'echo ": 1," pw_1',
+        'echo ": true}" pw_1',
+        'echo ", " pw_1',
         "cat f",
     )
     scripts = (
@@ -26842,6 +27071,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             'curl -u "$(echo "} bob"):pw_1" x',
             'curl -u "$(echo "} bob"):[REDACTED]" x',
         ),
+        (
+            'curl -u "$(echo "}, 1" bob):pw_1" x',
+            'curl -u "$(echo "}, 1" bob):[REDACTED]" x',
+        ),
         # Here, the shell reads no `$(`.
         (
             'mysql -p"pw_1\\$(" -e "x)" db',
@@ -26857,6 +27090,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         for text in (
             '{"a": "$(mysql -p", "d": "x) mkdir -p a"}',
             '["$(mysql -p"], ["x) mkdir -p a"]',
+            '["curl", "curl -u ["$(cat", "b": "x) mkdir -p a"]',
             '["$(mysql -p"]\n["x) mkdir -p a"]',
             '{"a": {"b": "$(mysql -p"}, "c": "x) mkdir -p a"}',
             '[{"a": "$(mysql -p"}, 5, {"b": "x) mkdir -p a"}]',
@@ -27845,6 +28079,24 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         'curl -u "$(curl -u "$(',
         '-p"a\nb"c ',
         '-p"a\nb="c "d" ',
+        # Text between the strings of a script, and passwords in such strings.
+        'sh -c "mysql -u"a" ',
+        'sh -c "mysql -u"a" -p"b" ',
+        '-u"a" ',
+        '"a "-h',
+        "x 'mysql -u '\"a \"-h' b ",
+        'sh -c "mysql -p"a" b" ',
+        'sh -c "mysql -p"a"" ',
+        'sh -c "mysql -p"a && ',
+        'sh -c "mysql -p"a; b ',
+        'sh -c "curl -u "a:b"" ',
+        "x 'mysql -p'\"a\"'b\" c",
+        'mysql -p"$(a "}, 1" b)" ',
+        'mysql -p"$(a "}, 1" b ',
+        "-o C:\\a\\\nC:\\mysql.exe ",
+        "C:\\a\\\n/a/",
+        "\\\n/",
+        '\\\n"',
     ):
       for head in ("curl ", "mysql ", '{"c": "mysql '):
         with self.subTest(unit=unit, head=head):

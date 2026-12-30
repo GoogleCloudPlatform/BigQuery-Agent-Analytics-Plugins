@@ -19586,8 +19586,14 @@ _CLI_GLUED_AMP_RE = re.compile(
 )
 # A backslash at the end of a line, in JSON text too.
 _CLI_LINE_JOIN_RE = re.compile(r"\\\r?\n|\\\\(?:\\r)?\\n")
-# A word that is no part of the one before such a line end.
-_CLI_NEW_WORD_RE = re.compile(rf"-|login(?!{_CMD_CHAR})")
+# A word that is no part of the one before such a line end. The group holds the
+# path of a program.
+_CLI_NEW_WORD_RE = re.compile(
+    rf"(?:\\*[\"'])?(?:-|login(?!{_CMD_CHAR}))"
+    r"|((?:\\*[\"'](?:[^\"'\r\n]{0,120}[/\\])?|[^\s\"'`;|&<>()]{0,120}[/\\])?)"
+    rf"(?:{_CMD_NAMES})(?:\.(?ai:exe))?(?!{_CMD_CHAR})"
+)
+_CLI_DRIVE_RE = re.compile(r"(?<![A-Za-z])[A-Za-z]:\\")
 _CLI_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\(?!\\)")
 _CLI_QUOTE_RE = re.compile(r"\\*[\"']")
 _CLI_QUOTES_RE = re.compile(r"(\\*[\"'])(?:\\*[\"'])*")
@@ -19638,11 +19644,18 @@ _CLI_WORDS_END_RE = re.compile(
 _CLI_MASKED_WORD_RE = re.compile(
     rf"{_CMD_CHAR}*?{_EXACT_REDACTED_TOKEN_RE.pattern}"
 )
-# A user name or a password that has quotes of its own there.
+# A user name or a password that has quotes of its own there, or in its middle.
 _QUOTED_VALUE_RE = re.compile(r"(?:\A|:)\\*[\"']")
+_QUOTED_WORD_RE = re.compile(r"[^\s\"'(]*[\"']")
+# The rest of a password after the end of a script, up to the quote of the next
+# one (`sh -c "mysql -p"PW && sh -c "curl x"`).
+_CLI_NEXT_SCRIPT_RE = re.compile(
+    r"[^\s\"';|&<>()]+\s*(?:;|&&?|\|\|?)[^\"'\r\n]*\s"
+)
 # A sign that a password may start with, though a quote ends right before it.
 _VALUE_SIGN_RE = re.compile(
     r"[@#%^=/{\[]|_\w|!+[\w@#$%^-]|[_!][_!*@#$%^+=~-]*[^\W_]"
+    rf"|:(?=[\w/])(?!(?i:{_JSON_LITERAL}|none)(?!\w))"
 )
 # A user name from a command with no quotes around it (`` `whoami`:PW ``).
 _CLI_BACKTICKS_RE = re.compile(r"`[\w./~$][^`\r\n]*`(?=:)")
@@ -19786,6 +19799,11 @@ class _ShellWords:
     self.no_strings_until = 0
     # The quotes between the strings (see _next_string) of the last password.
     self.joints: list[tuple[int, int]] = []
+    # The end of the quote after a word with no quotes (see _glued_word).
+    self.glue_end = -1
+    # The strings that go on after a password that has their quotes around it
+    # (`sh -c "mysql -p"PW" db"`).
+    self.resumed: list[int] = []
 
   def move_to(self, pos: int) -> None:
     """Updates ``open_quotes`` for a command that starts at ``pos``."""
@@ -20075,7 +20093,12 @@ class _ShellWords:
         # The string around takes one backslash (`"mysql -p\"\$(cat f)\""`).
         run = _leading_backslashes(text, start)
         if level > 0 and (run == level // 2 or not self._escapes(run, level)):
-          at = max(at, self._subst_end(at, level, multi_line)[0])
+          # A quote in it may end the string in JSON text only.
+          may_be_json = bool(
+              _JSON_STRING_BEFORE_RE.search(text, max(0, pos - 80), pos)
+          )
+          end_at, _ = self._subst_end(at, level, multi_line, may_be_json)
+          at = max(at, end_at)
       elif found not in "\"'":
         if not multi_line and self._break_depth(start) >= 0:
           end = start if found in "\r\n" else start - self._low(start)
@@ -20257,13 +20280,15 @@ class _ShellWords:
       is_value: bool = False,
       is_started: bool = False,
       own_quote: str = "",
+      is_glued: bool = False,
   ) -> int:
     """Returns where the text goes on in the next string when the quote at
     ``at`` closes the one around the command and another one opens right there
     (``bash -c 'mysql -p'"PW"``), or -1. With ``is_value``, a password goes on
     there, which may look like JSON text (``":12345"``) or like a command
     (``"time"``). When it ``is_started``, a space or a command with a password
-    flag ends it. ``own_quote`` is the quote that it has of its own, if any."""
+    flag ends it. ``own_quote`` is the quote that it has of its own, if any.
+    With ``is_glued``, text with no quotes comes in between."""
     text, level = self.text, self._level(at)
     if level not in self.open_quotes:
       return -1
@@ -20272,8 +20297,7 @@ class _ShellWords:
     paused = getattr(closed[0], "paused", ())
     next_at = at + self._quote_size(level)
     # Text with no quotes may come in between (`'mysql -p'"PW"PW' db'`).
-    is_glued = False
-    if is_value and (own_quote or paused != ()):
+    if is_glued or (is_value and (own_quote or paused != ())):
       glued_end, quotes = self._glued_end(next_at, depth, own_quote)
       is_glued = glued_end > next_at
       if is_glued:
@@ -20327,6 +20351,17 @@ class _ShellWords:
     joined.start, joined.paused = -1 if ends_word else m.end(), paused
     self.open_quotes[:] = [*around, joined]
     return m.end()
+
+  def _glued_word(self, at: int) -> int:
+    """Returns where a word with no quotes starts right after the quote at
+    ``at``, which closes a string around the command, when another string opens
+    after it (``bash -c 'mysql -u '"me "-h' db'``), or -1."""
+    start = at + self._quote_size(self._level(at))
+    end = self._next_string(at, is_glued=True)
+    if end == -1:
+      return -1
+    self.glue_end = end
+    return start
 
   def _glued_end(
       self, at: int, depth: int, own_quote: str
@@ -20506,6 +20541,8 @@ class _ShellWords:
     ``joins_strings``, the command may go on in another string there. With
     ``is_value``, a password comes next."""
     text, stop = self.text, self.stop
+    if joins_strings and self.resumed:
+      self.open_quotes[:], self.resumed = self.resumed, []
     while True:
       gap = _CLI_GAP_RE.match(text, pos, stop)
       if gap is not None:
@@ -20514,9 +20551,13 @@ class _ShellWords:
       run = at - pos
       low = run & -run
       if joins_strings and at < stop and text[at] in "\"'":
+        if at + 1 == self.glue_end:
+          pos = at + 1
+          continue
         string = self.open_quotes[-1] if self.open_quotes else 0
         if (
-            getattr(string, "paused", ())
+            is_value
+            and getattr(string, "paused", ())
             and self._level(at) == string
             and self._starts_word(at + self._quote_size(string), True)
         ):
@@ -20526,7 +20567,7 @@ class _ShellWords:
           return pos
         end = self._next_string(at, is_value)
         if end == -1:
-          return pos
+          return pos if is_value else max(pos, self._glued_word(at))
         pos = end
         continue
       if at >= stop or not self.open_quotes or (
@@ -20597,6 +20638,8 @@ class _ShellWords:
     if nul_at < len(self.nul_bounds):
       stop = min(stop, self.nul_bounds[nul_at])
     start, unit = pos, self._unit()
+    strings = self.open_quotes[:]
+    own_end = -1  # The end of the last string of the password's own.
     self.joints.clear()
     is_path = _CLI_WINDOWS_PATH_RE.match(text, pos) is not None
     while pos < stop:
@@ -20623,6 +20666,9 @@ class _ShellWords:
             arg_at = self._command_words_end(pos, arg_at)
         part = text[pos:arg_at].rstrip()
         has_quotes = _QUOTED_VALUE_RE.search(part) is not None
+        if arg_at < end and (is_back or pos == start):
+          # Else the quote may close this string or one before.
+          has_quotes = has_quotes or _QUOTED_WORD_RE.match(part) is not None
         if arg_at < end or (is_back and has_quotes):
           pos += 0 if has_quotes else len(part)
         elif is_closed and self._level(end - 1) < _ESCAPED_SQ:
@@ -20663,14 +20709,35 @@ class _ShellWords:
         pos = after
         continue
       if text[at] in "\"'":
+        if at + 1 == self.glue_end:
+          pos = at + 1
+          self.joints.append((_quote_level(text, at)[1], pos))
+          continue
+        if (
+            self.resumed
+            and not self._starts_word(at + 1, True)
+            and (
+                not is_user
+                or at - run == own_end
+                or text.startswith(":", own_end)
+            )
+        ):
+          # The string around the command ends with it (`"mysql -p"PW""`).
+          self.open_quotes[:], self.resumed = self.resumed, []
         if is_password:
-          self._drop_reopened(at, pos == start or text[pos - 1] == ":")
+          starts_value = pos == start or text[pos - 1] == ":" or (
+              is_user and text.startswith(":", at + 1)
+          )
+          self._drop_reopened(at, starts_value)
         level = self._level(at)
         self._drop_literal_quotes(level)
         unit, size = self._unit(), self._quote_size(level)
         if level in self.open_quotes:
           quote_start = max(pos, _quote_level(text, at)[1])
-          end = self._next_part(at, start) if is_password else -1
+          if is_password:
+            end = self._next_part(at, start)
+          else:
+            end = self._next_string(at, is_glued=True)
           if end == -1:
             return quote_start
           pos, unit = end, self._unit()
@@ -20686,11 +20753,24 @@ class _ShellWords:
           end = -1
           if is_password and opens:
             end, is_closed = self._password_string_end(at, level)
+            if (
+                is_closed
+                and level in strings
+                and self._starts_word(end, True)
+                and _CLI_NEXT_SCRIPT_RE.fullmatch(
+                    text, at + 1, _quote_level(text, end - 1)[1]
+                )
+            ):
+              # The script ends at this quote, and the next one starts another.
+              pos = at + size
+              continue
             if not is_closed:
               end, is_closed = self._joined_string_end(at, end, level)
               unit = self._unit()
             if not is_closed:
               return min(end, stop)
+            if level in strings and self._is_odd_quote_next(end, level):
+              self.resumed, own_end = strings, end
           elif opens or is_password:
             end = self._string_end(at + size, level, False)
             if end == -1 and opens:
@@ -20746,12 +20826,15 @@ class _ShellWords:
       if self.has_space(after, gap_end):
         return pos  # The line continuation comes after the word.
       after = max(after, gap_end)
-      if text[at] != "t" and not is_password and (
-          (pos == start + 5 and text.startswith("login", start))
-          or _CLI_NEW_WORD_RE.match(text, after, stop)
-          or _CMD_NAME_RE.match(text, after, stop)
-      ):
-        return pos  # Only the space is missing (`curl https://x\` and `-u`).
+      if text[at] != "t" and not is_password:
+        if pos == start + 5 and text.startswith("login", start):
+          return pos
+        word_m = _CLI_NEW_WORD_RE.match(text, after, stop)
+        if word_m is not None:
+          if word_m.group(1) and _CLI_DRIVE_RE.search(text, start, at):
+            # The path of a folder ends the line (`C:\tmp\`).
+            return at if text[at] in "\r\n" else at - low
+          return pos  # Only the space is missing (`curl https://x\` and `-u`).
       pos = after
     return pos
 
