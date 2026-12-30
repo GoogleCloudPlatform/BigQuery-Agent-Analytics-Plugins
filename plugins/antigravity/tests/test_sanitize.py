@@ -25345,6 +25345,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "docker login -u bob -p pw_123 r.example",
         "redis-cli -a pw_123 ping",
         "mysql -u `whoami` -ppw_123 app",
+        '{"c": "docker\\\\trun\\\\t-e\\\\tx\\\\tmysql\\\\t-p\\\\tpw_123"}',
+        "ExecStart=sudo -n mysql db node -ppw_123",
+        'curl -u "bob":"$(echo "}, 1" pw_123)" https://x.example',
+        '(sh -c "mysql -p"pw_123) && sh -c "curl -u bob:pw_123 x"',
         "docker login -u `whoami` -p pw_123 registry.example",
         "redis-cli -h `hostname` -a pw_123 ping",
         'curl -u "bob":"pw_123" https://x.example',
@@ -27099,6 +27103,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             '{"a": "$(mysql -p", "d": "x) mkdir -p a"}',
             '["$(mysql -p"], ["x) mkdir -p a"]',
             '["curl", "curl -u ["$(cat", "b": "x) mkdir -p a"]',
+            '["curl", "curl -u {"$(cat", "b": "x) mkdir -p a"]',
             '["$(mysql -p"]\n["x) mkdir -p a"]',
             '{"a": {"b": "$(mysql -p"}, "c": "x) mkdir -p a"}',
             '[{"a": "$(mysql -p"}, 5, {"b": "x) mkdir -p a"}]',
@@ -27815,6 +27820,208 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ('curl -u $(echo "a b"):"pw_1 x" y', None),
     ))
 
+  def test_short_flag_numbers_after_a_flag_value_named_ssh(self) -> None:
+    """In `docker run -e ssh mysql -p 1`, `ssh` is the value of a flag, so the
+    number is a password, not the port of ssh."""
+    commands = (
+        "docker run -e ssh mysql -p 12345",
+        "docker run --volumes-from ssh mysql -p 12345",
+        "sudo docker run -e ssh mysql -p 12345",
+        "sshpass -f ssh mysql -p 12345",
+        # The words before it may be in quotes, or name a container.
+        'docker run -e "a sudo -n" -e ssh mysql -p 12345',
+        "docker run -e 'a env -i' -e ssh mysql -p 12345",
+        'docker exec "sudo" -e ssh mysql -p 12345',
+        "docker exec -it env -e ssh mysql -p 12345",
+        "docker exec -it sudo -e ssh mysql -p 12345",
+        "docker compose run --rm sudo -e ssh mysql -p 12345",
+        "docker create sudo -e ssh mysql -p 12345",
+        "docker exec db env -u ssh mysql -p 12345",
+        "sudo 'docker' run -e ssh mysql -p 12345",
+        "docker run --name sudo -e ssh mysql -p 12345",
+    )
+    ports = (
+        "sudo -n ssh mysql -p 2222",
+        "docker exec sudo sudo -n ssh mysql -p 2222",
+        "docker exec -i sudo ssh mysql -p 2222",
+        'docker exec "a b" sudo -n ssh mysql -p 2222',
+    )
+    for raw in (*commands, *ports):
+      masked = raw.replace("12345", "[REDACTED]")
+      cases = [(raw, masked), (json.dumps([raw]), json.dumps([masked]))]
+      # Tabs between the words, escaped once or twice.
+      quoted = r"""('[^']*'|"[^"]*")| """
+      text = re.sub(quoted, lambda m: m[1] or "\t", raw)
+      for tabs in (text, text.replace("\t", "\\t")):
+        tabs = json.dumps({"c": tabs})
+        cases.append((tabs, tabs.replace("12345", "[REDACTED]")))
+      for line_end in ("\\\n", "^\r\n", "`\r\n"):
+        for before in (" -", " ssh"):
+          text = raw.replace(before, f" {line_end}{before}", 1)
+          for text in (text, json.dumps({"c": text})):
+            cases.append((text, text.replace("12345", "[REDACTED]")))
+      self._assert_short_flag_cases(cases)
+
+  def test_short_flags_after_tabs_that_are_escaped_twice(self) -> None:
+    """A log may hold `\\t` for a tab, as text."""
+    self._assert_short_flags_mask_pw((
+        "mysql\\t-ppw_1\\tdb",
+        "mysql\\t-u\\troot\\t-p\\tpw_1",
+        "mysql\\t\\t-h db -ppw_1",
+        "docker\\tlogin\\t-u\\tbob\\t-p\\tpw_1",
+        "curl\\t-u\\tbob:pw_1",
+        "mysql\\tdb\\t-p\\tpw_1",
+        "mysql\\tdb\\tnode\\t-ppw_1",
+        # Folders of Windows.
+        "dir C:\\mysql\\temp -p 5",
+        "dir C:\\mysql\\temp D:\\t-p 5",
+        "dir C:\\curl\\tools\\a -u a:b",
+    ))
+    # The password has a backslash, and its command may have no such tabs.
+    self._assert_short_flag_cases((
+        (r"mysql\t-ppw\\tail db", r"mysql\t-p[REDACTED] db"),
+        (r"redis-cli\t-a \\tpw ping", r"redis-cli\t-a [REDACTED] ping"),
+        (
+            r"mysql\t-ppw; mysql -ppw\tail db",
+            r"mysql\t-p[REDACTED]; mysql -p[REDACTED] db",
+        ),
+    ))
+
+  def test_short_flags_after_operands_in_a_field(self) -> None:
+    """The value of `ExecStart=` is a command line, so the name of a command
+    after its operands is one more operand."""
+    self._assert_short_flags_mask_pw((
+        "ExecStart=sudo -n mysql db node -ppw_1",
+        "ExecStart=mysql db node -ppw_1",
+        "ExecStart=/usr/bin/sudo -n mariadb db node -ppw_1",
+        "command=docker exec db mysqldump db node -ppw_1",
+        "ExecStart=env -i curl https://x.example node -u bob:pw_1",
+        "x=1; cmd=env -i curl https://x.example node -u bob:pw_1",
+        "sudo docker exec db mysql db node -ppw_1",
+        # Not a field, or `mysql` is a value there.
+        "docker run -e DB=mysql --name node -p 8080:80 nginx",
+        "docker run -e mysql -it app env mkdir -p /a",
+        "ExecStart=docker run -e mysql -it app env mkdir -p /a",
+        "docker exec --user mysql -it db docker exec ssh curl -s -u bob:pw_1 x",
+    ))
+
+  def test_short_flag_values_with_json_signs_in_a_substitution(self) -> None:
+    """In `curl -u "bob":"$(echo "}, 1" PW)"`, the text in the `$(...)` looks
+    like the end of a JSON string."""
+    self._assert_short_flags_mask_pw((
+        'curl -d @<(echo "}, 1" x) -u bob:pw_1 https://x.example',
+        'mysql --defaults-file=<(echo "}, 1" x) -ppw_1 db',
+        'curl -u $(echo "}, 1" bob):pw_1 https://x.example',
+        'curl -H "a":"$(echo "}, 1; y" x)" -u bob:pw_1 https://x.example',
+        'curl -H "a":"b\n$(echo "}, 1; y" x)" -u bob:pw_1 https://x.example',
+        'mysql --init={"$(echo "}, 1; y" x)" -ppw_1 db',
+    ))
+    red = "[REDACTED]"
+    for text in (
+        '"}, 1" pw_1',
+        '"}, {" pw_1',
+        '", " pw_1',
+        '"a", "pw_1"',
+        '\n"}, 1" pw_1',
+    ):
+      for start, quote, end in (
+          ('curl -u "bob":', '"', " https://x.example"),
+          ("curl -u 'bob':", '"', " https://x.example"),
+          ('curl --user="bob":', '"', " https://x.example"),
+          ("mysql -p", "[", " db"),
+          ("mysql -p", "{", " db"),
+          ("sshpass -p ", "[", " ssh h"),
+          ('sh -c "mysql -p', "[", ' db"'),
+          ('sh -c "curl -u "bob":', '"', ' x"'),
+      ):
+        value = f'"$(echo {text})"'
+        raw = start + (value if quote == '"' else quote + value) + end
+        with self.subTest(raw=raw):
+          self.assertEqual(sanitize.redact_text(raw), start + red + end)
+          encoded = sanitize.redact_text(json.dumps({"c": raw, "d": 1}))
+          self.assertNotIn("pw_", encoded)
+          self.assertEqual(json.loads(encoded)["d"], 1)
+
+  def test_short_flags_after_the_end_of_a_script(self) -> None:
+    """A password with no quotes after `sh -c "mysql -p"` ends at a sign of the
+    shell, and the next string has a command of its own."""
+    for between in (
+        ") && sh -c ",
+        " ) && sh -c ",
+        ");x=",
+        ";x=",
+        "&&x=",
+        ";export x=",
+        "; sh -c",
+        " db; sh -c ",
+        " >log; sh -c ",
+        " \\\n && sh -c ",
+        "^\n && sh -c ",
+        "\n; sh -c ",
+        ") | sh -c ",
+        ") x=",
+        ";",
+        "&&",
+    ):
+      for quote in "\"'":
+        for flag in ("mysql -p", "curl -u bob:"):
+          raw = (
+              f"(sh -c {quote}{flag}{quote}pw_1{between}"
+              f"{quote}curl -u bob:pw_2 x{quote}"
+          )
+          for text in (raw, json.dumps({"c": raw})):
+            with self.subTest(text=text):
+              out = sanitize.redact_text(text)
+              self.assertNotIn("pw_", out)
+              self.assertEqual(out.count("[REDACTED]"), 2)
+              self.assertEqual(sanitize.redact_text(out), out)
+    # The `;` is not the end of a script, as no string starts after it.
+    text = 'sh -c "mysql -p"pw_1;pw_2"pw_3 pw_4"'
+    self.assertNotRegex(sanitize.redact_text(text), "pw_[123]")
+    # The last quote is not a part of a password.
+    self._assert_short_flag_cases((
+        (
+            'sh -c "mysql -p"pw_1 && sh -c "mysql -ppw_2"',
+            'sh -c "mysql -p[REDACTED] && sh -c "mysql -p[REDACTED]"',
+        ),
+        (
+            "(sh -c 'mysql -p'pw_1;x='mysql db -ppw_2'",
+            "(sh -c 'mysql -p[REDACTED];x='mysql db -p[REDACTED]'",
+        ),
+    ))
+
+  def test_short_flag_values_after_a_powershell_line_end(self) -> None:
+    """In ``mysql -p` ``, the backtick joins the next line, but one that ends a
+    code span does not. No flag of mysql is a digit."""
+    red = "[REDACTED]"
+    self._assert_short_flag_cases([
+        (text, text.replace("-4", red).replace("pw_1", red))
+        for raw in (
+            "mysql -p`\r\n-4",
+            "mysql -p`\r\n-4 db",
+            "mysql -p`\r\n  pw_1 db",
+            "mysql -p`\r\npw_1 db",
+            "mysql -p `\r\n-4 db",
+            "mysql -p^\r\n-4 db",
+            "mysql -p -4 db",
+            "redis-cli -a`\r\n-4 ping",
+            "sshpass -p`\r\n-4 ssh h",
+            "docker login -p`\r\n-4 r",
+        )
+        for text in (raw, json.dumps({"c": raw}))
+    ] + [
+        (text, text)
+        for raw in (
+            "mysql -p`\r\n-u root",
+            "mysql -p`\r\n  -h db",
+            "Type `mysql -p`\r\n-4 items",
+            "Type `mysql -p`\r\nThen wait.",
+            "``mysql -p``\r\nThen wait.",
+            "Type `sudo\nmysql -p`\nThen wait.",
+        )
+        for text in (raw, json.dumps({"c": raw}))
+    ])
+
   def test_short_flags_after_an_argument_in_backticks(self) -> None:
     """In ``mysql -u `whoami` -pPW``, the command goes on after the argument."""
     self._assert_short_flags_mask_pw((
@@ -28135,6 +28342,18 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "\"$(mysql -p\"}\" ",
         "curl -u $(",
         "curl -u `a`",
+        "docker run -e 'a b' -e ssh mysql -p 1 ",
+        "docker\\trun\\t-e\\tssh\\tmysql\\t-p\\t1 ",
+        "mysql\\\\t-h\\\\ta",
+        "ExecStart=sudo mysql a node ",
+        'curl -u "b":"$(a "}, 1" b)" ',
+        'curl -u "b":"$(a "}, 1" b ',
+        'mysql -p["$(a "}, 1" ',
+        '-d @<(a "}, 1" x) ',
+        '-d @<(a "}, 1" ',
+        '(sh -c "mysql -p"a) && ',
+        'sh -c "mysql -p"a;b=',
+        "mysql -p`\r\n",
         # Arguments in backticks, and backticks that never close.
         "-u `a` ",
         "-u `mysql -pa` ",

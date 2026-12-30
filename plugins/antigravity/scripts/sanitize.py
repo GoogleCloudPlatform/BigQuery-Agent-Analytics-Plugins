@@ -19261,6 +19261,8 @@ _SHORT_PASSWORD_FLAGS: dict[str, _LazyPattern] = {
     "redis-cli": _REDIS_PASSWORD_FLAG_RE,
     "valkey-cli": _REDIS_PASSWORD_FLAG_RE,
 }
+# None of their flags is a digit (`mysql -p -4`).
+_MYSQL_FLAG_RE = _LazyPattern(r"-(?!\d)")
 # These ask for the password when no value is attached to the flag.
 _MYSQL_CLIENTS = frozenset({"mysql", "mysqldump", "mariadb", "mariadb-dump"})
 # The first plain word after these is the command that sshpass runs, or the
@@ -19402,6 +19404,10 @@ _CMD_NAME_RE = _LazyPattern(rf"(?:{_CMD_NAMES})(?:\.(?ai:exe))?{_CMD_NAME_END}")
 _CMD_WORD_RE = _LazyPattern(
     r"(?:(?:~|\.\.?|[A-Za-z]:)?[/\\](?:[^\s\"'`;|&<>()]*[/\\])?)?"
     rf"({_CMD_NAMES})(?:\.(?ai:exe))?\Z"
+)
+# An escaped tab after a command, with more of them up to its first flag.
+_CMD_TAB_RE = _LazyPattern(
+    r"(\\+)t(?=(?:[^\s\"'\\]{0,80}\1t){0,9}-)"
 )
 # The end of a path of a program.
 _CMD_PATH_END_RE = _LazyPattern(
@@ -19558,6 +19564,8 @@ _CMD_FLAG_BEFORE_RE = _LazyPattern(
     rf"{_CMD_BEGIN}(?:{_CMD_CONTAINERS}|{_CMD_WRAPPERS}|sshpass)(?:\.exe)?"
     rf"(?:{_CMD_GAP}{_CMD_ARG})*?{_CMD_GAP}-{_CMD_CHAR}+{_CMD_GAP}\Z"
 )
+# A word there (the group), or a sign for a tab or a line end between two.
+_CMD_LINE_WORD_RE = _LazyPattern(rf"\\+[rnt]|\^|({_CMD_ARG})")
 # `env -u NAME`, `time -p`, `nice -n 5`, `timeout 5`.
 _CMD_WRAPPER_FLAG_RE = _LazyPattern(
     rf"-(?!-\Z)(?:([A-Za-z]*[Cu])\Z)?|{_CMD_SUDO_WORD}|\d[\w.]*\Z"
@@ -19605,6 +19613,8 @@ _CLI_GLUED_AMP_RE = _LazyPattern(
 )
 # A backslash at the end of a line, in JSON text too.
 _CLI_LINE_JOIN_RE = _LazyPattern(r"\\\r?\n|\\\\(?:\\r)?\\n")
+# The same of PowerShell right after a flag (``mysql -p` ``).
+_CLI_BACKTICK_JOIN_RE = _LazyPattern(rf"`{_CMD_CRLF}")
 # A word that is no part of the one before such a line end. The group holds the
 # path of a program.
 _CLI_NEW_WORD_RE = _LazyPattern(
@@ -19667,9 +19677,11 @@ _CLI_MASKED_WORD_RE = _LazyPattern(
 _QUOTED_VALUE_RE = _LazyPattern(r"(?:\A|:)\\*[\"']")
 _QUOTED_WORD_RE = _LazyPattern(r"[^\s\"'(]*[\"']")
 # The rest of a password after the end of a script, up to the quote of the next
-# one (`sh -c "mysql -p"PW && sh -c "curl x"`).
+# one (`sh -c "mysql -p"PW && sh -c "curl x"`), also after a parenthesis or an
+# argument, or in a variable (`(sh -c "mysql -p"PW db);x="curl x"`).
 _CLI_NEXT_SCRIPT_RE = _LazyPattern(
-    r"[^\s\"';|&<>()]+\s*(?:;|&&?|\|\|?)[^\"'\r\n]*\s"
+    r"[^\s\"';|&<>()][^\"';|&)]*[;|&)]"
+    r"[^\"'\r\n]*(?:(?<=[\s=;|&(])|(?<=\s-c))"
 )
 # A sign that a password may start with, though a quote ends right before it.
 _VALUE_SIGN_RE = _LazyPattern(
@@ -19820,6 +19832,9 @@ class _ShellWords:
     self.open_quotes = open_quotes
     # Whether a `<(...)` is read as a part of its word.
     self.joins_substs = joins_substs
+    # The backslashes before each `t` when tabs are escaped once more than the
+    # strings around need, or in no string (`mysql\\t-pPW` in JSON text).
+    self.tab_run = 0
     # Whether the command is in a code span, which ends at the next backtick
     # with no space before it (`` Two `mysql -u root`s ``).
     self.in_code = False
@@ -20113,9 +20128,12 @@ class _ShellWords:
       )
     return _quote_level(self.text, at)[0] == level
 
-  def _string_end(self, pos: int, level: int, multi_line: bool) -> int:
+  def _string_end(
+      self, pos: int, level: int, multi_line: bool, is_glued: bool = False
+  ) -> int:
     """Returns the end of the string that opens right before ``pos``, or -1
-    when it does not close."""
+    when it does not close. When it ``is_glued``, it goes on with a word of the
+    command (``"bob":"$(cat f)"``), so it is no string of JSON text."""
     text = self.text
     begin, end = self.unclosed.get((level, multi_line), (0, -1))
     if begin <= pos < end:
@@ -20131,7 +20149,7 @@ class _ShellWords:
         run = _leading_backslashes(text, start)
         if level > 0 and (run == level // 2 or not self._escapes(run, level)):
           # A quote in it may end the string in JSON text only.
-          may_be_json = bool(
+          may_be_json = not is_glued and bool(
               _JSON_STRING_BEFORE_RE.search(text, max(0, pos - 80), pos)
           )
           end_at, _ = self._subst_end(at, level, multi_line, may_be_json)
@@ -20206,7 +20224,9 @@ class _ShellWords:
     self.open_substs[key] = pos, end
     return -1, False
 
-  def _password_string_end(self, at: int, level: int) -> tuple[int, bool]:
+  def _password_string_end(
+      self, at: int, level: int, is_glued: bool = False
+  ) -> tuple[int, bool]:
     """Returns where a password ends whose string opens at the quote at
     ``at``, and whether that is where the string closes. A quote that opens
     the value of a secret key (``"abc password="x"``), or another string on a
@@ -20214,10 +20234,10 @@ class _ShellWords:
     whose value is masked on its own, or with its line."""
     text, size = self.text, self._quote_size(level)
     at += size
-    end = self._string_end(at, level, False)
+    end = self._string_end(at, level, False, is_glued)
     if end == -1:
       line_end = self.unclosed[(level, False)][1]
-      end = self._string_end(at, level, True)
+      end = self._string_end(at, level, True, is_glued)
       if end == -1 or not self._closes_on_later_line(end, level):
         return line_end, False
     quote_at = end - size
@@ -20607,11 +20627,15 @@ class _ShellWords:
           return pos if is_value else max(pos, self._glued_word(at))
         pos = end
         continue
+      is_tab = at < stop and text[at] == "t" and run > 0
+      if is_tab and run == self.tab_run:
+        pos = at + 1
+        continue
       if at >= stop or not self.open_quotes or (
           text[at] not in "\r\n" and low > max(self._unit() // 2, 1)
       ):
         return pos
-      if text[at] == "t" and run == low > 0:
+      if is_tab and run == low:
         pos = at + 1
       elif text[at] in "\r\nrn" and self._joins_lines(at, run):
         pos = min(self._line_break_end(at, low), stop)
@@ -20788,8 +20812,15 @@ class _ShellWords:
           if level == 0 and self._is_ansi_c(at):
             level = _ANSI_C
           end = -1
+          # `["` after a space may be JSON text when a string is open.
+          before = text[start : at - run]
+          is_glued = before != "" and (
+              level not in strings
+              or before.strip("[{") != ""
+              or not text[start - 1].isspace()
+          )
           if is_password and opens:
-            end, is_closed = self._password_string_end(at, level)
+            end, is_closed = self._password_string_end(at, level, is_glued)
             if (
                 is_closed
                 and level in strings
@@ -20809,9 +20840,9 @@ class _ShellWords:
             if level in strings and self._is_odd_quote_next(end, level):
               self.resumed, own_end = strings, end
           elif opens or is_password:
-            end = self._string_end(at + size, level, False)
+            end = self._string_end(at + size, level, False, is_glued)
             if end == -1 and opens:
-              end = self._string_end(at + size, level, True)
+              end = self._string_end(at + size, level, True, is_glued)
         elif _ANSI_C in self.open_quotes:
           end = self._string_end(at + 1, _ESCAPED_SQ, False)
         else:
@@ -20821,9 +20852,9 @@ class _ShellWords:
       if run == 0:
         end = -1
         if self.joins_substs and _CLI_PROCESS_SUBST_RE.match(text, pos, stop):
-          end = self._subst_end(pos + 2, unit, True)[0]
+          end = self._subst_end(pos + 2, unit, True, False)[0]
         elif is_user and text.startswith("$(", pos - 1):
-          end = self._subst_end(pos + 1, unit, True)[0]
+          end = self._subst_end(pos + 1, unit, True, False)[0]
         elif is_user or not (
             is_password or (self.in_code and not text[pos - 1].isspace())
         ):
@@ -20835,6 +20866,8 @@ class _ShellWords:
       # An escaped line break or tab of the open strings has ``low``
       # backslashes. Those before it are the shell's own.
       low = run & -run
+      if text[at] == "t" and run == self.tab_run:
+        return pos
       is_break = text[at] in "\r\n" or (
           text[at] in "rnt"
           and not is_path
@@ -21043,6 +21076,8 @@ def _collect_short_flag_spans(
     # string ends the word before it.
     inner = val.strip("\\\"' \t\r\n")
     is_punctuation = inner != "" and not inner.strip(",:;{}[]()")
+    if _EXACT_REDACTED_TOKEN_RE.fullmatch(inner):
+      return  # The rest is a quote around it (`"mysql -p[REDACTED]"`).
     if val and (is_punctuation or not _is_blank_or_redacted_assign_val(val)):
       # The value of a key at the end of the password may have a mask that
       # starts right there. Make it one.
@@ -21124,13 +21159,20 @@ def _collect_short_flag_spans(
     if line_m is None:
       return False
     flag_re, is_value = _CMD_RUN_FLAG_RE, False
-    for word in _CLI_GAP_RE.split(line_m.group())[:-1]:
+    is_holder = False  # A container comes next (`docker exec -it sudo ls`).
+    for word_m in _CMD_LINE_WORD_RE.finditer(line_m.group()):
+      if word_m.group(1) is None:
+        continue
+      word = word_m.group(1).strip("\\\"'")
+      name = word.rpartition("/")[2].removesuffix(".exe")
       if is_value:
         is_value = False
-        continue
-      name = word.rpartition("/")[2].removesuffix(".exe")
-      if name in _CMD_OWN_FLAG_RES:
+      elif is_holder and not word.startswith("-"):
+        is_holder = False
+      elif name in _CMD_OWN_FLAG_RES:
         flag_re = _CMD_OWN_FLAG_RES[name]
+      elif word in ("create", "exec", "run"):
+        is_holder = True
       else:
         flag_m = flag_re.match(word)
         is_value = flag_m is not None and flag_m.group(1) is not None
@@ -21188,7 +21230,7 @@ def _collect_short_flag_spans(
       is_name = _CMD_IS_NAME_RE.search(lines, before_at, word_at) is not None
       is_command = not is_name and (
           _CMD_POSITION_RE.search(text, max(0, word_at - 80), word_at)
-          or _CMD_IS_RUN_RE.search(text, before_at, word_at)
+          or _CMD_IS_RUN_RE.search(lines, before_at, word_at)
       ) is not None
     words.move_to(pos)
     if quote_m is not None:
@@ -21199,6 +21241,8 @@ def _collect_short_flag_spans(
       # `'use "mysql"'` close both.
       if quotes > 1 and len(words.open_quotes) != open_count - quotes % 2:
         continue
+    tab_m = _CMD_TAB_RE.match(text, pos, n)
+    words.tab_run = 0 if tab_m is None else len(tab_m.group(1))
     if text.startswith("\\", pos) and words.gap_end(pos) == pos:
       continue
     for user_re, flag_re in (
@@ -21227,6 +21271,8 @@ def _collect_short_flag_spans(
       pos = words.word_end(image_at)
       _read_nested(image_at, pos)
     cmd = cmd_m.group(1).lower()
+    # Whether this is known before the words after it are read.
+    is_started = is_command
     # The commands whose flags count, with those that may start at an operand.
     active = [cmd]
     value_flags = _FIRST_WORD_VALUE_FLAGS.get(cmd)
@@ -21312,7 +21358,8 @@ def _collect_short_flag_spans(
               # Right after the command, another name is its operand, unless
               # the first one names a container or the like.
               or (not is_command and (is_name or operands))
-              or (operands and cmd in ("mysql", "mariadb"))
+              # It has one operand (`docker run -e mysql -it app mkdir -p a`).
+              or (operands and not is_started and cmd in ("mysql", "mariadb"))
               or (
                   start_re is not None
                   and not same_flag
@@ -21383,12 +21430,18 @@ def _collect_short_flag_spans(
         at, quote = min(at, n), ""
         around = words.open_quotes[:]
         value_at = words.gap_end(at, True, True)
+        join_m = None
+        if not words.in_code:
+          join_m = _CLI_BACKTICK_JOIN_RE.match(text, at, n)
+        if join_m is not None:
+          value_at = words.gap_end(join_m.end(), True, True)
         if words.has_space(at, value_at) or (
             _CLI_FLAG_REDIRECT_RE.match(text, at, n)
         ):
           redirect_end = _redirect_end(value_at, True)
           if name in _MYSQL_CLIENTS and (
-              redirect_end > value_at or text.startswith("-", value_at)
+              redirect_end > value_at
+              or _MYSQL_FLAG_RE.match(text, value_at, n) is not None
           ):
             # mysql asks for the password when a space comes after `-p`, so a
             # flag there is no password. Other commands need a value there.
