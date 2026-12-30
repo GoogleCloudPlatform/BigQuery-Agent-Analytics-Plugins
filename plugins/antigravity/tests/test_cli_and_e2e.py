@@ -1234,6 +1234,58 @@ class CliAndE2ETests(unittest.TestCase):
                     [("~/proj", not local_optout, "alias-gcp")],
                 )
 
+    def test_doctor_fails_on_a_relative_spool_dir_or_state_dir(self) -> None:
+        """Each relative dir fails doctor, by name but without its value."""
+        fixture = self._make_valid_plugin_fixture()
+        common = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+        self._run_cli(["enable", *common, "--gcp-project", "demo-gcp", "--dataset", "ds"])
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        doctor = ["doctor", *common, "--plugin-root", str(fixture)]
+        absolute = str(self.root / "abs")
+        cases = (
+            ({"spool_dir": "./rel-private"}, {}, ["spool_dir in global:defaults"]),
+            ({"state_dir": "./rel-private"}, {}, ["state_dir in global:defaults"]),
+            ({}, {"BQAA_SPOOL_DIR": "rel-private"}, ["BQAA_SPOOL_DIR"]),
+            ({}, {"BQAA_STATE_DIR": "rel-private"}, ["BQAA_STATE_DIR"]),
+            (
+                {"spool_dir": "./rel-private", "state_dir": absolute},
+                {"BQAA_STATE_DIR": "rel-private"},
+                ["spool_dir in global:defaults", "BQAA_STATE_DIR"],
+            ),
+        )
+        for defaults, env, settings in cases:
+            with self.subTest(defaults=defaults, env=env):
+                self.config_path.write_text(
+                    json.dumps({**saved, "defaults": {**saved.get("defaults", {}), **defaults}}),
+                    encoding="utf-8",
+                )
+                result = self._run_cli([*doctor, "--json"], extra_env=env)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                payload = json.loads(result.stdout)
+                self.assertFalse(payload["ok"])
+                failed = [c for c in payload["checks"] if not c["ok"]]
+                self.assertEqual([c["name"] for c in failed], ["data_dirs"])
+                self.assertFalse(failed[0]["advisory"])
+                for setting in settings:
+                    self.assertIn(setting, failed[0]["detail"])
+                text = self._run_cli(doctor, extra_env=env)
+                self.assertEqual(text.returncode, 1, text.stdout + text.stderr)
+                self.assertIn("Doctor summary: FAIL", text.stdout)
+                self.assertIn("[FAIL] data_dirs: ", text.stdout)
+                status = self._run_cli(["status", *common, "--json"], extra_env=env)
+                self.assertEqual(len(json.loads(status.stdout)["warnings"]), len(settings))
+                for shown in (result.stdout, text.stdout, status.stdout):
+                    self.assertNotIn("rel-private", shown)
+
+        self.config_path.write_text(
+            json.dumps({
+                **saved, "defaults": {"spool_dir": "~/abs-spool", "state_dir": absolute}
+            }),
+            encoding="utf-8",
+        )
+        fixed = self._run_cli([*doctor, "--json"], extra_env={"BQAA_SPOOL_DIR": ""})
+        self.assertEqual(fixed.returncode, 0, fixed.stdout + fixed.stderr)
+
     def test_workspace_tilde_expands_against_home_then_userprofile(self) -> None:
         """`--workspace ~/proj` expands like project keys do: HOME, then USERPROFILE."""
         import bqaa_agy  # noqa: PLC0415
@@ -1258,6 +1310,91 @@ class CliAndE2ETests(unittest.TestCase):
         )
         self.assertEqual(rc, 1, out + err)
         self.assertIn("Invalid --workspace path", json.loads(out)["error"])
+
+    def test_status_and_doctor_flag_an_unrecognized_enabled(self) -> None:
+        """An enabled or BQAA_TRACE_ENABLED typo shows in `status` and in `doctor`.
+
+        `doctor` warns while the typo keeps tracing off, and fails while a layer
+        that takes precedence keeps it on, as other checks do.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        local = self.workspace / ".agents" / "bqaa.json"
+        local.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        typo, on = {"enabled": "falze"}, {"enabled": True}
+        # (layer, defaults, project rule, workspace-local config, environment, tracing on,
+        #  named in the warning)
+        cases: tuple[tuple[str, dict, dict, dict, dict, bool, str], ...] = (
+            ("defaults", typo, {}, {}, {}, False, "global:defaults"),
+            ("defaults, rule on", typo, on, {}, {}, True, "global:defaults"),
+            ("rule", on, typo, {}, {}, False, "global:project"),
+            ("local", on, {}, typo, {}, False, "workspace-local enabled"),
+            ("env", on, {}, {}, {"BQAA_TRACE_ENABLED": "disabled"}, False, "BQAA_TRACE_ENABLED"),
+        )
+        where = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+
+        def write(defaults: dict, rule: dict, ws_layer: dict) -> None:
+            dest = {"gcp_project": "demo-gcp", "dataset": "agent_analytics"}
+            self.config_path.write_text(
+                json.dumps({
+                    "defaults": {**dest, **defaults}, "projects": {str(self.workspace): rule}
+                }),
+                encoding="utf-8",
+            )
+            local.write_text(json.dumps(ws_layer), encoding="utf-8")
+
+        for layer, defaults, rule, ws_layer, env, enabled, named in cases:
+            write(defaults, rule, ws_layer)
+            for fallback in (False, True):
+                with self.subTest(layer=layer, fallback=fallback):
+                    with self._resolver(fallback):
+                        rc_s, out_s, err_s = self._main_in_process(
+                            ["status", "--json", *where], extra_env=env
+                        )
+                        rc_j, out_j, err_j = self._main_in_process(
+                            ["doctor", "--json", *where], extra_env=env
+                        )
+                        rc_t, out_t, err_t = self._main_in_process(
+                            ["doctor", *where], extra_env=env
+                        )
+                    self.assertEqual(rc_s, 0, out_s + err_s)
+                    status = json.loads(out_s)
+                    self.assertIs(status["enabled"], enabled)
+                    self.assertEqual(len(status["warnings"]), 1, status["warnings"])
+                    self.assertIn(named, status["warnings"][0])
+
+                    self.assertEqual((rc_j, rc_t), (int(enabled),) * 2, out_j + err_j + err_t)
+                    doctor = json.loads(out_j)
+                    self.assertIs(doctor["ok"], not enabled)
+                    self.assertEqual(
+                        [c for c in doctor["checks"] if not c["ok"]],
+                        [{
+                            "name": "enabled",
+                            "ok": False,
+                            "advisory": not enabled,
+                            "detail": status["warnings"][0],
+                        }],
+                    )
+                    marker = "FAIL" if enabled else "WARN"
+                    self.assertIn(f"  [{marker}] enabled: {status['warnings'][0]}\n", out_t)
+
+        # A key that quotes the warning is no typo, and a valid value adds no check.
+        quoted = (
+            "Invalid workspace-local enabled value: failing closed with enabled=false "
+            "(expected true or false)"
+        )
+        for ws_layer in ({}, {"enabled": "no"}, {quoted: 1}):
+            with self.subTest(ws_layer=ws_layer):
+                write(on, {}, ws_layer)
+                rc, out, err = self._main_in_process(["doctor", "--json", *where])
+                self.assertEqual(rc, 0, out + err)
+                self.assertNotIn("enabled", [c["name"] for c in json.loads(out)["checks"]])
+
+        # Between keys that name one folder, it is copied as the false it counts as.
+        projects: dict[str, Any] = {"a": {"enabled": "falze"}, "b": {}}
+        bqaa_agy._reconcile_project_rules(projects, ["a", "b"])
+        self.assertEqual(projects, {"a": {"enabled": "falze"}, "b": {"enabled": False}})
 
     def test_doctor_passes_on_valid_and_fails_on_broken_hooks_or_spool_perms(self) -> None:
         fixture = self._make_valid_plugin_fixture()
@@ -1804,6 +1941,7 @@ class CliAndE2ETests(unittest.TestCase):
             ("trailing_comma", enabled, None, b'{"enabled": true,}', {}, True, refused_reason),
             ("bom", enabled, None, b"\xef\xbb\xbf{}", {}, True, refused_reason),
             ("local_opt_out", enabled, None, b'{"enabled": false}', {}, False, disabled_reason),
+            ("local_typo", enabled, None, b'{"enabled": "falze"}', {}, False, disabled_reason),
             ("project_opt_out", enabled, {"enabled": False}, None, {}, False, disabled_reason),
             ("never_enabled", destination_only, None, None, {}, False, disabled_reason),
             (
@@ -1812,6 +1950,15 @@ class CliAndE2ETests(unittest.TestCase):
                 None,
                 None,
                 {"BQAA_TRACE_ENABLED": "false"},
+                False,
+                "BQAA_TRACE_ENABLED",
+            ),
+            (
+                "kill_switch_typo",
+                enabled,
+                None,
+                None,
+                {"BQAA_TRACE_ENABLED": "disabled"},
                 False,
                 "BQAA_TRACE_ENABLED",
             ),
@@ -1830,6 +1977,7 @@ class CliAndE2ETests(unittest.TestCase):
             argv = [
                 "import", str(tfile), "--workspace", str(ws), "--config", str(self.config_path)
             ]
+            warned = refused or label.endswith("_typo")
             runs = [(fallback, env_dry) for fallback in (False, True) for env_dry in (False, True)]
             for fallback, env_dry_run in runs:
                 spool_dir = self.root / f"spool-off-{label}-{fallback}-{env_dry_run}"
@@ -1849,7 +1997,7 @@ class CliAndE2ETests(unittest.TestCase):
                             self.assertEqual(out, "")
                             self.assertTrue(err.startswith("error: import refused: "), err)
                             self.assertIn(reason, err)
-                            self.assertEqual("warning: " in err, refused, err)
+                            self.assertEqual("warning: " in err, warned, err)
                             continue
                         payload = json.loads(out)
                         self.assertIs(payload["ok"], False)
@@ -1859,7 +2007,7 @@ class CliAndE2ETests(unittest.TestCase):
                         self.assertNotIn("missing:", payload["error"])
                         # The path is not named, as import does not print it otherwise.
                         self.assertNotIn(str(ws), payload["error"])
-                        if label == "local_opt_out":
+                        if label in ("local_opt_out", "local_typo"):
                             # Global tracing is on, so clearing the opt-out is enough.
                             self.assertIn(
                                 'remove an "enabled": false from .agents/bqaa.json',
@@ -1875,7 +2023,7 @@ class CliAndE2ETests(unittest.TestCase):
                         self.assertIs(payload["refused"], refused)
                         self.assertIs(payload["dry_run"], refused or env_dry_run)
                         self.assertEqual(payload["rows_enqueued"], 0)
-                        self.assertEqual(bool(payload["warnings"]), refused, payload["warnings"])
+                        self.assertEqual(bool(payload["warnings"]), warned, payload["warnings"])
                 with self.subTest(
                     case=label, fallback=fallback, env_dry_run=env_dry_run, flags="--dry-run"
                 ):
@@ -1890,7 +2038,7 @@ class CliAndE2ETests(unittest.TestCase):
                     self.assertIs(preview["dry_run"], True)
                     self.assertGreaterEqual(preview["rows_built"], 1)
                     self.assertEqual(preview["rows_enqueued"], 0)
-                    self.assertEqual(bool(preview["warnings"]), refused, preview["warnings"])
+                    self.assertEqual(bool(preview["warnings"]), warned, preview["warnings"])
                     self.assertTrue(
                         any("would not enqueue" in n and reason in n for n in preview["notes"]),
                         preview,
@@ -7482,12 +7630,13 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertFalse(res_cfg_proj_off.enabled)
         self.assertFalse(res_fb_proj_off.enabled)
 
-        # (c) enable --local clears string-boolean "enabled": "false" on disk.
+        # (c) enable --local clears string-boolean "enabled": "false" on disk, and an
+        # unrecognized value, which opts out as well.
         self.config_path.write_text(
             json.dumps({"defaults": {"enabled": True, "gcp_project": "p", "dataset": "d"}}),
             encoding="utf-8",
         )
-        for falsy_str in ("false", "FALSE", "0"):
+        for falsy_str in ("false", "FALSE", "0", "falze"):
             (ws / ".agents" / "bqaa.json").write_text(
                 json.dumps({"enabled": falsy_str}),
                 encoding="utf-8",
@@ -9184,14 +9333,15 @@ class CliAndE2ETests(unittest.TestCase):
 
         The defaults section queued rows for the table that a project rule with
         another http_endpoint writes to, or may write to (defaults allow
-        allow_workspace_destination_override). With the kill switch set, `flush`,
-        `flush --all`, and `drain` keep that queue all the same.
+        allow_workspace_destination_override). With the kill switch set, also by a
+        value that is not recognized, `flush`, `flush --all`, and `drain` keep that
+        queue all the same.
         """
         import drainer  # noqa: PLC0415
 
         server_b = self._second_server()
         (ws_a,) = self._workspaces("ws-a")
-        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url, "BQAA_TRACE_ENABLED": "false"}
+        env = {"BQAA_HTTP_ENDPOINT": server_b.base_url}
         rule_a = {"enabled": True, "dataset": "ds", "http_endpoint": self.server.base_url}
         cases = (
             (
@@ -9212,16 +9362,21 @@ class CliAndE2ETests(unittest.TestCase):
                 {"defaults": defaults, "projects": {str(ws_a): {**rule_a, "gcp_project": project}}}
             )
             queue = self._queue_sample_rows(project, "evt-1")
-            for command in (["flush"], ["flush", "--all"], ["drain", "--once"]):
-                with self.subTest(label, command=command):
-                    rc, out, err = self._routed(
-                        command[0], ws_a, *command[1:], "--json", env=env
-                    )
-                    self.assertEqual(rc, 1, out + err)
-                    if command[0] == "flush":
-                        self._assert_held(out, queue, reason)
-                    else:
-                        self._assert_drain_held(out, reason)
+            for off in ("false", "disabled"):
+                for command in (["flush"], ["flush", "--all"], ["drain", "--once"]):
+                    with self.subTest(label, off=off, command=command):
+                        rc, out, err = self._routed(
+                            command[0],
+                            ws_a,
+                            *command[1:],
+                            "--json",
+                            env={**env, "BQAA_TRACE_ENABLED": off},
+                        )
+                        self.assertEqual(rc, 1, out + err)
+                        if command[0] == "flush":
+                            self._assert_held(out, queue, reason)
+                        else:
+                            self._assert_drain_held(out, reason)
             spool.list_pending_files(queue)[0].unlink()
         self.assertEqual((self._sent_ids(self.server), self._sent_ids(server_b)), ([], []))
 
@@ -12528,31 +12683,36 @@ class CliAndE2ETests(unittest.TestCase):
                     )
                     self.assertFalse(resolved.enabled)
                     self.assertEqual(resolved.privacy_mode, "metadata_only")
+                    # A ./~ spool or state dir is relative, so it is ignored. PLUGIN_DATA
+                    # is taken here, or kept as given when it cannot be.
                     dirs_env = {
-                        **env, "BQAA_SPOOL_DIR": "./~/spool", "BQAA_STATE_DIR": "./~/state"
+                        **env,
+                        "BQAA_SPOOL_DIR": "./~/spool",
+                        "BQAA_STATE_DIR": "./~/state",
+                        "PLUGIN_DATA": "./~/pd",
                     }
                     dirs = bqaa_agy._resolve_config(
                         self.workspace, config_path=self.config_path, env=dirs_env
                     )
                     self.assertEqual(
                         (dirs.spool_dir, dirs.state_dir),
-                        (os.path.join(here, "~", "spool"), os.path.join(here, "~", "state")),
+                        (
+                            os.path.join(here, "~", "pd", "spool"),
+                            os.path.join(here, "~", "pd", "state"),
+                        ),
                     )
-                    # A dir that cannot be taken against the current dir is kept as given.
-                    for nul_env, kept_dirs in (
+                    kept = bqaa_agy._resolve_config(
+                        self.workspace,
+                        config_path=self.config_path,
+                        env={**env, "PLUGIN_DATA": "./~/p\x00d"},
+                    )
+                    self.assertEqual(
+                        (kept.spool_dir, kept.state_dir),
                         (
-                            {"BQAA_STATE_DIR": "./~/s\x00tate", "PLUGIN_DATA": "./~/p\x00d"},
-                            (os.path.join("./~/p\x00d", "spool"), "./~/s\x00tate"),
+                            os.path.join("./~/p\x00d", "spool"),
+                            os.path.join("./~/p\x00d", "state"),
                         ),
-                        (
-                            {"BQAA_SPOOL_DIR": "./~/s\x00pool", "PLUGIN_DATA": "./~/p\x00d"},
-                            ("./~/s\x00pool", os.path.join("./~/p\x00d", "state")),
-                        ),
-                    ):
-                        kept = bqaa_agy._resolve_config(
-                            self.workspace, config_path=self.config_path, env={**env, **nul_env}
-                        )
-                        self.assertEqual((kept.spool_dir, kept.state_dir), kept_dirs)
+                    )
         finally:
             os.chdir(old_cwd)
 
