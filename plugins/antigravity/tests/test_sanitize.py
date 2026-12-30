@@ -25246,6 +25246,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "curl</dev/null -u bob:pw_123 https://x.example",
         "docker run --rm --entrypoint=mysql mysql:8 -u root -ppw_123 app",
         "docker run --rm --entrypoint mysql mysql:8 -u root -ppw_123 app",
+        'docker compose run --rm --entrypoint "mysqldump -h db -ppw_123 app" db',
+        "docker compose run --rm --entrypoint 'mysqldump -h db -ppw_123 app' db",
+        'docker compose run --rm --entrypoint="mysqldump -h db -ppw_123 app" db',
+        "| docker<br>mysql -uroot -ppw_123 db |",
     ):
       for event_type, content in (
           ("USER_MESSAGE_RECEIVED", {"text": f"Run {cmd}"}),
@@ -26118,6 +26122,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "--entrypoint=/usr/bin/CMD",
             "--entrypoint=CMD -u 1000:1000 -p 3306:3306 -a stdout",
             "--entrypoint CMD -p 3306:3306 --name=mysql -e A='b c'",
+            '--entrypoint "CMD" -p 3306:3306',
         )
         for image, cmd, args in (
             ("mysql:8", "mysql", "-h db -u root -ppw_1 app"),
@@ -26133,11 +26138,64 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self._assert_short_flags_mask_pw((
         'docker run --entrypoint=mysql "$(curl -u bob:pw_1 y)" -ppw_1',
         "docker run --user mysql --entrypoint=mysqladmin img -ppw_1 ping",
+        "docker run '--entrypoint=mysql' -p 3306:3306 mysql:8 -ppw_1",
         # The names of a container, a host, and a network.
         "docker run --name=mysql -p 3306:3306 mysql:8",
         "docker run --hostname=mysql --network=curl -u 1:1 -p 3306:3306 mysql:8",
         "docker run --name=mysql -p 3306:3306 --entrypoint=mysql mysql:8",
     ))
+
+  def test_short_flags_in_an_entrypoint_that_is_a_command_line(self) -> None:
+    """In `--entrypoint "mysql -pPW"`, the flags in the quotes are not those of
+    docker."""
+    self._assert_short_flags_mask_pw([
+        f"{run} {flags}{form.replace('CMD', cmd)} db"
+        for run in ("docker compose run --rm", "docker run -it", "podman create")
+        for flags in ("", "--user mysql ", "-p 3306:3306 --user mysql -p 1:1 ")
+        for form in (
+            '--entrypoint "CMD"',
+            "--entrypoint 'CMD'",
+            '--entrypoint="CMD"',
+            "--entrypoint='CMD'",
+            '--entrypoint "/usr/bin/CMD"',
+            '"--entrypoint=CMD"',
+            "'--entrypoint=/usr/bin/CMD'",
+            '--entrypoint "CMD" -p 3306:3306',
+        )
+        for cmd in (
+            "mysqldump -h db -uroot -ppw_1 app",
+            "mysql -ppw_1",
+            "curl -s -u bob:pw_1 https://x.example",
+            "redis-cli -h db -a pw_1 ping",
+            "sshpass -p pw_1 ssh -p 2222 host",
+            "docker login -p pw_1 r.example",
+        )
+    ])
+
+  def test_short_flags_after_a_tag_next_to_a_command_name(self) -> None:
+    """A tag right after the name of a command is no redirection."""
+    self._assert_short_flags_mask_pw([
+        f"| {name}{tag}{cmd} |"
+        for name in ("docker", "curl", "redis-cli", "sshpass", "mysql")
+        for tag in (
+            "<br>",
+            "<BR/>",
+            "<br />",
+            "<b>",
+            "<li>",
+            "<br><code>",
+            "<p class=x>",
+            '<a class="x" href="https://x.example">',
+        )
+        for cmd in (
+            "mysql -uroot -ppw_1 db",
+            "/usr/bin/curl -u bob:pw_1 https://x.example",
+            "redis-cli -a pw_1 ping",
+            "sshpass -p pw_1 ssh -p 2222 host",
+            "docker login -p pw_1 r.example",
+            "mkdir -p a",
+        )
+    ])
 
   def test_short_flags_after_a_bundle_that_ends_with_a_value(self) -> None:
     """The last flag of a bundle may take the next word as its value."""
@@ -26419,6 +26477,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "mysql<a ",
         "--entrypoint=mysql -p 1:1 ",
         "docker run --user mysql --entrypoint curl ",
+        'docker run --user mysql --entrypoint "mysql a" ',
+        "mysql<br>",
+        "mysql<a b=",
         "docker run -u mysql -e a -e 'b c' ",
         'curl -u "$(redis-cli -a x):y" ',
         'curl -u "$(curl -u "$(',
@@ -26430,6 +26491,27 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           small = _work(head + unit * 250)
           large = _work(head + unit * 2000)
           self.assertLess(large, 12 * small + 1000)
+
+  def test_short_flag_patterns_scale_linearly(self) -> None:
+    """The count above leaves out the steps of a pattern that finds nothing, so
+    this takes the time (ratio-based `time.process_time()` check)."""
+    for label, make in (
+        ("escapes", lambda n: "docker run --user mysql -e " + "\\" * n + " a"),
+        ("quoted", lambda n: "docker run --user mysql -e '" + "\\" * n + "' a"),
+        ("tag", lambda n: "mysql<" + "a" * n),
+        ("tag_blanks", lambda n: "mysql<a" + " " * n + "b"),
+        ("tag_attribute", lambda n: "mysql<a b=" + "mysql " * (n // 6)),
+    ):
+      with self.subTest(payload=label):
+        times = []
+        for text in (make(2000), make(8000)):
+          runs = []
+          for _ in range(3):
+            t0 = time.process_time()
+            sanitize._collect_short_flag_spans(text)
+            runs.append(time.process_time() - t0)
+          times.append(min(runs))
+        self.assertLessEqual(times[1], max(times[0] * 8.0, times[0] + 0.05))
 
 
 if __name__ == "__main__":

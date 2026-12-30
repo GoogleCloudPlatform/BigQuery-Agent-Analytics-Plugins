@@ -19300,12 +19300,20 @@ _SHORT_FLAG_CMD_INITIALS = "".join(
 _CLI_PLACEHOLDER_RE = re.compile(
     r"<[^\s\\\"'`;|&<>()]+>(?![^\s\\\"'`;|&<>()])"
 )
+# An HTML tag. One that opens has a known name or an attribute, as `<in>out` is
+# two redirections.
+_HTML_TAG = (
+    r"<(?:/\w+|\w+\s+[A-Za-z][\w-]*=[^<>]*|(?ai:[bipsu]|br|code|dd|div|dt|em"
+    r"|h[1-6r]|kbd|li|ol|pre|small|span|strong|su[bp]|t[dhrt]|table|tbody|thead"
+    r"|ul)\s*/?)>"
+)
 # What comes after the name of a command: space, or a redirection right there
 # (`mysql</dev/null`), but not the prompt of mysql (`mysql> `), a tag
-# (`mysql</b>`), a placeholder (`mysql<name> `), or a version (`mysql>=8`).
+# (`docker<br>mysql`), a placeholder (`mysql<name> `), or a version
+# (`mysql>=8`).
 _CMD_NAME_END = (
     r"(?=\s|\\+[rnt\r\n]|&>"
-    rf"|(?!</\w+>|{_CLI_PLACEHOLDER_RE.pattern})<(?!\()"
+    rf"|(?!{_HTML_TAG}|{_CLI_PLACEHOLDER_RE.pattern})<(?!\()"
     r"|>(?![(=\s]))"
 )
 # Windows finds a program by any letter case of its name (`CURL.EXE`), but only
@@ -19440,9 +19448,11 @@ _CMD_RUN_FLAG_RE = re.compile(
     rf"-(?:(-(?!{_CMD_SWITCH})[\w-]+|[diPqTt]*[^\W\ddiPqTt])\Z)?"
 )
 # `docker run --entrypoint=mysql -p 1:1 mysql:8 -pPW`: the word names a command
-# whose flags come after the name of the image.
+# whose flags come after the name of the image. A group holds the quote that is
+# open at the name.
 _CMD_ENTRYPOINT = (
-    rf"(?<![\w-])--entrypoint(?:=|{_CMD_GAP})(?:\\*[\"'])?(?:{_CMD_CHAR}*/)?"
+    r"(?<![\w-])(?:(?<=([\"']))--entrypoint="
+    rf"|--entrypoint(?:=|{_CMD_GAP})(\\*[\"'])?)(?:{_CMD_CHAR}*/)?"
 )
 _CMD_ENTRYPOINT_BEFORE_RE = re.compile(rf"{_CMD_ENTRYPOINT}\Z")
 _CMD_ENTRYPOINT_RE = re.compile(
@@ -20273,8 +20283,12 @@ def _collect_short_flag_spans(
     if entry_m is not None:
       pos = entry_m.start()  # `docker run --user mysql --entrypoint curl`
       continue
-    if _CMD_ENTRYPOINT_BEFORE_RE.search(
+    entry_m = _CMD_ENTRYPOINT_BEFORE_RE.search(
         text, max(0, cmd_m.start() - 120), cmd_m.start()
+    )
+    # The flags in `--entrypoint "mysql -pPW"` are those of the command.
+    if entry_m is not None and (
+        entry_m.lastindex is None or quote_m is not None
     ):
       is_command, is_name = True, False
       image_at = words.gap_end(_own_flags_end(pos, _CMD_RUN_FLAG_RE))
