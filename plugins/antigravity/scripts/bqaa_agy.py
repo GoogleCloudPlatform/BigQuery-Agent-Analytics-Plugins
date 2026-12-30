@@ -322,6 +322,11 @@ def _stored_path_text(raw: str, expanded: str | os.PathLike[str], *tail: str) ->
     return str(Path(expanded).joinpath(*tail))
 
 
+def _is_relative_dir(raw: str) -> bool:
+    """Whether configured dir `raw` depends on the current directory, as in config.py."""
+    return not _has_unexpanded_tilde(raw) and not Path(raw).is_absolute()
+
+
 def _expand_user_path(raw: str, env: Mapping[str, str]) -> str:
     """Expands `~` against env HOME/USERPROFILE (same rules as config.py).
 
@@ -1095,6 +1100,9 @@ class _FallbackResolvedConfig:
     allow_workspace_destination_override: bool = False
     http_endpoint: str = "https://bigquery.googleapis.com"
     warnings: list[str] = dataclasses.field(default_factory=list)
+    # Those of `warnings` that are about a relative spool_dir or state_dir, which
+    # `doctor` fails on.
+    relative_dir_warnings: list[str] = dataclasses.field(default_factory=list)
     spool_dir_source: str = "default"
     # True only when a workspace-local config exists but cannot be read safely, so
     # this resolution failed closed. The values it forced are not a saved policy.
@@ -1264,6 +1272,18 @@ def _parse_dry_run(val: Any) -> tuple[bool | None, bool]:
     return True, True
 
 
+# As in config.py: ends each warning about an unrecognized enabled value.
+_ENABLED_FAILS_CLOSED = "failing closed with enabled=false (expected true or false)"
+
+
+def _parse_enabled(val: Any) -> tuple[bool | None, bool]:
+    """Parses enabled, returning (parsed, malformed); non-empty unknown values count as false."""
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return None, False
+    parsed = _parse_bool(val)
+    return parsed is True, parsed is None
+
+
 def _path_parts_count(path_str: str) -> int:
     if os.path.sep == "\\":
         return len(PureWindowsPath(path_str).parts)
@@ -1305,7 +1325,8 @@ def _rule_restrictiveness(
     A rule is ranked by what it resolves to on top of the built-in values, the
     defaults, and the environment variables (the ``base_*`` arguments); a higher
     rank is more restrictive. An explicit enabled=false ranks above every other
-    rule, since nothing applied after a rule turns that back on. A rule that sets
+    rule, since nothing applied after a rule turns that back on, and so does an
+    unrecognized enabled, which counts as false. A rule that sets
     no usable enabled, dry_run, or privacy_mode inherits the base value, and
     BQAA_TRACE_ENABLED=true (``trace_enabled``) enables a rule that leaves enabled
     out once it has a project (the dataset always has a value): its own, else
@@ -1316,7 +1337,7 @@ def _rule_restrictiveness(
     project. The workspace-local opt-out, dry_run, and privacy_mode and the kill
     switch only tighten whichever rule wins, so they do not change the rank.
     """
-    en = _parse_bool(entry.get("enabled"))
+    en, _ = _parse_enabled(entry.get("enabled"))
     if en is None:
         rule_project = entry.get("gcp_project")
         project = rule_project.strip() if isinstance(rule_project, str) else base_gcp_project
@@ -1383,7 +1404,6 @@ def _select_project_rule(
 
 
 _BOOL_CFG_KEYS = frozenset({
-    "enabled",
     "dry_run",
     "auto_create_table",
     "record_hostname",
@@ -1553,6 +1573,17 @@ def _resolve_config(
                 elif b is not None:
                     cfg.dry_run = b
                     applied = True
+            elif key == "enabled":
+                # Only the global config gets here: BQAA_TRACE_ENABLED is applied last.
+                b, malformed = _parse_enabled(val)
+                if malformed:
+                    section = "defaults" if label.startswith("global:defaults:") else "project"
+                    cfg.warnings.append(
+                        f"Invalid enabled value in global:{section}: {_ENABLED_FAILS_CLOSED}"
+                    )
+                if b is not None:
+                    cfg.enabled = b
+                    applied = True
             elif key in _BOOL_CFG_KEYS:
                 b = _parse_bool(val)
                 if b is not None:
@@ -1577,6 +1608,21 @@ def _resolve_config(
                 if isinstance(val, str) and val.strip():
                     cfg.user_id = val.strip()
                     applied = True
+            elif (
+                key in ("spool_dir", "state_dir")
+                and isinstance(val, str)
+                and val.strip()
+                and _is_relative_dir(val.strip())
+            ):
+                if label == "env":
+                    setting = f"BQAA_{key.upper()}"
+                elif label.startswith("global:defaults:"):
+                    setting = f"{key} in global:defaults"
+                else:
+                    setting = f"{key} in global:project"
+                dir_warning = f"Ignored {setting}: expected an absolute path"
+                cfg.warnings.append(dir_warning)
+                cfg.relative_dir_warnings.append(dir_warning)
             elif key == "spool_dir":
                 if isinstance(val, str) and val.strip():
                     cfg.spool_dir = _stored_path_text(
@@ -1630,7 +1676,11 @@ def _resolve_config(
                 if "env:BQAA_TRACE_ENABLED" not in cfg.source_chain:
                     cfg.source_chain.append("env:BQAA_TRACE_ENABLED")
             if "enabled" in layer:
-                b = _parse_bool(layer["enabled"])
+                b, malformed = _parse_enabled(layer["enabled"])
+                if malformed:
+                    cfg.warnings.append(
+                        f"Invalid workspace-local enabled value: {_ENABLED_FAILS_CLOSED}"
+                    )
                 if b is False:
                     cfg.workspace_opt_out = cfg.enabled
                     cfg.enabled = False
@@ -1712,7 +1762,7 @@ def _resolve_config(
     # where BQAA_TRACE_ENABLED=true enables a rule that leaves enabled out and names
     # a project (directly, through what it inherits, or through the workspace-local
     # config when the workspace destination override applies to it).
-    trace_env = _truthy(active_env.get("BQAA_TRACE_ENABLED"))
+    trace_env, trace_env_malformed = _parse_enabled(active_env.get("BQAA_TRACE_ENABLED"))
     # _normalize_workspace() expanded `~` in the workspace as config.py does. A
     # workspace whose `~` could not be expanded names no directory: it matches no
     # project rule, has no workspace-local config, and fails closed below.
@@ -1823,7 +1873,7 @@ def _resolve_config(
     best_rule: Mapping[str, Any] | None = winner[2] if winner is not None else None
     enabled_overridden_by_project = False
     if best_rule is not None:
-        if _parse_bool(best_rule.get("enabled")) is not None:
+        if _parse_enabled(best_rule.get("enabled"))[0] is not None:
             enabled_overridden_by_project = True
         _apply_layer(best_rule, f"global:project:{best_prefix}")
 
@@ -1887,6 +1937,8 @@ def _resolve_config(
 
     # Trace emergency kill switch
     if trace_env is False:
+        if trace_env_malformed:
+            cfg.warnings.append(f"Invalid BQAA_TRACE_ENABLED value: {_ENABLED_FAILS_CLOSED}")
         cfg.enabled = False
         cfg.source_chain.append("env:kill_switch")
 
@@ -2031,7 +2083,7 @@ def _is_fail_closed_value(field: str, value: Any) -> bool | None:
     if field == "privacy_mode":
         mode, _ = _parse_privacy_mode(value)
         return None if mode is None else mode == "metadata_only"
-    parsed = _parse_bool(value)
+    parsed = _parse_enabled(value)[0] if field == "enabled" else _parse_bool(value)
     return None if parsed is None else not parsed
 
 
@@ -2601,7 +2653,7 @@ def _cmd_enable(args: argparse.Namespace) -> int:
         # Workspace-local configs are opt-out only for `enabled` and tighten-only
         # for `privacy_mode` / `dry_run`. Clear any prior local opt-out without
         # writing enabled=true (which untrusted-workspace checks ignore).
-        if _parse_bool(existing.get("enabled")) is False:
+        if _parse_enabled(existing.get("enabled"))[0] is False:
             existing.pop("enabled", None)
         local_updates = {
             k: v
@@ -3764,6 +3816,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     gcp_project = str(getattr(cfg, "gcp_project", "") or "")
     dataset = str(getattr(cfg, "dataset", "") or "")
     table = str(getattr(cfg, "table", "agent_events") or "agent_events")
+    invalid_enabled = _invalid_enabled_warnings(cfg)
+    if invalid_enabled:
+        _record("enabled", False, "; ".join(invalid_enabled), advisory=not cfg_enabled)
     problems = _destination_problems(
         gcp_project, dataset, table, str(getattr(cfg, "location", "") or "")
     )
@@ -3822,6 +3877,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 "Pass --plugin-data, set PLUGIN_DATA, or set spool_dir / BQAA_SPOOL_DIR"
             )
         _record("plugin_data_discovery", False, adv_detail, advisory=True)
+
+    # The two checks after this one look at the directories used instead.
+    relative_dirs = list(getattr(cfg, "relative_dir_warnings", None) or [])
+    if relative_dirs:
+        _record("data_dirs", False, "; ".join(relative_dirs))
 
     spool_root = _spool._spool_root(cfg)
     sp_root_ok, sp_root_msg = _spool.check_dir_security(spool_root)
@@ -4627,6 +4687,19 @@ def _config_warnings(cfg: Any, *, config_name: str | None = None) -> list[str]:
     ]
 
 
+def _invalid_enabled_warnings(cfg: Any) -> list[str]:
+    """The config warnings about an unrecognized enabled or BQAA_TRACE_ENABLED value.
+
+    `doctor` and `init` fail or warn on them. A warning that quotes a key or a file
+    name never starts with "Invalid", so neither can pass for one of these.
+    """
+    return [
+        w
+        for w in _config_warnings(cfg)
+        if w.startswith("Invalid ") and w.endswith(_ENABLED_FAILS_CLOSED)
+    ]
+
+
 def _follows_a_parent_rule(cfg: Any, workspace: Path) -> bool:
     """Whether the project rule that applies names a folder above ``workspace``."""
     label = "global:project:"
@@ -4641,9 +4714,9 @@ def _local_opt_out_rel(workspace: Path) -> Path | None:
     """The workspace-local config file that opts ``workspace`` out, if one does."""
     rel_path = _active_workspace_local_rel(workspace)
     try:
-        opted_out = _parse_bool(
+        opted_out = _parse_enabled(
             _read_workspace_local_config(workspace, rel_path).get("enabled")
-        ) is False
+        )[0] is False
     except (OSError, ValueError):
         return None
     return rel_path if opted_out else None
