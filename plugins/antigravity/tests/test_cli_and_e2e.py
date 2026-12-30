@@ -13955,6 +13955,142 @@ class CliAndE2ETests(unittest.TestCase):
                     bqaa_agy._global_config_path(explicit, env=case_env), expected
                 )
 
+    def test_doctor_warns_advisory_when_disabled_and_project_unset(self) -> None:
+        """Doctor emits an advisory WARN on config_resolution when disabled and gcp_project is unset."""
+        fixture = self._make_valid_plugin_fixture()
+        where = [
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--plugin-root", str(fixture),
+        ]
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # 1. Tracing disabled + gcp_project unset -> advisory WARN, exit 0.
+        self.config_path.write_text(
+            json.dumps({"version": 1, "defaults": {"enabled": False}, "projects": {}}),
+            encoding="utf-8",
+        )
+        for fallback in (False, True):
+            with self.subTest(case="disabled_unset", fallback=fallback):
+                with self._resolver(fallback):
+                    rc_j, out_j, err_j = self._main_in_process(["doctor", "--json", *where])
+                    rc_t, out_t, err_t = self._main_in_process(["doctor", *where])
+                self.assertEqual(rc_j, 0, out_j + err_j)
+                self.assertEqual(rc_t, 0, out_t + err_t)
+                payload = json.loads(out_j)
+                self.assertTrue(payload["ok"])
+                by_name = {c["name"]: c for c in payload["checks"]}
+                cr = by_name["config_resolution"]
+                self.assertFalse(cr["ok"], cr)
+                self.assertTrue(cr["advisory"], cr)
+                self.assertIn("<unset>", cr["detail"])
+                self.assertIn("gcp_project", cr["detail"])
+                self.assertIn("[WARN] config_resolution:", out_t)
+
+        # 2. Tracing disabled + gcp_project and dataset configured -> PASS, exit 0.
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {
+                    "enabled": False,
+                    "gcp_project": "demo-gcp",
+                    "dataset": "agent_analytics",
+                },
+                "projects": {},
+            }),
+            encoding="utf-8",
+        )
+        for fallback in (False, True):
+            with self.subTest(case="disabled_configured", fallback=fallback):
+                with self._resolver(fallback):
+                    rc_j, out_j, err_j = self._main_in_process(["doctor", "--json", *where])
+                    rc_t, out_t, err_t = self._main_in_process(["doctor", *where])
+                self.assertEqual(rc_j, 0, out_j + err_j)
+                self.assertEqual(rc_t, 0, out_t + err_t)
+                by_name = {c["name"]: c for c in json.loads(out_j)["checks"]}
+                cr = by_name["config_resolution"]
+                self.assertTrue(cr["ok"], cr)
+                self.assertFalse(cr["advisory"], cr)
+                self.assertIn("[PASS] config_resolution:", out_t)
+
+        # 3. Tracing enabled + gcp_project unset -> FAIL (not advisory), exit 1.
+        self.config_path.write_text(
+            json.dumps({"version": 1, "defaults": {"enabled": True}, "projects": {}}),
+            encoding="utf-8",
+        )
+        for fallback in (False, True):
+            with self.subTest(case="enabled_unset", fallback=fallback):
+                with self._resolver(fallback):
+                    rc_j, out_j, err_j = self._main_in_process(["doctor", "--json", *where])
+                    rc_t, out_t, err_t = self._main_in_process(["doctor", *where])
+                self.assertEqual(rc_j, 1, out_j + err_j)
+                self.assertEqual(rc_t, 1, out_t + err_t)
+                payload = json.loads(out_j)
+                self.assertFalse(payload["ok"])
+                by_name = {c["name"]: c for c in payload["checks"]}
+                cr = by_name["config_resolution"]
+                self.assertFalse(cr["ok"], cr)
+                self.assertFalse(cr["advisory"], cr)
+                self.assertIn("[FAIL] config_resolution:", out_t)
+
+    def test_status_warns_and_redacts_unknown_global_keys_and_malformed_tags(self) -> None:
+        """status surfaces malformed tags and unknown global keys; non-status redacts secret keys."""
+        import bqaa_agy  # noqa: PLC0415
+
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "gcp_project": "top-level-mistake",
+                "secret_top_key_xyz": "val",
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-gcp",
+                    "dataset": "agent_analytics",
+                    "tags": ["not", "a", "dict"],
+                    "project_id": "misspelled",
+                },
+                "projects": {
+                    str(self.workspace): {
+                        "tags": "also-not-a-dict",
+                        "datset": "misspelled-ds",
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        where = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                with self._resolver(fallback):
+                    rc, out, err = self._main_in_process(["status", "--json", *where])
+                    cfg = bqaa_agy._resolve_config(
+                        self.workspace, config_path=self.config_path
+                    )
+                self.assertEqual(rc, 0, out + err)
+                status = json.loads(out)
+                warnings = status["warnings"]
+                self.assertIn("Ignored unknown global config key: gcp_project", warnings)
+                self.assertIn("Ignored unknown global config key: secret_top_key_xyz", warnings)
+                self.assertIn("Ignored unknown key in global:defaults: project_id", warnings)
+                self.assertIn("Ignored unknown key in global:project: datset", warnings)
+                self.assertIn("Ignored tags in global:defaults: expected a JSON object", warnings)
+                self.assertIn("Ignored tags in global:project: expected a JSON object", warnings)
+
+                # Non-status callers pass config_name and redact unknown non-setting keys.
+                redacted = bqaa_agy._config_warnings(cfg, config_name="bqaa.json")
+                self.assertIn("Ignored unknown global config key: gcp_project", redacted)
+                self.assertIn(
+                    "Ignored unknown global config key: [REDACTED] (see status)", redacted
+                )
+                self.assertIn(
+                    "Ignored unknown key in global:defaults: [REDACTED] (see status)", redacted
+                )
+                self.assertIn(
+                    "Ignored unknown key in global:project: [REDACTED] (see status)", redacted
+                )
+                self.assertFalse(any("secret_top_key_xyz" in w for w in redacted), redacted)
+
 
 if __name__ == "__main__":
     unittest.main()

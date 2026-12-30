@@ -18,6 +18,10 @@ separate table from [`plugins/claude_code`](../claude_code/)
 under `ignoreUnknownValues`; see [`sql/agent_events_ddl.sql`](sql/agent_events_ddl.sql)
 for the `ALTER TABLE ... ADD COLUMN IF NOT EXISTS event_id STRING` upgrade).
 
+> **Quick start**: Jump to [Installation](#installation) to install the plugin,
+> then run `bqaa_agy.py init` (see [Operator CLI](#operator-cli-scriptsbqaa_agypy))
+> to configure your BigQuery project, dataset, location, and smoke check.
+
 ## Architecture
 
 ```text
@@ -754,8 +758,9 @@ precedence (highest priority first):
    `notices` names the settings of those keys that were left out.
 4. **Environment variables**: `BQAA_PROJECT_ID` (`GCP_PROJECT_ID`,
    `GOOGLE_CLOUD_PROJECT`), `BQAA_DATASET` (`BQ_DATASET`), `BQAA_TABLE`
-   (`BQ_TABLE`), `BQAA_AGY_PROJECT`, `BQAA_PRIVACY_MODE`, `BQAA_DRY_RUN`,
-   `BQAA_AUTO_CREATE_TABLE`, `BQAA_PARTITION_EXPIRATION_DAYS`, `BQAA_USER_ID`,
+   (`BQ_TABLE`), `BQAA_LOCATION` (`BQ_LOCATION`), `BQAA_AGY_PROJECT`,
+   `BQAA_PRIVACY_MODE`, `BQAA_DRY_RUN`, `BQAA_AUTO_CREATE_TABLE`,
+   `BQAA_PARTITION_EXPIRATION_DAYS`, `BQAA_USER_ID`, `BQAA_RECORD_HOSTNAME`,
    `BQAA_ACCESS_TOKEN`, `BQAA_ACCESS_TOKEN_COMMAND`, `BQAA_SPOOL_DIR`,
    `BQAA_STATE_DIR`, `BQAA_HTTP_ENDPOINT`. `PLUGIN_DATA` is not one of them: it
    only moves the spool and state directories that no setting names (see
@@ -1483,14 +1488,20 @@ being written to spool or BigQuery:
 
 Use [`scripts/bqaa_agy.py`](scripts/bqaa_agy.py) (or the optional setup skill
 in [`skills/bqaa-setup/SKILL.md`](skills/bqaa-setup/SKILL.md)) to manage
-configuration, inspect spool health, and backfill transcripts:
+configuration, inspect spool health, and backfill transcripts.
+
+The commands below use the repository checkout path
+(`plugins/antigravity/scripts/bqaa_agy.py`). When running from an installed
+plugin outside a checkout, invoke
+`~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py`
+instead:
 
 ```bash
-# Guided onboarding wizard (interactive prompts, or non-interactive with retention + smoke check)
+# Guided onboarding wizard (interactive prompts, or non-interactive with location, retention, and smoke check)
 python3 -B plugins/antigravity/scripts/bqaa_agy.py init --workspace /path/to/workspace
 python3 -B plugins/antigravity/scripts/bqaa_agy.py init \
   --workspace /path/to/workspace --project my-gcp-project --dataset agent_analytics \
-  --partition-expiration-days 90 --non-interactive --json
+  --location US --partition-expiration-days 90 --non-interactive --json
 
 # Enable tracing for a workspace or globally in ~/.gemini/config/bqaa.json
 python3 -B plugins/antigravity/scripts/bqaa_agy.py enable \
@@ -1649,8 +1660,8 @@ Notes on `bqaa_agy.py init`:
   (an interactive run lists the ones that are set in a note), and never
   values from a workspace-local config. Environment overrides are never
   saved, so pass `--project` (or type the project) when none is saved yet.
-  `privacy_mode` is written only when `--privacy-mode` is passed or a value is
-  typed.
+  `location` and `privacy_mode` are written only when `--location` /
+  `--privacy-mode` is passed or a value is typed.
 - `init` never drops a saved `dry_run: true` silently. `init --global` keeps
   it in `defaults`. A workspace `init` clears it from the workspace's own
   entry so the workspace can send rows, and a new entry does not copy it from
