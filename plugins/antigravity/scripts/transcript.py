@@ -25,7 +25,7 @@ import os
 from pathlib import Path
 import re
 import stat
-from typing import Any, Callable, Collection, Iterator, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 _pkg = __package__ or ""
 schema_mod = importlib.import_module(f"{_pkg}.schema" if _pkg else "schema")
@@ -34,9 +34,7 @@ _MAX_SINGLE_LINE_BYTES = 4 * 1024 * 1024
 # How much of each text cut_step keeps.
 _CUT_FIELD_CHARS = 2_048
 _UTF8_BOM = b"\xef\xbb\xbf"
-# int() refuses very long digit strings, and a longer code than this is out of range.
-_CMD_EXIT_LINE_RE = re.compile(r"^Command exited with code (\d{1,19})\.\s*$")
-_MAX_EXIT_CODE = 2**63 - 1
+_CMD_EXIT_LINE_RE = re.compile(r"^Command exited with code (\d+)\.\s*$")
 _CMD_TIMESTAMP_HDR_RE = re.compile(r"^(?:Created|Completed)\s+At:\s+")
 _CMD_BODY_MARKERS = frozenset({
     "Command output:",
@@ -49,8 +47,6 @@ _COMMAND_TOOL_NAMES = frozenset({
     "execute_command",
     "command_status",
 })
-# The tools whose steps have the type RUN_COMMAND.
-_SHELL_TOOL_NAMES = _COMMAND_TOOL_NAMES - {"command_status"}
 # A model call that takes longer gets no time. The live hooks use the same
 # bound (`llm_timing._MAX_CALL_MS`), which this module does not import.
 _MAX_CALL_MS = 3_600_000
@@ -288,11 +284,6 @@ def extract_user_request_text(raw: str) -> str:
   return s
 
 
-def _exit_code_in_range(code: int) -> int | None:
-  """Returns the exit code, or None if it is not a signed 64-bit integer."""
-  return code if -_MAX_EXIT_CODE - 1 <= code <= _MAX_EXIT_CODE else None
-
-
 def extract_tool_exit_code(
     step: Mapping[str, Any], *, tool_name: str = ""
 ) -> int | None:
@@ -303,7 +294,7 @@ def extract_tool_exit_code(
     return None
   raw_code = step.get("exit_code")
   if isinstance(raw_code, int) and not isinstance(raw_code, bool):
-    return _exit_code_in_range(raw_code)
+    return raw_code
   content = step.get("content")
   if not isinstance(content, str) or not content:
     return None
@@ -332,267 +323,13 @@ def extract_tool_exit_code(
         or has_body_marker
         or len(non_empty) == 1
     ):
-      return _exit_code_in_range(int(m_first.group(1)))
+      return int(m_first.group(1))
     return None
   if "Command output:" not in content and len(non_empty) > 1:
     m_last = _CMD_EXIT_LINE_RE.match(non_empty[-1])
     if m_last is not None:
-      return _exit_code_in_range(int(m_last.group(1)))
+      return int(m_last.group(1))
   return None
-
-
-def _field_exit_code(step: Mapping[str, Any], tool_name: str) -> int | None:
-  """The exit code in the field of a step, if this tool is a command.
-
-  Unlike a line in its text, which can be that of a file, it is of a command.
-  """
-  if step.get("exit_code_from_text"):
-    return None
-  field = {"type": step.get("type"), "exit_code": step.get("exit_code")}
-  return extract_tool_exit_code(field, tool_name=tool_name)
-
-
-def step_type_fits_tool(step_type: str, tool_name: str) -> bool:
-  """Whether a step of this type can be of this tool, as far as the names tell.
-
-  Only commands have types of their own. Other types, such as CODE_ACTION, can be
-  of a tool with another name.
-  """
-  kind, name = step_type.strip().lower(), tool_name.strip().lower()
-  if kind in ("", "generic", name) or name in ("", "unknown"):
-    return True
-  if kind == "run_command":
-    return name in _SHELL_TOOL_NAMES
-  return not {kind, name} & _COMMAND_TOOL_NAMES
-
-
-def tool_meta_is_of(
-    meta: Mapping[str, Any], tool_name: str, tool_call_id: str
-) -> bool:
-  """Whether the cached hook metadata of a step can be of this tool call.
-
-  An empty value, or the name "unknown", is not known. Only the ID can tell for
-  `stale` metadata: a later call started without its step, which can be this one.
-  """
-  cached_id = str(meta.get("tool_call_id") or "")
-  if cached_id and tool_call_id:
-    if cached_id != tool_call_id:
-      return False
-  elif meta.get("stale"):
-    return False
-  names = {str(meta.get("tool_name") or ""), tool_name} - {"", "unknown"}
-  return len(names) < 2
-
-
-def _named_call(step: Mapping[str, Any]) -> tuple[str, str]:
-  """The tool name and the call ID that a tool step gives itself, or ""."""
-  calls = step.get("tool_calls")
-  if isinstance(calls, list) and calls and isinstance(calls[0], Mapping):
-    return str(calls[0].get("name") or ""), str(calls[0].get("id") or "")
-  return "", ""
-
-
-def step_can_be_of(
-    step: Mapping[str, Any], tool_name: str, tool_call_id: str
-) -> bool:
-  """Whether a tool step can be of this tool call, by its type, name, and ID."""
-  name, call_id = _named_call(step)
-  if not name and not step_type_fits_tool(str(step.get("type") or ""), tool_name):
-    return False
-  call = {"tool_name": tool_name, "tool_call_id": tool_call_id}
-  return tool_meta_is_of(call, name, call_id)
-
-
-def step_number(key: Any) -> int | None:
-  """The step that a key of `step_tool_meta` is of, or None, as for "planner"."""
-  if not isinstance(key, str) or not (key.isascii() and key.isdigit()):
-    return None
-  return int(key) if len(key) < 20 else None
-
-
-def planner_call_ids(step: Mapping[str, Any]) -> dict[str, Any] | None:
-  """The number of a planner step, and the IDs and names of its calls, if any has an ID."""
-  index, calls = step.get("step_index"), step.get("tool_calls")
-  if not isinstance(index, int) or isinstance(index, bool) or not isinstance(calls, list):
-    return None
-  calls = [c if isinstance(c, Mapping) else {} for c in calls]
-  ids, names = ([str(c.get(key) or "") for c in calls] for key in ("id", "name"))
-  return {"step": index, "ids": ids, "names": names} if any(ids) else None
-
-
-def planner_names_others(planner: Any, step_index: int, tool_call_id: str) -> bool:
-  """Whether a step is of other calls than this one, by the planner step before it.
-
-  `planner` is the `planner_call_ids` of the last planner step, if no prompt came
-  after it. `step_tool_meta` keeps them as "planner", as the hook that reads the step
-  can be a later one, and the call can start after the planner step was read.
-  """
-  if not isinstance(planner, Mapping) or not tool_call_id or not all(planner["ids"]):
-    return False
-  return step_index > planner["step"] and tool_call_id not in planner["ids"]
-
-
-def planner_tool_name(planner: Any, tool_call_id: str) -> str | None:
-  """The name that the last planner step gives the call with this ID, or None.
-
-  It can be another name than the one that the hooks give the same tool, or "", as
-  also in the state of an older version, which did not keep the names.
-  """
-  if not isinstance(planner, Mapping) or tool_call_id not in planner["ids"]:
-    return None
-  names = dict(zip(planner["ids"], planner.get("names") or ()))
-  return names.get(tool_call_id, "") if tool_call_id else None
-
-
-def _planned_notes(
-    step_index: int | None,
-    calls: list[tuple[str, str]],
-    step_tool_meta: Mapping[str, Any],
-    trace_id: str,
-) -> Iterator[tuple[dict[str, Any], dict[str, Any] | None]]:
-  """The cached calls whose `planned` a planner step changes, each with the new one.
-
-  The steps from here to the next planner step are of the calls of this one, given by
-  name and ID. Metadata from before this step was read can be of an earlier call, if
-  the transcript started over, so `planned` tells which of these it can be of. A later
-  hook drops it, as it knows the call itself. A step that asks for nothing drops it too,
-  but not for a call of an earlier turn: what follows is still not known to be its step.
-  """
-  cached = {
-      number: meta
-      for key, meta in step_tool_meta.items()
-      if isinstance(meta, dict) and (number := step_number(key)) is not None
-  }
-  own = [n for n in sorted(cached) if cached[n].get("trace_id") in (None, trace_id)]
-  can_be: dict[int, list[int]] = {}
-  if calls and step_index is not None:
-    for number in (n for n in cached if n > step_index):
-      known = {**cached[number], "stale": False}
-      can_be[number] = [
-          n
-          for n, (name, call_id) in enumerate(calls)
-          if (call_id and call_id == known.get("tool_call_id"))
-          or tool_meta_is_of(known, name, call_id)
-      ]
-  notes = {n: {"step": step_index, "calls": found} for n, found in can_be.items()}
-  # The planner can have another name for a tool, and mostly gives no ID. If that leaves
-  # one of its calls, and one of the next calls that the hooks of this turn saw, these two
-  # are the same if the step also shows the result of that call.
-  hooked = [n for n in own if n in can_be][: len(calls)]
-  taken = {n for number in hooked for n in can_be[number]}
-  unknown = [number for number in hooked if not can_be[number]]
-  left = [n for n, (_, call_id) in enumerate(calls) if n not in taken and not call_id]
-  if len(unknown) == len(left) == 1:
-    notes[unknown[0]].update(calls=left, name=calls[left[0]][0])
-  for number, meta in cached.items():
-    if number in notes or number in own:
-      yield meta, notes.get(number)
-
-
-def _created_ms(step: Mapping[str, Any]) -> int | None:
-  """When a step was created, or None if it does not tell."""
-  created = step.get("created_at")
-  at = schema_mod.parse_iso_timestamp(created) if isinstance(created, str) else None
-  return None if at is None else int(at.timestamp() * 1000)
-
-
-def _time_shows_call(created_ms: int | None, meta: Mapping[str, Any]) -> bool:
-  """Whether a step created at this time can only be of the cached call.
-
-  It was, if that is after an earlier call with its number ended, and before the
-  second in which the cached one did. Steps have whole seconds, so in that second it
-  can also be of the next call.
-  """
-  ended_ms = (meta.get("ended_ms") or 0) // 1000 * 1000
-  return created_ms is not None and (meta.get("after_ms") or 0) < created_ms < ended_ms
-
-
-def step_is_of_other_call(
-    step: Mapping[str, Any], meta: Mapping[str, Any], trace_id: str
-) -> bool:
-  """Whether a tool step shows that it is not of the call with this cached metadata.
-
-  A transcript that starts over uses the same step numbers again, and a step can be
-  written long after its call ended. So a step with the number of the call can be of
-  a later call, or of an earlier one, which ended at `after_ms`, or which no hook saw,
-  before the turn of this call began at `turn_ms`. The call ID or else the time in the
-  step tells. If neither does, another result than the hook saw does.
-  Not so if the step can only be of this call: it is not from before the end of an
-  earlier call with the number, and the turn of this one, `trace_id`, is not over.
-  """
-  call_id = _named_call(step)[1]
-  if call_id and call_id == meta.get("tool_call_id"):
-    return False
-  after_ms, ended_ms = meta.get("after_ms"), meta.get("ended_ms")
-  created_ms = _created_ms(step)
-  turn_ms = meta.get("turn_ms") or 0
-  if created_ms is not None and created_ms // 1000 < turn_ms // 1000:
-    return True
-  if _time_shows_call(created_ms, meta):
-    return False
-  if created_ms is None:
-    is_newer = after_ms is None
-  else:
-    is_newer = after_ms is None or created_ms > after_ms
-    if ended_ms is not None and created_ms > ended_ms:
-      return True
-    if not is_newer and created_ms // 1000 < after_ms // 1000:
-      return True
-  if is_newer and meta.get("trace_id") in (None, trace_id):
-    return False
-  code = extract_tool_exit_code(step, tool_name=str(meta.get("tool_name") or ""))
-  known = meta.get("exit_code")
-  if code is None:
-    # Such as a timeout. It does not have the code that the hook saw.
-    status = str(step.get("status") or "").upper()
-    failed = status in ("ERROR", "INVALID") or bool(step.get("error"))
-    return failed and known is not None
-  if known is None:
-    return code == 0 and bool(meta.get("failed"))
-  return code != known
-
-
-def _can_be_planned(
-    step: Mapping[str, Any],
-    meta: Mapping[str, Any],
-    trace_id: str,
-    asked_name: str,
-    pending_names: list[str],
-    tool_steps: Callable[[], set[int]],
-) -> bool:
-  """Whether the cached call can be the one that the planner step has for this step.
-
-  `planned` tells which of the planner's calls it can be, by name and ID. If it can be
-  none, the step is not of it, whenever that was created. If it only is the one that is
-  left, `planned` has a `name`, and the step must show the exit code that its hook saw,
-  as the planner's call can also be of an unrelated tool. A hook of a command in the
-  background sees none. Then the step must have one in its field.
-  If its hooks ran in this turn, one that has no step yet is enough; the planner calls
-  its tool `asked_name`.
-  If not, the step can be of a later call without hooks. Then its time tells, or else
-  its place among the tool steps of the transcript after the planner step, as the steps
-  of the calls are numbered in their order.
-  """
-  planned = meta.get("planned")
-  if not isinstance(planned, Mapping):
-    return True
-  if not planned["calls"]:
-    return False
-  if "name" in planned:
-    name, known = str(meta.get("tool_name") or ""), meta.get("exit_code")
-    if known is None:
-      code = _field_exit_code(step, name)
-      if code is None or (code == 0 and meta.get("failed")):
-        return False
-    elif known != extract_tool_exit_code(step, tool_name=name):
-      return False
-  if meta.get("trace_id") in (None, trace_id):
-    names = ("", "unknown", *pending_names)
-    return not pending_names or asked_name in names
-  if _time_shows_call(_created_ms(step), meta):
-    return True
-  before = [n for n in tool_steps() if planned["step"] < n < step["step_index"]]
-  return len(before) in planned["calls"]
 
 
 def cut_step(step: Mapping[str, Any]) -> dict[str, Any]:
@@ -600,8 +337,8 @@ def cut_step(step: Mapping[str, Any]) -> dict[str, Any]:
 
   Long texts are redacted and cut, tool calls keep only their names, and other
   lists and objects are left out. `truncated_fields` names all of these, so the
-  row is marked as truncated. The exit code of a command is kept, and also
-  whether only the text had it. Steps of other types stay as they are.
+  row is marked as truncated. The exit code of a command is kept. Steps of
+  other types stay as they are.
   """
   out = dict(step)
   if str(step.get("type") or "").upper() != "PLANNER_RESPONSE" and (
@@ -612,7 +349,6 @@ def cut_step(step: Mapping[str, Any]) -> dict[str, Any]:
   cut = [f for f in known if isinstance(f, str)] if isinstance(known, list) else []
   exit_code = extract_tool_exit_code(step, tool_name="run_command")
   if exit_code is not None:
-    out["exit_code_from_text"] = _field_exit_code(step, "run_command") is None
     out["exit_code"] = exit_code
   for key, value in step.items():
     if isinstance(value, str) and len(value) > _CUT_FIELD_CHARS:
@@ -958,29 +694,6 @@ def steps_to_rows(
       )
     return cur_trace_id, cur_inv_id, cur_parent_span
 
-  def _keep_planner_ids(planner: dict[str, Any] | None) -> None:
-    if isinstance(step_tool_meta, dict):
-      _do(step_tool_meta.pop, "planner", None)
-      if planner:
-        _do(step_tool_meta.__setitem__, "planner", planner)
-
-  def _tool_steps() -> set[int]:
-    """The numbers of the transcript's tool steps, as far as they are known."""
-    found = set(emitted_steps or ()) - set(emitted_planner_steps or ())
-    for step in steps:
-      index = step.get("step_index") if isinstance(step, Mapping) else None
-      if isinstance(index, int) and not isinstance(index, bool):
-        kind = str(step.get("type") or "").upper()
-        denied = kind == "ERROR_MESSAGE" and _is_denied_tool_error(step)
-        (found.add if denied or step_is_tool_step(step) else found.discard)(index)
-    # The hooks of this turn can know a step before it is written, or read.
-    for key, cached in (step_tool_meta or {}).items():
-      number = step_number(key)
-      if number is not None and isinstance(cached, dict):
-        if cached.get("trace_id") == cur_trace_id:
-          found.add(number)
-    return found
-
   def _convert_step(step: Mapping[str, Any]) -> dict[str, Any] | None:
     step_idx = step.get("step_index")
     has_int_idx = isinstance(step_idx, int) and not isinstance(step_idx, bool)
@@ -998,18 +711,6 @@ def steps_to_rows(
     if stype == "USER_INPUT":
       _do(planner_tool_queue.clear)
       t_id, inv_id, p_span = _ensure_turn_ids(bump=True)
-      # The planner's calls end here. The next steps are of none of them, so also of
-      # no call of a turn that is over.
-      for key, cached in (step_tool_meta or {}).items():
-        number = step_number(key)
-        if not has_int_idx or number is None or not isinstance(cached, dict):
-          continue
-        if number > step_idx:
-          if cached.get("trace_id") in (None, t_id):
-            _do(cached.pop, "planned", None)
-          else:
-            _do(cached.__setitem__, "planned", {"step": step_idx, "calls": []})
-      _keep_planner_ids(None)
       text = extract_user_request_text(str(step.get("content") or ""))
       uhash = user_input_hash(text) if text else ""
       if uhash and pending_user_input_hashes is not None:
@@ -1123,25 +824,12 @@ def steps_to_rows(
             raw_thinking.encode("utf-8", errors="replace")
         )
       planner_tcalls = step.get("tool_calls")
-      calls: list[tuple[str, str]] = []
       if planner_tcalls:
         content_obj["tool_calls"] = planner_tcalls
         if isinstance(planner_tcalls, list):
           for tc in planner_tcalls:
             if isinstance(tc, Mapping) and tc.get("name"):
               _do(planner_tool_queue.append, str(tc["name"]))
-          calls = [
-              (str(tc.get("name") or ""), str(tc.get("id") or ""))
-              for tc in planner_tcalls
-              if isinstance(tc, Mapping)
-          ]
-      number = step_idx if has_int_idx else None
-      for cached, note in _planned_notes(number, calls, step_tool_meta or {}, t_id):
-        if note:
-          _do(cached.__setitem__, "planned", note)
-        else:
-          _do(cached.pop, "planned", None)
-      _keep_planner_ids(planner_call_ids(step))
       if step.get("truncated_fields"):
         content_obj["truncated_fields"] = step["truncated_fields"]
 
@@ -1303,68 +991,32 @@ def steps_to_rows(
       meta = meta_raw if isinstance(meta_raw, Mapping) else None
 
       tool_name = stype.lower()
-      explicit_name, explicit_id = _named_call(step)
-      maybe_name = own_name = ""
-      asked_name: str | None = None  # The planner's name for the tool, if known.
-      if meta:
-        cached_name = str(meta.get("tool_name") or "")
-        cached_id = str(meta.get("tool_call_id") or "")
-        planner = (step_tool_meta or {}).get("planner")
-        asked_name = planner_tool_name(planner, cached_id)
-        if asked_name is None and isinstance(meta.get("planned"), Mapping):
-          asked_name = meta["planned"].get("name")
-        may_fit = (
-            not step_is_of_other_call(step, meta, t_id)
-            and (explicit_id or not planner_names_others(planner, step_idx, cached_id))
-            and (explicit_name or step_type_fits_tool(stype, cached_name))
-        )
-        fits = may_fit and (
-            explicit_id
-            or _can_be_planned(
-                step,
-                meta,
-                t_id,
-                cached_name if asked_name is None else asked_name,
-                planner_tool_queue,
-                _tool_steps,
-            )
-        )
-        if not fits or not tool_meta_is_of(meta, explicit_name, explicit_id):
-          in_turn = meta.get("trace_id") in (None, t_id) or _created_ms(step) is not None
-          if may_fit and in_turn and not explicit_id:
-            # The hooks saw a command with this step in this turn, or in the one that the
-            # step's time fits, and the step has an exit code. So it is a command's, though
-            # maybe not that one's.
-            if _field_exit_code(step, cached_name) is not None:
-              own_name = cached_name
-          meta = None  # An earlier call had this step, or can have had it.
-          maybe_name = cached_name if fits and not explicit_id else ""
-          asked_name = None
+      tool_calls = step.get("tool_calls")
+      explicit_name = ""
+      if (
+          isinstance(tool_calls, list)
+          and tool_calls
+          and isinstance(tool_calls[0], Mapping)
+      ):
+        explicit_name = str(tool_calls[0].get("name") or "")
 
       if explicit_name:
         tool_name = explicit_name
+        if planner_tool_queue and planner_tool_queue[0] == explicit_name:
+          _do(planner_tool_queue.pop, 0)
       elif stype == "GENERIC":
         if meta and meta.get("tool_name"):
           tool_name = str(meta["tool_name"])
-        elif own_name:
-          tool_name = own_name
-          if planner_tool_queue and own_name not in planner_tool_queue:
-            asked_name = planner_tool_queue[0]
+          if planner_tool_queue and planner_tool_queue[0] == tool_name:
+            _do(planner_tool_queue.pop, 0)
         elif planner_tool_queue:
           tool_name = planner_tool_queue[0]
-        elif extract_tool_exit_code(step, tool_name=maybe_name) is not None:
-          # The step has the exit code of a command, and may be of the cached one.
-          tool_name = maybe_name
-      asked_name = tool_name if asked_name is None else asked_name
-      if planner_tool_queue and planner_tool_queue[0] == asked_name:
-        _do(planner_tool_queue.pop, 0)
+          _do(planner_tool_queue.pop, 0)
+      else:
+        if planner_tool_queue and planner_tool_queue[0] == tool_name:
+          _do(planner_tool_queue.pop, 0)
 
       exit_code = extract_tool_exit_code(step, tool_name=tool_name)
-      if exit_code is None and meta:
-        # The step gives no code, but the hook's result of the same call did.
-        exit_code = extract_tool_exit_code(
-            {"type": stype, "exit_code": meta.get("exit_code")}, tool_name=tool_name
-        )
       err_str = str(step.get("error") or "")
       is_err = (
           sstatus in ("ERROR", "INVALID")

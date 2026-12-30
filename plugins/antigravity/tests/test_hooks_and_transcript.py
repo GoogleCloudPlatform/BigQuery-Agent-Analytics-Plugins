@@ -1902,155 +1902,6 @@ class TestParityAndTranscript(unittest.TestCase):
             json.loads(transcript_row["attributes"]).get("exit_code"), exit_code
         )
 
-  def test_tool_row_takes_the_exit_code_of_the_hook_result_when_its_step_has_none(self) -> None:
-    failed = "Command exited with code 2.\n\nCommand output:\nboom"
-    # (tag, content of the step, result of the hook) -> (status, exit code)
-    cases = (
-        ("empty", "", failed, "ERROR", 2),
-        ("cut", "boom", failed, "ERROR", 2),
-        # The step's own exit code wins.
-        ("both", "Command exited with code 0.\n\nCommand output:\nok", failed, "OK", 0),
-        ("neither", "", "", "OK", None),
-    )
-    for tag, content, result, status, exit_code in cases:
-      with self.subTest(tag=tag):
-        tfile = self.root / f"step_code_{tag}.jsonl"
-        step = {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": content}
-        tfile.write_text(json.dumps(step) + "\n", encoding="utf-8")
-        captured: list[dict] = []
-        hook_entrypoint.handle_hook(
-            "PostToolUse",
-            {
-                "conversationId": f"conv-step-code-{tag}",
-                "workspacePaths": [str(self.ws)],
-                "transcriptPath": str(tfile),
-                "stepIdx": 3,
-                "toolCall": {"name": "run_command", "id": f"tc-{tag}"},
-                "error": "",
-                "result": result,
-            },
-            env=self._hook_env(f"step_code_{tag}"),
-            enqueue_fn=lambda _c, r: captured.extend(r),
-        )
-        rows = [r for r in captured if r["event_type"] == "TOOL_COMPLETED"]
-        self.assertEqual(len(rows), 1)
-        attrs = json.loads(rows[0]["attributes"])
-        self.assertNotIn("transcript_pending", attrs)
-        self.assertEqual((rows[0]["status"], attrs.get("exit_code")), (status, exit_code))
-
-  def test_late_step_takes_the_exit_code_of_its_own_call_only(self) -> None:
-    failed = "Command exited with code 2.\n\nCommand output:\nboom"
-    first = ("PostToolUse", "run_command", "tc-1", failed)
-    # (tag, hooks before the step comes) -> (status, exit code)
-    cases = (
-        ("same", (first,), "ERROR", 2),
-        ("passed", (("PostToolUse", "run_command", "tc-1", failed.replace("2", "0")),), "OK", 0),
-        # Another call has the step by then. Its result gives no code.
-        ("started", (first, ("PreToolUse", "run_command", "tc-2", "")), "OK", None),
-        ("ended", (first, ("PostToolUse", "run_command", "tc-2", "")), "OK", None),
-        ("file", (first, ("PostToolUse", "read_file", "tc-2", failed)), "OK", None),
-        ("other_step", (first,), "OK", None),
-        # The state was cleaned up, and the next hook reads its replay checkpoint.
-        ("restored", (first,), "ERROR", 2),
-        # The next call starts without a step, so the step can be of either.
-        ("restored_unnumbered", (first, ("PreToolUse", "run_command", "tc-2", "")), "OK", None),
-        # An earlier hook read the planner step, which names another tool.
-        ("restored_planned", (first,), "OK", None),
-    )
-    for tag, hooks, status, exit_code in cases:
-      with self.subTest(tag=tag):
-        tfile = self.root / f"late_code_{tag}.jsonl"
-        tfile.write_text("", encoding="utf-8")
-        env = self._hook_env(f"late_code_{tag}")
-        common = {
-            "conversationId": f"conv-late-code-{tag}",
-            "workspacePaths": [str(self.ws)],
-            "transcriptPath": str(tfile),
-        }
-        captured: list[dict] = []
-        for event, tool, call_id, result in hooks:
-          numbered = event == "PostToolUse" or tag != "restored_unnumbered"
-          hook_entrypoint.handle_hook(
-              event,
-              {
-                  **common,
-                  **({"stepIdx": 3} if numbered else {}),
-                  "toolCall": {"name": tool, "id": call_id},
-                  "error": "",
-                  "result": result,
-              },
-              env=env,
-              enqueue_fn=lambda _c, r: None,
-          )
-        step = {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": ""}
-        if tag == "other_step":
-          step["tool_calls"] = [{"name": "read_file"}]
-        elif tag.startswith("restored"):
-          if tag == "restored_planned":
-            plan = {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "grep"}]}
-            tfile.write_text(json.dumps(plan) + "\n", encoding="utf-8")
-            hook_entrypoint.handle_hook(
-                "Stop",
-                {**common, "terminationReason": "COMPLETED", "fullyIdle": True},
-                env=env,
-                enqueue_fn=lambda _c, r: None,
-            )
-          state_file = self._state_file(env)
-          for path in state_file.parent.glob("conv-*"):
-            os.utime(path, (1, 1))
-          state.cleanup_stale_states(state_file.parent, ttl_s=60, env=env)
-          self.assertFalse(state_file.exists())
-        with tfile.open("a", encoding="utf-8") as out:
-          out.write(json.dumps(step) + "\n")
-        hook_entrypoint.handle_hook(
-            "Stop",
-            {**common, "terminationReason": "COMPLETED", "fullyIdle": True},
-            env=env,
-            enqueue_fn=lambda _c, r: captured.extend(r),
-        )
-        rows = [r for r in captured if r["event_type"] == "TOOL_COMPLETED"]
-        self.assertEqual(len(rows), 1)
-        attrs = json.loads(rows[0]["attributes"])
-        content = json.loads(rows[0]["content"])
-        self.assertEqual((rows[0]["status"], attrs.get("exit_code")), (status, exit_code))
-        self.assertEqual(content.get("exit_code"), exit_code)
-        self.assertEqual(
-            rows[0]["error_message"],
-            "Command exited with code 2" if status == "ERROR" else None,
-        )
-
-  def test_exit_code_out_of_range_is_not_known(self) -> None:
-    top = 2**63 - 1
-    # (exit code, whether it is taken). int() refuses the digits of the last one.
-    for digits, known in ((str(top), True), (str(top + 1), False), ("9" * 4305, False)):
-      with self.subTest(digits=len(digits), known=known):
-        code = int(digits) if known else None
-        line = f"Command exited with code {digits}."
-        for text in (line, f"boom\n{line}"):
-          self.assertEqual(
-              transcript.extract_tool_exit_code({"content": text}, tool_name="bash"), code
-          )
-        captured: list[dict] = []
-        hook_entrypoint.handle_hook(
-            "PostToolUse",
-            {
-                "conversationId": f"conv-range-{len(digits)}-{known}",
-                "workspacePaths": [str(self.ws)],
-                "stepIdx": 3,
-                "toolCall": {"name": "run_command", "id": "tc-1"},
-                "error": "",
-                "result": line,
-            },
-            env=self._hook_env(f"range_{len(digits)}_{known}"),
-            enqueue_fn=lambda _c, r: captured.extend(r),
-        )
-        (row,) = [r for r in captured if r["event_type"] == "TOOL_COMPLETED"]
-        self.assertEqual(json.loads(row["attributes"]).get("exit_code"), code)
-    for number, known in ((top, True), (top + 1, False), (-top - 1, True), (-top - 2, False)):
-      with self.subTest(number=number):
-        step = {"type": "RUN_COMMAND", "exit_code": number}
-        self.assertEqual(transcript.extract_tool_exit_code(step), number if known else None)
-
   def test_oversized_single_line_skipped_and_malformed_step_isolated(self) -> None:
     tpath = self.root / "oversized.jsonl"
     orig_cap = transcript._MAX_SINGLE_LINE_BYTES
@@ -39418,8 +39269,6 @@ class TestParityAndTranscript(unittest.TestCase):
         **state._default_state(cid),
         "conversation_id": cid,
         "privacy_mode": "full",
-        "invocation_start_ms": 70,
-        "pre_invocation_ms": 70,
         "workspace_root": str(self.ws),
         "invocation_num": 1,
         "max_invocation_num": 1,
@@ -39466,30 +39315,7 @@ class TestParityAndTranscript(unittest.TestCase):
                 "trace_id": trace_h,
                 "invocation_id": f"{cid}:inv-1",
                 "parent_span_id": span_h,
-                "exit_code": 2,
-                "failed": True,
             }
-        },
-        "step_tool_meta": {
-            "2": {
-                "tool_name": "run_command",
-                "tool_call_id": "tool-call-1",
-                "span_id": span_h,
-                "latency_ms": {"total_ms": 35},
-                "exit_code": 2,
-                "ended_ms": 100,
-                "after_ms": 50,
-                "turn_ms": 60,
-                "trace_id": trace_h,
-                "stale": True,
-                "failed": True,
-                "planned": {"step": 1, "calls": [0, 2], "name": "server_run"},
-            },
-            "planner": {
-                "step": 1,
-                "ids": ["tool-call-1", ""],
-                "names": ["server_run", "read_file"],
-            },
         },
         "stop_retry_replies": {
             f"{cid}:inv-1:exec-1": {
@@ -39530,8 +39356,6 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(
         loaded["completed_tool_spans"], raw_state["completed_tool_spans"]
     )
-    for name in ("step_tool_meta", "invocation_start_ms", "pre_invocation_ms"):
-      self.assertEqual(loaded[name], raw_state[name])
     self.assertEqual(
         loaded["stop_retry_replies"], raw_state["stop_retry_replies"]
     )

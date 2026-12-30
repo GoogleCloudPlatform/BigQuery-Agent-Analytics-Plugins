@@ -140,6 +140,8 @@ class LoopbackBQServer:
         # tables.insert request.
         self.missing_table_inserts = 0
         self.created_tables: list[Any] = []
+        # The path of each GET request.
+        self.gets: list[str] = []
         self._lock = threading.Lock()
         self._server = http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), self._make_handler()
@@ -166,6 +168,7 @@ class LoopbackBQServer:
 
             def do_GET(self) -> None:  # noqa: N802
                 with parent._lock:
+                    parent.gets.append(self.path)
                     if "/tables/" in self.path:
                         status = parent.table_status
                     else:
@@ -229,6 +232,7 @@ class CliAndE2ETests(unittest.TestCase):
         args: list[str],
         *,
         extra_env: dict[str, str] | None = None,
+        cli_path: Path = _CLI_PATH,
     ) -> subprocess.CompletedProcess[str]:
         env = {
             "PATH": os.environ.get("PATH", ""),
@@ -254,7 +258,7 @@ class CliAndE2ETests(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
-            [sys.executable, str(_CLI_PATH), *args],
+            [sys.executable, str(cli_path), *args],
             capture_output=True,
             text=True,
             env=env,
@@ -467,6 +471,33 @@ class CliAndE2ETests(unittest.TestCase):
             for p in self.spool_dir.rglob("*.json")
             if not p.name.startswith(".")
         )
+
+    def test_enable_warns_about_an_unset_destination(self) -> None:
+        args = ["--workspace", str(self.workspace), "--config", str(self.config_path)]
+        enabled = self._run_cli(["enable", *args])
+        self.assertEqual(enabled.returncode, 0, enabled.stderr)
+        self.assertIn("No GCP project", enabled.stdout)
+        self.assertIn("--gcp-project", enabled.stdout)
+        status = self._run_cli(["status", *args])
+        self.assertEqual(status.returncode, 0, status.stderr)
+        for result in (enabled, status):
+            self.assertIn("<unset>.agent_analytics.agent_events", result.stdout)
+
+    def test_enable_shows_saved_and_effective_dry_run(self) -> None:
+        args = ["--workspace", str(self.workspace), "--config", str(self.config_path)]
+        result = self._run_cli(
+            ["enable", "--global", "--dry-run", *args],
+            extra_env={"BQAA_PROJECT_ID": "demo-gcp", "BQAA_DRY_RUN": "false"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("demo-gcp.agent_analytics.agent_events", result.stdout)
+        self.assertNotIn("No GCP project", result.stdout)
+        self.assertIn("Saved dry_run=true", result.stdout)
+        self.assertIn("dry_run=False", result.stdout)
+
+        status = self._run_cli(["status", "--json", *args])
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertTrue(json.loads(status.stdout)["dry_run"])
 
     def test_enable_projects_status_disable_and_argparse_parity(self) -> None:
         # 1. Enable per-workspace project rule in global config
@@ -1449,6 +1480,184 @@ class CliAndE2ETests(unittest.TestCase):
             checks_perm = {c["name"]: c for c in json.loads(r_bad_perm.stdout)["checks"]}
             self.assertFalse(checks_perm["spool_permissions"]["ok"])
             os.chmod(self.spool_dir, 0o700)
+
+    def test_doctor_fails_config_resolution_on_invalid_destination_identifiers(self) -> None:
+        """An invalid project, dataset, table, or location fails config_resolution.
+
+        It fails wherever the value comes from, a config file or the environment.
+        While tracing is off the check still fails, but only as a warning, as
+        nothing is uploaded.
+        """
+        fixture = self._make_valid_plugin_fixture()
+        valid = {
+            "gcp_project": "demo-gcp",
+            "dataset": "agent_analytics",
+            "table": "agent_events",
+            "location": "US",
+        }
+        secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        # (settings saved, environment, what the detail says)
+        cases: tuple[tuple[dict[str, str], dict[str, str], list[str]], ...] = (
+            ({}, {}, []),
+            ({"gcp_project": "bad project!"}, {}, ["Invalid gcp_project 'bad project!'"]),
+            ({"dataset": "agent-analytics"}, {}, ["Invalid dataset 'agent-analytics'"]),
+            ({"table": "bad.table"}, {}, ["Invalid table 'bad.table'"]),
+            ({"location": "US;x"}, {}, ["Invalid BigQuery location 'US;x'"]),
+            (
+                {"gcp_project": "bad project!", "dataset": "bad-dataset!"},
+                {},
+                ["Invalid gcp_project 'bad project!'", "Invalid dataset 'bad-dataset!'"],
+            ),
+            ({}, {"BQAA_DATASET": "env-ds"}, ["Invalid dataset 'env-ds'"]),
+            ({"location": secret}, {}, ["Invalid BigQuery location"]),
+        )
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        for enabled in (True, False):
+            for saved, env, named in cases:
+                with self.subTest(enabled=enabled, saved=saved, env=env):
+                    self.config_path.write_text(
+                        json.dumps({"defaults": {"enabled": enabled, **valid, **saved}}),
+                        encoding="utf-8",
+                    )
+                    argv = [
+                        "doctor", "--config", str(self.config_path),
+                        "--workspace", str(self.workspace), "--plugin-root", str(fixture),
+                    ]
+                    rc, out, err = self._main_in_process([*argv, "--json"], extra_env=env)
+                    checks = {c["name"]: c for c in json.loads(out)["checks"]}
+                    check = checks["config_resolution"]
+                    self.assertEqual(check["ok"], not named, check)
+                    for problem in named:
+                        self.assertIn(problem, check["detail"])
+                    self.assertEqual(rc, 1 if named and enabled else 0, out + err)
+                    self.assertNotIn(secret, out + err)
+
+                    rc, out, err = self._main_in_process(argv, extra_env=env)
+                    marker = "PASS" if not named else ("FAIL" if enabled else "WARN")
+                    self.assertIn(f"  [{marker}] config_resolution: ", out)
+                    self.assertEqual(rc, 1 if named and enabled else 0, out + err)
+                    self.assertNotIn(secret, out + err)
+
+    def test_invalid_destination_errors_hide_a_secret_beside_hidden_characters(self) -> None:
+        """No command shows a secret that a hidden character splits or stands before.
+
+        The value is quoted in the error, where such a character would turn into
+        text such as `\\u200b` and keep the secret from being recognized. Left out,
+        it would glue the secret to the text before it, with the same result.
+        """
+        secret = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        flags = {
+            "gcp_project": "--gcp-project",
+            "dataset": "--dataset",
+            "table": "--table",
+            "location": "--location",
+        }
+        valid = {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"}
+        cfg = self.root / "split-cfg" / "bqaa.json"
+        cfg.parent.mkdir()
+        where = ["--config", str(cfg), "--workspace", str(self.workspace)]
+        values = [
+            f"ghp_{split}{secret}!"
+            for split in ("\x07", "\x1b[31m", "\x85", "\u200b", "\u034f", "\u2028", "\xa0", "\n")
+        ]
+        for sep in ("\n", "\t", "\x1b[31m", "\u200b"):
+            values += [f"rpt{sep}ghp_{secret}", f"Bearer{sep}{secret}"]
+        for value in values:
+            for name, flag in flags.items():
+                for as_json in ([], ["--json"]):
+                    with self.subTest(value=ascii(value), name=name, as_json=as_json):
+                        cfg.unlink(missing_ok=True)
+                        rc, out, err = self._main_in_process(
+                            ["enable", *where, flag, value, *as_json]
+                        )
+                        self.assertEqual(rc, 1, out + err)
+                        self.assertFalse(cfg.exists())
+                        shown = out + err
+
+                        cfg.write_text(
+                            json.dumps({"defaults": {**valid, name: value}}), encoding="utf-8"
+                        )
+                        rc, out, err = self._main_in_process(["doctor", *where, *as_json])
+                        self.assertEqual(rc, 1, out + err)
+                        (line,) = [ln for ln in out.splitlines() if "Invalid " in ln]
+                        shown += line + err
+
+                        cfg.write_text(json.dumps({"defaults": valid}), encoding="utf-8")
+                        rc, out, err = self._main_in_process(
+                            ["init-views", "--dry-run", *where, "--views-dataset", value, *as_json]
+                        )
+                        self.assertEqual(rc, 1, out + err)
+                        shown += out + err
+                        self.assertEqual(shown.count("[REDACTED"), 3, shown)
+                        for part in (secret[:12], secret[-12:]):
+                            self.assertNotIn(part, shown)
+
+    def test_enable_and_doctor_run_without_sql_dry_run(self) -> None:
+        """Both still check the location when the SQL dry-run tool is not installed."""
+        plugin = self._make_valid_plugin_fixture()
+        shutil.rmtree(plugin / "scripts")
+        shutil.copytree(
+            _SCRIPTS_DIR, plugin / "scripts",
+            ignore=shutil.ignore_patterns("sql_dry_run.py", "__pycache__"),
+        )
+        where = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+        good = ["--gcp-project", "demo-gcp", "--dataset", "ds"]
+        for argv, rc, shown in (
+            (["enable", *good], 0, "Enabled BigQuery Agent Analytics"),
+            (["enable", "--location", "EU"], 0, "Enabled BigQuery Agent Analytics"),
+            (["enable", "--location", "E U"], 1, "Invalid BigQuery location 'E U'"),
+            (["doctor"], 0, "[PASS] config_resolution"),
+        ):
+            with self.subTest(argv=argv):
+                proc = self._run_cli([*argv, *where], cli_path=plugin / "scripts" / "bqaa_agy.py")
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertEqual(proc.returncode, rc, proc.stdout + proc.stderr)
+                self.assertIn(shown, proc.stdout + proc.stderr)
+
+    def test_doctor_live_sends_nothing_for_an_invalid_destination(self) -> None:
+        """`doctor --live` gets no token and sends no request for an invalid name.
+
+        `..` is not escaped in a URL, so the request would be for something else.
+        The location is not part of any request, so an invalid one stops nothing.
+        """
+        import bqaa_agy  # noqa: PLC0415
+
+        valid = {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds", "table": "t"}
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        argv = [
+            "doctor", "--live", "--json", "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--plugin-root", str(self._make_valid_plugin_fixture()),
+        ]
+        provider = bqaa_agy._bq_rest.TokenProvider
+        client = bqaa_agy._bq_rest.BigQueryRestClient
+        for saved, sends in (
+            ({"gcp_project": ".."}, False),
+            ({"dataset": "agent-analytics"}, False),
+            ({"table": "."}, False),
+            ({"gcp_project": "..", "dataset": "agent-analytics", "table": ".."}, False),
+            ({"location": "U S"}, True),
+            ({}, True),
+        ):
+            with self.subTest(saved=saved):
+                self.config_path.write_text(
+                    json.dumps({"defaults": {**valid, **saved}}), encoding="utf-8"
+                )
+                self.server.gets.clear()
+                with mock.patch.object(
+                    provider, "get_token", autospec=True, side_effect=provider.get_token
+                ) as get_token, mock.patch.object(
+                    client, "check_access", autospec=True, side_effect=client.check_access
+                ) as check_access:
+                    rc, out, err = self._main_in_process(argv)
+                checks = {c["name"]: c for c in json.loads(out)["checks"]}
+                live = checks["live_bigquery"]
+                self.assertEqual(checks["config_resolution"]["ok"], not saved, out + err)
+                self.assertEqual(rc, 1 if saved else 0, out + err)
+                self.assertEqual((live["ok"], live["advisory"]), (sends, False), live)
+                self.assertEqual(check_access.call_count, int(sends))
+                self.assertEqual(get_token.called, sends)
+                self.assertEqual(bool(self.server.gets), sends, self.server.gets)
 
     def test_status_and_doctor_flag_an_unrecognized_privacy_mode(self) -> None:
         """A privacy_mode typo shows as metadata_only, with a warning, and fails `doctor`.
@@ -5492,7 +5701,7 @@ class CliAndE2ETests(unittest.TestCase):
         cfg.write_text(json.dumps({"defaults": {"dataset": "ds"}}), encoding="utf-8")
         secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
         for value, shown in (
-            ("my  ds", True),
+            ("my  svc", True),
             ("a\u200bb", False),
             ("tab\tx", False),
             ("bell\x07", False),
@@ -5502,7 +5711,7 @@ class CliAndE2ETests(unittest.TestCase):
                 with self.subTest(value=ascii(value), flags=flags):
                     rc, out, err = self._main_in_process([
                         "enable", "--local", "--workspace", str(ws), "--config", str(cfg),
-                        "--dataset", value, *flags,
+                        "--dataset", "d", "--agy-project", value, *flags,
                     ])
                     self.assertEqual(rc, 1, out + err)
                     message = json.loads(out)["error"] if flags else err
@@ -5518,10 +5727,11 @@ class CliAndE2ETests(unittest.TestCase):
                         continue
                     (command,) = commands
                     self.assertTrue(
-                        command.endswith(f" --dataset {bqaa_agy._shell_arg(value)}"), command
+                        command.endswith(f" --agy-project {bqaa_agy._shell_arg(value)}"),
+                        command,
                     )
                     if os.name != "nt":
-                        self.assertEqual(shlex.split(command)[-2:], ["--dataset", value])
+                        self.assertEqual(shlex.split(command)[-2:], ["--agy-project", value])
 
     def test_enable_refuses_blank_destination_values_in_every_scope(self) -> None:
         """A destination flag given a blank value is refused, with --local or without.
@@ -5587,6 +5797,84 @@ class CliAndE2ETests(unittest.TestCase):
                                 else:
                                     self.assertFalse((ws / ".agents").exists())
         self.assertEqual(self._spool_files(self.spool_dir), [])
+
+    def test_enable_refuses_invalid_destination_identifiers_in_every_scope(self) -> None:
+        """An invalid destination name is refused before any file is written.
+
+        Each invalid flag is named, and an existing config keeps its bytes.
+        """
+        ws = self.root / "work" / "invalid-ws"
+        ws.mkdir(parents=True)
+        cfg = self.root / "invalid-cfg" / "bqaa.json"
+        cfg.parent.mkdir()
+        # (flags given, what the error says about each invalid one)
+        cases = (
+            (["--gcp-project", "bad project!"], ["Invalid gcp_project 'bad project!'"]),
+            (["--project", "Bad-Project"], ["Invalid gcp_project 'Bad-Project'"]),
+            (["--gcp-project", "p", "--dataset", "agent-analytics"],
+             ["Invalid dataset 'agent-analytics'"]),
+            (["--table", "bad.table"], ["Invalid table 'bad.table'"]),
+            (["--location", "US;x"], ["Invalid BigQuery location 'US;x'"]),
+            (
+                ["--gcp-project", "p!", "--dataset", "d!", "--table", "t!", "--location", "l!"],
+                ["Invalid gcp_project 'p!'", "Invalid dataset 'd!'", "Invalid table 't!'",
+                 "Invalid BigQuery location 'l!'"],
+            ),
+        )
+        docs: tuple[dict[str, Any] | None, ...] = (
+            None,
+            {"defaults": {"dataset": "ds"}},
+            {"allow_workspace_destination_override": True, "defaults": {"dataset": "ds"}},
+        )
+        for doc in docs:
+            cfg.unlink(missing_ok=True)
+            cfg_bytes = None if doc is None else json.dumps(doc).encode("utf-8")
+            if cfg_bytes is not None:
+                cfg.write_bytes(cfg_bytes)
+            for scope in (["--local"], [], ["--global"]):
+                for given, named in cases:
+                    for flags in ([], ["--json"]):
+                        with self.subTest(doc=doc, scope=scope, given=given, flags=flags):
+                            rc, out, err = self._main_in_process([
+                                "enable", *scope, "--workspace", str(ws),
+                                "--config", str(cfg), *given, *flags,
+                            ])
+                            self.assertEqual(rc, 1, out + err)
+                            message = json.loads(out)["error"] if flags else err
+                            self.assertIn("Nothing was changed.", message)
+                            for problem in named:
+                                self.assertIn(problem, message)
+                            self.assertEqual(message.count("Invalid "), len(named), message)
+                            self.assertNotIn("bqaa_agy.py", message)
+                            self.assertFalse((ws / ".agents").exists())
+                            if cfg_bytes is None:
+                                self.assertFalse(cfg.exists())
+                            else:
+                                self.assertEqual(cfg.read_bytes(), cfg_bytes)
+
+    def test_enable_saves_valid_destination_identifiers_without_outer_spaces(self) -> None:
+        """Every kind of name `init-views` takes is saved, less the spaces around it."""
+        ws = self.root / "work" / "valid-ws"
+        ws.mkdir(parents=True)
+        cfg = self.root / "valid-cfg" / "bqaa.json"
+        for project, dataset, table, location in (
+            ("demo-gcp", "agent_analytics", "agent_events", "US"),
+            ("example.com:my-proj", "_DS1", "agent-events_v2", "us-central1"),
+            (" demo-gcp ", "ds ", " t", "EU\n"),
+        ):
+            with self.subTest(project=project):
+                cfg.unlink(missing_ok=True)
+                rc, out, err = self._main_in_process([
+                    "enable", "--workspace", str(ws), "--config", str(cfg),
+                    "--gcp-project", project, "--dataset", dataset,
+                    "--table", table, "--location", location,
+                ])
+                self.assertEqual(rc, 0, out + err)
+                (rule,) = json.loads(cfg.read_text(encoding="utf-8"))["projects"].values()
+                self.assertEqual(
+                    [rule[key] for key in ("gcp_project", "dataset", "table", "location")],
+                    [project.strip(), dataset.strip(), table.strip(), location.strip()],
+                )
 
     def test_enable_local_writes_destination_when_the_global_config_allows_it(self) -> None:
         """With allow_workspace_destination_override, enable --local saves the destination.
@@ -5784,7 +6072,7 @@ class CliAndE2ETests(unittest.TestCase):
         with mock.patch.object(bqaa_agy, "_IS_WINDOWS", True):
             rc, out, err = self._main_in_process([
                 "enable", "--local", "--workspace", str(ws), "--config", str(cfg),
-                "--gcp-project", "p", "--dataset", "my ds",
+                "--gcp-project", "p", "--dataset", "ds", "--agy-project", "my svc",
             ])
         self.assertEqual(rc, 1, out + err)
         (command,) = [ln for ln in err.splitlines() if ln.startswith("  bqaa_agy.py ")]
@@ -5795,7 +6083,7 @@ class CliAndE2ETests(unittest.TestCase):
             words,
             [
                 "bqaa_agy.py", "enable", "--workspace", str(ws), "--config", "<config>",
-                "--gcp-project", "p", "--dataset", "my ds",
+                "--gcp-project", "p", "--dataset", "ds", "--agy-project", "my svc",
             ],
         )
         rc, out, err = self._main_in_process(
@@ -5805,7 +6093,8 @@ class CliAndE2ETests(unittest.TestCase):
         rules = json.loads(cfg.read_text(encoding="utf-8"))["projects"]
         self.assertEqual(list(rules), [str(ws)])
         self.assertEqual(
-            (rules[str(ws)]["gcp_project"], rules[str(ws)]["dataset"]), ("p", "my ds")
+            rules[str(ws)],
+            {"enabled": True, "gcp_project": "p", "dataset": "ds", "agy_project": "my svc"},
         )
         self.assertFalse((ws / ".agents").exists())
 
@@ -6142,20 +6431,20 @@ class CliAndE2ETests(unittest.TestCase):
         # (flags given, what the command repeats, the project rule it saves)
         cases = (
             (
-                ["--gcp-project", "p", "--dataset=-d", "--agy-project=-svc", "--tag=-k=v"],
-                f" --gcp-project p --dataset=-d --agy-project=-svc --tag={arg('-k=v')}",
+                ["--gcp-project", "p", "--dataset", "d", "--agy-project=-svc", "--tag=-k=v"],
+                f" --gcp-project p --dataset d --agy-project=-svc --tag={arg('-k=v')}",
                 {
                     "enabled": True,
                     "gcp_project": "p",
-                    "dataset": "-d",
+                    "dataset": "d",
                     "agy_project": "-svc",
                     "tags": {"-k": "v"},
                 },
             ),
             (
-                ["--table=--json", "--agy-project", ""],
-                f" --table=--json --agy-project {arg('')}",
-                {"enabled": True, "table": "--json", "agy_project": label},
+                ["--table", "t", "--agy-project", "", "--tag=--json=v"],
+                f" --table t --agy-project {arg('')} --tag={arg('--json=v')}",
+                {"enabled": True, "table": "t", "agy_project": label, "tags": {"--json": "v"}},
             ),
         )
         for given, repeated, rule in cases:
@@ -6195,7 +6484,7 @@ class CliAndE2ETests(unittest.TestCase):
             with self.subTest(flags=flags):
                 rc, out, err = self._main_in_process([
                     "enable", "--local", "--workspace", str(ws), "--config", str(cfg),
-                    "--dataset", "Cookie:", "--table", "sid=123456", *flags,
+                    "--dataset", "d", "--agy-project", "Cookie:", "--tag", "sid=123456", *flags,
                 ])
                 self.assertEqual(rc, 1, out + err)
                 message = json.loads(out)["error"] if flags else err
@@ -10023,6 +10312,439 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual(started(ws_c, (drainer.ROUTING_UNAVAILABLE,), **api_base, **trace), [])
         self.assertEqual(started(ws_c, BQAA_DRY_RUN="true", **trace), [])
         self.assertEqual(started(ws_c, **api_base), [])
+
+    def test_doctor_shows_rejected_rows_and_why_until_they_are_delivered(self) -> None:
+        """`doctor --live` fails while dead-letter/ holds rows BigQuery refused.
+
+        The identity can read the dataset and table, so live_bigquery passes. The
+        last refusal stays in `status` and `doctor` after an idle `flush`, and goes
+        once `backfill` delivers the rows.
+        """
+        rule = {"enabled": True, "gcp_project": "p-refused", "dataset": "ds"}
+        self._write_global_config({"projects": {str(self.workspace): rule}})
+        where = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+
+        def _run(*argv: str) -> tuple[int, dict[str, Any]]:
+            rc, out, err = self._main_in_process([*argv, *where, "--json"])
+            self.assertTrue(out, err)
+            return rc, json.loads(out)
+
+        def _doctor() -> tuple[int, Any]:
+            rc, payload = _run("doctor", "--live")
+            checks = {c["name"]: c for c in payload["checks"]}
+            self.assertTrue(checks["live_bigquery"]["ok"], payload)
+            self.assertEqual(payload["ok"], rc == 0)
+            return rc, checks.get("dead_letter")
+
+        dest = self._queue_sample_rows("p-refused", "evt-1", "evt-2")
+        dead_dir = spool.dead_letter_dir(dest)
+        clean = {
+            "name": "dead_letter", "ok": True, "advisory": False,
+            "detail": f"no dead-letter files in {dead_dir}",
+        }
+        self.assertEqual(_doctor(), (0, clean))
+
+        refusal = "Access Denied: Streaming insert is not allowed in the free tier"
+        self.server.insert_status = 403
+        self.server.insert_body = {
+            "error": {
+                "code": 403,
+                "status": "PERMISSION_DENIED",
+                "message": refusal,
+                "errors": [{"reason": "accessDenied", "message": refusal}],
+            }
+        }
+        rc, flushed = _run("flush")
+        self.assertEqual((rc, flushed["rows_dead_lettered"]), (1, 2), flushed)
+        detail = (
+            f"1 file(s), 2 row(s) in {dead_dir}; last error: HTTP 403: {refusal}. "
+            "Fix the cause, then run backfill to send them again"
+        )
+        refused = {"name": "dead_letter", "ok": False, "advisory": False, "detail": detail}
+        self.assertEqual(_doctor(), (1, refused))
+
+        # A flush with nothing left to send keeps the reason.
+        rc, flushed = _run("flush")
+        self.assertEqual((rc, flushed["destinations"][0]["outcome"]), (0, "idle"), flushed)
+        last = _run("status")[1]["spool"]["last_drain_status"]
+        self.assertEqual((last["outcome"], last["last_error"]), ("idle", f"HTTP 403: {refusal}"))
+        self.assertEqual(_doctor(), (1, refused))
+        rc, out, err = self._main_in_process(["doctor", *where])
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn(f"\n  [FAIL] dead_letter: {detail}\n", out)
+
+        # While the workspace does not trace, the rows are a warning.
+        self._write_global_config({"projects": {str(self.workspace): {**rule, "enabled": False}}})
+        self.assertEqual(_doctor(), (0, {**refused, "advisory": True}))
+        rc, out, err = self._main_in_process(["doctor", *where])
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn(f"\n  [WARN] dead_letter: {detail}\n", out)
+        self._write_global_config({"projects": {str(self.workspace): rule}})
+
+        self.server.insert_status = 200
+        self.server.insert_body = {}
+        rc, replayed = _run("backfill")
+        self.assertEqual((rc, replayed["drain"]["rows_sent"]), (0, 2), replayed)
+        self.assertIsNone(_run("status")[1]["spool"]["last_drain_status"]["last_error"])
+        self.assertEqual(_doctor(), (0, clean))
+
+    def test_doctor_warns_on_dead_letter_files_without_rows_and_fails_on_an_unreadable_folder(
+        self,
+    ) -> None:
+        rule = {"enabled": True, "gcp_project": "p-refused", "dataset": "ds"}
+        self._write_global_config({"projects": {str(self.workspace): rule}})
+
+        def _doctor() -> tuple[int, Any]:
+            rc, out, err = self._main_in_process([
+                "doctor", "--json",
+                "--config", str(self.config_path), "--workspace", str(self.workspace),
+            ])
+            self.assertTrue(out, err)
+            return rc, {c["name"]: c for c in json.loads(out)["checks"]}.get("dead_letter")
+
+        dest = self._queue_sample_rows("p-refused", "evt-1")
+        dead_dir = spool.dead_letter_dir(dest)
+        corrupt = dest / "0-corrupt.json"
+        corrupt.write_text("{", encoding="utf-8")
+        spool.quarantine_corrupt_file(dest, corrupt, "not JSON")
+        self.assertEqual(
+            _doctor(),
+            (
+                0,
+                {
+                    "name": "dead_letter", "ok": False, "advisory": True,
+                    "detail": f"1 file(s), 0 row(s) in {dead_dir}",
+                },
+            ),
+        )
+
+        # Rows that cannot be counted are never reported as none.
+        shutil.rmtree(dead_dir)
+        dead_dir.write_text("", encoding="utf-8")
+        rc, check = _doctor()
+        self.assertEqual((rc, check["ok"], check["advisory"]), (1, False, False), check)
+        self.assertTrue(check["detail"].startswith("cannot read the spool: "), check)
+
+    def _dead_letter_run(
+        self, command: str, *, enabled: bool = True, **settings: Any
+    ) -> tuple[int, dict[str, Any]]:
+        """Runs `command --json` for a workspace of p-refused; returns rc and payload."""
+        rule = {"enabled": enabled, "gcp_project": "p-refused", "dataset": "ds", **settings}
+        self._write_global_config({"projects": {str(self.workspace): rule}})
+        return self._dead_letter_run_as_is(command)
+
+    def _dead_letter_run_as_is(
+        self, command: str, **env: str
+    ) -> tuple[int, dict[str, Any]]:
+        """As _dead_letter_run, with the global config as it is."""
+        rc, out, err = self._main_in_process(
+            [
+                command, "--json",
+                "--config", str(self.config_path), "--workspace", str(self.workspace),
+            ],
+            extra_env=env,
+        )
+        self.assertTrue(out, err)
+        return rc, json.loads(out)
+
+    @staticmethod
+    def _dead_letter_check(payload: dict[str, Any]) -> dict[str, Any]:
+        return {c["name"]: c for c in payload["checks"]}["dead_letter"]
+
+    def _reject_queued_rows(self, dest: Path) -> Path:
+        """Moves the one queued envelope of `dest` to dead-letter/; returns its new path."""
+        (queued,) = spool.list_pending_files(dest)
+        envelope = spool.read_envelope(queued)
+        queued.unlink()
+        return spool.quarantine_rows(dest, envelope, envelope["rows"], "refused")
+
+    def test_doctor_fails_on_a_dead_letter_file_that_backfill_cannot_read(self) -> None:
+        """A link or a file without access fails `doctor`, traced or not, as it fails `backfill`."""
+        dest = self._queue_sample_rows("p-refused", "evt-1")
+        (queued,) = spool.list_pending_files(dest)
+        envelope = spool.read_envelope(queued)
+        dead_dir = spool.dead_letter_dir(dest)
+
+        def _check(name: str, others: str = "") -> None:
+            detail = (
+                f"backfill cannot read 1 file(s) in {dead_dir} (a link, or no access), "
+                f"such as {name}{others}"
+            )
+            for enabled in (True, False):
+                rc, payload = self._dead_letter_run("doctor", enabled=enabled)
+                self.assertEqual(
+                    (rc, {c["name"]: c for c in payload["checks"]}["dead_letter"]),
+                    (1, {"name": "dead_letter", "ok": False, "advisory": False, "detail": detail}),
+                )
+            rc, payload = self._dead_letter_run("backfill", enabled=True)
+            self.assertEqual((rc, payload["replayed"]["failed_files"]), (1, 1), payload)
+
+        with self.subTest("a link"):
+            dead_dir.mkdir(mode=0o700)
+            target = self.root / "elsewhere.json"
+            target.write_text(json.dumps(envelope), encoding="utf-8")
+            link = dead_dir / "dl-link.json"
+            self._symlink_or_skip(target, link)
+            try:
+                _check(link.name)
+            finally:
+                link.unlink()
+        if os.name == "posix" and os.geteuid() != 0:
+            locked = spool.quarantine_rows(dest, envelope, envelope["rows"], "refused")
+            os.chmod(locked, 0o000)
+            with self.subTest("no access"):
+                _check(locked.name)
+            with self.subTest("no access, beside a file with rows"):
+                spool.quarantine_rows(dest, envelope, envelope["rows"], "refused")
+                _check(
+                    locked.name,
+                    f". 2 file(s), 1 row(s) in {dead_dir}. "
+                    "Fix the cause, then run backfill to send them again",
+                )
+
+    def test_doctor_fails_on_an_unreadable_spool_while_the_workspace_does_not_trace(self) -> None:
+        """A spool that cannot be read fails `doctor`, as it does `status`, with tracing off."""
+        dest = self._queue_sample_rows("p-refused", "evt-1")
+        dead_dir = spool.dead_letter_dir(dest)
+
+        def _check() -> None:
+            self.assertEqual(self._dead_letter_run("status", enabled=False)[0], 1)
+            rc, payload = self._dead_letter_run("doctor", enabled=False)
+            check = {c["name"]: c for c in payload["checks"]}["dead_letter"]
+            self.assertEqual((rc, check["ok"], check["advisory"]), (1, False, False), check)
+            self.assertTrue(check["detail"].startswith("cannot read the spool: "), check)
+
+        with self.subTest("dead-letter is a file"):
+            dead_dir.write_text("", encoding="utf-8")
+            try:
+                _check()
+            finally:
+                dead_dir.unlink()
+        if os.name == "posix" and os.geteuid() != 0:
+            with self.subTest("no access to the queue"):
+                os.chmod(dest, 0o000)
+                try:
+                    _check()
+                finally:
+                    os.chmod(dest, 0o700)
+        with self.subTest("dead-letter is a link"):
+            elsewhere = self.root / "elsewhere"
+            elsewhere.mkdir(mode=0o700)
+            self._symlink_or_skip(elsewhere, dead_dir)
+            _check()
+
+    def test_doctor_checks_the_dead_letters_that_backfill_sends_if_the_config_is_unreadable(
+        self,
+    ) -> None:
+        """While the global config cannot be read, `doctor` does not look at the dry-run queue."""
+        dest = self._queue_sample_rows("p-refused", "evt-1", "evt-2")
+        dead_dir = self._reject_queued_rows(dest).parent
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_bytes(b"[]")
+        env = {"BQAA_PROJECT_ID": "p-refused", "BQAA_DATASET": "ds"}
+        check = self._dead_letter_check(self._dead_letter_run_as_is("doctor", **env)[1])
+        self.assertEqual(
+            check,
+            {
+                "name": "dead_letter", "ok": False, "advisory": True,
+                "detail": f"1 file(s), 2 row(s) in {dead_dir}. "
+                "Fix the cause, then run backfill to send them again",
+            },
+        )
+
+        self._symlink_or_skip(self.root / "elsewhere.json", dead_dir / "dl-link.json")
+        rc, payload = self._dead_letter_run_as_is("doctor", **env)
+        check = self._dead_letter_check(payload)
+        self.assertEqual((rc, check["ok"], check["advisory"]), (1, False, False), check)
+        rc, payload = self._dead_letter_run_as_is("backfill", **env)
+        self.assertEqual((rc, payload["dest_dir"]), (1, str(dest)), payload)
+
+    def test_doctor_does_not_follow_a_link_on_the_way_to_the_dead_letters(self) -> None:
+        """A link in place of the spool directory or a queue fails the check, dangling or not."""
+        dest = self._queue_sample_rows("p-refused", "evt-1")
+        self._reject_queued_rows(dest)
+        dry_dir = self.spool_dir / spool.DRY_RUN_DIRNAME
+        dry_dest = dry_dir / dest.name
+        shutil.copytree(dest, dry_dest)
+        for path in (dry_dir, dry_dest, dry_dest / dest.name):
+            if path.is_dir():
+                os.chmod(path, 0o700)
+        aside = self.root / "aside"
+        for label, linked, dry_run in (
+            ("spool directory", self.spool_dir, False),
+            ("dry-run directory", dry_dir, True),
+            ("queue", dest, False),
+            ("dry-run queue", dry_dest, True),
+        ):
+            for dangling in (False, True):
+                with self.subTest(label, dangling=dangling):
+                    os.replace(linked, aside)
+                    try:
+                        self._symlink_or_skip(
+                            self.root / "nowhere" if dangling else aside, linked
+                        )
+                        rc, payload = self._dead_letter_run("doctor", dry_run=dry_run)
+                    finally:
+                        if linked.is_symlink():
+                            self._remove_symlink(linked)
+                        os.replace(aside, linked)
+                    check = self._dead_letter_check(payload)
+                    self.assertEqual((rc, check["ok"], check["advisory"]), (1, False, False), check)
+                    self.assertEqual(
+                        check["detail"],
+                        f"cannot read the spool: Refusing symlink directory: {linked}",
+                    )
+
+    def test_dead_letters_are_not_inspected_through_a_linked_queue(self) -> None:
+        """The helper refuses a link in place of the queue on its own, without `doctor`."""
+        dest = self._queue_sample_rows("p-refused", "evt-1")
+        self._reject_queued_rows(dest)
+        self.assertEqual(spool.inspect_dead_letters(dest), (1, 1, []))
+        link = self.root / "linked-queue"
+        self._symlink_or_skip(dest, link)
+        with self.assertRaisesRegex(spool.SpoolSecurityError, "Refusing symlink directory"):
+            spool.inspect_dead_letters(link)
+
+    def test_doctor_reads_the_dead_letters_it_listed(self) -> None:
+        """A link swapped in between listing and opening is not followed."""
+        if os.name != "posix":
+            self.skipTest("directory file descriptors need POSIX")
+        dest = self._queue_sample_rows("p-refused", "evt-1")
+        rejected = self._reject_queued_rows(dest)
+        dead_dir = rejected.parent
+        # Another folder with a file of the same name and more rows.
+        other = self.root / "other"
+        other.mkdir(mode=0o700)
+        envelope = spool.read_envelope(rejected)
+        spool.write_envelope_atomic(
+            other, {**envelope, "rows": envelope["rows"] * 5}, filename=rejected.name
+        )
+        real_read = spool._open_regular_nofollow_read
+
+        def _doctor_with(swap: Any) -> dict[str, Any]:
+            swaps = [swap]
+
+            def _swap_then_read(path: Path, **kwargs: Any) -> bytes:
+                if path.parent == dead_dir and swaps:
+                    swaps.pop()()
+                return real_read(path, **kwargs)
+
+            with mock.patch.object(
+                spool, "_open_regular_nofollow_read", side_effect=_swap_then_read
+            ):
+                payload = self._dead_letter_run("doctor")[1]
+            self.assertEqual(swaps, [])
+            return self._dead_letter_check(payload)
+
+        aside = self.root / "aside"
+
+        def _swap_folder() -> None:
+            os.replace(dead_dir, aside)
+            os.symlink(other, dead_dir)
+
+        with self.subTest("the folder"):
+            try:
+                check = _doctor_with(_swap_folder)
+            finally:
+                dead_dir.unlink()
+                os.replace(aside, dead_dir)
+            self.assertIn(f"1 file(s), 1 row(s) in {dead_dir}", check["detail"])
+
+        def _swap_file() -> None:
+            rejected.unlink()
+            os.symlink(other / rejected.name, rejected)
+
+        with self.subTest("a file"):
+            check = _doctor_with(_swap_file)
+            self.assertEqual((check["ok"], check["advisory"]), (False, False), check)
+            self.assertIn(f"such as {rejected.name}", check["detail"])
+
+    def test_a_secret_split_by_hidden_characters_is_not_shown(self) -> None:
+        """No character that is not shown, nor two kinds of them, splits a secret in `doctor`."""
+        import bqaa_agy  # noqa: PLC0415
+
+        ansi, invisible = "\x1b[31m", "\u202e"
+        splits = {
+            "ANSI": ansi,
+            "invisible": invisible,
+            "ANSI, invisible": ansi + invisible,
+            "invisible, ANSI": "\u200b" + ansi,
+            "invisible, ANSI, invisible": "\u200b" + ansi + invisible,
+            "ANSI, control, invisible": ansi + "\x00" + invisible,
+            "newline": "\n",
+            "ANSI, newline, invisible": ansi + "\r\n" + invisible,
+            "tab": "\t",
+        }
+        for start, body in (
+            ("ya29.", "a0AfB_byC1234567890abcdef1234567890"),
+            ("ghp_", "1234567890abcdef1234567890abcdef1234"),
+            ("token=", "abcdef0123456789abcdef"),
+        ):
+            secret = start + body
+            for label, hidden in splits.items():
+                with self.subTest(start, split=label):
+                    for at in range(1, len(secret)):
+                        split = secret[:at] + hidden + secret[at:]
+                        shown = bqaa_agy._shown_diag(f"HTTP 403: Access Denied {split} for x")
+                        self.assertTrue(shown.startswith("HTTP 403: Access Denied "), shown)
+                        joined = "".join(shown.split())
+                        for i in range(len(body) - 9):
+                            self.assertNotIn(body[i : i + 10], joined, f"split at {at}")
+
+        # Only that is hidden: any other text is shown as it is, on one line.
+        self.assertEqual(
+            bqaa_agy._shown_diag('HTTP 403: {\n\t"message": "Access Denied: Table p:ds.t"\n}'),
+            'HTTP 403: { "message": "Access Denied: Table p:ds.t" }',
+        )
+
+    def test_doctor_redacts_and_caps_what_it_says_about_dead_letters(self) -> None:
+        """The folder, a file name, and the last error are shown without secrets or controls."""
+        secret = "1234567890abcdef1234567890abcdef1234"
+        invisible = "\u202e\u200b"
+        names = {"invisible characters": invisible}
+        if os.name != "nt":  # Windows allows no control character in a name.
+            names["control characters"] = f"\x1b[31m\n{invisible}"
+
+        def _detail() -> str:
+            detail = self._dead_letter_check(self._dead_letter_run("doctor")[1])["detail"]
+            self.assertNotIn(secret, detail)
+            self.assertTrue(detail.isprintable(), ascii(detail))
+            return detail
+
+        for label, hidden in names.items():
+            with self.subTest(names=label):
+                self.spool_dir = self.root / f"sp{hidden}ool gh{hidden}p_{secret}"
+                dest = self._queue_sample_rows("p-refused", "evt-1")
+                rejected = self._reject_queued_rows(dest)
+                # As an earlier version, or something else, may have written it.
+                error = (
+                    f"HTTP 403: \x1b[31m{invisible}Authorization: Bearer {secret} "
+                    f"gh\x1b[31m{invisible}p_{secret}\n"
+                )
+                spool.status_file(dest).write_text(
+                    json.dumps({"outcome": "rejected", "last_error": error + "word " * 900}),
+                    encoding="utf-8",
+                )
+                detail = _detail()
+                self.assertTrue(detail.startswith("1 file(s), 1 row(s) in "), detail)
+                (last_error,) = re.findall(r"last error: (HTTP 403: .*)\. Fix the cause", detail)
+                self.assertLessEqual(len(last_error), 1000)
+
+                # An error that names the folder is shown the same way.
+                dead_dir = rejected.parent
+                aside = self.root / "aside"
+                os.replace(dead_dir, aside)
+                dead_dir.write_text("", encoding="utf-8")
+                detail = _detail()
+                self.assertTrue(detail.startswith("cannot read the spool: "), detail)
+                dead_dir.unlink()
+                os.replace(aside, dead_dir)
+
+                # Last, as it skips where links are unavailable.
+                self._symlink_or_skip(rejected, dead_dir / f"dl{hidden} gh{hidden}p_{secret} .json")
+                detail = _detail()
+                self.assertTrue(detail.startswith("backfill cannot read 1 file(s) in "), detail)
+                self.assertIn(", such as dl", detail)
 
     def test_status_and_doctor_show_a_queue_that_flush_and_the_hooks_keep(self) -> None:
         """`status` and `doctor` say why `flush` and the hooks leave a queue unsent.

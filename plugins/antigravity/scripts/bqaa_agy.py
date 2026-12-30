@@ -2565,6 +2565,29 @@ def _copy_parent_rule(
     return notices
 
 
+def _destination_problems(
+    gcp_project: str | None, dataset: str | None, table: str | None, location: str | None
+) -> list[str]:
+    """What makes each of these names invalid; one that is not set is skipped.
+
+    Two values may only hold a secret together, so redact what is printed.
+    """
+    problems: list[str] = []
+    for value, validate in (
+        (gcp_project, _bq_rest.validate_gcp_project),
+        (dataset, _bq_rest.validate_dataset_id),
+        (table, _bq_rest.validate_table_id),
+        (location, _bq_rest.validate_location),
+    ):
+        if not value:
+            continue
+        try:
+            validate(value)
+        except ValueError as exc:
+            problems.append(str(exc))
+    return problems
+
+
 def _cmd_enable(args: argparse.Namespace) -> int:
     blank = [
         flag
@@ -2580,6 +2603,18 @@ def _cmd_enable(args: argparse.Namespace) -> int:
         raise ValueError(
             f"Refusing enable with a blank value for {', '.join(blank)}: give a "
             "non-empty value, or leave the flag out. Nothing was changed."
+        )
+    # The resolver ignores spaces around these values, so they are not saved.
+    for name in ("gcp_project", "dataset", "table", "location"):
+        if getattr(args, name) is not None:
+            setattr(args, name, getattr(args, name).strip())
+    problems = _destination_problems(
+        args.gcp_project, args.dataset, args.table, args.location
+    )
+    if problems:
+        raise ValueError(
+            "Refusing enable with an invalid destination. Nothing was changed.\n"
+            + "\n".join(problems)
         )
     workspace = _require_resolved_workspace(args.workspace)
     cfg_path = _require_resolved_config_path(args.config)
@@ -2732,11 +2767,19 @@ def _cmd_enable(args: argparse.Namespace) -> int:
         for line in (
             f"Enabled BigQuery Agent Analytics ({scope}) in {written_path}",
             f"  agy_project : {out['effective']['agy_project']}",
-            f"  destination : {out['effective']['gcp_project']}.{out['effective']['dataset']}.{out['effective']['table']}",
+            f"  destination : {effective['gcp_project'] or '<unset>'}.{effective['dataset']}.{effective['table']}",
+            f"  effective   : enabled={effective['enabled']}, dry_run={effective['dry_run']}",
             f"  privacy_mode: {out['effective']['privacy_mode']}",
             *_project_key_lines(workspace, project_key, aliases_updated),
         )
     ]
+    if args.dry_run:
+        text_lines.append("  note        : Saved dry_run=true in the config.")
+    if not effective["gcp_project"]:
+        text_lines.append(
+            "  warning     : No GCP project is configured. Set --gcp-project "
+            "on a workspace or global enable before sending rows."
+        )
     for notice in notices:
         text_lines.append(f"  note        : {notice}")
     _emit(
@@ -3618,7 +3661,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         f"Status for workspace: {workspace}",
         f"  enabled       : {payload['enabled']} (dry_run={payload['dry_run']})",
         f"  agy_project   : {_sanitize_terminal_text(str(payload['agy_project']))}",
-        f"  destination   : {payload['gcp_project']}.{payload['dataset']}.{payload['table']} ({payload['location']})",
+        f"  destination   : {payload['gcp_project'] or '<unset>'}.{payload['dataset']}.{payload['table']} ({payload['location']})",
         f"  privacy_mode  : {payload['privacy_mode']}",
         f"  plugin data   : {plugin_data_display} [{payload['plugin_data']['source']}]",
         f"  token source  : {token_source_text}",
@@ -3733,6 +3776,55 @@ def _check_hooks_json(plugin_root: Path) -> tuple[bool, str]:
     return True, f"{len(events_found)} hook events validated"
 
 
+def _shown_diag(text: Any) -> str:
+    """`text` for one line of output: redacted, at most 1000 characters, nothing hidden.
+
+    A tab or newline is not shown either, so it is redacted as any other control
+    character is: one that splits a secret does not hide it from redaction.
+    """
+    one_line = str(text).replace("\t", "\0").replace("\n", "\0")
+    shown = _sanitize_terminal_text(_redact_display_line(one_line))
+    # Cut only once redacted, as redaction cannot recognize part of a secret.
+    return shown if len(shown) <= 1000 else f"{shown[:997]}..."
+
+
+def _check_dead_letters(cfg: Any) -> tuple[bool, bool, str]:
+    """The `dead_letter` check of `doctor`: ok, advisory, and the detail.
+
+    A spool, or a file in dead-letter/, that cannot be read is always a failure.
+    Waiting rows are one while the workspace traces, and a warning otherwise. A
+    file without rows (a corrupt envelope) is only a warning, as backfill has
+    nothing to send from it.
+    """
+    # The queue that backfill takes, see drainer.queue_config.
+    cfg = _drainer.queue_config(cfg)
+    dest = _spool.destination_dir(cfg)
+    dead_dir = _shown_diag(_spool.dead_letter_dir(dest))
+    try:
+        _spool.refuse_linked_dirs(dest, root_boundary=_spool._spool_root(cfg))
+        files, rows, unreadable = _spool.inspect_dead_letters(dest)
+    except OSError as exc:
+        return False, False, f"cannot read the spool: {_shown_diag(exc)}"
+    if not files:
+        return True, False, f"no dead-letter files in {dead_dir}"
+    blocked = (
+        f"backfill cannot read {len(unreadable)} file(s) in {dead_dir} (a link, or no "
+        f"access), such as {_shown_diag(unreadable[0])}"
+        if unreadable
+        else ""
+    )
+    detail = f"{files} file(s), {rows} row(s) in {dead_dir}"
+    if not rows:
+        return False, not blocked, blocked or detail
+    last_error = (_spool.read_drain_status(dest) or {}).get("last_error")
+    if last_error:
+        detail += f"; last error: {_shown_diag(last_error)}"
+    detail += ". Fix the cause, then run backfill to send them again"
+    if blocked:
+        return False, False, f"{blocked}. {detail}"
+    return False, not bool(getattr(cfg, "enabled", False)), detail
+
+
 def _resolve_plugin_root(raw: Any) -> Path:
     """The dir that --plugin-root names for init and doctor; unset means this plugin.
 
@@ -3784,11 +3876,21 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     invalid_enabled = _invalid_enabled_warnings(cfg)
     if invalid_enabled:
         _record("enabled", False, "; ".join(invalid_enabled), advisory=not cfg_enabled)
+    problems = _destination_problems(
+        gcp_project, dataset, table, str(getattr(cfg, "location", "") or "")
+    )
     if cfg_enabled and (not gcp_project or not dataset):
         _record(
             "config_resolution",
             False,
             "logging is enabled but gcp_project or dataset is empty",
+        )
+    elif problems:
+        _record(
+            "config_resolution",
+            False,
+            _redact_display_line("; ".join(problems)),
+            advisory=not cfg_enabled,
         )
     else:
         _record(
@@ -3858,6 +3960,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         )
         _record("state_permissions", st_ok, f"{state_dir_raw}: {st_msg}")
 
+    dl_ok, dl_advisory, dl_detail = _check_dead_letters(cfg)
+    _record("dead_letter", dl_ok, dl_detail, advisory=dl_advisory)
+
     if _upload_hold_checked(cfg):
         held = _upload_hold(cfg, cfg_path)
         _record(
@@ -3876,6 +3981,13 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 "live_bigquery",
                 False,
                 "cannot run --live check without gcp_project and dataset configured",
+            )
+        elif _destination_problems(gcp_project, dataset, table, None):
+            # A name such as `..` would change what a request is for.
+            _record(
+                "live_bigquery",
+                False,
+                "cannot run --live check with an invalid destination (see config_resolution)",
             )
         else:
             client = _bq_rest.BigQueryRestClient.from_config(cfg)
@@ -5621,7 +5733,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--non-interactive", action="store_true", default=False)
     p_init.add_argument("--skip-doctor", action="store_true", default=False)
     p_init.add_argument("--skip-smoke", action="store_true", default=False)
-    p_init.add_argument("--dry-run", action="store_true", default=False)
+    p_init.add_argument(
+        "--dry-run", action="store_true", default=False,
+        help="Preview setup without writing the config or sending a smoke event.",
+    )
     p_init.add_argument("--plugin-root", default=None, help="Override plugin root directory for validation.")
     p_init.set_defaults(func=_cmd_init)
 
@@ -5635,7 +5750,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_enable.add_argument("--privacy-mode", choices=("full", "metadata_only"), default=None)
     p_enable.add_argument("--tag", action="append", default=[], help="KEY=VALUE metadata tag.")
     p_enable.add_argument("--no-auto-create-table", action="store_true", default=False)
-    p_enable.add_argument("--dry-run", action="store_true", default=False)
+    p_enable.add_argument(
+        "--dry-run", action="store_true", default=False,
+        help="Save dry_run=true in the config. Use init --dry-run to preview setup.",
+    )
     scope_en = p_enable.add_mutually_exclusive_group()
     scope_en.add_argument("--global", dest="is_global", action="store_true", default=False)
     scope_en.add_argument("--local", action="store_true", default=False)

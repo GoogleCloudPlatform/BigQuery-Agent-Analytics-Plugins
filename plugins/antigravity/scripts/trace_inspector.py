@@ -49,7 +49,7 @@ import re
 import stat
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -1032,289 +1032,59 @@ class _TranscriptCursor:
 # --- source discovery ---------------------------------------------------------------
 
 
-class _ToolRow:
-    """What a tool row tells of its call, and how the call ended."""
-
-    def __init__(self, row: dict[str, Any], attrs: dict[str, Any], number: int, at: float) -> None:
-        call_id, span = attrs.get("tool_call_id"), row.get("span_id")
-        self.call_id = call_id if isinstance(call_id, str) else ""
-        self.span = span if isinstance(span, str) else ""
-        # The names of the call. Rows that `import` writes have a span of their own.
-        self.names = [("id", self.call_id)] if self.call_id else []
-        self.names += [("span", self.span)] if self.span else []
-        # The tool, if known, and the type of a transcript row's step.
-        tool, kind = attrs.get("tool_name"), attrs.get("step_type")
-        self.tool = tool if isinstance(tool, str) and tool not in ("unknown", "generic") else ""
-        self.kind = kind if isinstance(kind, str) else ""
-        self.failed = row.get("status") == "ERROR"
-        self.exit_code = _strict_int(attrs.get("exit_code"))
-        # Its place in the order in which the rows were written, and its time.
-        self.number = number
-        self.at = at
-
-
-class _Provisional:
-    """A provisional TOOL_COMPLETED row that no transcript row has replaced yet."""
-
-    def __init__(
-        self, index: int, end: _ToolRow, started: bool, earlier: float | None, turn: float | None
-    ) -> None:
-        self.index = index
-        self.end = end
-        # Whether a hook row of its step was written before it, such as its TOOL_STARTING.
-        self.started = started
-        # When the last earlier call with its step was, and when its turn started, if known.
-        self.earlier = earlier
-        self.turn = turn
-        # Whether another call had its step after it.
-        self.passed = False
-
-    def can_be_of_tool(self, other: _ToolRow) -> bool:
-        """Whether both rows can be of one tool, by the names they give."""
-        mine, its = self.end.tool, other.tool
-        if not (mine and its) or mine == its:
-            return True
-        if its != other.kind.lower():
-            return False
-        # That is only the type of the step, and most types can be of a tool with another
-        # name. That is not enough to hide a failure, unless the rows share an ID or span.
-        if not _require("transcript").step_type_fits_tool(other.kind, mine):
-            return False
-        shared = any(name in other.names for name in self.end.names)
-        return shared or not self.end.failed or its == "run_command"
-
-    def is_of(self, other: _ToolRow, otherwise: bool) -> bool:
-        """Whether both rows are of one call. `otherwise` is the answer if an ID is missing.
-
-        Rows of two tools are never of one call, whatever else they share. One ID with two
-        spans is a conflict: a call has one span, and a hook without an ID could take that
-        of an earlier call with its step.
-        """
-        if not self.can_be_of_tool(other):
-            return False
-        mine, its = self.end.call_id, other.call_id
-        if not (mine and its):
-            return otherwise
-        spans = {self.end.span, other.span} - {""}
-        return mine == its and len(spans) < 2
-
-    def may_be_of(self, step: _ToolRow) -> bool:
-        """Whether a transcript row without an ID can be of its call, by the step's time."""
-        if self.passed:
-            return False
-        # `import` writes the steps of earlier calls again, or those of later ones. A step
-        # without a time has the time its row was written, after the call ended, which does
-        # not tell the call.
-        return step.at <= self.end.at and (self.earlier is None or self.earlier < step.at)
-
-    def may_have(self, step: _ToolRow) -> bool:
-        """Whether a transcript row can be of the call of this hook row, by the step's time.
-
-        Not so for a step from before the last earlier call with its number, or from
-        before the second in which its turn started, if an earlier one can have it. The
-        tools do not tell, as the row can have the planner's name for the same one.
-        """
-        if self.end.call_id and step.call_id:
-            return self.end.call_id == step.call_id
-        in_time = self.earlier is None or self.earlier < step.at
-        return in_time and (self.turn is None or math.floor(self.turn) <= step.at)
-
-    def is_failure_of(self, step: _ToolRow, unnumbered: int) -> bool:
-        """Whether a transcript row without an ID is known to be of its call, which failed.
-
-        A row of another call would hide the failure, so any doubt is a no: the step must
-        have been created in the same turn, before the hook ran, and show the same failure,
-        with the exit code that the hook saw, if any. A timeout, say, does not have it. One
-        span, which no imported row shares, does not prove it: without IDs, a later call
-        with the same step has it too. With a step from before the second in which the call
-        ended it does, and the turn and the failure need no check. After row `unnumbered`,
-        the last start without a step, nothing does, as that can be of such a later call.
-        """
-        if self.end.number < unnumbered:
-            return False
-        after = [] if self.earlier is None else [self.earlier]
-        same_span = self.end.span != "" and self.end.span == step.span
-        if not same_span or step.at >= math.floor(self.end.at):
-            if self.turn is None or not step.failed:
-                return False
-            if self.end.exit_code not in (None, step.exit_code):
-                return False
-            after.append(self.turn)
-        return not self.passed and all(at < step.at for at in after) and step.at <= self.end.at
-
-    def is_replaced_by(self, step: _ToolRow, unnumbered: int) -> bool:
-        """Whether a transcript row of its step shows how its call ended."""
-        if self.end.failed and not step.failed and step.exit_code is None:
-            return False
-        guess = self.is_failure_of(step, unnumbered) if self.end.failed else self.may_be_of(step)
-        return self.is_of(step, guess)
-
-
-def _place_of_call(
-    calls: Sequence[tuple[tuple[Any, ...], _Provisional]], step: _ToolRow, replaced: set[int]
-) -> tuple[Any, ...] | None:
-    """The place of the last hook row that a transcript row without a known call comes after.
-
-    `calls` has the starts and the provisional ends of the calls with its number. It comes
-    after an end that it replaced or that can be its own and has its exit code, or else
-    after a start that it can be of. If it is not of a call that was over by the second in
-    which the step was created, it is of a later one, so it comes after that end too. If
-    there is no such row, its time alone tells its place.
-    """
-    for place, call in reversed(calls):
-        same = step.exit_code is not None and step.exit_code == call.end.exit_code
-        same = same and step.at <= call.end.at and call.may_have(step)
-        if call.index >= 0 and (same or call.index in replaced):
-            return place
-    for place, call in reversed(calls):
-        if call.index < 0:
-            if call.may_have(step):
-                return place
-        elif math.floor(call.end.at) <= step.at:
-            return place
-    return None
-
-
 def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[str, Any]]:
     """Rows in the order they happened, without the provisional rows that were replaced.
 
-    Each row comes with its key: its time, and then where it was written, which grows.
-
-    A hook row has the time its hook ran, and stays there. A transcript row has the time
-    its step was created, in whole seconds, so by time alone a tool call can end before
-    it starts. Such a row goes right after the last row that must come before it: the
-    start of its turn, the hook rows of its own tool call, the reply before it, or, for
-    a reply, the tool calls before it. Rows only move later, and keep their timestamp.
+    A hook row has the time its hook ran. A transcript row has the time its step was
+    created, in whole seconds, so by time alone a tool call can end before it starts.
+    Such a row goes right after the last row that must come before it: the start of its
+    turn or of its tool call, the provisional row it replaces, or, for a model reply,
+    the tool calls created before it. Rows only move later, and keep their timestamp.
 
     As in the SQL views, a provisional TOOL_COMPLETED row (transcript_pending) is left
-    out for the transcript row of the same step_index. Not so if it can be of another
-    call, as a transcript that starts over counts its steps from 0 again: if it was
-    written after that row, has another tool_call_id, or, without IDs, if the row's step
-    was created after it, or another call had the step in between, or had it before and the
-    row's step is not newer. So a row without an ID replaces the row of one call only, and
-    that of a denied call, which did not run, none. A failure stays unless the transcript
-    row is known to be of its call, and also if that row shows none, nor an exit code.
-    The same checks tell which call's hook rows a transcript row without an ID comes after.
+    out once the session has the transcript row of the same step_index.
     """
-    # A place in the list: the key of a row, and 0 for that row itself or 1 for the rows
-    # that were moved to right after it. Those stay in the order they are moved in.
-    first: tuple[tuple[Any, ...], int] = ((), 0)
-    # By invocation: the place of its INVOCATION_STARTING row, the first step after that,
-    # and the time of the last hook row of an earlier turn.
-    begun: dict[str, tuple[tuple[Any, ...], int, float]] = {}
-    last = 0.0
-    # By step, as of the row being read: the hook rows of its tool calls with their places,
-    # its provisional rows, by their index in `steps`, and the time of its last call that
-    # is over: when its transcript row was created, or its provisional row written.
-    calls: dict[int, list[tuple[tuple[Any, ...], _Provisional]]] = {}
-    waiting: dict[int, list[_Provisional]] = {}
-    earlier: dict[int, float] = {}
-    # By invocation: when it last started. By the names of a tool call: the number of its
-    # TOOL_STARTING row, which can lack the step, and the place of its last hook row.
-    turns: dict[str, float] = {}
-    started: dict[tuple[str, str], int] = {}
-    own: dict[tuple[str, str], tuple[Any, ...]] = {}
-    unnumbered = -1  # The number of the last TOOL_STARTING row without a step.
+    # By invocation: the key of its INVOCATION_STARTING row, and the first step after that.
+    begun: dict[str, tuple[tuple[Any, ...], int]] = {}
+    # By invocation and step: the key of the last hook row of a tool call.
+    hooked: dict[tuple[str, int], tuple[Any, ...]] = {}
     replaced: set[int] = set()
     placed: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-    # (place, step, invocation, is a tool call, place it comes after or None, row)
-    steps: list[tuple[Any, ...]] = []
-    for number, (key, row) in enumerate(sorted(items, key=lambda item: item[0][1:])):
-        place = (key, 0)
+    steps: list[tuple[tuple[Any, ...], int, str, bool, bool, dict[str, Any]]] = []
+    for key, row in sorted(items, key=lambda item: item[0]):
         attrs = _parse_json_col(row.get("attributes"))
         attrs = attrs if isinstance(attrs, dict) else {}
         inv = row.get("invocation_id")
         inv = inv if isinstance(inv, str) else ""
         step = _strict_int(attrs.get("step_index"))
         kind = row.get("event_type")
-        pending = attrs.get("transcript_pending") is True
+        ended = kind == "TOOL_COMPLETED"
+        provisional = ended and attrs.get("transcript_pending") is True
         if kind == "INVOCATION_STARTING":
-            turns[inv] = key[0]
-            first_step = _strict_int(attrs.get("initial_num_steps")) or 0
-            begun.setdefault(inv, (place, first_step, last))
-        starts = kind == "TOOL_STARTING"
-        if starts or pending or kind == "INVOCATION_COMPLETED":
-            last = max(last, key[0])
-        tool = _ToolRow(row, attrs, number, key[0])
-        if starts or (kind == "TOOL_COMPLETED" and pending):
-            own.update((name, place) for name in tool.names)
-        if starts:
-            started.update((name, number) for name in tool.names)
-            unnumbered = number if step is None else unnumbered
-        if step is not None and (starts or (kind == "TOOL_COMPLETED" and pending)):
-            for old in waiting.get(step, ()):
-                # Without IDs, a start is its own only if it had none, as hooks can overlap,
-                # and an end never is. The start of another call can lack the step.
-                if not old.is_of(tool, starts and not old.started):
-                    old.passed = True
-                    if old.index not in replaced:
-                        earlier[step] = max(old.end.at, earlier.get(step, old.end.at))
-        if step is not None and starts:
-            # If no turn came before this one, the step has no other call without hooks.
-            turn = turns.get(inv) if begun.get(inv, (place, 0, 0.0))[2] else None
-            start_of = _Provisional(-1, tool, False, earlier.get(step), turn)
-            calls.setdefault(step, []).append((place, start_of))
-        if step is not None and kind == "TOOL_COMPLETED":
-            after = None
-            if pending:
-                old = _Provisional(
-                    len(steps), tool, step in calls, earlier.get(step), turns.get(inv)
-                )
-                waiting.setdefault(step, []).append(old)
-                calls.setdefault(step, []).append((place, old))
-            else:
-                ended_by: set[int] = set()
-                start = max((started.get(name, -1) for name in tool.names), default=-1)
-                # A denied call did not run, so it is not the one that a hook saw end.
-                denied = attrs.get("denied") is True
-                for old in () if denied else waiting.get(step, ()):
-                    if old.started and old.end.number < start:
-                        old.passed = True  # The call of this row started after it.
-                    if old.is_replaced_by(tool, unnumbered):
-                        ended_by.add(old.index)
-                    elif not old.is_of(tool, True) and old.may_be_of(tool):
-                        # Only the ID tells them apart, and a copy of this row has none.
-                        old.passed = True
-                earlier[step] = max(key[0], earlier.get(step, key[0]))
-                replaced |= ended_by
-                after = next((own[n] for n in tool.names if n in own), None)
-                if after is None:
-                    after = _place_of_call(calls.get(step, ()), tool, ended_by) or first
-            steps.append((place, step, inv, True, after, row))
-        elif (
-            step is not None
-            and kind in ("LLM_RESPONSE", "LLM_ERROR")
-            and not (pending or attrs.get("source") == "hook")
-        ):
-            steps.append((place, step, inv, False, first, row))
-        else:
-            placed.append((place, row))
-    # In the order the steps were created: by their number within one second.
-    kept = [item for index, item in enumerate(steps) if index not in replaced]
-    kept.sort(key=lambda item: (math.floor(item[0][0][0]), item[1]))
-    reply = first
-    ended: list[tuple[int, tuple[Any, ...]]] = []  # The tool calls since that reply.
-    for place, step, inv, is_tool, after, row in kept:
-        if after is not None:
-            start = first
-            if inv in begun:
-                start, first_step, before = begun[inv]
-                # A step of an earlier turn, written in this one, has a number or a time from
-                # before this turn. The first step of this one can be a little older than it.
-                until = start[0][0] if step < first_step else before
-                if place[0][0] < math.floor(until):
-                    start = first
-            after = max(after, reply, start)
-            if not is_tool:
-                after = max([after, *(end for tool, end in ended if tool < step)])
-            if place < after:
-                place = (after[0], 1)
-        if is_tool:
-            ended.append((step, place))
-        else:
-            reply = place
-            ended = [item for item in ended if item[0] > step]
-        placed.append((place, row))
+            begun.setdefault(inv, (key, _strict_int(attrs.get("initial_num_steps")) or 0))
+        if step is not None and (provisional or kind == "TOOL_STARTING"):
+            hooked[inv, step] = key
+        if step is None or not (ended or kind in ("LLM_RESPONSE", "LLM_ERROR")):
+            placed.append((key, row))
+            continue
+        if ended and not provisional:
+            replaced.add(step)
+        steps.append((key, step, inv, ended, provisional, row))
+    # In the order the steps were created, so a reply finds the tool calls before it.
+    steps.sort(key=lambda item: (item[0][0], item[1]))
+    last_end: dict[str, tuple[Any, ...]] = {}
+    for key, step, inv, ended, provisional, row in steps:
+        if provisional and step in replaced:
+            continue
+        start, first_step = begun.get(inv, ((), 0))
+        # An empty key is before every other one, and a longer one is right after its start.
+        floor = start if step >= first_step else ()
+        floor = max(floor, hooked.get((inv, step), ()) if ended else last_end.get(inv, ()))
+        if key < floor:
+            key = floor + key
+        if ended:
+            last_end[inv] = max(last_end.get(inv, ()), key)
+        placed.append((key, row))
     return [row for _, row in sorted(placed, key=lambda item: item[0])]
 
 
@@ -1322,12 +1092,11 @@ class _Group:
     """Rows of one session from spool envelopes, kept in timeline order."""
 
     def __init__(self) -> None:
-        # By time, then by where the row was written: when, in which file, and its index.
-        self.items: list[tuple[tuple[float, float, str, int], dict[str, Any]]] = []
+        self.items: list[tuple[tuple[float, str, int], dict[str, Any]]] = []
         self.activity = -math.inf
         self.paths: set[str] = set()
 
-    def add(self, key: tuple[float, float, str, int], row: dict[str, Any], path: str) -> None:
+    def add(self, key: tuple[float, str, int], row: dict[str, Any], path: str) -> None:
         self.items.append((key, row))
         self.activity = max(self.activity, key[0])
         self.paths.add(path)
@@ -1363,7 +1132,7 @@ class _Selection:
         warnings: list[str],
         *,
         known: frozenset[str] = frozenset(),
-        baseline: _SeenRows | frozenset[str] | None = None,
+        baseline: frozenset[str] | None = None,
         epoch: int = 0,
         hidden: int = 0,
     ) -> None:
@@ -1374,7 +1143,7 @@ class _Selection:
         self.warnings = warnings
         # Every session that has rows right now (tail uses the first poll's).
         self.known_sessions = known
-        # This session's rows (spool) or their keys that existed when tail started, if known.
+        # Keys of this session's rows that existed when tail started, if known.
         self.baseline = baseline
         # How often the transcript the rows were built from started over (0 for
         # spool rows): rows of a later epoch are new even when their ids repeat.
@@ -1481,7 +1250,7 @@ def _group_rows(
         group = groups.get(sid)
         if group is None:
             group = groups[sid] = _Group()
-        group.add((_row_epoch(schema_mod, row, fallback), fallback, name, idx), row, path)
+        group.add((_row_epoch(schema_mod, row, fallback), name, idx), row, path)
 
 
 def _envelope_fallback_epoch(doc: Mapping[str, Any], st: os.stat_result) -> float:
@@ -1684,7 +1453,7 @@ class _SourceReader:
         self._explicit_conv: str | None = None
         self._track = track_baseline
         self._first = True
-        self._baseline_rows: dict[str, _SeenRows] = {}
+        self._baseline_keys: dict[str, frozenset[str]] = {}
         self._baseline_sizes: dict[str, tuple[int | None, int, str | None] | None] = {}
 
     def _activate(self, cursor: _TranscriptCursor | None) -> None:
@@ -1704,11 +1473,11 @@ class _SourceReader:
     def _record_baseline(
         self, spools: tuple[dict[str, _Group], ...], states: dict[str, _StateInfo]
     ) -> None:
+        keys: dict[str, set[str]] = {}
         for groups in spools:
             for sid, group in groups.items():
-                found = self._baseline_rows.setdefault(sid, _SeenRows())
-                for _, row in group.items:
-                    found.add(_row_key(row), _row_call(row))
+                keys.setdefault(sid, set()).update(_row_key(row) for _, row in group.items)
+        self._baseline_keys = {sid: frozenset(found) for sid, found in keys.items()}
         self._baseline_sizes = {
             str(info.transcript): _baseline_size(info.transcript)
             for info in states.values()
@@ -1723,7 +1492,7 @@ class _SourceReader:
         warnings: list[str],
         known: frozenset[str],
     ) -> _Selection:
-        baseline = self._baseline_rows.get(session, _SeenRows()) if self._track else None
+        baseline = self._baseline_keys.get(session, frozenset()) if self._track else None
         rows = group.rows()
         return _Selection(
             session,
@@ -2162,40 +1931,6 @@ def _row_key(row: Mapping[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(blob.encode("utf-8", errors="replace")).hexdigest()
 
 
-def _row_call(row: Mapping[str, Any]) -> tuple[str, str] | None:
-    """The ID of the call of a tool row, if it has one, and the row's time; None for others."""
-    if row.get("event_type") != "TOOL_COMPLETED":
-        return None
-    attrs = _parse_json_col(row.get("attributes"))
-    call_id = attrs.get("tool_call_id") if isinstance(attrs, dict) else None
-    return call_id if isinstance(call_id, str) else "", str(row.get("timestamp") or "")
-
-
-class _SeenRows:
-    """Keys of rows, with the calls that the tool rows among them are of.
-
-    A transcript that starts over uses its step numbers again, and with them the event IDs
-    of tool rows. In the spool, two rows with one key are of one call if they have the same
-    call ID or, if one of them has none, the same time, which is when the step was created.
-    So a copy by `import`, which has no call ID, is not taken for a new call.
-    """
-
-    def __init__(self, keys: frozenset[str] = frozenset()) -> None:
-        # None is for a row that is known by its key alone.
-        self._calls: dict[Any, set[tuple[str, str] | None]] = {key: {None} for key in keys}
-
-    def add(self, key: Any, call: tuple[str, str] | None) -> None:
-        self._calls.setdefault(key, set()).add(call)
-
-    def has(self, key: Any, call: tuple[str, str] | None) -> bool:
-        calls = self._calls.get(key)
-        if calls is None or call is None or None in calls:
-            return calls is not None
-        return any(
-            mine[0] == call[0] if mine[0] and call[0] else mine[1] == call[1] for mine in calls
-        )
-
-
 def _preview_source(content: Any) -> str:
     if content is None:
         return ""
@@ -2576,7 +2311,7 @@ class _TailRun:
         self.session_id: str | None = None
         self.source: dict[str, Any] = {"kind": "none", "paths": []}
         self.seen_sessions: set[str] = set()
-        self.seen_rows = _SeenRows()
+        self.seen_keys: set[tuple[str, int, str]] = set()
         self.backlog_events = 0
         self.new_events = 0
         self.polls = 0
@@ -2640,47 +2375,34 @@ class _TailRun:
         # The epoch tells the rows of a transcript that started over from those
         # of its earlier copy, whose ids they repeat.
         keys = [(sid, selection.epoch, _row_key(row)) for row in matched]
-        # Rows that are built from a transcript have no call ID, and can get a new time.
-        spooled = selection.kind in ("dry_run_spool", "spool")
-        calls = [_row_call(row) if spooled else None for row in matched]
-        baseline = selection.baseline
-        if isinstance(baseline, frozenset):
-            baseline = _SeenRows(baseline)
         if sid not in self.seen_sessions:
             self.seen_sessions.add(sid)
             # Rows that existed when tail started are context: show the last
             # --limit of them. Rows added since are new, so a session that starts
             # (or resumes) while tail runs reports them as new events.
-            old: _SeenRows | None
+            old: frozenset[str] | None
             if initial:
                 old = None
             elif sid in self._known_at_start:
-                old = baseline  # None when unknown: treat all as context.
+                old = selection.baseline  # None when unknown: treat all as context.
             else:
-                old = _SeenRows()
-            context = [
-                i
-                for i, (key, call) in enumerate(zip(keys, calls))
-                if old is None or old.has(key[2], call)
-            ]
-            for i in context:
-                self.seen_rows.add(keys[i], calls[i])
+                old = frozenset()
+            context = [i for i, key in enumerate(keys) if old is None or key[2] in old]
+            self.seen_keys.update(keys[i] for i in context)
             limit = self.opts.limit
             if limit > 0:
                 for i in context[-limit:]:
                     self._emit(matched[i], i + 1, backlog=True)
-        elif baseline is not None:
+        elif selection.baseline:
             # Rows that were there when tail started are never new, even when they
             # only show up later (older dry-run rows once live rows drain).
-            for key, call in zip(keys, calls):
-                if baseline.has(key[2], call):
-                    self.seen_rows.add(key, call)
-        for idx, (row, key, call) in enumerate(zip(matched, keys, calls), 1):
+            self.seen_keys.update(key for key in keys if key[2] in selection.baseline)
+        for idx, (row, key) in enumerate(zip(matched, keys), 1):
             if count is not None and self.new_events >= count:
                 break
-            if self.seen_rows.has(key, call):
+            if key in self.seen_keys:
                 continue
-            self.seen_rows.add(key, call)
+            self.seen_keys.add(key)
             self._emit(row, idx, backlog=False)
 
     def _emit(self, row: Mapping[str, Any], index: int, *, backlog: bool) -> None:
