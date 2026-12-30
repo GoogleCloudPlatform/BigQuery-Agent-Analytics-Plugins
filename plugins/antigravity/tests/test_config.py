@@ -5043,6 +5043,7 @@ class TestConfigResolution(unittest.TestCase):
         encoding="utf-8",
     )
     for res in self._resolve_with_both(ws, cfg_path, env=self.base_env):
+      self.assertEqual(res.config_path, str(cfg_path))
       self.assertIn("Ignored unknown global config key: gcp_project", res.warnings)
       self.assertIn("Ignored unknown global config key: projcts", res.warnings)
       self.assertIn("Ignored unknown key in global:defaults: project_id", res.warnings)
@@ -5088,6 +5089,81 @@ class TestConfigResolution(unittest.TestCase):
     )
     for res in self._resolve_with_both(ws, cfg_valid, env=self.base_env):
       self.assertEqual(res.warnings, [])
+
+  def test_redact_config_warning_redacts_unknown_keys_and_custom_paths(self) -> None:
+    """redact_config_warning hides arbitrary unknown keys and custom config filenames."""
+    import bqaa_agy  # noqa: PLC0415
+    import hook_entrypoint  # noqa: PLC0415
+    import trace_inspector  # noqa: PLC0415
+
+    # All four copies of the known-setting allowlist must stay identical.
+    self.assertEqual(config.KNOWN_SETTING_NAMES, bqaa_agy._SETTING_NAMES)
+    self.assertEqual(config.KNOWN_SETTING_NAMES, trace_inspector._SETTING_NAMES)
+    self.assertEqual(config.KNOWN_SETTING_NAMES, hook_entrypoint._SETTING_NAMES)
+
+    # Known setting names stay visible so misplaced settings can be fixed.
+    for kept in (
+        "Ignored unknown global config key: gcp_project",
+        "Ignored unknown key in global:defaults: version",
+        "Ignored unknown key in global:project: defaults",
+        "Ignored disallowed workspace-local key: spool_dir",
+        "Ignored forbidden workspace-local key: access_token_command",
+    ):
+      with self.subTest(kept=kept):
+        self.assertEqual(config.redact_config_warning(kept), kept)
+
+    # Unknown keys (arbitrary tokens, private paths, multi-line, empty) are redacted.
+    for prefix in (
+        "Ignored unknown global config key: ",
+        "Ignored unknown key in global:defaults: ",
+        "Ignored unknown key in global:project: ",
+        "Ignored unknown key in config: ",
+        "Ignored disallowed workspace-local key: ",
+        "Ignored forbidden workspace-local key: ",
+    ):
+      for secret_key in (
+          "pasted_cred_token_xyz",
+          "/Users/alice/private/prod_creds.json",
+          r"C:\Users\alice\secrets\key.pem",
+          "line_one\nline_two_secret",
+          "",
+      ):
+        with self.subTest(prefix=prefix, secret_key=secret_key):
+          got = config.redact_config_warning(f"{prefix}{secret_key}")
+          self.assertEqual(got, f"{prefix}[REDACTED] (see status)")
+
+    # Custom config file names become (custom path); standard bqaa.json stays visible.
+    for fn in (
+        config.redact_config_warning,
+        lambda w, config_name=None: hook_entrypoint._redact_config_warning(
+            w, config_name=config_name, config_mod=None
+        ),
+    ):
+      self.assertEqual(
+          fn(
+              "Ignoring invalid JSON in config file: secret-team.json",
+              config_name="secret-team.json",
+          ),
+          "Ignoring invalid JSON in config file: (custom path)",
+      )
+      self.assertEqual(
+          fn(
+              "Unable to read config file secret-team.json: broken symlink",
+              config_name="secret-team.json",
+          ),
+          "Unable to read config file (custom path): broken symlink",
+      )
+      self.assertEqual(
+          fn(
+              "Ignoring invalid JSON in config file: bqaa.json",
+              config_name="bqaa.json",
+          ),
+          "Ignoring invalid JSON in config file: bqaa.json",
+      )
+      self.assertEqual(
+          fn("Ignored unknown global config key: " + ("x" * 600)),
+          "Ignored unknown global config key: [REDACTED] (see status)",
+      )
 
 
 if __name__ == "__main__":

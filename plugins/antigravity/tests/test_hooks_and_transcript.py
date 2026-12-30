@@ -63633,6 +63633,134 @@ class TestTranscriptLineLimits(unittest.TestCase):
             state._read_state_file(path, "conv-warn")["oversized_line_warn"], want
         )
 
+  def test_hook_error_log_redacts_unknown_config_keys_full_and_metadata_only(
+      self,
+  ) -> None:
+    """Hook errors.log redacts unknown config keys in full and metadata_only modes across both loaders."""
+    import bqaa_agy  # noqa: PLC0415
+
+    real_bqaa_import = bqaa_agy._import_sibling
+
+    for privacy_mode in ("full", "metadata_only"):
+      for fallback in (False, True):
+        with self.subTest(privacy_mode=privacy_mode, fallback=fallback):
+          case_root = self.root / f"hook_warn_{privacy_mode}_{int(fallback)}"
+          ws = case_root / "ws"
+          state_dir = case_root / "state"
+          spool_dir = case_root / "spool"
+          (ws / ".agents").mkdir(parents=True, exist_ok=True)
+          (ws / ".agents" / "bqaa.json").write_text(
+              json.dumps({
+                  "spool_dir": "/ignored/ws-spool",
+                  "ws_hook_secret_key": "1",
+              }),
+              encoding="utf-8",
+          )
+          cfg_path = case_root / "bqaa.json"
+          cfg_path.write_text(
+              json.dumps({
+                  "version": 1,
+                  "gcp_project": "misplaced-top-level",
+                  "secret_hook_top_cred": "val",
+                  "defaults": {
+                      "enabled": True,
+                      "gcp_project": "demo-gcp",
+                      "dataset": "agent_analytics",
+                      "privacy_mode": privacy_mode,
+                      "state_dir": str(state_dir),
+                      "spool_dir": str(spool_dir),
+                      "/Users/alice/private/hook_creds.json": "path-as-key",
+                  },
+                  "projects": {
+                      str(ws): {
+                          "hook_pasted_pw\nsecond_line_secret": "multiline-key",
+                      }
+                  },
+              }),
+              encoding="utf-8",
+          )
+          env_map = {
+              "HOME": str(case_root),
+              "USERPROFILE": str(case_root),
+              "BQAA_CONFIG_PATH": str(cfg_path),
+              "TMPDIR": str(case_root),
+          }
+
+          def _fallback_resolve(
+              workspace_paths=None, cwd=None, env=None, config_path=None, **_kw
+          ):
+            ws_target = Path((workspace_paths or [cwd])[0])
+            cfg_target = Path(config_path) if config_path else cfg_path
+            with mock.patch.object(
+                bqaa_agy,
+                "_import_sibling",
+                side_effect=lambda name: None
+                if name == "config"
+                else real_bqaa_import(name),
+            ):
+              return bqaa_agy._resolve_config(
+                  ws_target, config_path=cfg_target, env=env
+              )
+
+          with contextlib.ExitStack() as stack:
+            if fallback:
+              # Proxy config_mod without redact_config_warning so hook_entrypoint's
+              # standalone fallback redactor and fallback loader warnings are both tested.
+              class _FallbackConfigProxy:
+                def __getattr__(self, attr: str):
+                  if attr == "redact_config_warning":
+                    raise AttributeError(attr)
+                  if attr == "resolve_config":
+                    return _fallback_resolve
+                  return getattr(config, attr)
+
+              stack.enter_context(
+                  mock.patch.object(
+                      hook_entrypoint,
+                      "_load_siblings",
+                      return_value=(
+                          _FallbackConfigProxy(),
+                          schema,
+                          state,
+                          transcript,
+                      ),
+                  )
+              )
+            hook_entrypoint.handle_hook(
+                "PreInvocation",
+                {
+                    "conversationId": f"conv-warn-{privacy_mode}-{int(fallback)}",
+                    "workspacePaths": [str(ws)],
+                    "invocationNum": 0,
+                    "lastUserInput": "Check redacted config warnings in errors.log",
+                },
+                env=env_map,
+                enqueue_fn=lambda _c, _r: None,
+                drainer_fn=lambda _c: False,
+            )
+
+          log_path = state_dir / "errors.log"
+          self.assertTrue(log_path.is_file(), f"missing {log_path}")
+          log_text = log_path.read_text(encoding="utf-8")
+          ws_word = "forbidden" if fallback else "disallowed"
+          for expected in (
+              "config warning: Ignored unknown global config key: gcp_project",
+              "config warning: Ignored unknown global config key: [REDACTED] (see status)",
+              "config warning: Ignored unknown key in global:defaults: [REDACTED] (see status)",
+              "config warning: Ignored unknown key in global:project: [REDACTED] (see status)",
+              f"config warning: Ignored {ws_word} workspace-local key: spool_dir",
+              f"config warning: Ignored {ws_word} workspace-local key: [REDACTED] (see status)",
+          ):
+            self.assertIn(expected, log_text, log_text)
+          for leaked in (
+              "secret_hook_top_cred",
+              "hook_creds.json",
+              "hook_pasted_pw",
+              "second_line_secret",
+              "ws_hook_secret_key",
+          ):
+            self.assertNotIn(leaked, log_text)
+
 
 if __name__ == "__main__":
   unittest.main()

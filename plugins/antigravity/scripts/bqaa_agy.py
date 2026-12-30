@@ -1121,6 +1121,7 @@ class _FallbackResolvedConfig:
     source_chain: list[str] = dataclasses.field(default_factory=list)
     allow_workspace_destination_override: bool = False
     http_endpoint: str = "https://bigquery.googleapis.com"
+    config_path: str = ""
     warnings: list[str] = dataclasses.field(default_factory=list)
     # Those of `warnings` that are about a relative spool_dir or state_dir, which
     # `doctor` fails on.
@@ -1473,6 +1474,7 @@ def _resolve_config(
         spool_dir="",
         state_dir="",
         user_id=default_user,
+        config_path=str(config_path),
         spool_dir_source="",
     )
     if global_config is not None:
@@ -4776,7 +4778,7 @@ _SETTING_NAMES = frozenset({
     "version",
 })
 _KEY_WARNING_RE = re.compile(
-    r"(Ignored (?:\w+ workspace-local key|unknown (?:global config key|key in global:(?:defaults|project))): )(.*)",
+    r"(Ignored (?:\w+ workspace-local key|unknown (?:global config key|key in (?:global:(?:defaults|project)|config))): )(.*)",
     re.DOTALL,
 )
 

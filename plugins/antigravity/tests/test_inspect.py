@@ -3838,6 +3838,168 @@ class InspectAndTailTests(unittest.TestCase):
         if not had_pycache:
             self.assertFalse((_SCRIPTS_DIR / "__pycache__").exists())
 
+    def test_inspect_and_tail_redact_unknown_config_keys_both_loaders(self) -> None:
+        """inspect and tail redact unknown config keys and custom config filenames under both loaders."""
+        self._enqueue(_session_rows("sess-beta"))
+        ws_cfg_dir = self.workspace / ".agents"
+        ws_cfg_dir.mkdir(parents=True, exist_ok=True)
+        ws_cfg_dir.joinpath("bqaa.json").write_text(
+            json.dumps({
+                "spool_dir": "/ignored/spool",
+                "ws_private_secret_key": "1",
+            }),
+            encoding="utf-8",
+        )
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "gcp_project": "misplaced-top-level",
+                "secret_top_cred_xyz": "val",
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-gcp",
+                    "dataset": "agent_analytics",
+                    "/Users/alice/private/prod_creds.json": "path-as-key",
+                },
+                "projects": {
+                    str(self.workspace): {
+                        "pasted_cred\nline_two_secret": "multiline-key",
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        ti = _trace_inspector()
+        real_bqaa_import = bqaa_agy._import_sibling
+        real_ti_import = ti._import_sibling
+
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                with contextlib.ExitStack() as stack:
+                    if fallback:
+                        stack.enter_context(
+                            mock.patch.object(
+                                bqaa_agy,
+                                "_import_sibling",
+                                side_effect=lambda name: None
+                                if name == "config"
+                                else real_bqaa_import(name),
+                            )
+                        )
+                        stack.enter_context(
+                            mock.patch.object(
+                                ti,
+                                "_import_sibling",
+                                side_effect=lambda name: None
+                                if name == "config"
+                                else real_ti_import(name),
+                            )
+                        )
+                    rc_ij, out_ij, err_ij = self._main(["inspect", "--json"])
+                    self.assertEqual(rc_ij, 0, err_ij or out_ij)
+                    rc_it, out_it, err_it = self._main(["inspect"])
+                    self.assertEqual(rc_it, 0, err_it or out_it)
+                    rc_tj, out_tj, err_tj = self._main(["tail", "--once", "--json"])
+                    self.assertEqual(rc_tj, 0, err_tj or out_tj)
+                    rc_tt, out_tt, err_tt = self._main(["tail", "--once"])
+                    self.assertEqual(rc_tt, 0, err_tt or out_tt)
+
+                inspect_warnings = json.loads(out_ij)["warnings"]
+                tail_warnings = self._tail_lines(out_tj)[-1]["warnings"]
+                ws_word = "forbidden" if fallback else "disallowed"
+                expected_warnings = [
+                    "Ignored unknown global config key: gcp_project",
+                    "Ignored unknown global config key: [REDACTED] (see status)",
+                    "Ignored unknown key in global:defaults: [REDACTED] (see status)",
+                    "Ignored unknown key in global:project: [REDACTED] (see status)",
+                    f"Ignored {ws_word} workspace-local key: spool_dir",
+                    f"Ignored {ws_word} workspace-local key: [REDACTED] (see status)",
+                ]
+                for label, warnings in (("inspect", inspect_warnings), ("tail", tail_warnings)):
+                    for expected in expected_warnings:
+                        self.assertIn(expected, warnings, f"{label}: {warnings}")
+
+                combined = "\n".join((out_ij, err_ij, out_it, err_it, out_tj, err_tj, out_tt, err_tt))
+                for leaked in (
+                    "secret_top_cred_xyz",
+                    "prod_creds.json",
+                    "pasted_cred",
+                    "line_two_secret",
+                    "ws_private_secret_key",
+                ):
+                    self.assertNotIn(leaked, combined)
+                self.assertIn(
+                    "warning: Ignored unknown global config key: [REDACTED] (see status)",
+                    out_it,
+                )
+                self.assertIn(
+                    "warning: Ignored unknown global config key: [REDACTED] (see status)",
+                    err_tt,
+                )
+
+        # Custom config filenames in file-read warnings are also redacted under both loaders.
+        secret_cfg = self.home / "pw=swordfish-custom.json"
+        secret_cfg.write_text("[]", encoding="utf-8")
+        self.config_path = secret_cfg
+        for fallback in (False, True):
+            with self.subTest(custom_file_fallback=fallback):
+                with contextlib.ExitStack() as stack:
+                    if fallback:
+                        stack.enter_context(
+                            mock.patch.object(
+                                bqaa_agy,
+                                "_import_sibling",
+                                side_effect=lambda name: None
+                                if name == "config"
+                                else real_bqaa_import(name),
+                            )
+                        )
+                        stack.enter_context(
+                            mock.patch.object(
+                                ti,
+                                "_import_sibling",
+                                side_effect=lambda name: None
+                                if name == "config"
+                                else real_ti_import(name),
+                            )
+                        )
+                    rc_ij, out_ij, err_ij = self._main(["inspect", "--json"])
+                    self.assertEqual(rc_ij, 0, err_ij or out_ij)
+                    rc_it, out_it, err_it = self._main(["inspect"])
+                    self.assertEqual(rc_it, 0, err_it or out_it)
+                    rc_tj, out_tj, err_tj = self._main(["tail", "--once", "--json"])
+                    self.assertEqual(rc_tj, 0, err_tj or out_tj)
+                    rc_tt, out_tt, err_tt = self._main(["tail", "--once"])
+                    self.assertEqual(rc_tt, 0, err_tt or out_tt)
+
+                if not fallback:
+                    for warnings in (
+                        json.loads(out_ij)["warnings"],
+                        self._tail_lines(out_tj)[-1]["warnings"],
+                    ):
+                        self.assertTrue(
+                            any("config file: (custom path)" in w for w in warnings),
+                            warnings,
+                        )
+                combined = "\n".join((out_ij, err_ij, out_it, err_it, out_tj, err_tj, out_tt, err_tt))
+                self.assertNotIn("swordfish", combined.lower())
+
+        # Standalone trace_inspector._config_warnings also redacts custom config
+        # file names when config.py is unavailable.
+        with mock.patch.object(
+            ti,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else real_ti_import(name),
+        ):
+            synthetic_cfg = types.SimpleNamespace(
+                config_path=str(secret_cfg),
+                warnings=[f"Ignoring invalid JSON in config file: {secret_cfg.name}"],
+            )
+            self.assertEqual(
+                ti._config_warnings(synthetic_cfg),
+                ["Ignoring invalid JSON in config file: (custom path)"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

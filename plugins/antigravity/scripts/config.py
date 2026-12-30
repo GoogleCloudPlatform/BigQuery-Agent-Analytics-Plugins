@@ -105,6 +105,39 @@ GLOBAL_LAYER_KEYS: frozenset[str] = frozenset({
     "http_timeout_s",
 })
 
+KNOWN_SETTING_NAMES: frozenset[str] = GLOBAL_TOP_LEVEL_KEYS | GLOBAL_LAYER_KEYS
+_KEY_WARNING_RE = re.compile(
+    r"(Ignored (?:\w+ workspace-local key|unknown (?:global config key|key in"
+    r" (?:global:(?:defaults|project)|config))): )(.*)",
+    re.DOTALL,
+)
+
+
+def redact_config_warning(
+    warning: str, *, config_name: str | None = None
+) -> str:
+  """Redacts unknown config key names and custom config file names in a warning.
+
+  Known setting names (such as ``gcp_project`` placed at top level, or
+  ``spool_dir`` placed in a workspace-local config) stay visible so misplaced
+  settings can be fixed; any other key name may contain a pasted credential or
+  private path and becomes ``[REDACTED] (see status)``. When ``config_name`` is
+  given and differs from ``bqaa.json``, mentions of that file name in
+  config-file read warnings become ``(custom path)``.
+  """
+  key = _KEY_WARNING_RE.fullmatch(warning)
+  if key is not None:
+    if key.group(2) not in KNOWN_SETTING_NAMES:
+      return f"{key.group(1)}[REDACTED] (see status)"
+    return warning
+  if config_name and config_name != "bqaa.json":
+    return re.sub(
+        rf"(config file:? ){re.escape(config_name)}",
+        r"\1(custom path)",
+        warning,
+    )
+  return warning
+
 _TRUTHY = frozenset({"true", "1", "yes", "on"})
 _FALSY = frozenset({"false", "0", "no", "off"})
 _AGY_PROJECT_BAD_RE = re.compile(r"[^A-Za-z0-9._-]+")
