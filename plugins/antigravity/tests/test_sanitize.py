@@ -25177,6 +25177,93 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         if '"' not in raw
     ])
 
+  def test_short_flags_after_an_argument_over_two_lines(self) -> None:
+    r"""A backslash at the end of a line joins the parts of an argument, so the
+    second part is not the command of sshpass or the subcommand of docker."""
+    self._assert_short_flags_mask_pw([
+        cmd.replace("~", line_end)
+        for line_end in ("\\\n", "\\\r\n")
+        for cmd in (
+            "docker --config /tmp/~client login -u bob -p pw_1 r.example",
+            "docker --config=/tmp/~client login -u bob -p pw_1 r.example",
+            "docker --config /t~m~p/x login -u bob -p pw_1 r.example",
+            "docker --config /tmp/~login.d login -u bob -p pw_1 r.example",
+            "docker --con~fig /tmp/client login -u bob -p pw_1 r.example",
+            "docker lo~gin -u bob -p pw_1 r.example",
+            "sshpass -P Pass~word: -p pw_1 ssh -p 2222 host",
+            "sshpass -P Pass~git: -ppw_1 ssh -p 2222 host",
+            "sudo sshpass -f /a/~b mysql -ppw_1 db",
+            "docker run --user mysql -v /a/~b:/c -p 80:80 mysql:8 mysql -ppw_1",
+            # Only the space is missing.
+            "docker --debug~login -u bob -p pw_1 r.example",
+            "docker login~r.example -u bob -p pw_1",
+            "curl https://x.example~-u bob:pw_1",
+            "sshpass -e~ssh mysql -p 22",
+            "sshpass -f /a~mysql -ppw_1 db",
+            "curl https://x.example~mysql -ppw_1 db",
+            # The next line is another word.
+            "docker --config /tmp/a~  login -u bob -p pw_1 r.example",
+            "docker --debug ~run -p 80:80 nginx",
+        )
+    ])
+    self._assert_short_flags_mask_pw((
+        "sh -c 'docker --config /tmp/\\\nclient login -u bob -p pw_1 r'",
+        "docker --config /tmp/\nclient login -u bob -p 80:80 r.example",
+    ))
+    # A password goes on in any case.
+    self._assert_short_flag_cases([
+        (f"mysql -pab\\\n{rest} db", "mysql -p[REDACTED] db")
+        for rest in ("cd", "-cd", "login", "mysql")
+    ])
+
+  def test_short_flags_of_a_command_in_a_field(self) -> None:
+    """A command may be the value of a field (`ExecStart=curl -u me:PW`), but
+    in `docker run -e DB=mysql -p 1:1` that is the value of a variable."""
+    self._assert_short_flags_mask_pw((
+        "ExecStart=curl -u bob:pw_1 https://x.example",
+        "ExecStart=-curl -u bob:pw_1 https://x.example",
+        "ExecStart=mysqldump db -ppw_1",
+        "[Service]\nExecStart=docker login -u bob -p pw_1 r\nRestart=always",
+        "[Service]\r\nExecStart=curl -u bob:pw_1 x\r\nRestart=always",
+        "command=mysql -u root -ppw_1 db",
+        "[program:a]\n  command=redis-cli -a pw_1 ping\nautostart=true",
+        "DB_DUMP=mysqldump -u root -ppw_1 db",
+        "\tDB_LOGIN=docker login -u bob -p pw_1 r.example",
+        "a=b\nDB_DUMP=mysqldump -u root -ppw_1 db",
+        "at 5\tscript=mysqldump -u root -ppw_1 db",
+        "level=info cmd=mysql -u root -ppw_1 db",
+        "db.command=mysql -u root -ppw_1 db",
+        "curl -d 'cmd=mysql -u root -ppw_1 db' https://x.example",
+        "at 5 backup_script=mysqldump db -ppw_1",
+        "env 'DUMP=mysqldump -u root -ppw_1 db' ./run",
+        # The value of a flag or a variable.
+        "docker run --name=mysql -p 8080:80 nginx",
+        "docker run -d \\\n  --name=mysql -p 8080:80 nginx",
+        "docker run --command=mysql -p 8080:80 nginx",
+        "docker run -e DB=mysql -p 8080:80 nginx",
+        "docker run -e CMD=mysql -p 8080:80 nginx",
+        "docker run -e\tCMD=mysql -p 8080:80 nginx",
+        "docker run --env=CMD=mysql -p 8080:80 nginx",
+        'docker run -e "CMD=mysql" -p 8080:80 nginx',
+        "docker run -l app=mysql -p 8080:80 nginx",
+        "docker run -e \\\nDB=mysql -p 8080:80 nginx",
+        "docker run -e \\\r\n  DB=mysql -p 8080:80 nginx",
+        "docker run -e ^\n  DB=mysql -p 8080:80 nginx",
+        "docker run -e `\n  DB=mysql -p 8080:80 nginx",
+        "docker run -e ^\r\n  DB=mysql -p 8080:80 nginx",
+        "docker run a DB=mysql -p 8080:80",
+        "ExecStart=docker run --user mysql -p 3306:3306 mysql:8",
+        "ExecStart=docker exec mysql mkdir -p /x",
+        "DB=mysql npm run dev -p 3000",
+        "DB=mysql\nmkdir -p /x",
+        "CMD=mysql; mkdir -p /x",
+        "description=mysql server -p 3306",
+        "https://x.example/?cmd=mysql -p 80",
+        "https://x.example/cmd=mysql -p 80",
+        "ExecStart=docker run --name mysql -p 3306:3306 mysql:8",
+        "docker run --entrypoint=mysql -p 80:80 mysql:8 -ppw_1 db",
+    ))
+
   def test_short_flags_in_json_text_with_escaped_whitespace(self) -> None:
     """Tabs and line breaks that JSON escapes separate words as raw ones do,
     also in JSON inside JSON. The JSON stays valid and keeps its other
@@ -25193,6 +25280,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("curl -u bob:\\\npw_123 x", f"curl -u bob:{red} x"),
         ("sshpass\t-p\tpw_123\tssh\t-p\t22\th", f"sshpass\t-p\t{red}\tssh\t-p\t22\th"),
         ("docker\tlogin\t-p\tpw_123", f"docker\tlogin\t-p\t{red}"),
+        ("a=b\nDUMP=mysqldump\t-ppw_123", f"a=b\nDUMP=mysqldump\t-p{red}"),
+        ("mysql \\\t-e -ppw_123 db", f"mysql \\\t-e -p{red} db"),
         ("redis-cli\t-a\tpw_123\nls\t-a\tb", f"redis-cli\t-a\t{red}\nls\t-a\tb"),
         ("mysql\t-u\troot\tdb\nmkdir\t-p\ta", "mysql\t-u\troot\tdb\nmkdir\t-p\ta"),
         ("docker\texec\tmysql\tmkdir\t-p\ta", "docker\texec\tmysql\tmkdir\t-p\ta"),
@@ -25290,6 +25379,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "ssh h 'docker login -u '\"bob -p \"pw_123\" r.example\"",
         'mysql -p"$(echo "} pw_123")"',
         "bash -c 'mysql -p\"x'y\\\"pw_123 db'",
+        "docker --config /tmp/\\\nclient login -u bob -p pw_123 r.example",
+        "sshpass -P Pass\\\nword: -p pw_123 ssh -p 2222 host",
+        "ExecStart=curl -u bob:pw_123 https://x.example",
+        "command=mysql -u root -ppw_123 db",
         "docker exec mysql env -i curl -u bob:pw_123 https://x.example",
         "ssh mysql sudo -n redis-cli -a pw_123 ping",
         "curl -u $(whoami):pw_123 https://x.example",
@@ -27359,6 +27452,25 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "docker run --rm -it alpine ssh mysql -p 22 ls",
         "docker exec -it db ssh mysql -p 22 ls",
         "sshpass -e ssh mysql -p 22 ls",
+        # The last command before the flag tells what the flag takes.
+        "docker exec db sudo -n ssh mysql -p 22 ls",
+        "docker exec db /usr/bin/sudo -n ssh mysql -p 22 ls",
+        "docker exec db sudo.exe -n ssh mysql -p 22 ls",
+        "docker exec db doas -n ssh mysql -p 22 ls",
+        "docker run --rm -it alpine sudo -n ssh mysql -p 22 ls",
+        "kubectl exec db -- sudo -n ssh mysql -p 22 ls",
+        "docker exec db strace -f ssh mysql -p 22 ls",
+        "docker exec db sshpass -e ssh mysql -p 22 ls",
+        "sudo -u docker -n ssh mysql -p 22 ls",
+        "sshpass -f /a ssh mysql -p 22 ls",
+        # After `--` comes another command.
+        "wait-for-it.sh db:1 -- psql -h mysql -p 5432 db",
+        "wait-for-it.sh -h mysql -p 3306 -- mysql -h mysql -ppw_1",
+        # A field may hold such a command.
+        "ExecStart=ssh mysql -p 22 ls",
+        "ExecStart=psql -h mysql -p 5432 db",
+        "command=wait-for-it.sh -h mysql -p 3306 -- mysql -ppw_1",
+        "at 5 cmd=docker exec db sudo -n ssh mysql -p 22 ls",
         # A client that runs there takes a password.
         "psql -h mysql -p 5432 -c 'mysql -ppw_1'",
         "psql -h mysql -p 5432 db && mysql -h mysql -ppw_1",
@@ -27401,7 +27513,26 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             'ssh -l mysql host -t "/usr/bin/mysql" -pPW',
             "ssh mysql sshpass -p PW ssh host",
             "ssh docker login -u bob -p PW r.example",
+            "wait-for-it.sh mysql:3306 -- mysql -h mysql -uroot -pPW db",
+            "wait-for-it.sh -h mysql -p 3306 -- mysql -h mysql -uroot -pPW db",
+            "wait-for-it.sh mysql:1 --strict -t 30 -- mysqldump -h mysql -p PW",
+            "docker compose run a wait-for-it.sh db:1 -- mysql -h mysql -pPW",
+            "wait-for-it.sh db:1 --\\\nmysql -h mysql -pPW",
+            "sudo docker run -e ssh mysql -p PW",
+            "sudo -n docker run --volumes-from ssh mysql -p PW",
+            "sudo docker compose run -e ssh mysql -p PW",
+            "docker exec db sudo -nu ssh mysql -p PW",
+            "docker run --name sudo -e ssh mysql -p PW",
+            'docker run -e "A=b c" -e ssh mysql -p PW',
+            "sshpass -f ssh mysql -p PW",
+            "sshpass -P ssh mysql -p PW",
+            "sudo -n sshpass -vf ssh mysql -p PW",
+            "ExecStart=mysql -h mysql -pPW db",
+            "ExecStart=docker exec ssh mysql -pPW db",
+            "ExecStart=sshpass -f ssh mysql -pPW db",
+            "level=info cmd=sudo -n -r ssh mysql -pPW db",
         )
+        for cmd in (cmd, json.dumps({"c": cmd}))
     ])
     self._assert_short_flag_cases((
         ("sshpass -p ssh mysql -p 12", f"sshpass -p {red} mysql -p {red}"),
@@ -27562,7 +27693,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         sanitize._collect_short_flag_spans(text)
       return text.find_scanned_chars + sum(
           c.calls + c.matched_chars + c.scanned_chars for c in counters.values()
-      )
+      ) + counters["_CMD_FIELD_RE"].window_chars
 
     for unit in (
         "\\",
@@ -27699,6 +27830,16 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "docker run --name ssh mysql -p 1 ",
         'mysql -pa^\r\n"b" ',
         "docker run -h mysql ",
+        # Commands that run others, arguments over two lines, and fields.
+        "oc -u oc -u oc -u ssh mysql -p 1 ",
+        "sshpass -f ssh mysql -p 1 ",
+        "wait-for-it -- mysql -h mysql -p1 ",
+        "a\\\n",
+        "--config a\\\n",
+        "docker --config a\\\nb ",
+        "cmd=mysql ",
+        "-e x=mysql ",
+        "\nx=mysql -p1 ",
         "docker run -u mysql -e a -e 'b c' ",
         'curl -u "$(redis-cli -a x):y" ',
         'curl -u "$(curl -u "$(',
@@ -27710,6 +27851,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           small = _work(head + unit * 250)
           large = _work(head + unit * 2000)
           self.assertLess(large, 12 * small + 1000)
+    # One word before many line ends.
+    small, large = (_work("mysql a" + "\\\n" * count) for count in (250, 2000))
+    self.assertLess(large, 12 * small + 1000)
 
   def test_short_flag_joined_lines_scale_linearly(self) -> None:
     """When two parts of the pattern for joined lines match the same text, the

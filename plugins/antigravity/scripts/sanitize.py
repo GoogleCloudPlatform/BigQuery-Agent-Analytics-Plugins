@@ -19262,7 +19262,7 @@ _DOCKER_VALUE_FLAG_RE = re.compile(
     r"|url|volumepath))\Z"
 )
 _FIRST_WORD_VALUE_FLAGS: dict[str, re.Pattern[str]] = {
-    "sshpass": re.compile(r"-[Vehv]*[Pdf]\Z"),
+    "sshpass": re.compile(r"-[Vehv]*([Pdf])\Z"),
     "docker": _DOCKER_VALUE_FLAG_RE,
     "podman": _DOCKER_VALUE_FLAG_RE,
 }
@@ -19442,13 +19442,14 @@ _CMD_IS_NAME_RE = re.compile(
     rf"|(?:(?<=\s)|(?<=\\t))(?:-[ghUu]|--(?:group|host|hostname|user)){_CMD_GAP})\Z"
 )
 # Before the name of a host, an account, or a database whose port may come after
-# it (`psql -h mysql -p 5432`, `ssh -l mysql -p 22`), and such a port.
+# it (`psql -h mysql -p 5432`, `ssh -l mysql -p 22`), and such a port. After
+# `--` comes another command (`wait-for-it.sh db:1 -- mysql -h mysql -pPW`).
 _CMD_PORT_OWNER_RE = re.compile(
     rf"{_CMD_BEGIN}(?:{_CMD_SSH}{_CMD_GAP}"
     rf"(?:-[{_CMD_SSH_SWITCHES}]*l{_CMD_GAP}|(?:{_CMD_CHAR}*@)?)"
     r"|(?:pg(?:_\w+|bench|cli)|psql|wait-for-it(?:\.sh)?"
     r"|(?:cluster|create|drop|reindex|vacuum)db|(?:create|drop)user)(?:\.exe)?"
-    rf"(?:{_CMD_GAP}{_CMD_ARG})*?{_CMD_GAP}"
+    rf"(?:{_CMD_GAP}(?!--[\s\\]){_CMD_ARG})*?{_CMD_GAP}"
     rf"(?:-\w*[dhU]|--(?:dbname|host|username)){_CMD_GAP})\Z"
 )
 _CMD_PORT_RE = re.compile(
@@ -19532,16 +19533,23 @@ _CMD_SUDO_FLAG_RE = re.compile(
     r"|other-user|prompt|role|type|user)"
     rf"|[{_CMD_SUDO_SWITCHES}]*[CDghpRrTtUu])\Z)?|{_CMD_SUDO_WORD}"
 )
-# The flag right before a word in a command line of `sudo` (the first group) or
-# of `docker` and the like.
+# A command line of `docker`, `sudo`, `sshpass` and the like up to a word that
+# has a flag right before it.
 _CMD_FLAG_BEFORE_RE = re.compile(
-    rf"{_CMD_BEGIN}(?:(doas|sudo)|{_CMD_CONTAINERS})(?:\.exe)?"
-    rf"(?:{_CMD_GAP}{_CMD_ARG})*?{_CMD_GAP}(-{_CMD_CHAR}+){_CMD_GAP}\Z"
+    rf"{_CMD_BEGIN}(?:{_CMD_CONTAINERS}|{_CMD_WRAPPERS}|sshpass)(?:\.exe)?"
+    rf"(?:{_CMD_GAP}{_CMD_ARG})*?{_CMD_GAP}-{_CMD_CHAR}+{_CMD_GAP}\Z"
 )
 # `env -u NAME`, `time -p`, `nice -n 5`, `timeout 5`.
 _CMD_WRAPPER_FLAG_RE = re.compile(
     rf"-(?!-\Z)(?:([A-Za-z]*[Cu])\Z)?|{_CMD_SUDO_WORD}|\d[\w.]*\Z"
 )
+# Which flags take a value there.
+_CMD_OWN_FLAG_RES: dict[str, re.Pattern[str]] = {
+    **dict.fromkeys(_CMD_CONTAINERS[3:-1].split("|"), _CMD_RUN_FLAG_RE),
+    **dict.fromkeys(_CMD_WRAPPERS[3:-1].split("|"), _CMD_WRAPPER_FLAG_RE),
+    "sudo": _CMD_SUDO_FLAG_RE,
+    "sshpass": _FIRST_WORD_VALUE_FLAGS["sshpass"],
+}
 _CMD_WRAPPER_NEXT_RE = re.compile(
     rf"(?:[^\s\"'`;|&<>()]*/)?{_CMD_WRAPPERS}{_CMD_WORD_END}"
 )
@@ -19576,6 +19584,10 @@ _CLI_GLUED_AMP_RE = re.compile(
     r"&(?=[^\s&])(?!(?:(?:~|\.\.?)?/(?:[^\s\"'`;|&<>()]*/)?)?"
     rf"{_CMD_NAME_RE.pattern})"
 )
+# A backslash at the end of a line, in JSON text too.
+_CLI_LINE_JOIN_RE = re.compile(r"\\\r?\n|\\\\(?:\\r)?\\n")
+# A word that is no part of the one before such a line end.
+_CLI_NEW_WORD_RE = re.compile(rf"-|login(?!{_CMD_CHAR})")
 _CLI_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\(?!\\)")
 _CLI_QUOTE_RE = re.compile(r"\\*[\"']")
 _CLI_QUOTES_RE = re.compile(r"(\\*[\"'])(?:\\*[\"'])*")
@@ -19687,6 +19699,19 @@ _CMD_NEXT_RE = re.compile(
     rf"(?:{_CMD_NAME_RE.pattern}|(?:{_CMD_NAMES})(?=<)"
     rf"|{_CMD_WRAPPERS}(?!{_CMD_CHAR}))"
 )
+# The name of a field up to its value: one at the start of a line or a string
+# (the second group), as in `ExecStart=curl -u me:PW`, or elsewhere, as in
+# `level=info cmd=mysql -pPW`. The value of a flag is none (the first group:
+# `docker run -e DB=mysql -p 1:1`), nor is the next line of a command that goes
+# on there.
+_CMD_FIELD_RE = re.compile(
+    r"(?:(?<![\w-])(-[\w-]*\w)(?:[ \t]|\\+t)+"
+    r"|((?:\A|(?<![\\^`\r])\r?\n|(?<![\\^`])(?<!\\r)\\{1,2}(?:r\\{1,2})?n"
+    r"|[\"'`])"
+    r"(?:[ \t]|\\+t)*)|(?<![\w.?&=/\\-])|(?<=\\t))([A-Za-z_][\w.-]*)(=-?)"
+)
+_CMD_FIELD_NAME_RE = re.compile(r"(?i:cmd|command|exec|(?<![a-z])script)")
+_CMD_FIELD_WORD_RE = re.compile(rf"[\w.-]+{_CMD_GAP}")
 # A command with a password flag, which is no part of the password before it.
 _CMD_WITH_FLAG_RE = re.compile(
     rf"(?:{_CMD_WRAPPERS}(?!{_CMD_CHAR})[^\"'\r\n]{{0,80}}?\s)?"
@@ -20716,13 +20741,18 @@ class _ShellWords:
           return at - low
         pos = end
         continue
-      if text[at] != "t" and not is_password:
-        return pos
       after = self._line_break_end(at, low)
       gap_end = self.gap_end(after)
       if self.has_space(after, gap_end):
         return pos  # The line continuation comes after the word.
-      pos = max(after, gap_end)
+      after = max(after, gap_end)
+      if text[at] != "t" and not is_password and (
+          (pos == start + 5 and text.startswith("login", start))
+          or _CLI_NEW_WORD_RE.match(text, after, stop)
+          or _CMD_NAME_RE.match(text, after, stop)
+      ):
+        return pos  # Only the space is missing (`curl https://x\` and `-u`).
+      pos = after
     return pos
 
   def user_end(self, pos: int, end: int) -> tuple[int, str] | None:
@@ -20799,6 +20829,26 @@ def _wrapped_key_start(text: str, begin: int, end: int) -> int:
   return end
 
 
+def _mark_fields(text: str) -> str:
+  """Returns ``text`` with ``;`` for the ``=`` before a command that is the
+  value of a field (``ExecStart=curl -u me:PW``), as a command line starts
+  there. The length stays the same."""
+
+  def _mark(m: re.Match[str]) -> str:
+    word_m = _CMD_FIELD_WORD_RE.match(text, m.end())
+    if m.group(1) or word_m is None:
+      return m.group()
+    if not _CMD_FIELD_NAME_RE.search(m.group(3)) and (
+        # `DB=mysql npm start` sets a variable for the command after it.
+        m.group(2) is None
+        or not text.startswith(("-", "login"), word_m.end())
+    ):
+      return m.group()
+    return text[m.start() : m.start(4)] + ";" * len(m.group(4))
+
+  return _CMD_FIELD_RE.sub(_mark, text)
+
+
 def _collect_short_flag_spans(
     text: str,
     nul_bounds: tuple[int, ...] = (),
@@ -20809,6 +20859,7 @@ def _collect_short_flag_spans(
     keep_wrapped_keys: bool = False,
     other_starts: Set[int] = frozenset(),
     other_ends: Set[int] = frozenset(),
+    lines: str = "",
 ) -> list[tuple[int, int, str, int, int]]:
   """Collects the passwords in short flags of the commands that take one there
   (see _SHORT_PASSWORD_FLAGS), such as ``mysql -pPW`` and ``curl -u me:PW``.
@@ -20818,8 +20869,10 @@ def _collect_short_flag_spans(
   (``curl -d "$(mysql -pPW)"``), so it is read again, at most two levels deep.
   With ``keep_wrapped_keys``, a key whose value is on the next line stays for
   a scan that joins the lines. ``other_starts`` and ``other_ends`` hold where
-  the masks of other passes start and end.
+  the masks of other passes start and end. ``lines`` is the result of
+  _mark_fields, which shows where a command line starts.
   """
+  lines = lines or _mark_fields(text)
   spans: list[tuple[int, int, str, int, int]] = []
   n = len(text) if stop is None else stop
   # A word is read again for the commands in it only at the first two levels.
@@ -20858,7 +20911,7 @@ def _collect_short_flag_spans(
 
   def _read_nested(begin: int, end: int) -> bool:
     """Reads the commands inside a word. Returns whether it has any."""
-    if _SHORT_FLAG_CMD_RE.search(text, begin + 1, end) is None:
+    if _SHORT_FLAG_CMD_RE.search(lines, begin + 1, end) is None:
       return False
     if depth < 2:
       spans.extend(
@@ -20872,6 +20925,7 @@ def _collect_short_flag_spans(
               keep_wrapped_keys,
               other_starts,
               other_ends,
+              lines,
           )
       )
     return True
@@ -20907,7 +20961,7 @@ def _collect_short_flag_spans(
   def _has_port(at: int) -> bool:
     """Tells whether the word at ``at`` names the host or account of a command
     that takes a port with ``-p``."""
-    owner_m = _CMD_PORT_OWNER_RE.search(text, max(0, at - 120), at)
+    owner_m = _CMD_PORT_OWNER_RE.search(lines, max(0, at - 120), at)
     if owner_m is None:
       return False
     at = owner_m.start()
@@ -20918,13 +20972,29 @@ def _collect_short_flag_spans(
     if _NAME_FLAG_BEFORE_RE.search(text, max(0, at - 40), at):
       return False
     before_at = max(0, at - 120)
-    flag_m = _CMD_FLAG_BEFORE_RE.search(text, before_at, at)
-    if flag_m is not None:
-      flag_re = _CMD_SUDO_FLAG_RE if flag_m.group(1) else _CMD_RUN_FLAG_RE
-      flag_m = flag_re.match(text, *flag_m.span(2))
-      if flag_m is not None and flag_m.group(1):
-        return False
-    return _CMD_IS_NAME_RE.search(text, before_at, at) is None
+    return not _is_flag_value(before_at, at) and (
+        _CMD_IS_NAME_RE.search(lines, before_at, at) is None
+    )
+
+  def _is_flag_value(begin: int, at: int) -> bool:
+    """Tells whether a flag of ``docker``, ``sudo`` and the like takes the word
+    at ``at`` as its value. The last of these commands counts, but not a value
+    with such a name (``docker run --name sudo -e ssh``)."""
+    line_m = _CMD_FLAG_BEFORE_RE.search(lines, begin, at)
+    if line_m is None:
+      return False
+    flag_re, is_value = _CMD_RUN_FLAG_RE, False
+    for word in _CLI_GAP_RE.split(line_m.group())[:-1]:
+      if is_value:
+        is_value = False
+        continue
+      name = word.rpartition("/")[2].removesuffix(".exe")
+      if name in _CMD_OWN_FLAG_RES:
+        flag_re = _CMD_OWN_FLAG_RES[name]
+      else:
+        flag_m = flag_re.match(word)
+        is_value = flag_m is not None and flag_m.group(1) is not None
+    return is_value
 
   def _own_flags_end(pos: int, flag_re: re.Pattern[str]) -> int:
     """Returns where the flags of ``docker run`` or ``sudo`` at ``pos`` end,
@@ -20950,7 +21020,7 @@ def _collect_short_flag_spans(
 
   pos = start + (depth > 0)
   while True:
-    cmd_m = _SHORT_FLAG_CMD_RE.search(text, pos, n)
+    cmd_m = _SHORT_FLAG_CMD_RE.search(lines, pos, n)
     if cmd_m is None:
       return spans
     pos = cmd_m.end()
@@ -20972,7 +21042,7 @@ def _collect_short_flag_spans(
     is_command = is_name = False
     if word_at >= 0:
       before_at = max(0, word_at - 120)
-      is_name = _CMD_IS_NAME_RE.search(text, before_at, word_at) is not None
+      is_name = _CMD_IS_NAME_RE.search(lines, before_at, word_at) is not None
       is_command = not is_name and (
           _CMD_POSITION_RE.search(text, max(0, word_at - 80), word_at)
           or _CMD_IS_RUN_RE.search(text, before_at, word_at)
@@ -20992,7 +21062,7 @@ def _collect_short_flag_spans(
         (_CMD_RUN_USER_RE, _CMD_RUN_FLAG_RE),
         (_CMD_SUDO_USER_RE, _CMD_SUDO_FLAG_RE),
     ):
-      if user_re.search(text, max(0, cmd_m.start() - 120), cmd_m.start()):
+      if user_re.search(lines, max(0, cmd_m.start() - 120), cmd_m.start()):
         is_command, is_name = False, True
         pos = _own_flags_end(pos, flag_re)
     if is_name and _CMD_WRAPPER_NEXT_RE.match(text, words.gap_end(pos), n):
@@ -21113,7 +21183,7 @@ def _collect_short_flag_spans(
             active.append(other)
         has_cmd = _read_nested(pos, end)
         if is_word:
-          word = text[pos:end].strip("\\\"'")
+          word = _CLI_LINE_JOIN_RE.sub("", text[pos:end]).strip("\\\"'")
           if word == "--":
             # It ends the flags, unless it is the value of the last one.
             value_flag_re = _SHORT_VALUE_FLAGS.get(cmd)
