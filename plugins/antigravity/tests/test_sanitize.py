@@ -25235,6 +25235,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "curl -d '--' -u bob:pw_123 https://x.example",
         'curl -u "$(redis-cli -a pw_123 get username):pw_1234" https://x.example',
         'mysql -p"alpha\npw_123=" -e "SELECT 1"',
+        "sudo -u mysql -i curl -u bob:pw_123 https://x.example",
+        "sudo -u mysql -i redis-cli -a pw_123 ping",
     ):
       for event_type, content in (
           ("USER_MESSAGE_RECEIVED", {"text": f"Run {cmd}"}),
@@ -25917,6 +25919,71 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         )
     ))
 
+  def test_short_flags_after_sudo_runs_as_a_user_named_like_a_client(self) -> None:
+    """In `sudo -u mysql -i curl -u a:b`, `mysql` is an account and `-i` is a
+    flag of sudo that takes no value, so `curl` is the command."""
+    red = "[REDACTED]"
+    prefixes = (
+        "sudo -u mysql",
+        "sudo -u mysql -i",
+        "sudo -u mysql -nH",
+        "sudo -u mysql --login",
+        "sudo -u mysql -D /a -i",
+        "sudo -u mysql -g mysql -i",
+        "sudo -u mysql A=b -i",
+        "sudo -u mysql -i --",
+        "sudo -u 'mysql' -i",
+        "sudo -u mysql \\\n  -i",
+        "sudo -n --user mysql -i",
+        "sudo -iu mysql",
+        "sudo A=b -niu mysql -H",
+        "sudo -g mysql -i",
+        "/usr/bin/sudo -u mysql -i",
+        "doas -u mysql -n",
+        "sudo -u mysql env -i",
+        "sudo -u mysql -i /usr/bin/env -i",
+        "sudo -u mysql strace -f",
+        # An account whose name is no command.
+        "sudo -u app -i",
+    )
+    commands = (
+        "curl -u bob:pw_1 https://x.example",
+        "redis-cli -a pw_1 ping",
+        "mysql -ppw_1 db",
+        "sshpass -p pw_1 ssh -p 22 h",
+        "docker login -p pw_1 r.example",
+        "mkdir -p /backup",
+        "ls -a b",
+        "ssh -p 22 h",
+    )
+    for prefix in prefixes:
+      with self.subTest(prefix=prefix):
+        self._assert_short_flag_cases([
+            (f"{prefix} {cmd}", f"{prefix} {cmd.replace('pw_1', red)}")
+            for cmd in commands
+        ])
+        self._assert_short_flag_cases([
+            (
+                json.dumps({"c": f"{prefix} {cmd}", "d": 1}),
+                json.dumps({"c": f"{prefix} {cmd.replace('pw_1', red)}", "d": 1}),
+            )
+            for cmd in commands
+        ])
+    self._assert_short_flag_cases((
+        # A program that is not in the list may be a client all the same.
+        ("sudo -u mysql -i mysqladmin -ppw_1 ping", f"sudo -u mysql -i mysqladmin -p{red} ping"),
+        ("sudo -u mysql -i -- mytool -p /backup", "sudo -u mysql -i -- mytool -p /backup"),
+        # The prompt that sudo shows is no password.
+        (
+            "sudo -u mysql -p 'For %u:' -i curl -u bob:pw_1 y",
+            f"sudo -u mysql -p 'For %u:' -i curl -u bob:{red} y",
+        ),
+        # The user flag of a client, not of sudo.
+        ("sudo mysql -u mysql -ppw_1 db", f"sudo mysql -u mysql -p{red} db"),
+        ("sudo mysqladmin -u mysql -ppw_1 ping", f"sudo mysqladmin -u mysql -p{red} ping"),
+        ("sudo -u mysql -D $(mysql -ppw_1 -e x) ls -a b", f"sudo -u mysql -D $(mysql -p{red} -e x) ls -a b"),
+    ))
+
   def test_short_flags_that_hold_no_password_stay(self) -> None:
     """The same letters mean other things to other commands, and a known
     command may have no password after its flag."""
@@ -26102,6 +26169,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "curl docker --a b ",
         "podman --root x ",
         "docker run --user mysql -p 1:1 ",
+        "sudo -u mysql -i ",
+        "sudo -u mysql A=b env ",
         "docker run -u mysql -e a -e 'b c' ",
         'curl -u "$(redis-cli -a x):y" ',
         'curl -u "$(curl -u "$(',

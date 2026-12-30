@@ -19334,15 +19334,22 @@ _CMD_BEGIN = r"(?:(?<![\w.=-])|(?<=\\[rnt]))"
 _CMD_ARG = rf"(?:\\*\"[^\"\\]*\\*\"|\\*'[^'\\]*\\*'|{_CMD_CHAR}+)"
 
 
-# The long flags of docker, podman, and kubectl that take no value.
+# The long flags of docker, podman, kubectl, and sudo that take no value.
 _CMD_SWITCH = (
-    r"(?:all|build|debug|detach|disable-content-trust|env-host|http-proxy"
-    r"|init|interactive|no-deps|no-healthcheck|no-hostname|no-hosts|no-TTY"
-    r"|oom-kill-disable|passwd|privileged|publish-all|quiet|quiet-build"
-    r"|quiet-pull|read-only|read-only-tmpfs|remote|remove-orphans|replace"
-    r"|rm|rmi|rootfs|service-ports|sig-proxy|stdin|syslog|tls|tls-verify"
-    r"|tlsverify|transient-store|tty|unsetenv-all|use-aliases|verbose)"
+    r"(?:all|askpass|background|bell|build|debug|detach|disable-content-trust"
+    r"|edit|env-host|http-proxy|init|interactive|list|login|no-deps"
+    r"|no-healthcheck|no-hostname|no-hosts|no-TTY|non-interactive"
+    r"|oom-kill-disable|passwd|preserve-env|preserve-groups|privileged"
+    r"|publish-all|quiet|quiet-build|quiet-pull|read-only|read-only-tmpfs"
+    r"|remote|remove-orphans|replace|rm|rmi|rootfs|service-ports|set-home"
+    r"|shell|sig-proxy|stdin|syslog|tls|tls-verify|tlsverify|transient-store"
+    r"|tty|unsetenv-all|use-aliases|verbose)"
     rf"(?!{_CMD_CHAR})"
+)
+# These run the command after them.
+_CMD_WRAPPERS = (
+    r"(?:command|doas|env|ionice|nice|nohup|setsid|stdbuf|strace|sudo|time"
+    r"|timeout|watch|xargs)"
 )
 
 
@@ -19379,8 +19386,7 @@ _CMD_IS_NAME_RE = re.compile(
 _CMD_IS_RUN_RE = re.compile(
     rf"(?:{_CMD_HOLDER}{_CMD_GAP}(?!-){_CMD_ARG}{_CMD_EXEC_FLAG}*"
     rf"|{_CMD_BEGIN}(?:[Ee]xecute|[Rr]un|[Tt]ry)"
-    rf"|{_CMD_BEGIN}(?:command|doas|env|ionice|nice|nohup|setsid|stdbuf|strace"
-    rf"|sudo|time|timeout|watch|xargs)(?:{_CMD_GAP}(?:-{_CMD_CHAR}+"
+    rf"|{_CMD_BEGIN}{_CMD_WRAPPERS}(?:{_CMD_GAP}(?:-{_CMD_CHAR}+"
     rf"(?:{_CMD_GAP}(?![-\d]|\w+=){_CMD_ARG})?|\d{_CMD_CHAR}*"
     rf"|[A-Za-z_]\w*=(?:{_CMD_ARG})?))*)"
     rf"{_CMD_GAP}(?:[^\s\"'`;|&<>()]*[/\\])?\Z"
@@ -19419,9 +19425,24 @@ _CMD_RUN_USER_RE = re.compile(
     rf"{_CMD_GAP}(?:-[diPqTt]*u|--user)(?:=|{_CMD_GAP})(?:\\*[\"'])?"
     r"(?:[\w.-]+:)?\Z"
 )
-# A flag there whose value is the next word.
-_CMD_RUN_VALUE_FLAG_RE = re.compile(
-    rf"-(?:-(?!{_CMD_SWITCH})[\w-]+|[diPqTt]*[^\W\ddiPqTt])\Z"
+# A flag there. The value of one in the group is the next word.
+_CMD_RUN_FLAG_RE = re.compile(
+    rf"-(?:(-(?!{_CMD_SWITCH})[\w-]+|[diPqTt]*[^\W\ddiPqTt])\Z)?"
+)
+# `sudo -u mysql -i curl`: the word names an account or a host, and the flags
+# after it are those of sudo up to the command.
+_CMD_SUDO_SWITCHES = "ABbEeHiKklnPSsVv"
+_CMD_SUDO_USER_RE = re.compile(
+    rf"{_CMD_BEGIN}(?:doas|sudo)(?:{_cmd_flags(_CMD_SUDO_SWITCHES)}"
+    rf"|{_CMD_GAP}[A-Za-z_]\w*=(?:{_CMD_ARG})?)*{_CMD_GAP}"
+    rf"(?:-[{_CMD_SUDO_SWITCHES}]*[ghUu]|--(?:group|host|other-user|user))"
+    rf"(?:=|{_CMD_GAP})(?:\\*[\"'])?\Z"
+)
+# As _CMD_RUN_FLAG_RE. Variables and other wrappers (`env -i`) come there too.
+_CMD_SUDO_FLAG_RE = re.compile(
+    rf"[A-Za-z_]\w*=|(?:[^\s\"'`;|&<>()]*/)?{_CMD_WRAPPERS}\Z"
+    rf"|-(?!-\Z)(?:(-(?!{_CMD_SWITCH})[\w-]+"
+    rf"|[{_CMD_SUDO_SWITCHES}]*[CDghpRTUu])\Z)?"
 )
 # The start of a path to data or settings, not to a program, as in
 # `find /var/lib/mysql -print` and `docker run -v db:/data/mysql -p 1:1`.
@@ -20129,19 +20150,18 @@ def _collect_short_flag_spans(
       )
     return True
 
-  def _run_flags_end(pos: int) -> int:
-    """Returns where the flags of ``docker run`` at ``pos`` end, which is
-    before the name of the image."""
+  def _own_flags_end(pos: int, flag_re: re.Pattern[str]) -> int:
+    """Returns where the flags of ``docker run`` or ``sudo`` at ``pos`` end,
+    which is before the name of the image or the command."""
     is_value = False
     while True:
       begin = words.gap_end(pos)
       end = words.word_end(begin)
-      if not pos < begin < end or not (is_value or text[begin] == "-"):
+      flag = flag_re.match(text, begin, end)
+      if not pos < begin < end or not (is_value or flag):
         return pos
       _read_nested(begin, end)
-      is_value = not is_value and (
-          _CMD_RUN_VALUE_FLAG_RE.match(text, begin, end) is not None
-      )
+      is_value = not is_value and flag.group(1) is not None
       pos = end
 
   pos = start + (depth > 0)
@@ -20175,11 +20195,13 @@ def _collect_short_flag_spans(
     words.move_to(pos)
     if text.startswith("\\", pos) and words.gap_end(pos) == pos:
       continue
-    if _CMD_RUN_USER_RE.search(
-        text, max(0, cmd_m.start() - 120), cmd_m.start()
+    for user_re, flag_re in (
+        (_CMD_RUN_USER_RE, _CMD_RUN_FLAG_RE),
+        (_CMD_SUDO_USER_RE, _CMD_SUDO_FLAG_RE),
     ):
-      is_command, is_name = False, True
-      pos = _run_flags_end(pos)
+      if user_re.search(text, max(0, cmd_m.start() - 120), cmd_m.start()):
+        is_command, is_name = False, True
+        pos = _own_flags_end(pos, flag_re)
     cmd = cmd_m.group(1).lower()
     # The commands whose flags count, with those that may start at an operand.
     active = [cmd]
