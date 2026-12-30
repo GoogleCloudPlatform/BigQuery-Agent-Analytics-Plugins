@@ -691,10 +691,11 @@ class TestInitWizard(unittest.TestCase):
 
     def test_interactive_prompt_walkthrough_with_retry_and_live_smoke(self) -> None:
         # First answer for GCP project is invalid -> retries and accepts valid answer.
-        # Empty answers for dataset/table/agy_project accept defaults; privacy=metadata_only; retention=60.
+        # Empty answers for dataset/table/location/agy_project accept defaults; privacy=metadata_only; retention=60.
         stdin_buf = io.StringIO(
             "BAD_PROJ\n"
             "my-gcp-project-1\n"
+            "\n"
             "\n"
             "\n"
             "\n"
@@ -1158,7 +1159,7 @@ class TestInitWizard(unittest.TestCase):
             non_interactive=False,
             skip_doctor=True,
             skip_smoke=True,
-            stdin=io.StringIO("\n\n\n\n\nnone\n"),
+            stdin=io.StringIO("\n\n\n\n\n\nnone\n"),
             stdout=io.StringIO(),
             prompt_out=prompts,
             env=self.base_env,
@@ -2082,8 +2083,8 @@ class TestInitWizard(unittest.TestCase):
         self.assertEqual(saved["defaults"]["privacy_mode"], "full")
         self.assertNotIn("agy_project", saved["defaults"])
 
-        # 2. Interactive `init --global` skips agy_project prompt (only 5 prompts).
-        prompt_in = io.StringIO("global-interactive-proj\nmy_global_ds\nagent_events\nfull\n60\n")
+        # 2. Interactive `init --global` skips agy_project prompt (only 6 prompts).
+        prompt_in = io.StringIO("global-interactive-proj\nmy_global_ds\nagent_events\n\nfull\n60\n")
         prompt_out = io.StringIO()
         rc_i, payload_i, _ = init_wizard.run_init_wizard(
             workspace=self.workspace,
@@ -2954,7 +2955,7 @@ class TestInitWizard(unittest.TestCase):
             non_interactive=False,
             skip_doctor=True,
             skip_smoke=True,
-            stdin=io.StringIO("\n\r\n\n\n\n\n"),
+            stdin=io.StringIO("\n\r\n\n\n\n\n\n"),
             stdout=io.StringIO(),
             prompt_out=io.StringIO(),
             env=env_with_proj,
@@ -5839,7 +5840,7 @@ class TestInitWizard(unittest.TestCase):
         prompts = io.StringIO()
         rc_i, payload_i, lines_i = _run(
             non_interactive=False,
-            stdin=io.StringIO("\n" * 6),
+            stdin=io.StringIO("\n" * 7),
             stdout=io.StringIO(),
             prompt_out=prompts,
         )
@@ -5897,7 +5898,7 @@ class TestInitWizard(unittest.TestCase):
         prompts5 = io.StringIO()
         rc5, payload5, lines5 = _run(
             non_interactive=False,
-            stdin=io.StringIO("\n\n\nBad Label\ngood-label\n\n\n"),
+            stdin=io.StringIO("\n\n\n\nBad Label\ngood-label\n\n\n"),
             stdout=io.StringIO(),
             prompt_out=prompts5,
         )
@@ -6150,7 +6151,7 @@ class TestInitWizard(unittest.TestCase):
             skip_doctor=True,
             skip_smoke=True,
             dry_run=True,
-            stdin=io.StringIO("\n" * 6),
+            stdin=io.StringIO("\n" * 7),
             stdout=io.StringIO(),
             prompt_out=prompts,
             env=self.base_env,
@@ -6857,7 +6858,7 @@ class TestInitWizard(unittest.TestCase):
         prompts2 = io.StringIO()
         rc2, payload2, lines2 = _run(
             config_path=fresh,
-            stdin=io.StringIO("typed-proj-1\n" + "\n" * 5),
+            stdin=io.StringIO("typed-proj-1\n" + "\n" * 6),
             prompt_out=prompts2,
         )
         self.assertEqual(rc2, 0, lines2)
@@ -6894,7 +6895,7 @@ class TestInitWizard(unittest.TestCase):
         rc3, payload3, lines3 = _run(
             workspace=local_ws,
             config_path=cfg3,
-            stdin=io.StringIO("typed-proj-2\n" + "\n" * 5),
+            stdin=io.StringIO("typed-proj-2\n" + "\n" * 6),
             prompt_out=prompts3,
             env=self.base_env,
         )
@@ -6983,13 +6984,221 @@ class TestInitWizard(unittest.TestCase):
                 skip_doctor=True,
                 skip_smoke=True,
                 dry_run=True,
-                stdin=io.StringIO("\n" * 5),
+                stdin=io.StringIO("\n" * 6),
                 stdout=io.StringIO(),
                 prompt_out=prompts,
                 env=self.base_env,
             )
             self.assertEqual(rc, 0, lines)
             self.assertIn("(2-400, blank or 'none' for no expiration)", prompts.getvalue())
+
+    def test_init_location_flag_prompt_validation_and_env_override(self) -> None:
+        # 1. CLI `init --location EU` persists and reports EU in JSON and text.
+        cli_cfg = self.root / "init_loc_cli" / "bqaa.json"
+        proc = self._run_cli([
+            "init",
+            "--config", str(cli_cfg),
+            "--workspace", str(self.workspace),
+            "--project", "demo-gcp-proj",
+            "--dataset", "agent_analytics",
+            "--table", "agent_events",
+            "--location", "EU",
+            "--non-interactive",
+            "--skip-doctor",
+            "--skip-smoke",
+            "--json",
+        ])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        cli_payload = json.loads(proc.stdout)
+        self.assertTrue(cli_payload["ok"])
+        self.assertEqual(cli_payload["entry"].get("location"), "EU")
+        self.assertEqual(cli_payload["effective"].get("location"), "EU")
+        saved_cli = json.loads(cli_cfg.read_text(encoding="utf-8"))
+        self.assertEqual(saved_cli["projects"][str(self.workspace)]["location"], "EU")
+
+        # 2. Blank and invalid --location fail closed without writing config or HTTP calls.
+        for bad_loc in ("", "   ", "us--east1", "bad location", "../EU", "A"):
+            with self.subTest(bad_location=bad_loc):
+                bad_cfg = self.root / f"bad_loc_{abs(hash(bad_loc))}" / "bqaa.json"
+                with self.assertRaises(ValueError) as ctx:
+                    init_wizard.run_init_wizard(
+                        workspace=self.workspace,
+                        config_path=bad_cfg,
+                        plugin_root=_PLUGIN_ROOT,
+                        gcp_project="demo-gcp-proj",
+                        location=bad_loc,
+                        non_interactive=True,
+                        skip_doctor=True,
+                        skip_smoke=True,
+                        env=self.base_env,
+                    )
+                self.assertIn("location", str(ctx.exception).lower())
+                self.assertFalse(bad_cfg.parent.exists())
+
+        proc_blank = self._run_cli([
+            "init",
+            "--config", str(self.root / "blank_loc_cli" / "bqaa.json"),
+            "--workspace", str(self.workspace),
+            "--project", "demo-gcp-proj",
+            "--location", "",
+            "--non-interactive",
+            "--skip-doctor",
+            "--skip-smoke",
+            "--json",
+        ])
+        self.assertEqual(proc_blank.returncode, 1, proc_blank.stdout + proc_blank.stderr)
+        self.assertFalse(json.loads(proc_blank.stdout)["ok"])
+        self.assertFalse((self.root / "blank_loc_cli").exists())
+
+        # 3. Interactive prompt retries invalid location, accepts typed value, and prints it.
+        inter_cfg = self.root / "inter_loc" / "bqaa.json"
+        prompts = io.StringIO()
+        rc_i, payload_i, lines_i = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=inter_cfg,
+            plugin_root=_PLUGIN_ROOT,
+            non_interactive=False,
+            skip_doctor=True,
+            skip_smoke=True,
+            stdin=io.StringIO(
+                "demo-gcp-proj\n"
+                "\n"
+                "\n"
+                "bad loc\n"
+                "europe-west1\n"
+                "\n"
+                "\n"
+                "\n"
+            ),
+            stdout=io.StringIO(),
+            prompt_out=prompts,
+            env=self.base_env,
+        )
+        self.assertEqual(rc_i, 0, lines_i)
+        self.assertIn("BigQuery location", prompts.getvalue())
+        self.assertIn("[US]:", prompts.getvalue())
+        self.assertIn("invalid input:", prompts.getvalue())
+        self.assertEqual(payload_i["entry"]["location"], "europe-west1")
+        self.assertEqual(payload_i["effective"]["location"], "europe-west1")
+        self.assertTrue(
+            any("Destination: demo-gcp-proj.agent_analytics.agent_events (europe-west1)" in ln for ln in lines_i),
+            lines_i,
+        )
+
+        # 4. Pressing Enter at the interactive location prompt keeps saved value without clobbering.
+        prompts_keep = io.StringIO()
+        rc_k, payload_k, lines_k = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=inter_cfg,
+            plugin_root=_PLUGIN_ROOT,
+            non_interactive=False,
+            skip_doctor=True,
+            skip_smoke=True,
+            stdin=io.StringIO("\n" * 7),
+            stdout=io.StringIO(),
+            prompt_out=prompts_keep,
+            env=self.base_env,
+        )
+        self.assertEqual(rc_k, 0, lines_k)
+        self.assertIn("[europe-west1]:", prompts_keep.getvalue())
+        self.assertEqual(payload_k["entry"]["location"], "europe-west1")
+        self.assertEqual(payload_k["effective"]["location"], "europe-west1")
+
+        # 5. BQAA_LOCATION / BQ_LOCATION env override is noted, never offered/saved, and warns.
+        env_loc = dict(self.base_env, BQAA_LOCATION="asia-northeast1")
+        env_cfg = self.root / "env_loc" / "bqaa.json"
+        prompts_env = io.StringIO()
+        rc_e, payload_e, lines_e = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=env_cfg,
+            plugin_root=_PLUGIN_ROOT,
+            is_global=True,
+            non_interactive=False,
+            skip_doctor=True,
+            skip_smoke=True,
+            stdin=io.StringIO("demo-gcp-proj\n\n\n\n\n\n"),
+            stdout=io.StringIO(),
+            prompt_out=prompts_env,
+            env=env_loc,
+        )
+        self.assertEqual(rc_e, 0, lines_e)
+        self.assertIn("BQAA_LOCATION='asia-northeast1'", prompts_env.getvalue())
+        self.assertNotIn("[asia-northeast1]", prompts_env.getvalue())
+        self.assertNotIn("location", payload_e["entry"])
+        self.assertEqual(payload_e["effective"]["location"], "asia-northeast1")
+        self.assertTrue(
+            any("Effective location is 'asia-northeast1'" in w for w in payload_e["warnings"]),
+            payload_e["warnings"],
+        )
+
+        # 6. Invalid effective BQAA_LOCATION fails closed on --global init before any write.
+        bad_env_cfg = self.root / "bad_env_loc" / "bqaa.json"
+        with self.assertRaises(ValueError) as ctx_env:
+            init_wizard.run_init_wizard(
+                workspace=self.workspace,
+                config_path=bad_env_cfg,
+                plugin_root=_PLUGIN_ROOT,
+                gcp_project="demo-gcp-proj",
+                is_global=True,
+                non_interactive=True,
+                skip_doctor=True,
+                skip_smoke=True,
+                env=dict(self.base_env, BQAA_LOCATION="bad loc"),
+            )
+        self.assertIn("Effective location", str(ctx_env.exception))
+        self.assertFalse(bad_env_cfg.parent.exists())
+
+        # 7. Parent rule location is copied when omitted (and named in warning), or overridden when passed.
+        parent_cfg = self.root / "parent_loc" / "bqaa.json"
+        parent_cfg.parent.mkdir(parents=True)
+        parent_cfg.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {},
+                "projects": {
+                    str(self.workspace.parent): {
+                        "enabled": True,
+                        "gcp_project": "parent-proj-1",
+                        "location": "EU",
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        rc_p, payload_p, lines_p = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=parent_cfg,
+            plugin_root=_PLUGIN_ROOT,
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            dry_run=True,
+            env=self.base_env,
+        )
+        self.assertEqual(rc_p, 0, lines_p)
+        self.assertEqual(payload_p["entry"]["location"], "EU")
+        self.assertTrue(
+            any("copies settings from parent project rule" in w and "location" in w for w in payload_p["warnings"]),
+            payload_p["warnings"],
+        )
+        rc_po, payload_po, lines_po = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=parent_cfg,
+            plugin_root=_PLUGIN_ROOT,
+            location="US",
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            dry_run=True,
+            env=self.base_env,
+        )
+        self.assertEqual(rc_po, 0, lines_po)
+        self.assertEqual(payload_po["entry"]["location"], "US")
+        self.assertFalse(
+            any("copies settings from parent project rule" in w for w in payload_po["warnings"]),
+            payload_po["warnings"],
+        )
+        self.assertEqual(self.server.requests, [])
 
 
 if __name__ == "__main__":

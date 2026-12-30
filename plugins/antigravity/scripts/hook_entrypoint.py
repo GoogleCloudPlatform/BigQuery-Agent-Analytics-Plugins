@@ -30,6 +30,7 @@ import itertools
 import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
 import socket
 import stat
 import time
@@ -67,6 +68,67 @@ _ERROR_TERMINATION_REASONS = frozenset({
     "ABORTED",
     "CANCELLED_ERROR",
 })
+
+# The settings a config file can hold; kept in sync with config.KNOWN_SETTING_NAMES
+# as a standalone fallback when config_mod does not expose redact_config_warning.
+_SETTING_NAMES = frozenset({
+    "access_token_command",
+    "agy_project",
+    "allow_workspace_destination_override",
+    "auto_create_table",
+    "batch_size",
+    "dataset",
+    "defaults",
+    "dry_run",
+    "enabled",
+    "gcp_project",
+    "http_endpoint",
+    "http_timeout_s",
+    "location",
+    "max_batch_bytes",
+    "max_retry_age_s",
+    "max_row_bytes",
+    "partition_expiration_days",
+    "privacy_mode",
+    "projects",
+    "record_hostname",
+    "spool_dir",
+    "state_dir",
+    "table",
+    "tags",
+    "user_id",
+    "version",
+})
+_KEY_WARNING_RE = re.compile(
+    r"(Ignored (?:\w+ workspace-local key|unknown (?:global config key|key in"
+    r" (?:global:(?:defaults|project)|config))): )(.*)",
+    re.DOTALL,
+)
+
+
+def _redact_config_warning(
+    warning: str, *, config_name: str | None = None, config_mod: Any = None
+) -> str:
+  """Redacts unknown config key names and custom config file names."""
+  helper = (
+      getattr(config_mod, "redact_config_warning", None)
+      if config_mod is not None
+      else None
+  )
+  if callable(helper):
+    return str(helper(warning, config_name=config_name))
+  key = _KEY_WARNING_RE.fullmatch(warning)
+  if key is not None:
+    if key.group(2) not in _SETTING_NAMES:
+      return f"{key.group(1)}[REDACTED] (see status)"
+    return warning
+  if config_name and config_name != "bqaa.json":
+    return re.sub(
+        rf"(config file:? ){re.escape(config_name)}",
+        r"\1(custom path)",
+        warning,
+    )
+  return warning
 
 _STOP_DRAIN_MAX_CHUNKS = 64
 _STOP_DRAIN_MAX_SECONDS = 1.5
@@ -5023,9 +5085,23 @@ def handle_hook(
   has_project_policy = bool(matched_proj_prefix)
 
   if cfg.warnings and not skip_own_policy:
+    raw_cfg_path = getattr(cfg, "config_path", None) or config_path or ""
+    cfg_path_text = (
+        os.fspath(raw_cfg_path)
+        if isinstance(raw_cfg_path, (str, os.PathLike))
+        else ""
+    )
+    cfg_name = (
+        os.path.basename(cfg_path_text.replace("\\", "/")) or None
+        if cfg_path_text
+        else None
+    )
     for warn in cfg.warnings:
+      safe_warn = _redact_config_warning(
+          str(warn), config_name=cfg_name, config_mod=config_mod
+      )
       state_mod.append_error_log(
-          cfg.state_dir, f"config warning: {warn}", env=env_map
+          cfg.state_dir, f"config warning: {safe_warn}", env=env_map
       )
 
   transcript_path = str(payload.get("transcriptPath") or "")

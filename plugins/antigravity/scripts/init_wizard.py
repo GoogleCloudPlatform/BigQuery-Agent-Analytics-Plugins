@@ -81,6 +81,7 @@ _GCP_PROJECT_DOMAIN_RE = re.compile(
 )
 _DATASET_ID_RE = re.compile(r"^[A-Za-z0-9_]{1,1024}$")
 _TABLE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,1024}$")
+_LOCATION_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,62}[A-Za-z0-9]\Z", re.ASCII)
 _AGY_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _UNSIGNED_INT_RE = re.compile(r"^[0-9]+$")
 _ANSI_ESCAPE_RE = re.compile(
@@ -97,6 +98,7 @@ _ENV_OVERRIDE_GROUPS = (
     ("BQAA_PROJECT_ID", "GCP_PROJECT_ID", "GOOGLE_CLOUD_PROJECT"),
     ("BQAA_DATASET", "BQ_DATASET"),
     ("BQAA_TABLE", "BQ_TABLE"),
+    ("BQAA_LOCATION", "BQ_LOCATION"),
     ("BQAA_AGY_PROJECT",),
     ("BQAA_PRIVACY_MODE",),
     ("BQAA_PARTITION_EXPIRATION_DAYS",),
@@ -164,6 +166,23 @@ def validate_table_id(value: Any) -> str:
     if not cleaned or not _TABLE_ID_RE.match(cleaned):
         raise ValueError(
             f"Invalid table {_safe_repr(cleaned)}: expected 1-1024 letters, digits, underscores, or hyphens"
+        )
+    return cleaned
+
+
+def validate_location(value: Any) -> str:
+    """Validate a BigQuery dataset location/region (e.g. ``US``, ``EU``, ``us-central1``)."""
+    if not isinstance(value, str):
+        raise ValueError("location must be a string")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(
+            "location must not be empty (expected region/multi-region name such as US, EU, or us-central1)"
+        )
+    if "--" in cleaned or not _LOCATION_RE.match(cleaned):
+        raise ValueError(
+            f"Invalid location {_safe_repr(cleaned)}: "
+            "expected region/multi-region name such as US, EU, or us-central1"
         )
     return cleaned
 
@@ -866,6 +885,7 @@ _INIT_MANAGED_FIELDS = frozenset({
     "gcp_project",
     "dataset",
     "table",
+    "location",
     "agy_project",
     "privacy_mode",
     "partition_expiration_days",
@@ -1136,7 +1156,7 @@ def _stored_init_defaults(
         layers.append(matched_entry)
     stored: dict[str, str] = {}
     for layer in layers:
-        for name in ("gcp_project", "dataset", "table", "agy_project"):
+        for name in ("gcp_project", "dataset", "table", "location", "agy_project"):
             raw = layer.get(name)
             if isinstance(raw, str) and raw.strip():
                 stored[name] = raw.strip()
@@ -1173,6 +1193,11 @@ def _validate_effective_config(cfg: Any, *, destination: bool = True) -> None:
             "table",
             str(getattr(cfg, "table", "") or "").strip() or "agent_events",
             validate_table_id,
+        ),
+        (
+            "location",
+            str(getattr(cfg, "location", "") or "").strip() or "US",
+            validate_location,
         ),
     )
     for name, value, validator in checks:
@@ -1232,11 +1257,13 @@ def _merge_config_entry(
     agy_project: str,
     privacy_mode: str | None,
     partition_expiration_days: int | None,
+    location: str | None = None,
     explicit_partition_expiration: bool = True,
     clear_partition_expiration: bool = False,
     clear_dry_run: bool = True,
     write_agy_project: bool | None = None,
     write_privacy_mode: bool = True,
+    write_location: bool | None = None,
     env: Mapping[str, str] | None = None,
 ) -> tuple[str, str | None, dict[str, Any]]:
     """Merge init's fields into ``data`` in place.
@@ -1261,6 +1288,13 @@ def _merge_config_entry(
         "dataset": dataset,
         "table": table,
     }
+    should_write_location = (
+        (location is not None)
+        if write_location is None
+        else (write_location and location is not None)
+    )
+    if should_write_location and location is not None:
+        updates["location"] = location
     if write_privacy_mode and privacy_mode is not None:
         updates["privacy_mode"] = privacy_mode
     should_write_agy = (not is_global) if write_agy_project is None else write_agy_project
@@ -1361,11 +1395,13 @@ def write_init_config(
     agy_project: str,
     privacy_mode: str | None,
     partition_expiration_days: int | None,
+    location: str | None = None,
     explicit_partition_expiration: bool = True,
     clear_partition_expiration: bool = False,
     clear_dry_run: bool = True,
     write_agy_project: bool | None = None,
     write_privacy_mode: bool = True,
+    write_location: bool | None = None,
     env: Mapping[str, str] | None = None,
 ) -> tuple[str, dict[str, Any], dict[str, Any]]:
     """Atomically merge and persist config with ``0600`` mode, refusing symlinks/junctions.
@@ -1427,6 +1463,7 @@ def write_init_config(
                 gcp_project=gcp_project,
                 dataset=dataset,
                 table=table,
+                location=location,
                 agy_project=agy_project,
                 privacy_mode=privacy_mode,
                 partition_expiration_days=partition_expiration_days,
@@ -1435,6 +1472,7 @@ def write_init_config(
                 clear_dry_run=clear_dry_run,
                 write_agy_project=write_agy_project,
                 write_privacy_mode=write_privacy_mode,
+                write_location=write_location,
                 env=env,
             )
             payload = _serialize_config_payload(data, abs_path)
@@ -1528,6 +1566,7 @@ def write_init_config(
         gcp_project=gcp_project,
         dataset=dataset,
         table=table,
+        location=location,
         agy_project=agy_project,
         privacy_mode=privacy_mode,
         partition_expiration_days=partition_expiration_days,
@@ -1536,6 +1575,7 @@ def write_init_config(
         clear_dry_run=clear_dry_run,
         write_agy_project=write_agy_project,
         write_privacy_mode=write_privacy_mode,
+        write_location=write_location,
         env=env,
     )
     payload = _serialize_config_payload(data, abs_path)
@@ -1759,6 +1799,23 @@ def _run_doctor_checks(
             False,
             "logging is enabled but gcp_project or dataset is empty",
             redact_detail=False,
+        )
+    elif not gcp_project or not dataset:
+        missing = [
+            name
+            for name, val in (("gcp_project", gcp_project), ("dataset", dataset))
+            if not val
+        ]
+        missing_text = " and ".join(missing)
+        verb = "are" if len(missing) > 1 else "is"
+        _record(
+            "config_resolution",
+            False,
+            f"enabled={cfg_enabled}, agy_project={agy_project}, "
+            f"dest={gcp_project or '<unset>'}.{dataset or '<unset>'}.{table} "
+            f"(tracing is disabled; {missing_text} {verb} unset)",
+            advisory=True,
+            redact_detail=True,
         )
     else:
         _record(
@@ -2094,6 +2151,7 @@ def _build_planned_config(
     gcp_project: str,
     dataset: str,
     table: str,
+    location: str = "US",
     agy_project: str,
     privacy_mode: str,
     partition_expiration_days: int | None,
@@ -2111,6 +2169,8 @@ def _build_planned_config(
             "dry_run": bool(dry_run or getattr(base_cfg, "dry_run", False)),
         }
         field_names = {f.name for f in dataclasses.fields(base_cfg)}
+        if "location" in field_names:
+            kwargs["location"] = location
         if "partition_expiration_days" in field_names:
             kwargs["partition_expiration_days"] = partition_expiration_days
         return dataclasses.replace(base_cfg, **kwargs)
@@ -2123,6 +2183,7 @@ def _build_planned_config(
         gcp_project: str = ""
         dataset: str = "agent_analytics"
         table: str = "agent_events"
+        location: str = "US"
         privacy_mode: str = "full"
         auto_create_table: bool = True
         partition_expiration_days: int | None = None
@@ -2144,6 +2205,7 @@ def _build_planned_config(
         gcp_project=gcp_project,
         dataset=dataset,
         table=table,
+        location=location,
         privacy_mode=privacy_mode,
         partition_expiration_days=partition_expiration_days,
     )
@@ -2284,6 +2346,7 @@ def _collect_override_warnings(
     written_project: str,
     written_dataset: str,
     written_table: str,
+    written_location: str | None = None,
     written_agy: str,
     written_agy_explicit: bool = False,
     written_privacy: str | None,
@@ -2299,6 +2362,7 @@ def _collect_override_warnings(
     eff_project = str(getattr(resolved_cfg, "gcp_project", "") or "")
     eff_dataset = str(getattr(resolved_cfg, "dataset", "") or "")
     eff_table = str(getattr(resolved_cfg, "table", "agent_events") or "agent_events")
+    eff_location = str(getattr(resolved_cfg, "location", "US") or "US")
     eff_agy = str(getattr(resolved_cfg, "agy_project", "") or "")
     eff_privacy = str(getattr(resolved_cfg, "privacy_mode", "full") or "full")
     eff_exp = getattr(resolved_cfg, "partition_expiration_days", None)
@@ -2307,6 +2371,7 @@ def _collect_override_warnings(
     safe_eff_project = _sanitize_text(_redact(eff_project, max_chars=256))
     safe_eff_dataset = _sanitize_text(_redact(eff_dataset, max_chars=256))
     safe_eff_table = _sanitize_text(_redact(eff_table, max_chars=256))
+    safe_eff_location = _sanitize_text(_redact(eff_location, max_chars=256))
     safe_eff_agy = _sanitize_text(_redact(eff_agy, max_chars=256))
     safe_eff_privacy = _sanitize_text(_redact(eff_privacy, max_chars=256))
 
@@ -2341,6 +2406,11 @@ def _collect_override_warnings(
             f"Effective table is {safe_eff_table!r}, overriding {scope_label} "
             f"{written_table!r} (via environment or higher-precedence config)."
         )
+    if written_location is not None and eff_location != written_location:
+        warnings.append(
+            f"Effective location is {safe_eff_location!r}, overriding {scope_label} "
+            f"{written_location!r} (via environment or higher-precedence config)."
+        )
     # The hooks record a cleaned label, so compare against that form.
     if (scope != "global" or written_agy_explicit) and eff_agy != _clean_agy_project(
         written_agy
@@ -2365,6 +2435,14 @@ def _collect_override_warnings(
             f"{written_exp!r} (via environment or higher-precedence config)."
         )
     return warnings
+
+
+def _entry_location(section: Any) -> str | None:
+    """Return the non-blank ``location`` saved in ``section``, else None."""
+    raw = section.get("location") if isinstance(section, Mapping) else None
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
 
 
 def _entry_privacy_mode(section: Any) -> tuple[str | None, bool]:
@@ -2609,6 +2687,7 @@ def run_init_wizard(
     gcp_project: str | None = None,
     dataset: str | None = None,
     table: str | None = None,
+    location: str | None = None,
     agy_project: str | None = None,
     privacy_mode: str | None = None,
     partition_expiration_days: Any = None,
@@ -2708,6 +2787,7 @@ def run_init_wizard(
     suggest_project = stored.get("gcp_project") or None
     suggest_dataset = stored.get("dataset") or "agent_analytics"
     suggest_table = stored.get("table") or "agent_events"
+    suggest_location = stored.get("location") or "US"
     stored_agy = stored.get("agy_project", "")
     ws_fallback_agy = _default_agy_project_for_workspace(workspace)
     preserved_agy: str | None = None
@@ -2738,6 +2818,7 @@ def run_init_wizard(
     explicit_exp_provided = False
     clear_partition_expiration = False
     exp_overwritten_by_user = False
+    final_location: str | None
     final_privacy: str | None
 
     if non_interactive:
@@ -2755,6 +2836,9 @@ def run_init_wizard(
         )
         final_table = validate_table_id(
             table if table is not None else (stored.get("table") or "agent_events")
+        )
+        final_location = (
+            validate_location(location) if location is not None else None
         )
         if agy_project is not None:
             final_agy = validate_agy_project(agy_project)
@@ -2830,6 +2914,18 @@ def run_init_wizard(
                 prompt_out=p_out,
             )[0]
         )
+        if location is not None:
+            final_location = validate_location(location)
+        else:
+            prompted_location, location_typed = _prompt_field(
+                label="BigQuery location (e.g. US, EU, us-central1)",
+                default=suggest_location,
+                validator=validate_location,
+                stdin=in_stream,
+                prompt_out=p_out,
+            )
+            # Enter keeps the saved value (or the built-in default) unwritten.
+            final_location = prompted_location if location_typed else None
         if agy_project is not None:
             final_agy = validate_agy_project(agy_project)
         elif is_global:
@@ -2921,6 +3017,7 @@ def run_init_wizard(
                 explicit_exp_provided = final_exp is not None
                 clear_partition_expiration = False
 
+    write_location = final_location is not None
     write_privacy = final_privacy is not None
     merge_kwargs: dict[str, Any] = {
         "workspace": workspace,
@@ -2928,6 +3025,7 @@ def run_init_wizard(
         "gcp_project": final_project,
         "dataset": final_dataset,
         "table": final_table,
+        "location": final_location,
         "agy_project": final_agy,
         "privacy_mode": final_privacy,
         "partition_expiration_days": final_exp,
@@ -2936,6 +3034,7 @@ def run_init_wizard(
         "clear_dry_run": True,
         "write_agy_project": write_agy,
         "write_privacy_mode": write_privacy,
+        "write_location": write_location,
     }
 
     # Plan the exact file contents first. Round-tripping through the bytes that
@@ -2953,6 +3052,12 @@ def run_init_wizard(
     else:
         planned_section = (planned_data.get("projects") or {}).get(planned_key)
     planned_entry = dict(planned_section) if isinstance(planned_section, Mapping) else {}
+
+    expected_location = _entry_location(planned_entry)
+    if expected_location is None and scope != "global":
+        expected_location = _entry_location(planned_data.get("defaults"))
+    if expected_location is None:
+        expected_location = "US"
 
     expected_privacy, _ = _entry_privacy_mode(planned_entry)
     if expected_privacy is None and scope != "global":
@@ -2974,6 +3079,7 @@ def run_init_wizard(
             gcp_project=final_project,
             dataset=final_dataset,
             table=final_table,
+            location=expected_location,
             agy_project=final_agy,
             privacy_mode=expected_privacy,
             partition_expiration_days=final_exp,
@@ -3017,6 +3123,7 @@ def run_init_wizard(
     eff_project = str(getattr(resolved_cfg, "gcp_project", "") or "")
     eff_dataset = str(getattr(resolved_cfg, "dataset", "") or "")
     eff_table = str(getattr(resolved_cfg, "table", "agent_events") or "agent_events")
+    eff_location = str(getattr(resolved_cfg, "location", "US") or "US")
     eff_agy = str(getattr(resolved_cfg, "agy_project", "") or "")
     eff_privacy = str(getattr(resolved_cfg, "privacy_mode", "full") or "full")
     eff_exp = getattr(resolved_cfg, "partition_expiration_days", None)
@@ -3026,6 +3133,7 @@ def run_init_wizard(
     safe_eff_project = _sanitize_text(_redact(eff_project, max_chars=256))
     safe_eff_dataset = _sanitize_text(_redact(eff_dataset, max_chars=256))
     safe_eff_table = _sanitize_text(_redact(eff_table, max_chars=256))
+    safe_eff_location = _sanitize_text(_redact(eff_location, max_chars=256))
     safe_eff_agy = _sanitize_text(_redact(eff_agy, max_chars=256))
     safe_eff_privacy = _sanitize_text(_redact(eff_privacy, max_chars=256))
 
@@ -3039,6 +3147,7 @@ def run_init_wizard(
         written_project=final_project,
         written_dataset=final_dataset,
         written_table=final_table,
+        written_location=expected_location,
         written_agy=final_agy,
         written_agy_explicit=bool(is_global and agy_project is not None),
         written_privacy=expected_privacy,
@@ -3110,6 +3219,8 @@ def run_init_wizard(
         copied_names = {
             str(name) for name in matched_entry if str(name) not in _INIT_MANAGED_FIELDS
         }
+        if not write_location and _entry_location(matched_entry) is not None:
+            copied_names.add("location")
         if not write_privacy and parent_privacy is not None and not parent_privacy_malformed:
             # The new entry keeps the parent's mode as its own saved value.
             copied_names.add("privacy_mode")
@@ -3205,6 +3316,7 @@ def run_init_wizard(
             "gcp_project": safe_eff_project,
             "dataset": safe_eff_dataset,
             "table": safe_eff_table,
+            "location": safe_eff_location,
             "privacy_mode": safe_eff_privacy,
             "partition_expiration_days": eff_exp,
             "auto_create_table": eff_auto_create,
@@ -3231,7 +3343,7 @@ def run_init_wizard(
 
     raw_lines = [
         header,
-        f"  Destination: {safe_eff_project}.{safe_eff_dataset}.{safe_eff_table}",
+        f"  Destination: {safe_eff_project}.{safe_eff_dataset}.{safe_eff_table} ({safe_eff_location})",
         f"  Project label: {safe_eff_agy} | Privacy: {safe_eff_privacy} | Partition expiration: {retention_txt}",
         f"  Config ({scope}): {resolved_config_path} ({'written' if config_written else 'not written'})",
     ]
