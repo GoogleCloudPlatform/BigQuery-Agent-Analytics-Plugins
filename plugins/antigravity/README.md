@@ -1619,6 +1619,15 @@ often say why, for example a workspace-local `gcp_project` that was ignored.
 They name an ignored key only when it is a setting of this plugin, and a config
 file only when it is called `bqaa.json`; `status` names every ignored key.
 
+`enable --dry-run` writes `dry_run: true` to the selected config. Check
+the effective settings printed by `enable` or `status` because environment
+overrides can change what the hooks use. If the destination shows
+`<unset>` for the project, supply `--gcp-project` when enabling tracing
+for the workspace or globally.
+
+Use `init --dry-run` to preview setup without writing the config or sending
+a smoke event.
+
 Notes on `bqaa_agy.py init`:
 
 - `init` saves the config before it runs the live doctor and the smoke event,

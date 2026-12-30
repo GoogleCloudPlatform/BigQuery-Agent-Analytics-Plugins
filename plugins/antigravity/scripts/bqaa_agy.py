@@ -2732,11 +2732,19 @@ def _cmd_enable(args: argparse.Namespace) -> int:
         for line in (
             f"Enabled BigQuery Agent Analytics ({scope}) in {written_path}",
             f"  agy_project : {out['effective']['agy_project']}",
-            f"  destination : {out['effective']['gcp_project']}.{out['effective']['dataset']}.{out['effective']['table']}",
+            f"  destination : {effective['gcp_project'] or '<unset>'}.{effective['dataset']}.{effective['table']}",
+            f"  effective   : enabled={effective['enabled']}, dry_run={effective['dry_run']}",
             f"  privacy_mode: {out['effective']['privacy_mode']}",
             *_project_key_lines(workspace, project_key, aliases_updated),
         )
     ]
+    if args.dry_run:
+        text_lines.append("  note        : Saved dry_run=true in the config.")
+    if not effective["gcp_project"]:
+        text_lines.append(
+            "  warning     : No GCP project is configured. Set --gcp-project "
+            "on a workspace or global enable before sending rows."
+        )
     for notice in notices:
         text_lines.append(f"  note        : {notice}")
     _emit(
@@ -3618,7 +3626,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         f"Status for workspace: {workspace}",
         f"  enabled       : {payload['enabled']} (dry_run={payload['dry_run']})",
         f"  agy_project   : {_sanitize_terminal_text(str(payload['agy_project']))}",
-        f"  destination   : {payload['gcp_project']}.{payload['dataset']}.{payload['table']} ({payload['location']})",
+        f"  destination   : {payload['gcp_project'] or '<unset>'}.{payload['dataset']}.{payload['table']} ({payload['location']})",
         f"  privacy_mode  : {payload['privacy_mode']}",
         f"  plugin data   : {plugin_data_display} [{payload['plugin_data']['source']}]",
         f"  token source  : {token_source_text}",
@@ -5621,7 +5629,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--non-interactive", action="store_true", default=False)
     p_init.add_argument("--skip-doctor", action="store_true", default=False)
     p_init.add_argument("--skip-smoke", action="store_true", default=False)
-    p_init.add_argument("--dry-run", action="store_true", default=False)
+    p_init.add_argument(
+        "--dry-run", action="store_true", default=False,
+        help="Preview setup without writing the config or sending a smoke event.",
+    )
     p_init.add_argument("--plugin-root", default=None, help="Override plugin root directory for validation.")
     p_init.set_defaults(func=_cmd_init)
 
@@ -5635,7 +5646,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_enable.add_argument("--privacy-mode", choices=("full", "metadata_only"), default=None)
     p_enable.add_argument("--tag", action="append", default=[], help="KEY=VALUE metadata tag.")
     p_enable.add_argument("--no-auto-create-table", action="store_true", default=False)
-    p_enable.add_argument("--dry-run", action="store_true", default=False)
+    p_enable.add_argument(
+        "--dry-run", action="store_true", default=False,
+        help="Save dry_run=true in the config. Use init --dry-run to preview setup.",
+    )
     scope_en = p_enable.add_mutually_exclusive_group()
     scope_en.add_argument("--global", dest="is_global", action="store_true", default=False)
     scope_en.add_argument("--local", action="store_true", default=False)
