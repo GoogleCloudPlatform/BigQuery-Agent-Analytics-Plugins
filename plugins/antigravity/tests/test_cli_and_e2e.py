@@ -9931,7 +9931,7 @@ class CliAndE2ETests(unittest.TestCase):
                         rc, payload = self._dead_letter_run("doctor", dry_run=dry_run)
                     finally:
                         if linked.is_symlink():
-                            linked.unlink()
+                            self._remove_symlink(linked)
                         os.replace(aside, linked)
                     check = self._dead_letter_check(payload)
                     self.assertEqual((rc, check["ok"], check["advisory"]), (1, False, False), check)
@@ -10004,9 +10004,47 @@ class CliAndE2ETests(unittest.TestCase):
             self.assertEqual((check["ok"], check["advisory"]), (False, False), check)
             self.assertIn(f"such as {rejected.name}", check["detail"])
 
+    def test_a_secret_split_by_hidden_characters_is_not_shown(self) -> None:
+        """No character that is not shown, nor two kinds of them, splits a secret in `doctor`."""
+        import bqaa_agy  # noqa: PLC0415
+
+        ansi, invisible = "\x1b[31m", "\u202e"
+        splits = {
+            "ANSI": ansi,
+            "invisible": invisible,
+            "ANSI, invisible": ansi + invisible,
+            "invisible, ANSI": "\u200b" + ansi,
+            "invisible, ANSI, invisible": "\u200b" + ansi + invisible,
+            "ANSI, control, invisible": ansi + "\x00" + invisible,
+            "newline": "\n",
+            "ANSI, newline, invisible": ansi + "\r\n" + invisible,
+            "tab": "\t",
+        }
+        for start, body in (
+            ("ya29.", "a0AfB_byC1234567890abcdef1234567890"),
+            ("ghp_", "1234567890abcdef1234567890abcdef1234"),
+            ("token=", "abcdef0123456789abcdef"),
+        ):
+            secret = start + body
+            for label, hidden in splits.items():
+                with self.subTest(start, split=label):
+                    for at in range(1, len(secret)):
+                        split = secret[:at] + hidden + secret[at:]
+                        shown = bqaa_agy._shown_diag(f"HTTP 403: Access Denied {split} for x")
+                        self.assertTrue(shown.startswith("HTTP 403: Access Denied "), shown)
+                        joined = "".join(shown.split())
+                        for i in range(len(body) - 9):
+                            self.assertNotIn(body[i : i + 10], joined, f"split at {at}")
+
+        # Only that is hidden: any other text is shown as it is, on one line.
+        self.assertEqual(
+            bqaa_agy._shown_diag('HTTP 403: {\n\t"message": "Access Denied: Table p:ds.t"\n}'),
+            'HTTP 403: { "message": "Access Denied: Table p:ds.t" }',
+        )
+
     def test_doctor_redacts_and_caps_what_it_says_about_dead_letters(self) -> None:
         """The folder, a file name, and the last error are shown without secrets or controls."""
-        secret = "abcdef0123456789abcdef"
+        secret = "1234567890abcdef1234567890abcdef1234"
         invisible = "\u202e\u200b"
         names = {"invisible characters": invisible}
         if os.name != "nt":  # Windows allows no control character in a name.
@@ -10020,11 +10058,14 @@ class CliAndE2ETests(unittest.TestCase):
 
         for label, hidden in names.items():
             with self.subTest(names=label):
-                self.spool_dir = self.root / f"sp{hidden}ool token={secret}"
+                self.spool_dir = self.root / f"sp{hidden}ool gh{hidden}p_{secret}"
                 dest = self._queue_sample_rows("p-refused", "evt-1")
                 rejected = self._reject_queued_rows(dest)
                 # As an earlier version, or something else, may have written it.
-                error = f"HTTP 403: \x1b[31m{invisible}Authorization: Bearer {secret}\n"
+                error = (
+                    f"HTTP 403: \x1b[31m{invisible}Authorization: Bearer {secret} "
+                    f"gh\x1b[31m{invisible}p_{secret}\n"
+                )
                 spool.status_file(dest).write_text(
                     json.dumps({"outcome": "rejected", "last_error": error + "word " * 900}),
                     encoding="utf-8",
@@ -10045,7 +10086,7 @@ class CliAndE2ETests(unittest.TestCase):
                 os.replace(aside, dead_dir)
 
                 # Last, as it skips where links are unavailable.
-                self._symlink_or_skip(rejected, dead_dir / f"dl{hidden} token={secret} .json")
+                self._symlink_or_skip(rejected, dead_dir / f"dl{hidden} gh{hidden}p_{secret} .json")
                 detail = _detail()
                 self.assertTrue(detail.startswith("backfill cannot read 1 file(s) in "), detail)
                 self.assertIn(", such as dl", detail)

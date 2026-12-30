@@ -3635,12 +3635,13 @@ def _check_hooks_json(plugin_root: Path) -> tuple[bool, str]:
 def _shown_diag(text: Any) -> str:
     """`text` for one line of output: redacted, at most 1000 characters, nothing hidden.
 
-    It is redacted both with and without its invisible characters, as one can
-    split a secret, and deleting one can hide where a secret starts.
+    A tab or newline is not shown either, so it is redacted as any other control
+    character is: one that splits a secret does not hide it from redaction.
     """
-    shown = _redact_diag(str(text), max_chars=1000)
-    shown = _redact_diag(_INVISIBLE_CHARS_RE.sub("", shown), max_chars=1000)
-    return _sanitize_terminal_text(shown)
+    one_line = str(text).replace("\t", "\0").replace("\n", "\0")
+    shown = _sanitize_terminal_text(_redact_display_line(one_line))
+    # Cut only once redacted, as redaction cannot recognize part of a secret.
+    return shown if len(shown) <= 1000 else f"{shown[:997]}..."
 
 
 def _check_dead_letters(cfg: Any) -> tuple[bool, bool, str]:
