@@ -1744,8 +1744,12 @@ header line and in `provisional_hidden` with `--json`. It stays listed if the
 transcript row can be of another call (a transcript that starts over uses the
 same step numbers again, and `import` can write an older step again), or if it
 shows a failure and the transcript row neither a failure nor an exit code. A
-provisional row that is
-still listed, a model call's hook row included, has `provisional=yes`. `tail`
+failure is hidden only for a row that is known to be of the same call. Rows that
+`import` writes have no call ID, so theirs must show the same failure, for a step
+created in the same turn before the hook ran. If the start of the turn is not in
+the spool, or the step has no `created_at`, both rows are listed. A provisional
+row that is still listed, a model call's hook row included, has
+`provisional=yes`. `tail`
 hides and labels rows the same way without a count, and prints a transcript row
 that comes later as a new event. The preview masks the
 values of credential-like keys (such as `password` or `api_key`) in the row's

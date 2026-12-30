@@ -1155,7 +1155,7 @@ class InspectAndTailTests(unittest.TestCase):
                 _live_row("ask2", "LLM_RESPONSE", "18:59:30", step_index=1, **nxt),
                 _live_row(
                     "hook2", "TOOL_COMPLETED", "18:59:31.5", step_index=2, exit_code=2,
-                    transcript_pending=True, **nxt,
+                    transcript_pending=True, tool_call_id="tc-2", **nxt,
                 ),
             ],
         ]
@@ -1167,7 +1167,8 @@ class InspectAndTailTests(unittest.TestCase):
             [(e["event_id"], e["status"]) for e in payload["events"] if e["provisional"]],
             [("hook2", "ERROR")],
         )
-        tool2 = _live_row("tool2", "TOOL_COMPLETED", "18:59:30", step_index=2, exit_code=2, **nxt)
+        nxt |= {"step_index": 2, "exit_code": 2, "tool_call_id": "tc-2"}
+        tool2 = _live_row("tool2", "TOOL_COMPLETED", "18:59:30", **nxt)
         self._enqueue([tool2])
         payload = self._main_json(["inspect"])
         self.assertEqual(
@@ -1203,6 +1204,11 @@ class InspectAndTailTests(unittest.TestCase):
             },
             env=env,
         )
+
+    def _now(self) -> str:
+        """The time, after that of all rows so far, also if the clock is coarse."""
+        time.sleep(0.05)
+        return schema.iso_timestamp()
 
     def _tool_ends(self) -> tuple[list[tuple[Any, ...]], int]:
         """What `inspect` shows of each tool end, the same in `tail`, and its hidden count."""
@@ -1287,19 +1293,116 @@ class InspectAndTailTests(unittest.TestCase):
                 listed, hidden = self._tool_ends()
                 self.assertCountEqual(listed, [ok, ok, left])
                 self.assertEqual(hidden, 0)
-        # The step of the newer call has the same event ID, and was created later.
+        # The step of the newer call has the same event ID, and was created in its turn.
         self._start_hooks("full")
         old.write_bytes(_jsonl([_step(3, "RUN_COMMAND", content=passed)]))
         self._run_hook("PostToolUse", old, **one, result=passed)
+        self._run_hook("PreInvocation", new, invocationNum=0, initialNumSteps=1)
+        created = self._now()
         self._run_hook("PreToolUse", new, **two)
         self._run_hook("PostToolUse", new, **two, result=failed)
         self._import(old)
-        later = _step(3, "RUN_COMMAND", content=failed, created_at="2026-12-02T11:00:00Z")
+        later = _step(3, "RUN_COMMAND", content=failed, created_at=created)
         new.write_bytes(_jsonl([later]))
         self._import(new)
         listed, hidden = self._tool_ends()
         self.assertCountEqual(listed, [ok, ok, ("run_command", "ERROR", 2, False)])
         self.assertEqual(hidden, 1)
+
+    def test_import_of_a_step_hides_only_a_failure_that_is_known_to_be_the_same(self) -> None:
+        result = "Command exited with code {}.\n\nCommand output:\ntext"
+        run = {"stepIdx": 3, "error": "", "toolCall": {"name": "run_command", "id": "tc-new"}}
+        log = self.root / "log.jsonl"
+        # The spool has no row of an older call with this step.
+        # (when the step was created, its exit code, whether the turn's start is known) -> hidden
+        cases = (
+            ("before the turn", 0, True, 0),
+            ("before the turn", 2, True, 0),
+            ("in the turn", 0, True, 0),
+            ("in the turn", 7, True, 0),
+            ("in the turn", 2, True, 1),
+            ("in the turn", 2, False, 0),
+            ("after the call", 2, True, 0),
+            ("unknown", 2, True, 0),
+        )
+        for mode in ("full", "metadata_only"):
+            for when, code, known, hidden in cases:
+                with self.subTest(mode=mode, when=when, code=code, known=known):
+                    self._start_hooks(mode)
+                    log.write_bytes(b"")
+                    created = {"unknown": None, "before the turn": self._now()}
+                    if known:
+                        self._run_hook("PreInvocation", log, invocationNum=0, initialNumSteps=1)
+                    created["in the turn"] = self._now()
+                    self._run_hook("PreToolUse", log, **run)
+                    self._run_hook("PostToolUse", log, **run, result=result.format(2))
+                    created["after the call"] = self._now()
+                    left = ("run_command", "ERROR", 2, True)
+                    self.assertEqual(self._tool_ends(), ([left], 0))
+                    text = result.format(code)
+                    step = _step(3, "RUN_COMMAND", content=text, created_at=created[when])
+                    log.write_bytes(_jsonl([step]))
+                    self._import(log)
+                    status = "ERROR" if code else "OK"
+                    found = [("run_command", status, code, False), left][: 2 - hidden]
+                    listed, count = self._tool_ends()
+                    self.assertCountEqual(listed, found)
+                    self.assertEqual(count, hidden)
+
+    def test_start_without_a_step_keeps_the_failure_of_an_earlier_call(self) -> None:
+        old, new = self.root / "old.jsonl", self.root / "new.jsonl"
+        passed = "Command exited with code 0.\n\nCommand output:\nok"
+        for first_id in ({}, {"id": "tc-a"}):
+            for second_id in ({"id": "tc-b"}, {}):
+                with self.subTest(first=first_id, second=second_id):
+                    one = {"stepIdx": 3, "toolCall": {"name": "run_command", **first_id}}
+                    two = {"toolCall": {"name": "run_command", **second_id}}
+                    self._start_hooks("full")
+                    old.write_bytes(b"")
+                    self._run_hook("PreToolUse", old, **one)
+                    self._run_hook(
+                        "PostToolUse", old, **one, error="", result="Command exited with code 2."
+                    )
+                    step = _step(3, "RUN_COMMAND", content=passed, created_at=self._now())
+                    new.write_bytes(_jsonl([step]))
+                    self._run_hook("PreToolUse", new, **two)
+                    self._run_hook("PostToolUse", new, **two, stepIdx=3, error="", result=passed)
+                    self.assertEqual(
+                        self._tool_ends(),
+                        ([("run_command", "ERROR", 2, True), ("run_command", "OK", 0, False)], 0),
+                    )
+
+    def test_start_without_a_step_is_matched_by_its_call(self) -> None:
+        run = {"tool_name": "run_command"}
+        ends = {"step_index": 3, "transcript_pending": True}
+        for name in ("tool_call_id", "span"):
+            for known in ({}, {"exit_code": 2}):
+                with self.subTest(name=name, known=known):
+                    def row(event_id: str, kind: str, at: str, call: str, **attrs: Any) -> Any:
+                        if name == "tool_call_id" and call:
+                            attrs[name] = call
+                        made = _live_row(event_id, kind, at, **run, **attrs)
+                        span = call or "of-the-step" if name == "span" else event_id
+                        return {**made, "span_id": span}
+
+                    listed = self._listed(
+                        [row("start1", "TOOL_STARTING", "21:39:10.5", "", step_index=3)],
+                        [row("hook1", "TOOL_COMPLETED", "21:39:11.5", "", **ends, **known)],
+                        [row("start2", "TOOL_STARTING", "21:39:13.5", "b")],
+                        # In the second in which the first call ended.
+                        [row("step2", "TOOL_COMPLETED", "21:39:11", "b", step_index=3, exit_code=2)],
+                    )
+                    # The step comes after the start of its own call.
+                    self.assertEqual(listed, ["start1", "hook1", "start2", "step2"])
+                    # The row of the first call, written late, does not.
+                    listed = self._listed(
+                        [row("start1", "TOOL_STARTING", "21:39:10.5", "a", step_index=3)],
+                        [row("hook1", "TOOL_COMPLETED", "21:39:11.5", "a", **ends, exit_code=2)],
+                        [row("start2", "TOOL_STARTING", "21:39:13.5", "b", step_index=3)],
+                        [row("step1", "TOOL_COMPLETED", "21:39:10", "a", step_index=3, exit_code=2)],
+                    )
+                    left = [] if name == "tool_call_id" else ["hook1"]
+                    self.assertEqual(listed, ["start1", *left, "step1", "start2"])
 
     def test_imported_step_replaces_the_row_of_one_call_only(self) -> None:
         one = {"toolCall": {"name": "run_command", "id": "tc-a"}}
@@ -1314,8 +1417,7 @@ class InspectAndTailTests(unittest.TestCase):
                 self._run_hook("PreToolUse", log, **one, stepIdx=3)
                 self._run_hook("PostToolUse", log, **one, **end, result="Command exited with code 2.")
                 self._run_hook("PreToolUse", log, **two, **index)
-                time.sleep(0.05)  # A coarse clock must not give both calls one time.
-                created = schema.iso_timestamp()
+                created = self._now()
                 self._run_hook("PostToolUse", log, **two, **end, result="Command exited with code 0.")
                 passed = "Command exited with code 0."
                 log.write_bytes(_jsonl([_step(3, "RUN_COMMAND", content=passed, created_at=created)]))
@@ -1364,9 +1466,10 @@ class InspectAndTailTests(unittest.TestCase):
         """The provisional rows listed for (event id, kind, attributes) rows of step 2.
 
         A row is written each second from 10.5 on, and has that time, or that of `at`.
+        They are all of one turn, which started before.
         """
         kinds = {"start": "TOOL_STARTING", "hook": "TOOL_COMPLETED", "step": "TOOL_COMPLETED"}
-        files = []
+        files = [[_live_row("begin", "INVOCATION_STARTING", "21:39:09.5")]]
         for second, (event_id, kind, attrs) in enumerate(rows, 10):
             attrs = {"step_index": 2, **attrs}
             at = attrs.pop("at", second + 0.5)
@@ -1376,14 +1479,13 @@ class InspectAndTailTests(unittest.TestCase):
         listed = self._listed(*files)
         hooks = [event_id for event_id, kind, _ in rows if kind == "hook"]
         # Nothing else is hidden.
-        others = [event_id for event_id, kind, _ in rows if kind != "hook"]
+        others = ["begin", *(event_id for event_id, kind, _ in rows if kind != "hook")]
         self.assertCountEqual([e for e in listed if e not in hooks], others)
         return [e for e in listed if e in hooks]
 
     def test_transcript_row_hides_no_provisional_row_of_another_call(self) -> None:
         one, two, none = {"tool_call_id": "tc-1"}, {"tool_call_id": "tc-2"}, {"tool_call_id": ""}
-        failed = {"exit_code": 2}
-        worse = {"exit_code": 3}  # An exit code of its own, so only the call decides.
+        failed = {"exit_code": 2}  # The same everywhere, so only the call decides.
         first = [("start1", "start", one), ("hook1", "hook", one | failed)]
         second = [("start2", "start", two), ("hook2", "hook", two)]
         unnumbered = [("start2", "start", two | {"step_index": None}), second[1]]
@@ -1391,35 +1493,42 @@ class InspectAndTailTests(unittest.TestCase):
         third = [("start3", "start", three), ("hook3", "hook", three | failed)]
         older = [("start1", "start", one), ("step1", "step", one | {"at": 10})]
         cases: dict[str, tuple[list[tuple[str, str, dict[str, Any]]], list[str]]] = {
-            "its own ID": ([*first, second[0], ("step", "step", two | worse)], ["hook1"]),
-            "no ID": ([*first, second[0], ("step", "step", worse)], ["hook1"]),
-            "both provisional": ([*first, *second, ("step", "step", two | worse)], ["hook1"]),
+            "its own ID": ([*first, second[0], ("step", "step", two | failed)], ["hook1"]),
+            "no ID": ([*first, second[0], ("step", "step", failed)], ["hook1"]),
+            "both provisional": ([*first, *second, ("step", "step", two | failed)], ["hook1"]),
             "both provisional, no ID": (
-                [*first, *second, ("step", "step", worse | {"at": 13})],
+                [*first, *second, ("step", "step", failed | {"at": 13})],
                 ["hook1"],
             ),
-            "no second start": ([*first, ("step", "step", two | worse)], ["hook1"]),
+            "no second start": ([*first, ("step", "step", two | failed)], ["hook1"]),
             "no IDs at all": (
                 [
                     ("start1", "start", none),
                     ("hook1", "hook", none | failed),
                     ("start2", "start", none),
-                    ("step", "step", worse),
+                    ("step", "step", failed),
                 ],
                 ["hook1"],
             ),
             # Of the same call: hidden, also when its start or its step is written late.
-            "same call": ([*first, ("step", "step", one | worse)], []),
-            "start again": ([*first, ("again", "start", one), ("step", "step", worse)], []),
-            "late step": ([*first, *second, ("step", "step", one | worse)], ["hook2"]),
-            "late start": ([first[1], first[0], ("step", "step", worse)], []),
+            "same call": ([*first, ("step", "step", one | failed)], []),
+            "start again": (
+                [*first, ("again", "start", one), ("step", "step", failed | {"at": 10})],
+                [],
+            ),
+            "late step": ([*first, *second, ("step", "step", one | failed)], ["hook2"]),
+            "late start": ([first[1], first[0], ("step", "step", failed | {"at": 10})], []),
             "late start, no IDs": (
-                [("hook", "hook", failed), ("start", "start", {}), ("step", "step", worse)],
+                [
+                    ("hook", "hook", failed),
+                    ("start", "start", {}),
+                    ("step", "step", failed | {"at": 10}),
+                ],
                 [],
             ),
             # Without an ID, the time when the step was created tells which call it is of.
             "copy of an older step": (
-                [*older, *second, ("copy", "step", worse | {"at": 10})],
+                [*older, *second, ("copy", "step", failed | {"at": 10})],
                 ["hook2"],
             ),
             "copy of an older step, no IDs at all": (
@@ -1428,7 +1537,7 @@ class InspectAndTailTests(unittest.TestCase):
                     ("step1", "step", none | {"at": 10}),
                     ("start2", "start", none),
                     ("hook2", "hook", none | failed),
-                    ("copy", "step", worse | {"at": 10}),
+                    ("copy", "step", failed | {"at": 10}),
                 ],
                 ["hook2"],
             ),
@@ -1436,8 +1545,8 @@ class InspectAndTailTests(unittest.TestCase):
                 [
                     *older,
                     *second,
-                    ("copy", "step", worse | {"at": 10}),
-                    ("step2", "step", worse | {"at": 13}),
+                    ("copy", "step", failed | {"at": 10}),
+                    ("step2", "step", failed | {"at": 13}),
                 ],
                 [],
             ),
@@ -1445,25 +1554,25 @@ class InspectAndTailTests(unittest.TestCase):
                 [
                     *first,
                     *second,
-                    ("step1", "step", one | worse | {"at": 10}),
-                    ("step2", "step", worse | {"at": 13}),
+                    ("step1", "step", one | failed | {"at": 10}),
+                    ("step2", "step", failed | {"at": 13}),
                 ],
                 [],
             ),
             "older step comes late": (
-                [*first, *second, ("step", "step", worse | {"at": 10})],
+                [*first, *second, ("step", "step", failed | {"at": 10})],
                 ["hook1", "hook2"],
             ),
             "both steps in one second": (
-                [*older, *second, ("step2", "step", worse | {"at": 10})],
+                [*older, *second, ("step2", "step", failed | {"at": 10})],
                 ["hook2"],
             ),
-            "copy without a time": ([*older, *second, ("copy", "step", worse)], ["hook2"]),
+            "copy without a time": ([*older, *second, ("copy", "step", failed)], ["hook2"]),
             "copy of a step that hid nothing": (
                 [
                     *first,
-                    ("step2", "step", two | worse | {"at": 11}),
-                    ("copy", "step", worse | {"at": 11}),
+                    ("step2", "step", two | failed | {"at": 11}),
+                    ("copy", "step", failed | {"at": 11}),
                 ],
                 ["hook1"],
             ),
@@ -1471,42 +1580,46 @@ class InspectAndTailTests(unittest.TestCase):
                 [
                     ("step1", "step", one | {"at": 10}),
                     ("step2", "step", two | {"at": 11}),
-                    ("copy1", "step", worse | {"at": 10}),
+                    ("copy1", "step", failed | {"at": 10}),
                     *third,
-                    ("copy2", "step", worse | {"at": 11}),
+                    ("copy2", "step", failed | {"at": 11}),
                 ],
                 ["hook3"],
             ),
             "copy of a step after a call without one": (
                 [
                     *first,
-                    ("step2", "step", two | worse | {"at": 12}),
+                    ("step2", "step", two | failed | {"at": 12}),
                     *third,
-                    ("copy", "step", worse | {"at": 12}),
+                    ("copy", "step", failed | {"at": 12}),
                 ],
                 ["hook1", "hook3"],
             ),
             "newer step in the second in which the older call ended": (
                 [
                     *first,
-                    ("step1", "step", one | worse | {"at": 10}),
+                    ("step1", "step", one | failed | {"at": 10}),
                     *second,
-                    ("step2", "step", worse | {"at": 11}),
+                    ("step2", "step", failed | {"at": 11}),
                 ],
                 [],
             ),
             # The second start has no index, so only the ends tell that there are two calls.
             "no second index": (
-                [*first, *unnumbered, ("step", "step", worse | {"at": 13})],
+                [*first, *unnumbered, ("step", "step", failed | {"at": 13})],
                 ["hook1"],
             ),
             "no second index, older step": (
-                [*first, *unnumbered, ("step", "step", worse | {"at": 10})],
+                [*first, *unnumbered, ("step", "step", failed | {"at": 10})],
                 ["hook1", "hook2"],
             ),
             "no second index, step without a time": (
-                [*first, *unnumbered, ("step", "step", worse)],
+                [*first, *unnumbered, ("step", "step", failed)],
                 ["hook1", "hook2"],
+            ),
+            "no second index, and no second end": (
+                [*first, unnumbered[0], ("step", "step", failed | {"at": 12})],
+                ["hook1"],
             ),
             "no second index, no IDs at all": (
                 [
@@ -1514,17 +1627,17 @@ class InspectAndTailTests(unittest.TestCase):
                     ("hook1", "hook", none | failed),
                     ("start2", "start", none | {"step_index": None}),
                     ("hook2", "hook", none),
-                    ("step", "step", worse | {"at": 13}),
+                    ("step", "step", failed | {"at": 13}),
                 ],
                 ["hook1"],
             ),
             "one call that ended twice": (
-                [*first, ("again", "hook", one | failed), ("step", "step", worse | {"at": 10})],
+                [*first, ("again", "hook", one | failed), ("step", "step", failed | {"at": 10})],
                 [],
             ),
             # A row that was kept can still be replaced.
             "both steps": (
-                [*first, *second, ("step2", "step", two | worse), ("step1", "step", one | worse)],
+                [*first, *second, ("step2", "step", two | failed), ("step1", "step", one | failed)],
                 [],
             ),
         }
@@ -1532,25 +1645,68 @@ class InspectAndTailTests(unittest.TestCase):
             with self.subTest(tag):
                 self.assertEqual(self._provisional_left(*rows), left)
 
-    def test_known_failure_is_not_hidden_for_a_transcript_row_that_shows_none(self) -> None:
-        # Rows from `import`, or of a hook that lost its state, have no code of the hook.
+    def test_known_failure_is_hidden_only_for_what_is_known_to_be_its_step(self) -> None:
+        call, none = {"tool_call_id": "tc-1"}, {}
+        # (exit code of the hook, that of the step) -> hidden with the ID, and without one
         cases = (
-            ({"exit_code": 2}, {}, ["hook"]),
-            ({"exit_code": 2}, {"exit_code": 0}, []),
-            ({"exit_code": 2}, {"exit_code": 7}, []),
-            ({"exit_code": 0}, {}, []),
-            ({}, {}, []),
+            (2, None, False, False),
+            (2, 0, True, False),
+            (2, 7, True, False),
+            (2, 2, True, True),
+            (0, None, True, True),
+            (0, 2, True, True),
+            (None, None, True, True),
+            (None, 0, True, True),
         )
-        for known, found, left in cases:
-            with self.subTest(known=known, found=found):
-                rows = [("start", "start", {}), ("hook", "hook", known), ("step", "step", found)]
-                self.assertEqual(self._provisional_left(*rows), left)
-        # A transcript row that shows a failure replaces it, also without a code.
-        failed = {**_live_row("step", "TOOL_COMPLETED", "21:39:11", step_index=2), "status": "ERROR"}
-        hook = _live_row(
-            "hook", "TOOL_COMPLETED", "21:39:11.5", step_index=2, exit_code=2, transcript_pending=True
-        )
-        self.assertEqual(self._listed([hook], [failed]), ["step"])
+        for known, found, with_id, without in cases:
+            for of, hidden in ((call, with_id), (none, without)):
+                with self.subTest(known=known, found=found, of=of):
+                    hook, step = ({} if c is None else {"exit_code": c} for c in (known, found))
+                    rows = [
+                        ("start", "start", call),
+                        ("hook", "hook", call | hook),
+                        ("step", "step", of | step | {"at": 10}),
+                    ]
+                    self.assertEqual(self._provisional_left(*rows), [] if hidden else ["hook"])
+        # An error without a code is the same failure as one with a code.
+        for hook_code, step_code in ((2, None), (None, 2), (None, None)):
+            with self.subTest(hook=hook_code, step=step_code):
+                hook = {"step_index": 2, "exit_code": hook_code, "transcript_pending": True}
+                rows = [
+                    _live_row("begin", "INVOCATION_STARTING", "21:39:09.5"),
+                    _live_row("hook", "TOOL_COMPLETED", "21:39:11.5", **hook),
+                    _live_row("step", "TOOL_COMPLETED", "21:39:11", step_index=2, exit_code=step_code),
+                ]
+                rows[1]["status"] = rows[2]["status"] = "ERROR"
+                self.assertEqual(self._listed(*([row] for row in rows)), ["begin", "step"])
+        # A success is not, and neither is a step from before the last start of the turn's
+        # number, which counts from 1 again when the hooks lose their state.
+        for code, status, begins in ((0, "OK", ["09.5"]), (2, "ERROR", ["01.5", "10.5"])):
+            with self.subTest(status=status):
+                rows = [_live_row("begin", "INVOCATION_STARTING", f"21:39:{at}") for at in begins]
+                hook = {"step_index": 2, "transcript_pending": True}
+                rows += [
+                    {**_live_row("hook", "TOOL_COMPLETED", "21:39:11.5", **hook), "status": "ERROR"},
+                    _live_row("step", "TOOL_COMPLETED", "21:39:10", step_index=2, exit_code=code),
+                ]
+                self.assertEqual(rows[-1]["status"], status)
+                self.assertIn("hook", self._listed(*([row] for row in rows)))
+
+    def test_calls_without_ids_are_matched_by_their_span(self) -> None:
+        def row(event_id: str, kind: str, at: str, **attrs: Any) -> dict[str, Any]:
+            return {**_live_row(event_id, kind, at, step_index=2, **attrs), "span_id": "of-step-2"}
+
+        # No start of a turn is needed, and a code of the step wins, also 0.
+        call = [
+            [row("start", "TOOL_STARTING", "21:39:10.5")],
+            [row("hook", "TOOL_COMPLETED", "21:39:11.5", exit_code=2, transcript_pending=True)],
+        ]
+        for code, at, left in ((0, 10, []), (2, 10, []), (None, 10, ["hook"]), (0, 12, ["hook"])):
+            with self.subTest(code=code, at=at):
+                step = row("step", "TOOL_COMPLETED", f"21:39:{at}", exit_code=code)
+                self.assertCountEqual(self._listed(*call, [step]), ["start", "step", *left])
+                # The same if the hook of the start writes last.
+                self.assertCountEqual(self._listed(*call[::-1], [step]), ["start", "step", *left])
 
     def test_simulated_sessions_are_listed_in_their_true_order(self) -> None:
         ti = _trace_inspector()
