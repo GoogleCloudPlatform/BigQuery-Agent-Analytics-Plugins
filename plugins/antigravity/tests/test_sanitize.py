@@ -26922,6 +26922,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("curl x?a=1&b=2 -u bob:pw_123", f"curl x?a=1&b=2 -u bob:{red}"),
         ("curl \\\n  -u bob:pw_123 \\\r\n  x", f"curl \\\n  -u bob:{red} \\\r\n  x"),
         # The MySQL and MariaDB clients.
+        ("mysql\x00-ppw_123\x00db", f"mysql\x00-p{red}\x00db"),
+        ("mysql -ppw_123\x00keep", f"mysql -p{red}\x00keep"),
         ("mysql -u root -ppw_123 db", f"mysql -u root -p{red} db"),
         ("mysql -u root -p pw_123 db", f"mysql -u root -p {red} db"),
         ("mysql -uroot -p'pw_123 x' db", f"mysql -uroot -p{red} db"),
@@ -27071,28 +27073,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         name
         for name, pat in vars(sanitize).items()
         if isinstance(pat, re.Pattern)
-        and name.startswith(("_CLI_", "_CMD_", "_SHORT_FLAG_", "_QUOTE_OR_"))
+        and name.startswith(("_CLI_", "_SHORT_FLAG_"))
     ]
     self.assertGreater(len(names), 6)
 
-    class _WordRegex(_CountingRegex):
-      """Counts a failed match too, which may read a whole word."""
-
-      def match(self, string: str, pos: int = 0, endpos: int | None = None) -> object:
-        m = super().match(string, pos, endpos)
-        if m is None:
-          self.scanned_chars += len(re.compile(r"\S*").match(string, pos)[0])
-        return m
-
-    whole_word = ("_CMD_WORD_RE", "_CLI_USER_RE")
-
     def _work(raw: str) -> int:
-      counters = {
-          n: (_WordRegex if n in whole_word else _CountingRegex)(
-              getattr(sanitize, n)
-          )
-          for n in names
-      }
+      counters = {n: _CountingRegex(getattr(sanitize, n)) for n in names}
       text = _WorkStr(raw)
       with mock.patch.multiple(sanitize, **counters):
         sanitize._collect_short_flag_spans(text)
@@ -27116,12 +27102,224 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "docker -a ",
         "sshpass -e ",
         "a&",
+        "a\\\n",
+        "-ua\\\\\\n",
+        "'\\''",
+        '"x ',
+        "mysql ",
     ):
       for head in ("curl ", "mysql ", '{"c": "mysql '):
         with self.subTest(unit=unit, head=head):
           small = _work(head + unit * 250)
           large = _work(head + unit * 2000)
           self.assertLess(large, 12 * small + 1000)
+
+  def test_short_flag_scan_is_fast_with_escaped_line_breaks(self) -> None:
+    """No match reads on past the current word, also one that then fails, which
+    the counts above do not show. These took seconds, and take about 0.01 s."""
+    for raw in (
+        '{"c": "mysql ' + "a\\\n" * 4000 + '"}',
+        '{"c": "curl ' + "-ua\\\n" * 4000 + '"}',
+        '{"c": "mysql ' + "a\\\\\\n" * 4000 + '"}',
+        '{"c": "curl ' + "-ua\\\\\\n" * 4000 + '"}',
+        "mysql " + "a\\n" * 12000,
+    ):
+      with self.subTest(case=raw[:24]):
+        start = time.process_time()
+        sanitize._collect_short_flag_spans(raw)
+        self.assertLess(time.process_time() - start, 0.5)
+
+  def _assert_short_flag_cases(self, cases: tuple[tuple[str, str], ...]) -> None:
+    """Checks each text on every row surface, and in a JSON string, which must
+    stay valid. A second pass changes nothing."""
+    for raw, expected in cases:
+      for surface, once in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, expected)
+          self.assertEqual(sanitize.redact_text(once), once)
+      in_json = json.dumps({"c": raw, "d": "ssh -p 22 h"})
+      once = sanitize.redact_text(in_json)
+      with self.subTest(case=raw, surface="JSON"):
+        self.assertNotIn("SECRET", once)
+        self.assertEqual(json.loads(once)["d"], "ssh -p 22 h")
+        self.assertEqual(sanitize.redact_text(once), once)
+        if raw == expected:
+          self.assertEqual(once, in_json)
+
+  def test_short_flags_keep_the_masks_of_other_passes(self) -> None:
+    """A key right after a short flag is masked like a password, and its own
+    value stays masked too."""
+    red = "[REDACTED]"
+    self._assert_short_flag_cases((
+        ('mysql -p {"password": "SECRET_999"}', f'mysql -p {red} "{red}"}}'),
+        ('mysql -p "password": "SECRET_999"', f'mysql -p {red} "{red}"'),
+        ("mysql -p token = SECRET_999", f"mysql -p {red} = {red}"),
+        ("mysql -p\tpassword: SECRET_999", f"mysql -p\t{red} {red}"),
+        ("redis-cli -a password = SECRET_999", f"redis-cli -a {red} = {red}"),
+        ("docker login -p token = SECRET_999", f"docker login -p {red} = {red}"),
+    ))
+
+  def test_short_flags_after_an_argument_named_like_a_command(self) -> None:
+    """A path, a URL, or a value starts no command, so the flags after it still
+    belong to the command before it."""
+    red = "[REDACTED]"
+    self._assert_short_flag_cases(tuple(
+        (raw, raw.replace("SECRET_123", red))
+        for raw in (
+            "curl https://example.com/v1/install -u bob:SECRET_123",
+            "curl https://example.com/api/node -u bob:SECRET_123",
+            "docker login ghcr.io/org/node -u bob -p SECRET_123",
+            "mysqldump --result-file=/var/backups/tar -pSECRET_123 db",
+            "mysql -u root node -pSECRET_123",
+            # A flag with no password, and another one after it.
+            "mysql -p -pSECRET_123 db",
+            "curl -u --user alice:SECRET_123 https://x.example",
+            "curl -u -u alice:SECRET_123 https://x.example",
+            "mysql -p -h node -pSECRET_123 db",
+            "curl -d -- -u bob:SECRET_123 https://x.example",
+            "sshpass </dev/null -p SECRET_123 ssh -p 2222 host",
+            # Commands after a wrapper, in a container, and in prose.
+            "docker run --rm curlimages/curl:8 -u bob:SECRET_123 https://x",
+            "docker run --rm --entrypoint mysql mysql:8 -h db -pSECRET_123",
+            "docker run --entrypoint=/usr/bin/curl img -u bob:SECRET_123 x",
+            "docker exec mysql mysql -pSECRET_123 db",
+            "kubectl exec -it curl -- mysql -pSECRET_123",
+            "ssh -p 2222 mysql mysql -pSECRET_123",
+            "ssh -t host mysql -pSECRET_123",
+            "Use psql to check, or run mysql -pSECRET_123 db",
+            "Run ls -la, curl -u bob:SECRET_123 https://x",
+            "After mysql starts run curl -u bob:SECRET_123 https://x",
+            "#mysql -pSECRET_123 db",
+            "<b>mysql -pSECRET_123</b>",
+        )
+    ))
+
+  def test_short_flag_passwords_with_quotes_around_or_before_them(self) -> None:
+    """An escaped or stray quote before a command hides no password, and quotes
+    may be around the user name, the password, or the flag as well."""
+    red = "[REDACTED]"
+    self._assert_short_flag_cases((
+        (
+            'tr -d \\" f | curl -u "bob:SECRET_123" -d @- https://x',
+            f'tr -d \\" f | curl -u "bob:{red}" -d @- https://x',
+        ),
+        (
+            'grep \\" f && mysql -p"SECRET_123" db',
+            f'grep \\" f && mysql -p{red} db',
+        ),
+        (
+            "echo 'it'\\''s ok.' && mysql -p'SECRET_123'",
+            f"echo 'it'\\''s ok.' && mysql -p{red}",
+        ),
+        (
+            "mysql -p'pw'\\''!' && curl -u 'bob:SECRET_123' https://x",
+            f"mysql -p{red} && curl -u 'bob:{red}' https://x",
+        ),
+        ("curl -u 'bob':'SECRET_123' https://x", f"curl -u 'bob':{red} https://x"),
+        ('curl -u "bob":"SECRET_123" https://x', f'curl -u "bob":{red} https://x'),
+        ("curl '-u bob:SECRET_123' https://x", f"curl '-u bob:{red}' https://x"),
+        ('curl "-u bob:SECRET_123" https://x', f'curl "-u bob:{red}" https://x'),
+        (
+            "curl '--user bob:SECRET_123' https://x",
+            f"curl '--user bob:{red}' https://x",
+        ),
+        ('curl -u"bob:SECRET 1" https://x', f'curl -u"bob:{red}" https://x'),
+        ("Use `curl '-u bob:SECRET(1)'` here.", f"Use `curl '-u bob:{red}'` here."),
+        ("Use `mysql -p 'SECRET|'` here.", f"Use `mysql -p '{red}'` here."),
+        ("curl -u 'bob:SECRET'1 https://x", f"curl -u 'bob:{red}' https://x"),
+        ("mysql -p'SECRET 1\nls -a b", f"mysql -p{red}\nls -a b"),
+        ("mysql \\\r\n -pSECRET_1 db", f"mysql \\\r\n -p{red} db"),
+        ("f(a)' mysql -h x' -pSECRET_123 -", f"f(a)' mysql -h x' -p{red} -"),
+        ('5 "in; mysql -h "x" -pSECRET_123', f'5 "in; mysql -h "x" -p{red}'),
+        ('curl -H "X: "y -u bob:SECRET_1 z', f'curl -H "X: "y -u bob:{red} z'),
+        (
+            "awk -F'\"' '{print}' f | mysql '-p'\"SECRET 1\"",
+            f"awk -F'\"' '{{print}}' f | mysql '-p'{red}",
+        ),
+        # A command in single quotes, with a password in single quotes.
+        (
+            "sh -c 'mysql -p'\\''SECRET 1'\\'' db' && ls -a b",
+            f"sh -c 'mysql -p{red} db' && ls -a b",
+        ),
+        (
+            "sh -c " + shlex.quote("mysql -p'SECRET 1' db") + " && ls -a b",
+            f"sh -c 'mysql -p{red} db' && ls -a b",
+        ),
+        (
+            "{'c': 'mysql -p\\'SECRET \"1\\' db', 'd': 'ls -a b'}",
+            f"{{'c': 'mysql -p\\'{red}\\' db', 'd': 'ls -a b'}}",
+        ),
+        # A backslash and a letter in a user name, and as a line break.
+        (
+            'cmd /c "curl.exe -u CORP\\nina:SECRET_1 x"',
+            f'cmd /c "curl.exe -u CORP\\nina:{red} x"',
+        ),
+        (
+            'cmd /c "mysql -pSECRET\\test db"',
+            f'cmd /c "mysql -p{red} db"',
+        ),
+        (
+            'C:\\a> sh -c "ls \\nmysql -pSECRET_1"',
+            f'C:\\a> sh -c "ls \\nmysql -p{red}"',
+        ),
+    ))
+
+  def test_short_flags_after_a_value_named_like_a_client_stay(self) -> None:
+    """A path, a host, a user, or a database that is named like a client is no
+    command, so a port or a path after it stays."""
+    self._assert_short_flag_cases(tuple(
+        (raw, raw)
+        for raw in (
+            "docker run -v /var/lib/mysql -p 3306:3306 mysql:8",
+            "docker run -h mysql -p 3306:3306 mysql:8",
+            "ssh -i /keys/mysql -p 2222 host",
+            "ssh mysql -p 2222",
+            "ssh -i key mysql -p 2222",
+            "psql -d mysql -p 5432",
+            "cp /var/lib/mysql -p /var/backups/backup",
+            "cp -r . /var/lib/mysql -p /a",
+            "docker exec -it mysql ps -p 1234",
+            "docker run -d mysql:8 -p 3306:3306",
+            "docker exec -u root mysql mkdir -p /a",
+            "docker-compose exec mysql mkdir -p /a",
+            "kubectl exec -it mysql -- mkdir -p /a",
+            "ssh -p 2222 mysql mkdir -p /a",
+            "sudo -u mysql mkdir -p /a",
+            "psql -h mysql -p 5432 db",
+            "psql -U me mysql -p 5432",
+            "The mysql box is up. Use docker run -p 80:80 x",
+        )
+    ))
+
+  def test_short_flags_in_other_json_strings_stay(self) -> None:
+    """A command name in one JSON string has no flags in the next one, also with
+    a space or a line break before the comma or the bracket."""
+    for raw in (
+        '{"tool": "mysql" , "flag": "-psecret", "next": "ok"}',
+        '{"tool": "mysql" , "args": "-p 22"}',
+        '{"a": "redis-cli" , "b": "-a pw", "c": "keep"}',
+        '{"a": "mysql"\n, "b": "-p 22"}',
+        '[["mysql" ] , "-p 22"]',
+        '{"mysql" : "-p 22"}',
+    ):
+      for text in (raw, json.dumps({"c": raw})):
+        for surface, once in self._mapping_row_outputs(text).items():
+          with self.subTest(case=text, surface=surface):
+            self.assertEqual(once, text)
+
+  def test_short_flag_passwords_of_the_first_report(self) -> None:
+    """The forms that were reported first stay masked."""
+    self._assert_short_flag_cases(tuple(
+        (raw, raw.replace("SECRET", "[REDACTED]"))
+        for raw in (
+            "curl -u bob:SECRET https://x.example",
+            "mysql -u root -pSECRET db",
+            "sshpass -p SECRET ssh host",
+            "docker login -u bob -p SECRET r.example",
+            "curl --password SECRET https://x.example",
+            "redis-cli -a SECRET ping",
+        )
+    ))
 
 
 if __name__ == "__main__":
