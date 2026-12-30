@@ -100,7 +100,7 @@ export type Config = {
   // Why rows will not reach BigQuery, if anything stops them.
   problems: string[]
   // Non-fatal configuration notices (clamped numbers, coerced strings,
-  // or invalid values that fell back to defaults).
+  // invalid BigQuery/GCP identifiers, or invalid values that fell back to defaults).
   warnings: readonly string[]
 }
 
@@ -288,6 +288,14 @@ function resolveDeadLetterDir(
   return { deadLetterDir: '', deadLetterDirIsDefault: false }
 }
 
+// BigQuery and GCP identifier syntax checks, aligned with setup.sh and
+// BigQuery REST rules so typos surface upfront in /bqaa-status instead of
+// waiting for HTTP 400 on send.
+export const VALID_PROJECT = /^(?:[a-z0-9]+(?:-[a-z0-9]+)*(?:\.[a-z0-9]+(?:-[a-z0-9]+)*)+:)?[a-z][-a-z0-9]{4,28}[a-z0-9]$/
+export const VALID_DATASET = /^[A-Za-z0-9_]{1,1024}$/
+export const VALID_TABLE = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,1023}$/
+export const VALID_LOCATION = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?$/
+
 export function resolveConfig(options: Options, env: EnvSnapshot): Config {
   const problems: string[] = []
   const warnings: string[] = []
@@ -295,6 +303,18 @@ export function resolveConfig(options: Options, env: EnvSnapshot): Config {
   const dataset = firstSet(text(options.dataset), env.BQAA_DATASET, env.BQ_DATASET)
   const table = firstSet(text(options.table), env.BQAA_TABLE, env.BQ_TABLE, DEFAULT_TABLE)
   const location = firstSet(text(options.location), env.BQAA_LOCATION, DEFAULT_LOCATION)
+  if (project !== '' && !VALID_PROJECT.test(project)) {
+    warnings.push('project does not match GCP project ID syntax (6-30 lowercase letters, digits, or hyphens, starting with a letter and ending with a letter or digit; optional domain: prefix)')
+  }
+  if (dataset !== '' && !VALID_DATASET.test(dataset)) {
+    warnings.push('dataset does not match BigQuery dataset ID syntax (1-1024 letters, digits, or underscores; hyphens are not allowed)')
+  }
+  if (!VALID_TABLE.test(table)) {
+    warnings.push('table does not match BigQuery table ID syntax (1-1024 letters, digits, underscores, or hyphens, starting with a letter, digit, or underscore)')
+  }
+  if (!VALID_LOCATION.test(location)) {
+    warnings.push('location does not match BigQuery location syntax (1-64 letters, digits, or hyphens, e.g. US, EU, or us-central1)')
+  }
   const home = firstSet(env.HOME, env.USERPROFILE)
   const rawDeadLetter = firstSet(text(options.deadLetterDir), env.BQAA_DEAD_LETTER_DIR)
   const { deadLetterDir, deadLetterDirIsDefault } = resolveDeadLetterDir(rawDeadLetter, home, warnings)
