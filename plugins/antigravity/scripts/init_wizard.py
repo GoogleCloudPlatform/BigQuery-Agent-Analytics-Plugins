@@ -1207,6 +1207,20 @@ def _dry_run_state(value: Any) -> str:
     return "invalid"
 
 
+def _relative_dir_settings(section: Mapping[str, Any]) -> list[str]:
+    """Return which of ``spool_dir`` and ``state_dir`` config.py ignores as relative."""
+    is_relative = getattr(_import_sibling("config"), "_is_relative_dir", None)
+    if not callable(is_relative):
+        return []
+    return [
+        name
+        for name in ("spool_dir", "state_dir")
+        if isinstance(section.get(name), str)
+        and section[name].strip()
+        and is_relative(section[name].strip())
+    ]
+
+
 def _merge_config_entry(
     data: dict[str, Any],
     *,
@@ -1301,6 +1315,8 @@ def _merge_config_entry(
     elif relation == "parent" and isinstance(matched_entry, Mapping):
         section = copy.deepcopy(dict(matched_entry))
         # Never copy an ignored (invalid) parent value into a new entry.
+        for name in _relative_dir_settings(section):
+            section.pop(name)
         if "partition_expiration_days" in section:
             _days, invalid = _parse_persisted_retention_value(
                 section["partition_expiration_days"]
@@ -1775,6 +1791,11 @@ def _run_doctor_checks(
                 "Pass --plugin-data, set PLUGIN_DATA, or set spool_dir / BQAA_SPOOL_DIR"
             )
         _record("plugin_data_discovery", False, adv_detail, advisory=True)
+
+    # As in `doctor`; the directories used instead are checked next.
+    relative_dirs = list(getattr(cfg, "relative_dir_warnings", None) or [])
+    if relative_dirs:
+        _record("data_dirs", False, "; ".join(relative_dirs), redact_detail=False)
 
     if spool_mod is not None and callable(getattr(spool_mod, "check_dir_security", None)):
         spool_root = spool_mod._spool_root(cfg)
@@ -3014,6 +3035,7 @@ def run_init_wizard(
         written_exp_explicit=explicit_exp_provided or exp_inherited,
         resolved_cfg=resolved_cfg,
     )
+    warnings.extend(getattr(resolved_cfg, "relative_dir_warnings", None) or [])
     config_dry_run = (
         planned_dry_run if dry_run else bool(getattr(resolved_cfg, "dry_run", False))
     )
@@ -3080,6 +3102,12 @@ def run_init_wizard(
         if not write_privacy and parent_privacy is not None and not parent_privacy_malformed:
             # The new entry keeps the parent's mode as its own saved value.
             copied_names.add("privacy_mode")
+        for name in _relative_dir_settings(matched_entry):
+            copied_names.discard(name)
+            warnings.append(
+                f"Ignored relative {name} in matched parent project rule; it was not "
+                "copied to the new entry."
+            )
         if _dry_run_state(matched_entry.get("dry_run")) in ("off", "invalid"):
             # An explicit false (or an unrecognized value) is copied as is.
             copied_names.add("dry_run")

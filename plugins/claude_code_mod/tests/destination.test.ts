@@ -622,9 +622,14 @@ test('/bqaa-mod-setup and /bqaa-setup print both setup.sh and the setup_gcp_prer
     const res = await $.command.run({ command, args: '', ...COMMAND })
     expect(res.text ?? '').toMatch(/no repo clone needed/)
     expect(res.text ?? '').toMatch(/setup: BQAA_PROJECT_ID=my-gcp-project BQAA_DATASET=agent_analytics BQAA_TABLE=agent_events BQAA_VIEWS_DATASET=agent_analytics_reporting BQAA_LOCATION=US bash '\/[^']*\/setup\.sh'/)
-    // The bootstrap's virtual environment is the administrator's own, in the
-    // home directory: never a shared /tmp path another user could make first.
-    expect(res.text ?? '').toMatch(/bootstrap \(for project administrators, dry-run by default\): python3 -m venv "\$HOME\/\.bqaa-mod\/venv" && "\$HOME\/\.bqaa-mod\/venv"\/bin\/pip install -q google-cloud-bigquery && "\$HOME\/\.bqaa-mod\/venv"\/bin\/python '\/[^']*\/scripts\/setup_gcp_prereqs\.py' --project my-gcp-project --dataset agent_analytics --table agent_events --location US/)
+    // The bootstrap names the insert-only team setup, whole, and installs
+    // nothing: its plan needs only the standard library.
+    expect(res.text ?? '').toMatch(/^bootstrap \(for project administrators, dry-run by default\): python3 '\/[^']*\/scripts\/setup_gcp_prereqs\.py' --project my-gcp-project --dataset agent_analytics --table agent_events --location US --views-dataset agent_analytics_reporting --service-account bqaa-row-writer --writer-role row-writer --token-creator group:WRITERS --reader group:READERS$/m)
+    expect(res.text ?? '').toMatch(/^Replace group:WRITERS and group:READERS with your own groups/m)
+    // What applying it takes: a virtual environment of the administrator's
+    // own, in the home directory, never a shared /tmp path another user could
+    // make first.
+    expect(res.text ?? '').toContain('python3 -m venv ~/.bqaa-mod/venv && ~/.bqaa-mod/venv/bin/pip install google-cloud-bigquery')
   }
 })
 
@@ -649,7 +654,7 @@ test('when project or dataset is unset, /bqaa-mod-setup and /bqaa-setup print te
     const setupRes = await $.command.run({ command, args: '', ...COMMAND })
     expect(setupRes.text ?? '').toContain('target not configured')
     expect(setupRes.text ?? '').toMatch(/setup: BQAA_PROJECT_ID=my-gcp-project BQAA_DATASET=agent_analytics /)
-    expect(setupRes.text ?? '').toMatch(/bootstrap \(for project administrators, dry-run by default\): .*--project my-gcp-project --dataset agent_analytics /)
+    expect(setupRes.text ?? '').toMatch(/bootstrap \(for project administrators, dry-run by default\): .*--project my-gcp-project --dataset agent_analytics .*--service-account bqaa-row-writer --writer-role row-writer --token-creator group:WRITERS --reader group:READERS$/m)
   }
   const status = await statusText($)
   expect(status).toContain('target not configured')
