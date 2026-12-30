@@ -19,7 +19,7 @@ Stdlib-only (Python 3.9+) workflow that walks through GCP project/dataset/table
 selection, ``agy_project`` naming, ``privacy_mode``, optional partition
 retention (``partition_expiration_days`` for auto-created tables), atomic
 ``0600`` config persistence with symlink/junction refusal, ``doctor --live``
-validation, and a synthetic ``AGENT_START`` smoke-event delivery check.
+validation, and a synthetic ``AGENT_STARTING`` smoke-event delivery check.
 """
 
 from __future__ import annotations
@@ -1207,6 +1207,20 @@ def _dry_run_state(value: Any) -> str:
     return "invalid"
 
 
+def _relative_dir_settings(section: Mapping[str, Any]) -> list[str]:
+    """Return which of ``spool_dir`` and ``state_dir`` config.py ignores as relative."""
+    is_relative = getattr(_import_sibling("config"), "_is_relative_dir", None)
+    if not callable(is_relative):
+        return []
+    return [
+        name
+        for name in ("spool_dir", "state_dir")
+        if isinstance(section.get(name), str)
+        and section[name].strip()
+        and is_relative(section[name].strip())
+    ]
+
+
 def _merge_config_entry(
     data: dict[str, Any],
     *,
@@ -1301,6 +1315,8 @@ def _merge_config_entry(
     elif relation == "parent" and isinstance(matched_entry, Mapping):
         section = copy.deepcopy(dict(matched_entry))
         # Never copy an ignored (invalid) parent value into a new entry.
+        for name in _relative_dir_settings(section):
+            section.pop(name)
         if "partition_expiration_days" in section:
             _days, invalid = _parse_persisted_retention_value(
                 section["partition_expiration_days"]
@@ -1631,7 +1647,7 @@ def build_smoke_event_row(
     if schema_mod is not None and callable(getattr(schema_mod, "make_row", None)):
         return dict(
             schema_mod.make_row(
-                event_type="AGENT_START",
+                event_type="AGENT_STARTING",
                 agent=agy_project,
                 session_id=session_id,
                 invocation_id=invocation_id,
@@ -1655,7 +1671,7 @@ def build_smoke_event_row(
     return {
         "timestamp": now_iso,
         "event_id": event_id,
-        "event_type": "AGENT_START",
+        "event_type": "AGENT_STARTING",
         "agent": agy_project,
         "session_id": session_id,
         "invocation_id": invocation_id,
@@ -1671,6 +1687,12 @@ def build_smoke_event_row(
         "error_message": None,
         "is_truncated": False,
     }
+
+
+def _invalid_enabled_warnings(cfg: Any) -> list[str]:
+    """The warnings about an unrecognized ``enabled`` in ``cfg``, as ``doctor`` finds them."""
+    find = getattr(_import_sibling("bqaa_agy"), "_invalid_enabled_warnings", None)
+    return list(find(cfg)) if callable(find) else []
 
 
 def _run_doctor_checks(
@@ -1727,6 +1749,10 @@ def _run_doctor_checks(
 
     cfg_enabled = bool(getattr(cfg, "enabled", False))
     agy_project = str(getattr(cfg, "agy_project", "") or "")
+    invalid_enabled = _invalid_enabled_warnings(cfg)
+    if invalid_enabled:
+        # Same check as `doctor`, which would fail on the config init just saved.
+        _record("enabled", False, "; ".join(invalid_enabled), advisory=not cfg_enabled)
     if cfg_enabled and (not gcp_project or not dataset):
         _record(
             "config_resolution",
@@ -1775,6 +1801,11 @@ def _run_doctor_checks(
                 "Pass --plugin-data, set PLUGIN_DATA, or set spool_dir / BQAA_SPOOL_DIR"
             )
         _record("plugin_data_discovery", False, adv_detail, advisory=True)
+
+    # As in `doctor`; the directories used instead are checked next.
+    relative_dirs = list(getattr(cfg, "relative_dir_warnings", None) or [])
+    if relative_dirs:
+        _record("data_dirs", False, "; ".join(relative_dirs), redact_detail=False)
 
     if spool_mod is not None and callable(getattr(spool_mod, "check_dir_security", None)):
         spool_root = spool_mod._spool_root(cfg)
@@ -1913,7 +1944,7 @@ def run_smoke_round_trip(
     retry_base_delay_s: float = 0.5,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Send (or dry-run build) a synthetic ``AGENT_START`` smoke row and verify insertAll ack.
+    """Send (or dry-run build) a synthetic ``AGENT_STARTING`` smoke row and verify insertAll ack.
 
     Retries bounded post-create HTTP 404 responses with short exponential backoff
     to tolerate BigQuery streaming metadata propagation lag on newly created tables.
@@ -2260,7 +2291,8 @@ def _collect_override_warnings(
     written_exp_explicit: bool,
     resolved_cfg: Any,
 ) -> list[str]:
-    warnings: list[str] = []
+    # First, as one may be why telemetry is off.
+    warnings = _invalid_enabled_warnings(resolved_cfg)
     scope_label = "written global default" if scope == "global" else "written project entry"
 
     eff_enabled = bool(getattr(resolved_cfg, "enabled", True))
@@ -2281,8 +2313,8 @@ def _collect_override_warnings(
     if not eff_enabled:
         if "env:kill_switch" in source_chain:
             warnings.append(
-                "Telemetry is currently disabled by BQAA_TRACE_ENABLED=false; "
-                "live smoke delivery skipped."
+                "Telemetry is currently disabled by BQAA_TRACE_ENABLED (set to false or "
+                "to an unrecognized value); live smoke delivery skipped."
             )
         elif any(str(s).startswith("workspace:") for s in source_chain):
             warnings.append(
@@ -3014,6 +3046,7 @@ def run_init_wizard(
         written_exp_explicit=explicit_exp_provided or exp_inherited,
         resolved_cfg=resolved_cfg,
     )
+    warnings.extend(getattr(resolved_cfg, "relative_dir_warnings", None) or [])
     config_dry_run = (
         planned_dry_run if dry_run else bool(getattr(resolved_cfg, "dry_run", False))
     )
@@ -3080,6 +3113,12 @@ def run_init_wizard(
         if not write_privacy and parent_privacy is not None and not parent_privacy_malformed:
             # The new entry keeps the parent's mode as its own saved value.
             copied_names.add("privacy_mode")
+        for name in _relative_dir_settings(matched_entry):
+            copied_names.discard(name)
+            warnings.append(
+                f"Ignored relative {name} in matched parent project rule; it was not "
+                "copied to the new entry."
+            )
         if _dry_run_state(matched_entry.get("dry_run")) in ("off", "invalid"):
             # An explicit false (or an unrecognized value) is copied as is.
             copied_names.add("dry_run")

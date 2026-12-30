@@ -20,7 +20,7 @@ Run commands using the plugin's operator CLI (`scripts/bqaa_agy.py` inside the i
 
 1. **Guided onboarding wizard (`init`) — recommended for first-time setup**:
 
-   For interactive terminal setup (prompts for GCP project, dataset, table, `agy_project`, `privacy_mode`, and optional `--partition-expiration-days`, then writes a workspace-scoped `projects[<workspace>]` entry inside user-global `~/.gemini/config/bqaa.json` atomically with `0600` permissions — or global `defaults` with `--global` — runs `doctor --live`, and sends a synthetic `AGENT_START` smoke event to verify the streaming `insertAll` acknowledgment):
+   For interactive terminal setup (prompts for GCP project, dataset, table, `agy_project`, `privacy_mode`, and optional `--partition-expiration-days`, then writes a workspace-scoped `projects[<workspace>]` entry inside user-global `~/.gemini/config/bqaa.json` atomically with `0600` permissions — or global `defaults` with `--global` — runs `doctor --live`, and sends a synthetic `AGENT_STARTING` smoke event to verify the streaming `insertAll` acknowledgment):
    ```bash
    python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py init --workspace "$PWD"
    ```
@@ -108,6 +108,7 @@ Run commands using the plugin's operator CLI (`scripts/bqaa_agy.py` inside the i
    - Disable the current workspace: `bqaa_agy.py disable --workspace "$PWD"`
    - Disable globally: `bqaa_agy.py disable --global`
    - Immediate environment kill switch: `export BQAA_TRACE_ENABLED=false`
+   - An unrecognized `enabled` or `BQAA_TRACE_ENABLED` value (not `true`/`false`, `1`/`0`, `yes`/`no`, or `on`/`off`) also turns tracing off; `status` lists it under `warnings`, and `doctor` and `init` flag it in their `enabled` check.
 
 ## Querying `TOOL_COMPLETED` Events (Late-Flush Deduplication)
 
