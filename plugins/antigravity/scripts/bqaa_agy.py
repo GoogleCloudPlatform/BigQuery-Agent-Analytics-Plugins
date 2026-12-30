@@ -3741,6 +3741,55 @@ def _check_hooks_json(plugin_root: Path) -> tuple[bool, str]:
     return True, f"{len(events_found)} hook events validated"
 
 
+def _shown_diag(text: Any) -> str:
+    """`text` for one line of output: redacted, at most 1000 characters, nothing hidden.
+
+    A tab or newline is not shown either, so it is redacted as any other control
+    character is: one that splits a secret does not hide it from redaction.
+    """
+    one_line = str(text).replace("\t", "\0").replace("\n", "\0")
+    shown = _sanitize_terminal_text(_redact_display_line(one_line))
+    # Cut only once redacted, as redaction cannot recognize part of a secret.
+    return shown if len(shown) <= 1000 else f"{shown[:997]}..."
+
+
+def _check_dead_letters(cfg: Any) -> tuple[bool, bool, str]:
+    """The `dead_letter` check of `doctor`: ok, advisory, and the detail.
+
+    A spool, or a file in dead-letter/, that cannot be read is always a failure.
+    Waiting rows are one while the workspace traces, and a warning otherwise. A
+    file without rows (a corrupt envelope) is only a warning, as backfill has
+    nothing to send from it.
+    """
+    # The queue that backfill takes, see drainer.queue_config.
+    cfg = _drainer.queue_config(cfg)
+    dest = _spool.destination_dir(cfg)
+    dead_dir = _shown_diag(_spool.dead_letter_dir(dest))
+    try:
+        _spool.refuse_linked_dirs(dest, root_boundary=_spool._spool_root(cfg))
+        files, rows, unreadable = _spool.inspect_dead_letters(dest)
+    except OSError as exc:
+        return False, False, f"cannot read the spool: {_shown_diag(exc)}"
+    if not files:
+        return True, False, f"no dead-letter files in {dead_dir}"
+    blocked = (
+        f"backfill cannot read {len(unreadable)} file(s) in {dead_dir} (a link, or no "
+        f"access), such as {_shown_diag(unreadable[0])}"
+        if unreadable
+        else ""
+    )
+    detail = f"{files} file(s), {rows} row(s) in {dead_dir}"
+    if not rows:
+        return False, not blocked, blocked or detail
+    last_error = (_spool.read_drain_status(dest) or {}).get("last_error")
+    if last_error:
+        detail += f"; last error: {_shown_diag(last_error)}"
+    detail += ". Fix the cause, then run backfill to send them again"
+    if blocked:
+        return False, False, f"{blocked}. {detail}"
+    return False, not bool(getattr(cfg, "enabled", False)), detail
+
+
 def _resolve_plugin_root(raw: Any) -> Path:
     """The dir that --plugin-root names for init and doctor; unset means this plugin.
 
@@ -3865,6 +3914,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             Path(_expand_user_path(state_dir_raw, os.environ))
         )
         _record("state_permissions", st_ok, f"{state_dir_raw}: {st_msg}")
+
+    dl_ok, dl_advisory, dl_detail = _check_dead_letters(cfg)
+    _record("dead_letter", dl_ok, dl_detail, advisory=dl_advisory)
 
     if _upload_hold_checked(cfg):
         held = _upload_hold(cfg, cfg_path)

@@ -527,8 +527,9 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
 
 1. **Python 3.9 or newer** (`python3 --version`). No `pip install` or virtual
    environment is required.
-2. **A Google Cloud project with the BigQuery API enabled** and an existing
-   target dataset (default name: `agent_analytics`).
+2. **A Google Cloud project with billing and the BigQuery API enabled** and an
+   existing target dataset (default name: `agent_analytics`). Without billing
+   (the BigQuery sandbox), BigQuery refuses streaming inserts.
 3. **Google Cloud credentials**: `access_token_command` is empty by default,
    and the drainer then takes the first available source:
    1. `BQAA_ACCESS_TOKEN` (a ready-made access token);
@@ -1508,7 +1509,7 @@ python3 -B plugins/antigravity/scripts/bqaa_agy.py projects --json
 python3 -B plugins/antigravity/scripts/bqaa_agy.py status --json
 python3 -B plugins/antigravity/scripts/bqaa_agy.py --json status
 
-# Validate manifest, hooks, directory permissions, config, and credentials
+# Validate manifest, hooks, directory permissions, config, credentials, and dead-letter rows
 python3 -B plugins/antigravity/scripts/bqaa_agy.py doctor --json
 
 # Create or refresh the 5 canonical analytics views in BigQuery (dependency order)
@@ -1975,7 +1976,7 @@ wakeup/Windows spawn, and CI schema validation live in
 | --- | --- | --- |
 | Zero rows in BigQuery | Plugin is off by default (`enabled: false`), `BQAA_TRACE_ENABLED=false`, an unrecognized value for either, or a config file that cannot be read (a global one keeps tracing off even with `BQAA_TRACE_ENABLED=true`) | Run `bqaa_agy.py status --json` to inspect `enabled`, `source_chain`, and `warnings`, and fix a value or config file the warnings name; enable in global config with `bqaa_agy.py enable --workspace <dir> --gcp-project ... --dataset ...` (or `BQAA_TRACE_ENABLED=true`). Workspace `.agents/bqaa.json` is tighten-only and cannot turn tracing ON alone. |
 | `credentials_detected` fails in `doctor`, or auth errors in `status` | No usable credential source, an expired token, or an `access_token_command` whose executable cannot be found | Run `gcloud auth application-default login`, set `BQAA_ACCESS_TOKEN`, or fix `access_token_command` (an explicit command replaces the built-in chain, so remove it to fall back to ADC/`gcloud`). |
-| Rows moved to `dead-letter/` on `403` | Caller lacks `bigquery.tables.updateData` (permanent permission error) | Grant dataset/table write IAM, then run `bqaa_agy.py backfill`. Rate-limit `403`s (`rateLimitExceeded`/`quotaExceeded`) retry automatically without dead-lettering. |
+| Rows moved to `dead-letter/` on `403`, or `dead_letter` fails in `doctor` | Caller lacks `bigquery.tables.updateData`, or billing is not enabled for the project, so BigQuery refuses streaming inserts (both permanent). `live_bigquery` can still pass, as `doctor --live` only reads metadata | See `last error` in `status` or `doctor`, kept until a row is delivered. Grant dataset/table write IAM or enable billing, then run `bqaa_agy.py backfill`. Rate-limit `403`s (`rateLimitExceeded`/`quotaExceeded`) retry automatically without dead-lettering. |
 | `404` dataset not found | BigQuery dataset does not exist yet | Create the dataset (`bq mk --dataset ...`) and run `bqaa_agy.py backfill`. Missing `agent_events` tables inside an existing dataset are auto-created by default. |
 | `import` exits `1` with `import refused` | Tracing is off for the workspace: never enabled, opted out (in the global config or with a workspace-local `"enabled": false`), a workspace-local config that cannot be read, a global config that cannot be read (even with `BQAA_TRACE_ENABLED=true`), or `BQAA_TRACE_ENABLED=false` | Run `bqaa_agy.py status --json` to inspect `enabled`, `source_chain`, and `warnings`; enable the workspace or fix the file named in the warnings (or set `HOME` when the global config path's `~` cannot be expanded), or pass `--dry-run` to preview the rows. |
 | `enable` or `disable` notes that the file `is now over the 1048576-byte limit` | The change was saved, but a config file larger than 1 MiB is not read: the global one turns tracing off for every workspace, even with `BQAA_TRACE_ENABLED=true`, and a workspace-local one for its workspace | Remove project rules, tags, or other entries you no longer need from the file. |
