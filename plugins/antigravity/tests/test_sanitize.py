@@ -26322,6 +26322,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self._assert_short_flag_cases((
         ("ssh h 'mysql -p'\\''pw_1 a'\\'' db'", None),
         ("ssh h 'curl -u bob:'\\''pw_1'\\'' https://x.example'", None),
+        ("ssh h 'curl -u '\\''bob:pw_1'\\'' https://x.example'", None),
+        ("ssh h 'mysql '\\''-ppw_1'\\'' db'", None),
+        ("ssh h 'sshpass -p '\\''pw_1 a'\\'' ssh h2'", None),
         ("bash -c 'mysql -p'\\\\\"pw_1\" db", None),
         (
             "bash -c 'mysql -pab'\"pw_1\" db",
