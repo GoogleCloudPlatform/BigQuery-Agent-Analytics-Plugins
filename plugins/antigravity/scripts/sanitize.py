@@ -19604,7 +19604,7 @@ _QUOTE_OR_BREAK_RE = re.compile(r"[\"'\r\n]|(?<=\\)[rn]|\$\(")
 _QUOTE_OR_PAREN_RE = re.compile(r"[\"'\r\n()]|(?<=\\)[rn]")
 # A mask of another pass may have a colon of its own.
 _QUOTE_OR_COLON_RE = re.compile(
-    rf"[\"':]|\$\(|{_EXACT_REDACTED_TOKEN_RE.pattern}"
+    rf"[\"':`]|\$\(|{_EXACT_REDACTED_TOKEN_RE.pattern}"
 )
 # After the quote that closes a JSON string, not one that opens a word. The
 # first group holds the backslashes of the next quote, and the second one those
@@ -19657,8 +19657,18 @@ _VALUE_SIGN_RE = re.compile(
     r"[@#%^=/{\[]|_\w|!+[\w@#$%^-]|[_!][_!*@#$%^+=~-]*[^\W_]"
     rf"|:(?=[\w/])(?!(?i:{_JSON_LITERAL}|none)(?!\w))"
 )
-# A user name from a command with no quotes around it (`` `whoami`:PW ``).
-_CLI_BACKTICKS_RE = re.compile(r"`[\w./~$][^`\r\n]*`(?=:)")
+# The backtick before a command that gives a word or a part of one (``mysql -u
+# `whoami` ``). The one after a code span in a sentence has a space or a sign
+# after it (`` `mysql -u root`, `` or `` `curl`/`wget` ``), and one before a
+# flag opens such a span (``mysql `-p` ``).
+_CLI_BACKTICK_RE = re.compile(
+    r"(?<=\s)`(?=[^\s`-])|(?<!\\)`(?=(?a:[\w$~]|\.{0,2}/\w))"
+)
+_CLI_BACKTICK_END_RE = re.compile(r"(?<!\\)`|[\"'\r\n]|(?<=\\)[rn]")
+# The text of a code span up to the command in it (`` `sudo mysql -u root` ``).
+_CLI_CODE_SPAN_RE = re.compile(
+    r"(?:(?<![^\s\"'(\[*_|/])|(?<=\\[nrt]))`[^`\r\n]*\Z"
+)
 _URL_SCHEME_RE = re.compile(r"(?i)(?:https?|wss?|s?ftps?|scp|file|socks\w*)\Z")
 
 
@@ -19786,6 +19796,9 @@ class _ShellWords:
     self.open_quotes = open_quotes
     # Whether a `<(...)` is read as a part of its word.
     self.joins_substs = joins_substs
+    # Whether the command is in a code span, which ends at the next backtick
+    # with no space before it (`` Two `mysql -u root`s ``).
+    self.in_code = False
     # From where to where the text is known to hold no closing quote, and no
     # end of a `$(...)`. The start counts, as text before it may be read later.
     self.unclosed: dict[tuple[int, bool], tuple[int, int]] = {}
@@ -20787,9 +20800,10 @@ class _ShellWords:
           end = self._subst_end(pos + 2, unit, True)[0]
         elif is_user and text.startswith("$(", pos - 1):
           end = self._subst_end(pos + 1, unit, True)[0]
-        elif is_user and pos == start:
-          ticks_m = _CLI_BACKTICKS_RE.match(text, pos, stop)
-          end = -1 if ticks_m is None else ticks_m.end()
+        elif is_user or not (
+            is_password or (self.in_code and not text[pos - 1].isspace())
+        ):
+          end = self._backticks_end(pos)
         if end == -1:
           return pos
         pos = min(end, stop)
@@ -20838,15 +20852,29 @@ class _ShellWords:
       pos = after
     return pos
 
+  def _backticks_end(self, pos: int) -> int:
+    """Returns the end of the command in backticks at ``pos`` that gives a part
+    of a word, or -1. It ends on the same line and in the same string."""
+    if _CLI_BACKTICK_RE.match(self.text, pos, self.stop) is None:
+      return -1
+    for m in _CLI_BACKTICK_END_RE.finditer(self.text, pos + 1, self.stop):
+      start, found = m.start(), m.group()
+      if found == "`":
+        return m.end()
+      if (
+          self._level(start) in self.open_quotes
+          if found in "\"'"
+          else self._break_depth(start) >= 0
+      ):
+        break
+    return -1
+
   def user_end(self, pos: int, end: int) -> tuple[int, str] | None:
     """Returns where the password starts in the word ``user:password``, which
     a shell may join from parts (``"user":password``), and the quote that is
     open there. A URL (``https://``) is no such pair."""
     text, opened, quote = self.text, None, ""
     at, joints = pos, dict(self.joints)
-    ticks_m = _CLI_BACKTICKS_RE.match(text, pos, end)
-    if ticks_m is not None:
-      at = ticks_m.end()
     while True:
       m = _QUOTE_OR_COLON_RE.search(text, at, end)
       if m is None:
@@ -20870,7 +20898,10 @@ class _ShellWords:
         if text.startswith("//", at) and _URL_SCHEME_RE.match(user):
           return None
         return at, quote
-      if found == "$(":
+      if found == "`":
+        if opened is None:
+          at = max(at, self._backticks_end(start))
+      elif found == "$(":
         level = self._unit() if opened is None else opened
         if level > 0:
           at = max(at, self._subst_end(at, level, True)[0])
@@ -21122,9 +21153,12 @@ def _collect_short_flag_spans(
     if quote_m is not None:
       quotes = len(quote_m.group().replace("\\", ""))
       word_at = text.rfind(quote_m.group(1), max(0, word_at - 160), word_at)
-    is_command = is_name = False
+    is_command = is_name = words.in_code = False
     if word_at >= 0:
       before_at = max(0, word_at - 120)
+      words.in_code = (
+          _CLI_CODE_SPAN_RE.search(text, before_at, word_at) is not None
+      )
       is_name = _CMD_IS_NAME_RE.search(lines, before_at, word_at) is not None
       is_command = not is_name and (
           _CMD_POSITION_RE.search(text, max(0, word_at - 80), word_at)
@@ -21228,12 +21262,17 @@ def _collect_short_flag_spans(
         bare = pos, end
         if quote and text.endswith(quote, flag_at, end):
           bare = flag_at, end - len(quote)
+        in_ticks = text[pos] == "`"
+        if in_ticks:
+          bare = pos + 1, end - 1
         if is_word and _CMD_WORD_RE.match(text, *bare):
           name_at = pos
         other_m = None
         if is_word and not after_flag:
           # The command after the name of its container may be quoted.
-          other_m = _CMD_WORD_RE.match(text, *(bare if is_name else (pos, end)))
+          other_m = _CMD_WORD_RE.match(
+              text, *(bare if is_name or in_ticks else (pos, end))
+          )
         if other_m is not None:
           other = other_m.group(1).lower()
           same_flag = any(

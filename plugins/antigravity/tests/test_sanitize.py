@@ -69,8 +69,8 @@ class _CountingRegex:
   """Proxy around a compiled regex counting calls and matched characters.
 
   `window_chars` adds up the text each call is given. `scanned_chars` adds up
-  the text that match and search must read: from `pos` to the end of the
-  match, or to the end of the window when a search finds nothing.
+  the text that match, search and finditer must read: from `pos` to the end
+  of the match, or to the end of the window when a search finds nothing.
   """
 
   def __init__(self, pat: object) -> None:
@@ -105,9 +105,13 @@ class _CountingRegex:
     hi = len(string) if endpos is None else min(len(string), endpos)
     self.window_chars += max(0, hi - pos)
     it = self._pat.finditer(string, pos) if endpos is None else self._pat.finditer(string, pos, endpos)
+    at = pos
     for m in it:
       self.matched_chars += m.end() - m.start()
+      self.scanned_chars += m.end() - at
+      at = m.end()
       yield m
+    self.scanned_chars += max(0, hi - at)
 
   def fullmatch(self, string: str, pos: int = 0, endpos: int | None = None) -> object:
     self.calls += 1
@@ -25339,6 +25343,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "sshpass -p pw_123 ssh host",
         "docker login -u bob -p pw_123 r.example",
         "redis-cli -a pw_123 ping",
+        "mysql -u `whoami` -ppw_123 app",
+        "docker login -u `whoami` -p pw_123 registry.example",
+        "redis-cli -h `hostname` -a pw_123 ping",
         'curl -u "bob":"pw_123" https://x.example',
         "curl https://x.example/git -u bob:pw_123",
         "curl -u bob:\\\npw_123 https://x.example",
@@ -27790,13 +27797,106 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "curl -u $(whoami https://x.example",
         "curl -u `whoami` https://x.example",
         "curl -u `a:b` x",
+        # Text around it, and colons in it.
+        "curl -u ci-`whoami`:pw_1 x",
+        "curl -u `whoami`-ci:pw_1 x",
+        "curl -u `cat a:b`:pw_1 x",
+        "Run `curl -u `whoami`:pw_1 x` now",
+        "Run `curl -u`whoami`:pw_1 x` now",
+        'sh -c "curl -u \\`whoami\\`:pw_1 `x`"',
         "Run `curl -u bob`: `x`:y",
         "Use `curl -u`, or `x`:y",
     ))
     self._assert_short_flag_cases((
         ("curl -u bob:$(cat pw_1) x", "curl -u bob:[REDACTED] x"),
+        ("curl -u bob:`cat pw_1` x", "curl -u bob:[REDACTED] x"),
+        ('curl -u "a`b:pw_1`c" x', 'curl -u "a`b:[REDACTED]" x'),
         ('curl -u $(echo "a b"):"pw_1 x" y', None),
     ))
+
+  def test_short_flags_after_an_argument_in_backticks(self) -> None:
+    """In ``mysql -u `whoami` -pPW``, the command goes on after the argument."""
+    self._assert_short_flags_mask_pw((
+        "mysql -u `whoami` -ppw_1 app",
+        "docker login -u `whoami` -p pw_1 registry.example",
+        "redis-cli -h `hostname` -a pw_1 ping",
+        "curl -H `cat h` -u bob:pw_1 `cat url`",
+        "sshpass -v -P `cat p` -p pw_1 ssh h",
+        "docker --config `pwd` login -u bob -p pw_1",
+        "mysqldump -r `date`.sql -ppw_1 app > `date +%F`.sql",
+        # A part of a word.
+        "mysql -u`whoami` -ppw_1 app",
+        "mysql --user=`whoami` -ppw_1 app",
+        "mysql -h db-`hostname`.example -ppw_1 app",
+        "curl https://`hostname`/a -u bob:pw_1",
+        "mysql -h`/bin/hostname` -ppw_1 app",
+        "mysql --defaults-file=`./cnf` -ppw_1 app",
+        "mysql --defaults-file=`~/cnf` -ppw_1 app",
+        "mysql -h`$X/h` -ppw_1 app",
+        "`brew --prefix`/bin/mysql -h`hostname` -ppw_1 app",
+        "mysql -ppw_1`date` -h h",
+        # More than one, and other signs of a shell or quotes in it.
+        "mysql -u `id -un` -h `cat db | head -1` -ppw_1 app",
+        "mysql -h `(cd a; cat h)` -ppw_1 app",
+        "mysql -h `\"$X/h\"` -ppw_1 app",
+        "mysql -h `jq -r '.h' f` -ppw_1 app",
+        "mysql -h `tr -d '\\n' < h` -ppw_1 app",
+        "mysql -h `a \\`b c\\` d` -ppw_1 app",
+        # Commands in it, and strings and lines around it.
+        "mysql -u `mysql -ppw_1 -e x` -ppw_1 app",
+        "sh -c 'mysql -u `whoami` -ppw_1 app'",
+        'sh -c "mysql -u `whoami` -ppw_1 app"',
+        "mysql \\\n  -u `whoami` \\\n  -ppw_1 app",
+        "echo `mysql -u `whoami` -ppw_1 app`",
+        "It`s in mysql -u `whoami` -ppw_1 app",
+        json.dumps(["a ` b", "mysql -u `whoami` -ppw_1 app"]),
+        # The argument ends on its line and in its string.
+        '["mysql -u `a", "b` -p 5"]',
+    ))
+
+  def test_short_flags_after_a_code_span_stay(self) -> None:
+    """In "Run `mysql -u root` -p 5 times", the backtick ends the command."""
+    spans = (
+        "Use `mysql` or ",
+        "`mysql -h db`, then ",
+        "`mysql -h db`. Then ",
+        "`mysql --user=`, then ",
+        "`mysql -h ` or ",
+        "Use `mysql`/",
+        "Use `mysql`:",
+        "(`mysql`) or ",
+        "**`mysql`** or ",
+        "[`mysql`](a) or ",
+        "`mysql`'s flag ",
+        "`mysql`-based ",
+        "| `mysql` | ",
+        "`` mysql -h db `` or ",
+        "```mysql -h db``` or ",
+        "```\nmysql -h db\n``` or ",
+        # Text right after the code span.
+        "Two `mysql -h db`s or ",
+        "Two `sudo mysql -h db`s or ",
+        "Two (`mysql -h db`s or ",
+        "Two `curl`/`mysql -h db`s or ",
+        "a\n`mysql -h db`/b or ",
+        "使用`mysql -h db`命令和",
+        "使用`mysql -h db`/",
+        # The code span is a flag, or does not close on its line.
+        "mysql `-u` or ",
+        "mysql takes `-u x`, or ",
+        "mysql -h `a\nor ",
+    )
+    for raw in (
+        *(span + end for span in spans for end in ("`x` -p 5", "`cp -p 5 x`")),
+        "Run `mysql -u root` -p 5 times",
+        "`mysql` `ls` -p 5",
+        "Run mysql or `psql` -p 5432",
+        "Use mysql -h `db` and mkdir -p /a",
+    ):
+      with self.subTest(raw=raw):
+        self.assertEqual(sanitize.redact_text(raw), raw)
+        encoded = json.dumps({"c": raw})
+        self.assertEqual(sanitize.redact_text(encoded), encoded)
 
   def test_short_flags_that_hold_no_password_stay(self) -> None:
     """The same letters mean other things to other commands, and a known
@@ -28029,6 +28129,16 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "\"$(mysql -p\"}\" ",
         "curl -u $(",
         "curl -u `a`",
+        # Arguments in backticks, and backticks that never close.
+        "-u `a` ",
+        "-u `mysql -pa` ",
+        "a`b c`",
+        "`a",
+        "-h `a\"",
+        "-h `a\nmysql ",
+        "-u `a`:b ",
+        "curl -u a`b`c",
+        "mysql `mysql ",
         "docker exec mysql env -i ",
         "x \"curl -u a\\n\\n",
         "curl -u > ls ",
@@ -28100,9 +28210,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     ):
       for head in ("curl ", "mysql ", '{"c": "mysql '):
         with self.subTest(unit=unit, head=head):
-          small = _work(head + unit * 250)
-          large = _work(head + unit * 2000)
-          self.assertLess(large, 12 * small + 1000)
+          small = _work(head + unit * 40)
+          large = _work(head + unit * 320)
+          # The text is eight times as long, and a call or two may be extra.
+          self.assertLess(large, 10 * small)
     # One word before many line ends.
     small, large = (_work("mysql a" + "\\\n" * count) for count in (250, 2000))
     self.assertLess(large, 12 * small + 1000)
