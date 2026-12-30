@@ -1580,7 +1580,13 @@ unknown, so `enable --local` refuses these flags without a command, as
 the `warnings` of `bqaa_agy.py status --json`). In every scope, `enable`
 refuses a destination flag with a blank value, such as `--dataset "$DATASET"`
 with `DATASET` unset, and asks for a non-empty value or no flag, so a missing
-value never falls back to the default destination unnoticed.
+value never falls back to the default destination unnoticed. It also refuses a
+project, dataset, table, or location name that is not valid, such as the dataset
+`agent-analytics` (dataset names take no hyphens): it exits `1` and changes no
+file. `doctor` fails `config_resolution` when the settings in effect hold such a
+name, from a config file or the environment (a warning while tracing is off),
+and `doctor --live` then gets no token and sends no request, unless only the
+location is not valid: no request uses it.
 
 Config files larger than 1 MiB are not read. A change that takes a file over that
 size is saved all the same, and a note says so. Files are saved indented, and the

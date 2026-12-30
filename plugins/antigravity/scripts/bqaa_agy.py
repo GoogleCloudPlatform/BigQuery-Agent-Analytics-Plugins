@@ -2565,6 +2565,29 @@ def _copy_parent_rule(
     return notices
 
 
+def _destination_problems(
+    gcp_project: str | None, dataset: str | None, table: str | None, location: str | None
+) -> list[str]:
+    """What makes each of these names invalid; one that is not set is skipped.
+
+    Two values may only hold a secret together, so redact what is printed.
+    """
+    problems: list[str] = []
+    for value, validate in (
+        (gcp_project, _bq_rest.validate_gcp_project),
+        (dataset, _bq_rest.validate_dataset_id),
+        (table, _bq_rest.validate_table_id),
+        (location, _bq_rest.validate_location),
+    ):
+        if not value:
+            continue
+        try:
+            validate(value)
+        except ValueError as exc:
+            problems.append(str(exc))
+    return problems
+
+
 def _cmd_enable(args: argparse.Namespace) -> int:
     blank = [
         flag
@@ -2580,6 +2603,18 @@ def _cmd_enable(args: argparse.Namespace) -> int:
         raise ValueError(
             f"Refusing enable with a blank value for {', '.join(blank)}: give a "
             "non-empty value, or leave the flag out. Nothing was changed."
+        )
+    # The resolver ignores spaces around these values, so they are not saved.
+    for name in ("gcp_project", "dataset", "table", "location"):
+        if getattr(args, name) is not None:
+            setattr(args, name, getattr(args, name).strip())
+    problems = _destination_problems(
+        args.gcp_project, args.dataset, args.table, args.location
+    )
+    if problems:
+        raise ValueError(
+            "Refusing enable with an invalid destination. Nothing was changed.\n"
+            + "\n".join(problems)
         )
     workspace = _require_resolved_workspace(args.workspace)
     cfg_path = _require_resolved_config_path(args.config)
@@ -3841,11 +3876,21 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     invalid_enabled = _invalid_enabled_warnings(cfg)
     if invalid_enabled:
         _record("enabled", False, "; ".join(invalid_enabled), advisory=not cfg_enabled)
+    problems = _destination_problems(
+        gcp_project, dataset, table, str(getattr(cfg, "location", "") or "")
+    )
     if cfg_enabled and (not gcp_project or not dataset):
         _record(
             "config_resolution",
             False,
             "logging is enabled but gcp_project or dataset is empty",
+        )
+    elif problems:
+        _record(
+            "config_resolution",
+            False,
+            _redact_display_line("; ".join(problems)),
+            advisory=not cfg_enabled,
         )
     else:
         _record(
@@ -3936,6 +3981,13 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 "live_bigquery",
                 False,
                 "cannot run --live check without gcp_project and dataset configured",
+            )
+        elif _destination_problems(gcp_project, dataset, table, None):
+            # A name such as `..` would change what a request is for.
+            _record(
+                "live_bigquery",
+                False,
+                "cannot run --live check with an invalid destination (see config_resolution)",
             )
         else:
             client = _bq_rest.BigQueryRestClient.from_config(cfg)
