@@ -10327,10 +10327,10 @@ def handle_hook(
       matched_step: dict[str, Any] | None = None
       other_steps: list[dict[str, Any]] = []
       shares_step = False  # Whether a step of another call has this index too.
-      planned_ids: list[str] = []  # Of the calls that the next steps are of, if known.
+      planner = step_tool_meta.get("planner")
       for s in new_steps:
         if str(s.get("type") or "").upper() in ("PLANNER_RESPONSE", "USER_INPUT"):
-          planned_ids = transcript_mod.planner_call_ids(s)
+          planner = transcript_mod.planner_call_ids(s)
         has_index = (
             has_step_idx
             and s.get("step_index") == step_idx
@@ -10340,7 +10340,7 @@ def handle_hook(
             has_index
             and transcript_mod.step_can_be_of(s, tool_name, tool_call_id)
             and not transcript_mod.step_is_of_other_call(s, meta_entry, trace_id)
-            and not (tool_call_id and planned_ids and tool_call_id not in planned_ids)
+            and not transcript_mod.planner_names_others(planner, step_idx, tool_call_id)
         )
         if matched_step is None and fits:
           matched_step = s

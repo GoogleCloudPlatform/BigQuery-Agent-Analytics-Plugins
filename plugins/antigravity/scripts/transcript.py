@@ -392,12 +392,25 @@ def step_can_be_of(
   return tool_meta_is_of(call, name, call_id)
 
 
-def planner_call_ids(step: Mapping[str, Any]) -> list[str]:
-  """The IDs of a planner step's tool calls, or none if one of them has no ID."""
-  calls = step.get("tool_calls")
-  calls = calls if isinstance(calls, list) else []
+def planner_call_ids(step: Mapping[str, Any]) -> dict[str, Any] | None:
+  """The number of a planner step and the IDs of its calls, if each of them has one."""
+  index, calls = step.get("step_index"), step.get("tool_calls")
+  if not isinstance(index, int) or not isinstance(calls, list) or not calls:
+    return None
   ids = [str(c.get("id") or "") if isinstance(c, Mapping) else "" for c in calls]
-  return ids if all(ids) else []
+  return {"step": index, "ids": ids} if all(ids) else None
+
+
+def planner_names_others(planner: Any, step_index: int, tool_call_id: str) -> bool:
+  """Whether a step is of other calls than this one, by the planner step before it.
+
+  `planner` is the `planner_call_ids` of the last planner step, if no prompt came
+  after it. `step_tool_meta` keeps them as "planner", as the hook that reads the step
+  can be a later one, and the call can start after the planner step was read.
+  """
+  if not isinstance(planner, Mapping) or not tool_call_id:
+    return False
+  return step_index > planner["step"] and tool_call_id not in planner["ids"]
 
 
 def _created_ms(step: Mapping[str, Any]) -> int | None:
@@ -855,6 +868,12 @@ def steps_to_rows(
       )
     return cur_trace_id, cur_inv_id, cur_parent_span
 
+  def _keep_planner_ids(planner: dict[str, Any] | None) -> None:
+    if isinstance(step_tool_meta, dict):
+      _do(step_tool_meta.pop, "planner", None)
+      if planner:
+        _do(step_tool_meta.__setitem__, "planner", planner)
+
   def _tool_steps() -> set[int]:
     """The numbers of the transcript's tool steps, as far as they are known."""
     found = set(emitted_steps or ()) - set(emitted_planner_steps or ())
@@ -898,6 +917,7 @@ def steps_to_rows(
             _do(cached.pop, "planned", None)
           else:
             _do(cached.__setitem__, "planned", {"step": step_idx, "calls": []})
+      _keep_planner_ids(None)
       text = extract_user_request_text(str(step.get("content") or ""))
       uhash = user_input_hash(text) if text else ""
       if uhash and pending_user_input_hashes is not None:
@@ -1036,6 +1056,7 @@ def steps_to_rows(
           _do(cached.__setitem__, "planned", {"step": step_idx, "calls": can_be})
         else:
           _do(cached.pop, "planned", None)
+      _keep_planner_ids(planner_call_ids(step))
       if step.get("truncated_fields"):
         content_obj["truncated_fields"] = step["truncated_fields"]
 
@@ -1201,11 +1222,14 @@ def steps_to_rows(
       maybe_name = ""
       if meta:
         cached_name = str(meta.get("tool_name") or "")
+        cached_id = str(meta.get("tool_call_id") or "")
+        planner = (step_tool_meta or {}).get("planner")
         fits = (
             not step_is_of_other_call(step, meta, t_id)
             and (
                 explicit_id
-                or _can_be_planned(
+                or not planner_names_others(planner, step_idx, cached_id)
+                and _can_be_planned(
                     step, meta, t_id, planner_tool_queue, _tool_steps
                 )
             )

@@ -39482,7 +39482,8 @@ class TestParityAndTranscript(unittest.TestCase):
                 "stale": True,
                 "failed": True,
                 "planned": {"step": 1, "calls": [0, 2]},
-            }
+            },
+            "planner": {"step": 1, "ids": ["tool-call-1", "tool-call-2"]},
         },
         "stop_retry_replies": {
             f"{cid}:inv-1:exec-1": {

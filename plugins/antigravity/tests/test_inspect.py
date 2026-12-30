@@ -2349,6 +2349,67 @@ class InspectAndTailTests(unittest.TestCase):
                 (row,) = self._transcript_tool_rows()
                 self.assertEqual(row.get("tool_call_id"), None)
 
+    def test_planner_step_of_another_call_counts_whichever_hook_read_it(self) -> None:
+        # An earlier hook than the one that reads the step of the call reads the planner step.
+        log = self.root / "log.jsonl"
+        run = {"name": "run_command"}
+        turn, post = {"invocationNum": 0, "initialNumSteps": 1}, {"invocationNum": 0}
+        stop = {"terminationReason": "COMPLETED", "fullyIdle": True}
+        new = {"stepIdx": 3, "toolCall": {**run, "id": "tc-b"}}
+        start = (4.2, "PreToolUse", new)
+        end = (6.2, "PostToolUse", {**new, "result": "Command exited with code 2."})
+        other, own = {**run, "id": "tc-a"}, {**run, "id": "tc-b"}
+        late = {"step_index": 4, "type": "PLANNER_RESPONSE", "tool_calls": [other]}
+        prompt = {"step_index": 2, "type": "USER_INPUT", "content": "more"}
+        # (mode, calls of the planner step, the steps after it, hooks of the call, when the
+        # planner step and the step of the call are read) -> whether that step is of the call
+        cases: list[tuple[str, list[Any], list[Any], list[Any], float, float, bool]] = [
+            (mode, [other], [], [start, end], 4.9, 8.5, False)
+            for mode in ("full", "metadata_only")
+        ]
+        # The planner step is read before or after the start, which can be missing, and the
+        # step by the end or a later hook.
+        for hooks, planned in (([start, end], 3.9), ([start, end], 4.9), ([end], 4.9)):
+            for read in (6.2, 7, 8.5):
+                cases.append(("full", [other], [], hooks, planned, read, False))
+                for calls in ([own], [other, own], [run], [other, run]):
+                    cases.append(("full", calls, [], hooks, planned, read, True))
+                # A prompt ends the calls, and a later planner step has none before it.
+                cases.append(("full", [other], [prompt], hooks, planned, read, True))
+                cases.append(("full", [own], [late], hooks, planned, read, True))
+        # The hooks can give no ID.
+        unnamed = [(second, event, {**call, "toolCall": run}) for second, event, call in (start, end)]
+        cases += [("full", [other], [], unnamed, planned, 8.5, True) for planned in (3.9, 4.9)]
+        for mode, calls, after, hooks, planned, read, same in cases:
+            case = {"mode": mode, "calls": calls, "after": after, "hooks": len(hooks)}
+            case.update(planned=planned, read=read)
+            with self.subTest(**case), self._hooks_at_set_times(log, mode) as (hook, at):
+                plan = {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": calls}
+                step = {"step_index": 3, "type": "RUN_COMMAND"}
+                step["content"] = "Command exited with code 0."
+                before = [{**s, "created_at": at(1)} for s in (plan, *after)]
+                for second, event, payload in sorted(
+                    [
+                        (0.5, "PreInvocation", turn),
+                        (planned, "PostInvocation", post),
+                        *hooks,
+                        (7, "PostInvocation", post),
+                        (8.5, "Stop", stop),
+                    ],
+                    key=lambda item: item[0],
+                ):
+                    if second == planned:
+                        log.write_bytes(_jsonl(before))
+                    if second == read:
+                        log.write_bytes(_jsonl([*before, {**step, "created_at": at(2)}]))
+                    hook(second, event, **payload)
+                (row,) = self._transcript_tool_rows()
+                call_id = hooks[-1][2]["toolCall"].get("id")
+                self.assertEqual(row.get("tool_call_id"), call_id if same else None)
+                listed, _ = self._tool_ends()
+                self.assertIn(("run_command", "OK", 0, False), listed)
+                self.assertEqual(("run_command", "ERROR", 2, True) in listed, not same)
+
     def test_step_of_a_call_is_its_step_whenever_its_start_is_seen(self) -> None:
         log = self.root / "log.jsonl"
         turn = {"invocationNum": 0, "initialNumSteps": 1}
