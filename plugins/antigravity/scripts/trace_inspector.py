@@ -1111,11 +1111,13 @@ class _Provisional:
         """Whether a transcript row can be of the call of this hook row, by the step's time.
 
         Not so for a step from before the last earlier call with its number, or from
-        before the second in which its turn started, if an earlier one can have it.
+        before the second in which its turn started, if an earlier one can have it. The
+        tools do not tell, as the row can have the planner's name for the same one.
         """
+        if self.end.call_id and step.call_id:
+            return self.end.call_id == step.call_id
         in_time = self.earlier is None or self.earlier < step.at
-        in_time = in_time and (self.turn is None or math.floor(self.turn) <= step.at)
-        return self.is_of(step, in_time)
+        return in_time and (self.turn is None or math.floor(self.turn) <= step.at)
 
     def is_failure_of(self, step: _ToolRow, unnumbered: int) -> bool:
         """Whether a transcript row without an ID is known to be of its call, which failed.

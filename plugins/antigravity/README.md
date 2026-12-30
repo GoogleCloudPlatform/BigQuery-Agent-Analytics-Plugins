@@ -1870,15 +1870,19 @@ directories.
   IDs, whichever hook read it, or names neither the tool at its place nor the ID of
   the call, or a prompt came in between, the code stays unknown. If only one call of
   that planner step, and one that the hooks of the turn saw, are left without a
-  match, they are the same call if the step has the exit code that the hook saw. A
-  step with a `created_at` after the time of that hook is of a later call, unless it
-  gives the same call ID: its row takes nothing from the earlier call. A step that
-  was created before an earlier call with its number ended is of that one, and a
-  step from before the turn of a call, as its `PreInvocation` hook shows it, is not
-  of that call. If the time does not tell, as in the second in which a call ended, a
-  step with another exit code than the hook saw, or an error without that code, does
-  not count as the step of a call whose turn is over, or whose number an earlier
-  call had. An exit code outside the signed 64-bit range is not used.
+  match, they are the same call if the step has the exit code that the hook saw. The
+  hook of a command in the background sees none; then the step must have an
+  `exit_code` field, as its text can be that of a file. A step with that field keeps
+  its exit code, but gets no call ID, if it has the number of a command that the
+  hooks saw in the same turn, or whose time it fits, but is not known to be of that
+  call. A step with a `created_at` after the time of that hook is of a later call,
+  unless it gives the same call ID: its row takes nothing from the earlier call. A
+  step that was created before an earlier call with its number ended is of that one,
+  and a step from before the turn of a call, as its `PreInvocation` hook shows it,
+  is not of that call. If the time does not tell, as in the second in which a call
+  ended, a step with another exit code than the hook saw, or an error without that
+  code, does not count as the step of a call whose turn is over, or whose number an
+  earlier call had. An exit code outside the signed 64-bit range is not used.
   In analytics queries, deduplicate first by `event_id`, and for
   `TOOL_COMPLETED` rows with a non-null `JSON_VALUE(attributes, '$.step_index')`
   collapse per `(session_id, step_index)` preferring rows where

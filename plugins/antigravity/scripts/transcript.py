@@ -341,6 +341,17 @@ def extract_tool_exit_code(
   return None
 
 
+def _field_exit_code(step: Mapping[str, Any], tool_name: str) -> int | None:
+  """The exit code in the field of a step, if this tool is a command.
+
+  Unlike a line in its text, which can be that of a file, it is of a command.
+  """
+  if step.get("exit_code_from_text"):
+    return None
+  field = {"type": step.get("type"), "exit_code": step.get("exit_code")}
+  return extract_tool_exit_code(field, tool_name=tool_name)
+
+
 def step_type_fits_tool(step_type: str, tool_name: str) -> bool:
   """Whether a step of this type can be of this tool, as far as the names tell.
 
@@ -552,10 +563,12 @@ def _can_be_planned(
   """Whether the cached call can be the one that the planner step has for this step.
 
   `planned` tells which of the planner's calls it can be, by name and ID. If it can be
-  none, the step is not of it, whenever that was created. If its hooks ran in this
-  turn, one that has no step yet is enough; the planner calls its tool `asked_name`.
-  If it only is the one that is left, `planned` has a `name`, and the step must show the
-  exit code that its hook saw, as the planner's call can also be of an unrelated tool.
+  none, the step is not of it, whenever that was created. If it only is the one that is
+  left, `planned` has a `name`, and the step must show the exit code that its hook saw,
+  as the planner's call can also be of an unrelated tool. A hook of a command in the
+  background sees none. Then the step must have one in its field.
+  If its hooks ran in this turn, one that has no step yet is enough; the planner calls
+  its tool `asked_name`.
   If not, the step can be of a later call without hooks. Then its time tells, or else
   its place among the tool steps of the transcript after the planner step, as the steps
   of the calls are numbered in their order.
@@ -565,11 +578,15 @@ def _can_be_planned(
     return True
   if not planned["calls"]:
     return False
-  if meta.get("trace_id") in (None, trace_id):
-    if "name" in planned:
-      code = extract_tool_exit_code(step, tool_name=str(meta.get("tool_name") or ""))
-      if code is None or code != meta.get("exit_code"):
+  if "name" in planned:
+    name, known = str(meta.get("tool_name") or ""), meta.get("exit_code")
+    if known is None:
+      code = _field_exit_code(step, name)
+      if code is None or (code == 0 and meta.get("failed")):
         return False
+    elif known != extract_tool_exit_code(step, tool_name=name):
+      return False
+  if meta.get("trace_id") in (None, trace_id):
     names = ("", "unknown", *pending_names)
     return not pending_names or asked_name in names
   if _time_shows_call(_created_ms(step), meta):
@@ -583,8 +600,8 @@ def cut_step(step: Mapping[str, Any]) -> dict[str, Any]:
 
   Long texts are redacted and cut, tool calls keep only their names, and other
   lists and objects are left out. `truncated_fields` names all of these, so the
-  row is marked as truncated. The exit code of a command is kept. Steps of
-  other types stay as they are.
+  row is marked as truncated. The exit code of a command is kept, and also
+  whether only the text had it. Steps of other types stay as they are.
   """
   out = dict(step)
   if str(step.get("type") or "").upper() != "PLANNER_RESPONSE" and (
@@ -595,6 +612,7 @@ def cut_step(step: Mapping[str, Any]) -> dict[str, Any]:
   cut = [f for f in known if isinstance(f, str)] if isinstance(known, list) else []
   exit_code = extract_tool_exit_code(step, tool_name="run_command")
   if exit_code is not None:
+    out["exit_code_from_text"] = _field_exit_code(step, "run_command") is None
     out["exit_code"] = exit_code
   for key, value in step.items():
     if isinstance(value, str) and len(value) > _CUT_FIELD_CHARS:
@@ -1286,7 +1304,7 @@ def steps_to_rows(
 
       tool_name = stype.lower()
       explicit_name, explicit_id = _named_call(step)
-      maybe_name = ""
+      maybe_name = own_name = ""
       asked_name: str | None = None  # The planner's name for the tool, if known.
       if meta:
         cached_name = str(meta.get("tool_name") or "")
@@ -1295,23 +1313,30 @@ def steps_to_rows(
         asked_name = planner_tool_name(planner, cached_id)
         if asked_name is None and isinstance(meta.get("planned"), Mapping):
           asked_name = meta["planned"].get("name")
-        fits = (
+        may_fit = (
             not step_is_of_other_call(step, meta, t_id)
-            and (
-                explicit_id
-                or not planner_names_others(planner, step_idx, cached_id)
-                and _can_be_planned(
-                    step,
-                    meta,
-                    t_id,
-                    cached_name if asked_name is None else asked_name,
-                    planner_tool_queue,
-                    _tool_steps,
-                )
-            )
+            and (explicit_id or not planner_names_others(planner, step_idx, cached_id))
             and (explicit_name or step_type_fits_tool(stype, cached_name))
         )
+        fits = may_fit and (
+            explicit_id
+            or _can_be_planned(
+                step,
+                meta,
+                t_id,
+                cached_name if asked_name is None else asked_name,
+                planner_tool_queue,
+                _tool_steps,
+            )
+        )
         if not fits or not tool_meta_is_of(meta, explicit_name, explicit_id):
+          in_turn = meta.get("trace_id") in (None, t_id) or _created_ms(step) is not None
+          if may_fit and in_turn and not explicit_id:
+            # The hooks saw a command with this step in this turn, or in the one that the
+            # step's time fits, and the step has an exit code. So it is a command's, though
+            # maybe not that one's.
+            if _field_exit_code(step, cached_name) is not None:
+              own_name = cached_name
           meta = None  # An earlier call had this step, or can have had it.
           maybe_name = cached_name if fits and not explicit_id else ""
           asked_name = None
@@ -1321,6 +1346,10 @@ def steps_to_rows(
       elif stype == "GENERIC":
         if meta and meta.get("tool_name"):
           tool_name = str(meta["tool_name"])
+        elif own_name:
+          tool_name = own_name
+          if planner_tool_queue and own_name not in planner_tool_queue:
+            asked_name = planner_tool_queue[0]
         elif planner_tool_queue:
           tool_name = planner_tool_queue[0]
         elif extract_tool_exit_code(step, tool_name=maybe_name) is not None:

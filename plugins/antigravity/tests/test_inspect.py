@@ -2492,8 +2492,7 @@ class InspectAndTailTests(unittest.TestCase):
         left = ("run_command", "ERROR", 2, True)
         other = ("read_file", "OK", None, False)
         both = [own, other]
-        unknown = ("server_run", "OK", None, False)
-        unnamed = [("other_run", "OK", None, False), unknown, ("read_file", "OK", None, True)]
+        unnamed = [("server_run", "OK", None, False), ("read_file", "OK", None, True)]
         next_plan = {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [file]}
         # (calls of the planner step, the steps after it) -> the tool rows
         plans: list[tuple[list[Any], list[Any], list[Any]]] = [
@@ -2503,11 +2502,13 @@ class InspectAndTailTests(unittest.TestCase):
             ([file, server], [failure, text], both),
             ([{**other_run, "id": "z"}, server], [failure], [own]),
             ([server], [failure, next_plan, {**text, "step_index": 4}], both),
-            # Another result, or none, or two calls that can be the one: not known to be its step.
-            ([server], [success], [left, unknown]),
+            # Another result, or none: not known to be its step, but its own code tells that
+            # it is a command's.
+            ([server], [success], [left, ("run_command", "OK", 0, False)]),
             ([file], [{**command, "content": "text"}], [left, ("read_file", "OK", None, False)]),
-            ([server, other_run], [failure], [left, unknown]),
-            ([{**other_run, "id": "z"}, server], [failure, text], [left, *unnamed]),
+            # Two calls that can be the one. The step takes the place of the first of them.
+            ([server, other_run], [failure], [own]),
+            ([{**other_run, "id": "z"}, server], [failure, text], [own, *unnamed]),
         ]
         # When the planner step and the steps after it are read: the calls end at 5.2 s.
         reads = ((7.2, 7.2), (6, 7.2), (5.3, 6))
@@ -2549,6 +2550,102 @@ class InspectAndTailTests(unittest.TestCase):
             log.write_bytes(_jsonl([*steps, {**later, "exit_code": 7}]))
             hook(7.2, "Stop", **stop)
             self.assertEqual(self._tool_ends()[0], [own, ("run_command", "ERROR", 7, False)])
+
+    def test_background_command_keeps_the_failure_of_its_step(self) -> None:
+        # The hook ends before the command, so only the step tells how that ended.
+        log = self.root / "log.jsonl"
+        turn, post = {"invocationNum": 0, "initialNumSteps": 1}, {"invocationNum": 0}
+        run = {"stepIdx": 2, "toolCall": {"name": "run_command", "id": "b"}}
+        stop = {"terminationReason": "COMPLETED", "fullyIdle": True}
+        begun, failed = "Started in the background.", "Command exited with code 2."
+        passed = "Command exited with code 0."
+        server, other_run, file = ({"name": n} for n in ("server_run", "other_run", "read_file"))
+        code, text = {"exit_code": 2, "content": failed}, {"content": failed}
+        own, hook_row = ("run_command", "ERROR", 2, False), ("run_command", "OK", None, True)
+        timeout = ("run_command", "ERROR", None, True)
+        zero, succeeded = {**code, "exit_code": 0}, ("run_command", "OK", 0, False)
+        unnamed, read = ("server_run", "OK", None, False), ("read_file", "OK", None, False)
+        # (calls of the planner step, the hook's result and error, the step) -> the tool rows
+        # in their order, and the ID of the step's row, if the planner step is read late
+        cases: list[tuple[Any, ...]] = [
+            ([server], begun, "", code, [own], "b"),
+            ([server], begun, "", {**code, "content": "boom"}, [own], "b"),
+            ([{**other_run, "id": "z"}, server], begun, "", code, [own], "b"),
+            # Not known to be the step of this call, but its own code shows a command's.
+            ([server, other_run], begun, "", code, [own], None),
+            ([server], passed, "", code, [own], None),
+            ([server], "", "timeout", zero, [succeeded, timeout], None),
+            # A text alone can be that of a file.
+            ([server], begun, "", text, [unnamed, hook_row], None),
+            ([file], begun, "", text, [read, hook_row], None),
+            # The planner, or the step, gives the ID of another call.
+            ([{**server, "id": "z"}], begun, "", code, [unnamed, hook_row], None),
+            ([server], begun, "", {**code, "tool_calls": [{"id": "z"}]}, [unnamed, hook_row], None),
+        ]
+        # When the planner step and the step of the call are read.
+        reads = [(planned, 7.2, "full") for planned in (4.4, 5, 7.2)]
+        reads += [(7.2, 7.2, "metadata_only")]
+        checks = [(*case, *read) for case in cases for read in reads]
+        # The command, or the turn, can be over before the step is written.
+        two = ([server, other_run], begun, "", code)
+        undated = {**code, "created_at": None}
+        for planned in (4.4, 5, 7.2):
+            checks.append((*cases[0], planned, 40, "full"))
+            checks.append((*two, [own], None, planned, 40, "full"))
+            generic = [("generic", "OK", None, False)]
+            checks.append(([file], begun, "", text, generic, None, planned, 40, "full"))
+            # Without a time, it can also be the step of a call of the next turn.
+            checks.append((*two[:3], undated, [hook_row, *generic], None, planned, 40, "full"))
+        checks.append(([server], begun, "", code, [own], None, 40, 40, "full"))
+        for calls, result, error, fields, shown, call_id, planned, read, mode in checks:
+            case = {"calls": calls, "result": result, "fields": fields, "planned": planned}
+            hooks = self._hooks_at_set_times(log, mode)
+            with self.subTest(**case, read=read, mode=mode), hooks as (hook, at):
+                plan = {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": calls}
+                step = {"step_index": 2, "type": "GENERIC", "status": "DONE", "created_at": at(3)}
+                steps = [{**plan, "created_at": at(1)}, {**step, **fields}]
+                for second, event, payload in (
+                    (0.5, "PreInvocation", turn),
+                    (3.2, "PreToolUse", run),
+                    (4.4, "PostToolUse", {**run, "error": error, "result": result}),
+                    (5, "PostInvocation", post),
+                    (7.2, "Stop", stop),
+                    (20.5, "PreInvocation", {**turn, "initialNumSteps": 3}),
+                    (40, "Stop", stop),
+                ):
+                    if second in (planned, read):
+                        log.write_bytes(_jsonl(steps if second == read else steps[:1]))
+                    hook(second, event, **payload)
+                self.assertEqual(self._tool_ends()[0], shown)
+                (row,) = self._transcript_tool_rows()
+                self.assertEqual(row.get("tool_call_id"), call_id)
+                # The step has whole seconds, but its row still comes after the start.
+                events = self._main_json(["inspect"])["events"]
+                kinds = [e["event_type"] for e in events if e["event_type"].startswith("TOOL_")]
+                self.assertEqual(kinds, ["TOOL_STARTING", *["TOOL_COMPLETED"] * len(shown)])
+        cfg = _FixtureCfg(self.spool_dir, dry_run=True)
+        ids = {"invocation_id": "conv:inv-1", "trace_id": "t", "parent_span_id": "s"}
+        # A later call started without a step. The step leaves the planner's first name.
+        meta = {"2": {"tool_name": "run_command", "stale": True, "trace_id": "t"}}
+        plan = {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [file, run["toolCall"]]}
+        steps = [plan, *({"step_index": n, "type": "GENERIC", **code} for n in (2, 3))]
+        rows = transcript.steps_to_rows(steps, cfg, "conv", step_tool_meta=meta, **ids)
+        names = [json.loads(row["attributes"])["tool_name"] for row in rows[1:]]
+        self.assertEqual(names, ["run_command", "read_file"])
+        # A step that was cut keeps the code of its text, which can still be that of a file.
+        for fields, shown in (
+            ({"exit_code": 2}, ("run_command", "ERROR", "b")),
+            ({}, ("read_file", "OK", None)),
+        ):
+            with self.subTest(cut=fields):
+                meta = {"2": {"tool_name": "run_command", "tool_call_id": "b", "trace_id": "t"}}
+                plan = {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [file]}
+                step = {"step_index": 2, "type": "GENERIC", "content": "x\n" * 2000 + failed}
+                steps = [plan, transcript.cut_step({**step, **fields})]
+                row = transcript.steps_to_rows(steps, cfg, "conv", step_tool_meta=meta, **ids)[-1]
+                attrs = json.loads(row["attributes"])
+                found = (attrs["tool_name"], row["status"], attrs.get("tool_call_id"))
+                self.assertEqual(found, shown)
 
     def test_imported_step_is_listed_with_its_own_call(self) -> None:
         log, old = self.root / "log.jsonl", self.root / "old.jsonl"
@@ -3087,6 +3184,10 @@ class InspectAndTailTests(unittest.TestCase):
             with self.subTest(first=first, second=second):
                 rows = [{**end, "span_id": first}], [{**step, "span_id": second}]
                 self.assertCountEqual(self._listed(*rows), ["step", *left])
+        # Only its time tells the place of a step with the ID of another call.
+        start = _live_row("start", "TOOL_STARTING", "21:39:11.5", step_index=3, tool_call_id="b")
+        step = _live_row("step", "TOOL_COMPLETED", "21:39:11", step_index=3, tool_call_id="a")
+        self.assertEqual(self._listed([start], [step]), ["step", "start"])
 
     def test_start_without_a_step_is_matched_by_its_call(self) -> None:
         run = {"tool_name": "run_command"}
