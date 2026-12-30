@@ -618,12 +618,15 @@ bigquery-agent-analytics-antigravity`.
 
 ## Uninstall
 
-Uninstalling removes the plugin, but not its config or the data it saved on your
-machine.
+Uninstalling removes only the plugin itself. Its config and the data it saved
+are still on your machine: Antigravity deletes part of that data the next time
+it starts, and the rest stays until you delete it.
 
 1. Quit Antigravity (IDE, CLI, and Hub), so that no hook writes new files.
-2. Optional: send the rows that are still queued, as they are lost once you
-   delete the data. From your checkout of this repository, run:
+2. Optional: send the rows that are still queued. Do this before you uninstall:
+   queued rows are lost when the plugin data directory is deleted, either by you
+   or by Antigravity the next time it starts. From your checkout of this
+   repository, run:
 
    ```bash
    python3 -B plugins/antigravity/scripts/bqaa_agy.py flush --all --wait --timeout 60
@@ -640,26 +643,36 @@ machine.
    This removes the plugin's folder in `~/.gemini/config/plugins/`, or only the
    link if you symlinked it; your checkout stays.
 
-These files stay on disk until you delete them:
+**Deleted by Antigravity when it next starts.** Each Antigravity app that ran the
+plugin has its own plugin data directory,
+`~/.gemini/<app>/plugin_data/bigquery-agent-analytics-antigravity/`. Once the
+plugin is uninstalled, an app deletes its directory the next time it starts or
+reloads its config. Until then the directory stays on disk, and it stays for good
+if you never start that app again. It holds:
+
+| Directory | What it holds |
+| --- | --- |
+| `spool/` | Rows not uploaded yet, rows in `dead-letter/` that could not be uploaded, and `dry-run/` rows, which are never uploaded. Under `privacy_mode: "full"` they hold the text of prompts and responses, and tool arguments and results, after [secret redaction](#privacy-secret-redaction-and-privacy_mode). |
+| `state/` | One state file for each recent conversation (IDs, progress, and under `full` the workspace and transcript paths and sometimes the latest reply), rows not in the spool yet, with the same text (`outbox-*.json` and `quarantined-outbox-*.json`), lock files, and `errors.log`. |
+
+**Kept until you delete them.** Antigravity does not remove these:
 
 | Left behind | What it holds |
 | --- | --- |
 | `~/.gemini/config/bqaa.json` (or the file `BQAA_CONFIG_PATH` names) | The global config: BigQuery destinations, workspace paths, and tags. If you keep it and install the plugin again, tracing is on again wherever the file enables it. |
-| `spool/` in `~/.gemini/<app>/plugin_data/bigquery-agent-analytics-antigravity/`, with one such directory for each Antigravity app that ran the plugin | Rows not uploaded yet, rows in `dead-letter/` that could not be uploaded, and `dry-run/` rows, which are never uploaded. Under `privacy_mode: "full"` they hold the text of prompts and responses, and tool arguments and results, after [secret redaction](#privacy-secret-redaction-and-privacy_mode). |
-| `state/` in the same directory | One state file for each recent conversation (IDs, progress, and under `full` the workspace and transcript paths and sometimes the latest reply), rows not in the spool yet, with the same text (`outbox-*.json` and `quarantined-outbox-*.json`), lock files, and `errors.log`. |
 | `<temp>/bqaa-antigravity-<uid>/` | The same `spool/` and `state/`, when the plugin ran without a plugin data directory. |
 | The directories that `spool_dir`, `state_dir`, `BQAA_SPOOL_DIR`, or `BQAA_STATE_DIR` name, if you set any | The same kinds of files. |
 | `.agents/bqaa.json`, `_agents/bqaa.json`, or `.bqaa.json` in a workspace | Workspace-local settings, if you added any. |
 
 See [Local Data Directories](#local-data-directories) for how the plugin picks
-these directories. To delete the config and the data in the default places on
+these directories. To delete the config and all data in the default places now, on
 macOS or Linux, look at what is there first (an error means that there is
 nothing in that place):
 
 ```bash
 ls -d ~/.gemini/config/bqaa.json
 ls -d ~/.gemini/*/plugin_data/bigquery-agent-analytics-antigravity
-ls -d "${TMPDIR:-/tmp}/bqaa-antigravity-$(id -u)"
+ls -d "${TMPDIR:-${TEMP:-${TMP:-/tmp}}}/bqaa-antigravity-$(id -u)"
 ```
 
 Then delete it. This cannot be undone:
@@ -667,12 +680,12 @@ Then delete it. This cannot be undone:
 ```bash
 rm -f ~/.gemini/config/bqaa.json
 rm -rf ~/.gemini/*/plugin_data/bigquery-agent-analytics-antigravity
-rm -rf "${TMPDIR:-/tmp}/bqaa-antigravity-$(id -u)"
+rm -rf "${TMPDIR:-${TEMP:-${TMP:-/tmp}}}/bqaa-antigravity-$(id -u)"
 ```
 
-Delete any directories you set yourself and any workspace-local configs by hand,
-and unset the `BQAA_*` environment variables you added. Rows already in BigQuery
-are not affected.
+Delete any config file or directories you set yourself and any workspace-local
+configs by hand, and unset the `BQAA_*` environment variables you added. Rows
+already in BigQuery are not affected.
 
 ## Per-Project Configuration & Routing
 
