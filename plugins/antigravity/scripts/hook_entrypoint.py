@@ -10193,13 +10193,16 @@ def handle_hook(
         st["turn_transcript_rotated"] = True
       if has_step_idx:
         meta_entry = step_tool_meta.get(str(step_idx))
-        # Without an ID, only the span of its own start shows that it is the same call.
+        # Without an ID, only its own start shows that it is the same call.
         if (
             not isinstance(meta_entry, dict)
             or not transcript_mod.tool_meta_is_of(
                 meta_entry, tool_name, tool_call_id
             )
-            or (not tool_call_id and meta_entry.get("span_id") != tool_span)
+            or not (
+                tool_call_id
+                or (span_entry and meta_entry.get("span_id") == tool_span)
+            )
         ):
           meta_entry = {}
           step_tool_meta[str(step_idx)] = meta_entry
@@ -10225,7 +10228,7 @@ def handle_hook(
         meta_entry.pop("exit_code", None)
         if hook_exit_code or (hook_exit_code == 0 and not hook_error):
           meta_entry["exit_code"] = hook_exit_code
-      elif span_entry is None:
+      elif span_entry is None or span_entry.get("step_idx") is None:
         _mark_ended_tool_meta(step_tool_meta, open_spans)
       _update_last_assistant_from_steps(
           st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode

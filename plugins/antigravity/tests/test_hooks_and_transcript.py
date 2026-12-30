@@ -2007,6 +2007,38 @@ class TestParityAndTranscript(unittest.TestCase):
             "Command exited with code 2" if status == "ERROR" else None,
         )
 
+  def test_exit_code_out_of_range_is_not_known(self) -> None:
+    top = 2**63 - 1
+    # (exit code, whether it is taken). int() refuses the digits of the last one.
+    for digits, known in ((str(top), True), (str(top + 1), False), ("9" * 4305, False)):
+      with self.subTest(digits=len(digits), known=known):
+        code = int(digits) if known else None
+        line = f"Command exited with code {digits}."
+        for text in (line, f"boom\n{line}"):
+          self.assertEqual(
+              transcript.extract_tool_exit_code({"content": text}, tool_name="bash"), code
+          )
+        captured: list[dict] = []
+        hook_entrypoint.handle_hook(
+            "PostToolUse",
+            {
+                "conversationId": f"conv-range-{len(digits)}-{known}",
+                "workspacePaths": [str(self.ws)],
+                "stepIdx": 3,
+                "toolCall": {"name": "run_command", "id": "tc-1"},
+                "error": "",
+                "result": line,
+            },
+            env=self._hook_env(f"range_{len(digits)}_{known}"),
+            enqueue_fn=lambda _c, r: captured.extend(r),
+        )
+        (row,) = [r for r in captured if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(json.loads(row["attributes"]).get("exit_code"), code)
+    for number, known in ((top, True), (top + 1, False), (-top - 1, True), (-top - 2, False)):
+      with self.subTest(number=number):
+        step = {"type": "RUN_COMMAND", "exit_code": number}
+        self.assertEqual(transcript.extract_tool_exit_code(step), number if known else None)
+
   def test_oversized_single_line_skipped_and_malformed_step_isolated(self) -> None:
     tpath = self.root / "oversized.jsonl"
     orig_cap = transcript._MAX_SINGLE_LINE_BYTES

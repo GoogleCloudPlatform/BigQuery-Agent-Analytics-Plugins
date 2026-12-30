@@ -1042,6 +1042,10 @@ class _ToolRow:
         # The names of the call. Rows that `import` writes have a span of their own.
         self.names = [("id", self.call_id)] if self.call_id else []
         self.names += [("span", self.span)] if self.span else []
+        # The tool, if known, and the type of a transcript row's step.
+        tool, kind = attrs.get("tool_name"), attrs.get("step_type")
+        self.tool = tool if isinstance(tool, str) and tool not in ("unknown", "generic") else ""
+        self.kind = kind if isinstance(kind, str) else ""
         self.failed = row.get("status") == "ERROR"
         self.exit_code = _strict_int(attrs.get("exit_code"))
         # Its place in the order in which the rows were written, and its time.
@@ -1065,12 +1069,29 @@ class _Provisional:
         # Whether another call had its step after it.
         self.passed = False
 
+    def can_be_of_tool(self, other: _ToolRow) -> bool:
+        """Whether both rows can be of one tool, by the names they give."""
+        mine, its = self.end.tool, other.tool
+        if not (mine and its) or mine == its:
+            return True
+        if its != other.kind.lower():
+            return False
+        # That is only the type of the step, and most types can be of a tool with another
+        # name. That is not enough to hide a failure, unless the rows share an ID or span.
+        if not _require("transcript").step_type_fits_tool(other.kind, mine):
+            return False
+        shared = any(name in other.names for name in self.end.names)
+        return shared or not self.end.failed or its == "run_command"
+
     def is_of(self, other: _ToolRow, otherwise: bool) -> bool:
         """Whether both rows are of one call. `otherwise` is the answer if an ID is missing.
 
-        One ID with two spans is a conflict: a call has one span, and a hook without an ID
-        could take that of an earlier call with its step.
+        Rows of two tools are never of one call, whatever else they share. One ID with two
+        spans is a conflict: a call has one span, and a hook without an ID could take that
+        of an earlier call with its step.
         """
+        if not self.can_be_of_tool(other):
+            return False
         mine, its = self.end.call_id, other.call_id
         if not (mine and its):
             return otherwise

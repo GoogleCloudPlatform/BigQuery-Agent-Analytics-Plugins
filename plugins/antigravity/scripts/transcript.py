@@ -34,7 +34,9 @@ _MAX_SINGLE_LINE_BYTES = 4 * 1024 * 1024
 # How much of each text cut_step keeps.
 _CUT_FIELD_CHARS = 2_048
 _UTF8_BOM = b"\xef\xbb\xbf"
-_CMD_EXIT_LINE_RE = re.compile(r"^Command exited with code (\d+)\.\s*$")
+# int() refuses very long digit strings, and a longer code than this is out of range.
+_CMD_EXIT_LINE_RE = re.compile(r"^Command exited with code (\d{1,19})\.\s*$")
+_MAX_EXIT_CODE = 2**63 - 1
 _CMD_TIMESTAMP_HDR_RE = re.compile(r"^(?:Created|Completed)\s+At:\s+")
 _CMD_BODY_MARKERS = frozenset({
     "Command output:",
@@ -47,6 +49,8 @@ _COMMAND_TOOL_NAMES = frozenset({
     "execute_command",
     "command_status",
 })
+# The tools whose steps have the type RUN_COMMAND.
+_SHELL_TOOL_NAMES = _COMMAND_TOOL_NAMES - {"command_status"}
 # A model call that takes longer gets no time. The live hooks use the same
 # bound (`llm_timing._MAX_CALL_MS`), which this module does not import.
 _MAX_CALL_MS = 3_600_000
@@ -284,6 +288,11 @@ def extract_user_request_text(raw: str) -> str:
   return s
 
 
+def _exit_code_in_range(code: int) -> int | None:
+  """Returns the exit code, or None if it is not a signed 64-bit integer."""
+  return code if -_MAX_EXIT_CODE - 1 <= code <= _MAX_EXIT_CODE else None
+
+
 def extract_tool_exit_code(
     step: Mapping[str, Any], *, tool_name: str = ""
 ) -> int | None:
@@ -294,7 +303,7 @@ def extract_tool_exit_code(
     return None
   raw_code = step.get("exit_code")
   if isinstance(raw_code, int) and not isinstance(raw_code, bool):
-    return raw_code
+    return _exit_code_in_range(raw_code)
   content = step.get("content")
   if not isinstance(content, str) or not content:
     return None
@@ -323,13 +332,27 @@ def extract_tool_exit_code(
         or has_body_marker
         or len(non_empty) == 1
     ):
-      return int(m_first.group(1))
+      return _exit_code_in_range(int(m_first.group(1)))
     return None
   if "Command output:" not in content and len(non_empty) > 1:
     m_last = _CMD_EXIT_LINE_RE.match(non_empty[-1])
     if m_last is not None:
-      return int(m_last.group(1))
+      return _exit_code_in_range(int(m_last.group(1)))
   return None
+
+
+def step_type_fits_tool(step_type: str, tool_name: str) -> bool:
+  """Whether a step of this type can be of this tool, as far as the names tell.
+
+  Only commands have types of their own. Other types, such as CODE_ACTION, can be
+  of a tool with another name.
+  """
+  kind, name = step_type.strip().lower(), tool_name.strip().lower()
+  if kind in ("", "generic", name) or name in ("", "unknown"):
+    return True
+  if kind == "run_command":
+    return name in _SHELL_TOOL_NAMES
+  return not {kind, name} & _COMMAND_TOOL_NAMES
 
 
 def tool_meta_is_of(
@@ -848,6 +871,19 @@ def steps_to_rows(
           for tc in planner_tcalls:
             if isinstance(tc, Mapping) and tc.get("name"):
               _do(planner_tool_queue.append, str(tc["name"]))
+          # The steps after this one are of these calls. Metadata that is of none of
+          # them is of an earlier call, from before the transcript started over.
+          calls = [
+              (str(tc.get("name") or ""), str(tc.get("id") or ""))
+              for tc in planner_tcalls
+              if isinstance(tc, Mapping)
+          ]
+          for number in range(1, len(calls) + 1 if has_int_idx else 1):
+            cached = (step_tool_meta or {}).get(str(step_idx + number))
+            if isinstance(cached, dict) and not any(
+                tool_meta_is_of(cached, name, call_id) for name, call_id in calls
+            ):
+              _do(cached.__setitem__, "stale", True)
       if step.get("truncated_fields"):
         content_obj["truncated_fields"] = step["truncated_fields"]
 
@@ -1018,8 +1054,14 @@ def steps_to_rows(
       ):
         explicit_name = str(tool_calls[0].get("name") or "")
         explicit_id = str(tool_calls[0].get("id") or "")
-      if meta and not tool_meta_is_of(meta, explicit_name, explicit_id):
-        meta = None  # An earlier call had this step.
+      maybe_name = ""
+      if meta:
+        cached_name = str(meta.get("tool_name") or "")
+        if not tool_meta_is_of(meta, explicit_name, explicit_id) or not (
+            explicit_name or step_type_fits_tool(stype, cached_name)
+        ):
+          meta = None  # An earlier call had this step, or can have had it.
+          maybe_name = "" if explicit_id else cached_name
 
       if explicit_name:
         tool_name = explicit_name
@@ -1033,6 +1075,9 @@ def steps_to_rows(
         elif planner_tool_queue:
           tool_name = planner_tool_queue[0]
           _do(planner_tool_queue.pop, 0)
+        elif extract_tool_exit_code(step, tool_name=maybe_name) is not None:
+          # The step has the exit code of a command, and may be of the cached one.
+          tool_name = maybe_name
       else:
         if planner_tool_queue and planner_tool_queue[0] == tool_name:
           _do(planner_tool_queue.pop, 0)
