@@ -74,6 +74,12 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from bigquery_rest import validate_location  # noqa: E402
+
 # Identifier validation matching plugins/antigravity/scripts/bigquery_rest.py.
 _GCP_PROJECT_ID_RE = re.compile(
     r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -83,9 +89,6 @@ _GCP_PROJECT_ID_RE = re.compile(
 )
 _BQ_DATASET_ID_RE = re.compile(r"^[A-Za-z0-9_]{1,1024}\Z", re.ASCII)
 _BQ_TABLE_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,1023}\Z", re.ASCII)
-_BQ_LOCATION_RE = re.compile(
-    r"^[A-Za-z][A-Za-z0-9-]{0,62}[A-Za-z0-9]\Z", re.ASCII
-)
 _TRACE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z", re.ASCII)
 _ISO_TS_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2})[Tt](\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?([Zz]|[+-]\d{2}:\d{2})\Z",
@@ -230,20 +233,6 @@ def validate_table_id(value: str) -> str:
     if not isinstance(value, str) or not value or not _BQ_TABLE_ID_RE.match(value):
         raise ValueError(
             f"Invalid BigQuery table ID {value!r}: expected letters, digits, underscores, or hyphens"
-        )
-    return value
-
-
-def validate_location(value: str) -> str:
-    """Validates a BigQuery location/region identifier (e.g. ``US``, ``us-central1``)."""
-    if (
-        not isinstance(value, str)
-        or not value
-        or "--" in value
-        or not _BQ_LOCATION_RE.match(value)
-    ):
-        raise ValueError(
-            f"Invalid BigQuery location {value!r}: expected region/multi-region name such as US or us-central1"
         )
     return value
 
