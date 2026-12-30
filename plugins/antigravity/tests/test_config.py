@@ -4956,6 +4956,215 @@ class TestConfigResolution(unittest.TestCase):
         len(config.routing_configs({"projects": ["not", "a", "mapping"]}, env=self.base_env)), 1
     )
 
+  def test_malformed_non_mapping_tags_emit_warnings_across_all_layers(self) -> None:
+    """Malformed non-mapping tags warn in global defaults, project rules, and workspace-local."""
+    ws = self.root / "work" / "repo-bad-tags"
+    (ws / ".agents").mkdir(parents=True)
+    ws_cfg = ws / ".agents" / "bqaa.json"
+    cfg_path = self.root / "bad_tags.json"
+    base_dest = {"enabled": True, "gcp_project": "p", "dataset": "d"}
+    bad_tags_values: tuple[Any, ...] = (
+        ["a=b"],
+        [],
+        "env=prod",
+        "",
+        42,
+        0,
+        True,
+        False,
+    )
+    cases = (
+        ("defaults", "global:defaults"),
+        ("project", "global:project"),
+        ("local", "workspace-local config"),
+    )
+    for layer_name, expected_src in cases:
+      for bad_val in bad_tags_values:
+        with self.subTest(layer=layer_name, bad_val=bad_val):
+          doc: dict[str, Any] = {
+              "version": 1,
+              "defaults": dict(base_dest),
+              "projects": {str(ws): {}},
+          }
+          local_doc: dict[str, Any] = {}
+          if layer_name == "defaults":
+            doc["defaults"]["tags"] = bad_val
+          elif layer_name == "project":
+            doc["projects"][str(ws)]["tags"] = bad_val
+          else:
+            local_doc["tags"] = bad_val
+          cfg_path.write_text(json.dumps(doc), encoding="utf-8")
+          ws_cfg.write_text(json.dumps(local_doc), encoding="utf-8")
+          for res in self._resolve_with_both(ws, cfg_path, env=self.base_env):
+            self.assertEqual(res.tags, {})
+            self.assertIn(
+                f"Ignored tags in {expected_src}: expected a JSON object",
+                res.warnings,
+            )
+
+    # Valid empty mapping, null, and valid string mapping emit no tags warnings.
+    for valid_tags, expected in ((None, {}), ({}, {}), ({"env": "dev"}, {"env": "dev"})):
+      with self.subTest(valid_tags=valid_tags):
+        cfg_path.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {**base_dest, "tags": valid_tags},
+                "projects": {str(ws): {"tags": valid_tags}},
+            }),
+            encoding="utf-8",
+        )
+        ws_cfg.write_text(json.dumps({"tags": valid_tags}), encoding="utf-8")
+        for res in self._resolve_with_both(ws, cfg_path, env=self.base_env):
+          self.assertEqual(res.tags, expected)
+          self.assertEqual(res.warnings, [])
+
+  def test_unknown_keys_in_global_config_emit_warnings(self) -> None:
+    """Unknown/misspelled keys in top-level, defaults, and matched project rules emit warnings."""
+    ws = self.root / "work" / "repo-unknown-keys"
+    ws.mkdir(parents=True)
+    cfg_path = self.root / "unknown_global_keys.json"
+    cfg_path.write_text(
+        json.dumps({
+            "version": 1,
+            "gcp_project": "misplaced-top-level",
+            "projcts": {},
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "demo-gcp",
+                "dataset": "agent_analytics",
+                "project_id": "typo-in-defaults",
+            },
+            "projects": {
+                str(ws): {
+                    "datset": "typo-in-project",
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    for res in self._resolve_with_both(ws, cfg_path, env=self.base_env):
+      self.assertEqual(res.config_path, str(cfg_path))
+      self.assertIn("Ignored unknown global config key: gcp_project", res.warnings)
+      self.assertIn("Ignored unknown global config key: projcts", res.warnings)
+      self.assertIn("Ignored unknown key in global:defaults: project_id", res.warnings)
+      self.assertIn("Ignored unknown key in global:project: datset", res.warnings)
+
+    # Every documented global top-level and layer key produces zero warnings.
+    abs_spool = str(self.root / "valid_spool")
+    abs_state = str(self.root / "valid_state")
+    valid_layer = {
+        "enabled": True,
+        "dry_run": False,
+        "agy_project": "repo-unknown-keys",
+        "gcp_project": "demo-gcp",
+        "dataset": "agent_analytics",
+        "table": "agent_events",
+        "location": "EU",
+        "privacy_mode": "full",
+        "tags": {"team": "platform"},
+        "auto_create_table": True,
+        "partition_expiration_days": 30,
+        "user_id": "tester",
+        "record_hostname": False,
+        "access_token_command": ["echo", "tok"],
+        "spool_dir": abs_spool,
+        "state_dir": abs_state,
+        "http_endpoint": "https://bigquery.googleapis.com",
+        "batch_size": 100,
+        "max_batch_bytes": 1024 * 1024,
+        "max_row_bytes": 256 * 1024,
+        "max_retry_age_s": 3600,
+        "http_timeout_s": 10.0,
+        "allow_workspace_destination_override": False,
+    }
+    cfg_valid = self.root / "all_valid_global_keys.json"
+    cfg_valid.write_text(
+        json.dumps({
+            "version": 1,
+            "allow_workspace_destination_override": False,
+            "defaults": valid_layer,
+            "projects": {str(ws): valid_layer},
+        }),
+        encoding="utf-8",
+    )
+    for res in self._resolve_with_both(ws, cfg_valid, env=self.base_env):
+      self.assertEqual(res.warnings, [])
+
+  def test_redact_config_warning_redacts_unknown_keys_and_custom_paths(self) -> None:
+    """redact_config_warning hides arbitrary unknown keys and custom config filenames."""
+    import bqaa_agy  # noqa: PLC0415
+    import hook_entrypoint  # noqa: PLC0415
+    import trace_inspector  # noqa: PLC0415
+
+    # All four copies of the known-setting allowlist must stay identical.
+    self.assertEqual(config.KNOWN_SETTING_NAMES, bqaa_agy._SETTING_NAMES)
+    self.assertEqual(config.KNOWN_SETTING_NAMES, trace_inspector._SETTING_NAMES)
+    self.assertEqual(config.KNOWN_SETTING_NAMES, hook_entrypoint._SETTING_NAMES)
+
+    # Known setting names stay visible so misplaced settings can be fixed.
+    for kept in (
+        "Ignored unknown global config key: gcp_project",
+        "Ignored unknown key in global:defaults: version",
+        "Ignored unknown key in global:project: defaults",
+        "Ignored disallowed workspace-local key: spool_dir",
+        "Ignored forbidden workspace-local key: access_token_command",
+    ):
+      with self.subTest(kept=kept):
+        self.assertEqual(config.redact_config_warning(kept), kept)
+
+    # Unknown keys (arbitrary tokens, private paths, multi-line, empty) are redacted.
+    for prefix in (
+        "Ignored unknown global config key: ",
+        "Ignored unknown key in global:defaults: ",
+        "Ignored unknown key in global:project: ",
+        "Ignored unknown key in config: ",
+        "Ignored disallowed workspace-local key: ",
+        "Ignored forbidden workspace-local key: ",
+    ):
+      for secret_key in (
+          "pasted_cred_token_xyz",
+          "/Users/alice/private/prod_creds.json",
+          r"C:\Users\alice\secrets\key.pem",
+          "line_one\nline_two_secret",
+          "",
+      ):
+        with self.subTest(prefix=prefix, secret_key=secret_key):
+          got = config.redact_config_warning(f"{prefix}{secret_key}")
+          self.assertEqual(got, f"{prefix}[REDACTED] (see status)")
+
+    # Custom config file names become (custom path); standard bqaa.json stays visible.
+    for fn in (
+        config.redact_config_warning,
+        lambda w, config_name=None: hook_entrypoint._redact_config_warning(
+            w, config_name=config_name, config_mod=None
+        ),
+    ):
+      self.assertEqual(
+          fn(
+              "Ignoring invalid JSON in config file: secret-team.json",
+              config_name="secret-team.json",
+          ),
+          "Ignoring invalid JSON in config file: (custom path)",
+      )
+      self.assertEqual(
+          fn(
+              "Unable to read config file secret-team.json: broken symlink",
+              config_name="secret-team.json",
+          ),
+          "Unable to read config file (custom path): broken symlink",
+      )
+      self.assertEqual(
+          fn(
+              "Ignoring invalid JSON in config file: bqaa.json",
+              config_name="bqaa.json",
+          ),
+          "Ignoring invalid JSON in config file: bqaa.json",
+      )
+      self.assertEqual(
+          fn("Ignored unknown global config key: " + ("x" * 600)),
+          "Ignored unknown global config key: [REDACTED] (see status)",
+      )
+
 
 if __name__ == "__main__":
   unittest.main()
