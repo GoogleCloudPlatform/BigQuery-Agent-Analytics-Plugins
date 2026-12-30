@@ -19558,6 +19558,21 @@ _WRAPPED_SEP_RE = re.compile(r"[\"' \t]*([=:][\"' \t]*)?(?=[\r\n])")
 # a string in such quotes inside of one (`bash -c $'mysql -p\\'a b\\''`).
 _ANSI_C = -1
 _ESCAPED_SQ = -2
+# Before a string of JSON text or of a printed dict or list, where `\\n` is a
+# line break. In other strings, it may be a part of a word (`ACME\\nest`).
+_JSON_STRING_BEFORE_RE = re.compile(
+    r"(?:\A|[\[{]|[\"'\]}]\s*[:,])(?:\s|\\+[nrt])*\Z"
+)
+# What comes after such an escape when it is one: a flag, a prompt, a comment,
+# or a command.
+_CLI_ESCAPED_TEXT_RE = re.compile(
+    rf"(?![-$#]|(?:{_CMD_CHAR}*[/\\])?(?:{_CMD_NAME_RE.pattern}"
+    rf"|{_CMD_WRAPPERS}(?!{_CMD_CHAR}))){_CMD_CHAR}"
+)
+
+
+class _ShellLevel(int):
+  """The level of an open string that is not one of JSON text."""
 
 
 class _ShellWords:
@@ -19642,6 +19657,11 @@ class _ShellWords:
       following = self.text[end : end + 1]
       opens = end != -1 and not (following.isalnum() or following in "\"'$")
     if opens:
+      start = _quote_level(self.text, at)[1]
+      if not _JSON_STRING_BEFORE_RE.search(
+          self.text, max(0, start - 80), start
+      ):
+        level = _ShellLevel(level)
       self.open_quotes.append(level)
 
   def _level(self, at: int) -> int:
@@ -19720,18 +19740,41 @@ class _ShellWords:
     no line ends there: a letter that is no escaped break, a line continuation,
     or the second half of ``\\r\\n``."""
     text, run = self.text, _leading_backslashes(self.text, at)
+    if self._joins_lines(at, run) or (
+        text[at] == "\n" and text[at - 1 : at] == "\r"
+    ):
+      return -1
     if text[at] in "\r\n":
-      if run % 2 or (text[at] == "\n" and text[at - 1 : at] == "\r"):
-        return -1
       return 0
     low = run & -run
-    if low not in self.open_quotes or (run - low) // (2 * low) % 2:
+    if low not in self.open_quotes:
       return -1
     before = at - low - 1
     if text[at] == "n" and run == low and text[before : before + 1] == "r":
       if self._low(before) == low:
         return -1
     return self.open_quotes.index(low) + 1
+
+  def _joins_lines(self, at: int, run: int) -> bool:
+    """Tells whether the ``run`` backslashes before the line break at ``at``
+    join two lines. Each double-quoted string of the shell there passes on one
+    of two (``sh -c "curl \\\\``)."""
+    low = 0
+    if self.text[at] not in "\r\n" and run:
+      low = run & -run  # Those of the escaped line break.
+      run //= 2 * low
+    depth = sum(level > low for level in self.open_quotes)
+    return 0 < run & -run <= 1 << depth
+
+  def _is_part_of_word(self, at: int, low: int) -> bool:
+    """Returns True when the ``low`` backslashes before the letter at ``at``
+    are a character of a string of the shell (``cmd /c "curl -u ACME\\test"``),
+    not a line break or tab that JSON text escapes."""
+    level = low if low in self.open_quotes else 0
+    return any(
+        isinstance(quote, _ShellLevel) and quote == level
+        for quote in self.open_quotes
+    ) and _CLI_ESCAPED_TEXT_RE.match(self.text, at + 1, self.stop) is not None
 
   def _enter_subst(self, at: int) -> None:
     """Reads the ``$(`` before ``at``. In a string of the shell, quotes inside
@@ -19962,11 +20005,13 @@ class _ShellWords:
       at = _backslash_run_end(text, pos, stop)
       run = at - pos
       low = run & -run
-      if at >= stop or not self.open_quotes or low > max(self._unit() // 2, 1):
+      if at >= stop or not self.open_quotes or (
+          text[at] not in "\r\n" and low > max(self._unit() // 2, 1)
+      ):
         return pos
       if text[at] == "t" and run == low > 0:
         pos = at + 1
-      elif text[at] in "rn" and run == 3 * low > 0:
+      elif text[at] in "\r\nrn" and self._joins_lines(at, run):
         pos = min(self._line_break_end(at, low), stop)
       else:
         return pos
@@ -20063,23 +20108,25 @@ class _ShellWords:
       # An escaped line break or tab of the open strings has ``low``
       # backslashes. Those before it are the shell's own.
       low = run & -run
-      if text[at] in "\r\n":
-        is_break, is_joined = True, run % 2 == 1
-      else:
-        is_break = (
-            text[at] in "rnt"
-            and not is_path
-            and low <= max(unit // 2, 1)
-            and (
-                bool(self.open_quotes)
-                or (text[at] != "t" and _CMD_NAME_RE.match(text, at + 1))
-            )
-        )
-        is_joined = (run - low) // (2 * low) % 2 == 1
+      is_break = text[at] in "\r\n" or (
+          text[at] in "rnt"
+          and not is_path
+          and low <= max(unit // 2, 1)
+          and (
+              bool(self.open_quotes)
+              or (text[at] != "t" and _CMD_NAME_RE.match(text, at + 1))
+          )
+          # A tab ends a word here, but not the command, so only a value needs
+          # to be read as a whole.
+          and not (
+              (is_password or text[at] != "t")
+              and self._is_part_of_word(at, low)
+          )
+      )
       if not is_break:
         pos = at + self._escapes(run, unit)
         continue
-      if not is_joined:
+      if not self._joins_lines(at, run):
         return at if text[at] in "\r\n" else at - low
       if text[at] != "t" and not is_password:
         return pos

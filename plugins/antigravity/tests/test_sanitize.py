@@ -25255,6 +25255,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "mysqldump> /dev/null -u root -ppw_123 db",
         "curl -u> /dev/null bob:pw_123 https://x.example",
         "curl -u>/dev/null bob:pw_123 https://x.example",
+        'cmd /c "curl.exe -u ACME\\test:pw_123 https://x.example"',
+        'cmd /c "curl.exe -u ACME\\nest:pw_123 https://x.example"',
+        'sh -c "curl -u \\\\\n  bob:pw_123 https://x.example"',
     ):
       for event_type, content in (
           ("USER_MESSAGE_RECEIVED", {"text": f"Run {cmd}"}),
@@ -26173,6 +26176,100 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("sshpass -p22> out ssh h", "sshpass -p[REDACTED]> out ssh h"),
     ))
 
+  def test_short_flags_with_a_backslash_in_a_quoted_command(self) -> None:
+    """In a string of a shell, the backslash of `ACME\\test` is a character. In
+    JSON text, `\\t` and `\\n` are space."""
+    self._assert_short_flags_mask_pw([
+        cmd.replace("USER", user)
+        for user in (
+            "ACME\\test",
+            "ACME\\nest",
+            "ACME\\nenvoy",
+            "ACME\\r.smith",
+            "ACME\\bob",
+        )
+        for cmd in (
+            'cmd /c "curl.exe -u USER:pw_1 https://x.example"',
+            'cmd /c "curl.exe -sSuUSER:pw_1 https://x.example"',
+            "sh -c 'curl -u USER:pw_1 https://x.example'",
+            'CMD="curl -u USER:pw_1 https://x.example"',
+            'Command: "curl -u USER:pw_1 https://x.example"',
+            'sh -c "bash -c \'curl -u USER:pw_1 https://x.example\'"',
+            'cmd /c "curl.exe -d \\"$(curl -u USER:pw_1 y)\\" https://x.example"',
+            'cmd /c "curl.exe -o out\\new.txt -u USER:pw_1 https://x.example"',
+        )
+    ])
+    self._assert_short_flags_mask_pw((
+        'cmd /c "mysql.exe --defaults-file=conf\\new.cnf -ppw_1 db"',
+        # Escapes: the next line, or the next word.
+        '{"c": "curl -u bob\\nid:5 done"}',
+        '{"c": "curl -u bob\\tid:5 done"}',
+        '{"a": ["curl -u bob\\nid:5 done", "curl -u bob\\nid:5"]}',
+        '[\n "curl -u bob\\nid:5 done"\n]',
+        '{"a": true, "c": "sh -c \'curl -u bob\\nid:5\'"}',
+        # A command on the next line, also when the kind of string is not known.
+        'Ran "curl -s x\\nmysql -uroot -ppw_1 db"',
+        'Ran "curl -s x\\n/usr/bin/mysql -uroot -ppw_1 db"',
+        'Ran "curl -s x\\nsudo -iu mysql env -i redis-cli -a pw_1"',
+        'Ran "docker\\tlogin\\tr.example\\t-p\\tpw_1"',
+        'Ran "docker login -p pw_1\\t-u bob"',
+        'Ran "mysql -ppw_1\\n$ ls"',
+        'Ran "mysql -ppw_1\\n# done"',
+    ))
+    self._assert_short_flag_cases([
+        (f'cmd /c "{cmd}pw_1\\{rest} x"', f'cmd /c "{cmd}[REDACTED] x"')
+        for cmd in ("curl.exe -u bob:", "mysql -p", "sshpass -p ", "redis-cli -a ")
+        for rest in ("test_pw_2", "nest_pw_2", "run_pw_2")
+    ])
+    self._assert_short_flag_cases([
+        (raw, raw)
+        for raw in (
+            "{'c': 'curl -u bob\\nid:5 done'}",
+            '"curl -u bob\\nid:5 done"',
+        )
+    ])
+
+  def test_short_flags_after_a_continued_line_in_quotes(self) -> None:
+    """Each pair of double quotes takes half of the backslashes before a line
+    break, so `sh -c "curl -u \\\\` goes on in the next line too."""
+    joined = [
+        (shell, "\\" * count)
+        for shell, counts in (
+            ("CMD", (1,)),
+            ("sh -c 'CMD'", (1,)),
+            ('sh -c "CMD"', (1, 2)),
+            ("sh -c \"bash -c 'CMD'\"", (1, 2)),
+            ('sh -c "bash -c \\"CMD\\""', (1, 2, 4)),
+        )
+        for count in counts
+    ]
+    self._assert_short_flags_mask_pw([
+        shell.replace("CMD", cmd.replace("|", slashes + line_break))
+        for shell, slashes in joined
+        for line_break in ("\n", "\r\n")
+        for cmd in (
+            "curl -u |  bob:pw_1 https://x.example",
+            "curl -s |  -u bob:pw_1 |  https://x.example",
+            "mysql -u root |  -ppw_1 db",
+            "sshpass -p | pw_1 ssh |  -p 2222 host",
+            "docker | login -u bob | -p pw_1 r.example",
+        )
+    ])
+    # The quote on an earlier line is no string around the command.
+    self._assert_short_flags_mask_pw((
+        'The 5" disk.\nsh -c "mysql -u root \\\\\n  -ppw_1 db"',
+    ))
+    # The line ends after an escaped backslash.
+    self._assert_short_flags_mask_pw((
+        "curl -s \\\\\n -u a:b",
+        "sh -c 'curl -s \\\\\n -u a:b'",
+        'sh -c "curl -s \\\\\\\\\n -u a:b"',
+    ))
+    # A password on both lines has one mask.
+    self._assert_short_flag_cases((
+        ('sh -c "mysql -pab\\\\\npw_1 db"', 'sh -c "mysql -p[REDACTED] db"'),
+    ))
+
   def test_short_flags_of_the_entrypoint_of_a_container(self) -> None:
     """The flags of `docker run --entrypoint mysql` are those of docker up to
     the name of the image, and those of mysql after it."""
@@ -26547,6 +26644,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "mysql<a b=",
         "mysql> a.b ",
         "curl -u> a ",
+        'sh -c "curl -u a\\nb ',
+        'sh -c "curl -u \\\\\n',
+        " \\\\\n",
         "docker run -u mysql -e a -e 'b c' ",
         'curl -u "$(redis-cli -a x):y" ',
         'curl -u "$(curl -u "$(',
