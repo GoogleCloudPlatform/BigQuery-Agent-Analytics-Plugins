@@ -79,6 +79,18 @@ _GCP_PROJECT_ID_RE = re.compile(
 )
 _BQ_DATASET_ID_RE = re.compile(r"^[A-Za-z0-9_]{1,1024}\Z", re.ASCII)
 _BQ_TABLE_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,1023}\Z", re.ASCII)
+_BQ_LOCATION_RE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9-]{0,62}[A-Za-z0-9]\Z", re.ASCII
+)
+# What no valid name holds: a terminal escape sequence, also one with characters
+# that are not ASCII in it, and a run of hidden characters, spaces, or any other
+# characters that are not ASCII.
+_NOT_IN_A_NAME_RE = re.compile(
+    r"\x1b[^\x00-\x7f]*(?:\[(?:[ -?]|[^\x00-\x7f])*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"
+    r"|[^!-~]+"
+)
+# A longer invalid name is not searched for secrets, so it is not shown either.
+_NAME_SCAN_MAX_CHARS = 65_536
 _SQL_PLACEHOLDER_RE = re.compile(r"\{(PROJECT|RAW_DATASET|DATASET|TABLE)\}")
 _UNRESOLVED_PLACEHOLDER_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
@@ -2887,13 +2899,45 @@ class BigQueryRestClient:
         return results
 
 
+def _name_holds_secret(value: str) -> bool:
+    """Whether redaction finds a secret in an invalid name, read in any of several ways.
+
+    What no valid name holds may split a secret, which then reads whole only without
+    it, or separate one from the text before it, which hides where the secret starts
+    without it. So each piece of it is deleted, replaced by a space, and replaced by a
+    control character, which redaction takes for either. As _DIAG_CONTROL_RE also
+    takes the letter after a lone escape character, that is done with and without it.
+    """
+    views = {value}
+    for gap in ("", " ", "\x01"):
+        for text in (value, _DIAG_CONTROL_RE.sub(gap, value)):
+            views.add(_NOT_IN_A_NAME_RE.sub(gap, text))
+    return any("[REDACTED" in redact_diagnostic(view, 0) for view in views)
+
+
+def _shown_name(value: str) -> str:
+    """An invalid name as an error shows it: redacted, cut to 80 characters, and quoted.
+
+    A value that holds a secret is hidden whole. What cannot be printed is left
+    out, and the error says so: repr() would turn it into text such as `\\u200b`,
+    which keeps a secret from being recognized when the error is redacted again.
+    """
+    if len(value) > _NAME_SCAN_MAX_CHARS or _name_holds_secret(value):
+        return "'[REDACTED]'"
+    printable = "".join(c for c in _DIAG_CONTROL_RE.sub("", value) if c.isprintable())
+    shown = repr(redact_diagnostic(printable, 80))
+    if printable != value:
+        shown += " (without characters that cannot be shown)"
+    return shown
+
+
 def validate_gcp_project(value: Any, *, label: str = "gcp_project") -> str:
     """Validate a GCP project ID (standard or domain-scoped) strictly."""
     if not isinstance(value, str) or not value:
         raise ValueError(f"Invalid {label}: must be a non-empty GCP project ID")
     if len(value) > 128 or not _GCP_PROJECT_ID_RE.match(value):
         raise ValueError(
-            f"Invalid {label} {redact_diagnostic(value, 80)!r}: "
+            f"Invalid {label} {_shown_name(value)}: "
             "must be a valid GCP project ID (lowercase letters, digits, hyphens, "
             "and optional 'domain:' prefix)"
         )
@@ -2906,7 +2950,7 @@ def validate_dataset_id(value: Any, *, label: str = "dataset") -> str:
         raise ValueError(f"Invalid {label}: must be a non-empty BigQuery dataset ID")
     if not _BQ_DATASET_ID_RE.match(value):
         raise ValueError(
-            f"Invalid {label} {redact_diagnostic(value, 80)!r}: "
+            f"Invalid {label} {_shown_name(value)}: "
             "BigQuery dataset IDs may contain only ASCII letters, digits, and underscores (1-1024 chars)"
         )
     return value
@@ -2918,7 +2962,7 @@ def validate_table_id(value: Any, *, label: str = "table") -> str:
         raise ValueError(f"Invalid {label}: must be a non-empty BigQuery table ID")
     if not _BQ_TABLE_ID_RE.match(value):
         raise ValueError(
-            f"Invalid {label} {redact_diagnostic(value, 80)!r}: "
+            f"Invalid {label} {_shown_name(value)}: "
             "BigQuery table/view IDs must start with an ASCII letter, digit, or underscore "
             "and contain only ASCII letters, digits, underscores, and hyphens (1-1024 chars)"
         )
@@ -2928,6 +2972,18 @@ def validate_table_id(value: Any, *, label: str = "table") -> str:
 def validate_view_id(value: Any, *, label: str = "view_name") -> str:
     """Validate a BigQuery view ID."""
     return validate_table_id(value, label=label)
+
+
+def validate_location(value: Any) -> str:
+    """Validate a BigQuery location: a region or multi-region (``us-central1``, ``US``)."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("Invalid BigQuery location: must be a non-empty region name")
+    if "--" in value or not _BQ_LOCATION_RE.match(value):
+        raise ValueError(
+            f"Invalid BigQuery location {_shown_name(value)}: "
+            "expected region/multi-region name such as US or us-central1"
+        )
+    return value
 
 
 def _validate_view_api_base(api_base: str) -> None:
