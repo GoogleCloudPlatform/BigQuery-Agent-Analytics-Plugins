@@ -19301,17 +19301,18 @@ _CLI_PLACEHOLDER_RE = re.compile(
     r"<[^\s\\\"'`;|&<>()]+>(?![^\s\\\"'`;|&<>()])"
 )
 # A line break, also in JSON text and in JSON text inside of that.
-_CMD_BREAK = r"(?:\r?\n|(?:(?:\\\\?|\\{4})r)?(?:\\\\?|\\{4})n)"
+_CMD_LF = r"(?:\n|(?:\\\\?|\\{4})n)"
 _CMD_CRLF = r"(?:\r\n|(?:\\\\?|\\{4})r(?:\\\\?|\\{4})n)"
+_CMD_BREAK = r"(?:\r?\n|(?:(?:\\\\?|\\{4})r)?(?:\\\\?|\\{4})n)"
 # What joins two lines besides a backslash: a backtick in PowerShell, and a
 # caret in cmd. A backtick right after a word closes code in Markdown text, and
-# a caret there may be the end of a password. At most one of the three parts
-# matches at a place, as a search would take very long otherwise.
+# a caret there may be the end of a password. There is only one way to match at
+# each place, as the time for a search would double with each line otherwise.
 _CMD_JOIN = (
     rf"(?:(?:(?<={_HORIZ_WS_RE_CLASS})|(?<=\\t))[`^]{_CMD_BREAK}"
     rf"|(?<=[\"'])`{_CMD_BREAK}(?=(?:{_HORIZ_WS_RE_CLASS}|\\+t)*--?[A-Za-z])"
     rf"|(?<!{_HORIZ_WS_RE_CLASS})(?<!\\t)(?<!\^)\^(?:{_CMD_CRLF}"
-    rf"|{_CMD_BREAK}(?={_HORIZ_WS_RE_CLASS}|\\+t)))"
+    rf"|{_CMD_LF}(?={_HORIZ_WS_RE_CLASS}|\\+t)))"
 )
 _CMD_JOIN_RE = re.compile(_CMD_JOIN)
 # The space between two words, and a character of a word.
@@ -19423,10 +19424,14 @@ _CMD_GLOBAL_FLAG = _cmd_flags("Dr")
 _CMD_EXEC_FLAG = _cmd_flags("diPqTt")
 _CMD_SSH_SWITCHES = "46AaCfGgKkMNnqsTtVvXxYy"
 _CMD_SSH = rf"ssh(?:\.exe)?{_cmd_flags(_CMD_SSH_SWITCHES)}*"
+_CMD_CONTAINERS = (
+    r"(?:compose|container|crictl|docker|docker-compose|kubectl|lxc|nerdctl|oc"
+    r"|podman)"
+)
 # These take the name of a container, a host, or a user before the command.
 _CMD_HOLDER = (
-    rf"{_CMD_BEGIN}(?:(?:compose|container|crictl|docker|docker-compose|kubectl"
-    rf"|lxc|nerdctl|oc|podman)(?:\.exe)?{_CMD_GLOBAL_FLAG}*{_CMD_GAP}(?:exec|run)"
+    rf"{_CMD_BEGIN}(?:{_CMD_CONTAINERS}(?:\.exe)?"
+    rf"{_CMD_GLOBAL_FLAG}*{_CMD_GAP}(?:exec|run)"
     rf"{_CMD_EXEC_FLAG}*|{_CMD_SSH}|gosu|su-exec)"
 )
 # Before such a name (`docker exec -it mysql mkdir -p a`, `ssh me@mysql ls`),
@@ -19525,7 +19530,13 @@ _CMD_SUDO_WORD = (
 _CMD_SUDO_FLAG_RE = re.compile(
     r"-(?!-\Z)(?:(-(?:chdir|chroot|close-from|command-timeout|group|host"
     r"|other-user|prompt|role|type|user)"
-    rf"|[{_CMD_SUDO_SWITCHES}]*[CDghpRTUu])\Z)?|{_CMD_SUDO_WORD}"
+    rf"|[{_CMD_SUDO_SWITCHES}]*[CDghpRrTtUu])\Z)?|{_CMD_SUDO_WORD}"
+)
+# The flag right before a word in a command line of `sudo` (the first group) or
+# of `docker` and the like.
+_CMD_FLAG_BEFORE_RE = re.compile(
+    rf"{_CMD_BEGIN}(?:(doas|sudo)|{_CMD_CONTAINERS})(?:\.exe)?"
+    rf"(?:{_CMD_GAP}{_CMD_ARG})*?{_CMD_GAP}(-{_CMD_CHAR}+){_CMD_GAP}\Z"
 )
 # `env -u NAME`, `time -p`, `nice -n 5`, `timeout 5`.
 _CMD_WRAPPER_FLAG_RE = re.compile(
@@ -20519,8 +20530,8 @@ class _ShellWords:
       if at >= stop:
         return stop
       run = at - pos
-      if text[at] in "\r\nrn" and text.endswith("^", start, pos) and (
-          self._joins_lines(at, run)
+      if text.endswith("^", start, pos) and (
+          _CMD_JOIN_RE.match(text, pos - 1, stop)
       ):
         after = min(self._line_break_end(at, run), stop)
         if (
@@ -20530,7 +20541,11 @@ class _ShellWords:
         ):
           return pos - 1  # `https://x.example^`
         if _CLI_PLAIN_RE.match(text, after, stop).end() == after:
-          return pos
+          quote_m = _CLI_QUOTE_RE.match(text, after, stop)
+          if quote_m is None or (
+              self._level(quote_m.end() - 1) in self.open_quotes
+          ):
+            return pos
         pos = after
         continue
       if text[at] in "\"'":
@@ -20809,8 +20824,18 @@ def _collect_short_flag_spans(
     at = owner_m.start()
     if spans and at < spans[-1][1]:
       return False  # The password is `ssh` (`sshpass -p ssh mysql -p 1`).
-    # A container may have the name `ssh` (`docker exec ssh mysql -pPW`).
-    return _CMD_IS_NAME_RE.search(text, max(0, at - 120), at) is None
+    # A container or a user may have the name `ssh` (`docker exec ssh mysql
+    # -pPW`, `sudo -nu ssh mysql -pPW`).
+    if _NAME_FLAG_BEFORE_RE.search(text, max(0, at - 40), at):
+      return False
+    before_at = max(0, at - 120)
+    flag_m = _CMD_FLAG_BEFORE_RE.search(text, before_at, at)
+    if flag_m is not None:
+      flag_re = _CMD_SUDO_FLAG_RE if flag_m.group(1) else _CMD_RUN_FLAG_RE
+      flag_m = flag_re.match(text, *flag_m.span(2))
+      if flag_m is not None and flag_m.group(1):
+        return False
+    return _CMD_IS_NAME_RE.search(text, before_at, at) is None
 
   def _own_flags_end(pos: int, flag_re: re.Pattern[str]) -> int:
     """Returns where the flags of ``docker run`` or ``sudo`` at ``pos`` end,

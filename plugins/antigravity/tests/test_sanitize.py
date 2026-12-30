@@ -27150,7 +27150,34 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("mysql -ppw_1^\r\n", f"mysql -p{red}\r\n"),
         ("mysql -ppw_1^\r\n\r\nls", f"mysql -p{red}\r\n\r\nls"),
         ("mysql -ppw_1^ -h db", f"mysql -p{red} -h db"),
+        ('mysql -ppw_1^\n"db" x', f'mysql -p{red}\n"db" x'),
+        # So is the quote after it.
+        ('cmd /c "mysql -ppw_1^\r\n" x', f'cmd /c "mysql -p{red}\r\n" x'),
+        (
+            json.dumps({"c": "mysql -ppw_1^\r\n", "d": "x -p y"}),
+            json.dumps({"c": f"mysql -p{red}\r\n", "d": "x -p y"}),
+        ),
     ))
+    # The next part has quotes, or a backslash joins the lines after a caret.
+    self._assert_short_flag_cases([
+        case
+        for raw, expected in (
+            ('mysql -ppw_1^\r\n"pw_2" db', f"mysql -p{red} db"),
+            ("mysql -ppw_1^\r\n'pw_2' db", f"mysql -p{red} db"),
+            ('mysql -ppw_1^\r\n" pw_2 x"^\r\n"pw_3" db', f"mysql -p{red} db"),
+            ('mysql -ppw_1^\r\n""pw_2 db', f"mysql -p{red} db"),
+            ('curl -u bob:pw_1^\r\n"pw_2" x', f"curl -u bob:{red} x"),
+            ('curl -u bob:^\r\n"pw_1" x', f"curl -u bob:{red} x"),
+            ("mysql -ppw_1^\\\r\npw_2 db", f"mysql -p{red} db"),
+            ('mysql -ppw_1^\\\n"pw_2" db', f"mysql -p{red} db"),
+            ('sh -c "mysql -ppw_1^\\\r\npw_2 db"', f'sh -c "mysql -p{red} db"'),
+            ("curl x^\\\r\n-u bob:pw_1 x", f"curl x^\\\r\n-u bob:{red} x"),
+        )
+        for case in (
+            (raw, expected),
+            (json.dumps({"c": raw}), json.dumps({"c": expected})),
+        )
+    ])
 
   def test_short_flags_with_the_port_of_a_host_named_as_a_client(self) -> None:
     """In `psql -h mysql -p 5432`, the word names a host, and the number is the
@@ -27172,6 +27199,11 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "ssh -o A=b -l mysql -p 2222 host",
         "docker run -h mysql -p 3306:3306 mysql:8 mysql -ppw_1",
         "docker exec db psql -h mysql -p 5432 app",
+        "sudo -n ssh mysql -p 22 ls",
+        "sudo -nu app ssh mysql -p 22 ls",
+        "docker run --rm -it alpine ssh mysql -p 22 ls",
+        "docker exec -it db ssh mysql -p 22 ls",
+        "sshpass -e ssh mysql -p 22 ls",
         # A client that runs there takes a password.
         "psql -h mysql -p 5432 -c 'mysql -ppw_1'",
         "psql -h mysql -p 5432 db && mysql -h mysql -ppw_1",
@@ -27194,6 +27226,17 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "mysql -h mysql -pPW db",
             "docker exec db mysql -pPW",
             "docker exec ssh mysql -pPW",
+            # The value of a flag is no command either.
+            "sudo -nu ssh mysql -p PW",
+            "sudo -Eu ssh -n mysql -p PW",
+            "sudo --other-user ssh mysql -p PW",
+            "sudo --prompt ssh mysql -p PW",
+            "sudo -r ssh -t a mysql -p PW",
+            "docker run --name ssh mysql -p PW",
+            "docker run --rm --name ssh -e A=b mysql -p PW",
+            "docker run --volumes-from ssh mysql -p PW",
+            f"docker run {'-e A=b ' * 20}--name ssh mysql -p PW",
+            "docker run -de ssh mysql -p PW",
             "docker exec mysql mysql -pPW",
             "docker exec psql mysql -h mysql -pPW",
             "mysqladmin ping -h mysql -pPW",
@@ -27483,6 +27526,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "-U mysql -p 1 ",
         "psql -h mysql ",
         "ssh -l mysql -p 22 ",
+        "sudo -nu ssh mysql -p 1 ",
+        "docker run --name ssh mysql -p 1 ",
+        'mysql -pa^\r\n"b" ',
         "docker run -h mysql ",
         "docker run -u mysql -e a -e 'b c' ",
         'curl -u "$(redis-cli -a x):y" ',
@@ -27495,6 +27541,31 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           small = _work(head + unit * 250)
           large = _work(head + unit * 2000)
           self.assertLess(large, 12 * small + 1000)
+
+  def test_short_flag_joined_lines_scale_linearly(self) -> None:
+    """When two parts of the pattern for joined lines match the same text, the
+    time doubles with each line. This starts with few lines, so that it fails
+    then and does not hang."""
+    for unit in (
+        " ^\r\n^\r\n",
+        " ^\\r\\n^\\r\\n",
+        " ^\\\\r\\\\n^\\\\r\\\\n",
+        "\\\r\n^\r\n ",
+        "^\r\n\t^\n",
+        " `\r\n^\r\n",
+        '"`\r\n-a^\r\n ',
+    ):
+      for head in ("mysql -p", "mysql", "curl -u a:b", "ssh -l mysql", "sudo"):
+        with self.subTest(unit=unit, head=head):
+          limit = 0.1
+          for count in (20, 200, 2000):
+            text, runs = head + unit * count, []
+            for _ in range(3):
+              t0 = time.process_time()
+              sanitize.redact_text(text)
+              runs.append(time.process_time() - t0)
+            self.assertLess(min(runs), limit, f"{count} times")
+            limit = 20 * min(runs) + 0.1
 
   def test_short_flag_patterns_stay_small(self) -> None:
     """Each hook is a new process that compiles all patterns, so one more copy
@@ -27537,6 +27608,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("json_signs", lambda n: "sh -c 'mysql -p'\"" + "} " * (n // 2) + "a"),
         ("signs", lambda n: "sh -c 'mysql -p'" + "!*" * (n // 2) + " a"),
         ("ports", lambda n: "ssh -l mysql -p 22 " * (n // 19)),
+        ("names", lambda n: "sudo a -u ssh mysql -p 1 " * (n // 25)),
         ("port_owners", lambda n: "psql -a b -h mysql -p 1 " * (n // 24)),
     ):
       with self.subTest(payload=label):
