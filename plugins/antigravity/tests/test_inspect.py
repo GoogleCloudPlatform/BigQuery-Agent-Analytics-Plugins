@@ -1592,6 +1592,13 @@ class InspectAndTailTests(unittest.TestCase):
                 # It can be of the later call, so it does not take the ID.
                 found = (row["step_index"], row["tool_name"], row.get("tool_call_id"))
                 self.assertEqual(found, (3, shown[0], None))
+        # The planner named the command, but Stop forgot the names.
+        plan = {**file, "tool_calls": [{"name": "run_command"}]}
+        hooks = (("PreToolUse", run), ("PostToolUse", {**run, **result}), ("PreToolUse", read))
+        self._run_hooks(log, *hooks)
+        self._stop(log, plan)
+        self._stop(log, plan, {"step_index": 3, "type": "GENERIC", **failed})
+        self.assertIn(("run_command", "ERROR", 2, False), self._tool_ends()[0])
 
     def test_step_of_another_tool_or_planned_call_takes_no_exit_code(self) -> None:
         log = self.root / "log.jsonl"
@@ -1629,6 +1636,218 @@ class InspectAndTailTests(unittest.TestCase):
                 self.assertEqual(found, (None, None))
                 left = [(first, "ERROR", 2, True), (tool, "OK", None, False)]
                 self.assertEqual((listed, hidden), (left, 0))
+
+    def test_step_that_the_pending_calls_do_not_name_takes_nothing(self) -> None:
+        log = self.root / "log.jsonl"
+        plan = {"step_index": 1, "type": "PLANNER_RESPONSE"}
+        read, run = {"name": "read_file"}, {"name": "run_command"}
+        checkpoint = {"step_index": 2, "type": "CHECKPOINT"}
+        done = {"step_index": 2, "type": "GENERIC", "content": "done"}
+        third = {**done, "step_index": 3}
+        file = {**third, "content": "Command exited with code 2."}
+        left = ("run_command", "ERROR", 2, True)
+        other = [left, ("read_file", "OK", None, False)]
+        same = [("run_command", "ERROR", 2, False)]
+        named = {**third, "tool_calls": [{**run, "id": "tc-a"}]}
+        # (calls of the planner, the two steps after it) -> rows, hidden
+        cases = (
+            ([{**read, "id": "tc-b"}], checkpoint, third, other, 0),
+            ([read], checkpoint, third, other, 0),
+            ([read], checkpoint, file, other, 0),
+            ([{**run, "id": "tc-b"}], checkpoint, third, [left, ("run_command", *other[1][1:])], 0),
+            # Planner calls mostly have no ID. This can be the step of the first call.
+            ([run], checkpoint, third, same, 1),
+            ([{**run, "id": "tc-a"}], checkpoint, third, same, 1),
+            ([read], checkpoint, named, same, 1),
+            # Of the two calls, only the second one is left for step 3.
+            ([run, read], done, third, [left, ("run_command", *other[1][1:]), other[1]], 0),
+        )
+        # How many of the steps an earlier hook reads, and whether a Stop does.
+        reads = ((0, False), (1, False), (2, False), (1, True), (2, True))
+        for (calls, second, last, shown, count), (early, stop) in itertools.product(cases, reads):
+            if stop:  # That forgets the names of the calls that are pending.
+                if second is done:
+                    continue
+                shown = [shown[0], *(("generic", *row[1:]) for row in shown[1:])]
+            with self.subTest(calls=calls, last=last, early=early, stop=stop):
+                self._fail_step_3(log)
+                steps = [{**plan, "tool_calls": calls}, second, last]
+                if stop:
+                    self._stop(log, *steps[:early])
+                elif early:
+                    log.write_bytes(_jsonl(steps[:early]))
+                    self._run_hook("PostInvocation", log, invocationNum=0)
+                self._stop(log, *steps)
+                self.assertEqual(self._tool_ends(), (shown, count))
+
+    def test_steps_of_later_planner_calls_keep_their_calls(self) -> None:
+        # The hooks of all tools run before the transcript is written. Planner calls have no ID.
+        log = self.root / "log.jsonl"
+        tools = {2: "read_file", 3: "run_command", 6: "run_command", 8: "write_file"}
+        tools |= {10: "grep", 12: "unknown"}
+        planned = {1: [2, 3], 5: [6], 7: [8], 9: [], 11: [6]}
+        ends = [
+            (event, {"stepIdx": index, "toolCall": {"name": name, "id": f"tc-{index}"}, **end})
+            for index, name in tools.items()
+            for event, end in (
+                ("PreToolUse", {}),
+                ("PostToolUse", {"error": "", "result": "Command exited with code 2."}),
+            )
+        ]
+        steps: list[dict[str, Any]] = [{"step_index": 4, "type": "CHECKPOINT"}]
+        for index, calls in planned.items():
+            names = [{"name": tools[call], "args": {}} for call in calls]
+            steps.append({"step_index": index, "type": "PLANNER_RESPONSE", "tool_calls": names})
+        # A file tool can have a type with another name.
+        types = {8: "CODE_ACTION"}
+        steps += [{"step_index": i, "type": types.get(i, "GENERIC"), "content": "x"} for i in tools]
+        steps.sort(key=lambda step: step["step_index"])
+        # The step of a slow tool can be written after the next planner step.
+        slow = sorted(steps, key=lambda s: 5.5 if s["step_index"] == 2 else s["step_index"])
+        for steps, early in itertools.product((steps, slow), range(len(steps))):
+            with self.subTest(slow=steps is slow, early=early):
+                self._run_hooks(log, *ends)
+                log.write_bytes(_jsonl(steps[:early]))
+                self._run_hook("PostInvocation", log, invocationNum=0)
+                self._stop(log, *steps)
+                rows = self._transcript_tool_rows()
+                found = {r["step_index"]: (r.get("tool_call_id"), r.get("exit_code")) for r in rows}
+                codes = {3: 2, 6: 2}
+                self.assertEqual(found, {i: (f"tc-{i}", codes.get(i)) for i in tools})
+
+    def test_hook_after_the_planner_step_knows_its_call(self) -> None:
+        # The planner has another name for the tool than the hooks.
+        log = self.root / "log.jsonl"
+        plan = {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "server_run"}]}
+        run = {"stepIdx": 2, "toolCall": {"name": "run_command", "id": "tc-a"}}
+        start = ("PreToolUse", run)
+        end = ("PostToolUse", {**run, "error": "", "result": "Command exited with code 2."})
+        for before in ((), (start,)):
+            with self.subTest(before=before):
+                self._run_hooks(log, *before)
+                log.write_bytes(_jsonl([plan]))
+                self._run_hook("PostInvocation", log, invocationNum=0)
+                for event, payload in ((start, end), (end,))[len(before)]:
+                    self._run_hook(event, log, **payload)
+                self._stop(log, plan, {"step_index": 2, "type": "GENERIC", "content": "done"})
+                self.assertEqual(self._tool_ends(), ([("run_command", "ERROR", 2, False)], 1))
+
+    def test_end_without_a_name_takes_that_of_its_start(self) -> None:
+        log = self.root / "log.jsonl"
+        end = {"error": "", "result": "Command exited with code 2."}
+        # (tool, ID and step of the start, ID and step of the end) -> its row
+        cases = (
+            ("run_command", ("cmd", None), ("cmd", 3), ("run_command", "ERROR", 2, True)),
+            ("run_command", ("cmd", None), ("cmd", None), ("run_command", "ERROR", 2, True)),
+            ("run_command", ("cmd", 3), ("cmd", None), ("run_command", "ERROR", 2, True)),
+            # The text of a file is no exit code.
+            ("read_file", ("cmd", None), ("cmd", 3), ("read_file", "OK", None, True)),
+            # Not known to be the end of that call.
+            ("run_command", ("cmd", None), ("other", 3), ("unknown", "OK", None, True)),
+            ("run_command", ("cmd", None), (None, 3), ("unknown", "OK", None, True)),
+        )
+        # Two calls started with the step of the end, which can be of the one that reads a file.
+        starts = [
+            ("PreToolUse", {"stepIdx": 3, "toolCall": {"name": name, "id": name}})
+            for name in ("run_command", "read_file")
+        ]
+        self._run_hooks(log, *starts, ("PostToolUse", {"stepIdx": 3, **end}))
+        self.assertEqual(self._tool_ends(), ([("unknown", "OK", None, True)], 0))
+        # The name in the end itself counts.
+        call = {"name": "run_command", "id": "cmd"}
+        named = {"toolCall": {**call, "name": "read_file"}, **end}
+        self._run_hooks(log, ("PreToolUse", {"toolCall": call}), ("PostToolUse", named))
+        self.assertEqual(self._tool_ends(), ([("read_file", "OK", None, True)], 0))
+        for name, start, stop, shown in cases:
+            with self.subTest(name=name, start=start, stop=stop):
+                ids = [{"id": i} if i else {} for i, _ in (start, stop)]
+                at = [{} if step is None else {"stepIdx": step} for _, step in (start, stop)]
+                self._run_hooks(
+                    log,
+                    ("PreToolUse", {**at[0], "toolCall": {"name": name, **ids[0]}}),
+                    ("PostToolUse", {**at[1], "toolCall": ids[1], **end}),
+                )
+                self.assertEqual(self._tool_ends(), ([shown], 0))
+
+    def test_tail_reports_a_later_call_with_the_step_of_an_earlier_one(self) -> None:
+        old, new = self.root / "old.jsonl", self.root / "new.jsonl"
+
+        def turn(log: Path, call: dict[str, Any], code: int, late: bool, at: str = "") -> str:
+            """Runs one command, whose step comes after its end if `late`; returns its time."""
+            text = f"Command exited with code {code}."
+            run = {"stepIdx": 3, "toolCall": {"name": "run_command", **call}}
+            log.write_bytes(b"")
+            self._run_hook("PreInvocation", log, invocationNum=0, initialNumSteps=1)
+            at = at or self._now()
+            steps = _jsonl([_step(3, "RUN_COMMAND", content=text, created_at=at)])
+            self._run_hook("PreToolUse", log, **run)
+            log.write_bytes(b"" if late else steps)
+            self._run_hook("PostToolUse", log, **run, error="", result=text)
+            log.write_bytes(steps)
+            self._run_hook("Stop", log, terminationReason="COMPLETED", fullyIdle=True)
+            return at
+
+        ids = (({"id": "a"}, {"id": "b"}), ({}, {}))
+        for (first, second), code, late in itertools.product(ids, (0, 2), (True, False)):
+            # With IDs, both steps can be created in one second.
+            for same in (False, True) if first else (False,):
+                with self.subTest(first=first, code=code, late=late, same=same):
+                    self._start_hooks("full")
+                    created = turn(old, first, code, True)
+
+                    def again() -> None:
+                        turn(new, second, 2, late, created if same else "")
+
+                    def replay() -> None:
+                        # `import` writes both steps again, without an ID, and a file is copied.
+                        self._import(old)
+                        self._import(new)
+                        path = sorted(self.spool_dir.rglob("*.json"))[-1]
+                        shutil.copyfile(path, path.with_name(f"9{path.name}"))
+
+                    events, summary = self._follow_clock([again, replay], 4)
+                    ends = [e for e in events if e["event_type"] == "TOOL_COMPLETED"]
+                    found = [(e["status"], e["exit_code"], e["provisional"]) for e in ends]
+                    before = ("ERROR" if code else "OK", code, False)
+                    self.assertEqual(found, [before, ("ERROR", 2, False)])
+                    self.assertGreater(summary["new_events"], 0)
+
+    def test_seen_rows_compare_the_calls_of_tool_rows_only(self) -> None:
+        ti = _trace_inspector()
+        row = _live_row("e1", "TOOL_COMPLETED", "21:39:11", tool_call_id="a")
+        self.assertEqual(ti._row_call(row), ("a", row["timestamp"]))
+        self.assertIsNone(ti._row_call({**row, "event_type": "LLM_RESPONSE"}))
+        seen = ti._SeenRows()
+        seen.add("known by its key", None)
+        seen.add("known by its key", ("a", "1"))
+        self.assertTrue(seen.has("known by its key", ("b", "2")))
+        self.assertFalse(seen.has("not known", None))
+
+    def test_tail_reports_a_row_that_is_built_from_the_transcript_once(self) -> None:
+        # The step has no time and the call no ID, so the rows have two times and no ID.
+        log = self.root / "log.jsonl"
+        run = {"stepIdx": 3, "toolCall": {"name": "run_command"}}
+        self._run_hooks(log, ("PreToolUse", run), ("PostToolUse", {**run, "result": "ok"}))
+        self._stop(log, {"step_index": 3, "type": "RUN_COMMAND", "content": "ok"})
+        files = {path: path.read_bytes() for path in self.spool_dir.rglob("*.json")}
+
+        def drain() -> None:
+            for path in files:
+                path.unlink(missing_ok=True)
+
+        def restore() -> None:
+            for path, data in files.items():
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                path.write_bytes(data)
+
+        for actions in ([drain], [restore, drain], [drain, restore]):
+            with self.subTest(actions=[action.__name__ for action in actions]):
+                (restore if actions[0] is drain else drain)()
+                events, summary = self._follow_clock(actions, 3)
+                ends = [e for e in events if e["event_type"] == "TOOL_COMPLETED"]
+                self.assertEqual(len(ends), 1, summary)
+                kind = "state" if actions[-1] is drain else "dry_run_spool"
+                self.assertEqual(summary["source"]["kind"], kind)
 
     def test_import_of_a_step_of_another_tool_hides_no_failure(self) -> None:
         log = self.root / "log.jsonl"

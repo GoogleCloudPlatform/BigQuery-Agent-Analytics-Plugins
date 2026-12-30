@@ -1802,7 +1802,10 @@ found while loading the config.
 `--max-wait` seconds; `--once` prints them and exits. Rows that existed when
 `tail` started are backlog and are never reported as new events, even if they
 only show up later; rows added later, including those of a session that starts
-or resumes while `tail` runs, are new events. Before reading more of a
+or resumes while `tail` runs, are new events. A spool row with the `event_id` of
+an earlier one is reported only if it is the end of another tool call with the
+same step number: its call ID differs or, if one of the rows has none, its
+`timestamp`. Before reading more of a
 transcript, `tail` checks that the file still starts with the bytes it already
 read (all of them up to 8 MiB, sampled windows beyond that). A transcript that
 was rotated, truncated, or rewritten in place is read again from its start, and
@@ -1861,8 +1864,9 @@ directories.
   `transcript_pending`, carrying the final `exit_code` and `ERROR` status). If
   that step gives no exit code, a row that a hook writes takes the code from the
   tool result of the same call, but not a 0 if the hook reported an error. If the
-  step can be of another call, the code stays unknown. An exit code outside the
-  signed 64-bit range is not used.
+  step can be of another call, or the planner step before it does not name the
+  tool, the code stays unknown. An exit code outside the signed 64-bit range is
+  not used.
   In analytics queries, deduplicate first by `event_id`, and for
   `TOOL_COMPLETED` rows with a non-null `JSON_VALUE(attributes, '$.step_index')`
   collapse per `(session_id, step_index)` preferring rows where

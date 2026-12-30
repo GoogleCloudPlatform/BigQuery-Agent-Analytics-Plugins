@@ -10132,9 +10132,12 @@ def handle_hook(
       hook_result = str(payload.get("result") or "")
 
       open_spans = st.setdefault("open_tool_spans", {})
+      started_with_id = bool(tool_call_id) and tool_call_id in open_spans
       span_entry = _pop_tool_span_entry(
           open_spans, tool_call_id, has_step_idx, step_idx
       )
+      if tool_name == "unknown" and span_entry and started_with_id:
+        tool_name = str(span_entry.get("name") or "unknown")
 
       if isinstance(span_entry, Mapping):
         tool_span = str(span_entry.get("span_id") or uuid.uuid4().hex[:16])
@@ -10207,6 +10210,7 @@ def handle_hook(
           meta_entry = {}
           step_tool_meta[str(step_idx)] = meta_entry
         meta_entry.pop("stale", None)
+        meta_entry.pop("planned", None)
         if tool_name and tool_name != "unknown":
           meta_entry["tool_name"] = tool_name
         elif meta_entry.get("tool_name"):

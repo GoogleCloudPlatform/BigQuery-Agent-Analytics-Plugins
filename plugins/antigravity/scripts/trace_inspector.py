@@ -1302,7 +1302,7 @@ class _Selection:
         warnings: list[str],
         *,
         known: frozenset[str] = frozenset(),
-        baseline: frozenset[str] | None = None,
+        baseline: _SeenRows | frozenset[str] | None = None,
         epoch: int = 0,
         hidden: int = 0,
     ) -> None:
@@ -1313,7 +1313,7 @@ class _Selection:
         self.warnings = warnings
         # Every session that has rows right now (tail uses the first poll's).
         self.known_sessions = known
-        # Keys of this session's rows that existed when tail started, if known.
+        # This session's rows (spool) or their keys that existed when tail started, if known.
         self.baseline = baseline
         # How often the transcript the rows were built from started over (0 for
         # spool rows): rows of a later epoch are new even when their ids repeat.
@@ -1623,7 +1623,7 @@ class _SourceReader:
         self._explicit_conv: str | None = None
         self._track = track_baseline
         self._first = True
-        self._baseline_keys: dict[str, frozenset[str]] = {}
+        self._baseline_rows: dict[str, _SeenRows] = {}
         self._baseline_sizes: dict[str, tuple[int | None, int, str | None] | None] = {}
 
     def _activate(self, cursor: _TranscriptCursor | None) -> None:
@@ -1643,11 +1643,11 @@ class _SourceReader:
     def _record_baseline(
         self, spools: tuple[dict[str, _Group], ...], states: dict[str, _StateInfo]
     ) -> None:
-        keys: dict[str, set[str]] = {}
         for groups in spools:
             for sid, group in groups.items():
-                keys.setdefault(sid, set()).update(_row_key(row) for _, row in group.items)
-        self._baseline_keys = {sid: frozenset(found) for sid, found in keys.items()}
+                found = self._baseline_rows.setdefault(sid, _SeenRows())
+                for _, row in group.items:
+                    found.add(_row_key(row), _row_call(row))
         self._baseline_sizes = {
             str(info.transcript): _baseline_size(info.transcript)
             for info in states.values()
@@ -1662,7 +1662,7 @@ class _SourceReader:
         warnings: list[str],
         known: frozenset[str],
     ) -> _Selection:
-        baseline = self._baseline_keys.get(session, frozenset()) if self._track else None
+        baseline = self._baseline_rows.get(session, _SeenRows()) if self._track else None
         rows = group.rows()
         return _Selection(
             session,
@@ -2101,6 +2101,40 @@ def _row_key(row: Mapping[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(blob.encode("utf-8", errors="replace")).hexdigest()
 
 
+def _row_call(row: Mapping[str, Any]) -> tuple[str, str] | None:
+    """The ID of the call of a tool row, if it has one, and the row's time; None for others."""
+    if row.get("event_type") != "TOOL_COMPLETED":
+        return None
+    attrs = _parse_json_col(row.get("attributes"))
+    call_id = attrs.get("tool_call_id") if isinstance(attrs, dict) else None
+    return call_id if isinstance(call_id, str) else "", str(row.get("timestamp") or "")
+
+
+class _SeenRows:
+    """Keys of rows, with the calls that the tool rows among them are of.
+
+    A transcript that starts over uses its step numbers again, and with them the event IDs
+    of tool rows. In the spool, two rows with one key are of one call if they have the same
+    call ID or, if one of them has none, the same time, which is when the step was created.
+    So a copy by `import`, which has no call ID, is not taken for a new call.
+    """
+
+    def __init__(self, keys: frozenset[str] = frozenset()) -> None:
+        # None is for a row that is known by its key alone.
+        self._calls: dict[Any, set[tuple[str, str] | None]] = {key: {None} for key in keys}
+
+    def add(self, key: Any, call: tuple[str, str] | None) -> None:
+        self._calls.setdefault(key, set()).add(call)
+
+    def has(self, key: Any, call: tuple[str, str] | None) -> bool:
+        calls = self._calls.get(key)
+        if calls is None or call is None or None in calls:
+            return calls is not None
+        return any(
+            mine[0] == call[0] if mine[0] and call[0] else mine[1] == call[1] for mine in calls
+        )
+
+
 def _preview_source(content: Any) -> str:
     if content is None:
         return ""
@@ -2481,7 +2515,7 @@ class _TailRun:
         self.session_id: str | None = None
         self.source: dict[str, Any] = {"kind": "none", "paths": []}
         self.seen_sessions: set[str] = set()
-        self.seen_keys: set[tuple[str, int, str]] = set()
+        self.seen_rows = _SeenRows()
         self.backlog_events = 0
         self.new_events = 0
         self.polls = 0
@@ -2545,34 +2579,47 @@ class _TailRun:
         # The epoch tells the rows of a transcript that started over from those
         # of its earlier copy, whose ids they repeat.
         keys = [(sid, selection.epoch, _row_key(row)) for row in matched]
+        # Rows that are built from a transcript have no call ID, and can get a new time.
+        spooled = selection.kind in ("dry_run_spool", "spool")
+        calls = [_row_call(row) if spooled else None for row in matched]
+        baseline = selection.baseline
+        if isinstance(baseline, frozenset):
+            baseline = _SeenRows(baseline)
         if sid not in self.seen_sessions:
             self.seen_sessions.add(sid)
             # Rows that existed when tail started are context: show the last
             # --limit of them. Rows added since are new, so a session that starts
             # (or resumes) while tail runs reports them as new events.
-            old: frozenset[str] | None
+            old: _SeenRows | None
             if initial:
                 old = None
             elif sid in self._known_at_start:
-                old = selection.baseline  # None when unknown: treat all as context.
+                old = baseline  # None when unknown: treat all as context.
             else:
-                old = frozenset()
-            context = [i for i, key in enumerate(keys) if old is None or key[2] in old]
-            self.seen_keys.update(keys[i] for i in context)
+                old = _SeenRows()
+            context = [
+                i
+                for i, (key, call) in enumerate(zip(keys, calls))
+                if old is None or old.has(key[2], call)
+            ]
+            for i in context:
+                self.seen_rows.add(keys[i], calls[i])
             limit = self.opts.limit
             if limit > 0:
                 for i in context[-limit:]:
                     self._emit(matched[i], i + 1, backlog=True)
-        elif selection.baseline:
+        elif baseline is not None:
             # Rows that were there when tail started are never new, even when they
             # only show up later (older dry-run rows once live rows drain).
-            self.seen_keys.update(key for key in keys if key[2] in selection.baseline)
-        for idx, (row, key) in enumerate(zip(matched, keys), 1):
+            for key, call in zip(keys, calls):
+                if baseline.has(key[2], call):
+                    self.seen_rows.add(key, call)
+        for idx, (row, key, call) in enumerate(zip(matched, keys, calls), 1):
             if count is not None and self.new_events >= count:
                 break
-            if key in self.seen_keys:
+            if self.seen_rows.has(key, call):
                 continue
-            self.seen_keys.add(key)
+            self.seen_rows.add(key, call)
             self._emit(row, idx, backlog=False)
 
     def _emit(self, row: Mapping[str, Any], index: int, *, backlog: bool) -> None:

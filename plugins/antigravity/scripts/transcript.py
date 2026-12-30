@@ -865,25 +865,31 @@ def steps_to_rows(
             raw_thinking.encode("utf-8", errors="replace")
         )
       planner_tcalls = step.get("tool_calls")
+      calls: list[tuple[str, str]] = []
       if planner_tcalls:
         content_obj["tool_calls"] = planner_tcalls
         if isinstance(planner_tcalls, list):
           for tc in planner_tcalls:
             if isinstance(tc, Mapping) and tc.get("name"):
               _do(planner_tool_queue.append, str(tc["name"]))
-          # The steps after this one are of these calls. Metadata that is of none of
-          # them is of an earlier call, from before the transcript started over.
           calls = [
               (str(tc.get("name") or ""), str(tc.get("id") or ""))
               for tc in planner_tcalls
               if isinstance(tc, Mapping)
           ]
-          for number in range(1, len(calls) + 1 if has_int_idx else 1):
-            cached = (step_tool_meta or {}).get(str(step_idx + number))
-            if isinstance(cached, dict) and not any(
-                tool_meta_is_of(cached, name, call_id) for name, call_id in calls
-            ):
-              _do(cached.__setitem__, "stale", True)
+      # The steps from here to the next planner step are of these calls. Metadata
+      # from before this step was read can be of an earlier call, if the transcript
+      # started over, so note if it can be of one of these. A later planner step
+      # notes it anew. A later hook drops the note, as it knows the call itself.
+      for key, cached in (step_tool_meta or {}).items():
+        if not isinstance(cached, dict):
+          continue
+        if calls and has_int_idx and key.isdigit() and int(key) > step_idx:
+          known = {**cached, "stale": False}
+          is_one = any(tool_meta_is_of(known, *call) for call in calls)
+          _do(cached.__setitem__, "planned", is_one)
+        else:
+          _do(cached.pop, "planned", None)
       if step.get("truncated_fields"):
         content_obj["truncated_fields"] = step["truncated_fields"]
 
@@ -1057,11 +1063,20 @@ def steps_to_rows(
       maybe_name = ""
       if meta:
         cached_name = str(meta.get("tool_name") or "")
-        if not tool_meta_is_of(meta, explicit_name, explicit_id) or not (
+        # The queue has the calls of that planner step that had no step yet.
+        can_be_planned = "planned" not in meta or (
+            meta["planned"]
+            and (
+                not planner_tool_queue
+                or cached_name in ("", "unknown", *planner_tool_queue)
+            )
+        )
+        fits = (explicit_id or can_be_planned) and (
             explicit_name or step_type_fits_tool(stype, cached_name)
-        ):
+        )
+        if not fits or not tool_meta_is_of(meta, explicit_name, explicit_id):
           meta = None  # An earlier call had this step, or can have had it.
-          maybe_name = "" if explicit_id else cached_name
+          maybe_name = cached_name if fits and not explicit_id else ""
 
       if explicit_name:
         tool_name = explicit_name

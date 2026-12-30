@@ -1954,6 +1954,8 @@ class TestParityAndTranscript(unittest.TestCase):
         ("restored", (first,), "ERROR", 2),
         # The next call starts without a step, so the step can be of either.
         ("restored_unnumbered", (first, ("PreToolUse", "run_command", "tc-2", "")), "OK", None),
+        # An earlier hook read the planner step, which names another tool.
+        ("restored_planned", (first,), "OK", None),
     )
     for tag, hooks, status, exit_code in cases:
       with self.subTest(tag=tag):
@@ -1984,12 +1986,22 @@ class TestParityAndTranscript(unittest.TestCase):
         if tag == "other_step":
           step["tool_calls"] = [{"name": "read_file"}]
         elif tag.startswith("restored"):
+          if tag == "restored_planned":
+            plan = {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "grep"}]}
+            tfile.write_text(json.dumps(plan) + "\n", encoding="utf-8")
+            hook_entrypoint.handle_hook(
+                "Stop",
+                {**common, "terminationReason": "COMPLETED", "fullyIdle": True},
+                env=env,
+                enqueue_fn=lambda _c, r: None,
+            )
           state_file = self._state_file(env)
           for path in state_file.parent.glob("conv-*"):
             os.utime(path, (1, 1))
           state.cleanup_stale_states(state_file.parent, ttl_s=60, env=env)
           self.assertFalse(state_file.exists())
-        tfile.write_text(json.dumps(step) + "\n", encoding="utf-8")
+        with tfile.open("a", encoding="utf-8") as out:
+          out.write(json.dumps(step) + "\n")
         hook_entrypoint.handle_hook(
             "Stop",
             {**common, "terminationReason": "COMPLETED", "fullyIdle": True},
