@@ -41,7 +41,9 @@ each upload leaves. That gives two guarantees:
   name, with a new ``enqueued_at``, when it could not clear its outbox, and
   that file still holds the sealed rows. A listed file that cannot be read for
   a reason that may pass (no file descriptor left, no permission) keeps the
-  batch as it is until a later call reads it.
+  batch as it is until a later call reads it. A file with the sealed rows is
+  not taken for the sealed file when it is marked ``dry_run`` (no batch seals
+  such a file) or names another table (the id of a row covers its table).
 
 A 404 says "no such job" or "no such table" only when it is a BigQuery error
 with the reason ``notFound``. Any other 404 (the page of a proxy, a route the
@@ -64,17 +66,28 @@ record lists are taken out of it: the file is written again without them, or
 removed when no row is left. Before it is sealed, a row whose id an earlier
 row of the same file has is taken out in the same way: the hook can put one
 event into a file twice (an import of two snapshots of one conversation), and
-one job would load both. Two kinds of file are sent again on purpose,
-and only the rows the record lists as ``loaded`` are taken out of those: a
-replay of dead-letter files (it has a ``replayed_from`` key) and a
-dead-letter file put back by hand (``quarantined_at``), also under the name
-its rows had before. A file marked ``dry_run`` is never changed. Two pending
-files with the same row never go into one batch: the second waits until the
-record says what became of the row. A pending file that cannot be read, for
-a reason that may pass, is not left to ``insertAll`` while the record lists
-rows or a batch is unfinished: it may hold one of those rows, and it waits
-until a later call reads it. To send listed rows again on purpose, for
-example into a table that was emptied, remove ``.load_completed.json``.
+one job would load both. That is done only in a file a load job carries. A
+file that goes to ``insertAll`` (a row of it cannot be encoded, or its rows
+are too many for one upload) keeps each row: a row that is refused there
+must not have taken the place of a good one. Two kinds of file are sent
+again on purpose: a replay of dead-letter files (it has a ``replayed_from``
+key) and a dead-letter file put back by hand (``quarantined_at``), also under
+the name its rows had before. From those, rows listed as ``loaded`` are always
+taken out; rows listed as ``uncertain`` go through only when the file
+authorizes that batch (it is that batch's copy or a replay of it), and are
+otherwise taken out while a copy still holds them or returned to a copy in
+``load-uncertain/`` when none does. A file marked ``dry_run`` is never changed. A file
+in which the caller keeps rows it has yet to write to dead-letter
+(``pending_dead_letters``) is never sealed and never removed: its other rows
+are screened as those of any file, and it goes to ``insertAll`` with what is
+left. Two pending files with the same row never go into one batch: the
+second waits until the record says what became of the row. A pending file
+that cannot be read, for a reason that may pass, is not left to
+``insertAll`` while the record lists rows or a batch is unfinished: it may
+hold one of those rows, and it waits until a later call reads it, with a
+back-off of its own that keeps no other file waiting. To send listed rows
+again on purpose, for example into a table that was emptied, remove
+``.load_completed.json``.
 
 A batch leaves the list when a later batch is listed and it is older than
 ``COMPLETED_KEEP_S`` seconds, or the list holds more than
@@ -98,15 +111,85 @@ was on its way, they are found there by their ids and go to
 ``load-uncertain/`` as well: the copy then holds the rows that were found,
 and its ``rows_sha256`` is the digest of those. The record lists every row of
 such a batch all the same, and which of them a copy holds. A row of it that
-turns up in a pending file later is not sent under a new job: it joins the
-copy of the file it was sealed in.
+turns up in a pending file later is not sent under a new job, and not
+through ``insertAll`` either, in whatever form the hook wrote it this time
+(also one no load job carries): it joins the copy of the file it was sealed
+in, and the record then lists it as copied. From then on the same row,
+written once more, is taken out of its file and makes no copy again, also
+when the copy was moved, replayed or removed in the meantime. A copy that
+was moved to ``dead-letter/`` and waits there for a replay is not written
+over when it is moved a second time: while ``dead-letter/`` has a file of
+its name, rows that turn up go to a copy with ``-1`` (``-2``, ...) before
+the ``.json`` of that name.
 
 The rows of a batch are set aside in this order: the copies are written, the
 record of ended batches lists the batch, the pending files are removed. A
 call that was stopped in between goes on where it stopped, and it writes no
 copy a second time: not when the copy is there, and not when a replay has
 taken the copy back to the pending files in the meantime. A pending file is
-removed only when the record lists it with the rows it holds.
+removed only when the record lists it with the rows it holds. One that is
+sent again on purpose is removed only while its rows are in the copy too, or
+in a pending replay of the copy: a call can be stopped after it removed the
+sealed file and before it dropped the manifest, and a copy that someone put
+back under the old name in that time is the only place its rows are in.
+
+Every cleanup removal or rewrite of a pending file uses claim-by-rename: the
+file is atomically renamed to a dot-prefixed ``.load_claim-<token>-<short>``
+file (always well under 255 bytes), its claimed bytes are verified against
+what was read or sealed, and only on a match is it unlinked or replaced
+without overwriting any concurrent publication. On a mismatch (for example,
+outbox recovery republished combined rows under the same name), the claimed
+file is returned to pending without overwriting any existing pending file.
+Leftover ``.load_claim-*`` files from an earlier crash are recovered at the
+start of :func:`process_pending`; callers integrating this module should also
+invoke :func:`process_pending` whenever any file starting with
+``CLAIM_PREFIX`` exists in ``dest_dir`` even if no pending ``.json`` files
+are listed.
+
+The claim of a file that is removed because its batch is over (loaded, or
+set aside) also has a tag of that job and of the listed file:
+``.load_claim-c-<tag>-<token>-<name>``. When such a claim was not finished
+and the file cannot go back under its old name (the name is taken again, the
+file system has no hard links, or the name was too long for the claim to
+keep), it comes back as ``cleanup-<tag>-<token>.json``. The cleanup of that
+batch and file finds it in the directory, whichever pending files the caller
+lists, and removes it while it still holds the sealed rows. No other pending
+file is removed in its place, even one with the same rows (a replay, a file
+another call restored). Nor is a file with ``pending_dead_letters`` taken
+for the sealed file, under whatever name: no batch seals one, and the caller
+still has rows of it to write to dead-letter.
+
+Envelopes with ``attempts > 0`` (or a corrupt/non-integer ``attempts`` value)
+are never sealed into a load job because an earlier ``insertAll`` request may
+have stored their rows with a lost reply; they are screened against the
+completed record, uncertain copies, and any in-flight batch and then left to
+``insertAll``.
+
+Each listed file in the manifest and in ``.load_completed.json`` also carries
+an optional ``row_digests`` field (``ROW_DIGEST_HEX`` hex digits of SHA-256
+per NDJSON line, staying within version 2 with id-only fallback for older
+entries lacking it). A row is skipped as already loaded when its id matches
+and either its content digest matches or the pending file shares the same
+outbox batch prefix (the stem before ``-bNNN-<16hex>.json``), so
+``metadata_only`` outbox recovery stays exactly-once while a changed-content
+re-import from another origin loads. An already-pending replay or
+hand-restored file bypasses a later ``uncertain`` batch only when it
+explicitly authorizes that uncertain job (its ``replayed_from`` names that
+batch's copy or its ``-N`` sibling, or it carries ``quarantined_at`` with
+that batch's ``job_id``).
+
+:class:`BatchPass` exposes ``rows_already_loaded`` and ``delegated_digests``
+(mapping each screened delegated file name to the SHA-256 of its screened
+bytes). Consumers that stream delegated files through ``insertAll`` can pass
+each file through :func:`screen_envelope_for_streaming` to verify the exact
+snapshot they open against ``delegated_digests`` and rescreen it if outbox
+recovery rewrote the file in between.
+
+Whenever :class:`BatchPass` holds any file (non-empty ``held``) or sets
+``waiting=True``, ``wake_at`` is guaranteed to be a finite monotonic
+timestamp (never ``None``). The in-memory back-off for unreadable pending
+files is cleared only when no remaining non-manifest pending file was left
+unvisited by that call.
 
 A job that ends with the reason ``invalid`` (a row the table does not take)
 is not sent again, and its batch is not dead-lettered: the manifest turns
@@ -120,6 +203,11 @@ is not a BigQuery error (the endpoint serves no upload route, and
 The location of a job is the location of its dataset, read with
 ``datasets.get``. It is never guessed: the files of a dataset that cannot be
 located go through ``insertAll``.
+
+Nothing is read, written or removed in a destination directory that is a
+symbolic link, belongs to another user or is writable for everyone, and no
+copy is read through such a directory: the call then holds every pending
+file.
 
 The caller holds the drainer lock, which must exclude other drainers
 (``fcntl``). This module never imports ``drainer``, ``schema``, ``sanitize``
@@ -142,6 +230,7 @@ import re
 import secrets
 import stat
 import time
+import types
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import quote, urlencode
@@ -198,6 +287,12 @@ COMPLETED_MAX_FILES = 2_000
 COMPLETED_MAX_ROWS = 20_000
 # The id of a row is this many hex digits of a SHA-256 digest (96 bits).
 ROW_ID_HEX = 24
+# The content digest of a row is this many hex digits of SHA-256 of its NDJSON line (64 bits).
+ROW_DIGEST_HEX = 16
+# Dot-prefixed claim file used to close cleanup/rewrite races against outbox recovery.
+CLAIM_PREFIX = ".load_claim-"
+# Bounded wake delay when files are held without an explicit back-off or due time.
+HELD_RETRY_WAIT_S = 60.0
 # Rows whose job may have loaded them: a sibling of dead-letter that no replay reads.
 UNCERTAIN_DIRNAME = "load-uncertain"
 
@@ -230,6 +325,23 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z", re.ASCII)
 _HEX_RE = re.compile(r"^[0-9a-f]*\Z", re.ASCII)
 _COUNT_RE = re.compile(r"^[0-9]{1,19}\Z", re.ASCII)
 _LABEL_BAD_CHAR_RE = re.compile(r"[^a-z0-9_-]", re.ASCII)
+_CLAIM_RE = re.compile(r"^\.load_claim-[0-9a-f]{16}-(.+)\Z", re.DOTALL)
+_CLEANUP_PREFIX = "cleanup-"
+_CLEANUP_CLAIM_RE = re.compile(
+    r"^\.load_claim-c-([0-9a-f]{16})-[0-9a-f]{16}-(.*)\Z", re.DOTALL
+)
+_CLEANUP_FILE_RE = re.compile(r"^cleanup-([0-9a-f]{16})-[0-9a-f]{16}\.json\Z", re.ASCII)
+_OUTBOX_BATCH_SUFFIX_RE = re.compile(r"^(.*)-b[0-9]+-[0-9a-f]{16}\.json\Z", re.DOTALL)
+_OUTBOX_RECOVERED_SUFFIX_RE = re.compile(r"^(.*)-r[0-9a-f]{16}\.json\Z", re.DOTALL)
+_LINK_UNSUPPORTED_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, name, None)
+        for name in ("EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "ENOSYS")
+    )
+    if code is not None
+)
+_EMPTY_MAPPING: Mapping[str, str] = types.MappingProxyType({})
 
 # Load-job mode needs a drainer lock that excludes other drainers. Without
 # fcntl that lock excludes nobody, and two drainers could seal the same files.
@@ -237,8 +349,12 @@ _EXCLUSIVE_LOCK = fcntl is not None
 
 # Back-off for failures that leave no manifest to record it in (no token, no
 # location, a local read, write or unlink error), per destination directory:
-# (failures in a row, time.monotonic() value of the next try).
+# (failures in a row, time.monotonic() value of the next try). The pending
+# files that cannot be read have an entry of their own, under the directory
+# and _UNREAD_KEY: it says when to read them again, and keeps nothing else
+# waiting (see _Run._cannot_read).
 _MEMORY_BACKOFF: dict[str, tuple[int, float]] = {}
+_UNREAD_KEY = "\0unread"  # no path has a NUL in it
 
 _LEFT_ALONE = object()
 _UNREADABLE = object()  # a listed file could not be read, for a reason that may pass
@@ -255,16 +371,59 @@ _REPLACED_ERRNOS = frozenset(
     if code is not None
 )
 
+# Whether a copy can be opened by its name inside a directory that is open
+# already (see _read_copy): on POSIX systems. Elsewhere the directory is
+# checked, and the copy is then opened by its path.
+_DIR_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_DIR_FD_READS = (
+    os.name == "posix"
+    and bool(getattr(os, "O_DIRECTORY", 0))
+    and bool(getattr(os, "O_NOFOLLOW", 0))
+    and os.open in os.supports_dir_fd
+)
+
 
 @dataclasses.dataclass(frozen=True)
 class BatchPass:
-    """What one :func:`process_pending` call leaves to its caller."""
+    """What one :func:`process_pending` call leaves to its caller.
+
+    The first five fields define pass equality. ``rows_already_loaded`` and
+    ``delegated_digests`` carry per-pass diagnostics and SHA-256 fingerprints
+    of screened delegated files for callers (``compare=False``).
+    """
 
     delegate: tuple[Path, ...]  # envelopes the caller sends through its insertAll path
     held: frozenset[str]  # file names the caller must not touch: see process_pending
-    wake_at: float | None  # time.monotonic() value at which to call again; None: nothing waits
+    wake_at: float | None  # monotonic() value to call again; non-None whenever held or waiting
     waiting: bool  # rows remain and only time is needed: batch not due yet, or its job still runs
     did_work: bool
+    rows_already_loaded: int = dataclasses.field(default=0, compare=False)
+    delegated_digests: Mapping[str, str] = dataclasses.field(
+        default=_EMPTY_MAPPING, compare=False
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class StreamingSnapshot:
+    """Verified or rescreened snapshot of one delegated file for ``insertAll``.
+
+    ``action`` is ``"send"`` (stream ``envelope``), ``"skip"`` (all rows were
+    already handled or the file vanished), or ``"hold"`` (leave the file on
+    disk until ``wake_at``).
+    """
+
+    action: str
+    raw: bytes = b""
+    envelope: dict[str, Any] | None = None
+    wake_at: float | None = None
+    did_work: bool = False
+    rows_already_loaded: int = 0
+    path: Path | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -291,6 +450,18 @@ class _Item:
     rows: int
     part: bytes
     row_ids: str  # the id of each row, one after the other
+    row_digests: str  # the content digest of each row, one after the other
+
+
+@dataclasses.dataclass(frozen=True)
+class _ListedRows:
+    """Indexed row state derived from ``.load_completed.json``."""
+
+    loaded_any: set[str]  # legacy entries without row_digests (id-only fallback)
+    loaded_digests: dict[str, set[str]]  # row_id -> set of 16-hex NDJSON digests
+    loaded_prefixes: dict[str, set[str]]  # row_id -> set of outbox batch prefixes
+    aside: dict[str, tuple[dict[str, Any], dict[str, Any]]]  # row_id -> (batch, entry)
+    late: dict[str, tuple[dict[str, Any], dict[str, Any]]]  # row_id -> (batch, entry)
 
 
 def _is_int(value: Any) -> bool:
@@ -308,8 +479,22 @@ def _is_finite(value: Any) -> bool:
 
 
 def _redact(text: Any) -> str:
-    """The one place where error text is made safe to store or print."""
-    return str(_bq_rest.redact_diagnostic(str(text), 1000))
+    """The one place where error text is made safe to store or print.
+
+    A lone surrogate (in the name of a file the system could not decode, or
+    in an escape of a reply) cannot be written as UTF-8: it becomes "?".
+    """
+    safe = str(_bq_rest.redact_diagnostic(str(text), 1000))
+    return safe.encode("utf-8", "replace").decode("utf-8")
+
+
+def _encodes(text: str) -> bool:
+    """Whether ``text`` can be written as UTF-8: it has no lone surrogate."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _new_seal_id() -> str:
@@ -349,13 +534,18 @@ def _cfg_int(cfg: Any, name: str, default: int, low: int, high: int) -> int:
 
 
 def _safe_name(name: Any) -> bool:
-    """A plain pending-envelope file name: no directory part, no dot prefix."""
+    """A plain pending-envelope file name: no directory part, no dot prefix.
+
+    And one that UTF-8 can write: a manifest and the record keep the name.
+    A file whose name the system could not decode is left to the caller.
+    """
     return (
         isinstance(name, str)
         and 0 < len(name) <= 255
         and _spool._is_pending_filename(name)
         and not any(ch in name for ch in "/\\\x00")
         and Path(name).name == name
+        and _encodes(name)
     )
 
 
@@ -464,9 +654,14 @@ def uncertain_dir(dest_dir: Path) -> Path:
     digest of the rows in this file: all rows of the sealed file, or the
     ones that were found in other files) and ``created_at``. A file with
     some rows of its sealed file is written again, with one row more, when
-    another of them turns up in a pending file. Once the job is known to
-    have loaded nothing, the file can be moved to ``dead-letter/`` and
-    replayed from there.
+    another of them turns up in a pending file. Such a row is kept in the
+    form the hook wrote it then, which can be one no load job carries (it
+    has ``content_parts``): a replay sends it through ``insertAll``. Once
+    the job is known to have loaded nothing, the file can be moved to
+    ``dead-letter/`` and replayed from there. While it waits there, rows
+    that turn up go to a second file here, named with ``-1`` (``-2``, ...)
+    before the ``.json``: so one sealed file can have more than one file
+    here, and each of them is to be checked and moved.
     """
     return Path(dest_dir) / UNCERTAIN_DIRNAME
 
@@ -562,6 +757,163 @@ def _split_ids(joined: str) -> list[str]:
     return [joined[at : at + ROW_ID_HEX] for at in range(0, len(joined), ROW_ID_HEX)]
 
 
+def _row_digest(line: bytes) -> str:
+    """The 16-hex SHA-256 content digest of one NDJSON row line."""
+    return hashlib.sha256(line).hexdigest()[:ROW_DIGEST_HEX]
+
+
+def _split_digests(joined: str) -> list[str]:
+    """The per-row content digests of a listed file."""
+    return [joined[at : at + ROW_DIGEST_HEX] for at in range(0, len(joined), ROW_DIGEST_HEX)]
+
+
+def _outbox_batch_prefix(name: str) -> str | None:
+    """The outbox batch prefix of a deterministic spool filename, or None.
+
+    Matches ``spool.enqueue_rows`` filenames ``<clean_bid>-b<idx>-<16hex>.json``
+    (and collision-recovered ``<clean_bid>-r<16hex>.json`` copies), accepting
+    the same Unicode alphanumeric / ``-`` / ``_`` alphabet up to 48 characters.
+    A cleanup claim that came back (``cleanup-<tag>-<token>.json``) is the file
+    of no outbox batch, also when its tag reads as ``b<idx>``.
+    """
+    if _CLEANUP_FILE_RE.match(name) is not None:
+        return None
+    match = _OUTBOX_BATCH_SUFFIX_RE.match(name)
+    if match is None:
+        match = _OUTBOX_RECOVERED_SUFFIX_RE.match(name)
+    if match is None:
+        return None
+    prefix = match.group(1)
+    if not (1 <= len(prefix) <= 48):
+        return None
+    if not all(ch.isalnum() or ch in ("-", "_") for ch in prefix):
+        return None
+    return prefix
+
+
+def _cleanup_tag(job_id: str, entry_name: str) -> str:
+    """Deterministic 16-hex tag scoping cleanup claims to one ``(job_id, entry)``."""
+    raw = f"{job_id}\0{entry_name}".encode("utf-8", "surrogatepass")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _has_streaming_attempts(envelope: Mapping[str, Any]) -> bool:
+    """Whether ``envelope`` may already have been tried through ``insertAll``.
+
+    Only envelopes with ``attempts`` absent, ``None``, or integer ``0`` may be
+    sealed into a load job. Positive counts mean an earlier streaming insert
+    may have stored the rows with a lost reply; bools, negatives, floats,
+    strings, or containers are also left to ``insertAll``.
+    """
+    if "attempts" not in envelope or envelope["attempts"] is None:
+        return False
+    attempts = envelope["attempts"]
+    return not (_is_int(attempts) and attempts == 0)
+
+
+def _is_numbered_copy_name(candidate: Any, base: str) -> bool:
+    """Whether ``candidate`` is ``base`` or a ``-1`` (``-2``, ...) numbered sibling."""
+    if not isinstance(candidate, str):
+        return False
+    if candidate == base:
+        return True
+    stem = base[: -len(".json")]
+    if candidate.startswith(stem + "-") and candidate.endswith(".json"):
+        suffix = candidate[len(stem) + 1 : -len(".json")]
+        return suffix.isascii() and suffix.isdigit() and int(suffix) >= 1
+    return False
+
+
+def _is_uncertain_copy_name(replayed_from: Any, entry: Mapping[str, Any], job_id: str) -> bool:
+    """Whether ``replayed_from`` names an uncertain copy of ``(entry, job_id)``."""
+    return _is_numbered_copy_name(replayed_from, _uncertain_name(entry, job_id))
+
+
+def _is_dead_letter_copy_name(replayed_from: Any, entry: Mapping[str, Any]) -> bool:
+    """Whether ``replayed_from`` names a dead-letter copy of ``entry``."""
+    return _is_numbered_copy_name(replayed_from, _dead_letter_name(entry))
+
+
+def _is_copy_name(replayed_from: Any, m: Mapping[str, Any], entry: Mapping[str, Any]) -> bool:
+    """Whether ``replayed_from`` names a copy of ``entry`` for batch ``m``."""
+    if m["state"] == "uncertain":
+        return _is_uncertain_copy_name(replayed_from, entry, m["job_id"])
+    return _is_dead_letter_copy_name(replayed_from, entry)
+
+
+def _authorizes_uncertain(
+    envelope: Mapping[str, Any], batch: Mapping[str, Any], entry: Mapping[str, Any]
+) -> bool:
+    """Whether ``envelope`` explicitly authorizes resending ``(batch, entry)``."""
+    job_id = batch["job_id"]
+    if "replayed_from" in envelope and _is_uncertain_copy_name(
+        envelope.get("replayed_from"), entry, job_id
+    ):
+        return True
+    if "quarantined_at" in envelope and envelope.get("job_id") == job_id:
+        return True
+    return False
+
+
+def _claim_name(filename: str, *, cleanup_tag: str | None = None) -> str:
+    """Dot-prefixed claim filename for ``filename``, always well under 255 bytes."""
+    token = secrets.token_hex(8)
+    raw = filename.encode("utf-8", "surrogatepass")
+    if cleanup_tag is not None:
+        if len(raw) <= 160 and _safe_name(filename):
+            return f"{CLAIM_PREFIX}c-{cleanup_tag}-{token}-{filename}"
+        return f"{CLAIM_PREFIX}c-{cleanup_tag}-{token}-"
+    if len(raw) <= 180 and _safe_name(filename):
+        short = filename
+    else:
+        prefix = _outbox_batch_prefix(filename)
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+        if prefix is not None and _encodes(prefix) and len(prefix.encode("utf-8")) <= 192:
+            short = f"{prefix}-r{digest}.json"
+        elif filename.startswith(_REPLAY_PREFIX):
+            short = f"{_REPLAY_PREFIX}long-{digest}.json"
+        else:
+            short = f"long-{digest}.json"
+    return f"{CLAIM_PREFIX}{token}-{short}"
+
+
+def _fresh_recovered_name(target_name: str, *, cleanup_tag: str | None = None) -> str:
+    """A unique safe pending filename preserving replay or outbox origin where possible.
+
+    With ``cleanup_tag``, the name of a cleanup claim that came back: it has that
+    tag, and nothing of ``target_name`` (see ``_Run._cleanup_files``).
+    """
+    token = secrets.token_hex(8)
+    if cleanup_tag is not None:
+        return f"{_CLEANUP_PREFIX}{cleanup_tag}-{token}.json"
+    prefix = _outbox_batch_prefix(target_name)
+    if prefix is not None and _encodes(prefix) and len(prefix.encode("utf-8")) <= 192:
+        return f"{prefix}-r{token}.json"
+    if target_name.startswith(_REPLAY_PREFIX):
+        return f"{_REPLAY_PREFIX}r-{token}.json"
+    return f"recovered-{token}.json"
+
+
+def _parse_claim_name(claim_name: str) -> tuple[str, str | None]:
+    """Recover ``(target_name, cleanup_tag)`` from a leftover ``.load_claim-*`` file."""
+    match = _CLEANUP_CLAIM_RE.match(claim_name)
+    if match is not None:
+        tag, rest = match.group(1), match.group(2)
+        return (rest if rest and _safe_name(rest) else ""), tag
+    match = _CLAIM_RE.match(claim_name)
+    if match is not None and _safe_name(match.group(1)):
+        return match.group(1), None
+    return _fresh_recovered_name(""), None
+
+
+def _same_inode(a: Path, b: Path) -> bool:
+    try:
+        sa, sb = os.lstat(a), os.lstat(b)
+    except OSError:
+        return False
+    return sa.st_ino != 0 and (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
+
+
 def _envelope_bytes(envelope: Mapping[str, Any]) -> bytes:
     """An envelope as ``spool.write_envelope_atomic`` writes it."""
     try:
@@ -571,14 +923,69 @@ def _envelope_bytes(envelope: Mapping[str, Any]) -> bytes:
         return json.dumps(envelope, separators=(",", ":")).encode("ascii")
 
 
-def _unchanged(path: Path, seen: bytes) -> bool:
-    """Whether ``path`` holds the bytes ``seen`` now; raises ``OSError`` if it cannot tell."""
+def _loadable(lines: Sequence[bytes | None]) -> bool:
+    """Whether one load job carries rows with these NDJSON lines: each row, in one upload."""
+    size = 0
+    for line in lines:
+        if line is None:
+            return False
+        size += len(line)
+    return size <= HARD_MAX_BYTES
+
+
+def _row_text(row: Any, line: bytes | None) -> bytes:
+    """What tells one row of a copy from another, and what its digest covers.
+
+    The NDJSON line of the row. A copy can also hold a row that has none
+    (see ``_Run._follow``): for that one, its JSON text with sorted keys,
+    after a NUL, which no NDJSON line begins with.
+    """
+    if line is not None:
+        return line
+    return b"\0" + json.dumps(row, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
+
+
+def _check_copy_dir(folder: Path) -> os.stat_result:
+    """Verify that ``folder`` is a private, user-owned non-symlink directory."""
+    checked = _spool._validate_dir_no_symlink(folder)
+    if os.name == "posix" and stat.S_IMODE(checked.st_mode) & stat.S_IWOTH:
+        raise _spool.SpoolSecurityError(f"Refusing world-writable directory: {folder}")
+    return checked
+
+
+def _read_copy(path: Path) -> bytes:
+    """The bytes of a copy in dead-letter or in :func:`uncertain_dir`.
+
+    ``spool._open_regular_nofollow_read`` refuses a symbolic link in the
+    place of the file, and follows one in the place of its directory. What
+    is read through such a link says nothing about the rows this module set
+    aside. So the directory is checked first, as ``spool.ensure_secure_dir``
+    checks it before a copy is written, but it is neither made nor changed:
+    it must be a directory of this user, no link, and not writable for
+    everyone. Where the system can do it, the file is then opened by its
+    name inside the directory that was checked, and inside no other that
+    took its place since.
+
+    Raises ``OSError``: a ``FileNotFoundError``, or an error caused by one,
+    when there is no such directory or no such file (see ``_vanished``).
+    """
+    folder = path.parent
+    checked = _check_copy_dir(folder)
+    if not _DIR_FD_READS:
+        return bytes(_spool._open_regular_nofollow_read(path))
     try:
-        return bool(_spool._open_regular_nofollow_read(path) == seen)
+        dir_fd = os.open(folder, _DIR_OPEN_FLAGS)
     except OSError as exc:
-        if _read_failure(exc) == "unreadable":
-            raise
-        return False
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise _spool.SpoolSecurityError(f"Refusing unsafe directory: {folder}") from exc
+        raise
+    try:
+        opened = os.fstat(dir_fd)
+        if (opened.st_dev, opened.st_ino) != (checked.st_dev, checked.st_ino):
+            raise _spool.SpoolSecurityError(f"Directory {folder} changed while it was read")
+        return bytes(_spool._open_regular_nofollow_read(path, dir_fd=dir_fd))
+    finally:
+        os.close(dir_fd)
 
 
 def _sealed_part(raw: bytes, entry: Mapping[str, Any]) -> tuple[dict[str, Any], bytes] | None:
@@ -609,20 +1016,21 @@ def _listed_part(
 
     The copy of an uncertain batch can hold some rows of the sealed file
     only (see ``_Run._adrift``), and it has their digest, not the sealed
-    one. So the rows are known by their ids: ``raw`` must hold a row, each
-    of its rows must be one a load job carries, and ``entry`` must have
-    each of them, as often as ``raw`` has it. ``destination`` is the table
-    of the batch. None for anything else.
+    one. It can also hold a row in another form than the sealed one, also
+    one that no load job carries (see ``_Run._follow``). So the rows are
+    known by their ids: ``raw`` must hold a row, each of its rows must have
+    an id, and ``entry`` must have each of them, as often as ``raw`` has
+    it. ``destination`` is the table of the batch. None for anything else.
     """
     envelope = _parse_object(raw)
     rows = envelope.get("rows") if envelope is not None else None
     if envelope is None or not isinstance(rows, list) or not rows:
         return None
-    lines = [line for line in _lines(rows) if line is not None]
-    if len(lines) != len(rows):
-        return None
     table = (destination["project"], destination["dataset"], destination["table"])
-    part = {"rows": len(rows), "row_ids": "".join(_row_ids(table, rows, lines))}
+    ids = _row_ids(table, rows, _lines(rows))
+    if not all(ids):
+        return None  # a row with no id is the row of no listed file
+    part = {"rows": len(rows), "row_ids": "".join(ids)}
     return part if _holds(entry, part) else None
 
 
@@ -912,11 +1320,11 @@ def classify_job(status: int, text: str, job_id: str) -> JobOutcome:
 
 
 def _rows_listed(entry: Mapping[str, Any]) -> bool:
-    """Whether a listed file has a digest, a row count and one id for each row."""
+    """Whether a listed file has a digest, a row count, row ids, and valid optional digests."""
     digest = entry.get("rows_sha256")
     rows = entry.get("rows")
     ids = entry.get("row_ids")
-    return (
+    if not (
         isinstance(digest, str)
         and _SHA256_RE.match(digest) is not None
         and _is_count(rows)
@@ -924,7 +1332,17 @@ def _rows_listed(entry: Mapping[str, Any]) -> bool:
         and isinstance(ids, str)
         and len(ids) == rows * ROW_ID_HEX
         and _HEX_RE.match(ids) is not None
-    )
+    ):
+        return False
+    if "row_digests" in entry:
+        row_digests = entry["row_digests"]
+        if not (
+            isinstance(row_digests, str)
+            and len(row_digests) == rows * ROW_DIGEST_HEX
+            and _HEX_RE.match(row_digests) is not None
+        ):
+            return False
+    return True
 
 
 def _manifest_problem(m: Any) -> str:
@@ -1001,7 +1419,8 @@ def _completed_problem(record: Any) -> str:
     """Why ``record`` is not a valid record of ended batches, or "" when it is.
 
     A file name here is only ever compared with the name of a pending file,
-    and never opened, so any text is accepted for it.
+    and never opened, so any text that UTF-8 can write is accepted for it:
+    the record is written again with the names it has.
     """
     if not isinstance(record, dict):
         return "not a JSON object"
@@ -1027,7 +1446,8 @@ def _completed_problem(record: Any) -> str:
         for entry in files:
             if not isinstance(entry, dict):
                 return "files"
-            if not (isinstance(entry.get("name"), str) and entry["name"]):
+            name = entry.get("name")
+            if not (isinstance(name, str) and name and _encodes(name)):
                 return "files"
             if not _rows_listed(entry):
                 return "files"
@@ -1059,7 +1479,18 @@ def _copied_listed(batch: Mapping[str, Any], entry: Mapping[str, Any]) -> bool:
     return True
 
 
-# The eight functions below do all writes and uploads; tests replace them.
+def _write_json(folder: Path, filename: str, content: Mapping[str, Any]) -> None:
+    """Write one JSON file of this module, whole or not at all (mode 0600).
+
+    As ``spool.write_envelope_atomic``, except that text with a lone
+    surrogate is written with its escape (see ``_envelope_bytes``): what a
+    file of this module took over from a file on disk must not stop it from
+    being written.
+    """
+    _spool._write_bytes_atomic(folder, filename, _envelope_bytes(content))
+
+
+# The ten functions below do all writes, renames, restores and uploads; tests replace them.
 
 
 def _http_post(
@@ -1079,7 +1510,7 @@ def _http_post(
 
 
 def _save_manifest(dest_dir: Path, manifest: Mapping[str, Any]) -> None:
-    _spool.write_envelope_atomic(dest_dir, manifest, filename=MANIFEST_FILENAME)
+    _write_json(dest_dir, MANIFEST_FILENAME, manifest)
 
 
 def _drop_manifest(dest_dir: Path) -> None:
@@ -1095,49 +1526,265 @@ def _unlink(path: Path) -> None:
 
 
 def _write_dead_letter(dl_dir: Path, filename: str, envelope: Mapping[str, Any]) -> None:
-    _spool.write_envelope_atomic(dl_dir, envelope, filename=filename)
+    _write_json(dl_dir, filename, envelope)
 
 
 def _write_uncertain(folder: Path, filename: str, envelope: Mapping[str, Any]) -> None:
-    _spool.write_envelope_atomic(folder, envelope, filename=filename)
+    _write_json(folder, filename, envelope)
 
 
 def _save_completed(dest_dir: Path, record: Mapping[str, Any]) -> None:
-    _spool.write_envelope_atomic(dest_dir, record, filename=COMPLETED_FILENAME)
+    _write_json(dest_dir, COMPLETED_FILENAME, record)
+
+
+def _move_aside(
+    dest_dir: Path, filename: str, *, cleanup_tag: str | None = None
+) -> Path | None:
+    """Atomically rename ``dest_dir / filename`` to a private dot-prefixed claim file.
+
+    Returns the claimed ``Path``, or ``None`` if the file already vanished.
+    Refuses symlinks, non-regular files, and files owned by another user with
+    ``spool.SpoolSecurityError`` without renaming them.
+    """
+    src = dest_dir / filename
+    try:
+        st = os.lstat(src)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise _spool.SpoolSecurityError(f"Refusing non-regular file: {src}")
+    euid = _spool._euid()
+    if euid is not None and st.st_uid != euid:
+        raise _spool.SpoolSecurityError(f"File {src} owned by another uid")
+    dst = dest_dir / _claim_name(filename, cleanup_tag=cleanup_tag)
+    try:
+        os.replace(str(src), str(dst))
+    except FileNotFoundError:
+        return None
+    return dst
+
+
+def _give_back(claim: Path, target_name: str, *, cleanup_tag: str | None = None) -> Path:
+    """Return a claimed file to pending without ever overwriting an existing file.
+
+    Prefers ``os.link`` (atomic, refuses overwrite with ``FileExistsError``)
+    followed by unlinking ``claim``. When ``target_name`` is occupied by a
+    different file or hard links are unsupported, publishes under a fresh
+    unique pending filename instead of clobbering ``target_name``.
+    """
+    dest = claim.parent
+    preferred = dest / target_name if _safe_name(target_name) else None
+    if preferred is not None:
+        try:
+            os.link(str(claim), str(preferred))
+        except FileExistsError:
+            if _same_inode(claim, preferred):
+                try:
+                    os.unlink(str(claim))
+                except FileNotFoundError:
+                    pass
+                _spool._fsync_dir(dest)
+                return preferred
+        except OSError as exc:
+            if exc.errno not in _LINK_UNSUPPORTED_ERRNOS and os.name != "nt":
+                raise
+            if os.name == "nt":
+                try:
+                    os.rename(str(claim), str(preferred))
+                except FileExistsError:
+                    pass
+                else:
+                    _spool._fsync_dir(dest)
+                    return preferred
+        else:
+            try:
+                os.unlink(str(claim))
+            except FileNotFoundError:
+                pass
+            _spool._fsync_dir(dest)
+            return preferred
+    for _ in range(8):
+        fresh = dest / _fresh_recovered_name(target_name, cleanup_tag=cleanup_tag)
+        try:
+            os.link(str(claim), str(fresh))
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            if exc.errno not in _LINK_UNSUPPORTED_ERRNOS and os.name != "nt":
+                raise
+            if os.name != "nt" and os.path.lexists(fresh):
+                continue
+            try:
+                os.rename(str(claim), str(fresh))
+            except FileExistsError:
+                continue
+            _spool._fsync_dir(dest)
+            return fresh
+        else:
+            try:
+                os.unlink(str(claim))
+            except FileNotFoundError:
+                pass
+            _spool._fsync_dir(dest)
+            return fresh
+    raise OSError(errno.EEXIST, f"Could not restore claimed file: {claim}")
+
+
+def _try_give_back(
+    claim: Path, target_name: str, *, cleanup_tag: str | None = None
+) -> Path | None:
+    """Best-effort ``_give_back`` used while already handling an error."""
+    try:
+        return _give_back(claim, target_name, cleanup_tag=cleanup_tag)
+    except OSError:
+        return None
 
 
 def _rewrite_pending(
     dest_dir: Path, filename: str, envelope: Mapping[str, Any], seen: bytes
-) -> bool:
+) -> Path | None:
     """Write a pending file again under its name, if it still holds the bytes ``seen``.
 
-    The new file is whole on disk (mode 0600) before the old one is read
-    again and replaced, so that the hook has as little time as can be to
-    write the file once more in between. False when the file has changed or
-    is gone: nothing is written then.
+    Uses claim-by-rename so a concurrent outbox republication under ``filename``
+    is never overwritten: the staged replacement is written (mode 0600), the
+    existing file is moved aside with :func:`_move_aside`, its claimed bytes
+    are compared with ``seen``, and only on an exact match is the staged file
+    published at ``filename`` (or a fresh pending name on POSIX filesystems
+    without hard links) without overwriting any concurrent replacement.
+    Returns the published ``Path``, or ``None`` on mismatch, collision, or
+    vanished source (after returning the claimed file via :func:`_give_back`).
+    Raises ``OSError``, and writes nothing, when ``dest_dir`` is unsafe.
     """
+    _spool.ensure_secure_dir(dest_dir, root_boundary=dest_dir)
     final = dest_dir / filename
-    staged = _spool._stage_bytes_temp(dest_dir, filename, _envelope_bytes(envelope))
-    replaced = False
+    stem = hashlib.sha256(filename.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    staged: Path | None = _spool._stage_bytes_temp(dest_dir, stem, _envelope_bytes(envelope))
+    claim: Path | None = None
+    published_path: Path | None = None
     try:
-        if _unchanged(final, seen):
-            os.replace(str(staged), str(final))
-            replaced = True
+        try:
+            claim = _move_aside(dest_dir, filename)
+        except OSError as exc:
+            if _read_failure(exc) == "changed":
+                return None
+            raise
+        if claim is None:
+            return None
+        try:
+            claimed_raw = _spool._open_regular_nofollow_read(claim)
+        except OSError as exc:
+            _try_give_back(claim, filename)
+            claim = None
+            if _read_failure(exc) == "unreadable":
+                raise
+            return None
+        if claimed_raw != seen:
+            _give_back(claim, filename)
+            claim = None
+            return None
+        assert staged is not None
+        try:
+            os.link(str(staged), str(final))
+            published_path = final
+        except FileExistsError:
+            _give_back(claim, filename)
+            claim = None
+            return None
+        except OSError as exc:
+            if exc.errno not in _LINK_UNSUPPORTED_ERRNOS and os.name != "nt":
+                _try_give_back(claim, filename)
+                claim = None
+                raise
+            if os.name == "nt":
+                try:
+                    os.rename(str(staged), str(final))
+                    staged = None
+                    published_path = final
+                except FileExistsError:
+                    _give_back(claim, filename)
+                    claim = None
+                    return None
+                except OSError:
+                    _try_give_back(claim, filename)
+                    claim = None
+                    raise
+            else:
+                try:
+                    published_path = _give_back(staged, filename)
+                except OSError:
+                    _try_give_back(claim, filename)
+                    claim = None
+                    raise
+                staged = None
+        try:
+            _unlink(claim)
+        except FileNotFoundError:
+            pass
+        claim = None
     finally:
-        if not replaced:
+        if staged is not None:
             try:
                 os.unlink(str(staged))
             except OSError:
                 pass
-    if replaced:
+    if published_path is not None:
         _spool._fsync_dir(dest_dir)
-    return replaced
+    return published_path
 
 
 def request_flush(dest_dir: Path) -> None:
     """Ask the next drain to send what is pending now, due or not."""
     # Only the presence of the marker is read: its version is its own.
     _spool.write_envelope_atomic(Path(dest_dir), {"version": 1}, filename=FLUSH_MARKER_FILENAME)
+
+
+def screen_envelope_for_streaming(
+    path: Path,
+    dest_dir: Path,
+    cfg: Any,
+    *,
+    extract_destination: Callable[[dict[str, Any], Any], Any],
+    stats: dict[str, Any],
+    raw: bytes | None = None,
+    expected_digest: str | None = None,
+    now: Callable[[], float] = time.time,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> StreamingSnapshot:
+    """Verify or rescreen a delegated pending file right before streaming it.
+
+    Closes the TOCTOU window between :func:`process_pending` returning a
+    delegated path and the streaming consumer opening it:
+
+    * If ``raw`` is supplied, it is used directly without reopening ``path``;
+      otherwise ``path`` is read once without following symlinks.
+    * When ``expected_digest`` is provided and equals ``sha256(raw)``, the
+      exact bytes match what :func:`process_pending` already screened and
+      :class:`StreamingSnapshot` ``("send", ...)`` is returned immediately.
+    * When the file changed in between (for example, outbox recovery rewrote
+      it with rows a load job already accepted) or ``expected_digest`` is
+      omitted, those exact bytes are rescreened against ``.load_completed.json``,
+      ``load-uncertain/``, and ``.load_batch.json`` using claim-by-rename.
+    """
+    runner = _Run(
+        [Path(path)],
+        dest_dir,
+        cfg,
+        None,
+        enabled=False,
+        extract_destination=extract_destination,
+        deadline=float(monotonic()) + HELD_RETRY_WAIT_S,
+        max_retry_age_s=0.0,
+        stats=stats,
+        force=False,
+        ignore_backoff=False,
+        now=now,
+        monotonic=monotonic,
+        sleep=time.sleep,
+        new_seal_id=_new_seal_id,
+    )
+    return runner.screen_for_streaming(
+        Path(path), raw=raw, expected_digest=expected_digest
+    )
 
 
 def process_pending(
@@ -1170,28 +1817,47 @@ def process_pending(
     :func:`uncertain_dir` when its job may have loaded the rows); 0 sets no
     limit. ``stats`` takes the counters of the envelope path (``rows_sent``,
     ``files_drained``, ``rows_dead_lettered``, ``files_dead_lettered``,
-    ``files_retried``, ``last_error``), four of this module
-    (``rows_uncertain``, ``files_uncertain``, and ``rows_already_handled``
-    and ``files_already_handled``: the rows taken out of pending files, and
-    the pending files removed, because the record of ended batches lists
-    them) and ``load_job``, the batch in flight (``job_id``, ``state``,
+    ``files_retried``, ``last_error``), five of this module
+    (``rows_uncertain``, ``files_uncertain``, ``rows_already_handled``,
+    ``files_already_handled``, and ``rows_already_loaded``: the subset of
+    already-handled rows skipped specifically because an earlier load job
+    accepted them, also returned on :attr:`BatchPass.rows_already_loaded`)
+    and ``load_job``, the batch in flight (``job_id``, ``state``,
     ``attempt``, ``rows``, ``bytes``, ``retry_age_s``) or None. A row taken
-    out because its file held it twice counts in ``rows_already_handled``,
-    and a row that joins a copy in :func:`uncertain_dir` after its batch
-    ended counts in ``rows_uncertain``.
+    out because its file held it twice counts in ``rows_already_handled``.
+    The rows and files a batch set aside are counted once, by the call that
+    lists the batch in the record of ended batches: the rows that are in a
+    copy then, and the files with such a row. A row that joins a copy in
+    :func:`uncertain_dir` after its batch ended counts in
+    ``rows_uncertain`` in the call that lists it in the record as copied.
 
-    An unfinished manifest is handled first in every call, whether
+    Leftover ``.load_claim-*`` (:data:`CLAIM_PREFIX`) files from an earlier
+    crash are recovered back into pending files at the start of every call;
+    callers should invoke :func:`process_pending` whenever any
+    :data:`CLAIM_PREFIX` file exists in ``dest_dir``, even when ``pending``
+    is empty. An unfinished manifest is handled first in every call, whether
     ``enabled`` or not, and so are pending files of batches that are over.
     With ``enabled`` false, every other pending file comes back in
     ``delegate``; with it true, ``delegate`` holds only the envelopes a load
-    job should not carry: the ones it cannot encode, the ones whose dataset
-    cannot be located, and, while a manifest is ``delegated``, every pending
-    file. In both cases the rows the record lists are taken out of a file
-    before it is sealed or comes back in ``delegate``. Files in ``held``
+    job should not carry: the ones it cannot encode, the ones with
+    ``attempts > 0`` (or invalid ``attempts``) that may already have been
+    tried via ``insertAll``, the ones with ``pending_dead_letters``, the
+    ones whose dataset cannot be located, and, while a manifest is
+    ``delegated``, every pending file. In both cases the rows the record
+    lists are taken out of a file before it is sealed or comes back in
+    ``delegate``. Callers that later open paths from ``delegate`` for
+    ``insertAll`` should pass each file through
+    :func:`screen_envelope_for_streaming` with
+    :attr:`BatchPass.delegated_digests` so concurrent outbox republication
+    cannot re-stream rows a load job already accepted. Files in ``held``
     belong to the unfinished batch, or hold a row of it and wait for its
     end, or could not be read while the record lists rows or a batch is
     unfinished (``last_error`` then starts with ``load_job_read_error``, and
-    ``wake_at`` says when to call again): the caller must leave them alone.
+    ``wake_at`` says when to call again; ``wake_at`` is always non-``None``
+    whenever ``held`` is non-empty or ``waiting`` is true): the caller must
+    leave them alone.
+    A file that cannot be read keeps no other file waiting, and it counts in
+    ``files_retried`` unless the call came before that time.
 
     A token fetch this module starts has the request timeout of the token
     provider cut to the time left before ``deadline``. A provider that
@@ -1201,7 +1867,10 @@ def process_pending(
     A failing local write or unlink does not raise ``OSError``: the call
     then holds every pending file, and a later call goes on from the
     manifest on disk. Every pending file is held as well while the manifest
-    or the record of ended batches cannot be read.
+    or the record of ended batches cannot be read, and when ``dest_dir`` or
+    a directory of copies in it is a symbolic link, belongs to another user
+    or is writable for everyone (``last_error`` then starts with
+    ``load_job_io_error``): nothing in it is read, written or removed.
     """
     return _Run(
         pending,
@@ -1283,23 +1952,32 @@ class _Run:
         self.gone: set[str] = set()
         # The record of ended batches, oldest first, and what it is searched by.
         self.ended: list[dict[str, Any]] = []
-        # File name: the digest of its rows, and their ids (see _drop_ended).
-        self.ended_files: dict[str, dict[str, str]] = {}
+        # File name: the digest of its rows, and {row_ids: is_loaded} (see _drop_ended).
+        # One digest can have the ids of more than one table.
+        self.ended_files: dict[str, dict[str, dict[str, bool]]] = {}
         self.ended_jobs: dict[str, str] = {}  # job id: outcome
-        # The ids of the listed rows (loaded, in a copy, in no copy yet): see _listed_rows.
-        self.ended_rows: tuple[set[str], set[str], dict[str, tuple[Any, Any]]] | None = None
-        # ``replayed_from``: the bytes of the pending replay files; see _replayed.
-        self.replays: dict[str, list[bytes]] | None = None
-        # Row id: (row, NDJSON line, envelope) of each such row in the pending files.
-        self.afloat: dict[str, list[tuple[Any, bytes, dict[str, Any]]]] | None = None
+        # Indexed row state from the completed record: see _listed_rows.
+        self.ended_rows: _ListedRows | None = None
+        # ``replayed_from``: (name, bytes) of pending replay files; see _replays.
+        self.replays: dict[str, list[tuple[str, bytes]]] | None = None
+        # The (name, bytes) of pending files sent again on purpose; see _resent.
+        self.resent: list[tuple[str, bytes]] | None = None
+        # Row id: (row, NDJSON line, envelope) of each such row in the pending
+        # files, for the rows of the unfinished batch; see _afloat.
+        self.afloat: dict[str, list[tuple[Any, bytes | None, dict[str, Any]]]] | None = None
         self.unlocated: set[tuple[str, str]] = set()  # (project, dataset) left to insertAll
         self.marker: tuple[int, int, int] | None = None  # the flush marker this call began with
         self.wake_at: float | None = None
         self.waiting = False
         self.did_work = False
+        self.rows_already_loaded = 0
+        self.delegated_digests: dict[str, str] = {}
+        self.visited: set[str] = set()
+        self.relocated_from: dict[str, str] = {}
         self.stop_sealing = False
         self.dropped = False  # a manifest was dropped: its files are sealed again
-        self.unread = False  # a pending file could not be read: see _may_send
+        self.unread = False  # a pending file could not be read: see _cannot_read
+        self.stepped = False  # and this call made the back-off of such files longer
         self.polls = 0
         self.reposted = False
 
@@ -1320,9 +1998,52 @@ class _Run:
         """Give every pending file back as held: the caller sends none of them another way."""
         self.stats["load_job"] = None
         held = frozenset(path.name for path in self.pending)
-        return BatchPass((), held, self.wake_at, False, self.did_work)
+        if held and self.wake_at is None:
+            self._wait(self.monotonic() + HELD_RETRY_WAIT_S, waiting=False)
+        return BatchPass(
+            (),
+            held,
+            self.wake_at,
+            False,
+            self.did_work,
+            rows_already_loaded=self.rows_already_loaded,
+        )
+
+    def _note_restored(self, path: Path) -> None:
+        """Make a restored pending file visible to this call."""
+        if path.name not in {p.name for p in self.pending}:
+            self.pending.append(path)
+            self.pending.sort(key=lambda p: p.name)
+        self.gone.discard(path.name)
+
+    def _recover_claims(self) -> None:
+        """Restore any leftover ``.load_claim-*`` files from an earlier crash back to pending."""
+        names = [name for name in sorted(os.listdir(self.dest)) if name.startswith(CLAIM_PREFIX)]
+        if not names:
+            return
+        euid = _spool._euid()
+        for name in names:
+            claim_path = self.dest / name
+            try:
+                st = os.lstat(claim_path)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise _spool.SpoolSecurityError(f"Refusing non-regular claim file: {claim_path}")
+            if euid is not None and st.st_uid != euid:
+                raise _spool.SpoolSecurityError(f"Claim file {claim_path} owned by another uid")
+            target, cleanup_tag = _parse_claim_name(name)
+            restored = _give_back(claim_path, target, cleanup_tag=cleanup_tag)
+            self._note_restored(restored)
+            self.did_work = True
 
     def _drain(self) -> BatchPass:
+        if os.path.lexists(self.dest):
+            # Before anything in it is read, written or removed: a directory that
+            # is a symbolic link, of another user or writable for everyone raises
+            # here, and run() holds every file. One that is not there is not made.
+            _spool.ensure_secure_dir(self.dest, root_boundary=self.dest)
+            self._recover_claims()
         if self.enabled and not _EXCLUSIVE_LOCK:
             self.enabled = False
             self._note(
@@ -1361,6 +2082,7 @@ class _Run:
             if self._advance(manifest) == "wait":
                 break
             manifest = None
+            self._forget()
             after_batch = after_batch or not was_handed_over
             self._ungate()
         return self._finish(manifest)
@@ -1381,11 +2103,22 @@ class _Run:
         # A batch may have ended, or be on its way, since a file was set apart
         # for insertAll: it is compared with the record, and the batch, as they are now.
         delegate, waits = self._for_insert_all(manifest, held, leaving)
-        if manifest is None and not self.enabled and not self.unread:
-            # Nothing here is this module's to try again, and every file could
-            # be read: the back-off of an earlier failure is over. While a file
-            # cannot be read the back-off stays, and grows: see _may_send.
+        if manifest is None and not self.enabled:
+            # Nothing here is this module's to try again: the back-off of an
+            # earlier failure is over.
             self._ungate()
+        if not self.unread:
+            # Clear the unread-file back-off only when no live pending file was
+            # left unvisited by this call (not when nothing was due, gated by
+            # another back-off, only polling an in-flight batch, or cut short
+            # before reading every candidate).
+            live = [p.name for p in self.pending if p.name not in self.gone]
+            remaining = [name for name in live if name not in held]
+            if not live or (
+                (not self.ended and manifest is None and not self.enabled)
+                or (bool(self.visited) and all(name in self.visited for name in remaining))
+            ):
+                _MEMORY_BACKOFF.pop(self.key + _UNREAD_KEY, None)
         held = held | waits
         if everything:
             left = bool(waits)
@@ -1400,6 +2133,8 @@ class _Run:
                 self._wait(self.monotonic(), waiting=True)
         if manifest is None and not left:
             self._clear_marker()
+        if (held or self.waiting) and self.wake_at is None:
+            self._wait(self.monotonic() + HELD_RETRY_WAIT_S, waiting=self.waiting)
         self.stats["load_job"] = None if manifest is None else {
             "job_id": manifest["job_id"],
             "state": manifest["state"],
@@ -1408,7 +2143,138 @@ class _Run:
             "bytes": manifest["payload_bytes"],
             "retry_age_s": manifest["retry_age_s"],
         }
-        return BatchPass(delegate, held, self.wake_at, self.waiting, self.did_work)
+        digests = (
+            types.MappingProxyType(dict(self.delegated_digests))
+            if self.delegated_digests
+            else _EMPTY_MAPPING
+        )
+        return BatchPass(
+            delegate,
+            held,
+            self.wake_at,
+            self.waiting,
+            self.did_work,
+            rows_already_loaded=self.rows_already_loaded,
+            delegated_digests=digests,
+        )
+
+    def screen_for_streaming(
+        self, path: Path, *, raw: bytes | None, expected_digest: str | None
+    ) -> StreamingSnapshot:
+        """Verify or rescreen one delegated file's exact snapshot for ``insertAll``."""
+        try:
+            if os.path.lexists(self.dest):
+                _spool.ensure_secure_dir(self.dest, root_boundary=self.dest)
+            if raw is None:
+                try:
+                    raw = _spool._open_regular_nofollow_read(path)
+                except OSError as exc:
+                    if _read_failure(exc) == "gone":
+                        return StreamingSnapshot("skip")
+                    self._note(f"load_job_read_error: {exc}")
+                    return StreamingSnapshot("hold", wake_at=self.monotonic() + HELD_RETRY_WAIT_S)
+            actual_digest = hashlib.sha256(raw).hexdigest()
+            if expected_digest is not None and actual_digest == expected_digest:
+                return StreamingSnapshot("send", raw=raw, envelope=_parse_object(raw), path=path)
+            manifest = self._read_manifest()
+            if manifest is _LEFT_ALONE:
+                return StreamingSnapshot(
+                    "hold",
+                    wake_at=(
+                        self.wake_at
+                        if self.wake_at is not None
+                        else self.monotonic() + HELD_RETRY_WAIT_S
+                    ),
+                )
+            record = self._read_state(
+                COMPLETED_FILENAME, "completed", COMPLETED_VERSION, _completed_problem
+            )
+            if record is _LEFT_ALONE:
+                return StreamingSnapshot(
+                    "hold",
+                    wake_at=(
+                        self.wake_at
+                        if self.wake_at is not None
+                        else self.monotonic() + HELD_RETRY_WAIT_S
+                    ),
+                )
+            if record is not None:
+                self._index(record["batches"])
+            in_flight: set[str] = set()
+            if manifest is not None and manifest["state"] != "delegated":
+                for entry in manifest["files"]:
+                    in_flight.update(_split_ids(entry["row_ids"]))
+            if not self.ended and not in_flight:
+                return StreamingSnapshot(
+                    "send", raw=raw, envelope=_parse_object(raw), did_work=self.did_work, path=path
+                )
+            envelope = _parse_object(raw)
+            rows = envelope.get("rows") if envelope is not None else None
+            if (
+                not _safe_name(path.name)
+                or envelope is None
+                or not isinstance(rows, list)
+                or not rows
+                or envelope.get("dry_run")
+            ):
+                return StreamingSnapshot(
+                    "send", raw=raw, envelope=envelope, did_work=self.did_work, path=path
+                )
+            destination = self._destination(envelope)
+            if destination is None:
+                return StreamingSnapshot(
+                    "send", raw=raw, envelope=envelope, did_work=self.did_work, path=path
+                )
+            kept = self._screen(path, raw, envelope, destination)
+            if kept is None:
+                if path.name in self.gone:
+                    return StreamingSnapshot(
+                        "skip",
+                        did_work=self.did_work,
+                        rows_already_loaded=self.rows_already_loaded,
+                    )
+                return StreamingSnapshot(
+                    "hold",
+                    wake_at=self.wake_at if self.wake_at is not None else self.monotonic(),
+                    did_work=self.did_work,
+                    rows_already_loaded=self.rows_already_loaded,
+                    path=path,
+                )
+            actual_path, kept_rows, _kept_lines, kept_ids = kept
+            if any(row_id in in_flight for row_id in kept_ids):
+                return StreamingSnapshot(
+                    "hold",
+                    wake_at=self.monotonic() + HELD_RETRY_WAIT_S,
+                    did_work=self.did_work,
+                    rows_already_loaded=self.rows_already_loaded,
+                    path=actual_path,
+                )
+            if len(kept_rows) != len(rows):
+                updated_env = dict(envelope, rows=kept_rows)
+                return StreamingSnapshot(
+                    "send",
+                    raw=_envelope_bytes(updated_env),
+                    envelope=updated_env,
+                    did_work=self.did_work,
+                    rows_already_loaded=self.rows_already_loaded,
+                    path=actual_path,
+                )
+            return StreamingSnapshot(
+                "send",
+                raw=raw,
+                envelope=envelope,
+                did_work=self.did_work,
+                rows_already_loaded=self.rows_already_loaded,
+                path=actual_path,
+            )
+        except OSError as exc:
+            self._note(f"load_job_io_error: {exc}")
+            return StreamingSnapshot(
+                "hold",
+                wake_at=self.monotonic() + HELD_RETRY_WAIT_S,
+                did_work=self.did_work,
+                rows_already_loaded=self.rows_already_loaded,
+            )
 
     # -- small helpers -------------------------------------------------------
 
@@ -1443,6 +2309,44 @@ class _Run:
     def _ungate(self) -> None:
         """The destination moves again: the back-off of an earlier local failure is over."""
         _MEMORY_BACKOFF.pop(self.key, None)
+
+    def _cannot_read(self, message: str) -> None:
+        """A pending file cannot be read now, for a reason that may pass: when to look again.
+
+        Such files have a back-off of their own, apart from the one of the
+        other local failures (see ``_set_gate``): that one stops a call
+        before it seals a batch, and a file that cannot be read must not
+        keep the files that can be read waiting. It grows by one step in a
+        call, however many files cannot be read, and only in a call made at
+        or after the time the last step set (or with ``ignore_backoff``): an
+        earlier call reports the file and the time to call again, and
+        changes nothing. A file counts in ``files_retried`` in a call that
+        takes a step. The back-off is over after a call that finds no file
+        unreadable (see ``_finish``).
+        """
+        key = self.key + _UNREAD_KEY
+        if not self.unread:
+            self.unread = True
+            failures, retry_at = _MEMORY_BACKOFF.get(key, (0, 0.0))
+            self.stepped = self.ignore_backoff or self.monotonic() >= retry_at
+            if self.stepped:
+                failures += 1
+                retry_at = self.monotonic() + _backoff_s(failures)
+                _MEMORY_BACKOFF[key] = (failures, retry_at)
+            self._wait(retry_at, waiting=False)
+        if self.stepped:
+            self._count("files_retried", 1)
+        self._note(message)
+
+    def _forget(self) -> None:
+        """Read the pending files again when they are needed next: they may have changed.
+
+        A batch was sent or ended since they were read: the hook, or someone
+        who runs a replay, can have written files in that time.
+        """
+        self.afloat = None
+        self.replays = None
+        self.resent = None
 
     def _get_token(self, fetch: Callable[..., Any] | None = None, **kwargs: Any) -> Any:
         """One token fetch of the client's provider, inside the deadline.
@@ -1639,47 +2543,104 @@ class _Run:
         self.ended_rows = None
         for batch in batches:
             self.ended_jobs[batch["job_id"]] = batch["outcome"]
+            is_loaded = batch["outcome"] == "loaded"
             for entry in batch["files"]:
                 if "copied" not in entry:  # a file with this key had no copy of all its rows
                     digests = self.ended_files.setdefault(entry["name"], {})
-                    digests[entry["rows_sha256"]] = entry["row_ids"]
+                    by_ids = digests.setdefault(entry["rows_sha256"], {})
+                    by_ids[entry["row_ids"]] = by_ids.get(entry["row_ids"], False) or is_loaded
 
-    def _listed_rows(self) -> tuple[set[str], set[str], dict[str, tuple[Any, Any]]]:
-        """The ids of the rows the record lists: loaded, in a copy, and in no copy yet.
+    def _listed_rows(self) -> _ListedRows:
+        """Index rows from the completed record: loaded (digests/prefixes), aside, and late.
 
-        The last are rows of an uncertain batch that were in no file when
-        the batch was listed (see ``_record``): each id with its batch and
-        its listed file, so that the row can follow the others when it
-        turns up (see ``_follow``).
+        Legacy v2 entries without ``row_digests`` fall back to id-only matching
+        (``loaded_any``). Entries with ``row_digests`` record per-row NDJSON
+        digests and outbox batch prefixes so changed-content re-imports from
+        other origins load while same-digest repeats and same-outbox-batch
+        ``metadata_only`` recoveries are skipped.
 
-        A row that was set aside can be sent again (a replay, a file put
-        back by hand), and its new batch can end without a load as well. The
-        last batch that lists it then says where it is: an id is in a copy,
-        or in no copy yet, and never both. An id that a file has more often
-        than its copy is in no copy yet.
+        For ``dead_letter`` and ``uncertain`` batches, ``aside`` and ``late``
+        record ``(batch, entry)`` of the latest batch for each row id.
         """
         if self.ended_rows is None:
-            loaded: set[str] = set()
-            aside: set[str] = set()
-            late: dict[str, tuple[Any, Any]] = {}
+            loaded_any: set[str] = set()
+            loaded_digests: dict[str, set[str]] = {}
+            loaded_prefixes: dict[str, set[str]] = {}
+            aside: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+            late: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
             for batch in self.ended:  # oldest first
                 for entry in batch["files"]:
-                    need = collections.Counter(_split_ids(entry["row_ids"]))
+                    ids = _split_ids(entry["row_ids"])
+                    entry_digests = (
+                        _split_digests(entry["row_digests"]) if "row_digests" in entry else None
+                    )
+                    entry_prefix = _outbox_batch_prefix(entry["name"])
                     if batch["outcome"] == "loaded":
-                        loaded.update(need)
+                        for idx, row_id in enumerate(ids):
+                            if entry_digests is None:
+                                loaded_any.add(row_id)
+                            else:
+                                loaded_digests.setdefault(row_id, set()).add(entry_digests[idx])
+                                if entry_prefix is not None:
+                                    loaded_prefixes.setdefault(row_id, set()).add(entry_prefix)
+                            aside.pop(row_id, None)
+                            late.pop(row_id, None)
                         continue
+                    need = collections.Counter(ids)
                     have = need
                     if "copied" in entry:
                         have = collections.Counter(_split_ids(entry["copied"]))
+                    entry_id_digests: dict[str, set[str]] = {}
+                    if entry_digests is not None:
+                        for row_id, digest in zip(ids, entry_digests):
+                            entry_id_digests.setdefault(row_id, set()).add(digest)
                     for row_id, count in need.items():
+                        already_loaded = (
+                            row_id in loaded_any
+                            or (
+                                entry_digests is not None
+                                and entry_id_digests[row_id].issubset(
+                                    loaded_digests.get(row_id, ())
+                                )
+                            )
+                            or (entry_digests is None and row_id in loaded_digests)
+                            or (
+                                entry_prefix is not None
+                                and entry_prefix in loaded_prefixes.get(row_id, ())
+                            )
+                        )
+                        if already_loaded:
+                            aside.pop(row_id, None)
+                            late.pop(row_id, None)
+                            continue
                         if have[row_id] < count:
-                            aside.discard(row_id)
+                            aside.pop(row_id, None)
                             late[row_id] = (batch, entry)
                         else:
-                            aside.add(row_id)
+                            aside[row_id] = (batch, entry)
                             late.pop(row_id, None)
-            self.ended_rows = (loaded, aside, late)
+            self.ended_rows = _ListedRows(
+                loaded_any, loaded_digests, loaded_prefixes, aside, late
+            )
         return self.ended_rows
+
+    @staticmethod
+    def _is_loaded(
+        row_id: str,
+        line: bytes | None,
+        pending_prefix: str | None,
+        listed: _ListedRows,
+    ) -> bool:
+        """Whether ``row_id`` from a pending file is already loaded under B-stem rules."""
+        if not row_id:
+            return False
+        if row_id in listed.loaded_any:
+            return True
+        if line is not None and _row_digest(line) in listed.loaded_digests.get(row_id, ()):
+            return True
+        if pending_prefix is not None and pending_prefix in listed.loaded_prefixes.get(row_id, ()):
+            return True
+        return False
 
     def _ended_parts(self, job_id: str) -> set[tuple[str, str]]:
         """The files the record lists for one job with all their rows in a copy, or loaded.
@@ -1698,28 +2659,52 @@ class _Run:
         """Remove the pending files that hold the rows of a batch that is over.
 
         The hook writes such a file when it could not clear its outbox: the
-        same name and the same rows as before. The rows were loaded, or they
-        wait in the copy that was made of them, so the file is removed and
-        nothing is sent. A file the manifest lists is left to its batch.
+        same name and the same rows as before, for the same table. The rows
+        were loaded, or they wait in the copy that was made of them, so the
+        file is removed and nothing is sent. A file the manifest lists is
+        left to its batch. A file with those rows for another table is a new
+        file: the ids of its rows, which cover the table, are not the listed
+        ones.
         A file that is sent again on purpose (a replay, or a dead-letter
         file put back by hand under the name its rows had) is not removed
         here: the screening takes its loaded rows out, and the others are
         sent. Nor is a file marked ``dry_run``: the caller decides on it.
-        Nor is a file with a row that the record lists in no copy since
-        then (the row was sent again, and that batch ended uncertain
-        without it): the screening puts the row into the copy of that batch.
-        Raises ``OSError`` when such a file cannot be read or removed now:
-        the call then holds every file.
+        Nor is a file with ``pending_dead_letters``: the screening takes the
+        listed rows out of it, and the caller still has rows of it to write
+        to dead-letter. Nor is a file with a row that the record lists in no
+        copy since then (the row was sent again, and that batch ended
+        uncertain without it): the screening puts the row into the copy of
+        that batch. Raises ``OSError`` when such a file cannot be read or
+        removed now: the call then holds every file.
         """
         if not self.ended_files:
             return
-        late = self._listed_rows()[2]
+        late = self._listed_rows().late
         listed = {e["name"] for e in manifest["files"]} if manifest is not None else set()
-        dropped = rows = 0
+        dropped = rows = loaded_rows = 0
+
+        def match_ended(
+            raw_bytes: bytes, digests: Mapping[str, Mapping[str, bool]]
+        ) -> tuple[int, bool] | None:
+            found = _rows_part(raw_bytes)
+            if found is None or found[0].get("pending_dead_letters"):
+                return None
+            if "replayed_from" in found[0] or "quarantined_at" in found[0]:
+                return None
+            if found[0].get("dry_run"):
+                return None
+            row_ids = self._ids_of(found[0])
+            known = digests.get(hashlib.sha256(found[1]).hexdigest())
+            if row_ids is None or known is None or row_ids not in known:
+                return None
+            if any(row_id in late for row_id in _split_ids(row_ids)):
+                return None
+            return len(found[0]["rows"]), known[row_ids]
+
         try:
-            for path in self.pending:
+            for path in list(self.pending):
                 digests = self.ended_files.get(path.name)
-                if digests is None or path.name in listed:
+                if digests is None or path.name in listed or not _safe_name(path.name):
                     continue
                 try:
                     raw = _spool._open_regular_nofollow_read(path)
@@ -1730,30 +2715,52 @@ class _Run:
                     if failure == "gone":
                         self.gone.add(path.name)
                     continue  # another kind of file took the name
-                found = _rows_part(raw)
-                if found is None or found[0].get("pending_dead_letters"):
-                    continue  # not a file a batch seals
-                if "replayed_from" in found[0] or "quarantined_at" in found[0]:
-                    continue  # sent again on purpose: see _screen
-                if found[0].get("dry_run"):
-                    continue  # the caller's dry-run guard decides on it
-                row_ids = digests.get(hashlib.sha256(found[1]).hexdigest())
-                if row_ids is None:
-                    continue  # other rows under the name of an ended file: a new file
-                if any(row_id in late for row_id in _split_ids(row_ids)):
-                    continue  # a row of it is in no copy yet: see _screen
+                matched = match_ended(raw, digests)
+                if matched is None:
+                    continue
                 try:
-                    _unlink(path)
+                    claim = _move_aside(self.dest, path.name)
+                except OSError as exc:
+                    if _read_failure(exc) == "changed":
+                        continue
+                    raise
+                if claim is None:
+                    self.gone.add(path.name)
+                    continue
+                try:
+                    claimed_raw = _spool._open_regular_nofollow_read(claim)
+                except OSError as exc:
+                    _try_give_back(claim, path.name)
+                    if _read_failure(exc) == "unreadable":
+                        raise
+                    continue
+                final_match = matched if claimed_raw == raw else match_ended(claimed_raw, digests)
+                if final_match is None:
+                    restored = _give_back(claim, path.name)
+                    self._note_restored(restored)
+                    continue
+                try:
+                    _unlink(claim)
                 except FileNotFoundError:
                     pass
+                except OSError:
+                    _try_give_back(claim, path.name)
+                    raise
                 self.gone.add(path.name)
                 dropped += 1
-                rows += len(found[0]["rows"])
+                rows += final_match[0]
+                if final_match[1]:
+                    loaded_rows += final_match[0]
         finally:
             if dropped:
                 _spool._fsync_dir(self.dest)
                 self._count("files_already_handled", dropped)
                 self._count("rows_already_handled", rows)
+                if loaded_rows:
+                    self._count("rows_already_loaded", loaded_rows)
+                    self.rows_already_loaded += loaded_rows
+                self.replays = None
+                self.resent = None
                 self.did_work = True
 
     def _screen(
@@ -1763,7 +2770,7 @@ class _Run:
         envelope: dict[str, Any],
         destination: Sequence[Any],
         sealing: bool = False,
-    ) -> tuple[list[Any], list[bytes | None], list[str]] | None:
+    ) -> tuple[Path, list[Any], list[bytes | None], list[str]] | None:
         """Take the rows the record of ended batches lists out of one pending file.
 
         ``raw`` are the bytes of the file and ``envelope`` what they hold.
@@ -1771,89 +2778,187 @@ class _Run:
         row a load job should not carry) and their ids. None when the file is
         not to be sent now: no row was left and it was removed (it is in
         ``gone``), or it changed while this call worked on it, and the next
-        call reads it again.
+        call reads it again. A file with ``pending_dead_letters`` is never
+        removed: the caller has rows of it to write to dead-letter. When no
+        row is left it is written again with no rows, and three empty lists
+        come back.
 
         A row the record lists as ``loaded`` is taken out of any file. A row
         it lists as set aside waits in its copy, and is taken out as well,
         unless the file is one that sends such rows again on purpose: a
         replay of dead-letter files, or a dead-letter file put back by hand.
+        Such a file sends a row of an uncertain batch only when it is the
+        copy of that batch, or a replay of it (see ``_authorizes_uncertain``):
+        the job may have loaded the row, and only that copy says that
+        someone has checked. From another file of that kind the row is taken
+        out while a copy still holds it (see ``_places``). When none does,
+        the file is the only place the row is in (the copy was replayed, and
+        the rows came back in a dead-letter file of another name), and the
+        row goes back to a copy (see ``_follow``).
         A row of an uncertain batch that no copy holds yet is put into its
-        copy first (see ``_follow``); one a load job should not carry stays.
+        copy first (see ``_follow``), also one that a load job should not
+        carry: insertAll must not send it either.
 
-        ``sealing``: the file is read for a batch. A row whose id an earlier
-        row of the file has is then taken out too: one job must not load an
-        event twice, and the file on disk must hold what the batch is sealed
-        from. A file that insertAll takes is not changed for that.
+        ``sealing``: the file is read for a batch. When one load job carries
+        the rows that are left (see ``_loadable``), a row whose id an earlier
+        row of the file has is taken out too: one job must not load an event
+        twice, and the file on disk must hold what the batch is sealed from.
+        A file that insertAll takes keeps such a row: there a row that is
+        refused must not have taken the place of a good one.
 
         Raises ``OSError`` when the file cannot be read again, written or
-        removed, or a copy cannot be read or written: the call then holds
-        every file.
+        removed, or a copy or the record cannot be read or written: the call
+        then holds every file.
         """
         rows = envelope["rows"]
         lines = _lines(rows)
         ids = _row_ids(destination, rows, lines)
         if not self.ended and not sealing:
-            return rows, lines, ids
-        loaded, aside, late = self._listed_rows()
+            return path, rows, lines, ids
+        listed = self._listed_rows()
         on_purpose = "replayed_from" in envelope or "quarantined_at" in envelope
+        pending_prefix = _outbox_batch_prefix(path.name)
         keep: list[int] = []
-        seen: set[str] = set()  # the ids of the rows kept so far
-        follow: list[tuple[str, Any, bytes]] = []  # rows for the copy of their batch
-        for at, (row_id, line) in enumerate(zip(ids, lines)):
-            if row_id in loaded or (row_id in aside and not on_purpose):
+        follow: list[tuple[str, Any, bytes | None]] = []  # rows for the copy of their batch
+        back: dict[str, tuple[Any, Any]] = {}  # of those, the ones whose copy is gone
+        places: dict[int, set[str]] = {}  # the ids a copy holds, by listed file: see _places
+        skipped_loaded = 0
+        for at, row_id in enumerate(ids):
+            if self._is_loaded(row_id, lines[at], pending_prefix, listed):
+                skipped_loaded += 1
                 continue
-            if row_id in late and line is not None and not on_purpose:
-                follow.append((row_id, rows[at], line))
-                continue
-            if sealing and row_id:
-                if row_id in seen:
+            aside_ref = listed.aside.get(row_id)
+            if aside_ref is not None:
+                batch, entry = aside_ref
+                if batch["outcome"] != "uncertain":
+                    if not on_purpose:
+                        continue
+                elif not _authorizes_uncertain(envelope, batch, entry):
+                    if on_purpose:
+                        if id(entry) not in places:
+                            places[id(entry)] = self._places(batch, entry, destination)
+                        if row_id not in places[id(entry)]:
+                            back[row_id] = aside_ref
+                            follow.append((row_id, rows[at], lines[at]))
                     continue
-                seen.add(row_id)
+            late_ref = listed.late.get(row_id)
+            if late_ref is not None:
+                batch, entry = late_ref
+                if not _authorizes_uncertain(envelope, batch, entry):
+                    follow.append((row_id, rows[at], lines[at]))
+                    continue
             keep.append(at)
+        if sealing and _loadable([lines[at] for at in keep]):
+            seen: set[str] = set()  # the ids of the rows kept so far
+            once: list[int] = []
+            for at in keep:
+                if ids[at] not in seen:
+                    seen.add(ids[at])
+                    once.append(at)
+            keep = once
         if len(keep) == len(rows):
-            return rows, lines, ids
-        followed = self._follow(envelope, destination, follow, late) if follow else 0
-        if keep:
-            left = dict(envelope, rows=[rows[at] for at in keep])
-            if not _rewrite_pending(self.dest, path.name, left, raw):
+            return path, rows, lines, ids
+        followed = 0
+        if follow:
+            files = {**listed.late, **back} if back else listed.late
+            followed = self._follow(envelope, destination, follow, files, back=back)
+        stays = bool(envelope.get("pending_dead_letters"))
+        left = [rows[at] for at in keep]
+        published_path = path
+        if keep or stays:
+            published = _rewrite_pending(self.dest, path.name, dict(envelope, rows=left), raw)
+            if published is None:
                 return self._changed()
+            published_path = published
+            if published_path != path:
+                self.gone.add(path.name)
+                self._note_restored(published_path)
+                self.visited.add(published_path.name)
+                self.relocated_from[published_path.name] = self.relocated_from.get(
+                    path.name, path.name
+                )
         else:
-            if not _unchanged(path, raw):
+            try:
+                claim = _move_aside(self.dest, path.name)
+            except OSError as exc:
+                if _read_failure(exc) == "changed":
+                    return self._changed()
+                raise
+            if claim is None:
                 return self._changed()
             try:
-                _unlink(path)
+                claimed_raw = _spool._open_regular_nofollow_read(claim)
+            except OSError as exc:
+                _try_give_back(claim, path.name)
+                if _read_failure(exc) == "unreadable":
+                    raise
+                return self._changed()
+            if claimed_raw != raw:
+                restored = _give_back(claim, path.name)
+                self._note_restored(restored)
+                return self._changed()
+            try:
+                _unlink(claim)
             except FileNotFoundError:
                 pass
+            except OSError:
+                _try_give_back(claim, path.name)
+                raise
             _spool._fsync_dir(self.dest)
             self.gone.add(path.name)
             self._count("files_already_handled", 1)
-        self._count("rows_already_handled", len(rows) - len(keep) - followed)
+        # ``followed`` can be more than the rows of this file: see _follow.
+        self._count("rows_already_handled", max(0, len(rows) - len(keep) - followed))
+        if skipped_loaded:
+            self._count("rows_already_loaded", skipped_loaded)
+            self.rows_already_loaded += skipped_loaded
+        self.replays = None
+        self.resent = None
         self.did_work = True
-        if not keep:
+        if not keep and not stays:
             return None
-        return left["rows"], [lines[at] for at in keep], [ids[at] for at in keep]
+        return published_path, left, [lines[at] for at in keep], [ids[at] for at in keep]
 
     def _follow(
         self,
         envelope: Mapping[str, Any],
         destination: Sequence[Any],
-        rows: Sequence[tuple[str, Any, bytes]],
+        rows: Sequence[tuple[str, Any, bytes | None]],
         late: Mapping[str, tuple[Any, Any]],
+        *,
+        back: Mapping[str, tuple[Any, Any]] | None = None,
     ) -> int:
         """Put rows of an uncertain batch that turn up after it was listed into its copies.
 
         The record lists every row of such a batch, also the ones that were
         in no file when it ended: the hook had not written them again yet.
-        Its job may have loaded them, so they must not go into a new job;
-        and it may not have, so they must not be lost. Each one joins the
-        copy of the file it was sealed in (see ``_join``), with the job the
-        record names. ``rows`` are (row id, row, NDJSON line) of the pending
-        file ``envelope``, and ``late`` has the batch and the listed file of
+        Its job may have loaded them, so they must not go into a new job,
+        and not through insertAll either; and it may not have, so they must
+        not be lost. Each one joins the copy of the file it was sealed in
+        (see ``_join``), with the job the record names, in the form it has
+        now: also a row that no load job carries (it has ``content_parts``).
+        ``rows`` are (row id, row, NDJSON line or None) of the pending file
+        ``envelope``, and ``late`` has the batch and the listed file of
         each id.
 
-        Returns how many rows a copy got now: a row its copy holds already
-        (a call was stopped before the pending file was written again) is
-        not written a second time. Raises ``OSError`` when a copy cannot be
+        The record then lists the rows as copied (see ``_list_copied``): the
+        same row, written once more, is taken out of its file from then on
+        and makes no copy again, whatever became of this copy in the
+        meantime. The order is the one of ``_set_aside``: the copy, the
+        record, and then the caller writes the pending file again.
+
+        A row can come here a second time: the record lists it as copied,
+        its copy was replayed, and it is back in a file that is sent again
+        on purpose and is not that copy, with no copy left that holds it
+        (see ``_screen``). It gets a place in a copy again, the record
+        stays as it is, and the row counts as one a copy got now.
+
+        Returns how many rows the record lists as copied now and did not
+        before, and how many came a second time; they count in
+        ``rows_uncertain``. The first is each row a copy
+        got now, and each row an earlier call put into a copy without
+        coming as far as the record, also one that was in no pending file
+        this time. Raises ``OSError`` when a copy or the record cannot be
         read or written.
         """
         groups: dict[int, tuple[Any, Any, dict[str, list[Any]]]] = {}  # one for a listed file
@@ -1861,7 +2966,7 @@ class _Run:
             batch, entry = late[row_id]
             group = groups.setdefault(id(entry), (batch, entry, {}))
             group[2].setdefault(row_id, []).append((row, line, envelope))
-        written = 0
+        grown = 0
         for batch, entry, more in groups.values():
             m = {
                 "state": "uncertain",
@@ -1877,14 +2982,119 @@ class _Run:
                     f"load_job_outcome_unknown: job {batch['job_id']} may have loaded these "
                     "rows; check the job before a replay"
                 )
-            written += self._join(m, entry, reason, held, more)[1]
-        if written:
-            self._count("rows_uncertain", written)
-            self.did_work = True
-        return written
+            added_ids: list[str] = []
+            copied, wrote = self._join(m, entry, reason, held, more, added_out=added_ids)
+            self.did_work = self.did_work or wrote
+            if "copied" in entry:
+                grown += self._list_copied(entry, copied)
+            if back:
+                # Rows already listed as copied that came a second time and got a copy again.
+                grown += sum(1 for row_id in added_ids if row_id in back)
+        self._count("rows_uncertain", grown)
+        return grown
+
+    def _list_copied(self, entry: Mapping[str, Any], copied: str) -> int:
+        """List rows of a file of an ended uncertain batch as copied; returns how many more.
+
+        ``entry`` is the listed file (it has ``copied``), and ``copied`` the
+        ids of its rows that have a place now (see ``_join``). The record
+        keeps what it listed before: a row that was in a copy once is not
+        waited for again when that copy was moved or removed. So the file
+        then lists each id as often as it did, or as ``copied`` has it if
+        that is more; a file with every row copied has the key no longer.
+        Nothing is written when no row is new. Raises ``OSError`` when the
+        record cannot be written.
+        """
+        was = collections.Counter(_split_ids(entry["copied"]))
+        now = was | collections.Counter(_split_ids(copied))
+        grown = sum(now.values()) - sum(was.values())
+        if not grown:
+            return 0
+        ids = []
+        for row_id in _split_ids(entry["row_ids"]):  # in the order of the sealed file
+            if now[row_id] > 0:
+                now[row_id] -= 1
+                ids.append(row_id)
+        listed = {key: value for key, value in entry.items() if key != "copied"}
+        if len(ids) < entry["rows"]:
+            listed["copied"] = "".join(ids)
+        batches = [
+            dict(batch, files=[listed if e is entry else e for e in batch["files"]])
+            for batch in self.ended
+        ]
+        _save_completed(self.dest, {"version": COMPLETED_VERSION, "batches": batches})
+        self._index(batches)
+        self.did_work = True
+        return grown
+
+    def _places(
+        self, batch: Mapping[str, Any], entry: Mapping[str, Any], destination: Sequence[Any]
+    ) -> set[str]:
+        """The ids of the rows of one file of an uncertain batch that a copy holds now.
+
+        ``entry`` is the listed file. Its copy can be in :func:`uncertain_dir`,
+        under its name or under one with ``-1`` (``-2``, ...); in dead-letter,
+        where it waits for a replay once it was moved; or in the pending
+        files again: a replay of it, or the copy itself, put back by hand
+        (see ``_authorizes_uncertain``). Each of them sends its rows again,
+        or waits for someone to say so. A row of the file with its id in
+        none of them has no copy any more: the copy was replayed, and what
+        became of the rows then is not known here (they were sent, or
+        refused and written to dead-letter under another name). Raises
+        ``OSError`` when a copy or a pending file cannot be read now:
+        nothing is decided from what is there then.
+        """
+        job_id = batch["job_id"]
+        dest_key = tuple(destination[:3])
+        held: list[dict[str, Any]] = []
+        for folder in (uncertain_dir(self.dest), _spool.dead_letter_dir(self.dest)):
+            try:
+                _check_copy_dir(folder)
+                names = sorted(os.listdir(folder))
+            except OSError as exc:
+                if _vanished(exc):
+                    continue
+                raise
+            for name in names:
+                if not _is_uncertain_copy_name(name, entry, job_id):
+                    continue
+                try:
+                    raw = _read_copy(folder / name)
+                except OSError as exc:
+                    if not _vanished(exc):
+                        raise
+                    continue
+                envelope = _parse_object(raw)
+                if (
+                    envelope is not None
+                    and not envelope.get("dry_run")
+                    and envelope.get("job_id") == job_id
+                ):
+                    env_dest = self._destination(envelope)
+                    if env_dest is not None and tuple(env_dest[:3]) == dest_key:
+                        held.append(envelope)
+        for name, raw in self._resent():
+            if name in self.gone:
+                continue
+            envelope = _parse_object(raw)
+            if envelope is None or not _authorizes_uncertain(envelope, batch, entry):
+                continue
+            env_dest = self._destination(envelope)
+            if env_dest is None or tuple(env_dest[:3]) != dest_key:
+                continue
+            held.append(envelope)
+        ids: set[str] = set()
+        for envelope in held:
+            rows = envelope.get("rows")
+            if isinstance(rows, list):
+                ids.update(_row_ids(destination, rows, _lines(rows)))
+        ids.discard("")
+        return ids
 
     def _changed(self) -> None:
         """A pending file changed while this call worked on it: the next call reads it again."""
+        self.replays = None
+        self.resent = None
         self._wait(self.monotonic(), waiting=True)
 
     def _for_insert_all(
@@ -1906,20 +3116,32 @@ class _Run:
             for entry in manifest["files"]:
                 in_flight.update(_split_ids(entry["row_ids"]))
         delegate: list[Path] = []
+        seen_delegate: set[str] = set()
         waits: set[str] = set()
-        for path in paths:
+        for path in list(paths):
             name = path.name
-            if name in held or name in self.gone:
+            if name in held or name in self.gone or name in seen_delegate:
                 continue
-            if (self.ended or in_flight) and not self._may_send(path, in_flight):
-                if name not in self.gone:
-                    waits.add(name)
-                continue
-            delegate.append(path)
+            if self.ended or in_flight:
+                ready, wait_name = self._may_send(path, in_flight)
+                if ready is None:
+                    if wait_name is not None and wait_name not in self.gone:
+                        waits.add(wait_name)
+                    continue
+                if ready.name not in seen_delegate:
+                    seen_delegate.add(ready.name)
+                    delegate.append(ready)
+            else:
+                seen_delegate.add(name)
+                delegate.append(path)
         return tuple(delegate), frozenset(waits)
 
-    def _may_send(self, path: Path, in_flight: set[str]) -> bool:
-        """Screen one file insertAll is to take; False when it was removed or has to wait.
+    def _may_send(self, path: Path, in_flight: set[str]) -> tuple[Path | None, str | None]:
+        """Screen one file insertAll is to take.
+
+        Returns ``(ready_path, None)`` when ready to send, ``(None, None)``
+        when removed or vanished, or ``(None, wait_name)`` when ``wait_name``
+        must stay held.
 
         A file that is not an envelope with rows for a valid destination is
         not screened: the caller's own path decides on it. Nor is a name
@@ -1927,42 +3149,50 @@ class _Run:
         that path refuses it. A file that cannot be read for a reason that
         may pass (no file descriptor left, EIO) has to wait: it may hold a
         row the record lists or one of the unfinished batch. The call is
-        then made again after a back-off, a longer one each time while the
-        file cannot be read, also with the transport off (see ``_finish``);
-        a back-off that already runs is not made longer, so that the
-        unfinished batch is not kept waiting.
+        then made again after the back-off of such files, a longer one each
+        time while one cannot be read, also with the transport off (see
+        ``_cannot_read``). A file with ``pending_dead_letters`` is screened
+        as any other: the caller sends its rows too.
         """
         if not _safe_name(path.name):
-            return True
+            self.visited.add(path.name)
+            return path, None
         try:
             raw = _spool._open_regular_nofollow_read(path)
         except OSError as exc:
             failure = _read_failure(exc)
             if failure == "gone":
                 self.gone.add(path.name)
-                return False
+                return None, None
             if failure == "changed":
-                return True
-            message = f"load_job_read_error: {exc}"
-            self.unread = True
-            if self._gated():
-                self._note(message)
-            else:
-                self._set_gate(message, 1)
-            return False
+                self.visited.add(path.name)
+                return path, None
+            self._cannot_read(f"load_job_read_error: {exc}")
+            return None, path.name
+        self.visited.add(path.name)
         envelope = _parse_object(raw)
         rows = envelope.get("rows") if envelope is not None else None
         if envelope is None or not isinstance(rows, list) or not rows:
-            return True
-        if envelope.get("dry_run") or envelope.get("pending_dead_letters"):
-            return True
+            self.delegated_digests[path.name] = hashlib.sha256(raw).hexdigest()
+            return path, None
+        if envelope.get("dry_run"):
+            self.delegated_digests[path.name] = hashlib.sha256(raw).hexdigest()
+            return path, None
         destination = self._destination(envelope)
         if destination is None:
-            return True
+            self.delegated_digests[path.name] = hashlib.sha256(raw).hexdigest()
+            return path, None
         kept = self._screen(path, raw, envelope, destination)
         if kept is None:
-            return False
-        return not any(row_id in in_flight for row_id in kept[2])
+            return None, (None if path.name in self.gone else path.name)
+        actual_path, kept_rows, _kept_lines, kept_ids = kept
+        if any(row_id in in_flight for row_id in kept_ids):
+            return None, actual_path.name
+        final_raw = (
+            raw if len(kept_rows) == len(rows) else _envelope_bytes(dict(envelope, rows=kept_rows))
+        )
+        self.delegated_digests[actual_path.name] = hashlib.sha256(final_raw).hexdigest()
+        return actual_path, None
 
     def _destination(self, envelope: dict[str, Any]) -> Any:
         """The checked destination of an envelope, or None when it has no valid one."""
@@ -1970,6 +3200,42 @@ class _Run:
             return _checked_destination(self.extract_destination(envelope, self.cfg))
         except Exception:  # a broken envelope must not stop the drain
             return None
+
+    def _same_table(self, envelope: dict[str, Any], destination: Mapping[str, Any]) -> bool:
+        """Whether ``envelope`` names the same destination table as ``destination``."""
+        env_dest = self._destination(envelope)
+        if env_dest is None:
+            return False
+        table = (destination["project"], destination["dataset"], destination["table"])
+        return tuple(env_dest[:3]) == table
+
+    def _ids_of(self, envelope: dict[str, Any]) -> str | None:
+        """The ids of the rows of ``envelope``, one after the other, for the table it names.
+
+        None when it names no valid table: its rows are the ones of no batch.
+        """
+        destination = self._destination(envelope)
+        if destination is None:
+            return None
+        rows = envelope["rows"]
+        return "".join(_row_ids(destination, rows, _lines(rows)))
+
+    def _sealed(
+        self, raw: bytes, entry: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], bytes] | None:
+        """As ``_sealed_part``, for the file that has the name of a listed one now.
+
+        The sealed digest covers the rows, and not what the envelope says
+        about them. A file marked ``dry_run`` or carrying
+        ``pending_dead_letters`` is not the sealed file: no batch seals one,
+        so it was written since, and the caller decides on it. Nor is a file
+        with the same rows for another table: the ids of its rows, which
+        cover the table, are not the listed ones. Both stay where they are.
+        """
+        found = _sealed_part(raw, entry)
+        if found is None or found[0].get("dry_run") or found[0].get("pending_dead_letters"):
+            return None
+        return found if self._ids_of(found[0]) == entry["row_ids"] else None
 
     def _record(
         self, m: Mapping[str, Any], outcome: str, files: Sequence[Mapping[str, Any]]
@@ -1996,6 +3262,8 @@ class _Run:
         batch["files"] = []
         for e in files:
             listed = {key: e[key] for key in ("name", "rows_sha256", "rows", "row_ids")}
+            if "row_digests" in e:
+                listed["row_digests"] = e["row_digests"]
             if "copied" in e:
                 listed["copied"] = e["copied"]
             batch["files"].append(listed)
@@ -2035,6 +3303,7 @@ class _Run:
                 seen[path.name] = (0, -math.inf)  # age unknown: reading it decides
             else:
                 seen[path.name] = (st.st_size, st.st_mtime)
+        self.relocated_from.clear()
         todo = [path for path in todo if path.name in seen]
         if not todo:
             return None
@@ -2050,7 +3319,13 @@ class _Run:
             if not (asked or full):
                 # The pending files as a whole are due, but some of them are left
                 # to insertAll: what counts is the files that make this batch.
-                if not self._due([seen[item.path.name] for item in batch], after_batch):
+                batch_seen = [
+                    seen[item.path.name]
+                    if item.path.name in seen
+                    else seen[self.relocated_from[item.path.name]]
+                    for item in batch
+                ]
+                if not self._due(batch_seen, after_batch):
                     continue
             sealed = self._write_seal(batch)
             if sealed is not _DELEGATED:
@@ -2102,17 +3377,17 @@ class _Run:
             if item is None:
                 continue
             if batch and item.destination != batch[0].destination:
-                rest.append(path)
+                rest.append(item.path)
                 continue
             ids = _split_ids(item.row_ids)
             if any(row_id in taken for row_id in ids):
                 # The same row in a second file (the hook was stopped while it wrote
                 # its files again): one job must not load it twice. The file waits
                 # until the record lists this batch, and the row is then taken out.
-                rest.append(path)
+                rest.append(item.path)
                 continue
             if batch and size + len(item.part) > self.max_bytes:
-                return batch, True, rest + todo[index:]
+                return batch, True, rest + [item.path] + todo[index + 1 :]
             batch.append(item)
             size += len(item.part)
             taken.update(ids)
@@ -2125,10 +3400,14 @@ class _Run:
         """Read one candidate; delegate it if a load job should not carry it.
 
         The rows the record of ended batches lists are taken out of it first,
-        and the rows it holds a second time (see ``_screen``), also when the
-        file is then delegated.
+        also when the file is then delegated, and the rows it holds a second
+        time when a load job carries it (see ``_screen``). A file with
+        ``pending_dead_letters`` is always delegated, as it is: the caller
+        has rows of it to write to dead-letter, and its other rows are
+        screened before the caller gets it (see ``_may_send``).
         """
         if not _safe_name(path.name):
+            self.visited.add(path.name)
             self._delegate(path)
             return None
         try:
@@ -2141,6 +3420,7 @@ class _Run:
                 # and holds it when it still cannot be read and may hold a listed row.
                 self._delegate(path)
             return None
+        self.visited.add(path.name)
         envelope = _parse_object(raw)
         if envelope is None:
             self._delegate(path)
@@ -2151,7 +3431,12 @@ class _Run:
             self.stop_sealing = True
             return None
         rows = envelope.get("rows")
-        if envelope.get("pending_dead_letters") or not isinstance(rows, list) or not rows:
+        if (
+            envelope.get("pending_dead_letters")
+            or _has_streaming_attempts(envelope)
+            or not isinstance(rows, list)
+            or not rows
+        ):
             self._delegate(path)
             return None
         destination = self._destination(envelope)
@@ -2161,16 +3446,14 @@ class _Run:
         kept = self._screen(path, raw, envelope, destination, sealing=True)
         if kept is None:
             return None  # no row is left to send, or the next call reads the file again
-        rows, lines, ids = kept
-        if any(line is None for line in lines):
-            self._delegate(path)
+        actual_path, rows, lines, ids = kept
+        if not _loadable(lines):
+            self._delegate(actual_path)
             return None
         part = b"".join(lines)
-        if len(part) > HARD_MAX_BYTES:
-            self._delegate(path)
-            return None
         digest = hashlib.sha256(part).hexdigest()
-        return _Item(path, destination, digest, len(rows), part, "".join(ids))
+        row_digests = "".join(_row_digest(line) for line in lines if line is not None)
+        return _Item(actual_path, destination, digest, len(rows), part, "".join(ids), row_digests)
 
     def _write_seal(self, batch: list[_Item]) -> Any:
         """Write the manifest of ``batch`` and return it.
@@ -2214,6 +3497,7 @@ class _Run:
                     "rows_sha256": item.digest,
                     "rows": item.rows,
                     "row_ids": item.row_ids,
+                    "row_digests": item.row_digests,
                 }
                 for item in batch
             ],
@@ -2325,6 +3609,7 @@ class _Run:
     def _advance(self, m: dict[str, Any]) -> str:
         self.polls = 0
         self.reposted = False
+        self._forget()  # what was read while a batch was sealed is old after its upload
         while True:
             if m["state"] in ("failed", "uncertain"):
                 result = self._set_aside(m)
@@ -2826,10 +4111,101 @@ class _Run:
         return "done"
 
     def _copy_path(self, m: Mapping[str, Any], entry: Mapping[str, Any]) -> Path:
-        """Where the rows of one listed file are set aside: the same path on every try."""
-        if m["state"] == "uncertain":
-            return uncertain_dir(self.dest) / _uncertain_name(entry, m["job_id"])
-        return _spool.dead_letter_dir(self.dest) / _dead_letter_name(entry)
+        """Where the rows of one listed file are set aside: the same path on every try.
+
+        For a failed batch, if the base dead-letter name is held by a live copy
+        of another table or a ``dry_run`` file, a numbered sibling ``-1``
+        (``-2``, ...) is used instead so neither copy is overwritten; any
+        existing numbered sibling for this table is reused on retry.
+
+        For an uncertain batch, its copy is moved to dead-letter by hand once
+        the job was checked, and waits there for a replay under the name it
+        has. While a file of that name is there, the rows of the listed file
+        go to a copy of another name, with ``-1`` (``-2``, ...) before the
+        ``.json``: moved in its turn, that one is not written over the first.
+        """
+        if m["state"] != "uncertain":
+            folder = _spool.dead_letter_dir(self.dest)
+            base = _dead_letter_name(entry)
+            try:
+                _check_copy_dir(folder)
+                names = sorted(os.listdir(folder))
+            except OSError as exc:
+                if _vanished(exc):
+                    return folder / base
+                raise
+            siblings = [name for name in names if _is_dead_letter_copy_name(name, entry)]
+            if not siblings:
+                return folder / base
+            occupied: set[str] = set()
+            fallback_same_table: Path | None = None
+            for name in siblings:
+                cand = folder / name
+                try:
+                    raw = _read_copy(cand)
+                except OSError as exc:
+                    if _vanished(exc):
+                        continue
+                    raise
+                existing = _parse_object(raw)
+                if existing is None:
+                    continue
+                if existing.get("dry_run"):
+                    occupied.add(name)
+                    continue
+                if self._destination(existing) is None:
+                    continue
+                if self._same_table(existing, m["destination"]):
+                    if self._copy_part(m, entry, raw) is not None:
+                        return cand
+                    if fallback_same_table is None:
+                        fallback_same_table = cand
+                else:
+                    occupied.add(name)
+            if fallback_same_table is not None:
+                return fallback_same_table
+            stem = base[: -len(".json")]
+            name = base
+            taken = 0
+            while name in occupied:
+                taken += 1
+                name = f"{stem}-{taken}.json"
+            return folder / name
+        folder = uncertain_dir(self.dest)
+        name = _uncertain_name(entry, m["job_id"])
+        stem = name[: -len(".json")]
+        waiting = _spool.dead_letter_dir(self.dest)
+        try:
+            _check_copy_dir(folder)
+            names = sorted(os.listdir(folder))
+        except OSError as exc:
+            if not _vanished(exc):
+                raise
+            names = []
+        for cand_name in names:
+            if not _is_uncertain_copy_name(cand_name, entry, m["job_id"]):
+                continue
+            if os.path.lexists(waiting / cand_name):
+                continue
+            cand = folder / cand_name
+            try:
+                raw = _read_copy(cand)
+            except OSError as exc:
+                if _vanished(exc):
+                    continue
+                raise
+            envelope = _parse_object(raw)
+            if (
+                envelope is not None
+                and envelope.get("job_id") == m["job_id"]
+                and self._copy_part(m, entry, raw) is not None
+            ):
+                return cand
+        taken = 0
+        while os.path.lexists(waiting / name):
+            taken += 1
+            name = f"{stem}-{taken}.json"
+        return folder / name
 
     def _copy_part(
         self, m: Mapping[str, Any], entry: Mapping[str, Any], raw: bytes
@@ -2838,10 +4214,17 @@ class _Run:
 
         ``entry`` itself when they are the sealed rows: a copy is made of
         those. The copy of an uncertain batch can also hold some of them
-        only, the ones that were found in other files (see ``_adrift``):
+        only, the ones that were found in other files (see ``_adrift``),
+        or a row in another form than the sealed one (see ``_follow``):
         then the count and the ids of these (see ``_listed_part``). None
-        when ``raw`` holds anything else.
+        when ``raw`` is ``dry_run``, targets another table, or holds anything
+        else.
         """
+        envelope = _parse_object(raw)
+        if envelope is None or envelope.get("dry_run"):
+            return None
+        if not self._same_table(envelope, m["destination"]):
+            return None
         if _sealed_part(raw, entry) is not None:
             return entry
         return _listed_part(raw, entry, m["destination"])
@@ -2853,7 +4236,7 @@ class _Run:
         envelope: Mapping[str, Any],
         reason: str,
         part: Mapping[str, Any],
-    ) -> None:
+    ) -> bool:
         """Set rows of one sealed file aside, once: the rows of ``envelope``.
 
         ``part`` is what the record lists for them: ``entry`` when they are
@@ -2865,25 +4248,31 @@ class _Run:
         no second one. Nor does it when a replay took the copy back to the
         pending files in the meantime (see ``_replayed``). A file of that
         name with other rows, or with another job, is written over.
-        Raises ``OSError`` when the name is held by something that is not a
-        regular file of this user: nothing is written through it, and the
-        source stays.
+        Returns whether a copy was written now. Raises ``OSError`` when the
+        name is held by something that is not a regular file of this user,
+        or its directory is not one to write in: nothing is written through
+        them, and the source stays.
         """
         path = self._copy_path(m, entry)
         uncertain = m["state"] == "uncertain"
         rows = envelope["rows"]
         _spool.ensure_secure_dir(path.parent, root_boundary=self.dest)
         try:
-            existing = _parse_object(_spool._open_regular_nofollow_read(path))
+            existing = _parse_object(_read_copy(path))
         except OSError as exc:
             if not _vanished(exc):
                 raise
             existing = None
-        if existing is not None and existing.get("rows") == rows:
+        if (
+            existing is not None
+            and not existing.get("dry_run")
+            and self._same_table(existing, m["destination"])
+            and existing.get("rows") == rows
+        ):
             if not uncertain or existing.get("job_id") == m["job_id"]:
-                return
-        if self._replayed(path.name, m, entry, part):
-            return
+                return False
+        if self._replayed(m, entry, part):
+            return False
         now = self.now()
         if uncertain:
             _write_uncertain(
@@ -2893,10 +4282,92 @@ class _Run:
             _write_dead_letter(
                 path.parent, path.name, _dead_letter_envelope(envelope, rows, reason, now)
             )
+        return True
+
+    def _replays(self) -> dict[str, list[tuple[str, bytes]]]:
+        """The pending files of replays: ``(name, bytes)`` of each, by the dead-letter file it names.
+
+        Excludes ``dry_run`` files. Read once for a batch (see ``_forget``),
+        and kept only when each of them was read: after an error, the next
+        look reads them again, and does not go on as if the ones not read
+        were not there. Raises ``OSError`` when a replay file cannot be read now.
+        """
+        if self.replays is None:
+            replays: dict[str, list[tuple[str, bytes]]] = {}
+            for name in sorted(os.listdir(self.dest)):
+                if not name.startswith(_REPLAY_PREFIX) or not _spool._is_pending_filename(name):
+                    continue
+                try:
+                    raw = _spool._open_regular_nofollow_read(self.dest / name)
+                except OSError as exc:
+                    if _read_failure(exc) == "unreadable":
+                        raise
+                    continue  # gone, or not a file a replay wrote
+                envelope = _parse_object(raw)
+                if envelope is None or envelope.get("dry_run"):
+                    continue
+                source = envelope.get("replayed_from")
+                if isinstance(source, str):
+                    replays.setdefault(source, []).append((name, raw))
+            self.replays = replays
+        return self.replays
+
+    def _resent(self) -> list[tuple[str, bytes]]:
+        """The pending files that are sent again on purpose: ``(name, bytes)`` of each.
+
+        The ones with ``replayed_from`` or ``quarantined_at`` (excluding
+        ``dry_run`` files), under whatever name. Read once for a batch, and
+        kept only when each pending file was read, as ``_replays`` is. Raises
+        ``OSError`` when a pending file cannot be read now.
+        """
+        if self.resent is None:
+            resent: list[tuple[str, bytes]] = []
+            for name in sorted(os.listdir(self.dest)):
+                if not _safe_name(name):
+                    continue
+                try:
+                    raw = _spool._open_regular_nofollow_read(self.dest / name)
+                except OSError as exc:
+                    if _read_failure(exc) == "unreadable":
+                        raise
+                    continue  # gone, or not a file the hook or a replay wrote
+                envelope = _parse_object(raw)
+                if (
+                    envelope is not None
+                    and not envelope.get("dry_run")
+                    and ("replayed_from" in envelope or "quarantined_at" in envelope)
+                ):
+                    resent.append((name, raw))
+            self.resent = resent
+        return self.resent
+
+    def _matching_replays(
+        self, m: Mapping[str, Any], entry: Mapping[str, Any]
+    ) -> list[tuple[Mapping[str, Any], dict[str, Any]]]:
+        """The live pending replays of a copy of ``(m, entry)``: ``(part, envelope)`` of each.
+
+        Matches the copy's base name and any ``-1`` (``-2``, ...) numbered
+        siblings, skips files already marked gone in this pass, excludes
+        ``dry_run`` replays, and requires each replay's rows and destination
+        table to match ``(m, entry)`` (see ``_copy_part``).
+        """
+        matched: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+        for source, files in self._replays().items():
+            if not _is_copy_name(source, m, entry):
+                continue
+            for name, raw in files:
+                if name in self.gone:
+                    continue
+                part = self._copy_part(m, entry, raw)
+                if part is None:
+                    continue
+                envelope = _parse_object(raw)
+                if envelope is not None:
+                    matched.append((part, envelope))
+        return matched
 
     def _replayed(
         self,
-        copy_name: str,
         m: Mapping[str, Any],
         entry: Mapping[str, Any],
         part: Mapping[str, Any],
@@ -2910,47 +4381,56 @@ class _Run:
         copy would send them twice. The same holds for a copy that someone
         moved from ``load-uncertain/`` to dead-letter in that time.
 
-        A pending file that names the copy stands for it only when it holds
-        rows the copy can hold (see ``_copy_part``) and each row of ``part``
-        is among them. A file with other rows does not, and neither does one
-        with fewer rows: the rows it lacks would be in no copy. The replay
-        file itself is left as it is. Raises ``OSError`` when a replay file
-        cannot be read now.
+        A pending file that names the copy (or a numbered sibling of it) stands
+        for it only when it holds rows the copy can hold (see ``_copy_part``)
+        and each row of ``part`` is among them. A file with other rows does
+        not, and neither does one with fewer rows: the rows it lacks would be
+        in no copy. The replay file itself is left as it is. Raises ``OSError``
+        when a replay file cannot be read now.
         """
-        if self.replays is None:
-            self.replays = {}
-            for name in sorted(os.listdir(self.dest)):
-                if not name.startswith(_REPLAY_PREFIX) or not _spool._is_pending_filename(name):
-                    continue
-                try:
-                    raw = _spool._open_regular_nofollow_read(self.dest / name)
-                except OSError as exc:
-                    if _read_failure(exc) == "unreadable":
-                        raise
-                    continue  # gone, or not a file a replay wrote
-                envelope = _parse_object(raw)
-                source = envelope.get("replayed_from") if envelope is not None else None
-                if isinstance(source, str):
-                    self.replays.setdefault(source, []).append(raw)
-        for raw in self.replays.get(copy_name, ()):
-            held = self._copy_part(m, entry, raw)
-            if held is not None and _holds(held, part):
-                return True
-        return False
+        return any(_holds(held, part) for held, _ in self._matching_replays(m, entry))
 
-    def _afloat(self) -> dict[str, list[tuple[Any, bytes, dict[str, Any]]]]:
-        """The rows in the pending files, by row id: (row, NDJSON line, envelope) of each.
+    def _away(self, m: Mapping[str, Any], entry: Mapping[str, Any]) -> dict[str, list[bytes]]:
+        """The rows of the copy of ``entry`` that a replay took back to the pending files.
 
-        Read once in a call. An id has every row that has it, in the order
-        of the file names and then of the rows: two rows of one event, in
-        one file or in two, are both there. Without the rows of a file that
-        sends rows again on purpose (a replay, a dead-letter file put back
-        by hand), and without rows a load job should not carry. Raises
-        ``OSError`` when a file cannot be read now.
+        By row id, each as ``_row_text`` gives it: the rows of the pending
+        files that name the copy or a numbered sibling (``replayed_from``) and
+        hold rows it can hold (see ``_copy_part``). They are on their way
+        again: ``_join`` gives each of them its place, and writes it into no
+        copy a second time. Raises ``OSError`` as ``_replays`` does.
+        """
+        destination = m["destination"]
+        table = (destination["project"], destination["dataset"], destination["table"])
+        away: dict[str, list[bytes]] = {}
+        for _, envelope in self._matching_replays(m, entry):
+            rows = envelope["rows"]
+            lines = _lines(rows)
+            for row, line, row_id in zip(rows, lines, _row_ids(table, rows, lines)):
+                away.setdefault(row_id, []).append(_row_text(row, line))
+        return away
+
+    def _afloat(
+        self, m: Mapping[str, Any]
+    ) -> dict[str, list[tuple[Any, bytes | None, dict[str, Any]]]]:
+        """The rows of the batch ``m`` that are in the pending files now, by row id.
+
+        Each as (row, NDJSON line or None, envelope without its rows). Only
+        the rows with an id that a file of ``m`` lists are kept, so that a
+        large backlog of other rows is read and let go. Read once for a
+        batch (see ``_forget``). An id has every row that has it, in the
+        order of the file names and then of the rows: two rows of one
+        event, in one file or in two, are both there, also a row no load
+        job carries. Without the rows of a file that sends rows again on
+        purpose (a replay, a dead-letter file put back by hand), of one
+        marked ``dry_run`` and of one with ``pending_dead_letters``: the
+        screening deals with those. Raises ``OSError`` when a file cannot
+        be read now.
         """
         if self.afloat is not None:
             return self.afloat
-        afloat: dict[str, list[tuple[Any, bytes, dict[str, Any]]]] = {}
+        wanted = {row_id for entry in m["files"] for row_id in _split_ids(entry["row_ids"])}
+        listed = self._listed_rows()
+        afloat: dict[str, list[tuple[Any, bytes | None, dict[str, Any]]]] = {}
         for name in sorted(os.listdir(self.dest)):
             if not _safe_name(name):
                 continue
@@ -2972,9 +4452,16 @@ class _Run:
             if destination is None:
                 continue
             lines = _lines(rows)
+            pending_prefix = _outbox_batch_prefix(name)
+            source: dict[str, Any] | None = None
             for row, line, row_id in zip(rows, lines, _row_ids(destination, rows, lines)):
-                if line is not None and row_id:
-                    afloat.setdefault(row_id, []).append((row, line, envelope))
+                if row_id not in wanted:
+                    continue
+                if self._is_loaded(row_id, line, pending_prefix, listed):
+                    continue
+                if source is None:
+                    source = {key: value for key, value in envelope.items() if key != "rows"}
+                afloat.setdefault(row_id, []).append((row, line, source))
         self.afloat = afloat
         return afloat
 
@@ -2984,7 +4471,7 @@ class _Run:
         entry: Mapping[str, Any],
         reason: str,
         held: tuple[Mapping[str, Any], Mapping[str, Any]] | None,
-    ) -> Mapping[str, Any] | None:
+    ) -> tuple[str, bool]:
         """Set aside the rows of a listed file that are in other pending files now.
 
         For an uncertain batch. The hook wrote the rows of a listed file
@@ -2995,11 +4482,12 @@ class _Run:
         listed file (see ``_join``). ``held`` is the copy an earlier call
         made of some of the rows, as ``_held`` gives it, or None.
 
-        Returns the rows in the copy as ``_join`` does, so that they are
-        taken out of the pending files; None when there is no copy and no
-        row was found. Raises ``OSError`` as ``_afloat`` and ``_park`` do.
+        Returns what ``_join`` returns: the ids of the rows that have a
+        place now ("" when there is no copy and no row was found), which
+        the screening takes out of the pending files, and whether a copy
+        was written. Raises ``OSError`` as ``_afloat`` and ``_join`` do.
         """
-        return self._join(m, entry, reason, held, self._afloat())[0]
+        return self._join(m, entry, reason, held, self._afloat(m))
 
     def _join(
         self,
@@ -3007,61 +4495,80 @@ class _Run:
         entry: Mapping[str, Any],
         reason: str,
         held: tuple[Mapping[str, Any], Mapping[str, Any]] | None,
-        more: Mapping[str, Sequence[tuple[Any, bytes, Mapping[str, Any]]]],
-    ) -> tuple[Mapping[str, Any] | None, int]:
-        """Add rows of a listed file to its copy: the ones in ``more`` that the copy lacks.
+        more: Mapping[str, Sequence[tuple[Any, bytes | None, Mapping[str, Any]]]],
+        *,
+        added_out: list[str] | None = None,
+    ) -> tuple[str, bool]:
+        """Add rows of a listed file to its copy: the ones in ``more`` that have no place yet.
 
         For an uncertain batch. ``held`` is the copy as ``_held`` gives it,
         or None; ``more`` has the rows at hand by row id, each as (row,
-        NDJSON line, envelope). The copy gets its rows in the order of the
-        sealed file, and each sealed row once: the row the copy holds
-        already, or else the first row of ``more`` with that id that is not
-        in the copy. So a row the copy holds stays in it, also when it is in
+        NDJSON line or None, envelope). One row is told from another by its
+        text (see ``_row_text``). Each row of the sealed file has one place,
+        in the order of that file. It is taken by the row the copy holds
+        already; or by one that a replay of the copy took back to the
+        pending files (see ``_away``), which is written into no copy again;
+        or else by the first row of ``more`` with that id whose text has no
+        place yet. So a row the copy holds stays in it, also when it is in
         no pending file any more. A row that comes a second time (still in
         the file it was copied from, or written again by the hook) takes no
-        second place, and two different rows of one event take two.
+        second place, and two different rows of one event take two when the
+        sealed file had two.
 
-        Returns the rows in the copy, by their count and ids at least (what
-        ``held`` has when no row was added; None when there is no copy and
-        no row was at hand), and how many rows were added. Raises
-        ``OSError`` as ``_park`` does.
+        Returns the ids of the rows that have a place, one after the other
+        ("" for none), and whether a copy was written now: it is when a row
+        of ``more`` got a place, unless ``_park`` finds its rows in a
+        replay. Raises ``OSError`` as ``_park`` and ``_replays`` do.
         """
-        kept, base = held if held is not None else (None, None)
+        base = held[1] if held is not None else None
+        destination = m["destination"]
+        table = (destination["project"], destination["dataset"], destination["table"])
         mine: dict[str, list[tuple[Any, bytes]]] = {}  # the rows of the copy, by row id
-        inside: set[bytes] = set()  # the NDJSON lines of the rows in the copy
+        inside: set[bytes] = set()  # the text of each row that has a place
         if base is not None:
-            destination = m["destination"]
-            table = (destination["project"], destination["dataset"], destination["table"])
-            # Each row of a copy that _held gives is one a load job carries.
-            lines = [ndjson_line(row) for row in base["rows"]]
+            lines = _lines(base["rows"])
             for row, line, row_id in zip(base["rows"], lines, _row_ids(table, base["rows"], lines)):
-                mine.setdefault(row_id, []).append((row, line))
-                inside.add(line)
-        found: list[tuple[str, Any, bytes]] = []
-        added = 0
+                text = _row_text(row, line)
+                mine.setdefault(row_id, []).append((row, text))
+                inside.add(text)
+        away = self._away(m, entry)
+        for texts in away.values():
+            inside.update(texts)
+        found: list[tuple[str, Any, bytes]] = []  # what the copy holds after this
+        placed: list[str] = []
+        added_ids: list[str] = []
         for row_id in _split_ids(entry["row_ids"]):
             if mine.get(row_id):
                 found.append((row_id, *mine[row_id].pop(0)))
+                placed.append(row_id)
+                continue
+            if away.get(row_id):
+                away[row_id].pop(0)
+                placed.append(row_id)
                 continue
             for row, line, source in more.get(row_id, ()):
-                if line in inside:
-                    continue  # this very row is in the copy: it takes no second place
-                found.append((row_id, row, line))
-                inside.add(line)
-                added += 1
+                text = _row_text(row, line)
+                if text in inside:
+                    continue  # this very row has a place: it takes no second one
+                found.append((row_id, row, text))
+                placed.append(row_id)
+                inside.add(text)
+                added_ids.append(row_id)
                 if base is None:
                     base = source  # no copy yet: the envelope of the first row found
                 break
-        if not added or base is None:
-            return kept, 0
+        if not added_ids or base is None:
+            return "".join(placed), False
         moved = {
             "name": entry["name"],
-            "rows_sha256": hashlib.sha256(b"".join(line for _, _, line in found)).hexdigest(),
+            "rows_sha256": hashlib.sha256(b"".join(text for _, _, text in found)).hexdigest(),
             "rows": len(found),
             "row_ids": "".join(row_id for row_id, _, _ in found),
         }
-        self._park(m, entry, dict(base, rows=[row for _, row, _ in found]), reason, moved)
-        return moved, added
+        wrote = self._park(m, entry, dict(base, rows=[row for _, row, _ in found]), reason, moved)
+        if wrote and added_out is not None:
+            added_out.extend(added_ids)
+        return "".join(placed), wrote
 
     def _held(
         self, m: Mapping[str, Any], entry: Mapping[str, Any]
@@ -3071,13 +4578,17 @@ class _Run:
         The first is ``entry`` when the copy holds the sealed rows, and the
         count and the ids of its rows when it holds some of them only, as
         the copy of an uncertain batch can. None when there is no such
-        copy, or the file there names another job. Raises ``OSError`` when
-        the copy cannot be read now, for a reason that may pass.
+        copy, or the file there holds other rows or names another job.
+        Raises ``OSError`` when the copy cannot be read now, or is not to
+        be read (see ``_read_copy``): a symbolic link or another kind of
+        file has its name, or its directory is a link, belongs to another
+        user or is writable for everyone. Nothing is decided from what is
+        there then, and no pending row is removed for it.
         """
         try:
-            raw = _spool._open_regular_nofollow_read(self._copy_path(m, entry))
+            raw = _read_copy(self._copy_path(m, entry))
         except OSError as exc:
-            if _read_failure(exc) != "unreadable":
+            if _vanished(exc):
                 return None
             raise
         part = self._copy_part(m, entry, raw)
@@ -3091,14 +4602,71 @@ class _Run:
     def _copied(self, m: Mapping[str, Any], entry: Mapping[str, Any]) -> Any:
         """The copy of a file the manifest lists, as ``_held`` gives it.
 
-        ``_UNREADABLE`` when the copy could not be read, for a reason that
-        may pass: the batch then waits, and the destination backs off.
+        ``_UNREADABLE`` when ``_held`` raises: the copy could not be read,
+        or is not to be read. The batch then waits, and the destination
+        backs off.
         """
         try:
             return self._held(m, entry)
         except OSError as exc:
             self._set_gate(f"load_job_read_error: {exc}", len(m["files"]))
             return _UNREADABLE
+
+    def _put_back(
+        self, m: Mapping[str, Any], entry: Mapping[str, Any], envelope: Mapping[str, Any]
+    ) -> bool:
+        """Whether the file under a listed name is the copy of its rows, put back there.
+
+        ``envelope`` is that file. It holds the sealed rows, and the record
+        lists the batch: the copy was made, so the sealed file can go. But a
+        call can be stopped after it removed that file and before it dropped
+        the manifest, and by the next call the copy can be back under the
+        old name, put there by hand or by a replay. Such a file is one that
+        is sent again on purpose (``quarantined_at``, ``replayed_from``). A
+        sealed file can have those keys as well (a replay that was sealed,
+        and whose batch failed in its turn), so they alone do not decide.
+        The file stays when it is the replay of the copy, and when its rows
+        are neither in the copy nor in a pending replay of it (see
+        ``_replayed``): it is then the only place they are in. A file
+        without those keys is the sealed file, written again by the hook.
+        Raises ``OSError`` when the copy or a replay file cannot be read
+        now.
+        """
+        if "replayed_from" not in envelope and "quarantined_at" not in envelope:
+            return False
+        held = self._held(m, entry)
+        if held is not None and _holds(held[0], entry):
+            return False
+        return _is_copy_name(envelope.get("replayed_from"), m, entry) or not self._replayed(
+            m, entry, entry
+        )
+
+    def _cleanup_files(self) -> dict[str, list[str]]:
+        """The cleanup claims that came back as pending files: their names, by cleanup tag.
+
+        ``_set_aside`` and ``_complete`` claim a file before they remove it.
+        A claim that was not finished (the call was stopped, or the claimed
+        file could not be read or removed) goes back under its old name or,
+        when it cannot, as ``cleanup-<tag>-<token>.json`` (see
+        ``_fresh_recovered_name``). The cleanup of a listed file looks at
+        the file under the listed name, and at the ones here that have the
+        tag of its job and name (see ``_cleanup_tag``): at no other file.
+        One of these that holds other rows than the sealed ones (the hook
+        wrote the listed file again right before it was claimed) is given
+        the listed name again, or one that keeps its outbox batch or its
+        ``replay-``: under its ``cleanup-`` name it would be the file of no
+        outbox batch.
+        They are read from the directory, once for a batch, and not from the
+        files the caller listed: a call can come with only some of them.
+        Raises ``OSError`` when the directory cannot be listed now: the call
+        then holds every file.
+        """
+        found: dict[str, list[str]] = {}
+        for cand in sorted(os.listdir(self.dest)):
+            match = _CLEANUP_FILE_RE.match(cand)
+            if match is not None:
+                found.setdefault(match.group(1), []).append(cand)
+        return found
 
     def _set_aside(self, m: dict[str, Any]) -> str:
         """Move the rows of a batch that ended without a load out of the pending files.
@@ -3110,10 +4678,13 @@ class _Run:
         had reached. The copies are written. Then the files whose rows are
         in a copy are listed in the record of ended batches: from here on the
         same rows, written again by the hook, make no second copy and no
-        second job. Only then are those files removed, each one if it still
-        holds its sealed rows. Once the record lists the batch, no copy is
-        written any more: a replay may have taken the copies back to the
-        pending files, and they are not made a second time.
+        second job. The rows and the files that were set aside are counted
+        at this point, once. Only then are those files removed, each one if
+        it still holds its sealed rows (see ``_sealed``) and is not the copy
+        itself, put back (see ``_put_back``). Once the record lists the
+        batch, no copy is written any more: a replay may have taken the
+        copies back to the pending files, and they are not made a second
+        time.
 
         A listed file that is gone, or holds other rows than the sealed ones,
         has no copy. Its rows are not listed after a ``failed`` batch: no job
@@ -3132,12 +4703,11 @@ class _Run:
         files = len(m["files"])
         if m["job_id"] not in self.ended_jobs:
             listed: list[Mapping[str, Any]] = []  # what the record gets
-            found: list[Mapping[str, Any]] = []  # what _adrift put into a copy
             for entry in m["files"]:
                 raw = self._read_listed(m, entry["name"])
                 if raw is _UNREADABLE:
                     return "wait"  # the state stays: the file is read again on a later call
-                sealed = _sealed_part(raw, entry) if raw is not None else None
+                sealed = self._sealed(raw, entry) if raw is not None else None
                 held: Any = None
                 if sealed is None:
                     # Gone, or rewritten since sealing: its new rows were never sent.
@@ -3154,25 +4724,20 @@ class _Run:
                     # Uncertain, and no copy has all the sealed rows.
                 try:
                     if sealed is None:
-                        moved = self._adrift(m, entry, reason, held)
+                        copied, wrote = self._adrift(m, entry, reason, held)
                     else:
-                        self._park(m, entry, sealed[0], reason, entry)
-                        moved = entry
+                        wrote = self._park(m, entry, sealed[0], reason, entry)
+                        copied = entry["row_ids"]
                 except OSError as exc:
                     self._set_gate(f"load_job_{outcome}_error: {exc}", files)
                     return "wait"
-                if moved is None:
-                    # Its rows are nowhere now. The job may have loaded them all the
-                    # same: they are listed, and go to a copy when they turn up.
-                    listed.append(dict(entry, copied=""))
-                    continue
-                if _holds(moved, entry):
+                self.did_work = self.did_work or wrote
+                # The rows with no place now are nowhere. The job may have loaded
+                # them all the same: they are listed, and go to a copy when they turn up.
+                if _holds({"row_ids": copied}, entry):
                     listed.append(entry)
                 else:
-                    listed.append(dict(entry, copied=moved["row_ids"]))
-                if sealed is None:
-                    found.append(moved)
-                self.did_work = True
+                    listed.append(dict(entry, copied=copied))
             if listed:
                 try:
                     self._record(m, outcome, listed)
@@ -3180,32 +4745,87 @@ class _Run:
                     # The copies are written; the next call lists them and goes on.
                     self._set_gate(f"load_job_completed_record_error: {exc}", files)
                     return "wait"
-            for entry in found:
-                # In a copy now; the screening takes them out of the pending files.
-                self._count(f"rows_{counted}", entry["rows"])
-                self._count(f"files_{counted}", 1)
-        listed = self._ended_parts(m["job_id"])
+                self.did_work = True
+                # Counted here and nowhere else: a call that comes back to this batch
+                # finds it listed, and counts nothing a second time.
+                copies = [len(e.get("copied", e["row_ids"])) // ROW_ID_HEX for e in listed]
+                self._count(f"rows_{counted}", sum(copies))
+                self._count(f"files_{counted}", sum(1 for rows in copies if rows))
+        parts = self._ended_parts(m["job_id"])
+        leftovers = self._cleanup_files()
         for entry in m["files"]:
             name = entry["name"]
-            if (name, entry["rows_sha256"]) not in listed:
+            if (name, entry["rows_sha256"]) not in parts:
                 continue  # no copy holds its sealed rows: what it holds now stays pending
-            raw = self._read_listed(m, name)
-            if raw is _UNREADABLE:
-                return "wait"
-            if raw is None or _sealed_part(raw, entry) is None:
-                continue  # gone, or rewritten since it was copied: its new rows stay
-            try:
-                _unlink(self.dest / name)
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                # The batch is listed; the next call removes the source.
-                self._set_gate(f"load_job_unlink_error: {exc}", files)
-                return "wait"
-            self.gone.add(name)
-            self.did_work = True
-            self._count(f"rows_{counted}", entry["rows"])
-            self._count(f"files_{counted}", 1)
+            tag = _cleanup_tag(m["job_id"], name)
+            # The listed file, then what came back of an earlier claim on it.
+            for cand in [name, *leftovers.get(tag, ())]:
+                raw = self._read_listed(m, cand)
+                if raw is _UNREADABLE:
+                    return "wait"
+                found = self._sealed(raw, entry) if raw is not None else None
+                if found is None and (raw is None or cand == name):
+                    continue  # gone, or rewritten since it was copied: its new rows stay
+                # A claim that came back with other rows goes on, and gets its name again.
+                try:
+                    if cand == name and found is not None and self._put_back(m, entry, found[0]):
+                        continue  # the copy itself, back under this name: it is sent again
+                except OSError as exc:
+                    self._set_gate(f"load_job_read_error: {exc}", files)
+                    return "wait"
+                try:
+                    claim = _move_aside(self.dest, cand, cleanup_tag=tag)
+                except OSError as exc:
+                    if _read_failure(exc) == "changed":
+                        continue
+                    self._set_gate(f"load_job_unlink_error: {exc}", files)
+                    return "wait"
+                if claim is None:
+                    self.gone.add(cand)
+                    continue
+                try:
+                    claimed_raw = _spool._open_regular_nofollow_read(claim)
+                except OSError as exc:
+                    _try_give_back(claim, cand, cleanup_tag=tag)
+                    if _read_failure(exc) == "unreadable":
+                        self._set_gate(f"load_job_read_error: {exc}", files)
+                        return "wait"
+                    continue
+                claimed_found = self._sealed(claimed_raw, entry)
+                if claimed_found is None:
+                    try:
+                        restored = _give_back(claim, name)
+                    except OSError as exc:
+                        self._set_gate(f"load_job_unlink_error: {exc}", files)
+                        return "wait"
+                    if restored.name != cand:
+                        self.gone.add(cand)
+                        self.did_work = True
+                    self._note_restored(restored)
+                    continue
+                try:
+                    if self._put_back(m, entry, claimed_found[0]):
+                        restored = _give_back(claim, name)
+                        if restored.name != cand:
+                            self.gone.add(cand)
+                            self.did_work = True
+                        self._note_restored(restored)
+                        continue
+                except OSError as exc:
+                    _try_give_back(claim, cand, cleanup_tag=tag)
+                    self._set_gate(f"load_job_read_error: {exc}", files)
+                    return "wait"
+                try:
+                    _unlink(claim)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    # The batch is listed; put the claim back and retry on the next call.
+                    _try_give_back(claim, cand, cleanup_tag=tag)
+                    self._set_gate(f"load_job_unlink_error: {exc}", files)
+                    return "wait"
+                self.gone.add(cand)
+                self.did_work = True
         _drop_manifest(self.dest)
         self.did_work = True
         self._note(reason)
@@ -3218,7 +4838,10 @@ class _Run:
         may write it again, and only the record then tells that its rows are
         loaded. When the record cannot be written, or a file cannot be read
         or removed, the manifest says ``completing``: a later call goes on
-        from here and does not ask for the job again.
+        from here and does not ask for the job again. Each listed file is
+        claimed via :func:`_move_aside`, verified to still hold its sealed
+        rows (see ``_sealed``), and only then unlinked; a replacement is
+        returned via :func:`_give_back`.
         """
         if self.ended_jobs.get(m["job_id"]) != "loaded":
             try:
@@ -3228,25 +4851,65 @@ class _Run:
                 return self._completing(m)
         unlinked = 0
         stuck = False
+        leftovers = self._cleanup_files()
         for entry in m["files"]:
             name = entry["name"]
-            raw = self._read_listed(m, name)
-            if raw is _UNREADABLE:
-                stuck = True
+            tag = _cleanup_tag(m["job_id"], name)
+            # The listed file, then what came back of an earlier claim on it.
+            for cand in [name, *leftovers.get(tag, ())]:
+                raw = self._read_listed(m, cand)
+                if raw is _UNREADABLE:
+                    stuck = True
+                    break
+                if raw is None or (cand == name and self._sealed(raw, entry) is None):
+                    continue  # gone, or rewritten since sealing: its new rows stay pending
+                # A claim that came back with other rows goes on, and gets its name again.
+                try:
+                    claim = _move_aside(self.dest, cand, cleanup_tag=tag)
+                except OSError as exc:
+                    if _read_failure(exc) == "changed":
+                        continue
+                    self._set_gate(f"load_job_unlink_error: {exc}", len(m["files"]))
+                    stuck = True
+                    break
+                if claim is None:
+                    self.gone.add(cand)
+                    continue
+                try:
+                    claimed_raw = _spool._open_regular_nofollow_read(claim)
+                except OSError as exc:
+                    _try_give_back(claim, cand, cleanup_tag=tag)
+                    if _read_failure(exc) == "unreadable":
+                        self._set_gate(f"load_job_read_error: {exc}", len(m["files"]))
+                        stuck = True
+                        break
+                    continue
+                if self._sealed(claimed_raw, entry) is None:
+                    try:
+                        restored = _give_back(claim, name)
+                    except OSError as exc:
+                        self._set_gate(f"load_job_unlink_error: {exc}", len(m["files"]))
+                        stuck = True
+                        break
+                    if restored.name != cand:
+                        self.gone.add(cand)
+                        self.did_work = True
+                    self._note_restored(restored)
+                    continue
+                try:
+                    _unlink(claim)
+                except FileNotFoundError:
+                    self.gone.add(cand)
+                    continue
+                except OSError as exc:
+                    _try_give_back(claim, cand, cleanup_tag=tag)
+                    self._set_gate(f"load_job_unlink_error: {exc}", len(m["files"]))
+                    stuck = True
+                    break
+                self.gone.add(cand)
+                unlinked += 1
+            if stuck:
                 break
-            if raw is None or _sealed_part(raw, entry) is None:
-                continue  # gone, or rewritten since sealing: its new rows stay pending
-            try:
-                _unlink(self.dest / name)
-            except FileNotFoundError:
-                self.gone.add(name)
-                continue
-            except OSError as exc:
-                self._set_gate(f"load_job_unlink_error: {exc}", len(m["files"]))
-                stuck = True
-                break
-            self.gone.add(name)
-            unlinked += 1
         _spool._fsync_dir(self.dest)
         self._count("files_drained", unlinked)
         if stuck:
