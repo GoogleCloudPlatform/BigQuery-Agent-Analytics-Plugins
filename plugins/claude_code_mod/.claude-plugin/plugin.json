@@ -9,6 +9,12 @@
   "repository": "https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins",
   "license": "Apache-2.0",
   "types": "./types/index.d.ts",
+  "network": {
+    "hosts": [
+      "bigquery.googleapis.com",
+      "oauth2.googleapis.com"
+    ]
+  },
   "keywords": [
     "bigquery",
     "agent-analytics",
