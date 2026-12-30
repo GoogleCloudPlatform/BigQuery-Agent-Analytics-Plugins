@@ -373,6 +373,25 @@ def tool_meta_is_of(
   return len(names) < 2
 
 
+def _named_call(step: Mapping[str, Any]) -> tuple[str, str]:
+  """The tool name and the call ID that a tool step gives itself, or ""."""
+  calls = step.get("tool_calls")
+  if isinstance(calls, list) and calls and isinstance(calls[0], Mapping):
+    return str(calls[0].get("name") or ""), str(calls[0].get("id") or "")
+  return "", ""
+
+
+def step_can_be_of(
+    step: Mapping[str, Any], tool_name: str, tool_call_id: str
+) -> bool:
+  """Whether a tool step can be of this tool call, by its type, name, and ID."""
+  name, call_id = _named_call(step)
+  if not name and not step_type_fits_tool(str(step.get("type") or ""), tool_name):
+    return False
+  call = {"tool_name": tool_name, "tool_call_id": tool_call_id}
+  return tool_meta_is_of(call, name, call_id)
+
+
 def cut_step(step: Mapping[str, Any]) -> dict[str, Any]:
   """Returns a planner or tool step cut down to what makes a row quickly.
 
@@ -1051,15 +1070,7 @@ def steps_to_rows(
       meta = meta_raw if isinstance(meta_raw, Mapping) else None
 
       tool_name = stype.lower()
-      tool_calls = step.get("tool_calls")
-      explicit_name = explicit_id = ""
-      if (
-          isinstance(tool_calls, list)
-          and tool_calls
-          and isinstance(tool_calls[0], Mapping)
-      ):
-        explicit_name = str(tool_calls[0].get("name") or "")
-        explicit_id = str(tool_calls[0].get("id") or "")
+      explicit_name, explicit_id = _named_call(step)
       maybe_name = ""
       if meta:
         cached_name = str(meta.get("tool_name") or "")

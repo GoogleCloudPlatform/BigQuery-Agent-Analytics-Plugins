@@ -1102,9 +1102,10 @@ class _Provisional:
         """Whether a transcript row without an ID can be of its call, by the step's time."""
         if self.passed:
             return False
-        # `import` writes the steps of earlier calls again. A step without a time has the
-        # time its row was written, after the call ended, which does not tell the call.
-        return self.earlier is None or self.earlier < step.at <= self.end.at
+        # `import` writes the steps of earlier calls again, or those of later ones. A step
+        # without a time has the time its row was written, after the call ended, which does
+        # not tell the call.
+        return step.at <= self.end.at and (self.earlier is None or self.earlier < step.at)
 
     def is_failure_of(self, step: _ToolRow, unnumbered: int) -> bool:
         """Whether a transcript row without an ID is known to be of its call, which failed.
@@ -1149,9 +1150,10 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
     As in the SQL views, a provisional TOOL_COMPLETED row (transcript_pending) is left
     out for the transcript row of the same step_index. Not so if it can be of another
     call, as a transcript that starts over counts its steps from 0 again: if it was
-    written after that row, has another tool_call_id, or, without IDs, if another call
-    had the step in between, or had it before and the row's step is not newer. So a row
-    without an ID replaces the row of one call only. A failure stays unless the transcript
+    written after that row, has another tool_call_id, or, without IDs, if the row's step
+    was created after it, or another call had the step in between, or had it before and the
+    row's step is not newer. So a row without an ID replaces the row of one call only, and
+    that of a denied call, which did not run, none. A failure stays unless the transcript
     row is known to be of its call, and also if that row shows none, nor an exit code.
     """
     # A place in the list: the key of a row, and 0 for that row itself or 1 for the rows
@@ -1215,7 +1217,9 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
             else:
                 after = next((own[n] for n in tool.names if n in own), call.get(step, first))
                 start = max((started.get(name, -1) for name in tool.names), default=-1)
-                for old in waiting.get(step, ()):
+                # A denied call did not run, so it is not the one that a hook saw end.
+                denied = attrs.get("denied") is True
+                for old in () if denied else waiting.get(step, ()):
                     if old.started and old.end.number < start:
                         old.passed = True  # The call of this row started after it.
                     if old.is_replaced_by(tool, unnumbered):

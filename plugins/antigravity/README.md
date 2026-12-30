@@ -1780,8 +1780,9 @@ the same failure, for a step of a tool with the same name or a shell command,
 created in the same turn before the hook ran. If the start of the turn is not in
 the spool, or the step has no `created_at`, both rows are listed. The same goes
 for rows without a call ID if a tool call that started later has no step index,
-as it can have the same step. A provisional row that is still listed, a model
-call's hook row included, has `provisional=yes`. `tail`
+as it can have the same step, or if the step was created after the hook ran. The
+row of a denied tool call hides no other row. A provisional row that is still
+listed, a model call's hook row included, has `provisional=yes`. `tail`
 hides and labels rows the same way without a count, and prints a transcript row
 that comes later as a new event. The preview masks the
 values of credential-like keys (such as `password` or `api_key`) in the row's

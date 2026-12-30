@@ -2339,6 +2339,31 @@ def _pop_tool_span_entry(
   return None
 
 
+def _pop_completed_tool_span(
+    spans: dict[str, Any],
+    tool_name: str,
+    tool_call_id: str,
+    step_idx: int | None,
+    invocation_id: str,
+) -> dict[str, Any] | None:
+  """Takes the entry of a call that ended before its start was seen.
+
+  A call with an ID has the entry with that ID only. Without one, the entry must
+  have none either, and be of the same step and turn, as a transcript that starts
+  over uses the same steps again. The entry of another tool is of another call.
+  """
+  key = tool_call_id or f"step:{step_idx}"
+  entry = spans.get(key)
+  if not isinstance(entry, Mapping):
+    return None
+  names = {str(entry.get("name") or ""), tool_name} - {"", "unknown"}
+  if len(names) > 1 or not (
+      tool_call_id or entry.get("invocation_id") == invocation_id
+  ):
+    return None
+  return dict(spans.pop(key))
+
+
 def _extract_bounds_map(
     state: Mapping[str, Any],
 ) -> dict[int, dict[str, int]]:
@@ -10033,8 +10058,12 @@ def handle_hook(
           schema_mod, conversation_id, tool_call_id, has_step_idx, step_idx
       )
       span_key = tool_call_id or (f"step:{step_idx}" if has_step_idx else tool_span)
-      completed_entry = _pop_tool_span_entry(
-          completed_spans, tool_call_id, has_step_idx, step_idx
+      completed_entry = _pop_completed_tool_span(
+          completed_spans,
+          tool_name,
+          tool_call_id,
+          step_idx if has_step_idx else None,
+          str(st.get("invocation_id") or ""),
       )
       if completed_entry is not None:
         tool_span = str(completed_entry.get("span_id") or tool_span)
@@ -10054,17 +10083,25 @@ def handle_hook(
         completed_ms = int(completed_entry.get("completed_ms") or 0)
         if has_step_idx:
           meta_entry = step_tool_meta.get(str(step_idx))
-          if not isinstance(meta_entry, dict):
+          is_own = isinstance(meta_entry, dict) and transcript_mod.tool_meta_is_of(
+              meta_entry, tool_name, tool_call_id
+          )
+          if not is_own and (
+              not isinstance(meta_entry, dict) or meta_entry.get("stale")
+          ):
             meta_entry = {}
             step_tool_meta[str(step_idx)] = meta_entry
-          meta_entry.setdefault("tool_name", tool_name)
-          if tool_call_id:
-            meta_entry.setdefault("tool_call_id", tool_call_id)
-          meta_entry.setdefault("span_id", tool_span)
-          if completed_ms > 0 and "latency_ms" not in meta_entry:
-            meta_entry["latency_ms"] = {
-                "total_ms": max(0, completed_ms - now_ms)
-            }
+            is_own = True
+          # Otherwise a call that ended after this one has the step now.
+          if is_own:
+            meta_entry.setdefault("tool_name", tool_name)
+            if tool_call_id:
+              meta_entry.setdefault("tool_call_id", tool_call_id)
+            meta_entry.setdefault("span_id", tool_span)
+            if completed_ms > 0 and "latency_ms" not in meta_entry:
+              meta_entry["latency_ms"] = {
+                  "total_ms": max(0, completed_ms - now_ms)
+              }
       else:
         trace_id, inv_id, inv_span = _ensure_active_turn(
             st,
@@ -10242,16 +10279,21 @@ def handle_hook(
       _follow_steps(new_steps)
       matched_step: dict[str, Any] | None = None
       other_steps: list[dict[str, Any]] = []
+      shares_step = False  # Whether a step of another call has this index too.
       for s in new_steps:
-        if (
-            matched_step is None
-            and has_step_idx
+        has_index = (
+            has_step_idx
             and s.get("step_index") == step_idx
             and transcript_mod.step_is_tool_step(s)
-        ):
+        )
+        fits = has_index and transcript_mod.step_can_be_of(
+            s, tool_name, tool_call_id
+        )
+        if matched_step is None and fits:
           matched_step = s
         else:
           other_steps.append(s)
+          shares_step = shares_step or (has_index and not fits)
 
       prev_emitted_before_pt = set(emitted_steps)
       pt_planner_meta: list[dict[str, int | None]] = []
@@ -10337,8 +10379,10 @@ def handle_hook(
 
       # If an earlier hook (e.g., a parallel tool's PostToolUse) already tailed
       # and emitted this step_idx from the transcript, do not emit a spurious
-      # hook_fallback row.
-      if not (has_step_idx and step_idx in emitted_steps):
+      # hook_fallback row. The row of another call's step, emitted just now, does
+      # not count.
+      emitted_before = prev_emitted_before_pt if shares_step else emitted_steps
+      if not (has_step_idx and step_idx in emitted_before):
         if (
             matched_step is not None
             and pending_planner_tool_names
@@ -10397,7 +10441,12 @@ def handle_hook(
         # Only mark step_idx emitted when the transcript step was observed.
         # When transcript delivery lags or sits behind a backlog, emit under
         # "hook_fallback" so the later authoritative transcript row is preserved.
-        subkey = "tool" if matched_step is not None else "hook_fallback"
+        # The row of another call's step has the event ID for "tool" already.
+        subkey = (
+            "tool"
+            if matched_step is not None and not shares_step
+            else "hook_fallback"
+        )
         event_id = (
             schema_mod.deterministic_event_id(
                 conversation_id, "TOOL_COMPLETED", step_idx, subkey
