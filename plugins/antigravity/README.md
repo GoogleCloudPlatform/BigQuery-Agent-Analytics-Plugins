@@ -88,7 +88,9 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
 
   A reply has a time only if all of this holds:
   - **It is read in time**: by the call's own `PostInvocation` if the report
-    gives the reply's text, or by the `Stop` right after it. Until then, the
+    gives the reply's text or has neither `modelOutput` nor `modelThinking`, or
+    by the `Stop` right after it. A report without these fields, as Antigravity
+    CLI 1.6.5 sends it, comes after the call's steps. With an empty one, the
     rest of the call's part can still come, such as the reply of a retry. Any
     other hook in between ends the wait, except the reports below that are
     known to be another call's. So does a `Stop` of another execution (with
@@ -192,10 +194,11 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   - if the state directory is deleted during a conversation's first call, and
     both `SessionStart` and the call's start come again before any step but the
     prompt is written, the call gets the time since that later start;
-  - if a call is cut off and tried again without hooks, and neither its report
-    nor the `Stop` gives the reply's text, its first, incomplete reply can get
-    the time if the `Stop` reads it before the error or the second reply is
-    written;
+  - if a call is cut off and tried again without hooks, its first, incomplete
+    reply can get the time if it is read before the error or the second reply
+    is written: by the call's report, if that has neither `modelOutput` nor
+    `modelThinking`, or by the `Stop`, if neither the report nor the `Stop`
+    gives the reply's text;
   - a tool that runs within a call without hooks counts, if neither the reply
     nor the report lists it and its step is not written yet;
   - a reply of another call that stands exactly where the call's own reply
@@ -623,7 +626,8 @@ destination, privacy mode, and tags. Config resolution follows strict
 precedence (highest priority first):
 
 1. **Emergency kill switch**: `BQAA_TRACE_ENABLED` set to `false`, `0`, `no`, or
-   `off` disables all logging immediately.
+   `off` disables all logging immediately, and so does an unrecognized value,
+   such as `disabled`.
 2. **Workspace-local config**: first existing file in
    `.agents/bqaa.json` > `_agents/bqaa.json` > `.bqaa.json` at the primary
    workspace root.
@@ -692,6 +696,15 @@ precedence (highest priority first):
    `table: "agent_events"`, `location: "US"`, `privacy_mode: "full"`,
    `auto_create_table: true`, `access_token_command: []` (the built-in
    credential chain above).
+
+An unrecognized `enabled` value fails closed: anything but a JSON boolean or one
+of the strings `true`, `1`, `yes`, `on`, `false`, `0`, `no`, and `off`, such as
+`"falze"` or the number `1`, counts as `false` in the layer that sets it, as an
+unrecognized `dry_run` counts as `true`. `bqaa_agy.py status` lists it, and an
+unrecognized `BQAA_TRACE_ENABLED`, under `warnings`. The `enabled` check of
+`doctor` warns about it while tracing is off, and fails while a layer that takes
+precedence turns tracing on. `init` runs the same check, and its `warnings` list
+any such value it leaves in place. A null or blank value counts as not set.
 
 ### Local Data Directories
 
@@ -1877,7 +1890,7 @@ wakeup/Windows spawn, and CI schema validation live in
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| Zero rows in BigQuery | Plugin is off by default (`enabled: false`), `BQAA_TRACE_ENABLED=false`, or a config file that cannot be read (a global one keeps tracing off even with `BQAA_TRACE_ENABLED=true`) | Run `bqaa_agy.py status --json` to inspect `enabled`, `source_chain`, and `warnings`, and fix a config file the warnings name; enable in global config with `bqaa_agy.py enable --workspace <dir> --gcp-project ... --dataset ...` (or `BQAA_TRACE_ENABLED=true`). Workspace `.agents/bqaa.json` is tighten-only and cannot turn tracing ON alone. |
+| Zero rows in BigQuery | Plugin is off by default (`enabled: false`), `BQAA_TRACE_ENABLED=false`, an unrecognized value for either, or a config file that cannot be read (a global one keeps tracing off even with `BQAA_TRACE_ENABLED=true`) | Run `bqaa_agy.py status --json` to inspect `enabled`, `source_chain`, and `warnings`, and fix a value or config file the warnings name; enable in global config with `bqaa_agy.py enable --workspace <dir> --gcp-project ... --dataset ...` (or `BQAA_TRACE_ENABLED=true`). Workspace `.agents/bqaa.json` is tighten-only and cannot turn tracing ON alone. |
 | `credentials_detected` fails in `doctor`, or auth errors in `status` | No usable credential source, an expired token, or an `access_token_command` whose executable cannot be found | Run `gcloud auth application-default login`, set `BQAA_ACCESS_TOKEN`, or fix `access_token_command` (an explicit command replaces the built-in chain, so remove it to fall back to ADC/`gcloud`). |
 | Rows moved to `dead-letter/` on `403` | Caller lacks `bigquery.tables.updateData` (permanent permission error) | Grant dataset/table write IAM, then run `bqaa_agy.py backfill`. Rate-limit `403`s (`rateLimitExceeded`/`quotaExceeded`) retry automatically without dead-lettering. |
 | `404` dataset not found | BigQuery dataset does not exist yet | Create the dataset (`bq mk --dataset ...`) and run `bqaa_agy.py backfill`. Missing `agent_events` tables inside an existing dataset are auto-created by default. |

@@ -7685,6 +7685,7 @@ def handle_hook(
         final: Mapping[str, str] | None = None,
         cut: bool = False,
         error: str = "",
+        no_reply_fields: bool = False,
     ) -> dict[int, dict[str, Any]]:
       """Returns the timed calls by the index of their reply's step.
 
@@ -7718,6 +7719,7 @@ def handle_hook(
               final=final,
               cut=cut,
               says_failure=says_failure,
+              no_reply_fields=no_reply_fields,
           ),
           {},
       )
@@ -13949,6 +13951,9 @@ def handle_hook(
             _unfollowed(read_post_steps),
             reported=reported if is_own_report else {},
             error=post_error if is_own_report else "",
+            no_reply_fields=is_own_report
+            and payload.get("modelOutput") is None
+            and payload.get("modelThinking") is None,
         )
         if new_steps:
           prev_emitted_before_post = set(emitted_steps)
