@@ -25267,6 +25267,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "curl -u > ls bob:pw_123 https://x.example",
         'docker run --entrypoint "mysql"" -ppw_123" db',
         "bash -c 'mysql -p'\"pw_123\" db",
+        "bash -c 'sshpass -p '\"x pw_123\" ssh host",
+        "bash -c 'mysql -p'\"env;pw_123\" db",
+        "bash -c 'curl -u \"bob:'\"pw_123\"'\" https://x.example'",
+        "bash -c 'mysql -p'!pw_123 db",
+        "bash -c 'curl -u >/dev/null'\" bob:pw_123 https://x.example\"",
+        "grep 'token=' f; mysql -p'pw_123' && echo 'done'",
         "curl x&/usr/bin/mysql</dev/null -ppw_123",
         "ssh h 'sh -c '\\''mysql -uroot db'\\'''; mysql -e 'select 1' -ppw_123",
         "ssh h 'docker exec db sh -c '\\''mysql -uroot db'\\''' && "
@@ -26349,11 +26355,123 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ),
         (
             "bash -c 'curl -u bo'\"b:pw'1 x\" y",
-            "bash -c 'curl -u bo'\"b:[REDACTED] x\" y",
+            "bash -c 'curl -u bo'\"b:[REDACTED]\" y",
         ),
         (
             "bash -c \"curl -u a:\"'pw_1\"\"<p>ls -l",
-            "bash -c \"curl -u a:\"'[REDACTED]<p>ls -l",
+            "bash -c \"curl -u a:\"'[REDACTED]",
+        ),
+    ))
+
+  def test_short_flag_passwords_in_joined_strings(self) -> None:
+    """A password that starts at a string which opens right where another one
+    closes is all of that string, whatever it looks like. ``{{...}}`` is what
+    must be masked."""
+    marked = r'''
+        # Spaces and signs that end a word elsewhere.
+        bash -c 'mysql -p'"{{pw_1 pw_2}}" db
+        bash -c 'curl -u bob:'"{{pw_1 pw_2}}" https://x.example
+        bash -c 'sshpass -p '"{{pw_1 pw_2}}" ssh host
+        bash -c 'mysql -p'"{{pw_1;pw_2}}" db
+        bash -c 'mysql -p'"{{pw_1; token=x}}" db
+        bash -c "mysql -p"'{{pw_1 pw_2}}' db
+        bash -c 'mysql -p''{{pw_1 pw_2}}' db
+        bash -c 'mysql -p{{pw_1}}'"{{_x pw_2}}" db
+        bash -c 'mysql -p'"{{pw_1 pw_2}}"{{pw_3}} db
+        bash -c 'mysql -p'"{{pw_1 pw_2}}"'{{pw_3}}' db
+        bash -c 'mysql -p'"{{pw_1 pw_2}}"' db'
+        bash -c 'mysql -p'"{{pw_1}} " db
+        bash -c 'mysql -p'"{{pw_1 pw_2}}
+        bash -c 'curl -u '"bob:{{pw_1 pw_2}}" https://x.example
+        # Text that looks like JSON or like a command.
+        bash -c 'curl -u bob'":{{12345}}" https://x.example
+        bash -c "curl -u bob"':{{"pw_1"}} https://x.example'
+        bash -c 'mysql -p'"{{:12345}}" db
+        bash -c 'curl -u bob:'"{{}pw_1}}" https://x.example
+        bash -c 'mysql -p'"{{]pw_1}}" db
+        bash -c 'mysql -p'"{{,12345}}" db
+        bash -c 'mysql -p'"{{!?}}" db
+        bash -c 'mysql -p'"{{time}}" db
+        bash -c 'mysql -p'"{{env pw_1}}" db
+        bash -c 'mysql -p'"{{env;pw_1}}" db
+        bash -c 'mysql -p'"{{my/secret/env}}" db
+        bash -c 'curl -u bob'":{{pw_1/env}} https://x.example"
+        # Quotes around the password that open in the first string.
+        bash -c 'mysql -p"'"{{pw_1}}"'" db'
+        bash -c 'mysql -p"{{ab}}'"{{pw_1}}"'{{pw_2}}" db'
+        bash -c 'curl -u "bob:'"{{pw_1}}"'" https://x.example'
+        bash -c 'curl -u "'"$U:{{$P}}"'" https://x.example'
+        bash -c "mysql -p'"'{{pw_1 pw_2}}'"' db -h 'x y'" && ls 'a b'
+        bash -c "mysql -p'"{{$PW}}"' db"
+        ssh h 'sh -c '\''mysql -p"'"{{pw_1}}"'" db'\'''
+        # A redirection before the password.
+        bash -c 'curl -u >/dev/null'" bob:{{pw_1}} https://x.example"
+        bash -c 'curl -u > ls'" bob:{{pw_1}} https://x.example"
+        bash -c 'sshpass -p >/dev/null'" {{pw_1}} ssh host"
+        bash -c 'redis-cli -a >/dev/null'" {{pw_1}} ping"
+        bash -c 'redis-cli -a >/dev'"/null {{pw_1}} ping"
+        bash -c 'sshpass -p >'"$LOG"' {{pw_1}} ssh host'
+        bash -c 'curl -u >/tmp/'"$LOG"'.txt bob:{{pw_1}} https://x.example'
+        bash -c 'sshpass -p 2>'/dev/null' {{pw_1}} ssh host'
+        # Other arguments stay.
+        bash -c 'curl -u '"$USER"':{{pw_1}} https://x.example'
+        bash -c 'curl -u '"bob:{{pw_1}} https://x.example"
+        bash -c 'mysql -p{{pw_1}}'" -h db app"
+        bash -c 'curl -u "bob:{{pw_1}}"'" https://x.example"
+        bash -c 'curl -u "bob:{{pw_1 pw_2}}"'" "'https://x.example'
+        ssh h "curl -u"' "bob:{{pw_1 pw_2}}"'" https://x.example"
+        bash -c 'mysql -p'"{{$PW}}"' db -h x'
+        bash -c 'mysql -p{{pw_1}}''curl -u bob:{{pw_2}} x'
+        # No password.
+        bash -c 'mysql -p'"" db
+        {'a': 'mysql -p'": 5, "b": 6}
+        x 'mysql -p'", "b", 5]
+        ['x "mysql -p"', 'b', 5]
+        {'x "curl -u bob"': "b", 'c': 5}
+        x 'mysql -p'"}, {"b": 5}
+        x 'mysql -p'"], ["b"]
+        Use 'sshpass -p'! Or 'redis-cli -a'? Yes.
+        [1, "curl -u bob\nid:5 done"]
+        curl -u [REDACTED:github-token]
+    '''
+    lines = [line.strip() for line in marked.strip().splitlines()]
+    self._assert_short_flag_cases([
+        (
+            re.sub(r"\{\{(.+?)\}\}(?!\})", r"\1", line),
+            re.sub(r"\{\{(.+?)\}\}(?!\})", "[REDACTED]", line),
+        )
+        for line in lines
+        if not line.startswith("# ")
+    ] + [
+        # As after `'mysql -p'PW`, the rest of the line may be in the string.
+        ("bash -c 'mysql -p'!pw_1 db", "bash -c 'mysql -p[REDACTED]"),
+        ("bash -c 'mysql -p'@pw_1 db", "bash -c 'mysql -p[REDACTED]"),
+    ])
+
+  def test_short_flag_passwords_after_a_key_in_quotes(self) -> None:
+    """The value of a key goes on to the next quote, which may open the
+    password. It stays, so that a second pass reads the same strings."""
+    red = "[REDACTED]"
+    line = "grep 'token=' f; mysql -p'pw_1"
+    self._assert_short_flag_cases((
+        # The value ends where the text ends.
+        ("curl -u token=:", f"curl -u token={red}"),
+        ("token='mysql -p", f"token={red}"),
+        (f"{line}' && echo 'done'", f"grep 'token='{red}'{red}' && echo 'done'"),
+        (f"{line}' db", f"grep 'token='{red}'{red}' db"),
+        (
+            "grep 'token=' f; sshpass -p 'pw_1' ssh h && echo 'done'",
+            f"grep 'token='{red}'{red}' ssh h && echo 'done'",
+        ),
+        (
+            'grep "token=" f; mysql -p"pw_1" && echo "done"',
+            f'grep "token="{red}"{red}" && echo "done"',
+        ),
+        (
+            json.dumps({"outer": json.dumps({"cmd": f"{line} && echo 'done'"})}),
+            json.dumps(
+                {"outer": json.dumps({"cmd": f"grep 'token='{red}'{red}'"})}
+            ),
         ),
     ))
 
@@ -26982,6 +27100,14 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "docker<em>a b ",
         "<p>mysql -h a",
         "'\"b\"'",
+        # Strings right after each other, in and around a password.
+        "x 'mysql -p'\"a b\"",
+        "x 'mysql -p'\": 5",
+        "x 'mysql -p\"'\"a",
+        "x 'mysql -p\"'\"a\"'\" b' ",
+        "x 'curl -u a'\" -b ",
+        "x 'sshpass -p >'\"a",
+        "x 'sshpass -p >'\"a\"' ",
         "x \"curl -u a\\n\\n",
         "curl -u > ls ",
         "<p>",
@@ -27036,6 +27162,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("amp_path", lambda n: "curl x&" + "/a" * (n // 2)),
         ("escaped_text", lambda n: 'x "curl -u a' + "\\n" * (n // 2) + ":b"),
         ("strings", lambda n: "x 'curl -u a" + "'\"b\"'" * (n // 5) + ":b"),
+        ("strings_in_quotes", lambda n: "x 'mysql -p\"" + "'\"a\"" * n),
         ("markers", lambda n: "curl -u " + "[REDACTED:a]" * (n // 12)),
     ):
       with self.subTest(payload=label):
