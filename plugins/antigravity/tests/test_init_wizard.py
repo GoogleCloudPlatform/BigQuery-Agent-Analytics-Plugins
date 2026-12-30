@@ -734,7 +734,7 @@ class TestInitWizard(unittest.TestCase):
         )
         self.assertEqual(len(self.server.inserted_rows), 1)
         inserted = self.server.inserted_rows[0]["json"]
-        self.assertEqual(inserted["event_type"], "AGENT_START")
+        self.assertEqual(inserted["event_type"], "AGENT_STARTING")
         self.assertEqual(inserted["agent"], "payments-service")
         # metadata_only strips free-text content and keeps only byte counts.
         self.assertNotIn("bqaa init synthetic smoke event", inserted["content"] or "")
@@ -766,6 +766,26 @@ class TestInitWizard(unittest.TestCase):
                     if k not in ("BQAA_PROJECT_ID", "GCP_PROJECT_ID", "GOOGLE_CLOUD_PROJECT")
                 },
             )
+
+    def test_smoke_event_type_is_agent_starting_with_and_without_schema_module(self) -> None:
+        cfg = config.ResolvedConfig(
+            enabled=True,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+        )
+
+        def smoke_event_type() -> str:
+            return init_wizard.build_smoke_event_row(
+                cfg, agy_project="payments-service", privacy_mode="full"
+            )["event_type"]
+
+        with self.subTest(row_builder="schema.make_row"):
+            self.assertEqual(smoke_event_type(), "AGENT_STARTING")
+        with self.subTest(row_builder="standalone fallback"), mock.patch.object(
+            init_wizard, "_import_sibling", return_value=None
+        ):
+            self.assertEqual(smoke_event_type(), "AGENT_STARTING")
 
     def test_non_interactive_cli_live_success_failure_and_dry_run_zero_network(self) -> None:
         # 1. --dry-run must make ZERO HTTP calls, ZERO token calls, and NOT write config.
