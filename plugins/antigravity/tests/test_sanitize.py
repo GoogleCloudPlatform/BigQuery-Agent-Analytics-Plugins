@@ -25285,6 +25285,11 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "bash -c 'mysql -p'!*pw_123 db",
         "bash -c 'mysql -p'\"x\"_-pw_123 db",
         "bash -c 'curl -u '\"bob:x -pw_123\"",
+        "bash -c 'mysql -p'\"x\"'y'\\''pw_123'\\'' db'",
+        '["$(mysql -p"} pw_123" db)"]',
+        "ssh h 'docker login -u '\"bob -p \"pw_123\" r.example\"",
+        'mysql -p"$(echo "} pw_123")"',
+        "bash -c 'mysql -p\"x'y\\\"pw_123 db'",
         "docker exec mysql env -i curl -u bob:pw_123 https://x.example",
         "ssh mysql sudo -n redis-cli -a pw_123 ping",
         "curl -u $(whoami):pw_123 https://x.example",
@@ -26500,6 +26505,44 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         bash -c 'mysql -p{{pw_1}}''curl -u bob:{{pw_2}} x'
         Ran "mysql -p{{pw_1}}"'mkdir -p /tmp/out'
         Ran 'mysql -p{{pw_1}}'"git push -u origin main"
+        # The password has a quote of its own, which closes in the text with no
+        # quotes. That one stays, so a second pass reads the same strings.
+        bash -c 'mysql -p"{{pw_1}}'{{pw_2}}\"{{pw_3}} db'
+        bash -c 'mysql -p"{{pw_1}}'{{pw_2}}\"{{pw_3}}' db'
+        bash -c 'mysql -p"{{pw_1}}'\"{{pw_3}} db'
+        bash -c 'mysql -p"{{pw_1}}'{{pw_2\ pw_3}} db'
+        bash -c 'mysql -p"{{pw_1}}'{{pw_2\'pw_3}} db
+        bash -c 'mysql -p"{{pw_1}}'{{pw_2}}\"{{pw_3}}\"{{pw_4}}'{{ pw_5}}" db'
+        bash -c 'mysql -p"{{pw_1}}'{{pw_2\\}}\"{{pw_3}}' db'
+        bash -c "mysql -p'{{pw_1}}"{{pw_2}}\'{{pw_3}}" db"
+        bash -c "mysql -p'{{pw_1}}"{{pw_2/env}}\'\ db -x y
+        bash -c 'curl -u "bob:{{pw_1}}'{{pw_2}}\"{{pw_3}} x
+        bash -c 'curl -u "bob:{{pw_1}}'{{pw_2}}\"\ https://x.example -s
+        bash -c 'mysql -p"{{pw_1}}'{{pw_2\\}} db'
+        bash -c 'mysql -p"{{pw_1}}'{{pw_2}}\"'{{pw_3 pw_4}} -h db app'
+        bash -c 'mysql -p"{{pw_1}}'{{pw_2\never}}\"{{pw_3}} db'
+        bash -c 'mysql -p"{{pw_1}}'{{pw_2}}\nls -la
+        {"c": "bash -c 'mysql -p\"{{pw_1}}'{{pw_2\\never}}\\\"{{pw_3}} db'"}
+        {"c": "bash -c 'mysql -p\"{{pw_1}}'{{pw_2\\\npw_3}} db'"}
+        {"c": "bash -c 'mysql -p\"{{pw_1}}'{{pw_2\\\r\npw_3}} db'"}
+        {"c": "bash -c \"mysql -p'{{pw_1}}\"\"{{pw_2' db}}\""}
+        # A string that opens in the text with no quotes.
+        bash -c 'mysql -p'"{{pw_1}}"{{pw_2\'pw_3' pw_4'\'}} db'
+        # A single quote in the string in single quotes.
+        bash -c "mysql -p"'{{pw_1'\''pw_3'\'' db}}' x
+        bash -c "mysql -p"'{{pw 1'\''s pw_3}}' db
+        # The password starts right after a string that has its flag.
+        ssh h 'docker login -u '"bob -p "{{pw_1}}" r.example"
+        ssh h 'docker login -u '"bob -p "{{pw_1}}' r.example'
+        ssh h 'docker login -u '"bob -p "{{pw_1}} r.example
+        ssh h 'docker login -u '"bob -p"{{pw_1}}" r.example"
+        ssh h 'sshpass '"-p "{{pw_1}}" ssh host"
+        bash -c 'mysql -u '"bob -p"{{pw_1}}" db"
+        bash -c 'redis-cli -h '"db -a "{{$PW}}" ping"
+        bash -c 'redis-cli -h '"db -a "{{pw_1}}'{{pw 2}}'" ping"
+        bash -c 'curl '"-u "bob:{{pw_1}}" x"
+        bash -c 'sshpass -p'' '{{!pw_1}}"{{pw_2 ssh}}" -x y
+        bash -c 'mysql -u '"root "-p{{pw_1}}" db"
         # Signs at the start of a part with no quotes.
         bash -c 'mysql -p'"{{pw_1}}"{{_-pw_2}} db
         bash -c 'mysql -p'"{{pw_1}}"{{!*pw_2}}' db'
@@ -26589,8 +26632,39 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "bash -c 'curl -u \"bob:pw_1'mysql -ppw_2",
             "bash -c 'curl -u \"bob:[REDACTED]'mysql -p[REDACTED]",
         ),
-        # This quote closes no string that is open.
-        ("'mysql -p'''\"'\"'$'", "'mysql -p'''\"'\"'$'"),
+        # A line continuation in the text with no quotes.
+        *(
+            (
+                f"bash -c 'mysql -p\"pw_1'{part}\\{line_break}pw_3 db'",
+                "bash -c 'mysql -p\"[REDACTED]'[REDACTED] db'",
+            )
+            for part in ("", "pw_2")
+            for line_break in ("\n", "\r\n")
+        ),
+        # The script goes on after the password, with single quotes of its own.
+        *(
+            (
+                f"bash -c 'mysql -p'\"pw_1\"'{rest} db'",
+                "bash -c 'mysql -p'\"[REDACTED]\"'[REDACTED] db'",
+            )
+            for rest in (
+                "pw_2'\\''pw_3'\\''",
+                "pw_2'\"'\"'pw_3'\"'\"'",
+                "'\\''pw_3'\\''",
+                "pw_2'\\''pw 3 -h'\\''",
+                "pw_2'\\''pw_3'\\''pw_4",
+                "pw_2 x'\\''pw_3'\\''",
+            )
+        ),
+        *(
+            (
+                f"bash -c 'mysql -p'\"pw_1\"'{part} -e '\\''select 1'\\'' db'",
+                f"bash -c 'mysql -p'\"[REDACTED]\"'{masked} -e "
+                "'\\''select 1'\\'' db'",
+            )
+            for part, masked in (("pw_2", "[REDACTED]"), ("", ""))
+        ),
+        ("'mysql -p'''\"'\"'$'", "'mysql -p'''\"'\"'[REDACTED]'"),
         # Quotes in a `$(...)` are no quotes of JSON text around it.
         (
             'N="$(mysql -p": \\"pw_1\\"" db)" && echo "ok"',
@@ -26614,8 +26688,89 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             'echo "$(mysql -pPW db) and $(mysql -pPW db)"',
             'echo "x $(curl -u bob:PW x)"',
             "sh -c 'N=\"$(mysql -pPW db)\"'",
+            # In an array or an object that is no JSON text, either.
+            '["$(mysql -pPW db)"]',
+            '["a", "$(mysql -pPW db)", "b"]',
+            '{"a": "$(mysql -pPW db)", "b": 1}',
+            '{"a": "N=$(curl -u bob:PW x)"}',
         )
-        for password in ('": 5"', '"}"', '"} pw_1"', '":[pw_1]"', '"], pw_1"')
+        for password in (
+            '": 5"',
+            '"}"',
+            '"} pw_1"',
+            '":[pw_1]"',
+            '"], pw_1"',
+            '"},5pw_1"',
+            '"}\\npw_1"',
+        )
+    ])
+
+  def test_short_flag_passwords_from_a_substitution(self) -> None:
+    """A password that is a ``$(...)`` in quotes goes on to the end of it, also
+    when the text after a quote in it looks like JSON."""
+    commands = (
+        'echo "} pw_1"',
+        'echo "], pw_1"',
+        'echo "}"',
+        'echo ": 5"',
+        'echo "a", "pw_1"',
+        'echo ":[pw_1]"',
+        'cat "}, pw_1"',
+        "cat f",
+    )
+    scripts = (
+        ('mysql -p"PW"', "mysql -p[REDACTED]"),
+        ('mysql -p"PW" db', "mysql -p[REDACTED] db"),
+        ('mysql -p"xPWy" db', "mysql -p[REDACTED] db"),
+        ('sshpass -p "PW" ssh host', "sshpass -p [REDACTED] ssh host"),
+        ('curl -u bob:"PW" x', "curl -u bob:[REDACTED] x"),
+        ('curl -u "bob:PW" x', 'curl -u "bob:[REDACTED]" x'),
+        ("sh -c 'mysql -p\"PW\" db'", "sh -c 'mysql -p[REDACTED] db'"),
+    )
+    self._assert_short_flag_cases([
+        (script.replace("PW", f"$({command})"), expected)
+        for script, expected in scripts
+        for command in commands
+    ] + [
+        # In a string of the shell, the quotes and the `$` have a backslash.
+        (
+            'sh -c "mysql -p\\"'
+            + dollar
+            + "("
+            + command.replace('"', '\\"')
+            + ')\\" db"',
+            'sh -c "mysql -p\\"[REDACTED]\\" db"',
+        )
+        for command in commands
+        for dollar in ("$", "\\$")
+    ] + [
+        # The user name is one.
+        (
+            'curl -u "$(echo "} bob"):pw_1" x',
+            'curl -u "$(echo "} bob"):[REDACTED]" x',
+        ),
+        # Here, the shell reads no `$(`.
+        (
+            'mysql -p"pw_1\\$(" -e "x)" db',
+            'mysql -p[REDACTED] -e "x)" db',
+        ),
+        # In JSON text, the quote closes the string that holds the `$(`.
+        (
+            '{"cmd": "mysql -p\\"$(cat ", "b": "} x) mkdir -p a"}',
+            '{"cmd": "mysql -p[REDACTED]", "b": "} x) mkdir -p a"}',
+        ),
+    ] + [
+        (text, text)
+        for text in (
+            '{"a": "$(mysql -p", "d": "x) mkdir -p a"}',
+            '["$(mysql -p"], ["x) mkdir -p a"]',
+            '["$(mysql -p"]\n["x) mkdir -p a"]',
+            '{"a": {"b": "$(mysql -p"}, "c": "x) mkdir -p a"}',
+            '[{"a": "$(mysql -p"}, 5, {"b": "x) mkdir -p a"}]',
+            json.dumps({"o": '{"a": "$(mysql -p"}', "c": "x) mkdir -p a"}),
+            json.dumps({"o": '{"a": "$(mysql -p"}\n{"b": "x) mkdir -p a"}'}),
+            json.dumps({"o": '["$(mysql -p"]\n["x) mkdir -p a"]'}),
+        )
     ])
 
   def test_short_flag_passwords_after_a_key_in_quotes(self) -> None:
@@ -27376,7 +27531,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         name
         for name, pat in vars(sanitize).items()
         if isinstance(pat, re.Pattern)
-        and name.startswith(("_CLI_", "_CMD_", "_SHORT_FLAG_", "_QUOTE_OR_"))
+        and name.startswith(
+            ("_CLI_", "_CMD_", "_JSON_", "_SHORT_FLAG_", "_QUOTE_OR_")
+        )
     ]
     self.assertGreater(len(names), 6)
 
@@ -27480,6 +27637,18 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "x 'mysql -p\"'\"a\"'\" b' ",
         "x 'curl -u a'\" -b ",
         "x 'sshpass -p >'\"a",
+        # Single quotes in it, and a password right after a string or in
+        # escaped quotes.
+        "x 'mysql -p'\"a\"'b'\\''c",
+        "x \"mysql -p\"'a'\\''b'\\'' ",
+        "x 'mysql -u '\"a -p \"b",
+        "x 'mysql -p\"a'b\\\"c",
+        "x 'mysql -p\"a'b\\\"c'd\\\"",
+        # Text in a `$(...)` that looks like JSON.
+        'mysql -p"$(a "} b")" ',
+        '["$(mysql -p"} a" ',
+        '["$(mysql -p"}}}',
+        'sh -c "mysql -p\\"\\$(a \\"} b\\"',
         "x 'sshpass -p >'\"a\"' ",
         "x 'mysql -p'\"a\"b",
         "x 'mysql -p\"a'b",

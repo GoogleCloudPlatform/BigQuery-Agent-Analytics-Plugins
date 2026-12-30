@@ -19597,6 +19597,13 @@ _JSON_NEXT_RE = re.compile(
     rf"|[,:]\s*{_JSON_LITERAL}\s*(?:[\r\n]|\\+[nr]|(\\*)\"|\Z)"
     r"|[}\]](?!\w)|\Z)"
 )
+# What comes after the brackets that such a quote may have right after it: a
+# value or the end of the line. The group holds the backslashes of an escaped
+# line break.
+_JSON_MORE_RE = re.compile(
+    rf"\s*(?:[}}\]]\s*)*(?:[,:][\s\[{{]*(?:\\*\"|[}}\]]|{_JSON_LITERAL}(?!\w))"
+    r"|[\r\n]|(\\+)[nr]|\Z)"
+)
 # The rest of a line of JSON text after such a quote, with no other string. A
 # literal is a value there only when a sign comes after it.
 _JSON_REST_RE = re.compile(
@@ -20040,7 +20047,9 @@ class _ShellWords:
         break
       start, at, found = m.start(), m.end(), m.group()
       if found == "$(":
-        if level > 0 and self._is_unescaped(start, level):
+        # The string around takes one backslash (`"mysql -p\"\$(cat f)\""`).
+        run = _leading_backslashes(text, start)
+        if level > 0 and (run == level // 2 or not self._escapes(run, level)):
           at = max(at, self._subst_end(at, level, multi_line)[0])
       elif found not in "\"'":
         if not multi_line and self._break_depth(start) >= 0:
@@ -20103,7 +20112,7 @@ class _ShellWords:
         ):
           parts.pop()
         elif closer == ")" and found == '"':
-          if may_be_json and self._is_json_next(m.end()):
+          if may_be_json and self._is_json_text(m.end()):
             end = start  # The end of the JSON string that holds the `$(`.
             break
           parts.append(found)
@@ -20174,6 +20183,15 @@ class _ShellWords:
         fewer is None or len(fewer) < run
     )
 
+  def _is_json_text(self, at: int) -> bool:
+    """As _is_json_next, but words after a bracket there (``"} PW"``) show that
+    it is no JSON text."""
+    m = _JSON_MORE_RE.match(self.text, at, self.stop)
+    if m is None or not self._is_json_next(at):
+      return False
+    run, breaks = _leading_backslashes(self.text, at - 1), m.group(1)
+    return breaks is None or len(breaks) <= run
+
   def _quote_sides(self, end: int, level: int) -> tuple[bool, bool]:
     """Tells whether the quote before ``end`` comes after a character that a
     string may open after, and whether a word may end right after it."""
@@ -20213,14 +20231,14 @@ class _ShellWords:
       at: int,
       is_value: bool = False,
       is_started: bool = False,
-      in_quotes: bool = False,
+      own_quote: str = "",
   ) -> int:
     """Returns where the text goes on in the next string when the quote at
     ``at`` closes the one around the command and another one opens right there
     (``bash -c 'mysql -p'"PW"``), or -1. With ``is_value``, a password goes on
     there, which may look like JSON text (``":12345"``) or like a command
     (``"time"``). When it ``is_started``, a space or a command with a password
-    flag ends it. With ``in_quotes``, it has quotes of its own around it."""
+    flag ends it. ``own_quote`` is the quote that it has of its own, if any."""
     text, level = self.text, self._level(at)
     if level not in self.open_quotes:
       return -1
@@ -20229,19 +20247,21 @@ class _ShellWords:
     paused = getattr(closed[0], "paused", ())
     next_at = at + self._quote_size(level)
     # Text with no quotes may come in between (`'mysql -p'"PW"PW' db'`).
-    is_glued = (
-        is_value
-        and (in_quotes or paused != ())
-        and self._starts_word(next_at, True)
-    )
-    if is_glued:
-      next_at = _CLI_PLAIN_RE.match(text, next_at, self.stop).end()
-      is_started = not in_quotes
+    is_glued = False
+    if is_value and (own_quote or paused != ()):
+      glued_end, quotes = self._glued_end(next_at, depth, own_quote)
+      is_glued = glued_end > next_at
+      if is_glued:
+        next_at = glued_end
+        own_quote = "" if len(quotes) % 2 else own_quote
+        is_started = not own_quote
     m = _CLI_QUOTE_RE.match(text, next_at, self.stop)
     if m is None or any(inner >= _ESCAPED_SQ for inner in closed[1:]):
       return -1
     unit = 2 * max(around + [0]) or 1
     level, _ = _quote_level(text, m.end() - 1)
+    if is_glued and level == 0 and self._escapes(m.end() - 1 - next_at, unit):
+      return -1
     ends_word = is_started and text[m.end() : m.end() + 1].isspace()
     if level not in (0, unit) or level in around or (
         ends_word and not is_glued
@@ -20270,7 +20290,7 @@ class _ShellWords:
       return -1
     if level == paused[0] and (is_glued or level != closed[0]):
       self.open_quotes[:] = [*around, *paused]
-      if not in_quotes and (
+      if not own_quote and (
           _CLI_PLAIN_RE.match(text, m.end(), self.stop).end() > m.end()
           and _CLI_MASKED_WORD_RE.match(text, m.end(), self.stop) is None
       ):
@@ -20282,6 +20302,45 @@ class _ShellWords:
     joined.start, joined.paused = -1 if ends_word else m.end(), paused
     self.open_quotes[:] = [*around, joined]
     return m.end()
+
+  def _glued_end(
+      self, at: int, depth: int, own_quote: str
+  ) -> tuple[int, list[tuple[int, int]]]:
+    """Returns the end of the part of a password at ``at`` that comes right
+    after a string and has no quotes around it, or ``at``. Only the first
+    ``depth`` strings are open there. A password that opens with ``own_quote``
+    goes on after an escaped character (``'mysql -p"PW'PW\\"PW``). The quotes
+    that close that string, or open it again, are returned, too."""
+    text, stop, quotes = self.text, self.stop, []
+    unit = 2 * max(self.open_quotes[:depth] + [0]) or 1
+    if not self._starts_word(at, True) and not (
+        own_quote and text.startswith("\\", at)
+    ):
+      return at, quotes
+    while True:
+      at = _CLI_PLAIN_RE.match(text, at, stop).end()
+      end = _backslash_run_end(text, at, stop)
+      run = end - at
+      low = run & -run
+      if not own_quote or end >= stop or run < unit:
+        return at, quotes
+      if text[end] in "\r\n" or (
+          text[end] in "nrt"
+          and low <= max(unit // 2, 1)
+          and (depth or _CMD_NAME_RE.match(text, end + 1, stop))
+      ):
+        if not self._joins_lines(end, run):
+          return at, quotes
+        end = self._line_break_end(end, low)
+      elif run // unit % 2:
+        if text[end] == own_quote:
+          quotes.append((max(at, end - 2 * unit + 1), end + 1))
+        elif len(quotes) % 2 and (
+            text[end].isspace() or text[end] in ";|&<>()"
+        ):
+          return at, quotes  # The password ends here (`"mysql -p'"PW\'\ db`).
+        end += 1
+      at = end
 
   def _is_script(self, level: int) -> bool:
     """Tells whether a shell runs the open string ``level``, so that the text
@@ -20305,7 +20364,7 @@ class _ShellWords:
     """Tells whether a string that interrupts another one starts at ``pos``."""
     return pos == getattr((self.open_quotes or [0])[-1], "start", -1)
 
-  def _next_part(self, at: int, start: int, in_quotes: bool = False) -> int:
+  def _next_part(self, at: int, start: int, own_quote: str = "") -> int:
     """Returns where a password that starts at ``start`` goes on after the
     quote at ``at``, which closes a string around it, or -1. The quotes
     between the parts are added to ``joints``."""
@@ -20315,24 +20374,31 @@ class _ShellWords:
     quote_start = _quote_level(text, at)[1]
     quote_end = at + self._quote_size(level)
     is_started = (
-        not in_quotes and quote_start > start and text[quote_start - 1] != ":"
+        not own_quote and quote_start > start and text[quote_start - 1] != ":"
     )
+    depth = self.open_quotes.index(level)
     is_joined = getattr(self.open_quotes[-1], "start", -1) != -1
-    end = self._next_string(at, True, is_started, in_quotes)
+    glued_end, quotes = self._glued_end(quote_end, depth, own_quote)
+    end = self._next_string(at, True, is_started, own_quote)
     if (
         end == -1
-        and (is_joined or in_quotes)
-        and self._starts_word(quote_end, True)
-        and (is_joined or not _CMD_NEXT_RE.match(text, quote_end, self.stop))
+        and (is_joined or own_quote)
+        and glued_end > quote_end
+        and (
+            is_joined
+            or _CLI_PLAIN_RE.match(text, quote_end, self.stop).end() < glued_end
+            or not _CMD_NEXT_RE.match(text, quote_end, self.stop)
+        )
     ):
-      del self.open_quotes[self.open_quotes.index(level) :]
+      del self.open_quotes[depth:]
       end = quote_end
     if end != -1:
       next_start = _quote_level(text, end - 1)[1]
       if next_start > quote_end:  # Text with no quotes is in between.
-        self.joints.append((quote_start, quote_end))
-        quote_start = next_start
-      self.joints.append((quote_start, end))
+        self.joints += [(quote_start, quote_end), *quotes, (next_start, end)]
+      else:
+        self.joints.append((quote_start, end))
+        self.joints += quotes if end == quote_end else []
     return end
 
   def _joined_string_end(
@@ -20344,18 +20410,28 @@ class _ShellWords:
     its quotes count as joints, too, so they stay."""
     size, count = self._quote_size(level), len(self.joints)
     self.joints.append((_quote_level(self.text, at)[1], at + size))
+    own_quote = self.text[at]
     while True:
       m = _CLI_QUOTE_RE.match(self.text, end, self.stop)
-      start = quote_end = -1
+      start = quote_end = glued_end = -1
+      is_closed = False
       if m is not None:
-        quote_end = m.end() - 1 + self._quote_size(self._level(m.end() - 1))
-        start = self._next_part(m.end() - 1, at, True)
+        around = self._level(m.end() - 1)
+        quote_end = m.end() - 1 + self._quote_size(around)
+        if around in self.open_quotes:
+          glued_end, quotes = self._glued_end(
+              quote_end, self.open_quotes.index(around), own_quote
+          )
+          is_closed = len(quotes) % 2 == 1
+        start = self._next_part(m.end() - 1, at, own_quote)
       if start == -1:
         if len(self.joints) == count + 1:
           self.joints.pop()
         return end, False
-      if start == quote_end:  # The rest of the word has no quotes.
-        return _CLI_PLAIN_RE.match(self.text, start, self.stop).end(), False
+      if start == quote_end and glued_end > start:
+        return glued_end, False  # The rest of the word has no quotes.
+      if is_closed:
+        return start, True
       if self.is_joined(start):
         close, is_closed = self._password_string_end(
             start - 1, self.open_quotes[-1]
@@ -20413,10 +20489,16 @@ class _ShellWords:
       run = at - pos
       low = run & -run
       if joins_strings and at < stop and text[at] in "\"'":
-        if self.is_joined(pos) and self._starts_word(
-            at + self._quote_size(self._level(at)), True
+        string = self.open_quotes[-1] if self.open_quotes else 0
+        if (
+            getattr(string, "paused", ())
+            and self._level(at) == string
+            and self._starts_word(at + self._quote_size(string), True)
         ):
-          return pos  # The password starts after an empty string (`""PW`).
+          # The password starts right after that string (`"bob -p "PW`), so it
+          # is read as one that starts with an empty string (`""PW`).
+          string.start = pos
+          return pos
         end = self._next_string(at, is_value)
         if end == -1:
           return pos
@@ -20500,7 +20582,12 @@ class _ShellWords:
         end, is_closed = self._password_string_end(
             pos - 1, self.open_quotes[-1]
         )
-        is_back, arg_at = self.open_quotes[-1].is_back, end
+        is_back = self.open_quotes[-1].is_back
+        while is_closed and not is_back and self._level(end - 1) < _ESCAPED_SQ:
+          # A string in it opens there (`'PW'\''PW'`).
+          size = self._quote_size(self._level(end - 1))
+          end, is_closed = self._password_string_end(end + size - 2, 0)
+        arg_at = end
         if is_back or (is_user and text.find(":", start, pos) == -1):
           arg_re = _CLI_ARG_NEXT_RE
           if is_user and _CLI_URL_NEXT_RE.search(text, pos, end) is None:
@@ -20513,6 +20600,8 @@ class _ShellWords:
         has_quotes = _QUOTED_VALUE_RE.search(part) is not None
         if arg_at < end or (is_back and has_quotes):
           pos += 0 if has_quotes else len(part)
+        elif is_closed and self._level(end - 1) < _ESCAPED_SQ:
+          pos = end - 1  # As above. That string is read below.
         else:
           if not is_closed:
             return min(end, stop)
