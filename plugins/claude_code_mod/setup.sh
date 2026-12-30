@@ -168,7 +168,12 @@ for view in daily_usage_by_model daily_usage_by_user; do
 done
 
 echo
-echo "Done. The mod writes to $project.$dataset.$table with these options:"
+if ((dry_run)); then
+  echo "Dry run complete: no changes were made. To run the commands above, run setup.sh again without --dry-run."
+  echo "The mod would write to $project.$dataset.$table with these options:"
+else
+  echo "Done. The mod writes to $project.$dataset.$table with these options:"
+fi
 echo "  project: $project"
 echo "  dataset: $dataset"
 if [[ "$table" != agent_events ]]; then echo "  table: $table"; fi
