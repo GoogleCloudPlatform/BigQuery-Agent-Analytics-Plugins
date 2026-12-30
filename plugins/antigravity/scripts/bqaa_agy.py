@@ -322,6 +322,11 @@ def _stored_path_text(raw: str, expanded: str | os.PathLike[str], *tail: str) ->
     return str(Path(expanded).joinpath(*tail))
 
 
+def _is_relative_dir(raw: str) -> bool:
+    """Whether configured dir `raw` depends on the current directory, as in config.py."""
+    return not _has_unexpanded_tilde(raw) and not Path(raw).is_absolute()
+
+
 def _expand_user_path(raw: str, env: Mapping[str, str]) -> str:
     """Expands `~` against env HOME/USERPROFILE (same rules as config.py).
 
@@ -1095,6 +1100,9 @@ class _FallbackResolvedConfig:
     allow_workspace_destination_override: bool = False
     http_endpoint: str = "https://bigquery.googleapis.com"
     warnings: list[str] = dataclasses.field(default_factory=list)
+    # Those of `warnings` that are about a relative spool_dir or state_dir, which
+    # `doctor` fails on.
+    relative_dir_warnings: list[str] = dataclasses.field(default_factory=list)
     spool_dir_source: str = "default"
     # True only when a workspace-local config exists but cannot be read safely, so
     # this resolution failed closed. The values it forced are not a saved policy.
@@ -1600,6 +1608,21 @@ def _resolve_config(
                 if isinstance(val, str) and val.strip():
                     cfg.user_id = val.strip()
                     applied = True
+            elif (
+                key in ("spool_dir", "state_dir")
+                and isinstance(val, str)
+                and val.strip()
+                and _is_relative_dir(val.strip())
+            ):
+                if label == "env":
+                    setting = f"BQAA_{key.upper()}"
+                elif label.startswith("global:defaults:"):
+                    setting = f"{key} in global:defaults"
+                else:
+                    setting = f"{key} in global:project"
+                dir_warning = f"Ignored {setting}: expected an absolute path"
+                cfg.warnings.append(dir_warning)
+                cfg.relative_dir_warnings.append(dir_warning)
             elif key == "spool_dir":
                 if isinstance(val, str) and val.strip():
                     cfg.spool_dir = _stored_path_text(
@@ -3809,6 +3832,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 "Pass --plugin-data, set PLUGIN_DATA, or set spool_dir / BQAA_SPOOL_DIR"
             )
         _record("plugin_data_discovery", False, adv_detail, advisory=True)
+
+    # The two checks after this one look at the directories used instead.
+    relative_dirs = list(getattr(cfg, "relative_dir_warnings", None) or [])
+    if relative_dirs:
+        _record("data_dirs", False, "; ".join(relative_dirs))
 
     spool_root = _spool._spool_root(cfg)
     sp_root_ok, sp_root_msg = _spool.check_dir_security(spool_root)

@@ -121,6 +121,9 @@ class ResolvedConfig:
   http_endpoint: str = DEFAULT_HTTP_ENDPOINT
   config_path: str = ""
   warnings: list[str] = field(default_factory=list)
+  # Those of `warnings` that are about a relative spool_dir or state_dir, which
+  # `doctor` fails on.
+  relative_dir_warnings: list[str] = field(default_factory=list)
   spool_dir_source: str = "default"
   # True only when a workspace-local config exists but cannot be read safely, so
   # this resolution failed closed. The values it forced are not a saved policy.
@@ -245,6 +248,17 @@ def _stored_path_text(
   if raw and has_unexpanded_tilde(expanded) and not has_unexpanded_tilde(raw):
     return os.path.join(raw, *tail)
   return str(Path(expanded).joinpath(*tail))
+
+
+def _is_relative_dir(raw: str) -> bool:
+  """Whether configured dir ``raw`` depends on the current directory.
+
+  Hooks run in the plugin's install directory and commands anywhere, so each
+  would take such a dir as another one. ``./~name`` is relative too. A ``~``
+  path is not: it is in a home directory, or refused where it is used when
+  its ``~`` cannot be expanded.
+  """
+  return not has_unexpanded_tilde(raw) and not Path(raw).is_absolute()
 
 
 def _expand_tilde_user(cleaned: str, env_map: Mapping[str, str]) -> Path:
@@ -544,7 +558,7 @@ def base_state_dir(env: Mapping[str, str] | None = None) -> str:
   """
   env_map = os.environ if env is None else env
   env_state = (env_map.get("BQAA_STATE_DIR") or "").strip()
-  if env_state:
+  if env_state and not _is_relative_dir(env_state):
     return _stored_path_text(env_state, _expand_path(env_state, env_map))
   plugin_data = (env_map.get("PLUGIN_DATA") or "").strip()
   return _stored_path_text(
@@ -1128,7 +1142,10 @@ def load_global_config(
 def _named_state_dirs(
     layers: Iterable[Any], env_map: Mapping[str, str]
 ) -> list[str]:
-  """The state directories ``layers`` of a global config name, each once."""
+  """The state directories ``layers`` of a global config name, each once.
+
+  A relative one is left out, as resolve_config ignores it.
+  """
   raw_dirs = [
       layer["state_dir"].strip()
       for layer in layers
@@ -1139,7 +1156,7 @@ def _named_state_dirs(
       dict.fromkeys(
           _stored_path_text(raw, _expand_path(raw, env_map))
           for raw in raw_dirs
-          if raw
+          if raw and not _is_relative_dir(raw)
       )
   )
 
@@ -1469,6 +1486,27 @@ def _match_project_rule(
   return None
 
 
+def _apply_data_dir(
+    cfg: ResolvedConfig,
+    key: Literal["spool_dir", "state_dir"],
+    raw: str,
+    env: Mapping[str, str],
+    *,
+    setting: str,
+) -> bool:
+  """Sets ``key`` to ``raw``, or ignores a relative ``raw`` with a warning.
+
+  ``setting`` says where the value is. Returns whether it was set.
+  """
+  if _is_relative_dir(raw):
+    warning = f"Ignored {setting}: expected an absolute path"
+    cfg.warnings.append(warning)
+    cfg.relative_dir_warnings.append(warning)
+    return False
+  setattr(cfg, key, _stored_path_text(raw, _expand_path(raw, env)))
+  return True
+
+
 def _apply_trusted_layer(
     cfg: ResolvedConfig,
     layer: Mapping[str, Any],
@@ -1571,13 +1609,23 @@ def _apply_trusted_layer(
       cfg.access_token_command_malformed = False
 
   if isinstance(layer.get("spool_dir"), str) and layer["spool_dir"].strip():
-    raw_spool = layer["spool_dir"].strip()
-    cfg.spool_dir = _stored_path_text(raw_spool, _expand_path(raw_spool, env))
-    cfg.spool_dir_source = layer_label
+    if _apply_data_dir(
+        cfg,
+        "spool_dir",
+        layer["spool_dir"].strip(),
+        env,
+        setting=f"spool_dir in {layer_label}",
+    ):
+      cfg.spool_dir_source = layer_label
 
   if isinstance(layer.get("state_dir"), str) and layer["state_dir"].strip():
-    raw_state = layer["state_dir"].strip()
-    cfg.state_dir = _stored_path_text(raw_state, _expand_path(raw_state, env))
+    _apply_data_dir(
+        cfg,
+        "state_dir",
+        layer["state_dir"].strip(),
+        env,
+        setting=f"state_dir in {layer_label}",
+    )
 
   if isinstance(layer.get("http_endpoint"), str):
     cleaned_ep = layer["http_endpoint"].strip().rstrip("/")
@@ -1994,14 +2042,16 @@ def resolve_config(
       env_applied = True
 
   env_spool = (env_map.get("BQAA_SPOOL_DIR") or "").strip()
-  if env_spool:
-    cfg.spool_dir = _stored_path_text(env_spool, _expand_path(env_spool, env_map))
+  if env_spool and _apply_data_dir(
+      cfg, "spool_dir", env_spool, env_map, setting="BQAA_SPOOL_DIR"
+  ):
     cfg.spool_dir_source = "env"
     env_applied = True
 
   env_state = (env_map.get("BQAA_STATE_DIR") or "").strip()
-  if env_state:
-    cfg.state_dir = _stored_path_text(env_state, _expand_path(env_state, env_map))
+  if env_state and _apply_data_dir(
+      cfg, "state_dir", env_state, env_map, setting="BQAA_STATE_DIR"
+  ):
     env_applied = True
 
   cleaned_ep = (env_map.get("BQAA_HTTP_ENDPOINT") or "").strip().rstrip("/")

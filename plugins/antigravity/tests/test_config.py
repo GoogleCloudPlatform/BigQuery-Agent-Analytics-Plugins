@@ -1308,6 +1308,85 @@ class TestConfigResolution(unittest.TestCase):
       self.assertEqual(cfg_global.spool_dir_source, "global:defaults")
       gettemp_mock_cfg.assert_not_called()
 
+  def test_relative_spool_and_state_dirs_are_ignored_with_a_warning(self) -> None:
+    """A relative dir in any layer is ignored, so the default dirs are used.
+
+    Hooks run in the plugin's install directory and commands anywhere, so each
+    would take it as another directory. The warning does not repeat the value.
+    """
+    ws = self.root / "relative-dirs-ws"
+    ws.mkdir()
+    data = self.root / "relative-dirs-data"
+    env = {**self.base_env, "PLUGIN_DATA": str(data)}
+    cfg_path = self.root / "relative-dirs.json"
+    for raw in ("rel", " ./rel ", "../rel", ".", "./~/rel", "./~rel"):
+      dirs = {"spool_dir": raw, "state_dir": raw}
+      env_dirs = {"BQAA_SPOOL_DIR": raw, "BQAA_STATE_DIR": raw}
+      for global_cfg, extra_env, names in (
+          (
+              {"defaults": dirs},
+              {},
+              ("spool_dir in global:defaults", "state_dir in global:defaults"),
+          ),
+          (
+              {"projects": {str(ws): dirs}},
+              {},
+              ("spool_dir in global:project", "state_dir in global:project"),
+          ),
+          ({}, env_dirs, ("BQAA_SPOOL_DIR", "BQAA_STATE_DIR")),
+      ):
+        cfg_path.write_text(json.dumps(global_cfg), encoding="utf-8")
+        for res in self._resolve_with_both(ws, cfg_path, {**env, **extra_env}):
+          with self.subTest(raw=raw, names=names, resolver=type(res).__name__):
+            self.assertEqual(
+                (res.spool_dir, res.state_dir), (str(data / "spool"), str(data / "state"))
+            )
+            self.assertEqual(res.spool_dir_source, "plugin_data")
+            expected = [f"Ignored {name}: expected an absolute path" for name in names]
+            self.assertEqual(res.warnings, expected)
+            self.assertEqual(res.relative_dir_warnings, expected)
+
+  def test_a_relative_dir_leaves_the_dir_of_the_layer_below(self) -> None:
+    """As with other values that are ignored, a valid lower layer still counts."""
+    ws = self.root / "relative-over-absolute-ws"
+    ws.mkdir()
+    spool, state = str(self.root / "abs-spool"), str(self.root / "abs-state")
+    cfg_path = self.root / "relative-over-absolute.json"
+    cfg_path.write_text(
+        json.dumps({
+            "defaults": {"spool_dir": spool, "state_dir": "~/abs-state"},
+            "projects": {str(ws): {"state_dir": "rel"}},
+        }),
+        encoding="utf-8",
+    )
+    env = {**self.base_env, "BQAA_SPOOL_DIR": "rel", "BQAA_STATE_DIR": state}
+    for res in self._resolve_with_both(ws, cfg_path, env):
+      with self.subTest(resolver=type(res).__name__):
+        self.assertEqual((res.spool_dir, res.state_dir), (spool, state))
+        self.assertEqual(res.spool_dir_source, "global:defaults")
+        self.assertEqual(len(res.relative_dir_warnings), 2)
+
+  def test_the_state_dirs_the_hooks_look_in_are_never_relative(self) -> None:
+    """The base state dir and the listed ones skip a relative state_dir too."""
+    data = self.root / "relative-state-data"
+    env = {**self.base_env, "PLUGIN_DATA": str(data)}
+    good = str(self.root / "good-state")
+    cfg_path = self.root / "relative-state-dirs.json"
+    for raw in ("rel", "./rel", "../rel", "./~/rel"):
+      with self.subTest(raw=raw):
+        self.assertEqual(
+            config.base_state_dir({**env, "BQAA_STATE_DIR": raw}), str(data / "state")
+        )
+        cfg_path.write_text(
+            json.dumps({
+                "defaults": {"state_dir": raw},
+                "projects": {"/a": {"state_dir": raw}, "/b": {"state_dir": good}},
+            }),
+            encoding="utf-8",
+        )
+        self.assertEqual(config.configured_state_dirs(cfg_path, env), [good])
+        self.assertEqual(config.project_state_dirs(cfg_path, env), [good])
+
   def test_default_data_dirs_never_probe_the_temp_dir(self) -> None:
     """Without PLUGIN_DATA, TMPDIR, TEMP, or TMP, the default data dirs sit
     in the temp dir tempfile already picked, else in the platform default,
@@ -2417,12 +2496,13 @@ class TestConfigResolution(unittest.TestCase):
               self.assertEqual(actual, want, mod_name)
 
   def test_dot_tilde_workspace_and_paths_resolve_in_the_cwd_never_home(self) -> None:
-    """A ./~ workspace, project key, or configured dir is in the current dir.
+    """A ./~ workspace, project key, or PLUGIN_DATA dir is in the current dir.
 
     It is never read as ~ in the home directory, so an opt-out in the current
     directory still applies when the home directory has a dir of the same
-    name, and a configured dir is stored as the path in the current directory,
-    or as given when it cannot be taken against it, never as a ~ path.
+    name, and PLUGIN_DATA is stored as the path in the current directory, or
+    as given when it cannot be taken against it, never as a ~ path. A ./~
+    spool_dir or state_dir is ignored, as any relative one is.
     """
     cwd = self.root / "dot_tilde_cwd"
     opt_out = cwd / "~" / "sub" / ".agents" / "bqaa.json"
@@ -2493,16 +2573,18 @@ class TestConfigResolution(unittest.TestCase):
           ("./~/ws", {"enabled": False}),
       )
 
-      # Configured dirs and the config path are stored as paths here.
+      # The config path is stored as a path here. Configured dirs are not: they
+      # are relative, so the default ones are used.
+      default = config.resolve_config(env=self.base_env, config_path=str(self.root / "none"))
+      default_dirs = (default.spool_dir, default.state_dir)
       env = {**self.base_env, "BQAA_CONFIG_PATH": "./~/cfg.json", "BQAA_STATE_DIR": "./~/state"}
       cfg_env = config.resolve_config(env=env)
       self.assertEqual(cfg_env.config_path, os.path.join(here, "~", "cfg.json"))
       self.assertEqual(cfg_env.dataset, "from_cwd")
-      self.assertEqual(cfg_env.spool_dir, os.path.join(here, "~", "jspool"))
-      self.assertEqual(cfg_env.state_dir, os.path.join(here, "~", "state"))
+      self.assertEqual((cfg_env.spool_dir, cfg_env.state_dir), default_dirs)
       self.assertEqual(
           config.resolve_config(env={**env, "BQAA_SPOOL_DIR": "./~/spool"}).spool_dir,
-          os.path.join(here, "~", "spool"),
+          default.spool_dir,
       )
       cfg_pd = config.resolve_config(env={**self.base_env, "PLUGIN_DATA": "./~/pd"})
       self.assertEqual(
@@ -2534,7 +2616,7 @@ class TestConfigResolution(unittest.TestCase):
           self.assertEqual(cfg_up.privacy_mode, "metadata_only")
           self.assertIn("workspace:.agents/bqaa.json", cfg_up.source_chain)
       # When the current directory is gone (only POSIX lets a process remove
-      # it) a ./~ dir is kept as given, so that whoever reads it later never
+      # it) a ./~ path is kept as given, so that whoever reads it later never
       # expands its ~ into the home directory.
       with mock.patch.object(
           os, "getcwd", side_effect=FileNotFoundError("current directory removed")
@@ -2551,10 +2633,10 @@ class TestConfigResolution(unittest.TestCase):
         cfg_pd = config.resolve_config(env={**self.base_env, "PLUGIN_DATA": "./~/pd"})
     finally:
       os.chdir(old_cwd)
-    self.assertEqual((cfg_json.spool_dir, cfg_json.state_dir), ("./~/jspool", "./~/jstate"))
+    self.assertEqual((cfg_json.spool_dir, cfg_json.state_dir), default_dirs)
     self.assertEqual(
         (cfg_env.config_path, cfg_env.spool_dir, cfg_env.state_dir),
-        ("./~/cfg.json", "./~/spool", "./~/state"),
+        ("./~/cfg.json", *default_dirs),
     )
     self.assertEqual(cfg_env.dataset, config.DEFAULT_DATASET)
     self.assertEqual(
