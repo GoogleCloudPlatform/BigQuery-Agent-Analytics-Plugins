@@ -322,6 +322,80 @@ class TestInitWizard(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     init_wizard.validate_partition_expiration_days(bad_exp)
 
+    def test_init_flags_an_unrecognized_enabled_as_doctor_does(self) -> None:
+        """init warns about an enabled typo it leaves in place, and checks it as doctor.
+
+        A new project entry turns tracing on over a typo in the defaults, which
+        `doctor` fails, so init fails too and sends no smoke event. A typo that
+        keeps tracing off is only a warning in both.
+        """
+        dest = {"gcp_project": "demo-gcp-proj", "dataset": "agent_analytics"}
+        on, typo = {**dest, "enabled": True}, {**dest, "enabled": "falze"}
+        tail = ": failing closed with enabled=false (expected true or false)"
+        in_defaults = "Invalid enabled value in global:defaults" + tail
+        in_workspace = "Invalid workspace-local enabled value" + tail
+        in_env = "Invalid BQAA_TRACE_ENABLED value" + tail
+        trace_typo = {"BQAA_TRACE_ENABLED": "disabled"}
+        # (label, defaults, workspace-local config, environment, init flags, warnings about
+        #  a typo, tracing on)
+        cases: tuple[tuple[str, dict, dict, dict, list[str], list[str], bool], ...] = (
+            ("defaults", typo, {}, {}, [], [in_defaults], True),
+            ("defaults, preview", typo, {}, {}, ["--dry-run"], [in_defaults], True),
+            ("defaults, no doctor", typo, {}, {}, ["--skip-doctor"], [in_defaults], True),
+            ("workspace", on, {"enabled": "falze"}, {}, [], [in_workspace], False),
+            ("environment", on, {}, trace_typo, [], [in_env], False),
+            ("all", typo, {"enabled": 1}, trace_typo, [], [in_defaults, in_workspace, in_env], False),
+            # --global replaces the typo in the defaults, and valid values add nothing.
+            ("defaults, replaced", typo, {}, {}, ["--global"], [], True),
+            ("no typo", on, {}, {}, [], [], True),
+            ("opt-out", on, {"enabled": False}, {}, [], [], False),
+        )
+        local = self.workspace / ".agents" / "bqaa.json"
+        local.parent.mkdir()
+        self.config_path.parent.mkdir(parents=True)
+        where = ["--workspace", str(self.workspace), "--config", str(self.config_path)]
+        for label, defaults, ws_layer, extra_env, flags, invalid, enabled in cases:
+            with self.subTest(label):
+                self.server.inserted_rows.clear()
+                self.config_path.write_text(json.dumps({"defaults": defaults}), encoding="utf-8")
+                local.write_text(json.dumps(ws_layer), encoding="utf-8")
+                env = {**self.base_env, **extra_env}
+                init = ["init", "--non-interactive", *where, "--project", "demo-gcp-proj", *flags]
+                proc = self._run_cli([*init, "--json"], env=env)
+                payload = json.loads(proc.stdout)
+                self.assertIs(payload["effective"]["enabled"], enabled)
+                self.assertEqual(
+                    [w for w in payload["warnings"] if w.startswith("Invalid ")], invalid
+                )
+                # What `doctor` says about the config that init wrote.
+                doctor = self._run_cli(["doctor", *where, "--json"], env=env)
+                want = [c for c in json.loads(doctor.stdout)["checks"] if c["name"] == "enabled"]
+                if "--dry-run" in flags:
+                    # A preview saves nothing, so `doctor` still sees tracing off.
+                    self.assertEqual([c["advisory"] for c in want], [True])
+                    want = [{**c, "advisory": False} for c in want]
+                elif "--skip-doctor" not in flags:
+                    self.assertEqual(proc.returncode, doctor.returncode, proc.stdout)
+                self.assertEqual(
+                    [(c["ok"], c["advisory"], c["detail"]) for c in want],
+                    [(False, not enabled, "; ".join(invalid))] if invalid else [],
+                )
+                if "--skip-doctor" in flags:
+                    self.assertEqual(payload["doctor"]["checks"], [])
+                    continue
+                got = [c for c in payload["doctor"]["checks"] if c["name"] == "enabled"]
+                self.assertEqual(got, want)
+                failed = bool(invalid) and enabled
+                self.assertEqual((proc.returncode, payload["ok"]), (int(failed), not failed))
+                sent = enabled and not failed
+                self.assertEqual(len(self.server.inserted_rows), int(sent))
+                text = self._run_cli(init, env=env).stdout
+                for warning in invalid:
+                    self.assertIn(f"  Warning: {warning}\n", text)
+                if invalid:
+                    marker = "FAIL" if enabled else "WARN"
+                    self.assertIn(f"    [{marker}] enabled: {'; '.join(invalid)}\n", text)
+
     def test_config_partition_expiration_days_precedence_and_workspace_boundary(self) -> None:
         # Global defaults -> env -> project rule (and null clears default).
         cfg_path = config.save_global_config(
@@ -1262,23 +1336,29 @@ class TestInitWizard(unittest.TestCase):
         self.assertNotIn("bqaa init synthetic smoke event", row_json["content"] or "")
         self.assertEqual(json.loads(row_json["content"]), {"text_bytes": 31})
 
-        # 4. BQAA_TRACE_ENABLED=false kill switch skips live smoke.
-        self.server.inserted_rows.clear()
-        rc_ks, payload_ks, _ = init_wizard.run_init_wizard(
-            workspace=self.workspace,
-            config_path=self.config_path,
-            plugin_root=_PLUGIN_ROOT,
-            gcp_project="demo-gcp-proj",
-            dataset="agent_analytics",
-            table="agent_events",
-            non_interactive=True,
-            env=dict(self.base_env, BQAA_TRACE_ENABLED="false"),
-        )
-        self.assertEqual(rc_ks, 0)
-        self.assertFalse(payload_ks["effective"]["enabled"])
-        self.assertTrue(payload_ks["smoke"]["skipped"])
-        self.assertEqual(payload_ks["smoke"]["reason"], "disabled_by_env_kill_switch")
-        self.assertEqual(len(self.server.inserted_rows), 0)
+        # 4. BQAA_TRACE_ENABLED=false kill switch skips live smoke, and so does a value
+        # that is not recognized, which the warning does not call false.
+        for trace_value, invalid in (("false", 0), ("ture", 1)):
+            with self.subTest(BQAA_TRACE_ENABLED=trace_value):
+                self.server.inserted_rows.clear()
+                rc_ks, payload_ks, _ = init_wizard.run_init_wizard(
+                    workspace=self.workspace,
+                    config_path=self.config_path,
+                    plugin_root=_PLUGIN_ROOT,
+                    gcp_project="demo-gcp-proj",
+                    dataset="agent_analytics",
+                    table="agent_events",
+                    non_interactive=True,
+                    env=dict(self.base_env, BQAA_TRACE_ENABLED=trace_value),
+                )
+                self.assertEqual(rc_ks, 0)
+                self.assertFalse(payload_ks["effective"]["enabled"])
+                self.assertTrue(payload_ks["smoke"]["skipped"])
+                self.assertEqual(payload_ks["smoke"]["reason"], "disabled_by_env_kill_switch")
+                self.assertEqual(len(self.server.inserted_rows), 0)
+                told = [w for w in payload_ks["warnings"] if "BQAA_TRACE_ENABLED" in w]
+                self.assertEqual(len(told), 1 + invalid, payload_ks["warnings"])
+                self.assertIn("unrecognized", told[-1])
 
         # 5. BQAA_DRY_RUN=true without --dry-run writes config and does NOT claim "Init preview (dry-run)".
         dr_cfg = self.root / "env_dry_run" / "bqaa.json"
@@ -1486,6 +1566,51 @@ class TestInitWizard(unittest.TestCase):
         self.assertTrue(live_chk["ok"])
         self.assertIn("token_ok=True", live_chk["detail"])
         self.assertNotIn("[REDACTED]", live_chk["detail"])
+
+    def test_init_fails_doctor_on_a_relative_spool_dir_or_state_dir_as_doctor_does(self) -> None:
+        """init reports the data_dirs failure of `doctor`, and never the relative value."""
+        both = {"spool_dir": "./rel-private", "state_dir": "./rel-private"}
+        unset = {"BQAA_SPOOL_DIR": "", "BQAA_STATE_DIR": ""}
+        cases = (
+            (both, unset, ("spool_dir in global:defaults", "state_dir in global:defaults")),
+            ({}, {"BQAA_SPOOL_DIR": "rel-private"}, ("BQAA_SPOOL_DIR",)),
+            ({}, {"BQAA_STATE_DIR": "rel-private"}, ("BQAA_STATE_DIR",)),
+        )
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        for defaults, extra_env, settings in cases:
+            env = {**self.base_env, **extra_env}
+            expected = [f"Ignored {name}: expected an absolute path" for name in settings]
+            self.config_path.write_text(
+                json.dumps({"version": 1, "defaults": defaults, "projects": {}}), encoding="utf-8"
+            )
+            for dry_run in (True, False):
+                with self.subTest(settings=settings, dry_run=dry_run):
+                    rc, payload, lines = init_wizard.run_init_wizard(
+                        workspace=self.workspace,
+                        config_path=self.config_path,
+                        plugin_root=_PLUGIN_ROOT,
+                        gcp_project="demo-gcp-proj",
+                        dataset="agent_analytics",
+                        table="agent_events",
+                        non_interactive=True,
+                        dry_run=dry_run,
+                        env=env,
+                    )
+                    self.assertEqual(rc, 1, lines)
+                    self.assertFalse(payload["ok"])
+                    self.assertFalse(payload["doctor"]["ok"])
+                    failed = [c for c in payload["doctor"]["checks"] if not c["ok"]]
+                    self.assertEqual([c["name"] for c in failed], ["data_dirs"])
+                    self.assertFalse(failed[0]["advisory"])
+                    self.assertEqual(failed[0]["detail"], "; ".join(expected))
+                    self.assertEqual(payload["warnings"], expected)
+                    self.assertFalse(payload["smoke"]["sent"])
+                    self.assertEqual(self.server.inserted_rows, [])
+                    self.assertNotIn("rel-private", json.dumps(payload) + "\n".join(lines))
+            # `doctor` on the config init saved fails the same check in the same words.
+            cli = self._run_cli(["doctor", "--json"], env=env)
+            self.assertEqual(cli.returncode, 1, cli.stdout + cli.stderr)
+            self.assertEqual([c for c in json.loads(cli.stdout)["checks"] if not c["ok"]], failed)
 
     def test_smoke_post_create_404_streaming_lag_backoff_retries(self) -> None:
         # 1. Table created (404 on doctor GET), then 3 lagging 404s on insertAll -> succeeds!
@@ -3671,6 +3796,68 @@ class TestInitWizard(unittest.TestCase):
                 self.assertNotIn("--global", str(ctx.exception))
                 self.assertEqual(self.config_path.read_bytes(), original)
                 self.assertEqual(self.server.requests, [])
+
+    def test_new_entry_under_parent_rule_drops_a_relative_spool_dir_or_state_dir(self) -> None:
+        """An ignored relative dir is not copied; an absolute or ~/ one still is."""
+        parent_key = "~/work"
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        absolute = str(self.root / "abs-dir")
+        cases = (
+            ({"spool_dir": "./rel-private", "state_dir": absolute}, ["spool_dir"], ["state_dir"]),
+            ({"spool_dir": "~/abs-dir", "state_dir": "rel-private"}, ["state_dir"], ["spool_dir"]),
+            ({"spool_dir": "../rel-private", "state_dir": "./~/rel-private"},
+             ["spool_dir", "state_dir"], []),
+        )
+        for index, (dirs, dropped, kept) in enumerate(cases):
+            with self.subTest(dirs=dirs):
+                child_ws = self.home / "work" / f"dirs-child-{index}"
+                child_ws.mkdir(parents=True)
+                parent_rule = {
+                    "enabled": True,
+                    "gcp_project": "parent-proj-1",
+                    "dataset": "parent_ds",
+                    "tags": {"team": "payments"},
+                    **dirs,
+                }
+                self.config_path.write_text(
+                    json.dumps(
+                        {"version": 1, "defaults": {}, "projects": {parent_key: parent_rule}}
+                    ),
+                    encoding="utf-8",
+                )
+                for dry_run in (True, False):
+                    rc, payload, lines = init_wizard.run_init_wizard(
+                        workspace=child_ws,
+                        config_path=self.config_path,
+                        plugin_root=_PLUGIN_ROOT,
+                        non_interactive=True,
+                        skip_smoke=True,
+                        dry_run=dry_run,
+                        env=self.base_env,
+                    )
+                    # Nothing relative applies to this workspace any more.
+                    self.assertEqual(rc, 0, lines)
+                    self.assertEqual(
+                        payload["warnings"],
+                        [
+                            f"Ignored relative {name} in matched parent project rule; it was "
+                            "not copied to the new entry."
+                            for name in dropped
+                        ]
+                        + [
+                            "New entry for this workspace copies settings from parent project "
+                            f"rule {parent_key!r}: {', '.join([*kept, 'tags'])}; later edits to "
+                            "the parent rule will not apply to this workspace."
+                        ],
+                    )
+                    self.assertNotIn("rel-private", json.dumps(payload) + "\n".join(lines))
+                saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["projects"][parent_key], parent_rule)
+                child_entry = saved["projects"][str(child_ws)]
+                self.assertEqual(
+                    {name: child_entry[name] for name in dirs if name in child_entry},
+                    {name: dirs[name] for name in kept},
+                )
 
     def test_init_updates_the_alias_rule_that_inherited_privacy_mode_selects(self) -> None:
         alias_ws = self.home / "work" / "floor-svc"
