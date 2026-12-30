@@ -10328,6 +10328,7 @@ def handle_hook(
       other_steps: list[dict[str, Any]] = []
       shares_step = False  # Whether a step of another call has this index too.
       planner = step_tool_meta.get("planner")
+      asked_name = ""  # The planner's name for the tool, if it gives the ID of the call.
       for s in new_steps:
         if str(s.get("type") or "").upper() in ("PLANNER_RESPONSE", "USER_INPUT"):
           planner = transcript_mod.planner_call_ids(s)
@@ -10344,6 +10345,7 @@ def handle_hook(
         )
         if matched_step is None and fits:
           matched_step = s
+          asked_name = transcript_mod.planner_tool_name(planner, tool_call_id)
         else:
           other_steps.append(s)
           shares_step = shares_step or (has_index and not fits)
@@ -10439,7 +10441,7 @@ def handle_hook(
         if (
             matched_step is not None
             and pending_planner_tool_names
-            and pending_planner_tool_names[0] == tool_name
+            and pending_planner_tool_names[0] == (asked_name or tool_name)
         ):
           pending_planner_tool_names.pop(0)
         step_status = (

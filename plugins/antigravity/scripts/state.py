@@ -2645,15 +2645,20 @@ def _sanitize_step_tool_meta(raw: Any) -> dict[str, dict[str, Any]]:
     if not isinstance(k, str) or not k or not isinstance(v, dict):
       continue
     entry: dict[str, Any] = {}
-    if k == "planner":  # The IDs that the last planner step gives its calls.
-      step, ids = v.get("step"), v.get("ids")
+    if k == "planner":  # The IDs and names that the last planner step gives its calls.
+      step, ids, names = v.get("step"), v.get("ids"), v.get("names")
       if (
           isinstance(step, int)
           and isinstance(ids, list)
-          and 0 < len(ids) <= _MAX_PLANNER_TOOL_NAMES
-          and all(isinstance(i, str) for i in ids)
+          and isinstance(names, list)
+          and 0 < len(ids) == len(names) <= _MAX_PLANNER_TOOL_NAMES
+          and all(isinstance(text, str) for text in (*ids, *names))
       ):
-        out[k] = {"step": step, "ids": [i[:128] for i in ids]}
+        out[k] = {
+            "step": step,
+            "ids": [i[:128] for i in ids],
+            "names": [name[:128] for name in names],
+        }
       continue
     if isinstance(v.get("tool_name"), str) and v["tool_name"]:
       entry["tool_name"] = v["tool_name"][:128]

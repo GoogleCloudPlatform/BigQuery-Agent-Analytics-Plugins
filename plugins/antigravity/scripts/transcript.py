@@ -393,12 +393,13 @@ def step_can_be_of(
 
 
 def planner_call_ids(step: Mapping[str, Any]) -> dict[str, Any] | None:
-  """The number of a planner step and the IDs of its calls, if each of them has one."""
+  """The number of a planner step, and the IDs and names of its calls, if any has an ID."""
   index, calls = step.get("step_index"), step.get("tool_calls")
-  if not isinstance(index, int) or not isinstance(calls, list) or not calls:
+  if not isinstance(index, int) or not isinstance(calls, list):
     return None
-  ids = [str(c.get("id") or "") if isinstance(c, Mapping) else "" for c in calls]
-  return {"step": index, "ids": ids} if all(ids) else None
+  calls = [c if isinstance(c, Mapping) else {} for c in calls]
+  ids, names = ([str(c.get(key) or "") for c in calls] for key in ("id", "name"))
+  return {"step": index, "ids": ids, "names": names} if any(ids) else None
 
 
 def planner_names_others(planner: Any, step_index: int, tool_call_id: str) -> bool:
@@ -408,9 +409,19 @@ def planner_names_others(planner: Any, step_index: int, tool_call_id: str) -> bo
   after it. `step_tool_meta` keeps them as "planner", as the hook that reads the step
   can be a later one, and the call can start after the planner step was read.
   """
-  if not isinstance(planner, Mapping) or not tool_call_id:
+  if not isinstance(planner, Mapping) or not tool_call_id or not all(planner["ids"]):
     return False
   return step_index > planner["step"] and tool_call_id not in planner["ids"]
+
+
+def planner_tool_name(planner: Any, tool_call_id: str) -> str:
+  """The name that the last planner step gives the call with this ID, or "".
+
+  It can be another name than the one that the hooks give the same tool.
+  """
+  if not isinstance(planner, Mapping) or not tool_call_id:
+    return ""
+  return dict(zip(planner["ids"], planner["names"])).get(tool_call_id, "")
 
 
 def _created_ms(step: Mapping[str, Any]) -> int | None:
@@ -480,6 +491,7 @@ def _can_be_planned(
     step: Mapping[str, Any],
     meta: Mapping[str, Any],
     trace_id: str,
+    asked_name: str,
     pending_names: list[str],
     tool_steps: Callable[[], set[int]],
 ) -> bool:
@@ -487,10 +499,10 @@ def _can_be_planned(
 
   `planned` tells which of the planner's calls it can be, by name and ID. If it can be
   none, the step is not of it, whenever that was created. If its hooks ran in this
-  turn, one that has no step yet is enough. If not, the step can be of a later call
-  without hooks. Then its time tells, or else its place among the tool steps of the
-  transcript after the planner step, as the steps of the calls are numbered in their
-  order.
+  turn, one that has no step yet is enough; the planner calls its tool `asked_name`.
+  If not, the step can be of a later call without hooks. Then its time tells, or else
+  its place among the tool steps of the transcript after the planner step, as the steps
+  of the calls are numbered in their order.
   """
   planned = meta.get("planned")
   if not isinstance(planned, Mapping):
@@ -499,7 +511,7 @@ def _can_be_planned(
     return False
   if meta.get("trace_id") in (None, trace_id):
     names = ("", "unknown", *pending_names)
-    return not pending_names or str(meta.get("tool_name") or "") in names
+    return not pending_names or asked_name in names
   if _time_shows_call(_created_ms(step), meta):
     return True
   before = [n for n in tool_steps() if planned["step"] < n < step["step_index"]]
@@ -1052,7 +1064,12 @@ def steps_to_rows(
           continue
         if calls and has_int_idx and key.isdigit() and int(key) > step_idx:
           known = {**cached, "stale": False}
-          can_be = [n for n, call in enumerate(calls) if tool_meta_is_of(known, *call)]
+          can_be = [
+              n
+              for n, (name, call_id) in enumerate(calls)
+              if (call_id and call_id == cached.get("tool_call_id"))
+              or tool_meta_is_of(known, name, call_id)
+          ]
           _do(cached.__setitem__, "planned", {"step": step_idx, "calls": can_be})
         else:
           _do(cached.pop, "planned", None)
@@ -1219,18 +1236,24 @@ def steps_to_rows(
 
       tool_name = stype.lower()
       explicit_name, explicit_id = _named_call(step)
-      maybe_name = ""
+      maybe_name = asked_name = ""
       if meta:
         cached_name = str(meta.get("tool_name") or "")
         cached_id = str(meta.get("tool_call_id") or "")
         planner = (step_tool_meta or {}).get("planner")
+        asked_name = planner_tool_name(planner, cached_id)
         fits = (
             not step_is_of_other_call(step, meta, t_id)
             and (
                 explicit_id
                 or not planner_names_others(planner, step_idx, cached_id)
                 and _can_be_planned(
-                    step, meta, t_id, planner_tool_queue, _tool_steps
+                    step,
+                    meta,
+                    t_id,
+                    asked_name or cached_name,
+                    planner_tool_queue,
+                    _tool_steps,
                 )
             )
             and (explicit_name or step_type_fits_tool(stype, cached_name))
@@ -1238,25 +1261,20 @@ def steps_to_rows(
         if not fits or not tool_meta_is_of(meta, explicit_name, explicit_id):
           meta = None  # An earlier call had this step, or can have had it.
           maybe_name = cached_name if fits and not explicit_id else ""
+          asked_name = ""
 
       if explicit_name:
         tool_name = explicit_name
-        if planner_tool_queue and planner_tool_queue[0] == explicit_name:
-          _do(planner_tool_queue.pop, 0)
       elif stype == "GENERIC":
         if meta and meta.get("tool_name"):
           tool_name = str(meta["tool_name"])
-          if planner_tool_queue and planner_tool_queue[0] == tool_name:
-            _do(planner_tool_queue.pop, 0)
         elif planner_tool_queue:
           tool_name = planner_tool_queue[0]
-          _do(planner_tool_queue.pop, 0)
         elif extract_tool_exit_code(step, tool_name=maybe_name) is not None:
           # The step has the exit code of a command, and may be of the cached one.
           tool_name = maybe_name
-      else:
-        if planner_tool_queue and planner_tool_queue[0] == tool_name:
-          _do(planner_tool_queue.pop, 0)
+      if planner_tool_queue and planner_tool_queue[0] == (asked_name or tool_name):
+        _do(planner_tool_queue.pop, 0)
 
       exit_code = extract_tool_exit_code(step, tool_name=tool_name)
       if exit_code is None and meta:

@@ -2410,6 +2410,70 @@ class InspectAndTailTests(unittest.TestCase):
                 self.assertIn(("run_command", "OK", 0, False), listed)
                 self.assertEqual(("run_command", "ERROR", 2, True) in listed, not same)
 
+    def test_planner_step_with_the_id_of_a_call_can_name_its_tool_otherwise(self) -> None:
+        # The planner has another name for the tool than the hooks, but the same ID.
+        log = self.root / "log.jsonl"
+        turn, post = {"invocationNum": 0, "initialNumSteps": 1}, {"invocationNum": 0}
+        stop = {"terminationReason": "COMPLETED", "fullyIdle": True}
+        call = {"stepIdx": 2, "toolCall": {"name": "run_command", "id": "b"}}
+        named, unnamed = {"name": "server_run", "id": "b"}, {"name": "run_command"}
+        # When the planner step and the step of the call are read: by the end of the call, or
+        # a later hook, maybe in the next turn.
+        reads = [(7.2, 7.2), (2.9, 7.2), (2.9, 5.2), (5.2, 5.2), (5.2, 6), (6, 7.2), (7.2, 40)]
+        cases = [("metadata_only", [named], "GENERIC", 7.2, 7.2)]
+        cases += [("full", [named], "GENERIC", *read) for read in (*reads, (40, 40))]
+        # No hook sees the second call. It has the next name of the planner, not the same one.
+        cases += [
+            ("full", [named, second], kind, *read)
+            for second in ({**unnamed, "id": "c"}, unnamed)
+            for kind in ("GENERIC", "RUN_COMMAND")
+            for read in reads[:-1]
+        ]
+        for mode, calls, kind, planned, read in cases:
+            case = {"mode": mode, "calls": calls, "kind": kind, "planned": planned, "read": read}
+            with self.subTest(**case), self._hooks_at_set_times(log, mode) as (hook, at):
+                plan = {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": calls}
+                steps = [{**plan, "created_at": at(1)}]
+                for index, code in ((2, 2), (3, 7))[: len(calls)]:
+                    step = {"step_index": index, "type": kind if index == 2 else "GENERIC"}
+                    step.update(created_at=at(3), status="DONE", exit_code=code)
+                    steps.append({**step, "content": f"Command exited with code {code}."})
+                for second, event, payload in (
+                    (0.5, "PreInvocation", turn),
+                    (2.9, "PostInvocation", post),
+                    (3.2, "PreToolUse", call),
+                    (5.2, "PostToolUse", {**call, "error": ""}),
+                    (6, "PostInvocation", post),
+                    (7.2, "Stop", stop),
+                    (25, "PreInvocation", turn),
+                    (40, "Stop", stop),
+                ):
+                    # The step of the second call is there at the first Stop.
+                    count = {planned: 1, read: 2, **({7.2: 3} if calls[1:] else {})}.get(second)
+                    if count:
+                        log.write_bytes(_jsonl(steps[:count]))
+                    hook(second, event, **payload)
+                listed, _ = self._tool_ends()
+                shown = [("run_command", "ERROR", code, False) for code in (2, 7)[: len(calls)]]
+                self.assertCountEqual(listed, shown)
+                rows = self._transcript_tool_rows()
+                ids = {row["step_index"]: row.get("tool_call_id") for row in rows}
+                # The end of the call writes the row itself if it reads the step.
+                self.assertEqual((ids.get(2, "b"), ids.get(3)), ("b", None))
+        # Without an ID, the type of the step tells which name of the planner it has.
+        call = {"stepIdx": 2, "toolCall": {"name": "bash", "id": "b"}}
+        plan = {"step_index": 1, "type": "PLANNER_RESPONSE"}
+        plan["tool_calls"] = [unnamed, {"name": "read_file"}]
+        self._run_hooks(log)
+        log.write_bytes(_jsonl([plan]))
+        self._run_hook("PostInvocation", log, **post)
+        self._run_hook("PreToolUse", log, **call)
+        self._run_hook("PostToolUse", log, **call, error="")
+        kinds = ((2, "RUN_COMMAND"), (3, "GENERIC"))
+        self._stop(log, plan, *({"step_index": i, "type": kind} for i, kind in kinds))
+        names = [row["tool_name"] for row in self._transcript_tool_rows()]
+        self.assertEqual(names, ["run_command", "read_file"])
+
     def test_step_of_a_call_is_its_step_whenever_its_start_is_seen(self) -> None:
         log = self.root / "log.jsonl"
         turn = {"invocationNum": 0, "initialNumSteps": 1}

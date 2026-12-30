@@ -1867,8 +1867,8 @@ directories.
   that step gives no exit code, a row that a hook writes takes the code from the
   tool result of the same call, but not a 0 if the hook reported an error. If the
   step can be of another call, or the planner step before it names only other call
-  IDs, whichever hook read it, or does not name the tool at its place, or a prompt
-  came in between, the code stays unknown. A step with a `created_at` after the time of that hook is of a later call, unless it
+  IDs, whichever hook read it, or names neither the tool at its place nor the ID of
+  the call, or a prompt came in between, the code stays unknown. A step with a `created_at` after the time of that hook is of a later call, unless it
   gives the same call ID: its row takes nothing from the earlier call. A step that
   was created before an earlier call with its number ended is of that one, and a step
   from before the turn of a call is not of that call. If the time does not tell, as in the second in which a call ended, a step with another
