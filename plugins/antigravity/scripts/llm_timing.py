@@ -22,7 +22,9 @@ so a time is only given out when everything known by then speaks for it:
   by the call's own PostInvocation, or by the Stop right after that. Any other
   hook in between ends it, except the report of a call that is known to be
   another one. At a PostInvocation, the rest of the call's part can still come,
-  like the next reply of a retry, so the call's own report needs a text.
+  like the next reply of a retry, so the call's own report needs a text. Only a
+  report that has no fields for a reply needs none: CLI 1.6.5 sends no others,
+  and it writes a call's steps before it.
 * The reply asks for no tools, neither in its step nor in its report. A tool can
   run before the PostInvocation, and its hooks and its step can be missing or
   come later.
@@ -558,6 +560,7 @@ def read_steps(
     final: Mapping[str, str] | None = None,
     cut: bool = False,
     says_failure: Callable[[Mapping[str, Any], str | None, bool], bool] | None = None,
+    no_reply_fields: bool = False,
 ) -> dict[int, dict[str, Any]]:
   """Follows the transcript and returns the timed calls by their reply's index.
 
@@ -568,7 +571,7 @@ def read_steps(
     parse_time: Returns the datetime of a timestamp, or None.
     reported: `text_hashes` of this hook's own report, if it is one; empty if
       the report is known to be another call's. A PostInvocation only times a
-      reply whose text the call's report gave.
+      reply whose text the call's report gave, or see `no_reply_fields`.
     renumbered: Whether the transcript is not the file that was read before.
     final: `text_hashes` of the reply that a Stop gives as its turn's last. It
       can rule out the last call's reply, never prove it. A failed call has no
@@ -580,6 +583,9 @@ def read_steps(
     says_failure: Whether a step says only the error of a failed call, given the
       `error` that the call has and whether it is the last call. Without it, no
       step is a failed call's.
+    no_reply_fields: Whether this hook is the last call's own report and has no
+      fields for a reply, not even empty ones. The reply that it reads is then
+      timed as one that a Stop reads.
   """
   steps = list(steps)
   index = [_index(s.get("step_index")) for s in steps]
@@ -640,7 +646,7 @@ def read_steps(
           not call["asks"]
           and (
               failed
-              or (reported is None and not call.get("proof"))
+              or ((reported is None or no_reply_fields) and not call.get("proof"))
               or "text" in (reported or call)
           )
           and (step.get("created_at") or not timing["doubt"])
