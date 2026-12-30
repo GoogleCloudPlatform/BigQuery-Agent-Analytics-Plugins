@@ -288,12 +288,19 @@ class _FakeJobs:
             def do_POST(self) -> None:  # noqa: N802
                 fake._serve(self)
 
-        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.httpd.daemon_threads = True
+        class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+            def server_bind(self) -> None:
+                http.server.socketserver.TCPServer.server_bind(self)
+                self.server_name, self.server_port = self.server_address[:2]
+
+        self.httpd = _LoopbackHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.httpd.server_address[1]
         self.origin = f"http://127.0.0.1:{self.port}"
         self.thread = threading.Thread(
-            target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+            target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
         )
         self.thread.start()
 
@@ -507,14 +514,35 @@ class _IoTap:
 class _ExporterTestBase(unittest.TestCase):
     """A destination directory, a fake BigQuery, a fake clock and a client."""
 
+    _shared_server: _FakeJobs | None = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls._shared_server = _FakeJobs()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        server = cls._shared_server
+        cls._shared_server = None
+        if server is not None:
+            server.close()
+        super().tearDownClass()
+
     def setUp(self) -> None:
         batch_exporter._MEMORY_BACKOFF.clear()
         self.addCleanup(batch_exporter._MEMORY_BACKOFF.clear)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.server = _FakeJobs()
-        self.addCleanup(self.server.close)
+        server = self._shared_server
+        if server is None:
+            server = _FakeJobs()
+            self.addCleanup(server.close)
+        else:
+            server.reset()
+            self.addCleanup(server.reset)
+        self.server = server
         self.tokens = 0
         self.client = self._client()
         self.cfg = types.SimpleNamespace(
@@ -1285,6 +1313,45 @@ class PureHelperTest(unittest.TestCase):
         for reason in (["jobRateLimitExceeded"], {"jobRateLimitExceeded": 1}, None, 5):
             with self.subTest(reason=reason):
                 self.assertEqual(kind(reason), "denied")
+
+    def test_dataclass_defaults_are_python311_safe_and_batch_pass_default_digests(self) -> None:
+        # Python 3.11 rejects unhashable dataclass field defaults (including
+        # MappingProxyType, which only became hashable in Python 3.12). Every
+        # dataclass in batch_exporter must use either primitive immutable
+        # defaults or default_factory.
+        safe_default_types = (type(None), bool, int, float, str, bytes, tuple, frozenset)
+        dc_classes = [
+            cls
+            for _name, cls in inspect.getmembers(batch_exporter, inspect.isclass)
+            if dataclasses.is_dataclass(cls) and cls.__module__ == batch_exporter.__name__
+        ]
+        self.assertGreaterEqual(len(dc_classes), 5, dc_classes)
+        for cls in dc_classes:
+            for field in dataclasses.fields(cls):
+                if field.default is not dataclasses.MISSING:
+                    self.assertIn(
+                        type(field.default),
+                        safe_default_types,
+                        f"{cls.__name__}.{field.name} default {type(field.default)!r} "
+                        "must use default_factory for Python 3.11 compatibility",
+                    )
+
+        default_pass = batch_exporter.BatchPass((), frozenset(), None, False, False)
+        self.assertIsInstance(default_pass.delegated_digests, types.MappingProxyType)
+        self.assertIs(default_pass.delegated_digests, batch_exporter._EMPTY_MAPPING)
+        self.assertEqual(dict(default_pass.delegated_digests), {})
+        with self.assertRaises(TypeError):
+            default_pass.delegated_digests["a.json"] = "0" * 64  # type: ignore[index]
+        # compare=False is preserved on delegated_digests.
+        with_digests = batch_exporter.BatchPass(
+            (),
+            frozenset(),
+            None,
+            False,
+            False,
+            delegated_digests=types.MappingProxyType({"a.json": "0" * 64}),
+        )
+        self.assertEqual(default_pass, with_digests)
 
 
 class WireTest(_ExporterTestBase):
@@ -13110,6 +13177,658 @@ class Issue297Step2Test(_ExporterTestBase):
             }
             env = dict(self._envelope_dict(rows), replayed_from=sib_name)
             self.assertTrue(run._put_back(m, entry, env))
+
+    # -- PR #305 review 6563565776 R2 regressions -----------------------------
+
+    def test_r2_double_overwrite_cleanup_race_preserves_live_pending_file(self) -> None:
+        # Item #2: when cand == name is overwritten with B before _move_aside
+        # and overwritten again with C at name before _give_back(claim, name),
+        # restoring B under a fresh name must NOT mark name (live C) as gone.
+        for phase in ("complete", "set_aside_replaced", "set_aside_put_back"):
+            with self.subTest(phase=phase):
+                self._fresh()
+                row_a = _row("a-0")
+                row_b = _row("b-0")
+                row_c = _row("c-0")
+                self._envelope("a.json", [row_a])
+                self.server.running_gets = 100
+                if phase != "complete":
+                    # Permanent job failure on poll after submission -> _set_aside().
+                    self.server.next_job_errors = [_ACCESS_DENIED]
+                self._run(deadline_in=40)
+                self.assertEqual(self._manifest()["state"], "submitted")
+                self.server.running_gets = 0
+                real_move = batch_exporter._move_aside
+                real_give_back = batch_exporter._give_back
+                injected = {"moved": False, "given": False}
+
+                def race_move(dest: Path, filename: str, **kwargs: Any) -> Path | None:
+                    if not injected["moved"] and filename == "a.json":
+                        injected["moved"] = True
+                        if phase == "set_aside_put_back":
+                            # Remove the dead-letter copy and overwrite a.json with a
+                            # replay carrying row_a so _put_back() returns True on the
+                            # claimed bytes (simulating replay_dead_letters racing cleanup).
+                            dl_name = batch_exporter._dead_letter_name(
+                                self._manifest()["files"][0]
+                            )
+                            dl_path = spool.dead_letter_dir(self.dest) / dl_name
+                            if dl_path.exists():
+                                dl_path.unlink()
+                            self._envelope("a.json", [row_a], replayed_from=dl_name)
+                        else:
+                            self._envelope("a.json", [row_b])
+                    return real_move(dest, filename, **kwargs)
+
+                def race_give_back(claim: Path, target_name: str, **kwargs: Any) -> Path:
+                    if injected["moved"] and not injected["given"] and target_name == "a.json":
+                        injected["given"] = True
+                        # Concurrent write C occupies a.json before _give_back!
+                        self._envelope("a.json", [row_c])
+                    return real_give_back(claim, target_name, **kwargs)
+
+                with mock.patch.object(
+                    batch_exporter, "_move_aside", side_effect=race_move
+                ), mock.patch.object(
+                    batch_exporter, "_give_back", side_effect=race_give_back
+                ):
+                    result = self._run(enabled=False, force=True)
+
+                self.assertTrue(injected["moved"] and injected["given"], injected)
+                delegate_names = {p.name for p in result.delegate}
+                # Live C at a.json MUST be visible in delegate (never hidden in self.gone),
+                # and restored B must also be visible!
+                self.assertIn("a.json", delegate_names, result)
+                self.assertEqual(self._rows_of("a.json"), ["c-0"])
+                self.assertGreaterEqual(len(delegate_names), 2, result)
+                all_rows = sorted(
+                    r["event_id"]
+                    for p in result.delegate
+                    for r in json.loads(p.read_bytes())["rows"]
+                )
+                expected_b = "a-0" if phase == "set_aside_put_back" else "b-0"
+                self.assertEqual(all_rows, sorted([expected_b, "c-0"]))
+
+    def test_r2_loaded_prefixes_preserved_across_dead_letter_and_uncertain_replay(self) -> None:
+        # Item #3: outbox batch prefixes seen in earlier dead_letter or uncertain
+        # batches must be promoted into loaded_prefixes when a replay of those rows
+        # subsequently loads, in BOTH full->metadata_only and metadata_only->full
+        # directions.
+        batch_id = "1700000000000-deadbeef01234567"
+        full_row = _row("ev-0", content=json.dumps({"prompt": "secret user prompt"}))
+        meta_row = _row("ev-0", content=None)
+
+        for label, first_row, recovery_row, via_uncertain in (
+            ("full_dl_then_meta", full_row, meta_row, False),
+            ("meta_dl_then_full", meta_row, full_row, False),
+            ("full_uncertain_then_meta", full_row, meta_row, True),
+        ):
+            with self.subTest(case=label):
+                self._fresh()
+                self._envelope(f"{batch_id}-b000-0123456789abcdef.json", [first_row])
+                if via_uncertain:
+                    denied = ("status", 403, _error(403, "Access Denied: Job", "accessDenied"))
+                    self.server.faults["job"].extend([denied] * 20)
+                    self._run(max_retry_age_s=1500)
+                    for _ in range(3):
+                        self.clock.advance(700)
+                        self._run(max_retry_age_s=1500)
+                    (unc_copy,) = self._uncertain_files()
+                    dl_dir = spool.dead_letter_dir(self.dest)
+                    spool.ensure_secure_dir(dl_dir, root_boundary=self.dest)
+                    os.replace(unc_copy, dl_dir / unc_copy.name)
+                    self.server.faults["job"].clear()
+                else:
+                    self.server.next_job_errors = [_ACCESS_DENIED]
+                    self.server.reply_done = True
+                    self._run(force=True)
+                    self.assertEqual(len(self._dead_letters()), 1)
+
+                # Replay from dead-letter/ produces replay-<32hex>.json (no outbox prefix)
+                # and loads cleanly.
+                self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+                (replay_path,) = self._pending()
+                self._age(replay_path, 400)
+                self.server.reply_done = True
+                uploads_before = len(self._uploads())
+                self.assertEqual(self._run(force=True), _DONE)
+                self.assertEqual(len(self._uploads()), uploads_before + 1)
+
+                # Outbox recovery for the same batch_id arrives in the opposite mode.
+                self._envelope(f"{batch_id}-r0123456789abcdef.json", [recovery_row])
+                res = self._run(force=True)
+                self.assertEqual(res.delegate, ())
+                self.assertEqual(self._pending_names(), [])
+                self.assertEqual(len(self._uploads()), uploads_before + 1)
+                self.assertEqual(res.rows_already_loaded, 1)
+                self.assertEqual(self.stats.get("rows_already_loaded"), 1)
+
+        # Legacy v2 dead-letter entry (without row_digests) followed by a v3 replay load
+        # must also promote the prior outbox prefix into loaded_prefixes.
+        with self.subTest("legacy_v2_dead_letter_prefix_promoted_on_v3_replay_load"):
+            self._fresh()
+            spool.write_envelope_atomic(
+                self.dest,
+                {
+                    "version": batch_exporter.COMPLETED_VERSION,
+                    "batches": [
+                        {
+                            "job_id": _JOB0,
+                            "job_project": _PROJECT,
+                            "location": "EU",
+                            "outcome": "dead_letter",
+                            "completed_at": self.clock.wall - 20,
+                            "files": [
+                                {
+                                    "name": f"{batch_id}-b000-0123456789abcdef.json",
+                                    "rows_sha256": _rows_sha256([full_row]),
+                                    "rows": 1,
+                                    "row_ids": _row_ids([full_row]),
+                                }
+                            ],
+                        },
+                        {
+                            "job_id": "bqaa-load-0001",
+                            "job_project": _PROJECT,
+                            "location": "EU",
+                            "outcome": "loaded",
+                            "completed_at": self.clock.wall - 10,
+                            "files": [
+                                {
+                                    "name": "replay-0123456789abcdef0123456789abcdef.json",
+                                    "rows_sha256": _rows_sha256([full_row]),
+                                    "rows": 1,
+                                    "row_ids": _row_ids([full_row]),
+                                    "row_digests": _row_digests([full_row]),
+                                }
+                            ],
+                        },
+                    ],
+                },
+                filename=batch_exporter.COMPLETED_FILENAME,
+            )
+            self._envelope(f"{batch_id}-r0123456789abcdef.json", [meta_row])
+            res = self._run(enabled=False, force=True)
+            self.assertEqual(res.delegate, ())
+            self.assertEqual(res.rows_already_loaded, 1)
+            self.assertEqual(self._pending_names(), [])
+
+        # Negative check: an unrelated different-content re-import loading ev-0
+        # must NOT falsely promote an un-replayed dead-letter batch's prefix.
+        with self.subTest("unrelated_reimport_does_not_promote_unreplayed_prefix"):
+            self._fresh()
+            self._envelope(f"{batch_id}-b000-0123456789abcdef.json", [full_row])
+            self.server.next_job_errors = [_ACCESS_DENIED]
+            self.server.reply_done = True
+            self._run(force=True)
+            other_row = _row("ev-0", content=json.dumps({"prompt": "brand new edited payload"}))
+            self._envelope("import-1.json", [other_row], replayed_from="dl-unrelated.json")
+            self.server.reply_done = True
+            uploads_before = len(self._uploads())
+            self.assertEqual(self._run(force=True), _DONE)
+            self.assertEqual(len(self._uploads()), uploads_before + 1)
+            # Recovery of batch_id in metadata_only mode is NOT considered loaded by
+            # the unrelated import-1.json (whose digest differed from batch_id's row).
+            self._envelope(f"{batch_id}-r0123456789abcdef.json", [meta_row])
+            res = self._run(enabled=False, force=True)
+            self.assertEqual(res.rows_already_loaded, 0)
+
+    def test_r2_multihop_uncertain_replay_through_insert_all_quarantine_not_sent_back(self) -> None:
+        # Item #4: an operator replays an uncertain copy (lu-*.json -> replay-1.json),
+        # streaming insertAll quarantines replay-1.json to dead-letter/dl-*.json, and
+        # the operator replays dl-*.json -> replay-2.json (and even a 3rd hop).
+        # batch_exporter must authorize replay-2/3 and NEVER bounce rows back to
+        # load-uncertain/.
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                self._fresh()
+                row = _row("a-0")
+                self._envelope("a.json", [row])
+                denied = ("status", 403, _error(403, "Access Denied: Job", "accessDenied"))
+                self.server.faults["job"].extend([denied] * 20)
+                self._run(max_retry_age_s=1500)
+                for _ in range(3):
+                    self.clock.advance(700)
+                    self._run(max_retry_age_s=1500)
+                (unc_copy,) = self._uncertain_files()
+                self.server.faults["job"].clear()
+                self.server.reply_done = True
+
+                # Hop 1: operator moves uncertain copy to dead-letter/ and replays.
+                dl_dir = spool.dead_letter_dir(self.dest)
+                spool.ensure_secure_dir(dl_dir, root_boundary=self.dest)
+                os.replace(unc_copy, dl_dir / unc_copy.name)
+                self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+                (replay1,) = self._pending()
+                env1 = spool.read_envelope(replay1)
+
+                # Hop 2: streaming insertAll quarantines replay-1.json -> dl-1.json.
+                dl1 = spool.quarantine_rows(self.dest, env1, env1["rows"], "schema_mismatch")
+                replay1.unlink()
+                self.assertEqual(self._pending_names(), [])
+                self.assertTrue(dl1.exists())
+
+                # Hop 3: operator replays dl-1.json -> replay-2.json, then fails again -> dl-2 -> replay-3.
+                self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+                (replay2,) = self._pending()
+                env2 = spool.read_envelope(replay2)
+                spool.quarantine_rows(self.dest, env2, env2["rows"], "second_streaming_reject")
+                replay2.unlink()
+                self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+                (replay3,) = self._pending()
+                self._age(replay3, 400)
+
+                uploads_before = len(self._uploads())
+                res = self._run(enabled=enabled, force=True)
+                self.assertEqual(self._uncertain_files(), [])
+                if enabled:
+                    self.assertEqual(res, _DONE)
+                    self.assertEqual(len(self._uploads()), uploads_before + 1)
+                    self.assertEqual(self._pending_names(), [])
+                else:
+                    self.assertEqual(res.delegate, (replay3,))
+                    self.assertEqual(self._rows_of(replay3.name), ["a-0"])
+
+        # Hand-restored uncertain copy (quarantined_at + job_id) quarantined by streaming
+        # and replayed must also retain authorization, while unrelated dl-*.json must NOT
+        # authorize a later uncertain job.
+        with self.subTest("hand_restored_and_later_uncertain_isolation"):
+            self._fresh()
+            row = _row("a-0")
+            self._envelope("a.json", [row])
+            denied = ("status", 403, _error(403, "Access Denied: Job", "accessDenied"))
+            self.server.faults["job"].extend([denied] * 20)
+            self._run(max_retry_age_s=1500)
+            for _ in range(3):
+                self.clock.advance(700)
+                self._run(max_retry_age_s=1500)
+            (unc_copy,) = self._uncertain_files()
+            unc_env = spool.read_envelope(unc_copy)
+            unc_copy.unlink()
+            spool.quarantine_rows(self.dest, unc_env, unc_env["rows"], "streaming_reject")
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+            (replay_hand,) = self._pending()
+            self._age(replay_hand, 400)
+            self.server.faults["job"].clear()
+            self.server.reply_done = True
+            res = self._run(enabled=False, force=True)
+            self.assertEqual(res.delegate, (replay_hand,))
+            self.assertEqual(self._uncertain_files(), [])
+
+            # Re-submitting replay_hand into a NEW uncertain job must NOT be authorized by
+            # the older job's provenance!
+            self.server.reply_done = False
+            self.server.faults["job"].extend([denied] * 20)
+            self._run(max_retry_age_s=1500)
+            for _ in range(3):
+                self.clock.advance(700)
+                self._run(max_retry_age_s=1500)
+            (unc_copy_2,) = self._uncertain_files()
+            self.assertNotEqual(unc_copy_2.name, unc_copy.name)
+            # Re-creating a copy with ONLY the old job's provenance cannot bypass unc_copy_2!
+            self._envelope(
+                "stale-old-replay.json",
+                [row],
+                replayed_from="dl-old.json",
+                replayed_origins=[unc_copy.name],
+                replayed_job_ids=[unc_env["job_id"]],
+            )
+            self.server.faults["job"].clear()
+            res2 = self._run(enabled=False, force=True)
+            self.assertEqual(res2.delegate, ())
+            self.assertEqual(self._pending_names(), [])
+
+        # Older replay1 envelope with only replayed_from=lu-*.json (no replayed_job_ids)
+        # quarantined by streaming and replayed again must stay authorized solely via
+        # replayed_origins.
+        with self.subTest("replayed_origins_alone_authorizes_multihop_replay"):
+            self._fresh()
+            row = _row("a-0")
+            self._envelope("a.json", [row])
+            denied = ("status", 403, _error(403, "Access Denied: Job", "accessDenied"))
+            self.server.faults["job"].extend([denied] * 20)
+            self._run(max_retry_age_s=1500)
+            for _ in range(3):
+                self.clock.advance(700)
+                self._run(max_retry_age_s=1500)
+            (unc_copy,) = self._uncertain_files()
+            unc_copy.unlink()
+            self.server.faults["job"].clear()
+            self.server.reply_done = True
+
+            # Simulate a replay created with only replayed_from=lu-*.json (no job_id).
+            legacy_replay_env = dict(self._envelope_dict([row]), replayed_from=unc_copy.name)
+            spool.quarantine_rows(self.dest, legacy_replay_env, [row], "streaming_reject")
+            self.assertEqual(spool.replay_dead_letters(self.dest)["replayed_rows"], 1)
+            (replay2,) = self._pending()
+            self._age(replay2, 400)
+            res = self._run(enabled=False, force=True)
+            self.assertEqual(self._uncertain_files(), [])
+            self.assertEqual(res.delegate, (replay2,))
+            self.assertEqual(self._rows_of(replay2.name), ["a-0"])
+
+    def test_r2_copy_path_waiting_dir_check_and_screen_claim_and_pending_dl_places(self) -> None:
+        # Item #6A: _copy_path refuses a symlink dead-letter/ directory before probing it.
+        if os.name == "posix":
+            with self.subTest("copy_path_refuses_symlink_dead_letter"):
+                self._fresh()
+                outside = self.root / "outside-dl"
+                outside.mkdir(mode=0o700)
+                dl_link = spool.dead_letter_dir(self.dest)
+                try:
+                    os.symlink(outside, dl_link)
+                except OSError as exc:
+                    self.skipTest(f"symlinks unavailable: {exc}")
+                row = _row("a-0")
+                entry = {
+                    "name": "a.json",
+                    "rows_sha256": _rows_sha256([row]),
+                    "rows": 1,
+                    "row_ids": _row_ids([row]),
+                }
+                m = {
+                    "state": "uncertain",
+                    "job_id": _JOB0,
+                    "job_project": _PROJECT,
+                    "location": "EU",
+                    "destination": _DESTINATION,
+                }
+                run = batch_exporter._Run(
+                    [],
+                    self.dest,
+                    self.cfg,
+                    self.client,
+                    enabled=False,
+                    extract_destination=drainer._extract_destination,
+                    deadline=self.clock.monotonic() + 60,
+                    max_retry_age_s=600,
+                    stats=self.stats,
+                    force=False,
+                    ignore_backoff=False,
+                    now=self.clock.now,
+                    monotonic=self.clock.monotonic,
+                    sleep=lambda _s: None,
+                    new_seal_id=lambda: "0" * 32,
+                )
+                with self.assertRaises(spool.SpoolSecurityError):
+                    run._copy_path(m, entry)
+
+        # Item #6B: screen_envelope_for_streaming recovers leftover .load_claim-*
+        # authorized replays before _screen/_places so it does NOT resurrect a
+        # duplicate load-uncertain copy.
+        with self.subTest("screen_for_streaming_recovers_claimed_authorized_replay"):
+            self._fresh()
+            row = _row("a-0")
+            entry = {
+                "name": "a.json",
+                "rows_sha256": _rows_sha256([row]),
+                "rows": 1,
+                "row_ids": _row_ids([row]),
+                "row_digests": _row_digests([row]),
+            }
+            copy_name = batch_exporter._uncertain_name(entry, _JOB0)
+            spool.write_envelope_atomic(
+                self.dest,
+                {
+                    "version": batch_exporter.COMPLETED_VERSION,
+                    "batches": [
+                        {
+                            "job_id": _JOB0,
+                            "job_project": _PROJECT,
+                            "location": "EU",
+                            "outcome": "uncertain",
+                            "completed_at": self.clock.wall - 10,
+                            "files": [entry],
+                        }
+                    ],
+                },
+                filename=batch_exporter.COMPLETED_FILENAME,
+            )
+            # Authorized replay is stranded in a leftover .load_claim-* file!
+            auth_claim = self.dest / f"{batch_exporter.CLAIM_PREFIX}deadbeef00000001-replay-auth.json"
+            spool.write_envelope_atomic(
+                self.dest,
+                dict(self._envelope_dict([row]), replayed_from=copy_name),
+                filename=auth_claim.name,
+            )
+            # Another unrelated replay of row is screened via screen_envelope_for_streaming.
+            other = self._envelope("replay-other.json", [row], replayed_from="dl-earlier.json")
+            snap = batch_exporter.screen_envelope_for_streaming(
+                other,
+                self.dest,
+                self.cfg,
+                extract_destination=drainer._extract_destination,
+                stats=self.stats,
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+            )
+            self.assertEqual(snap.action, "skip")
+            self.assertEqual(self._uncertain_files(), [])
+            self.assertIn("replay-auth.json", self._pending_names())
+
+        # Item #6C: _places inspects pending_dead_letters on authorized replays so
+        # a replay carrying rows: [] + pending_dead_letters prevents resurrecting a
+        # duplicate load-uncertain copy.
+        with self.subTest("places_inspects_pending_dead_letters"):
+            self._fresh()
+            row = _row("a-0")
+            entry = {
+                "name": "a.json",
+                "rows_sha256": _rows_sha256([row]),
+                "rows": 1,
+                "row_ids": _row_ids([row]),
+                "row_digests": _row_digests([row]),
+            }
+            copy_name = batch_exporter._uncertain_name(entry, _JOB0)
+            spool.write_envelope_atomic(
+                self.dest,
+                {
+                    "version": batch_exporter.COMPLETED_VERSION,
+                    "batches": [
+                        {
+                            "job_id": _JOB0,
+                            "job_project": _PROJECT,
+                            "location": "EU",
+                            "outcome": "uncertain",
+                            "completed_at": self.clock.wall - 10,
+                            "files": [entry],
+                        }
+                    ],
+                },
+                filename=batch_exporter.COMPLETED_FILENAME,
+            )
+            spool.write_envelope_atomic(
+                self.dest,
+                dict(
+                    self._envelope_dict([]),
+                    replayed_from=copy_name,
+                    pending_dead_letters=[{"reason": "dead_letter_write_error", "rows": [row]}],
+                ),
+                filename="replay-pdl.json",
+            )
+            other = self._envelope("replay-other.json", [row], replayed_from="dl-earlier.json")
+            res = self._run(enabled=False, force=True)
+            self.assertEqual(self._uncertain_files(), [])
+            self.assertFalse(other.exists())
+            self.assertEqual([p.name for p in res.delegate], ["replay-pdl.json"])
+
+    # -- PR #305 R3 regressions (F1-PR305-R2 and F2-PR305-R2) -----------------
+
+    def test_r3_cleanup_leftover_restore_preserves_recreated_name_and_flush_marker(self) -> None:
+        # F1-PR305-R2: when cand = cleanup-<tag>-<tok>.json (cand != name) restores
+        # via _give_back(claim, name) and spills to recovered-* because live C
+        # recreated a.json after iteration 1 added a.json to self.gone, a.json must
+        # NOT stay trapped in self.gone and .load_flush must NOT be deleted early.
+        for phase, enabled in (
+            ("complete", False),
+            ("set_aside_replaced", False),
+            ("set_aside_put_back", False),
+            ("complete", True),
+        ):
+            with self.subTest(phase=phase, enabled=enabled):
+                self._fresh()
+                row_a = _row("a-0")
+                row_b = (
+                    _row("b-0", content=json.dumps({"p": "x" * 40_000}))
+                    if enabled
+                    else _row("b-0")
+                )
+                row_c = (
+                    _row("c-0", content=json.dumps({"p": "y" * 40_000}))
+                    if enabled
+                    else _row("c-0")
+                )
+                self._envelope("a.json", [row_a])
+                self.server.running_gets = 100
+                if phase != "complete":
+                    self.server.next_job_errors = [_ACCESS_DENIED]
+                self._run(deadline_in=40)
+                manifest = self._manifest()
+                self.assertEqual(manifest["state"], "submitted")
+                tag = batch_exporter._cleanup_tag(manifest["job_id"], "a.json")
+                leftover_name = f"cleanup-{tag}-0123456789abcdef.json"
+                if phase == "set_aside_put_back":
+                    dl_name = batch_exporter._dead_letter_name(manifest["files"][0])
+                    self._envelope(leftover_name, [row_a], replayed_from=dl_name)
+                else:
+                    self._envelope(leftover_name, [row_b])
+                batch_exporter.request_flush(self.dest)
+                flush_marker = self.dest / batch_exporter.FLUSH_MARKER_FILENAME
+                self.assertTrue(flush_marker.exists())
+                self.server.running_gets = 0
+                if enabled:
+                    self.server.reply_done = True
+
+                real_give_back = batch_exporter._give_back
+                real_move = batch_exporter._move_aside
+                injected = {"given": False}
+
+                def race_move(dest: Path, filename: str, **kwargs: Any) -> Path | None:
+                    if phase == "set_aside_put_back" and filename == leftover_name:
+                        dl_name = batch_exporter._dead_letter_name(manifest["files"][0])
+                        dl_path = spool.dead_letter_dir(self.dest) / dl_name
+                        if dl_path.exists():
+                            dl_path.unlink()
+                    return real_move(dest, filename, **kwargs)
+
+                def race_give_back(claim: Path, target_name: str, **kwargs: Any) -> Path:
+                    if not injected["given"] and target_name == "a.json":
+                        injected["given"] = True
+                        # Concurrent write C recreates a.json after iteration 1 unlinked A!
+                        self._envelope("a.json", [row_c])
+                    return real_give_back(claim, target_name, **kwargs)
+
+                real_post = batch_exporter._http_post
+
+                def slow_post(url: str, **kwargs: Any) -> Any:
+                    try:
+                        return real_post(url, **kwargs)
+                    finally:
+                        if enabled:
+                            self.clock.advance(49.0)
+
+                orig_max_bytes = self.cfg.load_job_max_bytes
+                try:
+                    if enabled:
+                        self.cfg.load_job_max_bytes = batch_exporter.MIN_MAX_BYTES
+                    with mock.patch.object(
+                        batch_exporter, "_move_aside", side_effect=race_move
+                    ), mock.patch.object(
+                        batch_exporter, "_give_back", side_effect=race_give_back
+                    ), mock.patch.object(
+                        batch_exporter, "_http_post", side_effect=slow_post
+                    ):
+                        result = self._run(
+                            enabled=enabled, deadline_in=50 if enabled else 600
+                        )
+
+                    self.assertTrue(injected["given"], injected)
+                    if not enabled:
+                        delegate_names = {p.name for p in result.delegate}
+                        self.assertIn("a.json", delegate_names, result)
+                        self.assertEqual(self._rows_of("a.json"), ["c-0"])
+                        self.assertGreaterEqual(len(delegate_names), 2, result)
+                        all_rows = sorted(
+                            r["event_id"]
+                            for p in result.delegate
+                            for r in json.loads(p.read_bytes())["rows"]
+                        )
+                        expected_b = "a-0" if phase == "set_aside_put_back" else "b-0"
+                        self.assertEqual(all_rows, sorted([expected_b, "c-0"]))
+                    else:
+                        # Batch 2 (capped by load_job_max_bytes=1) could load only one of
+                        # {a.json, recovered-*}, so the other live file MUST still be
+                        # pending and .load_flush MUST NOT have been unlinked early!
+                        self.assertEqual(len(self._pending_names()), 1)
+                        self.assertTrue(
+                            flush_marker.exists(), "flush marker deleted with live pending"
+                        )
+                        self.assertTrue(result.waiting, result)
+                        # Next pass drains the remaining live file and clears .load_flush.
+                        self.assertEqual(self._run(enabled=True), _DONE)
+                        self.assertFalse(flush_marker.exists())
+                        self._assert_loaded_once(["a-0", "b-0", "c-0"])
+                finally:
+                    self.cfg.load_job_max_bytes = orig_max_bytes
+
+    def test_r3_screen_rewrite_pending_link_unsupported_preserves_recreated_file(self) -> None:
+        # F2-PR305-R2: when _screen -> _rewrite_pending spills to recovered-* under
+        # _LINK_UNSUPPORTED_ERRNOS, a concurrently recreated live path must NOT be
+        # added to self.gone (nor clear .load_flush), whereas when path was NOT
+        # recreated on disk, path.name IS marked gone and .load_flush IS cleared.
+        if os.name != "posix":
+            self.skipTest("hard-link fallback test requires POSIX")
+        for recreate_live in (True, False):
+            with self.subTest(recreate_live=recreate_live):
+                self._fresh()
+                row_loaded = _row("a-0")
+                row_keep = _row("b-0")
+                row_live = _row("c-0")
+                # First load a-0 so _screen has to rewrite a.json ([a-0, b-0] -> [b-0]).
+                self._envelope("seed.json", [row_loaded])
+                self.server.reply_done = True
+                self.assertEqual(self._run(force=True), _DONE)
+
+                self._envelope("a.json", [row_loaded, row_keep])
+                batch_exporter.request_flush(self.dest)
+                flush_marker = self.dest / batch_exporter.FLUSH_MARKER_FILENAME
+                self.assertTrue(flush_marker.exists())
+
+                real_move = batch_exporter._move_aside
+                injected = {"recreated": False}
+
+                def race_move(dest: Path, filename: str, **kwargs: Any) -> Path | None:
+                    claim = real_move(dest, filename, **kwargs)
+                    if recreate_live and not injected["recreated"] and filename == "a.json":
+                        injected["recreated"] = True
+                        # Concurrent hook recreates a.json with live C before _give_back!
+                        self._envelope("a.json", [row_live])
+                    return claim
+
+                with mock.patch.object(
+                    os, "link", side_effect=PermissionError(errno.EPERM, "no hard links")
+                ), mock.patch.object(batch_exporter, "_move_aside", side_effect=race_move):
+                    res = self._run(enabled=False, force=True)
+
+                self.assertEqual(len(res.delegate), 1, res)
+                self.assertEqual(self._rows_of(res.delegate[0].name), ["b-0"])
+                if recreate_live:
+                    self.assertTrue(injected["recreated"])
+                    self.assertTrue(
+                        flush_marker.exists(),
+                        "flush marker deleted while concurrently recreated a.json is live",
+                    )
+                    self.assertTrue(res.waiting, res)
+                    # Removing delegated recovered-* and running again must delegate live C!
+                    res.delegate[0].unlink()
+                    res2 = self._run(enabled=False, force=True)
+                    self.assertEqual([p.name for p in res2.delegate], ["a.json"])
+                    self.assertEqual(self._rows_of("a.json"), ["c-0"])
+                    self.assertFalse(flush_marker.exists())
+                else:
+                    # No recreated a.json on disk: path.name was marked gone and flush cleared.
+                    self.assertFalse((self.dest / "a.json").exists())
+                    self.assertFalse(flush_marker.exists())
 
 
 if __name__ == "__main__":

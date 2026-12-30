@@ -343,6 +343,11 @@ _LINK_UNSUPPORTED_ERRNOS = frozenset(
 )
 _EMPTY_MAPPING: Mapping[str, str] = types.MappingProxyType({})
 
+
+def _empty_mapping() -> Mapping[str, str]:
+    """Return the shared immutable empty mapping (Python 3.11 dataclass default_factory)."""
+    return _EMPTY_MAPPING
+
 # Load-job mode needs a drainer lock that excludes other drainers. Without
 # fcntl that lock excludes nobody, and two drainers could seal the same files.
 _EXCLUSIVE_LOCK = fcntl is not None
@@ -404,7 +409,7 @@ class BatchPass:
     did_work: bool
     rows_already_loaded: int = dataclasses.field(default=0, compare=False)
     delegated_digests: Mapping[str, str] = dataclasses.field(
-        default=_EMPTY_MAPPING, compare=False
+        default_factory=_empty_mapping, compare=False
     )
 
 
@@ -841,16 +846,35 @@ def _is_copy_name(replayed_from: Any, m: Mapping[str, Any], entry: Mapping[str, 
     return _is_dead_letter_copy_name(replayed_from, entry)
 
 
+def _envelope_replay_sources(envelope: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Direct ``replayed_from`` plus any prior ``replayed_origins`` preserved across hops."""
+    sources: list[Any] = []
+    if "replayed_from" in envelope:
+        sources.append(envelope.get("replayed_from"))
+    origins = envelope.get("replayed_origins")
+    if isinstance(origins, list):
+        sources.extend(origins)
+    return tuple(sources)
+
+
 def _authorizes_uncertain(
     envelope: Mapping[str, Any], batch: Mapping[str, Any], entry: Mapping[str, Any]
 ) -> bool:
     """Whether ``envelope`` explicitly authorizes resending ``(batch, entry)``."""
     job_id = batch["job_id"]
-    if "replayed_from" in envelope and _is_uncertain_copy_name(
-        envelope.get("replayed_from"), entry, job_id
+    if any(
+        _is_uncertain_copy_name(source, entry, job_id)
+        for source in _envelope_replay_sources(envelope)
     ):
         return True
     if "quarantined_at" in envelope and envelope.get("job_id") == job_id:
+        return True
+    replayed_jobs = envelope.get("replayed_job_ids")
+    if (
+        isinstance(replayed_jobs, list)
+        and ("replayed_from" in envelope or "quarantined_at" in envelope)
+        and job_id in replayed_jobs
+    ):
         return True
     return False
 
@@ -2016,6 +2040,16 @@ class _Run:
             self.pending.sort(key=lambda p: p.name)
         self.gone.discard(path.name)
 
+    def _note_restore_spill(self, cand: str, name: str) -> None:
+        """Reconcile ``self.pending``/``self.gone`` when ``_give_back`` spills to a fresh name."""
+        if os.path.lexists(self.dest / cand):
+            self._note_restored(self.dest / cand)
+        else:
+            self.gone.add(cand)
+        if cand != name and os.path.lexists(self.dest / name):
+            self._note_restored(self.dest / name)
+        self.did_work = True
+
     def _recover_claims(self) -> None:
         """Restore any leftover ``.load_claim-*`` files from an earlier crash back to pending."""
         names = [name for name in sorted(os.listdir(self.dest)) if name.startswith(CLAIM_PREFIX)]
@@ -2120,13 +2154,14 @@ class _Run:
             ):
                 _MEMORY_BACKOFF.pop(self.key + _UNREAD_KEY, None)
         held = held | waits
+        sent = {path.name for path in delegate}
+        unhandled = any(
+            path.name not in self.gone and path.name not in sent for path in self.pending
+        )
         if everything:
-            left = bool(waits)
+            left = bool(waits) or unhandled
         else:
-            sent = {path.name for path in delegate}
-            left = any(
-                path.name not in self.gone and path.name not in sent for path in self.pending
-            )
+            left = unhandled
             if left and self.dropped:
                 # The files of the dropped batch are pending again: the next call
                 # seals them, and it is due now.
@@ -2165,17 +2200,40 @@ class _Run:
         try:
             if os.path.lexists(self.dest):
                 _spool.ensure_secure_dir(self.dest, root_boundary=self.dest)
+            recovered_claims = False
             if raw is None:
                 try:
                     raw = _spool._open_regular_nofollow_read(path)
                 except OSError as exc:
                     if _read_failure(exc) == "gone":
-                        return StreamingSnapshot("skip")
-                    self._note(f"load_job_read_error: {exc}")
-                    return StreamingSnapshot("hold", wake_at=self.monotonic() + HELD_RETRY_WAIT_S)
+                        if os.path.lexists(self.dest):
+                            self._recover_claims()
+                            recovered_claims = True
+                            try:
+                                raw = _spool._open_regular_nofollow_read(path)
+                            except OSError as exc2:
+                                if _read_failure(exc2) == "gone":
+                                    return StreamingSnapshot("skip", did_work=self.did_work)
+                                self._note(f"load_job_read_error: {exc2}")
+                                return StreamingSnapshot(
+                                    "hold",
+                                    wake_at=self.monotonic() + HELD_RETRY_WAIT_S,
+                                    did_work=self.did_work,
+                                )
+                        else:
+                            return StreamingSnapshot("skip")
+                    else:
+                        self._note(f"load_job_read_error: {exc}")
+                        return StreamingSnapshot("hold", wake_at=self.monotonic() + HELD_RETRY_WAIT_S)
             actual_digest = hashlib.sha256(raw).hexdigest()
             if expected_digest is not None and actual_digest == expected_digest:
-                return StreamingSnapshot("send", raw=raw, envelope=_parse_object(raw), path=path)
+                return StreamingSnapshot(
+                    "send", raw=raw, envelope=_parse_object(raw), did_work=self.did_work, path=path
+                )
+            if not recovered_claims and os.path.lexists(self.dest):
+                self._recover_claims()
+                self.replays = None
+                self.resent = None
             manifest = self._read_manifest()
             if manifest is _LEFT_ALONE:
                 return StreamingSnapshot(
@@ -2566,6 +2624,8 @@ class _Run:
             loaded_any: set[str] = set()
             loaded_digests: dict[str, set[str]] = {}
             loaded_prefixes: dict[str, set[str]] = {}
+            seen_digest_prefixes: dict[tuple[str, str], set[str]] = {}
+            seen_legacy_prefixes: dict[str, set[str]] = {}
             aside: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
             late: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
             for batch in self.ended:  # oldest first
@@ -2575,14 +2635,30 @@ class _Run:
                         _split_digests(entry["row_digests"]) if "row_digests" in entry else None
                     )
                     entry_prefix = _outbox_batch_prefix(entry["name"])
+                    if entry_prefix is not None:
+                        if entry_digests is None:
+                            for row_id in ids:
+                                seen_legacy_prefixes.setdefault(row_id, set()).add(entry_prefix)
+                        else:
+                            for row_id, digest in zip(ids, entry_digests):
+                                seen_digest_prefixes.setdefault((row_id, digest), set()).add(
+                                    entry_prefix
+                                )
                     if batch["outcome"] == "loaded":
                         for idx, row_id in enumerate(ids):
                             if entry_digests is None:
                                 loaded_any.add(row_id)
                             else:
-                                loaded_digests.setdefault(row_id, set()).add(entry_digests[idx])
+                                digest = entry_digests[idx]
+                                loaded_digests.setdefault(row_id, set()).add(digest)
                                 if entry_prefix is not None:
                                     loaded_prefixes.setdefault(row_id, set()).add(entry_prefix)
+                                prior = seen_digest_prefixes.get((row_id, digest))
+                                if prior:
+                                    loaded_prefixes.setdefault(row_id, set()).update(prior)
+                                legacy = seen_legacy_prefixes.get(row_id)
+                                if legacy:
+                                    loaded_prefixes.setdefault(row_id, set()).update(legacy)
                             aside.pop(row_id, None)
                             late.pop(row_id, None)
                         continue
@@ -2871,7 +2947,12 @@ class _Run:
                 return self._changed()
             published_path = published
             if published_path != path:
-                self.gone.add(path.name)
+                if os.path.lexists(path):
+                    self._note_restored(path)
+                    self.visited.discard(path.name)
+                    self._changed()
+                else:
+                    self.gone.add(path.name)
                 self._note_restored(published_path)
                 self.visited.add(published_path.name)
                 self.relocated_from[published_path.name] = self.relocated_from.get(
@@ -3088,6 +3169,13 @@ class _Run:
             rows = envelope.get("rows")
             if isinstance(rows, list):
                 ids.update(_row_ids(destination, rows, _lines(rows)))
+            pending_dl = envelope.get("pending_dead_letters")
+            if isinstance(pending_dl, list):
+                for dl_entry in pending_dl:
+                    if isinstance(dl_entry, Mapping):
+                        dl_rows = dl_entry.get("rows")
+                        if isinstance(dl_rows, list):
+                            ids.update(_row_ids(destination, dl_rows, _lines(dl_rows)))
         ids.discard("")
         return ids
 
@@ -4182,10 +4270,17 @@ class _Run:
             if not _vanished(exc):
                 raise
             names = []
+        try:
+            _check_copy_dir(waiting)
+            waiting_names = set(os.listdir(waiting))
+        except OSError as exc:
+            if not _vanished(exc):
+                raise
+            waiting_names = set()
         for cand_name in names:
             if not _is_uncertain_copy_name(cand_name, entry, m["job_id"]):
                 continue
-            if os.path.lexists(waiting / cand_name):
+            if cand_name in waiting_names:
                 continue
             cand = folder / cand_name
             try:
@@ -4202,7 +4297,7 @@ class _Run:
             ):
                 return cand
         taken = 0
-        while os.path.lexists(waiting / name):
+        while name in waiting_names:
             taken += 1
             name = f"{stem}-{taken}.json"
         return folder / name
@@ -4306,9 +4401,11 @@ class _Run:
                 envelope = _parse_object(raw)
                 if envelope is None or envelope.get("dry_run"):
                     continue
-                source = envelope.get("replayed_from")
-                if isinstance(source, str):
-                    replays.setdefault(source, []).append((name, raw))
+                seen_sources: set[str] = set()
+                for source in _envelope_replay_sources(envelope):
+                    if isinstance(source, str) and source not in seen_sources:
+                        seen_sources.add(source)
+                        replays.setdefault(source, []).append((name, raw))
             self.replays = replays
         return self.replays
 
@@ -4352,17 +4449,19 @@ class _Run:
         table to match ``(m, entry)`` (see ``_copy_part``).
         """
         matched: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+        seen_names: set[str] = set()
         for source, files in self._replays().items():
             if not _is_copy_name(source, m, entry):
                 continue
             for name, raw in files:
-                if name in self.gone:
+                if name in self.gone or name in seen_names:
                     continue
                 part = self._copy_part(m, entry, raw)
                 if part is None:
                     continue
                 envelope = _parse_object(raw)
                 if envelope is not None:
+                    seen_names.add(name)
                     matched.append((part, envelope))
         return matched
 
@@ -4637,8 +4736,9 @@ class _Run:
         held = self._held(m, entry)
         if held is not None and _holds(held[0], entry):
             return False
-        return _is_copy_name(envelope.get("replayed_from"), m, entry) or not self._replayed(
-            m, entry, entry
+        return (
+            any(_is_copy_name(source, m, entry) for source in _envelope_replay_sources(envelope))
+            or not self._replayed(m, entry, entry)
         )
 
     def _cleanup_files(self) -> dict[str, list[str]]:
@@ -4799,16 +4899,14 @@ class _Run:
                         self._set_gate(f"load_job_unlink_error: {exc}", files)
                         return "wait"
                     if restored.name != cand:
-                        self.gone.add(cand)
-                        self.did_work = True
+                        self._note_restore_spill(cand, name)
                     self._note_restored(restored)
                     continue
                 try:
                     if self._put_back(m, entry, claimed_found[0]):
                         restored = _give_back(claim, name)
                         if restored.name != cand:
-                            self.gone.add(cand)
-                            self.did_work = True
+                            self._note_restore_spill(cand, name)
                         self._note_restored(restored)
                         continue
                 except OSError as exc:
@@ -4892,8 +4990,7 @@ class _Run:
                         stuck = True
                         break
                     if restored.name != cand:
-                        self.gone.add(cand)
-                        self.did_work = True
+                        self._note_restore_spill(cand, name)
                     self._note_restored(restored)
                     continue
                 try:

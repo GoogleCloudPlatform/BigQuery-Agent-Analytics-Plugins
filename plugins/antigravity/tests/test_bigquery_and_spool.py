@@ -7343,6 +7343,58 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
                 self.assertEqual(st_mc["outcome"], "timeout")
                 self.assertEqual(st_mc["lease_id"], "lease-repair-mc")
 
+    def test_quarantine_and_replay_preserve_bounded_replay_provenance(self) -> None:
+        dest = Path(self.tmp.name) / "replay_provenance_dest"
+        dest.mkdir(mode=0o700)
+        base_dest = {"gcp_project": "p", "dataset": "d", "table": "t"}
+        row = make_sample_row("evt-prov")
+
+        # Ordinary non-replayed envelope adds no provenance fields.
+        ordinary_dl = spool.quarantine_rows(
+            dest,
+            {"version": 1, "destination": base_dest, "rows": [row]},
+            [row],
+            "schema_mismatch",
+        )
+        ordinary_env = spool.read_envelope(ordinary_dl)
+        self.assertNotIn("replayed_origins", ordinary_env)
+        self.assertNotIn("replayed_job_ids", ordinary_env)
+        ordinary_dl.unlink()
+
+        # Multi-hop provenance preserves replayed_origins and replayed_job_ids across
+        # quarantine_rows and replay_dead_letters, capping at _MAX_REPLAY_PROVENANCE
+        # while retaining the newest entries.
+        prior_origins = [f"dl-old-{i:02d}.json" for i in range(20)]
+        prior_jobs = [f"bqaa-old-{i:02d}" for i in range(20)]
+        src_env = {
+            "version": 1,
+            "destination": base_dest,
+            "rows": [row],
+            "replayed_from": "lu-latest.json",
+            "replayed_origins": prior_origins,
+            "quarantined_at": 1700000000.0,
+            "job_id": "bqaa-latest",
+            "replayed_job_ids": prior_jobs,
+        }
+        dl_path = spool.quarantine_rows(dest, src_env, [row], "streaming_reject")
+        dl_env = spool.read_envelope(dl_path)
+        self.assertEqual(len(dl_env["replayed_origins"]), spool._MAX_REPLAY_PROVENANCE)
+        self.assertEqual(dl_env["replayed_origins"][-1], "lu-latest.json")
+        self.assertEqual(
+            dl_env["replayed_origins"][0],
+            prior_origins[-(spool._MAX_REPLAY_PROVENANCE - 1)],
+        )
+        self.assertEqual(len(dl_env["replayed_job_ids"]), spool._MAX_REPLAY_PROVENANCE)
+        self.assertEqual(dl_env["replayed_job_ids"][-1], "bqaa-latest")
+
+        res = spool.replay_dead_letters(dest)
+        self.assertEqual(res["replayed_rows"], 1)
+        (replayed_path,) = spool.list_pending_files(dest)
+        replayed_env = spool.read_envelope(replayed_path)
+        self.assertEqual(replayed_env["replayed_from"], dl_path.name)
+        self.assertEqual(replayed_env["replayed_origins"], dl_env["replayed_origins"])
+        self.assertEqual(replayed_env["replayed_job_ids"], dl_env["replayed_job_ids"])
+
 
 class _ScriptedDrainerClock:
     """Stands in for drainer's ``time`` module with a scripted monotonic clock.
