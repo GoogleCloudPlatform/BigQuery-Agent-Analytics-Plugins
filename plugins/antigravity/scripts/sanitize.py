@@ -19550,11 +19550,18 @@ def _closes_open_string(
   ends the line. ``opened`` is that of _no_open_sq_before."""
   run = _leading_backslashes(text, quote_at)
   if text[quote_at] == "'":
-    # A string may end at `\'`, as in a shell, or go on, as in Python.
-    return (
-        not _no_open_sq_before(text, quote_at, opened, memo)
-        and _leading_backslashes(text, text.rfind("'", 0, quote_at)) <= run
-    )
+    if _no_open_sq_before(text, quote_at, opened, memo):
+      return False
+    # A string may end at `\'`, as in a shell, or go on, as in Python. It goes on
+    # after the apostrophe of a contraction (`'it\'s api_key:'`).
+    before = text.rfind("'", 0, quote_at)
+    while (bs := _leading_backslashes(text, before)) > run and (
+        text[before - bs - 1 : before - bs].isalpha()
+        and text[before + 1].isalpha()
+        and _APOSTROPHE_REST_RE.match(text, before + 1) is not None
+    ):
+      before = text.rfind("'", 0, before)
+    return bs <= run
   at = _unquoted_dq_open_at(text, quote_at, _quote_open_bs_level(run), memo)
   return (
       at != -1

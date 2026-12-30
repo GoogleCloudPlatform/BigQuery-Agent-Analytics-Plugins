@@ -28592,6 +28592,15 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           with self.subTest(case=text):
             self.assertNotIn("S3cr3t", redact(text))
 
+  def test_secret_after_a_key_string_with_an_escaped_apostrophe_is_masked(self) -> None:
+    """The apostrophe in `'it\\'s api_key:'` does not end that string, so the quote after
+    the key closes it and opens no value."""
+    for words in ("it\\'s", "don\\'t say it\\'s"):
+      before = f"log('{words} api_key:',timeout=30); api_key: '"
+      for redact in (sanitize.redact_text, lambda t: sanitize.redact_diagnostic(t, 0)):
+        with self.subTest(words=words):
+          self.assertEqual(redact(f'{before}" S3cr3tVal1 "ll'), f"{before}[REDACTED]")
+
 
 if __name__ == "__main__":
   unittest.main()
