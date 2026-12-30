@@ -2866,6 +2866,12 @@ def _diag_secret_value(
             if quote == '"' and opened & unit:
                 if _diag_unquoted_dq_open_at(text, run_end, unit, memo) == -1:
                     opened &= unit - 1
+            while quote == "'" and opened:
+                # A quote in a string in single quotes opens none (`tr -d '"' f`).
+                level = 1 << opened.bit_length() - 1
+                if _diag_unquoted_dq_open_at(text, run_end, level, memo) != -1:
+                    break
+                opened &= level - 1
             unopened = (
                 not opened & unit
                 if quote == '"'

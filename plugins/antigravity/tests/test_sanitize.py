@@ -28535,6 +28535,63 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           f"password=\"Blue7 v\"'{word} KEEP in 'x' it", f"password={red}'{word} KEEP in 'x' it", depths=2
       )
 
+  def test_secret_after_a_string_that_ends_in_a_key_is_masked(self) -> None:
+    """The quote that closes `"api_key:"` never opens a value that takes in the next
+    key and the quote of its value, which would leave the secret after it visible."""
+
+    def alone(text: str) -> str:
+      with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+        return bigquery_rest.redact_diagnostic(text, 0)
+
+    red = "[REDACTED]"
+    surfaces = (sanitize.redact_text, lambda t: sanitize.redact_diagnostic(t, 0))
+    for before in ('["api_key:", 1]; ', 'log("api_key:",timeout=30); ', 'log(f"api_key:",timeout=30); '):
+      text = f"{before}api_key: \"' S3cr3tVal1 'll"
+      want = f'{before}api_key: "{red}'
+      cases = [(text, want), (json.dumps({"c": text, "k": 1}), json.dumps({"c": want, "k": 1}))]
+      # The same line with the other kind of quote.
+      cases.append(tuple(t.translate({34: 39, 39: 34}) for t in (text, want)))
+      for redact in surfaces:
+        for case, masked in cases:
+          with self.subTest(case=case):
+            self.assertEqual(redact(case), masked)
+    cmd = 'log("api_key:",timeout=30); token: \'a="&S3cr3tVal1"\nb=\\"S3cr3tVal2"\''
+    for indent in (None, 2):
+      for redact in surfaces:
+        with self.subTest(indent=indent):
+          out = redact(json.dumps({"cmd": cmd, "k": 1}, indent=indent))
+          self.assertNotIn("S3cr3t", out)
+          self.assertEqual(json.loads(out)["k"], 1)
+    # A quote in quotes before it does not change that.
+    for before in ("['token:', 1]; ", "f({'token:',timeout=30); "):
+      for tail in ("", ' x="1"'):
+        text = f"tr -d '\"' f; {before}api_key: \"' S3cr3tVal1\"{tail}"
+        for case, redact in (
+            *((text, redact) for redact in (*surfaces, alone)),
+            (json.dumps({"c": text, "k": 1}), alone),
+        ):
+          with self.subTest(case=case):
+            self.assertNotIn("S3cr3t", redact(case))
+
+  def test_value_after_a_quote_that_opens_no_string_is_masked(self) -> None:
+    """A quote right after a word (`5" x`), or one on the line before, does not make the
+    next quote close a string, so that one may open the value of its key."""
+    for value in (",S3cr3tVal1", ")S3cr3tVal1", ";S3cr3tVal1", "}S3cr3tVal1", ":S3cr3tVal1"):
+      for before in ('5" ', "it's 5\" ", 'echo "oops\n'):
+        for key in ("api_key: ", "password:"):
+          text = f'{before}{key}"{value}" host=db1'
+          want = f'{before}{key}"[REDACTED]" host=db1'
+          with self.subTest(case=text):
+            self.assertEqual(sanitize.redact_text(text), want)
+            self.assertEqual(sanitize.redact_text(json.dumps({"c": text})), json.dumps({"c": want}))
+    # A string may end at an escaped quote, as in a shell.
+    for joined in ("||", "x||", "x&", "xf(", "; ", " "):
+      for value in (",S3cr3tVal1", ")S3cr3tVal1"):
+        text = f"password='S3cr3tVal0\\'{joined}token: '{value}'"
+        for redact in (sanitize.redact_text, lambda t: sanitize.redact_diagnostic(t, 0)):
+          with self.subTest(case=text):
+            self.assertNotIn("S3cr3t", redact(text))
+
 
 if __name__ == "__main__":
   unittest.main()

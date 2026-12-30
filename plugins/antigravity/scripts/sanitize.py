@@ -17568,7 +17568,8 @@ def _collect_mapping_secret_spans(
         if top[-1] == '"':
           opened_q &= _quote_open_bs_level(top_bs)
         if not (
-            _may_open_value(text, q_at, opened_q, hdr_stop, pair_memo)
+            not _closes_open_string(text, q_at, opened_q, pair_memo)
+            and _may_open_value(text, q_at, opened_q, hdr_stop, pair_memo)
             # A quote in a string in single quotes opens none (`tr -d '"' f`).
             or top[-1] == '"'
             and _unquoted_dq_open_at(text, q_at, top_bs, pair_memo) == -1
@@ -17659,7 +17660,8 @@ def _collect_mapping_secret_spans(
       if outer_quote == '"':
         opened_q &= 0
       if not (
-          _may_open_value(text, val_open, opened_q, hdr_stop, pair_memo)
+          not _closes_open_string(text, val_open, opened_q, pair_memo)
+          and _may_open_value(text, val_open, opened_q, hdr_stop, pair_memo)
           or outer_quote == '"'
           and _unquoted_dq_open_at(text, val_open, 0, pair_memo) == -1
           and _opens_punctuation_value(text, val_open, val_open, 0, hdr_stop)
@@ -18299,6 +18301,8 @@ _KEY_AFTER_SPACE_RE = re.compile(r"(?:\s|\\+[rnt])*(?:[A-Za-z0-9_{\[(]|--)")
 # A quote or a line break, raw or escaped, and the backslashes before it. The
 # lookbehind lets a search read a run of backslashes only once.
 _QUOTE_EVENT_RE = re.compile(r"(?<!\\)\\*(?:['\"\r\n]|(?<=\\)[rn])")
+# An escaped line break and its backslashes.
+_ESCAPED_BREAK_RE = re.compile(r"(?<!\\)(\\+)[rn]")
 # What follows an apostrophe in a word (`it's`, `the users' choice`).
 _APOSTROPHE_REST_RE = re.compile(r"(?i)(?:s|t|re|ve|ll|d|m)\b|(?<=s') [a-z]")
 # What often follows a quote that closes a string: a space, a separator, a
@@ -19535,6 +19539,31 @@ def _next_entry_before_quote(
       string_end = _end_of_joined_parts(text, lo, string_end, opened, stop, memo)
     end = _end_after_openers(text, lo, string_end, opened, stop, memo, closed)
   return i, end
+
+
+def _closes_open_string(
+    text: str, quote_at: int, opened: int, memo: dict[Any, Any]
+) -> bool:
+  """True when the quote at ``quote_at`` closes a string that opens before it on
+  its line, so it opens no value (``["api_key:", 1]``). A quote right after a word
+  opens no string (``5" x``), and a line break escaped in the JSON around the text
+  ends the line. ``opened`` is that of _no_open_sq_before."""
+  run = _leading_backslashes(text, quote_at)
+  if text[quote_at] == "'":
+    # A string may end at `\'`, as in a shell, or go on, as in Python.
+    return (
+        not _no_open_sq_before(text, quote_at, opened, memo)
+        and _leading_backslashes(text, text.rfind("'", 0, quote_at)) <= run
+    )
+  at = _unquoted_dq_open_at(text, quote_at, _quote_open_bs_level(run), memo)
+  return (
+      at != -1
+      # It reads only what is before the quote, which is the same for both kinds.
+      and _is_single_quote_opener(text, at)
+      and all(
+          len(m[1]) > run for m in _ESCAPED_BREAK_RE.finditer(text, at, quote_at)
+      )
+  )
 
 
 def _may_open_value(
