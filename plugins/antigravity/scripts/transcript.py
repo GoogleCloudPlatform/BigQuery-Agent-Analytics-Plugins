@@ -392,6 +392,24 @@ def step_can_be_of(
   return tool_meta_is_of(call, name, call_id)
 
 
+def _created_ms(step: Mapping[str, Any]) -> int | None:
+  """When a step was created, or None if it does not tell."""
+  created = step.get("created_at")
+  at = schema_mod.parse_iso_timestamp(created) if isinstance(created, str) else None
+  return None if at is None else int(at.timestamp() * 1000)
+
+
+def _time_shows_call(created_ms: int | None, meta: Mapping[str, Any]) -> bool:
+  """Whether a step created at this time can only be of the cached call.
+
+  It was, if that is after an earlier call with its number ended, and before the
+  second in which the cached one did. Steps have whole seconds, so in that second it
+  can also be of the next call.
+  """
+  ended_ms = (meta.get("ended_ms") or 0) // 1000 * 1000
+  return created_ms is not None and (meta.get("after_ms") or 0) < created_ms < ended_ms
+
+
 def step_is_of_other_call(
     step: Mapping[str, Any], meta: Mapping[str, Any], trace_id: str
 ) -> bool:
@@ -400,49 +418,53 @@ def step_is_of_other_call(
   A transcript that starts over uses the same step numbers again, and a step can be
   written long after its call ended. So a step with the number of the call can be of
   a later call, or of an earlier one, which ended at `after_ms`. The call ID or else
-  the time in the step tells. Without both, or if the earlier call ended in the second
-  in which the step was created, another result than the hook saw does. Not so if the
-  step can only be of this call: no earlier call had the number, and the turn of this
-  one, `trace_id`, is not over.
+  the time in the step tells. If neither does, another result than the hook saw does.
+  Not so if the step can only be of this call: it is not from before the end of an
+  earlier call with the number, and the turn of this one, `trace_id`, is not over.
   """
   call_id = _named_call(step)[1]
   if call_id and call_id == meta.get("tool_call_id"):
     return False
   after_ms, ended_ms = meta.get("after_ms"), meta.get("ended_ms")
-  created = step.get("created_at")
-  at = schema_mod.parse_iso_timestamp(created) if isinstance(created, str) else None
-  if at is not None:
-    created_ms = int(at.timestamp() * 1000)
+  created_ms = _created_ms(step)
+  if _time_shows_call(created_ms, meta):
+    return False
+  if created_ms is None:
+    is_newer = after_ms is None
+  else:
+    is_newer = after_ms is None or created_ms > after_ms
     if ended_ms is not None and created_ms > ended_ms:
       return True
-    if after_ms is None or created_ms > after_ms:
-      return False
-    if created_ms // 1000 < after_ms // 1000:
+    if not is_newer and created_ms // 1000 < after_ms // 1000:
       return True
-  elif after_ms is None and meta.get("trace_id") in (None, trace_id):
+  if is_newer and meta.get("trace_id") in (None, trace_id):
     return False
   code = extract_tool_exit_code(step, tool_name=str(meta.get("tool_name") or ""))
+  known = meta.get("exit_code")
   if code is None:
-    return False
-  if meta.get("exit_code") is None:
+    # Such as a timeout. It does not have the code that the hook saw.
+    status = str(step.get("status") or "").upper()
+    failed = status in ("ERROR", "INVALID") or bool(step.get("error"))
+    return failed and known is not None
+  if known is None:
     return code == 0 and bool(meta.get("failed"))
-  return code != meta["exit_code"]
+  return code != known
 
 
 def _can_be_planned(
+    step: Mapping[str, Any],
     meta: Mapping[str, Any],
-    step_idx: int,
     trace_id: str,
     pending_names: list[str],
-    step_tool_meta: Mapping[str, Any],
-    emitted_steps: set[int] | None,
+    tool_steps: Callable[[], set[int]],
 ) -> bool:
   """Whether the cached call can be the one that the planner step has for this step.
 
   `planned` tells which of the planner's calls it can be, by name and ID. If its
   hooks ran in this turn, one that has no step yet is enough. If not, the step can be
-  of a later call without hooks. Then its place among the tool steps after the planner
-  step counts, as the steps of the calls are numbered in their order.
+  of a later call without hooks. Then its time tells, or else its place among the
+  tool steps of the transcript after the planner step, as the steps of the calls are
+  numbered in their order.
   """
   planned = meta.get("planned")
   if not isinstance(planned, Mapping):
@@ -452,9 +474,9 @@ def _can_be_planned(
     return bool(planned["calls"]) and (
         not pending_names or str(meta.get("tool_name") or "") in names
     )
-  tool_steps = {int(key) for key in step_tool_meta if key.isdigit()}
-  tool_steps.update(emitted_steps or ())
-  before = [index for index in tool_steps if planned["step"] < index < step_idx]
+  if _time_shows_call(_created_ms(step), meta):
+    return True
+  before = [n for n in tool_steps() if planned["step"] < n < step["step_index"]]
   return len(before) in planned["calls"]
 
 
@@ -820,6 +842,22 @@ def steps_to_rows(
       )
     return cur_trace_id, cur_inv_id, cur_parent_span
 
+  def _tool_steps() -> set[int]:
+    """The numbers of the transcript's tool steps, as far as they are known."""
+    found = set(emitted_steps or ()) - set(emitted_planner_steps or ())
+    for step in steps:
+      index = step.get("step_index") if isinstance(step, Mapping) else None
+      if isinstance(index, int):
+        kind = str(step.get("type") or "").upper()
+        denied = kind == "ERROR_MESSAGE" and _is_denied_tool_error(step)
+        (found.add if denied or step_is_tool_step(step) else found.discard)(index)
+    # The hooks of this turn can know a step before it is written, or read.
+    for key, cached in (step_tool_meta or {}).items():
+      if isinstance(cached, dict) and key.isdigit():
+        if cached.get("trace_id") == cur_trace_id:
+          found.add(int(key))
+    return found
+
   def _convert_step(step: Mapping[str, Any]) -> dict[str, Any] | None:
     step_idx = step.get("step_index")
     has_int_idx = isinstance(step_idx, int) and not isinstance(step_idx, bool)
@@ -837,6 +875,16 @@ def steps_to_rows(
     if stype == "USER_INPUT":
       _do(planner_tool_queue.clear)
       t_id, inv_id, p_span = _ensure_turn_ids(bump=True)
+      # The planner's calls end here. The next steps are of none of them, so also of
+      # no call of a turn that is over.
+      for key, cached in (step_tool_meta or {}).items():
+        if not (has_int_idx and isinstance(cached, dict) and key.isdigit()):
+          continue
+        if int(key) > step_idx:
+          if cached.get("trace_id") in (None, t_id):
+            _do(cached.pop, "planned", None)
+          else:
+            _do(cached.__setitem__, "planned", {"step": step_idx, "calls": []})
       text = extract_user_request_text(str(step.get("content") or ""))
       uhash = user_input_hash(text) if text else ""
       if uhash and pending_user_input_hashes is not None:
@@ -1145,12 +1193,7 @@ def steps_to_rows(
             and (
                 explicit_id
                 or _can_be_planned(
-                    meta,
-                    step_idx,
-                    t_id,
-                    planner_tool_queue,
-                    step_tool_meta,
-                    emitted_steps,
+                    step, meta, t_id, planner_tool_queue, _tool_steps
                 )
             )
             and (explicit_name or step_type_fits_tool(stype, cached_name))

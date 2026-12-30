@@ -1776,13 +1776,14 @@ shows a failure and the transcript row neither a failure nor an exit code. A
 failure is hidden only for a row that is known to be of the same call. Rows with
 one call ID but two different spans do not count as that, nor do rows of two
 different tools. Rows that `import` writes have no call ID, so theirs must show
-the same failure, for a step of a tool with the same name or a shell command,
-created in the same turn before the hook ran. If the start of the turn is not in
-the spool, or the step has no `created_at`, both rows are listed. The same goes
-for rows without a call ID if a tool call that started later has no step index,
-as it can have the same step, or if the step was created after the hook ran. The
-row of a denied tool call hides no other row. A provisional row that is still
-listed, a model call's hook row included, has `provisional=yes`. `tail`
+the same failure, with the exit code that the hook saw, if any, for a step of a
+tool with the same name or a shell command, created in the same turn before the
+hook ran. If the start of the turn is not in the spool, or the step has no
+`created_at`, both rows are listed. The same goes for rows without a call ID if a
+tool call that started later has no step index, as it can have the same step, or
+if the step was created after the hook ran. The row of a denied tool call hides
+no other row. A provisional row that is still listed, a model call's hook row
+included, has `provisional=yes`. `tail`
 hides and labels rows the same way without a count, and prints a transcript row
 that comes later as a new event. The preview masks the
 values of credential-like keys (such as `password` or `api_key`) in the row's
@@ -1866,13 +1867,14 @@ directories.
   that step gives no exit code, a row that a hook writes takes the code from the
   tool result of the same call, but not a 0 if the hook reported an error. If the
   step can be of another call, or the planner step before it does not name the
-  tool, the code stays unknown. A step with a `created_at` after the time of that
-  hook is of a later call, unless it gives the same call ID: its row takes nothing
-  from the earlier call. A step that was created before an earlier call with its
-  number ended is of that one. If the time does not tell, a step with another exit
-  code than the hook saw does not count as the step of a call whose turn is over, or
-  whose number an earlier call had. An exit code outside the signed 64-bit range is
-  not used.
+  tool at its place, or a prompt came in between, the code stays unknown. A step
+  with a `created_at` after the time of that hook is of a later call, unless it
+  gives the same call ID: its row takes nothing from the earlier call. A step that
+  was created before an earlier call with its number ended is of that one. If the
+  time does not tell, as in the second in which a call ended, a step with another
+  exit code than the hook saw, or an error without that code, does not count as the
+  step of a call whose turn is over, or whose number an earlier call had. An exit
+  code outside the signed 64-bit range is not used.
   In analytics queries, deduplicate first by `event_id`, and for
   `TOOL_COMPLETED` rows with a non-null `JSON_VALUE(attributes, '$.step_index')`
   collapse per `(session_id, step_index)` preferring rows where

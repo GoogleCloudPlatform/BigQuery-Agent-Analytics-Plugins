@@ -39464,6 +39464,8 @@ class TestParityAndTranscript(unittest.TestCase):
                 "trace_id": trace_h,
                 "invocation_id": f"{cid}:inv-1",
                 "parent_span_id": span_h,
+                "exit_code": 2,
+                "failed": True,
             }
         },
         "step_tool_meta": {

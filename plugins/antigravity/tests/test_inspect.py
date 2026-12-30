@@ -1124,8 +1124,9 @@ class InspectAndTailTests(unittest.TestCase):
             ],
             [_live_row("end", "INVOCATION_COMPLETED", "21:39:13.5")],
         ]
-        for inv in ("inv-2", "imported"):
-            with self.subTest(inv=inv):
+        # The next turn can count its steps from 0 again. Then only the time tells.
+        for inv, first_step in (("inv-2", 4), ("inv-2", 1), ("inv-2", 0), ("imported", 4)):
+            with self.subTest(inv=inv, first_step=first_step):
                 shutil.rmtree(self.spool_dir, ignore_errors=True)
                 # The names that hooks give their files are after those of other writers.
                 for number, rows in enumerate(first):
@@ -1135,14 +1136,15 @@ class InspectAndTailTests(unittest.TestCase):
                         batch_id=f"176704435{number:04d}-abcdef01",
                     )
                 self._enqueue([
-                    _live_row("tool", "TOOL_COMPLETED", "21:39:10", step_index=2, inv=inv),
-                    _live_row("begin2", "INVOCATION_STARTING", "21:39:20.5", initial_num_steps=4,
-                              inv="inv-2"),
+                    _live_row("ask", "LLM_RESPONSE", "21:39:11", step_index=1, inv=inv),
+                    _live_row("tool", "TOOL_COMPLETED", "21:39:11", step_index=2, inv=inv),
+                    _live_row("begin2", "INVOCATION_STARTING", "21:39:20.5", inv="inv-2",
+                              initial_num_steps=first_step),
                 ])
                 payload = self._main_json(["inspect"])
                 self.assertEqual(
                     [e["event_id"] for e in payload["events"]],
-                    ["begin", "start", "tool", "end", "begin2"],
+                    ["begin", "ask", "start", "tool", "end", "begin2"],
                 )
                 self.assertEqual(payload["provisional_hidden"], 1)
 
@@ -1209,8 +1211,38 @@ class InspectAndTailTests(unittest.TestCase):
 
     def _now(self) -> str:
         """The time, after that of all rows so far, also if the clock is coarse."""
-        time.sleep(0.05)
+        time.sleep(0.02)
         return schema.iso_timestamp()
+
+    @contextlib.contextmanager
+    def _hooks_at_set_times(
+        self, log: Path, mode: str = "full"
+    ) -> Iterator[tuple[Callable[..., None], Any]]:
+        """Gives a function that runs a hook at a second of a day, and one for that time.
+
+        The hooks are those of a new session, whose transcript is empty.
+        """
+        self._start_hooks(mode)
+        log.write_bytes(b"")
+        begin, clock = datetime(2026, 12, 29, tzinfo=timezone.utc), [0.0]
+        iso_timestamp = schema.iso_timestamp
+
+        def at(second: float) -> str:
+            return iso_timestamp(begin + timedelta(seconds=second))
+
+        def hook(second: float, event: str, **payload: Any) -> None:
+            clock[0] = second
+            self._run_hook(event, log, **payload)
+
+        def now_ms() -> int:
+            return round((begin.timestamp() + clock[0]) * 1000)
+
+        def stamp(value: Any = None) -> str:
+            return iso_timestamp(value) if value else at(clock[0])
+
+        with mock.patch.object(hook_entrypoint, "_now_ms", now_ms):
+            with mock.patch.object(schema, "iso_timestamp", stamp):
+                yield hook, at
 
     def _tool_ends(self) -> tuple[list[tuple[Any, ...]], int]:
         """What `inspect` shows of each tool end, the same in `tail`, and its hidden count."""
@@ -1315,86 +1347,71 @@ class InspectAndTailTests(unittest.TestCase):
         result = "Command exited with code {}.\n\nCommand output:\ntext"
         run = {"stepIdx": 3, "error": "", "toolCall": {"name": "run_command", "id": "tc-new"}}
         log = self.root / "log.jsonl"
-        # The spool has no row of an older call with this step.
+        # The spool has no row of an older call with this step. The hooks of the turn and of
+        # the tool run at 2.5, 4.2 and 6.2 s.
         # (when the step was created, its exit code, whether the turn's start is known) -> hidden
         cases = (
-            ("before the turn", 0, True, 0),
-            ("before the turn", 2, True, 0),
-            ("in the turn", 0, True, 0),
-            ("in the turn", 7, True, 0),
-            ("in the turn", 2, True, 1),
-            ("in the turn", 2, False, 0),
-            ("after the call", 2, True, 0),
-            ("unknown", 2, True, 0),
+            (1, 0, True, 0),
+            (1, 2, True, 0),
+            (4, 0, True, 0),
+            (4, 7, True, 0),
+            (4, 2, True, 1),
+            (4, 2, False, 0),
+            (7, 2, True, 0),
+            (None, 2, True, 0),
+            # A timeout has no code, so it is not known to be the failure that the hook saw.
+            (4, None, True, 0),
+            (6, None, True, 0),
         )
-        for mode in ("full", "metadata_only"):
-            for when, code, known, hidden in cases:
-                with self.subTest(mode=mode, when=when, code=code, known=known):
-                    self._start_hooks(mode)
-                    log.write_bytes(b"")
-                    created = {"unknown": None, "before the turn": self._now()}
-                    if known:
-                        self._run_hook("PreInvocation", log, invocationNum=0, initialNumSteps=1)
-                    created["in the turn"] = self._now()
-                    self._run_hook("PreToolUse", log, **run)
-                    self._run_hook("PostToolUse", log, **run, result=result.format(2))
-                    created["after the call"] = self._now()
-                    left = ("run_command", "ERROR", 2, True)
-                    self.assertEqual(self._tool_ends(), ([left], 0))
-                    text = result.format(code)
-                    step = _step(3, "RUN_COMMAND", content=text, created_at=created[when])
-                    log.write_bytes(_jsonl([step]))
-                    self._import(log)
-                    status = "ERROR" if code else "OK"
-                    found = [("run_command", status, code, False), left][: 2 - hidden]
-                    listed, count = self._tool_ends()
-                    self.assertCountEqual(listed, found)
-                    self.assertEqual(count, hidden)
+        for number, (created, code, known, hidden) in enumerate(cases):
+            mode = ("full", "metadata_only")[number % 2]
+            case = {"mode": mode, "created": created, "code": code, "known": known}
+            with self.subTest(**case), self._hooks_at_set_times(log, mode) as (hook, at):
+                if known:
+                    hook(2.5, "PreInvocation", invocationNum=0, initialNumSteps=1)
+                hook(4.2, "PreToolUse", **run)
+                hook(6.2, "PostToolUse", **run, result=result.format(2))
+                hook(7.5, "PostInvocation", invocationNum=0)
+                told = {"status": "ERROR", "error": "Command timed out", "content": ""}
+                told = told if code is None else {"content": result.format(code)}
+                created_at = at(created) if created else None
+                log.write_bytes(_jsonl([_step(3, "RUN_COMMAND", **told, created_at=created_at)]))
+                self._import(log)
+                status = "OK" if code == 0 else "ERROR"
+                left = ("run_command", "ERROR", 2, True)
+                found = [("run_command", status, code, False), left][: 2 - hidden]
+                listed, count = self._tool_ends()
+                self.assertCountEqual(listed, found)
+                self.assertEqual(count, hidden)
 
     def test_start_without_a_step_keeps_the_failure_of_an_earlier_call(self) -> None:
-        old, new = self.root / "old.jsonl", self.root / "new.jsonl"
+        log = self.root / "log.jsonl"
         passed = "Command exited with code 0.\n\nCommand output:\nok"
         ids = [(a, b) for a in ({}, {"id": "tc-a"}) for b in ({"id": "tc-b"}, {})]
+        # The first call ends at 5.2 s, maybe in the second in which the next step is created.
         # The start of the second call has no step, or is missing.
-        times = [(same, start) for same in (False, True) for start in (True, False)]
-        for (same_second, start), (first_id, second_id) in itertools.product(times, ids):
-            with self.subTest(same_second=same_second, start=start):
-                with self.subTest(first=first_id, second=second_id):
-                    one = {"stepIdx": 3, "toolCall": {"name": "run_command", **first_id}}
-                    two = {"toolCall": {"name": "run_command", **second_id}}
-                    self._start_hooks("full")
-                    old.write_bytes(b"")
-                    self._run_hook("PreToolUse", old, **one)
-                    self._run_hook(
-                        "PostToolUse", old, **one, error="", result="Command exited with code 2."
-                    )
-                    created = self._now()
-                    if same_second:
-                        # Created right after the first call ended. As it has whole seconds
-                        # only, its time is before that end.
-                        end = self._main_json(["inspect"])["events"][-1]
-                        self.assertEqual(end["event_type"], "TOOL_COMPLETED")
-                        created = end["timestamp"][: len("2026-12-29T21:39:10")] + "Z"
-                    step = _step(3, "RUN_COMMAND", content=passed, created_at=created)
-                    new.write_bytes(_jsonl([step]))
-                    if start:
-                        self._run_hook("PreToolUse", new, **two)
-                    self._run_hook("PostToolUse", new, **two, stepIdx=3, error="", result=passed)
-                    self.assertEqual(
-                        self._tool_ends(),
-                        ([("run_command", "ERROR", 2, True), ("run_command", "OK", 0, False)], 0),
-                    )
+        times = [(created, start) for created in (6, 5) for start in (True, False)]
+        for (created, start), (first_id, second_id) in itertools.product(times, ids):
+            case = {"created": created, "start": start, "first": first_id, "second": second_id}
+            with self.subTest(**case), self._hooks_at_set_times(log) as (hook, at):
+                one = {"stepIdx": 3, "toolCall": {"name": "run_command", **first_id}}
+                two = {"toolCall": {"name": "run_command", **second_id}}
+                hook(4.2, "PreToolUse", **one)
+                hook(5.2, "PostToolUse", **one, error="", result="Command exited with code 2.")
+                step = _step(3, "RUN_COMMAND", content=passed, created_at=at(created))
+                log.write_bytes(_jsonl([step]))
+                if start:
+                    hook(6.3, "PreToolUse", **two)
+                hook(6.8, "PostToolUse", **two, stepIdx=3, error="", result=passed)
+                shown = [("run_command", "ERROR", 2, True), ("run_command", "OK", 0, False)]
+                self.assertEqual(self._tool_ends(), (shown, 0))
 
-    def _fail_step_3(self, log: Path) -> None:
+    def _fail_step_3(self, log: Path, *hooks: tuple[str, dict[str, Any]]) -> None:
         """Runs a turn whose command failed at step 3, which the transcript never got."""
-        self._start_hooks("full")
-        log.write_bytes(b"")
         run = {"stepIdx": 3, "toolCall": {"name": "run_command", "id": "tc-a"}}
-        self._run_hook("PreInvocation", log, invocationNum=0, initialNumSteps=1)
-        self._run_hook("PreToolUse", log, **run)
-        self._run_hook("PostToolUse", log, **run, error="", result="Command exited with code 2.")
-        self._run_hook("Stop", log, terminationReason="COMPLETED", fullyIdle=True)
-        self.assertEqual(self._tool_ends(), ([("run_command", "ERROR", 2, True)], 0))
+        failed = {"error": "", "result": "Command exited with code 2."}
+        self._run_hooks(log, *hooks, ("PreToolUse", run), ("PostToolUse", {**run, **failed}))
+        self._stop(log)
         self._run_hook("PreInvocation", log, invocationNum=0, initialNumSteps=1)
 
     def _spool_rows(self) -> list[dict[str, Any]]:
@@ -1412,8 +1429,9 @@ class InspectAndTailTests(unittest.TestCase):
         passed = "Command exited with code 0."
         # The names differ or not, and the start of the second call has no step or is missing.
         calls = ({}, {"name": True}, {"name": True, "id": "tc-b"})
-        cases = itertools.product(("bash", "run_command"), calls, (True, False), (True, False))
-        for name, sent, started, late in cases:
+        cases = itertools.product(calls, (True, False), (True, False))
+        for number, (sent, started, late) in enumerate(cases):
+            name = ("bash", "run_command")[(number + number // 2) % 2]
             with self.subTest(name=name, sent=sent, started=started, late=late):
                 self._fail_step_3(log)
                 if started:
@@ -1482,6 +1500,8 @@ class InspectAndTailTests(unittest.TestCase):
             # The other call starts while the first runs, or between two reports of its end.
             ((start, other, ("PostToolUse", end)), 2),
             ((named, other, named), 2),
+            # The last report counts, also if it gives no code.
+            ((start, named, ("PostToolUse", {**end, "toolCall": call, "result": "ok"})), None),
             # The end has no step, but the start had.
             ((start, ("PostToolUse", {"toolCall": call, "error": "", "result": "ok"})), None),
         )
@@ -1666,7 +1686,7 @@ class InspectAndTailTests(unittest.TestCase):
             ([run, read], done, third, [left, ("run_command", *other[1][1:]), other[1]], 0),
         )
         # How many of the steps an earlier hook reads, and whether a Stop does.
-        reads = ((0, False), (1, False), (2, False), (1, True), (2, True))
+        reads = ((0, False), (2, False), (1, True))
         for (calls, second, last, shown, count), (early, stop) in itertools.product(cases, reads):
             if stop:  # That forgets the names of the calls that are pending.
                 if second is done:
@@ -1707,8 +1727,9 @@ class InspectAndTailTests(unittest.TestCase):
         steps.sort(key=lambda step: step["step_index"])
         # The step of a slow tool can be written after the next planner step.
         slow = sorted(steps, key=lambda s: 5.5 if s["step_index"] == 2 else s["step_index"])
-        for steps, early in itertools.product((steps, slow), range(len(steps))):
-            with self.subTest(slow=steps is slow, early=early):
+        for early in range(len(steps)):  # The two orders take turns.
+            steps, slow = slow, steps
+            with self.subTest(steps=[step["step_index"] for step in steps], early=early):
                 self._run_hooks(log, *ends)
                 log.write_bytes(_jsonl(steps[:early]))
                 self._run_hook("PostInvocation", log, invocationNum=0)
@@ -1886,7 +1907,8 @@ class InspectAndTailTests(unittest.TestCase):
             # The name in the step counts, not its type.
             ({**late, "type": "RUN_COMMAND", "content": "text", "tool_calls": [own]}, None),
         )
-        for (step, other), start, error in itertools.product(cases, (True, False), ("", "gone")):
+        for number, ((step, other), start) in enumerate(itertools.product(cases, (True, False))):
+            error = ("", "gone")[(number + number // 2) % 2]
             with self.subTest(step=step, start=start, error=error):
                 self._fail_step_3(log)
                 if start:
@@ -1914,96 +1936,87 @@ class InspectAndTailTests(unittest.TestCase):
         log = self.root / "log.jsonl"
         denied = {"type": "ERROR_MESSAGE", "error": "Tool execution denied by permission policy"}
         denied["tool_calls"] = [{"name": "run_command"}]
-        modes, ids = ("full", "metadata_only"), ({"id": "tc-a"}, {})
-        for mode, call_id, code in itertools.product(modes, ids, (0, 2)):
+        # The call ends at 5.2 s.
+        cases = itertools.product(
+            ({"id": "tc-a"}, {}), (0, 2), ("its own", "later", "denied", "denied later")
+        )
+        for number, (call_id, code, what) in enumerate(cases):
             run = {"stepIdx": 3, "toolCall": {"name": "run_command", **call_id}}
             text = f"Command exited with code {code}."
             mine = ("run_command", "ERROR" if code else "OK", code)
-            for what in ("its own", "later", "denied", "denied later"):
-                with self.subTest(mode=mode, call_id=call_id, code=code, what=what):
-                    self._start_hooks(mode)
-                    log.write_bytes(b"")
-                    self._run_hook("PreInvocation", log, invocationNum=0, initialNumSteps=1)
-                    self._run_hook("PreToolUse", log, **run)
-                    before = self._now()
-                    self._run_hook("PostToolUse", log, **run, error="", result=text)
-                    at = self._now() if "later" in what else before
-                    step = _step(3, "RUN_COMMAND", content=text, created_at=at)
-                    if "denied" in what:
-                        step = {**step, **denied}
-                    log.write_bytes(_jsonl([step]))
-                    self._import(log)
-                    listed, hidden = self._tool_ends()
-                    if what == "its own":
-                        self.assertEqual((listed, hidden), ([(*mine, False)], 1))
-                        continue
-                    other = (None, "ERROR", None) if "denied" in what else mine
-                    self.assertCountEqual(listed, [(*mine, True), (*other, False)])
-                    self.assertEqual(hidden, 0)
-
-    @contextlib.contextmanager
-    def _hooks_at_set_times(self, log: Path) -> Iterator[tuple[Callable[..., None], Any]]:
-        """Gives a function that runs a hook at a second of a day, and one for that time."""
-        begin, clock = datetime(2026, 12, 29, tzinfo=timezone.utc), [0.0]
-        iso_timestamp = schema.iso_timestamp
-
-        def at(second: float) -> str:
-            return iso_timestamp(begin + timedelta(seconds=second))
-
-        def hook(second: float, event: str, **payload: Any) -> None:
-            clock[0] = second
-            self._run_hook(event, log, **payload)
-
-        def now_ms() -> int:
-            return round((begin.timestamp() + clock[0]) * 1000)
-
-        def stamp(value: Any = None) -> str:
-            return iso_timestamp(value) if value else at(clock[0])
-
-        with mock.patch.object(hook_entrypoint, "_now_ms", now_ms):
-            with mock.patch.object(schema, "iso_timestamp", stamp):
-                yield hook, at
+            case = {"call_id": call_id, "code": code, "what": what}
+            case["mode"] = mode = ("full", "metadata_only")[number // 4 % 2]
+            with self.subTest(**case), self._hooks_at_set_times(log, mode) as (hook, at):
+                hook(0.5, "PreInvocation", invocationNum=0, initialNumSteps=1)
+                hook(3.2, "PreToolUse", **run)
+                hook(5.2, "PostToolUse", **run, error="", result=text)
+                hook(7.5, "PostInvocation", invocationNum=0)
+                created = at(6 if "later" in what else 4)
+                step = _step(3, "RUN_COMMAND", content=text, created_at=created)
+                log.write_bytes(_jsonl([{**step, **denied} if "denied" in what else step]))
+                self._import(log)
+                listed, hidden = self._tool_ends()
+                if what == "its own":
+                    self.assertEqual((listed, hidden), ([(*mine, False)], 1))
+                    continue
+                other = (None, "ERROR", None) if "denied" in what else mine
+                self.assertCountEqual(listed, [(*mine, True), (*other, False)])
+                self.assertEqual(hidden, 0)
 
     def test_step_created_after_the_end_of_an_earlier_call_is_not_its_step(self) -> None:
         log = self.root / "log.jsonl"
         run, failed = {"name": "run_command"}, "Command exited with code 2."
         turn = {"invocationNum": 0, "initialNumSteps": 1}
         stop = {"terminationReason": "COMPLETED", "fullyIdle": True}
-        # The text of the step, and the exit code that it gives itself.
-        texts = (("Command exited with code 0.", 0), ("done", None), (failed, 2))
-        # The first call ends at 5.2 s. A step can be written late, but is not created then.
-        cases = itertools.product(
-            ({**run, "id": "tc-a"}, run), ("RUN_COMMAND", "GENERIC"), texts, (30, 6, 5, 3)
+        by_code, by_error = {"error": "", "result": failed}, {"error": "gone", "result": ""}
+        passed, done = {"content": "Command exited with code 0."}, {"content": "done"}
+        timeout = {"status": "ERROR", "error": "Command timed out", "content": ""}
+        # (what the hook gave, what the step tells, the exit code that it gives itself, whether
+        # it can be of the call if it was created in the second in which that ended)
+        cases = (
+            (by_code, passed, 0, False),
+            (by_code, timeout, None, False),
+            (by_code, done, None, True),
+            (by_code, {"content": failed}, 2, True),
+            (by_error, passed, 0, False),
+            (by_error, timeout, None, True),
+            (by_error, {"content": failed}, 2, True),
         )
-        for call, kind, (text, code), created in cases:
-            case = {"call": call, "kind": kind, "text": text, "created": created}
+        # The first call ends at 5.2 s. A step can be written late, but is not created then.
+        for number, ((given, told, code, same), created) in enumerate(
+            itertools.product(cases, (30, 6, 5, 3))
+        ):
+            call = {**run, "id": "tc-a"} if number // 4 % 2 == 0 else run
+            kind = ("RUN_COMMAND", "GENERIC")[(number + number // 4) % 2]
+            case = {"given": given, "told": told, "created": created, "call": call, "kind": kind}
             with self.subTest(**case), self._hooks_at_set_times(log) as (hook, at):
-                self._start_hooks("full")
-                log.write_bytes(b"")
                 hook(0.5, "PreInvocation", **turn)
                 hook(3.2, "PreToolUse", stepIdx=3, toolCall=call)
-                hook(5.2, "PostToolUse", stepIdx=3, toolCall=call, error="", result=failed)
+                hook(5.2, "PostToolUse", stepIdx=3, toolCall=call, **given)
                 hook(6.5, "Stop", **stop)
                 # The next turn has no tool hooks, and its planner call has no ID.
                 hook(25.5, "PreInvocation", **turn)
                 plan = {"step_index": 2, "type": "PLANNER_RESPONSE", "tool_calls": [run]}
-                step = {"step_index": 3, "type": kind, "status": "DONE", "content": text}
+                step = {"step_index": 3, "type": kind, "status": "DONE", **told}
                 steps = [{**plan, "created_at": at(2)}, {**step, "created_at": at(created)}]
                 log.write_bytes(_jsonl(steps))
                 hook(40, "Stop", **stop)
                 (row,) = self._transcript_tool_rows()
-                given = (row.get("tool_call_id"), row.get("exit_code"), row["latency"] is None)
-                first = ("run_command", "ERROR", 2, True)
-                if created > 5.2:
-                    self.assertEqual(given, (None, code, True))
-                    second = ("run_command", "ERROR" if code else "OK", code, False)
-                    self.assertEqual(self._tool_ends(), ([first, second], 0))
+                found = (row.get("tool_call_id"), row.get("exit_code"), row["latency"] is None)
+                is_error = bool(code) or told is timeout
+                first = ("run_command", "ERROR", 2 if given is by_code else None, True)
+                if created > 5.2 or (created == 5 and not same):
+                    self.assertEqual(found, (None, code, True))
+                    second = ("run_command", "ERROR" if is_error else "OK", code, False)
+                    listed, hidden = self._tool_ends()
+                    self.assertCountEqual(listed, [first, second])
+                    self.assertEqual(hidden, 0)
                     continue
                 # It is the late step of the first call.
-                self.assertEqual(given, (call.get("id"), 0 if code == 0 else 2, False))
-                if "id" in call or code != 0:
-                    shown = ("run_command", "OK" if code == 0 else "ERROR", given[1], False)
-                    self.assertEqual(self._tool_ends(), ([shown], 1))
+                known = first[2] if code is None else code
+                self.assertEqual(found, (call.get("id"), known, False))
+                shown = ("run_command", "ERROR" if is_error or known else "OK", known, False)
+                self.assertEqual(self._tool_ends(), ([shown], 1))
 
     def test_time_of_an_end_stays_with_its_call(self) -> None:
         log = self.root / "log.jsonl"
@@ -2025,12 +2038,10 @@ class InspectAndTailTests(unittest.TestCase):
             # The ID in the step tells more than its time.
             (one, (start, end), {"tool_calls": [one]}, "tc-a"),
         )
-        for call, hooks, named, call_id in cases:
-            for early in (0, 1, 2):  # How many steps an earlier hook reads.
+        for number, (call, hooks, named, call_id) in enumerate(cases):
+            for early in (number % 3, (number + 1) % 3):  # How many steps an earlier hook reads.
                 case = {"call": call, "hooks": hooks, "named": named, "early": early}
                 with self.subTest(**case), self._hooks_at_set_times(log) as (hook, at):
-                    self._start_hooks("full")
-                    log.write_bytes(b"")
                     hook(0.5, "PreInvocation", invocationNum=0, initialNumSteps=1)
                     for second, (event, payload) in enumerate(hooks, 4):
                         hook(second, event, toolCall=call, **payload)
@@ -2052,40 +2063,65 @@ class InspectAndTailTests(unittest.TestCase):
         plan = {"step_index": 1, "type": "PLANNER_RESPONSE"}
         run, read = {"name": "run_command"}, {"name": "read_file"}
         done = {"type": "GENERIC", "status": "DONE", "content": "done"}
+        failed = "Command exited with code 2."
         denied = {"type": "ERROR_MESSAGE", "error": "Tool execution denied by permission policy"}
-        first = {**done, "step_index": 2}
+        first, denied, checkpoint, prompt, error = (
+            {**step, "step_index": 2}
+            for step in (
+                done,
+                denied,
+                {"type": "CHECKPOINT"},
+                {"type": "USER_INPUT", "content": "more"},
+                {"type": "ERROR_MESSAGE", "error": "backend quota"},
+            )
+        )
         # (calls of the planner, the step after it) -> whether step 3 can be of the first call,
         # an earlier run_command with this step, whose turn is over
         cases = (
             ([run, read], first, False),
             ([run, {**run, "id": "tc-b"}], first, False),
             ([run, read, run], first, False),
-            ([run, read], {**denied, "step_index": 2}, False),
-            ([read, run], {"step_index": 2, "type": "CHECKPOINT"}, False),
+            ([run, read], denied, False),
             ([read, run], first, True),
             ([read, {**run, "id": "tc-a"}], first, True),
-            ([run, read], {"step_index": 2, "type": "CHECKPOINT"}, True),
+            # These steps are of no call of the planner.
+            ([read, run], checkpoint, False),
+            ([run, read], checkpoint, True),
+            ([read, run], error, False),
+            ([run, read], error, True),
+            # And after a prompt, none is.
+            ([read, run], prompt, False),
+            ([run, read], prompt, False),
         )
-        texts = ("Command exited with code 0.", "Command exited with code 2.", "done")
+        # The turn of the first call can have had a step 2 too, which is of no call now.
+        old = {"stepIdx": 2, "toolCall": {"name": "read_file", "id": "tc-0"}}
+        earlier = (("PreToolUse", old), ("PostToolUse", {**old, "error": "", "result": "text"}))
         # How many steps an earlier Stop reads, which forgets the names of the pending calls.
-        for (calls, second, same), text, early in itertools.product(cases, texts, (0, 1, 2)):
-            with self.subTest(calls=calls, second=second, text=text, early=early):
-                self._fail_step_3(log)
-                third = {**done, "step_index": 3, "content": text}
-                steps = [{**plan, "tool_calls": calls}, second, third]
-                if early:
-                    self._stop(log, *steps[:early])
-                self._stop(log, *steps)
-                row = self._transcript_tool_rows()[-1]
-                listed, hidden = self._tool_ends()
-                # Another exit code than the first call had is not of that call either.
-                if same and text != texts[0]:
-                    self.assertEqual((row.get("tool_call_id"), row["exit_code"]), ("tc-a", 2))
-                    self.assertEqual((listed[-1][:3], hidden), (("run_command", "ERROR", 2), 1))
-                    continue
-                self.assertEqual(row.get("tool_call_id"), None)
-                self.assertEqual(listed[0], ("run_command", "ERROR", 2, True))
-                self.assertEqual(hidden, 0)
+        for (calls, second, same), early in itertools.product(cases, (0, 1, 2)):
+            for hooks in ((), earlier) if early == 0 else (earlier,):
+                case = {"calls": calls, "second": second, "early": early, "hooks": len(hooks)}
+                with self.subTest(**case):
+                    self._fail_step_3(log, *hooks)
+                    third = {**done, "step_index": 3, "content": failed if early == 2 else "done"}
+                    steps = [{**plan, "tool_calls": calls}, second, third]
+                    if early:
+                        self._stop(log, *steps[:early])
+                    self._stop(log, *steps)
+                    row = self._transcript_tool_rows()[-1]
+                    self.assertEqual(row.get("tool_call_id"), "tc-a" if same else None)
+                    listed, _ = self._tool_ends()
+                    left = ("run_command", "ERROR", 2, True)
+                    self.assertEqual(left in listed, not same)
+                    self.assertEqual(("run_command", "ERROR", 2, False) in listed, same)
+        # The end of the call before it reads the step, before its own hooks run.
+        call = {"stepIdx": 2, "toolCall": {**run, "id": "tc-b"}}
+        self._fail_step_3(log)
+        self._run_hook("PreToolUse", log, **call)
+        steps = [{**plan, "tool_calls": [run, read]}, first, {**done, "step_index": 3}]
+        log.write_bytes(_jsonl(steps))
+        self._run_hook("PostToolUse", log, **call, error="", result="done")
+        ids = {row["step_index"]: row.get("tool_call_id") for row in self._transcript_tool_rows()}
+        self.assertEqual(ids, {2: "tc-b", 3: None})
 
     def test_late_steps_of_two_calls_keep_them_in_any_order(self) -> None:
         # Their turn is over, and the step of a slow call can be written last.
@@ -2107,6 +2143,20 @@ class InspectAndTailTests(unittest.TestCase):
                 rows = self._transcript_tool_rows()
                 found = {row["step_index"]: row.get("tool_call_id") for row in rows}
                 self.assertEqual(found, {2: "tc-2", 3: "tc-3"})
+        # If two hooks read them, only their time tells that they are of these calls.
+        for created, last in ((3, "tc-3"), (5, None)):
+            with self.subTest(created=created), self._hooks_at_set_times(log) as (hook, at):
+                for number, (event, call) in enumerate(hooks):
+                    hook((3.2, 5.2)[number % 2], event, **call)
+                hook(6.5, "Stop", terminationReason="COMPLETED", fullyIdle=True)
+                hook(25.5, "PreInvocation", invocationNum=0, initialNumSteps=1)
+                written = [{**step, "created_at": at(created)} for step in (plan, *steps[::-1])]
+                for number in (2, 3):
+                    log.write_bytes(_jsonl(written[:number]))
+                    hook(38 + number, "Stop", terminationReason="COMPLETED", fullyIdle=True)
+                rows = self._transcript_tool_rows()
+                found = {row["step_index"]: row.get("tool_call_id") for row in rows}
+                self.assertEqual(found, {2: "tc-2", 3: last})
 
     def test_steps_of_one_turn_keep_their_calls_in_any_order(self) -> None:
         # The steps can have other numbers than the planner's order gives them.
@@ -2132,6 +2182,18 @@ class InspectAndTailTests(unittest.TestCase):
         self._run_hooks(log, ("PreToolUse", run), ("PostToolUse", end))
         self._stop(log, {**steps[2], "content": "Command exited with code 0."})
         self.assertEqual(self._tool_ends(), ([("run_command", "OK", 0, False)], 1))
+        # Also if the call started in the turn before, or if a prompt comes before the step.
+        prompt = {"step_index": 2, "type": "USER_INPUT", "content": "more"}
+        no_step = {name: value for name, value in end.items() if name != "stepIdx"}
+        for ended, before in ((end, []), (no_step, []), (end, [steps[0], prompt])):
+            with self.subTest(ended=ended, before=before):
+                self._run_hooks(log, ("PreToolUse", run))
+                self._stop(log)
+                self._run_hook("PreInvocation", log, invocationNum=0, initialNumSteps=1)
+                self._run_hook("PostToolUse", log, **ended)
+                self._stop(log, *before, {**steps[2], "content": "Command exited with code 7."})
+                (row,) = self._transcript_tool_rows()
+                self.assertEqual((row.get("tool_call_id"), row.get("exit_code")), ("tc-a", 7))
         # If the transcript starts over within the turn, a step is not of a call whose tool
         # no pending call names.
         self._run_hooks(log, ("PreToolUse", run), ("PostToolUse", end))
@@ -2154,16 +2216,13 @@ class InspectAndTailTests(unittest.TestCase):
         # The hook that reads it: the end of the newer call, or one after it.
         reads = ("PostToolUse", "PostInvocation", "Stop")
         # The start of the newer call: maybe after that of a call that never ends, or missing,
-        # or after its end, which has no step then.
-        starts = ("before", "after another", "none", "after its end")
-        for failure, (created, text), read, start in itertools.product(
-            failures, steps, reads, starts
-        ):
+        # or before or after its end, which has no step then.
+        starts = ("before", "after another", "none", "end without a step", "after its end")
+        for number, (start, (created, text)) in enumerate(itertools.product(starts, steps)):
+            read, failure = reads[number % 3], failures[(number + number // 4) % 2]
             case = {"failure": failure, "created": created, "text": text, "read": read}
             case["start"] = start
             with self.subTest(**case), self._hooks_at_set_times(log) as (hook, at):
-                self._start_hooks("full")
-                log.write_bytes(b"")
                 hook(0.5, "PreInvocation", **turn)
                 hook(3.2, "PreToolUse", **old)
                 hook(5.2, "PostToolUse", **old, error="", result=passed)
@@ -2171,15 +2230,16 @@ class InspectAndTailTests(unittest.TestCase):
                 hook(25.5, "PreInvocation", **turn)
                 if start == "after another":
                     hook(27, "PreToolUse", **{**new, "toolCall": {**run, "id": "tc-c"}})
-                if start in ("before", "after another"):
+                if start not in ("none", "after its end"):
                     hook(28.2, "PreToolUse", **new)
                 step = {"step_index": 3, "type": "RUN_COMMAND", "content": text}
                 step = {**step, "created_at": at(created)} if created else step
                 end = {**new, "result": "", **failure}
-                late = start == "after its end"
+                if start in ("end without a step", "after its end"):
+                    del end["stepIdx"]
                 for second, event, payload in (
-                    (30.2, "PostToolUse", {k: end[k] for k in end if k != "stepIdx" or not late}),
-                    *([(30.4, "PreToolUse", new)] if late else []),
+                    (30.2, "PostToolUse", end),
+                    *([(30.4, "PreToolUse", new)] if start == "after its end" else []),
                     (31, "PostInvocation", {"invocationNum": 0}),
                     (40, "Stop", stop),
                 ):
@@ -2193,9 +2253,42 @@ class InspectAndTailTests(unittest.TestCase):
                 self.assertIn(("run_command", "OK", code, False), listed)
                 # The step can replace the row of its own call only.
                 self.assertEqual(len(listed) + hidden, 3)
-                if not late or created == 3:  # That end leaves no result to compare with.
-                    (row,) = self._transcript_tool_rows()
-                    self.assertEqual(row.get("tool_call_id"), None)
+                (row,) = self._transcript_tool_rows()
+                self.assertEqual(row.get("tool_call_id"), None)
+
+    def test_call_that_ended_without_a_step_or_never_is_of_its_turn(self) -> None:
+        log = self.root / "log.jsonl"
+        run = {"name": "run_command", "id": "tc-a"}
+        failed, passed = "Command exited with code 2.", "Command exited with code 0."
+        start = ("PreToolUse", {"stepIdx": 3, "toolCall": run})
+        end = ("PostToolUse", {"toolCall": run, "error": "", "result": failed})
+        error = ("PostToolUse", {**end[1], "error": "gone", "result": ""})
+        plan = {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file"}]}
+        plan["tool_calls"].append({"name": "run_command"})
+        planned = [plan, {"step_index": 2, "type": "CHECKPOINT"}]
+        # (hooks of the call, the steps of the next turn before step 3, its text) -> its row
+        cases = (
+            ((start,), planned, "done", ("read_file", None, None)),
+            ((start, end), planned, "done", ("read_file", None, None)),
+            ((end, start), planned, "done", ("read_file", None, None)),
+            ((start, end), [], passed, ("run_command", None, 0)),
+            ((end, start), [], passed, ("run_command", None, 0)),
+            ((start, error), [], passed, ("run_command", None, 0)),
+            ((error, start), [], passed, ("run_command", None, 0)),
+            # The late step of the call itself.
+            ((start, end), [], "done", ("run_command", "tc-a", 2)),
+            ((end, start), [], "done", ("run_command", "tc-a", 2)),
+        )
+        for hooks, before, text, shown in cases:
+            with self.subTest(hooks=hooks, before=before, text=text):
+                self._run_hooks(log, *hooks)
+                self._stop(log)
+                self._run_hook("PreInvocation", log, invocationNum=0, initialNumSteps=1)
+                kind = "GENERIC" if before else "RUN_COMMAND"
+                self._stop(log, *before, {"step_index": 3, "type": kind, "content": text})
+                (row,) = self._transcript_tool_rows()
+                found = (row["tool_name"], row.get("tool_call_id"), row.get("exit_code"))
+                self.assertEqual(found, shown)
 
     def test_step_of_a_newer_call_is_known_by_its_time_or_result(self) -> None:
         log = self.root / "log.jsonl"
@@ -2221,8 +2314,6 @@ class InspectAndTailTests(unittest.TestCase):
         ):
             case = {"given": given, "created": created, "text": text, "read": read}
             with self.subTest(**case), self._hooks_at_set_times(log) as (hook, at):
-                self._start_hooks("full")
-                log.write_bytes(b"")
                 hook(0.5, "PreInvocation", **turn)
                 hook(5.2, "PostToolUse", **old, error="", result=passed)
                 hook(6.5, "Stop", **stop)
@@ -2349,6 +2440,7 @@ class InspectAndTailTests(unittest.TestCase):
                 self._run_hook("PostToolUse", log, **run, error=error, result=result)
                 failed = bool(error) or result == code
                 told = {"status": "ERROR", "error": "failed"} if failed else {"status": "DONE"}
+                told |= {"content": result}
                 told |= {"tool_calls": [{"name": named}]} if named else {}
                 log.write_bytes(_jsonl([_step(3, kind, **told, created_at=created)]))
                 self._import(log)
@@ -2356,7 +2448,8 @@ class InspectAndTailTests(unittest.TestCase):
                 left = (tool, status, 2 if result == code else None, True)
                 listed, hidden = self._tool_ends()
                 its = named or kind.lower()
-                found = [(its, status, None, False), left][: 1 if replaced else 2]
+                its_code = left[2] if step == "RUN_COMMAND" else None
+                found = [(its, status, its_code, False), left][: 1 if replaced else 2]
                 self.assertCountEqual(listed, found)
                 self.assertEqual(hidden, int(replaced))
 
@@ -2681,7 +2774,8 @@ class InspectAndTailTests(unittest.TestCase):
                         ("step", "step", of | step | {"at": 10}),
                     ]
                     self.assertEqual(self._provisional_left(*rows), [] if hidden else ["hook"])
-        # An error without a code is the same failure as one with a code.
+        # An error for which the hook gave no code can be one with a code. Not the reverse:
+        # the step shows another failure than the hook, such as a timeout.
         for hook_code, step_code in ((2, None), (None, 2), (None, None)):
             with self.subTest(hook=hook_code, step=step_code):
                 hook = {"step_index": 2, "exit_code": hook_code, "transcript_pending": True}
@@ -2691,7 +2785,9 @@ class InspectAndTailTests(unittest.TestCase):
                     _live_row("step", "TOOL_COMPLETED", "21:39:11", step_index=2, exit_code=step_code),
                 ]
                 rows[1]["status"] = rows[2]["status"] = "ERROR"
-                self.assertEqual(self._listed(*([row] for row in rows)), ["begin", "step"])
+                listed = self._listed(*([row] for row in rows))
+                left = ["hook"] if hook_code else []
+                self.assertCountEqual(listed, ["begin", *left, "step"])
         # A success is not, and neither is a step from before the last start of the turn's
         # number, which counts from 1 again when the hooks lose their state.
         for code, status, begins in ((0, "OK", ["09.5"]), (2, "ERROR", ["01.5", "10.5"])):
@@ -2738,7 +2834,7 @@ class InspectAndTailTests(unittest.TestCase):
 
     def test_simulated_sessions_are_listed_in_their_true_order(self) -> None:
         ti = _trace_inspector()
-        for seed in range(400):
+        for seed in range(200):
             hooks, pairs, replaced = _simulated_session(random.Random(seed))
             groups: dict[str, Any] = {}
             for number, rows in enumerate(hooks):

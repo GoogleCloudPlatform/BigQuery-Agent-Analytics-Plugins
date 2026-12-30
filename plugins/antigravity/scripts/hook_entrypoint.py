@@ -10111,6 +10111,10 @@ def handle_hook(
             if tool_call_id:
               meta_entry.setdefault("tool_call_id", tool_call_id)
             meta_entry.setdefault("span_id", tool_span)
+            meta_entry.setdefault("trace_id", trace_id)
+            for name in ("exit_code", "failed"):
+              if name in completed_entry:
+                meta_entry.setdefault(name, completed_entry[name])
             if completed_ms > 0:
               meta_entry.setdefault("ended_ms", completed_ms)
               meta_entry.setdefault(
@@ -10139,6 +10143,7 @@ def handle_hook(
               "tool_name": tool_name,
               "tool_call_id": tool_call_id,
               "span_id": tool_span,
+              "trace_id": trace_id,
           }
         else:
           _mark_ended_tool_meta(step_tool_meta, open_spans)
@@ -10193,6 +10198,7 @@ def handle_hook(
       if tool_name == "unknown" and span_entry and started_with_id:
         tool_name = str(span_entry.get("name") or "unknown")
 
+      completed_entry: dict[str, Any] = {}
       if isinstance(span_entry, Mapping):
         tool_span = str(span_entry.get("span_id") or uuid.uuid4().hex[:16])
         started_ms = int(span_entry.get("started_ms") or now_ms)
@@ -10204,7 +10210,7 @@ def handle_hook(
         latency_ms = None
         if tool_call_id or has_step_idx:
           comp_key = tool_call_id or f"step:{step_idx}"
-          completed_spans[comp_key] = {
+          completed_entry = completed_spans[comp_key] = {
               "span_id": tool_span,
               "completed_ms": now_ms,
               "name": tool_name,
@@ -10277,18 +10283,19 @@ def handle_hook(
           meta_entry["span_id"] = tool_span
         if latency_ms is not None:
           meta_entry["latency_ms"] = latency_ms
-        meta_entry["ended_ms"] = now_ms
-        meta_entry["trace_id"] = trace_id
       hook_exit_code = transcript_mod.extract_tool_exit_code(
           {"content": hook_result}, tool_name=tool_name
       )
+      outcome: dict[str, Any] = {"failed": bool(hook_error or hook_exit_code)}
+      # For the row of a step that comes later without a code. Not a 0 next to an
+      # error: that row does not have the error, and would show a success.
+      if hook_exit_code or (hook_exit_code == 0 and not hook_error):
+        outcome["exit_code"] = hook_exit_code
+      completed_entry.update(outcome)
+      outcome.update(ended_ms=now_ms, trace_id=trace_id)
       if has_step_idx:
-        # For the row of a step that comes later without a code. Not a 0 next to an
-        # error: that row does not have the error, and would show a success.
         meta_entry.pop("exit_code", None)
-        if hook_exit_code or (hook_exit_code == 0 and not hook_error):
-          meta_entry["exit_code"] = hook_exit_code
-        meta_entry["failed"] = bool(hook_error or hook_exit_code)
+        meta_entry.update(outcome)
       elif span_entry is None or span_entry.get("step_idx") is None:
         _mark_ended_tool_meta(step_tool_meta, open_spans)
       else:
@@ -10297,7 +10304,7 @@ def handle_hook(
             isinstance(started_entry, dict)
             and started_entry.get("span_id") == tool_span
         ):
-          started_entry["ended_ms"] = now_ms
+          started_entry.update(outcome)
       _update_last_assistant_from_steps(
           st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
       )

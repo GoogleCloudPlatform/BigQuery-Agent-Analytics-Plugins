@@ -2440,6 +2440,11 @@ def _sanitize_completed_tool_spans(raw: Any) -> dict[str, dict[str, Any]]:
       val = v.get(id_key)
       if isinstance(val, str) and val:
         entry[id_key] = val[:max_len]
+    code = v.get("exit_code")
+    if isinstance(code, int) and not isinstance(code, bool):
+      entry["exit_code"] = code
+    if isinstance(v.get("failed"), bool):
+      entry["failed"] = v["failed"]
     out[k[:128]] = entry
   return out
 

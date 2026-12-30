@@ -1111,8 +1111,9 @@ class _Provisional:
         """Whether a transcript row without an ID is known to be of its call, which failed.
 
         A row of another call would hide the failure, so any doubt is a no: the step must
-        have been created in the same turn, before the hook ran, and show the same failure.
-        One span, which no imported row shares, does not prove it: without IDs, a later call
+        have been created in the same turn, before the hook ran, and show the same failure,
+        with the exit code that the hook saw, if any. A timeout, say, does not have it. One
+        span, which no imported row shares, does not prove it: without IDs, a later call
         with the same step has it too. With a step from before the second in which the call
         ended it does, and the turn and the failure need no check. After row `unnumbered`,
         the last start without a step, nothing does, as that can be of such a later call.
@@ -1122,8 +1123,9 @@ class _Provisional:
         after = [] if self.earlier is None else [self.earlier]
         same_span = self.end.span != "" and self.end.span == step.span
         if not same_span or step.at >= math.floor(self.end.at):
-            codes = {self.end.exit_code, step.exit_code} - {None}
-            if self.turn is None or not step.failed or len(codes) > 1:
+            if self.turn is None or not step.failed:
+                return False
+            if self.end.exit_code not in (None, step.exit_code):
                 return False
             after.append(self.turn)
         return not self.passed and all(at < step.at for at in after) and step.at <= self.end.at
@@ -1159,8 +1161,10 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
     # A place in the list: the key of a row, and 0 for that row itself or 1 for the rows
     # that were moved to right after it. Those stay in the order they are moved in.
     first: tuple[tuple[Any, ...], int] = ((), 0)
-    # By invocation: the place of its INVOCATION_STARTING row, and the first step after that.
-    begun: dict[str, tuple[tuple[Any, ...], int]] = {}
+    # By invocation: the place of its INVOCATION_STARTING row, the first step after that,
+    # and the time of the last hook row of an earlier turn.
+    begun: dict[str, tuple[tuple[Any, ...], int, float]] = {}
+    last = 0.0
     # By step, as of the row being read: the place of the last hook row of its tool call,
     # its provisional rows, by their index in `steps`, and the time of its last call that
     # is over: when its transcript row was created, or its provisional row written.
@@ -1188,8 +1192,11 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
         pending = attrs.get("transcript_pending") is True
         if kind == "INVOCATION_STARTING":
             turns[inv] = key[0]
-            begun.setdefault(inv, (place, _strict_int(attrs.get("initial_num_steps")) or 0))
+            first_step = _strict_int(attrs.get("initial_num_steps")) or 0
+            begun.setdefault(inv, (place, first_step, last))
         starts = kind == "TOOL_STARTING"
+        if starts or pending or kind == "INVOCATION_COMPLETED":
+            last = max(last, key[0])
         tool = _ToolRow(row, attrs, number, key[0])
         if starts or (kind == "TOOL_COMPLETED" and pending):
             own.update((name, place) for name in tool.names)
@@ -1244,9 +1251,14 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
     ended: list[tuple[int, tuple[Any, ...]]] = []  # The tool calls since that reply.
     for place, step, inv, is_tool, after, row in kept:
         if after is not None:
-            start, first_step = begun.get(inv, (first, step))
-            if step < first_step and place[0][0] < math.floor(start[0][0]):
-                start = first  # A step of an earlier turn, written in this one.
+            start = first
+            if inv in begun:
+                start, first_step, before = begun[inv]
+                # A step of an earlier turn, written in this one, has a number or a time from
+                # before this turn. The first step of this one can be a little older than it.
+                until = start[0][0] if step < first_step else before
+                if place[0][0] < math.floor(until):
+                    start = first
             after = max(after, reply, start)
             if not is_tool:
                 after = max([after, *(end for tool, end in ended if tool < step)])
