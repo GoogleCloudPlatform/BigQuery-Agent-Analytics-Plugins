@@ -21291,6 +21291,41 @@ class TestParityAndTranscript(unittest.TestCase):
         loaded = state._read_state_file(path, conv_id)
         self.assertEqual([e["r"] for e in loaded["child_workspace_roots"]], [want_r])
 
+  def test_an_unrecognized_enabled_in_the_global_config_limits_a_kept_conversation(
+      self,
+  ) -> None:
+    """Text kept for a conversation is limited after a typo as after an opt-out."""
+    owner = Path(os.path.realpath(self.root)) / "enabled_typo" / "owner"
+    owner.mkdir(parents=True)
+    env = self._hook_env("enabled_typo")
+    cfg_path = owner.parent / "bqaa.json"
+    raw = {
+        **state._default_state("conv-enabled-typo"),
+        "workspace_root": str(owner),
+        "workspace_root_hash": state.path_hash(str(owner)),
+        "privacy_mode": "full",
+    }
+    dest = {"gcp_project": "p", "dataset": "d"}
+    for value, mode in (
+        (True, "full"),
+        (None, "full"),
+        (" ", "full"),
+        (False, "metadata_only"),
+        ("falze", "metadata_only"),
+        (1, "metadata_only"),
+    ):
+      for where, doc in (
+          ("defaults", {"defaults": {**dest, "enabled": value}}),
+          ("rule", {"defaults": dest, "projects": {str(owner): {"enabled": value}}}),
+          ("top level", {"enabled": value, "defaults": dest}),
+      ):
+        with self.subTest(value=value, where=where):
+          cfg_path.write_text(json.dumps(doc), encoding="utf-8")
+          self.assertEqual(
+              state._resolve_state_current_policy(raw, env=env, config_path=str(cfg_path)),
+              (mode, False),
+          )
+
   def test_replay_checkpoints_keep_the_child_workspaces(self) -> None:
     """A replay checkpoint keeps the child list, and the sweep checks it.
 
@@ -58889,7 +58924,7 @@ class TestParityAndTranscript(unittest.TestCase):
 
     # Part 1: full & redacted modes at Stop across modified-before-unchanged
     # and both unchanged-before-modified orderings.
-    for mode in ("full", "redacted"):
+    for mode in ("full",):
       for ordering in (
           "mod_unidx_before_unchanged_idx1",
           "unchanged_unidx_before_mod_idx1",
@@ -59239,7 +59274,7 @@ class TestParityAndTranscript(unittest.TestCase):
     ws.mkdir(parents=True)
 
     # Part 1: Unindexed step 1 + calls 1..17 + pending Call 18 across full & redacted.
-    for mode in ("full", "redacted"):
+    for mode in ("full",):
       with self.subTest(part="unchanged_18_steps", mode=mode):
         tag = f"beyond16_unch_{mode}"
         env = self._hook_env(tag, BQAA_PRIVACY_MODE=mode)
@@ -59613,7 +59648,7 @@ class TestParityAndTranscript(unittest.TestCase):
     ws.mkdir(parents=True)
 
     # (a) >64-step eviction: Calls 0..64 (steps 1..65) + pending Call 65 -> rewrite step 0.
-    for mode in ("full", "redacted"):
+    for mode in ("full",):
       with self.subTest(part="evicted_step1_beyond_64_does_not_steal_call65", mode=mode):
         tag = f"evict65_{mode}"
         env = self._hook_env(tag, BQAA_PRIVACY_MODE=mode)

@@ -642,6 +642,32 @@ test('the token command is split into argv without a shell', () => {
   expect(splitArgv(`"/Applications/Google Cloud SDK/bin/gcloud" auth  print-access-token ''`)).toEqual(['/Applications/Google Cloud SDK/bin/gcloud', 'auth', 'print-access-token', ''])
 })
 
+test('a 404 names the project, the dataset or the table that is missing', () => {
+  const answered = (text: string): string => {
+    const outcome = classifyInsert({ status: 404, text }, 0)
+    return outcome.kind === 'not-found' ? outcome.missing : outcome.kind
+  }
+  const missing = (message: string): string => answered(JSON.stringify({ error: { code: 404, message } }))
+  expect(missing('Not found: Project my-gcp-project')).toBe('project')
+  expect(missing("Project my-gcp-project is not found. Make sure it references valid GCP project that hasn't been deleted.; Project id: my-gcp-project")).toBe('project')
+  expect(missing('Not found: Project example.com:my-gcp-project')).toBe('project')
+  expect(missing('not found: project my-gcp-project')).toBe('project')
+  // A name redaction would clip, a name with spaces, and a body that is not JSON.
+  expect(missing('Project auth.example.com:my-project is not found. Make sure it references valid GCP project.')).toBe('project')
+  expect(missing('Project My First Project is not found. Make sure it references valid GCP project.')).toBe('project')
+  expect(answered('Not found: Project my-gcp-project')).toBe('project')
+  expect(answered('Not found: Dataset my-gcp-project:agent_analytics')).toBe('dataset')
+  // What is redacted is only what is shown.
+  expect(classifyInsert({ status: 404, text: JSON.stringify({ error: { message: 'Project auth.example.com:my-project is not found.' } }) }, 0)).toEqual({ kind: 'not-found', message: 'HTTP 404: Project auth.example.com:[REDACTED]', missing: 'project' })
+  // Names that hold the word: only what BigQuery says is missing counts.
+  expect(missing('Not found: Dataset p:my project x is not found')).toBe('dataset')
+  expect(missing('Not found: Table p:d.my project x is not found')).toBe('table')
+  expect(missing('Not found: Dataset project-1:project')).toBe('dataset')
+  expect(missing('Not found: Table project-1:project.project')).toBe('table')
+  expect(missing('Not found: Dataset my-gcp-project:agent_analytics was not found in location US')).toBe('dataset')
+  expect(missing('')).toBe('table')
+})
+
 test('insertAll answers are classified for retry, refresh, refusal or success', () => {
   expect(classifyInsert({ status: 200, text: '{}' }, 3).kind).toBe('ok')
   expect(classifyInsert({ status: 503, text: '' }, 3).kind).toBe('retry')
@@ -663,6 +689,100 @@ test('insertAll answers are classified for retry, refresh, refusal or success', 
   }
   const body = JSON.parse(insertAllBody([{ event_id: 'e1' } as never])) as { rows: { insertId: string }[] }
   expect(body.rows[0]?.insertId).toBe('e1')
+})
+
+test('a 403 is told apart by what fixes it: billing, the BigQuery API, or an IAM permission', () => {
+  const denied = (reason: string | null, message: string) => {
+    const errors = reason === null ? undefined : [{ reason, message }]
+    const outcome = classifyInsert({ status: 403, text: JSON.stringify({ error: { code: 403, message, errors, status: 'PERMISSION_DENIED' } }) }, 1)
+    return outcome.kind === 'rejected' ? outcome.denied : outcome.kind
+  }
+  // The reason alone, then the message alone: BigQuery refuses a streaming
+  // insert in the free tier with the reason of a missing permission.
+  expect(denied('billingNotEnabled', 'Access Denied: Project my-gcp-project')).toBe('billing')
+  expect(denied('accessDenied', 'Access Denied: BigQuery BigQuery: Streaming insert is not allowed in the free tier')).toBe('billing')
+  expect(denied('accessDenied', 'Billing has not been enabled for this project. Enable billing at https://console.cloud.google.com/billing.')).toBe('billing')
+  expect(denied('accessNotConfigured', 'Access Not Configured.')).toBe('api-disabled')
+  expect(denied('forbidden', 'BigQuery API has not been used in project 123456789012 before.')).toBe('api-disabled')
+  expect(denied(null, 'BigQuery API is disabled for project my-gcp-project.')).toBe('api-disabled')
+  // IAM denials, one that says something else is disabled included.
+  expect(denied('accessDenied', 'Access Denied: Table my-gcp-project:agent_analytics.agent_events: Permission bigquery.tables.updateData denied')).toBe('permission')
+  expect(denied(null, 'The caller does not have permission')).toBe('permission')
+  expect(denied('accessDenied', 'Access Denied: the service account is disabled')).toBe('permission')
+  // A quota 403 is still tried again, whatever its message names.
+  expect(denied('quotaExceeded', 'Quota exceeded: your project exceeded quota for the free tier')).toBe('retry')
+  // Any other 403 is a denial too, whatever its shape; a 400 is not.
+  const other = '{"error":{"code":403,"message":"invalid row","errors":[{"reason":"invalid"}]}}'
+  expect(classifyInsert({ status: 403, text: other }, 1)).toEqual({ kind: 'rejected', message: 'HTTP 403: invalid row', denied: 'forbidden' })
+  expect(classifyInsert({ status: 403, text: '<html>Forbidden</html>' }, 1)).toEqual({ kind: 'rejected', message: 'HTTP 403: <html>Forbidden</html>', denied: 'forbidden' })
+  expect(classifyInsert({ status: 403, text: '' }, 1)).toEqual({ kind: 'rejected', message: 'HTTP 403: ', denied: 'forbidden' })
+  expect(classifyInsert({ status: 400, text: other }, 1)).toEqual({ kind: 'rejected', message: 'HTTP 400: invalid row' })
+})
+
+test('a 403 with the status of a missing permission is one only when nothing in it names another cause', () => {
+  const denied = (reason: string | null, message: string, info?: { reason: string; service?: string }) => {
+    const errors = reason === null ? undefined : [{ reason, message }]
+    const details = info && [
+      { '@type': 'type.googleapis.com/google.rpc.Help', links: [] },
+      { '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: info.reason, domain: 'googleapis.com', metadata: { service: info.service } },
+    ]
+    const outcome = classifyInsert({ status: 403, text: JSON.stringify({ error: { code: 403, message, errors, status: 'PERMISSION_DENIED', details } }) }, 1)
+    expect(outcome.kind).toBe('rejected')
+    return outcome.kind === 'rejected' ? outcome.denied : undefined
+  }
+  // Billing: by its ErrorInfo, its reason or its message alone.
+  expect(denied('forbidden', 'Refused.', { reason: 'BILLING_DISABLED' })).toBe('billing')
+  expect(denied('accountDisabled', 'The account for the project has been disabled.')).toBe('billing')
+  expect(denied('forbidden', 'This API method requires billing to be enabled. Enable it on project #123456789012, then retry.')).toBe('billing')
+  expect(denied('accessDenied', 'Billing is not enabled for project my-gcp-project.')).toBe('billing')
+  // The BigQuery API: likewise.
+  expect(denied('forbidden', 'Refused.', { reason: 'SERVICE_DISABLED', service: 'bigquery.googleapis.com' })).toBe('api-disabled')
+  expect(denied(null, 'Refused.', { reason: 'SERVICE_DISABLED' })).toBe('api-disabled')
+  expect(denied('forbidden', 'BigQuery API has not been enabled in project 123456789012.')).toBe('api-disabled')
+  expect(denied('forbidden', 'BigQuery API (bigquery.googleapis.com) is not enabled.')).toBe('api-disabled')
+  // Another API, or something else, off: enabling BigQuery's fixes neither.
+  expect(denied('accessNotConfigured', 'Cloud KMS API has not been used in project 123456789012 before or it is disabled.', { reason: 'SERVICE_DISABLED', service: 'cloudkms.googleapis.com' })).toBe('forbidden')
+  expect(denied('forbidden', 'Cloud KMS API has not been used in project 123456789012 before or it is disabled.')).toBe('permission')
+  expect(denied('forbidden', 'BigQuery API: the service account is disabled')).toBe('permission')
+  // No IAM role on the table fixes these: the general notice, never none.
+  expect(denied('insufficientPermissions', 'Request had insufficient authentication scopes.', { reason: 'ACCESS_TOKEN_SCOPE_INSUFFICIENT' })).toBe('forbidden')
+  expect(denied('vpcServiceControls', 'Refused.')).toBe('forbidden')
+  expect(denied('forbidden', 'Refused.', { reason: 'SECURITY_POLICY_VIOLATED' })).toBe('forbidden')
+  expect(denied('accessDenied', "VPC Service Controls: Request is prohibited by organization's policy.")).toBe('forbidden')
+  expect(denied(null, "Request is prohibited by organization's policy. vpcServiceControlsUniqueIdentifier: abc")).toBe('forbidden')
+  expect(denied('responseTooLarge', 'Response too large to return.')).toBe('forbidden')
+  expect(denied('someReasonNotKnownHere', 'Refused.')).toBe('forbidden')
+  // A missing permission: BigQuery's reason, the general one, or none.
+  for (const reason of ['accessDenied', 'forbidden', '', null]) expect(denied(reason, 'The caller does not have permission')).toBe('permission')
+  // Only the start of a long message is read.
+  expect(denied('accessDenied', `${'x'.repeat(1024)} free tier`)).toBe('permission')
+})
+
+test('no JSON in an answer makes the classifier throw: a throw would lose the rows sent', () => {
+  // The last cannot be made a string: `String(value)` throws.
+  const values: unknown[] = [null, 5, true, 'text', [], [null], {}, { toString: null, valueOf: null }]
+  const kinds = { 400: 'rejected', 401: 'auth', 403: 'rejected', 404: 'not-found', 503: 'retry' }
+  for (const value of values) {
+    const errors = [
+      value,
+      { message: value, status: value, errors: value, details: value },
+      { message: 'm', errors: [value], details: [value] },
+      { message: 'm', errors: [{ reason: value }], details: [{ reason: value, metadata: value }, { reason: 'SERVICE_DISABLED', metadata: { service: value } }] },
+    ]
+    for (const [status, kind] of Object.entries(kinds)) {
+      for (const text of [JSON.stringify(value), ...errors.map(error => JSON.stringify({ error }))]) {
+        const outcome = classifyInsert({ status: Number(status), text }, 1)
+        expect(outcome.kind).toBe(kind)
+        expect('message' in outcome && outcome.message.startsWith(`HTTP ${status}: `)).toBe(true)
+      }
+    }
+    // The same in a 200 that refuses a row: refused for a reason not known.
+    const partial = classifyInsert({ status: 200, text: JSON.stringify({ insertErrors: [{ index: 0, errors: [{ reason: value, message: value }] }] }) }, 1)
+    expect(partial.kind === 'partial' && partial.rejected.has(0)).toBe(true)
+  }
+  // The person still sees what BigQuery sent.
+  const shown = classifyInsert({ status: 403, text: '{"error":{"message":{"toString":null,"valueOf":null}}}' }, 1)
+  expect(shown).toEqual({ kind: 'rejected', message: 'HTTP 403: {"error":{"message":{"toString":null,"valueOf":null}}}', denied: 'forbidden' })
 })
 
 test('a 2xx answer acknowledges rows only when it is a valid insertAll response', () => {

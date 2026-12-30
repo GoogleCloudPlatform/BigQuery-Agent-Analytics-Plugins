@@ -918,10 +918,12 @@ class PluginDataDiscoveryTest(unittest.TestCase):
 
     # ------------------------------------------ real hook entrypoint parity
 
-    def test_cli_sees_rows_written_by_real_hook_entrypoint(self) -> None:
-        """Seeds the spool through hook_entrypoint.py (as the host would run it)."""
-        self._enable()
-        host = self._host_dir("app-data")
+    def _run_hook(self, host: Path, plugin_root: Path = _PLUGIN_ROOT) -> None:
+        """Runs one tool event through hook_entrypoint.py as the host would.
+
+        The host runs hooks in the plugin's install directory, with PLUGIN_DATA
+        set. Dry-run keeps the hook's background drainer from sending anything.
+        """
         transcript = self.root / "hook" / "transcript_full.jsonl"
         transcript.parent.mkdir(parents=True)
         transcript.write_text("\n".join([
@@ -944,15 +946,19 @@ class PluginDataDiscoveryTest(unittest.TestCase):
             "toolCall": {"id": "tc-1", "name": "run_command", "args": {"command": "exit 2"}},
             "error": "",
         }
-        # Host-provided environment: PLUGIN_DATA is set for hooks. Dry-run keeps
-        # the hook's background drainer from sending anything.
         hook_env = self._env({"PLUGIN_DATA": str(host), "BQAA_DRY_RUN": "true"})
         proc = subprocess.run(
             [sys.executable, "./scripts/hook_entrypoint.py", "PostToolUse"],
-            cwd=str(_PLUGIN_ROOT), input=json.dumps(payload), text=True,
+            cwd=str(plugin_root), input=json.dumps(payload), text=True,
             capture_output=True, env=hook_env, check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_cli_sees_rows_written_by_real_hook_entrypoint(self) -> None:
+        """Seeds the spool through hook_entrypoint.py (as the host would run it)."""
+        self._enable()
+        host = self._host_dir("app-data")
+        self._run_hook(host)
 
         # Ground truth from the filesystem, independent of CLI path resolution.
         hook_dirs = {p.parent for p in host.glob("spool/dry-run/dest-*/*.json")}
@@ -969,6 +975,28 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         self.assertEqual(out["plugin_data"]["source"], "discovered")
         self.assertEqual(out["spool"]["dest_dir"], str(hook_dest))
         self.assertEqual(out["spool"]["pending_rows"], hook_rows)
+
+    def test_relative_dirs_leave_hook_and_cli_on_the_same_spool(self) -> None:
+        """A hook writes nothing in its own directory, and status finds its rows."""
+        self._enable()
+        host = self._host_dir("app-data")
+        path = self._global_config()
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        cfg.setdefault("defaults", {}).update(
+            {"spool_dir": "./rel-spool", "state_dir": "./rel-state"}
+        )
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        install = self.root / "install"
+        shutil.copytree(
+            _SCRIPTS_DIR, install / "scripts", ignore=shutil.ignore_patterns("__pycache__")
+        )
+        self._run_hook(host, install)
+
+        self.assertEqual([p.name for p in install.iterdir()], ["scripts"])
+        self.assertTrue((host / "state").is_dir())
+        out = self._status(extra_env={"BQAA_DRY_RUN": "true"})
+        self.assertGreater(out["spool"]["pending_rows"], 0)
+        self.assertTrue(out["spool"]["dest_dir"].startswith(str(host / "spool")))
 
     # ------------------------------------------ follow-ups (#86, #94)
 

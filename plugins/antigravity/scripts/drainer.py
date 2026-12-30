@@ -1902,9 +1902,9 @@ DRAIN_HOLDS: tuple[tuple[str, str, str], ...] = (
     ENDPOINT_UNKNOWN,
     ROUTING_UNAVAILABLE,
 ) = (reason for reason, _, _ in DRAIN_HOLDS)
-# BQAA_TRACE_ENABLED values, as config.py reads them.
+# BQAA_TRACE_ENABLED values that turn tracing on, as config.py reads them. Any
+# other value that is not blank turns it off.
 _TRACE_ON = frozenset({"true", "1", "yes", "on"})
-_TRACE_OFF = frozenset({"false", "0", "no", "off"})
 _MAX_GLOBAL_CONFIG_BYTES = 1024 * 1024
 
 
@@ -2151,7 +2151,7 @@ def route_queues(
         return same
     trace = (os.environ.get("BQAA_TRACE_ENABLED") or "").strip().lower()
     env: Mapping[str, str] = os.environ
-    if trace in _TRACE_OFF:
+    if trace and trace not in _TRACE_ON:
         env = {k: v for k, v in os.environ.items() if k != "BQAA_TRACE_ENABLED"}
     # (spool directory, or None for any; queue name; endpoint; can queue rows;
     # can write to any table; config)
