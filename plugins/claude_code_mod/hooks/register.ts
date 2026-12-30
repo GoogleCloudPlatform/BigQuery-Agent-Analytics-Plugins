@@ -45,7 +45,7 @@ import { redactDiagnostic } from './lib/sanitize.ts'
 import { type DeadLetterSummary, formatBackfillReport, formatStatus } from './lib/status.ts'
 import { type StepCtx, type StepResult, type ToolCtx, type ToolOutcome, Tracer, errorText } from './lib/tracer.ts'
 import { CardRecords, WELCOME_KEY, type Welcome, cardKey, closedKey, destinationKey, greetedBy, greetedKey, greetedVersions, landedToast, openWelcome, reopenWelcome, welcomeCard, welcomeNotice } from './lib/welcome.ts'
-import { COMMAND_LINE_CHARS, type Io, Writer, buildCleanupCommand, buildPrereqsCommand, buildSetupCommand, recordOf, v1SkipStashOf } from './lib/writer.ts'
+import { COMMAND_LINE_CHARS, type Io, PREREQS_NOTE, Writer, buildCleanupCommand, buildPrereqsCommand, buildSetupCommand, recordOf, v1SkipStashOf } from './lib/writer.ts'
 
 let options: Options = {}
 let config: Config = resolveConfig({}, {})
@@ -1566,7 +1566,7 @@ export const register: Register = (on, registered) => {
   // /bqaa-mod-setup, and /bqaa-setup, its earlier name: the setup.sh command
   // for the configured table (a template while the target is not set), and
   // the command a project administrator runs once to set up who writes and
-  // reads it.
+  // reads it, for a team.
   const setupText = (root: string | undefined): { text: string } => {
     ranModCommand = true
     const configuredTarget = Boolean(config.project && config.dataset)
@@ -1574,7 +1574,7 @@ export const register: Register = (on, registered) => {
     const command = buildSetupCommand(target, root)
     const prereqs = buildPrereqsCommand(target, root)
     // No credential word before a colon: the free-text rules would cut it.
-    const bootstrap = prereqs ? `\nbootstrap (for project administrators, dry-run by default): ${prereqs}` : ''
+    const bootstrap = prereqs ? `\nbootstrap (for project administrators, dry-run by default): ${prereqs}\n${PREREQS_NOTE}` : ''
     if (!configuredTarget) {
       const hint = command ? `\nTemplate command (replace my-gcp-project / agent_analytics as needed):\nsetup: ${command}${bootstrap}` : ''
       return say(
