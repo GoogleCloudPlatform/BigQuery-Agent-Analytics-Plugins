@@ -2719,6 +2719,77 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
             spool.enqueue_rows(self.cfg, [make_sample_row("evt-delivered")])
             self.assertEqual(_drain(), ("ok", None, "ok", None))
 
+    def test_idle_drain_leaves_a_drain_status_it_cannot_read(self) -> None:
+        """One failed status read does not let a drain that sends nothing erase the refusal.
+
+        It holds for the ordinary write and for both writes made without
+        .drain_status.lock. A drain that delivers a row still replaces the status.
+        """
+        self.server.queue_insert(
+            403,
+            {"error": {"code": 403, "status": "PERMISSION_DENIED", "message": "Access Denied"}},
+        )
+        dest = spool.destination_dir(self.cfg)
+        real_open = os.open
+        real_status_lock = drainer._acquire_status_lock
+        failed_reads: list[str] = []
+        released: list[bool] = []
+
+        def _fail_first_status_read(path: Any, *args: Any, **kwargs: Any) -> int:
+            if str(path) == str(spool.status_file(dest)) and not failed_reads:
+                failed_reads.append(str(path))
+                raise OSError(errno.EIO, "read failed")
+            return real_open(path, *args, **kwargs)
+
+        def _drain() -> str:
+            return drainer.drain_destination(
+                dest, self.cfg, once=True, ignore_backoff=True, client=self.client
+            )["outcome"]
+
+        def _drain_with_one_failed_read(status_lock: Any) -> str:
+            failed_reads.clear()
+            with mock.patch.object(drainer, "_acquire_status_lock", side_effect=status_lock):
+                with mock.patch.object(spool.os, "open", side_effect=_fail_first_status_read):
+                    outcome = _drain()
+            self.assertEqual(len(failed_reads), 1)
+            return outcome
+
+        @contextlib.contextmanager
+        def _ordinary(d: Path, **kwargs: Any) -> Any:
+            with real_status_lock(d, **kwargs) as acquired:
+                yield acquired
+                # .drainer.lock goes first, so no other drainer records "locked" now.
+                released.append(not drainer.is_drainer_locked(d))
+
+        @contextlib.contextmanager
+        def _busy(d: Path, **kwargs: Any) -> Any:
+            yield False
+            released.append(not drainer.is_drainer_locked(d))
+
+        spool.enqueue_rows(self.cfg, [make_sample_row("evt-refused")])
+        self.assertEqual(_drain(), "rejected")
+        refused = spool.read_drain_status(dest)
+        self.assertEqual(refused["last_error"], "HTTP 403: Access Denied")
+
+        for label, status_lock, releases in (
+            ("ordinary write", _ordinary, [True]),
+            ("status lock busy", _busy, [True]),
+            ("status lock error", OSError(errno.EIO, "lock failed"), []),
+        ):
+            with self.subTest(label):
+                released.clear()
+                self.assertEqual(_drain_with_one_failed_read(status_lock), "idle")
+                self.assertEqual(spool.read_drain_status(dest), refused)
+                self.assertEqual(released, releases)
+
+        self.assertEqual(_drain(), "idle")
+        status = spool.read_drain_status(dest)
+        self.assertEqual((status["outcome"], status["last_error"]), ("idle", refused["last_error"]))
+        spool.enqueue_rows(self.cfg, [make_sample_row("evt-delivered")])
+        self.assertEqual(_drain_with_one_failed_read(_ordinary), "ok")
+        status = spool.read_drain_status(dest)
+        self.assertEqual((status["outcome"], status["last_error"]), ("ok", None))
+
     def test_empty_envelope_unlink_error_fails_closed_without_spinning(
         self,
     ) -> None:

@@ -247,7 +247,8 @@ def _persist_drain_status(
     ``.drain_status.lock``; best-effort if the unlocked fallback runs) plus the
     active holder's ``lease_id`` (written into ``.drainer.lock`` upon lock
     acquisition). A drain without an error of its own keeps the recorded
-    ``last_error`` unless it delivered a row.
+    ``last_error`` unless it delivered a row, and leaves a record it cannot
+    read as it is.
 
     When ``require_dest_lock_held`` is True (used by a lock-loser recording
     ``outcome="locked"``), acquires ``.drain_status.lock`` first, probes
@@ -334,10 +335,16 @@ def _persist_drain_status(
         repair_written_seq: int | None = None,
     ) -> dict[str, Any] | None:
         prev_seq = max(0, int(min_seq))
+        # Nothing was delivered and nothing failed, so the last failure stands.
+        keeps_last_error = stats["last_error"] is None and not stats["rows_sent"]
         existing: Any = None
         read_error = False
         try:
-            if repair_written_seq is not None or require_dest_lock_held:
+            if (
+                repair_written_seq is not None
+                or require_dest_lock_held
+                or keeps_last_error
+            ):
                 existing = _spool.read_drain_status(
                     dest_dir, raise_on_read_error=True
                 )
@@ -348,10 +355,13 @@ def _persist_drain_status(
         except OSError:
             # Non-ENOENT stat/open/read errors fail closed on follow-up repair
             # and lock-loser writes so a transient permission/I/O error cannot
-            # overwrite a newer lease or terminal status; missing and corrupt
+            # overwrite a newer lease or terminal status, and on a write that
+            # would keep last_error so it cannot erase one; missing and corrupt
             # JSON files still return None.
             existing = None
             read_error = True
+        if read_error and keeps_last_error:
+            return None
         if repair_written_seq is not None:
             if read_error:
                 return None
@@ -381,8 +391,7 @@ def _persist_drain_status(
             ):
                 prev_seq = raw_seq
         last_error = stats["last_error"]
-        if last_error is None and not stats["rows_sent"] and isinstance(existing, dict):
-            # Nothing was delivered, so the last failure still stands.
+        if keeps_last_error and isinstance(existing, dict):
             last_error = existing.get("last_error")
         rec: dict[str, Any] = {
             "last_run_at": time.time(),
@@ -449,10 +458,10 @@ def _persist_drain_status(
                     # lock/re-read check to repair any delayed loser overwrite.
                     wrote_attempted = True
                     written_rec = _build_record(holder_lease)
-                    assert written_rec is not None
                     try:
-                        _spool.write_drain_status(dest_dir, written_rec)
-                        unlocked_fallback_rec = written_rec
+                        if written_rec is not None:
+                            _spool.write_drain_status(dest_dir, written_rec)
+                            unlocked_fallback_rec = written_rec
                     finally:
                         if dest_lock_release is not None:
                             dest_lock_release()
@@ -490,6 +499,8 @@ def _persist_drain_status(
                         effective_lease = expected_lease or live_lease
                     rec_to_write = _build_record(effective_lease)
                     if rec_to_write is None:
+                        if dest_lock_release is not None:
+                            dest_lock_release()
                         return False
                     wrote_attempted = True
                     try:
@@ -512,12 +523,14 @@ def _persist_drain_status(
             # then run the bounded follow-up repair pass (which safely ignores
             # any persistent OSError on .drain_status.lock).
             fallback_rec = _build_record(holder_lease)
-            assert fallback_rec is not None
             try:
-                _spool.write_drain_status(dest_dir, fallback_rec)
+                if fallback_rec is not None:
+                    _spool.write_drain_status(dest_dir, fallback_rec)
             finally:
                 if dest_lock_release is not None:
                     dest_lock_release()
+            if fallback_rec is None:
+                return False
             _followup_repair_unlocked_write(fallback_rec)
             return True
     except OSError:
