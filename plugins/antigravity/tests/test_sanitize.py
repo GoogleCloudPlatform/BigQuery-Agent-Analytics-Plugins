@@ -27213,6 +27213,72 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         )
     ))
 
+  def test_short_flags_of_docker_after_another_command(self) -> None:
+    """In prose, the flags of docker do not hide its subcommand, container, or
+    image, so the password flags of what it runs count."""
+    red = "[REDACTED]"
+    self._assert_short_flag_cases(tuple(
+        (raw, raw.replace("SECRET_123", red))
+        for raw in (
+            "When curl fails run docker -D login -u bob -p SECRET_123",
+            "When curl fails run docker --config=/a login -u bob -p SECRET_123",
+            "When curl fails run docker exec -it db mysql -pSECRET_123",
+            "When mysql fails run docker run --rm curlimages/curl:8"
+            " -u bob:SECRET_123 https://x",
+            "When mysql fails run docker run --rm --name x --entrypoint curl img"
+            " -u bob:SECRET_123 https://x",
+        )
+    ))
+
+  def test_short_flags_after_an_argument_that_ends_with_a_sign(self) -> None:
+    """After a flag, a dot, a comma, or a colon ends no sentence, so a later
+    argument named like a command starts none."""
+    red = "[REDACTED]"
+    self._assert_short_flag_cases(tuple(
+        (raw, re.sub(r"-?SECRET_\d+", red, raw))
+        for raw in (
+            "mysql -u root db.example. node -pSECRET_123",
+            "docker login -u bob registry.example. node -p SECRET_123",
+            "redis-cli -n 0 set user: node -a SECRET_123",
+            "curl -X POST https://example.com. node -u bob:SECRET_123",
+            "mysql -u root db. -pSECRET_1 node -pSECRET_2",
+            "mysql db. -pSECRET_1 node -pSECRET_2",
+            "mysql -pSECRET_1 db. node -pSECRET_2",
+            # With no flag before it, only the name of another client is safe.
+            "mysql db. curl -pSECRET_123",
+            "curl https://example.com. mysql -u bob:SECRET_123",
+            "redis-cli -- mysql -a SECRET_123",
+            # The rule of the later client comes first.
+            "The mysql box is up. Use sshpass -p\t-SECRET_123 ssh host",
+        )
+    ))
+
+  def test_short_flag_passwords_after_escaped_tabs(self) -> None:
+    """Several tabs between a flag and its password are escaped in JSON. They
+    end the flag there as well, also before a password with a dash."""
+    for raw in (
+        "redis-cli -a\t\t-SECRET",
+        "sshpass -p\t\t-SECRET ssh host",
+        "docker login -p\t\t-SECRET",
+        "redis-cli -a\t \t-SECRET",
+        "redis-cli -a\t\t\t-SECRET",
+        "redis-cli -a\t SECRET",
+    ):
+      with self.subTest(case=raw):
+        once = sanitize.redact_text(json.dumps({"c": raw, "d": "keep"}))
+        self.assertEqual(
+            json.loads(once),
+            {"c": re.sub("-?SECRET", "[REDACTED]", raw), "d": "keep"},
+        )
+        self.assertEqual(sanitize.redact_text(once), once)
+    # Right before other text, the sign may be a part of the password.
+    self._assert_short_flag_cases((
+        (
+            'sh -c "redis-cli -a\\t_SECRET ping"',
+            'sh -c "redis-cli -a[REDACTED] ping"',
+        ),
+    ))
+
   def test_short_flag_passwords_with_quotes_around_or_before_them(self) -> None:
     """An escaped or stray quote before a command hides no password, and quotes
     may be around the user name, the password, or the flag as well."""

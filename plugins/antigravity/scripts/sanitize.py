@@ -20656,6 +20656,9 @@ _CLI_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\(?!\\)")
 _CLI_NESTED_QUOTE_RE = re.compile(r"'(?:\\+'|\\*\"'\\*\")'")
 _CLI_NESTED = -2
 _CLI_GAP_RE = re.compile(rf"{_HORIZ_WS_RE_CLASS}*")
+# Escaped tabs between a flag and its password (`"-a\\t\\t-PW"`). Before other
+# text they may be a part of the password.
+_CLI_ESCAPED_TABS_RE = re.compile(r"(?:(?:\\+t)+(?=\[REDACTED|\Z))?")
 _CLI_LINE_END_RE = re.compile(r"[\r\n]|\Z")
 # What comes after the last quote of a string, not after its first one.
 _CLI_AFTER_STRING = frozenset(("", *" \t\r\n,.:;!?)]}|&<>`"))
@@ -20683,6 +20686,7 @@ class _CliString:
     self.is_value = False  # The next word belongs to the word before it.
     self.in_args = False  # A command whose arguments are no commands.
     self.args_only = False  # No later word is a command, not even in prose.
+    self.saw_flag = False  # If so, the end of a phrase leaves that as it is.
     # What the next word is after docker or ssh: a "subcommand", an "image", or
     # a "target" (a host or a container).
     self.want = ""
@@ -20768,10 +20772,12 @@ def _collect_short_flag_spans(
         at += 1
       if at < first_end:
         at = _CLI_GAP_RE.match(text, at, end).end()  # `'-u me:PW'`
+      at = _CLI_ESCAPED_TABS_RE.match(text, at, end).end()
       if at < end:
         _mask(flag_re, at, end, parts)
       else:
         line.pending = flag_re
+      line.args_only = line.saw_flag = True
       return
     ends_phrase = word[-1:] in (",", ".", ":") and word[-2:-1].isalnum()
     if (
@@ -20782,7 +20788,7 @@ def _collect_short_flag_spans(
         or (ends_phrase and line.in_args and not line.flags)
     ):
       line.new_command()
-    elif ends_phrase and not line.is_value:
+    elif ends_phrase and not line.is_value and not line.saw_flag:
       line.args_only = False
     if word == "--":
       line.args_only = line.is_value = False  # `kubectl exec x -- mysql`
@@ -20790,7 +20796,7 @@ def _collect_short_flag_spans(
     if line.want == "image" and word.startswith("--entrypoint="):
       word = word[len("--entrypoint=") :]  # This runs, not the image.
     if word.startswith("-"):
-      line.args_only = True
+      line.args_only = line.saw_flag = True
       line.is_value = line.value_flag_re.fullmatch(word) is not None
       return
     is_value, line.is_value = line.is_value, False
@@ -20836,9 +20842,11 @@ def _collect_short_flag_spans(
         # count as well.
         if line.flags and flag_re is _LOGIN_PASSWORD_FLAG_RE:
           line.want = "subcommand"
+          line.value_flag_re = _DOCKER_VALUE_FLAG_RE
         elif line.flags and flag_re is not None:
           line.add_flag(flag_re)
         return
+    flags = line.flags
     line.new_command()
     line.value_flag_re = _VALUE_FLAG_RES.get(name, _ANY_FLAG_RE)
     if name == "ssh":
@@ -20848,7 +20856,9 @@ def _collect_short_flag_spans(
     elif flag_re is None:
       line.in_args = line.is_value = True
     else:
-      line.add_flag(flag_re)
+      # This may still be an argument (`mysql db. curl -pPW`).
+      for known_flag_re in (flag_re, *flags):
+        line.add_flag(known_flag_re)
       line.in_args = name != "sshpass"
 
   def _find_level(level: int) -> int:
