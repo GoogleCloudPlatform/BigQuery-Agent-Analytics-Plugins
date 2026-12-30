@@ -2612,31 +2612,34 @@ class InspectAndTailTests(unittest.TestCase):
     def test_tail_reports_a_later_call_with_the_step_of_an_earlier_one(self) -> None:
         old, new = self.root / "old.jsonl", self.root / "new.jsonl"
 
-        def turn(log: Path, call: dict[str, Any], code: int, late: bool, at: str = "") -> str:
-            """Runs one command, whose step comes after its end if `late`; returns its time."""
+        def turn(
+            hook: Callable[..., None], begin: float, created: str,
+            log: Path, call: dict[str, Any], code: int, late: bool,
+        ) -> None:
+            """Runs one command, whose step comes after its end if `late`."""
             text = f"Command exited with code {code}."
-            run = {"stepIdx": 3, "toolCall": {"name": "run_command", **call}}
+            path = {"transcriptPath": str(log)}
+            run = {**path, "stepIdx": 3, "toolCall": {"name": "run_command", **call}}
+            steps = _jsonl([_step(3, "RUN_COMMAND", content=text, created_at=created)])
             log.write_bytes(b"")
-            self._run_hook("PreInvocation", log, invocationNum=0, initialNumSteps=1)
-            at = at or self._now()
-            steps = _jsonl([_step(3, "RUN_COMMAND", content=text, created_at=at)])
-            self._run_hook("PreToolUse", log, **run)
+            hook(begin, "PreInvocation", **path, invocationNum=0, initialNumSteps=1)
+            hook(begin + 0.2, "PreToolUse", **run)
             log.write_bytes(b"" if late else steps)
-            self._run_hook("PostToolUse", log, **run, error="", result=text)
+            hook(begin + 0.3, "PostToolUse", **run, error="", result=text)
             log.write_bytes(steps)
-            self._run_hook("Stop", log, terminationReason="COMPLETED", fullyIdle=True)
-            return at
+            hook(begin + 0.35, "Stop", **path, terminationReason="COMPLETED", fullyIdle=True)
 
         ids = (({"id": "a"}, {"id": "b"}), ({}, {}))
         for (first, second), code, late in itertools.product(ids, (0, 2), (True, False)):
-            # With IDs, both steps can be created in one second.
+            # Both turns are in one second. With IDs, both steps can have one time: it is
+            # not from before the second in which the second turn began.
             for same in (False, True) if first else (False,):
-                with self.subTest(first=first, code=code, late=late, same=same):
-                    self._start_hooks("full")
-                    created = turn(old, first, code, True)
+                case = {"first": first, "code": code, "late": late, "same": same}
+                with self.subTest(**case), self._hooks_at_set_times(old) as (hook, at):
+                    turn(hook, 10.1, at(10.2), old, first, code, True)
 
                     def again() -> None:
-                        turn(new, second, 2, late, created if same else "")
+                        turn(hook, 10.5, at(10.2 if same else 10.6), new, second, 2, late)
 
                     def replay() -> None:
                         # `import` writes both steps again, without an ID, and a file is copied.
