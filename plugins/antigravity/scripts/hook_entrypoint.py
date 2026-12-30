@@ -2302,6 +2302,23 @@ def _has_tool_span_entry(
   return False
 
 
+def _mark_ended_tool_meta(
+    step_tool_meta: Mapping[str, Any], open_spans: Mapping[str, Any]
+) -> None:
+  """Marks the metadata of ended calls as stale, for a call without a step.
+
+  That call can have the step of any of them, if the transcript started over.
+  """
+  running = {
+      str(entry.get("step_idx"))
+      for entry in open_spans.values()
+      if isinstance(entry, Mapping)
+  }
+  for step, entry in step_tool_meta.items():
+    if step not in running and isinstance(entry, dict):
+      entry["stale"] = True
+
+
 def _pop_tool_span_entry(
     spans: dict[str, Any],
     tool_call_id: str,
@@ -10069,6 +10086,8 @@ def handle_hook(
               "tool_call_id": tool_call_id,
               "span_id": tool_span,
           }
+        else:
+          _mark_ended_tool_meta(step_tool_meta, open_spans)
 
       content_obj: dict[str, Any] = {
           "tool": tool_name,
@@ -10174,9 +10193,17 @@ def handle_hook(
         st["turn_transcript_rotated"] = True
       if has_step_idx:
         meta_entry = step_tool_meta.get(str(step_idx))
-        if not isinstance(meta_entry, dict):
+        # Without an ID, only the span of its own start shows that it is the same call.
+        if (
+            not isinstance(meta_entry, dict)
+            or not transcript_mod.tool_meta_is_of(
+                meta_entry, tool_name, tool_call_id
+            )
+            or (not tool_call_id and meta_entry.get("span_id") != tool_span)
+        ):
           meta_entry = {}
           step_tool_meta[str(step_idx)] = meta_entry
+        meta_entry.pop("stale", None)
         if tool_name and tool_name != "unknown":
           meta_entry["tool_name"] = tool_name
         elif meta_entry.get("tool_name"):
@@ -10198,6 +10225,8 @@ def handle_hook(
         meta_entry.pop("exit_code", None)
         if hook_exit_code or (hook_exit_code == 0 and not hook_error):
           meta_entry["exit_code"] = hook_exit_code
+      elif span_entry is None:
+        _mark_ended_tool_meta(step_tool_meta, open_spans)
       _update_last_assistant_from_steps(
           st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
       )

@@ -2658,6 +2658,8 @@ def _sanitize_step_tool_meta(raw: Any) -> dict[str, dict[str, Any]]:
     code = v.get("exit_code")
     if isinstance(code, int) and not isinstance(code, bool):
       entry["exit_code"] = code
+    if v.get("stale") is True:
+      entry["stale"] = True
     if entry:
       out[k[:32]] = entry
   return out

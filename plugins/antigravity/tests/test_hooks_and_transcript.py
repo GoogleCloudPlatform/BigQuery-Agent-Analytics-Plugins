@@ -1952,6 +1952,8 @@ class TestParityAndTranscript(unittest.TestCase):
         ("other_step", (first,), "OK", None),
         # The state was cleaned up, and the next hook reads its replay checkpoint.
         ("restored", (first,), "ERROR", 2),
+        # The next call starts without a step, so the step can be of either.
+        ("restored_unnumbered", (first, ("PreToolUse", "run_command", "tc-2", "")), "OK", None),
     )
     for tag, hooks, status, exit_code in cases:
       with self.subTest(tag=tag):
@@ -1965,11 +1967,12 @@ class TestParityAndTranscript(unittest.TestCase):
         }
         captured: list[dict] = []
         for event, tool, call_id, result in hooks:
+          numbered = event == "PostToolUse" or tag != "restored_unnumbered"
           hook_entrypoint.handle_hook(
               event,
               {
                   **common,
-                  "stepIdx": 3,
+                  **({"stepIdx": 3} if numbered else {}),
                   "toolCall": {"name": tool, "id": call_id},
                   "error": "",
                   "result": result,
@@ -1980,7 +1983,7 @@ class TestParityAndTranscript(unittest.TestCase):
         step = {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": ""}
         if tag == "other_step":
           step["tool_calls"] = [{"name": "read_file"}]
-        elif tag == "restored":
+        elif tag.startswith("restored"):
           state_file = self._state_file(env)
           for path in state_file.parent.glob("conv-*"):
             os.utime(path, (1, 1))

@@ -1384,6 +1384,127 @@ class InspectAndTailTests(unittest.TestCase):
                         ([("run_command", "ERROR", 2, True), ("run_command", "OK", 0, False)], 0),
                     )
 
+    def _fail_step_3(self, log: Path) -> None:
+        """Runs a turn whose command failed at step 3, which the transcript never got."""
+        self._start_hooks("full")
+        log.write_bytes(b"")
+        run = {"stepIdx": 3, "toolCall": {"name": "run_command", "id": "tc-a"}}
+        self._run_hook("PreInvocation", log, invocationNum=0, initialNumSteps=1)
+        self._run_hook("PreToolUse", log, **run)
+        self._run_hook("PostToolUse", log, **run, error="", result="Command exited with code 2.")
+        self._run_hook("Stop", log, terminationReason="COMPLETED", fullyIdle=True)
+        self.assertEqual(self._tool_ends(), ([("run_command", "ERROR", 2, True)], 0))
+        self._run_hook("PreInvocation", log, invocationNum=0, initialNumSteps=1)
+
+    def _transcript_tool_rows(self) -> list[dict[str, Any]]:
+        """The attributes of the tool rows from the transcript, as they are in the spool."""
+        files = sorted(self.spool_dir.rglob("*.json"))
+        rows = [row for path in files for row in json.loads(path.read_text("utf-8"))["rows"]]
+        ends = [row for row in rows if row["event_type"] == "TOOL_COMPLETED"]
+        found = [{**_col(row, "attributes"), "latency": row["latency_ms"]} for row in ends]
+        return [attrs for attrs in found if not attrs.get("transcript_pending")]
+
+    def test_end_takes_nothing_from_an_earlier_call_with_its_step(self) -> None:
+        log = self.root / "log.jsonl"
+        passed = "Command exited with code 0."
+        # The names differ or not, and the start of the second call has no step or is missing.
+        calls = ({}, {"name": True}, {"name": True, "id": "tc-b"})
+        cases = itertools.product(("bash", "run_command"), calls, (True, False), (True, False))
+        for name, sent, started, late in cases:
+            with self.subTest(name=name, sent=sent, started=started, late=late):
+                self._fail_step_3(log)
+                if started:
+                    self._run_hook("PreToolUse", log, toolCall={"name": name, "id": "tc-b"})
+                created = schema.iso_timestamp()[: len("2026-12-29T21:39:10")] + "Z"
+                step = _step(3, "GENERIC", status="DONE", content=passed, created_at=created)
+                log.write_bytes(b"" if late else _jsonl([step]))
+                call = {"toolCall": {**sent, "name": name}} if sent else {}
+                self._run_hook("PostToolUse", log, stepIdx=3, **call, error="", result=passed)
+                if late:
+                    log.write_bytes(_jsonl([step]))
+                    self._run_hook("Stop", log, terminationReason="COMPLETED", fullyIdle=True)
+                (row,) = self._transcript_tool_rows()
+                self.assertEqual(row.get("tool_call_id") or "", sent.get("id", ""))
+                # Only the ID leads to the start of this call.
+                self.assertEqual(row["latency"] is not None, started and "id" in sent)
+                listed, hidden = self._tool_ends()
+                self.assertEqual(listed[0], ("run_command", "ERROR", 2, True))
+                # Only the output of a tool known to run commands gives an exit code.
+                code = 0 if sent else None
+                self.assertEqual({row[1:3] for row in listed[1:]}, {("OK", code)})
+                self.assertEqual(len(listed) + hidden, 3 if late else 2)
+                if "id" in sent:  # Its own provisional row. Without IDs, the time decides.
+                    self.assertEqual(hidden, int(late))
+
+    def test_step_of_another_call_takes_neither_its_code_nor_its_id(self) -> None:
+        log = self.root / "log.jsonl"
+        second = {"toolCall": {"name": "bash", "id": "tc-b"}}
+        kept = ("run_command", "ERROR", 2, True)
+        # (what the step tells of its call, whether that is the failed one)
+        cases: tuple[tuple[dict[str, Any], bool], ...] = (
+            ({"tool_calls": [{"name": "bash", "id": "tc-b"}]}, False),
+            ({"tool_calls": [{"name": "run_command", "id": "tc-b"}]}, False),
+            ({"tool_calls": [{"name": "bash", "id": "tc-a"}]}, False),
+            ({"tool_calls": [{"name": "bash"}]}, False),
+            # It can be the failed one, or the second one.
+            ({"tool_calls": [{"name": "run_command"}]}, False),
+            ({}, False),
+            ({"tool_calls": [{"name": "run_command", "id": "tc-a"}]}, True),
+        )
+        for hooks in (("PreToolUse", "PostToolUse"), ("PreToolUse",), ("PostToolUse",)):
+            for told, same in cases:
+                with self.subTest(hooks=hooks, told=told):
+                    self._fail_step_3(log)
+                    for event in hooks:
+                        end = {"error": "", "result": "Command exited with code 0."}
+                        self._run_hook(event, log, **second, **(end if "Post" in event else {}))
+                    step = {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "ok"}
+                    log.write_bytes(_jsonl([{**step, **told}]))
+                    self._run_hook("Stop", log, terminationReason="COMPLETED", fullyIdle=True)
+                    (row,) = self._transcript_tool_rows()
+                    found = (row.get("tool_call_id"), row.get("exit_code"))
+                    self.assertEqual(found, ("tc-a", 2) if same else (None, None))
+                    listed, hidden = self._tool_ends()
+                    self.assertEqual(kept in listed, not same)
+                    self.assertEqual(hidden, int(same))
+
+    def test_call_keeps_its_step_next_to_a_start_without_a_step(self) -> None:
+        log = self.root / "log.jsonl"
+        call = {"name": "run_command", "id": "tc-a"}
+        other = ("PreToolUse", {"toolCall": {"name": "bash", "id": "tc-b"}})
+        start = ("PreToolUse", {"stepIdx": 3, "toolCall": call})
+        end = {"stepIdx": 3, "error": "", "result": "Command exited with code 2."}
+        named = ("PostToolUse", {**end, "toolCall": call})
+        cases = (
+            # The other call starts while the first runs, or between two reports of its end.
+            ((start, other, ("PostToolUse", end)), 2),
+            ((named, other, named), 2),
+            # The end has no step, but the start had.
+            ((start, ("PostToolUse", {"toolCall": call, "error": "", "result": "ok"})), None),
+        )
+        for hooks, code in cases:
+            with self.subTest(hooks=hooks):
+                self._start_hooks("full")
+                log.write_bytes(b"")
+                self._run_hook("PreInvocation", log, invocationNum=0, initialNumSteps=1)
+                for event, payload in hooks:
+                    self._run_hook(event, log, **payload)
+                step = {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "ok"}
+                log.write_bytes(_jsonl([step]))
+                self._run_hook("Stop", log, terminationReason="COMPLETED", fullyIdle=True)
+                (row,) = self._transcript_tool_rows()
+                self.assertEqual((row.get("tool_call_id"), row.get("exit_code")), ("tc-a", code))
+
+    def test_equal_ids_with_two_spans_are_two_calls(self) -> None:
+        # Rows that a hook wrote with the ID of an earlier call have a span of their own.
+        call = {"step_index": 3, "tool_call_id": "tc-a"}
+        end = _live_row("hook", "TOOL_COMPLETED", "21:39:11.5", exit_code=2, transcript_pending=True, **call)
+        step = _live_row("step", "TOOL_COMPLETED", "21:39:11", exit_code=0, **call)
+        for first, second, left in (("a", "b", ["hook"]), ("a", "a", []), ("a", None, [])):
+            with self.subTest(first=first, second=second):
+                rows = [{**end, "span_id": first}], [{**step, "span_id": second}]
+                self.assertCountEqual(self._listed(*rows), ["step", *left])
+
     def test_start_without_a_step_is_matched_by_its_call(self) -> None:
         run = {"tool_name": "run_command"}
         ends = {"step_index": 3, "transcript_pending": True}
@@ -1394,7 +1515,7 @@ class InspectAndTailTests(unittest.TestCase):
                         if name == "tool_call_id" and call:
                             attrs[name] = call
                         made = _live_row(event_id, kind, at, **run, **attrs)
-                        span = call or "of-the-step" if name == "span" else event_id
+                        span = call or "of-the-step" if name == "span" else None
                         return {**made, "span_id": span}
 
                     listed = self._listed(

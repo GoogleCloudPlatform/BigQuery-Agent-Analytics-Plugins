@@ -332,6 +332,24 @@ def extract_tool_exit_code(
   return None
 
 
+def tool_meta_is_of(
+    meta: Mapping[str, Any], tool_name: str, tool_call_id: str
+) -> bool:
+  """Whether the cached hook metadata of a step can be of this tool call.
+
+  An empty value, or the name "unknown", is not known. Only the ID can tell for
+  `stale` metadata: a later call started without its step, which can be this one.
+  """
+  cached_id = str(meta.get("tool_call_id") or "")
+  if cached_id and tool_call_id:
+    if cached_id != tool_call_id:
+      return False
+  elif meta.get("stale"):
+    return False
+  names = {str(meta.get("tool_name") or ""), tool_name} - {"", "unknown"}
+  return len(names) < 2
+
+
 def cut_step(step: Mapping[str, Any]) -> dict[str, Any]:
   """Returns a planner or tool step cut down to what makes a row quickly.
 
@@ -992,13 +1010,16 @@ def steps_to_rows(
 
       tool_name = stype.lower()
       tool_calls = step.get("tool_calls")
-      explicit_name = ""
+      explicit_name = explicit_id = ""
       if (
           isinstance(tool_calls, list)
           and tool_calls
           and isinstance(tool_calls[0], Mapping)
       ):
         explicit_name = str(tool_calls[0].get("name") or "")
+        explicit_id = str(tool_calls[0].get("id") or "")
+      if meta and not tool_meta_is_of(meta, explicit_name, explicit_id):
+        meta = None  # An earlier call had this step.
 
       if explicit_name:
         tool_name = explicit_name

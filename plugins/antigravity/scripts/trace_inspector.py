@@ -1066,9 +1066,16 @@ class _Provisional:
         self.passed = False
 
     def is_of(self, other: _ToolRow, otherwise: bool) -> bool:
-        """Whether both rows are of one call. `otherwise` is the answer if an ID is missing."""
+        """Whether both rows are of one call. `otherwise` is the answer if an ID is missing.
+
+        One ID with two spans is a conflict: a call has one span, and a hook without an ID
+        could take that of an earlier call with its step.
+        """
         mine, its = self.end.call_id, other.call_id
-        return mine == its if mine and its else otherwise
+        if not (mine and its):
+            return otherwise
+        spans = {self.end.span, other.span} - {""}
+        return mine == its and len(spans) < 2
 
     def may_be_of(self, step: _ToolRow) -> bool:
         """Whether a transcript row without an ID can be of its call, by the step's time."""
