@@ -1176,6 +1176,14 @@ class InspectAndTailTests(unittest.TestCase):
         )
         self.assertEqual(payload["provisional_hidden"], 3)
 
+    _DRY_RUN = {"BQAA_TRACE_ENABLED": "1", "BQAA_DRY_RUN": "1", "BQAA_PROJECT_ID": "demo"}
+
+    def _import(self, transcript_path: Path) -> None:
+        """Imports a transcript of the session that _run_hook writes."""
+        argv = ["import", str(transcript_path), "--conversation-id", "conv-hooks"]
+        rc, out, err = self._main(argv, **self._DRY_RUN)
+        self.assertEqual(rc, 0, err or out)
+
     def _start_hooks(self, privacy_mode: str) -> None:
         """Forgets the hooks that ran before, and sets the privacy mode of the next ones."""
         shutil.rmtree(self.spool_dir, ignore_errors=True)
@@ -1184,12 +1192,7 @@ class InspectAndTailTests(unittest.TestCase):
 
     def _run_hook(self, event: str, transcript_path: Path, **payload: Any) -> None:
         """Runs one hook of a dry-run session, which writes its rows to the spool."""
-        env = self._env(
-            BQAA_TRACE_ENABLED="1",
-            BQAA_DRY_RUN="1",
-            BQAA_PROJECT_ID="demo",
-            BQAA_NO_SPAWN_DRAINER="1",
-        )
+        env = self._env(**self._DRY_RUN, BQAA_NO_SPAWN_DRAINER="1")
         hook_entrypoint.handle_hook(
             event,
             {
@@ -1260,20 +1263,96 @@ class InspectAndTailTests(unittest.TestCase):
                         self._tool_ends(), ([("run_command", status, code, False)], 1)
                     )
 
+    def test_import_of_an_older_step_again_hides_no_failure_of_a_newer_call(self) -> None:
+        passed = "Command exited with code 0.\n\nCommand output:\nok"
+        failed = "Command exited with code 2.\n\nCommand output:\nboom"
+        old, new = self.root / "old.jsonl", self.root / "new.jsonl"
+        call = {"stepIdx": 3, "error": ""}
+        one = {**call, "toolCall": {"name": "run_command", "id": "tc-old"}}
+        two = {**call, "toolCall": {"name": "run_command", "id": "tc-new"}}
+        ok, left = ("run_command", "OK", 0, False), ("run_command", "ERROR", 2, True)
+        # A step without a time gets the time at which its row is written.
+        for created in ({}, {"created_at": None}):
+            with self.subTest(created=created):
+                self._start_hooks("full")
+                first = _step(3, "RUN_COMMAND", content=passed, **created)
+                old.write_bytes(_jsonl([first]))
+                self._run_hook("PreToolUse", old, **one)
+                self._run_hook("PostToolUse", old, **one, result=passed)
+                new.write_bytes(b"")
+                self._run_hook("PreToolUse", new, **two)
+                self._run_hook("PostToolUse", new, **two, result=failed)
+                self.assertEqual(self._tool_ends(), ([ok, left], 0))
+                self._import(old)
+                listed, hidden = self._tool_ends()
+                self.assertCountEqual(listed, [ok, ok, left])
+                self.assertEqual(hidden, 0)
+        # The step of the newer call has the same event ID, and was created later.
+        self._start_hooks("full")
+        old.write_bytes(_jsonl([_step(3, "RUN_COMMAND", content=passed)]))
+        self._run_hook("PostToolUse", old, **one, result=passed)
+        self._run_hook("PreToolUse", new, **two)
+        self._run_hook("PostToolUse", new, **two, result=failed)
+        self._import(old)
+        later = _step(3, "RUN_COMMAND", content=failed, created_at="2026-12-02T11:00:00Z")
+        new.write_bytes(_jsonl([later]))
+        self._import(new)
+        listed, hidden = self._tool_ends()
+        self.assertCountEqual(listed, [ok, ok, ("run_command", "ERROR", 2, False)])
+        self.assertEqual(hidden, 1)
+
+    def test_hook_error_without_an_exit_code_stays_until_a_code_comes(self) -> None:
+        run = {"stepIdx": 3, "toolCall": {"name": "run_command", "id": "tc-1"}}
+        silent = {"content": ""}
+        code = "Command exited with code {}.\n\nCommand output:\ntext"
+        # (error and result of the hook, the step that comes late) -> (code, transcript row, kept)
+        cases: tuple[tuple[str, str, dict[str, Any], int | None, tuple[Any, ...], bool], ...] = (
+            ("exit status 2", "", silent, None, ("OK", None), True),
+            ("Command timed out", "", silent, None, ("OK", None), True),
+            ("Command timed out", "", {"content": "text"}, None, ("OK", None), True),
+            # Not the word of the step, so it does not take the error back.
+            ("Command timed out", code.format(0), silent, 0, ("OK", None), True),
+            ("Command timed out", code.format(2), silent, 2, ("ERROR", 2), False),
+            # A code in the step wins, and so does its own error.
+            ("exit status 2", "", {"content": code.format(0)}, None, ("OK", 0), False),
+            ("exit status 2", "", {"content": code.format(2)}, None, ("ERROR", 2), False),
+            ("exit status 2", "", {"content": "", "status": "ERROR"}, None, ("ERROR", None), False),
+        )
+        for mode in ("full", "metadata_only"):
+            for error, result, late, known, (status, found), kept in cases:
+                with self.subTest(mode=mode, error=error, result=result, late=late):
+                    self._start_hooks(mode)
+                    log = self.root / "late.jsonl"
+                    log.write_bytes(b"")
+                    self._run_hook("PreToolUse", log, **run)
+                    self._run_hook("PostToolUse", log, **run, error=error, result=result)
+                    hook = ("run_command", "ERROR", known, True)
+                    self.assertEqual(self._tool_ends(), ([hook], 0))
+                    log.write_bytes(_jsonl([_step(3, "GENERIC", **{"status": "DONE", **late})]))
+                    self._run_hook("Stop", log, terminationReason="COMPLETED", fullyIdle=True)
+                    step = ("run_command", status, found, False)
+                    self.assertEqual(
+                        self._tool_ends(), ([hook, step], 0) if kept else ([step], 1)
+                    )
+
     def _provisional_left(self, *rows: tuple[str, str, dict[str, Any]]) -> list[str]:
-        """The provisional rows listed for (event id, kind, attributes) rows of step 2."""
+        """The provisional rows listed for (event id, kind, attributes) rows of step 2.
+
+        A row is written each second from 10.5 on, and has that time, or that of `at`.
+        """
         kinds = {"start": "TOOL_STARTING", "hook": "TOOL_COMPLETED", "step": "TOOL_COMPLETED"}
         files = []
         for second, (event_id, kind, attrs) in enumerate(rows, 10):
             attrs = {"step_index": 2, **attrs}
+            at = attrs.pop("at", second + 0.5)
             if kind == "hook":
                 attrs["transcript_pending"] = True
-            files.append([_live_row(event_id, kinds[kind], f"21:39:{second}.5", **attrs)])
+            files.append([_live_row(event_id, kinds[kind], f"21:39:{at:04.1f}", **attrs)])
         listed = self._listed(*files)
         hooks = [event_id for event_id, kind, _ in rows if kind == "hook"]
         # Nothing else is hidden.
         others = [event_id for event_id, kind, _ in rows if kind != "hook"]
-        self.assertEqual([e for e in listed if e not in hooks], others)
+        self.assertCountEqual([e for e in listed if e not in hooks], others)
         return [e for e in listed if e in hooks]
 
     def test_transcript_row_hides_no_provisional_row_of_another_call(self) -> None:
@@ -1282,11 +1361,17 @@ class InspectAndTailTests(unittest.TestCase):
         worse = {"exit_code": 3}  # An exit code of its own, so only the call decides.
         first = [("start1", "start", one), ("hook1", "hook", one | failed)]
         second = [("start2", "start", two), ("hook2", "hook", two)]
+        three = {"tool_call_id": "tc-3"}
+        third = [("start3", "start", three), ("hook3", "hook", three | failed)]
+        older = [("start1", "start", one), ("step1", "step", one | {"at": 10})]
         cases: dict[str, tuple[list[tuple[str, str, dict[str, Any]]], list[str]]] = {
             "its own ID": ([*first, second[0], ("step", "step", two | worse)], ["hook1"]),
             "no ID": ([*first, second[0], ("step", "step", worse)], ["hook1"]),
             "both provisional": ([*first, *second, ("step", "step", two | worse)], ["hook1"]),
-            "both provisional, no ID": ([*first, *second, ("step", "step", worse)], ["hook1"]),
+            "both provisional, no ID": (
+                [*first, *second, ("step", "step", worse | {"at": 13})],
+                ["hook1"],
+            ),
             "no second start": ([*first, ("step", "step", two | worse)], ["hook1"]),
             "no IDs at all": (
                 [
@@ -1304,6 +1389,84 @@ class InspectAndTailTests(unittest.TestCase):
             "late start": ([first[1], first[0], ("step", "step", worse)], []),
             "late start, no IDs": (
                 [("hook", "hook", failed), ("start", "start", {}), ("step", "step", worse)],
+                [],
+            ),
+            # Without an ID, the time when the step was created tells which call it is of.
+            "copy of an older step": (
+                [*older, *second, ("copy", "step", worse | {"at": 10})],
+                ["hook2"],
+            ),
+            "copy of an older step, no IDs at all": (
+                [
+                    ("start1", "start", none),
+                    ("step1", "step", none | {"at": 10}),
+                    ("start2", "start", none),
+                    ("hook2", "hook", none | failed),
+                    ("copy", "step", worse | {"at": 10}),
+                ],
+                ["hook2"],
+            ),
+            "copy, then the newer step": (
+                [
+                    *older,
+                    *second,
+                    ("copy", "step", worse | {"at": 10}),
+                    ("step2", "step", worse | {"at": 13}),
+                ],
+                [],
+            ),
+            "older step comes late, then the newer step": (
+                [
+                    *first,
+                    *second,
+                    ("step1", "step", one | worse | {"at": 10}),
+                    ("step2", "step", worse | {"at": 13}),
+                ],
+                [],
+            ),
+            "older step comes late": (
+                [*first, *second, ("step", "step", worse | {"at": 10})],
+                ["hook1", "hook2"],
+            ),
+            "both steps in one second": (
+                [*older, *second, ("step2", "step", worse | {"at": 10})],
+                ["hook2"],
+            ),
+            "copy without a time": ([*older, *second, ("copy", "step", worse)], ["hook2"]),
+            "copy of a step that hid nothing": (
+                [
+                    *first,
+                    ("step2", "step", two | worse | {"at": 11}),
+                    ("copy", "step", worse | {"at": 11}),
+                ],
+                ["hook1"],
+            ),
+            "copies of two older steps": (
+                [
+                    ("step1", "step", one | {"at": 10}),
+                    ("step2", "step", two | {"at": 11}),
+                    ("copy1", "step", worse | {"at": 10}),
+                    *third,
+                    ("copy2", "step", worse | {"at": 11}),
+                ],
+                ["hook3"],
+            ),
+            "copy of a step after a call without one": (
+                [
+                    *first,
+                    ("step2", "step", two | worse | {"at": 12}),
+                    *third,
+                    ("copy", "step", worse | {"at": 12}),
+                ],
+                ["hook1", "hook3"],
+            ),
+            "newer step in the second in which the older call ended": (
+                [
+                    *first,
+                    ("step1", "step", one | worse | {"at": 10}),
+                    *second,
+                    ("step2", "step", worse | {"at": 11}),
+                ],
                 [],
             ),
             # A row that was kept can still be replaced.

@@ -1742,8 +1742,9 @@ above it, such as the `TOOL_STARTING` row of the same call. A provisional
 transcript row of its step is written; `inspect` counts the hidden rows in its
 header line and in `provisional_hidden` with `--json`. It stays listed if the
 transcript row can be of another call (a transcript that starts over uses the
-same step numbers again), or if it has a non-zero exit code and the transcript
-row shows neither a failure nor an exit code. A provisional row that is
+same step numbers again, and `import` can write an older step again), or if it
+shows a failure and the transcript row neither a failure nor an exit code. A
+provisional row that is
 still listed, a model call's hook row included, has `provisional=yes`. `tail`
 hides and labels rows the same way without a count, and prints a transcript row
 that comes later as a new event. The preview masks the
@@ -1823,7 +1824,7 @@ directories.
   `import` emits the authoritative `TOOL_COMPLETED` row (without
   `transcript_pending`, carrying the final `exit_code` and `ERROR` status). If
   that step gives no exit code, a row that a hook writes takes the code from the
-  tool result of the same call.
+  tool result of the same call, but not a 0 if the hook reported an error.
   In analytics queries, deduplicate first by `event_id`, and for
   `TOOL_COMPLETED` rows with a non-null `JSON_VALUE(attributes, '$.step_index')`
   collapse per `(session_id, step_index)` preferring rows where

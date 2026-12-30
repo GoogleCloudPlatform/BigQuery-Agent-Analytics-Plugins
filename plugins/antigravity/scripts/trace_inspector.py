@@ -1035,18 +1035,37 @@ class _TranscriptCursor:
 class _Provisional:
     """A provisional TOOL_COMPLETED row that no transcript row has replaced yet."""
 
-    def __init__(self, index: int, call_id: str, exit_code: int | None, started: bool) -> None:
+    def __init__(
+        self,
+        index: int,
+        call_id: str,
+        failed: bool,
+        started: bool,
+        ended: float,
+        earlier: float | None,
+    ) -> None:
         self.index = index
         self.call_id = call_id
-        self.exit_code = exit_code
+        self.failed = failed
         # Whether a hook row of its step was written before it, such as its TOOL_STARTING.
         self.started = started
-        # Whether another call started with its step after it.
+        # Its time, and that of the last earlier call with its step (None: no such call).
+        self.ended = ended
+        self.earlier = earlier
+        # Whether another call had its step after it.
         self.passed = False
 
     def is_of(self, call_id: str, otherwise: bool) -> bool:
         """Whether this is its call. `otherwise` is the answer if an ID is missing."""
         return self.call_id == call_id if self.call_id and call_id else otherwise
+
+    def may_be_of(self, created: float) -> bool:
+        """Whether a transcript row without an ID, of a step created then, is of its call."""
+        if self.passed:
+            return False
+        # `import` writes the steps of earlier calls again. A step without a time has the
+        # time its row was written, after the call ended, which does not tell the call.
+        return self.earlier is None or self.earlier < created <= self.ended
 
 
 def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -1063,8 +1082,9 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
     As in the SQL views, a provisional TOOL_COMPLETED row (transcript_pending) is left
     out for the transcript row of the same step_index. Not so if it can be of another
     call, as a transcript that starts over counts its steps from 0 again: if it was
-    written after that row, has another tool_call_id, or another call started with the
-    step in between. A failure also stays if the transcript row shows none, nor a code.
+    written after that row, has another tool_call_id, or, without IDs, if another call
+    started with the step in between, or had it before and the row's step is not newer.
+    A failure also stays if the transcript row shows none, nor an exit code.
     """
     # A place in the list: the key of a row, and 0 for that row itself or 1 for the rows
     # that were moved to right after it. Those stay in the order they are moved in.
@@ -1072,9 +1092,11 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
     # By invocation: the place of its INVOCATION_STARTING row, and the first step after that.
     begun: dict[str, tuple[tuple[Any, ...], int]] = {}
     # By step, as of the row being read: the place of the last hook row of its tool call,
-    # and its provisional rows, by their index in `steps`.
+    # its provisional rows, by their index in `steps`, and the time of its last call that
+    # is over: when its transcript row was created, or its provisional row written.
     call: dict[int, tuple[Any, ...]] = {}
     waiting: dict[int, list[_Provisional]] = {}
+    earlier: dict[int, float] = {}
     replaced: set[int] = set()
     placed: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     # (place, step, invocation, is a tool call, place it comes after or None, row)
@@ -1097,18 +1119,28 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 # Without IDs, a start is its own only if it had none: hooks can overlap.
                 if not old.is_of(call_id, not old.started):
                     old.passed = True
+                    if old.index not in replaced:
+                        earlier[step] = max(old.ended, earlier.get(step, old.ended))
             call[step] = place
         if step is not None and kind == "TOOL_COMPLETED":
-            code = _strict_int(attrs.get("exit_code"))
+            failed = row.get("status") == "ERROR"
             if pending:
-                old = _Provisional(len(steps), call_id, code, step in call)
+                old = _Provisional(
+                    len(steps), call_id, failed, step in call, key[0], earlier.get(step)
+                )
                 waiting.setdefault(step, []).append(old)
                 call[step] = place
             else:
-                shows_none = code is None and row.get("status") != "ERROR"
+                shows_none = not failed and _strict_int(attrs.get("exit_code")) is None
                 for old in waiting.get(step, ()):
-                    if old.is_of(call_id, not old.passed) and not (shows_none and old.exit_code):
-                        replaced.add(old.index)
+                    fits = old.may_be_of(key[0])
+                    if old.is_of(call_id, fits):
+                        if not (shows_none and old.failed):
+                            replaced.add(old.index)
+                    elif fits:
+                        # Only the ID tells them apart, and a copy of this row has none.
+                        old.passed = True
+                earlier[step] = max(key[0], earlier.get(step, key[0]))
             steps.append((place, step, inv, True, None if pending else call.get(step, first), row))
         elif (
             step is not None

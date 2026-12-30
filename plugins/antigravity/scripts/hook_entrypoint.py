@@ -10191,9 +10191,10 @@ def handle_hook(
           {"content": hook_result}, tool_name=tool_name
       )
       if has_step_idx:
-        # For the row of a step that comes later without a code.
+        # For the row of a step that comes later without a code. Not a 0 next to an
+        # error: that row does not have the error, and would show a success.
         meta_entry.pop("exit_code", None)
-        if hook_exit_code is not None:
+        if hook_exit_code or (hook_exit_code == 0 and not hook_error):
           meta_entry["exit_code"] = hook_exit_code
       _update_last_assistant_from_steps(
           st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
