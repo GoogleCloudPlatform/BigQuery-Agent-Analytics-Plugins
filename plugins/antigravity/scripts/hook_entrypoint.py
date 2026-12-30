@@ -2319,6 +2319,19 @@ def _mark_ended_tool_meta(
       entry["stale"] = True
 
 
+def _next_tool_meta(previous: Any, tool_call_id: str) -> dict[str, Any]:
+  """Metadata for a call whose step has this metadata of a previous call, if any.
+
+  The step of that call can still be written, so this keeps when it ended.
+  """
+  if not isinstance(previous, Mapping):
+    return {}
+  after_ms = previous.get("after_ms")
+  if not tool_call_id or previous.get("tool_call_id") != tool_call_id:
+    after_ms = previous.get("ended_ms") or after_ms
+  return {"after_ms": after_ms} if after_ms else {}
+
+
 def _pop_tool_span_entry(
     spans: dict[str, Any],
     tool_call_id: str,
@@ -10089,7 +10102,7 @@ def handle_hook(
           if not is_own and (
               not isinstance(meta_entry, dict) or meta_entry.get("stale")
           ):
-            meta_entry = {}
+            meta_entry = _next_tool_meta(meta_entry, tool_call_id)
             step_tool_meta[str(step_idx)] = meta_entry
             is_own = True
           # Otherwise a call that ended after this one has the step now.
@@ -10120,6 +10133,9 @@ def handle_hook(
         }
         if has_step_idx:
           step_tool_meta[str(step_idx)] = {
+              **_next_tool_meta(
+                  step_tool_meta.get(str(step_idx)), tool_call_id
+              ),
               "tool_name": tool_name,
               "tool_call_id": tool_call_id,
               "span_id": tool_span,
@@ -10245,7 +10261,7 @@ def handle_hook(
                 or (span_entry and meta_entry.get("span_id") == tool_span)
             )
         ):
-          meta_entry = {}
+          meta_entry = _next_tool_meta(meta_entry, tool_call_id)
           step_tool_meta[str(step_idx)] = meta_entry
         meta_entry.pop("stale", None)
         meta_entry.pop("planned", None)
@@ -10262,6 +10278,7 @@ def handle_hook(
         if latency_ms is not None:
           meta_entry["latency_ms"] = latency_ms
         meta_entry["ended_ms"] = now_ms
+        meta_entry["trace_id"] = trace_id
       hook_exit_code = transcript_mod.extract_tool_exit_code(
           {"content": hook_result}, tool_name=tool_name
       )
@@ -10271,6 +10288,7 @@ def handle_hook(
         meta_entry.pop("exit_code", None)
         if hook_exit_code or (hook_exit_code == 0 and not hook_error):
           meta_entry["exit_code"] = hook_exit_code
+        meta_entry["failed"] = bool(hook_error or hook_exit_code)
       elif span_entry is None or span_entry.get("step_idx") is None:
         _mark_ended_tool_meta(step_tool_meta, open_spans)
       else:
@@ -10295,8 +10313,10 @@ def handle_hook(
             and s.get("step_index") == step_idx
             and transcript_mod.step_is_tool_step(s)
         )
-        fits = has_index and transcript_mod.step_can_be_of(
-            s, tool_name, tool_call_id
+        fits = (
+            has_index
+            and transcript_mod.step_can_be_of(s, tool_name, tool_call_id)
+            and not transcript_mod.step_is_of_other_call(s, meta_entry, trace_id)
         )
         if matched_step is None and fits:
           matched_step = s

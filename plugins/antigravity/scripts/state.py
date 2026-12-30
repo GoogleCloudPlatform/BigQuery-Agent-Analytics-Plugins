@@ -2658,12 +2658,25 @@ def _sanitize_step_tool_meta(raw: Any) -> dict[str, dict[str, Any]]:
     code = v.get("exit_code")
     if isinstance(code, int) and not isinstance(code, bool):
       entry["exit_code"] = code
-    ended = v.get("ended_ms")
-    if isinstance(ended, int) and not isinstance(ended, bool) and ended > 0:
-      entry["ended_ms"] = ended
-    for mark in ("stale", "planned"):
+    for at in ("ended_ms", "after_ms"):
+      ms = v.get(at)
+      if isinstance(ms, int) and not isinstance(ms, bool) and ms > 0:
+        entry[at] = ms
+    if isinstance(v.get("trace_id"), str) and v["trace_id"]:
+      entry["trace_id"] = v["trace_id"][:64]
+    for mark in ("stale", "failed"):
       if isinstance(v.get(mark), bool):
         entry[mark] = v[mark]
+    planned = v.get("planned")
+    if (
+        isinstance(planned, dict)
+        and isinstance(planned.get("step"), int)
+        and isinstance(planned.get("calls"), list)
+    ):
+      entry["planned"] = {
+          "step": planned["step"],
+          "calls": [n for n in planned["calls"] if isinstance(n, int)],
+      }
     if entry:
       out[k[:32]] = entry
   return out

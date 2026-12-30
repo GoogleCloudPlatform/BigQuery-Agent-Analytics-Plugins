@@ -1868,7 +1868,11 @@ directories.
   step can be of another call, or the planner step before it does not name the
   tool, the code stays unknown. A step with a `created_at` after the time of that
   hook is of a later call, unless it gives the same call ID: its row takes nothing
-  from the earlier call. An exit code outside the signed 64-bit range is not used.
+  from the earlier call. A step that was created before an earlier call with its
+  number ended is of that one. If the time does not tell, a step with another exit
+  code than the hook saw does not count as the step of a call whose turn is over, or
+  whose number an earlier call had. An exit code outside the signed 64-bit range is
+  not used.
   In analytics queries, deduplicate first by `event_id`, and for
   `TOOL_COMPLETED` rows with a non-null `JSON_VALUE(attributes, '$.step_index')`
   collapse per `(session_id, step_index)` preferring rows where

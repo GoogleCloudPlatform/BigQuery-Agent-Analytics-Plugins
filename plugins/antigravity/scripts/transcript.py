@@ -373,15 +373,6 @@ def tool_meta_is_of(
   return len(names) < 2
 
 
-def _created_after(step: Mapping[str, Any], ended_ms: Any) -> bool:
-  """Whether the step is known to be created after this time, in milliseconds."""
-  created = step.get("created_at")
-  if not isinstance(created, str) or not isinstance(ended_ms, int):
-    return False
-  at = schema_mod.parse_iso_timestamp(created)
-  return at is not None and int(at.timestamp() * 1000) > ended_ms
-
-
 def _named_call(step: Mapping[str, Any]) -> tuple[str, str]:
   """The tool name and the call ID that a tool step gives itself, or ""."""
   calls = step.get("tool_calls")
@@ -399,6 +390,72 @@ def step_can_be_of(
     return False
   call = {"tool_name": tool_name, "tool_call_id": tool_call_id}
   return tool_meta_is_of(call, name, call_id)
+
+
+def step_is_of_other_call(
+    step: Mapping[str, Any], meta: Mapping[str, Any], trace_id: str
+) -> bool:
+  """Whether a tool step shows that it is not of the call with this cached metadata.
+
+  A transcript that starts over uses the same step numbers again, and a step can be
+  written long after its call ended. So a step with the number of the call can be of
+  a later call, or of an earlier one, which ended at `after_ms`. The call ID or else
+  the time in the step tells. Without both, or if the earlier call ended in the second
+  in which the step was created, another result than the hook saw does. Not so if the
+  step can only be of this call: no earlier call had the number, and the turn of this
+  one, `trace_id`, is not over.
+  """
+  call_id = _named_call(step)[1]
+  if call_id and call_id == meta.get("tool_call_id"):
+    return False
+  after_ms, ended_ms = meta.get("after_ms"), meta.get("ended_ms")
+  created = step.get("created_at")
+  at = schema_mod.parse_iso_timestamp(created) if isinstance(created, str) else None
+  if at is not None:
+    created_ms = int(at.timestamp() * 1000)
+    if ended_ms is not None and created_ms > ended_ms:
+      return True
+    if after_ms is None or created_ms > after_ms:
+      return False
+    if created_ms // 1000 < after_ms // 1000:
+      return True
+  elif after_ms is None and meta.get("trace_id") in (None, trace_id):
+    return False
+  code = extract_tool_exit_code(step, tool_name=str(meta.get("tool_name") or ""))
+  if code is None:
+    return False
+  if meta.get("exit_code") is None:
+    return code == 0 and bool(meta.get("failed"))
+  return code != meta["exit_code"]
+
+
+def _can_be_planned(
+    meta: Mapping[str, Any],
+    step_idx: int,
+    trace_id: str,
+    pending_names: list[str],
+    step_tool_meta: Mapping[str, Any],
+    emitted_steps: set[int] | None,
+) -> bool:
+  """Whether the cached call can be the one that the planner step has for this step.
+
+  `planned` tells which of the planner's calls it can be, by name and ID. If its
+  hooks ran in this turn, one that has no step yet is enough. If not, the step can be
+  of a later call without hooks. Then its place among the tool steps after the planner
+  step counts, as the steps of the calls are numbered in their order.
+  """
+  planned = meta.get("planned")
+  if not isinstance(planned, Mapping):
+    return True
+  if meta.get("trace_id") in (None, trace_id):
+    names = ("", "unknown", *pending_names)
+    return bool(planned["calls"]) and (
+        not pending_names or str(meta.get("tool_name") or "") in names
+    )
+  tool_steps = {int(key) for key in step_tool_meta if key.isdigit()}
+  tool_steps.update(emitted_steps or ())
+  before = [index for index in tool_steps if planned["step"] < index < step_idx]
+  return len(before) in planned["calls"]
 
 
 def cut_step(step: Mapping[str, Any]) -> dict[str, Any]:
@@ -907,15 +964,15 @@ def steps_to_rows(
           ]
       # The steps from here to the next planner step are of these calls. Metadata
       # from before this step was read can be of an earlier call, if the transcript
-      # started over, so note if it can be of one of these. A later planner step
+      # started over, so note which of these it can be of. A later planner step
       # notes it anew. A later hook drops the note, as it knows the call itself.
       for key, cached in (step_tool_meta or {}).items():
         if not isinstance(cached, dict):
           continue
         if calls and has_int_idx and key.isdigit() and int(key) > step_idx:
           known = {**cached, "stale": False}
-          is_one = any(tool_meta_is_of(known, *call) for call in calls)
-          _do(cached.__setitem__, "planned", is_one)
+          can_be = [n for n, call in enumerate(calls) if tool_meta_is_of(known, *call)]
+          _do(cached.__setitem__, "planned", {"step": step_idx, "calls": can_be})
         else:
           _do(cached.pop, "planned", None)
       if step.get("truncated_fields"):
@@ -1083,22 +1140,19 @@ def steps_to_rows(
       maybe_name = ""
       if meta:
         cached_name = str(meta.get("tool_name") or "")
-        # The queue has the calls of that planner step that had no step yet.
-        can_be_planned = "planned" not in meta or (
-            meta["planned"]
-            and (
-                not planner_tool_queue
-                or cached_name in ("", "unknown", *planner_tool_queue)
-            )
-        )
-        # A step that was created after the cached call ended is of a later call. One
-        # that was only written after that is not.
-        is_later = _created_after(step, meta.get("ended_ms")) and (
-            not explicit_id or explicit_id != meta.get("tool_call_id")
-        )
         fits = (
-            not is_later
-            and (explicit_id or can_be_planned)
+            not step_is_of_other_call(step, meta, t_id)
+            and (
+                explicit_id
+                or _can_be_planned(
+                    meta,
+                    step_idx,
+                    t_id,
+                    planner_tool_queue,
+                    step_tool_meta,
+                    emitted_steps,
+                )
+            )
             and (explicit_name or step_type_fits_tool(stype, cached_name))
         )
         if not fits or not tool_meta_is_of(meta, explicit_name, explicit_id):

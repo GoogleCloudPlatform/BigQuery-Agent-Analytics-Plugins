@@ -39474,8 +39474,11 @@ class TestParityAndTranscript(unittest.TestCase):
                 "latency_ms": {"total_ms": 35},
                 "exit_code": 2,
                 "ended_ms": 100,
+                "after_ms": 50,
+                "trace_id": trace_h,
                 "stale": True,
-                "planned": False,
+                "failed": True,
+                "planned": {"step": 1, "calls": [0, 2]},
             }
         },
         "stop_retry_replies": {
