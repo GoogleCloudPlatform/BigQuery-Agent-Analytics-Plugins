@@ -19485,7 +19485,7 @@ _CMD_PORT_RE = _LazyPattern(
 _CMD_IS_RUN_RE = _LazyPattern(
     rf"(?:{_CMD_HOLDER}{_CMD_GAP}(?!-){_CMD_ARG}{_CMD_EXEC_FLAG}*"
     rf"|{_CMD_BEGIN}(?:[Ee]xecute|[Rr]un|[Tt]ry)"
-    rf"|{_CMD_BEGIN}{_CMD_WRAPPERS}(?:{_CMD_GAP}(?:-{_CMD_CHAR}+"
+    rf"|{_CMD_BEGIN}(?:{_CMD_WRAPPERS}|sshpass)(?:{_CMD_GAP}(?:-{_CMD_CHAR}+"
     rf"(?:{_CMD_GAP}(?![-\d]|\w+=){_CMD_ARG})?|\d{_CMD_CHAR}*"
     rf"|[A-Za-z_]\w*=(?:{_CMD_ARG})?))*)"
     rf"{_CMD_GAP}(?:[^\s\"'`;|&<>()]*[/\\])?\Z"
@@ -19502,7 +19502,7 @@ _CMD_START_RES: dict[str, _LazyPattern] = {
 # Before a command at the start of a command line, not in the middle of a
 # sentence or of another command (`docker exec mysql`).
 _CMD_POSITION_RE = _LazyPattern(
-    r"(?:\A|[\r\n;|&(`\"'$>#{:]|\\[rn]|(?<=\s)--(?=[\s\\])"
+    r"(?:\A|[\r\n;|&(`\"'$>#{:]|\\[rn]|(?:(?<=\s)|(?<=\\t))--(?=[\s\\])"
     r"|\b[A-Za-z_][A-Za-z0-9_]*=[^\s\"'`;|&<>()\\]*)(?:[ \t]|\\+t)*"
     r"(?:[^\s\"'`;|&<>()]*[/\\])?\Z"
 )
@@ -19691,16 +19691,24 @@ _VALUE_SIGN_RE = _LazyPattern(
 # The backtick before a command that gives a word or a part of one (``mysql -u
 # `whoami` ``). The one after a code span in a sentence has a space or a sign
 # after it (`` `mysql -u root`, `` or `` `curl`/`wget` ``), and one before a
-# flag opens such a span (``mysql `-p` ``).
+# flag opens such a span (``mysql `-p` ``). With the group, it may still be the
+# end of a span, so what comes before the next one tells (see _backticks_end).
 _CLI_BACKTICK_RE = _LazyPattern(
-    r"(?<=\s)`(?=[^\s`-])|(?<!\\)`(?=(?a:[\w$~]|\.{0,2}/\w))"
+    r"(?<=\s)`(?=[ \t]*[^\s`-])|`(?=(?a:[\w$~]|\.{0,2}/[\w.]))"
+    r"|`(?=([ \t]*[^\s`,.;:)\x80-\U0010ffff-]))"
 )
-_CLI_BACKTICK_END_RE = _LazyPattern(r"(?<!\\)`|[\"'\r\n]|(?<=\\)[rn]")
+# The same when the command is in a code span. The one that ends the span comes
+# right after a word (``Two `curl -u bob`s and `a:b` ``).
+_CLI_CODE_BACKTICK_RE = _LazyPattern(
+    r"(?:(?<=[\s:=])|(?<=\s-[Uu]))`(?=([^\s`,;:)-]))"
+)
+_CLI_BACKTICK_END_RE = _LazyPattern(r"[`\"'\r\n]|(?<=\\)[rn]")
 # The text of a code span up to the command in it (`` `sudo mysql -u root` ``).
 # The backtick that ends an argument has a space or a sign after it, as above
-# (``cd `cat 'a b'`; mysql``).
+# (``cd `cat 'a b'`; mysql``), or a quote before it that ends a word.
 _CLI_CODE_SPAN_RE = _LazyPattern(
-    r"(?:(?<![^\s\"'(\[*_|/])|(?<=\\[nrt]))"
+    r"(?:(?<![^\s\"'(\[*_|/\x80-\U0010ffff])(?<![\w.*/)}][\"'])"
+    r"(?<![\w.*/)}]\\[\"'])|(?<=\\[nrt])|(?<=\\u[\da-f]{4}))"
     r"`(?:(?:[\w$~]|\.{0,2}/\w)[^`\r\n]*)?\Z"
 )
 _URL_SCHEME_RE = _LazyPattern(
@@ -20855,9 +20863,7 @@ class _ShellWords:
           end = self._subst_end(pos + 2, unit, True, False)[0]
         elif is_user and text.startswith("$(", pos - 1):
           end = self._subst_end(pos + 1, unit, True, False)[0]
-        elif is_user or not (
-            is_password or (self.in_code and not text[pos - 1].isspace())
-        ):
+        else:
           end = self._backticks_end(pos)
         if end == -1:
           return pos
@@ -20912,18 +20918,31 @@ class _ShellWords:
   def _backticks_end(self, pos: int) -> int:
     """Returns the end of the command in backticks at ``pos`` that gives a part
     of a word, or -1. It ends on the same line and in the same string."""
-    if _CLI_BACKTICK_RE.match(self.text, pos, self.stop) is None:
+    start_re = _CLI_CODE_BACKTICK_RE if self.in_code else _CLI_BACKTICK_RE
+    unit, string = self._unit(), self.open_quotes[-1] if self.open_quotes else 0
+    if string > 0 and isinstance(string, _ShellLevel):
+      unit //= 2  # The shell that reads this string runs the command, too.
+    start_m = start_re.match(self.text, pos, self.stop)
+    if start_m is None or not self._is_unescaped(pos, unit):
       return -1
-    for m in _CLI_BACKTICK_END_RE.finditer(self.text, pos + 1, self.stop):
+    at = pos + 1
+    for m in _CLI_BACKTICK_END_RE.finditer(self.text, at, self.stop):
       start, found = m.start(), m.group()
+      if start < at:
+        continue
       if found == "`":
-        return m.end()
-      if (
-          self._level(start) in self.open_quotes
-          if found in "\"'"
-          else self._break_depth(start) >= 0
-      ):
-        break
+        if self._is_unescaped(start, unit):
+          # One after a space or a sign may open a code span.
+          is_span = start_m.lastindex and self.text[start - 1] in " \t(/[*|"
+          return -1 if is_span else m.end()
+      elif found not in "\"'":
+        if self._break_depth(start) >= 0:
+          break
+      else:
+        inner = self.inner_quote(start)
+        if not inner and self._level(start) in self.open_quotes:
+          break
+        at = max(at, start + len(inner))
     return -1
 
   def user_end(self, pos: int, end: int) -> tuple[int, str] | None:
@@ -20956,8 +20975,9 @@ class _ShellWords:
           return None
         return at, quote
       if found == "`":
-        if opened is None:
-          at = max(at, self._backticks_end(start))
+        ticks_end = self._backticks_end(start) if opened is None else -1
+        if ticks_end <= end:  # Else it closes after the word.
+          at = max(at, ticks_end)
       elif found == "$(":
         level = self._unit() if opened is None else opened
         if level > 0:
@@ -21139,16 +21159,18 @@ def _collect_short_flag_spans(
     owner_m = _CMD_PORT_OWNER_RE.search(lines, max(0, at - 120), at)
     if owner_m is None:
       return False
-    at = owner_m.start()
-    if spans and at < spans[-1][1]:
-      return False  # The password is `ssh` (`sshpass -p ssh mysql -p 1`).
-    # A container or a user may have the name `ssh` (`docker exec ssh mysql
-    # -pPW`, `sudo -nu ssh mysql -pPW`).
-    if _NAME_FLAG_BEFORE_RE.search(text, max(0, at - 40), at):
-      return False
+    return not _is_value(owner_m.start())
+
+  def _is_value(at: int) -> bool:
+    """Tells whether the word at ``at``, such as ``ssh``, is no command but a
+    password, the value of a flag, or the name of a container or a user
+    (``docker exec ssh mysql -pPW``, ``sudo -nu ssh mysql -pPW``)."""
     before_at = max(0, at - 120)
-    return not _is_flag_value(before_at, at) and (
-        _CMD_IS_NAME_RE.search(lines, before_at, at) is None
+    return (
+        (bool(spans) and at < spans[-1][1])
+        or _NAME_FLAG_BEFORE_RE.search(text, max(0, at - 40), at) is not None
+        or _is_flag_value(before_at, at)
+        or _CMD_IS_NAME_RE.search(lines, before_at, at) is not None
     )
 
   def _is_flag_value(begin: int, at: int) -> bool:
@@ -21227,7 +21249,11 @@ def _collect_short_flag_spans(
       words.in_code = (
           _CLI_CODE_SPAN_RE.search(text, before_at, word_at) is not None
       )
-      is_name = _CMD_IS_NAME_RE.search(lines, before_at, word_at) is not None
+      name_m = _CMD_IS_NAME_RE.search(lines, before_at, word_at)
+      # A container with the name `ssh` is no `ssh` (`docker exec ssh mysql`).
+      is_name = name_m is not None and not (
+          text.startswith("ssh", name_m.start()) and _is_value(name_m.start())
+      )
       is_command = not is_name and (
           _CMD_POSITION_RE.search(text, max(0, word_at - 80), word_at)
           or _CMD_IS_RUN_RE.search(lines, before_at, word_at)

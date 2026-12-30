@@ -25350,6 +25350,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         'curl -u "bob":"$(echo "}, 1" pw_123)" https://x.example',
         '(sh -c "mysql -p"pw_123) && sh -c "curl -u bob:pw_123 x"',
         "docker login -u `whoami` -p pw_123 registry.example",
+        "docker login -u bob -p `echo pw_123` registry.example",
+        "curl -u `a\\\\`:pw_123 https://x.example",
+        "docker exec ssh mysql db node -ppw_123",
+        "sshpass -P a.b mysql db node -ppw_123",
         "redis-cli -h `hostname` -a pw_123 ping",
         'curl -u "bob":"pw_123" https://x.example',
         "curl https://x.example/git -u bob:pw_123",
@@ -27837,6 +27841,14 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "docker compose run --rm sudo -e ssh mysql -p 12345",
         "docker create sudo -e ssh mysql -p 12345",
         "docker exec db env -u ssh mysql -p 12345",
+        # Two operands, the last one with the name of a command.
+        "docker exec ssh mysql db node -p12345",
+        "docker exec -it ssh mysqldump db node -p 12345",
+        "kubectl exec ssh -- mysql db node -p12345",
+        "kubectl exec db -- mysql db node -p12345",
+        "sudo -g ssh mysql db node -p12345",
+        "sshpass -P a.b mysql db node -p12345",
+        "sshpass -P ssh mysql db node -p12345",
         "sudo 'docker' run -e ssh mysql -p 12345",
         "docker run --name sudo -e ssh mysql -p 12345",
     )
@@ -27845,6 +27857,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "docker exec sudo sudo -n ssh mysql -p 2222",
         "docker exec -i sudo ssh mysql -p 2222",
         'docker exec "a b" sudo -n ssh mysql -p 2222',
+        "docker exec app ssh mysql mkdir -p a",
+        "docker exec --user mysql ssh docker exec mysql mkdir -p a",
+        "sshpass -f ssh docker exec -i mysql mkdir -p a",
     )
     for raw in (*commands, *ports):
       masked = raw.replace("12345", "[REDACTED]")
@@ -28045,24 +28060,93 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "cd `cat 'a b'` && mysql -h`hostname` -ppw_1 app",
         "cd `cat 'a b'`; mysql -h`hostname` -ppw_1 app",
         "cat `ls *`.sql | mysql -h`hostname` -ppw_1 app",
-        "mysql -ppw_1`date` -h h",
         # More than one, and other signs of a shell or quotes in it.
         "mysql -u `id -un` -h `cat db | head -1` -ppw_1 app",
         "mysql -h `(cd a; cat h)` -ppw_1 app",
+        "mysql --host=`(cd a; cat h)` -ppw_1 app",
+        "mysql --defaults-file=`./.my.cnf` -ppw_1 app",
+        "mysql -u ` whoami` -ppw_1 app",
+        "mysql -u ` whoami ` -ppw_1 app",
+        "mysql -u` whoami` -ppw_1 app",
+        "mysql -h`ls /` -ppw_1 app",
+        "mysql -h`\"$X/h\"` -ppw_1 app",
+        "mysql -h `./a` -ppw_1 app",
         "mysql -h `\"$X/h\"` -ppw_1 app",
         "mysql -h `jq -r '.h' f` -ppw_1 app",
         "mysql -h `tr -d '\\n' < h` -ppw_1 app",
         "mysql -h `a \\`b c\\` d` -ppw_1 app",
+        # An even number of backslashes before a backtick does not escape it.
+        "curl -u `a\\\\`:pw_1 x",
+        "mysql -u `echo a\\\\` -ppw_1 app",
+        "mysql -u a\\\\`echo b` -ppw_1 app",
+        'sh -c "mysql -u `echo a\\\\` -ppw_1 app"',
         # Commands in it, and strings and lines around it.
         "mysql -u `mysql -ppw_1 -e x` -ppw_1 app",
         "sh -c 'mysql -u `whoami` -ppw_1 app'",
         'sh -c "mysql -u `whoami` -ppw_1 app"',
+        "sh -c 'mysql -h `jq -r '\\''.h'\\'' f` -ppw_1 app'",
+        "sh -c 'mysql -h `jq -r '\"'\"'.h'\"'\"' f` -ppw_1 app'",
         "mysql \\\n  -u `whoami` \\\n  -ppw_1 app",
         "echo `mysql -u `whoami` -ppw_1 app`",
+        "echo `mysql -h `./a` -ppw_1 app`",
+        "echo `curl --user=`whoami`:pw_1 x`",
+        # A backtick after a quote ends an argument, and no code span starts.
+        "ls `cat 'a b'`_1; curl -u ci-`date +%F`:pw_1 x",
+        'ls `cat "a b"`_1; curl -u ci-`date +%F`:pw_1 x',
         "It`s in mysql -u `whoami` -ppw_1 app",
         json.dumps(["a ` b", "mysql -u `whoami` -ppw_1 app"]),
         # The argument ends on its line and in its string.
         '["mysql -u `a", "b` -p 5"]',
+    ))
+
+  def test_short_flag_passwords_in_backticks(self) -> None:
+    """In ``mysql -p`echo PW` ``, the output of a command is the password."""
+    values = (
+        "`echo pw_1`",
+        "`cat pw_1`",
+        "` echo pw_1`",
+        "`./pw_1`",
+        "`(cat pw_1; x)`",
+        '`echo "a pw_1"`',
+        "`echo pw_1\\\\`",
+        "a`echo pw_1`",
+        "pw_1`date +%F`",
+        "pw_1`echo pw_2`x",
+        '"a"`echo pw_1`',
+    )
+    cases = []
+    for start, end in (
+        ("docker login -u bob -p ", " registry.example"),
+        ("mysql -p", " app"),
+        ("mysql -p ", " app"),
+        ("redis-cli -a ", " ping"),
+        ("sshpass -p ", " ssh -p 2222 host"),
+        ("curl -u bob:", " https://x.example"),
+        ("curl -u `whoami`:", " https://x.example"),
+        ("mysql -h`hostname` -p", " app"),
+    ):
+      for value in values:
+        raw, masked = start + value + end, start + "[REDACTED]" + end
+        with self.subTest(raw=raw):
+          out = sanitize.redact_text(raw)
+          # The quotes around a part of the password may stay.
+          self.assertEqual(out.replace('"', ""), masked)
+          self.assertEqual(sanitize.redact_text(out), out)
+        if '"' not in raw:
+          cases.append((json.dumps({"c": raw}), json.dumps({"c": masked})))
+          if "\\" not in raw:
+            cases.append((f"sh -c '{raw}'", f"sh -c '{masked}'"))
+    self._assert_short_flag_cases(cases)
+
+  def test_short_flag_user_names_with_a_backtick_that_stays_open(self) -> None:
+    """The backtick in `<(...)` does not go on in the next word."""
+    self._assert_short_flags_mask_pw((
+        "curl -u <(`a):pw_1 `b`",
+        "curl -u <(`a):pw_1 `b` x",
+    ))
+    # An escaped one starts no command.
+    self._assert_short_flag_cases((
+        ("curl -u a\\`b:pw_1`date` x", "curl -u a\\`b:[REDACTED] x"),
     ))
 
   def test_short_flags_after_a_code_span_stay(self) -> None:
@@ -28094,10 +28178,19 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "a\n`mysql -h db`/b or ",
         "使用`mysql -h db`命令和",
         "使用`mysql -h db`/",
+        "使用`mysql -h db`/ 或",
+        "使用`mysql -h db`s 或",
         # The code span is a flag, or does not close on its line.
         "mysql `-u` or ",
         "mysql takes `-u x`, or ",
         "mysql -h `a\nor ",
+        # The code span starts on the line before.
+        "Use `sudo\nmysql -h db`, then ",
+        "Use `sudo\nmysql -h db`\n",
+        "使用`sudo\nmysql -h db`命令和",
+        "Use `sudo\nmysql -h db`,",
+        "Use `sudo\nmysql -h db` or ",
+        "Use `(sudo; mysql -h db`\n",
     )
     for raw in (
         *(span + end for span in spans for end in ("`x` -p 5", "`cp -p 5 x`")),
@@ -28110,6 +28203,47 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertEqual(sanitize.redact_text(raw), raw)
         encoded = json.dumps({"c": raw})
         self.assertEqual(sanitize.redact_text(encoded), encoded)
+
+  def test_short_flag_passwords_in_a_code_span(self) -> None:
+    """In "Two `curl -u bob:PW`s and `foo`", the backtick right after a word
+    ends the code span, so the text after it stays."""
+    spans = (
+        "curl -u bob",
+        "curl -u bob:pw_1",
+        "curl -u bob:pw_1 https://x.example/a",
+        "sudo curl -u bob:pw_1",
+        "mysql -ppw_1",
+        "redis-cli -a pw_1",
+        "docker login -u bob -p pw_1",
+        "sshpass -p pw_1",
+        # The next backtick opens a code span, as a space comes before it.
+        "curl -u ",
+        "curl -u bob:",
+        "curl --user=",
+        "curl -u",
+        "redis-cli -a ",
+        "mysql -p",
+        "mysql -h ",
+    )
+    cases = []
+    for span in spans:
+      for after in ("s and ", "/v1 and ", "'s ", "(s) or ", ", then ", ". ("):
+        for last in ("`host:8080`", "`foo`", "`x -p 5`", "`mysql -ppw_1 db`"):
+          raw = f"Use `{span}`{after}{last}"
+          for text in (raw, json.dumps({"c": raw})):
+            cases.append((text, text.replace("pw_1", "[REDACTED]")))
+    for raw in (
+        "Use `curl -u bob`or`a:b`",
+        "Use `curl -u bob:pw_1`or`foo`",
+        "Use `mysql --user=`,`cp -p 5 x`",
+    ):
+      cases.append((raw, raw.replace("pw_1", "[REDACTED]")))
+    # After a colon, a backtick starts the password.
+    cases.append((
+        "echo `curl -u bob:`cat pw_1` x`",
+        "echo `curl -u bob:[REDACTED] x`",
+    ))
+    self._assert_short_flag_cases(cases)
 
   def test_short_flags_that_hold_no_password_stay(self) -> None:
     """The same letters mean other things to other commands, and a known
@@ -28354,9 +28488,17 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         '(sh -c "mysql -p"a) && ',
         'sh -c "mysql -p"a;b=',
         "mysql -p`\r\n",
+        "docker exec ssh mysql a node ",
+        "sshpass -P a mysql a node ",
         # Arguments in backticks, and backticks that never close.
         "-u `a` ",
         "-u `mysql -pa` ",
+        "-u `a\\\\` ",
+        "-u `\\`",
+        "-h` a` ",
+        "-p `a ` ",
+        "`mysql -u a`s and ",
+        "curl -u <(`a):b ",
         "a`b c`",
         "`a",
         "-h `a\"",
