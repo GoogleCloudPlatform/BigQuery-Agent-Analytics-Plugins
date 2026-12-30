@@ -1425,6 +1425,17 @@ being written to spool or BigQuery:
   provider tokens (`sk-ant-...`, `AKIA...`, `ghp_...`, `glpat-...`, `xoxb-...`),
   JWTs, `Bearer`/`Basic` headers, URL credentials (`https://user:pass@host`),
   CLI secret flags (`--api-key`, `--token`, `--password`), and `temp:` URI tails.
+- **Passwords in short flags (best effort)**: `-p`, `-u`, and `-a` mean other
+  things to most programs, so they are redacted only for `curl` (`-u`, `-U`,
+  `--user`, and `--proxy-user`; the user name stays), `mysql`, `mysqldump`,
+  `mariadb`, `mariadb-dump`, `sshpass`, `docker login`, and `podman login`
+  (`-p`), and `redis-cli` and `valkey-cli` (`-a`). A word after `mysql -p `
+  counts as the password, even when it is a database name. Not caught: short
+  flags of other programs, a program and its flags in separate strings
+  (`["mysql", "-pPW"]`), flags after an unquoted `$(...)`, single quotes nested
+  more than two levels deep, and a key given as the `curl` user name
+  (`-u KEY:`). Pass secrets in environment variables, option files, or standard
+  input instead, or use `privacy_mode = "metadata_only"`.
 - **Sensitive HTTP headers**: `Authorization`, `Proxy-Authorization`,
   `X-Api-Key`, `X-Auth-Token`, and `X-Goog-Api-Key` values are redacted up to
   the end of the line (or the closing quote of an enclosing string), so
