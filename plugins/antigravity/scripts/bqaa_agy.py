@@ -84,6 +84,28 @@ _WORKSPACE_ALLOWED_KEYS = frozenset({
     "auto_create_table",
     "dry_run",
 })
+_GLOBAL_TOP_LEVEL_KEYS = frozenset({
+    "version",
+    "defaults",
+    "projects",
+    "allow_workspace_destination_override",
+})
+_GLOBAL_LAYER_KEYS = frozenset({
+    *_WORKSPACE_ALLOWED_KEYS,
+    "allow_workspace_destination_override",
+    "partition_expiration_days",
+    "user_id",
+    "record_hostname",
+    "access_token_command",
+    "spool_dir",
+    "state_dir",
+    "http_endpoint",
+    "batch_size",
+    "max_batch_bytes",
+    "max_row_bytes",
+    "max_retry_age_s",
+    "http_timeout_s",
+})
 _KNOWN_MANIFEST_KEYS = frozenset({
     "name",
     "displayName",
@@ -1099,6 +1121,7 @@ class _FallbackResolvedConfig:
     source_chain: list[str] = dataclasses.field(default_factory=list)
     allow_workspace_destination_override: bool = False
     http_endpoint: str = "https://bigquery.googleapis.com"
+    config_path: str = ""
     warnings: list[str] = dataclasses.field(default_factory=list)
     # Those of `warnings` that are about a relative spool_dir or state_dir, which
     # `doctor` fails on.
@@ -1451,6 +1474,7 @@ def _resolve_config(
         spool_dir="",
         state_dir="",
         user_id=default_user,
+        config_path=str(config_path),
         spool_dir_source="",
     )
     if global_config is not None:
@@ -1467,6 +1491,9 @@ def _resolve_config(
             cfg.global_warning = read_warning
             cfg.global_refused = True
         global_data = read_data if read_data is not None else {}
+    for top_key in global_data:
+        if top_key not in _GLOBAL_TOP_LEVEL_KEYS:
+            cfg.warnings.append(f"Ignored unknown global config key: {top_key}")
     defaults = global_data.get("defaults") if isinstance(global_data.get("defaults"), dict) else {}
     projects = global_data.get("projects") if isinstance(global_data.get("projects"), dict) else {}
     cfg.allow_workspace_destination_override = (
@@ -1540,11 +1567,32 @@ def _resolve_config(
                             "Ignored workspace-local dry_run=false (tighten-only)"
                         )
                     continue
+            if not workspace_local and label != "env" and key not in _GLOBAL_LAYER_KEYS:
+                layer_src = (
+                    "global:defaults"
+                    if label.startswith("global:defaults:")
+                    else ("global:project" if label.startswith("global:project:") else label)
+                )
+                cfg.warnings.append(f"Ignored unknown key in {layer_src}: {key}")
+                continue
             if key == "tags":
-                parsed_tags = _parse_config_tags(val)
-                if parsed_tags:
-                    cfg.tags.update(parsed_tags)
-                    applied = True
+                if val is not None:
+                    parsed_tags = _parse_config_tags(val)
+                    if parsed_tags is None:
+                        if workspace_local:
+                            tag_src = "workspace-local config"
+                        elif label.startswith("global:defaults:"):
+                            tag_src = "global:defaults"
+                        elif label.startswith("global:project:"):
+                            tag_src = "global:project"
+                        else:
+                            tag_src = label
+                        cfg.warnings.append(
+                            f"Ignored tags in {tag_src}: expected a JSON object"
+                        )
+                    elif parsed_tags:
+                        cfg.tags.update(parsed_tags)
+                        applied = True
             elif key == "agy_project":
                 if isinstance(val, str) and val.strip():
                     cfg.agy_project = _sanitize_project_name(val)
@@ -3892,6 +3940,22 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             _redact_display_line("; ".join(problems)),
             advisory=not cfg_enabled,
         )
+    elif not gcp_project or not dataset:
+        missing = [
+            name
+            for name, val in (("gcp_project", gcp_project), ("dataset", dataset))
+            if not val
+        ]
+        missing_text = " and ".join(missing)
+        verb = "are" if len(missing) > 1 else "is"
+        _record(
+            "config_resolution",
+            False,
+            f"enabled={cfg_enabled}, agy_project={getattr(cfg, 'agy_project', '')}, "
+            f"dest={gcp_project or '<unset>'}.{dataset or '<unset>'}.{table} "
+            f"(tracing is disabled; {missing_text} {verb} unset)",
+            advisory=True,
+        )
     else:
         _record(
             "config_resolution",
@@ -4713,7 +4777,10 @@ _SETTING_NAMES = frozenset({
     "user_id",
     "version",
 })
-_KEY_WARNING_RE = re.compile(r"(Ignored \w+ workspace-local key: )(.*)", re.DOTALL)
+_KEY_WARNING_RE = re.compile(
+    r"(Ignored (?:\w+ workspace-local key|unknown (?:global config key|key in (?:global:(?:defaults|project)|config))): )(.*)",
+    re.DOTALL,
+)
 
 
 def _config_warnings(cfg: Any, *, config_name: str | None = None) -> list[str]:
@@ -5685,6 +5752,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         gcp_project=args.gcp_project,
         dataset=args.dataset,
         table=args.table,
+        location=args.location,
         agy_project=args.agy_project,
         privacy_mode=args.privacy_mode,
         partition_expiration_days=args.partition_expiration_days,
@@ -5716,6 +5784,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--project", "--gcp-project", dest="gcp_project", default=None)
     p_init.add_argument("--dataset", default=None)
     p_init.add_argument("--table", default=None)
+    p_init.add_argument(
+        "--location",
+        default=None,
+        help="BigQuery dataset location/region (e.g. US, EU, us-central1).",
+    )
     p_init.add_argument("--agy-project", default=None)
     p_init.add_argument(
         "--privacy-mode", default=None, choices=("full", "metadata_only")

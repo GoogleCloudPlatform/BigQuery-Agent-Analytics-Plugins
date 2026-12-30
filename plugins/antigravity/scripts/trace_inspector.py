@@ -2079,14 +2079,78 @@ def _mode_warnings(opts: _ViewOptions, has_stored_meta: bool) -> list[str]:
     return warnings
 
 
+# The settings a config file can hold; kept in sync with config.KNOWN_SETTING_NAMES
+# for fallback resolution when config.py is unavailable.
+_SETTING_NAMES = frozenset({
+    "access_token_command",
+    "agy_project",
+    "allow_workspace_destination_override",
+    "auto_create_table",
+    "batch_size",
+    "dataset",
+    "defaults",
+    "dry_run",
+    "enabled",
+    "gcp_project",
+    "http_endpoint",
+    "http_timeout_s",
+    "location",
+    "max_batch_bytes",
+    "max_retry_age_s",
+    "max_row_bytes",
+    "partition_expiration_days",
+    "privacy_mode",
+    "projects",
+    "record_hostname",
+    "spool_dir",
+    "state_dir",
+    "table",
+    "tags",
+    "user_id",
+    "version",
+})
+_KEY_WARNING_RE = re.compile(
+    r"(Ignored (?:\w+ workspace-local key|unknown (?:global config key|key in (?:global:(?:defaults|project)|config))): )(.*)",
+    re.DOTALL,
+)
+
+
+def _redact_config_warning(warning: str, *, config_name: str | None = None) -> str:
+    """Redacts unknown config key names and custom config file names."""
+    config_mod = _import_sibling("config")
+    helper = getattr(config_mod, "redact_config_warning", None) if config_mod is not None else None
+    if callable(helper):
+        return str(helper(warning, config_name=config_name))
+    key = _KEY_WARNING_RE.fullmatch(warning)
+    if key is not None:
+        if key.group(2) not in _SETTING_NAMES:
+            return f"{key.group(1)}[REDACTED] (see status)"
+        return warning
+    if config_name and config_name != "bqaa.json":
+        return re.sub(rf"(config file:? ){re.escape(config_name)}", r"\1(custom path)", warning)
+    return warning
+
+
 def _config_warnings(cfg: Any) -> list[str]:
-    """Problems found while loading the config, redacted and capped as `status` shows them."""
+    """Problems found while loading the config, with unknown keys and custom paths redacted."""
     raw = getattr(cfg, "warnings", None)
-    if not isinstance(raw, (list, tuple)):
+    if not isinstance(raw, (list, tuple)) or not raw:
         return []
+    raw_cfg_path = getattr(cfg, "config_path", None)
+    cfg_path_text = (
+        os.fspath(raw_cfg_path)
+        if isinstance(raw_cfg_path, (str, os.PathLike))
+        else ""
+    )
+    config_name = (
+        os.path.basename(cfg_path_text.replace("\\", "/")) or None
+        if cfg_path_text
+        else None
+    )
     found: list[str] = []
     for item in raw:
-        text = _redacted_display(str(item), _MAX_WARNING_CHARS)
+        redacted = _redact_config_warning(str(item), config_name=config_name)
+        text = _redacted_display(redacted, _MAX_WARNING_CHARS)
         if text and text not in found:
             found.append(text)
     return found
