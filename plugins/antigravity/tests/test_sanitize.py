@@ -25271,6 +25271,15 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "bash -c 'mysql -p'\"env;pw_123\" db",
         "bash -c 'curl -u \"bob:'\"pw_123\"'\" https://x.example'",
         "bash -c 'mysql -p'!pw_123 db",
+        "bash -c 'mysql -p'_pw_123 db",
+        "bash -c 'mysql -p'\":12345\"pw_123 db",
+        "bash -c 'mysql -px'\"env pw_123\" db",
+        "bash -c 'curl -u '\"bob:x;pw_123 https://x.example\"",
+        'N="$(mysql -p": \\"pw_123\\"" db)"',
+        "docker exec mysql env -i curl -u bob:pw_123 https://x.example",
+        "ssh mysql sudo -n redis-cli -a pw_123 ping",
+        "curl -u $(whoami):pw_123 https://x.example",
+        "curl -u `whoami`:pw_123 https://x.example",
         "bash -c 'curl -u >/dev/null'\" bob:pw_123 https://x.example\"",
         "grep 'token=' f; mysql -p'pw_123' && echo 'done'",
         "curl x&/usr/bin/mysql</dev/null -ppw_123",
@@ -25835,6 +25844,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
               'curl -u "$(CMD)" https://x.example',
               'curl -u "a$(CMD)b:pw_2" https://x.example',
               'curl -u "$(CMD)":pw_2 https://x.example',
+              "curl -u $(CMD):pw_2 https://x.example",
+              "curl -u `CMD`:pw_2 https://x.example",
               'curl --user="$(CMD):pw_2" https://x.example',
               'curl "-u$(CMD):pw_2" https://x.example',
               'curl -x p:1 --proxy-user "$(CMD):pw_2" -u "$(CMD):pw_2" y',
@@ -26381,6 +26392,15 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         bash -c 'mysql -p'"{{pw_1 pw_2}}"'{{pw_3}}' db
         bash -c 'mysql -p'"{{pw_1 pw_2}}"' db'
         bash -c 'mysql -p'"{{pw_1}} " db
+        # Text with no quotes after the string. A string in other quotes or
+        # the first one goes on after it.
+        bash -c 'mysql -p'"{{pw_1}}"{{_pw_2}} db
+        bash -c 'mysql -p'"{{pw_1}}"{{pw_2}}' db'
+        bash -c 'mysql -p'"{{pw_1}}"{{pw_2}}' && echo 'done'
+        bash -c 'mysql -p''{{pw_1}}'{{pw_2}}' db'
+        bash -c 'mysql -p'"{{pw_1}}"{{pw_2}}"{{pw_3 x}}"' db'
+        bash -c 'mysql -p'"{{pw_1}}"{{pw_2}}" -h db"
+        bash -c 'curl -u bob:'"{{pw_1}}"{{pw_2}}' https://x.example' -x y
         bash -c 'mysql -p'"{{pw_1 pw_2}}
         bash -c 'curl -u '"bob:{{pw_1 pw_2}}" https://x.example
         # Text that looks like JSON or like a command.
@@ -26390,6 +26410,14 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         bash -c 'curl -u bob:'"{{}pw_1}}" https://x.example
         bash -c 'mysql -p'"{{]pw_1}}" db
         bash -c 'mysql -p'"{{,12345}}" db
+        bash -c 'mysql -p'"{{:12345}}"{{pw_2}} db
+        bash -c 'mysql -p'"{{,12345}}"{{pw_2}} db
+        bash -c 'mysql -p'"{{}}}"{{pw_2}} db
+        bash -c 'mysql -p'"{{:12345}}
+        bash -c 'mysql -p'"{{}pw_1 x}}
+        bash -c 'mysql -p{{pw_1}}'"{{env pw_2}}" db
+        bash -c 'mysql -p{{pw_1}}'"{{#env pw_2}}" db
+        bash -c 'mysql -p{{pw_1}}'"{{mysql pw_2}}" db
         bash -c 'mysql -p'"{{!?}}" db
         bash -c 'mysql -p'"{{time}}" db
         bash -c 'mysql -p'"{{env pw_1}}" db
@@ -26403,6 +26431,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         bash -c 'curl -u "'"$U:{{$P}}"'" https://x.example'
         bash -c "mysql -p'"'{{pw_1 pw_2}}'"' db -h 'x y'" && ls 'a b'
         bash -c "mysql -p'"{{$PW}}"' db"
+        bash -c 'mysql -p"{{m}}'{{y}}"{{x pw_1}}"'" db'
+        bash -c 'mysql -p"'"{{pw_1}}"{{pw_2}}"{{'}}"'{{ && mysql -p}}"{{:pw_3" x}}
+        bash -c 'mysql -p"{{pw_1}}'{{pw_2}} x
+        ssh h 'curl -u "bob:{{pw_1}}'"{{$X}}"{{pw_2}}'{{x}}" x' && echo "ok"
         ssh h 'sh -c '\''mysql -p"'"{{pw_1}}"'" db'\'''
         # A redirection before the password.
         bash -c 'curl -u >/dev/null'" bob:{{pw_1}} https://x.example"
@@ -26416,6 +26448,11 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         # Other arguments stay.
         bash -c 'curl -u '"$USER"':{{pw_1}} https://x.example'
         bash -c 'curl -u '"bob:{{pw_1}} https://x.example"
+        bash -c 'curl -u '"bob:{{pw_1;pw_2}} https://x.example"
+        bash -c 'curl -u '"bob:{{pw_1 pw_2}} https://x.example"
+        bash -c 'curl -u bo'"b:{{pw_1;pw_2}} -s https://x.example"
+        bash -c 'curl -u '"bob:{{'pw_1 -x'}} https://x.example"
+        Ran "mysql -p{{pw_1}}"'env -i curl -u bob:{{pw_2}} x'
         bash -c 'mysql -p{{pw_1}}'" -h db app"
         bash -c 'curl -u "bob:{{pw_1}}"'" https://x.example"
         bash -c 'curl -u "bob:{{pw_1 pw_2}}"'" "'https://x.example'
@@ -26428,9 +26465,15 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         x 'mysql -p'", "b", 5]
         ['x "mysql -p"', 'b', 5]
         {'x "curl -u bob"': "b", 'c': 5}
+        x 'mysql -p'","b",5]
         x 'mysql -p'"}, {"b": 5}
         x 'mysql -p'"], ["b"]
+        {"x 'mysql -p'":5,"b":"c"}
+        {"x 'mysql -p'": -5.2e3, "b": null}
+        {"a": ["x 'mysql -p'", [true, "b"]]}
+        {"a": "{\"x 'mysql -p'\": \"b\"}"}
         Use 'sshpass -p'! Or 'redis-cli -a'? Yes.
+        _'mysql -p'_ and 'sshpass -p'!! ok
         [1, "curl -u bob\nid:5 done"]
         curl -u [REDACTED:github-token]
     '''
@@ -26446,6 +26489,27 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         # As after `'mysql -p'PW`, the rest of the line may be in the string.
         ("bash -c 'mysql -p'!pw_1 db", "bash -c 'mysql -p[REDACTED]"),
         ("bash -c 'mysql -p'@pw_1 db", "bash -c 'mysql -p[REDACTED]"),
+        ("bash -c 'mysql -p'!!pw_1 db", "bash -c 'mysql -p[REDACTED]"),
+        ("bash -c 'mysql -p'_pw_1 db", "bash -c 'mysql -p[REDACTED]"),
+        ("bash -c 'curl -u bob:'_pw_1 x", "bash -c 'curl -u bob:[REDACTED]"),
+        ("bash -c 'mysql -p'_pw_1' db'", "bash -c 'mysql -p[REDACTED] db'"),
+        ("x 'mysql -p'\": 5\n}", "x 'mysql -p'\": 5\n}"),
+        # A command right after a quote that never closes is still read.
+        (
+            "bash -c 'curl -u \"bob:pw_1'mysql -ppw_2",
+            "bash -c 'curl -u \"bob:[REDACTED]'mysql -p[REDACTED]",
+        ),
+        # This quote closes no string that is open.
+        ("'mysql -p'''\"'\"'$'", "'mysql -p'''\"'\"'$'"),
+        # Quotes in a `$(...)` are no quotes of JSON text around it.
+        (
+            'N="$(mysql -p": \\"pw_1\\"" db)" && echo "ok"',
+            'N="$(mysql -p[REDACTED] db)" && echo "ok"',
+        ),
+        (
+            'N="$(mysql -p", \\"pw_1\\"" db)"',
+            'N="$(mysql -p[REDACTED] db)"',
+        ),
     ])
 
   def test_short_flag_passwords_after_a_key_in_quotes(self) -> None:
@@ -26905,6 +26969,48 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "sudo -u mysql strace -C mkdir -p /backup",
     ))
 
+  def test_short_flags_after_a_wrapper_in_a_container(self) -> None:
+    """The container or host may have the name of a client. A program that
+    runs the command and its flags may come after it."""
+    self._assert_short_flags_mask_pw((
+        "docker exec mysql env -i curl -u bob:pw_1 https://x.example",
+        "docker exec db env -i curl -u bob:pw_1 https://x.example",
+        "docker exec -it mysql env -i A=b mysql -ppw_1 db",
+        "docker exec mysql nice -n 5 curl -u bob:pw_1 x",
+        "docker exec mysql mysql -ppw_1 db",
+        "ssh mysql sudo -n redis-cli -a pw_1 ping",
+        "ssh me@mysql sudo -n -u app redis-cli -a pw_1 ping",
+        "ssh mysql /usr/bin/env -i curl -u bob:pw_1 x",
+        # These flags hold no password.
+        "docker exec mysql env -i mkdir -p a",
+        "docker exec mysql time -p ls",
+    ))
+
+  def test_short_flag_user_names_from_a_command_with_no_quotes(self) -> None:
+    """`curl -u $(whoami):PW` has its user name from a command."""
+    self._assert_short_flags_mask_pw((
+        "curl -u $(whoami):pw_1 https://x.example",
+        "curl -u `whoami`:pw_1 https://x.example",
+        "curl -u$(whoami):pw_1 x",
+        "curl -U `id -un`:pw_1 x",
+        "curl -u $(echo a:b):pw_1 x",
+        "curl -u bob:pw_1 $(echo c:d) -d e:f",
+        "bash -c 'curl -u $(whoami):pw_1 x'",
+        'bash -c "curl -u \\$(whoami):pw_1 x"',
+        'N="$(curl -u $(whoami):pw_1 x)"',
+        # No password.
+        "curl -u $(cat a:b) https://x.example",
+        "curl -u $(whoami https://x.example",
+        "curl -u `whoami` https://x.example",
+        "curl -u `a:b` x",
+        "Run `curl -u bob`: `x`:y",
+        "Use `curl -u`, or `x`:y",
+    ))
+    self._assert_short_flag_cases((
+        ("curl -u bob:$(cat pw_1) x", "curl -u bob:[REDACTED] x"),
+        ('curl -u $(echo "a b"):"pw_1 x" y', None),
+    ))
+
   def test_short_flags_that_hold_no_password_stay(self) -> None:
     """The same letters mean other things to other commands, and a known
     command may have no password after its flag."""
@@ -27108,6 +27214,13 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "x 'curl -u a'\" -b ",
         "x 'sshpass -p >'\"a",
         "x 'sshpass -p >'\"a\"' ",
+        "x 'mysql -p'\"a\"b",
+        "x 'mysql -p\"a'b",
+        "x 'mysql -pa'\"env a ",
+        "x 'curl -u '\"bob:a ",
+        "curl -u $(",
+        "curl -u `a`",
+        "docker exec mysql env -i ",
         "x \"curl -u a\\n\\n",
         "curl -u > ls ",
         "<p>",
