@@ -493,6 +493,17 @@ class _Aside:
             return True
         return line is not None and _row_digest(line) in self.digests
 
+    def has_place_for(self, line: bytes | None, pending_prefix: str | None) -> bool:
+        """Whether a pending row with this id may take the place of the sealed one in its copy.
+
+        It may when it is that row (see ``lists``). A row no load job carries
+        has no digest to compare, and can be the sealed one in another form:
+        it may as well, unless the sealed file has an outbox batch. The hook
+        writes the rows of that one again in files of the same batch, and
+        a row of any other file must leave the place to them.
+        """
+        return self.lists(line, pending_prefix) or (line is None and self.prefix is None)
+
     def shares_batch(self, pending_prefix: str | None) -> bool:
         """Whether a pending file of this outbox batch prefix is of the same outbox batch."""
         return pending_prefix is not None and pending_prefix == self.prefix
@@ -3005,7 +3016,6 @@ class _Run:
         pending_prefix = _outbox_batch_prefix(path.name)
         keep: list[int] = []
         follow: list[_Turned] = []  # rows for a copy of their batch
-        joined: set[str] = set()  # the ids of the sealed rows in ``follow``
         places: dict[tuple[int, bool], dict[str, set[bytes]]] = {}  # see _places
         skipped_loaded = 0
         for at, row_id in enumerate(ids):
@@ -3029,12 +3039,9 @@ class _Run:
                 keep.append(at)
                 continue
             turned = _Turned(row_id, rows[at], lines[at], found)
-            if found.late and (same or lines[at] is None):
+            if found.late and found.has_place_for(lines[at], pending_prefix):
                 follow.append(turned)
-                joined.add(row_id)
                 continue
-            if not same and sealing and not on_purpose and row_id in joined:
-                continue  # one load job takes the first row of an event in a file
             # A row the hook wrote again is not looked for in the pending files.
             where = (id(found.entry), on_purpose or not same)
             if where not in places:
@@ -4756,9 +4763,7 @@ class _Run:
                     continue
                 if self._is_loaded(row_id, line, pending_prefix, listed):
                     continue
-                if line is not None and not any(
-                    found.lists(line, pending_prefix) for found in wanted[row_id]
-                ):
+                if not any(found.has_place_for(line, pending_prefix) for found in wanted[row_id]):
                     continue  # another version: not the row this batch was sealed with
                 if source is None:
                     source = {key: value for key, value in envelope.items() if key != "rows"}

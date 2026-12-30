@@ -7272,11 +7272,13 @@ class UncertainTest(_ExporterTestBase):
         self.clock.advance(50)
         self.assertEqual(self._run(force=True), _DONE)
         found = [_row("a-0"), _row("a-2")]
-        (entry,) = self._uncertain()
+        other, entry = sorted(self._uncertain(), key=lambda copy: len(copy["rows"]))
         self.assertEqual((entry["rows"], entry["rows_sha256"]), (found, _rows_sha256(found)))
         # One sealed row takes one row: the second row of a-2 is no row of the batch.
-        self.assertEqual(self._counters(), (2, 0, 0, 0))
-        self.assertEqual(self._handled(), (1, 2))
+        # Its content is nowhere else, so it waits in a file of its own.
+        self.assertEqual(other["rows"], [_row("a-2", span_id="2" * 16)])
+        self.assertEqual(self._counters(), (3, 0, 0, 0))
+        self.assertEqual(self._handled(), (0, 2))
         self.assertEqual(self._upload_ids(), [_JOB0])
         self.assertEqual(self._pending_names(), [])
 
@@ -14008,8 +14010,8 @@ class ChangedContentTest(_ExporterTestBase):
             "neither is the sealed one": ["corrected", "again"],
         }
         for name, texts in cases.items():
-            for together in (True, False):
-                with self.subTest(name, together=together):
+            for together, enabled in ((True, True), (True, False), (False, True), (False, False)):
+                with self.subTest(name, together=together, enabled=enabled):
                     self._fresh()
                     entry = self._entry(self._version("first"), copied="")
                     self._write_record(("uncertain", entry))
@@ -14017,10 +14019,81 @@ class ChangedContentTest(_ExporterTestBase):
                     for n, part in enumerate([rows] if together else [[row] for row in rows]):
                         self._envelope(f"x-{n}.json", part)
                         if not together:
-                            self._run(enabled=False)
-                    self._run(enabled=False)
+                            self._run(enabled=enabled, force=True)
+                    self._run(enabled=enabled, force=True)
                     self.assertEqual(self._texts(*self._uncertain_files()), sorted(texts))
                     self.assertEqual(self._pending_names(), [])
+
+    def test_a_file_with_the_sealed_row_and_another_version_loses_neither(self) -> None:
+        # One load job would take the first row of an event in a file. Neither of these
+        # goes into one: the order in the file must not decide what is kept.
+        for texts in (["first", "corrected"], ["corrected", "first"]):
+            for how in ("load jobs on", "load jobs off", "streaming"):
+                with self.subTest(texts=texts, how=how):
+                    self._fresh()
+                    entry = self._entry(self._version("first"), copied="")
+                    self._write_record(("uncertain", entry))
+                    path = self._envelope("x.json", [self._version(text) for text in texts])
+                    self._screen(path, how)
+                    self.assertEqual(self._pending_names(), [])
+                    self.assertEqual(self.stats.get("rows_uncertain"), 2)
+                    self.assertEqual(self.stats.get("rows_already_handled", 0), 0)
+                    # The sealed row has the place in the copy, whichever came first.
+                    copies = {path.name: self._texts(path) for path in self._uncertain_files()}
+                    self.assertEqual(
+                        copies.pop(batch_exporter._uncertain_name(entry, _seal_job(1))), ["first"]
+                    )
+                    self.assertEqual(list(copies.values()), [["corrected"]])
+                    # Someone releases both, and each is sent once.
+                    self.assertEqual(len(self._released()), 2)
+                    self._until_quiet(force=True)
+                    self.assertEqual(self._in_table(), ["corrected", "first"])
+
+    def test_a_row_of_another_file_leaves_the_place_to_the_outbox_batch(self) -> None:
+        # A row with content_parts has no digest to compare. The hook writes the rows of
+        # this batch again in files of the same batch, and other.json is none of them.
+        name = "20261230T050000Z-abc123-b00{}-{}.json"
+        first = self._version("first")
+        other = {key: value for key, value in first.items() if key != "content"}
+        other["content_parts"] = [{"text": "other"}]
+        denied = ("status", 403, _error(403, "Access Denied: Job", "accessDenied"))
+        for when in ("after the batch ended", "while its job is on the way"):
+            for enabled in (True, False):
+                with self.subTest(when, enabled=enabled):
+                    self._fresh()
+                    sealed = name.format(0, "0" * 16)
+                    if when == "after the batch ended":
+                        entry = self._entry(first, name=sealed, copied="")
+                        self._write_record(("uncertain", entry))
+                        self._envelope("other.json", [other])
+                    else:
+                        source = self._envelope(sealed, [first])
+                        self.server.faults["upload"].append(_UNAVAILABLE)
+                        self.server.faults["job"].extend([denied] * 40)
+                        self._run(max_retry_age_s=1500, force=True)
+                        self.assertIsNotNone(self._manifest())
+                        os.unlink(source)
+                        self._envelope("other.json", [other])
+                        for _ in range(4):
+                            self.clock.advance(700)
+                            self._run(max_retry_age_s=1500, force=True)
+                        self.server.faults.clear()
+                    self._run(enabled=enabled, force=True)
+                    self.assertIsNone(self._manifest())
+                    self.assertEqual(self._pending_names(), [])
+                    self.assertEqual([copy["rows"] for copy in self._uncertain()], [[other]])
+                    # The outbox is recovered: the row of the batch still has its place.
+                    self._envelope(name.format(1, "1" * 16), [first])
+                    self._run(enabled=enabled, force=True)
+                    self.assertEqual(self._pending_names(), [])
+                    ((job_id, _, _),) = self._record_jobs()
+                    (entry,) = self._record()["batches"][0]["files"]
+                    self.assertNotIn("copied", entry)
+                    copies = {path.name: path for path in self._uncertain_files()}
+                    kept = copies.pop(batch_exporter._uncertain_name(entry, job_id))
+                    self.assertEqual(self._texts(kept), ["first"])
+                    (parked,) = copies.values()
+                    self.assertEqual(json.loads(parked.read_bytes())["rows"], [other])
 
     def test_a_call_stopped_after_that_version_was_set_aside_keeps_it_once(self) -> None:
         entry = self._entry(self._version("first"))
