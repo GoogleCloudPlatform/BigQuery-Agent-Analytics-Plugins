@@ -425,8 +425,9 @@ def step_is_of_other_call(
 
   A transcript that starts over uses the same step numbers again, and a step can be
   written long after its call ended. So a step with the number of the call can be of
-  a later call, or of an earlier one, which ended at `after_ms`. The call ID or else
-  the time in the step tells. If neither does, another result than the hook saw does.
+  a later call, or of an earlier one, which ended at `after_ms`, or which no hook saw,
+  before the turn of this call began at `turn_ms`. The call ID or else the time in the
+  step tells. If neither does, another result than the hook saw does.
   Not so if the step can only be of this call: it is not from before the end of an
   earlier call with the number, and the turn of this one, `trace_id`, is not over.
   """
@@ -435,6 +436,9 @@ def step_is_of_other_call(
     return False
   after_ms, ended_ms = meta.get("after_ms"), meta.get("ended_ms")
   created_ms = _created_ms(step)
+  turn_ms = meta.get("turn_ms") or 0
+  if created_ms is not None and created_ms // 1000 < turn_ms // 1000:
+    return True
   if _time_shows_call(created_ms, meta):
     return False
   if created_ms is None:

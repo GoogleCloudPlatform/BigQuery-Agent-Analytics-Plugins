@@ -2296,6 +2296,91 @@ class InspectAndTailTests(unittest.TestCase):
                 (row,) = self._transcript_tool_rows()
                 self.assertEqual(row.get("tool_call_id"), None)
 
+    def test_step_from_before_the_turn_of_a_call_is_not_its_step(self) -> None:
+        # No hook saw the call of the first turn. That turn's planner step is read before it
+        # ends, and the step of the call only in the next one or later.
+        log = self.root / "log.jsonl"
+        run, failed = {"name": "run_command"}, "Command exited with code 2."
+        turn = {"invocationNum": 0, "initialNumSteps": 1}
+        stop = {"terminationReason": "COMPLETED", "fullyIdle": True}
+        call = {"toolCall": {**run, "id": "tc-b"}}
+        new = {**call, "stepIdx": 3}
+        start = (28.2, "PreToolUse", new)
+        end = (30.2, "PostToolUse", {**new, "result": failed})
+        # The start of the newer call can be missing, or come after an end without a step.
+        hooks = {
+            "both": [start, end],
+            "end": [end],
+            "late start": [
+                (30.2, "PostToolUse", {**call, "result": failed}),
+                (30.4, "PreToolUse", new),
+            ],
+        }
+        # Planner calls mostly have no ID.
+        named, unnamed = [{**run, "id": "tc-a"}], [run]
+        reads = (30.2, 31, 40, 60)  # The end of the newer call, or a later hook.
+        cases = [("full", named, "both", read) for read in reads]
+        cases += [("metadata_only", named, "both", 40), ("full", unnamed, "both", 40)]
+        cases += [("full", unnamed, "end", read) for read in (30.2, 40)]
+        cases += [("full", unnamed, "late start", 40)]
+        for mode, calls, seen, read in cases:
+            case = {"mode": mode, "calls": calls, "seen": seen, "read": read}
+            with self.subTest(**case), self._hooks_at_set_times(log, mode) as (hook, at):
+                plan = {"step_index": 2, "type": "PLANNER_RESPONSE", "tool_calls": calls}
+                plan["created_at"] = at(2)
+                step = {"step_index": 3, "type": "RUN_COMMAND", "created_at": at(3)}
+                step["content"] = "Command exited with code 0."
+                for second, event, payload in (
+                    (0.5, "PreInvocation", turn),
+                    (6.5, "Stop", stop),
+                    (25.5, "PreInvocation", turn),
+                    *hooks[seen],
+                    (31, "PostInvocation", {"invocationNum": 0}),
+                    (40, "Stop", stop),
+                    (50, "PreInvocation", turn),
+                    (60, "Stop", stop),
+                ):
+                    if second in (6.5, read):
+                        log.write_bytes(_jsonl([plan] if second == 6.5 else [plan, step]))
+                    hook(second, event, **payload)
+                listed, _ = self._tool_ends()
+                self.assertIn(("run_command", "ERROR", 2, True), listed)
+                self.assertIn(("run_command", "OK", 0, False), listed)
+                (row,) = self._transcript_tool_rows()
+                self.assertEqual(row.get("tool_call_id"), None)
+
+    def test_step_of_a_call_is_its_step_whenever_its_start_is_seen(self) -> None:
+        log = self.root / "log.jsonl"
+        turn = {"invocationNum": 0, "initialNumSteps": 1}
+        stop = {"terminationReason": "COMPLETED", "fullyIdle": True}
+        run = {"name": "run_command", "id": "tc-b"}
+        start, end = {"stepIdx": 3, "toolCall": run}, {"toolCall": run, "result": "ok"}
+        # The second turn begins at 25.5 s, and the step is created in that second.
+        cases = (
+            ((25.8, "PreToolUse", start), (31.2, "PostToolUse", {**end, "stepIdx": 3})),
+            # The start is seen in the turn after that, and the end has no step.
+            (
+                (30.2, "PostToolUse", end),
+                (31, "Stop", stop),
+                (32, "PreInvocation", turn),
+                (32.2, "PreToolUse", start),
+            ),
+        )
+        for hooks in cases:
+            with self.subTest(hooks=hooks), self._hooks_at_set_times(log) as (hook, at):
+                for second, event, payload in (
+                    (0.5, "PreInvocation", turn),
+                    (6.5, "Stop", stop),
+                    (25.5, "PreInvocation", turn),
+                    *hooks,
+                ):
+                    hook(second, event, **payload)
+                step = {"step_index": 3, "type": "RUN_COMMAND", "content": "ok"}
+                log.write_bytes(_jsonl([{**step, "created_at": at(25)}]))
+                hook(40, "Stop", **stop)
+                (row,) = self._transcript_tool_rows()
+                self.assertEqual(row.get("tool_call_id"), "tc-b")
+
     def test_end_takes_its_step_unless_the_planner_names_the_ids_of_others(self) -> None:
         log = self.root / "log.jsonl"
         run = {"name": "run_command"}

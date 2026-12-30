@@ -39477,6 +39477,7 @@ class TestParityAndTranscript(unittest.TestCase):
                 "exit_code": 2,
                 "ended_ms": 100,
                 "after_ms": 50,
+                "turn_ms": 60,
                 "trace_id": trace_h,
                 "stale": True,
                 "failed": True,

@@ -2663,7 +2663,7 @@ def _sanitize_step_tool_meta(raw: Any) -> dict[str, dict[str, Any]]:
     code = v.get("exit_code")
     if isinstance(code, int) and not isinstance(code, bool):
       entry["exit_code"] = code
-    for at in ("ended_ms", "after_ms"):
+    for at in ("ended_ms", "after_ms", "turn_ms"):
       ms = v.get(at)
       if isinstance(ms, int) and not isinstance(ms, bool) and ms > 0:
         entry[at] = ms

@@ -2319,17 +2319,27 @@ def _mark_ended_tool_meta(
       entry["stale"] = True
 
 
-def _next_tool_meta(previous: Any, tool_call_id: str) -> dict[str, Any]:
+def _next_tool_meta(
+    previous: Any, tool_call_id: str, turn: Mapping[str, Any]
+) -> dict[str, Any]:
   """Metadata for a call whose step has this metadata of a previous call, if any.
 
-  The step of that call can still be written, so this keeps when it ended.
+  The step of that call can still be written, so this keeps when it ended. The same
+  goes for a call of an earlier turn that no hook saw. So if there was such a turn,
+  this also keeps when `turn`, the state of the turn of the new call, began.
   """
+  meta: dict[str, Any] = {}
+  turn_ms = turn.get("invocation_start_ms")
+  if turn_ms and int(turn.get("invocation_num") or 0) > 1:
+    meta["turn_ms"] = turn_ms
   if not isinstance(previous, Mapping):
-    return {}
+    return meta
   after_ms = previous.get("after_ms")
   if not tool_call_id or previous.get("tool_call_id") != tool_call_id:
     after_ms = previous.get("ended_ms") or after_ms
-  return {"after_ms": after_ms} if after_ms else {}
+  if after_ms:
+    meta["after_ms"] = after_ms
+  return meta
 
 
 def _pop_tool_span_entry(
@@ -10102,7 +10112,10 @@ def handle_hook(
           if not is_own and (
               not isinstance(meta_entry, dict) or meta_entry.get("stale")
           ):
-            meta_entry = _next_tool_meta(meta_entry, tool_call_id)
+            is_current = trace_id == st.get("trace_id")
+            meta_entry = _next_tool_meta(
+                meta_entry, tool_call_id, st if is_current else {}
+            )
             step_tool_meta[str(step_idx)] = meta_entry
             is_own = True
           # Otherwise a call that ended after this one has the step now.
@@ -10138,7 +10151,7 @@ def handle_hook(
         if has_step_idx:
           step_tool_meta[str(step_idx)] = {
               **_next_tool_meta(
-                  step_tool_meta.get(str(step_idx)), tool_call_id
+                  step_tool_meta.get(str(step_idx)), tool_call_id, st
               ),
               "tool_name": tool_name,
               "tool_call_id": tool_call_id,
@@ -10267,7 +10280,7 @@ def handle_hook(
                 or (span_entry and meta_entry.get("span_id") == tool_span)
             )
         ):
-          meta_entry = _next_tool_meta(meta_entry, tool_call_id)
+          meta_entry = _next_tool_meta(meta_entry, tool_call_id, st)
           step_tool_meta[str(step_idx)] = meta_entry
         meta_entry.pop("stale", None)
         meta_entry.pop("planned", None)
