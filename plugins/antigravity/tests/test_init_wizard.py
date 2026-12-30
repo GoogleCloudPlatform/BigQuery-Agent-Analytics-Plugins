@@ -322,6 +322,80 @@ class TestInitWizard(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     init_wizard.validate_partition_expiration_days(bad_exp)
 
+    def test_init_flags_an_unrecognized_enabled_as_doctor_does(self) -> None:
+        """init warns about an enabled typo it leaves in place, and checks it as doctor.
+
+        A new project entry turns tracing on over a typo in the defaults, which
+        `doctor` fails, so init fails too and sends no smoke event. A typo that
+        keeps tracing off is only a warning in both.
+        """
+        dest = {"gcp_project": "demo-gcp-proj", "dataset": "agent_analytics"}
+        on, typo = {**dest, "enabled": True}, {**dest, "enabled": "falze"}
+        tail = ": failing closed with enabled=false (expected true or false)"
+        in_defaults = "Invalid enabled value in global:defaults" + tail
+        in_workspace = "Invalid workspace-local enabled value" + tail
+        in_env = "Invalid BQAA_TRACE_ENABLED value" + tail
+        trace_typo = {"BQAA_TRACE_ENABLED": "disabled"}
+        # (label, defaults, workspace-local config, environment, init flags, warnings about
+        #  a typo, tracing on)
+        cases: tuple[tuple[str, dict, dict, dict, list[str], list[str], bool], ...] = (
+            ("defaults", typo, {}, {}, [], [in_defaults], True),
+            ("defaults, preview", typo, {}, {}, ["--dry-run"], [in_defaults], True),
+            ("defaults, no doctor", typo, {}, {}, ["--skip-doctor"], [in_defaults], True),
+            ("workspace", on, {"enabled": "falze"}, {}, [], [in_workspace], False),
+            ("environment", on, {}, trace_typo, [], [in_env], False),
+            ("all", typo, {"enabled": 1}, trace_typo, [], [in_defaults, in_workspace, in_env], False),
+            # --global replaces the typo in the defaults, and valid values add nothing.
+            ("defaults, replaced", typo, {}, {}, ["--global"], [], True),
+            ("no typo", on, {}, {}, [], [], True),
+            ("opt-out", on, {"enabled": False}, {}, [], [], False),
+        )
+        local = self.workspace / ".agents" / "bqaa.json"
+        local.parent.mkdir()
+        self.config_path.parent.mkdir(parents=True)
+        where = ["--workspace", str(self.workspace), "--config", str(self.config_path)]
+        for label, defaults, ws_layer, extra_env, flags, invalid, enabled in cases:
+            with self.subTest(label):
+                self.server.inserted_rows.clear()
+                self.config_path.write_text(json.dumps({"defaults": defaults}), encoding="utf-8")
+                local.write_text(json.dumps(ws_layer), encoding="utf-8")
+                env = {**self.base_env, **extra_env}
+                init = ["init", "--non-interactive", *where, "--project", "demo-gcp-proj", *flags]
+                proc = self._run_cli([*init, "--json"], env=env)
+                payload = json.loads(proc.stdout)
+                self.assertIs(payload["effective"]["enabled"], enabled)
+                self.assertEqual(
+                    [w for w in payload["warnings"] if w.startswith("Invalid ")], invalid
+                )
+                # What `doctor` says about the config that init wrote.
+                doctor = self._run_cli(["doctor", *where, "--json"], env=env)
+                want = [c for c in json.loads(doctor.stdout)["checks"] if c["name"] == "enabled"]
+                if "--dry-run" in flags:
+                    # A preview saves nothing, so `doctor` still sees tracing off.
+                    self.assertEqual([c["advisory"] for c in want], [True])
+                    want = [{**c, "advisory": False} for c in want]
+                elif "--skip-doctor" not in flags:
+                    self.assertEqual(proc.returncode, doctor.returncode, proc.stdout)
+                self.assertEqual(
+                    [(c["ok"], c["advisory"], c["detail"]) for c in want],
+                    [(False, not enabled, "; ".join(invalid))] if invalid else [],
+                )
+                if "--skip-doctor" in flags:
+                    self.assertEqual(payload["doctor"]["checks"], [])
+                    continue
+                got = [c for c in payload["doctor"]["checks"] if c["name"] == "enabled"]
+                self.assertEqual(got, want)
+                failed = bool(invalid) and enabled
+                self.assertEqual((proc.returncode, payload["ok"]), (int(failed), not failed))
+                sent = enabled and not failed
+                self.assertEqual(len(self.server.inserted_rows), int(sent))
+                text = self._run_cli(init, env=env).stdout
+                for warning in invalid:
+                    self.assertIn(f"  Warning: {warning}\n", text)
+                if invalid:
+                    marker = "FAIL" if enabled else "WARN"
+                    self.assertIn(f"    [{marker}] enabled: {'; '.join(invalid)}\n", text)
+
     def test_config_partition_expiration_days_precedence_and_workspace_boundary(self) -> None:
         # Global defaults -> env -> project rule (and null clears default).
         cfg_path = config.save_global_config(
@@ -1242,23 +1316,29 @@ class TestInitWizard(unittest.TestCase):
         self.assertNotIn("bqaa init synthetic smoke event", row_json["content"] or "")
         self.assertEqual(json.loads(row_json["content"]), {"text_bytes": 31})
 
-        # 4. BQAA_TRACE_ENABLED=false kill switch skips live smoke.
-        self.server.inserted_rows.clear()
-        rc_ks, payload_ks, _ = init_wizard.run_init_wizard(
-            workspace=self.workspace,
-            config_path=self.config_path,
-            plugin_root=_PLUGIN_ROOT,
-            gcp_project="demo-gcp-proj",
-            dataset="agent_analytics",
-            table="agent_events",
-            non_interactive=True,
-            env=dict(self.base_env, BQAA_TRACE_ENABLED="false"),
-        )
-        self.assertEqual(rc_ks, 0)
-        self.assertFalse(payload_ks["effective"]["enabled"])
-        self.assertTrue(payload_ks["smoke"]["skipped"])
-        self.assertEqual(payload_ks["smoke"]["reason"], "disabled_by_env_kill_switch")
-        self.assertEqual(len(self.server.inserted_rows), 0)
+        # 4. BQAA_TRACE_ENABLED=false kill switch skips live smoke, and so does a value
+        # that is not recognized, which the warning does not call false.
+        for trace_value, invalid in (("false", 0), ("ture", 1)):
+            with self.subTest(BQAA_TRACE_ENABLED=trace_value):
+                self.server.inserted_rows.clear()
+                rc_ks, payload_ks, _ = init_wizard.run_init_wizard(
+                    workspace=self.workspace,
+                    config_path=self.config_path,
+                    plugin_root=_PLUGIN_ROOT,
+                    gcp_project="demo-gcp-proj",
+                    dataset="agent_analytics",
+                    table="agent_events",
+                    non_interactive=True,
+                    env=dict(self.base_env, BQAA_TRACE_ENABLED=trace_value),
+                )
+                self.assertEqual(rc_ks, 0)
+                self.assertFalse(payload_ks["effective"]["enabled"])
+                self.assertTrue(payload_ks["smoke"]["skipped"])
+                self.assertEqual(payload_ks["smoke"]["reason"], "disabled_by_env_kill_switch")
+                self.assertEqual(len(self.server.inserted_rows), 0)
+                told = [w for w in payload_ks["warnings"] if "BQAA_TRACE_ENABLED" in w]
+                self.assertEqual(len(told), 1 + invalid, payload_ks["warnings"])
+                self.assertIn("unrecognized", told[-1])
 
         # 5. BQAA_DRY_RUN=true without --dry-run writes config and does NOT claim "Init preview (dry-run)".
         dr_cfg = self.root / "env_dry_run" / "bqaa.json"
