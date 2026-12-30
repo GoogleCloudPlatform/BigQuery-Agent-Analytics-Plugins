@@ -81,6 +81,30 @@ WORKSPACE_DESTINATION_KEYS: frozenset[str] = frozenset({
     "location",
 })
 
+GLOBAL_TOP_LEVEL_KEYS: frozenset[str] = frozenset({
+    "version",
+    "defaults",
+    "projects",
+    "allow_workspace_destination_override",
+})
+
+GLOBAL_LAYER_KEYS: frozenset[str] = frozenset({
+    *WORKSPACE_ALLOWED_KEYS,
+    "allow_workspace_destination_override",
+    "partition_expiration_days",
+    "user_id",
+    "record_hostname",
+    "access_token_command",
+    "spool_dir",
+    "state_dir",
+    "http_endpoint",
+    "batch_size",
+    "max_batch_bytes",
+    "max_row_bytes",
+    "max_retry_age_s",
+    "http_timeout_s",
+})
+
 _TRUTHY = frozenset({"true", "1", "yes", "on"})
 _FALSY = frozenset({"false", "0", "no", "off"})
 _AGY_PROJECT_BAD_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -1516,6 +1540,10 @@ def _apply_trusted_layer(
 ) -> bool:
   """Applies a trusted global config layer. Returns True if enabled was set."""
   enabled_set = False
+  for key in layer:
+    if key not in GLOBAL_LAYER_KEYS:
+      cfg.warnings.append(f"Ignored unknown key in {layer_label}: {key}")
+
   if "allow_workspace_destination_override" in layer:
     b = _parse_bool(layer["allow_workspace_destination_override"])
     if b is not None:
@@ -1564,9 +1592,16 @@ def _apply_trusted_layer(
   if pm is not None:
     cfg.privacy_mode = pm
 
-  tags = _parse_tags(layer.get("tags"))
-  if tags:
-    cfg.tags.update(tags)
+  if "tags" in layer:
+    raw_tags = layer.get("tags")
+    if raw_tags is not None:
+      tags = _parse_tags(raw_tags)
+      if tags is None:
+        cfg.warnings.append(
+            f"Ignored tags in {layer_label}: expected a JSON object"
+        )
+      elif tags:
+        cfg.tags.update(tags)
 
   if "auto_create_table" in layer:
     b = _parse_bool(layer["auto_create_table"])
@@ -1720,9 +1755,14 @@ def _apply_workspace_layer(
             "Ignored workspace-local privacy_mode=full: cannot weaken metadata_only"
         )
     elif key == "tags":
-      parsed_tags = _parse_tags(value)
-      if parsed_tags:
-        cfg.tags.update(parsed_tags)
+      if value is not None:
+        parsed_tags = _parse_tags(value)
+        if parsed_tags is None:
+          cfg.warnings.append(
+              "Ignored tags in workspace-local config: expected a JSON object"
+          )
+        elif parsed_tags:
+          cfg.tags.update(parsed_tags)
     elif key == "auto_create_table":
       b = _parse_bool(value)
       if b is not None:
@@ -1925,6 +1965,10 @@ def resolve_config(
   enabled_overridden_by_project = False
 
   # Layer 5: Global config defaults & top-level lockdown flag.
+  for key in global_cfg:
+    if key not in GLOBAL_TOP_LEVEL_KEYS:
+      cfg.warnings.append(f"Ignored unknown global config key: {key}")
+
   if "allow_workspace_destination_override" in global_cfg:
     b = _parse_bool(global_cfg["allow_workspace_destination_override"])
     if b is not None:
