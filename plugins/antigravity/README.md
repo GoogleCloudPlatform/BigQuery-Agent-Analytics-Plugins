@@ -88,7 +88,9 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
 
   A reply has a time only if all of this holds:
   - **It is read in time**: by the call's own `PostInvocation` if the report
-    gives the reply's text, or by the `Stop` right after it. Until then, the
+    gives the reply's text or has neither `modelOutput` nor `modelThinking`, or
+    by the `Stop` right after it. A report without these fields, as Antigravity
+    CLI 1.6.5 sends it, comes after the call's steps. With an empty one, the
     rest of the call's part can still come, such as the reply of a retry. Any
     other hook in between ends the wait, except the reports below that are
     known to be another call's. So does a `Stop` of another execution (with
@@ -192,10 +194,11 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   - if the state directory is deleted during a conversation's first call, and
     both `SessionStart` and the call's start come again before any step but the
     prompt is written, the call gets the time since that later start;
-  - if a call is cut off and tried again without hooks, and neither its report
-    nor the `Stop` gives the reply's text, its first, incomplete reply can get
-    the time if the `Stop` reads it before the error or the second reply is
-    written;
+  - if a call is cut off and tried again without hooks, its first, incomplete
+    reply can get the time if it is read before the error or the second reply
+    is written: by the call's report, if that has neither `modelOutput` nor
+    `modelThinking`, or by the `Stop`, if neither the report nor the `Stop`
+    gives the reply's text;
   - a tool that runs within a call without hooks counts, if neither the reply
     nor the report lists it and its step is not written yet;
   - a reply of another call that stands exactly where the call's own reply
@@ -623,7 +626,8 @@ destination, privacy mode, and tags. Config resolution follows strict
 precedence (highest priority first):
 
 1. **Emergency kill switch**: `BQAA_TRACE_ENABLED` set to `false`, `0`, `no`, or
-   `off` disables all logging immediately.
+   `off` disables all logging immediately, and so does an unrecognized value,
+   such as `disabled`.
 2. **Workspace-local config**: first existing file in
    `.agents/bqaa.json` > `_agents/bqaa.json` > `.bqaa.json` at the primary
    workspace root.
@@ -693,6 +697,15 @@ precedence (highest priority first):
    `auto_create_table: true`, `access_token_command: []` (the built-in
    credential chain above).
 
+An unrecognized `enabled` value fails closed: anything but a JSON boolean or one
+of the strings `true`, `1`, `yes`, `on`, `false`, `0`, `no`, and `off`, such as
+`"falze"` or the number `1`, counts as `false` in the layer that sets it, as an
+unrecognized `dry_run` counts as `true`. `bqaa_agy.py status` lists it, and an
+unrecognized `BQAA_TRACE_ENABLED`, under `warnings`. The `enabled` check of
+`doctor` warns about it while tracing is off, and fails while a layer that takes
+precedence turns tracing on. `init` runs the same check, and its `warnings` list
+any such value it leaves in place. A null or blank value counts as not set.
+
 ### Local Data Directories
 
 The hooks queue rows in a spool directory until they are uploaded, and keep each
@@ -711,6 +724,14 @@ state directory. Each directory is the first of these that is set:
    of `TMPDIR`, `TEMP`, and `TMP` that is set, else the system temp directory
    (such as `/tmp`, or on Windows the user's temp folder), and `<uid>` is your
    numeric user ID (on Windows, your user name).
+
+`spool_dir`, `state_dir`, and their variables take an absolute path, or one that
+starts with `~/`. A relative path is ignored with a warning, and the next
+directory in the list is used: the hooks run in the plugin's install directory,
+which is replaced on a reinstall, and commands run in yours, so each would use a
+different directory. `status` lists the warning, and `doctor` and `init` fail
+their `data_dirs` check until the path is fixed. When `init` starts a new entry
+as a copy of a parent rule, it leaves a relative path out.
 
 The directories are created owner-only (`0700`). A temp directory can be emptied
 on reboot, which loses the rows still queued, including uploads that are retried
@@ -1363,6 +1384,11 @@ being written to spool or BigQuery:
   POSIX/Windows absolute paths while keeping event types, timestamps, latency,
   token counts, model name, tool name, byte lengths, `status`, `exit_code`,
   `error_code`, `agy_project`, and `tags`.
+- **An unrecognized `privacy_mode` fails closed**: A value other than `full` and
+  `metadata_only`, such as `metadata-only`, counts as `metadata_only` in every
+  config layer and in `BQAA_PRIVACY_MODE`. `status` lists it under `warnings`,
+  and the `privacy_mode` check of `doctor` fails, or only warns while tracing is
+  off. A null or blank value counts as not set.
 - **Local hook state & spool directory safety**: the per-conversation state
   file under `state_dir` keeps the agent's latest reply only for the `Stop`-time
   `AGENT_RESPONSE` fallback: redacted and capped like row content, or just its
@@ -1445,11 +1471,14 @@ In any path setting, a leading `./~` (`.\~` on Windows), as in `./~build`,
 is never expanded: it names `~build` in the current directory.
 
 `bqaa_agy.py enable` and `disable` without `--local` rewrite the global config
-file. A missing file starts a new config, and so does one that cannot be read
+file. A missing file starts a new config. One that exists but cannot be read
 (the [security boundary](#workspace-security-boundary-safe-by-default-tighten-only)
-section lists the reasons), so what it held is lost. To keep it, look at the
-`warnings` of `bqaa_agy.py status --json` first and fix the file they name. The
-new file replaces a symlink at that path; the file it pointed to stays as it was.
+section lists the reasons, such as invalid JSON) may hold opt-outs or limits, so
+they refuse it: they exit `1`, name the file, and leave it as it was. Fix that
+file, or move it away to start a new config, then run the command again. A path
+such as `missing/../bqaa.json` counts as the `bqaa.json` that it leads to once the
+save has created `missing`. The new file replaces a symlink at that path; the file
+it pointed to stays as it was.
 A `"defaults"` (with `--global`) or `"projects"` value that is not a JSON object
 is replaced too: the hooks ignore it.
 
@@ -1472,7 +1501,7 @@ changes no file, and gives the same command without `--local`, which saves the
 destination and the other settings given in the workspace's project rule.
 While the global config cannot be read, whether it turns the override on is
 unknown, so `enable --local` refuses these flags without a command, as
-`enable` without `--local` would replace that file: fix the file first (see
+`enable` without `--local` refuses that file too: fix the file first (see
 the `warnings` of `bqaa_agy.py status --json`). In every scope, `enable`
 refuses a destination flag with a blank value, such as `--dataset "$DATASET"`
 with `DATASET` unset, and asks for a non-empty value or no flag, so a missing
@@ -1486,8 +1515,8 @@ for its workspace. A global one turns it off for every workspace, as any global
 config that cannot be read does, even with `BQAA_TRACE_ENABLED=true`. Remove
 entries you no longer need to make the file smaller.
 
-When `disable` cannot save the global config, or cannot read or save a
-workspace-local one, it exits `1` and says how to stop tracing meanwhile: set
+When `disable` cannot read or save the global config, or a workspace-local
+one, it exits `1` and says how to stop tracing meanwhile: set
 `BQAA_TRACE_ENABLED=false`, or, for one workspace, use the other file
 (`disable --local` when the global config fails, `disable` without `--local`
 when the workspace-local one does). A command that an error suggests is on a
@@ -1557,10 +1586,10 @@ Notes on `bqaa_agy.py init`:
   entry under a broader parent rule starts as a copy of that rule, so settings
   such as `access_token_command` and `auto_create_table` keep applying; `init`
   names the copied keys in a warning, including `privacy_mode` when none was
-  passed or typed. Invalid `privacy_mode` and `partition_expiration_days`
-  values are not copied. An entry that another rule would shadow is refused;
-  edit or remove that rule in the config file, since global `defaults` cannot
-  override a project rule.
+  passed or typed. An invalid `partition_expiration_days` is not copied, and an
+  unrecognized `privacy_mode` is saved as `metadata_only`, as it counts. An
+  entry that another rule would shadow is refused; edit or remove that rule in
+  the config file, since global `defaults` cannot override a project rule.
 - `--json` output reports only the public fields of the saved entry; credential
   commands and other private settings are never echoed.
 
@@ -1882,7 +1911,7 @@ wakeup/Windows spawn, and CI schema validation live in
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| Zero rows in BigQuery | Plugin is off by default (`enabled: false`), `BQAA_TRACE_ENABLED=false`, or a config file that cannot be read (a global one keeps tracing off even with `BQAA_TRACE_ENABLED=true`) | Run `bqaa_agy.py status --json` to inspect `enabled`, `source_chain`, and `warnings`, and fix a config file the warnings name; enable in global config with `bqaa_agy.py enable --workspace <dir> --gcp-project ... --dataset ...` (or `BQAA_TRACE_ENABLED=true`). Workspace `.agents/bqaa.json` is tighten-only and cannot turn tracing ON alone. |
+| Zero rows in BigQuery | Plugin is off by default (`enabled: false`), `BQAA_TRACE_ENABLED=false`, an unrecognized value for either, or a config file that cannot be read (a global one keeps tracing off even with `BQAA_TRACE_ENABLED=true`) | Run `bqaa_agy.py status --json` to inspect `enabled`, `source_chain`, and `warnings`, and fix a value or config file the warnings name; enable in global config with `bqaa_agy.py enable --workspace <dir> --gcp-project ... --dataset ...` (or `BQAA_TRACE_ENABLED=true`). Workspace `.agents/bqaa.json` is tighten-only and cannot turn tracing ON alone. |
 | `credentials_detected` fails in `doctor`, or auth errors in `status` | No usable credential source, an expired token, or an `access_token_command` whose executable cannot be found | Run `gcloud auth application-default login`, set `BQAA_ACCESS_TOKEN`, or fix `access_token_command` (an explicit command replaces the built-in chain, so remove it to fall back to ADC/`gcloud`). |
 | Rows moved to `dead-letter/` on `403` | Caller lacks `bigquery.tables.updateData` (permanent permission error) | Grant dataset/table write IAM, then run `bqaa_agy.py backfill`. Rate-limit `403`s (`rateLimitExceeded`/`quotaExceeded`) retry automatically without dead-lettering. |
 | `404` dataset not found | BigQuery dataset does not exist yet | Create the dataset (`bq mk --dataset ...`) and run `bqaa_agy.py backfill`. Missing `agent_events` tables inside an existing dataset are auto-created by default. |

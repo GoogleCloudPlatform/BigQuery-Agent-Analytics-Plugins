@@ -7438,12 +7438,12 @@ def _resolve_state_current_policy(
   if global_cfg is not None:
     defaults_sec = global_cfg.get("defaults")
     defaults_enabled = (
-        config_mod._parse_bool(defaults_sec.get("enabled"))
+        config_mod._parse_enabled(defaults_sec.get("enabled"))[0]
         if isinstance(defaults_sec, Mapping) and "enabled" in defaults_sec
         else None
     )
     top_enabled = (
-        config_mod._parse_bool(global_cfg.get("enabled"))
+        config_mod._parse_enabled(global_cfg.get("enabled"))[0]
         if "enabled" in global_cfg
         else None
     )

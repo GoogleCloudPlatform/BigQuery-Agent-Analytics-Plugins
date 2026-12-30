@@ -121,6 +121,9 @@ class ResolvedConfig:
   http_endpoint: str = DEFAULT_HTTP_ENDPOINT
   config_path: str = ""
   warnings: list[str] = field(default_factory=list)
+  # Those of `warnings` that are about a relative spool_dir or state_dir, which
+  # `doctor` fails on.
+  relative_dir_warnings: list[str] = field(default_factory=list)
   spool_dir_source: str = "default"
   # True only when a workspace-local config exists but cannot be read safely, so
   # this resolution failed closed. The values it forced are not a saved policy.
@@ -133,7 +136,8 @@ class ResolvedConfig:
   # that removing its `enabled` is enough to turn it on again.
   workspace_opt_out: bool = False
   # True when a readable workspace-local config turns tracing off (enabled:
-  # false), whatever the layers before it set. The hooks keep it as an opt-out.
+  # false, or a value that counts as it), whatever the layers before it set. The
+  # hooks keep it as an opt-out.
   workspace_enabled_false: bool = False
   # privacy_mode and dry_run as the layers that could be read set them, before
   # a config that cannot be read forced metadata_only and dry-run; otherwise
@@ -244,6 +248,17 @@ def _stored_path_text(
   if raw and has_unexpanded_tilde(expanded) and not has_unexpanded_tilde(raw):
     return os.path.join(raw, *tail)
   return str(Path(expanded).joinpath(*tail))
+
+
+def _is_relative_dir(raw: str) -> bool:
+  """Whether configured dir ``raw`` depends on the current directory.
+
+  Hooks run in the plugin's install directory and commands anywhere, so each
+  would take such a dir as another one. ``./~name`` is relative too. A ``~``
+  path is not: it is in a home directory, or refused where it is used when
+  its ``~`` cannot be expanded.
+  """
+  return not has_unexpanded_tilde(raw) and not Path(raw).is_absolute()
 
 
 def _expand_tilde_user(cleaned: str, env_map: Mapping[str, str]) -> Path:
@@ -543,7 +558,7 @@ def base_state_dir(env: Mapping[str, str] | None = None) -> str:
   """
   env_map = os.environ if env is None else env
   env_state = (env_map.get("BQAA_STATE_DIR") or "").strip()
-  if env_state:
+  if env_state and not _is_relative_dir(env_state):
     return _stored_path_text(env_state, _expand_path(env_state, env_map))
   plugin_data = (env_map.get("PLUGIN_DATA") or "").strip()
   return _stored_path_text(
@@ -580,6 +595,19 @@ def _parse_dry_run(value: Any) -> tuple[bool | None, bool]:
   if parsed is not None:
     return parsed, False
   return True, True
+
+
+# Ends each warning about an unrecognized enabled or BQAA_TRACE_ENABLED value;
+# `doctor` looks for it.
+_ENABLED_FAILS_CLOSED = "failing closed with enabled=false (expected true or false)"
+
+
+def _parse_enabled(value: Any) -> tuple[bool | None, bool]:
+  """Parses enabled, returning (parsed, malformed); non-empty unknown values count as false."""
+  if value is None or (isinstance(value, str) and not value.strip()):
+    return None, False
+  parsed = _parse_bool(value)
+  return parsed is True, parsed is None
 
 
 def _parse_int(value: Any, *, minimum: int, maximum: int) -> int | None:
@@ -771,15 +799,27 @@ def _parse_command(value: Any) -> list[str] | None:
   return parts
 
 
-def _parse_privacy_mode(value: Any) -> Literal["full", "metadata_only"] | None:
-  if not isinstance(value, str):
-    return None
-  low = value.strip().lower()
-  if low == "full":
-    return "full"
-  if low == "metadata_only":
-    return "metadata_only"
-  return None
+# Ends each warning about an unrecognized privacy_mode; `doctor` looks for it.
+_PRIVACY_MODE_FAILS_CLOSED = (
+    "failing closed with privacy_mode=metadata_only (expected full or metadata_only)"
+)
+
+
+def _parse_privacy_mode(
+    value: Any,
+) -> tuple[Literal["full", "metadata_only"] | None, bool]:
+  """Parses privacy_mode, returning (parsed, malformed); non-empty unknown values fail closed."""
+  if value is None:
+    return None, False
+  if isinstance(value, str):
+    low = value.strip().lower()
+    if not low:
+      return None, False
+    if low == "full":
+      return "full", False
+    if low == "metadata_only":
+      return "metadata_only", False
+  return "metadata_only", True
 
 
 def default_global_config_path(env: Mapping[str, str] | None = None) -> Path:
@@ -1102,7 +1142,10 @@ def load_global_config(
 def _named_state_dirs(
     layers: Iterable[Any], env_map: Mapping[str, str]
 ) -> list[str]:
-  """The state directories ``layers`` of a global config name, each once."""
+  """The state directories ``layers`` of a global config name, each once.
+
+  A relative one is left out, as resolve_config ignores it.
+  """
   raw_dirs = [
       layer["state_dir"].strip()
       for layer in layers
@@ -1113,7 +1156,7 @@ def _named_state_dirs(
       dict.fromkeys(
           _stored_path_text(raw, _expand_path(raw, env_map))
           for raw in raw_dirs
-          if raw
+          if raw and not _is_relative_dir(raw)
       )
   )
 
@@ -1246,7 +1289,8 @@ def _rule_restrictiveness(
   A rule is ranked by what it resolves to on top of the built-in values, the
   defaults, and the environment variables (the ``base_*`` arguments); a higher
   rank is more restrictive. An explicit enabled=false ranks above every other
-  rule, since nothing applied after a rule turns that back on. A rule that sets
+  rule, since nothing applied after a rule turns that back on, and so does an
+  unrecognized enabled, which counts as false. A rule that sets
   no usable enabled, dry_run, or privacy_mode inherits the base value, and
   BQAA_TRACE_ENABLED=true (``trace_enabled``) enables a rule that leaves enabled
   out once it has a project (the dataset always has a value): its own, else
@@ -1257,7 +1301,7 @@ def _rule_restrictiveness(
   project. The workspace-local opt-out, dry_run, and privacy_mode and the kill
   switch only tighten whichever rule wins, so they do not change the rank.
   """
-  en = _parse_bool(entry.get("enabled"))
+  en, _ = _parse_enabled(entry.get("enabled"))
   if en is None:
     rule_project = entry.get("gcp_project")
     project = rule_project.strip() if isinstance(rule_project, str) else base_gcp_project
@@ -1271,7 +1315,7 @@ def _rule_restrictiveness(
     enabled_rank = 0 if en else 2
   dr_val, dr_mal = _parse_dry_run(entry.get("dry_run"))
   dry_run = bool(base_dry_run) if dr_val is None and not dr_mal else dr_val is True
-  pm = _parse_privacy_mode(entry.get("privacy_mode"))
+  pm, _ = _parse_privacy_mode(entry.get("privacy_mode"))
   if pm is None:
     pm = base_privacy_mode
   return (
@@ -1442,6 +1486,27 @@ def _match_project_rule(
   return None
 
 
+def _apply_data_dir(
+    cfg: ResolvedConfig,
+    key: Literal["spool_dir", "state_dir"],
+    raw: str,
+    env: Mapping[str, str],
+    *,
+    setting: str,
+) -> bool:
+  """Sets ``key`` to ``raw``, or ignores a relative ``raw`` with a warning.
+
+  ``setting`` says where the value is. Returns whether it was set.
+  """
+  if _is_relative_dir(raw):
+    warning = f"Ignored {setting}: expected an absolute path"
+    cfg.warnings.append(warning)
+    cfg.relative_dir_warnings.append(warning)
+    return False
+  setattr(cfg, key, _stored_path_text(raw, _expand_path(raw, env)))
+  return True
+
+
 def _apply_trusted_layer(
     cfg: ResolvedConfig,
     layer: Mapping[str, Any],
@@ -1457,7 +1522,11 @@ def _apply_trusted_layer(
       cfg.allow_workspace_destination_override = b
 
   if "enabled" in layer:
-    b = _parse_bool(layer["enabled"])
+    b, malformed = _parse_enabled(layer["enabled"])
+    if malformed:
+      cfg.warnings.append(
+          f"Invalid enabled value in {layer_label}: {_ENABLED_FAILS_CLOSED}"
+      )
     if b is not None:
       cfg.enabled = b
       enabled_set = True
@@ -1487,7 +1556,11 @@ def _apply_trusted_layer(
   if isinstance(layer.get("location"), str) and layer["location"].strip():
     cfg.location = layer["location"].strip()
 
-  pm = _parse_privacy_mode(layer.get("privacy_mode"))
+  pm, pm_malformed = _parse_privacy_mode(layer.get("privacy_mode"))
+  if pm_malformed:
+    cfg.warnings.append(
+        f"Invalid privacy_mode value in {layer_label}: {_PRIVACY_MODE_FAILS_CLOSED}"
+    )
   if pm is not None:
     cfg.privacy_mode = pm
 
@@ -1536,13 +1609,23 @@ def _apply_trusted_layer(
       cfg.access_token_command_malformed = False
 
   if isinstance(layer.get("spool_dir"), str) and layer["spool_dir"].strip():
-    raw_spool = layer["spool_dir"].strip()
-    cfg.spool_dir = _stored_path_text(raw_spool, _expand_path(raw_spool, env))
-    cfg.spool_dir_source = layer_label
+    if _apply_data_dir(
+        cfg,
+        "spool_dir",
+        layer["spool_dir"].strip(),
+        env,
+        setting=f"spool_dir in {layer_label}",
+    ):
+      cfg.spool_dir_source = layer_label
 
   if isinstance(layer.get("state_dir"), str) and layer["state_dir"].strip():
-    raw_state = layer["state_dir"].strip()
-    cfg.state_dir = _stored_path_text(raw_state, _expand_path(raw_state, env))
+    _apply_data_dir(
+        cfg,
+        "state_dir",
+        layer["state_dir"].strip(),
+        env,
+        setting=f"state_dir in {layer_label}",
+    )
 
   if isinstance(layer.get("http_endpoint"), str):
     cleaned_ep = layer["http_endpoint"].strip().rstrip("/")
@@ -1625,7 +1708,11 @@ def _apply_workspace_layer(
     elif key == "location" and isinstance(value, str) and value.strip():
       cfg.location = value.strip()
     elif key == "privacy_mode":
-      pm = _parse_privacy_mode(value)
+      pm, malformed = _parse_privacy_mode(value)
+      if malformed:
+        cfg.warnings.append(
+            f"Invalid workspace-local privacy_mode value: {_PRIVACY_MODE_FAILS_CLOSED}"
+        )
       if pm == "metadata_only":
         cfg.privacy_mode = "metadata_only"
       elif pm == "full" and cfg.privacy_mode == "metadata_only":
@@ -1655,7 +1742,11 @@ def _apply_workspace_layer(
 
   # Second pass: enforce opt-out-only semantics for workspace `enabled`.
   if "enabled" in layer:
-    b = _parse_bool(layer["enabled"])
+    b, malformed = _parse_enabled(layer["enabled"])
+    if malformed:
+      cfg.warnings.append(
+          f"Invalid workspace-local enabled value: {_ENABLED_FAILS_CLOSED}"
+      )
     if b is False:
       cfg.workspace_opt_out = cfg.enabled
       cfg.enabled = False
@@ -1666,6 +1757,14 @@ def _apply_workspace_layer(
       )
 
   return enabled_opted_out
+
+
+def _apply_trace_kill_switch(cfg: ResolvedConfig, *, malformed: bool) -> None:
+  """Turns tracing off for BQAA_TRACE_ENABLED set to false or to an unknown value."""
+  if malformed:
+    cfg.warnings.append(f"Invalid BQAA_TRACE_ENABLED value: {_ENABLED_FAILS_CLOSED}")
+  cfg.enabled = False
+  cfg.source_chain.append("env:kill_switch")
 
 
 def _workspace_candidate_present(candidate_path: Path, ws_root: Path) -> bool:
@@ -1840,9 +1939,9 @@ def resolve_config(
 
   # Layer 4: Environment variables (except emergency kill switch applied at Layer 1).
   env_applied = False
-  env_trace_raw = (env_map.get("BQAA_TRACE_ENABLED") or "").strip().lower()
-  env_kill_switch = env_trace_raw in _FALSY
-  env_trace_true = env_trace_raw in _TRUTHY
+  env_trace, env_trace_malformed = _parse_enabled(env_map.get("BQAA_TRACE_ENABLED"))
+  env_kill_switch = env_trace is False
+  env_trace_true = env_trace is True
 
   for key in ("BQAA_PROJECT_ID", "GCP_PROJECT_ID", "GOOGLE_CLOUD_PROJECT"):
     val = (env_map.get(key) or "").strip()
@@ -1876,7 +1975,11 @@ def resolve_config(
     cfg.agy_project = _sanitize_agy_project(env_map["BQAA_AGY_PROJECT"])
     env_applied = True
 
-  pm = _parse_privacy_mode(env_map.get("BQAA_PRIVACY_MODE"))
+  pm, pm_malformed = _parse_privacy_mode(env_map.get("BQAA_PRIVACY_MODE"))
+  if pm_malformed:
+    cfg.warnings.append(
+        f"Invalid BQAA_PRIVACY_MODE value: {_PRIVACY_MODE_FAILS_CLOSED}"
+    )
   if pm is not None:
     cfg.privacy_mode = pm
     env_applied = True
@@ -1939,14 +2042,16 @@ def resolve_config(
       env_applied = True
 
   env_spool = (env_map.get("BQAA_SPOOL_DIR") or "").strip()
-  if env_spool:
-    cfg.spool_dir = _stored_path_text(env_spool, _expand_path(env_spool, env_map))
+  if env_spool and _apply_data_dir(
+      cfg, "spool_dir", env_spool, env_map, setting="BQAA_SPOOL_DIR"
+  ):
     cfg.spool_dir_source = "env"
     env_applied = True
 
   env_state = (env_map.get("BQAA_STATE_DIR") or "").strip()
-  if env_state:
-    cfg.state_dir = _stored_path_text(env_state, _expand_path(env_state, env_map))
+  if env_state and _apply_data_dir(
+      cfg, "state_dir", env_state, env_map, setting="BQAA_STATE_DIR"
+  ):
     env_applied = True
 
   cleaned_ep = (env_map.get("BQAA_HTTP_ENDPOINT") or "").strip().rstrip("/")
@@ -2082,8 +2187,7 @@ def resolve_config(
 
   # Layer 1: Emergency kill switch unconditionally disables telemetry.
   if env_kill_switch:
-    cfg.enabled = False
-    cfg.source_chain.append("env:kill_switch")
+    _apply_trace_kill_switch(cfg, malformed=env_trace_malformed)
 
   if not cfg.spool_dir or not cfg.state_dir:
     base_data = _default_base_data_dir(env_map)
@@ -2123,7 +2227,7 @@ def routing_configs(
   projects = global_config.get("projects")
   if not isinstance(projects, Mapping):
     return configs
-  trace = (env_map.get("BQAA_TRACE_ENABLED") or "").strip().lower()
+  trace, trace_malformed = _parse_enabled(env_map.get("BQAA_TRACE_ENABLED"))
   # The layers under a project rule: resolve_config applies BQAA_TRACE_ENABLED
   # (to turn tracing on, or off as the kill switch) after the rule.
   under = configs[0]
@@ -2133,7 +2237,7 @@ def routing_configs(
         config_path=config_path,
         global_config=global_config,
     )
-    if trace in _TRUTHY and "env" not in under.source_chain:
+    if trace is True and "env" not in under.source_chain:
       under.source_chain.append("env")
   for raw_prefix in sorted(k for k in projects if isinstance(k, str)):
     entry = projects[raw_prefix]
@@ -2151,10 +2255,9 @@ def routing_configs(
         scoped, entry, env_map, layer_label="global:project"
     )
     scoped.source_chain.append(f"global:project:{raw_prefix}")
-    if trace in _TRUTHY and not enabled_set and scoped.gcp_project and scoped.dataset:
+    if trace is True and not enabled_set and scoped.gcp_project and scoped.dataset:
       scoped.enabled = True
-    if trace in _FALSY:
-      scoped.enabled = False
-      scoped.source_chain.append("env:kill_switch")
+    if trace is False:
+      _apply_trace_kill_switch(scoped, malformed=trace_malformed)
     configs.append(scoped)
   return configs

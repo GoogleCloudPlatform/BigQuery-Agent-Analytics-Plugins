@@ -1140,12 +1140,9 @@ def _stored_init_defaults(
             raw = layer.get(name)
             if isinstance(raw, str) and raw.strip():
                 stored[name] = raw.strip()
-        raw_privacy = layer.get("privacy_mode")
-        if isinstance(raw_privacy, str):
-            try:
-                stored["privacy_mode"] = validate_privacy_mode(raw_privacy)
-            except ValueError:
-                pass
+        saved_privacy, _ = _entry_privacy_mode(layer)
+        if saved_privacy is not None:
+            stored["privacy_mode"] = saved_privacy
     return stored
 
 
@@ -1208,6 +1205,20 @@ def _dry_run_state(value: Any) -> str:
         if low in _FALSY:
             return "off"
     return "invalid"
+
+
+def _relative_dir_settings(section: Mapping[str, Any]) -> list[str]:
+    """Return which of ``spool_dir`` and ``state_dir`` config.py ignores as relative."""
+    is_relative = getattr(_import_sibling("config"), "_is_relative_dir", None)
+    if not callable(is_relative):
+        return []
+    return [
+        name
+        for name in ("spool_dir", "state_dir")
+        if isinstance(section.get(name), str)
+        and section[name].strip()
+        and is_relative(section[name].strip())
+    ]
 
 
 def _merge_config_entry(
@@ -1304,14 +1315,20 @@ def _merge_config_entry(
     elif relation == "parent" and isinstance(matched_entry, Mapping):
         section = copy.deepcopy(dict(matched_entry))
         # Never copy an ignored (invalid) parent value into a new entry.
+        for name in _relative_dir_settings(section):
+            section.pop(name)
         if "partition_expiration_days" in section:
             _days, invalid = _parse_persisted_retention_value(
                 section["partition_expiration_days"]
             )
             if invalid:
                 section.pop("partition_expiration_days", None)
-        if "privacy_mode" in section and _entry_privacy_mode(section) is None:
-            section.pop("privacy_mode", None)
+        # An unrecognized privacy_mode is saved as the mode it counts as: without
+        # it, the new entry would be looser than the parent rule.
+        section.pop("privacy_mode", None)
+        parent_privacy, _ = _entry_privacy_mode(matched_entry)
+        if parent_privacy is not None:
+            section["privacy_mode"] = parent_privacy
     else:
         existing_entry = projects.get(write_key)
         section = dict(existing_entry) if isinstance(existing_entry, dict) else {}
@@ -1672,6 +1689,12 @@ def build_smoke_event_row(
     }
 
 
+def _invalid_enabled_warnings(cfg: Any) -> list[str]:
+    """The warnings about an unrecognized ``enabled`` in ``cfg``, as ``doctor`` finds them."""
+    find = getattr(_import_sibling("bqaa_agy"), "_invalid_enabled_warnings", None)
+    return list(find(cfg)) if callable(find) else []
+
+
 def _run_doctor_checks(
     *,
     cfg: Any,
@@ -1726,6 +1749,10 @@ def _run_doctor_checks(
 
     cfg_enabled = bool(getattr(cfg, "enabled", False))
     agy_project = str(getattr(cfg, "agy_project", "") or "")
+    invalid_enabled = _invalid_enabled_warnings(cfg)
+    if invalid_enabled:
+        # Same check as `doctor`, which would fail on the config init just saved.
+        _record("enabled", False, "; ".join(invalid_enabled), advisory=not cfg_enabled)
     if cfg_enabled and (not gcp_project or not dataset):
         _record(
             "config_resolution",
@@ -1774,6 +1801,11 @@ def _run_doctor_checks(
                 "Pass --plugin-data, set PLUGIN_DATA, or set spool_dir / BQAA_SPOOL_DIR"
             )
         _record("plugin_data_discovery", False, adv_detail, advisory=True)
+
+    # As in `doctor`; the directories used instead are checked next.
+    relative_dirs = list(getattr(cfg, "relative_dir_warnings", None) or [])
+    if relative_dirs:
+        _record("data_dirs", False, "; ".join(relative_dirs), redact_detail=False)
 
     if spool_mod is not None and callable(getattr(spool_mod, "check_dir_security", None)):
         spool_root = spool_mod._spool_root(cfg)
@@ -2259,7 +2291,8 @@ def _collect_override_warnings(
     written_exp_explicit: bool,
     resolved_cfg: Any,
 ) -> list[str]:
-    warnings: list[str] = []
+    # First, as one may be why telemetry is off.
+    warnings = _invalid_enabled_warnings(resolved_cfg)
     scope_label = "written global default" if scope == "global" else "written project entry"
 
     eff_enabled = bool(getattr(resolved_cfg, "enabled", True))
@@ -2280,8 +2313,8 @@ def _collect_override_warnings(
     if not eff_enabled:
         if "env:kill_switch" in source_chain:
             warnings.append(
-                "Telemetry is currently disabled by BQAA_TRACE_ENABLED=false; "
-                "live smoke delivery skipped."
+                "Telemetry is currently disabled by BQAA_TRACE_ENABLED (set to false or "
+                "to an unrecognized value); live smoke delivery skipped."
             )
         elif any(str(s).startswith("workspace:") for s in source_chain):
             warnings.append(
@@ -2334,17 +2367,19 @@ def _collect_override_warnings(
     return warnings
 
 
-def _entry_privacy_mode(section: Any) -> str | None:
-    """Return the valid ``privacy_mode`` saved in ``section``, if any."""
-    if not isinstance(section, Mapping):
-        return None
-    raw = section.get("privacy_mode")
-    if not isinstance(raw, str):
-        return None
+def _entry_privacy_mode(section: Any) -> tuple[str | None, bool]:
+    """Return the ``privacy_mode`` saved in ``section``, if any, and whether it is malformed.
+
+    None and blank strings count as unset. A malformed value counts as
+    ``metadata_only``, as in config.py, which fails closed.
+    """
+    raw = section.get("privacy_mode") if isinstance(section, Mapping) else None
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None, False
     try:
-        return validate_privacy_mode(raw)
+        return validate_privacy_mode(raw), False
     except ValueError:
-        return None
+        return "metadata_only", True
 
 
 def _clean_agy_project(raw: str) -> str:
@@ -2919,9 +2954,9 @@ def run_init_wizard(
         planned_section = (planned_data.get("projects") or {}).get(planned_key)
     planned_entry = dict(planned_section) if isinstance(planned_section, Mapping) else {}
 
-    expected_privacy = _entry_privacy_mode(planned_entry)
+    expected_privacy, _ = _entry_privacy_mode(planned_entry)
     if expected_privacy is None and scope != "global":
-        expected_privacy = _entry_privacy_mode(planned_data.get("defaults"))
+        expected_privacy, _ = _entry_privacy_mode(planned_data.get("defaults"))
     if expected_privacy is None:
         expected_privacy = "full"
 
@@ -3011,6 +3046,7 @@ def run_init_wizard(
         written_exp_explicit=explicit_exp_provided or exp_inherited,
         resolved_cfg=resolved_cfg,
     )
+    warnings.extend(getattr(resolved_cfg, "relative_dir_warnings", None) or [])
     config_dry_run = (
         planned_dry_run if dry_run else bool(getattr(resolved_cfg, "dry_run", False))
     )
@@ -3065,18 +3101,24 @@ def run_init_wizard(
                 f"{MIN_PARTITION_EXPIRATION_DAYS}..{MAX_PARTITION_EXPIRATION_DAYS} or null."
             )
     if scope == "project" and relation == "parent" and isinstance(matched_entry, Mapping):
-        parent_privacy_valid = _entry_privacy_mode(matched_entry) is not None
-        if not write_privacy and "privacy_mode" in matched_entry and not parent_privacy_valid:
+        parent_privacy, parent_privacy_malformed = _entry_privacy_mode(matched_entry)
+        if not write_privacy and parent_privacy_malformed:
             warnings.append(
-                "Ignored invalid privacy_mode in matched parent project rule; it was not "
-                "copied to the new entry, so lower-precedence privacy_mode applies."
+                "Unrecognized privacy_mode in matched parent project rule counts as "
+                "metadata_only, so the new entry is saved with metadata_only."
             )
         copied_names = {
             str(name) for name in matched_entry if str(name) not in _INIT_MANAGED_FIELDS
         }
-        if not write_privacy and parent_privacy_valid:
+        if not write_privacy and parent_privacy is not None and not parent_privacy_malformed:
             # The new entry keeps the parent's mode as its own saved value.
             copied_names.add("privacy_mode")
+        for name in _relative_dir_settings(matched_entry):
+            copied_names.discard(name)
+            warnings.append(
+                f"Ignored relative {name} in matched parent project rule; it was not "
+                "copied to the new entry."
+            )
         if _dry_run_state(matched_entry.get("dry_run")) in ("off", "invalid"):
             # An explicit false (or an unrecognized value) is copied as is.
             copied_names.add("dry_run")
