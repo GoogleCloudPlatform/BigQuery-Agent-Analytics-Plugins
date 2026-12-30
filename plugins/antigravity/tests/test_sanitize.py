@@ -25242,6 +25242,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         'sshpass -vP "assword:" -p pw_123 ssh -p 2222 host',
         "curl --data-binary @<(printf hello) -u bob:pw_123 https://x.example",
         "sudo -u mysql time -p mysqldump -ppw_123 db",
+        "mysql</dev/null -u root -ppw_123 db",
+        "curl</dev/null -u bob:pw_123 https://x.example",
+        "docker run --rm --entrypoint=mysql mysql:8 -u root -ppw_123 app",
+        "docker run --rm --entrypoint mysql mysql:8 -u root -ppw_123 app",
     ):
       for event_type, content in (
           ("USER_MESSAGE_RECEIVED", {"text": f"Run {cmd}"}),
@@ -26057,6 +26061,84 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "mysql >> mysqldump -ppw_1 db > a.sql",
     ))
 
+  def test_short_flags_after_a_redirection_right_after_the_command(self) -> None:
+    """A shell needs no space between a command and a redirection."""
+    self._assert_short_flags_mask_pw([
+        cmd.replace("R", redirect)
+        for redirect in (
+            "</dev/null",
+            "< a.sql",
+            "<<<x",
+            ">out",
+            ">> out",
+            ">|out",
+            ">&2",
+            "&>out",
+            "<in>out",
+            "</dev/null 2>&1",
+        )
+        for cmd in (
+            "mysqlR -u root -ppw_1 db",
+            "curlR -u bob:pw_1 https://x.example",
+            "MYSQL.EXER -ppw_1 db",
+            '"/usr/bin/mysql"R -ppw_1 db',
+            "sshpassR -p pw_1 ssh -p 2222 host",
+            "dockerR login -p pw_1 r.example",
+            "curl x&mysqlR -ppw_1 db",
+            "sudo -u mysql redis-cliR -a pw_1 ping",
+            "docker exec mysql mkdirR -p a",
+            "mysqlR db; mkdir -p a",
+        )
+    ])
+    self._assert_short_flags_mask_pw((
+        # The prompt of mysql, a tag, a placeholder, and a version.
+        "mysql> SELECT a -price FROM t",
+        "mysql>\nmkdir -p a",
+        "<b>mysql</b> -p 22",
+        "<b>mysql</b>: -p 22",
+        "mysql<name> -p 22",
+        "mysql>=8.0 -p 22",
+        # Part of the name of another program.
+        "mysql2>out -p 22",
+        "mysql<(echo a) -p 22",
+        "mysql>(cat) -p 22",
+    ))
+
+  def test_short_flags_of_the_entrypoint_of_a_container(self) -> None:
+    """The flags of `docker run --entrypoint mysql` are those of docker up to
+    the name of the image, and those of mysql after it."""
+    self._assert_short_flags_mask_pw([
+        f"{run} {flags}{form.replace('CMD', cmd)} {image} {args}"
+        for run in ("docker run --rm", "podman create -it", "docker compose run")
+        for flags in ("", "-p 3306:3306 ", "--user mysql ")
+        for form in (
+            "--entrypoint=CMD",
+            "--entrypoint CMD",
+            "--entrypoint='CMD'",
+            "--entrypoint=/usr/bin/CMD",
+            "--entrypoint=CMD -u 1000:1000 -p 3306:3306 -a stdout",
+            "--entrypoint CMD -p 3306:3306 --name=mysql -e A='b c'",
+        )
+        for image, cmd, args in (
+            ("mysql:8", "mysql", "-h db -u root -ppw_1 app"),
+            ("mysql", "mysqldump", "-dppw_1 app"),
+            ("img", "curl", "-u bob:pw_1 y"),
+            ("img", "curl", "node -u bob:pw_1"),
+            ("redis:7", "redis-cli", "-h db -a pw_1 ping"),
+            ("img", "sshpass", "-p pw_1 ssh -p 2222 host"),
+            ("img", "docker", "login -p pw_1 r.example"),
+            ("mysql:8", "mysql", "-h db; mkdir -p a"),
+        )
+    ])
+    self._assert_short_flags_mask_pw((
+        'docker run --entrypoint=mysql "$(curl -u bob:pw_1 y)" -ppw_1',
+        "docker run --user mysql --entrypoint=mysqladmin img -ppw_1 ping",
+        # The names of a container, a host, and a network.
+        "docker run --name=mysql -p 3306:3306 mysql:8",
+        "docker run --hostname=mysql --network=curl -u 1:1 -p 3306:3306 mysql:8",
+        "docker run --name=mysql -p 3306:3306 --entrypoint=mysql mysql:8",
+    ))
+
   def test_short_flags_after_a_bundle_that_ends_with_a_value(self) -> None:
     """The last flag of a bundle may take the next word as its value."""
     self._assert_short_flags_mask_pw((
@@ -26334,6 +26416,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "-d @<(a) ",
         "-d @<(curl ",
         "<(mysql '",
+        "mysql<a ",
+        "--entrypoint=mysql -p 1:1 ",
+        "docker run --user mysql --entrypoint curl ",
         "docker run -u mysql -e a -e 'b c' ",
         'curl -u "$(redis-cli -a x):y" ',
         'curl -u "$(curl -u "$(',

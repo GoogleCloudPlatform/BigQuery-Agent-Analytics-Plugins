@@ -19296,15 +19296,27 @@ _SHORT_FLAG_CMD_NAMES = "|".join(
 _SHORT_FLAG_CMD_INITIALS = "".join(
     sorted({name[0] + name[0].upper() for name in _SHORT_PASSWORD_FLAGS})
 )
+# `<url>`, which stands for a value.
+_CLI_PLACEHOLDER_RE = re.compile(
+    r"<[^\s\\\"'`;|&<>()]+>(?![^\s\\\"'`;|&<>()])"
+)
+# What comes after the name of a command: space, or a redirection right there
+# (`mysql</dev/null`), but not the prompt of mysql (`mysql> `), a tag
+# (`mysql</b>`), a placeholder (`mysql<name> `), or a version (`mysql>=8`).
+_CMD_NAME_END = (
+    r"(?=\s|\\+[rnt\r\n]|&>"
+    rf"|(?!</\w+>|{_CLI_PLACEHOLDER_RE.pattern})<(?!\()"
+    r"|>(?![(=\s]))"
+)
 # Windows finds a program by any letter case of its name (`CURL.EXE`), but only
 # ASCII letters count, as others (a dotted capital I) make another name. The
 # quote of a quoted path may come after it, escaped in JSON or `sh -c "..."`.
 # The first letter is checked first, as that makes the search much faster.
 _SHORT_FLAG_CMD_RE = re.compile(
     rf"(?=[{_SHORT_FLAG_CMD_INITIALS}])"
-    r"(?:(?<![A-Za-z0-9_=.-])|(?<=\\[rnt]))"
+    r"(?:(?<![A-Za-z0-9_=.-])|(?<=\\[rnt])|(?<=--entrypoint=))"
     rf"((?ai:{_SHORT_FLAG_CMD_NAMES}))(?:\.(?ai:exe))?"
-    r"(?=(?:\\*[\"'])?(?:\s|\\+[rnt\r\n]))"
+    rf"(?=(?:\\*[\"'])?{_CMD_NAME_END})"
 )
 # A word that may start another command, whose flags are its own
 # (`docker exec mysql mkdir -p /a`). A URL or a registry (`r.example/node`) is
@@ -19313,9 +19325,7 @@ _CMD_NAMES = (
     rf"(?ai:{_SHORT_FLAG_CMD_NAMES})|awk|bash|cp|git|grep|install|kubectl|ln|ls"
     r"|mkdir|mv|nc|nmap|node|psql|python3?|rg|rm|rsync|scp|sed|sh|ssh|tar|zsh"
 )
-_CMD_NAME_RE = re.compile(
-    rf"(?:{_CMD_NAMES})(?:\.(?ai:exe))?(?=\s|\\+[rnt\r\n])"
-)
+_CMD_NAME_RE = re.compile(rf"(?:{_CMD_NAMES})(?:\.(?ai:exe))?{_CMD_NAME_END}")
 _CMD_WORD_RE = re.compile(
     r"(?:(?:~|\.\.?|[A-Za-z]:)?[/\\](?:[^\s\"'`;|&<>()]*[/\\])?)?"
     rf"({_CMD_NAMES})(?:\.(?ai:exe))?\Z"
@@ -19429,6 +19439,15 @@ _CMD_RUN_USER_RE = re.compile(
 _CMD_RUN_FLAG_RE = re.compile(
     rf"-(?:(-(?!{_CMD_SWITCH})[\w-]+|[diPqTt]*[^\W\ddiPqTt])\Z)?"
 )
+# `docker run --entrypoint=mysql -p 1:1 mysql:8 -pPW`: the word names a command
+# whose flags come after the name of the image.
+_CMD_ENTRYPOINT = (
+    rf"(?<![\w-])--entrypoint(?:=|{_CMD_GAP})(?:\\*[\"'])?(?:{_CMD_CHAR}*/)?"
+)
+_CMD_ENTRYPOINT_BEFORE_RE = re.compile(rf"{_CMD_ENTRYPOINT}\Z")
+_CMD_ENTRYPOINT_RE = re.compile(
+    rf"{_CMD_ENTRYPOINT}(?ai:{_SHORT_FLAG_CMD_NAMES})(?!{_CMD_CHAR})"
+)
 # `sudo -u mysql -i curl`: the word names an account or a host, and the flags
 # after it are those of sudo up to the command.
 _CMD_SUDO_SWITCHES = "ABbEeHiKklNnPSsVv"
@@ -19468,10 +19487,6 @@ _CLI_GAP_RE = re.compile(
     rf"(?:{_HORIZ_WS_RE_CLASS}|\\\r?\n|\\\\(?:\\r)?\\n)+"
 )
 _CLI_PLAIN_RE = re.compile(r"[^\s\\\"'`;|&<>()]*")
-# `<url>`, which stands for a value.
-_CLI_PLACEHOLDER_RE = re.compile(
-    r"<[^\s\\\"'`;|&<>()]+>(?![^\s\\\"'`;|&<>()])"
-)
 # `2>/dev/null` up to its target. `<(...)` is a part of a word.
 _CLI_REDIRECT_RE = re.compile(
     rf"(?!{_CLI_PLACEHOLDER_RE.pattern})"
@@ -20254,6 +20269,17 @@ def _collect_short_flag_spans(
       if user_re.search(text, max(0, cmd_m.start() - 120), cmd_m.start()):
         is_command, is_name = False, True
         pos = _own_flags_end(pos, flag_re)
+    entry_m = _CMD_ENTRYPOINT_RE.search(text, cmd_m.end(), pos)
+    if entry_m is not None:
+      pos = entry_m.start()  # `docker run --user mysql --entrypoint curl`
+      continue
+    if _CMD_ENTRYPOINT_BEFORE_RE.search(
+        text, max(0, cmd_m.start() - 120), cmd_m.start()
+    ):
+      is_command, is_name = True, False
+      image_at = words.gap_end(_own_flags_end(pos, _CMD_RUN_FLAG_RE))
+      pos = words.word_end(image_at)
+      _read_nested(image_at, pos)
     cmd = cmd_m.group(1).lower()
     # The commands whose flags count, with those that may start at an operand.
     active = [cmd]
