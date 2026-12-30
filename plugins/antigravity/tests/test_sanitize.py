@@ -25268,6 +25268,20 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         'docker run --entrypoint "mysql"" -ppw_123" db',
         "bash -c 'mysql -p'\"pw_123\" db",
         "curl x&/usr/bin/mysql</dev/null -ppw_123",
+        "ssh h 'sh -c '\\''mysql -uroot db'\\'''; mysql -e 'select 1' -ppw_123",
+        "ssh h 'docker exec db sh -c '\\''mysql -uroot db'\\''' && "
+        "curl -s -d '{\"a\":1}' -u bob:pw_123 x",
+        "<p>docker<em>note</em></p><p>mysql -uroot -ppw_123 db</p>",
+        "docker<b>x</b><code>mysql -uroot -ppw_123 db</code>",
+        'print("curl -s x\\n#mysql -uroot -ppw_123 db")',
+        "Does the `'` in `mysql -u root -p'@pw_123' db` need escaping?",
+        "Does the `'` in `curl -u bob:'@pw_123' x` need escaping?",
+        "sh -c 'curl -u '\"'\"'bob:pw_123!'\"'\"' https://x.example'",
+        "sh -c 'sshpass -p '\"'\"'pw_123'\"'\"' ssh host'",
+        "ssh h 'mysql -uroot -p'\"'\"'pw_123'\"'\"' db'",
+        "ssh h 'mysql -e '\\''select 1'\\'' -ppw_123 db'",
+        "sh -c 'cd /a\nmysql -e '\\''select 1'\\'' -ppw_123 db'",
+        "ssh h '# don'\\''t stop\nsshpass -p '\\''@pw_123'\\'' ssh host'",
     ):
       for event_type, content in (
           ("USER_MESSAGE_RECEIVED", {"text": f"Run {cmd}"}),
@@ -26253,6 +26267,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         'Ran "mysql -ppw_1\\n# done"',
         'Ran "mysql -ppw_1\\n- done"',
         'Ran "mysql -ppw_1\\n$mysql -u root db"',
+        'print("curl -s x\\n#mysql -uroot -ppw_1 db")',
+        'print("curl -s x\\n##mysql -uroot -ppw_1 db")',
+        'print("curl -s x\\n@mysql -uroot -ppw_1 db")',
+        'print("curl -s x\\n#/usr/bin/curl -u bob:pw_1 x")',
         'Ran "mysql -ppw_1\\r\\nmysql<code>curl -u bob:pw_1 y"',
         'Ran "mysql -ppw_1\\n\\nmkdir -p a"',
     ))
@@ -26320,11 +26338,6 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     ))
     # The quotes between two strings stay, so a second pass finds them.
     self._assert_short_flag_cases((
-        ("ssh h 'mysql -p'\\''pw_1 a'\\'' db'", None),
-        ("ssh h 'curl -u bob:'\\''pw_1'\\'' https://x.example'", None),
-        ("ssh h 'curl -u '\\''bob:pw_1'\\'' https://x.example'", None),
-        ("ssh h 'mysql '\\''-ppw_1'\\'' db'", None),
-        ("ssh h 'sshpass -p '\\''pw_1 a'\\'' ssh h2'", None),
         ("bash -c 'mysql -p'\\\\\"pw_1\" db", None),
         (
             "bash -c 'mysql -pab'\"pw_1\" db",
@@ -26342,6 +26355,183 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "bash -c \"curl -u a:\"'pw_1\"\"<p>ls -l",
             "bash -c \"curl -u a:\"'[REDACTED]<p>ls -l",
         ),
+    ))
+
+  def test_short_flags_with_a_single_quote_in_single_quotes(self) -> None:
+    """In a string in single quotes, `'\''` and `'"'"'` are a single quote of
+    the command in it. The latter is what `shlex.join` writes."""
+    commands = (
+        "mysql -uroot -pQPWQ db",
+        "mysql -uroot -p QPWQ db",
+        "mysqldump -uroot -pQPWQ db -r a",
+        "mariadb -pQPWQ -uroot db",
+        "sshpass -p QPWQ ssh -p 2222 host",
+        "docker login -u bob -p QPWQ r.example",
+        "redis-cli -a QPWQ ping",
+        "curl -u QbobQ:QPWQ https://x.example",
+        "curl -u bob:QPWQ https://x.example",
+        "curl -u Qbob:PWQ https://x.example",
+        "curl -sSu Qbob:PWQ https://x.example",
+        "mysql Q-pPWQ db",
+        # After another argument in quotes.
+        "mysql -e Qselect 1Q -pQPWQ db",
+        "curl -H QA: bQ -d Q{}Q -u Qbob:PWQ https://x.example",
+        # A command in the inner string, and one after it.
+        "sh -c Qmysql -uroot -ppw_1 dbQ",
+        "sh -c Qmysql -uroot dbQ; curl -s x",
+        "sh -c Qmysql -uroot dbQ && curl -d Q{}Q -u Qbob:PWQ https://x.example",
+        "sh -c Qcurl -d \"a b\" -u bob:pw_1 xQ -p 22",
+    )
+    shells = (
+        ("sh -c 'CMD'", ("'\\''", "'\"'\"'")),
+        ("ssh h 'CMD' && mkdir -p a", ("'\\''", "'\"'\"'")),
+        ("ssh h 'CMD'; mysql -e 'select 1' -ppw_1", ("'\\''", "'\"'\"'")),
+        ("ssh h \"sh -c 'CMD'\"", ("'\\''", "'\\\\''", "'\\\"'\\\"'")),
+    )
+    self._assert_short_flag_cases([
+        tuple(
+            shell.replace(
+                "CMD",
+                command.replace('"', '\\"' if '"' in shell else '"'),
+            )
+            .replace("Q", quote)
+            .replace("PW", password)
+            .replace("pw_1", inner)
+            for password, inner in (
+                (secret, "pw_1"),
+                ("[REDACTED]", "[REDACTED]"),
+            )
+        )
+        for shell, quotes in shells
+        for quote in quotes
+        for command in commands
+        for secret in (
+            ("pw_1", "pw_1 a!", "@pw_1") if "QPWQ" in command else ("pw_1!",)
+        )
+    ] + [
+        (
+            "ssh h 'mysql -p'\\''\\'\\'''\\''pw_1 x'\\'' db'",
+            "ssh h 'mysql -p'\\''[REDACTED]'\\'' db'",
+        ),
+    ])
+    self._assert_short_flags_mask_pw((
+        # A string in the same quotes, with no escape.
+        "ssh h 'mysql -e 'select 1' -ppw_1 db'",
+        "ssh h 'sh -c '\\''mysql -uroot db'\\''; mysql -e 'select 1' -ppw_1",
+        "sh -c \"mysql -e \"select 1\" -ppw_1 db\"",
+        "Run 'mysql 'curl -u bob:pw_1 x",
+        # Inside of a `$(...)`, and after a string in double quotes.
+        "ssh h 'mysql -h \"$(cat '\\''a\"b'\\'')\" -ppw_1 db'",
+        "ssh h 'mysql -h \"$(cat '\"'\"'\"'\"'\"')\" -p'\"'\"'pw_1'\"'\"' db'",
+        "ssh h 'curl -u \"o'\\''neil:pw_1\" x'",
+        # A string starts again after `'\''`, or goes on in other quotes.
+        "ssh h 'sh -c '\\''mysql -p'\\''pw_1'\\'' db'\\'''",
+        "ssh h 'sh -c '\\''mysql -h '\\''a b -ppw_1'",
+        "ssh h 'x '\"'\"'\n'mysql -h a b'\"'\"' -ppw_1'",
+        "ssh h 'sh -c '\\''mysql -p'\\''\"pw_1\" db'",
+        "ssh h 'sh -c '\"'\"'curl -u bob:'\"'\"'\"pw_1\" x'",
+        # After the end of the string.
+        "sh -c 'mysql -ppw_1'# it's a test",
+        "sh -c 'mysql -ppw_1'@x db",
+        "sh -c 'mysql -h db'$X -pa",
+        # The quote in a string in double quotes is a character of it.
+        "sh -c 'mysql -e \"it'\\''s\" -ppw_1 db'",
+        "sh -c 'mysql -e \"it'\"'\"'s\" -ppw_1 db'",
+        # The end of both strings.
+        "ssh h 'sh -c '\\''mysql'\\''' -pa",
+        "echo 'use '\\''sshpass -p'\\''' x",
+        "echo 'use '\\''sshpass -p'\\'' x'",
+        "echo 'use '\"'\"'sshpass -p'\"'\"' x'",
+        "echo 'it'\\''s' && mysql -ppw_1 db",
+    ))
+
+  def test_short_flags_in_scripts_of_several_lines_in_quotes(self) -> None:
+    """The quotes on a line do not hide that the string around the script is
+    still open, and an apostrophe in a comment opens none."""
+    self._assert_short_flag_cases([
+        (raw, None)
+        for first in (
+            "cd /a",
+            "# it's a test",
+            "# say 'hi'",
+            "mysql -p'pw_1 a' db",
+            "echo \"it's\"",
+        )
+        for line in (
+            "mysql -e '' -ppw_1 db",
+            "mysql -e 'select 1' -p'@pw_1' db",
+            "curl -H 'A: b' -u \"bob:a pw_1\" https://x.example",
+            "mysql -h \"$(cat 'a b')\" -p'!pw_1' db",
+            "sshpass -p '#pw_1' ssh host\n# don't",
+        )
+        for quote in (
+            shlex.quote,
+            lambda text: "'" + text.replace("'", "'\\''") + "'",
+            lambda text: '"' + re.sub(r'(["$\\])', r"\\\1", text) + '"',
+        )
+        for once in ("sh -c " + quote(f"{first}\n{line}"),)
+        for raw in (
+            once,
+            f"{once} && mysql -e 'select 1' -p'@pw_1' db",
+            "ssh host " + quote(once),
+            json.dumps({"c": once}),
+        )
+    ])
+
+  def test_short_flags_in_commands_that_shlex_quotes(self) -> None:
+    """Passwords with any sign, quoted by `shlex` once or twice more."""
+    signs = "@!#$%&;'\"\\{ -"
+    self._assert_short_flag_cases([
+        (raw, None)
+        for password in ("pw_1", "pw_1's", *(f"{sign}pw_1" for sign in signs))
+        for command in (
+            ["mysql", "-e", "select 'a'", f"-p{password}", "db"],
+            ["sshpass", "-p", password, "ssh", "-p", "2222", "host"],
+            ["curl", "-H", "A: b", "-u", f"bob:{password}", "https://x.io"],
+        )
+        for once in ("sh -c " + shlex.quote(shlex.join(command)),)
+        for raw in (once, "ssh host " + shlex.quote(once))
+    ])
+
+  def test_short_flags_after_a_quote_as_an_example(self) -> None:
+    """A quote that a sentence is about opens no string."""
+    self._assert_short_flag_cases([
+        tuple(
+            text.replace("CMD", cmd).replace("Q", quote).replace("PW", password)
+            for password in (f"{quote}{start}pw_1{quote}", "[REDACTED]")
+        )
+        for text in (
+            "Does the `Q` in `CMD` need escaping?",
+            "The `Q` in `CMD` isn't safe",
+            "Does the Q in `CMD` need escaping?",
+        )
+        for quote in ("'", '"')
+        for start in ("", "@", "#", "%", "^", "=", "/", "{", "[")
+        for cmd in (
+            "mysql -u root -pPW db",
+            "mysqldump -u root -pPW db",
+            "mariadb -u root -pPW db",
+            "sshpass -p PW ssh -p 2222 host",
+            "docker login -u bob -p PW r.example",
+            "redis-cli -a PW ping",
+            "curl -u bob:PW https://x.example",
+        )
+    ] + [
+        (
+            "Does the `'` in `mysql -p'!pw_1' db` need escaping?",
+            "Does the `'` in `mysql -p[REDACTED] db` need escaping?",
+        ),
+        (
+            "# `\"`it's x; curl -d '{\"a\": 1}' -u bob:\"pw_1\" x",
+            "# `\"`it's x; curl -d '{\"a\": 1}' -u bob:[REDACTED] x",
+        ),
+    ])
+    self._assert_short_flags_mask_pw((
+        # The end of a string.
+        "cmd = 'mysql -u root -p'+pw+' db'",
+        "cmd = 'mysql -u root -p'.format(x)",
+        "['sshpass -p','x'], {'sshpass -p':1}, 'sshpass -p'.",
+        "**'sshpass -p'** and 'sshpass -p'? or 'sshpass -p'!",
     ))
 
   def test_short_flag_scan_keeps_the_markers_of_earlier_masks(self) -> None:
@@ -26487,6 +26677,31 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "docker login -p pw_1 r.example",
             "mkdir -p a",
         )
+    ] + [
+        text.replace("CMD", cmd)
+        for text in (
+            "<p>docker<em>note</em></p><p>CMD</p>",
+            "docker<b>x</b><code>CMD</code>",
+            "docker<b><i>a note</i></b><code>CMD</code>",
+            "mysql -h db<p class=x>CMD</p>",
+            "curl -u bob:<p class=x>CMD</p>",
+            "<li>docker<li>note<li>CMD",
+            "<p>mysql<em>note</em></p><p>CMD</p>",
+            "mysql -h db<br>CMD",
+            # Names with redirections.
+            "CMD; mysql<a -ppw_1>/var/log/mysql",
+            "CMD; mysql<a>/var/log/mysql -ppw_1 db",
+            "CMD; mysql<a>out db</p> -ppw_1",
+            "CMD; mysql<a>out -ppw_1</a>",
+            "CMD; mysql <a db>curl -ppw_1",
+            "CMD; curl -s x <a>/var/log/mysql -u bob:pw_1",
+            "<p>CMD; curl -u<p>out bob:pw_1</p>",
+            "<code>CMD</code> or <code>mysql<p>out -ppw_1 db</code>",
+        )
+        for cmd in ("mysql -uroot -ppw_1 db", "curl -u bob:pw_1 x")
+    ] + [
+        "<p>mysql<em>note</em></p> mkdir -p /a",
+        "mysql<em>a note</em> -p 80:80",
     ])
 
   def test_short_flags_after_a_bundle_that_ends_with_a_value(self) -> None:
@@ -26760,6 +26975,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "sudo -u mysql -i ",
         "sudo -u mysql A=b env ",
         "mysql'\" -p",
+        "mysql -p'\\''a",
+        "mysql -p'\"'\"'a",
+        "x '\\''mysql -p'\\''\\'\\'''\\''a ",
+        "`'` mysql -p'@a ",
+        "docker<em>a b ",
+        "<p>mysql -h a",
         "'\"b\"'",
         "x \"curl -u a\\n\\n",
         "curl -u > ls ",
@@ -26807,6 +27028,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("target_path", lambda n: "curl> " + "/a" * (n // 2) + "; b"),
         ("tag_attribute", lambda n: "mysql<a b=" + "mysql " * (n // 6)),
         ("tags", lambda n: "mysql" + "<p>" * (n // 3) + "out"),
+        ("elements", lambda n: "docker<em>a b " * (n // 14)),
+        ("inner_quotes", lambda n: "x 'mysql -p" + "'\\''" * (n // 4) + "a"),
+        ("inner_escapes", lambda n: "x 'mysql -p'" + "\\" * n + "''a"),
         ("name_quotes", lambda n: "mysql" + '"' * n + " a"),
         ("data_path", lambda n: "curl> /var/" + "a/" * (n // 2) + "mysql b"),
         ("amp_path", lambda n: "curl x&" + "/a" * (n // 2)),
@@ -26824,6 +27048,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             runs.append(time.process_time() - t0)
           times.append(min(runs))
         self.assertLessEqual(times[1], max(times[0] * 8.0, times[0] + 0.05))
+    # This looks at one line, or it would read all lines again for each one.
+    self.assertIsNone(sanitize._INNER_SQ_NEXT_RE.match("a\\nb'\\''"))
+    self.assertIsNotNone(sanitize._INNER_SQ_NEXT_RE.match("a b'\\''"))
 
 
 if __name__ == "__main__":

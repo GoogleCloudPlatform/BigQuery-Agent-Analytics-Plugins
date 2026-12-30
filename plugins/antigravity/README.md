@@ -1334,10 +1334,12 @@ being written to spool or BigQuery:
   (`-p`), and `redis-cli` and `valkey-cli` (`-a`). A word after `mysql -p `
   counts as the password, even when it is a database name. Not caught: short
   flags of other programs, a program and its flags in separate strings
-  (`["mysql", "-pPW"]`), flags after an unquoted `$(...)`, and a key given as
-  the `curl` user name (`-u KEY:`). Pass secrets in environment variables,
-  option files, or standard input instead, or use
-  `privacy_mode = "metadata_only"`.
+  (`["mysql", "-pPW"]`), flags after an unquoted `$(...)`, a key given as the
+  `curl` user name (`-u KEY:`), and a password in single quotes in a command
+  that is three or more single-quoted commands deep (`ssh a 'ssh b '\''sh -c
+  ...`). There, an argument written with `'\''` or `'"'"'` before the password
+  has the same effect. Pass secrets in environment variables, option files, or
+  standard input instead, or use `privacy_mode = "metadata_only"`.
 - **Sensitive HTTP headers**: `Authorization`, `Proxy-Authorization`,
   `X-Api-Key`, `X-Auth-Token`, and `X-Goog-Api-Key` values are redacted up to
   the end of the line (or the closing quote of an enclosing string), so

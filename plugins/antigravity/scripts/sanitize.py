@@ -19318,24 +19318,27 @@ _CMD_WRAPPERS = (
     r"|timeout|watch|xargs)"
 )
 _CMD_ANY_NAME = rf"(?:{_CMD_NAMES}|{_CMD_WRAPPERS})(?!{_CMD_CHAR})"
-# An HTML tag. One that opens has an attribute or a command after it, as
-# `<p>out` is two redirections.
-_HTML_TAG = (
-    r"<(?:(?:/\w+|\w+\s+[A-Za-z][\w-]*=[^<>]*|(?ai:br)\s*/?)>"
-    rf"|\w+\s*/?>(?=(?:\\*[\"'])?(?:{_CMD_CHAR}*[/\\])?"
-    rf"{_CMD_ANY_NAME}))"
-)
 # A path up to the name of a file with data or settings, not of a program.
 _DATA_DIR = (
     r"/(?:etc(?!/alternatives/)|run|usr/(?:include|share)|var(?!/tmp/))/"
 )
 _DATA_SUBDIRS = r"(?:(?!s?bin/)[^\s\"'`;|&<>():/\\]+/)*"
-# The space after `>` and before a target, which is no flag and no command.
-_CMD_TARGET_GAP = (
-    rf"{_CMD_GAP}(?!-|(?:\\*[\"'])?"
-    rf"(?!{_DATA_DIR}{_DATA_SUBDIRS}{_CMD_ANY_NAME})"
-    rf"(?:{_CMD_CHAR}*[/\\])?{_CMD_ANY_NAME})"
+# A command with its path, up to its name.
+_CMD_PROGRAM = (
+    rf"(?:\\*[\"'])?(?!{_DATA_DIR}{_DATA_SUBDIRS}{_CMD_ANY_NAME})"
+    rf"(?:{_CMD_CHAR}*[/\\])?"
 )
+# An HTML tag. One that opens has an attribute or a command after it, as
+# `<p>out` is two redirections.
+_HTML_ATTRS = r"\s+[A-Za-z][\w-]*=[^<>]*"
+_HTML_TAG = (
+    rf"<(?:(?:/\w+|\w+{_HTML_ATTRS}|(?ai:br)\s*/?)>"
+    rf"|\w+\s*/?>(?={_CMD_PROGRAM}{_CMD_ANY_NAME}))"
+)
+# A tag up to its end (`<em>note</em>`), with no flag in between.
+_HTML_ELEMENT = r"<(?P<tag>\w+)>(?:(?!\s-)[^<]){0,200}</(?P=tag)>"
+# The space after `>` and before a target, which is no flag and no command.
+_CMD_TARGET_GAP = rf"{_CMD_GAP}(?!-|{_CMD_PROGRAM}{_CMD_ANY_NAME})"
 # What comes after the name of a command: space, or a redirection right there
 # (`mysql</dev/null`), but not the prompt of mysql (`mysql> `), a tag
 # (`docker<br>mysql`), a placeholder (`mysql<name> `), or a version
@@ -19343,7 +19346,7 @@ _CMD_TARGET_GAP = (
 # slash, or a flag after it (`mysql> out -pPW`).
 _CMD_NAME_END = (
     r"(?=\s|\\+[rnt\r\n]|&>"
-    rf"|(?!{_HTML_TAG}|{_CLI_PLACEHOLDER_RE.pattern})<(?!\()"
+    rf"|(?!{_HTML_TAG}|{_HTML_ELEMENT}|{_CLI_PLACEHOLDER_RE.pattern})<(?!\()"
     r"|>(?![(=\s])"
     rf"|(?<!(?ai:mysql))(?<!(?ai:mariadb))>{_CMD_TARGET_GAP}{_CMD_CHAR}"
     rf"|>{_CMD_TARGET_GAP}(?!(?ai:select)\b|/\*)"
@@ -19520,6 +19523,11 @@ _CLI_REDIRECT_RE = re.compile(
 )
 # A redirection right after a flag (`-u>/dev/null`). Digits there are a value.
 _CLI_FLAG_REDIRECT_RE = re.compile(rf"(?!{_HTML_TAG})[<>&]")
+# A tag in front of a command that takes a password (`<p>mysql -pPW</p>`).
+_CLI_TAG_RE = re.compile(
+    rf"<\w+(?:{_HTML_ATTRS}|\s*/?)>{_CMD_PROGRAM}"
+    rf"(?ai:{_SHORT_FLAG_CMD_NAMES})(?:\.(?ai:exe))?{_CMD_NAME_END}"
+)
 # `&` in a URL with no quotes (`x?a=1&b=2`) or in `2>&1`, not between commands.
 _CLI_GLUED_AMP_RE = re.compile(
     r"&(?=[^\s&])(?!(?:(?:~|\.\.?)?/(?:[^\s\"'`;|&<>()]*/)?)?"
@@ -19571,6 +19579,17 @@ _WRAPPED_SEP_RE = re.compile(r"[\"' \t]*([=:][\"' \t]*)?(?=[\r\n])")
 # a string in such quotes inside of one (`bash -c $'mysql -p\\'a b\\''`).
 _ANSI_C = -1
 _ESCAPED_SQ = -2
+# A single quote inside of a string in single quotes (`'\\''` or `'"'"'`). The
+# level of a string in such quotes is the length of one, below zero.
+_INNER_SQ_RE = re.compile(r"'(?:\\+'|(\\*\")'\1)'")
+# The same in a string that has such quotes around it.
+_INNERMOST_SQ_RE = re.compile(
+    r"('(?:\\+'|(\\*\")'\2)')(?:\\+\1|(\\*\")\1\3)\1"
+)
+# A line where such a quote comes first, so the string around it is open.
+_INNER_SQ_NEXT_RE = re.compile(
+    rf"(?:(?!\\[rn])[^'\r\n])*{_INNER_SQ_RE.pattern}"
+)
 # Up to the quote that opens a string of JSON text or of a printed dict or list,
 # where `\\n` is a line break. In other strings, it may be a part of a word
 # (`ACME\\nest`). A text that is a single string has double quotes in JSON.
@@ -19581,7 +19600,7 @@ _JSON_STRING_BEFORE_RE = re.compile(
     rf"|None){_JSON_WS},){_JSON_WS}\\*[\"'])\Z"
 )
 _CMD_NEXT_RE = re.compile(
-    rf"\$?(?:{_CMD_CHAR}*[/\\])?"
+    rf"(?:{_CMD_CHAR}*[/\\]|[$#@]+)?"
     rf"(?:{_CMD_NAME_RE.pattern}|(?:{_CMD_NAMES})(?=<)"
     rf"|{_CMD_WRAPPERS}(?!{_CMD_CHAR}))"
 )
@@ -19647,6 +19666,8 @@ class _ShellWords:
       if m is None:
         break
       at, found = m.end(), m.group()
+      if found in "\"'":
+        at = start + self._quote_size(self._level(start))
       if found == "$(":
         self._enter_subst(at)
       elif found not in "\"'":
@@ -19669,11 +19690,12 @@ class _ShellWords:
     if level in self.open_quotes:
       del self.open_quotes[self.open_quotes.index(level) :]
       return
-    if level == 0:
+    if level <= 0:
       opens = self._opens_string(at)
-      level = _ANSI_C if self._is_ansi_c(at) else 0
+      if level == 0 and self._is_ansi_c(at):
+        level = _ANSI_C
     elif level == self._unit():
-      opens = True
+      opens = not self._is_example(at)
     else:
       # An escaped quote outside of a string, or JSON text with no string
       # around it. Only the latter has a second quote, after a value.
@@ -19690,11 +19712,39 @@ class _ShellWords:
 
   def _level(self, at: int) -> int:
     """Returns the level of the quote at ``at`` (see _quote_level), which is
-    _ANSI_C for one that closes an open ``$'...'``."""
+    _ANSI_C for one that closes an open ``$'...'``, and lower for one of
+    _INNER_SQ_RE."""
     level, _ = _quote_level(self.text, at)
     if level == 0 and _ANSI_C in self.open_quotes and self._is_unescaped(at):
       return _ANSI_C
+    if level == 0 and 0 in self.open_quotes:
+      m = None
+      if min(self.open_quotes) < _ESCAPED_SQ:
+        m = _INNERMOST_SQ_RE.match(self.text, at)
+      m = m or _INNER_SQ_RE.match(self.text, at)
+      if m is not None:
+        return -len(m.group())
     return level
+
+  @staticmethod
+  def _quote_size(level: int) -> int:
+    """Returns the length of a quote of ``level`` without its backslashes."""
+    return -level if level < _ESCAPED_SQ else 1
+
+  def inner_quote(self, at: int) -> str:
+    """Returns the quote of _INNER_SQ_RE that opens a string at ``at``, or an
+    empty string."""
+    if self.text[at : at + 1] != "'" or not self.open_quotes:
+      return ""
+    level = self._level(at)
+    if level < _ESCAPED_SQ and level < self.open_quotes[-1] <= 0:
+      return self.text[at : at - level]
+    return ""
+
+  def _is_example(self, at: int) -> bool:
+    """Tells whether a sentence is about the quote at ``at`` (`` `'` ``)."""
+    start = _quote_level(self.text, at)[1]
+    return self.text[start - 1 : start] == self.text[at + 1 : at + 2] == "`"
 
   def _drop_literal_quotes(self, level: int) -> None:
     """Drops strings that cannot be open where a double quote of ``level`` is.
@@ -19716,6 +19766,8 @@ class _ShellWords:
     before = self.open_quotes[:]
     if len(before) <= depth:
       return
+    if _INNER_SQ_NEXT_RE.match(self.text, at, self.stop):
+      return
     for has_apostrophes in (True, False):
       del self.open_quotes[depth:]
       found = self._read_line(at, depth, has_apostrophes)
@@ -19733,7 +19785,7 @@ class _ShellWords:
     text, around, levels = self.text, self.open_quotes[:depth], set()
     for m in _QUOTE_OR_BREAK_RE.finditer(text, at, self.stop):
       start, found = m.start(), m.group()
-      if found == "$(":
+      if found == "$(" or start < at:
         continue
       if found not in "\"'":
         if 0 <= self._break_depth(start) <= depth:
@@ -19742,6 +19794,7 @@ class _ShellWords:
       level = self._level(start)
       if level in around:
         break
+      at = start + self._quote_size(level)
       levels.add(max(level, 0))
       if level or len(self.open_quotes) > depth:
         self._read_quote(start)
@@ -19827,7 +19880,7 @@ class _ShellWords:
     escaped one, but also one after a tab or line break that the open strings
     escape (``\\t'a b'``), and after bundled flags (``-sSu'a b'``)."""
     text = self.text
-    if not self._is_unescaped(at):
+    if not self._is_unescaped(at) or self._is_example(at):
       return False
     return (
         _is_single_quote_opener(text, at)
@@ -19857,6 +19910,8 @@ class _ShellWords:
 
   def _closes(self, at: int, level: int) -> bool:
     """Returns True when the quote at ``at`` closes a string of ``level``."""
+    if level < _ESCAPED_SQ:
+      return self._level(at) == level
     if level < 0:
       return self.text[at] == "'" and self._is_unescaped(at) == (
           level == _ANSI_C
@@ -19884,11 +19939,13 @@ class _ShellWords:
           end = start if found in "\r\n" else start - self._low(start)
           break
       elif self._closes(start, level):
-        return at
+        return start + self._quote_size(level)
       else:
-        if self._level(start) in self.open_quotes:
+        found_level = self._level(start)
+        if found_level in self.open_quotes:
           end = _quote_level(text, start)[1]
           break
+        at = start + self._quote_size(found_level)
     self.unclosed[(level, multi_line)] = pos, end
     return -1
 
@@ -19902,9 +19959,11 @@ class _ShellWords:
     if begin <= pos < end:
       return -1, False
     end, has_strings = self.stop, False
-    parts = [")"]  # What closes each open part.
+    parts, at = [")"], pos  # What closes each open part.
     for m in _QUOTE_OR_PAREN_RE.finditer(text, pos, self.stop):
       start, found, closer = m.start(), m.group(), parts[-1]
+      if start < at:
+        continue
       if found in "()":
         if not self._is_unescaped(start, level):
           continue
@@ -19925,6 +19984,7 @@ class _ShellWords:
         if found_level != level and found_level in self.open_quotes:
           end = start
           break
+        at = start + self._quote_size(found_level)
         if found == '"' and found_level != level:
           continue
         has_strings = has_strings or found == '"'
@@ -19949,17 +20009,18 @@ class _ShellWords:
     the value of a secret key (``"abc password="x"``), or another string on a
     later line, does not close it. Then the password ends before that key,
     whose value is masked on its own, or with its line."""
-    text = self.text
-    end = self._string_end(at + 1, level, False)
+    text, size = self.text, self._quote_size(level)
+    at += size
+    end = self._string_end(at, level, False)
     if end == -1:
       line_end = self.unclosed[(level, False)][1]
-      end = self._string_end(at + 1, level, True)
+      end = self._string_end(at, level, True)
       if end == -1 or not self._closes_on_later_line(end, level):
         return line_end, False
-    quote_at = end - 1
+    quote_at = end - size
     run_start = quote_at - max(level - 1, 0)
     entry = _next_entry_before_quote(
-        text, at + 1, run_start, quote_at, self.stop
+        text, at, run_start, quote_at, self.stop
     )
     if entry is not None and self._is_odd_quote_next(end, level):
       key, separator, rest = text[entry[0] : run_start].partition("=")
@@ -19996,7 +20057,7 @@ class _ShellWords:
     """Tells whether the quote before ``end`` comes after a character that a
     string may open after, and whether a word may end right after it."""
     text = self.text
-    before = end - 1 - max(level - 1, 0)
+    before = end - self._quote_size(level) - max(level - 1, 0)
     prev = text[before - 1]
     opens = prev in "=:([{,+/-'\"" or prev.isspace() or (
         text[before - 2 : before] in ("\\n", "\\r", "\\t")
@@ -20029,11 +20090,10 @@ class _ShellWords:
   def _next_string(self, at: int) -> int:
     """Returns where the text goes on in the next string when the quote at
     ``at`` closes the one around the command and another one opens right there
-    (``bash -c 'mysql -p'"PW"``), or -1. In ``'mysql -p'\\''PW'\\'' db'``, the
-    password goes on to the end of the line."""
-    text = self.text
-    m = _CLI_QUOTE_RE.match(text, at + 1, self.stop)
-    if m is None or self.open_quotes[-1:] != [self._level(at)]:
+    (``bash -c 'mysql -p'"PW"``), or -1."""
+    text, level = self.text, self._level(at)
+    m = _CLI_QUOTE_RE.match(text, at + self._quote_size(level), self.stop)
+    if m is None or self.open_quotes[-1:] != [level]:
       return -1
     around = self.open_quotes[:-1]
     unit = 2 * max(around + [0]) or 1
@@ -20077,14 +20137,17 @@ class _ShellWords:
       else:
         return pos
 
-  def _drop_reopened(self, at: int) -> None:
+  def _drop_reopened(self, at: int, starts_value: bool = False) -> None:
     """Drops the string that the quote at ``at`` would close when a word goes
     on right after it, as that quote then opens one. In
     ``sh -c 'mysql -p'PW``, where it does close one, the word is part of the
-    password all the same."""
-    following = self.text[at + 1 : at + 2]
-    if following.isalnum() or following in ("$", "-"):
-      level = self._level(at)
+    password all the same. With ``starts_value``, more signs start a word."""
+    level = self._level(at)
+    after = at + self._quote_size(level)
+    following = self.text[after : after + 1]
+    if following.isalnum() or following in ("$", "-") or (
+        starts_value and following and following in "@#%^=/{["
+    ):
       if level in self.open_quotes:
         del self.open_quotes[self.open_quotes.index(level) :]
 
@@ -20092,9 +20155,12 @@ class _ShellWords:
     """Returns the quote that opens at ``pos``, with its backslashes, or an
     empty string."""
     m = _CLI_QUOTE_RE.match(self.text, pos, self.stop)
-    if m is None:
-      return ""
-    if self.text.startswith("-", m.end()):
+    if m is None or self.inner_quote(pos):
+      return self.inner_quote(pos)
+    if self.text.startswith("-", m.end()) or (
+        self.text[pos - 1].isspace()
+        and _CMD_NEXT_RE.match(self.text, m.end(), self.stop) is None
+    ):
       self._drop_reopened(m.end() - 1)
     start = _quote_level(self.text, m.end() - 1)[1]
     level = self._level(m.end() - 1)
@@ -20120,7 +20186,7 @@ class _ShellWords:
     nul_at = bisect_right(self.nul_bounds, pos)
     if nul_at < len(self.nul_bounds):
       stop = min(stop, self.nul_bounds[nul_at])
-    unit = self._unit()
+    start, unit = pos, self._unit()
     self.joints.clear()
     is_path = _CLI_WINDOWS_PATH_RE.match(text, pos) is not None
     while pos < stop:
@@ -20131,10 +20197,10 @@ class _ShellWords:
       run = at - pos
       if text[at] in "\"'":
         if is_password:
-          self._drop_reopened(at)
+          self._drop_reopened(at, pos == start or text[pos - 1] == ":")
         level = self._level(at)
         self._drop_literal_quotes(level)
-        unit = self._unit()
+        unit, size = self._unit(), self._quote_size(level)
         if level in self.open_quotes:
           quote_start = max(pos, _quote_level(text, at)[1])
           end = self._next_string(at) if is_password else -1
@@ -20148,7 +20214,7 @@ class _ShellWords:
           # the text that is known. A password goes on to the second quote.
           end = self._string_end(at + 1, level, False) if is_password else -1
         elif level == unit or self._is_unescaped(at):
-          opens = level > 0 or self._opens_string(at)
+          opens = level != 0 or self._opens_string(at)
           if level == 0 and self._is_ansi_c(at):
             level = _ANSI_C
           end = -1
@@ -20157,14 +20223,14 @@ class _ShellWords:
             if not is_closed:
               return min(end, stop)
           elif opens or is_password:
-            end = self._string_end(at + 1, level, False)
+            end = self._string_end(at + size, level, False)
             if end == -1 and opens:
-              end = self._string_end(at + 1, level, True)
+              end = self._string_end(at + size, level, True)
         elif _ANSI_C in self.open_quotes:
           end = self._string_end(at + 1, _ESCAPED_SQ, False)
         else:
           end = -1
-        pos = at + 1 if end == -1 else min(end, stop)
+        pos = min(at + size if end == -1 else end, stop)
         continue
       if run == 0:
         if self.joins_substs and _CLI_PROCESS_SUBST_RE.match(text, pos, stop):
@@ -20221,6 +20287,12 @@ class _ShellWords:
         return None
       start, at, found = m.start(), m.end(), m.group()
       if found[0] == "[":
+        continue
+      inner = self.inner_quote(start)
+      if inner:
+        at = start + len(inner)
+        if opened is None or quote == inner:
+          opened, quote = (None, "") if quote else (self._level(start), inner)
         continue
       if opened is None and found in "\"'":
         joint_end = joints.get(_quote_level(text, start)[1])
@@ -20477,6 +20549,8 @@ def _collect_short_flag_spans(
     next_at = -1
     while pos < n:
       word_start = words.gap_end(pos, True)
+      if _CLI_TAG_RE.match(text, word_start, n):
+        break
       is_word = text[pos:word_start].strip("\\\"'") != ""
       pos = _redirect_end(word_start)
       if pos > word_start:
@@ -20625,6 +20699,9 @@ def _collect_short_flag_spans(
           pos = end
           continue
         at, quote = user
+      if not quote:
+        quote = words.inner_quote(at)
+        at += len(quote)
       if quote or (words.joints and words.joints[-1][0] >= at):
         _mask(at, end, quote)
       else:
