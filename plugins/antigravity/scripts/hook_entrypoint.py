@@ -236,10 +236,8 @@ def _tracked_tool_step_indices(
 ) -> set[int]:
   tracked_indices: set[int] = set()
   for raw_key in step_tool_meta:
-    try:
+    if raw_key.isascii() and raw_key.isdigit() and len(raw_key) < 20:
       tracked_indices.add(int(raw_key))
-    except (TypeError, ValueError):
-      pass
   for entry in open_tool_spans.values():
     if isinstance(entry, Mapping):
       s_idx = entry.get("step_idx")
@@ -2326,11 +2324,13 @@ def _next_tool_meta(
 
   The step of that call can still be written, so this keeps when it ended. The same
   goes for a call of an earlier turn that no hook saw. So if there was such a turn,
-  this also keeps when `turn`, the state of the turn of the new call, began.
+  this also keeps when `turn`, the state of the turn of the new call, began. Only a
+  PreInvocation hook tells that: a turn that another hook opened began before it.
   """
   meta: dict[str, Any] = {}
   turn_ms = turn.get("invocation_start_ms")
-  if turn_ms and int(turn.get("invocation_num") or 0) > 1:
+  seen = turn_ms and turn_ms == turn.get("pre_invocation_ms")
+  if seen and int(turn.get("invocation_num") or 0) > 1:
     meta["turn_ms"] = turn_ms
   if not isinstance(previous, Mapping):
     return meta
@@ -7952,6 +7952,7 @@ def handle_hook(
           list(plan[1]),
       )
       saved_plan = {k: copy.deepcopy(st[k]) for k in _ROW_PLAN_KEYS if k in st}
+      saved_meta = copy.deepcopy(step_tool_meta)
       budget_out: dict[str, int] = {}
       out = convert(steps, plan[0], plan[1], budget, budget_out, waiting)
       if not budget_out:
@@ -7977,6 +7978,8 @@ def handle_hook(
         for k in _ROW_PLAN_KEYS:
           st.pop(k, None)
         st.update(saved_plan)
+        step_tool_meta.clear()
+        step_tool_meta.update(saved_meta)
         meta.clear()
         rest = steps[keep:] + waiting
         out = convert(steps[:keep], plan[0], plan[1], 0, None, rest)
@@ -9795,7 +9798,7 @@ def handle_hook(
         st["trace_id"] = trace_id
         st["invocation_id"] = inv_id
         st["invocation_span_id"] = inv_span
-        st["invocation_start_ms"] = now_ms
+        st["invocation_start_ms"] = st["pre_invocation_ms"] = now_ms
         st["turn_active"] = True
         st["turn_awaiting_user_input"] = False
         awaiting_emitted_steps.clear()
@@ -10328,7 +10331,7 @@ def handle_hook(
       other_steps: list[dict[str, Any]] = []
       shares_step = False  # Whether a step of another call has this index too.
       planner = step_tool_meta.get("planner")
-      asked_name = ""  # The planner's name for the tool, if it gives the ID of the call.
+      asked_name = None  # The planner's name for the tool, if it gives the call's ID.
       for s in new_steps:
         if str(s.get("type") or "").upper() in ("PLANNER_RESPONSE", "USER_INPUT"):
           planner = transcript_mod.planner_call_ids(s)
@@ -10441,7 +10444,8 @@ def handle_hook(
         if (
             matched_step is not None
             and pending_planner_tool_names
-            and pending_planner_tool_names[0] == (asked_name or tool_name)
+            and pending_planner_tool_names[0]
+            == (tool_name if asked_name is None else asked_name)
         ):
           pending_planner_tool_names.pop(0)
         step_status = (

@@ -49,7 +49,7 @@ import re
 import stat
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -1107,6 +1107,16 @@ class _Provisional:
         # not tell the call.
         return step.at <= self.end.at and (self.earlier is None or self.earlier < step.at)
 
+    def may_have(self, step: _ToolRow) -> bool:
+        """Whether a transcript row can be of the call of this hook row, by the step's time.
+
+        Not so for a step from before the last earlier call with its number, or from
+        before the second in which its turn started, if an earlier one can have it.
+        """
+        in_time = self.earlier is None or self.earlier < step.at
+        in_time = in_time and (self.turn is None or math.floor(self.turn) <= step.at)
+        return self.is_of(step, in_time)
+
     def is_failure_of(self, step: _ToolRow, unnumbered: int) -> bool:
         """Whether a transcript row without an ID is known to be of its call, which failed.
 
@@ -1138,6 +1148,31 @@ class _Provisional:
         return self.is_of(step, guess)
 
 
+def _place_of_call(
+    calls: Sequence[tuple[tuple[Any, ...], _Provisional]], step: _ToolRow, replaced: set[int]
+) -> tuple[Any, ...] | None:
+    """The place of the last hook row that a transcript row without a known call comes after.
+
+    `calls` has the starts and the provisional ends of the calls with its number. It comes
+    after an end that it replaced or that can be its own and has its exit code, or else
+    after a start that it can be of. If it is not of a call that was over by the second in
+    which the step was created, it is of a later one, so it comes after that end too. If
+    there is no such row, its time alone tells its place.
+    """
+    for place, call in reversed(calls):
+        same = step.exit_code is not None and step.exit_code == call.end.exit_code
+        same = same and step.at <= call.end.at and call.may_have(step)
+        if call.index >= 0 and (same or call.index in replaced):
+            return place
+    for place, call in reversed(calls):
+        if call.index < 0:
+            if call.may_have(step):
+                return place
+        elif math.floor(call.end.at) <= step.at:
+            return place
+    return None
+
+
 def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[str, Any]]:
     """Rows in the order they happened, without the provisional rows that were replaced.
 
@@ -1157,6 +1192,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
     row's step is not newer. So a row without an ID replaces the row of one call only, and
     that of a denied call, which did not run, none. A failure stays unless the transcript
     row is known to be of its call, and also if that row shows none, nor an exit code.
+    The same checks tell which call's hook rows a transcript row without an ID comes after.
     """
     # A place in the list: the key of a row, and 0 for that row itself or 1 for the rows
     # that were moved to right after it. Those stay in the order they are moved in.
@@ -1165,10 +1201,10 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
     # and the time of the last hook row of an earlier turn.
     begun: dict[str, tuple[tuple[Any, ...], int, float]] = {}
     last = 0.0
-    # By step, as of the row being read: the place of the last hook row of its tool call,
+    # By step, as of the row being read: the hook rows of its tool calls with their places,
     # its provisional rows, by their index in `steps`, and the time of its last call that
     # is over: when its transcript row was created, or its provisional row written.
-    call: dict[int, tuple[Any, ...]] = {}
+    calls: dict[int, list[tuple[tuple[Any, ...], _Provisional]]] = {}
     waiting: dict[int, list[_Provisional]] = {}
     earlier: dict[int, float] = {}
     # By invocation: when it last started. By the names of a tool call: the number of its
@@ -1212,17 +1248,20 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                     if old.index not in replaced:
                         earlier[step] = max(old.end.at, earlier.get(step, old.end.at))
         if step is not None and starts:
-            call[step] = place
+            # If no turn came before this one, the step has no other call without hooks.
+            turn = turns.get(inv) if begun.get(inv, (place, 0, 0.0))[2] else None
+            start_of = _Provisional(-1, tool, False, earlier.get(step), turn)
+            calls.setdefault(step, []).append((place, start_of))
         if step is not None and kind == "TOOL_COMPLETED":
             after = None
             if pending:
                 old = _Provisional(
-                    len(steps), tool, step in call, earlier.get(step), turns.get(inv)
+                    len(steps), tool, step in calls, earlier.get(step), turns.get(inv)
                 )
                 waiting.setdefault(step, []).append(old)
-                call[step] = place
+                calls.setdefault(step, []).append((place, old))
             else:
-                after = next((own[n] for n in tool.names if n in own), call.get(step, first))
+                ended_by: set[int] = set()
                 start = max((started.get(name, -1) for name in tool.names), default=-1)
                 # A denied call did not run, so it is not the one that a hook saw end.
                 denied = attrs.get("denied") is True
@@ -1230,11 +1269,15 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                     if old.started and old.end.number < start:
                         old.passed = True  # The call of this row started after it.
                     if old.is_replaced_by(tool, unnumbered):
-                        replaced.add(old.index)
+                        ended_by.add(old.index)
                     elif not old.is_of(tool, True) and old.may_be_of(tool):
                         # Only the ID tells them apart, and a copy of this row has none.
                         old.passed = True
                 earlier[step] = max(key[0], earlier.get(step, key[0]))
+                replaced |= ended_by
+                after = next((own[n] for n in tool.names if n in own), None)
+                if after is None:
+                    after = _place_of_call(calls.get(step, ()), tool, ended_by) or first
             steps.append((place, step, inv, True, after, row))
         elif (
             step is not None

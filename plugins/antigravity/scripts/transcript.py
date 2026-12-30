@@ -25,7 +25,7 @@ import os
 from pathlib import Path
 import re
 import stat
-from typing import Any, Callable, Collection, Mapping, Sequence
+from typing import Any, Callable, Collection, Iterator, Mapping, Sequence
 
 _pkg = __package__ or ""
 schema_mod = importlib.import_module(f"{_pkg}.schema" if _pkg else "schema")
@@ -392,10 +392,17 @@ def step_can_be_of(
   return tool_meta_is_of(call, name, call_id)
 
 
+def step_number(key: Any) -> int | None:
+  """The step that a key of `step_tool_meta` is of, or None, as for "planner"."""
+  if not isinstance(key, str) or not (key.isascii() and key.isdigit()):
+    return None
+  return int(key) if len(key) < 20 else None
+
+
 def planner_call_ids(step: Mapping[str, Any]) -> dict[str, Any] | None:
   """The number of a planner step, and the IDs and names of its calls, if any has an ID."""
   index, calls = step.get("step_index"), step.get("tool_calls")
-  if not isinstance(index, int) or not isinstance(calls, list):
+  if not isinstance(index, int) or isinstance(index, bool) or not isinstance(calls, list):
     return None
   calls = [c if isinstance(c, Mapping) else {} for c in calls]
   ids, names = ([str(c.get(key) or "") for c in calls] for key in ("id", "name"))
@@ -414,14 +421,61 @@ def planner_names_others(planner: Any, step_index: int, tool_call_id: str) -> bo
   return step_index > planner["step"] and tool_call_id not in planner["ids"]
 
 
-def planner_tool_name(planner: Any, tool_call_id: str) -> str:
-  """The name that the last planner step gives the call with this ID, or "".
+def planner_tool_name(planner: Any, tool_call_id: str) -> str | None:
+  """The name that the last planner step gives the call with this ID, or None.
 
-  It can be another name than the one that the hooks give the same tool.
+  It can be another name than the one that the hooks give the same tool, or "", as
+  also in the state of an older version, which did not keep the names.
   """
-  if not isinstance(planner, Mapping) or not tool_call_id:
-    return ""
-  return dict(zip(planner["ids"], planner["names"])).get(tool_call_id, "")
+  if not isinstance(planner, Mapping) or tool_call_id not in planner["ids"]:
+    return None
+  names = dict(zip(planner["ids"], planner.get("names") or ()))
+  return names.get(tool_call_id, "") if tool_call_id else None
+
+
+def _planned_notes(
+    step_index: int | None,
+    calls: list[tuple[str, str]],
+    step_tool_meta: Mapping[str, Any],
+    trace_id: str,
+) -> Iterator[tuple[dict[str, Any], dict[str, Any] | None]]:
+  """The cached calls whose `planned` a planner step changes, each with the new one.
+
+  The steps from here to the next planner step are of the calls of this one, given by
+  name and ID. Metadata from before this step was read can be of an earlier call, if
+  the transcript started over, so `planned` tells which of these it can be of. A later
+  hook drops it, as it knows the call itself. A step that asks for nothing drops it too,
+  but not for a call of an earlier turn: what follows is still not known to be its step.
+  """
+  cached = {
+      number: meta
+      for key, meta in step_tool_meta.items()
+      if isinstance(meta, dict) and (number := step_number(key)) is not None
+  }
+  own = [n for n in sorted(cached) if cached[n].get("trace_id") in (None, trace_id)]
+  can_be: dict[int, list[int]] = {}
+  if calls and step_index is not None:
+    for number in (n for n in cached if n > step_index):
+      known = {**cached[number], "stale": False}
+      can_be[number] = [
+          n
+          for n, (name, call_id) in enumerate(calls)
+          if (call_id and call_id == known.get("tool_call_id"))
+          or tool_meta_is_of(known, name, call_id)
+      ]
+  notes = {n: {"step": step_index, "calls": found} for n, found in can_be.items()}
+  # The planner can have another name for a tool, and mostly gives no ID. If that leaves
+  # one of its calls, and one of the next calls that the hooks of this turn saw, these two
+  # are the same if the step also shows the result of that call.
+  hooked = [n for n in own if n in can_be][: len(calls)]
+  taken = {n for number in hooked for n in can_be[number]}
+  unknown = [number for number in hooked if not can_be[number]]
+  left = [n for n, (_, call_id) in enumerate(calls) if n not in taken and not call_id]
+  if len(unknown) == len(left) == 1:
+    notes[unknown[0]].update(calls=left, name=calls[left[0]][0])
+  for number, meta in cached.items():
+    if number in notes or number in own:
+      yield meta, notes.get(number)
 
 
 def _created_ms(step: Mapping[str, Any]) -> int | None:
@@ -500,6 +554,8 @@ def _can_be_planned(
   `planned` tells which of the planner's calls it can be, by name and ID. If it can be
   none, the step is not of it, whenever that was created. If its hooks ran in this
   turn, one that has no step yet is enough; the planner calls its tool `asked_name`.
+  If it only is the one that is left, `planned` has a `name`, and the step must show the
+  exit code that its hook saw, as the planner's call can also be of an unrelated tool.
   If not, the step can be of a later call without hooks. Then its time tells, or else
   its place among the tool steps of the transcript after the planner step, as the steps
   of the calls are numbered in their order.
@@ -510,6 +566,10 @@ def _can_be_planned(
   if not planned["calls"]:
     return False
   if meta.get("trace_id") in (None, trace_id):
+    if "name" in planned:
+      code = extract_tool_exit_code(step, tool_name=str(meta.get("tool_name") or ""))
+      if code is None or code != meta.get("exit_code"):
+        return False
     names = ("", "unknown", *pending_names)
     return not pending_names or asked_name in names
   if _time_shows_call(_created_ms(step), meta):
@@ -891,15 +951,16 @@ def steps_to_rows(
     found = set(emitted_steps or ()) - set(emitted_planner_steps or ())
     for step in steps:
       index = step.get("step_index") if isinstance(step, Mapping) else None
-      if isinstance(index, int):
+      if isinstance(index, int) and not isinstance(index, bool):
         kind = str(step.get("type") or "").upper()
         denied = kind == "ERROR_MESSAGE" and _is_denied_tool_error(step)
         (found.add if denied or step_is_tool_step(step) else found.discard)(index)
     # The hooks of this turn can know a step before it is written, or read.
     for key, cached in (step_tool_meta or {}).items():
-      if isinstance(cached, dict) and key.isdigit():
+      number = step_number(key)
+      if number is not None and isinstance(cached, dict):
         if cached.get("trace_id") == cur_trace_id:
-          found.add(int(key))
+          found.add(number)
     return found
 
   def _convert_step(step: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -922,9 +983,10 @@ def steps_to_rows(
       # The planner's calls end here. The next steps are of none of them, so also of
       # no call of a turn that is over.
       for key, cached in (step_tool_meta or {}).items():
-        if not (has_int_idx and isinstance(cached, dict) and key.isdigit()):
+        number = step_number(key)
+        if not has_int_idx or number is None or not isinstance(cached, dict):
           continue
-        if int(key) > step_idx:
+        if number > step_idx:
           if cached.get("trace_id") in (None, t_id):
             _do(cached.pop, "planned", None)
           else:
@@ -1055,22 +1117,10 @@ def steps_to_rows(
               for tc in planner_tcalls
               if isinstance(tc, Mapping)
           ]
-      # The steps from here to the next planner step are of these calls. Metadata
-      # from before this step was read can be of an earlier call, if the transcript
-      # started over, so note which of these it can be of. A later planner step
-      # notes it anew. A later hook drops the note, as it knows the call itself.
-      for key, cached in (step_tool_meta or {}).items():
-        if not isinstance(cached, dict):
-          continue
-        if calls and has_int_idx and key.isdigit() and int(key) > step_idx:
-          known = {**cached, "stale": False}
-          can_be = [
-              n
-              for n, (name, call_id) in enumerate(calls)
-              if (call_id and call_id == cached.get("tool_call_id"))
-              or tool_meta_is_of(known, name, call_id)
-          ]
-          _do(cached.__setitem__, "planned", {"step": step_idx, "calls": can_be})
+      number = step_idx if has_int_idx else None
+      for cached, note in _planned_notes(number, calls, step_tool_meta or {}, t_id):
+        if note:
+          _do(cached.__setitem__, "planned", note)
         else:
           _do(cached.pop, "planned", None)
       _keep_planner_ids(planner_call_ids(step))
@@ -1236,12 +1286,15 @@ def steps_to_rows(
 
       tool_name = stype.lower()
       explicit_name, explicit_id = _named_call(step)
-      maybe_name = asked_name = ""
+      maybe_name = ""
+      asked_name: str | None = None  # The planner's name for the tool, if known.
       if meta:
         cached_name = str(meta.get("tool_name") or "")
         cached_id = str(meta.get("tool_call_id") or "")
         planner = (step_tool_meta or {}).get("planner")
         asked_name = planner_tool_name(planner, cached_id)
+        if asked_name is None and isinstance(meta.get("planned"), Mapping):
+          asked_name = meta["planned"].get("name")
         fits = (
             not step_is_of_other_call(step, meta, t_id)
             and (
@@ -1251,7 +1304,7 @@ def steps_to_rows(
                     step,
                     meta,
                     t_id,
-                    asked_name or cached_name,
+                    cached_name if asked_name is None else asked_name,
                     planner_tool_queue,
                     _tool_steps,
                 )
@@ -1261,7 +1314,7 @@ def steps_to_rows(
         if not fits or not tool_meta_is_of(meta, explicit_name, explicit_id):
           meta = None  # An earlier call had this step, or can have had it.
           maybe_name = cached_name if fits and not explicit_id else ""
-          asked_name = ""
+          asked_name = None
 
       if explicit_name:
         tool_name = explicit_name
@@ -1273,7 +1326,8 @@ def steps_to_rows(
         elif extract_tool_exit_code(step, tool_name=maybe_name) is not None:
           # The step has the exit code of a command, and may be of the cached one.
           tool_name = maybe_name
-      if planner_tool_queue and planner_tool_queue[0] == (asked_name or tool_name):
+      asked_name = tool_name if asked_name is None else asked_name
+      if planner_tool_queue and planner_tool_queue[0] == asked_name:
         _do(planner_tool_queue.pop, 0)
 
       exit_code = extract_tool_exit_code(step, tool_name=tool_name)

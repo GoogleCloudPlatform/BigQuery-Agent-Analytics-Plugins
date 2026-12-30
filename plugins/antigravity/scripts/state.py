@@ -1910,6 +1910,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "trace_id": "",
       "invocation_span_id": "",
       "invocation_start_ms": 0,
+      "pre_invocation_ms": 0,  # The same, if a PreInvocation hook began the turn.
       "turn_active": False,
       "turn_awaiting_user_input": False,
       "turn_preseeded": False,
@@ -2649,16 +2650,20 @@ def _sanitize_step_tool_meta(raw: Any) -> dict[str, dict[str, Any]]:
       step, ids, names = v.get("step"), v.get("ids"), v.get("names")
       if (
           isinstance(step, int)
+          and not isinstance(step, bool)
           and isinstance(ids, list)
-          and isinstance(names, list)
-          and 0 < len(ids) == len(names) <= _MAX_PLANNER_TOOL_NAMES
-          and all(isinstance(text, str) for text in (*ids, *names))
+          and 0 < len(ids) <= _MAX_PLANNER_TOOL_NAMES
+          and all(isinstance(i, str) for i in ids)
       ):
+        # An older version did not keep the names.
+        names = names if isinstance(names, list) and len(names) == len(ids) else [""] * len(ids)
         out[k] = {
             "step": step,
             "ids": [i[:128] for i in ids],
-            "names": [name[:128] for name in names],
+            "names": [name[:128] if isinstance(name, str) else "" for name in names],
         }
+      continue
+    if not (k.isascii() and k.isdigit() and len(k) < 20):
       continue
     if isinstance(v.get("tool_name"), str) and v["tool_name"]:
       entry["tool_name"] = v["tool_name"][:128]
@@ -2691,12 +2696,19 @@ def _sanitize_step_tool_meta(raw: Any) -> dict[str, dict[str, Any]]:
     if (
         isinstance(planned, dict)
         and isinstance(planned.get("step"), int)
+        and not isinstance(planned["step"], bool)
         and isinstance(planned.get("calls"), list)
     ):
       entry["planned"] = {
           "step": planned["step"],
-          "calls": [n for n in planned["calls"] if isinstance(n, int)],
+          "calls": [
+              n
+              for n in planned["calls"]
+              if isinstance(n, int) and not isinstance(n, bool)
+          ],
       }
+      if isinstance(planned.get("name"), str):
+        entry["planned"]["name"] = planned["name"][:128]
     if entry:
       out[k[:32]] = entry
   return out
@@ -3178,9 +3190,10 @@ def _read_replay_file(
     merged["max_invocation_num"] = max(max_inv_num, merged["invocation_num"])
   else:
     merged["max_invocation_num"] = merged["invocation_num"]
-  inv_start = parsed.get("invocation_start_ms")
-  if isinstance(inv_start, int) and not isinstance(inv_start, bool) and inv_start >= 0:
-    merged["invocation_start_ms"] = inv_start
+  for key in ("invocation_start_ms", "pre_invocation_ms"):
+    inv_start = parsed.get(key)
+    if isinstance(inv_start, int) and not isinstance(inv_start, bool) and inv_start >= 0:
+      merged[key] = inv_start
   baseline = parsed.get("pre_inv_step_baseline")
   if isinstance(baseline, int) and not isinstance(baseline, bool) and baseline >= 0:
     merged["pre_inv_step_baseline"] = baseline
@@ -7694,13 +7707,9 @@ def _build_replay_checkpoint(
       and max_inv_raw >= 0
       else inv_num
   )
-  inv_start_raw = raw_state.get("invocation_start_ms")
-  inv_start_ms = (
-      inv_start_raw
-      if isinstance(inv_start_raw, int)
-      and not isinstance(inv_start_raw, bool)
-      and inv_start_raw >= 0
-      else 0
+  inv_start_ms, pre_inv_ms = (
+      ms if isinstance(ms, int) and not isinstance(ms, bool) and ms >= 0 else 0
+      for ms in map(raw_state.get, ("invocation_start_ms", "pre_invocation_ms"))
   )
   baseline_raw = raw_state.get("pre_inv_step_baseline")
   baseline = (
@@ -8145,6 +8154,7 @@ def _build_replay_checkpoint(
       "invocation_num": inv_num,
       "max_invocation_num": max_inv_num,
       "invocation_start_ms": inv_start_ms,
+      "pre_invocation_ms": pre_inv_ms,
       "pre_inv_step_baseline": baseline,
       "trace_id": trace_id,
       "invocation_span_id": inv_span,

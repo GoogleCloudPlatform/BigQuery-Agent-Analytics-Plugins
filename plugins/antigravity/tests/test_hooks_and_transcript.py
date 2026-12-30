@@ -39418,6 +39418,8 @@ class TestParityAndTranscript(unittest.TestCase):
         **state._default_state(cid),
         "conversation_id": cid,
         "privacy_mode": "full",
+        "invocation_start_ms": 70,
+        "pre_invocation_ms": 70,
         "workspace_root": str(self.ws),
         "invocation_num": 1,
         "max_invocation_num": 1,
@@ -39481,7 +39483,7 @@ class TestParityAndTranscript(unittest.TestCase):
                 "trace_id": trace_h,
                 "stale": True,
                 "failed": True,
-                "planned": {"step": 1, "calls": [0, 2]},
+                "planned": {"step": 1, "calls": [0, 2], "name": "server_run"},
             },
             "planner": {
                 "step": 1,
@@ -39528,7 +39530,8 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(
         loaded["completed_tool_spans"], raw_state["completed_tool_spans"]
     )
-    self.assertEqual(loaded["step_tool_meta"], raw_state["step_tool_meta"])
+    for name in ("step_tool_meta", "invocation_start_ms", "pre_invocation_ms"):
+      self.assertEqual(loaded[name], raw_state[name])
     self.assertEqual(
         loaded["stop_retry_replies"], raw_state["stop_retry_replies"]
     )
