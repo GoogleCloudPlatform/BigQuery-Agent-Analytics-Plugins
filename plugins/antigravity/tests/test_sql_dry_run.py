@@ -29,8 +29,10 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -2169,19 +2171,23 @@ class TestLiveBqExecution(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             log_file = root / "bq_calls.jsonl"
-            ready_file = root / "query_started"
+            ready_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            ready_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            ready_sock.bind(("127.0.0.1", 0))
+            ready_sock.listen(4)
+            ready_port = ready_sock.getsockname()[1]
             stub_py = root / "fake_bq.py"
             stub_py.write_text(
-                "import json, sys, time\n"
+                "import json, signal, socket, sys\n"
                 "from pathlib import Path\n"
                 f"log_path = Path({str(log_file)!r})\n"
-                f"ready_path = Path({str(ready_file)!r})\n"
                 "argv = sys.argv[1:]\n"
                 "with log_path.open('a', encoding='utf-8') as fh:\n"
                 "    fh.write(json.dumps(argv) + '\\n')\n"
                 "if 'query' in argv:\n"
-                "    ready_path.write_text('ready', encoding='utf-8')\n"
-                "    time.sleep(30)\n"
+                f"    with socket.create_connection(('127.0.0.1', {ready_port}), timeout=5) as s:\n"
+                "        s.sendall(b'R')\n"
+                "    signal.pause()\n"
                 "print(json.dumps({'statistics': {'totalBytesProcessed': '0'}}))\n",
                 encoding="utf-8",
             )
@@ -2209,25 +2215,41 @@ class TestLiveBqExecution(unittest.TestCase):
                 stderr=subprocess.PIPE,
                 text=True,
             )
+
+            def _watch_early_exit() -> None:
+                proc.wait()
+                try:
+                    with socket.create_connection(("127.0.0.1", ready_port), timeout=1.0) as s:
+                        s.sendall(b"X")
+                except OSError:
+                    pass
+
+            watcher = threading.Thread(target=_watch_early_exit, daemon=True)
+            watcher.start()
             try:
-                wait_deadline = time.monotonic() + 10.0
-                while not ready_file.exists():
-                    if proc.poll() is not None:
-                        stdout, stderr = proc.communicate(timeout=5)
-                        self.fail(
-                            f"Process exited before query started (rc={proc.returncode}): "
-                            f"stdout={stdout!r} stderr={stderr!r}"
-                        )
-                    if time.monotonic() > wait_deadline:
-                        self.fail("Timed out waiting for stub bq query to start")
-                    time.sleep(0.05)
+                ready_sock.settimeout(10.0)
+                try:
+                    conn, _ = ready_sock.accept()
+                except TimeoutError:
+                    self.fail("Timed out waiting for stub bq query to start")
+                with conn:
+                    conn.settimeout(2.0)
+                    tag = conn.recv(1)
+                if tag != b"R":
+                    stdout, stderr = proc.communicate(timeout=5)
+                    self.fail(
+                        f"Process exited before query started (rc={proc.returncode}): "
+                        f"stdout={stdout!r} stderr={stderr!r}"
+                    )
 
                 proc.terminate()
                 stdout, stderr = proc.communicate(timeout=15)
             finally:
+                ready_sock.close()
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=5)
+                watcher.join(timeout=2.0)
 
             self.assertEqual(
                 proc.returncode,

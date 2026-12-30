@@ -189,6 +189,12 @@ class _LatencyTestCase(unittest.TestCase):
     self.addCleanup(tmp.cleanup)
     self.root = Path(tmp.name)
     self._count = 0
+    for patcher in (
+        mock.patch.object(os, "fsync", lambda _fd: None),
+        mock.patch.object(state, "_fsync_dir", lambda _path: None),
+    ):
+      patcher.start()
+      self.addCleanup(patcher.stop)
 
   def conv(self, privacy: str = "full", *, start: bool = True) -> _Conversation:
     """Returns a new conversation, begun by its SessionStart hook. Live, that hook comes once the first prompt is written."""
@@ -4373,6 +4379,12 @@ class TestLlmResponseLatencyAttribution(unittest.TestCase):
         "BQAA_PRIVACY_MODE": "full",
         "BQAA_NO_SPAWN_DRAINER": "1",
     }
+    for patcher in (
+        mock.patch.object(os, "fsync", lambda _fd: None),
+        mock.patch.object(state, "_fsync_dir", lambda _path: None),
+    ):
+      patcher.start()
+      self.addCleanup(patcher.stop)
 
   def tearDown(self) -> None:
     self.tmp.cleanup()

@@ -141,7 +141,11 @@ class MockBigQueryServer:
         self._server = http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), self._make_handler()
         )
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self._thread.start()
 
     @property
@@ -592,6 +596,8 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
             srv.listen(4)
             port = srv.getsockname()[1]
 
+            stop_ev = threading.Event()
+
             def _serve() -> None:
                 try:
                     conn, _ = srv.accept()
@@ -608,15 +614,16 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
                             conn.sendall(bytes([byte]))
                         except OSError:
                             break
-                        time.sleep(0.15)
+                        if stop_ev.wait(0.03):
+                            break
 
             t = threading.Thread(target=_serve, daemon=True)
             t.start()
-            return srv, port, t
+            return srv, port, t, stop_ev
 
         # Phase A: slow-drip status line & headers
         header_drip = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
-        srv1, port1, t1 = _run_drip_server(header_drip)
+        srv1, port1, t1, stop1 = _run_drip_server(header_drip)
         try:
             start = time.monotonic()
             with self.assertRaises(bigquery_rest.DeadlineExceededError):
@@ -624,11 +631,12 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
                     "POST",
                     f"http://127.0.0.1:{port1}/insertAll",
                     body=b"{}",
-                    timeout_s=0.5,
+                    timeout_s=0.2,
                 )
             elapsed = time.monotonic() - start
-            self.assertLess(elapsed, 1.2, f"Header drip took {elapsed:.2f}s (deadline 0.5s)")
+            self.assertLess(elapsed, 1.0, f"Header drip took {elapsed:.2f}s (deadline 0.2s)")
         finally:
+            stop1.set()
             srv1.close()
             t1.join(timeout=2.0)
 
@@ -638,6 +646,7 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         srv2.bind(("127.0.0.1", 0))
         srv2.listen(4)
         port2 = srv2.getsockname()[1]
+        stop2 = threading.Event()
 
         def _serve_body_drip() -> None:
             try:
@@ -657,8 +666,10 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
                     )
                     for ch in b'{"status":"' + b"x" * 30 + b'"}':
                         conn.sendall(f"1\r\n".encode("ascii") + bytes([ch]) + b"\r\n")
-                        time.sleep(0.15)
-                    conn.sendall(b"0\r\n\r\n")
+                        if stop2.wait(0.03):
+                            break
+                    if not stop2.is_set():
+                        conn.sendall(b"0\r\n\r\n")
                 except OSError:
                     pass
 
@@ -671,11 +682,12 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
                     "POST",
                     f"http://127.0.0.1:{port2}/insertAll",
                     body=b"{}",
-                    timeout_s=0.5,
+                    timeout_s=0.2,
                 )
             elapsed = time.monotonic() - start
-            self.assertLess(elapsed, 1.2, f"Body drip took {elapsed:.2f}s (deadline 0.5s)")
+            self.assertLess(elapsed, 1.0, f"Body drip took {elapsed:.2f}s (deadline 0.2s)")
         finally:
+            stop2.set()
             srv2.close()
             t2.join(timeout=2.0)
 
@@ -1388,7 +1400,11 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
                 self.wfile.write(body)
 
         oauth = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OAuthHandler)
-        oauth_thread = threading.Thread(target=oauth.serve_forever, daemon=True)
+        oauth_thread = threading.Thread(
+            target=oauth.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         oauth_thread.start()
         try:
             root = Path(self.tmp.name)

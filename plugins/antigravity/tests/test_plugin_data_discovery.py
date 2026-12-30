@@ -51,6 +51,9 @@ for _p in (_TESTS_DIR, _SCRIPTS_DIR):
         sys.path.insert(0, str(_p))
 
 from test_cli_and_e2e import LoopbackBQServer  # noqa: E402
+import bqaa_agy  # noqa: E402
+import spool  # noqa: E402
+import state  # noqa: E402
 
 
 class PluginDataDiscoveryTest(unittest.TestCase):
@@ -63,6 +66,13 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         self.workspace.mkdir(parents=True)
         (self.root / "tmp").mkdir()
         self.server: LoopbackBQServer | None = None
+        for patcher in (
+            mock.patch.object(os, "fsync", lambda _fd: None),
+            mock.patch.object(state, "_fsync_dir", lambda _path: None),
+            mock.patch.object(spool, "_fsync_dir", lambda _path: None),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def tearDown(self) -> None:
         if self.server is not None:
@@ -106,24 +116,63 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         *args: str,
         extra_env: dict[str, str] | None = None,
         cwd: Path | None = None,
+        in_process: bool = True,
     ) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [sys.executable, str(_CLI_PATH), "--workspace", str(self.workspace), *args],
-            capture_output=True,
-            text=True,
-            env=self._env(extra_env),
-            cwd=str(cwd or self.workspace),
-            check=False,
+        target_cwd = cwd or self.workspace
+        cli_args = ["--workspace", str(self.workspace), *args]
+        env = self._env(extra_env)
+        if not in_process or not target_cwd.is_dir():
+            return subprocess.run(
+                [sys.executable, str(_CLI_PATH), *cli_args],
+                capture_output=True,
+                text=True,
+                env=env,
+                cwd=str(target_cwd),
+                check=False,
+            )
+        prev_cwd = os.getcwd()
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            os.chdir(str(target_cwd))
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(sys, "argv", [str(_CLI_PATH), *cli_args]),
+                mock.patch("sys.stdout", out),
+                mock.patch("sys.stderr", err),
+            ):
+                try:
+                    rc = int(bqaa_agy.main(list(cli_args)))
+                except SystemExit as exc:
+                    if exc.code is None:
+                        rc = 0
+                    elif isinstance(exc.code, int):
+                        rc = exc.code
+                    else:
+                        err.write(f"{exc.code}\n")
+                        rc = 1
+        finally:
+            os.chdir(prev_cwd)
+        return subprocess.CompletedProcess(
+            [sys.executable, str(_CLI_PATH), *cli_args],
+            rc,
+            out.getvalue(),
+            err.getvalue(),
         )
 
-    def _status(self, *args: str, extra_env: dict[str, str] | None = None) -> dict[str, Any]:
-        proc = self._cli(*args, "--json", "status", extra_env=extra_env)
+    def _status(
+        self,
+        *args: str,
+        extra_env: dict[str, str] | None = None,
+        in_process: bool = True,
+    ) -> dict[str, Any]:
+        proc = self._cli(*args, "--json", "status", extra_env=extra_env, in_process=in_process)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return json.loads(proc.stdout)
 
-    def _enable(self, *extra: str) -> None:
+    def _enable(self, *extra: str, in_process: bool = True) -> None:
         proc = self._cli(
-            "enable", "--gcp-project", "demo-gcp", "--dataset", "agent_analytics", *extra
+            "enable", "--gcp-project", "demo-gcp", "--dataset", "agent_analytics", *extra,
+            in_process=in_process,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
@@ -956,7 +1005,7 @@ class PluginDataDiscoveryTest(unittest.TestCase):
 
     def test_cli_sees_rows_written_by_real_hook_entrypoint(self) -> None:
         """Seeds the spool through hook_entrypoint.py (as the host would run it)."""
-        self._enable()
+        self._enable(in_process=False)
         host = self._host_dir("app-data")
         self._run_hook(host)
 
@@ -970,8 +1019,8 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         )
         self.assertGreater(hook_rows, 0)
 
-        # Operator view from a plain shell: no PLUGIN_DATA.
-        out = self._status(extra_env={"BQAA_DRY_RUN": "true"})
+        # Operator view from a plain shell: no PLUGIN_DATA (real subprocess E2E).
+        out = self._status(extra_env={"BQAA_DRY_RUN": "true"}, in_process=False)
         self.assertEqual(out["plugin_data"]["source"], "discovered")
         self.assertEqual(out["spool"]["dest_dir"], str(hook_dest))
         self.assertEqual(out["spool"]["pending_rows"], hook_rows)
@@ -1995,43 +2044,53 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         # than silently dropping it and leaving a stale 'locked' status behind.
         status_lock_held = threading.Event()
         release_status_lock = threading.Event()
+        status_lock_released = threading.Event()
 
         def _hold_status_lock_briefly() -> None:
-            with drainer._acquire_status_lock(dest, wait_s=2.0) as got:
-                if got:
-                    status_lock_held.set()
-                    release_status_lock.wait(timeout=5.0)
+            try:
+                with drainer._acquire_status_lock(dest, wait_s=2.0) as got:
+                    if got:
+                        status_lock_held.set()
+                        release_status_lock.wait(timeout=5.0)
+            finally:
+                status_lock_released.set()
 
         t_hold = threading.Thread(target=_hold_status_lock_briefly)
         t_hold.start()
         self.assertTrue(status_lock_held.wait(timeout=3.0))
-        try:
-            def _release_later() -> None:
-                time.sleep(0.35)
-                release_status_lock.set()
+        vclock = [0.0]
 
-            t_rel = threading.Thread(target=_release_later)
-            t_rel.start()
-            with drainer.acquire_dest_lock(dest, wait_s=0.0) as lease_wait:
-                self.assertTrue(lease_wait)
-                wrote_wait = drainer._persist_drain_status(
-                    dest,
-                    {
-                        "outcome": "ok",
-                        "rows_sent": 9,
-                        "rows_dead_lettered": 0,
-                        "files_drained": 1,
-                        "files_retried": 0,
-                        "pending_remaining": 0,
-                        "pending_count_complete": True,
-                        "scan_timed_out": False,
-                        "last_error": None,
-                    },
-                    dest_lock_release=lease_wait.release,
-                )
-                self.assertTrue(wrote_wait)
-                self.assertTrue(lease_wait.released)
-            t_rel.join(timeout=5.0)
+        def _virtual_status_sleep(seconds: float) -> None:
+            vclock[0] += float(seconds)
+            if vclock[0] > drainer._LOCKED_STATUS_LOCK_WAIT_S and not release_status_lock.is_set():
+                release_status_lock.set()
+                status_lock_released.wait(timeout=5.0)
+
+        virtual_time = types.SimpleNamespace(
+            monotonic=lambda: vclock[0], time=time.time, sleep=_virtual_status_sleep
+        )
+        try:
+            with mock.patch.object(drainer, "time", virtual_time):
+                with drainer.acquire_dest_lock(dest, wait_s=0.0) as lease_wait:
+                    self.assertTrue(lease_wait)
+                    wrote_wait = drainer._persist_drain_status(
+                        dest,
+                        {
+                            "outcome": "ok",
+                            "rows_sent": 9,
+                            "rows_dead_lettered": 0,
+                            "files_drained": 1,
+                            "files_retried": 0,
+                            "pending_remaining": 0,
+                            "pending_count_complete": True,
+                            "scan_timed_out": False,
+                            "last_error": None,
+                        },
+                        dest_lock_release=lease_wait.release,
+                    )
+                    self.assertTrue(wrote_wait)
+                    self.assertTrue(lease_wait.released)
+            self.assertGreater(vclock[0], drainer._LOCKED_STATUS_LOCK_WAIT_S)
         finally:
             release_status_lock.set()
             t_hold.join(timeout=5.0)

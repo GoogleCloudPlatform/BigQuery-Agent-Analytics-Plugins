@@ -49,6 +49,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 import spool  # noqa: E402
+import state  # noqa: E402
 
 
 def _patch_passwd_home(pw_dir: Any) -> Any:
@@ -146,13 +147,29 @@ class LoopbackBQServer:
         self._server = http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), self._make_handler()
         )
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self._thread.start()
 
     @property
     def base_url(self) -> str:
         host, port = self._server.server_address
         return f"http://{host}:{port}/bigquery/v2"
+
+    def reset(self) -> None:
+        with self._lock:
+            self.inserted_rows = []
+            self.authorizations = []
+            self.insert_status = 200
+            self.insert_body = {}
+            self.dataset_status = 200
+            self.table_status = 200
+            self.missing_table_inserts = 0
+            self.created_tables = []
+            self.gets = []
 
     def close(self) -> None:
         self._server.shutdown()
@@ -212,6 +229,22 @@ class LoopbackBQServer:
 
 
 class CliAndE2ETests(unittest.TestCase):
+    _REAL_FSYNC_TESTS = frozenset({
+        "test_disable_does_not_need_a_file_system_that_syncs",
+        "test_disable_applies_on_a_file_system_without_fsync",
+    })
+    _shared_server: LoopbackBQServer
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls._shared_server = LoopbackBQServer()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._shared_server.close()
+        super().tearDownClass()
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -221,10 +254,18 @@ class CliAndE2ETests(unittest.TestCase):
         self.workspace.mkdir(parents=True)
         self.config_path = self.home / ".gemini" / "config" / "bqaa.json"
         self.spool_dir = self.root / "spool"
-        self.server = LoopbackBQServer()
+        self._shared_server.reset()
+        self.server = self._shared_server
+        if self._testMethodName not in self._REAL_FSYNC_TESTS:
+            for patcher in (
+                mock.patch.object(os, "fsync", lambda _fd: None),
+                mock.patch.object(state, "_fsync_dir", lambda _path: None),
+                mock.patch.object(spool, "_fsync_dir", lambda _path: None),
+            ):
+                patcher.start()
+                self.addCleanup(patcher.stop)
 
     def tearDown(self) -> None:
-        self.server.close()
         self.tmp.cleanup()
 
     def _run_cli(
@@ -233,6 +274,7 @@ class CliAndE2ETests(unittest.TestCase):
         *,
         extra_env: dict[str, str] | None = None,
         cli_path: Path = _CLI_PATH,
+        in_process: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         env = {
             "PATH": os.environ.get("PATH", ""),
@@ -257,13 +299,44 @@ class CliAndE2ETests(unittest.TestCase):
         (self.root / "tmp").mkdir(exist_ok=True)
         if extra_env:
             env.update(extra_env)
-        return subprocess.run(
+        if not in_process or cli_path != _CLI_PATH or not self.workspace.is_dir():
+            return subprocess.run(
+                [sys.executable, str(cli_path), *args],
+                capture_output=True,
+                text=True,
+                env=env,
+                cwd=str(self.workspace),
+                check=False,
+            )
+        import bqaa_agy  # noqa: PLC0415
+
+        prev_cwd = os.getcwd()
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            os.chdir(str(self.workspace))
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(sys, "argv", [str(cli_path), *args]),
+                mock.patch("sys.stdout", out),
+                mock.patch("sys.stderr", err),
+            ):
+                try:
+                    rc = int(bqaa_agy.main(list(args)))
+                except SystemExit as exc:
+                    if exc.code is None:
+                        rc = 0
+                    elif isinstance(exc.code, int):
+                        rc = exc.code
+                    else:
+                        err.write(f"{exc.code}\n")
+                        rc = 1
+        finally:
+            os.chdir(prev_cwd)
+        return subprocess.CompletedProcess(
             [sys.executable, str(cli_path), *args],
-            capture_output=True,
-            text=True,
-            env=env,
-            cwd=str(self.workspace),
-            check=False,
+            rc,
+            out.getvalue(),
+            err.getvalue(),
         )
 
     def _make_valid_plugin_fixture(self) -> Path:
@@ -500,7 +573,7 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertTrue(json.loads(status.stdout)["dry_run"])
 
     def test_enable_projects_status_disable_and_argparse_parity(self) -> None:
-        # 1. Enable per-workspace project rule in global config
+        # 1. Enable per-workspace project rule in global config (real subprocess E2E)
         r1 = self._run_cli([
             "enable",
             "--config", str(self.config_path),
@@ -511,7 +584,7 @@ class CliAndE2ETests(unittest.TestCase):
             "--privacy-mode", "metadata_only",
             "--tag", "env=dev",
             "--json",
-        ])
+        ], in_process=False)
         self.assertEqual(r1.returncode, 0, r1.stderr)
         en_data = json.loads(r1.stdout)
         self.assertTrue(en_data["effective"]["enabled"])
@@ -524,20 +597,26 @@ class CliAndE2ETests(unittest.TestCase):
             "--config", str(self.config_path),
             "--workspace", str(self.workspace),
             "status",
-        ])
+        ], in_process=False)
         r_after = self._run_cli([
             "status",
             "--json",
             "--config", str(self.config_path),
             "--workspace", str(self.workspace),
-        ])
+        ], in_process=False)
         self.assertEqual(r_before.returncode, 0, r_before.stderr)
         self.assertEqual(r_after.returncode, 0, r_after.stderr)
         self.assertEqual(json.loads(r_before.stdout), json.loads(r_after.stdout))
 
         # 3. projects --json lists the configured project
-        r_proj_before = self._run_cli(["--json", "--config", str(self.config_path), "projects"])
-        r_proj_after = self._run_cli(["projects", "--json", "--config", str(self.config_path)])
+        r_proj_before = self._run_cli(
+            ["--json", "--config", str(self.config_path), "projects"],
+            in_process=False,
+        )
+        r_proj_after = self._run_cli(
+            ["projects", "--json", "--config", str(self.config_path)],
+            in_process=False,
+        )
         self.assertEqual(r_proj_before.returncode, 0, r_proj_before.stderr)
         self.assertEqual(json.loads(r_proj_before.stdout), json.loads(r_proj_after.stdout))
         projs = json.loads(r_proj_after.stdout)["projects"]
@@ -551,18 +630,24 @@ class CliAndE2ETests(unittest.TestCase):
             "--workspace", str(self.workspace),
             "--agy-project", "local-override",
             "--json",
-        ])
+        ], in_process=False)
         self.assertEqual(r_local.returncode, 0, r_local.stderr)
         local_file = self.workspace / ".agents" / "bqaa.json"
         self.assertTrue(local_file.is_file())
         self.assertEqual(json.loads(local_file.read_text(encoding="utf-8"))["agy_project"], "local-override")
 
         # 5. Disable --local and disable --global
-        r_dis_local = self._run_cli(["disable", "--local", "--workspace", str(self.workspace), "--json"])
+        r_dis_local = self._run_cli(
+            ["disable", "--local", "--workspace", str(self.workspace), "--json"],
+            in_process=False,
+        )
         self.assertEqual(r_dis_local.returncode, 0, r_dis_local.stderr)
         self.assertFalse(json.loads(local_file.read_text(encoding="utf-8"))["enabled"])
 
-        r_dis_glob = self._run_cli(["disable", "--global", "--config", str(self.config_path), "--json"])
+        r_dis_glob = self._run_cli(
+            ["disable", "--global", "--config", str(self.config_path), "--json"],
+            in_process=False,
+        )
         self.assertEqual(r_dis_glob.returncode, 0, r_dis_glob.stderr)
         self.assertFalse(json.loads(self.config_path.read_text(encoding="utf-8"))["defaults"]["enabled"])
 
@@ -1438,7 +1523,7 @@ class CliAndE2ETests(unittest.TestCase):
             "--dataset", "agent_analytics",
         ])
 
-        # Valid offline + live doctor
+        # Valid offline + live doctor (real subprocess E2E)
         r_ok = self._run_cli([
             "doctor",
             "--live",
@@ -1446,7 +1531,7 @@ class CliAndE2ETests(unittest.TestCase):
             "--config", str(self.config_path),
             "--workspace", str(self.workspace),
             "--plugin-root", str(fixture),
-        ])
+        ], in_process=False)
         self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
         self.assertTrue(json.loads(r_ok.stdout)["ok"])
 
@@ -1836,7 +1921,7 @@ class CliAndE2ETests(unittest.TestCase):
         ]
         transcript_file.write_text("\n".join(transcript_lines) + "\n", encoding="utf-8")
 
-        # 1. import --dry-run writes ZERO files to spool and sends ZERO rows
+        # 1. import --dry-run writes ZERO files to spool and sends ZERO rows (real subprocess E2E)
         r_dry = self._run_cli([
             "import",
             str(self.root / "brain"),
@@ -1844,7 +1929,7 @@ class CliAndE2ETests(unittest.TestCase):
             "--json",
             "--config", str(self.config_path),
             "--workspace", str(self.workspace),
-        ])
+        ], in_process=False)
         self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
         dry_payload = json.loads(r_dry.stdout)
         self.assertTrue(dry_payload["dry_run"])
@@ -1871,7 +1956,7 @@ class CliAndE2ETests(unittest.TestCase):
             "--json",
             "--config", str(self.config_path),
             "--workspace", str(self.workspace),
-        ])
+        ], in_process=False)
         self.assertEqual(r_imp_fail.returncode, 1)
         fail_payload = json.loads(r_imp_fail.stdout)
         # Idempotency: deterministic event_ids match dry-run run!
@@ -1887,7 +1972,7 @@ class CliAndE2ETests(unittest.TestCase):
             "--json",
             "--config", str(self.config_path),
             "--workspace", str(self.workspace),
-        ])
+        ], in_process=False)
         self.assertEqual(r_backfill.returncode, 0, r_backfill.stdout + r_backfill.stderr)
         bf_payload = json.loads(r_backfill.stdout)
         self.assertEqual(bf_payload["replayed"]["replayed_rows"], len(dry_ids))
@@ -1923,14 +2008,14 @@ class CliAndE2ETests(unittest.TestCase):
             "--json",
             "--config", str(self.config_path),
             "--workspace", str(self.workspace),
-        ])
+        ], in_process=False)
         self.assertEqual(r_imp_spool.returncode, 0, r_imp_spool.stderr)
         r_flush = self._run_cli([
             "flush",
             "--json",
             "--config", str(self.config_path),
             "--workspace", str(self.workspace),
-        ])
+        ], in_process=False)
         self.assertEqual(r_flush.returncode, 0, r_flush.stdout + r_flush.stderr)
         self.assertEqual(json.loads(r_flush.stdout)["rows_sent"], len(dry_ids))
 
@@ -8818,16 +8903,19 @@ class CliAndE2ETests(unittest.TestCase):
             "    sys.stdin.read(1)",
         ))
         # The waiter's first poll sleep proves it found the lock held; only then
-        # does the holder process let go.
+        # does the holder process let go, synchronized deterministically without
+        # real wall-clock sleep.
         polling = threading.Event()
-        real_sleep = time.sleep
+        holder_done = threading.Event()
+        vclock = [0.0]
 
-        def _note_poll_then_sleep(seconds: float) -> None:
+        def _note_poll_then_wait(seconds: float) -> None:
+            vclock[0] += float(seconds)
             polling.set()
-            real_sleep(seconds)
+            holder_done.wait(timeout=30)
 
         waiter_time = types.SimpleNamespace(
-            monotonic=time.monotonic, time=time.time, sleep=_note_poll_then_sleep
+            monotonic=lambda: vclock[0], time=time.time, sleep=_note_poll_then_wait
         )
         env = {
             "PATH": os.environ.get("PATH", ""),
@@ -8848,12 +8936,16 @@ class CliAndE2ETests(unittest.TestCase):
             self.assertEqual(holder.stdout.readline().strip(), "locked")
 
             def _release_once_polling() -> None:
-                polling.wait(timeout=60)
                 try:
-                    holder.stdin.write("x")
-                    holder.stdin.flush()
-                except (OSError, ValueError):
-                    pass
+                    polling.wait(timeout=60)
+                    try:
+                        holder.stdin.write("x")
+                        holder.stdin.flush()
+                    except (OSError, ValueError):
+                        pass
+                    holder.wait(timeout=30)
+                finally:
+                    holder_done.set()
 
             releaser = threading.Thread(target=_release_once_polling, daemon=True)
             releaser.start()
@@ -8868,6 +8960,7 @@ class CliAndE2ETests(unittest.TestCase):
                     ])
             finally:
                 polling.set()
+                holder_done.set()
                 releaser.join(timeout=30)
             holder_rc = holder.wait(timeout=30)
         payload = json.loads(out.getvalue())
