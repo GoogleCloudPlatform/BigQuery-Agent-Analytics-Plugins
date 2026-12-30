@@ -27222,6 +27222,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         for raw in (
             "When curl fails run docker -D login -u bob -p SECRET_123",
             "When curl fails run docker --config=/a login -u bob -p SECRET_123",
+            "When curl fails run docker -H tcp://h:2375 login -u bob -p SECRET_123",
             "When curl fails run docker exec -it db mysql -pSECRET_123",
             "When mysql fails run docker run --rm curlimages/curl:8"
             " -u bob:SECRET_123 https://x",
@@ -27253,6 +27254,57 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         )
     ))
 
+  def test_short_flag_passwords_that_fit_the_flags_of_two_clients(self) -> None:
+    """After the names of two clients the flags of both count, and the one that
+    hides more wins, whichever name comes first."""
+    red = "[REDACTED]"
+    self._assert_short_flag_cases(tuple(
+        (raw, re.sub(r"-?(?:user_)?SECRET_\d+", red, raw))
+        for raw in (
+            # For mysql, `-p -PW` is a flag with no password.
+            "mysql -u root db.example. docker login -u bob -p -SECRET_123",
+            "mysql -u root db.example. docker -D login -u bob -p -SECRET_123",
+            "mysql -u root db.example. sshpass -p -SECRET_123 ssh -p 2222 h",
+            "When mysql fails run docker login -p -SECRET_123",
+            "docker login mysql -p -SECRET_123",
+            "docker login db.example. mysql -p -SECRET_123",
+            "When mysql fails run docker run --rm sshpass -p -SECRET_123 ssh host",
+            "When mysql fails run docker -D login -u bob -p -SECRET_123",
+            "When mysql fails run docker --config=/a login -u bob -p -SECRET_123",
+            # For curl, `-puser_PW` is `-p -u ser_PW`, a user with no password.
+            "When curl fails run docker exec -it db mysql -puser_SECRET_123",
+            "When curl fails run docker -D login -u bob -puser_SECRET_123",
+            "When curl fails run docker --config=/a login -u bob -puser_SECRET_123",
+            "mysql db. curl -puser_SECRET_123",
+            "mysqldump reports users, curl -puser_SECRET_123",
+            "mysqldump reports users: curl -puser_SECRET_123",
+            "mysqldump app curl -puser_SECRET_123",
+            # A table named like a client that runs a command.
+            "mysqldump app sshpass orders -pSECRET_123",
+        )
+    ))
+    for start in ("curl https://example.com.", "curl -s https://a.example"):
+      raw = f"{start} mysql -pu bob:SECRET_123"
+      self._assert_short_flag_cases(((raw, f"{start} mysql -p{red} bob:{red}"),))
+    # Two ports for mysql, but docker login takes none.
+    raw = "mysql -u root db.example. docker login -p 1234:5678"
+    self._assert_short_flag_cases(((raw, raw.replace("1234:5678", red)),))
+    self.assertNotIn("5678", sanitize.redact_text(json.dumps({"c": raw})))
+
+  def test_short_flags_in_the_command_after_a_password_and_a_comma(self) -> None:
+    """A flag before the password takes no word after it."""
+    red = "[REDACTED]"
+    self._assert_short_flag_cases(tuple(
+        (raw, re.sub(r"SECRET_\d+,?", red, raw))
+        for raw in (
+            "mysql -v -pSECRET_123, curl -u bob:SECRET_456",
+            "curl -s -u bob:SECRET_123, mysql -pSECRET_456",
+            "mysql -v -pSECRET_123, redis-cli -a SECRET_456 ping",
+            "redis-cli --tls -a SECRET_123, mysql -pSECRET_456",
+            "docker login --tls -p SECRET_123, curl -u bob:SECRET_456",
+        )
+    ))
+
   def test_short_flag_passwords_after_escaped_tabs(self) -> None:
     """Several tabs between a flag and its password are escaped in JSON. They
     end the flag there as well, also before a password with a dash."""
@@ -27271,6 +27323,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             {"c": re.sub("-?SECRET", "[REDACTED]", raw), "d": "keep"},
         )
         self.assertEqual(sanitize.redact_text(once), once)
+    nested = json.dumps(json.dumps({"c": "redis-cli -a\t\t-SECRET", "d": "keep"}))
+    self.assertEqual(
+        sanitize.redact_text(nested), nested.replace("-SECRET", "[REDACTED]")
+    )
     # Right before other text, the sign may be a part of the password.
     self._assert_short_flag_cases((
         (

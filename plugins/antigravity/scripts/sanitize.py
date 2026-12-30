@@ -20697,8 +20697,7 @@ class _CliString:
 
   def add_flag(self, flag_re: re.Pattern[str]) -> None:
     self.args_only = True
-    if flag_re not in self.flags:
-      self.flags += (flag_re,)
+    self.flags = (flag_re, *(f for f in self.flags if f is not flag_re))
 
 
 def _collect_short_flag_spans(
@@ -20760,7 +20759,11 @@ def _collect_short_flag_spans(
       if not word.startswith(dashes) and pending.match(word) is None:
         if dashes == "--" or _CLI_PORTS_RE.fullmatch(word) is None:
           _mask(pending, start, end, parts)
+        line.is_value = False
         return
+    is_flag = False
+    # A word may fit the flags of two clients (`-puser` is `-p -u ser` for
+    # curl), so all of them count, and the mysql rule for `-p -PW` comes last.
     for flag_re in line.flags:
       flag = flag_re.match(text, start + len(quote), end)
       if flag is None:
@@ -20775,9 +20778,14 @@ def _collect_short_flag_spans(
       at = _CLI_ESCAPED_TABS_RE.match(text, at, end).end()
       if at < end:
         _mask(flag_re, at, end, parts)
-      else:
+      elif line.pending in (None, _MYSQL_PASSWORD_FLAG_RE):
         line.pending = flag_re
+      if flag_re is _SHORT_PASSWORD_FLAGS["sshpass"]:
+        line.in_args = False  # The command that sshpass runs comes next.
+      is_flag = True
+    if is_flag:
       line.args_only = line.saw_flag = True
+      line.is_value = False
       return
     ends_phrase = word[-1:] in (",", ".", ":") and word[-2:-1].isalnum()
     if (
@@ -20857,7 +20865,7 @@ def _collect_short_flag_spans(
       line.in_args = line.is_value = True
     else:
       # This may still be an argument (`mysql db. curl -pPW`).
-      for known_flag_re in (flag_re, *flags):
+      for known_flag_re in (*flags, flag_re):
         line.add_flag(known_flag_re)
       line.in_args = name != "sshpass"
 
