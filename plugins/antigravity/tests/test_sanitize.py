@@ -25233,6 +25233,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "curl -u 'bob:!?.!?.!?.!' https://x.example",
         "mysql -u root -p -ppw_123 db",
         "curl -d '--' -u bob:pw_123 https://x.example",
+        'curl -u "$(redis-cli -a pw_123 get username):pw_1234" https://x.example',
+        'mysql -p"alpha\npw_123=" -e "SELECT 1"',
     ):
       for event_type, content in (
           ("USER_MESSAGE_RECEIVED", {"text": f"Run {cmd}"}),
@@ -25762,6 +25764,159 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           (f"mysql db {name} -ppw_123", f"mysql db {name} -p{red}"),
       ))
 
+  def test_short_flag_passwords_in_a_user_name_from_a_command(self) -> None:
+    """A command that prints the user name for curl may take a password of its
+    own, with or without a password after the colon."""
+    red = "[REDACTED]"
+    for inner, masked in (
+        ("redis-cli -a pw_1 get username", f"redis-cli -a {red} get username"),
+        ("mysql -NBrppw_1 -e x", f"mysql -NBrp{red} -e x"),
+        ("curl -u bob:pw_1 y", f"curl -u bob:{red} y"),
+        ("id -un", "id -un"),
+    ):
+      self._assert_short_flag_cases((
+          (raw.replace("CMD", inner), raw.replace("CMD", masked).replace("pw_2", red))
+          for raw in (
+              'curl -u "$(CMD):pw_2" https://x.example',
+              'curl -u "$(CMD):" https://x.example',
+              'curl -u "$(CMD)" https://x.example',
+              'curl -u "a$(CMD)b:pw_2" https://x.example',
+              'curl -u "$(CMD)":pw_2 https://x.example',
+              'curl --user="$(CMD):pw_2" https://x.example',
+              'curl "-u$(CMD):pw_2" https://x.example',
+              'curl -x p:1 --proxy-user "$(CMD):pw_2" -u "$(CMD):pw_2" y',
+              '{"c": "curl -u \\"$(CMD):pw_2\\" https://x.example", "d": 1}',
+          )
+      ))
+    self._assert_short_flag_cases((
+        (
+            'curl -u "`redis-cli -a pw_1 get a`:pw_2" z',
+            f'curl -u "`redis-cli -a {red} get a`:{red}" z',
+        ),
+        ('curl -u "`curl -u bob:pw_1 y`:pw_2" z', None),
+        (
+            'curl -u "$(mysql -p"pw_1 x" -e y):pw_2" z',
+            f'curl -u "$(mysql -p{red} -e y):{red}" z',
+        ),
+        (
+            'curl "-u$(mysql -p"pw_1 x" -e y):pw_2" z',
+            f'curl "-u$(mysql -p{red} -e y):{red}" z',
+        ),
+        (
+            'curl -u "$(curl -u "$(redis-cli -a pw_1 get a):pw_2" y):pw_3" z',
+            f'curl -u "$(curl -u "$(redis-cli -a {red} get a):{red}" y):{red}" z',
+        ),
+    ))
+
+  def test_short_flag_passwords_that_close_on_a_later_line(self) -> None:
+    """The quote at the end of a password with a line break closes it, though
+    other quotes follow and the character before it could open a string."""
+    red = "[REDACTED]"
+    self._assert_short_flag_cases((
+        ('mysql -p"pw_1\npw_2=" -e "SELECT 1"', f'mysql -p{red} -e "SELECT 1"'),
+        ('mysql -p "pw_1\npw_2=" -e "SELECT 1"', f'mysql -p {red} -e "SELECT 1"'),
+        ('mysql "-ppw_1\npw_2=" -e "SELECT 1"', f'mysql "-p{red}" -e "SELECT 1"'),
+        ('curl -u "bob:pw_1\npw_2=" -H "A: b"', f'curl -u "bob:{red}" -H "A: b"'),
+        (
+            json.dumps({"c": 'mysql -p"pw_1\npw_2=" -e "SELECT 1"', "d": 1}),
+            json.dumps({"c": f'mysql -p"{red}" -e "SELECT 1"', "d": 1}),
+        ),
+    ))
+    # The last characters of the password, and what comes after its quote.
+    for quote, other in (("\"", "'"), ("'", "\"")):
+      for last in ("=", ":", "(", " ", "", "-"):
+        for after in (
+            " -e QSELECT 1Q",
+            " -e QSELECT\n1Q",
+            " -e Q SELECT\n1Q",
+            " --execute=QSELECT\n1Q",
+            " -eQSELECT\n1Q",
+            " -e QQ db",
+            " -e QaQ Qb cQ",
+            " -e OSELECT QaQO",
+            " | grep Qx y",
+            " # it's",
+            " db; echo Qa bQ",
+            "pw_3 -e QSELECT 1Q",
+            "pw_3 -e QSELECT\n1Q",
+            "pw_3 -e Q SELECT 1Q",
+            "pw_3 db",
+        ):
+          after = after.replace("Q", quote).replace("O", other)
+          raw = f"mysql -p{quote}pw_1\npw_2{last}{quote}{after}"
+          want = f"mysql -p{red}{after.replace('pw_3', '')}"
+          with self.subTest(case=raw):
+            self.assertEqual(sanitize.redact_text(raw), want)
+          with self.subTest(case=raw, surface="json"):
+            once = json.loads(sanitize.redact_text(json.dumps({"c": raw})))["c"]
+            self.assertNotIn("pw_", once)
+            self.assertTrue(once.endswith(after.replace("pw_3", "")), once)
+    # A quote on the first line that nothing closes hides no later string.
+    self._assert_short_flag_cases((
+        ('mysql -p"pw_1\nmsg="a b"\n', f'mysql -p{red}\nmsg="a b"\n'),
+        ("mysql -p'pw_1\n{'a': 'b'}\n", f"mysql -p{red}\n{{'a': 'b'}}\n"),
+        # The string on the second line goes on to the third one.
+        (
+            'curl -u bob:pw_1"\nbash -c "mysql -ppw_2 db\nls"',
+            f'curl -u bob:{red}\nbash -c "mysql -p{red} db\nls"',
+        ),
+        (
+            'mysql -p"pw_1\npw_2="pw_3 db\necho "a b"',
+            f'mysql -p{red} db\necho "a b"',
+        ),
+    ))
+
+  def test_short_flag_of_docker_after_a_user_named_like_a_client(self) -> None:
+    """In `docker run --user mysql -p 1:1`, `-p` maps a port. After the image,
+    or where another program runs, it may hold a password."""
+    red = "[REDACTED]"
+    for raw in (
+        "docker run --user mysql -p 3306:3306 mysql:8",
+        "docker run -u mysql -p 3306:3306 mysql:8",
+        "docker run -itu mysql -p3306:3306 mysql:8",
+        "docker run --user root:mysql -p 3306:3306 mysql:8",
+        "docker run --user=999:mysql -p 3306:3306 mysql:8",
+        "docker run --user 'mysql' -p 3306:3306 mysql:8",
+        'docker run --user="mysql" -p 3306:3306 mysql:8',
+        "docker run -d --name db -e A=b --user mysql \\\n  -p 3306:3306 mysql:8",
+        "docker run --publish-all --user mysql -p 3306:3306 mysql:8",
+        "docker --context a container create --user mysql -p 1:1 mysql:8",
+        "docker compose run --rm --user mysql -p 3306:3306 db",
+        'docker run --user mysql -e A="b c" --rm -p 3306:3306 -itp 1:1 mysql:8',
+        "docker run --user mysql --name curl -v a:/b -p 3306:3306 mysql:8",
+        "docker run --user mysql -p 1:1 img mkdir -p a",
+        "docker run --user=root:redis-cli img ls -a b",
+        "sudo podman run --replace --user mysql -p 3306:3306 mysql:8",
+        '{"c": "docker run --user mysql -p 3306:3306 mysql:8"}',
+        '{"c": "docker run --user \\"mysql\\" -p 3306:3306 mysql:8"}',
+    ):
+      for surface, once in self._mapping_row_outputs(raw).items():
+        with self.subTest(case=raw, surface=surface):
+          self.assertEqual(once, raw)
+    self._assert_short_flag_cases((
+        (raw, raw.replace("pw_1", red))
+        for raw in (
+            "docker exec mysql mysql -ppw_1 db",
+            "docker exec --user mysql db mysql -ppw_1 a",
+            "docker run --user mysql -p 1:1 img mysql -ppw_1 db",
+            "docker run --user mysql -p 1:1 mysql mysql -ppw_1 db",
+            "docker run --rm --user mysql mysql -ppw_1 db",
+            "docker run --user mysql -p 1:1 mysql:8 -uroot -ppw_1 db",
+            "docker run --user mysql --rm img -uroot -ppw_1 db",
+            "docker run --user=root:mysql -it img -ppw_1 db",
+            'docker run --user mysql -e A="$(mysql -ppw_1 a)" -p 1:1 mysql:8',
+            "docker run --user mysql -e A=$(mysql -ppw_1 a) mysql:8",
+            "docker run img mysql --user mysql -ppw_1 db",
+            # The image comes before `--user`, so that is a flag of its program.
+            "docker run img --user mysql -ppw_1 db",
+            "docker run --rm img --user mysql -ppw_1 db",
+            "docker run --publish-all img --user mysql -ppw_1 db",
+            "docker run --user mysql img; mysql --user mysql -ppw_1 db",
+            "mysqladmin --user mysql -ppw_1 ping",
+            "sudo -u mysql mysql -ppw_1 db",
+        )
+    ))
+
   def test_short_flags_that_hold_no_password_stay(self) -> None:
     """The same letters mean other things to other commands, and a known
     command may have no password after its flag."""
@@ -25946,6 +26101,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "docker -a ",
         "curl docker --a b ",
         "podman --root x ",
+        "docker run --user mysql -p 1:1 ",
+        "docker run -u mysql -e a -e 'b c' ",
+        'curl -u "$(redis-cli -a x):y" ',
+        'curl -u "$(curl -u "$(',
+        '-p"a\nb"c ',
+        '-p"a\nb="c "d" ',
     ):
       for head in ("curl ", "mysql ", '{"c": "mysql '):
         with self.subTest(unit=unit, head=head):

@@ -19334,18 +19334,25 @@ _CMD_BEGIN = r"(?:(?<![\w.=-])|(?<=\\[rnt]))"
 _CMD_ARG = rf"(?:\\*\"[^\"\\]*\\*\"|\\*'[^'\\]*\\*'|{_CMD_CHAR}+)"
 
 
+# The long flags of docker, podman, and kubectl that take no value.
+_CMD_SWITCH = (
+    r"(?:all|build|debug|detach|disable-content-trust|env-host|http-proxy"
+    r"|init|interactive|no-deps|no-healthcheck|no-hostname|no-hosts|no-TTY"
+    r"|oom-kill-disable|passwd|privileged|publish-all|quiet|quiet-build"
+    r"|quiet-pull|read-only|read-only-tmpfs|remote|remove-orphans|replace"
+    r"|rm|rmi|rootfs|service-ports|sig-proxy|stdin|syslog|tls|tls-verify"
+    r"|tlsverify|transient-store|tty|unsetenv-all|use-aliases|verbose)"
+    rf"(?!{_CMD_CHAR})"
+)
+
+
 def _cmd_flags(letters: str) -> str:
   """Returns a pattern for one flag with its value. The short flags in
   ``letters`` and some long ones take none."""
-  switch = (
-      r"(?:all|debug|detach|init|interactive|no-deps|no-TTY|privileged|quiet"
-      r"|read-only|remote|rm|service-ports|stdin|syslog|tls|tlsverify"
-      rf"|transient-store|tty|verbose)(?!{_CMD_CHAR})"
-  )
   value = rf"{_CMD_GAP}(?!-){_CMD_ARG}"
   return (
-      rf"(?:{_CMD_GAP}-(?:-(?:{switch}|[\w-]+=(?:{_CMD_ARG})?"
-      rf"|(?!{switch})[\w-]+{value})"
+      rf"(?:{_CMD_GAP}-(?:-(?:{_CMD_SWITCH}|[\w-]+=(?:{_CMD_ARG})?"
+      rf"|(?!{_CMD_SWITCH})[\w-]+{value})"
       rf"|(?!-)[{letters}]*(?:(?!{_CMD_CHAR})"
       rf"|(?![{letters}]){_CMD_CHAR}(?:{_CMD_CHAR}+|{value}))))"
   )
@@ -19403,6 +19410,18 @@ _PROSE_BEFORE_CMD = frozenset({
 _NAME_FLAG_BEFORE_RE = re.compile(
     r"--(?:hostname|link|name|net|network|network-alias)"
     r"(?:=|(?:[ \t]|\\+t)+)(?:\\*[\"'])?\Z"
+)
+# `docker run --user mysql -p 3306:3306`: the word names the user or group in
+# the container, and `-p` is a flag of docker up to the name of the image.
+_CMD_RUN_USER_RE = re.compile(
+    rf"{_CMD_BEGIN}(?:compose|container|docker|docker-compose|nerdctl|podman)"
+    rf"(?:\.exe)?{_CMD_GLOBAL_FLAG}*{_CMD_GAP}(?:create|run){_CMD_EXEC_FLAG}*"
+    rf"{_CMD_GAP}(?:-[diPqTt]*u|--user)(?:=|{_CMD_GAP})(?:\\*[\"'])?"
+    r"(?:[\w.-]+:)?\Z"
+)
+# A flag there whose value is the next word.
+_CMD_RUN_VALUE_FLAG_RE = re.compile(
+    rf"-(?:-(?!{_CMD_SWITCH})[\w-]+|[diPqTt]*[^\W\ddiPqTt])\Z"
 )
 # The start of a path to data or settings, not to a program, as in
 # `find /var/lib/mysql -print` and `docker run -v db:/data/mysql -p 1:1`.
@@ -19806,7 +19825,22 @@ class _ShellWords:
 
   def _closes_on_later_line(self, end: int, level: int) -> bool:
     """Tells whether the quote before ``end`` closes a string that opens on an
-    earlier line, as _scan_assign_val_end does for the value of a key."""
+    earlier line. It does at the end of a word, though the character before it
+    may also open one (``b=" -e "x"``). Within a word, the next quote tells:
+    when that one opens a string, this one closes."""
+    if self._quote_sides(end, level)[1]:
+      return True
+    next_end = self._string_end(end, level, True)
+    if next_end == -1:
+      return True
+    opens, ends_word = self._quote_sides(next_end, level)
+    if opens != ends_word:
+      return opens
+    return not self._is_odd_quote_next(end, level)
+
+  def _quote_sides(self, end: int, level: int) -> tuple[bool, bool]:
+    """Tells whether the quote before ``end`` comes after a character that a
+    string may open after, and whether a word may end right after it."""
     text = self.text
     before = end - 1 - max(level - 1, 0)
     prev = text[before - 1]
@@ -19821,9 +19855,7 @@ class _ShellWords:
         or following in ";|&<>"
         or (bool(self.open_quotes) and following in "\"'")
     )
-    if ends_word != opens:
-      return ends_word
-    return self._string_end(end, level, False) == -1
+    return opens, ends_word
 
   def _unit(self) -> int:
     """Returns how many backslashes stand for one inside the open strings,
@@ -20097,6 +20129,21 @@ def _collect_short_flag_spans(
       )
     return True
 
+  def _run_flags_end(pos: int) -> int:
+    """Returns where the flags of ``docker run`` at ``pos`` end, which is
+    before the name of the image."""
+    is_value = False
+    while True:
+      begin = words.gap_end(pos)
+      end = words.word_end(begin)
+      if not pos < begin < end or not (is_value or text[begin] == "-"):
+        return pos
+      _read_nested(begin, end)
+      is_value = not is_value and (
+          _CMD_RUN_VALUE_FLAG_RE.match(text, begin, end) is not None
+      )
+      pos = end
+
   pos = start + (depth > 0)
   while True:
     cmd_m = _SHORT_FLAG_CMD_RE.search(text, pos, n)
@@ -20128,6 +20175,11 @@ def _collect_short_flag_spans(
     words.move_to(pos)
     if text.startswith("\\", pos) and words.gap_end(pos) == pos:
       continue
+    if _CMD_RUN_USER_RE.search(
+        text, max(0, cmd_m.start() - 120), cmd_m.start()
+    ):
+      is_command, is_name = False, True
+      pos = _run_flags_end(pos)
     cmd = cmd_m.group(1).lower()
     # The commands whose flags count, with those that may start at an operand.
     active = [cmd]
@@ -20272,8 +20324,10 @@ def _collect_short_flag_spans(
       end = max(at, words.word_end(user_at, True))
       if name == "curl":
         user = words.user_end(user_at, end)
+        # The user name stays, so a command in it (`"$(mysql -pPW):PW"`) is
+        # read, whether or not a password comes after it.
+        _read_nested(at, end if user is None else user[0])
         if user is None:
-          _read_nested(at, end)
           pos = end
           continue
         at, quote = user
