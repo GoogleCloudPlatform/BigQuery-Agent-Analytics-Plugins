@@ -191,6 +191,10 @@ def _acquire_status_lock(dest_dir: Path, *, wait_s: float = 0.5) -> Iterator[boo
             pass
 
 
+# The last_error of a `flush --wait` that gave up on .drainer.lock. It says
+# nothing about delivery, so it never replaces a recorded failure or outlives
+# the "locked" record it is written in.
+_LOCK_WAIT_TIMEOUT = "lock_wait_timeout"
 _HOLDER_STATUS_LOCK_WAIT_S = 5.0
 _LOCKED_STATUS_LOCK_WAIT_S = 0.25
 
@@ -333,10 +337,13 @@ def _persist_drain_status(
         *,
         min_seq: int = 0,
         repair_written_seq: int | None = None,
+        repair_last_error: str | None = None,
     ) -> dict[str, Any] | None:
         prev_seq = max(0, int(min_seq))
         # Nothing was delivered and nothing failed, so the last failure stands.
-        keeps_last_error = stats["last_error"] is None and not stats["rows_sent"]
+        keeps_last_error = (
+            stats["last_error"] in (None, _LOCK_WAIT_TIMEOUT) and not stats["rows_sent"]
+        )
         existing: Any = None
         read_error = False
         try:
@@ -391,8 +398,13 @@ def _persist_drain_status(
             ):
                 prev_seq = raw_seq
         last_error = stats["last_error"]
-        if keeps_last_error and isinstance(existing, dict):
-            last_error = existing.get("last_error")
+        if repair_written_seq is not None:
+            # The record put back, not the one that overwrote it, has the error.
+            last_error = repair_last_error
+        elif keeps_last_error and isinstance(existing, dict):
+            recorded = existing.get("last_error")
+            if recorded and recorded != _LOCK_WAIT_TIMEOUT:
+                last_error = recorded
         rec: dict[str, Any] = {
             "last_run_at": time.time(),
             "status_seq": prev_seq + 1,
@@ -438,6 +450,7 @@ def _persist_drain_status(
                     holder_lease,
                     min_seq=written_seq,
                     repair_written_seq=written_seq,
+                    repair_last_error=written_rec.get("last_error"),
                 )
                 if repaired is not None:
                     _spool.write_drain_status(dest_dir, repaired)
@@ -1520,7 +1533,7 @@ def drain_destination(
                 if pass_num == 0:
                     stats["outcome"] = "locked"
                     if waiting:
-                        stats["last_error"] = "lock_wait_timeout"
+                        stats["last_error"] = _LOCK_WAIT_TIMEOUT
                 try:
                     stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
                 except OSError as exc:

@@ -558,12 +558,12 @@ def ensure_secure_dir(path: Path, *, root_boundary: Path | None = None) -> Path:
     return path
 
 
-def check_dir_security(
-    path: Path, *, root_boundary: Path | None = None
-) -> tuple[bool, str]:
-    """Non-mutating security audit of a spool/state directory (used by doctor)."""
-    if _has_unexpanded_tilde(path):
-        return False, "unresolved home directory (unexpanded '~' path)"
+def _dirs_below_boundary(path: Path, root_boundary: Path | None) -> list[Path]:
+    """The directories from the boundary down to ``path``, or just ``path`` without one.
+
+    The boundary is ``root_boundary`` when it holds ``path``, or the plugin's own
+    temp directory when that is further up.
+    """
     boundary: Path | None = None
     if root_boundary is not None and (
         root_boundary == path or root_boundary in path.parents
@@ -576,20 +576,39 @@ def check_dir_security(
         or plugin_base in boundary.parents
     ):
         boundary = plugin_base
-
+    if boundary is None:
+        return [path]
     segments: list[Path] = []
-    if boundary is not None:
-        cur = path
-        while True:
-            segments.append(cur)
-            if cur == boundary or cur.parent == cur:
-                break
-            cur = cur.parent
-        segments.reverse()
-    else:
-        segments = [path]
+    cur = path
+    while True:
+        segments.append(cur)
+        if cur == boundary or cur.parent == cur:
+            break
+        cur = cur.parent
+    segments.reverse()
+    return segments
 
-    for seg in segments:
+
+def refuse_linked_dirs(path: Path, *, root_boundary: Path) -> None:
+    """Raise ``SpoolSecurityError`` if a directory on the way to ``path`` is not real.
+
+    Each one from ``root_boundary`` down that exists must be a directory of the
+    current user, not a symlink, dangling or not. Changes nothing.
+    """
+    for seg in _dirs_below_boundary(path, root_boundary):
+        try:
+            _validate_dir_no_symlink(seg)
+        except FileNotFoundError:
+            return
+
+
+def check_dir_security(
+    path: Path, *, root_boundary: Path | None = None
+) -> tuple[bool, str]:
+    """Non-mutating security audit of a spool/state directory (used by doctor)."""
+    if _has_unexpanded_tilde(path):
+        return False, "unresolved home directory (unexpanded '~' path)"
+    for seg in _dirs_below_boundary(path, root_boundary):
         if not os.path.lexists(seg):
             continue
         try:
@@ -1199,7 +1218,7 @@ class _ScopedDirEntry:
     on a closed or reused directory file descriptor.
     """
 
-    __slots__ = ("_entry", "_closed_ref", "name", "path")
+    __slots__ = ("_entry", "_closed_ref", "dir_fd", "name", "path")
 
     def __init__(
         self,
@@ -1207,9 +1226,12 @@ class _ScopedDirEntry:
         base_dir: Path,
         *,
         closed_ref: list[bool],
+        dir_fd: int,
     ) -> None:
         self._entry = entry
         self._closed_ref = closed_ref
+        # Open only inside ``open_dir_entries``.
+        self.dir_fd = dir_fd
         self.name = entry.name
         self.path = os.path.join(str(base_dir), entry.name)
 
@@ -1294,7 +1316,7 @@ def open_dir_entries(dest_dir: Path) -> Iterator[Iterator[_PendingDirEntry]]:
                 )
             with os.scandir(dir_fd) as it:
                 yield (
-                    _ScopedDirEntry(entry, dest_dir, closed_ref=closed_ref)
+                    _ScopedDirEntry(entry, dest_dir, closed_ref=closed_ref, dir_fd=dir_fd)
                     for entry in it
                 )
         finally:
@@ -1344,27 +1366,42 @@ def list_dead_letter_files(dest_dir: Path) -> list[Path]:
     return files
 
 
-def unreadable_dead_letter_files(dest_dir: Path) -> list[Path]:
-    """Return the dead-letter entries that ``replay_dead_letters`` counts as failed.
+def inspect_dead_letters(dest_dir: Path) -> tuple[int, int, list[str]]:
+    """Look at ``dest_dir/dead-letter`` as ``replay_dead_letters`` does, changing nothing.
 
-    These are symlinks, which ``list_dead_letter_files`` leaves out, and files
-    that cannot be opened or read, whose rows ``spool_stats`` cannot count.
+    Returns the number of files, the number of rows in them, and the names of
+    the files that replay counts as failed: symlinks, and files that cannot be
+    opened or read. The files are opened in the directory that was listed, also
+    when another one takes its place meanwhile. Raises ``OSError`` when
+    ``dest_dir`` or its dead-letter directory is unsafe or cannot be listed.
     """
+    with open_dir_entries(dest_dir):
+        pass
+    files = 0
+    rows = 0
+    unreadable: list[str] = []
     with open_dir_entries(dead_letter_dir(dest_dir)) as it:
-        paths = sorted(
-            Path(entry.path)
-            for entry in it
-            if _is_pending_filename(entry.name) and _is_dead_letter_candidate(entry)
-        )
-    unreadable: list[Path] = []
-    for path in paths:
-        try:
-            _open_regular_nofollow_read(path)
-        except OSError as exc:
-            # A file that is gone was replayed or removed since it was listed.
-            if not isinstance(exc.__cause__, FileNotFoundError):
-                unreadable.append(path)
-    return unreadable
+        for entry in it:
+            if not (_is_pending_filename(entry.name) and _is_dead_letter_candidate(entry)):
+                continue
+            dir_fd = getattr(entry, "dir_fd", None) if _OPEN_SUPPORTS_DIR_FD else None
+            try:
+                raw = _open_regular_nofollow_read(Path(entry.path), dir_fd=dir_fd)
+            except OSError as exc:
+                # A file that is gone was replayed or removed since it was listed.
+                if not isinstance(exc.__cause__, FileNotFoundError):
+                    files += 1
+                    unreadable.append(entry.name)
+                continue
+            files += 1
+            try:
+                envelope = json.loads(raw.decode("utf-8"))
+            except (ValueError, RecursionError):
+                continue
+            found = envelope.get("rows") if isinstance(envelope, dict) else None
+            if isinstance(found, list):
+                rows += len(found)
+    return files, rows, sorted(unreadable)
 
 
 def read_envelope(path: Path) -> dict[str, Any]:

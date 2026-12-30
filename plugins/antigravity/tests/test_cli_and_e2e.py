@@ -9770,16 +9770,38 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual((rc, check["ok"], check["advisory"]), (1, False, False), check)
         self.assertTrue(check["detail"].startswith("cannot read the spool: "), check)
 
-    def _dead_letter_run(self, command: str, *, enabled: bool) -> tuple[int, dict[str, Any]]:
+    def _dead_letter_run(
+        self, command: str, *, enabled: bool = True, **settings: Any
+    ) -> tuple[int, dict[str, Any]]:
         """Runs `command --json` for a workspace of p-refused; returns rc and payload."""
-        rule = {"enabled": enabled, "gcp_project": "p-refused", "dataset": "ds"}
+        rule = {"enabled": enabled, "gcp_project": "p-refused", "dataset": "ds", **settings}
         self._write_global_config({"projects": {str(self.workspace): rule}})
-        rc, out, err = self._main_in_process([
-            command, "--json",
-            "--config", str(self.config_path), "--workspace", str(self.workspace),
-        ])
+        return self._dead_letter_run_as_is(command)
+
+    def _dead_letter_run_as_is(
+        self, command: str, **env: str
+    ) -> tuple[int, dict[str, Any]]:
+        """As _dead_letter_run, with the global config as it is."""
+        rc, out, err = self._main_in_process(
+            [
+                command, "--json",
+                "--config", str(self.config_path), "--workspace", str(self.workspace),
+            ],
+            extra_env=env,
+        )
         self.assertTrue(out, err)
         return rc, json.loads(out)
+
+    @staticmethod
+    def _dead_letter_check(payload: dict[str, Any]) -> dict[str, Any]:
+        return {c["name"]: c for c in payload["checks"]}["dead_letter"]
+
+    def _reject_queued_rows(self, dest: Path) -> Path:
+        """Moves the one queued envelope of `dest` to dead-letter/; returns its new path."""
+        (queued,) = spool.list_pending_files(dest)
+        envelope = spool.read_envelope(queued)
+        queued.unlink()
+        return spool.quarantine_rows(dest, envelope, envelope["rows"], "refused")
 
     def test_doctor_fails_on_a_dead_letter_file_that_backfill_cannot_read(self) -> None:
         """A link or a file without access fails `doctor`, traced or not, as it fails `backfill`."""
@@ -9855,6 +9877,166 @@ class CliAndE2ETests(unittest.TestCase):
             elsewhere.mkdir(mode=0o700)
             self._symlink_or_skip(elsewhere, dead_dir)
             _check()
+
+    def test_doctor_checks_the_dead_letters_that_backfill_sends_if_the_config_is_unreadable(
+        self,
+    ) -> None:
+        """While the global config cannot be read, `doctor` does not look at the dry-run queue."""
+        dest = self._queue_sample_rows("p-refused", "evt-1", "evt-2")
+        dead_dir = self._reject_queued_rows(dest).parent
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_bytes(b"[]")
+        env = {"BQAA_PROJECT_ID": "p-refused", "BQAA_DATASET": "ds"}
+        check = self._dead_letter_check(self._dead_letter_run_as_is("doctor", **env)[1])
+        self.assertEqual(
+            check,
+            {
+                "name": "dead_letter", "ok": False, "advisory": True,
+                "detail": f"1 file(s), 2 row(s) in {dead_dir}. "
+                "Fix the cause, then run backfill to send them again",
+            },
+        )
+
+        self._symlink_or_skip(self.root / "elsewhere.json", dead_dir / "dl-link.json")
+        rc, payload = self._dead_letter_run_as_is("doctor", **env)
+        check = self._dead_letter_check(payload)
+        self.assertEqual((rc, check["ok"], check["advisory"]), (1, False, False), check)
+        rc, payload = self._dead_letter_run_as_is("backfill", **env)
+        self.assertEqual((rc, payload["dest_dir"]), (1, str(dest)), payload)
+
+    def test_doctor_does_not_follow_a_link_on_the_way_to_the_dead_letters(self) -> None:
+        """A link in place of the spool directory or a queue fails the check, dangling or not."""
+        dest = self._queue_sample_rows("p-refused", "evt-1")
+        self._reject_queued_rows(dest)
+        dry_dir = self.spool_dir / spool.DRY_RUN_DIRNAME
+        dry_dest = dry_dir / dest.name
+        shutil.copytree(dest, dry_dest)
+        for path in (dry_dir, dry_dest, dry_dest / dest.name):
+            if path.is_dir():
+                os.chmod(path, 0o700)
+        aside = self.root / "aside"
+        for label, linked, dry_run in (
+            ("spool directory", self.spool_dir, False),
+            ("dry-run directory", dry_dir, True),
+            ("queue", dest, False),
+            ("dry-run queue", dry_dest, True),
+        ):
+            for dangling in (False, True):
+                with self.subTest(label, dangling=dangling):
+                    os.replace(linked, aside)
+                    try:
+                        self._symlink_or_skip(
+                            self.root / "nowhere" if dangling else aside, linked
+                        )
+                        rc, payload = self._dead_letter_run("doctor", dry_run=dry_run)
+                    finally:
+                        if linked.is_symlink():
+                            linked.unlink()
+                        os.replace(aside, linked)
+                    check = self._dead_letter_check(payload)
+                    self.assertEqual((rc, check["ok"], check["advisory"]), (1, False, False), check)
+                    self.assertEqual(
+                        check["detail"],
+                        f"cannot read the spool: Refusing symlink directory: {linked}",
+                    )
+
+    def test_dead_letters_are_not_inspected_through_a_linked_queue(self) -> None:
+        """The helper refuses a link in place of the queue on its own, without `doctor`."""
+        dest = self._queue_sample_rows("p-refused", "evt-1")
+        self._reject_queued_rows(dest)
+        self.assertEqual(spool.inspect_dead_letters(dest), (1, 1, []))
+        link = self.root / "linked-queue"
+        self._symlink_or_skip(dest, link)
+        with self.assertRaisesRegex(spool.SpoolSecurityError, "Refusing symlink directory"):
+            spool.inspect_dead_letters(link)
+
+    def test_doctor_reads_the_dead_letters_it_listed(self) -> None:
+        """A link swapped in between listing and opening is not followed."""
+        if os.name != "posix":
+            self.skipTest("directory file descriptors need POSIX")
+        dest = self._queue_sample_rows("p-refused", "evt-1")
+        rejected = self._reject_queued_rows(dest)
+        dead_dir = rejected.parent
+        # Another folder with a file of the same name and more rows.
+        other = self.root / "other"
+        other.mkdir(mode=0o700)
+        envelope = spool.read_envelope(rejected)
+        spool.write_envelope_atomic(
+            other, {**envelope, "rows": envelope["rows"] * 5}, filename=rejected.name
+        )
+        real_read = spool._open_regular_nofollow_read
+
+        def _doctor_with(swap: Any) -> dict[str, Any]:
+            swaps = [swap]
+
+            def _swap_then_read(path: Path, **kwargs: Any) -> bytes:
+                if path.parent == dead_dir and swaps:
+                    swaps.pop()()
+                return real_read(path, **kwargs)
+
+            with mock.patch.object(
+                spool, "_open_regular_nofollow_read", side_effect=_swap_then_read
+            ):
+                payload = self._dead_letter_run("doctor")[1]
+            self.assertEqual(swaps, [])
+            return self._dead_letter_check(payload)
+
+        aside = self.root / "aside"
+
+        def _swap_folder() -> None:
+            os.replace(dead_dir, aside)
+            os.symlink(other, dead_dir)
+
+        with self.subTest("the folder"):
+            try:
+                check = _doctor_with(_swap_folder)
+            finally:
+                dead_dir.unlink()
+                os.replace(aside, dead_dir)
+            self.assertIn(f"1 file(s), 1 row(s) in {dead_dir}", check["detail"])
+
+        def _swap_file() -> None:
+            rejected.unlink()
+            os.symlink(other / rejected.name, rejected)
+
+        with self.subTest("a file"):
+            check = _doctor_with(_swap_file)
+            self.assertEqual((check["ok"], check["advisory"]), (False, False), check)
+            self.assertIn(f"such as {rejected.name}", check["detail"])
+
+    def test_doctor_redacts_and_caps_what_it_says_about_dead_letters(self) -> None:
+        """The folder, a file name, and the last error are shown without secrets or controls."""
+        secret = "abcdef0123456789abcdef"
+        hidden = "\x1b[31m", "\n", "\u202e", "\u200b"
+        folder = "sp" + "".join(hidden) + f"ool token={secret}"
+        self.spool_dir = self.root / folder
+        dest = self._queue_sample_rows("p-refused", "evt-1")
+        rejected = self._reject_queued_rows(dest)
+        # As an earlier version, or something else, may have written it.
+        spool.status_file(dest).write_text(
+            json.dumps({
+                "outcome": "rejected",
+                "last_error": f"HTTP 403: \x1b[31mAuthorization: Bearer {secret}\n" + "word " * 900,
+            }),
+            encoding="utf-8",
+        )
+        self._symlink_or_skip(rejected, rejected.parent / f"dl\x1b[31m\u202e token={secret} .json")
+        detail = self._dead_letter_check(self._dead_letter_run("doctor")[1])["detail"]
+        for shown in ("backfill cannot read 1 file(s)", "1 row(s)", "last error: HTTP 403: "):
+            self.assertIn(shown, detail)
+        self.assertNotIn(secret, detail)
+        self.assertTrue(detail.isprintable(), ascii(detail))
+        self.assertLess(len(detail), 2000 + len(str(self.root)))
+        (last_error,) = re.findall(r"last error: (.*)\. Fix the cause", detail)
+        self.assertLessEqual(len(last_error), 1000)
+
+        # An error that names the folder is shown the same way.
+        shutil.rmtree(rejected.parent)
+        rejected.parent.write_text("", encoding="utf-8")
+        detail = self._dead_letter_check(self._dead_letter_run("doctor")[1])["detail"]
+        self.assertTrue(detail.startswith("cannot read the spool: "), ascii(detail))
+        self.assertNotIn(secret, detail)
+        self.assertTrue(detail.isprintable(), ascii(detail))
 
     def test_status_and_doctor_show_a_queue_that_flush_and_the_hooks_keep(self) -> None:
         """`status` and `doctor` say why `flush` and the hooks leave a queue unsent.

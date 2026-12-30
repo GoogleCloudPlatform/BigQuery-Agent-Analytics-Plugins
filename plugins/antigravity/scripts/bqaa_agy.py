@@ -3632,6 +3632,17 @@ def _check_hooks_json(plugin_root: Path) -> tuple[bool, str]:
     return True, f"{len(events_found)} hook events validated"
 
 
+def _shown_diag(text: Any) -> str:
+    """`text` for one line of output: redacted, at most 1000 characters, nothing hidden.
+
+    It is redacted both with and without its invisible characters, as one can
+    split a secret, and deleting one can hide where a secret starts.
+    """
+    shown = _redact_diag(str(text), max_chars=1000)
+    shown = _redact_diag(_INVISIBLE_CHARS_RE.sub("", shown), max_chars=1000)
+    return _sanitize_terminal_text(shown)
+
+
 def _check_dead_letters(cfg: Any) -> tuple[bool, bool, str]:
     """The `dead_letter` check of `doctor`: ok, advisory, and the detail.
 
@@ -3640,29 +3651,29 @@ def _check_dead_letters(cfg: Any) -> tuple[bool, bool, str]:
     file without rows (a corrupt envelope) is only a warning, as backfill has
     nothing to send from it.
     """
+    # The queue that backfill takes, see drainer.queue_config.
+    cfg = _drainer.queue_config(cfg)
     dest = _spool.destination_dir(cfg)
-    dead_dir = _spool.dead_letter_dir(dest)
+    dead_dir = _shown_diag(_spool.dead_letter_dir(dest))
     try:
-        stats = _spool.spool_stats(cfg)
-        unreadable = _spool.unreadable_dead_letter_files(dest)
+        _spool.refuse_linked_dirs(dest, root_boundary=_spool._spool_root(cfg))
+        files, rows, unreadable = _spool.inspect_dead_letters(dest)
     except OSError as exc:
-        reason = _sanitize_terminal_text(_redact_diag(str(exc), max_chars=1000))
-        return False, False, f"cannot read the spool: {reason}"
-    files, rows = stats["dead_letter_files"], stats["dead_letter_rows"]
-    if not files and not unreadable:
+        return False, False, f"cannot read the spool: {_shown_diag(exc)}"
+    if not files:
         return True, False, f"no dead-letter files in {dead_dir}"
     blocked = (
         f"backfill cannot read {len(unreadable)} file(s) in {dead_dir} (a link, or no "
-        f"access), such as {_sanitize_terminal_text(unreadable[0].name)}"
+        f"access), such as {_shown_diag(unreadable[0])}"
         if unreadable
         else ""
     )
     detail = f"{files} file(s), {rows} row(s) in {dead_dir}"
     if not rows:
         return False, not blocked, blocked or detail
-    last_error = (stats["last_drain_status"] or {}).get("last_error")
+    last_error = (_spool.read_drain_status(dest) or {}).get("last_error")
     if last_error:
-        detail += f"; last error: {_sanitize_terminal_text(str(last_error))}"
+        detail += f"; last error: {_shown_diag(last_error)}"
     detail += ". Fix the cause, then run backfill to send them again"
     if blocked:
         return False, False, f"{blocked}. {detail}"
