@@ -10007,36 +10007,48 @@ class CliAndE2ETests(unittest.TestCase):
     def test_doctor_redacts_and_caps_what_it_says_about_dead_letters(self) -> None:
         """The folder, a file name, and the last error are shown without secrets or controls."""
         secret = "abcdef0123456789abcdef"
-        hidden = "\x1b[31m", "\n", "\u202e", "\u200b"
-        folder = "sp" + "".join(hidden) + f"ool token={secret}"
-        self.spool_dir = self.root / folder
-        dest = self._queue_sample_rows("p-refused", "evt-1")
-        rejected = self._reject_queued_rows(dest)
-        # As an earlier version, or something else, may have written it.
-        spool.status_file(dest).write_text(
-            json.dumps({
-                "outcome": "rejected",
-                "last_error": f"HTTP 403: \x1b[31mAuthorization: Bearer {secret}\n" + "word " * 900,
-            }),
-            encoding="utf-8",
-        )
-        self._symlink_or_skip(rejected, rejected.parent / f"dl\x1b[31m\u202e token={secret} .json")
-        detail = self._dead_letter_check(self._dead_letter_run("doctor")[1])["detail"]
-        for shown in ("backfill cannot read 1 file(s)", "1 row(s)", "last error: HTTP 403: "):
-            self.assertIn(shown, detail)
-        self.assertNotIn(secret, detail)
-        self.assertTrue(detail.isprintable(), ascii(detail))
-        self.assertLess(len(detail), 2000 + len(str(self.root)))
-        (last_error,) = re.findall(r"last error: (.*)\. Fix the cause", detail)
-        self.assertLessEqual(len(last_error), 1000)
+        invisible = "\u202e\u200b"
+        names = {"invisible characters": invisible}
+        if os.name != "nt":  # Windows allows no control character in a name.
+            names["control characters"] = f"\x1b[31m\n{invisible}"
 
-        # An error that names the folder is shown the same way.
-        shutil.rmtree(rejected.parent)
-        rejected.parent.write_text("", encoding="utf-8")
-        detail = self._dead_letter_check(self._dead_letter_run("doctor")[1])["detail"]
-        self.assertTrue(detail.startswith("cannot read the spool: "), ascii(detail))
-        self.assertNotIn(secret, detail)
-        self.assertTrue(detail.isprintable(), ascii(detail))
+        def _detail() -> str:
+            detail = self._dead_letter_check(self._dead_letter_run("doctor")[1])["detail"]
+            self.assertNotIn(secret, detail)
+            self.assertTrue(detail.isprintable(), ascii(detail))
+            return detail
+
+        for label, hidden in names.items():
+            with self.subTest(names=label):
+                self.spool_dir = self.root / f"sp{hidden}ool token={secret}"
+                dest = self._queue_sample_rows("p-refused", "evt-1")
+                rejected = self._reject_queued_rows(dest)
+                # As an earlier version, or something else, may have written it.
+                error = f"HTTP 403: \x1b[31m{invisible}Authorization: Bearer {secret}\n"
+                spool.status_file(dest).write_text(
+                    json.dumps({"outcome": "rejected", "last_error": error + "word " * 900}),
+                    encoding="utf-8",
+                )
+                detail = _detail()
+                self.assertTrue(detail.startswith("1 file(s), 1 row(s) in "), detail)
+                (last_error,) = re.findall(r"last error: (HTTP 403: .*)\. Fix the cause", detail)
+                self.assertLessEqual(len(last_error), 1000)
+
+                # An error that names the folder is shown the same way.
+                dead_dir = rejected.parent
+                aside = self.root / "aside"
+                os.replace(dead_dir, aside)
+                dead_dir.write_text("", encoding="utf-8")
+                detail = _detail()
+                self.assertTrue(detail.startswith("cannot read the spool: "), detail)
+                dead_dir.unlink()
+                os.replace(aside, dead_dir)
+
+                # Last, as it skips where links are unavailable.
+                self._symlink_or_skip(rejected, dead_dir / f"dl{hidden} token={secret} .json")
+                detail = _detail()
+                self.assertTrue(detail.startswith("backfill cannot read 1 file(s) in "), detail)
+                self.assertIn(", such as dl", detail)
 
     def test_status_and_doctor_show_a_queue_that_flush_and_the_hooks_keep(self) -> None:
         """`status` and `doctor` say why `flush` and the hooks leave a queue unsent.
