@@ -26,6 +26,7 @@ import random
 import re
 import shlex
 import string
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -137,6 +138,38 @@ class _CountingRegex:
 
   def __getattr__(self, name: str) -> object:
     return getattr(self._pat, name)
+
+
+# Redacts each text on standard input for a row, for diagnostics, and for diagnostics
+# without sanitize.py.
+_REDACT_IN_CHILD = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import bigquery_rest, sanitize
+bigquery_rest._import_sibling = lambda name: None
+for text in json.load(sys.stdin):
+  fns = sanitize.redact_text, sanitize.redact_diagnostic, bigquery_rest.redact_diagnostic
+  print(json.dumps([fn(text) for fn in fns]), flush=True)
+"""
+
+
+def _redact_in_time(texts: list[str], limit: float = 20.0) -> list[list[str]]:
+  """Redacts `texts` on the three surfaces in another process, so a scan that never ends
+  fails the test instead of blocking the suite. Nothing can stop such a scan from inside,
+  as a regular expression holds the interpreter and Windows has no alarm signal."""
+  try:
+    done = subprocess.run(
+        [sys.executable, "-B", "-c", _REDACT_IN_CHILD, _SCRIPTS_DIR],
+        input=json.dumps(texts),
+        capture_output=True,
+        text=True,
+        timeout=limit,
+        check=True,
+    )
+  except subprocess.TimeoutExpired as exc:
+    n = len((exc.stdout or b"").splitlines())
+    raise AssertionError(f"no result in {limit} s for {texts[n]!r}") from None
+  return [json.loads(line) for line in done.stdout.splitlines()]
 
 
 class TestSanitizeAndPrivacy(unittest.TestCase):
@@ -28358,6 +28391,149 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           if costs[1] < 6 * costs[0] + 0.004:
             break
         self.assertLess(costs[1], 6 * costs[0] + 0.004)
+
+  def test_credentials_lines_with_other_escapes_or_padded_keys_end_in_time(self) -> None:
+    """A line of a `credentials` bundle whose quotes have other backslashes, or whose key
+    is far from its value, is masked with the bundle, and the scan ends."""
+    texts = [
+        f"{key}{q}a{sep}{o}1234{o}{brk}b{sep}\\{o}5678"
+        for key in ("credentials: ", "--credentials ")
+        for q, o in (("'", '"'), ('"', "'"))
+        for sep in "=:"
+        for brk in ("\n", "\r\n")
+    ]
+    for q, o in (("'", '"'), ('"', "'")):
+      for line in (f"password=\\{o}5678\\{o}", f"password{' ' * 90}={o}5678{o}"):
+        texts.append(f"credentials: {q}user={o}1234{o}\n{line}\nhost={o}KEEP{o}{q}")
+    texts.append('credentials: \'{"a": "1234",\n "b": \\"5678\\",\n "host": "KEEP"}\'')
+    for text, outs in zip(texts, _redact_in_time(texts)):
+      for surface, out in zip(("row", "diagnostic", "without sanitize.py"), outs):
+        with self.subTest(text=text, surface=surface):
+          self.assertNotIn("1234", out)
+          self.assertNotIn("5678", out)
+          self.assertEqual("KEEP" in out, "KEEP" in text)
+
+  def test_numbers_between_a_quote_and_the_next_string_end_in_time(self) -> None:
+    """The digits after `",` are read in one way only, also when no string follows."""
+    digits = "12345678901234567890123456789012345"
+    ids = [101, 200, 144, 190, 245, 204, 103, 195, 214, 124, 242, 227]
+    texts = [
+        f'api_key: ",{digits}" host=db1',
+        f'api_key: ",{digits}.{digits}e{digits}" host=db1',
+        json.dumps(['Unexpected " token:', ids]),
+    ]
+    outs = _redact_in_time(texts)
+    self.assertEqual(outs[0], ['api_key: "[REDACTED]" host=db1'] * 2 + ['api_key="[REDACTED]" host=db1'])
+    for out in outs[1]:
+      self.assertNotIn(digits, out)
+      self.assertIn("host=db1", out)
+    # The numbers are still read as the gap between two strings of JSON.
+    for gap in ("1", "-1.25", "10e+20", "[1, 23.5], null"):
+      text = json.dumps({"m": 'x "y'})[:-1] + f', "a": ["token:", {gap}, "KEEP"]}}'
+      self.assertEqual(sanitize.redact_text(text), text)
+
+  def test_list_flags_in_a_string_in_single_quotes_are_searched_once(self) -> None:
+    """The state kept at the start of a string in single quotes tells where it ends, so
+    each flag in that string does not search it again."""
+
+    def alone(text: str) -> str:
+      with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+        return bigquery_rest.redact_diagnostic(text, 0)
+
+    for mod, attr, fn in (
+        (sanitize, "_QUOTE_EVENT_RE", sanitize.redact_text),
+        (sanitize, "_QUOTE_EVENT_RE", lambda t: sanitize.redact_diagnostic(t, 0)),
+        (bigquery_rest, "_DIAG_QUOTE_EVENT_RE", alone),
+    ):
+      counts = []
+      for n in (50, 200):
+        counter = _CountingRegex(getattr(mod, attr))
+        with mock.patch.object(mod, attr, counter):
+          fn("tr -d '\"' f; [\"--password\", '--x " + '["--token", "v"] ' * n + "']")
+        counts.append(counter.scanned_chars)
+      with self.subTest(module=mod.__name__):
+        self.assertLess(counts[1], 5 * counts[0])
+
+  def test_list_value_after_a_quoted_quote_ends_with_its_json_string(self) -> None:
+    """`'"'` earlier on the line does not hide the end of the string of JSON around a
+    list, so the next key stays, and its value is masked."""
+    for shell in ("tr -d '\"' f; ", "grep '\"' a && "):
+      text = shell + """{"a": "['--password', 'S3cr3t1'", "token": "S3cr3t2"}"""
+      want = shell + """{"a": "['--password', '[REDACTED]'", "token": "[REDACTED]"}"""
+      with self.subTest(text=text):
+        self.assertEqual(sanitize.redact_text(text), want)
+        self.assertEqual(bigquery_rest.redact_diagnostic(text, 0), want)
+        with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+          out = bigquery_rest.redact_diagnostic(text, 0)
+        self.assertNotIn("S3cr3t1", out)
+        self.assertEqual(list(json.loads(out[len(shell) :])), ["a", "token"])
+
+  def test_what_follows_a_string_that_ends_in_a_key_is_kept(self) -> None:
+    """The quote that closes `"api_key:"` opens no value, whatever comes after it, unless
+    the quote before the key is in a string in single quotes."""
+    for quote in "\"'":
+      for rest in (
+          ",Infinity]", ",-Infinity]", ",NaN]", ",True]", ",False]", ",None]", ",null]",
+          ",Infinity,Q]", ",None,Q]", ",timeout=30)", ",timeout=30,x=Q)", ",name+Q)",
+      ):
+        for opener in ("[", "log("):
+          text = f"{opener}{quote}api_key:{quote}{rest.replace('Q', quote * 2)}"
+          cases = [text, f"tr -d '\"' f; {text}"]
+          if quote == '"':
+            cases.append(json.dumps({"c": text}))
+          for case in cases:
+            with self.subTest(case=case):
+              self.assertEqual(sanitize.redact_text(case), case)
+              self.assertEqual(sanitize.redact_diagnostic(case, 0), case)
+    for value in (',S3cr3t1"', ',S3cr3t1', ')S3cr3t1"', '}S3cr3t1'):
+      text = f"tr -d '\"' f; api_key: \"{value}"
+      for case in (text, json.dumps({"c": text})):
+        with self.subTest(case=case):
+          self.assertNotIn("S3cr3t1", sanitize.redact_text(case))
+
+  def test_escaped_shell_operator_in_a_joined_secret_is_masked(self) -> None:
+    """A shell operator after a backslash is a part of the secret, also when JSON or the
+    repr of a command doubles that backslash."""
+    red = "[REDACTED]"
+    for op in (r"\|", r"\<", r"\>", r"\|\|", r"\&\&", r"\&"):
+      for key in ("--password=", "--password ", "PASSWORD="):
+        cmd = f'tool {key}"foo bar"xy{op}Blue7 --host db'
+        want = f"tool {key}{red} --host db"
+        self._check_every_surface(cmd, want, depths=3)
+        self._check_every_surface(
+            str(subprocess.CalledProcessError(1, ["sh", "-c", cmd])),
+            str(subprocess.CalledProcessError(1, ["sh", "-c", want])),
+            depths=2,
+        )
+    # An operator after an escaped one, and one without a backslash, end the secret.
+    self._check_every_surface(r'--password="a b"x\||grep KEEP', f"--password={red}|grep KEEP", depths=1)
+    self._check_every_surface('--password="a b"x|grep KEEP', f"--password={red}|grep KEEP", depths=3)
+
+  def test_quoted_suffix_that_starts_like_a_contraction_is_masked(self) -> None:
+    """`'d!v'` after a string is a string too when a quote closes it. In `'ll x 'y'` the
+    quotes after the apostrophe pair up without it."""
+
+    def alone(text: str) -> str:
+      with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+        return bigquery_rest.redact_diagnostic(text, 0)
+
+    red = "[REDACTED]"
+    for word in ("s", "t", "d", "m", "ll", "re", "ve"):
+      for rest in ("!Blue7", " Blue7", ".Blue7 x"):
+        for tail in (" --host db", " --host 'db'", ""):
+          cmd = 'tool --password="$prefix"' + shlex.quote(word + rest) + tail
+          want = f"tool --password={red}{tail}"
+          self._check_every_surface(cmd, want, depths=2)
+          message = str(subprocess.CalledProcessError(1, ["sh", "-c", cmd]))
+          for fn in (sanitize.redact_text, alone):
+            with self.subTest(message=message):
+              out = fn(message)
+              self.assertNotIn("Blue7", out)
+              self.assertIn("returned non-zero", out)
+              self.assertEqual("--host" in out, bool(tail))
+      self._check_every_surface(
+          f"password=\"Blue7 v\"'{word} KEEP in 'x' it", f"password={red}'{word} KEEP in 'x' it", depths=2
+      )
 
 
 if __name__ == "__main__":

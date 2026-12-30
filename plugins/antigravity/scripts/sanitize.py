@@ -17308,10 +17308,12 @@ def _shell_escaped_mapping_value(
 
 
 # What comes between two strings of JSON, with the quotes around it, when the second one
-# starts with a word (`"x", "y"`). The JSON may be a string itself (`\"x\", \"y\"`).
+# starts with a word (`"x", "y"`). The JSON may be a string itself (`\"x\", \"y\"`). A
+# number ends at its last digit, so there is only one way to read a run of digits.
 _JSON_GAP_SPACE = r"(?:\s|\\+[nrt])*"
 _JSON_GAP_ATOM = (
-    r"(?:[\[{}\],:]|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true\b|false\b|null\b)"
+    r"(?:[\[{}\],:]|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?![0-9])"
+    r"|true\b|false\b|null\b)"
 )
 _JSON_GAP_RE = re.compile(
     rf'(\\*)"{_JSON_GAP_SPACE}(?:[\]}}]{_JSON_GAP_SPACE})*,'
@@ -17567,7 +17569,10 @@ def _collect_mapping_secret_spans(
           opened_q &= _quote_open_bs_level(top_bs)
         if not (
             _may_open_value(text, q_at, opened_q, hdr_stop, pair_memo)
-            or _opens_punctuation_value(text, val_open, q_at, top_bs, hdr_stop)
+            # A quote in a string in single quotes opens none (`tr -d '"' f`).
+            or top[-1] == '"'
+            and _unquoted_dq_open_at(text, q_at, top_bs, pair_memo) == -1
+            and _opens_punctuation_value(text, val_open, q_at, top_bs, hdr_stop)
         ):
           # The quote closes the string that holds the key, so the key has no
           # value there ({"cfg": "password:", "b": 1}). It never opens one.
@@ -17655,7 +17660,9 @@ def _collect_mapping_secret_spans(
         opened_q &= 0
       if not (
           _may_open_value(text, val_open, opened_q, hdr_stop, pair_memo)
-          or _opens_punctuation_value(text, val_open, val_open, 0, hdr_stop)
+          or outer_quote == '"'
+          and _unquoted_dq_open_at(text, val_open, 0, pair_memo) == -1
+          and _opens_punctuation_value(text, val_open, val_open, 0, hdr_stop)
       ):
         pos = max(pos, val_open + 1)
         continue
@@ -18671,7 +18678,9 @@ def _save_state(memo: dict[Any, Any], key: Any, pos: int, state: Any) -> None:
   """Keeps ``state`` for _nearest_state. This is bigquery_rest._diag_save_state."""
   positions, states = memo[key]
   i = bisect_left(positions, pos)
-  if positions[i : i + 1] != [pos]:
+  if positions[i : i + 1] == [pos]:
+    states[i] = state
+  else:
     positions.insert(i, pos)
     states.insert(i, state)
 
@@ -19007,7 +19016,9 @@ def _end_around_pairs(
   level = _quote_open_bs_level(run) if first == '"' else -1
   lo = pos = quote_at + 1
   key = None
-  while True:
+  # Each pass reads one line and starts after the one before it (see below), so there
+  # are never more of them than characters.
+  for _ in range(lo, stop + 1):
     line_end = min(_line_stop_cached(text, pos, line), stop)
     cut = line_end
     around = False
@@ -19068,7 +19079,12 @@ def _end_around_pairs(
     m = None if around else _WRAPPED_PAIR_RE.match(text, end, stop)
     if m is None or m[1] != key[1] or m[2] == first:
       return end
+    if m.end() <= lo:
+      # This pass found the same line break again, as it read no pair on the line after
+      # it (one whose quotes have other backslashes). That line belongs to the value too.
+      return max(end, cut)
     lo = pos = m.end()
+  return end
 
 
 def _closes_before_next_value(
@@ -20544,6 +20560,31 @@ def _list_opens_before(
   return last > 0 and (line == 0 or breaks[line - 1] < openers[last - 1])
 
 
+def _contraction_opens_string(
+    text: str,
+    quote_at: int,
+    opened: int,
+    stop: int,
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> bool:
+  """True when the quote before what looks like the end of a contraction opens a string
+  that a shell joins to the value (``"$a"'d!v'``).
+
+  A quote then closes it, and without the first quote, the ones after it do not pair up,
+  as they do in ``"v"'ll x --host='b'``. After backslashes, as in the repr of a command,
+  _quote_opens tells. The other arguments are those of _quotes_pair_up. This is
+  bigquery_rest._diag_contraction_opens_string.
+  """
+  if text.startswith("\\", quote_at + 1):
+    return False
+  opens, _, closed = _quote_opens(text, quote_at, opened, stop, memo)
+  if text[quote_at - 1] == "\\":
+    return opens is True
+  return closed and not _quotes_pair_up(
+      text, quote_at + 1, 1 << opened.bit_length(), opened, False, stop, memo
+  )
+
+
 def _next_part(
     text: str,
     end: int,
@@ -20599,8 +20640,10 @@ def _next_part(
       return at if opens and closed else None
     return None
   m = _APOSTROPHE_RE.match(text, quote_at, stop)
-  if m is not None and (
-      m[1] is None or opened & (_quote_open_bs_level(len(m[1])) + 1)
+  if (
+      m is not None
+      and (m[1] is None or opened & (_quote_open_bs_level(len(m[1])) + 1))
+      and not _contraction_opens_string(text, quote_at, opened, stop, memo)
   ):
     # A double quote after it ends the string around the value.
     return None
@@ -21291,7 +21334,14 @@ def _scan_assign_val_part(
             memo=pair_memo,
         )
         return joined(end, j)
-      i = j + (1 if (bs_cnt & 1) and j < n and text[j] not in "\r\n" else 0)
+      # JSON and the repr of a string double the backslash of an escaped shell operator
+      # (`"a"b\\|c`), so any backslash before one makes it a part of the value.
+      i = j + (
+          1
+          if j < n
+          and (bs_cnt & 1 and text[j] not in "\r\n" or later and text[j] in "&|<>")
+          else 0
+      )
       continue
     if ch == "=" and i > val_start:
       if i + 1 < n and (
@@ -22019,8 +22069,12 @@ def _collect_list_flag_spans(
           or text[quote_at : quote_at + 1] not in ("'", '"')
           or not _fits_list_quote(text[quote_at], quote_at - start, first, first_run)
           or text[quote_at] == '"'
-          and opened & (quote_at - start + 1)
-          and not _is_word_char(text, quote_at + 1, stop)
+          and (
+              opened & (quote_at - start + 1)
+              and not _is_word_char(text, quote_at + 1, stop)
+              # Quotes before the list may hide that a string of JSON is open here.
+              or _JSON_STRING_END_RE.match(text, quote_at, stop) is not None
+          )
       ):
         break
   return spans

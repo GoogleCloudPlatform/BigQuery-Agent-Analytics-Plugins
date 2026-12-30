@@ -928,7 +928,9 @@ def _diag_save_state(memo: dict[Any, Any], key: Any, pos: int, state: Any) -> No
     """Keeps `state` for _diag_nearest_state. This is sanitize._save_state."""
     positions, states = memo[key]
     i = bisect_left(positions, pos)
-    if positions[i : i + 1] != [pos]:
+    if positions[i : i + 1] == [pos]:
+        states[i] = state
+    else:
         positions.insert(i, pos)
         states.insert(i, state)
 
@@ -2313,7 +2315,9 @@ def _diag_end_around_pairs(
     level = (run + 1 & -(run + 1)) - 1 if first == '"' else -1
     lo = pos = quote_at + 1
     key = None
-    while True:
+    # Each pass reads one line and starts after the one before it (see below), so there
+    # are never more of them than characters.
+    for _ in range(lo, len(text) + 1):
         cut = line_end = _diag_line_end(text, pos, line)
         around = False
         opens = -1
@@ -2380,7 +2384,13 @@ def _diag_end_around_pairs(
         wrapped = None if around else _DIAG_WRAPPED_PAIR_RE.match(text, end)
         if wrapped is None or wrapped[1] != key[1] or wrapped[2] == first:
             return end
+        if wrapped.end() <= lo:
+            # This pass found the same line break again, as it read no pair on the line
+            # after it (one whose quotes have other backslashes). That line belongs to
+            # the value too.
+            return max(end, cut)
         lo = pos = wrapped.end()
+    return end
 
 
 def _diag_marker_before(text: str, end: int, is_flag: bool = False) -> str:
@@ -2502,6 +2512,29 @@ def _diag_list_opens_before(
     return last > 0 and (line == 0 or breaks[line - 1] < openers[last - 1])
 
 
+def _diag_contraction_opens_string(
+    text: str,
+    quote_at: int,
+    opened: int,
+    memo: dict[tuple[int, int, int, bool], bool],
+) -> bool:
+    """True when the quote before what looks like the end of a contraction opens a
+    string that a shell joins to the value (`"$a"'d!v'`).
+
+    A quote then closes it, and without the first quote, the ones after it do not pair
+    up, as they do in `"v"'ll x --host='b'`. After backslashes, as in the repr of a
+    command, _diag_quote_opens tells. The other arguments are those of
+    _diag_quotes_pair_up. This is sanitize._contraction_opens_string."""
+    if text.startswith("\\", quote_at + 1):
+        return False
+    opens, _, closed = _diag_quote_opens(text, quote_at, opened, memo)
+    if text[quote_at - 1] == "\\":
+        return opens is True
+    return closed and not _diag_quotes_pair_up(
+        text, quote_at + 1, 1 << opened.bit_length(), opened, False, memo
+    )
+
+
 def _diag_next_part(
     text: str,
     end: int,
@@ -2558,9 +2591,13 @@ def _diag_next_part(
     if _DIAG_GLUED_KEY_RE.match(text, end) is not None:
         return -1
     found = _DIAG_APOSTROPHE_RE.match(text, quote_at)
-    if found is not None and (
-        found[1] is None
-        or opened & (len(found[1]) + 1 & -(len(found[1]) + 1))
+    if (
+        found is not None
+        and (
+            found[1] is None
+            or opened & (len(found[1]) + 1 & -(len(found[1]) + 1))
+        )
+        and not _diag_contraction_opens_string(text, quote_at, opened, memo)
     ):
         # A double quote after it ends the string around the value.
         return -1
@@ -2611,8 +2648,10 @@ def _diag_gap_before_key(text: str, lo: int, end: int) -> int:
     return gap if gap < key[0] else -1
 
 
-_DIAG_JOINED_SHELL_OP_RE = re.compile(r"&&|\|\|")
-_DIAG_JOINED_FLAG_OP_RE = re.compile(r"&&|\|\||[|<>]")
+# An operator of the shell after a part in quotes. One after a backslash is escaped, and
+# belongs to the value.
+_DIAG_JOINED_SHELL_OP_RE = re.compile(r"(?<!\\)(?:&&|\|\|)")
+_DIAG_JOINED_FLAG_OP_RE = re.compile(r"(?<!\\)(?:&&|\|\||[|<>])")
 
 
 def _diag_value_end(
@@ -3244,8 +3283,12 @@ def _diag_list_flag_values(text: str) -> list[tuple[int, int]]:
                     text[quote_at], quote_at - start, first, first_run
                 )
                 or text[quote_at] == '"'
-                and opened & (quote_at - start + 1)
-                and not _diag_is_word_char(text, quote_at + 1)
+                and (
+                    opened & (quote_at - start + 1)
+                    and not _diag_is_word_char(text, quote_at + 1)
+                    # Quotes before the list may hide that a string of JSON is open here.
+                    or _DIAG_JSON_STRING_END_RE.match(text, quote_at) is not None
+                )
             ):
                 break
     return found
