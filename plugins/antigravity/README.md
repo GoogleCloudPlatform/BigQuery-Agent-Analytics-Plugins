@@ -1864,7 +1864,15 @@ the plugin sends to BigQuery, and that a model call has a `latency_ms` only when
 its transcript step gives one. Choose with `--source dry-run|spool|state`,
 `--session <id>`, or `--transcript <file>` (a transcript or one spool envelope
 `.json`). Each event shows its `event_type`, `trace_id`, token and cache counts,
-tool, exit code, latency, and a preview of its payload. The preview masks the
+tool, exit code, latency, and a preview of its payload. Spool rows are listed in
+the order they happened. A transcript row's `timestamp` is when its step was
+created, in whole seconds, so it can be earlier than that of a hook row listed
+above it, such as the `TOOL_STARTING` row of the same call. A provisional
+`TOOL_COMPLETED` row (`attributes.transcript_pending`) is hidden once its
+transcript row is there, by the same rule as in the SQL views; the header line
+and `provisional_hidden` in `--json` count the hidden rows. A provisional row
+that is still listed, a model call's hook row included, has `provisional=yes`;
+`tail` prints the transcript row as a new event when it comes. The preview masks the
 values of credential-like keys (such as `password` or `api_key`) in the row's
 JSON `content`; the preview and the error message then get the plugin's
 diagnostic redaction, which covers headers such as `Authorization`, `Cookie`,
@@ -1935,7 +1943,9 @@ directories.
   `PostToolUse` fires before `transcript_full.jsonl` flushes (for example, on
   backgrounded commands or large output backlogs), the hook emits a provisional
   `TOOL_COMPLETED` row with `attributes.transcript_pending = true` and a
-  distinct `event_id`. Once the transcript step flushes, a subsequent hook or
+  distinct `event_id`. It has the `exit_code`, and the `ERROR` status of a
+  non-zero one, when the hook's own tool result gives the code. Once the
+  transcript step flushes, a subsequent hook or
   `import` emits the authoritative `TOOL_COMPLETED` row (without
   `transcript_pending`, carrying the final `exit_code` and `ERROR` status).
   In analytics queries, deduplicate first by `event_id`, and for
