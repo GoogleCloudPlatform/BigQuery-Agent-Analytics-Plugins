@@ -1301,6 +1301,31 @@ class InspectAndTailTests(unittest.TestCase):
         self.assertCountEqual(listed, [ok, ok, ("run_command", "ERROR", 2, False)])
         self.assertEqual(hidden, 1)
 
+    def test_imported_step_replaces_the_row_of_one_call_only(self) -> None:
+        one = {"toolCall": {"name": "run_command", "id": "tc-a"}}
+        two = {"toolCall": {"name": "run_command", "id": "tc-b"}}
+        end = {"stepIdx": 3, "error": ""}
+        log = self.root / "log.jsonl"
+        # A start can come without the index of its step. The second call has the same one.
+        for index in ({"stepIdx": 3}, {}):
+            with self.subTest(index=index):
+                self._start_hooks("full")
+                log.write_bytes(b"")
+                self._run_hook("PreToolUse", log, **one, stepIdx=3)
+                self._run_hook("PostToolUse", log, **one, **end, result="Command exited with code 2.")
+                self._run_hook("PreToolUse", log, **two, **index)
+                time.sleep(0.05)  # A coarse clock must not give both calls one time.
+                created = schema.iso_timestamp()
+                self._run_hook("PostToolUse", log, **two, **end, result="Command exited with code 0.")
+                passed = "Command exited with code 0."
+                log.write_bytes(_jsonl([_step(3, "RUN_COMMAND", content=passed, created_at=created)]))
+                self._import(log)
+                listed, hidden = self._tool_ends()
+                self.assertCountEqual(
+                    listed, [("run_command", "ERROR", 2, True), ("run_command", "OK", 0, False)]
+                )
+                self.assertEqual(hidden, 1)
+
     def test_hook_error_without_an_exit_code_stays_until_a_code_comes(self) -> None:
         run = {"stepIdx": 3, "toolCall": {"name": "run_command", "id": "tc-1"}}
         silent = {"content": ""}
@@ -1361,6 +1386,7 @@ class InspectAndTailTests(unittest.TestCase):
         worse = {"exit_code": 3}  # An exit code of its own, so only the call decides.
         first = [("start1", "start", one), ("hook1", "hook", one | failed)]
         second = [("start2", "start", two), ("hook2", "hook", two)]
+        unnumbered = [("start2", "start", two | {"step_index": None}), second[1]]
         three = {"tool_call_id": "tc-3"}
         third = [("start3", "start", three), ("hook3", "hook", three | failed)]
         older = [("start1", "start", one), ("step1", "step", one | {"at": 10})]
@@ -1467,6 +1493,33 @@ class InspectAndTailTests(unittest.TestCase):
                     *second,
                     ("step2", "step", worse | {"at": 11}),
                 ],
+                [],
+            ),
+            # The second start has no index, so only the ends tell that there are two calls.
+            "no second index": (
+                [*first, *unnumbered, ("step", "step", worse | {"at": 13})],
+                ["hook1"],
+            ),
+            "no second index, older step": (
+                [*first, *unnumbered, ("step", "step", worse | {"at": 10})],
+                ["hook1", "hook2"],
+            ),
+            "no second index, step without a time": (
+                [*first, *unnumbered, ("step", "step", worse)],
+                ["hook1", "hook2"],
+            ),
+            "no second index, no IDs at all": (
+                [
+                    ("start1", "start", none),
+                    ("hook1", "hook", none | failed),
+                    ("start2", "start", none | {"step_index": None}),
+                    ("hook2", "hook", none),
+                    ("step", "step", worse | {"at": 13}),
+                ],
+                ["hook1"],
+            ),
+            "one call that ended twice": (
+                [*first, ("again", "hook", one | failed), ("step", "step", worse | {"at": 10})],
                 [],
             ),
             # A row that was kept can still be replaced.

@@ -1083,7 +1083,8 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
     out for the transcript row of the same step_index. Not so if it can be of another
     call, as a transcript that starts over counts its steps from 0 again: if it was
     written after that row, has another tool_call_id, or, without IDs, if another call
-    started with the step in between, or had it before and the row's step is not newer.
+    had the step in between, or had it before and the row's step is not newer. So a row
+    without an ID replaces the row of one call only.
     A failure also stays if the transcript row shows none, nor an exit code.
     """
     # A place in the list: the key of a row, and 0 for that row itself or 1 for the rows
@@ -1114,13 +1115,16 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
         call_id = call_id if isinstance(call_id, str) else ""
         if kind == "INVOCATION_STARTING":
             begun.setdefault(inv, (place, _strict_int(attrs.get("initial_num_steps")) or 0))
-        if step is not None and kind == "TOOL_STARTING":
+        starts = kind == "TOOL_STARTING"
+        if step is not None and (starts or (kind == "TOOL_COMPLETED" and pending)):
             for old in waiting.get(step, ()):
-                # Without IDs, a start is its own only if it had none: hooks can overlap.
-                if not old.is_of(call_id, not old.started):
+                # Without IDs, a start is its own only if it had none, as hooks can overlap,
+                # and an end never is. The start of another call can lack the step.
+                if not old.is_of(call_id, starts and not old.started):
                     old.passed = True
                     if old.index not in replaced:
                         earlier[step] = max(old.ended, earlier.get(step, old.ended))
+        if step is not None and starts:
             call[step] = place
         if step is not None and kind == "TOOL_COMPLETED":
             failed = row.get("status") == "ERROR"
