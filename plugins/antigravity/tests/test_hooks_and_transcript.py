@@ -1817,6 +1817,91 @@ class TestParityAndTranscript(unittest.TestCase):
             "pytest failed", json.loads(auth_rows[0]["content"])["result"]
         )
 
+  def test_provisional_tool_row_takes_the_exit_code_of_the_hook_result(self) -> None:
+    quiet = "Command exited with code 2.\n\nNo output from the command."
+    noisy = "Command exited with code 2.\n\nCommand output:\nboom"
+    passed = "Command exited with code 0.\n\nCommand output:\nfine"
+    # (tag, tool, result, privacy mode) -> (status, exit code)
+    cases = (
+        ("quiet", "run_command", quiet, "full", "ERROR", 2),
+        ("noisy", "run_command", noisy, "full", "ERROR", 2),
+        ("passed", "run_command", passed, "full", "OK", 0),
+        ("metadata", "run_command", noisy, "metadata_only", "ERROR", 2),
+        # Only a command tool reports an exit code: a file can hold this text.
+        ("file", "read_file", quiet, "full", "OK", None),
+        ("no_code", "run_command", "Started in the background.", "full", "OK", None),
+    )
+    for tag, tool, result, mode, status, exit_code in cases:
+      with self.subTest(tag=tag):
+        tfile = self.root / f"provisional_{tag}.jsonl"
+        tfile.write_text("", encoding="utf-8")
+        env = self._hook_env(f"provisional_{tag}")
+        env["BQAA_PRIVACY_MODE"] = mode
+        captured: list[dict] = []
+        common = {
+            "conversationId": f"conv-provisional-{tag}",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+        }
+        hook_entrypoint.handle_hook(
+            "PostToolUse",
+            {
+                **common,
+                "stepIdx": 3,
+                "toolCall": {"name": tool, "id": f"tc-{tag}"},
+                "error": "",
+                "result": result,
+            },
+            env=env,
+            enqueue_fn=lambda _c, r: captured.extend(r),
+        )
+        with open(tfile, "a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({
+                  "step_index": 3,
+                  "source": "MODEL",
+                  "type": "GENERIC",
+                  "status": "DONE",
+                  "content": result,
+              })
+              + "\n"
+          )
+        hook_entrypoint.handle_hook(
+            "Stop",
+            {
+                **common,
+                "executionNum": 1,
+                "terminationReason": "COMPLETED",
+                "fullyIdle": True,
+            },
+            env=env,
+            enqueue_fn=lambda _c, r: captured.extend(r),
+        )
+
+        rows = [r for r in captured if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(rows), 2)
+        provisional, transcript_row = rows
+        attrs = json.loads(provisional["attributes"])
+        self.assertIs(attrs.get("transcript_pending"), True)
+        self.assertEqual(provisional["status"], status)
+        self.assertEqual(attrs.get("exit_code"), exit_code)
+        self.assertEqual(
+            json.loads(provisional["content"]).get("exit_code"), exit_code
+        )
+        if mode == "full":
+          self.assertEqual(
+              provisional["error_message"],
+              "Command exited with code 2" if status == "ERROR" else None,
+          )
+        else:
+          self.assertNotIn("boom", json.dumps(provisional))
+        # The transcript row, once it comes, says the same.
+        for field in ("status", "error_message"):
+          self.assertEqual(transcript_row[field], provisional[field])
+        self.assertEqual(
+            json.loads(transcript_row["attributes"]).get("exit_code"), exit_code
+        )
+
   def test_oversized_single_line_skipped_and_malformed_step_isolated(self) -> None:
     tpath = self.root / "oversized.jsonl"
     orig_cap = transcript._MAX_SINGLE_LINE_BYTES
