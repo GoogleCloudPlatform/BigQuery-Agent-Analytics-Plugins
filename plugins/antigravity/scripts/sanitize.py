@@ -19300,13 +19300,6 @@ _SHORT_FLAG_CMD_INITIALS = "".join(
 _CLI_PLACEHOLDER_RE = re.compile(
     r"<[^\s\\\"'`;|&<>()]+>(?![^\s\\\"'`;|&<>()])"
 )
-# An HTML tag. One that opens has a known name or an attribute, as `<in>out` is
-# two redirections.
-_HTML_TAG = (
-    r"<(?:/\w+|\w+\s+[A-Za-z][\w-]*=[^<>]*|(?ai:[bipsu]|br|code|dd|div|dt|em"
-    r"|h[1-6r]|kbd|li|ol|pre|small|span|strong|su[bp]|t[dhrt]|table|tbody|thead"
-    r"|ul)\s*/?)>"
-)
 # The space between two words, and a character of a word.
 _CMD_GAP = (
     rf"(?:{_HORIZ_WS_RE_CLASS}|\\\r?\n|\\\\(?:\\r)?\\n|\\+t)+"
@@ -19324,10 +19317,24 @@ _CMD_WRAPPERS = (
     r"(?:command|doas|env|ionice|nice|nohup|setsid|stdbuf|strace|sudo|time"
     r"|timeout|watch|xargs)"
 )
+_CMD_ANY_NAME = rf"(?:{_CMD_NAMES}|{_CMD_WRAPPERS})(?!{_CMD_CHAR})"
+# An HTML tag. One that opens has an attribute or a command after it, as
+# `<p>out` is two redirections.
+_HTML_TAG = (
+    r"<(?:(?:/\w+|\w+\s+[A-Za-z][\w-]*=[^<>]*|(?ai:br)\s*/?)>"
+    rf"|\w+\s*/?>(?=(?:\\*[\"'])?(?:{_CMD_CHAR}*[/\\])?"
+    rf"{_CMD_ANY_NAME}))"
+)
+# A path up to the name of a file with data or settings, not of a program.
+_DATA_DIR = (
+    r"/(?:etc(?!/alternatives/)|run|usr/(?:include|share)|var(?!/tmp/))/"
+)
+_DATA_SUBDIRS = r"(?:(?!s?bin/)[^\s\"'`;|&<>():/\\]+/)*"
 # The space after `>` and before a target, which is no flag and no command.
 _CMD_TARGET_GAP = (
-    rf"{_CMD_GAP}(?!-|(?:\\*[\"'])?(?:{_CMD_CHAR}*[/\\])?"
-    rf"(?:{_CMD_NAMES}|{_CMD_WRAPPERS})(?!{_CMD_CHAR}))"
+    rf"{_CMD_GAP}(?!-|(?:\\*[\"'])?"
+    rf"(?!{_DATA_DIR}{_DATA_SUBDIRS}{_CMD_ANY_NAME})"
+    rf"(?:{_CMD_CHAR}*[/\\])?{_CMD_ANY_NAME})"
 )
 # What comes after the name of a command: space, or a redirection right there
 # (`mysql</dev/null`), but not the prompt of mysql (`mysql> `), a tag
@@ -19344,13 +19351,14 @@ _CMD_NAME_END = (
 )
 # Windows finds a program by any letter case of its name (`CURL.EXE`), but only
 # ASCII letters count, as others (a dotted capital I) make another name. The
-# quote of a quoted path may come after it, escaped in JSON or `sh -c "..."`.
+# quote of a quoted path may come after it, escaped in JSON or `sh -c "..."`,
+# and then another string (`"mysql"" -pPW"`).
 # The first letter is checked first, as that makes the search much faster.
 _SHORT_FLAG_CMD_RE = re.compile(
     rf"(?=[{_SHORT_FLAG_CMD_INITIALS}])"
     r"(?:(?<![A-Za-z0-9_=.-])|(?<=\\[rnt])|(?<=--entrypoint=))"
     rf"((?ai:{_SHORT_FLAG_CMD_NAMES}))(?:\.(?ai:exe))?"
-    rf"(?=(?:\\*[\"'])?{_CMD_NAME_END})"
+    rf"(?=(?:\\*[\"'])*{_CMD_NAME_END})"
 )
 _CMD_NAME_RE = re.compile(rf"(?:{_CMD_NAMES})(?:\.(?ai:exe))?{_CMD_NAME_END}")
 _CMD_WORD_RE = re.compile(
@@ -19494,11 +19502,9 @@ _CMD_WRAPPER_FLAG_RE = re.compile(
 # The start of a path to data or settings, not to a program, as in
 # `find /var/lib/mysql -print` and `docker run -v db:/data/mysql -p 1:1`.
 _DATA_PATH_BEFORE_RE = re.compile(
-    r"(?:(?:(?<![\w.~-])|(?<=\\[rnt]))"
-    r"/(?:etc(?!/alternatives/)|run|usr/(?:include|share)|var(?!/tmp/))/"
+    rf"(?:(?:(?<![\w.~-])|(?<=\\[rnt])){_DATA_DIR}"
     r"|(?:-v|--volume)(?:=|(?:[ \t]|\\+t)+)(?:\\*[\"'])?"
-    r"[^\s\"'`;|&<>()]*:/)"
-    r"(?:(?!s?bin/)[^\s\"'`;|&<>():/\\]+/)*\Z"
+    rf"[^\s\"'`;|&<>()]*:/){_DATA_SUBDIRS}\Z"
 )
 # Punctuation that ends a sentence (`Type mysql -p.`) or stands for a value.
 _SENTENCE_MARK_RE = re.compile(r"[.,:;]|\.{3}|[?!]{1,3}")
@@ -19515,15 +19521,22 @@ _CLI_REDIRECT_RE = re.compile(
 # A redirection right after a flag (`-u>/dev/null`). Digits there are a value.
 _CLI_FLAG_REDIRECT_RE = re.compile(rf"(?!{_HTML_TAG})[<>&]")
 # `&` in a URL with no quotes (`x?a=1&b=2`) or in `2>&1`, not between commands.
-_CLI_GLUED_AMP_RE = re.compile(rf"&(?=[^\s&])(?!{_CMD_NAME_RE.pattern})")
+_CLI_GLUED_AMP_RE = re.compile(
+    r"&(?=[^\s&])(?!(?:(?:~|\.\.?)?/(?:[^\s\"'`;|&<>()]*/)?)?"
+    rf"{_CMD_NAME_RE.pattern})"
+)
 _CLI_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\(?!\\)")
 _CLI_QUOTE_RE = re.compile(r"\\*[\"']")
+_CLI_QUOTES_RE = re.compile(r"(\\*[\"'])(?:\\*[\"'])*")
 _CLI_PROCESS_SUBST_RE = re.compile(r"[<>]\(")
 _CLI_DOLLAR_RE = re.compile(r"\\*\$(?=\\*[\"'])")
 # Quotes, line breaks (the letter of an escaped one), and `$(`.
 _QUOTE_OR_BREAK_RE = re.compile(r"[\"'\r\n]|(?<=\\)[rn]|\$\(")
 _QUOTE_OR_PAREN_RE = re.compile(r"[\"'\r\n()]|(?<=\\)[rn]")
-_QUOTE_OR_COLON_RE = re.compile(r"[\"':]|\$\(")
+# A mask of another pass may have a colon of its own.
+_QUOTE_OR_COLON_RE = re.compile(
+    rf"[\"':]|\$\(|{_EXACT_REDACTED_TOKEN_RE.pattern}"
+)
 # After the quote that closes a JSON string, not one that opens a word.
 _QUOTE_OR_JSON_NEXT_RE = re.compile(
     r"\s*(?:[,:]\s*(?:[\"\[{]|-?\d|true\b|false\b|null\b)|[}\]]|\Z)"
@@ -19558,16 +19571,25 @@ _WRAPPED_SEP_RE = re.compile(r"[\"' \t]*([=:][\"' \t]*)?(?=[\r\n])")
 # a string in such quotes inside of one (`bash -c $'mysql -p\\'a b\\''`).
 _ANSI_C = -1
 _ESCAPED_SQ = -2
-# Before a string of JSON text or of a printed dict or list, where `\\n` is a
-# line break. In other strings, it may be a part of a word (`ACME\\nest`).
+# Up to the quote that opens a string of JSON text or of a printed dict or list,
+# where `\\n` is a line break. In other strings, it may be a part of a word
+# (`ACME\\nest`). A text that is a single string has double quotes in JSON.
+_JSON_WS = r"(?:\s|\\+[nrt])*"
 _JSON_STRING_BEFORE_RE = re.compile(
-    r"(?:\A|[\[{]|[\"'\]}]\s*[:,])(?:\s|\\+[nrt])*\Z"
+    rf"(?:\A{_JSON_WS}\\*\"|(?:[\[{{]|[\"'\]}}]\s*[:,]"
+    rf"|[\[,]{_JSON_WS}(?:-?\d[\d.]*(?:[Ee][-+]?\d+)?|[Tt]rue|[Ff]alse|null"
+    rf"|None){_JSON_WS},){_JSON_WS}\\*[\"'])\Z"
 )
-# What comes after such an escape when it is one: a flag, a prompt, a comment,
-# or a command.
+_CMD_NEXT_RE = re.compile(
+    rf"\$?(?:{_CMD_CHAR}*[/\\])?"
+    rf"(?:{_CMD_NAME_RE.pattern}|(?:{_CMD_NAMES})(?=<)"
+    rf"|{_CMD_WRAPPERS}(?!{_CMD_CHAR}))"
+)
+# A part of a word after such an escape, not a prompt, a comment, a flag after
+# a tab, or a command.
 _CLI_ESCAPED_TEXT_RE = re.compile(
-    rf"(?![-$#]|(?:{_CMD_CHAR}*[/\\])?(?:{_CMD_NAME_RE.pattern}"
-    rf"|{_CMD_WRAPPERS}(?!{_CMD_CHAR}))){_CMD_CHAR}"
+    rf"(?![-$#](?!{_CMD_CHAR})|(?<=t)-|{_CMD_NEXT_RE.pattern})"
+    rf"(?:\\+(?![nrt]))?{_CMD_CHAR}"
 )
 
 
@@ -19611,6 +19633,8 @@ class _ShellWords:
     # the strings around it.
     self.substs: list[tuple[int, list[int]]] = []
     self.no_strings_until = 0
+    # The quotes between the strings (see _next_string) of the last password.
+    self.joints: list[tuple[int, int]] = []
 
   def move_to(self, pos: int) -> None:
     """Updates ``open_quotes`` for a command that starts at ``pos``."""
@@ -19659,7 +19683,7 @@ class _ShellWords:
     if opens:
       start = _quote_level(self.text, at)[1]
       if not _JSON_STRING_BEFORE_RE.search(
-          self.text, max(0, start - 80), start
+          self.text, max(0, start - 80), at + 1
       ):
         level = _ShellLevel(level)
       self.open_quotes.append(level)
@@ -19766,15 +19790,23 @@ class _ShellWords:
     depth = sum(level > low for level in self.open_quotes)
     return 0 < run & -run <= 1 << depth
 
-  def _is_part_of_word(self, at: int, low: int) -> bool:
-    """Returns True when the ``low`` backslashes before the letter at ``at``
-    are a character of a string of the shell (``cmd /c "curl -u ACME\\test"``),
-    not a line break or tab that JSON text escapes."""
+  def _escaped_text_end(self, at: int, low: int) -> int:
+    """Returns the end of the letters with ``low`` backslashes each at ``at``
+    when they are a part of a word in a string of the shell
+    (``cmd /c "curl -u ACME\\test"``), or -1 when they are line breaks or tabs
+    that JSON text escapes."""
     level = low if low in self.open_quotes else 0
-    return any(
+    if not any(
         isinstance(quote, _ShellLevel) and quote == level
         for quote in self.open_quotes
-    ) and _CLI_ESCAPED_TEXT_RE.match(self.text, at + 1, self.stop) is not None
+    ):
+      return -1
+    text, end = self.text, at + 1
+    escapes = tuple("\\" * low + letter for letter in "nrt")
+    while text.startswith(escapes, end, self.stop):
+      end += low + 1
+    m = _CLI_ESCAPED_TEXT_RE.match(text, end, self.stop)
+    return -1 if m is None else end
 
   def _enter_subst(self, at: int) -> None:
     """Reads the ``$(`` before ``at``. In a string of the shell, quotes inside
@@ -19994,9 +20026,32 @@ class _ShellWords:
       return at + low + 2
     return at + 1
 
-  def gap_end(self, pos: int) -> int:
+  def _next_string(self, at: int) -> int:
+    """Returns where the text goes on in the next string when the quote at
+    ``at`` closes the one around the command and another one opens right there
+    (``bash -c 'mysql -p'"PW"``), or -1. In ``'mysql -p'\\''PW'\\'' db'``, the
+    password goes on to the end of the line."""
+    text = self.text
+    m = _CLI_QUOTE_RE.match(text, at + 1, self.stop)
+    if m is None or self.open_quotes[-1:] != [self._level(at)]:
+      return -1
+    around = self.open_quotes[:-1]
+    unit = 2 * max(around + [0]) or 1
+    level, _ = _quote_level(text, m.end() - 1)
+    if (
+        level not in (0, unit)
+        or level in around
+        or _QUOTE_OR_JSON_NEXT_RE.match(text, m.end(), self.stop)
+        or _CMD_NEXT_RE.match(text, m.end(), self.stop)
+    ):
+      return -1
+    self.open_quotes[:] = around + [_ShellLevel(level)]
+    return m.end()
+
+  def gap_end(self, pos: int, joins_strings: bool = False) -> int:
     """Returns the end of the space at ``pos`` between two words, or ``pos``.
-    The open strings may escape a tab or a line continuation in it."""
+    The open strings may escape a tab or a line continuation in it. With
+    ``joins_strings``, the command may go on in another string there."""
     text, stop = self.text, self.stop
     while True:
       gap = _CLI_GAP_RE.match(text, pos, stop)
@@ -20005,6 +20060,12 @@ class _ShellWords:
       at = _backslash_run_end(text, pos, stop)
       run = at - pos
       low = run & -run
+      if joins_strings and at < stop and text[at] in "\"'":
+        end = self._next_string(at)
+        if end == -1:
+          return pos
+        pos = end
+        continue
       if at >= stop or not self.open_quotes or (
           text[at] not in "\r\n" and low > max(self._unit() // 2, 1)
       ):
@@ -20045,9 +20106,9 @@ class _ShellWords:
     return m.group()
 
   def has_space(self, pos: int, gap_end: int) -> bool:
-    """Returns False when the gap holds only line continuations, which join
-    the text before and after it."""
-    return bool(self.text[pos:gap_end].strip("\\\r\nrn"))
+    """Returns False when the gap holds only line continuations and quotes,
+    which join the text before and after it."""
+    return bool(self.text[pos:gap_end].strip("\\\r\nrn\"'"))
 
   def word_end(self, pos: int, is_password: bool = False) -> int:
     """Returns the end of the word at ``pos``, with all parts that a shell
@@ -20060,6 +20121,7 @@ class _ShellWords:
     if nul_at < len(self.nul_bounds):
       stop = min(stop, self.nul_bounds[nul_at])
     unit = self._unit()
+    self.joints.clear()
     is_path = _CLI_WINDOWS_PATH_RE.match(text, pos) is not None
     while pos < stop:
       pos = _CLI_PLAIN_RE.match(text, pos, stop).end()
@@ -20074,7 +20136,13 @@ class _ShellWords:
         self._drop_literal_quotes(level)
         unit = self._unit()
         if level in self.open_quotes:
-          return max(pos, _quote_level(text, at)[1])
+          quote_start = max(pos, _quote_level(text, at)[1])
+          end = self._next_string(at) if is_password else -1
+          if end == -1:
+            return quote_start
+          self.joints.append((quote_start, end))
+          pos, unit = end, self._unit()
+          continue
         if level > unit:
           # An escaped quote, or the string around the command starts before
           # the text that is known. A password goes on to the second quote.
@@ -20116,18 +20184,22 @@ class _ShellWords:
               bool(self.open_quotes)
               or (text[at] != "t" and _CMD_NAME_RE.match(text, at + 1))
           )
-          # A tab ends a word here, but not the command, so only a value needs
-          # to be read as a whole.
-          and not (
-              (is_password or text[at] != "t")
-              and self._is_part_of_word(at, low)
-          )
       )
       if not is_break:
         pos = at + self._escapes(run, unit)
         continue
       if not self._joins_lines(at, run):
-        return at if text[at] in "\r\n" else at - low
+        if text[at] in "\r\n":
+          return at
+        # A tab ends a word here, but not the command, so only a value needs to
+        # be read as a whole.
+        end = -1
+        if is_password or text[at] != "t":
+          end = self._escaped_text_end(at, low)
+        if end == -1:
+          return at - low
+        pos = end
+        continue
       if text[at] != "t" and not is_password:
         return pos
       after = self._line_break_end(at, low)
@@ -20142,12 +20214,19 @@ class _ShellWords:
     a shell may join from parts (``"user":password``), and the quote that is
     open there. A URL (``https://``) is no such pair."""
     text, opened, quote = self.text, None, ""
-    at = pos
+    at, joints = pos, dict(self.joints)
     while True:
       m = _QUOTE_OR_COLON_RE.search(text, at, end)
       if m is None:
         return None
       start, at, found = m.start(), m.end(), m.group()
+      if found[0] == "[":
+        continue
+      if opened is None and found in "\"'":
+        joint_end = joints.get(_quote_level(text, start)[1])
+        if joint_end is not None:
+          at = joint_end
+          continue
       if found == ":":
         user = text[pos:start].strip("\\\"'")
         if text.startswith("//", at) and _URL_SCHEME_RE.match(user):
@@ -20222,6 +20301,14 @@ def _collect_short_flag_spans(
   def _mask(begin: int, end: int, quote: str = "") -> None:
     """Masks a password. ``quote`` is open where it begins and stays closed,
     unless another mask takes the quote that closes it."""
+    for joint_start, joint_end in words.joints:
+      if begin <= joint_start and joint_end <= end:
+        _mask_part(begin, joint_start, quote)
+        begin, quote = joint_end, ""
+    _mask_part(begin, end, quote)
+
+  def _mask_part(begin: int, end: int, quote: str) -> None:
+    """Masks a password, or the part of it in one string."""
     marker = REDACTED
     if quote and text.endswith(quote, begin, end) and (
         end - len(quote) not in other_starts
@@ -20261,20 +20348,31 @@ def _collect_short_flag_spans(
       )
     return True
 
-  def _redirect_end(pos: int) -> int:
+  def _redirect_end(pos: int, before_value: bool = False) -> int:
     """Returns the end of the redirection at ``pos`` with its target, which a
-    shell takes out of the command, or ``pos`` when there is none."""
+    shell takes out of the command, or ``pos`` when there is none. With
+    ``before_value``, a flag before it still needs its value."""
     redirect_m = _CLI_REDIRECT_RE.match(text, pos, n)
     if redirect_m is None:
       return pos
     begin = words.gap_end(redirect_m.end())
     end = words.word_end(begin)
+    after = words.gap_end(end) if before_value else end
+    has_value = after > end and text[after : after + 1] not in ("", "-")
     if end == begin or (
         begin > redirect_m.end()
-        and (text[begin] == "-" or _CMD_NAME_RE.match(text, begin, n))
+        and (
+            text[begin] == "-"
+            or (not has_value and _CMD_NAME_RE.match(text, begin, n))
+        )
     ):
       # Not of a shell (`curl <some url> -u a:b`, `docker > mysql -pPW`).
       return pos
+    target_m = _CMD_WORD_RE.match(text, begin, end) if has_value else None
+    if target_m is not None:
+      target = target_m.group(1).lower()
+      if target in _SHORT_PASSWORD_FLAGS and target not in active:
+        active.append(target)  # `curl -u > mysql db -pPW` may be a prompt.
     _read_nested(begin, end)
     return end
 
@@ -20316,10 +20414,11 @@ def _collect_short_flag_spans(
     # sentence or the name of a container. A quoted path
     # ("C:\Program Files\mysql.exe") starts at its first quote.
     word_at = cmd_m.start()
-    quote_m = _CLI_QUOTE_RE.match(text, pos, n)
+    quotes = 0
+    quote_m = _CLI_QUOTES_RE.match(text, pos, n)
     if quote_m is not None:
-      pos = quote_m.end()
-      word_at = text.rfind(quote_m.group(), max(0, word_at - 160), word_at)
+      quotes = len(quote_m.group().replace("\\", ""))
+      word_at = text.rfind(quote_m.group(1), max(0, word_at - 160), word_at)
     is_command = is_name = False
     if word_at >= 0:
       before_at = max(0, word_at - 120)
@@ -20329,6 +20428,14 @@ def _collect_short_flag_spans(
           or _CMD_IS_RUN_RE.search(text, before_at, word_at)
       ) is not None
     words.move_to(pos)
+    if quote_m is not None:
+      open_count = len(words.open_quotes)
+      pos = quote_m.end()
+      words.move_to(pos)
+      # Another string may open after the one with the name, but the quotes in
+      # `'use "mysql"'` close both.
+      if quotes > 1 and len(words.open_quotes) != open_count - quotes % 2:
+        continue
     if text.startswith("\\", pos) and words.gap_end(pos) == pos:
       continue
     for user_re, flag_re in (
@@ -20347,7 +20454,7 @@ def _collect_short_flag_spans(
     )
     # The flags in `--entrypoint "mysql -pPW"` are those of the command.
     if entry_m is not None and (
-        entry_m.lastindex is None or quote_m is not None
+        (entry_m.lastindex is not None) == (quotes % 2 == 1)
     ):
       is_command, is_name = True, False
       image_at = words.gap_end(_own_flags_end(pos, _CMD_RUN_FLAG_RE))
@@ -20369,8 +20476,8 @@ def _collect_short_flag_spans(
       path_at = pos
     next_at = -1
     while pos < n:
-      word_start = words.gap_end(pos)
-      is_word = word_start > pos
+      word_start = words.gap_end(pos, True)
+      is_word = text[pos:word_start].strip("\\\"'") != ""
       pos = _redirect_end(word_start)
       if pos > word_start:
         continue
@@ -20491,21 +20598,22 @@ def _collect_short_flag_spans(
         if text.startswith("--", flag_at) and text.startswith("=", at):
           at += 1
         at, quote = min(at, n), ""
-        value_at = words.gap_end(at)
+        around = words.open_quotes[:]
+        value_at = words.gap_end(at, True)
         if words.has_space(at, value_at) or (
             _CLI_FLAG_REDIRECT_RE.match(text, at, n)
         ):
-          redirect_end = _redirect_end(value_at)
+          redirect_end = _redirect_end(value_at, True)
           if name in _MYSQL_CLIENTS and (
               redirect_end > value_at or text.startswith("-", value_at)
           ):
             # mysql asks for the password when a space comes after `-p`, so a
             # flag there is no password. Other commands need a value there.
-            pos = at
+            pos, words.open_quotes[:] = at, around
             continue
           while redirect_end > value_at:
             value_at = words.gap_end(redirect_end)
-            redirect_end = _redirect_end(value_at)
+            redirect_end = _redirect_end(value_at, True)
         user_at = at = value_at
       end = max(at, words.word_end(user_at, True))
       if name == "curl":
@@ -20517,7 +20625,7 @@ def _collect_short_flag_spans(
           pos = end
           continue
         at, quote = user
-      if quote:
+      if quote or (words.joints and words.joints[-1][0] >= at):
         _mask(at, end, quote)
       else:
         begin, close = _assign_val_mask_span(text, at, end)

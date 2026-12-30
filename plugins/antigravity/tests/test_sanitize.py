@@ -25258,6 +25258,16 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         'cmd /c "curl.exe -u ACME\\test:pw_123 https://x.example"',
         'cmd /c "curl.exe -u ACME\\nest:pw_123 https://x.example"',
         'sh -c "curl -u \\\\\n  bob:pw_123 https://x.example"',
+        "sh -c 'curl -u bob\\n$x:pw_123 https://x.example'",
+        "'curl -u ACME\\nest:pw_123 https://x.example'",
+        'cmd /c "mysql.exe -psecret=\\n\\npw_123 db"',
+        "curl -u<p>out bob:pw_123 https://x.example",
+        "mysql<p>out -ppw_123 db",
+        "curl> /var/log/mysql -u bob:pw_123 https://x.example",
+        "curl -u > ls bob:pw_123 https://x.example",
+        'docker run --entrypoint "mysql"" -ppw_123" db',
+        "bash -c 'mysql -p'\"pw_123\" db",
+        "curl x&/usr/bin/mysql</dev/null -ppw_123",
     ):
       for event_type, content in (
           ("USER_MESSAGE_RECEIVED", {"text": f"Run {cmd}"}),
@@ -26080,6 +26090,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         for redirect in (
             "</dev/null",
             "< a.sql",
+            "<p>out",
+            "<code>out",
+            "> /var/log/mysql",
+            "> '/etc/a/curl'",
             "<<<x",
             ">out",
             "> out",
@@ -26101,6 +26115,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "sshpassR -p pw_1 ssh -p 2222 host",
             "dockerR login -p pw_1 r.example",
             "curl x&mysqlR -ppw_1 db",
+            "curl x&/usr/bin/mysqlR -ppw_1 db",
+            "curl x?a=1&b=/x/mysql -u bob:pw_1 yR",
             "sudo -u mysql redis-cliR -a pw_1 ping",
             "docker exec mysql mkdirR -p a",
             "mysqlR db; mkdir -p a",
@@ -26122,6 +26138,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "PS1='sshpass> ' run -p 22",
         # A command that comes after a prompt, not a target.
         "docker> /usr/bin/mysql -uroot -ppw_1 db",
+        "curl> /var/lib/a/bin/mysql -uroot -ppw_1 db",
         "mysql> /usr/bin/curl -u bob:pw_1 https://x.example",
         "curl> mysql -uroot -ppw_1 db",
         "docker> '/usr/bin/mysql' -uroot -ppw_1 db",
@@ -26152,6 +26169,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "&> 'a.txt'",
             ">&2",
             ">out 2> /dev/null",
+            "<p>out",
+            " > ls",
+            "> mysql",
+            " 2> /dev/null > ls",
         )
         for cmd in (
             "curl -uR bob:pw_1 https://x.example",
@@ -26169,6 +26190,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "<code>sshpass -p</code>, then ssh -p 22 host",
         "| sshpass -p<br>the password |",
         "sshpass -p<password> ssh -p 22 host",
+        # A command after a prompt.
+        "curl -u > mysql -uroot -ppw_1 db",
+        "curl -u > mysql db -uroot -ppw_1",
+        "sshpass -p > mysql -uroot -ppw_1 db",
     ))
     # Digits right after the flag are the password, not a descriptor.
     self._assert_short_flag_cases((
@@ -26199,6 +26224,11 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             'cmd /c "curl.exe -o out\\new.txt -u USER:pw_1 https://x.example"',
         )
     ])
+    self._assert_short_flags_mask_pw([
+        f"sh -c {quote}curl -u bob\\n{rest}:pw_1 https://x.example{quote}"
+        for quote in ("'", '"')
+        for rest in ("$x", "#x", "-x", "\\nest", "\\n\\r\\t$x")
+    ])
     self._assert_short_flags_mask_pw((
         'cmd /c "mysql.exe --defaults-file=conf\\new.cnf -ppw_1 db"',
         # Escapes: the next line, or the next word.
@@ -26206,6 +26236,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         '{"c": "curl -u bob\\tid:5 done"}',
         '{"a": ["curl -u bob\\nid:5 done", "curl -u bob\\nid:5"]}',
         '[\n "curl -u bob\\nid:5 done"\n]',
+        '[\n 1,\n -2.5e3,\n "curl -u bob\\nid:5 done"\n]',
+        '[1, "curl -u bob\\nid:5 done"]',
+        '{"a": [true, "curl -u bob\\nid:5", null, "curl -u bob\\tid:5"]}',
+        '[false,"curl -u bob\\nid:5 done"]',
+        # A sentence is no array.
+        'Of 2, 3, or true, "curl -u ACME\\nest:pw_1 https://x.example"',
         '{"a": true, "c": "sh -c \'curl -u bob\\nid:5\'"}',
         # A command on the next line, also when the kind of string is not known.
         'Ran "curl -s x\\nmysql -uroot -ppw_1 db"',
@@ -26215,11 +26251,23 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         'Ran "docker login -p pw_1\\t-u bob"',
         'Ran "mysql -ppw_1\\n$ ls"',
         'Ran "mysql -ppw_1\\n# done"',
+        'Ran "mysql -ppw_1\\n- done"',
+        'Ran "mysql -ppw_1\\n$mysql -u root db"',
+        'Ran "mysql -ppw_1\\r\\nmysql<code>curl -u bob:pw_1 y"',
+        'Ran "mysql -ppw_1\\n\\nmkdir -p a"',
     ))
     self._assert_short_flag_cases([
         (f'cmd /c "{cmd}pw_1\\{rest} x"', f'cmd /c "{cmd}[REDACTED] x"')
         for cmd in ("curl.exe -u bob:", "mysql -p", "sshpass -p ", "redis-cli -a ")
-        for rest in ("test_pw_2", "nest_pw_2", "run_pw_2")
+        for rest in (
+            "test_pw_2",
+            "nest_pw_2",
+            "run_pw_2",
+            "n\\npw_2",
+            "n\\r\\n\\t$pw_2",
+            "n#pw_2",
+            "n\\$pw_2",
+        )
     ])
     self._assert_short_flag_cases([
         (raw, raw)
@@ -26227,6 +26275,85 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "{'c': 'curl -u bob\\nid:5 done'}",
             '"curl -u bob\\nid:5 done"',
         )
+    ])
+    # Single quotes around the whole text are those of a shell.
+    self._assert_short_flag_cases((
+        ("'curl -u ACME\\nest:pw_1 y'", "'curl -u ACME\\nest:[REDACTED] y'"),
+    ))
+
+  def test_short_flags_in_strings_right_after_each_other(self) -> None:
+    """A shell joins `'mysql -p'"PW"`, so the command goes on in the second
+    string."""
+    self._assert_short_flags_mask_pw((
+        'docker run --entrypoint "mysql"" -ppw_1" db',
+        "docker run --entrypoint 'mysql'\" -ppw_1\" db",
+        'docker run --entrypoint "mysql"" -ppw_1" -p 3306:3306 db',
+        "bash -c 'mysql -p'\"pw_1\" db",
+        "bash -c 'mysql -p''pw_1' db",
+        "bash -c \"mysql -p\"'pw_1' db",
+        "bash -c 'mysql -u root '\"-ppw_1\" db",
+        "bash -c 'mysql -u root'\" -ppw_1\" db",
+        "bash -c 'curl -u bob:'\"pw_1\" https://x.example",
+        "bash -c 'curl -u '\"$USER\"':pw_1 https://x.example'",
+        "bash -c 'curl -u bo'\"b:pw_1 https://x.example\"",
+        "bash -c \"curl -u bob:\"'pw_1' https://x.example",
+        "bash -c 'mysql -p'\" -u root -ppw_1\" db",
+        "bash -c 'curl -u'\" bob:pw_1 https://x.example\"",
+        "\"mysql -p\"'pw_1' db",
+        # A user name.
+        "bash -c 'mysql -u root'\"-pa\" db",
+        "bash -c 'curl -u '\"bob:pw_1 \"'https://x.example'",
+        "bash -c 'sshpass -p '\"pw_1\"' ssh -p 2222 host'",
+        # The end of both strings.
+        "sh -c \"bash -c 'mysql -p'\" -p 22",
+        "echo 'use \"mysql\"' -p 22",
+        "echo 'use \"mysql\"' -pa",
+        "echo 'use \"sshpass -p\"' x",
+        "echo 'use \"sshpass -p'\" x",
+        "Use 'sshpass -p'\"}, {\"c\": \"x y\"}",
+        '["sshpass -p"',
+        "[{'c': 'sshpass -p'}, \"x\"]",
+        "echo \"use 'mysql'\"\nmkdir -p a",
+        # Two commands.
+        "Ran \"mysql -ppw_1\"'curl -u bob:pw_1 https://x.example'",
+        "Ran \"mysql -ppw_1\"'sudo -u mysql mysqladmin -ppw_1'",
+    ))
+    # The quotes between two strings stay, so a second pass finds them.
+    self._assert_short_flag_cases((
+        ("ssh h 'mysql -p'\\''pw_1 a'\\'' db'", None),
+        ("ssh h 'curl -u bob:'\\''pw_1'\\'' https://x.example'", None),
+        ("bash -c 'mysql -p'\\\\\"pw_1\" db", None),
+        (
+            "bash -c 'mysql -pab'\"pw_1\" db",
+            "bash -c 'mysql -p[REDACTED]'\"[REDACTED]\" db",
+        ),
+        (
+            "bash -c 'mysql -p'\"-pw_1\" db",
+            "bash -c 'mysql -p'\"[REDACTED]\" db",
+        ),
+        (
+            "bash -c 'curl -u bo'\"b:pw'1 x\" y",
+            "bash -c 'curl -u bo'\"b:[REDACTED] x\" y",
+        ),
+        (
+            "bash -c \"curl -u a:\"'pw_1\"\"<p>ls -l",
+            "bash -c \"curl -u a:\"'[REDACTED]<p>ls -l",
+        ),
+    ))
+
+  def test_short_flag_scan_keeps_the_markers_of_earlier_masks(self) -> None:
+    """The colon in a marker is not the one after a user name."""
+    token = "ghp_" + "a1B2" * 9
+    marker = "[REDACTED:github-token]"
+    self._assert_short_flag_cases([
+        (raw.replace("T", token), raw.replace("T", marker))
+        for raw in ("curl -u T", "curl -u T y", "curl -u 'T' y")
+    ] + [
+        (raw.replace("T", marker), raw.replace("T", marker))
+        for raw in ("curl -u T", "curl -u T y", 'curl -u "T"', "curl -u bobT y")
+    ] + [
+        (f"curl -u {user}:pw_1 y", f"curl -u {marker}:[REDACTED] y")
+        for user in (token, marker)
     ])
 
   def test_short_flags_after_a_continued_line_in_quotes(self) -> None:
@@ -26629,6 +26756,11 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "docker run --user mysql -p 1:1 ",
         "sudo -u mysql -i ",
         "sudo -u mysql A=b env ",
+        "mysql'\" -p",
+        "'\"b\"'",
+        "x \"curl -u a\\n\\n",
+        "curl -u > ls ",
+        "<p>",
         "2>/a ",
         "2> a ",
         "sshpass 2>a -p b ",
@@ -26671,6 +26803,13 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("target", lambda n: "mysql> " + "a" * n + " b"),
         ("target_path", lambda n: "curl> " + "/a" * (n // 2) + "; b"),
         ("tag_attribute", lambda n: "mysql<a b=" + "mysql " * (n // 6)),
+        ("tags", lambda n: "mysql" + "<p>" * (n // 3) + "out"),
+        ("name_quotes", lambda n: "mysql" + '"' * n + " a"),
+        ("data_path", lambda n: "curl> /var/" + "a/" * (n // 2) + "mysql b"),
+        ("amp_path", lambda n: "curl x&" + "/a" * (n // 2)),
+        ("escaped_text", lambda n: 'x "curl -u a' + "\\n" * (n // 2) + ":b"),
+        ("strings", lambda n: "x 'curl -u a" + "'\"b\"'" * (n // 5) + ":b"),
+        ("markers", lambda n: "curl -u " + "[REDACTED:a]" * (n // 12)),
     ):
       with self.subTest(payload=label):
         times = []
