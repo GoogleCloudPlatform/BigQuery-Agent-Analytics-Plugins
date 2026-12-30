@@ -25014,6 +25014,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           f"docker exec db mysql -u root {name} -p",
           f"mysqldump -u root shop {name} -p",
           f"redis-cli -h host get {name} -a ",
+          # With text or another program before the command.
+          f"docker exec db mysql {name} -p",
+          f"docker exec db curl {name} -u bob:",
+          f"Run mysql {name} -p",
+          f"Run curl {name} -u bob:",
+          f"sudo -u app mysqldump shop {name} -p",
       ):
         for raw, expected in (
             (f"{head}pw_123 z", f"{head}{red} z"),
@@ -25047,6 +25053,129 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       with self.subTest(case=raw):
         self.assertEqual(sanitize.redact_text(raw), expected)
         self.assertEqual(sanitize.redact_text(expected), expected)
+
+  def test_short_flag_scan_goes_on_with_a_prefix_before_the_command(
+      self,
+  ) -> None:
+    """A wrapper or a word of a sentence before the command does not change
+    that its operand may have the name of another one. The name of a container,
+    a host, or a user is no command, so the flags after it stay."""
+    red = "[REDACTED]"
+    for prefix in (
+        "docker exec db", "docker exec -it db", "docker exec -u root -w /a db",
+        "docker exec --user root db", 'docker exec -it "$CID"',
+        "docker exec \\\n  -it db", "docker --context x exec db",
+        "docker container exec db", "docker compose exec -T db",
+        "docker compose -f a.yml exec db", "docker-compose exec db",
+        "docker run --rm -e A=b mysql:8", "docker run --rm mysql",
+        "podman exec db", "podman --root /a exec db", "kubectl exec -it pod",
+        "kubectl -n x exec pod -c web", "kubectl exec deploy/db --",
+        "ssh h", "ssh -p 22 -t me@h", "ssh -o A=b h", "sudo", "sudo -E",
+        "sudo -u app", "sudo --user=app", "env -i A=b", "timeout 5",
+        "timeout -k 1 5s", "nice -n 5", "time -p", "watch -n 1", "gosu app",
+        "strace -f", "exec", "Run", "Then run", "Please try", "First,",
+    ):
+      for cmd in (
+          "mysql node -p%s",
+          "mysql node -u root -p %s",
+          "/usr/bin/mysql node -p%s db",
+          '"/usr/bin/mysql" node -p%s db',
+          "mysqldump git -p%s",
+          "curl git -u bob:%s",
+          "curl git https://x.example -u bob:%s",
+          "redis-cli install -a %s",
+      ):
+        raw, expected = (f"{prefix} {cmd % pw}" for pw in ("pw_123", red))
+        for text, want in (
+            (raw, expected),
+            (json.dumps({"c": raw, "d": 1}), json.dumps({"c": expected, "d": 1})),
+        ):
+          with self.subTest(case=text):
+            self.assertEqual(sanitize.redact_text(text), want)
+            self.assertEqual(sanitize.redact_text(want), want)
+      # More operands before that one, unless the prefix may be any text.
+      if prefix not in ("exec", "First,"):
+        for cmd in ("mysqldump shop install -p%s", "curl https://x.example git -u bob:%s"):
+          raw, expected = (f"{prefix} {cmd % pw}" for pw in ("pw_123", red))
+          with self.subTest(case=raw):
+            self.assertEqual(sanitize.redact_text(raw), expected)
+    for holder in (
+        "docker exec", "docker exec -it", "docker exec -u root", "docker exec --user root -w /a",
+        "docker exec --user=root", "docker container exec", "docker compose exec",
+        "docker compose -f a.yml exec -T", "docker-compose exec", "docker run",
+        "docker run --rm -v a:/b", "docker run -d", "podman exec",
+        "podman --root /a exec -it", "kubectl exec", "kubectl -n x exec -it",
+        "kubectl exec pod -c", "docker exec \\\n  -it", "ssh", "ssh -p 22", "ssh -t -i key",
+        "sudo -u", "sudo -n -u", "sudo --user", "runuser -u", "gosu", "su-exec",
+    ):
+      for name in ("mysql", "'mysql'", "mariadb"):
+        for rest in ("mkdir -p /backup", "'/bin/mkdir' -p /backup", "tar -p -xf a", "ssh -p 22 h"):
+          raw = f"{holder} {name} {rest}"
+          for text in (raw, json.dumps({"c": raw, "d": 1})):
+            with self.subTest(case=text):
+              self.assertEqual(sanitize.redact_text(text), text)
+    for raw in (
+        json.dumps({"c": "ls\ndocker exec -it mysql mkdir -p /backup"}),
+        json.dumps({"c": "ls\r\n\tssh mysql mkdir -p /backup"}),
+        "kubectl exec deploy/mysql mkdir -p /backup",
+        "docker.exe exec mysql mkdir -p /backup",
+        "ssh root@mysql mkdir -p /backup",
+        "sshpass -e ssh root@mysql mkdir -p /backup",
+    ):
+      with self.subTest(case=raw):
+        self.assertEqual(sanitize.redact_text(raw), raw)
+    for raw, expected in (
+        # The name of the container, and then the command.
+        ("docker exec mysql mysql node -ppw_1", f"docker exec mysql mysql node -p{red}"),
+        ("docker exec mysql mysqldump shop -ppw_1", f"docker exec mysql mysqldump shop -p{red}"),
+        ("docker exec mysql -ppw_1", f"docker exec mysql -p{red}"),
+        (
+            json.dumps({"c": "ls\ndocker exec mysql sshpass -p -pw_1 ssh -p 22 h"}),
+            json.dumps({"c": f"ls\ndocker exec mysql sshpass -p {red} ssh -p 22 h"}),
+        ),
+        ("MODE=ssh curl git -u bob:pw_1", f"MODE=ssh curl git -u bob:{red}"),
+        # A login that is the operand of another command.
+        ("Run curl podman --root /a login -p pw_1 r", f"Run curl podman --root /a login -p {red} r"),
+        ("Run curl docker --config /a login -p pw_1 r", f"Run curl docker --config /a login -p {red} r"),
+        ("docker exec db curl sshpass -p pw_1 ssh -p 22 h", f"docker exec db curl sshpass -p {red} ssh -p 22 h"),
+    ):
+      with self.subTest(case=raw):
+        self.assertEqual(sanitize.redact_text(raw), expected)
+
+  def test_short_flag_login_after_options_with_a_value(self) -> None:
+    """The value of an option before `login` is not the subcommand."""
+    red = "[REDACTED]"
+    cases = []
+    for option in (
+        "--cdi-spec-dir", "--cgroup-manager", "--config", "--conmon",
+        "--connection", "--events-backend", "--hooks-dir", "--identity",
+        "--imagestore", "--log-level", "--module", "--network-config-dir",
+        "--out", "--root", "--runroot", "--runtime", "--runtime-flag", "--ssh",
+        "--storage-driver", "--storage-opt", "--tls-ca", "--tls-cert",
+        "--tls-details", "--tls-key", "--tmpdir", "--url", "--volumepath",
+    ):
+      for sep in (" ", "="):
+        head = f"podman {option}{sep}/store login -u bob -p"
+        cases.append((f"{head} pw_123 r.example", f"{head} {red} r.example"))
+    for head in (
+        "podman --root /store --runroot /run/x login -p",
+        "podman --root '/my store' login -p",
+        'podman --root "$HOME/store" login -p',
+        "podman -c x --remote login -p",
+        "podman --remote --root /store login -p",
+        "podman --root login login -p",
+        "podman --root /store \\\n  login -p",
+        "sudo podman --root /store login -p",
+        "docker --config /a --log-level debug login -p",
+        "docker --root /store login -p",
+    ):
+      cases.append((f"{head} pw_123 r", f"{head} {red} r"))
+    self._assert_short_flag_cases(cases)
+    self._assert_short_flag_cases([
+        (json.dumps({"c": raw, "d": 1}), json.dumps({"c": want, "d": 1}))
+        for raw, want in cases
+        if '"' not in raw
+    ])
 
   def test_short_flags_in_json_text_with_escaped_whitespace(self) -> None:
     """Tabs and line breaks that JSON escapes separate words as raw ones do,
@@ -25592,6 +25721,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "kubectl exec mysql --stdin --tty -- mkdir -p /backup",
         "curl -s -- https://x.example/a -u",
         "mysql -v -- db -p x",
+        "podman run -p 8080:80 nginx",
+        "podman --root /store run -p 8080:80 nginx",
+        "podman --root=/store run -p 8080:80 nginx",
+        "podman --root /store --runroot /r run -p 1:1 login",
+        "podman --root login run -p 1:1 i",
+        "podman --remote run -p 1:1 login",
         "docker run -v /var/lib/mysql:/var/lib/mysql -p 3306:3306 img",
         "docker run -v db:/var/lib/mysql -p 3306:3306 mysql:8",
         'docker run -v "db:/var/lib/mysql" -p 3306:3306 mysql:8',
@@ -25624,6 +25759,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "Type mysql -p, or mariadb -p.",
         "Did you type mysql -p?! Or sshpass -p ... ssh h?",
         "Start MySQL and then run mkdir -p data/db first.",
+        "The mysql container needs ssh -p 2222 for that.",
+        "If mysql is down, ssh -p 2222 host.",
+        "Run mysqldump over ssh -p 2222 host.",
         "Start mysql and then run mkdir -p data/db first.",
         "Use mysql -u root, then run mkdir -p data/db.",
         "Try curl, or curl it and git push -u origin a:b",
@@ -25727,6 +25865,14 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         '"/mysql x/mysql" ',
         "/mysql x/mysql' ",
         "-p password=\n",
+        "node ",
+        "docker exec db mysql ",
+        "docker exec -it mysql mkdir ",
+        "ssh -p 22 mysql git ",
+        "sudo -u app mysql git ",
+        "docker -a ",
+        "curl docker --a b ",
+        "podman --root x ",
     ):
       for head in ("curl ", "mysql ", '{"c": "mysql '):
         with self.subTest(unit=unit, head=head):

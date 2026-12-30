@@ -19248,6 +19248,13 @@ _SHORT_PASSWORD_FLAGS: dict[str, re.Pattern[str]] = {
 _DOCKER_VALUE_FLAGS = frozenset({
     "--config", "--connection", "--context", "--host", "--log-level",
     "--tlscacert", "--tlscert", "--tlskey", "--url", "-H", "-c", "-l",
+    # Of podman alone, which some systems also install as `docker`.
+    "--cdi-spec-dir", "--cgroup-manager", "--cni-config-dir", "--conmon",
+    "--events-backend", "--hooks-dir", "--identity", "--imagestore",
+    "--module", "--network-cmd-path", "--network-config-dir", "--out",
+    "--root", "--runroot", "--runtime", "--runtime-flag", "--ssh",
+    "--storage-driver", "--storage-opt", "--tls-ca", "--tls-cert",
+    "--tls-details", "--tls-key", "--tmpdir", "--volumepath",
 })
 _FIRST_WORD_VALUE_FLAGS: dict[str, frozenset[str]] = {
     "sshpass": frozenset({"-f", "-d", "-P"}),
@@ -19311,23 +19318,80 @@ _CMD_WORD_RE = re.compile(
 _CMD_PATH_END_RE = re.compile(
     rf"[/\\](?i:{_SHORT_FLAG_CMD_NAMES})(?:\.(?i:exe))?\Z"
 )
+# The words before a command: the space between them, a character and the start
+# of a word, and a whole one, which may have quotes around it.
+_CMD_GAP = (
+    rf"(?:{_HORIZ_WS_RE_CLASS}|\\\r?\n|\\\\(?:\\r)?\\n|\\+t)+"
+)
+_CMD_CHAR = r"[^\s\\\"'`;|&<>()]"
+_CMD_BEGIN = r"(?:(?<![\w.=-])|(?<=\\[rnt]))"
+_CMD_ARG = rf"(?:\\*\"[^\"\\]*\\*\"|\\*'[^'\\]*\\*'|{_CMD_CHAR}+)"
+
+
+def _cmd_flags(letters: str) -> str:
+  """Returns a pattern for one flag with its value. The short flags in
+  ``letters`` and some long ones take none."""
+  switch = (
+      r"(?:all|debug|detach|init|interactive|no-deps|no-TTY|privileged|quiet"
+      r"|read-only|remote|rm|service-ports|stdin|syslog|tls|tlsverify"
+      rf"|transient-store|tty|verbose)(?!{_CMD_CHAR})"
+  )
+  value = rf"{_CMD_GAP}(?!-){_CMD_ARG}"
+  return (
+      rf"(?:{_CMD_GAP}-(?:-(?:{switch}|[\w-]+=(?:{_CMD_ARG})?"
+      rf"|(?!{switch})[\w-]+{value})"
+      rf"|(?!-)[{letters}]*(?:(?!{_CMD_CHAR})"
+      rf"|(?![{letters}]){_CMD_CHAR}(?:{_CMD_CHAR}+|{value}))))"
+  )
+
+
+_CMD_GLOBAL_FLAG = _cmd_flags("Dr")
+_CMD_EXEC_FLAG = _cmd_flags("diPqTt")
+# These take the name of a container, a host, or a user before the command.
+_CMD_HOLDER = (
+    rf"{_CMD_BEGIN}(?:(?:compose|container|crictl|docker|docker-compose|kubectl"
+    rf"|lxc|nerdctl|oc|podman)(?:\.exe)?{_CMD_GLOBAL_FLAG}*{_CMD_GAP}(?:exec|run)"
+    rf"{_CMD_EXEC_FLAG}*|ssh(?:\.exe)?{_cmd_flags('46AaCfGgKkMNnqsTtVvXxYy')}*"
+    r"|gosu|su-exec)"
+)
+# Before such a name (`docker exec -it mysql mkdir -p a`, `ssh me@mysql ls`),
+# also in a flag (`sudo -u mysql mkdir -p a`, `kubectl exec pod -c mysql ls`).
+_CMD_IS_NAME_RE = re.compile(
+    rf"(?:{_CMD_HOLDER}{_CMD_GAP}(?:(?:{_CMD_CHAR}*[/@])?"
+    rf"|(?!-){_CMD_ARG}{_CMD_EXEC_FLAG}*{_CMD_GAP}(?:-c|--container){_CMD_GAP})"
+    rf"|(?:(?<=\s)|(?<=\\t))(?:-[ghUu]|--(?:group|host|hostname|user)){_CMD_GAP})\Z"
+)
+# Before a command that another one runs (`docker exec db`, `sudo -u app`), or
+# that a sentence says to run.
+_CMD_IS_RUN_RE = re.compile(
+    rf"(?:{_CMD_HOLDER}{_CMD_GAP}(?!-){_CMD_ARG}{_CMD_EXEC_FLAG}*"
+    rf"|{_CMD_BEGIN}(?:[Ee]xecute|[Rr]un|[Tt]ry)"
+    rf"|{_CMD_BEGIN}(?:command|doas|env|ionice|nice|nohup|setsid|stdbuf|strace"
+    rf"|sudo|time|timeout|watch|xargs)(?:{_CMD_GAP}(?:-{_CMD_CHAR}+"
+    rf"(?:{_CMD_GAP}(?![-\d]|\w+=){_CMD_ARG})?|\d{_CMD_CHAR}*"
+    rf"|[A-Za-z_]\w*=(?:{_CMD_ARG})?))*)"
+    rf"{_CMD_GAP}(?:[^\s\"'`;|&<>()]*[/\\])?\Z"
+)
 # What comes right after these when they are no operand.
+_LOGIN_START_RE = re.compile(
+    rf"{_CMD_GLOBAL_FLAG}{{0,8}}(?:\s|\\+[rnt\r\n])+login\b"
+)
 _CMD_START_RES: dict[str, re.Pattern[str]] = {
     "sshpass": re.compile(r"(?:\s|\\+[rnt\r\n])+-[defpPv]"),
-    "docker": re.compile(r"(?:\s|\\+[rnt\r\n])+login\b"),
-    "podman": re.compile(r"(?:\s|\\+[rnt\r\n])+login\b"),
+    "docker": _LOGIN_START_RE,
+    "podman": _LOGIN_START_RE,
 }
 # Before a command at the start of a command line, not in the middle of a
 # sentence or of another command (`docker exec mysql`).
 _CMD_POSITION_RE = re.compile(
     r"(?:\A|[\r\n;|&(`\"'$>#{:]|\\[rn]|(?<=\s)--(?=[\s\\])"
-    r"|\b(?:command|env|nohup|sudo|time|xargs)"
     r"|\b[A-Za-z_][A-Za-z0-9_]*=[^\s\"'`;|&<>()\\]*)(?:[ \t]|\\+t)*"
     r"(?:[^\s\"'`;|&<>()]*[/\\])?\Z"
 )
 # Words of a sentence that come before a command (`..., then run mkdir -p a`).
 _PROSE_BEFORE_CMD = frozenset({
-    "and", "do", "or", "run", "then", "try", "use", "using", "via", "with",
+    "and", "do", "from", "in", "inside", "on", "or", "over", "run", "then",
+    "through", "try", "use", "using", "via", "with",
 })
 # `docker run --name mysql -p 3306:3306`: the word names a container or host.
 _NAME_FLAG_BEFORE_RE = re.compile(
@@ -20047,9 +20111,14 @@ def _collect_short_flag_spans(
     if quote_m is not None:
       pos = quote_m.end()
       word_at = text.rfind(quote_m.group(), max(0, word_at - 160), word_at)
-    is_command = word_at >= 0 and _CMD_POSITION_RE.search(
-        text, max(0, word_at - 80), word_at
-    ) is not None
+    is_command = is_name = False
+    if word_at >= 0:
+      before_at = max(0, word_at - 120)
+      is_name = _CMD_IS_NAME_RE.search(text, before_at, word_at) is not None
+      is_command = not is_name and (
+          _CMD_POSITION_RE.search(text, max(0, word_at - 80), word_at)
+          or _CMD_IS_RUN_RE.search(text, before_at, word_at)
+      ) is not None
     words.move_to(pos)
     if text.startswith("\\", pos) and words.gap_end(pos) == pos:
       continue
@@ -20098,7 +20167,11 @@ def _collect_short_flag_spans(
         path_at = -1 if path_at < 0 or text[pos] == "-" else pos
         other_m = None
         if is_word and not after_flag:
-          other_m = _CMD_WORD_RE.match(text, pos, end)
+          name_at, name_end = pos, end
+          if is_name and quote and text.endswith(quote, flag_at, end):
+            # The command after the name of its container may be quoted.
+            name_at, name_end = flag_at, end - len(quote)
+          other_m = _CMD_WORD_RE.match(text, name_at, name_end)
         if other_m is not None:
           other = other_m.group(1).lower()
           same_flag = any(
@@ -20109,7 +20182,9 @@ def _collect_short_flag_spans(
           if (
               value_flags is not None
               or after_prose
-              or not is_command
+              # Right after the command, another name is its operand, unless
+              # the first one names a container or the like.
+              or (not is_command and (is_name or operands))
               or (operands and cmd in ("mysql", "mariadb"))
               or (
                   start_re is not None
@@ -20139,6 +20214,8 @@ def _collect_short_flag_spans(
             ):
               break
             # A long flag may take no value (`exec mysql --tty -- mkdir -p`).
+            # Then the name of another command ends this one.
+            is_name = is_long
             is_command = is_command and not is_long
             after_flag = after_prose = False
             pos = end
