@@ -19300,11 +19300,26 @@ _SHORT_FLAG_CMD_INITIALS = "".join(
 _CLI_PLACEHOLDER_RE = re.compile(
     r"<[^\s\\\"'`;|&<>()]+>(?![^\s\\\"'`;|&<>()])"
 )
+# A line break, also in JSON text and in JSON text inside of that.
+_CMD_BREAK = r"(?:\r?\n|(?:(?:\\\\?|\\{4})r)?(?:\\\\?|\\{4})n)"
+_CMD_CRLF = r"(?:\r\n|(?:\\\\?|\\{4})r(?:\\\\?|\\{4})n)"
+# What joins two lines besides a backslash: a backtick in PowerShell, and a
+# caret in cmd. A backtick right after a word closes code in Markdown text, and
+# a caret there may be the end of a password. At most one of the three parts
+# matches at a place, as a search would take very long otherwise.
+_CMD_JOIN = (
+    rf"(?:(?:(?<={_HORIZ_WS_RE_CLASS})|(?<=\\t))[`^]{_CMD_BREAK}"
+    rf"|(?<=[\"'])`{_CMD_BREAK}(?=(?:{_HORIZ_WS_RE_CLASS}|\\+t)*--?[A-Za-z])"
+    rf"|(?<!{_HORIZ_WS_RE_CLASS})(?<!\\t)(?<!\^)\^(?:{_CMD_CRLF}"
+    rf"|{_CMD_BREAK}(?={_HORIZ_WS_RE_CLASS}|\\+t)))"
+)
+_CMD_JOIN_RE = re.compile(_CMD_JOIN)
 # The space between two words, and a character of a word.
 _CMD_GAP = (
-    rf"(?:{_HORIZ_WS_RE_CLASS}|\\\r?\n|\\\\(?:\\r)?\\n|\\+t)+"
+    rf"(?:{_HORIZ_WS_RE_CLASS}|\\\r?\n|\\\\(?:\\r)?\\n|\\+t|{_CMD_JOIN})+"
 )
 _CMD_CHAR = r"[^\s\\\"'`;|&<>()]"
+_CMD_WORD_END = rf"(?:(?={_CMD_JOIN})|(?!{_CMD_CHAR}))"
 # A word that may start another command, whose flags are its own
 # (`docker exec mysql mkdir -p /a`). A URL or a registry (`r.example/node`) is
 # no path of a program.
@@ -19345,7 +19360,7 @@ _CMD_TARGET_GAP = rf"{_CMD_GAP}(?!-|{_CMD_PROGRAM}{_CMD_ANY_NAME})"
 # (`mysql>=8`). SQL comes after the prompt, so a target there needs a dot or a
 # slash, or a flag after it (`mysql> out -pPW`).
 _CMD_NAME_END = (
-    r"(?=\s|\\+[rnt\r\n]|&>"
+    rf"(?=\s|\\+[rnt\r\n]|&>|{_CMD_JOIN}"
     rf"|(?!{_HTML_TAG}|{_HTML_ELEMENT}|{_CLI_PLACEHOLDER_RE.pattern})<(?!\()"
     r"|>(?![(=\s])"
     rf"|(?<!(?ai:mysql))(?<!(?ai:mariadb))>{_CMD_TARGET_GAP}{_CMD_CHAR}"
@@ -19388,7 +19403,7 @@ _CMD_SWITCH = (
     r"|remote|remove-orphans|remove-timestamp|replace|reset-timestamp|rm|rmi"
     r"|rootfs|service-ports|set-home|shell|sig-proxy|stdin|syslog|tls|tls-verify|tlsverify|transient-store"
     r"|tty|unsetenv-all|use-aliases|verbose)"
-    rf"(?!{_CMD_CHAR})"
+    + _CMD_WORD_END
 )
 
 
@@ -19399,19 +19414,20 @@ def _cmd_flags(letters: str) -> str:
   return (
       rf"(?:{_CMD_GAP}-(?:-(?:{_CMD_SWITCH}|[\w-]+=(?:{_CMD_ARG})?"
       rf"|(?!{_CMD_SWITCH})[\w-]+{value})"
-      rf"|(?!-)[{letters}]*(?:(?!{_CMD_CHAR})"
+      rf"|(?!-)[{letters}]*(?:{_CMD_WORD_END}"
       rf"|(?![{letters}]){_CMD_CHAR}(?:{_CMD_CHAR}+|{value}))))"
   )
 
 
 _CMD_GLOBAL_FLAG = _cmd_flags("Dr")
 _CMD_EXEC_FLAG = _cmd_flags("diPqTt")
+_CMD_SSH_SWITCHES = "46AaCfGgKkMNnqsTtVvXxYy"
+_CMD_SSH = rf"ssh(?:\.exe)?{_cmd_flags(_CMD_SSH_SWITCHES)}*"
 # These take the name of a container, a host, or a user before the command.
 _CMD_HOLDER = (
     rf"{_CMD_BEGIN}(?:(?:compose|container|crictl|docker|docker-compose|kubectl"
     rf"|lxc|nerdctl|oc|podman)(?:\.exe)?{_CMD_GLOBAL_FLAG}*{_CMD_GAP}(?:exec|run)"
-    rf"{_CMD_EXEC_FLAG}*|ssh(?:\.exe)?{_cmd_flags('46AaCfGgKkMNnqsTtVvXxYy')}*"
-    r"|gosu|su-exec)"
+    rf"{_CMD_EXEC_FLAG}*|{_CMD_SSH}|gosu|su-exec)"
 )
 # Before such a name (`docker exec -it mysql mkdir -p a`, `ssh me@mysql ls`),
 # also in a flag (`sudo -u mysql mkdir -p a`, `kubectl exec pod -c mysql ls`).
@@ -19419,6 +19435,19 @@ _CMD_IS_NAME_RE = re.compile(
     rf"(?:{_CMD_HOLDER}{_CMD_GAP}(?:(?:{_CMD_CHAR}*[/@])?"
     rf"|(?!-){_CMD_ARG}{_CMD_EXEC_FLAG}*{_CMD_GAP}(?:-c|--container){_CMD_GAP})"
     rf"|(?:(?<=\s)|(?<=\\t))(?:-[ghUu]|--(?:group|host|hostname|user)){_CMD_GAP})\Z"
+)
+# Before the name of a host, an account, or a database whose port may come after
+# it (`psql -h mysql -p 5432`, `ssh -l mysql -p 22`), and such a port.
+_CMD_PORT_OWNER_RE = re.compile(
+    rf"{_CMD_BEGIN}(?:{_CMD_SSH}{_CMD_GAP}"
+    rf"(?:-[{_CMD_SSH_SWITCHES}]*l{_CMD_GAP}|(?:{_CMD_CHAR}*@)?)"
+    r"|(?:pg(?:_\w+|bench|cli)|psql|wait-for-it(?:\.sh)?"
+    r"|(?:cluster|create|drop|reindex|vacuum)db|(?:create|drop)user)(?:\.exe)?"
+    rf"(?:{_CMD_GAP}{_CMD_ARG})*?{_CMD_GAP}"
+    rf"(?:-\w*[dhU]|--(?:dbname|host|username)){_CMD_GAP})\Z"
+)
+_CMD_PORT_RE = re.compile(
+    rf"(?<=p)(?:{_CMD_GAP})?(?:(\\*[\"'])\d{{1,5}}\1|\d{{1,5}}){_CMD_WORD_END}"
 )
 # Before a command that another one runs (`docker exec db`, `sudo -u app`), or
 # that a sentence says to run.
@@ -19461,7 +19490,7 @@ _NAME_FLAG_BEFORE_RE = re.compile(
 _CMD_RUN_USER_RE = re.compile(
     rf"{_CMD_BEGIN}(?:compose|container|docker|docker-compose|nerdctl|podman)"
     rf"(?:\.exe)?{_CMD_GLOBAL_FLAG}*{_CMD_GAP}(?:create|run){_CMD_EXEC_FLAG}*"
-    rf"{_CMD_GAP}(?:-[diPqTt]*u|--user)(?:=|{_CMD_GAP})(?:\\*[\"'])?"
+    rf"{_CMD_GAP}(?:-[diPqTt]*[hu]|--user)(?:=|{_CMD_GAP})(?:\\*[\"'])?"
     r"(?:[\w.-]+:)?\Z"
 )
 # A flag there. The value of one in the group is the next word.
@@ -19477,7 +19506,7 @@ _CMD_ENTRYPOINT = (
 )
 _CMD_ENTRYPOINT_BEFORE_RE = re.compile(rf"{_CMD_ENTRYPOINT}\Z")
 _CMD_ENTRYPOINT_RE = re.compile(
-    rf"{_CMD_ENTRYPOINT}(?ai:{_SHORT_FLAG_CMD_NAMES})(?!{_CMD_CHAR})"
+    rf"{_CMD_ENTRYPOINT}(?ai:{_SHORT_FLAG_CMD_NAMES}){_CMD_WORD_END}"
 )
 # `sudo -u mysql -i curl`: the word names an account or a host, and the flags
 # after it are those of sudo up to the command.
@@ -19503,7 +19532,7 @@ _CMD_WRAPPER_FLAG_RE = re.compile(
     rf"-(?!-\Z)(?:([A-Za-z]*[Cu])\Z)?|{_CMD_SUDO_WORD}|\d[\w.]*\Z"
 )
 _CMD_WRAPPER_NEXT_RE = re.compile(
-    rf"(?:[^\s\"'`;|&<>()]*/)?{_CMD_WRAPPERS}(?!{_CMD_CHAR})"
+    rf"(?:[^\s\"'`;|&<>()]*/)?{_CMD_WRAPPERS}{_CMD_WORD_END}"
 )
 # The start of a path to data or settings, not to a program, as in
 # `find /var/lib/mysql -print` and `docker run -v db:/data/mysql -p 1:1`.
@@ -19516,7 +19545,7 @@ _DATA_PATH_BEFORE_RE = re.compile(
 _SENTENCE_MARK_RE = re.compile(r"[.,:;]|\.{3}|[?!]{1,3}")
 # The space between two words, with line continuations, in JSON text too.
 _CLI_GAP_RE = re.compile(
-    rf"(?:{_HORIZ_WS_RE_CLASS}|\\\r?\n|\\\\(?:\\r)?\\n)+"
+    rf"(?:{_HORIZ_WS_RE_CLASS}|\\\r?\n|\\\\(?:\\r)?\\n|{_CMD_JOIN})+"
 )
 _CLI_PLAIN_RE = re.compile(r"[^\s\\\"'`;|&<>()]*")
 # `2>/dev/null` up to its target. `<(...)` is a part of a word.
@@ -19862,7 +19891,13 @@ class _ShellWords:
   def _joins_lines(self, at: int, run: int) -> bool:
     """Tells whether the ``run`` backslashes before the line break at ``at``
     join two lines. Each double-quoted string of the shell there passes on one
-    of two (``sh -c "curl \\\\``)."""
+    of two (``sh -c "curl \\\\``). A caret or a backtick before them may, too.
+    """
+    sign_at = at - run - 1
+    if sign_at >= 0 and self.text[sign_at] in "^`" and (
+        _CMD_JOIN_RE.match(self.text, sign_at)
+    ):
+      return True
     low = 0
     if self.text[at] not in "\r\n" and run:
       low = run & -run  # Those of the escaped line break.
@@ -20404,6 +20439,20 @@ class _ShellWords:
       if at >= stop:
         return stop
       run = at - pos
+      if text[at] in "\r\nrn" and text.endswith("^", start, pos) and (
+          self._joins_lines(at, run)
+      ):
+        after = min(self._line_break_end(at, run), stop)
+        if (
+            not is_password
+            or text.startswith("-", after)
+            or self.gap_end(after) > after
+        ):
+          return pos - 1  # `https://x.example^`
+        if _CLI_PLAIN_RE.match(text, after, stop).end() == after:
+          return pos
+        pos = after
+        continue
       if text[at] in "\"'":
         if is_password:
           self._drop_reopened(at, pos == start or text[pos - 1] == ":")
@@ -20671,6 +20720,18 @@ def _collect_short_flag_spans(
     _read_nested(begin, end)
     return end
 
+  def _has_port(at: int) -> bool:
+    """Tells whether the word at ``at`` names the host or account of a command
+    that takes a port with ``-p``."""
+    owner_m = _CMD_PORT_OWNER_RE.search(text, max(0, at - 120), at)
+    if owner_m is None:
+      return False
+    at = owner_m.start()
+    if spans and at < spans[-1][1]:
+      return False  # The password is `ssh` (`sshpass -p ssh mysql -p 1`).
+    # A container may have the name `ssh` (`docker exec ssh mysql -pPW`).
+    return _CMD_IS_NAME_RE.search(text, max(0, at - 120), at) is None
+
   def _own_flags_end(pos: int, flag_re: re.Pattern[str]) -> int:
     """Returns where the flags of ``docker run`` or ``sudo`` at ``pos`` end,
     which is before the name of the image or the command."""
@@ -20767,6 +20828,8 @@ def _collect_short_flag_spans(
     after_prose = False
     last_flag = ""
     operands = 0
+    # Where the last word with the name of a command starts.
+    name_at = word_at
     # The last word, while all of them may still be parts of a quoted path with
     # spaces, whose directory has the name of a command (`MySQL Server 8.0`).
     path_at = -1
@@ -20800,6 +20863,12 @@ def _collect_short_flag_spans(
           flag = _SHORT_PASSWORD_FLAGS[name].match(text, flag_at, n)
           if flag is not None:
             break
+      if flag is not None and name in _MYSQL_CLIENTS:
+        port_m = _CMD_PORT_RE.match(text, flag.end(), n)
+        if port_m is not None and _has_port(name_at):
+          after_flag = False
+          pos = port_m.end()
+          continue
       if flag is None:
         end = words.word_end(pos)
         if end <= pos:
@@ -20809,13 +20878,15 @@ def _collect_short_flag_spans(
               next_at = path_m.start()  # The path ends with the program.
           break
         path_at = -1 if path_at < 0 or text[pos] == "-" else pos
+        bare = pos, end
+        if quote and text.endswith(quote, flag_at, end):
+          bare = flag_at, end - len(quote)
+        if is_word and _CMD_WORD_RE.match(text, *bare):
+          name_at = pos
         other_m = None
         if is_word and not after_flag:
-          name_at, name_end = pos, end
-          if is_name and quote and text.endswith(quote, flag_at, end):
-            # The command after the name of its container may be quoted.
-            name_at, name_end = flag_at, end - len(quote)
-          other_m = _CMD_WORD_RE.match(text, name_at, name_end)
+          # The command after the name of its container may be quoted.
+          other_m = _CMD_WORD_RE.match(text, *(bare if is_name else (pos, end)))
         if other_m is not None:
           other = other_m.group(1).lower()
           same_flag = any(

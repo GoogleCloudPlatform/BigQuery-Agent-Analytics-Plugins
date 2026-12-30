@@ -25239,6 +25239,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "sudo -u mysql -i redis-cli -a pw_123 ping",
         "sshpass 2>/dev/null -p pw_123 ssh -p 2222 host",
         "docker 2>/dev/null login -u bob -p pw_123 r.example",
+        "curl.exe `\r\n-u bob:pw_123 https://x.example",
+        "curl.exe ^\n-u bob:pw_123 https://x.example",
         'sshpass -vP "assword:" -p pw_123 ssh -p 2222 host',
         "curl --data-binary @<(printf hello) -u bob:pw_123 https://x.example",
         "sudo -u mysql time -p mysqldump -ppw_123 db",
@@ -26986,6 +26988,124 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "docker exec mysql time -p ls",
     ))
 
+  def test_short_flags_after_a_backtick_or_a_caret_at_a_line_end(self) -> None:
+    """PowerShell goes on in the next line after a backtick, and cmd does after
+    a caret, as other shells do after a backslash."""
+    breaks = ("\r\n", "\n")
+    self._assert_short_flags_mask_pw([
+        f"curl.exe {sign}{line_break}-u bob:pw_1 https://x.example"
+        for sign in "`^\\"
+        for line_break in breaks
+    ])
+    self._assert_short_flags_mask_pw([
+        shell.replace("CMD", cmd.replace("|", sign + line_break))
+        for shell in ("CMD", "sh -c 'CMD'", 'powershell -Command "CMD"')
+        for sign in (" `", " ^", "\t`", "^")
+        for line_break in breaks
+        for cmd in (
+            "curl -u|  bob:pw_1|  https://x.example",
+            "mysql|  -u root|  -ppw_1|  db",
+            "docker exec db|  mysql|  -ppw_1 db",
+            "docker exec mysql|  env|  -i curl|  -u bob:pw_1 x",
+            "sshpass -p| pw_1 ssh|  -p 2222 host",
+            "docker|  login|  -u bob|  -p pw_1 r.example",
+            "psql|  -h mysql|  -p 5432 db",
+        )
+    ])
+    self._assert_short_flags_mask_pw((
+        "& \"C:\\Program Files\\curl.exe\" `\r\n  -u 'bob:pw_1' `\r\n  x",
+        'curl.exe -H "a: b"`\r\n  -u bob:pw_1 x',
+        'curl.exe -H "a: b"^\r\n  -u bob:pw_1 x',
+        "curl.exe -d 'a\nb' `\n  -u bob:pw_1 x",
+        "curl.exe -u bob:pw_1^\r\n-u bob:pw_1 x",
+        # JSON text in JSON text.
+        json.dumps({"a": json.dumps({"c": "curl ^\r\n  -u bob:pw_1 `\n x"})}),
+        # The command ends with the line.
+        "curl.exe\n-u a:b https://x.example",
+        "curl.exe\r\n-u a:b https://x.example",
+        "curl.exe https://x.example\nmkdir -p a",
+        "mysql -ppw_1\nmkdir -p a",
+        "mysql -p^\r\n-h db",
+        "curl x ^^\r\n-u a:b",
+        "curl x^^\r\n-u a:b",
+        "curl x ` \r\n-u a:b",
+        "curl x ^\r\n\r\n-u a:b",
+        # The backtick closes code in Markdown text.
+        "Run `curl x`\n-u a:b",
+        'Run `curl -H "x"`\nssh -u a:b',
+        'Run `curl -H "x"`\n- item -u a:b',
+        "```\ncurl x\n```\n-u a:b",
+    ))
+    red = "[REDACTED]"
+    self._assert_short_flag_cases((
+        # The password goes on in the next line of cmd.
+        ("mysql -ppw_1^\r\npw_2 db", f"mysql -p{red} db"),
+        ("curl -u bob:pw_1^\r\npw_2 x", f"curl -u bob:{red} x"),
+        # The caret is the end of the password.
+        ("mysql -ppw_1^\nmkdir -p a", f"mysql -p{red}\nmkdir -p a"),
+        ("mysql -ppw_1^\r\n", f"mysql -p{red}\r\n"),
+        ("mysql -ppw_1^\r\n\r\nls", f"mysql -p{red}\r\n\r\nls"),
+        ("mysql -ppw_1^ -h db", f"mysql -p{red} -h db"),
+    ))
+
+  def test_short_flags_with_the_port_of_a_host_named_as_a_client(self) -> None:
+    """In `psql -h mysql -p 5432`, the word names a host, and the number is the
+    port of psql. The same goes for an account, and for ssh."""
+    self._assert_short_flags_mask_pw((
+        "psql -h mysql -p 5432 db",
+        "ssh -l mysql -p 2222 host",
+        "psql -h mysql -p5432 db",
+        'psql -h mysql -p "5432" db',
+        "psql -U mysql -h db -p 5432 app",
+        "psql -h mysql -U mysql -p 5432",
+        "pg_dump --host mariadb --username mysql -p 5432 db",
+        "/usr/bin/psql -c 'select 1' -h mysql -p 5432",
+        "wait-for-it.sh -h mysql -p 3306 -t 30",
+        "sh -c 'psql -h mysql -p 5432'",
+        "ssh mysql -p 22 ls",
+        "ssh me@mysql -tp 22 ls",
+        'ssh -vl "mysql" -p 2222 host',
+        "ssh -o A=b -l mysql -p 2222 host",
+        "docker run -h mysql -p 3306:3306 mysql:8 mysql -ppw_1",
+        "docker exec db psql -h mysql -p 5432 app",
+        # A client that runs there takes a password.
+        "psql -h mysql -p 5432 -c 'mysql -ppw_1'",
+        "psql -h mysql -p 5432 db && mysql -h mysql -ppw_1",
+        "ssh mysql -p 22 'mysql -ppw_1'",
+        "ssh mysql -p 22 curl -u bob:pw_1 x",
+        "ssh mysql -t -p 22 curl -u bob:pw_1 x",
+        # So does the command with that host.
+        "mysql -h mysql -ppw_1",
+        "mysqldump -h mysql -ppw_1 db",
+        "docker exec db mysql -ppw_1",
+        "ssh -p 22 host mysql -ppw_1",
+        # No port.
+        "ssh mysql -uroot -ppw_1 db",
+    ))
+    # A password may look like a port.
+    red = "[REDACTED]"
+    self._assert_short_flag_cases([
+        (cmd.replace("PW", "12345"), cmd.replace("PW", red))
+        for cmd in (
+            "mysql -h mysql -pPW db",
+            "docker exec db mysql -pPW",
+            "docker exec ssh mysql -pPW",
+            "docker exec mysql mysql -pPW",
+            "docker exec psql mysql -h mysql -pPW",
+            "mysqladmin ping -h mysql -pPW",
+            "ssh mysql mysql -pPW",
+            "ssh -l mysql -p 22 host mysql -pPW",
+            "ssh -l mysql host -t mysql -pPW",
+            'ssh -l mysql host -t "/usr/bin/mysql" -pPW',
+            "ssh mysql sshpass -p PW ssh host",
+            "ssh docker login -u bob -p PW r.example",
+        )
+    ])
+    self._assert_short_flag_cases((
+        ("sshpass -p ssh mysql -p 12", f"sshpass -p {red} mysql -p {red}"),
+        ("ssh mysql -p 123456 ls", f"ssh mysql -p {red} ls"),
+    ))
+
   def test_short_flag_user_names_from_a_command_with_no_quotes(self) -> None:
     """`curl -u $(whoami):PW` has its user name from a command."""
     self._assert_short_flags_mask_pw((
@@ -27242,6 +27362,16 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         'sh -c "curl -u a\\nb ',
         'sh -c "curl -u \\\\\n',
         " \\\\\n",
+        " ^\n",
+        "a`\n",
+        "mysql ^\r\n",
+        "-u a:b^\r\n",
+        "-pa^\r\nb",
+        "-p 5432 ",
+        "-U mysql -p 1 ",
+        "psql -h mysql ",
+        "ssh -l mysql -p 22 ",
+        "docker run -h mysql ",
         "docker run -u mysql -e a -e 'b c' ",
         'curl -u "$(redis-cli -a x):y" ',
         'curl -u "$(curl -u "$(',
@@ -27277,6 +27407,11 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("strings", lambda n: "x 'curl -u a" + "'\"b\"'" * (n // 5) + ":b"),
         ("strings_in_quotes", lambda n: "x 'mysql -p\"" + "'\"a\"" * n),
         ("markers", lambda n: "curl -u " + "[REDACTED:a]" * (n // 12)),
+        # Few of them, as each one doubles the time when two parts of the
+        # pattern match it.
+        ("joined_lines", lambda n: "mysql -p" + " ^\n" * (n // 400)),
+        ("ports", lambda n: "ssh -l mysql -p 22 " * (n // 19)),
+        ("port_owners", lambda n: "psql -a b -h mysql -p 1 " * (n // 24)),
     ):
       with self.subTest(payload=label):
         times = []
