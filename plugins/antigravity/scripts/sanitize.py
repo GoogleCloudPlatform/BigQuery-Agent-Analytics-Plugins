@@ -20650,6 +20650,7 @@ _CLI_TOKEN_RE = re.compile(
 # A sign between JSON strings, but not an IPv6 address (`::1`).
 _CLI_JSON_SIGN_RE = re.compile(r"[,}\]]|:(?!:)")
 _CLI_PORTS_RE = re.compile(r"\d+:\d+")
+_CLI_LETTER_FLAG_RE = re.compile(r"-[A-Za-z]")
 _CLI_DOMAIN_USER_RE = re.compile(r"[\w.-]{1,64}:")  # `ACME\\nina:PW`
 _CLI_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\(?!\\)")
 # A single quote inside a string in single quotes: `'\\''` or `'"'"'`.
@@ -20688,7 +20689,8 @@ class _CliString:
     self.args_only = False  # No later word is a command, not even in prose.
     self.saw_flag = False  # If so, the end of a phrase leaves that as it is.
     # What the next word is after docker or ssh: a "subcommand", an "image", or
-    # a "target" (a host or a container).
+    # a "target" (a host or a container). With a "port", flags before that word
+    # may take one, as ssh is then an argument, but sshpass may run it.
     self.want = ""
 
   def take_args(self) -> None:
@@ -20754,10 +20756,23 @@ def _collect_short_flag_spans(
     pending, line.pending = line.pending, None
     if pending is not None:
       # mysql asks for the password when a space comes after `-p`, so a flag
-      # there is no password.
+      # there is no password. The others take one with a dash, but not `-h` or
+      # a whole flag of another client (`-su`).
       dashes = "-" if pending is _MYSQL_PASSWORD_FLAG_RE else "--"
-      if not word.startswith(dashes) and pending.match(word) is None:
-        if dashes == "--" or _CLI_PORTS_RE.fullmatch(word) is None:
+      if (
+          not word.startswith(dashes)
+          and pending.match(word) is None
+          and not any(
+              f.fullmatch(word) for f in (_CLI_LETTER_FLAG_RE, *line.flags)
+          )
+      ):
+        if line.want == "port":
+          is_port = word.isdigit()
+        else:  # `docker run -p 80:80`
+          is_port = (dashes == "-" or line.want == "image") and (
+              _CLI_PORTS_RE.fullmatch(word) is not None
+          )
+        if not is_port:
           _mask(pending, start, end, parts)
         line.is_value = False
         return
@@ -20780,8 +20795,6 @@ def _collect_short_flag_spans(
         _mask(flag_re, at, end, parts)
       elif line.pending in (None, _MYSQL_PASSWORD_FLAG_RE):
         line.pending = flag_re
-      if flag_re is _SHORT_PASSWORD_FLAGS["sshpass"]:
-        line.in_args = False  # The command that sshpass runs comes next.
       is_flag = True
     if is_flag:
       line.args_only = line.saw_flag = True
@@ -20850,9 +20863,13 @@ def _collect_short_flag_spans(
         # count as well.
         if line.flags and flag_re is _LOGIN_PASSWORD_FLAG_RE:
           line.want = "subcommand"
-          line.value_flag_re = _DOCKER_VALUE_FLAG_RE
         elif line.flags and flag_re is not None:
           line.add_flag(flag_re)
+        elif name == "ssh" and _SHORT_PASSWORD_FLAGS["sshpass"] in line.flags:
+          line.want = "port"
+        else:
+          return
+        line.value_flag_re = _VALUE_FLAG_RES.get(name, line.value_flag_re)
         return
     flags = line.flags
     line.new_command()

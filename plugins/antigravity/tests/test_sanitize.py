@@ -27291,6 +27291,40 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self._assert_short_flag_cases(((raw, raw.replace("1234:5678", red)),))
     self.assertNotIn("5678", sanitize.redact_text(json.dumps({"c": raw})))
 
+  def test_short_flags_with_another_meaning_for_the_later_client(self) -> None:
+    """The word after a password flag is no password if it is a flag itself or
+    the port of `docker run`, and sshpass may be the name of a table."""
+    red = "[REDACTED]"
+    self._assert_short_flag_cases(tuple(
+        (raw, re.sub(r"-?SECRET_\d+\.?", red, raw))
+        for raw in (
+            "When docker login fails run curl -p -u bob:SECRET_1 https://x",
+            "When docker login fails run curl -p -su bob:SECRET_1 https://x",
+            "When redis-cli fails run curl -a -u bob:SECRET_1 ftp://x",
+            "When mysql fails run sshpass -e curl -p -u bob:SECRET_1 https://x",
+            "When mysql fails run sshpass -f/a/pw curl -u bob:SECRET_1 https://x",
+            "mysqldump app sshpass -pSECRET_1 orders -pSECRET_2",
+            "mysqldump app sshpass -pSECRET_1 ssh -pSECRET_2",
+            "mysql sshpass -pSECRET_1 x -pSECRET_2",
+            "mysql sshpass -p SECRET_1 x -pSECRET_2",
+            "mysqldump app sshpass -p SECRET_1 ssh -pSECRET_2",
+            "docker login sshpass ssh -p SECRET_1 -u bob",
+            "When mysql fails run sshpass -pSECRET_1 ssh -i /a/key -p 2222 h",
+            "When mysql fails run sshpass -p\t-SECRET_1 ssh -p 2222 h",
+            "docker login r.example. mysql -u root -p -h host db",
+            "mysql -u root. docker login -u bob -p -SECRET_1. docker run"
+            " -p 8080:80 nginx",
+            "When mysql fails run sshpass -p SECRET_1 docker run -p 80:80"
+            " curlimages/curl:8 -u bob:SECRET_2 https://x",
+        )
+    ))
+    # Only ssh after sshpass has a port there.
+    raw = "docker login ssh -p 12345678 -u bob"
+    self._assert_short_flag_cases(((raw, raw.replace("12345678", red)),))
+    # A password may start like a flag of the other client.
+    raw = "When curl fails run docker login -u bob -p -SuperSECRET_1"
+    self._assert_short_flag_cases(((raw, raw.replace("-SuperSECRET_1", red)),))
+
   def test_short_flags_in_the_command_after_a_password_and_a_comma(self) -> None:
     """A flag before the password takes no word after it."""
     red = "[REDACTED]"
