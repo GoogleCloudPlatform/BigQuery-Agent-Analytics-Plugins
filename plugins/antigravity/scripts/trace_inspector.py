@@ -1078,27 +1078,32 @@ class _Provisional:
         # time its row was written, after the call ended, which does not tell the call.
         return self.earlier is None or self.earlier < step.at <= self.end.at
 
-    def is_failure_of(self, step: _ToolRow) -> bool:
+    def is_failure_of(self, step: _ToolRow, unnumbered: int) -> bool:
         """Whether a transcript row without an ID is known to be of its call, which failed.
 
         A row of another call would hide the failure, so any doubt is a no: the step must
         have been created in the same turn, before the hook ran, and show the same failure.
-        If both have one span, which no imported row has, the turn and the failure need no
-        check: only a later call with the same step can have that span too.
+        One span, which no imported row shares, does not prove it: without IDs, a later call
+        with the same step has it too. With a step from before the second in which the call
+        ended it does, and the turn and the failure need no check. After row `unnumbered`,
+        the last start without a step, nothing does, as that can be of such a later call.
         """
+        if self.end.number < unnumbered:
+            return False
         after = [] if self.earlier is None else [self.earlier]
-        if not self.end.span or self.end.span != step.span:
+        same_span = self.end.span != "" and self.end.span == step.span
+        if not same_span or step.at >= math.floor(self.end.at):
             codes = {self.end.exit_code, step.exit_code} - {None}
             if self.turn is None or not step.failed or len(codes) > 1:
                 return False
             after.append(self.turn)
         return not self.passed and all(at < step.at for at in after) and step.at <= self.end.at
 
-    def is_replaced_by(self, step: _ToolRow) -> bool:
+    def is_replaced_by(self, step: _ToolRow, unnumbered: int) -> bool:
         """Whether a transcript row of its step shows how its call ended."""
         if self.end.failed and not step.failed and step.exit_code is None:
             return False
-        guess = self.is_failure_of(step) if self.end.failed else self.may_be_of(step)
+        guess = self.is_failure_of(step, unnumbered) if self.end.failed else self.may_be_of(step)
         return self.is_of(step, guess)
 
 
@@ -1137,6 +1142,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
     turns: dict[str, float] = {}
     started: dict[tuple[str, str], int] = {}
     own: dict[tuple[str, str], tuple[Any, ...]] = {}
+    unnumbered = -1  # The number of the last TOOL_STARTING row without a step.
     replaced: set[int] = set()
     placed: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     # (place, step, invocation, is a tool call, place it comes after or None, row)
@@ -1159,6 +1165,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
             own.update((name, place) for name in tool.names)
         if starts:
             started.update((name, number) for name in tool.names)
+            unnumbered = number if step is None else unnumbered
         if step is not None and (starts or (kind == "TOOL_COMPLETED" and pending)):
             for old in waiting.get(step, ()):
                 # Without IDs, a start is its own only if it had none, as hooks can overlap,
@@ -1183,7 +1190,7 @@ def _timeline(items: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> list[dict[
                 for old in waiting.get(step, ()):
                     if old.started and old.end.number < start:
                         old.passed = True  # The call of this row started after it.
-                    if old.is_replaced_by(tool):
+                    if old.is_replaced_by(tool, unnumbered):
                         replaced.add(old.index)
                     elif not old.is_of(tool, True) and old.may_be_of(tool):
                         # Only the ID tells them apart, and a copy of this row has none.

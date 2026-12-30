@@ -26,6 +26,7 @@ import hashlib
 import http.client
 import importlib
 import io
+import itertools
 import json
 import ntpath
 import os
@@ -1352,8 +1353,11 @@ class InspectAndTailTests(unittest.TestCase):
     def test_start_without_a_step_keeps_the_failure_of_an_earlier_call(self) -> None:
         old, new = self.root / "old.jsonl", self.root / "new.jsonl"
         passed = "Command exited with code 0.\n\nCommand output:\nok"
-        for first_id in ({}, {"id": "tc-a"}):
-            for second_id in ({"id": "tc-b"}, {}):
+        ids = [(a, b) for a in ({}, {"id": "tc-a"}) for b in ({"id": "tc-b"}, {})]
+        # The start of the second call has no step, or is missing.
+        times = [(same, start) for same in (False, True) for start in (True, False)]
+        for (same_second, start), (first_id, second_id) in itertools.product(times, ids):
+            with self.subTest(same_second=same_second, start=start):
                 with self.subTest(first=first_id, second=second_id):
                     one = {"stepIdx": 3, "toolCall": {"name": "run_command", **first_id}}
                     two = {"toolCall": {"name": "run_command", **second_id}}
@@ -1363,9 +1367,17 @@ class InspectAndTailTests(unittest.TestCase):
                     self._run_hook(
                         "PostToolUse", old, **one, error="", result="Command exited with code 2."
                     )
-                    step = _step(3, "RUN_COMMAND", content=passed, created_at=self._now())
+                    created = self._now()
+                    if same_second:
+                        # Created right after the first call ended. As it has whole seconds
+                        # only, its time is before that end.
+                        end = self._main_json(["inspect"])["events"][-1]
+                        self.assertEqual(end["event_type"], "TOOL_COMPLETED")
+                        created = end["timestamp"][: len("2026-12-29T21:39:10")] + "Z"
+                    step = _step(3, "RUN_COMMAND", content=passed, created_at=created)
                     new.write_bytes(_jsonl([step]))
-                    self._run_hook("PreToolUse", new, **two)
+                    if start:
+                        self._run_hook("PreToolUse", new, **two)
                     self._run_hook("PostToolUse", new, **two, stepIdx=3, error="", result=passed)
                     self.assertEqual(
                         self._tool_ends(),
@@ -1621,6 +1633,10 @@ class InspectAndTailTests(unittest.TestCase):
                 [*first, unnumbered[0], ("step", "step", failed | {"at": 12})],
                 ["hook1"],
             ),
+            "no second index, and a step of the second in which the first call ended": (
+                [*first, unnumbered[0], ("step", "step", failed | {"at": 11})],
+                ["hook1"],
+            ),
             "no second index, no IDs at all": (
                 [
                     ("start1", "start", none),
@@ -1701,12 +1717,27 @@ class InspectAndTailTests(unittest.TestCase):
             [row("start", "TOOL_STARTING", "21:39:10.5")],
             [row("hook", "TOOL_COMPLETED", "21:39:11.5", exit_code=2, transcript_pending=True)],
         ]
-        for code, at, left in ((0, 10, []), (2, 10, []), (None, 10, ["hook"]), (0, 12, ["hook"])):
+        # But not in the second in which the call ended: a later call can have a step then.
+        cases = [(0, 10, []), (2, 10, []), (None, 10, ["hook"]), (0, 11, ["hook"]), (0, 12, ["hook"])]
+        for code, at, left in cases:
             with self.subTest(code=code, at=at):
                 step = row("step", "TOOL_COMPLETED", f"21:39:{at}", exit_code=code)
                 self.assertCountEqual(self._listed(*call, [step]), ["start", "step", *left])
                 # The same if the hook of the start writes last.
                 self.assertCountEqual(self._listed(*call[::-1], [step]), ["start", "step", *left])
+        # In that second, the same failure in the same turn is still taken as the same call.
+        begin = [_live_row("begin", "INVOCATION_STARTING", "21:39:09.5")]
+        step = [row("step", "TOOL_COMPLETED", "21:39:11", exit_code=2)]
+        self.assertEqual(self._listed(begin, *call, step), ["begin", "start", "step"])
+        # A start without a step can be of a later call with this step, which has the same
+        # span. The row of the step is known to be of the first call only if it came before.
+        other = [_live_row("other", "TOOL_STARTING", "21:39:11.8")]
+        step = [row("step", "TOOL_COMPLETED", "21:39:10", exit_code=0)]
+        self.assertEqual(self._listed(*call, step, other), ["start", "step", "other"])
+        self.assertCountEqual(self._listed(*call, other, step), ["start", "hook", "other", "step"])
+        # The start of the first call itself can lack the step too.
+        own = [_live_row("own", "TOOL_STARTING", "21:39:10.5")]
+        self.assertEqual(self._listed(own, call[1], step), ["own", "step"])
 
     def test_simulated_sessions_are_listed_in_their_true_order(self) -> None:
         ti = _trace_inspector()
