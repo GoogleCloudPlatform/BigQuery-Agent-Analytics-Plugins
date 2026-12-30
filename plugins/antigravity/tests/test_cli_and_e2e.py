@@ -1511,11 +1511,12 @@ class CliAndE2ETests(unittest.TestCase):
                     self.assertEqual(rc, 1 if named and enabled else 0, out + err)
                     self.assertNotIn(secret, out + err)
 
-    def test_invalid_destination_errors_hide_a_split_secret(self) -> None:
-        """`enable` and `doctor` never show a secret that a hidden character splits.
+    def test_invalid_destination_errors_hide_a_secret_beside_hidden_characters(self) -> None:
+        """No command shows a secret that a hidden character splits or stands before.
 
         The value is quoted in the error, where such a character would turn into
-        text such as `\\u200b` and keep the secret from being recognized.
+        text such as `\\u200b` and keep the secret from being recognized. Left out,
+        it would glue the secret to the text before it, with the same result.
         """
         secret = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
         flags = {
@@ -1528,11 +1529,16 @@ class CliAndE2ETests(unittest.TestCase):
         cfg = self.root / "split-cfg" / "bqaa.json"
         cfg.parent.mkdir()
         where = ["--config", str(cfg), "--workspace", str(self.workspace)]
-        for split in ("\x07", "\x1b[31m", "\x85", "\u200b", "\u034f", "\u2028", "\xa0", "\n"):
-            value = f"ghp_{split}{secret}!"
+        values = [
+            f"ghp_{split}{secret}!"
+            for split in ("\x07", "\x1b[31m", "\x85", "\u200b", "\u034f", "\u2028", "\xa0", "\n")
+        ]
+        for sep in ("\n", "\t", "\x1b[31m", "\u200b"):
+            values += [f"rpt{sep}ghp_{secret}", f"Bearer{sep}{secret}"]
+        for value in values:
             for name, flag in flags.items():
                 for as_json in ([], ["--json"]):
-                    with self.subTest(split=ascii(split), name=name, as_json=as_json):
+                    with self.subTest(value=ascii(value), name=name, as_json=as_json):
                         cfg.unlink(missing_ok=True)
                         rc, out, err = self._main_in_process(
                             ["enable", *where, flag, value, *as_json]
@@ -1548,7 +1554,14 @@ class CliAndE2ETests(unittest.TestCase):
                         self.assertEqual(rc, 1, out + err)
                         (line,) = [ln for ln in out.splitlines() if "Invalid " in ln]
                         shown += line + err
-                        self.assertEqual(shown.count("[REDACTED"), 2, shown)
+
+                        cfg.write_text(json.dumps({"defaults": valid}), encoding="utf-8")
+                        rc, out, err = self._main_in_process(
+                            ["init-views", "--dry-run", *where, "--views-dataset", value, *as_json]
+                        )
+                        self.assertEqual(rc, 1, out + err)
+                        shown += out + err
+                        self.assertEqual(shown.count("[REDACTED"), 3, shown)
                         for part in (secret[:12], secret[-12:]):
                             self.assertNotIn(part, shown)
 

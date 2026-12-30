@@ -5514,6 +5514,47 @@ class InvalidDestinationNameTests(unittest.TestCase):
                         for part in (secret[:9], secret[-9:]):
                             self.assertNotIn(part, message)
 
+    def test_a_secret_is_hidden_whatever_separates_it_from_the_text_before(self) -> None:
+        """Leaving a separator out would glue the secret to that text and hide its start."""
+        separators = (
+            " ", "\t", "\n", "\r\n", "\x0b", "\x0c", "\x1c", "\x85", "\xa0", "\u2003", "\u2028",
+            "\u2029", "\x00", "\x07", "\x1b", "\x1b[31m", "\x1b]0;x\x07", "\x7f", "\xad", "\u034f",
+            "\u200b", "\u202e", "\u3164", "\ue000", "\ufeff", "\ud800",
+        )
+        token = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        # Looks like a secret only after the word that says so.
+        opaque = "zq81LmN0pQrS7tUvWx52"
+        for check in self._CHECKS:
+            for sep in separators:
+                for value, secret in (
+                    (f"rpt{sep}ghp_{token}", token),
+                    (f"{sep}rpt{sep}ghp_{token}{sep}!", token),
+                    (f"Bearer{sep}{opaque}", opaque),
+                    (f"--api-key{sep}{opaque}", opaque),
+                    (f"-----BEGIN{sep}PRIVATE KEY-----{sep}{opaque}", opaque),
+                ):
+                    with self.subTest(check=check, value=ascii(value)):
+                        message = self._error(check, value)
+                        self.assertIn("'[REDACTED]'", message)
+                        for part in (secret[:8], secret[-8:]):
+                            self.assertNotIn(part, message)
+        # One character separates the secret and another one splits it.
+        for sep in separators:
+            for split in ("\t", "\n", "\x07", "\x1b[31m", "\xa0", "\u034f", "\u200b", "\u2028"):
+                value = f"rpt{sep}ghp_{token[:9]}{split}{token[9:]}"
+                with self.subTest(value=ascii(value)):
+                    message = self._error("validate_dataset_id", value)
+                    self.assertIn("'[REDACTED]'", message)
+                    for part in (token[:9], token[-9:]):
+                        self.assertNotIn(part, message)
+
+    def test_a_value_too_long_to_check_is_not_shown(self) -> None:
+        for check in self._CHECKS:
+            with self.subTest(check=check), mock.patch.object(
+                bigquery_rest, "redact_diagnostic", side_effect=AssertionError
+            ):
+                self.assertIn("'[REDACTED]'", self._error(check, "a b" * 30_000))
+
     def test_characters_that_cannot_be_shown_are_left_out_and_said_to_be(self) -> None:
         note = "(without characters that cannot be shown)"
         for check in self._CHECKS:

@@ -82,9 +82,15 @@ _BQ_TABLE_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,1023}\Z", re.ASCII)
 _BQ_LOCATION_RE = re.compile(
     r"^[A-Za-z][A-Za-z0-9-]{0,62}[A-Za-z0-9]\Z", re.ASCII
 )
-# What no valid name holds, but for BEL and ESC, which _DIAG_CONTROL_RE needs to
-# find a whole terminal escape sequence.
-_NOT_IN_A_NAME_RE = re.compile(r"[^\x07\x1b!-~]+")
+# What no valid name holds: a terminal escape sequence, also one with characters
+# that are not ASCII in it, and a run of hidden characters, spaces, or any other
+# characters that are not ASCII.
+_NOT_IN_A_NAME_RE = re.compile(
+    r"\x1b[^\x00-\x7f]*(?:\[(?:[ -?]|[^\x00-\x7f])*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"
+    r"|[^!-~]+"
+)
+# A longer invalid name is not searched for secrets, so it is not shown either.
+_NAME_SCAN_MAX_CHARS = 65_536
 _SQL_PLACEHOLDER_RE = re.compile(r"\{(PROJECT|RAW_DATASET|DATASET|TABLE)\}")
 _UNRESOLVED_PLACEHOLDER_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
@@ -2893,20 +2899,32 @@ class BigQueryRestClient:
         return results
 
 
+def _name_holds_secret(value: str) -> bool:
+    """Whether redaction finds a secret in an invalid name, read in any of several ways.
+
+    What no valid name holds may split a secret, which then reads whole only without
+    it, or separate one from the text before it, which hides where the secret starts
+    without it. So each piece of it is deleted, replaced by a space, and replaced by a
+    control character, which redaction takes for either. As _DIAG_CONTROL_RE also
+    takes the letter after a lone escape character, that is done with and without it.
+    """
+    views = {value}
+    for gap in ("", " ", "\x01"):
+        for text in (value, _DIAG_CONTROL_RE.sub(gap, value)):
+            views.add(_NOT_IN_A_NAME_RE.sub(gap, text))
+    return any("[REDACTED" in redact_diagnostic(view, 0) for view in views)
+
+
 def _shown_name(value: str) -> str:
     """An invalid name as an error shows it: redacted, cut to 80 characters, and quoted.
 
-    What cannot be printed is left out first, and the error says so. repr() would
-    turn it into text such as `\\u200b`, and a secret it splits would then no longer
-    be recognized here or when the error is redacted again. Other characters that
-    no valid name holds, such as a space or a letter that is not ASCII, may split a
-    secret too, so one is also looked for without them, and hides the whole value.
+    A value that holds a secret is hidden whole. What cannot be printed is left
+    out, and the error says so: repr() would turn it into text such as `\\u200b`,
+    which keeps a secret from being recognized when the error is redacted again.
     """
+    if len(value) > _NAME_SCAN_MAX_CHARS or _name_holds_secret(value):
+        return "'[REDACTED]'"
     printable = "".join(c for c in _DIAG_CONTROL_RE.sub("", value) if c.isprintable())
-    plain = _DIAG_CONTROL_RE.sub("", _NOT_IN_A_NAME_RE.sub("", value))
-    for view in (printable, plain):
-        if redact_diagnostic(view, 0) != " ".join(view.split()):
-            return "'[REDACTED]'"
     shown = repr(redact_diagnostic(printable, 80))
     if printable != value:
         shown += " (without characters that cannot be shown)"
