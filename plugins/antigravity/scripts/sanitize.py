@@ -19666,8 +19666,11 @@ _CLI_BACKTICK_RE = re.compile(
 )
 _CLI_BACKTICK_END_RE = re.compile(r"(?<!\\)`|[\"'\r\n]|(?<=\\)[rn]")
 # The text of a code span up to the command in it (`` `sudo mysql -u root` ``).
+# The backtick that ends an argument has a space or a sign after it, as above
+# (``cd `cat 'a b'`; mysql``).
 _CLI_CODE_SPAN_RE = re.compile(
-    r"(?:(?<![^\s\"'(\[*_|/])|(?<=\\[nrt]))`[^`\r\n]*\Z"
+    r"(?:(?<![^\s\"'(\[*_|/])|(?<=\\[nrt]))"
+    r"`(?:(?:[\w$~]|\.{0,2}/\w)[^`\r\n]*)?\Z"
 )
 _URL_SCHEME_RE = re.compile(r"(?i)(?:https?|wss?|s?ftps?|scp|file|socks\w*)\Z")
 

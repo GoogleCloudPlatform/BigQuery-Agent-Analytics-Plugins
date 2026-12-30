@@ -27834,6 +27834,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "mysql --defaults-file=`~/cnf` -ppw_1 app",
         "mysql -h`$X/h` -ppw_1 app",
         "`brew --prefix`/bin/mysql -h`hostname` -ppw_1 app",
+        "cd `cat 'a b'` && mysql -h`hostname` -ppw_1 app",
+        "cd `cat 'a b'`; mysql -h`hostname` -ppw_1 app",
+        "cat `ls *`.sql | mysql -h`hostname` -ppw_1 app",
         "mysql -ppw_1`date` -h h",
         # More than one, and other signs of a shell or quotes in it.
         "mysql -u `id -un` -h `cat db | head -1` -ppw_1 app",
@@ -27876,6 +27879,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         # Text right after the code span.
         "Two `mysql -h db`s or ",
         "Two `sudo mysql -h db`s or ",
+        "Two `/usr/bin/mysql -h db`s or ",
+        "Two `./bin/mysql -h db`s or ",
         "Two (`mysql -h db`s or ",
         "Two `curl`/`mysql -h db`s or ",
         "a\n`mysql -h db`/b or ",
