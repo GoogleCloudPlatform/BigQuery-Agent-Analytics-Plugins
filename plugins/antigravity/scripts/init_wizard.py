@@ -19,7 +19,7 @@ Stdlib-only (Python 3.9+) workflow that walks through GCP project/dataset/table
 selection, ``agy_project`` naming, ``privacy_mode``, optional partition
 retention (``partition_expiration_days`` for auto-created tables), atomic
 ``0600`` config persistence with symlink/junction refusal, ``doctor --live``
-validation, and a synthetic ``AGENT_START`` smoke-event delivery check.
+validation, and a synthetic ``AGENT_STARTING`` smoke-event delivery check.
 """
 
 from __future__ import annotations
@@ -1631,7 +1631,7 @@ def build_smoke_event_row(
     if schema_mod is not None and callable(getattr(schema_mod, "make_row", None)):
         return dict(
             schema_mod.make_row(
-                event_type="AGENT_START",
+                event_type="AGENT_STARTING",
                 agent=agy_project,
                 session_id=session_id,
                 invocation_id=invocation_id,
@@ -1655,7 +1655,7 @@ def build_smoke_event_row(
     return {
         "timestamp": now_iso,
         "event_id": event_id,
-        "event_type": "AGENT_START",
+        "event_type": "AGENT_STARTING",
         "agent": agy_project,
         "session_id": session_id,
         "invocation_id": invocation_id,
@@ -1913,7 +1913,7 @@ def run_smoke_round_trip(
     retry_base_delay_s: float = 0.5,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Send (or dry-run build) a synthetic ``AGENT_START`` smoke row and verify insertAll ack.
+    """Send (or dry-run build) a synthetic ``AGENT_STARTING`` smoke row and verify insertAll ack.
 
     Retries bounded post-create HTTP 404 responses with short exponential backoff
     to tolerate BigQuery streaming metadata propagation lag on newly created tables.
