@@ -392,6 +392,14 @@ def step_can_be_of(
   return tool_meta_is_of(call, name, call_id)
 
 
+def planner_call_ids(step: Mapping[str, Any]) -> list[str]:
+  """The IDs of a planner step's tool calls, or none if one of them has no ID."""
+  calls = step.get("tool_calls")
+  calls = calls if isinstance(calls, list) else []
+  ids = [str(c.get("id") or "") if isinstance(c, Mapping) else "" for c in calls]
+  return ids if all(ids) else []
+
+
 def _created_ms(step: Mapping[str, Any]) -> int | None:
   """When a step was created, or None if it does not tell."""
   created = step.get("created_at")
@@ -460,20 +468,21 @@ def _can_be_planned(
 ) -> bool:
   """Whether the cached call can be the one that the planner step has for this step.
 
-  `planned` tells which of the planner's calls it can be, by name and ID. If its
-  hooks ran in this turn, one that has no step yet is enough. If not, the step can be
-  of a later call without hooks. Then its time tells, or else its place among the
-  tool steps of the transcript after the planner step, as the steps of the calls are
-  numbered in their order.
+  `planned` tells which of the planner's calls it can be, by name and ID. If it can be
+  none, the step is not of it, whenever that was created. If its hooks ran in this
+  turn, one that has no step yet is enough. If not, the step can be of a later call
+  without hooks. Then its time tells, or else its place among the tool steps of the
+  transcript after the planner step, as the steps of the calls are numbered in their
+  order.
   """
   planned = meta.get("planned")
   if not isinstance(planned, Mapping):
     return True
+  if not planned["calls"]:
+    return False
   if meta.get("trace_id") in (None, trace_id):
     names = ("", "unknown", *pending_names)
-    return bool(planned["calls"]) and (
-        not pending_names or str(meta.get("tool_name") or "") in names
-    )
+    return not pending_names or str(meta.get("tool_name") or "") in names
   if _time_shows_call(_created_ms(step), meta):
     return True
   before = [n for n in tool_steps() if planned["step"] < n < step["step_index"]]

@@ -10256,14 +10256,14 @@ def handle_hook(
         st["turn_transcript_rotated"] = True
       if has_step_idx:
         meta_entry = step_tool_meta.get(str(step_idx))
-        # Without an ID, only its own start shows that it is the same call.
+        # Only the same ID, or its own start, shows that it is the same call.
         if (
             not isinstance(meta_entry, dict)
             or not transcript_mod.tool_meta_is_of(
                 meta_entry, tool_name, tool_call_id
             )
             or not (
-                tool_call_id
+                (tool_call_id and meta_entry.get("tool_call_id") == tool_call_id)
                 or (span_entry and meta_entry.get("span_id") == tool_span)
             )
         ):
@@ -10314,7 +10314,10 @@ def handle_hook(
       matched_step: dict[str, Any] | None = None
       other_steps: list[dict[str, Any]] = []
       shares_step = False  # Whether a step of another call has this index too.
+      planned_ids: list[str] = []  # Of the calls that the next steps are of, if known.
       for s in new_steps:
+        if str(s.get("type") or "").upper() in ("PLANNER_RESPONSE", "USER_INPUT"):
+          planned_ids = transcript_mod.planner_call_ids(s)
         has_index = (
             has_step_idx
             and s.get("step_index") == step_idx
@@ -10324,6 +10327,7 @@ def handle_hook(
             has_index
             and transcript_mod.step_can_be_of(s, tool_name, tool_call_id)
             and not transcript_mod.step_is_of_other_call(s, meta_entry, trace_id)
+            and not (tool_call_id and planned_ids and tool_call_id not in planned_ids)
         )
         if matched_step is None and fits:
           matched_step = s
