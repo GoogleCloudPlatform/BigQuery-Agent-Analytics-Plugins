@@ -19578,20 +19578,42 @@ _QUOTE_OR_COLON_RE = re.compile(
     rf"[\"':]|\$\(|{_EXACT_REDACTED_TOKEN_RE.pattern}"
 )
 # After the quote that closes a JSON string, not one that opens a word. The
-# group holds the backslashes of the next quote.
+# first group holds the backslashes of the next quote, and the second one those
+# of the quote that closes the text around it.
 _JSON_LITERAL = r"(?:-?\d[\d.eE+-]*|true|false|null)"
 _JSON_NEXT_RE = re.compile(
     rf"\s*(?:[,:]\s*(?:(\\*)\"|[\[{{]|{_JSON_LITERAL}\s*[,}}\]])"
-    rf"|[,:]\s+{_JSON_LITERAL}\s*(?:[\r\n]|\\+[nr]|\Z)|[}}\]](?!\w)|\Z)"
+    rf"|[,:]\s*{_JSON_LITERAL}\s*(?:[\r\n]|\\+[nr]|(\\*)\"|\Z)"
+    r"|[}\]](?!\w)|\Z)"
+)
+# The rest of a line of JSON text after such a quote, with no other string. A
+# literal is a value there only when a sign comes after it.
+_JSON_REST_RE = re.compile(
+    rf"(?:[ \t,:{{}}\[\]]|{_JSON_LITERAL}[ \t]*(?=[,}}\]]))*(?:[\r\n\\\"']|\Z)"
 )
 # `-sSu'a b'`: the quote after bundled flags opens a value.
 _SHORT_FLAG_BUNDLE_RE = re.compile(r"(?:(?<![\w-])|(?<=\\[nrt]))-[#\w]+\Z")
-# A flag or a URL after a password in the same string.
+# A flag or a URL after a password in the same string. With no URL, a word like
+# `-pw` is a part of the password of curl, which needs a URL.
 _CLI_ARG_NEXT_RE = re.compile(r"\s(?:-|\\*[\"']?\w+://)")
+_CLI_URL_NEXT_RE = re.compile(r"\s\\*[\"']?\w+://")
+_CLI_FLAG_NEXT_RE = re.compile(r"\s-(?:\w|-\w[\w-]*)(?=[\s=])")
+# Where a password with spaces ends at the latest in a string that goes on with
+# the command: at a sign of the shell (the group), or at a space when the name
+# of a command comes after it.
+_CLI_WORDS_END_RE = re.compile(
+    rf"([;|&<>()`\\\r\n])|\s(?:{_CMD_CHAR}*/)?"
+)
+# A word with a mask, which holds all of the password that another pass found.
+_CLI_MASKED_WORD_RE = re.compile(
+    rf"{_CMD_CHAR}*?{_EXACT_REDACTED_TOKEN_RE.pattern}"
+)
 # A user name or a password that has quotes of its own there.
 _QUOTED_VALUE_RE = re.compile(r"(?:\A|:)\\*[\"']")
 # A sign that a password may start with, though a quote ends right before it.
-_VALUE_SIGN_RE = re.compile(r"[@#%^=/{\[]|_\w|!+[\w@#$%^-]")
+_VALUE_SIGN_RE = re.compile(
+    r"[@#%^=/{\[]|_\w|!+[\w@#$%^-]|[_!][_!*@#$%^+=~-]*[^\W_]"
+)
 # A user name from a command with no quotes around it (`` `whoami`:PW ``).
 _CLI_BACKTICKS_RE = re.compile(r"`[\w./~$][^`\r\n]*`(?=:)")
 _URL_SCHEME_RE = re.compile(r"(?i)(?:https?|wss?|s?ftps?|scp|file|socks\w*)\Z")
@@ -19661,15 +19683,26 @@ _CLI_ESCAPED_TEXT_RE = re.compile(
 )
 
 
+# Before the quote of a string that a shell runs (`sh -c '...'`), or that comes
+# after another word (the group), which may be a host (`ssh h '...'`).
+_SCRIPT_BEFORE_RE = re.compile(
+    rf"\s(?:-\w*c|/[Cc]|({_CMD_ARG})){_CMD_GAP}\Z"
+)
+
+
 class _ShellLevel(int):
   """The level of an open string that is not one of JSON text.
 
-  In ``bash -c 'mysql -p'"PW"' db'``, the string with the password has a
-  ``start``, and ``paused`` holds the strings that it interrupts.
+  ``quote_at`` is where its quote is. In ``bash -c 'mysql -p'"PW"' db'``, the
+  string with the password has a ``start``, and ``paused`` holds the strings
+  that it interrupts. One of these that goes on with the password after it
+  (``'mysql -p'"PW"'PW'``) has both, too, and ``is_back`` is set.
   """
 
+  quote_at = -1
   start = -1
   paused: tuple[int, ...] = ()
+  is_back = False
 
 
 class _ShellWords:
@@ -19700,7 +19733,7 @@ class _ShellWords:
     # From where to where the text is known to hold no closing quote, and no
     # end of a `$(...)`. The start counts, as text before it may be read later.
     self.unclosed: dict[tuple[int, bool], tuple[int, int]] = {}
-    self.open_substs: dict[tuple[int, bool], tuple[int, int]] = {}
+    self.open_substs: dict[tuple[int, bool, bool], tuple[int, int]] = {}
     # A line that starts inside of strings: its start, and how many of them
     # hold the line break itself.
     self.new_line: tuple[int, int] | None = None
@@ -19764,6 +19797,7 @@ class _ShellWords:
           self.text, max(0, start - 80), at + 1
       ):
         level = _ShellLevel(level)
+        level.quote_at = start
       self.open_quotes.append(level)
 
   def _level(self, at: int) -> int:
@@ -19930,7 +19964,8 @@ class _ShellWords:
     level = self.open_quotes[-1] if self.open_quotes else 0
     if level <= 0 or at < self.no_strings_until or len(self.substs) > 2:
       return
-    end, has_strings = self._subst_end(at, level, True)
+    may_be_json = not isinstance(level, _ShellLevel)
+    end, has_strings = self._subst_end(at, level, True, may_be_json)
     if has_strings:
       self.substs.append((end, list(self.open_quotes)))
       self.open_quotes.pop()
@@ -20012,12 +20047,13 @@ class _ShellWords:
     return -1
 
   def _subst_end(
-      self, pos: int, level: int, multi_line: bool
+      self, pos: int, level: int, multi_line: bool, may_be_json: bool = True
   ) -> tuple[int, bool]:
     """Returns the end of the ``$(...)`` that opens right before ``pos`` in a
-    string of ``level``, or -1, and whether it has quotes of that level."""
-    text = self.text
-    begin, end = self.open_substs.get((level, multi_line), (0, -1))
+    string of ``level``, or -1, and whether it has quotes of that level. When
+    the string ``may_be_json``, a quote in the ``$(...)`` may close it."""
+    text, key = self.text, (level, multi_line, may_be_json)
+    begin, end = self.open_substs.get(key, (0, -1))
     if begin <= pos < end:
       return -1, False
     end, has_strings = self.stop, False
@@ -20056,13 +20092,13 @@ class _ShellWords:
         ):
           parts.pop()
         elif closer == ")" and found == '"':
-          if self._is_json_next(m.end()):
+          if may_be_json and self._is_json_next(m.end()):
             end = start  # The end of the JSON string that holds the `$(`.
             break
           parts.append(found)
         elif closer == ")" and self._is_unescaped(start, level):
           parts.append("$'" if is_ansi_c else found)
-    self.open_substs[(level, multi_line)] = pos, end
+    self.open_substs[key] = pos, end
     return -1, False
 
   def _password_string_end(self, at: int, level: int) -> tuple[int, bool]:
@@ -20117,11 +20153,14 @@ class _ShellWords:
 
   def _is_json_next(self, at: int) -> bool:
     """Tells whether the quote before ``at`` closes a string of JSON text, as
-    the text after it says. The next quote there has as many backslashes."""
+    the text after it says. The next quote there has as many backslashes, or
+    fewer when it closes the text around that."""
     m = _JSON_NEXT_RE.match(self.text, at, self.stop)
-    return m is not None and (
-        m.group(1) is None
-        or len(m.group(1)) == _leading_backslashes(self.text, at - 1)
+    if m is None:
+      return False
+    run, same, fewer = _leading_backslashes(self.text, at - 1), *m.groups()
+    return (same is None or len(same) == run) and (
+        fewer is None or len(fewer) < run
     )
 
   def _quote_sides(self, end: int, level: int) -> tuple[bool, bool]:
@@ -20186,6 +20225,7 @@ class _ShellWords:
     )
     if is_glued:
       next_at = _CLI_PLAIN_RE.match(text, next_at, self.stop).end()
+      is_started = not in_quotes
     m = _CLI_QUOTE_RE.match(text, next_at, self.stop)
     if m is None or any(inner >= _ESCAPED_SQ for inner in closed[1:]):
       return -1
@@ -20196,30 +20236,59 @@ class _ShellWords:
         ends_word and not is_glued
     ):
       return -1
+    paused = paused or tuple(closed)
     if self._is_json_next(m.end()):
       self.open_quotes[:] = around
       end = self._string_end(m.end(), level, False) if is_value else -1
       self.open_quotes[:] = [*around, *closed]
+      is_script = self._is_script(paused[0])
       if end == -1:
-        return -1
-      # In JSON text, the next quote opens a string.
-      part = text[m.end() : _quote_level(text, end - 1)[1]]
-      if not self._quote_sides(end, level)[1] and (
-          part.endswith((",", ":", "[", "{")) or part.split() != [part]
-      ):
-        return -1
+        if not is_script or _JSON_REST_RE.match(text, m.end(), self.stop):
+          return -1
+      elif not self._quote_sides(end, level)[1]:
+        # In JSON text, the next quote opens a string.
+        part = text[m.end() : _quote_level(text, end - 1)[1]]
+        if part.rstrip().endswith((",", ":", "[", "{")) or (
+            part.split() != [part] and not is_script
+        ):
+          return -1
     elif (is_started and _CMD_WITH_FLAG_RE.match(text, m.end(), self.stop)) or (
-        not is_value and _CMD_NEXT_RE.match(text, m.end(), self.stop)
+        _CMD_NEXT_RE.match(text, m.end(), self.stop)
+        and (not is_value or (is_started and not self._is_script(paused[0])))
     ):
       return -1
-    paused = paused or tuple(closed)
     if level == paused[0] and (is_glued or level != closed[0]):
       self.open_quotes[:] = [*around, *paused]
+      if not in_quotes and (
+          _CLI_PLAIN_RE.match(text, m.end(), self.stop).end() > m.end()
+          and _CLI_MASKED_WORD_RE.match(text, m.end(), self.stop) is None
+      ):
+        back = _ShellLevel(level)
+        back.start, back.paused, back.is_back = m.end(), paused, True
+        self.open_quotes[-1] = back
       return m.end()
     joined = _ShellLevel(level)
     joined.start, joined.paused = -1 if ends_word else m.end(), paused
     self.open_quotes[:] = [*around, joined]
     return m.end()
+
+  def _is_script(self, level: int) -> bool:
+    """Tells whether a shell runs the open string ``level``, so that the text
+    right after its quote is a part of the same word."""
+    text, at = self.text, max(0, getattr(level, "quote_at", 0))
+    m = _SCRIPT_BEFORE_RE.search(text, max(0, at - 120), at)
+    if m is None or m.group(1) is None:
+      return m is not None
+    at = m.start(1)
+    return _CMD_IS_NAME_RE.search(text, max(0, at - 120), at) is not None
+
+  def _command_words_end(self, pos: int, end: int) -> int:
+    """Returns where the words of a command at ``pos`` end, before a sign of
+    the shell or another command, or ``end``."""
+    for m in _CLI_WORDS_END_RE.finditer(self.text, pos, end):
+      if m.group(1) or _CMD_NAME_RE.match(self.text, m.end(), self.stop):
+        return m.start()
+    return end
 
   def is_joined(self, pos: int) -> bool:
     """Tells whether a string that interrupts another one starts at ``pos``."""
@@ -20333,6 +20402,10 @@ class _ShellWords:
       run = at - pos
       low = run & -run
       if joins_strings and at < stop and text[at] in "\"'":
+        if self.is_joined(pos) and self._starts_word(
+            at + self._quote_size(self._level(at)), True
+        ):
+          return pos  # The password starts after an empty string (`""PW`).
         end = self._next_string(at, is_value)
         if end == -1:
           return pos
@@ -20411,17 +20484,24 @@ class _ShellWords:
     while pos < stop:
       if is_password and self.is_joined(pos):
         # All of that string is a part of the password, unless it has the user
-        # name and other arguments, too (`"bob:PW https://x.example"`).
+        # name and other arguments, too (`"bob:PW https://x.example"`), or goes
+        # on with the command (`'mysql -p'"PW"'PW -h db'`).
         end, is_closed = self._password_string_end(
             pos - 1, self.open_quotes[-1]
         )
-        arg_m = None
-        if is_user and text.find(":", start, pos) == -1:
-          arg_m = _CLI_ARG_NEXT_RE.search(text, pos, end)
-        if arg_m is not None:
-          part = text[pos : arg_m.start()].rstrip()
-          if _QUOTED_VALUE_RE.search(part) is None:
-            return pos + len(part)
+        is_back, arg_at = self.open_quotes[-1].is_back, end
+        if is_back or (is_user and text.find(":", start, pos) == -1):
+          arg_re = _CLI_ARG_NEXT_RE
+          if is_user and _CLI_URL_NEXT_RE.search(text, pos, end) is None:
+            arg_re = _CLI_FLAG_NEXT_RE
+          arg_m = arg_re.search(text, pos, end)
+          arg_at = end if arg_m is None else arg_m.start()
+          if is_back:
+            arg_at = self._command_words_end(pos, arg_at)
+        part = text[pos:arg_at].rstrip()
+        has_quotes = _QUOTED_VALUE_RE.search(part) is not None
+        if arg_at < end or (is_back and has_quotes):
+          pos += 0 if has_quotes else len(part)
         else:
           if not is_closed:
             return min(end, stop)

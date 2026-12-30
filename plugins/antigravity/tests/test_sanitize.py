@@ -25278,6 +25278,13 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "bash -c 'mysql -px'\"env pw_123\" db",
         "bash -c 'curl -u '\"bob:x;pw_123 https://x.example\"",
         'N="$(mysql -p": \\"pw_123\\"" db)"',
+        'N="$(mysql -p"} pw_123" db)"',
+        "bash -c 'mysql -p'''pw_123' db'",
+        "bash -c 'mysql -p'\"x\"'env pw_123'",
+        "bash -c 'mysql -p'\"} pw_123",
+        "bash -c 'mysql -p'!*pw_123 db",
+        "bash -c 'mysql -p'\"x\"_-pw_123 db",
+        "bash -c 'curl -u '\"bob:x -pw_123\"",
         "docker exec mysql env -i curl -u bob:pw_123 https://x.example",
         "ssh mysql sudo -n redis-cli -a pw_123 ping",
         "curl -u $(whoami):pw_123 https://x.example",
@@ -26431,13 +26438,37 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         bash -c 'mysql -p"{{ab}}'"{{pw_1}}"'{{pw_2}}" db'
         bash -c 'curl -u "bob:'"{{pw_1}}"'" https://x.example'
         bash -c 'curl -u "'"$U:{{$P}}"'" https://x.example'
+        bash -c "curl -u "'a'"b:'{{pw_1}}"'{{ pw_2}}' x'
         bash -c "mysql -p'"'{{pw_1 pw_2}}'"' db -h 'x y'" && ls 'a b'
         bash -c "mysql -p'"{{$PW}}"' db"
         bash -c 'mysql -p"{{m}}'{{y}}"{{x pw_1}}"'" db'
         bash -c 'mysql -p"'"{{pw_1}}"{{pw_2}}"{{'}}"'{{ && mysql -p}}"{{:pw_3" x}}
         bash -c 'mysql -p"{{pw_1}}'{{pw_2}} x
+        x "mysql -p'{{m}}"{{y}}"{{pw_1/env}}' db"
         ssh h 'curl -u "bob:{{pw_1}}'"{{$X}}"{{pw_2}}'{{x}}" x' && echo "ok"
         ssh h 'sh -c '\''mysql -p"'"{{pw_1}}"'" db'\'''
+        # The first string goes on with the password, also after a space, up to
+        # a flag, a URL, a sign of the shell, or another command.
+        bash -c 'mysql -p'"{{pw_1}}"'{{env pw_2}}'
+        bash -c 'mysql -p'"{{pw_1}}"'{{pw_2 pw_3}}' db
+        bash -c "mysql -p"'{{pw_1}}'"{{pw_2 pw_3}}" db
+        bash -c 'mysql -p'"{{pw_1}}"{{pw_2}}'{{pw_3 x}}' db
+        bash -c 'mysql -p'"{{pw_1}}"'{{] x}}' db
+        bash -c 'mysql -p'"{{pw_1}}"'{{pw_2 pw_3}}
+        bash -c 'curl -u '"$USER"':{{pw_1 pw_2}}' https://x.example
+        bash -c 'curl -u '"bob"':{{pw_1 -pw_2}}'
+        bash -c 'mysql -p'"{{pw_1}}"'{{pw_2 pw_3}} -h db app'
+        bash -c 'mysql -p'"{{pw_1}}"'{{pw_2 pw_3}} -hdb app'
+        bash -c 'mysql -p'"{{pw_1}}"'{{pw_2\"x}} db'
+        bash -c 'mysql -p'"{{$X}}"'[REDACTED] db'
+        bash -c 'curl -u bob:'"{{$X}}"'{{b:[REDACTED]}} x'
+        bash -c 'mysql -p'"{{pw_1}}"'{{pw_2 pw_3}}; ls -la'
+        bash -c 'mysql -p'"{{pw_1}}"'{{pw_2 x}} && mysql -p{{pw_3}} db'
+        bash -c 'mysql -p'"{{pw_1}}"'{{pw_2 pw_sh x}}' db
+        bash -c 'sshpass -p '"{{pw_1}}"'{{pw_2}} ssh -p 22 host'
+        bash -c 'sshpass -p '"{{pw_1}}"'{{pw_2}} ssh host'
+        bash -c 'sshpass -p '"{{pw_1}}"'{{pw_2}} /usr/bin/ssh host'
+        bash -c 'curl -u '"bob:{{pw_1}}"'{{pw_2}} https://x.example'
         # A redirection before the password.
         bash -c 'curl -u >/dev/null'" bob:{{pw_1}} https://x.example"
         bash -c 'curl -u > ls'" bob:{{pw_1}} https://x.example"
@@ -26447,6 +26478,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         bash -c 'sshpass -p >'"$LOG"' {{pw_1}} ssh host'
         bash -c 'curl -u >/tmp/'"$LOG"'.txt bob:{{pw_1}} https://x.example'
         bash -c 'sshpass -p 2>'/dev/null' {{pw_1}} ssh host'
+        # A flag of curl after the password comes with a URL or a value.
+        bash -c 'curl -u '"bob:{{pw_1 -pw_2}}"
+        bash -c 'curl -u '"bob:{{pw_1 --pw_2}}" https://x.example
+        bash -c 'curl -u '"bob:{{pw_1}} -XPOST https://x.example"
+        bash -c 'curl -u '"bob:{{pw_1}} -o out x.example"
+        bash -c 'curl -u '"bob:{{pw_1}} --data=x x.example"
         # Other arguments stay.
         bash -c 'curl -u '"$USER"':{{pw_1}} https://x.example'
         bash -c 'curl -u '"bob:{{pw_1}} https://x.example"
@@ -26461,8 +26498,34 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ssh h "curl -u"' "bob:{{pw_1 pw_2}}"'" https://x.example"
         bash -c 'mysql -p'"{{$PW}}"' db -h x'
         bash -c 'mysql -p{{pw_1}}''curl -u bob:{{pw_2}} x'
+        Ran "mysql -p{{pw_1}}"'mkdir -p /tmp/out'
+        Ran 'mysql -p{{pw_1}}'"git push -u origin main"
+        # Signs at the start of a part with no quotes.
+        bash -c 'mysql -p'"{{pw_1}}"{{_-pw_2}} db
+        bash -c 'mysql -p'"{{pw_1}}"{{!*pw_2}}' db'
+        # The script of a shell is no JSON text, but its last quote may be the
+        # end of a JSON string.
+        bash -c 'mysql -p'"{{: 12345}}
+        bash -c 'mysql -p'"{{} pw_1}}
+        bash -lc 'mysql -p'"{{}, pw_1}}
+        cmd /c "mysql -p"'{{} pw_1}}
+        bash -c 'mysql -p'"{{} pw_1}}"{{pw_2}} db
+        bash -c 'mysql -p'"{{], pw_1 x}}"{{pw_2}}' db'
+        ssh h 'mysql -p'"{{: 12345}}
+        docker exec db 'mysql -p'"{{] pw_1}}
+        echo ssh 'mysql -p'"} x
+        bash -c 'mysql -p'"}
+        bash -c 'mysql -p'"}}, 5]
+        bash -c 'mysql -p'": 5}
+        bash -c 'mysql -p'", "b", 5]
         # No password.
         bash -c 'mysql -p'"" db
+        x 'mysql -p'":5
+        x 'mysql -p'": 12345
+        x 'mysql -p'":12345, "b": 6}
+        {"c": "x 'mysql -p'\":5"}
+        {"c": "x 'mysql -p'\": 5"}
+        {"c": "$(mysql -p", "d": "x) mkdir -p a"}
         {'a': 'mysql -p'": 5, "b": 6}
         x 'mysql -p'", "b", 5]
         ['x "mysql -p"', 'b', 5]
@@ -26476,9 +26539,20 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         {"a": "{\"x 'mysql -p'\": \"b\"}"}
         Use 'sshpass -p'! Or 'redis-cli -a'? Yes.
         _'mysql -p'_ and 'sshpass -p'!! ok
+        _*'mysql -p'!*_ ok
         [1, "curl -u bob\nid:5 done"]
         curl -u [REDACTED:github-token]
-    '''
+    ''' + r"""
+        # An empty string before the password.
+        bash -c 'mysql -p'''{{pw_1}}' db'
+        bash -c 'mysql -p'""{{pw_1}}" db"
+        bash -c "mysql -p"''{{pw_1}}' db'
+        bash -c 'mysql -p'''''{{pw_1}}' db'
+        bash -c 'mysql -p'""{{pw_1}} db
+        bash -c 'sshpass -p '""' {{pw_1}} ssh host'
+        bash -c 'sshpass -p '''{{pw_1}}' ssh host'
+        bash -c 'curl -u '''bob:{{pw_1}}' https://x.example'
+    """
     lines = [line.strip() for line in marked.strip().splitlines()]
     self._assert_short_flag_cases([
         (
@@ -26486,7 +26560,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             re.sub(r"\{\{(.+?)\}\}(?!\})", "[REDACTED]", line),
         )
         for line in lines
-        if not line.startswith("# ")
+        if line and not line.startswith("# ")
     ] + [
         # As after `'mysql -p'PW`, the rest of the line may be in the string.
         ("bash -c 'mysql -p'!pw_1 db", "bash -c 'mysql -p[REDACTED]"),
@@ -26495,7 +26569,21 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("bash -c 'mysql -p'_pw_1 db", "bash -c 'mysql -p[REDACTED]"),
         ("bash -c 'curl -u bob:'_pw_1 x", "bash -c 'curl -u bob:[REDACTED]"),
         ("bash -c 'mysql -p'_pw_1' db'", "bash -c 'mysql -p[REDACTED] db'"),
+        ("bash -c 'mysql -p'!*pw_1 db", "bash -c 'mysql -p[REDACTED]"),
+        ("bash -c 'mysql -p'_@pw_1 db", "bash -c 'mysql -p[REDACTED]"),
+        ("bash -c 'curl -u bob:'_-pw_1 x", "bash -c 'curl -u bob:[REDACTED]"),
         ("x 'mysql -p'\": 5\n}", "x 'mysql -p'\": 5\n}"),
+        ("bash -c 'mysql -p'\"}\nls -la", "bash -c 'mysql -p'\"}\nls -la"),
+        ("bash -c 'mysql -p'!@#$ db", "bash -c 'mysql -p[REDACTED]"),
+        # The next line is another command.
+        (
+            "bash -c 'mysql -p'\"pw_1\"'pw_2 x\nmake y'",
+            "bash -c 'mysql -p'\"[REDACTED]\"'[REDACTED]\nmake y'",
+        ),
+        (
+            "bash -c 'mysql -p'\"pw_1\"'pw_2 x\\nls y'",
+            "bash -c 'mysql -p'\"[REDACTED]\"'[REDACTED]\\nls y'",
+        ),
         # A command right after a quote that never closes is still read.
         (
             "bash -c 'curl -u \"bob:pw_1'mysql -ppw_2",
@@ -26512,6 +26600,22 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             'N="$(mysql -p", \\"pw_1\\"" db)"',
             'N="$(mysql -p[REDACTED] db)"',
         ),
+        ('"$(mysql -p": 5" db)"', '"$(mysql -p[REDACTED] db)"'),
+        (
+            '"$(curl -u bob:"_$(" db) and $(mysql -p"} pw_1" db)"',
+            '"$(curl -u bob:"_$(" db) and $(mysql -p[REDACTED] db)"',
+        ),
+    ] + [
+        # Nor is a quote before text that looks like JSON.
+        (script.replace("PW", password), script.replace("PW", "[REDACTED]"))
+        for script in (
+            'N="$(mysql -pPW db)"',
+            'N="$(mysql -pPW db)" && echo "ok"',
+            'echo "$(mysql -pPW db) and $(mysql -pPW db)"',
+            'echo "x $(curl -u bob:PW x)"',
+            "sh -c 'N=\"$(mysql -pPW db)\"'",
+        )
+        for password in ('": 5"', '"}"', '"} pw_1"', '":[pw_1]"', '"], pw_1"')
     ])
 
   def test_short_flag_passwords_after_a_key_in_quotes(self) -> None:
@@ -27338,6 +27442,14 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "x 'mysql -p\"a'b",
         "x 'mysql -pa'\"env a ",
         "x 'curl -u '\"bob:a ",
+        "x 'mysql -p'''a ",
+        "sh -c 'mysql -p'\"a\"'b c ",
+        "'\"a\"'b c ",
+        "sh -c 'mysql -p'\"} a ",
+        "sh -c 'curl -u '\"b:a -c ",
+        "sh -c 'mysql -p'!*",
+        "\"$(mysql -p\"} ",
+        "\"$(mysql -p\"}\" ",
         "curl -u $(",
         "curl -u `a`",
         "docker exec mysql env -i ",
@@ -27384,6 +27496,16 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           large = _work(head + unit * 2000)
           self.assertLess(large, 12 * small + 1000)
 
+  def test_short_flag_patterns_stay_small(self) -> None:
+    """Each hook is a new process that compiles all patterns, so one more copy
+    of the long lists of command names slows down every tool call."""
+    size = sum(
+        len(pat.pattern)
+        for pat in vars(sanitize).values()
+        if isinstance(pat, re.Pattern)
+    )
+    self.assertLess(size, 125_000)
+
   def test_short_flag_patterns_scale_linearly(self) -> None:
     """The count above leaves out the steps of a pattern that finds nothing, so
     this takes the time (ratio-based `time.process_time()` check)."""
@@ -27410,6 +27532,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         # Few of them, as each one doubles the time when two parts of the
         # pattern match it.
         ("joined_lines", lambda n: "mysql -p" + " ^\n" * (n // 400)),
+        ("back", lambda n: "sh -c 'mysql -p'\"a\"'" + "b " * (n // 2)),
+        ("backs", lambda n: "sh -c 'mysql -p'" + "\"a\"'b c'" * (n // 8)),
+        ("json_signs", lambda n: "sh -c 'mysql -p'\"" + "} " * (n // 2) + "a"),
+        ("signs", lambda n: "sh -c 'mysql -p'" + "!*" * (n // 2) + " a"),
         ("ports", lambda n: "ssh -l mysql -p 22 " * (n // 19)),
         ("port_owners", lambda n: "psql -a b -h mysql -p 1 " * (n // 24)),
     ):
