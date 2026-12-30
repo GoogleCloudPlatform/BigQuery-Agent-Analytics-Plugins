@@ -27123,6 +27123,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         '{"c": "mysql ' + "a\\\\\\n" * 4000 + '"}',
         '{"c": "curl ' + "-ua\\\\\\n" * 4000 + '"}',
         "mysql " + "a\\n" * 12000,
+        "mysql " * 12000,
     ):
       with self.subTest(case=raw[:24]):
         start = time.process_time()
@@ -27171,6 +27172,24 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "docker login ghcr.io/org/node -u bob -p SECRET_123",
             "mysqldump --result-file=/var/backups/tar -pSECRET_123 db",
             "mysql -u root node -pSECRET_123",
+            # A registry, a table, or a second URL is an operand as well.
+            "docker login ghcr.io/robin/node -u bob -p SECRET_123",
+            "docker login docker -u bob -p SECRET_123",
+            "docker login ssh -u bob -p SECRET_123",
+            "podman login sshpass -u bob -p SECRET_123",
+            "mysqldump app node -pSECRET_123",
+            "curl a.example/x b.example/bin/node -u bob:SECRET_123",
+            "If curl fails, run docker login -u bob -p SECRET_123",
+            "When curl fails run docker login -u bob -p SECRET_123",
+            # The value of a flag may start with a sign that JSON uses.
+            "mysql -u root -h ::1 -pSECRET_123 db",
+            "redis-cli -h ::1 -a SECRET_123 ping",
+            "mysqldump -h ::1 -pSECRET_123 db",
+            "mariadb -h ::1 -pSECRET_123 db",
+            "curl --interface ::1 -u bob:SECRET_123 https://example.com",
+            "curl ::1 -u bob:SECRET_123",
+            "mysql -h db.example. node -pSECRET_123",
+            "curl -w ',' -u bob:SECRET_123 https://x.example",
             # A flag with no password, and another one after it.
             "mysql -p -pSECRET_123 db",
             "curl -u --user alice:SECRET_123 https://x.example",
@@ -27278,6 +27297,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "psql -d mysql -p 5432",
             "cp /var/lib/mysql -p /var/backups/backup",
             "cp -r . /var/lib/mysql -p /a",
+            "cp mysql -p /a",
             "docker exec -it mysql ps -p 1234",
             "docker run -d mysql:8 -p 3306:3306",
             "docker exec -u root mysql mkdir -p /a",
@@ -27288,6 +27308,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "psql -h mysql -p 5432 db",
             "psql -U me mysql -p 5432",
             "The mysql box is up. Use docker run -p 80:80 x",
+            "The mysql box is up. Use ssh -p 2222 host",
+            "When curl fails run docker run -p 8080:80 nginx",
         )
     ))
 
@@ -27301,6 +27323,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         '{"a": "mysql"\n, "b": "-p 22"}',
         '[["mysql" ] , "-p 22"]',
         '{"mysql" : "-p 22"}',
+        '["-u" , "mysql" , "-p 22"]',
     ):
       for text in (raw, json.dumps({"c": raw})):
         for surface, once in self._mapping_row_outputs(text).items():

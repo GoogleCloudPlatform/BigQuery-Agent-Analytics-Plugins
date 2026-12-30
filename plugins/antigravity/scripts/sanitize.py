@@ -20647,8 +20647,8 @@ _CLI_TOKEN_RE = re.compile(
     rf"|(?P<plain>(?:[^\s\\\"'`;|&<>()]|&(?=[^\s&])(?!{_CLI_NAMES}\s))+)"
     r"|(?P<end>&&|[`;|&()])"
 )
-# A sign between JSON strings, or a word between commands in prose.
-_CLI_NEXT_PHRASE_RE = re.compile(r"[,:}\]]|(?i:and|or|then)\Z")
+# A sign between JSON strings, but not an IPv6 address (`::1`).
+_CLI_JSON_SIGN_RE = re.compile(r"[,}\]]|:(?!:)")
 _CLI_PORTS_RE = re.compile(r"\d+:\d+")
 _CLI_DOMAIN_USER_RE = re.compile(r"[\w.-]{1,64}:")  # `ACME\\nina:PW`
 _CLI_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\(?!\\)")
@@ -20682,7 +20682,7 @@ class _CliString:
     self.value_flag_re = _NAME_VALUE_FLAG_RE
     self.is_value = False  # The next word belongs to the word before it.
     self.in_args = False  # A command whose arguments are no commands.
-    self.saw_flag = False
+    self.args_only = False  # No later word is a command, not even in prose.
     # What the next word is after docker or ssh: a "subcommand", an "image", or
     # a "target" (a host or a container).
     self.want = ""
@@ -20690,6 +20690,11 @@ class _CliString:
   def take_args(self) -> None:
     self.in_args = True
     self.value_flag_re = _ANY_FLAG_RE
+
+  def add_flag(self, flag_re: re.Pattern[str]) -> None:
+    self.args_only = True
+    if flag_re not in self.flags:
+      self.flags += (flag_re,)
 
 
 def _collect_short_flag_spans(
@@ -20756,7 +20761,6 @@ def _collect_short_flag_spans(
       flag = flag_re.match(text, start + len(quote), end)
       if flag is None:
         continue
-      line.saw_flag = True
       at = flag.end()
       if at + len(quote) == first_end:
         at = first_end
@@ -20769,22 +20773,24 @@ def _collect_short_flag_spans(
       else:
         line.pending = flag_re
       return
-    if _CLI_NEXT_PHRASE_RE.match(word) or (
-        # `Run ls -la, mysql -pPW`. A password is never missed by this, as only
-        # commands that take none end here.
-        line.in_args
-        and not line.flags
-        and word[-1:] in (",", ".", ":")
-        and word[-2:-1].isalnum()
+    ends_phrase = word[-1:] in (",", ".", ":") and word[-2:-1].isalnum()
+    if (
+        word.lower() in ("and", "or", "then")
+        or (not line.is_value and _CLI_JSON_SIGN_RE.match(word))
+        # `Run ls -la, mysql -pPW`. This misses no password, as only commands
+        # that take none end here.
+        or (ends_phrase and line.in_args and not line.flags)
     ):
       line.new_command()
+    elif ends_phrase and not line.is_value:
+      line.args_only = False
     if word == "--":
-      line.saw_flag = line.is_value = False  # `kubectl exec x -- mysql`
+      line.args_only = line.is_value = False  # `kubectl exec x -- mysql`
       return
     if line.want == "image" and word.startswith("--entrypoint="):
       word = word[len("--entrypoint=") :]  # This runs, not the image.
     if word.startswith("-"):
-      line.saw_flag = True
+      line.args_only = True
       line.is_value = line.value_flag_re.fullmatch(word) is not None
       return
     is_value, line.is_value = line.is_value, False
@@ -20803,7 +20809,7 @@ def _collect_short_flag_spans(
       else:
         line.take_args()
         if word == "login":
-          line.flags = (_LOGIN_PASSWORD_FLAG_RE,)
+          line.add_flag(_LOGIN_PASSWORD_FLAG_RE)
       return
     if want == "target":
       return
@@ -20815,7 +20821,7 @@ def _collect_short_flag_spans(
     if want:
       if flag_re is not None:
         line.take_args()
-        line.flags = (flag_re,)
+        line.add_flag(flag_re)
       return
     if not line.in_args:
       line.flags = ()  # The command that sshpass runs starts here.
@@ -20825,22 +20831,25 @@ def _collect_short_flag_spans(
       # Only prose has a command here (`Use ssh to run mysql -pPW`).
       if name_m.group(1) and not name_m.group(1).endswith(("bin/", "bin\\")):
         return
-      if line.saw_flag and (
-          not line.flags or flag_re in (None, _LOGIN_PASSWORD_FLAG_RE)
-      ):
+      if line.args_only:
+        # An argument is no new command. In prose it may be one, so its flags
+        # count as well.
+        if line.flags and flag_re is _LOGIN_PASSWORD_FLAG_RE:
+          line.want = "subcommand"
+        elif line.flags and flag_re is not None:
+          line.add_flag(flag_re)
         return
-    flags = line.flags
     line.new_command()
     line.value_flag_re = _VALUE_FLAG_RES.get(name, _ANY_FLAG_RE)
     if name == "ssh":
       line.want = "target"
     elif flag_re is _LOGIN_PASSWORD_FLAG_RE:
       line.want = "subcommand"
+    elif flag_re is None:
+      line.in_args = line.is_value = True
     else:
-      if flag_re is not None:
-        line.flags = (*(f for f in flags if f is not flag_re), flag_re)
-      if name != "sshpass":
-        line.in_args = line.is_value = True
+      line.add_flag(flag_re)
+      line.in_args = name != "sshpass"
 
   def _find_level(level: int) -> int:
     """Returns the innermost string with such quotes, or 0."""
