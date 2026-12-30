@@ -468,6 +468,33 @@ class CliAndE2ETests(unittest.TestCase):
             if not p.name.startswith(".")
         )
 
+    def test_enable_warns_about_an_unset_destination(self) -> None:
+        args = ["--workspace", str(self.workspace), "--config", str(self.config_path)]
+        enabled = self._run_cli(["enable", *args])
+        self.assertEqual(enabled.returncode, 0, enabled.stderr)
+        self.assertIn("No GCP project", enabled.stdout)
+        self.assertIn("--gcp-project", enabled.stdout)
+        status = self._run_cli(["status", *args])
+        self.assertEqual(status.returncode, 0, status.stderr)
+        for result in (enabled, status):
+            self.assertIn("<unset>.agent_analytics.agent_events", result.stdout)
+
+    def test_enable_shows_saved_and_effective_dry_run(self) -> None:
+        args = ["--workspace", str(self.workspace), "--config", str(self.config_path)]
+        result = self._run_cli(
+            ["enable", "--global", "--dry-run", *args],
+            extra_env={"BQAA_PROJECT_ID": "demo-gcp", "BQAA_DRY_RUN": "false"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("demo-gcp.agent_analytics.agent_events", result.stdout)
+        self.assertNotIn("No GCP project", result.stdout)
+        self.assertIn("Saved dry_run=true", result.stdout)
+        self.assertIn("dry_run=False", result.stdout)
+
+        status = self._run_cli(["status", "--json", *args])
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertTrue(json.loads(status.stdout)["dry_run"])
+
     def test_enable_projects_status_disable_and_argparse_parity(self) -> None:
         # 1. Enable per-workspace project rule in global config
         r1 = self._run_cli([
