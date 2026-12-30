@@ -90,6 +90,7 @@ check "the views keep to this mod's rows" test "$(grep -cF "AND JSON_VALUE(attri
 check 'no placeholder is left' lacks '{' "$log"
 check 'queries are standard SQL in the location' has 'bq --quiet --project_id=my-gcp-project query --use_legacy_sql=false --location=US' "$log"
 check 'three queries in all: the table, then the two views' test "$(grep -c -- '--- sql' "$log")" -eq 3
+check 'at the end it says that it is done and where the mod writes' has 'Done. The mod writes to my-gcp-project.agent_analytics.agent_events' "$log.out"
 check 'default solo output points to setup.sh --team and docs/service-account-auth.md' has 'setup.sh --team' "$log.out"
 check 'default solo output omits the full team bootstrap command' lacks 'setup_gcp_prereqs.py' "$log.out"
 
@@ -131,6 +132,9 @@ log="$work/dry.log"
 check 'a dry run succeeds' env SETUP_ARGS=--dry-run bash -c "$(declare -f run_setup); work='$work'; plugin='$plugin'; run_setup '$log' BQAA_PROJECT_ID=my-gcp-project BQAA_DATASET=agent_analytics"
 check 'a dry run makes no bq call' test ! -s "$log"
 check 'a dry run prints the view SQL' has 'CREATE OR REPLACE VIEW `my-gcp-project.agent_analytics_reporting.daily_usage_by_model`' "$log.out"
+check 'a dry run does not say that it is done' lacks 'Done.' "$log.out"
+check 'a dry run does not say that the mod writes to the table' lacks 'The mod writes to' "$log.out"
+check 'a dry run says at the end that it made no changes' has 'Dry run complete: no changes were made.' "$log.out"
 
 dry_team_log="$work/dry-team.log"
 check 'a --dry-run --team run succeeds' env SETUP_ARGS='--dry-run --team' bash -c "$(declare -f run_setup); work='$work'; plugin='$plugin'; run_setup '$dry_team_log' BQAA_PROJECT_ID=my-gcp-project BQAA_DATASET=agent_analytics"
