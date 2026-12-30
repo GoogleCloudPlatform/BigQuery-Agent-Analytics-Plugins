@@ -2666,3 +2666,102 @@ test('/bqaa-status and /bqaa-backfill cancel all command timers (0 leaked timers
   expect(commandTimerHandles).toBeGreaterThanOrEqual(4)
   expect(commandTimersCancelledOrFired).toBe(commandTimerHandles)
 })
+
+test('/bqaa-status surfaces upfront identifier syntax config notices without waiting for BigQuery HTTP 400', { options: { project: 'My_Project', dataset: 'agent-analytics', table: 'bad.table', location: 'us east' } }, async ($, on) => {
+  const world = setUp(on)
+  await $.session.start({ surface: 'web', isInteractive: true, cwd: '/work/my-repo' })
+  const out = await statusText($)
+  expect(out).toContain('config notice: project does not match GCP project ID syntax')
+  expect(out).toContain('config notice: dataset does not match BigQuery dataset ID syntax')
+  expect(out).toContain('config notice: table does not match BigQuery table ID syntax')
+  expect(out).toContain('config notice: location does not match BigQuery location syntax')
+  expect(world.fetches.length).toBe(0)
+})
+
+test('/bqaa-status rejects unknown arguments with usage and redacts secret-shaped args without sending HTTP requests', { options: OPTIONS }, async ($, on) => {
+  const world = setUp(on)
+  await $.session.start({ surface: 'web', isInteractive: true, cwd: '/work/my-repo' })
+
+  const unknown = (await $.command.run({ command: 'bqaa-status', args: 'bogus', ...COMMAND })).text ?? ''
+  expect(unknown).toContain('unknown /bqaa-status argument')
+  expect(unknown).toContain('bogus')
+  expect(unknown).toContain('Usage: /bqaa-status [check]')
+
+  const extra = (await $.command.run({ command: 'bqaa-status', args: 'check extra', ...COMMAND })).text ?? ''
+  expect(extra).toContain('unknown /bqaa-status argument')
+  expect(extra).toContain('Usage: /bqaa-status [check]')
+
+  const secret = ['Hunter2', 'Secret', 'Pass!'].join('')
+  const withSecret = (await $.command.run({ command: 'bqaa-status', args: `--password=${secret}`, ...COMMAND })).text ?? ''
+  expect(withSecret).toContain('unknown /bqaa-status argument')
+  expect(withSecret).not.toContain('Hunter2')
+  expect(world.fetches.length).toBe(0)
+})
+
+test('/bqaa-status check explicitly notes when skipped under dry-run, disabled, or unconfigured modes', { options: { ...OPTIONS, dryRun: true } }, async ($, on) => {
+  const world = setUp(on)
+  await $.session.start({ surface: 'web', isInteractive: true, cwd: '/work/my-repo' })
+  const out = await statusCheck($)
+  expect(out).toContain('destination check: skipped (dry-run mode is active)')
+  expect(world.fetches.length).toBe(0)
+})
+
+test('/bqaa-status check explicitly notes when skipped because capture is disabled', { options: { ...OPTIONS, enabled: false } }, async ($, on) => {
+  const world = setUp(on)
+  await $.session.start({ surface: 'web', isInteractive: true, cwd: '/work/my-repo' })
+  const out = await statusCheck($)
+  expect(out).toContain('destination check: skipped (capture is disabled)')
+  expect(world.fetches.length).toBe(0)
+})
+
+test('/bqaa-status check explicitly notes when skipped because project and dataset are not configured', { options: {} }, async ($, on) => {
+  const world = setUp(on)
+  await $.session.start({ surface: 'web', isInteractive: true, cwd: '/work/my-repo' })
+  const out = await statusCheck($)
+  expect(out).toContain('destination check: skipped (project and dataset are not configured)')
+  expect(world.fetches.length).toBe(0)
+})
+
+test('/bqaa-backfill rejects unknown arguments with usage without starting a backfill', { options: OPTIONS }, async ($, on) => {
+  const world = setUp(on)
+  await $.session.start({ surface: 'web', isInteractive: true, cwd: '/work/my-repo' })
+
+  const typo = (await $.command.run({ command: 'bqaa-backfill', args: 'froce', ...COMMAND })).text ?? ''
+  expect(typo).toContain('unknown /bqaa-backfill argument')
+  expect(typo).toContain('froce')
+  expect(typo).toContain('Usage: /bqaa-backfill [force] [wait]')
+
+  const mixed = (await $.command.run({ command: 'bqaa-backfill', args: 'force bogus', ...COMMAND })).text ?? ''
+  expect(mixed).toContain('unknown /bqaa-backfill argument')
+  expect(mixed).toContain('bogus')
+  expect(mixed).toContain('Usage: /bqaa-backfill [force] [wait]')
+  expect(world.fetches.length).toBe(0)
+})
+
+test('/bqaa-status and /bqaa-backfill .catch handlers recover safely from unexpected internal errors', { options: OPTIONS }, async ($, on) => {
+  setUp(on)
+  await $.session.start({ surface: 'web', isInteractive: true, cwd: '/work/my-repo' })
+
+  const throwingStatus = { command: 'bqaa-status', args: '', ...COMMAND }
+  Object.defineProperty(throwingStatus, 'args', {
+    enumerable: true,
+    get() {
+      throw new Error('injected status boom')
+    },
+  })
+  const statusOut = (await $.command.run(throwingStatus)).text ?? ''
+  expect(statusOut).toContain('internal error while running /bqaa-status')
+
+  const throwingBackfill = { command: 'bqaa-backfill', args: '', ...COMMAND }
+  Object.defineProperty(throwingBackfill, 'args', {
+    enumerable: true,
+    get() {
+      throw new Error('injected backfill boom')
+    },
+  })
+  const backfillOut = (await $.command.run(throwingBackfill)).text ?? ''
+  expect(backfillOut).toContain('internal error while running /bqaa-backfill')
+
+  const after = await statusText($)
+  expect(after).toContain('internal errors (skipped bookkeeping): 2')
+})
