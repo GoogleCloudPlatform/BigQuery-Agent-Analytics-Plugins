@@ -19219,19 +19219,34 @@ def _clamp_token_end_to_nul(
   return end
 
 
+class _LazyPattern:
+  """A pattern that is compiled when it is first used. Each hook is a new
+  process, and the patterns below, which are long, are of use only when the text
+  has a command that takes a password in a short flag."""
+
+  def __init__(self, pattern: str) -> None:
+    self.pattern = pattern
+
+  def __getattr__(self, name: str) -> Any:
+    # Only for a name that is not set yet, so once for each method.
+    value = getattr(re.compile(self.pattern), name)
+    setattr(self, name, value)
+    return value
+
+
 # Commands that take a password in a short flag, and the flag that takes it.
 # Other commands use the same letters for other things (`mkdir -p`, `ls -a`,
 # `ssh -p 22`), so a short flag counts only after one of these. Flags without
 # a value may come before the letter (`curl -sSu`). Which ones take none depends
 # on the client: `mysql -r` does not, `mysqldump -r` takes the name of a file.
-_MYSQL_PASSWORD_FLAG_RE = re.compile(r"-[?ABCEGHILNTUVWXbcfijnoqrstvw]*p")
+_MYSQL_PASSWORD_FLAG_RE = _LazyPattern(r"-[?ABCEGHILNTUVWXbcfijnoqrstvw]*p")
 # `-s` is no flag here, but one that is easy to take over from mysql.
-_DUMP_PASSWORD_FLAG_RE = re.compile(r"-[?ABCEFHKMNQRVWXYacdefilnqstvxy]*p")
-_LOGIN_PASSWORD_FLAG_RE = re.compile(r"-p")
-_REDIS_PASSWORD_FLAG_RE = re.compile(r"-a")
-_SHORT_PASSWORD_FLAGS: dict[str, re.Pattern[str]] = {
+_DUMP_PASSWORD_FLAG_RE = _LazyPattern(r"-[?ABCEFHKMNQRVWXYacdefilnqstvxy]*p")
+_LOGIN_PASSWORD_FLAG_RE = _LazyPattern(r"-p")
+_REDIS_PASSWORD_FLAG_RE = _LazyPattern(r"-a")
+_SHORT_PASSWORD_FLAGS: dict[str, _LazyPattern] = {
     # These take `user:password`.
-    "curl": re.compile(
+    "curl": _LazyPattern(
         r"-[#0-46aBfgGiIjJklLMnNOpqRsSvVZ]*[uU]"
         r"|--(?:proxy-)?user(?![A-Za-z0-9_-])"
     ),
@@ -19239,7 +19254,7 @@ _SHORT_PASSWORD_FLAGS: dict[str, re.Pattern[str]] = {
     "mysqldump": _DUMP_PASSWORD_FLAG_RE,
     "mariadb": _MYSQL_PASSWORD_FLAG_RE,
     "mariadb-dump": _DUMP_PASSWORD_FLAG_RE,
-    "sshpass": re.compile(r"-[ev]*p"),
+    "sshpass": _LazyPattern(r"-[ev]*p"),
     # Only after `login`, as `docker run -p` publishes a port.
     "docker": _LOGIN_PASSWORD_FLAG_RE,
     "podman": _LOGIN_PASSWORD_FLAG_RE,
@@ -19251,7 +19266,7 @@ _MYSQL_CLIENTS = frozenset({"mysql", "mysqldump", "mariadb", "mariadb-dump"})
 # The first plain word after these is the command that sshpass runs, or the
 # subcommand of docker. The flags here take a value, which is not that word.
 # One may come last in a bundle (`sshpass -vP "assword:"`).
-_DOCKER_VALUE_FLAG_RE = re.compile(
+_DOCKER_VALUE_FLAG_RE = _LazyPattern(
     r"(?:-[Drv]*[Hcl]"
     r"|--(?:config|connection|context|host|log-level|tlscacert|tlscert|tlskey"
     # Of podman alone, which some systems also install as `docker`.
@@ -19261,19 +19276,19 @@ _DOCKER_VALUE_FLAG_RE = re.compile(
     r"|storage-driver|storage-opt|tls-ca|tls-cert|tls-details|tls-key|tmpdir"
     r"|url|volumepath))\Z"
 )
-_FIRST_WORD_VALUE_FLAGS: dict[str, re.Pattern[str]] = {
-    "sshpass": re.compile(r"-[Vehv]*([Pdf])\Z"),
+_FIRST_WORD_VALUE_FLAGS: dict[str, _LazyPattern] = {
+    "sshpass": _LazyPattern(r"-[Vehv]*([Pdf])\Z"),
     "docker": _DOCKER_VALUE_FLAG_RE,
     "podman": _DOCKER_VALUE_FLAG_RE,
 }
 # The other short flags that take a value, which may be `--` (`curl -d '--'`).
-_MYSQL_VALUE_FLAG_RE = re.compile(r"-[^DehPSu]*[DehPSu]\Z")
-_DUMP_VALUE_FLAG_RE = re.compile(r"-[^hPrSTuw]*[hPrSTuw]\Z")
-_LOGIN_VALUE_FLAG_RE = re.compile(r"-[pu]\Z")
-_REDIS_VALUE_FLAG_RE = re.compile(r"-[adDhinprstuX]\Z")
+_MYSQL_VALUE_FLAG_RE = _LazyPattern(r"-[^DehPSu]*[DehPSu]\Z")
+_DUMP_VALUE_FLAG_RE = _LazyPattern(r"-[^hPrSTuw]*[hPrSTuw]\Z")
+_LOGIN_VALUE_FLAG_RE = _LazyPattern(r"-[pu]\Z")
+_REDIS_VALUE_FLAG_RE = _LazyPattern(r"-[adDhinprstuX]\Z")
 _CURL_VALUE_LETTERS = "AbcCdDeEFHKmoPQrtTuUwxXyYz"
-_SHORT_VALUE_FLAGS: dict[str, re.Pattern[str]] = {
-    "curl": re.compile(
+_SHORT_VALUE_FLAGS: dict[str, _LazyPattern] = {
+    "curl": _LazyPattern(
         rf"-[^{_CURL_VALUE_LETTERS}]*[{_CURL_VALUE_LETTERS}]\Z"
     ),
     "mysql": _MYSQL_VALUE_FLAG_RE,
@@ -19297,7 +19312,7 @@ _SHORT_FLAG_CMD_INITIALS = "".join(
     sorted({name[0] + name[0].upper() for name in _SHORT_PASSWORD_FLAGS})
 )
 # `<url>`, which stands for a value.
-_CLI_PLACEHOLDER_RE = re.compile(
+_CLI_PLACEHOLDER_RE = _LazyPattern(
     r"<[^\s\\\"'`;|&<>()]+>(?![^\s\\\"'`;|&<>()])"
 )
 # A line break, also in JSON text and in JSON text inside of that.
@@ -19314,7 +19329,7 @@ _CMD_JOIN = (
     rf"|(?<!{_HORIZ_WS_RE_CLASS})(?<!\\t)(?<!\^)\^(?:{_CMD_CRLF}"
     rf"|{_CMD_LF}(?={_HORIZ_WS_RE_CLASS}|\\+t)))"
 )
-_CMD_JOIN_RE = re.compile(_CMD_JOIN)
+_CMD_JOIN_RE = _LazyPattern(_CMD_JOIN)
 # The space between two words, and a character of a word.
 _CMD_GAP = (
     rf"(?:{_HORIZ_WS_RE_CLASS}|\\\r?\n|\\\\(?:\\r)?\\n|\\+t|{_CMD_JOIN})+"
@@ -19368,24 +19383,28 @@ _CMD_NAME_END = (
     rf"|>{_CMD_TARGET_GAP}(?!(?ai:select)\b|/\*)"
     rf"(?:\\*[\"']|{_CMD_CHAR}*[./]|{_CMD_CHAR}+{_CMD_GAP}-))"
 )
+# A text without this has no such command, so nothing else is compiled for it.
+_SHORT_FLAG_NAME_RE = re.compile(
+    rf"(?=[{_SHORT_FLAG_CMD_INITIALS}])(?ai:{_SHORT_FLAG_CMD_NAMES})"
+)
 # Windows finds a program by any letter case of its name (`CURL.EXE`), but only
 # ASCII letters count, as others (a dotted capital I) make another name. The
 # quote of a quoted path may come after it, escaped in JSON or `sh -c "..."`,
 # and then another string (`"mysql"" -pPW"`).
 # The first letter is checked first, as that makes the search much faster.
-_SHORT_FLAG_CMD_RE = re.compile(
+_SHORT_FLAG_CMD_RE = _LazyPattern(
     rf"(?=[{_SHORT_FLAG_CMD_INITIALS}])"
     r"(?:(?<![A-Za-z0-9_=.-])|(?<=\\[rnt])|(?<=--entrypoint=))"
     rf"((?ai:{_SHORT_FLAG_CMD_NAMES}))(?:\.(?ai:exe))?"
     rf"(?=(?:\\*[\"'])*{_CMD_NAME_END})"
 )
-_CMD_NAME_RE = re.compile(rf"(?:{_CMD_NAMES})(?:\.(?ai:exe))?{_CMD_NAME_END}")
-_CMD_WORD_RE = re.compile(
+_CMD_NAME_RE = _LazyPattern(rf"(?:{_CMD_NAMES})(?:\.(?ai:exe))?{_CMD_NAME_END}")
+_CMD_WORD_RE = _LazyPattern(
     r"(?:(?:~|\.\.?|[A-Za-z]:)?[/\\](?:[^\s\"'`;|&<>()]*[/\\])?)?"
     rf"({_CMD_NAMES})(?:\.(?ai:exe))?\Z"
 )
 # The end of a path of a program.
-_CMD_PATH_END_RE = re.compile(
+_CMD_PATH_END_RE = _LazyPattern(
     rf"[/\\](?ai:{_SHORT_FLAG_CMD_NAMES})(?:\.(?ai:exe))?\Z"
 )
 # The words before a command: the start of one, and a whole one, which may have
@@ -19436,7 +19455,7 @@ _CMD_HOLDER = (
 )
 # Before such a name (`docker exec -it mysql mkdir -p a`, `ssh me@mysql ls`),
 # also in a flag (`sudo -u mysql mkdir -p a`, `kubectl exec pod -c mysql ls`).
-_CMD_IS_NAME_RE = re.compile(
+_CMD_IS_NAME_RE = _LazyPattern(
     rf"(?:{_CMD_HOLDER}{_CMD_GAP}(?:(?:{_CMD_CHAR}*[/@])?"
     rf"|(?!-){_CMD_ARG}{_CMD_EXEC_FLAG}*{_CMD_GAP}(?:-c|--container){_CMD_GAP})"
     rf"|(?:(?<=\s)|(?<=\\t))(?:-[ghUu]|--(?:group|host|hostname|user)){_CMD_GAP})\Z"
@@ -19444,7 +19463,7 @@ _CMD_IS_NAME_RE = re.compile(
 # Before the name of a host, an account, or a database whose port may come after
 # it (`psql -h mysql -p 5432`, `ssh -l mysql -p 22`), and such a port. After
 # `--` comes another command (`wait-for-it.sh db:1 -- mysql -h mysql -pPW`).
-_CMD_PORT_OWNER_RE = re.compile(
+_CMD_PORT_OWNER_RE = _LazyPattern(
     rf"{_CMD_BEGIN}(?:{_CMD_SSH}{_CMD_GAP}"
     rf"(?:-[{_CMD_SSH_SWITCHES}]*l{_CMD_GAP}|(?:{_CMD_CHAR}*@)?)"
     r"|(?:pg(?:_\w+|bench|cli)|psql|wait-for-it(?:\.sh)?"
@@ -19452,12 +19471,12 @@ _CMD_PORT_OWNER_RE = re.compile(
     rf"(?:{_CMD_GAP}(?!--[\s\\]){_CMD_ARG})*?{_CMD_GAP}"
     rf"(?:-\w*[dhU]|--(?:dbname|host|username)){_CMD_GAP})\Z"
 )
-_CMD_PORT_RE = re.compile(
+_CMD_PORT_RE = _LazyPattern(
     rf"(?<=p)(?:{_CMD_GAP})?(?:(\\*[\"'])\d{{1,5}}\1|\d{{1,5}}){_CMD_WORD_END}"
 )
 # Before a command that another one runs (`docker exec db`, `sudo -u app`), or
 # that a sentence says to run.
-_CMD_IS_RUN_RE = re.compile(
+_CMD_IS_RUN_RE = _LazyPattern(
     rf"(?:{_CMD_HOLDER}{_CMD_GAP}(?!-){_CMD_ARG}{_CMD_EXEC_FLAG}*"
     rf"|{_CMD_BEGIN}(?:[Ee]xecute|[Rr]un|[Tt]ry)"
     rf"|{_CMD_BEGIN}{_CMD_WRAPPERS}(?:{_CMD_GAP}(?:-{_CMD_CHAR}+"
@@ -19466,17 +19485,17 @@ _CMD_IS_RUN_RE = re.compile(
     rf"{_CMD_GAP}(?:[^\s\"'`;|&<>()]*[/\\])?\Z"
 )
 # What comes right after these when they are no operand.
-_LOGIN_START_RE = re.compile(
+_LOGIN_START_RE = _LazyPattern(
     rf"{_CMD_GLOBAL_FLAG}{{0,8}}(?:\s|\\+[rnt\r\n])+login\b"
 )
-_CMD_START_RES: dict[str, re.Pattern[str]] = {
-    "sshpass": re.compile(r"(?:\s|\\+[rnt\r\n])+-[defpPv]"),
+_CMD_START_RES: dict[str, _LazyPattern] = {
+    "sshpass": _LazyPattern(r"(?:\s|\\+[rnt\r\n])+-[defpPv]"),
     "docker": _LOGIN_START_RE,
     "podman": _LOGIN_START_RE,
 }
 # Before a command at the start of a command line, not in the middle of a
 # sentence or of another command (`docker exec mysql`).
-_CMD_POSITION_RE = re.compile(
+_CMD_POSITION_RE = _LazyPattern(
     r"(?:\A|[\r\n;|&(`\"'$>#{:]|\\[rn]|(?<=\s)--(?=[\s\\])"
     r"|\b[A-Za-z_][A-Za-z0-9_]*=[^\s\"'`;|&<>()\\]*)(?:[ \t]|\\+t)*"
     r"(?:[^\s\"'`;|&<>()]*[/\\])?\Z"
@@ -19487,20 +19506,20 @@ _PROSE_BEFORE_CMD = frozenset({
     "through", "try", "use", "using", "via", "with",
 })
 # `docker run --name mysql -p 3306:3306`: the word names a container or host.
-_NAME_FLAG_BEFORE_RE = re.compile(
+_NAME_FLAG_BEFORE_RE = _LazyPattern(
     r"--(?:hostname|link|name|net|network|network-alias)"
     r"(?:=|(?:[ \t]|\\+t)+)(?:\\*[\"'])?\Z"
 )
 # `docker run --user mysql -p 3306:3306`: the word names the user or group in
 # the container, and `-p` is a flag of docker up to the name of the image.
-_CMD_RUN_USER_RE = re.compile(
+_CMD_RUN_USER_RE = _LazyPattern(
     rf"{_CMD_BEGIN}(?:compose|container|docker|docker-compose|nerdctl|podman)"
     rf"(?:\.exe)?{_CMD_GLOBAL_FLAG}*{_CMD_GAP}(?:create|run){_CMD_EXEC_FLAG}*"
     rf"{_CMD_GAP}(?:-[diPqTt]*[hu]|--user)(?:=|{_CMD_GAP})(?:\\*[\"'])?"
     r"(?:[\w.-]+:)?\Z"
 )
 # A flag there. The value of one in the group is the next word.
-_CMD_RUN_FLAG_RE = re.compile(
+_CMD_RUN_FLAG_RE = _LazyPattern(
     rf"-(?:(-(?!{_CMD_SWITCH})[\w-]+|[diPqTt]*[^\W\ddiPqTt])\Z)?"
 )
 # `docker run --entrypoint=mysql -p 1:1 mysql:8 -pPW`: the word names a command
@@ -19510,14 +19529,14 @@ _CMD_ENTRYPOINT = (
     r"(?<![\w-])(?:(?<=([\"']))--entrypoint="
     rf"|--entrypoint(?:=|{_CMD_GAP})(\\*[\"'])?)(?:{_CMD_CHAR}*/)?"
 )
-_CMD_ENTRYPOINT_BEFORE_RE = re.compile(rf"{_CMD_ENTRYPOINT}\Z")
-_CMD_ENTRYPOINT_RE = re.compile(
+_CMD_ENTRYPOINT_BEFORE_RE = _LazyPattern(rf"{_CMD_ENTRYPOINT}\Z")
+_CMD_ENTRYPOINT_RE = _LazyPattern(
     rf"{_CMD_ENTRYPOINT}(?ai:{_SHORT_FLAG_CMD_NAMES}){_CMD_WORD_END}"
 )
 # `sudo -u mysql -i curl`: the word names an account or a host, and the flags
 # after it are those of sudo up to the command.
 _CMD_SUDO_SWITCHES = "ABbEeHiKklNnPSsVv"
-_CMD_SUDO_USER_RE = re.compile(
+_CMD_SUDO_USER_RE = _LazyPattern(
     rf"{_CMD_BEGIN}(?:doas|sudo)(?:{_cmd_flags(_CMD_SUDO_SWITCHES)}"
     rf"|{_CMD_GAP}[A-Za-z_]\w*=(?:{_CMD_ARG})?)*{_CMD_GAP}"
     rf"(?:-[{_CMD_SUDO_SWITCHES}]*[ghUu]|--(?:group|host|other-user|user))"
@@ -19528,89 +19547,89 @@ _CMD_SUDO_USER_RE = re.compile(
 _CMD_SUDO_WORD = (
     rf"[A-Za-z_]\w*=|((?:[^\s\"'`;|&<>()]*/)?{_CMD_WRAPPERS})\Z"
 )
-_CMD_SUDO_FLAG_RE = re.compile(
+_CMD_SUDO_FLAG_RE = _LazyPattern(
     r"-(?!-\Z)(?:(-(?:chdir|chroot|close-from|command-timeout|group|host"
     r"|other-user|prompt|role|type|user)"
     rf"|[{_CMD_SUDO_SWITCHES}]*[CDghpRrTtUu])\Z)?|{_CMD_SUDO_WORD}"
 )
 # A command line of `docker`, `sudo`, `sshpass` and the like up to a word that
 # has a flag right before it.
-_CMD_FLAG_BEFORE_RE = re.compile(
+_CMD_FLAG_BEFORE_RE = _LazyPattern(
     rf"{_CMD_BEGIN}(?:{_CMD_CONTAINERS}|{_CMD_WRAPPERS}|sshpass)(?:\.exe)?"
     rf"(?:{_CMD_GAP}{_CMD_ARG})*?{_CMD_GAP}-{_CMD_CHAR}+{_CMD_GAP}\Z"
 )
 # `env -u NAME`, `time -p`, `nice -n 5`, `timeout 5`.
-_CMD_WRAPPER_FLAG_RE = re.compile(
+_CMD_WRAPPER_FLAG_RE = _LazyPattern(
     rf"-(?!-\Z)(?:([A-Za-z]*[Cu])\Z)?|{_CMD_SUDO_WORD}|\d[\w.]*\Z"
 )
 # Which flags take a value there.
-_CMD_OWN_FLAG_RES: dict[str, re.Pattern[str]] = {
+_CMD_OWN_FLAG_RES: dict[str, _LazyPattern] = {
     **dict.fromkeys(_CMD_CONTAINERS[3:-1].split("|"), _CMD_RUN_FLAG_RE),
     **dict.fromkeys(_CMD_WRAPPERS[3:-1].split("|"), _CMD_WRAPPER_FLAG_RE),
     "sudo": _CMD_SUDO_FLAG_RE,
     "sshpass": _FIRST_WORD_VALUE_FLAGS["sshpass"],
 }
-_CMD_WRAPPER_NEXT_RE = re.compile(
+_CMD_WRAPPER_NEXT_RE = _LazyPattern(
     rf"(?:[^\s\"'`;|&<>()]*/)?{_CMD_WRAPPERS}{_CMD_WORD_END}"
 )
 # The start of a path to data or settings, not to a program, as in
 # `find /var/lib/mysql -print` and `docker run -v db:/data/mysql -p 1:1`.
-_DATA_PATH_BEFORE_RE = re.compile(
+_DATA_PATH_BEFORE_RE = _LazyPattern(
     rf"(?:(?:(?<![\w.~-])|(?<=\\[rnt])){_DATA_DIR}"
     r"|(?:-v|--volume)(?:=|(?:[ \t]|\\+t)+)(?:\\*[\"'])?"
     rf"[^\s\"'`;|&<>()]*:/){_DATA_SUBDIRS}\Z"
 )
 # Punctuation that ends a sentence (`Type mysql -p.`) or stands for a value.
-_SENTENCE_MARK_RE = re.compile(r"[.,:;]|\.{3}|[?!]{1,3}")
+_SENTENCE_MARK_RE = _LazyPattern(r"[.,:;]|\.{3}|[?!]{1,3}")
 # The space between two words, with line continuations, in JSON text too.
-_CLI_GAP_RE = re.compile(
+_CLI_GAP_RE = _LazyPattern(
     rf"(?:{_HORIZ_WS_RE_CLASS}|\\\r?\n|\\\\(?:\\r)?\\n|{_CMD_JOIN})+"
 )
-_CLI_PLAIN_RE = re.compile(r"[^\s\\\"'`;|&<>()]*")
+_CLI_PLAIN_RE = _LazyPattern(r"[^\s\\\"'`;|&<>()]*")
 # `2>/dev/null` up to its target. `<(...)` is a part of a word.
-_CLI_REDIRECT_RE = re.compile(
+_CLI_REDIRECT_RE = _LazyPattern(
     rf"(?!{_CLI_PLACEHOLDER_RE.pattern})"
     r"(?:(?:\d{1,3}|\{\w+\})?(?:<<<|<<-?|<>|>>|>\||[<>]&|[<>](?!\())|&>>?)"
 )
 # A redirection right after a flag (`-u>/dev/null`). Digits there are a value.
-_CLI_FLAG_REDIRECT_RE = re.compile(rf"(?!{_HTML_TAG})[<>&]")
+_CLI_FLAG_REDIRECT_RE = _LazyPattern(rf"(?!{_HTML_TAG})[<>&]")
 # A tag in front of a command that takes a password (`<p>mysql -pPW</p>`).
-_CLI_TAG_RE = re.compile(
+_CLI_TAG_RE = _LazyPattern(
     rf"<\w+(?:{_HTML_ATTRS}|\s*/?)>{_CMD_PROGRAM}"
     rf"(?ai:{_SHORT_FLAG_CMD_NAMES})(?:\.(?ai:exe))?{_CMD_NAME_END}"
 )
 # `&` in a URL with no quotes (`x?a=1&b=2`) or in `2>&1`, not between commands.
-_CLI_GLUED_AMP_RE = re.compile(
+_CLI_GLUED_AMP_RE = _LazyPattern(
     r"&(?=[^\s&])(?!(?:(?:~|\.\.?)?/(?:[^\s\"'`;|&<>()]*/)?)?"
     rf"{_CMD_NAME_RE.pattern})"
 )
 # A backslash at the end of a line, in JSON text too.
-_CLI_LINE_JOIN_RE = re.compile(r"\\\r?\n|\\\\(?:\\r)?\\n")
+_CLI_LINE_JOIN_RE = _LazyPattern(r"\\\r?\n|\\\\(?:\\r)?\\n")
 # A word that is no part of the one before such a line end. The group holds the
 # path of a program.
-_CLI_NEW_WORD_RE = re.compile(
+_CLI_NEW_WORD_RE = _LazyPattern(
     rf"(?:\\*[\"'])?(?:-|login(?!{_CMD_CHAR}))"
     r"|((?:\\*[\"'](?:[^\"'\r\n]{0,120}[/\\])?|[^\s\"'`;|&<>()]{0,120}[/\\])?)"
     rf"(?:{_CMD_NAMES})(?:\.(?ai:exe))?(?!{_CMD_CHAR})"
 )
-_CLI_DRIVE_RE = re.compile(r"(?<![A-Za-z])[A-Za-z]:\\")
-_CLI_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\(?!\\)")
-_CLI_QUOTE_RE = re.compile(r"\\*[\"']")
-_CLI_QUOTES_RE = re.compile(r"(\\*[\"'])(?:\\*[\"'])*")
-_CLI_PROCESS_SUBST_RE = re.compile(r"[<>]\(")
-_CLI_DOLLAR_RE = re.compile(r"\\*\$(?=\\*[\"'])")
+_CLI_DRIVE_RE = _LazyPattern(r"(?<![A-Za-z])[A-Za-z]:\\")
+_CLI_WINDOWS_PATH_RE = _LazyPattern(r"[A-Za-z]:\\(?!\\)")
+_CLI_QUOTE_RE = _LazyPattern(r"\\*[\"']")
+_CLI_QUOTES_RE = _LazyPattern(r"(\\*[\"'])(?:\\*[\"'])*")
+_CLI_PROCESS_SUBST_RE = _LazyPattern(r"[<>]\(")
+_CLI_DOLLAR_RE = _LazyPattern(r"\\*\$(?=\\*[\"'])")
 # Quotes, line breaks (the letter of an escaped one), and `$(`.
-_QUOTE_OR_BREAK_RE = re.compile(r"[\"'\r\n]|(?<=\\)[rn]|\$\(")
-_QUOTE_OR_PAREN_RE = re.compile(r"[\"'\r\n()]|(?<=\\)[rn]")
+_QUOTE_OR_BREAK_RE = _LazyPattern(r"[\"'\r\n]|(?<=\\)[rn]|\$\(")
+_QUOTE_OR_PAREN_RE = _LazyPattern(r"[\"'\r\n()]|(?<=\\)[rn]")
 # A mask of another pass may have a colon of its own.
-_QUOTE_OR_COLON_RE = re.compile(
+_QUOTE_OR_COLON_RE = _LazyPattern(
     rf"[\"':`]|\$\(|{_EXACT_REDACTED_TOKEN_RE.pattern}"
 )
 # After the quote that closes a JSON string, not one that opens a word. The
 # first group holds the backslashes of the next quote, and the second one those
 # of the quote that closes the text around it.
 _JSON_LITERAL = r"(?:-?\d[\d.eE+-]*|true|false|null)"
-_JSON_NEXT_RE = re.compile(
+_JSON_NEXT_RE = _LazyPattern(
     rf"\s*(?:[,:]\s*(?:(\\*)\"|[\[{{]|{_JSON_LITERAL}\s*[,}}\]])"
     rf"|[,:]\s*{_JSON_LITERAL}\s*(?:[\r\n]|\\+[nr]|(\\*)\"|\Z)"
     r"|[}\]](?!\w)|\Z)"
@@ -19618,42 +19637,42 @@ _JSON_NEXT_RE = re.compile(
 # What comes after the brackets that such a quote may have right after it: a
 # value or the end of the line. The group holds the backslashes of an escaped
 # line break.
-_JSON_MORE_RE = re.compile(
+_JSON_MORE_RE = _LazyPattern(
     rf"\s*(?:[}}\]]\s*)*(?:[,:][\s\[{{]*(?:\\*\"|[}}\]]|{_JSON_LITERAL}(?!\w))"
     r"|[\r\n]|(\\+)[nr]|\Z)"
 )
 # The rest of a line of JSON text after such a quote, with no other string. A
 # literal is a value there only when a sign comes after it.
-_JSON_REST_RE = re.compile(
+_JSON_REST_RE = _LazyPattern(
     rf"(?:[ \t,:{{}}\[\]]|{_JSON_LITERAL}[ \t]*(?=[,}}\]]))*(?:[\r\n\\\"']|\Z)"
 )
 # `-sSu'a b'`: the quote after bundled flags opens a value.
-_SHORT_FLAG_BUNDLE_RE = re.compile(r"(?:(?<![\w-])|(?<=\\[nrt]))-[#\w]+\Z")
+_SHORT_FLAG_BUNDLE_RE = _LazyPattern(r"(?:(?<![\w-])|(?<=\\[nrt]))-[#\w]+\Z")
 # A flag or a URL after a password in the same string. With no URL, a word like
 # `-pw` is a part of the password of curl, which needs a URL.
-_CLI_ARG_NEXT_RE = re.compile(r"\s(?:-|\\*[\"']?\w+://)")
-_CLI_URL_NEXT_RE = re.compile(r"\s\\*[\"']?\w+://")
-_CLI_FLAG_NEXT_RE = re.compile(r"\s-(?:\w|-\w[\w-]*)(?=[\s=])")
+_CLI_ARG_NEXT_RE = _LazyPattern(r"\s(?:-|\\*[\"']?\w+://)")
+_CLI_URL_NEXT_RE = _LazyPattern(r"\s\\*[\"']?\w+://")
+_CLI_FLAG_NEXT_RE = _LazyPattern(r"\s-(?:\w|-\w[\w-]*)(?=[\s=])")
 # Where a password with spaces ends at the latest in a string that goes on with
 # the command: at a sign of the shell (the group), or at a space when the name
 # of a command comes after it.
-_CLI_WORDS_END_RE = re.compile(
+_CLI_WORDS_END_RE = _LazyPattern(
     rf"([;|&<>()`\\\r\n])|\s(?:{_CMD_CHAR}*/)?"
 )
 # A word with a mask, which holds all of the password that another pass found.
-_CLI_MASKED_WORD_RE = re.compile(
+_CLI_MASKED_WORD_RE = _LazyPattern(
     rf"{_CMD_CHAR}*?{_EXACT_REDACTED_TOKEN_RE.pattern}"
 )
 # A user name or a password that has quotes of its own there, or in its middle.
-_QUOTED_VALUE_RE = re.compile(r"(?:\A|:)\\*[\"']")
-_QUOTED_WORD_RE = re.compile(r"[^\s\"'(]*[\"']")
+_QUOTED_VALUE_RE = _LazyPattern(r"(?:\A|:)\\*[\"']")
+_QUOTED_WORD_RE = _LazyPattern(r"[^\s\"'(]*[\"']")
 # The rest of a password after the end of a script, up to the quote of the next
 # one (`sh -c "mysql -p"PW && sh -c "curl x"`).
-_CLI_NEXT_SCRIPT_RE = re.compile(
+_CLI_NEXT_SCRIPT_RE = _LazyPattern(
     r"[^\s\"';|&<>()]+\s*(?:;|&&?|\|\|?)[^\"'\r\n]*\s"
 )
 # A sign that a password may start with, though a quote ends right before it.
-_VALUE_SIGN_RE = re.compile(
+_VALUE_SIGN_RE = _LazyPattern(
     r"[@#%^=/{\[]|_\w|!+[\w@#$%^-]|[_!][_!*@#$%^+=~-]*[^\W_]"
     rf"|:(?=[\w/])(?!(?i:{_JSON_LITERAL}|none)(?!\w))"
 )
@@ -19661,18 +19680,20 @@ _VALUE_SIGN_RE = re.compile(
 # `whoami` ``). The one after a code span in a sentence has a space or a sign
 # after it (`` `mysql -u root`, `` or `` `curl`/`wget` ``), and one before a
 # flag opens such a span (``mysql `-p` ``).
-_CLI_BACKTICK_RE = re.compile(
+_CLI_BACKTICK_RE = _LazyPattern(
     r"(?<=\s)`(?=[^\s`-])|(?<!\\)`(?=(?a:[\w$~]|\.{0,2}/\w))"
 )
-_CLI_BACKTICK_END_RE = re.compile(r"(?<!\\)`|[\"'\r\n]|(?<=\\)[rn]")
+_CLI_BACKTICK_END_RE = _LazyPattern(r"(?<!\\)`|[\"'\r\n]|(?<=\\)[rn]")
 # The text of a code span up to the command in it (`` `sudo mysql -u root` ``).
 # The backtick that ends an argument has a space or a sign after it, as above
 # (``cd `cat 'a b'`; mysql``).
-_CLI_CODE_SPAN_RE = re.compile(
+_CLI_CODE_SPAN_RE = _LazyPattern(
     r"(?:(?<![^\s\"'(\[*_|/])|(?<=\\[nrt]))"
     r"`(?:(?:[\w$~]|\.{0,2}/\w)[^`\r\n]*)?\Z"
 )
-_URL_SCHEME_RE = re.compile(r"(?i)(?:https?|wss?|s?ftps?|scp|file|socks\w*)\Z")
+_URL_SCHEME_RE = _LazyPattern(
+    r"(?i)(?:https?|wss?|s?ftps?|scp|file|socks\w*)\Z"
+)
 
 
 def _quote_level(text: str, at: int) -> tuple[int, int]:
@@ -19691,10 +19712,10 @@ def _quote_level(text: str, at: int) -> tuple[int, int]:
 
 # A key at the end of a password that is the last word of its line, and what
 # may come after it there.
-_WRAPPED_KEY_RE = re.compile(
+_WRAPPED_KEY_RE = _LazyPattern(
     r"([A-Za-z_-][\w.-]*)[\"' \t]*([=:][\"' \t]*)?\Z"
 )
-_WRAPPED_SEP_RE = re.compile(r"[\"' \t]*([=:][\"' \t]*)?(?=[\r\n])")
+_WRAPPED_SEP_RE = _LazyPattern(r"[\"' \t]*([=:][\"' \t]*)?(?=[\r\n])")
 
 # The level of a string in `$'...'`, where a backslash escapes a quote, and of
 # a string in such quotes inside of one (`bash -c $'mysql -p\\'a b\\''`).
@@ -19702,25 +19723,25 @@ _ANSI_C = -1
 _ESCAPED_SQ = -2
 # A single quote inside of a string in single quotes (`'\\''` or `'"'"'`). The
 # level of a string in such quotes is the length of one, below zero.
-_INNER_SQ_RE = re.compile(r"'(?:\\+'|(\\*\")'\1)'")
+_INNER_SQ_RE = _LazyPattern(r"'(?:\\+'|(\\*\")'\1)'")
 # The same in a string that has such quotes around it.
-_INNERMOST_SQ_RE = re.compile(
+_INNERMOST_SQ_RE = _LazyPattern(
     r"('(?:\\+'|(\\*\")'\2)')(?:\\+\1|(\\*\")\1\3)\1"
 )
 # A line where such a quote comes first, so the string around it is open.
-_INNER_SQ_NEXT_RE = re.compile(
+_INNER_SQ_NEXT_RE = _LazyPattern(
     rf"(?:(?!\\[rn])[^'\r\n])*{_INNER_SQ_RE.pattern}"
 )
 # Up to the quote that opens a string of JSON text or of a printed dict or list,
 # where `\\n` is a line break. In other strings, it may be a part of a word
 # (`ACME\\nest`). A text that is a single string has double quotes in JSON.
 _JSON_WS = r"(?:\s|\\+[nrt])*"
-_JSON_STRING_BEFORE_RE = re.compile(
+_JSON_STRING_BEFORE_RE = _LazyPattern(
     rf"(?:\A{_JSON_WS}\\*\"|(?:[\[{{]|[\"'\]}}]\s*[:,]"
     rf"|[\[,]{_JSON_WS}(?:-?\d[\d.]*(?:[Ee][-+]?\d+)?|[Tt]rue|[Ff]alse|null"
     rf"|None){_JSON_WS},){_JSON_WS}\\*[\"'])\Z"
 )
-_CMD_NEXT_RE = re.compile(
+_CMD_NEXT_RE = _LazyPattern(
     rf"(?:{_CMD_CHAR}*[/\\]|[$#@]+)?"
     rf"(?:{_CMD_NAME_RE.pattern}|(?:{_CMD_NAMES})(?=<)"
     rf"|{_CMD_WRAPPERS}(?!{_CMD_CHAR}))"
@@ -19730,23 +19751,23 @@ _CMD_NEXT_RE = re.compile(
 # `level=info cmd=mysql -pPW`. The value of a flag is none (the first group:
 # `docker run -e DB=mysql -p 1:1`), nor is the next line of a command that goes
 # on there.
-_CMD_FIELD_RE = re.compile(
+_CMD_FIELD_RE = _LazyPattern(
     r"(?:(?<![\w-])(-[\w-]*\w)(?:[ \t]|\\+t)+"
     r"|((?:\A|(?<![\\^`\r])\r?\n|(?<![\\^`])(?<!\\r)\\{1,2}(?:r\\{1,2})?n"
     r"|[\"'`])"
     r"(?:[ \t]|\\+t)*)|(?<![\w.?&=/\\-])|(?<=\\t))([A-Za-z_][\w.-]*)(=-?)"
 )
-_CMD_FIELD_NAME_RE = re.compile(r"(?i:cmd|command|exec|(?<![a-z])script)")
-_CMD_FIELD_WORD_RE = re.compile(rf"[\w.-]+{_CMD_GAP}")
+_CMD_FIELD_NAME_RE = _LazyPattern(r"(?i:cmd|command|exec|(?<![a-z])script)")
+_CMD_FIELD_WORD_RE = _LazyPattern(rf"[\w.-]+{_CMD_GAP}")
 # A command with a password flag, which is no part of the password before it.
-_CMD_WITH_FLAG_RE = re.compile(
+_CMD_WITH_FLAG_RE = _LazyPattern(
     rf"(?:{_CMD_WRAPPERS}(?!{_CMD_CHAR})[^\"'\r\n]{{0,80}}?\s)?"
     rf"(?ai:{_SHORT_FLAG_CMD_NAMES})(?:\.(?ai:exe))?(?!{_CMD_CHAR})"
     r"[^\"'\r\n]{0,200}?\s-[\w-]"
 )
 # A part of a word after such an escape, not a prompt, a comment, a flag after
 # a tab, or a command.
-_CLI_ESCAPED_TEXT_RE = re.compile(
+_CLI_ESCAPED_TEXT_RE = _LazyPattern(
     rf"(?![-$#](?!{_CMD_CHAR})|(?<=t)-|{_CMD_NEXT_RE.pattern})"
     rf"(?:\\+(?![nrt]))?{_CMD_CHAR}"
 )
@@ -19754,7 +19775,7 @@ _CLI_ESCAPED_TEXT_RE = re.compile(
 
 # Before the quote of a string that a shell runs (`sh -c '...'`), or that comes
 # after another word (the group), which may be a host (`ssh h '...'`).
-_SCRIPT_BEFORE_RE = re.compile(
+_SCRIPT_BEFORE_RE = _LazyPattern(
     rf"\s(?:-\w*c|/[Cc]|({_CMD_ARG})){_CMD_GAP}\Z"
 )
 
@@ -20989,8 +21010,10 @@ def _collect_short_flag_spans(
   the masks of other passes start and end. ``lines`` is the result of
   _mark_fields, which shows where a command line starts.
   """
-  lines = lines or _mark_fields(text)
   spans: list[tuple[int, int, str, int, int]] = []
+  if _SHORT_FLAG_NAME_RE.search(text) is None:
+    return spans
+  lines = lines or _mark_fields(text)
   n = len(text) if stop is None else stop
   # A word is read again for the commands in it only at the first two levels.
   words = _ShellWords(text, start, n, nul_bounds, list(open_quotes), depth < 2)
@@ -21113,7 +21136,7 @@ def _collect_short_flag_spans(
         is_value = flag_m is not None and flag_m.group(1) is not None
     return is_value
 
-  def _own_flags_end(pos: int, flag_re: re.Pattern[str]) -> int:
+  def _own_flags_end(pos: int, flag_re: _LazyPattern) -> int:
     """Returns where the flags of ``docker run`` or ``sudo`` at ``pos`` end,
     which is before the name of the image or the command."""
     is_value = False

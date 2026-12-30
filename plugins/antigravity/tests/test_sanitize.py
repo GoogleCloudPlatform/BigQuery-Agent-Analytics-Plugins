@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -28000,12 +28001,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     names = [
         name
         for name, pat in vars(sanitize).items()
-        if isinstance(pat, re.Pattern)
+        if isinstance(pat, (re.Pattern, sanitize._LazyPattern))
         and name.startswith(
             ("_CLI_", "_CMD_", "_JSON_", "_SHORT_FLAG_", "_QUOTE_OR_")
         )
     ]
-    self.assertGreater(len(names), 6)
+    self.assertGreater(len(names), 50)
 
     class _WordRegex(_CountingRegex):
       """Counts a failed match too, which may read a whole word."""
@@ -28249,14 +28250,50 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             limit = 20 * min(runs) + 0.1
 
   def test_short_flag_patterns_stay_small(self) -> None:
-    """Each hook is a new process that compiles all patterns, so one more copy
-    of the long lists of command names slows down every tool call."""
+    """A hook that reads such a command compiles the patterns again, as each
+    one is a new process. One more copy of the long lists of command names
+    slows that down."""
     size = sum(
         len(pat.pattern)
         for pat in vars(sanitize).values()
-        if isinstance(pat, re.Pattern)
+        if isinstance(pat, (re.Pattern, sanitize._LazyPattern))
     )
     self.assertLess(size, 125_000)
+
+  def test_short_flag_patterns_compile_when_a_command_needs_them(self) -> None:
+    """Most hooks read no command that takes a password in a short flag, so
+    they start without the time for these patterns."""
+    spec = importlib.util.spec_from_file_location(
+        "sanitize_not_used_yet", sanitize.__file__
+    )
+    fresh = importlib.util.module_from_spec(spec)
+    with mock.patch.dict(sys.modules, {spec.name: fresh}):
+      spec.loader.exec_module(fresh)
+
+    def _patterns(value: object) -> list[object]:
+      if isinstance(value, dict):
+        return [pat for item in value.values() for pat in _patterns(item)]
+      return [value] if isinstance(value, fresh._LazyPattern) else []
+
+    lazy = [pat for value in vars(fresh).values() for pat in _patterns(value)]
+    self.assertGreater(len(lazy), 60)
+    prefixes = ("_CLI_", "_CMD_", "_JSON_", "_SHORT_FLAG_", "_QUOTE_OR_")
+    self.assertEqual(
+        [
+            name
+            for name, value in vars(fresh).items()
+            if isinstance(value, re.Pattern) and name.startswith(prefixes)
+        ],
+        # The first one is for the values of long flags of any command.
+        ["_CLI_FLAG_NAME_RE", "_SHORT_FLAG_NAME_RE"],
+    )
+    fresh.redact_text("Ran `mkdir -p a` and `ssh -p 22 h`, password=pw_1.")
+    self.assertEqual([pat.pattern for pat in lazy if len(vars(pat)) > 1], [])
+    self.assertNotIn("pw_1", fresh.redact_text("MySQL.exe -ppw_1 db"))
+    self.assertGreater(sum(len(vars(pat)) > 1 for pat in lazy), 6)
+    for pat in lazy:
+      with self.subTest(pattern=pat.pattern[:60]):
+        self.assertIs(pat.match.__self__, re.compile(pat.pattern))
 
   def test_short_flag_patterns_scale_linearly(self) -> None:
     """The count above leaves out the steps of a pattern that finds nothing, so
