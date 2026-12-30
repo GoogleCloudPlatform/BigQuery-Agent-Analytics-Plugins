@@ -10098,10 +10098,11 @@ def handle_hook(
             if tool_call_id:
               meta_entry.setdefault("tool_call_id", tool_call_id)
             meta_entry.setdefault("span_id", tool_span)
-            if completed_ms > 0 and "latency_ms" not in meta_entry:
-              meta_entry["latency_ms"] = {
-                  "total_ms": max(0, completed_ms - now_ms)
-              }
+            if completed_ms > 0:
+              meta_entry.setdefault("ended_ms", completed_ms)
+              meta_entry.setdefault(
+                  "latency_ms", {"total_ms": max(0, completed_ms - now_ms)}
+              )
       else:
         trace_id, inv_id, inv_span = _ensure_active_turn(
             st,
@@ -10260,6 +10261,7 @@ def handle_hook(
           meta_entry["span_id"] = tool_span
         if latency_ms is not None:
           meta_entry["latency_ms"] = latency_ms
+        meta_entry["ended_ms"] = now_ms
       hook_exit_code = transcript_mod.extract_tool_exit_code(
           {"content": hook_result}, tool_name=tool_name
       )
@@ -10271,6 +10273,13 @@ def handle_hook(
           meta_entry["exit_code"] = hook_exit_code
       elif span_entry is None or span_entry.get("step_idx") is None:
         _mark_ended_tool_meta(step_tool_meta, open_spans)
+      else:
+        started_entry = step_tool_meta.get(str(span_entry["step_idx"]))
+        if (
+            isinstance(started_entry, dict)
+            and started_entry.get("span_id") == tool_span
+        ):
+          started_entry["ended_ms"] = now_ms
       _update_last_assistant_from_steps(
           st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
       )

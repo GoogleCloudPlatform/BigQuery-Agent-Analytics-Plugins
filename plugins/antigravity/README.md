@@ -1866,8 +1866,9 @@ directories.
   that step gives no exit code, a row that a hook writes takes the code from the
   tool result of the same call, but not a 0 if the hook reported an error. If the
   step can be of another call, or the planner step before it does not name the
-  tool, the code stays unknown. An exit code outside the signed 64-bit range is
-  not used.
+  tool, the code stays unknown. A step with a `created_at` after the time of that
+  hook is of a later call, unless it gives the same call ID: its row takes nothing
+  from the earlier call. An exit code outside the signed 64-bit range is not used.
   In analytics queries, deduplicate first by `event_id`, and for
   `TOOL_COMPLETED` rows with a non-null `JSON_VALUE(attributes, '$.step_index')`
   collapse per `(session_id, step_index)` preferring rows where

@@ -39466,6 +39466,18 @@ class TestParityAndTranscript(unittest.TestCase):
                 "parent_span_id": span_h,
             }
         },
+        "step_tool_meta": {
+            "2": {
+                "tool_name": "run_command",
+                "tool_call_id": "tool-call-1",
+                "span_id": span_h,
+                "latency_ms": {"total_ms": 35},
+                "exit_code": 2,
+                "ended_ms": 100,
+                "stale": True,
+                "planned": False,
+            }
+        },
         "stop_retry_replies": {
             f"{cid}:inv-1:exec-1": {
                 "text": "Deferred stop reply",
@@ -39505,6 +39517,7 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(
         loaded["completed_tool_spans"], raw_state["completed_tool_spans"]
     )
+    self.assertEqual(loaded["step_tool_meta"], raw_state["step_tool_meta"])
     self.assertEqual(
         loaded["stop_retry_replies"], raw_state["stop_retry_replies"]
     )

@@ -373,6 +373,15 @@ def tool_meta_is_of(
   return len(names) < 2
 
 
+def _created_after(step: Mapping[str, Any], ended_ms: Any) -> bool:
+  """Whether the step is known to be created after this time, in milliseconds."""
+  created = step.get("created_at")
+  if not isinstance(created, str) or not isinstance(ended_ms, int):
+    return False
+  at = schema_mod.parse_iso_timestamp(created)
+  return at is not None and int(at.timestamp() * 1000) > ended_ms
+
+
 def _named_call(step: Mapping[str, Any]) -> tuple[str, str]:
   """The tool name and the call ID that a tool step gives itself, or ""."""
   calls = step.get("tool_calls")
@@ -1082,8 +1091,15 @@ def steps_to_rows(
                 or cached_name in ("", "unknown", *planner_tool_queue)
             )
         )
-        fits = (explicit_id or can_be_planned) and (
-            explicit_name or step_type_fits_tool(stype, cached_name)
+        # A step that was created after the cached call ended is of a later call. One
+        # that was only written after that is not.
+        is_later = _created_after(step, meta.get("ended_ms")) and (
+            not explicit_id or explicit_id != meta.get("tool_call_id")
+        )
+        fits = (
+            not is_later
+            and (explicit_id or can_be_planned)
+            and (explicit_name or step_type_fits_tool(stype, cached_name))
         )
         if not fits or not tool_meta_is_of(meta, explicit_name, explicit_id):
           meta = None  # An earlier call had this step, or can have had it.

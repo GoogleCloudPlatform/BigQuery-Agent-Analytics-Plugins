@@ -2658,6 +2658,9 @@ def _sanitize_step_tool_meta(raw: Any) -> dict[str, dict[str, Any]]:
     code = v.get("exit_code")
     if isinstance(code, int) and not isinstance(code, bool):
       entry["exit_code"] = code
+    ended = v.get("ended_ms")
+    if isinstance(ended, int) and not isinstance(ended, bool) and ended > 0:
+      entry["ended_ms"] = ended
     for mark in ("stale", "planned"):
       if isinstance(v.get(mark), bool):
         entry[mark] = v[mark]
