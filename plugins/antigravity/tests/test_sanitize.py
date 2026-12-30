@@ -25250,6 +25250,11 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "docker compose run --rm --entrypoint 'mysqldump -h db -ppw_123 app' db",
         'docker compose run --rm --entrypoint="mysqldump -h db -ppw_123 app" db',
         "| docker<br>mysql -uroot -ppw_123 db |",
+        "curl> /dev/null -u bob:pw_123 https://x.example",
+        "curl>/dev/null -u bob:pw_123 https://x.example",
+        "mysqldump> /dev/null -u root -ppw_123 db",
+        "curl -u> /dev/null bob:pw_123 https://x.example",
+        "curl -u>/dev/null bob:pw_123 https://x.example",
     ):
       for event_type, content in (
           ("USER_MESSAGE_RECEIVED", {"text": f"Run {cmd}"}),
@@ -26074,6 +26079,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "< a.sql",
             "<<<x",
             ">out",
+            "> out",
+            "> /dev/null",
+            ">  'a.txt'",
+            "> mysql.sql",
             ">> out",
             ">|out",
             ">&2",
@@ -26096,8 +26105,27 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     ])
     self._assert_short_flags_mask_pw((
         # The prompt of mysql, a tag, a placeholder, and a version.
+        "mysql> SELECT 1",
         "mysql> SELECT a -price FROM t",
+        "MySQL> select -price FROM t.a",
+        "mysql> SELECT -price FROM t.a",
+        "mysql> /* a -price */ SELECT 1",
+        "mariadb> SELECT a -price FROM t",
         "mysql>\nmkdir -p a",
+        "mysqldump>\nmkdir -p a",
+        "<sshpass> -p 22",
+        "<sshpass>  -p 22",
+        '{"prompt": "mysql> ", "args": "-p 22"}',
+        "PS1='sshpass> ' run -p 22",
+        # A command that comes after a prompt, not a target.
+        "docker> /usr/bin/mysql -uroot -ppw_1 db",
+        "mysql> /usr/bin/curl -u bob:pw_1 https://x.example",
+        "curl> mysql -uroot -ppw_1 db",
+        "docker> '/usr/bin/mysql' -uroot -ppw_1 db",
+        "curl> sudo -u mysql mysqladmin -ppw_1 ping",
+        "mysql> ssh -p 22 host mysql -ppw_1 db",
+        # The name of a database comes after the file.
+        "mysql> a.sql db -u root -ppw_1",
         "<b>mysql</b> -p 22",
         "<b>mysql</b>: -p 22",
         "mysql<name> -p 22",
@@ -26106,6 +26134,43 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "mysql2>out -p 22",
         "mysql<(echo a) -p 22",
         "mysql>(cat) -p 22",
+    ))
+
+  def test_short_flags_with_a_redirection_right_after_them(self) -> None:
+    """In `curl -u>/dev/null me:PW`, the value comes after the target."""
+    self._assert_short_flags_mask_pw([
+        cmd.replace("R", redirect)
+        for redirect in (
+            ">/dev/null",
+            "> /dev/null",
+            "> out",
+            ">>out",
+            "</dev/null",
+            "&> 'a.txt'",
+            ">&2",
+            ">out 2> /dev/null",
+        )
+        for cmd in (
+            "curl -uR bob:pw_1 https://x.example",
+            "curl -sSuR 'bob:pw_1' https://x.example",
+            "curl --userR bob:pw_1 https://x.example",
+            'curl "-u"R "bob:pw_1" https://x.example',
+            "sshpass -pR pw_1 ssh -p 2222 host",
+            "redis-cli -h db -aR pw_1 ping",
+            "docker login -u bob -pR pw_1 r.example",
+            # mysql asks for the password then, and the word is a database.
+            "mysql -u root -pR db",
+        )
+    ])
+    self._assert_short_flags_mask_pw((
+        "<code>sshpass -p</code>, then ssh -p 22 host",
+        "| sshpass -p<br>the password |",
+        "sshpass -p<password> ssh -p 22 host",
+    ))
+    # Digits right after the flag are the password, not a descriptor.
+    self._assert_short_flag_cases((
+        ("mysql -p22>/dev/null db", "mysql -p[REDACTED]>/dev/null db"),
+        ("sshpass -p22> out ssh h", "sshpass -p[REDACTED]> out ssh h"),
     ))
 
   def test_short_flags_of_the_entrypoint_of_a_container(self) -> None:
@@ -26480,6 +26545,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         'docker run --user mysql --entrypoint "mysql a" ',
         "mysql<br>",
         "mysql<a b=",
+        "mysql> a.b ",
+        "curl -u> a ",
         "docker run -u mysql -e a -e 'b c' ",
         'curl -u "$(redis-cli -a x):y" ',
         'curl -u "$(curl -u "$(',
@@ -26500,6 +26567,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("quoted", lambda n: "docker run --user mysql -e '" + "\\" * n + "' a"),
         ("tag", lambda n: "mysql<" + "a" * n),
         ("tag_blanks", lambda n: "mysql<a" + " " * n + "b"),
+        ("target_blanks", lambda n: "mysql>" + " " * n + "-"),
+        ("target", lambda n: "mysql> " + "a" * n + " b"),
+        ("target_path", lambda n: "curl> " + "/a" * (n // 2) + "; b"),
         ("tag_attribute", lambda n: "mysql<a b=" + "mysql " * (n // 6)),
     ):
       with self.subTest(payload=label):

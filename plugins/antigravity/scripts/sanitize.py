@@ -19307,14 +19307,40 @@ _HTML_TAG = (
     r"|h[1-6r]|kbd|li|ol|pre|small|span|strong|su[bp]|t[dhrt]|table|tbody|thead"
     r"|ul)\s*/?)>"
 )
+# The space between two words, and a character of a word.
+_CMD_GAP = (
+    rf"(?:{_HORIZ_WS_RE_CLASS}|\\\r?\n|\\\\(?:\\r)?\\n|\\+t)+"
+)
+_CMD_CHAR = r"[^\s\\\"'`;|&<>()]"
+# A word that may start another command, whose flags are its own
+# (`docker exec mysql mkdir -p /a`). A URL or a registry (`r.example/node`) is
+# no path of a program.
+_CMD_NAMES = (
+    rf"(?ai:{_SHORT_FLAG_CMD_NAMES})|awk|bash|cp|git|grep|install|kubectl|ln|ls"
+    r"|mkdir|mv|nc|nmap|node|psql|python3?|rg|rm|rsync|scp|sed|sh|ssh|tar|zsh"
+)
+# These run the command after them.
+_CMD_WRAPPERS = (
+    r"(?:command|doas|env|ionice|nice|nohup|setsid|stdbuf|strace|sudo|time"
+    r"|timeout|watch|xargs)"
+)
+# The space after `>` and before a target, which is no flag and no command.
+_CMD_TARGET_GAP = (
+    rf"{_CMD_GAP}(?!-|(?:\\*[\"'])?(?:{_CMD_CHAR}*[/\\])?"
+    rf"(?:{_CMD_NAMES}|{_CMD_WRAPPERS})(?!{_CMD_CHAR}))"
+)
 # What comes after the name of a command: space, or a redirection right there
 # (`mysql</dev/null`), but not the prompt of mysql (`mysql> `), a tag
 # (`docker<br>mysql`), a placeholder (`mysql<name> `), or a version
-# (`mysql>=8`).
+# (`mysql>=8`). SQL comes after the prompt, so a target there needs a dot or a
+# slash, or a flag after it (`mysql> out -pPW`).
 _CMD_NAME_END = (
     r"(?=\s|\\+[rnt\r\n]|&>"
     rf"|(?!{_HTML_TAG}|{_CLI_PLACEHOLDER_RE.pattern})<(?!\()"
-    r"|>(?![(=\s]))"
+    r"|>(?![(=\s])"
+    rf"|(?<!(?ai:mysql))(?<!(?ai:mariadb))>{_CMD_TARGET_GAP}{_CMD_CHAR}"
+    rf"|>{_CMD_TARGET_GAP}(?!(?ai:select)\b|/\*)"
+    rf"(?:\\*[\"']|{_CMD_CHAR}*[./]|{_CMD_CHAR}+{_CMD_GAP}-))"
 )
 # Windows finds a program by any letter case of its name (`CURL.EXE`), but only
 # ASCII letters count, as others (a dotted capital I) make another name. The
@@ -19326,13 +19352,6 @@ _SHORT_FLAG_CMD_RE = re.compile(
     rf"((?ai:{_SHORT_FLAG_CMD_NAMES}))(?:\.(?ai:exe))?"
     rf"(?=(?:\\*[\"'])?{_CMD_NAME_END})"
 )
-# A word that may start another command, whose flags are its own
-# (`docker exec mysql mkdir -p /a`). A URL or a registry (`r.example/node`) is
-# no path of a program.
-_CMD_NAMES = (
-    rf"(?ai:{_SHORT_FLAG_CMD_NAMES})|awk|bash|cp|git|grep|install|kubectl|ln|ls"
-    r"|mkdir|mv|nc|nmap|node|psql|python3?|rg|rm|rsync|scp|sed|sh|ssh|tar|zsh"
-)
 _CMD_NAME_RE = re.compile(rf"(?:{_CMD_NAMES})(?:\.(?ai:exe))?{_CMD_NAME_END}")
 _CMD_WORD_RE = re.compile(
     r"(?:(?:~|\.\.?|[A-Za-z]:)?[/\\](?:[^\s\"'`;|&<>()]*[/\\])?)?"
@@ -19342,12 +19361,8 @@ _CMD_WORD_RE = re.compile(
 _CMD_PATH_END_RE = re.compile(
     rf"[/\\](?ai:{_SHORT_FLAG_CMD_NAMES})(?:\.(?ai:exe))?\Z"
 )
-# The words before a command: the space between them, a character and the start
-# of a word, and a whole one, which may have quotes around it.
-_CMD_GAP = (
-    rf"(?:{_HORIZ_WS_RE_CLASS}|\\\r?\n|\\\\(?:\\r)?\\n|\\+t)+"
-)
-_CMD_CHAR = r"[^\s\\\"'`;|&<>()]"
+# The words before a command: the start of one, and a whole one, which may have
+# quotes around it.
 _CMD_BEGIN = r"(?:(?<![\w.=-])|(?<=\\[rnt]))"
 _CMD_ARG = rf"(?:\\*\"[^\"\\]*\\*\"|\\*'[^'\\]*\\*'|{_CMD_CHAR}+)"
 
@@ -19363,11 +19378,6 @@ _CMD_SWITCH = (
     r"|rootfs|service-ports|set-home|shell|sig-proxy|stdin|syslog|tls|tls-verify|tlsverify|transient-store"
     r"|tty|unsetenv-all|use-aliases|verbose)"
     rf"(?!{_CMD_CHAR})"
-)
-# These run the command after them.
-_CMD_WRAPPERS = (
-    r"(?:command|doas|env|ionice|nice|nohup|setsid|stdbuf|strace|sudo|time"
-    r"|timeout|watch|xargs)"
 )
 
 
@@ -19502,6 +19512,8 @@ _CLI_REDIRECT_RE = re.compile(
     rf"(?!{_CLI_PLACEHOLDER_RE.pattern})"
     r"(?:(?:\d{1,3}|\{\w+\})?(?:<<<|<<-?|<>|>>|>\||[<>]&|[<>](?!\())|&>>?)"
 )
+# A redirection right after a flag (`-u>/dev/null`). Digits there are a value.
+_CLI_FLAG_REDIRECT_RE = re.compile(rf"(?!{_HTML_TAG})[<>&]")
 # `&` in a URL with no quotes (`x?a=1&b=2`) or in `2>&1`, not between commands.
 _CLI_GLUED_AMP_RE = re.compile(rf"&(?=[^\s&])(?!{_CMD_NAME_RE.pattern})")
 _CLI_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\(?!\\)")
@@ -20433,7 +20445,9 @@ def _collect_short_flag_spans(
           at += 1
         at, quote = min(at, n), ""
         value_at = words.gap_end(at)
-        if words.has_space(at, value_at):
+        if words.has_space(at, value_at) or (
+            _CLI_FLAG_REDIRECT_RE.match(text, at, n)
+        ):
           redirect_end = _redirect_end(value_at)
           if name in _MYSQL_CLIENTS and (
               redirect_end > value_at or text.startswith("-", value_at)
