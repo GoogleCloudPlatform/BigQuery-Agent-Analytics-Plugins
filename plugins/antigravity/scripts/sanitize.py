@@ -19222,8 +19222,11 @@ def _clamp_token_end_to_nul(
 # Commands that take a password in a short flag, and the flag that takes it.
 # Other commands use the same letters for other things (`mkdir -p`, `ls -a`,
 # `ssh -p 22`), so a short flag counts only after one of these. Flags without
-# a value may come before the letter (`curl -sSu`).
-_MYSQL_PASSWORD_FLAG_RE = re.compile(r"-[ABCEfNnqstvX]*p")
+# a value may come before the letter (`curl -sSu`). Which ones take none depends
+# on the client: `mysql -r` does not, `mysqldump -r` takes the name of a file.
+_MYSQL_PASSWORD_FLAG_RE = re.compile(r"-[?ABCEGHILNTUVWXbcfijnoqrstvw]*p")
+# `-s` is no flag here, but one that is easy to take over from mysql.
+_DUMP_PASSWORD_FLAG_RE = re.compile(r"-[?ABCEFHKMNQRVWXYacdefilnqstvxy]*p")
 _LOGIN_PASSWORD_FLAG_RE = re.compile(r"-p")
 _REDIS_PASSWORD_FLAG_RE = re.compile(r"-a")
 _SHORT_PASSWORD_FLAGS: dict[str, re.Pattern[str]] = {
@@ -19233,9 +19236,9 @@ _SHORT_PASSWORD_FLAGS: dict[str, re.Pattern[str]] = {
         r"|--(?:proxy-)?user(?![A-Za-z0-9_-])"
     ),
     "mysql": _MYSQL_PASSWORD_FLAG_RE,
-    "mysqldump": _MYSQL_PASSWORD_FLAG_RE,
+    "mysqldump": _DUMP_PASSWORD_FLAG_RE,
     "mariadb": _MYSQL_PASSWORD_FLAG_RE,
-    "mariadb-dump": _MYSQL_PASSWORD_FLAG_RE,
+    "mariadb-dump": _DUMP_PASSWORD_FLAG_RE,
     "sshpass": re.compile(r"-[ev]*p"),
     # Only after `login`, as `docker run -p` publishes a port.
     "docker": _LOGIN_PASSWORD_FLAG_RE,
@@ -19243,6 +19246,8 @@ _SHORT_PASSWORD_FLAGS: dict[str, re.Pattern[str]] = {
     "redis-cli": _REDIS_PASSWORD_FLAG_RE,
     "valkey-cli": _REDIS_PASSWORD_FLAG_RE,
 }
+# These ask for the password when no value is attached to the flag.
+_MYSQL_CLIENTS = frozenset({"mysql", "mysqldump", "mariadb", "mariadb-dump"})
 # The first plain word after these is the command that sshpass runs, or the
 # subcommand of docker. The flags here take a value, which is not that word.
 _DOCKER_VALUE_FLAGS = frozenset({
@@ -19291,32 +19296,33 @@ _SHORT_FLAG_CMD_NAMES = "|".join(
 _SHORT_FLAG_CMD_INITIALS = "".join(
     sorted({name[0] + name[0].upper() for name in _SHORT_PASSWORD_FLAGS})
 )
-# Windows finds a program by any letter case of its name (`CURL.EXE`). The
+# Windows finds a program by any letter case of its name (`CURL.EXE`), but only
+# ASCII letters count, as others (a dotted capital I) make another name. The
 # quote of a quoted path may come after it, escaped in JSON or `sh -c "..."`.
 # The first letter is checked first, as that makes the search much faster.
 _SHORT_FLAG_CMD_RE = re.compile(
     rf"(?=[{_SHORT_FLAG_CMD_INITIALS}])"
     r"(?:(?<![A-Za-z0-9_=.-])|(?<=\\[rnt]))"
-    rf"((?i:{_SHORT_FLAG_CMD_NAMES}))(?:\.(?i:exe))?"
+    rf"((?ai:{_SHORT_FLAG_CMD_NAMES}))(?:\.(?ai:exe))?"
     r"(?=(?:\\*[\"'])?(?:\s|\\+[rnt\r\n]))"
 )
 # A word that may start another command, whose flags are its own
 # (`docker exec mysql mkdir -p /a`). A URL or a registry (`r.example/node`) is
 # no path of a program.
 _CMD_NAMES = (
-    rf"(?i:{_SHORT_FLAG_CMD_NAMES})|awk|bash|cp|git|grep|install|kubectl|ln|ls"
+    rf"(?ai:{_SHORT_FLAG_CMD_NAMES})|awk|bash|cp|git|grep|install|kubectl|ln|ls"
     r"|mkdir|mv|nc|nmap|node|psql|python3?|rg|rm|rsync|scp|sed|sh|ssh|tar|zsh"
 )
 _CMD_NAME_RE = re.compile(
-    rf"(?:{_CMD_NAMES})(?:\.(?i:exe))?(?=\s|\\+[rnt\r\n])"
+    rf"(?:{_CMD_NAMES})(?:\.(?ai:exe))?(?=\s|\\+[rnt\r\n])"
 )
 _CMD_WORD_RE = re.compile(
     r"(?:(?:~|\.\.?|[A-Za-z]:)?[/\\](?:[^\s\"'`;|&<>()]*[/\\])?)?"
-    rf"({_CMD_NAMES})(?:\.(?i:exe))?\Z"
+    rf"({_CMD_NAMES})(?:\.(?ai:exe))?\Z"
 )
 # The end of a path of a program.
 _CMD_PATH_END_RE = re.compile(
-    rf"[/\\](?i:{_SHORT_FLAG_CMD_NAMES})(?:\.(?i:exe))?\Z"
+    rf"[/\\](?ai:{_SHORT_FLAG_CMD_NAMES})(?:\.(?ai:exe))?\Z"
 )
 # The words before a command: the space between them, a character and the start
 # of a word, and a whole one, which may have quotes around it.
@@ -20193,11 +20199,13 @@ def _collect_short_flag_spans(
               )
           ):
             break
-          # An operand with the name of a command (`mysql -u root node`).
+          # An operand with the name of a command (`mysql -u root node`). While
+          # the first one may be no command, the flags of both count.
           if (
               other in _SHORT_PASSWORD_FLAGS
               and start_re is None
-              and not same_flag
+              and other not in active
+              and not (same_flag and is_command)
           ):
             active.append(other)
         has_cmd = _read_nested(pos, end)
@@ -20253,7 +20261,7 @@ def _collect_short_flag_spans(
         value_at = words.gap_end(at)
         if (
             words.has_space(at, value_at)
-            and _SHORT_PASSWORD_FLAGS[name] is _MYSQL_PASSWORD_FLAG_RE
+            and name in _MYSQL_CLIENTS
             and text.startswith("-", value_at)
         ):
           # mysql asks for the password when a space comes after `-p`, so a

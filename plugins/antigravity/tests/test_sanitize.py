@@ -25689,6 +25689,79 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ),
     ))
 
+  def test_short_flag_bundles_follow_the_switches_of_each_client(self) -> None:
+    """The flags before `p` in `-NBrpPW` must take no value. Which ones do
+    depends on the client: `-r` is a switch of mysql, but takes the name of a
+    file in mysqldump."""
+    red = "[REDACTED]"
+    self._assert_short_flag_cases((
+        ("mysql -NBrppw_123 db", f"mysql -NBrp{red} db"),
+        ("mysql -NBrp pw_123 db", f"mysql -NBrp {red} db"),
+        ("mysql -NBrp'pw_123 x' db", f"mysql -NBrp{red} db"),
+        ("mysql -NBrp -h host db", "mysql -NBrp -h host db"),
+        ("mysql -NBrp -ppw_123 db", f"mysql -NBrp -p{red} db"),
+        ("mysqldump -dppw_123 db", f"mysqldump -dp{red} db"),
+        ("mysqldump -dp pw_123 db", f"mysqldump -dp {red} db"),
+        ("mysqldump -dp -h host db", "mysqldump -dp -h host db"),
+        ("mysqldump -d -ppw_123 db", f"mysqldump -d -p{red} db"),
+        ("mysqldump -rpdata.sql db", "mysqldump -rpdata.sql db"),
+        ("mysqldump -rpdata.sql -dppw_123 db", f"mysqldump -rpdata.sql -dp{red} db"),
+        ("mysqldump mysql -rpdata.sql", "mysqldump mysql -rpdata.sql"),
+        ("docker exec db mysqldump -dppw_123 a", f"docker exec db mysqldump -dp{red} a"),
+        ("docker exec mysql mysqldump -dppw_123 a", f"docker exec mysql mysqldump -dp{red} a"),
+        ("docker exec mysql mysqldump -rpdata.sql a", "docker exec mysql mysqldump -rpdata.sql a"),
+        # It is not clear which one is the command, so the flags of both count.
+        ("The mysql mysqldump -dppw_123 db", f"The mysql mysqldump -dp{red} db"),
+        ("The mysqldump mysql -NBrppw_123 db", f"The mysqldump mysql -NBrp{red} db"),
+        (
+            json.dumps({"c": "mysql -NBrppw_123 db", "d": "mysqldump -dppw_123 db"}),
+            json.dumps({"c": f"mysql -NBrp{red} db", "d": f"mysqldump -dp{red} db"}),
+        ),
+        # mysqldump has no `-s`, but the password is in the text all the same.
+        ("mysqldump -sppw_123 db", f"mysqldump -sp{red} db"),
+    ))
+    # From the option tables of MySQL 5.7 to 8.4 and MariaDB 11.4.
+    for cmds, switches, with_value in (
+        (("mysql", "mariadb"), "?ABCEGHILNTUVWXbcfijnoqrstvw", "#DPSehu"),
+        (
+            ("mysqldump", "mariadb-dump"),
+            "?ABCEFHKMNQRVWXYacdefilnqtvxy",
+            "#PSThjruw",
+        ),
+    ):
+      for cmd in cmds:
+        for flags in (*switches, switches):
+          with self.subTest(cmd=cmd, flags=flags):
+            self.assertEqual(
+                sanitize.redact_text(f"{cmd} -{flags}ppw_123 db"),
+                f"{cmd} -{flags}p{red} db",
+            )
+        for flag in with_value:
+          for raw in (f"{cmd} -{flag}pdata.x db", f"{cmd} -N{flag}pdata.x db"):
+            with self.subTest(case=raw):
+              self.assertEqual(sanitize.redact_text(raw), raw)
+
+  def test_short_flag_command_names_match_ascii_letters_only(self) -> None:
+    """Letters that only Unicode case rules take for `i`, `k` or `s` make the
+    name of another program. Such a name must not stop a row."""
+    red = "[REDACTED]"
+    names = set()
+    for name in sanitize._SHORT_PASSWORD_FLAGS:
+      for letter, others in (("i", "\u0130\u0131"), ("k", "\u212a"), ("s", "\u017f")):
+        for other in others:
+          if letter in name:
+            names.add(name.replace(letter, other))
+            names.add(name.upper().replace(letter.upper(), other))
+    self.assertGreater(len(names), 20)
+    for name in sorted(names):
+      self._assert_short_flag_cases((
+          (f"{name} -a x", f"{name} -a x"),
+          (f"/bin/{name}.exe login -p x", f"/bin/{name}.exe login -p x"),
+          (f"{name} -a x; mysql -ppw_123 db", f"{name} -a x; mysql -p{red} db"),
+          (f"curl {name} -u bob:pw_123 y", f"curl {name} -u bob:{red} y"),
+          (f"mysql db {name} -ppw_123", f"mysql db {name} -p{red}"),
+      ))
+
   def test_short_flags_that_hold_no_password_stay(self) -> None:
     """The same letters mean other things to other commands, and a known
     command may have no password after its flag."""
