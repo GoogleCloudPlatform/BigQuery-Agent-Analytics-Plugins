@@ -2055,6 +2055,14 @@ class TestParityAndTranscript(unittest.TestCase):
             3.0,
             f"Contended hook subprocess stalled for {proc_elapsed:.3f}s",
         )
+        errors_log = state_dir / "errors.log"
+        self.assertTrue(errors_log.is_file(), "Expected errors.log after contended subprocess")
+        subproc_matches = [
+            line
+            for line in errors_log.read_text(encoding="utf-8").splitlines()
+            if "Hook PreToolUse fail-open (TimeoutError):" in line
+        ]
+        self.assertEqual(len(subproc_matches), 1, subproc_matches)
         # Measure contended lock-wait + main() fail-open error-logging path
         # in-process (POSIX flock is per open-file-description, so open() still
         # contends) without cold Python startup / import jitter under CPU load.
@@ -2074,6 +2082,12 @@ class TestParityAndTranscript(unittest.TestCase):
             0.5,
             f"Contended main() fail-open path stalled for {main_elapsed:.3f}s",
         )
+        inproc_matches = [
+            line
+            for line in errors_log.read_text(encoding="utf-8").splitlines()
+            if "Hook PreToolUse fail-open (TimeoutError):" in line
+        ]
+        self.assertEqual(len(inproc_matches), 2, inproc_matches)
         t0 = time.perf_counter()
         with self.assertRaises(TimeoutError):
           hook_entrypoint.handle_hook(
