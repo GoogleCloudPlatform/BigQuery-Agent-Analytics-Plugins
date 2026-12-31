@@ -21750,14 +21750,6 @@ _DOCKER_EXTRA_VALUE_FLAG = (
 _DOCKER_VALUE_FLAG_RE = re.compile(
     rf"-[Dditq]*[acefHhlmpuvw]|{_NAME_VALUE_FLAG}|{_DOCKER_EXTRA_VALUE_FLAG}"
 )
-_DOCKER_SUBCOMMANDS = frozenset((
-    "build", "commit", "compose", "container", "cp", "create", "diff", "down",
-    "events", "exec", "export", "history", "images", "import", "info",
-    "inspect", "kill", "load", "logs", "network", "pause", "port", "ps",
-    "pull", "push", "restart", "rm", "rmi", "run", "save", "start", "stats",
-    "stop", "system", "tag", "top", "unpause", "up", "version", "volume",
-    "wait",
-))
 _VALUE_FLAG_RES: dict[str, re.Pattern[str]] = {
     "docker": _DOCKER_VALUE_FLAG_RE,
     "docker-compose": _DOCKER_VALUE_FLAG_RE,
@@ -21966,7 +21958,11 @@ def _collect_short_flag_spans(
     ends_phrase = word[-1:] in (",", ".", ":") and word[-2:-1].isalnum()
     if (
         (
-            not (line.is_name_value and (line.flags or line.want))
+            not (
+                line.is_name_value
+                and line.flags
+                and line.want != "subcommand"
+            )
             and not parts
             and word.lower() in ("and", "or", "then")
         )
@@ -22002,6 +21998,9 @@ def _collect_short_flag_spans(
       return
     if word.startswith("-"):
       line.args_only = line.saw_flag = True
+      if line.want == "subcommand" and word == "-v":
+        line.is_value = line.is_name_value = False
+        return
       line.is_value = line.value_flag_re.fullmatch(word) is not None
       line.is_name_value = (
           _NAME_VALUE_FLAG_RE.fullmatch(word) is not None
@@ -22019,24 +22018,15 @@ def _collect_short_flag_spans(
     want, line.want = line.want, ""
     if want == "subcommand":
       if word == "exec":
-        line.flags = ()
-        line.in_args = line.args_only = False
         line.want = "target"
       elif word in ("create", "run"):
-        line.flags = ()
-        line.in_args = line.args_only = False
         line.want = "image"
       elif word in ("compose", "container"):
-        line.flags = ()
         line.want = want
-      elif word == "login":
-        line.take_args()
-        line.add_flag(_LOGIN_PASSWORD_FLAG_RE)
-      elif word in _DOCKER_SUBCOMMANDS:
-        line.flags = ()
-        line.take_args()
       else:
         line.take_args()
+        if word == "login":
+          line.add_flag(_LOGIN_PASSWORD_FLAG_RE)
       return
     if want == "target":
       return
@@ -22060,10 +22050,8 @@ def _collect_short_flag_spans(
     flag_re = _SHORT_PASSWORD_FLAGS.get(name)
     if want == "image":
       if flag_re is not None:
-        line.in_args = True
-        line.args_only = False
-        line.flags = (flag_re, *(f for f in line.flags if f is not flag_re))
-        line.value_flag_re = _VALUE_FLAG_RES.get(name, _ANY_FLAG_RE)
+        line.take_args()
+        line.add_flag(flag_re)
       return
     if not line.in_args:
       line.flags = ()  # The command that sshpass runs starts here.

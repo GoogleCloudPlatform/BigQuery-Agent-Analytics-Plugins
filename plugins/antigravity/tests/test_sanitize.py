@@ -29349,28 +29349,68 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f"podman --identity /k login -u bob -p {red} r.example",
         ),
         (
-            "docker run mysql:8 mkdir -p /data",
-            "docker run mysql:8 mkdir -p /data",
+            "docker run --rm curlimages/curl:8 git -u bob:SECRET123 https://x",
+            f"docker run --rm curlimages/curl:8 git -u bob:{red} https://x",
         ),
         (
-            "docker run --entrypoint /bin/sh mysql:8 mkdir -p /data",
-            "docker run --entrypoint /bin/sh mysql:8 mkdir -p /data",
+            "docker run --rm curlimages/curl:8 ssh -u bob:SECRET123 https://x",
+            f"docker run --rm curlimages/curl:8 ssh -u bob:{red} https://x",
         ),
         (
-            "docker run mysql:8 ssh -p 2222 host",
-            "docker run mysql:8 ssh -p 2222 host",
+            "docker run --rm alpine mkdir -p /data",
+            "docker run --rm alpine mkdir -p /data",
         ),
         (
-            "docker run redis-cli:latest ls -a /var/log",
-            "docker run redis-cli:latest ls -a /var/log",
+            "docker compose -p myproj up",
+            "docker compose -p myproj up",
         ),
         (
-            "When mysql fails run docker compose -p myproj up",
-            "When mysql fails run docker compose -p myproj up",
+            "Run mysql --version and docker compose -p myproj up",
+            "Run mysql --version and docker compose -p myproj up",
         ),
         (
-            "mysql -u root. docker compose -p myproj up",
-            "mysql -u root. docker compose -p myproj up",
+            "Run docker -v and mysql -u root -pS3cr3t1",
+            f"Run docker -v and mysql -u root -p{red}",
+        ),
+        (
+            "docker -v or curl -u bob:S3cr3t1 https://x",
+            f"docker -v or curl -u bob:{red} https://x",
+        ),
+        (
+            "Check docker -v then redis-cli -a S3cr3t1 ping",
+            f"Check docker -v then redis-cli -a {red} ping",
+        ),
+        (
+            "docker-compose -u and ~/bin/mysql -u root -pS3cr3t1",
+            f"docker-compose -u and ~/bin/mysql -u root -p{red}",
+        ),
+        (
+            "mysql -u root. docker -v and curl -u bob:S3cr3t1 https://x",
+            f"mysql -u root. docker -v and curl -u bob:{red} https://x",
+        ),
+        (
+            "mysqldump -u root docker logs -pS3cr3t1",
+            f"mysqldump -u root docker logs -p{red}",
+        ),
+        (
+            "redis-cli -n 0 HGET docker info -a S3cr3t1",
+            f"redis-cli -n 0 HGET docker info -a {red}",
+        ),
+        (
+            "valkey-cli -n 0 SET podman ps ex 60 -a S3cr3t1",
+            f"valkey-cli -n 0 SET podman ps ex 60 -a {red}",
+        ),
+        (
+            "curl -s https://example.com -d x docker pull -u bob:S3cr3t1",
+            f"curl -s https://example.com -d x docker pull -u bob:{red}",
+        ),
+        (
+            "mysqldump -u root docker run -pS3cr3t1",
+            f"mysqldump -u root docker run -p{red}",
+        ),
+        (
+            "mysqldump -u root docker compose -pS3cr3t1",
+            f"mysqldump -u root docker compose -p{red}",
         ),
         (
             "mysql -u root. docker build -t img .",
@@ -29468,16 +29508,48 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "node build.js usr/local/bin/mysql -u root -pS3cretPW9",
             f"node build.js usr/local/bin/mysql -u root -p{red}",
         ),
+        (
+            "python3 run.py ~/bin/mysql -pSECRET123 db",
+            f"python3 run.py ~/bin/mysql -p{red} db",
+        ),
+        (
+            "python3 run.py $HOME/bin/mysql -pSECRET123 db",
+            f"python3 run.py $HOME/bin/mysql -p{red} db",
+        ),
+        (
+            "python3 run.py venv/bin/mysql -pSECRET123 db",
+            f"python3 run.py venv/bin/mysql -p{red} db",
+        ),
+        (
+            "curl -u `redis-cli -a SECRET123 get tok` https://x",
+            f"curl -u `redis-cli -a {red} get tok` https://x",
+        ),
     ))
     self._assert_short_flag_surfaces_idempotent(
-        ((
-            "node build.js %MYSQL_HOME%\\bin\\mysql.exe -u root -pS3cretPW9",
-            f"node build.js %MYSQL_HOME%\\bin\\mysql.exe -u root -p{red}",
-        ),),
+        (
+            (
+                "node build.js %MYSQL_HOME%\\bin\\mysql.exe -u root -pS3cretPW9",
+                f"node build.js %MYSQL_HOME%\\bin\\mysql.exe -u root -p{red}",
+            ),
+            (
+                r'{"cmd": "mysql -u root -pfoo\\tbar-SECRET123 db"}',
+                rf'{{"cmd": "mysql -u root -p{red} db"}}',
+            ),
+        ),
         check_json=False,
     )
     # Unicode horizontal whitespace splits CLI words and keeps following URLs.
     for raw, exp_text, exp_diag in (
+        (
+            "docker login\u00a0-u bob -p SECRET123",
+            f"docker login\u00a0-u bob -p {red}",
+            f"docker login -u bob -p {red}",
+        ),
+        (
+            "docker login\u3000-u bob -p SECRET123",
+            f"docker login\u3000-u bob -p {red}",
+            f"docker login -u bob -p {red}",
+        ),
         (
             "docker login\u00a0-u bob\u00a0-p S3cretPW9 r.example",
             f"docker login\u00a0-u bob\u00a0-p {red} r.example",
