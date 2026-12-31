@@ -2178,7 +2178,7 @@ class TestLiveBqExecution(unittest.TestCase):
                 ready_port = ready_sock.getsockname()[1]
                 stub_py = root / "fake_bq.py"
                 stub_py.write_text(
-                    "import json, signal, socket, sys\n"
+                    "import json, signal, socket, sys, time\n"
                     "from pathlib import Path\n"
                     f"log_path = Path({str(log_file)!r})\n"
                     "argv = sys.argv[1:]\n"
@@ -2187,7 +2187,11 @@ class TestLiveBqExecution(unittest.TestCase):
                     "if 'query' in argv:\n"
                     f"    with socket.create_connection(('127.0.0.1', {ready_port}), timeout=5) as s:\n"
                     "        s.sendall(b'R')\n"
-                    "    signal.pause()\n"
+                    "    if hasattr(signal, 'alarm') and hasattr(signal, 'pause'):\n"
+                    "        signal.alarm(30)\n"
+                    "        signal.pause()\n"
+                    "    else:\n"
+                    "        time.sleep(30)\n"
                     "print(json.dumps({'statistics': {'totalBytesProcessed': '0'}}))\n",
                     encoding="utf-8",
                 )
