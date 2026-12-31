@@ -19,7 +19,8 @@ Looker Studio blueprint, and configuration examples.
 from __future__ import annotations
 
 import atexit
-from datetime import datetime, timedelta
+import contextlib
+from datetime import datetime, timedelta, timezone
 import functools
 import json
 import os
@@ -31,6 +32,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -42,6 +44,34 @@ if _SCRIPTS_DIR not in sys.path:
 import config  # noqa: E402
 import hook_entrypoint  # noqa: E402
 import schema  # noqa: E402
+import spool  # noqa: E402
+import state  # noqa: E402
+
+
+@contextlib.contextmanager
+def _fake_clock(start_ms: int = 1_760_000_000_000):
+  """Deterministic virtual clock for hook timestamps and schema.iso_timestamp(None)."""
+  now = [start_ms]
+  real_iso_timestamp = schema.iso_timestamp
+
+  def _now_ms() -> int:
+    return now[0]
+
+  def _iso_timestamp(value: object = None) -> str:
+    if value is None:
+      dt = datetime.fromtimestamp(now[0] / 1000.0, tz=timezone.utc)
+      return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return real_iso_timestamp(value)
+
+  def _advance(delta_ms: int = 20) -> int:
+    now[0] += delta_ms
+    return now[0]
+
+  with (
+      mock.patch.object(hook_entrypoint, "_now_ms", side_effect=_now_ms),
+      mock.patch.object(schema, "iso_timestamp", side_effect=_iso_timestamp),
+  ):
+    yield _advance
 
 _VIEWS_DIR = _PLUGIN_ROOT / "sql" / "views"
 _MODEL_PRICING_SQL = _PLUGIN_ROOT / "sql" / "model_pricing.sql"
@@ -351,107 +381,72 @@ def _split_top_level_args(text: str) -> list[str]:
   return args
 
 
+_SQL_PAREN_OR_QUOTE_RE = re.compile(
+    r"""'(?:''|\\.|[^'\\])*(?:'|\\?$)|"(?:""|\\.|[^"\\])*(?:"|\\?$)|`(?:``|\\.|[^`\\])*(?:`|\\?$)|([()])""",
+    re.DOTALL,
+)
+_SQL_CALL_TOKEN_RE_CACHE: dict[str, re.Pattern[str]] = {}
+_SQL_KEYWORD_TOKEN_RE_CACHE: dict[str, re.Pattern[str]] = {}
+
+
 def _replace_sql_call(sql: str, func_name: str, replacer) -> str:
   """Replaces all occurrences of `func_name(...)` outside SQL strings."""
-  pattern = re.compile(rf"\b{re.escape(func_name)}\s*\(", re.IGNORECASE)
+  token_re = _SQL_CALL_TOKEN_RE_CACHE.get(func_name)
+  if token_re is None:
+    token_re = re.compile(
+        rf"""'(?:''|\\.|[^'\\])*(?:'|\\?$)|"(?:""|\\.|[^"\\])*(?:"|\\?$)|`(?:``|\\.|[^`\\])*(?:`|\\?$)|(\b{re.escape(func_name)}\s*\()""",
+        re.IGNORECASE | re.DOTALL,
+    )
+    _SQL_CALL_TOKEN_RE_CACHE[func_name] = token_re
   current = sql
+  pos = 0
   while True:
-    # Scan quote-aware for the first match outside string literals.
-    in_quote: str | None = None
     match_span: tuple[int, int] | None = None
-    i = 0
-    n = len(current)
-    while i < n:
-      ch = current[i]
-      if in_quote is not None:
-        if ch == in_quote and i + 1 < n and current[i + 1] == in_quote:
-          i += 2
-          continue
-        if ch == "\\" and i + 1 < n:
-          i += 2
-          continue
-        if ch == in_quote:
-          in_quote = None
-        i += 1
-        continue
-      if ch in ("'", '"', "`"):
-        in_quote = ch
-        i += 1
-        continue
-      m = pattern.match(current, i)
-      if m is not None and (i == 0 or not (current[i - 1].isalnum() or current[i - 1] == "_")):
-        match_span = (m.start(), m.end())
+    for m in token_re.finditer(current, pos):
+      if m.group(1) is not None:
+        match_span = (m.start(1), m.end(1))
         break
-      i += 1
     if match_span is None:
       return current
     start, open_end = match_span
     depth = 1
-    in_quote = None
     j = open_end
-    while j < n and depth > 0:
-      ch = current[j]
-      if in_quote is not None:
-        if ch == in_quote and j + 1 < n and current[j + 1] == in_quote:
-          j += 2
-          continue
-        if ch == "\\" and j + 1 < n:
-          j += 2
-          continue
-        if ch == in_quote:
-          in_quote = None
-        j += 1
+    for pm in _SQL_PAREN_OR_QUOTE_RE.finditer(current, open_end):
+      paren = pm.group(1)
+      if paren is None:
         continue
-      if ch in ("'", '"', "`"):
-        in_quote = ch
-        j += 1
-        continue
-      if ch == "(":
+      if paren == "(":
         depth += 1
-      elif ch == ")":
+      else:
         depth -= 1
-      j += 1
+        if depth == 0:
+          j = pm.end()
+          break
     if depth != 0:
       raise AssertionError(f"Unclosed {func_name}( call in SQL")
     inner = current[open_end : j - 1]
     args = _split_top_level_args(inner)
     replacement = replacer(args)
     current = current[:start] + replacement + current[j:]
+    pos = start
 
 
 def _find_top_level_keyword(sql: str, keyword: str, start: int = 0) -> int | None:
   """Finds a SQL keyword at paren depth 0 outside string literals."""
-  pat = re.compile(rf"\b{re.escape(keyword)}\b", re.IGNORECASE)
-  in_quote: str | None = None
+  token_re = _SQL_KEYWORD_TOKEN_RE_CACHE.get(keyword)
+  if token_re is None:
+    token_re = re.compile(
+        rf"""'(?:''|\\.|[^'\\])*(?:'|\\?$)|"(?:""|\\.|[^"\\])*(?:"|\\?$)|`(?:``|\\.|[^`\\])*(?:`|\\?$)|([()])|(\b{re.escape(keyword)}\b)""",
+        re.IGNORECASE | re.DOTALL,
+    )
+    _SQL_KEYWORD_TOKEN_RE_CACHE[keyword] = token_re
   depth = 0
-  i = start
-  n = len(sql)
-  while i < n:
-    ch = sql[i]
-    if in_quote is not None:
-      if ch == in_quote and i + 1 < n and sql[i + 1] == in_quote:
-        i += 2
-        continue
-      if ch == "\\" and i + 1 < n:
-        i += 2
-        continue
-      if ch == in_quote:
-        in_quote = None
-      i += 1
-      continue
-    if ch in ("'", '"', "`"):
-      in_quote = ch
-      i += 1
-      continue
-    if ch == "(":
-      depth += 1
-    elif ch == ")":
-      depth -= 1
-    elif depth == 0:
-      m = pat.match(sql, i)
-      if m is not None and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_")):
-        return m.start()
-    i += 1
+  for m in token_re.finditer(sql, start):
+    paren = m.group(1)
+    if paren is not None:
+      depth += 1 if paren == "(" else -1
+    elif depth == 0 and m.group(2) is not None:
+      return m.start(2)
   return None
 
 
@@ -1046,6 +1041,15 @@ def _all_sql_files() -> list[Path]:
 
 class TestSqlViewsAndPricing(unittest.TestCase):
   """Contract and hygiene tests for Antigravity BigQuery views and queries."""
+
+  def setUp(self) -> None:
+    for patcher in (
+        mock.patch.object(os, "fsync", lambda _fd: None),
+        mock.patch.object(state, "_fsync_dir", lambda _path: None),
+        mock.patch.object(spool, "_fsync_dir", lambda _path: None),
+    ):
+      patcher.start()
+      self.addCleanup(patcher.stop)
 
   def test_all_expected_sql_files_exist_with_apache_license(self) -> None:
     for path in _all_sql_files():
@@ -2663,32 +2667,33 @@ class TestSqlViewsAndPricing(unittest.TestCase):
               drainer_fn=lambda _c: False,
           )
 
-        _fire("SessionStart")
-        _fire("PreInvocation", invocationNum=0, lastUserInput="run checks", modelName="gemini-2.5-pro")
-        with tfile.open("a", encoding="utf-8") as fh:
-          fh.write(
-              json.dumps({
-                  "step_index": 1,
-                  "type": "PLANNER_RESPONSE",
-                  "status": "DONE",
-                  "content": "All checks passed.",
-                  "model": "gemini-2.5-pro",
-                  "input_tokens": 80,
-                  "output_tokens": 20,
-              }) + "\n"
-          )
-          fh.write(
-              json.dumps({
-                  "step_index": 2,
-                  "type": "VIEW_FILE",
-                  "status": "DONE",
-                  "tool_name": "read_file",
-              }) + "\n"
-          )
-        _fire("PostInvocation", invocationNum=0, modelOutput="All checks passed.", modelName="gemini-2.5-pro")
-        _fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True, finalModelOutput="All checks passed.")
-        time.sleep(0.02)
-        _fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True, finalModelOutput="All checks passed.")
+        with _fake_clock() as advance:
+          _fire("SessionStart")
+          _fire("PreInvocation", invocationNum=0, lastUserInput="run checks", modelName="gemini-2.5-pro")
+          with tfile.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "All checks passed.",
+                    "model": "gemini-2.5-pro",
+                    "input_tokens": 80,
+                    "output_tokens": 20,
+                }) + "\n"
+            )
+            fh.write(
+                json.dumps({
+                    "step_index": 2,
+                    "type": "VIEW_FILE",
+                    "status": "DONE",
+                    "tool_name": "read_file",
+                }) + "\n"
+            )
+          _fire("PostInvocation", invocationNum=0, modelOutput="All checks passed.", modelName="gemini-2.5-pro")
+          _fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True, finalModelOutput="All checks passed.")
+          advance(20)
+          _fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True, finalModelOutput="All checks passed.")
 
         ar_rows = [r for r in emitted if r["event_type"] == "AGENT_RESPONSE"]
         ic_rows = [r for r in emitted if r["event_type"] == "INVOCATION_COMPLETED"]
@@ -4513,6 +4518,13 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         "TMPDIR": str(self.tmpdir),
         "USER": "testuser",
     }
+    for patcher in (
+        mock.patch.object(os, "fsync", lambda _fd: None),
+        mock.patch.object(state, "_fsync_dir", lambda _path: None),
+        mock.patch.object(spool, "_fsync_dir", lambda _path: None),
+    ):
+      patcher.start()
+      self.addCleanup(patcher.stop)
 
   def tearDown(self) -> None:
     self._tmp.cleanup()
@@ -7889,30 +7901,31 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
             drainer_fn=lambda _c: False,
         )
 
-      fire("SessionStart")
-      fire("PreInvocation", invocationNum=1, lastUserInput="Say ok", modelName="gemini-2.5-pro")
-      # PostInvocation fires BEFORE PLANNER_RESPONSE flushes -> hook fallback row.
-      fire(
-          "PostInvocation",
-          invocationNum=1,
-          modelOutput="ok",
-          modelName="gemini-2.5-pro",
-          **post_inv_extra,
-      )
-      time.sleep(0.02)
-      # Undated PLANNER_RESPONSE (no created_at) flushes later at Stop with 9 tokens.
-      with sub_tfile.open("a", encoding="utf-8") as fh:
-        fh.write(
-            json.dumps({
-                "step_index": 1,
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "content": "ok",
-                "input_tokens": 6,
-                "output_tokens": 3,
-            }) + "\n"
+      with _fake_clock() as advance:
+        fire("SessionStart")
+        fire("PreInvocation", invocationNum=1, lastUserInput="Say ok", modelName="gemini-2.5-pro")
+        # PostInvocation fires BEFORE PLANNER_RESPONSE flushes -> hook fallback row.
+        fire(
+            "PostInvocation",
+            invocationNum=1,
+            modelOutput="ok",
+            modelName="gemini-2.5-pro",
+            **post_inv_extra,
         )
-      fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        advance(20)
+        # Undated PLANNER_RESPONSE (no created_at) flushes later at Stop with 9 tokens.
+        with sub_tfile.open("a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({
+                  "step_index": 1,
+                  "type": "PLANNER_RESPONSE",
+                  "status": "DONE",
+                  "content": "ok",
+                  "input_tokens": 6,
+                  "output_tokens": 3,
+              }) + "\n"
+          )
+        fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
 
       llm_rows = [r for r in emitted if r["event_type"] == "LLM_RESPONSE"]
       self.assertEqual(
@@ -8487,103 +8500,22 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
               drainer_fn=lambda _c: False,
           )
 
-        tc_fire("SessionStart")
-        tc_fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
-        post0_extra: dict[str, object] = {}
-        if tail_via == "late_call0_flush_bounded":
-          post0_extra["stepIdx"] = 1
-        tc_fire(
-            "PostInvocation",
-            invocationNum=0,
-            modelOutput="Let me check.",
-            modelName="gemini-2.5-pro",
-            **post0_extra,
-        )
-        time.sleep(0.02)
-        if tail_via in ("single_call_text_and_tool_collapses", "single_call_late_flush_collapses"):
-          step_payload: dict[str, object] = {
-              "step_index": 1,
-              "type": "PLANNER_RESPONSE",
-              "status": "DONE",
-              "content": "Let me check.",
-              "input_tokens": 10,
-              "output_tokens": 4,
-          }
-          if tail_via == "single_call_text_and_tool_collapses":
-            step_payload["tool_calls"] = [{"id": "tc-0", "name": "list_dir", "args": {}}]
-          with tc_tfile.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(step_payload) + "\n")
-          tc_fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
-        else:
-          tc_fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
-          call1_step: dict[str, object] = {
-              "step_index": (
-                  2
-                  if tail_via in (
-                      "late_call0_flush_bounded",
-                      "ambiguous_text_post_invocation_then_late_call0",
-                  )
-                  else 1
-              ),
-              "type": "PLANNER_RESPONSE",
-              "status": "DONE",
-              "input_tokens": 10 if tail_via == "call0_flushes_during_call1_post_invocation" else 20,
-              "output_tokens": 4 if tail_via == "call0_flushes_during_call1_post_invocation" else 5,
-          }
-          if tail_via in (
-              "ambiguous_text_post_invocation",
-              "ambiguous_text_post_invocation_then_late_call0",
-          ):
-            call1_step["content"] = "Done checking."
-          elif tail_via == "ambiguous_thinking_post_invocation":
-            call1_step["content"] = ""
-            call1_step["thinking"] = "Checking repository state."
-          elif tail_via == "call0_flushes_during_call1_post_invocation":
-            call1_step["content"] = "Let me check."
-          elif tail_via in ("mixed_text_tool_post_tool_use", "mixed_text_tool_stop_direct"):
-            call1_step["content"] = "Checking file."
-            call1_step["tool_calls"] = [{"id": "tc-1", "name": "run_command", "args": {"cmd": "ls"}}]
-          elif tail_via in ("text_only_post_tool_use", "text_only_stop_direct"):
-            call1_step["content"] = "Final answer."
-          elif tail_via == "matching_text_inferred_stays_separate":
-            call1_step["content"] = "Let me check."
-          else:
-            call1_step["tool_calls"] = [{"id": "tc-1", "name": "run_command", "args": {"cmd": "ls"}}]
-          with tc_tfile.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(call1_step) + "\n")
-          if tail_via in ("post_tool_use", "mixed_text_tool_post_tool_use", "text_only_post_tool_use"):
-            tc_fire(
-                "PostToolUse",
-                toolName="run_command",
-                toolCallId="tc-1",
-                toolStatus="DONE",
-            )
-          if tail_via in ("post_invocation", "late_call0_flush_bounded"):
-            tc_fire("PostInvocation", invocationNum=1, modelOutput="", modelName="gemini-2.5-pro")
-          elif tail_via in (
-              "ambiguous_text_post_invocation",
-              "ambiguous_text_post_invocation_then_late_call0",
-              "call0_flushes_during_call1_post_invocation",
-          ):
-            tc_fire(
-                "PostInvocation",
-                invocationNum=1,
-                modelOutput="Done checking.",
-                modelName="gemini-2.5-pro",
-            )
-          elif tail_via == "ambiguous_thinking_post_invocation":
-            tc_fire(
-                "PostInvocation",
-                invocationNum=1,
-                modelOutput="",
-                modelThinking="Checking repository state.",
-                modelName="gemini-2.5-pro",
-            )
-          if tail_via in (
-              "late_call0_flush_bounded",
-              "ambiguous_text_post_invocation_then_late_call0",
-          ):
-            late_call0_step: dict[str, object] = {
+        with _fake_clock() as advance:
+          tc_fire("SessionStart")
+          tc_fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
+          post0_extra: dict[str, object] = {}
+          if tail_via == "late_call0_flush_bounded":
+            post0_extra["stepIdx"] = 1
+          tc_fire(
+              "PostInvocation",
+              invocationNum=0,
+              modelOutput="Let me check.",
+              modelName="gemini-2.5-pro",
+              **post0_extra,
+          )
+          advance(20)
+          if tail_via in ("single_call_text_and_tool_collapses", "single_call_late_flush_collapses"):
+            step_payload: dict[str, object] = {
                 "step_index": 1,
                 "type": "PLANNER_RESPONSE",
                 "status": "DONE",
@@ -8591,11 +8523,93 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
                 "input_tokens": 10,
                 "output_tokens": 4,
             }
-            if tail_via == "late_call0_flush_bounded":
-              late_call0_step["tool_calls"] = [{"id": "tc-0", "name": "list_dir", "args": {}}]
+            if tail_via == "single_call_text_and_tool_collapses":
+              step_payload["tool_calls"] = [{"id": "tc-0", "name": "list_dir", "args": {}}]
             with tc_tfile.open("a", encoding="utf-8") as fh:
-              fh.write(json.dumps(late_call0_step) + "\n")
-          tc_fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+              fh.write(json.dumps(step_payload) + "\n")
+            tc_fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+          else:
+            tc_fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
+            call1_step: dict[str, object] = {
+                "step_index": (
+                    2
+                    if tail_via in (
+                        "late_call0_flush_bounded",
+                        "ambiguous_text_post_invocation_then_late_call0",
+                    )
+                    else 1
+                ),
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "input_tokens": 10 if tail_via == "call0_flushes_during_call1_post_invocation" else 20,
+                "output_tokens": 4 if tail_via == "call0_flushes_during_call1_post_invocation" else 5,
+            }
+            if tail_via in (
+                "ambiguous_text_post_invocation",
+                "ambiguous_text_post_invocation_then_late_call0",
+            ):
+              call1_step["content"] = "Done checking."
+            elif tail_via == "ambiguous_thinking_post_invocation":
+              call1_step["content"] = ""
+              call1_step["thinking"] = "Checking repository state."
+            elif tail_via == "call0_flushes_during_call1_post_invocation":
+              call1_step["content"] = "Let me check."
+            elif tail_via in ("mixed_text_tool_post_tool_use", "mixed_text_tool_stop_direct"):
+              call1_step["content"] = "Checking file."
+              call1_step["tool_calls"] = [{"id": "tc-1", "name": "run_command", "args": {"cmd": "ls"}}]
+            elif tail_via in ("text_only_post_tool_use", "text_only_stop_direct"):
+              call1_step["content"] = "Final answer."
+            elif tail_via == "matching_text_inferred_stays_separate":
+              call1_step["content"] = "Let me check."
+            else:
+              call1_step["tool_calls"] = [{"id": "tc-1", "name": "run_command", "args": {"cmd": "ls"}}]
+            with tc_tfile.open("a", encoding="utf-8") as fh:
+              fh.write(json.dumps(call1_step) + "\n")
+            if tail_via in ("post_tool_use", "mixed_text_tool_post_tool_use", "text_only_post_tool_use"):
+              tc_fire(
+                  "PostToolUse",
+                  toolName="run_command",
+                  toolCallId="tc-1",
+                  toolStatus="DONE",
+              )
+            if tail_via in ("post_invocation", "late_call0_flush_bounded"):
+              tc_fire("PostInvocation", invocationNum=1, modelOutput="", modelName="gemini-2.5-pro")
+            elif tail_via in (
+                "ambiguous_text_post_invocation",
+                "ambiguous_text_post_invocation_then_late_call0",
+                "call0_flushes_during_call1_post_invocation",
+            ):
+              tc_fire(
+                  "PostInvocation",
+                  invocationNum=1,
+                  modelOutput="Done checking.",
+                  modelName="gemini-2.5-pro",
+              )
+            elif tail_via == "ambiguous_thinking_post_invocation":
+              tc_fire(
+                  "PostInvocation",
+                  invocationNum=1,
+                  modelOutput="",
+                  modelThinking="Checking repository state.",
+                  modelName="gemini-2.5-pro",
+              )
+            if tail_via in (
+                "late_call0_flush_bounded",
+                "ambiguous_text_post_invocation_then_late_call0",
+            ):
+              late_call0_step: dict[str, object] = {
+                  "step_index": 1,
+                  "type": "PLANNER_RESPONSE",
+                  "status": "DONE",
+                  "content": "Let me check.",
+                  "input_tokens": 10,
+                  "output_tokens": 4,
+              }
+              if tail_via == "late_call0_flush_bounded":
+                late_call0_step["tool_calls"] = [{"id": "tc-0", "name": "list_dir", "args": {}}]
+              with tc_tfile.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(late_call0_step) + "\n")
+            tc_fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
 
         tc_eval = _eval_views_in_sqlite(tc_emitted)
         tc_dedup_llms = [r for r in tc_eval["dedup"] if r["event_type"] == "LLM_RESPONSE"]
@@ -9152,50 +9166,51 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
       #    Call 2 (step 3) flushes at Stop -> 3 MODEL calls, 75 tokens, 0 fallbacks.
       with self.subTest(case=f"three_call_pre_baseline_late_flush_{privacy}"):
         tfile, emitted, fire = _new_session(f"3call_base_{privacy}", privacy)
-        fire("SessionStart")
-        fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
-        fire("PostInvocation", invocationNum=0, modelOutput="Step zero.", modelName="gemini-2.5-pro")
-        time.sleep(0.02)
-        fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
-        with tfile.open("a", encoding="utf-8") as fh:
-          fh.write(
-              json.dumps({
-                  "step_index": 2,
-                  "type": "PLANNER_RESPONSE",
-                  "status": "DONE",
-                  "content": "Step one.",
-                  "input_tokens": 20,
-                  "output_tokens": 5,
-              }) + "\n"
-          )
-        fire("PostInvocation", invocationNum=1, modelOutput="Step one.", modelName="gemini-2.5-pro")
-        time.sleep(0.02)
-        fire("PreInvocation", invocationNum=2, modelName="gemini-2.5-pro")
-        with tfile.open("a", encoding="utf-8") as fh:
-          fh.write(
-              json.dumps({
-                  "step_index": 1,
-                  "type": "PLANNER_RESPONSE",
-                  "status": "DONE",
-                  "content": "Step zero.",
-                  "input_tokens": 20,
-                  "output_tokens": 5,
-              }) + "\n"
-          )
-        fire("PostInvocation", invocationNum=2, modelOutput="Step zero.", modelName="gemini-2.5-pro")
-        time.sleep(0.02)
-        with tfile.open("a", encoding="utf-8") as fh:
-          fh.write(
-              json.dumps({
-                  "step_index": 3,
-                  "type": "PLANNER_RESPONSE",
-                  "status": "DONE",
-                  "content": "Step zero.",
-                  "input_tokens": 20,
-                  "output_tokens": 5,
-              }) + "\n"
-          )
-        fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        with _fake_clock() as advance:
+          fire("SessionStart")
+          fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
+          fire("PostInvocation", invocationNum=0, modelOutput="Step zero.", modelName="gemini-2.5-pro")
+          advance(20)
+          fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
+          with tfile.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "Step one.",
+                    "input_tokens": 20,
+                    "output_tokens": 5,
+                }) + "\n"
+            )
+          fire("PostInvocation", invocationNum=1, modelOutput="Step one.", modelName="gemini-2.5-pro")
+          advance(20)
+          fire("PreInvocation", invocationNum=2, modelName="gemini-2.5-pro")
+          with tfile.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "Step zero.",
+                    "input_tokens": 20,
+                    "output_tokens": 5,
+                }) + "\n"
+            )
+          fire("PostInvocation", invocationNum=2, modelOutput="Step zero.", modelName="gemini-2.5-pro")
+          advance(20)
+          with tfile.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({
+                    "step_index": 3,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "Step zero.",
+                    "input_tokens": 20,
+                    "output_tokens": 5,
+                }) + "\n"
+            )
+          fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
         ev = _eval_views_in_sqlite(emitted)
         dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
         # Call 0's step 1 is matched by elimination during Call 2 (inferred=True),
@@ -9258,25 +9273,26 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
       ):
         with self.subTest(case=f"{sub_name}_{privacy}"):
           tfile, emitted, fire = _new_session(f"{sub_name}_{privacy}", privacy)
-          fire("SessionStart")
-          fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
-          fire("PostInvocation", invocationNum=0, modelOutput="Let me check.", modelName="gemini-2.5-pro")
-          time.sleep(0.02)
-          fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
-          step_rec: dict[str, object] = {
-              "step_index": 1,
-              "type": "PLANNER_RESPONSE",
-              "status": "DONE",
-              "content": step_content,
-              "input_tokens": 20,
-              "output_tokens": 5,
-          }
-          if step_trunc is not None:
-            step_rec["truncated_fields"] = step_trunc
-          with tfile.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(step_rec) + "\n")
-          fire("PostInvocation", invocationNum=1, modelOutput=hook_out, modelName="gemini-2.5-pro", **post1_extra)
-          fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+          with _fake_clock() as advance:
+            fire("SessionStart")
+            fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
+            fire("PostInvocation", invocationNum=0, modelOutput="Let me check.", modelName="gemini-2.5-pro")
+            advance(20)
+            fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
+            step_rec: dict[str, object] = {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": step_content,
+                "input_tokens": 20,
+                "output_tokens": 5,
+            }
+            if step_trunc is not None:
+              step_rec["truncated_fields"] = step_trunc
+            with tfile.open("a", encoding="utf-8") as fh:
+              fh.write(json.dumps(step_rec) + "\n")
+            fire("PostInvocation", invocationNum=1, modelOutput=hook_out, modelName="gemini-2.5-pro", **post1_extra)
+            fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
           ev = _eval_views_in_sqlite(emitted)
           dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
           self.assertEqual(len(dedup_llms), 2, f"[{sub_name}/{privacy}] got {dedup_llms}")
@@ -9305,24 +9321,25 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
       # 2c. Short non-truncated prefix ("OK" vs "OK, let me check.") MUST NOT match Call 1.
       with self.subTest(case=f"short_non_truncated_prefix_no_match_{privacy}"):
         tfile, emitted, fire = _new_session(f"short_pfx_{privacy}", privacy)
-        fire("SessionStart")
-        fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
-        fire("PostInvocation", invocationNum=0, modelOutput="OK", modelName="gemini-2.5-pro")
-        time.sleep(0.02)
-        fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
-        with tfile.open("a", encoding="utf-8") as fh:
-          fh.write(
-              json.dumps({
-                  "step_index": 1,
-                  "type": "PLANNER_RESPONSE",
-                  "status": "DONE",
-                  "content": "OK",
-                  "input_tokens": 10,
-                  "output_tokens": 4,
-              }) + "\n"
-          )
-        fire("PostInvocation", invocationNum=1, modelOutput="OK, let me check.", modelName="gemini-2.5-pro")
-        fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        with _fake_clock() as advance:
+          fire("SessionStart")
+          fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
+          fire("PostInvocation", invocationNum=0, modelOutput="OK", modelName="gemini-2.5-pro")
+          advance(20)
+          fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
+          with tfile.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "OK",
+                    "input_tokens": 10,
+                    "output_tokens": 4,
+                }) + "\n"
+            )
+          fire("PostInvocation", invocationNum=1, modelOutput="OK, let me check.", modelName="gemini-2.5-pro")
+          fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
         ev = _eval_views_in_sqlite(emitted)
         dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
         self.assertEqual(len(dedup_llms), 3, f"[{privacy}] got {dedup_llms}")
@@ -9344,24 +9361,25 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
       ):
         with self.subTest(case=f"{ws_name}_{privacy}"):
           tfile, emitted, fire = _new_session(f"{ws_name}_{privacy}", privacy)
-          fire("SessionStart")
-          fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
-          fire("PostInvocation", invocationNum=0, modelOutput="Let me check.", modelName="gemini-2.5-pro")
-          time.sleep(0.02)
-          fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
-          with tfile.open("a", encoding="utf-8") as fh:
-            fh.write(
-                json.dumps({
-                    "step_index": 1,
-                    "type": "PLANNER_RESPONSE",
-                    "status": "DONE",
-                    "content": "Let me check.",
-                    "input_tokens": 10,
-                    "output_tokens": 4,
-                }) + "\n"
-            )
-          fire("PostInvocation", invocationNum=1, modelName="gemini-2.5-pro", **post1_kw)
-          fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+          with _fake_clock() as advance:
+            fire("SessionStart")
+            fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
+            fire("PostInvocation", invocationNum=0, modelOutput="Let me check.", modelName="gemini-2.5-pro")
+            advance(20)
+            fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
+            with tfile.open("a", encoding="utf-8") as fh:
+              fh.write(
+                  json.dumps({
+                      "step_index": 1,
+                      "type": "PLANNER_RESPONSE",
+                      "status": "DONE",
+                      "content": "Let me check.",
+                      "input_tokens": 10,
+                      "output_tokens": 4,
+                  }) + "\n"
+              )
+            fire("PostInvocation", invocationNum=1, modelName="gemini-2.5-pro", **post1_kw)
+            fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
           ev = _eval_views_in_sqlite(emitted)
           dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
           self.assertEqual(len(dedup_llms), 3, f"[{ws_name}/{privacy}] got {dedup_llms}")
@@ -9400,38 +9418,39 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
       ):
         with self.subTest(case=f"{probe_name}_{privacy}"):
           tfile, emitted, fire = _new_session(f"{probe_name}_{privacy}", privacy)
-          fire("SessionStart")
-          fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
-          fire("PostInvocation", invocationNum=0, modelOutput=call0_out, modelName="gemini-2.5-pro")
-          time.sleep(0.02)
-          fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
-          with tfile.open("a", encoding="utf-8") as fh:
-            fh.write(
-                json.dumps({
-                    "step_index": 1,
-                    "type": "PLANNER_RESPONSE",
-                    "status": "DONE",
-                    "content": step1_content,
-                    "truncated_fields": ["content"],
-                    "input_tokens": 10,
-                    "output_tokens": 4,
-                }) + "\n"
-            )
-          fire("PostInvocation", invocationNum=1, modelOutput=call1_out, modelName="gemini-2.5-pro")
-          if stop_step2 is not None:
-            time.sleep(0.02)
+          with _fake_clock() as advance:
+            fire("SessionStart")
+            fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
+            fire("PostInvocation", invocationNum=0, modelOutput=call0_out, modelName="gemini-2.5-pro")
+            advance(20)
+            fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
             with tfile.open("a", encoding="utf-8") as fh:
               fh.write(
                   json.dumps({
-                      "step_index": 2,
+                      "step_index": 1,
                       "type": "PLANNER_RESPONSE",
                       "status": "DONE",
-                      "content": stop_step2,
-                      "input_tokens": 20,
-                      "output_tokens": 5,
+                      "content": step1_content,
+                      "truncated_fields": ["content"],
+                      "input_tokens": 10,
+                      "output_tokens": 4,
                   }) + "\n"
               )
-          fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+            fire("PostInvocation", invocationNum=1, modelOutput=call1_out, modelName="gemini-2.5-pro")
+            if stop_step2 is not None:
+              advance(20)
+              with tfile.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps({
+                        "step_index": 2,
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "content": stop_step2,
+                        "input_tokens": 20,
+                        "output_tokens": 5,
+                    }) + "\n"
+                )
+            fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
           raw_llms = [
               (
                   json.loads(str(r["attributes"])).get("source"),
@@ -9463,25 +9482,26 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
       #    contradict Call 1 so Call 0 upgrades to MODEL while Call 1 keeps its hook fallback.
       with self.subTest(case=f"unrelated_tool_calls_truncated_field_{privacy}"):
         tfile, emitted, fire = _new_session(f"trunc_tc_{privacy}", privacy)
-        fire("SessionStart")
-        fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
-        fire("PostInvocation", invocationNum=0, modelOutput="OK", modelName="gemini-2.5-pro")
-        time.sleep(0.02)
-        fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
-        with tfile.open("a", encoding="utf-8") as fh:
-          fh.write(
-              json.dumps({
-                  "step_index": 1,
-                  "type": "PLANNER_RESPONSE",
-                  "status": "DONE",
-                  "content": "OK",
-                  "truncated_fields": ["tool_calls"],
-                  "input_tokens": 10,
-                  "output_tokens": 4,
-              }) + "\n"
-          )
-        fire("PostInvocation", invocationNum=1, modelOutput="OK, let me check.", modelName="gemini-2.5-pro")
-        fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        with _fake_clock() as advance:
+          fire("SessionStart")
+          fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
+          fire("PostInvocation", invocationNum=0, modelOutput="OK", modelName="gemini-2.5-pro")
+          advance(20)
+          fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
+          with tfile.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "OK",
+                    "truncated_fields": ["tool_calls"],
+                    "input_tokens": 10,
+                    "output_tokens": 4,
+                }) + "\n"
+            )
+          fire("PostInvocation", invocationNum=1, modelOutput="OK, let me check.", modelName="gemini-2.5-pro")
+          fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
         raw_llms = [
             (
                 json.loads(str(r["attributes"])).get("source"),
@@ -9932,38 +9952,39 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
                 drainer_fn=lambda _c: False,
             )
 
-          _fire("SessionStart")
-          _fire("PreInvocation", invocationNum=0, lastUserInput="run build", modelName="gemini-2.5-pro")
-          _fire("PostInvocation", invocationNum=0, modelOutput=call0_out, modelName="gemini-2.5-pro")
-          time.sleep(0.02)
-          _fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
-          # Call 0's lagged transcript step flushes during Call 1's PostInvocation.
-          with tfile.open("a", encoding="utf-8") as fh:
-            fh.write(
-                json.dumps({
-                    "step_index": 1,
-                    "type": "PLANNER_RESPONSE",
-                    "status": "DONE",
-                    step_key: call0_out,
-                    "input_tokens": 10,
-                    "output_tokens": 5,
-                }) + "\n"
-            )
-          _fire("PostInvocation", invocationNum=1, modelOutput=call1_out, modelName="gemini-2.5-pro")
-          time.sleep(0.02)
-          # Call 1's real transcript step arrives at Stop.
-          with tfile.open("a", encoding="utf-8") as fh:
-            fh.write(
-                json.dumps({
-                    "step_index": 2,
-                    "type": "PLANNER_RESPONSE",
-                    "status": "DONE",
-                    step_key: call1_out,
-                    "input_tokens": 20,
-                    "output_tokens": 8,
-                }) + "\n"
-            )
-          _fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+          with _fake_clock() as advance:
+            _fire("SessionStart")
+            _fire("PreInvocation", invocationNum=0, lastUserInput="run build", modelName="gemini-2.5-pro")
+            _fire("PostInvocation", invocationNum=0, modelOutput=call0_out, modelName="gemini-2.5-pro")
+            advance(20)
+            _fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
+            # Call 0's lagged transcript step flushes during Call 1's PostInvocation.
+            with tfile.open("a", encoding="utf-8") as fh:
+              fh.write(
+                  json.dumps({
+                      "step_index": 1,
+                      "type": "PLANNER_RESPONSE",
+                      "status": "DONE",
+                      step_key: call0_out,
+                      "input_tokens": 10,
+                      "output_tokens": 5,
+                  }) + "\n"
+              )
+            _fire("PostInvocation", invocationNum=1, modelOutput=call1_out, modelName="gemini-2.5-pro")
+            advance(20)
+            # Call 1's real transcript step arrives at Stop.
+            with tfile.open("a", encoding="utf-8") as fh:
+              fh.write(
+                  json.dumps({
+                      "step_index": 2,
+                      "type": "PLANNER_RESPONSE",
+                      "status": "DONE",
+                      step_key: call1_out,
+                      "input_tokens": 20,
+                      "output_tokens": 8,
+                  }) + "\n"
+              )
+            _fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
 
           ev = _eval_views_in_sqlite(emitted)
           dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
@@ -10072,24 +10093,25 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
               drainer_fn=lambda _c: False,
           )
 
-        _fire("SessionStart")
-        _fire("PreInvocation", invocationNum=0, lastUserInput="audit repo", modelName="gemini-2.5-pro")
-        _fire("PostInvocation", invocationNum=0, modelOutput="Initial check.", modelName="gemini-2.5-pro")
-        time.sleep(0.02)
-        _fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
-        with tfile.open("a", encoding="utf-8") as fh:
-          fh.write(
-              json.dumps({
-                  "step_index": 1,
-                  "type": "PLANNER_RESPONSE",
-                  "status": "DONE",
-                  "content": "Completed detailed repository audit and verified all checks.",
-                  "input_tokens": 20,
-                  "output_tokens": 5,
-              }) + "\n"
-          )
-        _fire("PostInvocation", invocationNum=1, modelOutput=hook_out, modelName="gemini-2.5-pro")
-        _fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        with _fake_clock() as advance:
+          _fire("SessionStart")
+          _fire("PreInvocation", invocationNum=0, lastUserInput="audit repo", modelName="gemini-2.5-pro")
+          _fire("PostInvocation", invocationNum=0, modelOutput="Initial check.", modelName="gemini-2.5-pro")
+          advance(20)
+          _fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
+          with tfile.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "Completed detailed repository audit and verified all checks.",
+                    "input_tokens": 20,
+                    "output_tokens": 5,
+                }) + "\n"
+            )
+          _fire("PostInvocation", invocationNum=1, modelOutput=hook_out, modelName="gemini-2.5-pro")
+          _fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
 
         model_attrs = [
             json.loads(str(r["attributes"]))
