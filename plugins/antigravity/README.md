@@ -571,6 +571,7 @@ events:
 | `bigquery.datasets.get` | Parent target dataset | Required for `tabledata.insertAll` streaming and `bqaa_agy.py doctor --live` (metadata-only; `doctor --live` requests `datasetView=METADATA`, so `bigquery.datasets.getIamPolicy` is not needed under fine-grained dataset ACLs) |
 | `bigquery.tables.updateData`, `bigquery.tables.get` | Target dataset or `agent_events` table | Stream rows via `tabledata.insertAll` |
 | `bigquery.tables.create` | Target dataset | Required only if `auto_create_table` is `true` (default) |
+| `bigquery.jobs.create` (granted by `roles/bigquery.jobUser`) | The job project: `load_job_project`, else the destination project | Required only with `"transport": "load_job"` (see [Load-Job Transport](#load-job-transport-experimental-opt-in)), to start load jobs and check on them; it also lets the holder run query jobs billed to that project |
 
 If your administrator pre-creates `agent_events` using
 [`sql/agent_events_ddl.sql`](sql/agent_events_ddl.sql) and sets
@@ -762,7 +763,10 @@ precedence (highest priority first):
    `BQAA_PRIVACY_MODE`, `BQAA_DRY_RUN`, `BQAA_AUTO_CREATE_TABLE`,
    `BQAA_PARTITION_EXPIRATION_DAYS`, `BQAA_USER_ID`, `BQAA_RECORD_HOSTNAME`,
    `BQAA_ACCESS_TOKEN`, `BQAA_ACCESS_TOKEN_COMMAND`, `BQAA_SPOOL_DIR`,
-   `BQAA_STATE_DIR`, `BQAA_HTTP_ENDPOINT`. `PLUGIN_DATA` is not one of them: it
+   `BQAA_STATE_DIR`, `BQAA_HTTP_ENDPOINT`, and the settings of the
+   [load-job transport](#load-job-transport-experimental-opt-in)
+   (`BQAA_TRANSPORT`, `BQAA_LOAD_JOB_INTERVAL_S`, `BQAA_LOAD_JOB_MAX_BYTES`,
+   `BQAA_LOAD_JOB_PROJECT`). `PLUGIN_DATA` is not one of them: it
    only moves the spool and state directories that no setting names (see
    [Local Data Directories](#local-data-directories)). Nor is
    `BQAA_BIGQUERY_API_BASE`: it sends every BigQuery request to one base URL,
@@ -862,6 +866,138 @@ is older than 90 days. The setting applies when the plugin creates the table
 `auto_create_table` is on); a table that already exists keeps its own
 expiration.
 
+### Load-Job Transport (Experimental, Opt-In)
+
+By default the drainer streams rows with `tabledata.insertAll` within seconds
+of each event. With `"transport": "load_job"` it collects the rows of each
+destination instead, and sends them in one BigQuery load job when the oldest
+row has waited `load_job_interval_s` seconds or the rows reach
+`load_job_max_bytes` bytes, whichever comes first. Batch load jobs that run in
+the shared slot pool are free, while streaming inserts are billed for the data
+sent. The price is delay: a row arrives up to one interval, plus the time its
+job takes, after the event.
+
+This transport is experimental. Its offline tests pass, but it has not been
+checked against live BigQuery yet. Keep the default, `insert_all`, where rows
+must arrive within seconds or writers cannot get `bigquery.jobs.create`.
+
+| Key | Environment variable | Default | Allowed values |
+| --- | --- | --- | --- |
+| `transport` | `BQAA_TRANSPORT` | `"insert_all"` | `"insert_all"` or `"load_job"` |
+| `load_job_interval_s` | `BQAA_LOAD_JOB_INTERVAL_S` | `3600` | `300` to `21600` |
+| `load_job_max_bytes` | `BQAA_LOAD_JOB_MAX_BYTES` | `4194304` (4 MiB) | `65536` to `5177344` (5 MiB less 64 KiB) |
+| `load_job_project` | `BQAA_LOAD_JOB_PROJECT` | `""`: the destination's project | A project ID |
+
+Set them in the global `"defaults"` or in a project rule of
+`~/.gemini/config/bqaa.json`, as in
+[`examples/bqaa.global.load-job.example.json`](examples/bqaa.global.load-job.example.json);
+a workspace-local file cannot set them. A number outside its range is moved to
+the nearer end of it, and any other `transport` value is ignored with a
+warning.
+
+- **Permission**: every writer needs `bigquery.jobs.create` on the job project
+  (`load_job_project`, else the destination's project), which
+  `roles/bigquery.jobUser` grants. A writer without it gets a `403` on the
+  first upload of each batch, and that batch then goes through `insertAll`,
+  which does not need it. The permission also lets the writer run query jobs
+  billed to that project; to keep the two apart, point `load_job_project` at a
+  project kept for load jobs. `bqaa_agy.py doctor` names the job project.
+- **Quota**: BigQuery allows 1,500 load jobs per table per day, failed jobs
+  included, and 100,000 per project per day. A writer (a machine that runs the
+  hooks) starts about one job per destination per interval while it has rows,
+  more when its rows reach `load_job_max_bytes` sooner. Keep
+  `writers × active hours × 3600 / load_job_interval_s` at or below about 1,000
+  per table: at the default interval and 8 active hours, that is 125 writers.
+  For a table partitioned by day, as the plugin creates it, BigQuery may count
+  partition changes instead; which limit applies has not been tested.
+- **Duplicates**: a load job carries no `insertId`, so BigQuery does not drop a
+  row that is sent twice, and a batch whose outcome was lost can load twice.
+  Query through `v_antigravity_events_dedup`, or de-duplicate on `event_id`.
+- **Rows already loaded**: each queue keeps a record of the load-job batches
+  that ended (`.load_completed.json`, next to the batch file): an ID for each
+  row, made from its table and its `event_id`, and what became of the row.
+  Before a pending file is sealed or sent through `insertAll`, the rows that the
+  record lists are taken out of it, whatever the transport, so rows that the
+  hooks write again, an `import`, or a `backfill` do not load twice. While the
+  record lists a batch, or a batch is in flight, a pending file that cannot be
+  read for a reason that may pass (no file descriptor left, say) waits, as it
+  may hold one of their rows: it is read again after a back-off that grows to
+  300 s, and with `insert_all` the other files are sent in the meantime. A
+  replay of `dead-letter/` keeps the rows that the record lists as set aside,
+  and loses only the ones it lists as loaded. The record also stores a per-row
+  content digest for each loaded batch: a re-import from another origin whose
+  row content changed is loaded, while identical repeats (and same-outbox-batch
+  recoveries) are skipped and counted in `rows_already_loaded`, which `flush`
+  and `import --flush` surface in their text and `--json` output. The record
+  keeps recent batches only: rows written again after their batch has left it
+  are sent as new rows.
+  To load listed rows again on purpose, for example into a table that was
+  emptied, delete `.load_completed.json` while `status` shows no load job in
+  flight, then run the `import` or `backfill` again. `doctor` says so while the
+  file is there.
+- **POSIX only**: the transport needs `fcntl` file locks. Where Python has no
+  `fcntl` (Windows), `"transport": "load_job"` gives a warning and
+  `insert_all` is used.
+- **Background drainer**: a load-job drainer runs for one interval plus 300 s,
+  so it is still running when the batch of the oldest row comes due. While
+  rows wait, it looks at the queue about every 2 s. If rows still wait when it
+  ends, it starts the next drainer. A change to the global config file ends
+  that chain when the running drainer ends, and the next hook event starts a
+  drainer with the new settings.
+- **Commands**: `bqaa_agy.py status` shows the transport and the batch in
+  flight, and `doctor` checks the job project, reports a batch file it
+  cannot read, and names the record of ended batches. Both count the files
+  in `load-uncertain/` (see **Failures**), and `doctor` warns while there
+  are any. `flush` sends what is queued at once, due or not, and asks a
+  drainer that holds the queue to do the same.
+  While a job still runs, `flush` says so and exits `1`; run it again later.
+  `drain` without `--once` waits for its `--timeout` and leaves rows that are
+  not due yet, with the outcome `deferred` and exit code `0`. Under the
+  queue's lock, `backfill` first finishes a batch in flight that needs no
+  request to BigQuery, so the rows of a failed batch reach `dead-letter/`
+  before the replay and are sent once. While such a batch cannot be
+  finished, or `flush` leaves the queue unsent, `backfill` replays nothing
+  and exits `1`.
+- **Monitoring**: each load job has the label `bqaa_plugin: antigravity` and an
+  ID that starts with `bqaa_agy_`, so `INFORMATION_SCHEMA.JOBS_BY_PROJECT` of
+  the job project lists them.
+- **Turning it off**: set `"transport": "insert_all"`, or remove the key. The
+  running drainer keeps its settings until it ends; the next one finishes the
+  batch in flight with its load job, then streams the rest. Before you go back
+  to a plugin version without this transport, run `bqaa_agy.py flush --all --wait`
+  (and check `bqaa_agy.py status` for every workspace whose config uses a
+  separate `spool_dir`) until no queue shows a load job in flight, or the rows
+  of a batch in flight may load twice.
+- **Failures**: a job that refuses a row (reason `invalid`) is not sent
+  again: its files go through `insertAll`, which rejects only the bad rows.
+  So do the files of a batch whose first upload the endpoint does not take
+  (a `404` that is not a BigQuery error, such as the page of a proxy). A
+  batch that BigQuery refuses for good, or that keeps failing for
+  `max_retry_age_s`, goes to `dead-letter/`; once the cause is fixed,
+  `bqaa_agy.py backfill` sends its rows again. When a job may have loaded the
+  rows (it could not be followed to its end, or it loaded another number of
+  rows), they go to `load-uncertain/` instead, next to `dead-letter/`: a file
+  for each file of the batch, with the ID, project and location of the job.
+  It holds the rows of that file that could be found: all of them, or, when
+  the hooks took the file away while the job ran, the ones found in other
+  files. A row of the batch that the hooks write again later is not sent: it
+  joins its file in `load-uncertain/`, and a file that was moved away is made
+  again there. No command sends these rows again: once the job is known to
+  have loaded nothing, move its files to `dead-letter/`, and `backfill` sends
+  them. Run `backfill` before you move a file of the same name again: the
+  move would replace the first one. A command that sets rows aside there says
+  so and reports `"ok": false`, as for dead letters: `flush`, `backfill` and
+  `import` exit `1`, and `drain` exits `0`. In `--json` output, each result
+  of a load-job drain has `rows_uncertain` and `files_uncertain`,
+  `rows_already_handled` and `files_already_handled` for the rows it took out
+  of pending files, and the pending files it removed, because the record of
+  ended batches lists them, and `rows_already_loaded` for the subset skipped
+  specifically as already loaded (see **Rows already loaded**); `flush` adds up
+  all five. Those three do not make `ok` false.
+- **Mixed settings**: workspaces whose rules choose different transports but
+  write to the same table share one queue. The drainer that holds the queue
+  sends it its own way, and a batch in flight is finished either way.
+
 ### Example Workspace-Local Config (`.agents/bqaa.json`)
 
 For a workspace already enabled via `~/.gemini/config/bqaa.json` (e.g.
@@ -902,8 +1038,9 @@ tighten-only**:
   BigQuery IAM role
   ([Recipe A](examples/README.md#recipe-a-strict-write-only-ingestion-pre-created-table-recommended-for-teams)).
 - **Forbidden in workspace-local files**: `access_token_command`, `spool_dir`,
-  `state_dir`, `user_id`, `record_hostname`, and `http_endpoint` are always
-  ignored with a local warning.
+  `state_dir`, `user_id`, `record_hostname`, `http_endpoint`, and the load-job
+  settings (`transport`, `load_job_interval_s`, `load_job_max_bytes`,
+  `load_job_project`) are always ignored with a local warning.
 - **Unreadable workspace-local files fail closed**: A workspace-local file that
   is present but refused or unreadable (for example a symlink, invalid JSON,
   merge conflict markers, or a UTF-8 byte order mark) turns tracing off for that
@@ -1410,6 +1547,23 @@ open part of item 3 in the
   `import --flush`, and `backfill` run where it is set send it with every
   queue they send, whatever `http_endpoint` the configs of the queue give.
   Unset it to send each queue with the token command of its config.
+- **A load-job drainer chain does not see changes made only in the
+  environment**: A load-job drainer that ends with rows waiting starts the
+  next with its own environment, and only a change to the config file it
+  started with ends that chain. A setting changed only in an environment
+  variable, such as `BQAA_TRANSPORT=insert_all`, may not apply while rows keep
+  waiting. Change it in `~/.gemini/config/bqaa.json` instead: the chain then
+  ends when its running drainer ends.
+- **A load-job file that cannot be used holds its queue**: While the batch
+  file of a queue (`.load_batch.json`) or its record of ended batches
+  (`.load_completed.json`) cannot be read, is not a regular file, or was
+  written by a newer version of the plugin, no row of that queue is sent,
+  whatever the transport. The drainer looks again every second until its
+  deadline, then ends with `timeout` and starts no next drainer. `status` and
+  `doctor` report a batch file they cannot read; they do not read the
+  record. Fix the file's permissions, or upgrade the plugin. Deleting either
+  file lets the queue go on, but rows that were already loaded may then load
+  again.
 
 ## Privacy, Secret Redaction, and `privacy_mode`
 
@@ -1718,11 +1872,14 @@ effective destination, `auto_create_table`, and retention. When you run
 For `bqaa_agy.py drain`, exit code `0` indicates the drainer completed a pass
 (including `partial`, `retry`, and `rejected` outcomes where retryable batches
 remain queued for backoff and permanently rejected rows were moved to
-`dead-letter/`), while exit code `1` indicates an operational, timeout, or lock
-failure (`error`, `timeout`, `locked`). In `--json` output, `"ok": true` is
-reported only when the pass finished cleanly with no retries or dead-letters
-(`ok`, `idle`, or `dry_run`), so scripts requiring zero-retry / zero-dead-letter
-guarantees should check `ok` or `outcome`.
+`dead-letter/`, and `deferred`, where rows wait for a load-job batch to come
+due or its job to end), while exit code `1` indicates an operational, timeout,
+or lock failure (`error`, `timeout`, `locked`). In `--json` output,
+`"ok": true` is reported only when the pass finished cleanly with no retries,
+dead-letters, or rows set aside in `load-uncertain/` (`ok`, `idle`, or
+`dry_run`), so scripts requiring zero-retry / zero-dead-letter guarantees
+should check `ok`, not `outcome`: a drain that only sets rows aside in
+`load-uncertain/` keeps the outcome `idle` and reports `"ok": false`.
 
 `flush`, `drain`, `import` and `backfill` require a finite, non-negative
 `--timeout` in seconds. An invalid timeout fails before the command changes
@@ -1735,9 +1892,13 @@ wait for the running drainer instead; `--timeout` (default `30`) then becomes
 one budget shared by every lock wait and drain, across all destinations with
 `--all`:
 
-- Once a lock frees, `flush` drains whatever the other drainer left. If that
-  drainer already sent everything, the destination reports `idle` and `flush`
-  exits `0`.
+- Once a lock frees, `flush` drains whatever the other drainer left and merges
+  any rows the peer delivered, dead-lettered, or set aside in
+  `load-uncertain/` while waiting. If that drainer already sent everything
+  cleanly, the destination reports `ok` (with the peer's `rows_sent` and
+  `files_drained`) and `flush` exits `0`; if the peer dead-lettered rows, set
+  rows aside in `load-uncertain/`, or hit an error, `flush` reports those
+  dispositions and exits `1`.
 - A lock still held at the deadline reports `outcome: "locked"` with
   `last_error: "lock_wait_timeout"`. A destination reached after the budget is
   spent is counted but not locked or drained, and reports `outcome: "timeout"`
@@ -1749,6 +1910,12 @@ one budget shared by every lock wait and drain, across all destinations with
   after the deadline.
   Where `fcntl.flock` is unavailable (for example, on Windows) there is no lock
   to wait for, so `--wait` never blocks on one.
+
+`bqaa_agy.py backfill` takes the same lock before it moves the files in
+`dead-letter/` back into the queue, and waits for it at most 2 s (or
+`--timeout`, if shorter). While another drainer holds it, `backfill` replays
+nothing and exits `1`; run it again once that drainer has ended
+(`flush --wait` waits for it).
 
 The queue of a BigQuery table holds the rows of every workspace that writes to
 it, and the `http_endpoint` they are for depends on the workspace: a project
@@ -1804,6 +1971,12 @@ It is left as it is instead, and when it holds rows it reports
 - no config names its table in its spool directory, while the configs use more
   than one `http_endpoint`: `endpoint_unknown:`. Flush it from the workspace
   that queued it (`flush --workspace <dir>`).
+- configs with different `transport` or load-job settings (`load_job_project`,
+  `load_job_interval_s`, `load_job_max_bytes`) turn
+  `allow_workspace_destination_override` on in the same spool directory, and no
+  config names its table directly: `transport_conflict:`. Give those configs the
+  same transport and load-job settings, give them separate `spool_dir` values,
+  or flush from the workspace that queued it (`flush --workspace <dir>`).
 - the global config cannot be read, so the rules that may set an endpoint are
   unknown, or `scripts/config.py` is missing while a rule sets one:
   `routing_unavailable:`. An unreadable global config holds every queue even
