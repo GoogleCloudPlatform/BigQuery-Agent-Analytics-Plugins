@@ -8619,7 +8619,9 @@ def _build_replay_checkpoint(
     ckpt["emitted_tool_steps"] = emitted_tool_steps
   if emitted_tool_spans:
     ckpt["emitted_tool_spans"] = emitted_tool_spans
-  if reconciled_tool_spans:
+  if reconciled_tool_spans or "reconciled_tool_spans" in raw_state:
+    # Kept even when empty, so replay recovery does not mistake an active
+    # state with unreconciled provisional spans for a legacy state file.
     ckpt["reconciled_tool_spans"] = reconciled_tool_spans
   if unhooked_tool_steps:
     ckpt["unhooked_tool_steps"] = unhooked_tool_steps

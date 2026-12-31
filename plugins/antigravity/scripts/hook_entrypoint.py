@@ -2568,6 +2568,17 @@ def _meta_entry_matches_call(
   ) or (bool(tool_call_id) and entry.get("tool_call_id") == tool_call_id)
 
 
+_CMD_RESULT_PREFIX_RE = re.compile(
+    r"^(?:Command exited with code \d+\.?\s*(?:(?:\r?\n)+(?:Command output:\s*(?:\r?\n)?)?|$)"
+    r"|Exit code:\s*\d+\s*(?:\r?\n|$))",
+    re.IGNORECASE,
+)
+
+
+def _strip_cmd_result_prefix(text: str) -> str:
+  return _CMD_RESULT_PREFIX_RE.sub("", text).strip()
+
+
 def _meta_entry_is_unreconciled(
     entry: Any, reconciled_tool_spans: Collection[str]
 ) -> bool:
@@ -10962,10 +10973,9 @@ def handle_hook(
           existing_pt_meta = cand_idless
           if cand_idless.get("span_id"):
             tool_span = str(cand_idless["span_id"])
-            if comp_key_stored and isinstance(
-                completed_spans.get(comp_key_stored), dict
-            ):
-              completed_spans[comp_key_stored]["span_id"] = tool_span
+            if comp_key_stored:
+              completed_spans.pop(comp_key_stored, None)
+              comp_key_stored = None
           break
       same_call = existing_pt_meta is not None
       prev_meta_failed = bool(
@@ -11043,6 +11053,11 @@ def handle_hook(
                 int(prev_meta.get("ended_ms") or 0),
                 int(prev_meta.get("after_ms") or 0),
             )
+          had_prior_emitted_pt = bool(
+              (pre_existing_emitted and not own_unhooked_emitted)
+              or (s_key_pt in emitted_tool_sigs)
+              or (step_idx in emitted_tool_steps)
+          )
           if is_reused_call and int(st.get("transcript_offset") or 0) > 0:
             emitted_steps.discard(step_idx)
             emitted_tool_steps.discard(step_idx)
@@ -11083,9 +11098,7 @@ def handle_hook(
           step_reused_pt = bool(
               had_prev_meta
               or prior_turn_reused
-              or (pre_existing_emitted and not own_unhooked_emitted)
-              or (s_key_pt in emitted_tool_sigs)
-              or (step_idx in emitted_tool_steps)
+              or had_prior_emitted_pt
           )
           meta_entry = {}
           if tool_name:
@@ -11150,6 +11163,9 @@ def handle_hook(
               allow_span_match=bool(tool_span),
           )
           if isinstance(sm, dict):
+            prev_meta_failed = prev_meta_failed or bool(
+                sm.get("failed") or sm.get("reconciled_failed")
+            )
             sm["ended_ms"] = now_ms
             if trace_id:
               sm["trace_id"] = trace_id
@@ -11267,6 +11283,25 @@ def handle_hook(
         pt_planner_meta.extend(slice_planner_meta)
         rows.extend(emitted_other_rows)
 
+      def _convert_pt_slice_excluding_own(
+          slice_steps: list[dict[str, Any]],
+      ) -> None:
+        if not slice_steps:
+          return
+        if not isinstance(meta_entry, dict):
+          _convert_pt_slice(slice_steps)
+          return
+        had_rec_key = "reconciled" in meta_entry
+        prev_rec_val = meta_entry.get("reconciled")
+        meta_entry["reconciled"] = True
+        try:
+          _convert_pt_slice(slice_steps)
+        finally:
+          if had_rec_key:
+            meta_entry["reconciled"] = prev_rec_val
+          else:
+            meta_entry.pop("reconciled", None)
+
       cand_positions: list[int] = []
       if has_step_idx and not pre_existing_emitted:
         for idx_s, s in enumerate(new_steps):
@@ -11281,8 +11316,17 @@ def handle_hook(
 
       matched_step: dict[str, Any] | None = None
       matched_slot_name = ""
+      prior_step_emitted_pt = False
       if not cand_positions:
         _convert_pt_slice(new_steps)
+        prior_step_emitted_pt = bool(
+            has_step_idx
+            and (
+                str(step_idx) in emitted_tool_sigs
+                or step_idx in emitted_tool_steps
+                or step_idx in emitted_steps
+            )
+        )
       else:
         matching_cands: list[tuple[int, int, str]] = []
         for pos_idx, cand_pos in enumerate(cand_positions):
@@ -11316,24 +11360,37 @@ def handle_hook(
             older_unrec_pt.append(c)
 
           reserved_for_older: set[int] = set()
+          soft_reserved_for_unended: set[int] = set()
           for old_c in older_unrec_pt:
+            old_ended = isinstance(
+                old_c.get("ended_ms"), int
+            ) and not isinstance(old_c.get("ended_ms"), bool)
             for cand_pos in cand_positions:
-              if cand_pos in reserved_for_older:
+              if (
+                  cand_pos in reserved_for_older
+                  or cand_pos in soft_reserved_for_unended
+              ):
                 continue
-              _, cand_cid_r = transcript_mod._step_tool_identity(
-                  new_steps[cand_pos]
-              )
+              cand_step_r = new_steps[cand_pos]
+              _, cand_cid_r = transcript_mod._step_tool_identity(cand_step_r)
               if cand_cid_r and tool_call_id and cand_cid_r == tool_call_id:
                 continue
               old_ok, _ = transcript_mod.step_matches_tool_meta(
-                  new_steps[cand_pos],
+                  cand_step_r,
                   old_c,
                   trace_id=trace_id,
                   planner_tool_calls=planner_tool_calls,
                   emitted_tool_steps=emitted_tool_steps,
               )
               if old_ok:
-                reserved_for_older.add(cand_pos)
+                cand_status_r = str(cand_step_r.get("status") or "").upper()
+                if not old_ended and (
+                    cand_status_r in ("DONE", "ERROR", "INVALID")
+                    or not cand_status_r
+                ):
+                  soft_reserved_for_unended.add(cand_pos)
+                else:
+                  reserved_for_older.add(cand_pos)
                 break
 
           has_hook_signal = (
@@ -11341,8 +11398,9 @@ def handle_hook(
               or bool(hook_error)
               or hook_exit_code is not None
           )
+          norm_hook_result = _strip_cmd_result_prefix(hook_result)
           scored_cands: list[
-              tuple[tuple[int, int, int, int, int], tuple[int, int, str]]
+              tuple[tuple[int, int, int, int, int, int], tuple[int, int, str]]
           ] = []
           for item in matching_cands:
             _, cand_pos, _ = item
@@ -11354,31 +11412,31 @@ def handle_hook(
                 else 0
             )
             cand_content = str(cand_step.get("content") or "")
+            norm_cand_content = _strip_cmd_result_prefix(cand_content)
             cand_err = str(cand_step.get("error") or "")
-            text_score = (
-                1
-                if (
-                    (
-                        hook_result
-                        and cand_content
-                        and (
-                            hook_result == cand_content
-                            or cand_content.startswith(hook_result[:128])
-                            or hook_result.startswith(cand_content[:128])
-                        )
-                    )
-                    or (
-                        hook_error
-                        and cand_err
-                        and (
-                            hook_error == cand_err
-                            or hook_error in cand_err
-                            or cand_err in hook_error
-                        )
-                    )
+            err_matched = bool(
+                hook_error
+                and cand_err
+                and (
+                    hook_error == cand_err
+                    or hook_error in cand_err
+                    or cand_err in hook_error
                 )
-                else 0
             )
+            if norm_hook_result and norm_cand_content:
+              if (
+                  norm_hook_result == norm_cand_content
+                  or norm_cand_content.startswith(norm_hook_result[:128])
+                  or norm_hook_result.startswith(norm_cand_content[:128])
+                  or err_matched
+              ):
+                text_score = 1
+              else:
+                text_score = -1
+            elif err_matched:
+              text_score = 1
+            else:
+              text_score = 0
             cand_ec = transcript_mod.extract_tool_exit_code(
                 cand_step, tool_name=tool_name
             )
@@ -11395,24 +11453,54 @@ def handle_hook(
             else:
               outcome_score = 0
             not_reserved = 0 if cand_pos in reserved_for_older else 1
-            scored_cands.append(
-                ((id_score, text_score, outcome_score, not_reserved, -cand_pos), item)
+            not_soft_reserved = (
+                0 if cand_pos in soft_reserved_for_unended else 1
             )
+            scored_cands.append((
+                (
+                    id_score,
+                    text_score,
+                    outcome_score,
+                    not_reserved,
+                    not_soft_reserved,
+                    -cand_pos,
+                ),
+                item,
+            ))
 
-          best_score, best_item = max(scored_cands, key=lambda x: x[0])
-          if not (
-              best_score[0] == 0
-              and best_score[1] == 0
-              and best_score[3] == 0
-          ):
-            chosen_cand = best_item
+          eligible_cands = [
+              cand_s
+              for cand_s in scored_cands
+              if not (
+                  (
+                      cand_s[0][0] == 0
+                      and cand_s[0][1] <= 0
+                      and cand_s[0][3] == 0
+                  )
+                  or (
+                      bool(older_unrec_pt)
+                      and cand_s[0][0] == 0
+                      and (cand_s[0][1] < 0 or cand_s[0][2] < 0)
+                  )
+              )
+          ]
+          if eligible_cands:
+            _, chosen_cand = max(eligible_cands, key=lambda x: x[0])
 
         if chosen_cand is None:
-          _convert_pt_slice(new_steps)
+          _convert_pt_slice_excluding_own(new_steps)
+          prior_step_emitted_pt = bool(
+              has_step_idx
+              and (
+                  str(step_idx) in emitted_tool_sigs
+                  or step_idx in emitted_tool_steps
+                  or step_idx in emitted_steps
+              )
+          )
         else:
           _, chosen_pos, matched_slot_name = chosen_cand
           if chosen_pos > 0:
-            _convert_pt_slice(new_steps[:chosen_pos])
+            _convert_pt_slice_excluding_own(new_steps[:chosen_pos])
           cand_step = new_steps[chosen_pos]
           matched_step = cand_step
           if comp_key_stored == f"step:{step_idx}":
@@ -11443,6 +11531,14 @@ def handle_hook(
               matched_slot_name,
           ):
             pending_planner_tool_names.pop(0)
+          prior_step_emitted_pt = bool(
+              has_step_idx
+              and (
+                  str(step_idx) in emitted_tool_sigs
+                  or step_idx in emitted_tool_steps
+                  or step_idx in emitted_steps
+              )
+          )
           emitted_steps.add(step_idx)
           emitted_tool_steps.add(step_idx)
           if tool_span and tool_span not in emitted_tool_spans:
@@ -11476,6 +11572,29 @@ def handle_hook(
             err_call_floor=_err_call_floor_cap(inv_id),
         )
 
+      if (
+          not has_step_idx
+          and not prev_meta_failed
+          and tool_span
+          and tool_span in reconciled_tool_spans
+      ):
+        for s_k_rec in list(step_tool_meta.keys()) + [
+            k for k in step_tool_meta_queue.keys() if k not in step_tool_meta
+        ]:
+          sm_rec = _find_existing_step_meta(
+              step_tool_meta,
+              step_tool_meta_queue,
+              s_k_rec,
+              tool_span=tool_span,
+              tool_call_id=tool_call_id,
+              allow_span_match=bool(tool_span),
+          )
+          if isinstance(sm_rec, Mapping) and (
+              sm_rec.get("failed") or sm_rec.get("reconciled_failed")
+          ):
+            prev_meta_failed = True
+            break
+
       already_reconciled_own_span = bool(
           matched_step is None
           and tool_span
@@ -11488,17 +11607,21 @@ def handle_hook(
           and hook_failed_pt
       )
       already_emitted_own_step = bool(
-          has_step_idx
-          and matched_step is None
+          matched_step is None
           and (
-              (
-                  same_call
-                  and bool(tool_span)
-                  and tool_span in emitted_tool_spans
-                  and not new_hook_only_failure
+              (already_reconciled_own_span and not new_hook_only_failure)
+              or (
+                  has_step_idx
+                  and (
+                      (
+                          same_call
+                          and bool(tool_span)
+                          and tool_span in emitted_tool_spans
+                          and not new_hook_only_failure
+                      )
+                      or own_unhooked_emitted
+                  )
               )
-              or (already_reconciled_own_span and not new_hook_only_failure)
-              or own_unhooked_emitted
           )
       )
       if not already_emitted_own_step:
@@ -11580,7 +11703,12 @@ def handle_hook(
         if has_step_idx:
           eid_step: Any = (
               f"{step_idx}:{tool_span}"
-              if (meta_reused or new_hook_only_failure) and tool_span
+              if (
+                  meta_reused
+                  or prior_step_emitted_pt
+                  or new_hook_only_failure
+              )
+              and tool_span
               else step_idx
           )
           event_id = schema_mod.deterministic_event_id(

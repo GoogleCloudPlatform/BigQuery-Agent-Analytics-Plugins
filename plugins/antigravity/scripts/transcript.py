@@ -893,7 +893,7 @@ def step_matches_tool_meta(
   same_turn = (not meta_trace) or (not trace_id) or (meta_trace == trace_id)
   turn_ms = _nonneg_int(meta.get("turn_ms"))
   after_ms = _nonneg_int(meta.get("after_ms"))
-  floor_ms = max(turn_ms, after_ms)
+  floor_ms = turn_ms if id_proven else max(turn_ms, after_ms)
 
   if floor_ms > 0 and floor_c is not None and ceil_c is not None:
     if ceil_c < floor_ms:
@@ -1478,6 +1478,34 @@ def steps_to_rows(
               break
       if not allow_tool_reuse:
         return None
+    elif (
+        has_int_idx
+        and step_idx >= 0
+        and step_is_tool_step(step)
+        and str(step_idx) in eff_emitted_sigs
+    ):
+      prev_sig = eff_emitted_sigs.get(str(step_idx))
+      if prev_sig is not None and not _tool_sig_matches(
+          step, prev_sig, privacy_mode=eff_sig_pm
+      ):
+        allow_tool_reuse = True
+      else:
+        t_id_peek = (
+            trace_id
+            if trace_id is not None and invocation_id is not None
+            else cur_trace_id
+        )
+        for _, cand in _unconsumed_meta_candidates(str(step_idx)):
+          c_ok, _ = step_matches_tool_meta(
+              step,
+              cand,
+              trace_id=t_id_peek,
+              planner_tool_calls=eff_planner_calls,
+              emitted_tool_steps=eff_emitted_tools,
+          )
+          if c_ok:
+            allow_tool_reuse = True
+            break
 
     stype = str(step.get("type") or "").upper()
     sstatus = str(step.get("status") or "").upper()
@@ -1797,6 +1825,14 @@ def steps_to_rows(
             matched_cand_idx = cand_idx
             break
       if meta is None and unconsumed_candidates:
+        step_err_s = str(step.get("error") or "")
+        step_status_s = str(step.get("status") or "").upper()
+        step_completed_s = (
+            step_status_s in ("DONE", "ERROR", "INVALID") or not step_status_s
+        )
+        scored_meta_cands: list[
+            tuple[tuple[int, int, int, int, int], int, Mapping[str, Any], str]
+        ] = []
         for cand_idx, cand in unconsumed_candidates:
           c_ok, c_slot = step_matches_tool_meta(
               step,
@@ -1805,11 +1841,63 @@ def steps_to_rows(
               planner_tool_calls=eff_planner_calls,
               emitted_tool_steps=eff_emitted_tools,
           )
-          if c_ok:
-            meta = cand
-            matched_slot_name = c_slot
-            matched_cand_idx = cand_idx
-            break
+          if not c_ok:
+            continue
+          cand_ended = (
+              1
+              if (
+                  isinstance(cand.get("ended_ms"), int)
+                  and not isinstance(cand.get("ended_ms"), bool)
+              )
+              else 0
+          )
+          cand_tool_s = (
+              str(cand.get("tool_name") or "") or explicit_name or stype.lower()
+          )
+          step_ec_s = extract_tool_exit_code(step, tool_name=cand_tool_s)
+          raw_c_ec = cand.get("exit_code")
+          cand_ec_s = (
+              raw_c_ec
+              if isinstance(raw_c_ec, int) and not isinstance(raw_c_ec, bool)
+              else None
+          )
+          if cand_ec_s is not None and step_ec_s is not None:
+            ec_score = 2 if cand_ec_s == step_ec_s else -2
+          elif cand.get("failed") is not None:
+            step_failed_s = (
+                step_status_s in ("ERROR", "INVALID")
+                or bool(step_err_s)
+                or (step_ec_s is not None and step_ec_s != 0)
+            )
+            ec_score = 1 if bool(cand.get("failed")) == step_failed_s else -1
+          else:
+            ec_score = 0
+          cand_herr = str(cand.get("hook_error") or "")
+          err_score = (
+              1
+              if (
+                  cand_herr
+                  and step_err_s
+                  and (
+                      cand_herr == step_err_s
+                      or cand_herr in step_err_s
+                      or step_err_s in cand_herr
+                  )
+              )
+              else 0
+          )
+          no_contradict = 0 if ec_score < 0 else 1
+          ended_pref = cand_ended if step_completed_s else 0
+          scored_meta_cands.append((
+              (no_contradict, ended_pref, err_score, ec_score, -cand_idx),
+              cand_idx,
+              cand,
+              c_slot,
+          ))
+        if scored_meta_cands:
+          _, matched_cand_idx, meta, matched_slot_name = max(
+              scored_meta_cands, key=lambda x: x[0]
+          )
       meta_raw = (
           unconsumed_candidates[-1][1] if unconsumed_candidates else None
       )

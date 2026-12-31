@@ -3360,7 +3360,8 @@ class InspectAndTailTests(unittest.TestCase):
                 switched = reader.collect(preferred=x)
                 self.assertEqual(switched.session_id, y)
                 self.assertEqual(
-                    switched.baseline, frozenset(row["event_id"] for row in switched.rows)
+                    switched.baseline,
+                    frozenset(ti._SeenRows.tx_baseline_key(row) for row in switched.rows),
                 )
                 self.assertEqual(switched.epoch, 0)
                 # Only the cursor of the session shown keeps its steps in memory.
@@ -3378,7 +3379,10 @@ class InspectAndTailTests(unittest.TestCase):
                 self.assertEqual((changed.session_id, len(changed.rows)), (y, 1))
                 self.assertEqual((changed.baseline, changed.epoch), (frozenset(), 1))
                 # Numbered from 0 again: only the epoch tells this row from the old one.
-                self.assertIn(changed.rows[0]["event_id"], switched.baseline)
+                self.assertIn(
+                    ti._SeenRows.tx_baseline_key(changed.rows[0]),
+                    switched.baseline,
+                )
                 # Read again from its new start, so the next poll finds it unchanged.
                 again = reader.collect(preferred=y)
                 self.assertEqual((len(again.rows), again.epoch), (1, 1))
@@ -3700,7 +3704,9 @@ class InspectAndTailTests(unittest.TestCase):
             rows = cursor.rows_for(conv, cfg)
             keys = cursor.baseline_keys(conv, cfg)
         self.assertEqual((len(rows), cursor.epoch), (4, 0))
-        self.assertEqual(keys, frozenset(ti._row_key(row) for row in rows[:3]))
+        self.assertEqual(
+            keys, frozenset(ti._SeenRows.tx_baseline_key(row) for row in rows[:3])
+        )
 
     def test_cursor_seeded_after_a_release_reads_only_new_bytes(self) -> None:
         ti = _trace_inspector()
@@ -5778,6 +5784,410 @@ class TestInspectProvisionalLeftovers(unittest.TestCase):
         self.assertEqual(len(tcs_solo), 1)
         self.assertEqual(tcs_solo[0]["status"], "ERROR")
         self.assertFalse(tcs_solo[0].get("provisional", False))
+
+    def test_override_merge_overwrites_zero_exit_code_with_nonzero(self) -> None:
+        """Non-zero hook_failure_override exit_code replaces stale exit_code=0."""
+        span_id = "dddd4444eeee5555"
+        tx_row = {
+            "event_id": "tx-zero",
+            "event_type": "TOOL_COMPLETED",
+            "span_id": span_id,
+            "status": "OK",
+            "error_message": None,
+            "attributes": json.dumps({
+                "tool_name": "run_command",
+                "tool_call_id": "cid-z",
+                "step_index": 5,
+                "exit_code": 0,
+            }),
+            "content": json.dumps({
+                "tool": "run_command",
+                "tool_call_id": "cid-z",
+                "exit_code": 0,
+                "result": "out",
+            }),
+        }
+        ov_nonzero = {
+            "event_id": "ov-2",
+            "event_type": "TOOL_COMPLETED",
+            "span_id": span_id,
+            "status": "ERROR",
+            "error_message": "Command exited with code 2",
+            "attributes": json.dumps({
+                "tool_name": "run_command",
+                "tool_call_id": "cid-z",
+                "step_index": 5,
+                "exit_code": 2,
+                "hook_failure_override": True,
+            }),
+            "content": json.dumps({
+                "tool": "run_command",
+                "tool_call_id": "cid-z",
+                "exit_code": 2,
+                "result": "err",
+            }),
+        }
+        ti = _trace_inspector()
+        merged = ti._merge_hook_failure_override(tx_row, ov_nonzero)
+        self.assertEqual(merged["status"], "ERROR")
+        self.assertEqual(json.loads(merged["attributes"])["exit_code"], 2)
+        self.assertEqual(json.loads(merged["content"])["exit_code"], 2)
+
+        # A zero override exit_code must never overwrite an existing non-zero exit_code.
+        ov_zero = dict(
+            ov_nonzero,
+            attributes=json.dumps({
+                "tool_name": "run_command",
+                "exit_code": 0,
+                "hook_failure_override": True,
+            }),
+            content=json.dumps({"tool": "run_command", "exit_code": 0}),
+        )
+        kept = ti._merge_hook_failure_override(merged, ov_zero)
+        self.assertEqual(json.loads(kept["attributes"])["exit_code"], 2)
+        self.assertEqual(json.loads(kept["content"])["exit_code"], 2)
+
+    def test_overlapping_reused_step_provisional_rows_and_out_of_order_closed_calls(
+        self,
+    ) -> None:
+        """Overlapping reused-step calls pair with their provisional rows and sort closed ends."""
+        items = [
+            (
+                (10.0, 0),
+                _live_row(
+                    "b-1",
+                    "INVOCATION_STARTING",
+                    "00:00:10.000000",
+                    inv="inv-1",
+                    initial_num_steps=0,
+                ),
+            ),
+            (
+                (10.1, 1),
+                {
+                    **_live_row(
+                        "s-1",
+                        "TOOL_STARTING",
+                        "00:00:10.100000",
+                        inv="inv-1",
+                        step_index=5,
+                        tool_name="run_command",
+                        tool_call_id="c1",
+                    ),
+                    "span_id": "aaaa1111aaaa1111",
+                },
+            ),
+            (
+                (10.2, 2),
+                {
+                    **_live_row(
+                        "s-2",
+                        "TOOL_STARTING",
+                        "00:00:10.200000",
+                        inv="inv-1",
+                        step_index=5,
+                        tool_name="run_command",
+                        tool_call_id="c2",
+                    ),
+                    "span_id": "bbbb2222bbbb2222",
+                },
+            ),
+            # c2 finishes BEFORE c1 (out-of-order closed end times).
+            (
+                (10.3, 3),
+                {
+                    **_live_row(
+                        "p-2",
+                        "TOOL_COMPLETED",
+                        "00:00:10.300000",
+                        inv="inv-1",
+                        step_index=5,
+                        tool_name="run_command",
+                        tool_call_id="c2",
+                        transcript_pending=True,
+                    ),
+                    "span_id": "bbbb2222bbbb2222",
+                },
+            ),
+            (
+                (10.9, 4),
+                {
+                    **_live_row(
+                        "p-1",
+                        "TOOL_COMPLETED",
+                        "00:00:10.900000",
+                        inv="inv-1",
+                        step_index=5,
+                        tool_name="run_command",
+                        tool_call_id="c1",
+                        transcript_pending=True,
+                    ),
+                    "span_id": "aaaa1111aaaa1111",
+                },
+            ),
+            (
+                (10.0, 5),
+                {
+                    **_live_row(
+                        "tx-2",
+                        "TOOL_COMPLETED",
+                        "00:00:10",
+                        inv="inv-1",
+                        step_index=5,
+                        tool_name="run_command",
+                        tool_call_id="c2",
+                    ),
+                    "span_id": "bbbb2222bbbb2222",
+                },
+            ),
+            (
+                (10.0, 6),
+                {
+                    **_live_row(
+                        "tx-1",
+                        "TOOL_COMPLETED",
+                        "00:00:10",
+                        inv="inv-1",
+                        step_index=5,
+                        tool_name="run_command",
+                        tool_call_id="c1",
+                    ),
+                    "span_id": "aaaa1111aaaa1111",
+                },
+            ),
+        ]
+        ti = _trace_inspector()
+        tl = ti._timeline(items)
+        tcs = [r for r in tl if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual([r["event_id"] for r in tcs], ["tx-2", "tx-1"])
+        self.assertTrue(
+            all(
+                not json.loads(str(r["attributes"])).get("transcript_pending")
+                for r in tcs
+            )
+        )
+
+        # Direct _StepCallIndex test: C0 ends at 10.9 while C1 ends at 10.3;
+        # closed_end_ats is sorted ascending and matches C0 at step_at=10.5.
+        c0 = ti._HookCall(
+            inv="inv-a",
+            step=5,
+            span_id="sp0",
+            tool_name="read_file",
+            tool_call_id="",
+            turn_start_at=10.0,
+            first_step=0,
+            prev_turn_at=0.0,
+            earlier_end_at=0.0,
+            started=True,
+            start_key=(10.1, 0),
+            end_key=(10.9, 2),
+        )
+        c1 = ti._HookCall(
+            inv="inv-b",
+            step=5,
+            span_id="sp1",
+            tool_name="read_file",
+            tool_call_id="",
+            turn_start_at=10.0,
+            first_step=0,
+            prev_turn_at=0.0,
+            earlier_end_at=10.1,
+            started=True,
+            start_key=(10.2, 1),
+            end_key=(10.3, 3),
+        )
+        idx = ti._StepCallIndex([c0, c1])
+        self.assertEqual(idx.closed_end_ats, [10.3, 10.9])
+        matched = idx.match(
+            step_at=10.5,
+            s_inv="",
+            s_span="",
+            s_tool="read_file",
+            s_id="",
+            s_code=None,
+            s_failed=False,
+        )
+        self.assertIs(matched, c0)
+
+    def test_non_spooled_tail_baseline_composite_key_and_hook_llm_skew_cap(
+        self,
+    ) -> None:
+        """Non-spooled tail uses composite baseline keys and respects hook_llm skew cap."""
+        # (a) Non-spooled _TranscriptCursor.baseline_keys stores composite
+        # ((inv, cid, status, ec), rk) keys so Turn-2 reused-step rows are not dropped.
+        tx_path = self.root / "tail_composite.jsonl"
+        tx_path.write_text(
+            json.dumps({
+                "step_index": 0,
+                "source": "USER",
+                "type": "USER_INPUT",
+                "content": "turn 1",
+                "created_at": "2026-04-01T10:00:00Z",
+            })
+            + "\n"
+            + json.dumps({
+                "step_index": 5,
+                "source": "MODEL",
+                "type": "RUN_COMMAND",
+                "status": "DONE",
+                "tool_call_id": "c1",
+                "content": "ok",
+                "created_at": "2026-04-01T10:00:01Z",
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+        ti = _trace_inspector()
+        b_size = ti._baseline_size(tx_path)
+        cursor = ti._TranscriptCursor(tx_path, baseline=b_size)
+        with tx_path.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({
+                    "step_index": 1,
+                    "source": "USER",
+                    "type": "USER_INPUT",
+                    "content": "turn 2",
+                    "created_at": "2026-04-01T10:01:00Z",
+                })
+                + "\n"
+                + json.dumps({
+                    "step_index": 5,
+                    "source": "MODEL",
+                    "type": "RUN_COMMAND",
+                    "status": "DONE",
+                    "tool_call_id": "c2",
+                    "content": "ok",
+                    "created_at": "2026-04-01T10:01:01Z",
+                })
+                + "\n"
+            )
+        cursor.poll()
+        cfg = importlib.import_module("config").resolve_config(env=self._env())
+        bkeys = cursor.baseline_keys("conv-tail-comp", cfg)
+        self.assertIsNotNone(bkeys)
+        assert bkeys is not None
+        self.assertTrue(all(isinstance(k, tuple) and len(k) == 2 for k in bkeys))
+
+        t_rows = [
+            _live_row("ev-u1", "USER_MESSAGE_RECEIVED", "10:00:00", inv="conv:inv-1"),
+            _live_row(
+                "ev-s5",
+                "TOOL_COMPLETED",
+                "10:00:01",
+                inv="conv:inv-1",
+                step_index=5,
+                tool_name="run_command",
+                tool_call_id="c1",
+            ),
+            _live_row("ev-u2", "USER_MESSAGE_RECEIVED", "10:01:00", inv="conv:inv-2"),
+            _live_row(
+                "ev-s5",
+                "TOOL_COMPLETED",
+                "10:01:01",
+                inv="conv:inv-2",
+                step_index=5,
+                tool_name="run_command",
+                tool_call_id="c2",
+            ),
+        ]
+        base_set = frozenset(
+            ti._SeenRows.tx_baseline_key(r) for r in t_rows[:2]
+        )
+        opts = ti._ViewOptions(
+            source="auto",
+            transcript=None,
+            session=None,
+            event_types=None,
+            limit=0,
+            mode="full",
+            config_mode="full",
+            mode_flag="full",
+        )
+        tr = ti._TailRun(opts, as_json=True, once=False)
+        tr._started = True
+        tr._known_at_start = frozenset({"conv-tail-comp"})
+        sel = ti._Selection(
+            "conv-tail-comp",
+            "state",
+            [],
+            t_rows,
+            [],
+            known=frozenset({"conv-tail-comp"}),
+            baseline=base_set,
+            epoch=0,
+        )
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            tr.observe(sel, None)
+        self.assertEqual(tr.new_events, 2)
+
+        # (b) hook_llm_live_cursor skew cap: a hook LLM_RESPONSE within
+        # _TURN_START_SKEW_SEC advances a live-turn tool row, while one beyond
+        # the skew cap does not pull the earlier tool row after it.
+        within_skew = [
+            _live_row(
+                "beg",
+                "INVOCATION_STARTING",
+                "10:00:10.000000",
+                inv="inv-skew",
+                initial_num_steps=0,
+            ),
+            _live_row(
+                "hook-llm-near",
+                "LLM_RESPONSE",
+                "10:00:12.000000",
+                inv="inv-skew",
+                step_index=1,
+                source="hook",
+            ),
+            _live_row(
+                "tx-tool",
+                "TOOL_COMPLETED",
+                "10:00:10",
+                inv="inv-skew",
+                step_index=2,
+                tool_name="read_file",
+            ),
+        ]
+        self._write_dry_envelope(within_skew, "outbox-1-skew-near.json")
+        p_near = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["event_id"] for e in p_near["events"]],
+            ["beg", "hook-llm-near", "tx-tool"],
+        )
+
+        beyond_skew = [
+            _live_row(
+                "beg",
+                "INVOCATION_STARTING",
+                "10:00:10.000000",
+                inv="inv-skew",
+                initial_num_steps=0,
+            ),
+            _live_row(
+                "hook-llm-far",
+                "LLM_RESPONSE",
+                "10:00:25.000000",
+                inv="inv-skew",
+                step_index=1,
+                source="hook",
+            ),
+            _live_row(
+                "tx-tool",
+                "TOOL_COMPLETED",
+                "10:00:10",
+                inv="inv-skew",
+                step_index=2,
+                tool_name="read_file",
+            ),
+        ]
+        self._write_dry_envelope(beyond_skew, "outbox-1-skew-near.json")
+        p_far = self._main_json(["inspect"])
+        self.assertEqual(
+            [e["event_id"] for e in p_far["events"]],
+            ["beg", "tx-tool", "hook-llm-far"],
+        )
 
 
 if __name__ == "__main__":
