@@ -20985,6 +20985,236 @@ class ChangedContentTest(_ExporterTestBase):
         self._until_quiet(force=True)
         self.assertEqual(self._in_table(), ["v1", "v2", "v3"])
 
+    def test_overflow_split_utf8_byte_cap_and_enametoolong_fallback(self) -> None:
+        """Multi-byte UTF-8 stems and ENAMETOOLONG fall back to short split names without holding."""
+        v1, v2 = self._version("v1"), self._version("v2")
+        innocent = _row("ev-innocent-split", content=json.dumps({"text": "OK"}))
+
+        with self.subTest(case="utf8_70_cjk_chars_215_bytes"):
+            self._fresh()
+            cjk_name = ("\u4e2d" * 70) + ".json"
+            self._envelope(cjk_name, [v1, v2])
+            self._envelope("99_innocent.json", [innocent])
+            self.server.running_gets = 100
+            res1 = self._run(force=True, deadline_in=40)
+            self.assertEqual(res1.held, frozenset({cjk_name, "99_innocent.json"}))
+            split_names = [
+                n for n in self._pending_names() if n not in (cjk_name, "99_innocent.json")
+            ]
+            self.assertEqual(len(split_names), 1, self._pending_names())
+            self.assertTrue(split_names[0].startswith(("\u4e2d" * 53) + ".s-"), split_names)
+            self.server.running_gets = 0
+            self.server.reply_done = True
+            res = self._until_quiet(force=True)
+            self.assertEqual(res.held, frozenset())
+            self.assertNotIn("load_job_io_error", self.stats.get("last_error") or "")
+            with self.server.lock:
+                self.assertEqual(
+                    sorted(r["event_id"] for r in self.server.table),
+                    ["ev-innocent-split", "step-7", "step-7"],
+                )
+            self.assertEqual(self._in_table(), ["OK", "v1", "v2"])
+
+        with self.subTest(case="tight_name_max_enametoolong_fallback"):
+            self._fresh()
+            self.server.reply_done = True
+            long_name = ("x" * 115) + ".json"
+            self._envelope(long_name, [v1, v2])
+            self._envelope("99_innocent.json", [innocent])
+            orig_write = spool._write_bytes_atomic
+
+            def tight_write(directory: Path, name: str, data: bytes) -> Path:
+                if len(name.encode("utf-8", "surrogatepass")) > 100:
+                    raise OSError(errno.ENAMETOOLONG, "File name too long", str(directory / name))
+                return orig_write(directory, name, data)
+
+            with mock.patch.object(spool, "_write_bytes_atomic", side_effect=tight_write):
+                res = self._until_quiet(force=True)
+            self.assertEqual(res.held, frozenset())
+            self.assertNotIn("load_job_io_error", self.stats.get("last_error") or "")
+            with self.server.lock:
+                self.assertEqual(
+                    sorted(r["event_id"] for r in self.server.table),
+                    ["ev-innocent-split", "step-7", "step-7"],
+                )
+            self.assertEqual(self._in_table(), ["OK", "v1", "v2"])
+
+        with self.subTest(case="random_fallback_enametoolong_recovers"):
+            self._fresh()
+            self.server.reply_done = True
+            long_name = ("x" * 115) + ".json"
+            orig_write = spool._write_bytes_atomic
+
+            def tight_random_write(directory: Path, name: str, data: bytes) -> Path:
+                if len(name.encode("utf-8", "surrogatepass")) > 100:
+                    raise OSError(errno.ENAMETOOLONG, "File name too long", str(directory / name))
+                return orig_write(directory, name, data)
+
+            src = self._envelope(long_name, [v1, v2])
+            split_env = batch_exporter._with_filename_origin(
+                json.loads(src.read_text(encoding="utf-8")),
+                long_name,
+                [v2],
+                strip_pending_dead_letters=True,
+            )
+            det_digest = hashlib.sha256(batch_exporter._envelope_bytes(split_env)).hexdigest()
+            for name in (f"s-{det_digest[:8]}.json", f"s-{det_digest[:4]}.json"):
+                (self.dest / name).write_bytes(b"not-an-envelope")
+
+            with mock.patch.object(spool, "_write_bytes_atomic", side_effect=tight_random_write):
+                res = self._until_quiet(force=True)
+            self.assertEqual(res.held, frozenset())
+            self.assertNotIn("load_job_io_error", self.stats.get("last_error") or "")
+            self.assertEqual(self._in_table(), ["v1", "v2"])
+
+        with self.subTest(case="non_enametoolong_oserror_still_holds"):
+            self._fresh()
+            self.server.reply_done = True
+            self._envelope("00_multi.json", [v1, v2])
+            orig_write = spool._write_bytes_atomic
+            split_attempts = 0
+
+            def enospc_split(directory: Path, name: str, data: bytes) -> Path:
+                nonlocal split_attempts
+                if ".s-" in name or name.startswith("s-"):
+                    split_attempts += 1
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return orig_write(directory, name, data)
+
+            with mock.patch.object(spool, "_write_bytes_atomic", side_effect=enospc_split):
+                res = self._run(force=True)
+            self.assertEqual(split_attempts, 1)
+            self.assertEqual(res.held, frozenset({"00_multi.json"}))
+            self.assertIn("load_job_io_error", self.stats.get("last_error") or "")
+
+    def test_fallback_403_404_deduplicates_delegates_symmetrically(self) -> None:
+        """403/404 insertAll fallback sheds exact duplicate delegates regardless of filename order."""
+        row_v1 = _row("ev-fb-dup", content=json.dumps({"text": "SNAP_V1"}))
+        row_v2 = _row("ev-fb-dup", content=json.dumps({"text": "SNAP_V2"}))
+        cp_row = _row(
+            "ev-fb-cp",
+            content_parts=[{"mime_type": "text/plain", "text": "inline-part"}],
+        )
+        dl_row = {"event_id": "ev-fb-dl", "reason": "schema_mismatch"}
+        other_dest = dict(_DESTINATION, table="other_events")
+
+        for route_case in ("dataset_403", "dataset_404", "upload_403", "upload_404"):
+            for order_case in ("retry_before_load", "load_before_retry"):
+                with self.subTest(route=route_case, order=order_case):
+                    self._fresh()
+                    if route_case == "dataset_403":
+                        self.server.faults["dataset"] = [
+                            ("status", 403, _error(403, "Access Denied", "accessDenied"))
+                        ]
+                    elif route_case == "dataset_404":
+                        self.server.dataset_exists = False
+                    elif route_case == "upload_403":
+                        self.server.faults["upload"] = [
+                            ("status", 403, _error(403, "Access Denied: Job", "accessDenied"))
+                        ]
+                    else:
+                        self.server.faults["upload"] = [
+                            ("status", 404, "<html><body>404 Not Found</body></html>")
+                        ]
+                    backoff_at = self.clock.now() + 120.0
+                    if order_case == "retry_before_load":
+                        first = self._envelope(
+                            "00_retry.json",
+                            [row_v1],
+                            attempts=1,
+                            next_attempt_at=backoff_at,
+                        )
+                        second = self._envelope("01_load.json", [row_v1], attempts=0)
+                    else:
+                        first = self._envelope("00_load.json", [row_v1], attempts=0)
+                        second = self._envelope(
+                            "01_retry.json",
+                            [row_v1],
+                            attempts=1,
+                            next_attempt_at=backoff_at,
+                        )
+                    res = self._run(force=True)
+                    self.assertEqual(res.delegate, (first,))
+                    self.assertTrue(first.exists())
+                    self.assertFalse(second.exists())
+
+        with self.subTest(case="mixed_content_parts_distinct_version_dl_dry_run_and_digests"):
+            self._fresh()
+            self.server.reply_done = True
+            # Seed one ended batch so _may_send populates delegated_digests.
+            self._envelope("000_seed.json", [_row("ev-fb-seed")])
+            self._until_quiet(force=True)
+
+            self.server.faults["dataset"] = [
+                ("status", 403, _error(403, "Access Denied", "accessDenied"))
+            ]
+            load_f = self._envelope("00_load.json", [row_v1], attempts=0)
+            dup_f = self._envelope(
+                "01_retry_dup.json",
+                [row_v1],
+                attempts=1,
+                next_attempt_at=self.clock.now() + 120.0,
+            )
+            mixed_f = self._envelope(
+                "02_retry_mixed.json",
+                [row_v1, cp_row, row_v2],
+                attempts=1,
+            )
+            dl_f = self._envelope(
+                "03_retry_dl.json",
+                [row_v1],
+                attempts=1,
+                pending_dead_letters=[dl_row],
+            )
+            other_f = self._envelope(
+                "04_other_table.json", [row_v1], attempts=1, destination=other_dest
+            )
+
+            res = self._run(force=True)
+            self.assertEqual(res.delegate, (load_f, mixed_f, dl_f, other_f))
+            self.assertFalse(dup_f.exists())
+            self.assertNotIn(dup_f.name, res.delegated_digests)
+
+            mixed_raw = mixed_f.read_bytes()
+            mixed_env = json.loads(mixed_raw.decode("utf-8"))
+            self.assertEqual(
+                [r["event_id"] for r in mixed_env["rows"]],
+                ["ev-fb-cp", "ev-fb-dup"],
+            )
+            self.assertEqual(
+                mixed_env["rows"][1]["content"], json.dumps({"text": "SNAP_V2"})
+            )
+            self.assertEqual(
+                res.delegated_digests.get(mixed_f.name),
+                hashlib.sha256(mixed_raw).hexdigest(),
+            )
+
+            dl_raw = dl_f.read_bytes()
+            dl_env = json.loads(dl_raw.decode("utf-8"))
+            self.assertEqual(dl_env["rows"], [])
+            self.assertEqual(dl_env["pending_dead_letters"], [dl_row])
+            self.assertEqual(
+                res.delegated_digests.get(dl_f.name),
+                hashlib.sha256(dl_raw).hexdigest(),
+            )
+
+            self.assertEqual(len(json.loads(other_f.read_text(encoding="utf-8"))["rows"]), 1)
+
+        with self.subTest(case="dry_run_delegate_never_sheds_or_gets_shed"):
+            self._fresh()
+            self.server.faults["upload"] = [
+                ("status", 403, _error(403, "Access Denied: Job", "accessDenied"))
+            ]
+            load_other = self._envelope("03_load_other.json", [_row("ev-fb-other")], attempts=0)
+            self._run(force=True)
+            dry_first = self._envelope("00_dry.json", [row_v1], dry_run=True)
+            retry_f = self._envelope("01_retry.json", [row_v1], attempts=1)
+            dry_after = self._envelope("02_dry_after.json", [row_v1], dry_run=True)
+            res = self._run(force=True)
+            self.assertEqual(res.delegate, (dry_first, retry_f, dry_after, load_other))
+            self.assertEqual(len(json.loads(retry_f.read_text(encoding="utf-8"))["rows"]), 1)
+            self.assertEqual(len(json.loads(dry_after.read_text(encoding="utf-8"))["rows"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

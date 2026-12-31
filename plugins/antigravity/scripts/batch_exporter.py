@@ -2737,8 +2737,10 @@ class _Run:
         # A batch may have ended, or be on its way, since a file was set apart
         # for insertAll: it is compared with the record, and the batch, as they are now.
         delegate, waits = self._for_insert_all(manifest, held, leaving)
-        if not everything and delegate:
-            waits = self._shed_delegated_duplicates(delegate, held, waits)
+        if (self.enabled or handed_over) and delegate:
+            delegate, waits = self._shed_delegated_duplicates(
+                delegate, held, waits, everything=everything
+            )
         if manifest is None and not self.enabled:
             # Nothing here is this module's to try again: the back-off of an
             # earlier failure is over.
@@ -4513,7 +4515,9 @@ class _Run:
             ]
         else:
             stem = path.name[:-5] if path.name.endswith(".json") else path.name
-            base_stem = stem[:160]
+            base_stem = (
+                stem.encode("utf-8", "surrogatepass")[:160].decode("utf-8", "ignore") or "s"
+            )
             candidates = [
                 f"{base_stem}.s-{digest[:16]}.json",
                 f"{base_stem}.s-{digest[:8]}.json",
@@ -4532,8 +4536,10 @@ class _Run:
                 continue
             try:
                 _spool._write_bytes_atomic(self.dest, name, payload)
-            except FileNotFoundError:
-                if os.path.lexists(self.dest):
+            except OSError as exc:
+                if (
+                    isinstance(exc, FileNotFoundError) or exc.errno == errno.ENAMETOOLONG
+                ) and os.path.lexists(self.dest):
                     continue
                 raise
             if st is not None:
@@ -4566,8 +4572,10 @@ class _Run:
                     continue
                 try:
                     _spool._write_bytes_atomic(self.dest, name, payload)
-                except FileNotFoundError:
-                    if os.path.lexists(self.dest):
+                except OSError as exc:
+                    if (
+                        isinstance(exc, FileNotFoundError) or exc.errno == errno.ENAMETOOLONG
+                    ) and os.path.lexists(self.dest):
                         continue
                     raise
                 if st is not None:
@@ -5182,7 +5190,9 @@ class _Run:
                     delegated_blocked_ids.update(_split_ids(item.row_ids))
                 for dep in pending_delegates:
                     delegated_blocked_ids.update(dep.row_ids)
-                    self._delegate(dep.path, dep.row_ids)
+                    self._delegate(
+                        dep.path, dep.row_ids, self._live_delegated_texts_from_path(dep.path)
+                    )
             elif sealed is not None:
                 self.staged_delegates = list(pending_delegates)
                 return sealed
@@ -5580,15 +5590,105 @@ class _Run:
         delegate: Sequence[Path],
         manifest_held: frozenset[str],
         waits: frozenset[str],
-    ) -> frozenset[str]:
-        """Strip exact duplicates of released delegated rows from remaining pending files."""
+        *,
+        everything: bool = False,
+    ) -> tuple[tuple[Path, ...], frozenset[str]]:
+        """Deduplicate exact rows across delegated files and strip them from remaining pending files."""
         released: set[tuple[tuple[str, str, str], str, bytes]] = set()
-        for path in delegate:
-            released.update(self._live_delegated_texts_from_path(path))
-        if not released:
-            return waits
-        sent = {path.name for path in delegate}
+        kept_delegate: list[Path] = []
+        seen_delegate: set[str] = set()
         updated_waits = set(waits)
+        for path in delegate:
+            name = path.name
+            if name in self.gone:
+                self.delegated_digests.pop(name, None)
+                continue
+            if not _safe_name(name):
+                if name not in seen_delegate:
+                    seen_delegate.add(name)
+                    kept_delegate.append(path)
+                continue
+            try:
+                raw = _spool._open_regular_nofollow_read(path)
+            except OSError as exc:
+                if _vanished(exc):
+                    self.gone.add(name)
+                    self.delegated_digests.pop(name, None)
+                    continue
+                if name not in seen_delegate:
+                    seen_delegate.add(name)
+                    kept_delegate.append(path)
+                continue
+            envelope = _parse_object(raw)
+            if envelope is None or envelope.get("dry_run"):
+                if name not in seen_delegate:
+                    seen_delegate.add(name)
+                    kept_delegate.append(path)
+                continue
+            rows = envelope.get("rows")
+            if not isinstance(rows, list) or not rows:
+                if name not in seen_delegate:
+                    seen_delegate.add(name)
+                    kept_delegate.append(path)
+                continue
+            destination = self._destination(envelope)
+            if destination is None:
+                if name not in seen_delegate:
+                    seen_delegate.add(name)
+                    kept_delegate.append(path)
+                continue
+            lines = _lines(rows)
+            ids = _row_ids(destination, rows, lines)
+            dest_table = (str(destination[0]), str(destination[1]), str(destination[2]))
+            if released and any(
+                row_id and (dest_table, row_id, _row_text(row, line)) in released
+                for row, line, row_id in zip(rows, lines, ids)
+            ):
+                had_digest = name in self.delegated_digests
+                kept = self._screen(
+                    path, raw, envelope, destination, sealing=False, delegated_texts=released
+                )
+                if kept is None:
+                    self.delegated_digests.pop(name, None)
+                    if name not in self.gone:
+                        updated_waits.add(name)
+                    continue
+                actual_path, kept_rows, kept_lines, kept_ids = kept
+                if actual_path.name != name:
+                    self.delegated_digests.pop(name, None)
+                if had_digest:
+                    final_raw = _envelope_bytes(
+                        _with_filename_origin(envelope, path.name, kept_rows)
+                    )
+                    self.delegated_digests[actual_path.name] = hashlib.sha256(
+                        final_raw
+                    ).hexdigest()
+                if kept_rows:
+                    released.update(
+                        self._live_delegated_texts(
+                            actual_path,
+                            dict(envelope, rows=kept_rows),
+                            destination,
+                            rows=kept_rows,
+                            lines=kept_lines,
+                            ids=kept_ids,
+                        )
+                    )
+                if actual_path.name not in seen_delegate:
+                    seen_delegate.add(actual_path.name)
+                    kept_delegate.append(actual_path)
+                continue
+            released.update(
+                self._live_delegated_texts(
+                    path, envelope, destination, rows=rows, lines=lines, ids=ids
+                )
+            )
+            if name not in seen_delegate:
+                seen_delegate.add(name)
+                kept_delegate.append(path)
+        if everything or not released:
+            return tuple(kept_delegate), frozenset(updated_waits)
+        sent = seen_delegate
         for path in list(self.pending):
             name = path.name
             if (
@@ -5631,7 +5731,7 @@ class _Run:
                 elif kept is not None and kept[0].name != name:
                     updated_waits.discard(name)
                     updated_waits.add(kept[0].name)
-        return frozenset(updated_waits)
+        return tuple(kept_delegate), frozenset(updated_waits)
 
     def _delegate_backoff_wait(self, delegate: Sequence[Path]) -> float | None:
         """Earliest positive ``next_attempt_at`` delay across ``delegate``, or None if any is due."""
